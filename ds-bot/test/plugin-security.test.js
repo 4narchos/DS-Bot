@@ -4468,7 +4468,7 @@ test('same-session uninstall and reinstall still enforces provider-only revocati
     },
     async installBundle(spec) {
       bundles.set(pkg, { name: pkg, version: '1.0.0', source: spec, availability: 'profile', installed: true, enabled: false, optional: false, removable: true, updatable: false, rows: [], overrides: [] })
-      return { changed: true, application: 'applied', stage: 'install', target: pkg, packageName: pkg }
+      return { changed: true, application: 'applied', stage: 'install', target: pkg, bundle: pkg }
     },
     async setBundleEnabled(name, enabled) {
       if (enabled) enableCalls.push(name)
@@ -4797,7 +4797,7 @@ test('version-indexed knownNatives retains v1 provider across v2 upgrade so down
       const ver = spec.includes('@1.0.0') || spec.startsWith('link:') ? '1.0.0' : '2.0.0'
       writeFileSync(join(pkgDir, 'index.js'), `export const v = "${ver}"\n`)
       bundles.set(pkg, { name: pkg, version: ver, source: spec, availability: 'profile', installed: true, enabled: false, optional: false, removable: true, updatable: true, rows: [], overrides: [] })
-      return { changed: true, application: 'applied', stage: 'install', target: pkg, packageName: pkg }
+      return { changed: true, application: 'applied', stage: 'install', target: pkg, bundle: pkg }
     },
   }
 
@@ -5245,4 +5245,99 @@ test('restart-required update to v2 never stamps still-running v1 providers into
 
   assert.equal(bundles.get(pkg).enabled, true, 'v2.0.0 after restart-required upgrade must stay enabled when retired v1 provider is revoked')
   assert.equal(s2.rt.plugins.getActiveMount('plugin:ext:current-nohmr')?.id, 'ext:current-nohmr')
+})
+
+test('catalogless single-slot bundle stays enabled after initial install + registerNative, and untampered multi-provider bundle with slot-only consent re-enables cleanly via dsh:<pkg>', async (t) => {
+  const singlePkg = 'acme-catalogless-slot'
+  const multiPkg = 'acme-multi-slot-consent'
+  const singleDir = mkdtempSync(join(tmpdir(), 'ds-bot-catless-slot-'))
+  const multiDir = mkdtempSync(join(tmpdir(), 'ds-bot-multi-slot-'))
+  writeFileSync(join(singleDir, 'index.js'), 'export const s = 1\n')
+  writeFileSync(join(multiDir, 'index.js'), 'export const m = 1\n')
+  t.after(() => {
+    rmSync(singleDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(multiDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const bundles = new Map([
+    [multiPkg, { name: multiPkg, version: '1.0.0', source: `link:${multiDir}`, availability: 'profile', installed: true, enabled: true, optional: false, removable: true, updatable: false, rows: [], overrides: [] }],
+  ])
+
+  let rtRef = null
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async installBundle(spec) {
+      bundles.set(singlePkg, { name: singlePkg, version: '1.0.0', source: spec, availability: 'profile', installed: true, enabled: false, optional: false, removable: true, updatable: false, rows: [], overrides: [] })
+      return { changed: true, application: 'applied', stage: 'install', target: singlePkg, bundle: singlePkg }
+    },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      if (name === singlePkg && enabled) {
+        // Bundle registers a slot-bound native provider matching an active slot target
+        // (selected by native id, not `dsh:<pkg>`, so initial install baselined `dsh:<pkg>` with `slot: null`).
+        rtRef.plugins.registerNative(defineBotPlugin({ id: 'ext:catless-search', name: 'Catless Search', slot: 'search', packageName: singlePkg, mount() { return { dispose() {} } } }))
+      }
+      if (name === multiPkg && !enabled) {
+        rtRef.plugins.unregisterNative('ext:multi-browser')
+        rtRef.plugins.unregisterNative('ext:multi-helper')
+      }
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'ext:multi-browser', search: 'ext:catless-search' },
+        enabled: { 'ext:multi-helper': false },
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  rtRef = rt
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  // Clear bare dsh:<multiPkg> baseline so multiPkg is consented ONLY via its live slot provider
+  // (with real cachedBundles version + contentHash).
+  delete rt.state.plugins.consent[`dsh:${multiPkg}`]
+  await rt.save()
+  rt.plugins.registerNative(defineBotPlugin({ id: 'ext:multi-browser', name: 'Multi Browser', slot: 'browser', packageName: multiPkg, mount() { return { dispose() {} } } }))
+  rt.plugins.registerNative(defineBotPlugin({ id: 'ext:multi-helper', name: 'Multi Helper', packageName: multiPkg, mount() { return { dispose() {} } } }))
+  await rt.plugins.reconcileAll()
+  assert.ok(rt.state.plugins.consent['ext:multi-browser'])
+  assert.equal(Object.hasOwn(rt.state.plugins.consent, `dsh:${multiPkg}`), false)
+
+  // (1) Install catalogless single-slot bundle: baselines dsh:<singlePkg> with slot:null, then registers ext:catless-browser (slot:'browser').
+  // Subsequent reconcileAll MUST NOT falsely roll back or disable it as drifted.
+  const inst = await call('plugins-install', { spec: `link:${singleDir}` })
+  assert.equal(inst.ok, true)
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get(singlePkg).enabled, true, 'freshly installed catalogless single-slot bundle must stay enabled after registering its slot provider')
+
+  // (2) Disable untampered multi-provider bundle (slot-only consent) -> re-enabling via dsh:<multiPkg> must succeed cleanly!
+  await call('plugins-toggle', { id: `dsh:${multiPkg}`, enabled: false })
+  assert.equal(bundles.get(multiPkg).enabled, false)
+  const reenableClean = await call('plugins-toggle', { id: `dsh:${multiPkg}`, enabled: true })
+  assert.equal(reenableClean.ok, true, 'untampered multi-provider bundle with slot-only consent must re-enable via dsh:<pkg>')
+  assert.equal(bundles.get(multiPkg).enabled, true)
+
+  // (3) Tamper bytes on multiPkg while disabled -> re-enabling via dsh:<multiPkg> MUST still refuse as drifted!
+  await call('plugins-toggle', { id: `dsh:${multiPkg}`, enabled: false })
+  writeFileSync(join(multiDir, 'index.js'), 'export const m = "tampered"\n')
+  const reenableDrifted = await call('plugins-toggle', { id: `dsh:${multiPkg}`, enabled: true })
+  assert.equal(reenableDrifted.ok, false, 'tampered multi-provider bundle must still fail closed on dsh:<pkg> toggle')
+  assert.match(reenableDrifted.error?.message ?? '', /changed since it was approved/i)
+  assert.equal(bundles.get(multiPkg).enabled, false)
 })

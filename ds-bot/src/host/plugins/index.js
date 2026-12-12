@@ -868,47 +868,50 @@ export function install(rt) {
       : id
   )
 
-  function consentRecordsForTarget(store, targetId, { packageName = null, slot = undefined, activationKind = null } = {}) {
-    const records = []
+  function consentCandidatesForTarget(store, targetId, { packageName = null, slot = undefined, activationKind = null } = {}) {
+    const candidates = []
     const seen = new Set()
-    const pushKey = (key) => {
+    const pushKey = (key, recordSlot) => {
       if (!key || seen.has(key)) return
       seen.add(key)
       const rec = own(store.consent, key)
-      if (rec) records.push(rec)
+      if (rec) candidates.push({ record: rec, slot: recordSlot })
     }
-    pushKey(targetId)
+    const targetSlot = slot === undefined ? undefined : (slot ?? null)
+    pushKey(targetId, targetSlot)
     const canonical = canonicalSlotTarget(targetId)
-    if (canonical && canonical !== targetId) pushKey(canonical)
+    if (canonical && canonical !== targetId) pushKey(canonical, targetSlot)
     const isDshTarget = activationKind === 'dsh' || (packageName && targetId === `dsh:${packageName}`)
-    if (records.length === 0 && packageName && isDshTarget) {
+    if (candidates.length === 0 && packageName && isDshTarget) {
       const expectedSlot = slot ?? null
       const remembered = knownNativeMetaMapForPackage(packageName, { includeAllVersions: true })
       for (const [nativeId, meta] of remembered.entries()) {
-        if (slot !== undefined && (meta?.slot ?? null) !== expectedSlot) continue
-        pushKey(nativeId)
-      }
-      // If a bare/non-slot DSH activation still found no slot-matched consent record, fall
-      // back across all known providers of this package so a previously consented bundle
-      // never degrades to a fresh baseline on byte drift.
-      if (records.length === 0 && expectedSlot === null) {
-        for (const nativeId of remembered.keys()) pushKey(nativeId)
+        const metaSlot = meta?.slot ?? null
+        if (slot !== undefined && expectedSlot !== null && metaSlot !== expectedSlot) continue
+        pushKey(nativeId, metaSlot)
       }
     }
-    return records
+    return candidates
   }
 
-  function evaluateTargetConsent(records, fp) {
-    if (records.length === 0) return evaluateConsent(undefined, fp)
-    if (records.length === 1) return evaluateConsent(records[0], fp)
-    const sorted = [...records].sort((a, b) => String(b.grantedAt ?? '').localeCompare(String(a.grantedAt ?? '')))
-    const freshestTs = sorted[0].grantedAt ?? ''
-    const freshest = sorted.filter(r => (r.grantedAt ?? '') === freshestTs)
-    for (const rec of freshest) {
-      const res = evaluateConsent(rec, fp)
+  function evaluateTargetConsentInputs(candidates, inputs, baseFp = null) {
+    const fp = baseFp ?? consentFingerprint(inputs)
+    if (candidates.length === 0) return evaluateConsent(undefined, fp)
+    const fpForSlot = (candidateSlot) => {
+      if (candidateSlot === undefined || candidateSlot === (inputs.slot ?? null)) return fp
+      return consentFingerprint({ ...inputs, slot: candidateSlot })
+    }
+    if (candidates.length === 1) {
+      return evaluateConsent(candidates[0].record, fpForSlot(candidates[0].slot))
+    }
+    const sorted = [...candidates].sort((a, b) => String(b.record.grantedAt ?? '').localeCompare(String(a.record.grantedAt ?? '')))
+    const freshestTs = sorted[0].record.grantedAt ?? ''
+    const freshest = sorted.filter(c => (c.record.grantedAt ?? '') === freshestTs)
+    for (const c of freshest) {
+      const res = evaluateConsent(c.record, fpForSlot(c.slot))
       if (res.state === 'granted') return res
     }
-    return evaluateConsent(freshest[0], fp)
+    return evaluateConsent(freshest[0].record, fpForSlot(freshest[0].slot))
   }
 
   // Resolve the slot currently assigned to `targetId` in persisted state, if any.
@@ -1034,7 +1037,7 @@ export function install(rt) {
         hashError,
         oversized,
         installationShipped,
-        slot: assignedSlot ?? entry?.slot ?? inferredSingleSlotForPackage(packageName) ?? null,
+        slot: assignedSlot ?? entry?.slot ?? null,
         replaces: entry?.replaces ?? [],
         packageName,
         nativeId,
@@ -1227,37 +1230,18 @@ export function install(rt) {
     return targetId.startsWith('dsh:') ? targetId.slice('dsh:'.length) : null
   }
 
-  function inferredSingleSlotForPackage(packageName) {
-    if (!packageName) return null
-    const metaMap = knownNativeMetaMapForPackage(packageName)
-    if (metaMap.size === 0) return null
-    let soleSlot = null
-    for (const meta of metaMap.values()) {
-      const s = meta?.slot ?? null
-      if (!s) return null
-      if (soleSlot === null) soleSlot = s
-      else if (soleSlot !== s) return null
-    }
-    return soleSlot
-  }
-
   function specSlotOf(targetId, spec) {
-    const explicit = spec?.slot ?? spec?.descriptor?.slot ?? spec?.entry?.slot ?? slotOfTarget(targetId) ?? null
-    if (explicit) return explicit
-    if (spec?.activationKind === 'dsh') {
-      return inferredSingleSlotForPackage(specPackageName(targetId, spec))
-    }
-    return null
+    return spec?.slot ?? spec?.descriptor?.slot ?? spec?.entry?.slot ?? slotOfTarget(targetId) ?? null
   }
 
   async function liveFingerprintOfMount(targetId) {
     const spec = securitySpecForTarget(targetId)
     if (!spec || spec.activationKind === 'builtin') return null
-    const allowOversized = consentRecordsForTarget(pluginStore(), targetId, {
+    const allowOversized = consentCandidatesForTarget(pluginStore(), targetId, {
       packageName: specPackageName(targetId, spec),
       slot: specSlotOf(targetId, spec),
       activationKind: spec.activationKind ?? null,
-    }).some(r => Boolean(r?.allowOversized))
+    }).some(c => Boolean(c.record?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
     if (inputs.installationShipped) {
@@ -1297,12 +1281,12 @@ function oversizedConsentMessage(hashError) {
   // Returns null for clear-or-exempt activations, otherwise `{ blocked?, inputs, fingerprint?, consentState? }`.
   async function activationSecurityCheck(targetId, spec) {
     const store = pluginStore()
-    const consentRecords = consentRecordsForTarget(store, targetId, {
+    const consentCandidates = consentCandidatesForTarget(store, targetId, {
       packageName: specPackageName(targetId, spec),
       slot: specSlotOf(targetId, spec),
       activationKind: spec?.activationKind ?? null,
     })
-    const allowOversized = consentRecords.some(r => Boolean(r?.allowOversized))
+    const allowOversized = consentCandidates.some(c => Boolean(c.record?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
     if (inputs.kind === 'invalid') {
@@ -1386,7 +1370,7 @@ function oversizedConsentMessage(hashError) {
       }
     }
     const fp = consentFingerprint(inputs)
-    const consent = evaluateTargetConsent(consentRecords, fp)
+    const consent = evaluateTargetConsentInputs(consentCandidates, inputs, fp)
     if (consent.state === 'required') {
       return {
         blocked: {
@@ -2306,11 +2290,11 @@ function oversizedConsentMessage(hashError) {
       // If any consent key resolving to THIS bundle already holds an explicit oversized
       // approval, hash the full tree so we verify every file/symlink, enforce hash-only
       // kill-list rules, and detect byte drift anywhere in the tree.
-      const allowOversized = !installationShipped && resolvedSpecs.some(({ key, spec }) => consentRecordsForTarget(store, key, {
+      const allowOversized = !installationShipped && resolvedSpecs.some(({ key, spec }) => consentCandidatesForTarget(store, key, {
         packageName: bundle.name,
         slot: specSlotOf(key, spec),
         activationKind: spec.activationKind ?? null,
-      }).some(r => Boolean(r?.allowOversized)))
+      }).some(c => Boolean(c.record?.allowOversized)))
       // Each consent key is evaluated with the inputs ITS activation path computes —
       // slot and replaces differ per entry, and the fingerprint must match what the
       // gate recorded under that key. Hash cost is bounded: keys of one package share
@@ -2340,11 +2324,11 @@ function oversizedConsentMessage(hashError) {
         ? []
         : evaluated.map(({ key, inputs, fingerprint: fp }) => ({
             key,
-            state: fp ? evaluateTargetConsent(consentRecordsForTarget(store, key, {
+            state: fp ? evaluateTargetConsentInputs(consentCandidatesForTarget(store, key, {
               packageName: bundle.name,
               slot: inputs?.slot ?? null,
               activationKind: inputs?.kind ?? null,
-            }), fp).state : 'baseline',
+            }), inputs, fp).state : 'baseline',
             fingerprint: fp,
           }))
       const consented = states.some(s => s.state === 'granted')
