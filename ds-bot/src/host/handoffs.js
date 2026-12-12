@@ -2470,7 +2470,6 @@ export function install(rt) {
     ownsWork: owns,
     waitsWork: waits,
     holdWork: hold,
-    clearHeldWork: workId => heldAnswers.delete(workId),
     hasHeldWork,
     workAsker: askedBy,
     workImOrigin,

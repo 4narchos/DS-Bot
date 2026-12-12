@@ -2723,7 +2723,7 @@ export function install(rt) {
             ...(reconcileResultMeta !== undefined ? { resultMeta: reconcileResultMeta } : {}),
           })
           if (result?.settled) {
-            if (typeof rt.clearHeldWork === 'function') rt.clearHeldWork(workId)
+            rt.answerText?.(workId, '', '', { consume: true })
             if (reconcileOrigLength !== undefined) {
               try { latestDb.updateApiMeta?.(workId, { resultLength: reconcileOrigLength }) } catch {}
             }
