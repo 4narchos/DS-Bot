@@ -294,6 +294,12 @@ export function install(rt) {
   // upgraded versions never inherit retired providers from older versions.
   /** @type {Map<string, Map<string, Map<string, { slot: string | null }>>>} */
   const knownPackageNatives = new Map()
+  // Authoritative bundle version under which each currently registered native provider
+  // was observed (`null` if registered before `cachedBundles` populated). Prevents a
+  // still-live provider from an older version (e.g. `restart-required` update) from
+  // being stamped into a newly installed version's bucket.
+  /** @type {Map<string, string | null>} */
+  const liveNativeObservedVersion = new Map()
   /** @type {Map<string, (rt: any, plugin: any, host: any) => object>} */
   const slotContextFactories = new Map()
   /** @type {Map<string, string>} */
@@ -1592,12 +1598,12 @@ function oversizedConsentMessage(hashError) {
       }
     }
     // Include currently live descriptors only when they belong to the version being evaluated.
-    if (!requestedVersion || !installedVersion || requestedVersion === installedVersion) {
-      for (const desc of nativePlugins.values()) {
-        if (desc.packageName === packageName) {
-          out.set(desc.id, { slot: desc.slot ?? null })
-        }
-      }
+    for (const desc of nativePlugins.values()) {
+      if (desc.packageName !== packageName) continue
+      const observedVer = liveNativeObservedVersion.get(desc.id) ?? null
+      if (effectiveVersion && observedVer && observedVer !== effectiveVersion) continue
+      if (requestedVersion && !observedVer && installedVersion && requestedVersion !== installedVersion) continue
+      out.set(desc.id, { slot: desc.slot ?? null })
     }
     return out
   }
@@ -1636,14 +1642,19 @@ function oversizedConsentMessage(hashError) {
     let dirty = false
     for (const pkg of pkgs) {
       if (typeof pkg !== 'string' || !pkg) continue
-      const installedVersion = cachedBundles.get(pkg)?.version ?? null
+      const bundleNow = cachedBundles.get(pkg) ?? null
+      const installedVersion = bundleNow?.version ?? null
       let inMem = knownPackageNatives.get(pkg)
-      // Authoritatively record every currently live native provider under the installed
-      // bundle version (never trusting self-reported `desc.version`), and promote any
-      // pre-listing `'*'` entries once `cachedBundles` knows the true version.
-      if (installedVersion) {
+      // Authoritatively record live native providers under the installed bundle version only
+      // when they were registered for this version (or pre-listing `null`) and the package
+      // is not pending restart / disabled — never stamping old-version providers onto an
+      // upgraded version during a `restart-required` update.
+      if (installedVersion && !pendingRestartPackages.has(pkg) && bundleNow?.enabled !== false) {
         for (const desc of nativePlugins.values()) {
           if (desc.packageName !== pkg) continue
+          const observedVer = liveNativeObservedVersion.get(desc.id) ?? null
+          if (observedVer && observedVer !== installedVersion) continue
+          if (observedVer === null) liveNativeObservedVersion.set(desc.id, installedVersion)
           if (!inMem) {
             inMem = new Map()
             knownPackageNatives.set(pkg, inMem)
@@ -4282,7 +4293,9 @@ function oversizedConsentMessage(hashError) {
     if (desc.packageName) {
       // Key by authoritative installed bundle version only (never self-reported `desc.version`);
       // pre-listing registrations use `'*'` and are promoted by `syncKnownNativesToStore`.
-      const verKey = knownVersionKey(cachedBundles.get(desc.packageName)?.version ?? null)
+      const observedVer = cachedBundles.get(desc.packageName)?.version ?? null
+      liveNativeObservedVersion.set(desc.id, observedVer)
+      const verKey = knownVersionKey(observedVer)
       let pkgVersions = knownPackageNatives.get(desc.packageName)
       if (!pkgVersions) {
         pkgVersions = new Map()
@@ -4312,6 +4325,7 @@ function oversizedConsentMessage(hashError) {
     const desc = nativePlugins.get(id)
     if (!desc) return false
     nativePlugins.delete(id)
+    liveNativeObservedVersion.delete(id)
     if (desc.slot) {
       void reconcileSlot(desc.slot)
     } else {

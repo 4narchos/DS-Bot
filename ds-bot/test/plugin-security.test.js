@@ -5163,3 +5163,86 @@ test('drift baseline protection covers non-dsh catalog ids, single-slot bundles 
 
   assert.deepEqual(enableCalls, [], 'no tampered or revoked bundle may call setBundleEnabled(true)')
 })
+
+test('restart-required update to v2 never stamps still-running v1 providers into v2 bucket so revoking retired v1 provider keeps v2 enabled after restart', async (t) => {
+  const sharedHome = mkdtempSync(join(tmpdir(), 'ds-bot-restart-upd-'))
+  const pkg = 'acme-nohmr-upgrade'
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-nohmr-pkg-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = "1.0.0"\n')
+  t.after(() => {
+    rmSync(sharedHome, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [pkg, { name: pkg, version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, optional: false, removable: true, updatable: true, rows: [], overrides: [] }],
+  ])
+
+  // Session 1: v1.0.0 registers ext:legacy; update without HMR returns `restart-required` (ext:legacy stays registered in process!).
+  const pm1 = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'restart-required', restartReason: 'no-hmr', stage: 'enable', target: name, enabled }
+    },
+    async updateBundle(name, targetVersion) {
+      writeFileSync(join(pkgDir, 'index.js'), `export const v = "${targetVersion}"\n`)
+      const b = bundles.get(name)
+      if (b) b.version = targetVersion
+      return { result: { changed: true, application: 'restart-required', restartReason: 'no-hmr', stage: 'update', target: name, version: targetVersion } }
+    },
+  }
+  const s1 = startRuntime({
+    home: sharedHome,
+    services: { pluginManager: pm1 },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [], killList: { schemaVersion: 1, issuedAt, entries: killEntries } }), { status: 200 }),
+    },
+  })
+  await s1.rt.load()
+  await s1.rt.plugins.reconcileAll()
+  s1.rt.plugins.registerNative(defineBotPlugin({ id: 'ext:legacy-nohmr', name: 'Legacy NoHMR', packageName: pkg, mount() { return { dispose() {} } } }))
+  await s1.rt.plugins.reconcileAll()
+
+  const upd = await s1.call('plugins-update', { id: `dsh:${pkg}`, version: '2.0.0' })
+  assert.equal(upd.ok, true)
+  assert.equal(bundles.get(pkg).version, '2.0.0')
+  assert.equal(bundles.get(pkg).enabled, true)
+  // Verify pre-restart sync did NOT stamp ext:legacy-nohmr into the 2.0.0 bucket.
+  assert.equal(s1.rt.state.plugins.knownNatives[pkg]?.byVersion?.['2.0.0']?.['ext:legacy-nohmr'], undefined)
+  assert.ok(s1.rt.state.plugins.knownNatives[pkg]?.byVersion?.['1.0.0']?.['ext:legacy-nohmr'])
+  await s1.stop()
+
+  // Session 2 (after restart on v2.0.0): only ext:current-nohmr registers; revoking retired ext:legacy-nohmr must keep v2 enabled.
+  const pm2 = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const s2 = startRuntime({
+    home: sharedHome,
+    services: { pluginManager: pm2 },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [], killList: { schemaVersion: 1, issuedAt, entries: killEntries } }), { status: 200 }),
+    },
+  })
+  t.after(s2.stop)
+  await s2.rt.load()
+  await s2.rt.plugins.reconcileAll()
+  s2.rt.plugins.registerNative(defineBotPlugin({ id: 'ext:current-nohmr', name: 'Current NoHMR', packageName: pkg, mount() { return { dispose() {} } } }))
+  await s2.rt.plugins.reconcileAll()
+
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: 'ext:legacy-nohmr', reason: 'retired v1 provider revoked after restart-required upgrade' }]
+  await s2.call('plugins-catalog-refresh', {})
+  await s2.rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get(pkg).enabled, true, 'v2.0.0 after restart-required upgrade must stay enabled when retired v1 provider is revoked')
+  assert.equal(s2.rt.plugins.getActiveMount('plugin:ext:current-nohmr')?.id, 'ext:current-nohmr')
+})
