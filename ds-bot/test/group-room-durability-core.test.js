@@ -58,13 +58,55 @@ test('PR #3128 R3 P1-1: live /api/bot/session SSE user/message before disk flush
   await settle(() => feedSse.events.some(e => e.event === 'hello'), 5000, 'feed hello')
 
   // Inject flush failure on real DSH host so memory emits live SSE user/message while disk has old snapshot.
+  //
+  // Failing `sessions.flush` alone is NOT enough to keep the message off disk:
+  // the JSONL backend also auto-drains its live buffer on a 200ms batch timer
+  // (`enqueueLive` -> `setTimeout(drainLive, 200)`), completely bypassing the
+  // `sessions.flush` service this stub replaces. On a slow/shared runner the
+  // test's remaining awaits (second reconcile, SSE reopen) outlast that timer,
+  // the background drain commits the event, and the crash snapshot then
+  // legitimately contains it — the flake behind #3728/#3737 (S17-D).
+  //
+  // Deterministic gate instead: while `failFlush` is armed, also veto the
+  // persistence drain barrier (`sessionPersistence.flush()` /
+  // `tracker.flushAll()`), so no commit path can land the buffer. Events stay
+  // buffered in memory, exactly like a failed explicit flush; the crash point
+  // is then strictly before any possible commit, with no wall-clock window.
   const origFlush = host.root.sessions.flush
   let failFlush = true
   host.root.sessions.flush = async (session) => {
     if (failFlush) return false
     return await origFlush.call(host.root.sessions, session)
   }
-  t.after(() => { host.root.sessions.flush = origFlush })
+  const persistence = host.root.get('sessionPersistence')
+  const origPersistenceFlush = persistence?.flush?.bind(persistence)
+  const origFlushAll = persistence?.tracker?.flushAll?.bind(persistence.tracker)
+  let vetoedDrains = 0
+  // The service-level `flush()` delegates to `tracker.flushAll()`; veto at
+  // BOTH seams so every service-routed drain barrier fails while armed.
+  if (origPersistenceFlush) {
+    persistence.flush = async (...args) => {
+      if (failFlush) {
+        vetoedDrains += 1
+        throw Object.assign(new Error('R3 injected flush failure: drain vetoed'), { code: 'EIO' })
+      }
+      return origPersistenceFlush(...args)
+    }
+  }
+  if (origFlushAll) {
+    persistence.tracker.flushAll = async (...args) => {
+      if (failFlush) {
+        vetoedDrains += 1
+        throw Object.assign(new Error('R3 injected flush failure: drain vetoed'), { code: 'EIO' })
+      }
+      return origFlushAll(...args)
+    }
+  }
+  t.after(() => {
+    host.root.sessions.flush = origFlush
+    if (origPersistenceFlush) persistence.flush = origPersistenceFlush
+    if (origFlushAll) persistence.tracker.flushAll = origFlushAll
+  })
 
   const reqFail = `r3-flush-fail-${randomUUID()}`
   const bodyFail = `UNFLUSHED-${randomUUID()}`
@@ -125,6 +167,12 @@ test('PR #3128 R3 P1-1: live /api/bot/session SSE user/message before disk flush
     reopenAbort.abort()
     await reopened.close()
   }
+
+  // Proof of mechanism (not a pass condition): report how many drains the
+  // vetoes actually intercepted. Which seam fired depends on host wiring, but
+  // the crash assertion below is the real contract — the event must be absent
+  // because every commit path was vetoed, never because a timer lost a race.
+  t.diagnostic(`R3 drain vetoes while armed: ${vetoedDrains}`)
 
   // Simulated restart from crash disk snapshot right now confirms the message is NOT on disk.
   const crashDir = host.snapshotCrashDisk()
