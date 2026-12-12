@@ -1844,6 +1844,8 @@ export interface HostRuntime {
   withLocalAgentWorkspaceModels: any
   /** @owner src/host/groups.js */
   withoutLocalRoomRetryEchoes: any
+  /** @owner src/host/im/index.js */
+  withRoomImText: any
   /** @owner src/host/groups.js */
   withRoomSteps: any
   /** @owner src/host/session-pool.js */

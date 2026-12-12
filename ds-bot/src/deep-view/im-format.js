@@ -64,15 +64,6 @@ class ImTextWriter {
     return line.length + (this.entries.length === 0 ? 0 : 1)
   }
 
-  mark() {
-    return { length: this.entries.length, used: this.used }
-  }
-
-  rollback(mark) {
-    this.entries.length = mark.length
-    this.used = mark.used
-  }
-
   add(line, unit = 'item') {
     const cost = this.cost(line)
     if (this.used + cost > this.budget) return false

@@ -2532,7 +2532,6 @@ export function install(rt) {
       const text = `Context: the associated user message arrived via ${channel}. This is channel metadata, not part of the user's message.`
       existingHashes.add(rpcIdHash)
       messages.push(createUserMessage({
-        id: `im-channel-${rpcIdHash}`,
         content: [{ type: 'text', text }],
         source: { kind: IM_CHANNEL_SOURCE_KIND, form: 'snapshot', rpcIdHash, sections: [{ name: IM_CHANNEL_SOURCE_KIND, text }] },
       }))
