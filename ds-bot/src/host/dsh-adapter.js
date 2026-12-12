@@ -2354,6 +2354,13 @@ export function install(rt) {
     }
   }
 
+  const isSessionPartTransitioning = (s) => (
+    rt.isSwitchingPart?.(s) === true
+    || rt.isCheckingContext?.(s) === true
+    || rt.isHandingOff?.(s) === true
+    || Boolean(rt.state?.switching?.[s] && rt.state.switching[s]?.archiveOnly !== true)
+  )
+
   const collectExternalWaitSessions = (coordDb) => {
     const busy = collectBusySessions()
     try {
@@ -2365,6 +2372,7 @@ export function install(rt) {
           || rt.hasSubagents?.(sid) === true
           || rt.waitsForApproval?.(sid) === true
           || rt.hasPendingApproval?.(sid) === true
+          || isSessionPartTransitioning(sid)
           || hasUnownedOrOwnSessionCard(coordDb, work, [sid])
           || pendingContinuationsOf(work).some(item => item?.source?.coordDiscardContinuation !== true)
           || isSessionTurnLive(sid)
@@ -2384,7 +2392,8 @@ export function install(rt) {
         || (rt.runningJobs?.(s)?.length ?? 0) > 0
         || rt.hasSubagents?.(s) === true
         || rt.waitsForApproval?.(s) === true
-        || rt.hasPendingApproval?.(s) === true) {
+        || rt.hasPendingApproval?.(s) === true
+        || isSessionPartTransitioning(s)) {
         return true
       }
     }
@@ -2599,6 +2608,39 @@ export function install(rt) {
         return rec
       }
 
+      let preAttachedLong
+      let preAttachText
+      if (status?.status === 'completed'
+        && status.yielded !== true
+        && latest.kind !== 'foreground'
+        && !hasPendingOtherContinuation(latest)
+        && typeof rt.attachLong === 'function') {
+        const preOpenReqWaits = latestDb.listWaits({ workId, status: 'open' }).some(w => w.required)
+        const preRevisionChanged = latest.claimedRevision != null && latest.revision !== latest.claimedRevision
+        const preSenderName = rt.botOf?.(latest.botId)?.name ?? 'The other Bot'
+        const preRawText = typeof status.assistantText === 'string' ? status.assistantText : ''
+        const candidateFullText = !preOpenReqWaits && !preRevisionChanged
+          ? (rt.answerText?.(workId, preRawText, preSenderName) ?? preRawText)
+          : ''
+        if (candidateFullText.length > MESSAGE_INLINE_MAX) {
+          preAttachText = candidateFullText
+          pendingAttachWorks.add(workId)
+          try {
+            preAttachedLong = await rt.attachLong(candidateFullText, `Answer from ${preSenderName}.txt`)
+          } catch (error) {
+            rt.warn?.('ds-bot: attaching long recovered answer for %s failed: %s', workId, error?.message ?? error)
+          } finally {
+            pendingAttachWorks.delete(workId)
+          }
+          if (disposed || isStopped(latestDb) || rt.readOnly?.() !== undefined || !hasDispatchLease(latestDb, dispatchLease)) {
+            return { requeued: false, reason: 'stopped' }
+          }
+          if (isWorkDispatching(workId) || adoptionRecoveryProtects(workId, latestDb) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+            return { requeued: false, reason: 'in_flight' }
+          }
+        }
+      }
+
       let reconciled
       try {
         reconciled = latestDb.transaction(() => {
@@ -2610,12 +2652,19 @@ export function install(rt) {
           }
           if (isGroupRelayStrandedWork(current)) return { action: 'excluded', reason: 'relay_managed', work: current }
           if (isExcludedStrandedWork(current)) return { action: 'excluded', reason: 'excluded_work', work: current }
+          const txSids = candidateSessionsForWork(current, activeWorkClaims.get(workId))
+          txSids.add(querySid)
+          if (anyCandidateSessionActive(txSids) || hasUnownedOrOwnSessionCard(latestDb, current, txSids)) {
+            return { action: 'excluded', reason: 'session_active', work: current }
+          }
 
           const effectiveStatus = (status.status === 'completed' && hasPendingOtherContinuation(current))
             ? { ...status, yielded: true }
             : status
           let reconcileDelivery = effectiveStatus
           let reconcileResultMeta
+          let reconcileResolveResultRef
+          let reconcileOrigLength
           if (current.kind !== 'foreground' && (effectiveStatus.status === 'completed' || effectiveStatus.status === 'failed')) {
             if (effectiveStatus.status === 'completed') {
               const openReqWaits = latestDb.listWaits({ workId, status: 'open' }).some(w => w.required)
@@ -2642,11 +2691,21 @@ export function install(rt) {
                 const senderName = rt.botOf?.(current.botId)?.name ?? 'The other Bot'
                 const rawAssistantText = typeof effectiveStatus.assistantText === 'string' ? effectiveStatus.assistantText : ''
                 const fullText = rt.answerText?.(workId, rawAssistantText, senderName) ?? rawAssistantText
+                const parentWork = current.parentWorkId ? latestDb.getWork(current.parentWorkId) : undefined
+                const needsResultFile = parentWork !== undefined && parentWork.kind !== 'foreground'
+                reconcileOrigLength = fullText.length > TEXT_KEPT ? fullText.length : undefined
+                const longForResult = preAttachedLong !== undefined && fullText === preAttachText ? preAttachedLong : undefined
                 const summaryText = fullText !== '' ? headOf(fullText, TEXT_KEPT) : undefined
                 reconcileDelivery = summaryText !== undefined
                   ? { ...effectiveStatus, assistantText: summaryText }
                   : effectiveStatus
-                reconcileResultMeta = buildTerminalResultMeta(latestDb, current, 'done', fullText)
+                if (needsResultFile && typeof rt.keepResultFile === 'function') {
+                  reconcileResolveResultRef = () => rt.keepResultFile(workId, fullText)
+                }
+                reconcileResultMeta = {
+                  ...buildTerminalResultMeta(latestDb, current, 'done', fullText, undefined, longForResult),
+                  ...(reconcileOrigLength !== undefined ? { resultLength: reconcileOrigLength } : {}),
+                }
               }
             } else {
               const failure = effectiveStatus.error ?? { code: 'turn/failed', message: 'Turn failed before host acknowledgement' }
@@ -2660,8 +2719,12 @@ export function install(rt) {
             autoSettle: true,
             expectedClaimToken: snapshot.claimToken,
             expectedDeliveryKey: snapshot.activeDeliveryKey,
+            ...(reconcileResolveResultRef !== undefined ? { resolveResultRef: reconcileResolveResultRef } : {}),
             ...(reconcileResultMeta !== undefined ? { resultMeta: reconcileResultMeta } : {}),
           })
+          if (result?.settled && reconcileOrigLength !== undefined) {
+            try { latestDb.updateApiMeta?.(workId, { resultLength: reconcileOrigLength }) } catch {}
+          }
           if ((status?.consumed === true || status?.status === 'completed')
             && result?.action !== 'stale_snapshot'
             && result?.action !== 'already_terminal'

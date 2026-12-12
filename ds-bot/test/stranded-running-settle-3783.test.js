@@ -936,4 +936,153 @@ describe('#3783 stranded running work settlement via D2 reconciliation', () => {
     assert.match(startupNotices[0].payload.renderedText, /write_file/)
     assert.equal(env.rt.coordDb.getWork(fgStartup.workId).status, 'queued', 'waiting parent must become runnable after interruption notice')
   })
+
+  it('skips stranded recovery while a candidate session is switching parts, checking context, or handing off (except archiveOnly)', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const workerAgent = makeFakeAgent('sess-worker')
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const env = makeHostStub('part-switch-guard', { bots: defaultBots(), agentsMap })
+
+    const { work } = await delegateAndDispatch(env, { workId: 'w-3783-part-switch', workRef: 'W29', text: 'Long multi-tool task' })
+    let d2Calls = 0
+    env.ctx.sessionController.deliveryStatus = async () => {
+      d2Calls += 1
+      return { status: 'failed', consumed: true, turn: 1, error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'part full' }, toolCalls: 0 }
+    }
+
+    // 1. isSwitchingPart
+    env.rt.isSwitchingPart = sid => sid === 'sess-worker'
+    let res = await env.rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(res.reason, 'session_active')
+    assert.equal(d2Calls, 0)
+    assert.equal(env.rt.coordDb.getWork(work.workId).status, 'running')
+    env.rt.isSwitchingPart = () => false
+
+    // 2. isCheckingContext
+    env.rt.isCheckingContext = sid => sid === 'sess-worker'
+    res = await env.rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(res.reason, 'session_active')
+    assert.equal(d2Calls, 0)
+    env.rt.isCheckingContext = () => false
+
+    // 3. isHandingOff
+    env.rt.isHandingOff = sid => sid === 'sess-worker'
+    res = await env.rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(res.reason, 'session_active')
+    assert.equal(d2Calls, 0)
+    env.rt.isHandingOff = () => false
+
+    // 4. rt.state.switching[sid] (active part switch, archiveOnly !== true)
+    env.rt.state = { switching: { 'sess-worker': { target: 'sess-worker-2' } } }
+    res = await env.rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(res.reason, 'session_active')
+    assert.equal(d2Calls, 0)
+
+    // 5. archiveOnly: true does NOT block recovery once the real switch is finished
+    env.rt.state = { switching: { 'sess-worker': { archiveOnly: true } } }
+    res = await env.rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(d2Calls, 1)
+    assert.equal(res.settled, true)
+    assert.equal(res.outcome, 'failed')
+    assert.equal(env.rt.coordDb.getWork(work.workId).status, 'failed')
+  })
+
+  it('persists keepResultFile, resultLength, and attachLong metadata when recovering a long completed nested delegation', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const midAgent = makeFakeAgent('sess-mid')
+    const workerAgent = makeFakeAgent('sess-worker')
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-mid', midAgent], ['sess-worker', workerAgent]])
+    const bots = {
+      main: { id: 'main', name: 'Main', role: 'main', sessionId: 'sess-main' },
+      mid: { id: 'mid', name: 'Lead', role: 'member', sessionId: 'sess-mid' },
+      worker: { id: 'worker', name: 'Worker', role: 'member', sessionId: 'sess-worker' },
+    }
+    const env = makeHostStub('long-nested-result', { bots, agentsMap })
+
+    const keptFiles = []
+    const attachedCalls = []
+    env.rt.keepResultFile = (wid, text) => {
+      keptFiles.push({ wid, length: text.length })
+      return `results/${wid}.txt`
+    }
+    env.rt.attachLong = async (text, name) => {
+      attachedCalls.push({ name, length: text.length })
+      return {
+        text: `${text.slice(0, 120)}... [attached]`,
+        files: [{ name, path: `/tmp/${name}` }],
+        length: text.length,
+        displayLength: 120,
+      }
+    }
+
+    // Create a non-foreground parent task (Lead) delegating a child task (Worker).
+    const fgMain = env.rt.coordDb.ensureForegroundWork({
+      botId: 'main', workId: 'fg:main', logicalAddress: 'foreground:main', sessionId: 'sess-main',
+    }).work
+    const parentTask = env.rt.coordDb.createWork({
+      workId: 'w-3783-parent-task',
+      workRef: 'W30',
+      botId: 'mid',
+      kind: 'task',
+      logicalAddress: 'task:w-3783-parent-task',
+      sessionId: 'sess-mid',
+      parentWorkId: fgMain.workId,
+      status: 'waiting',
+    }).work
+    const childWork = env.rt.coordDb.createWork({
+      workId: 'w-3783-child-long',
+      workRef: 'W31',
+      botId: 'worker',
+      kind: 'task',
+      logicalAddress: 'task:w-3783-child-long',
+      sessionId: 'sess-worker',
+      parentWorkId: parentTask.workId,
+      goal: 'Produce full long report',
+    }).work
+    env.rt.coordDb.createCall({
+      callId: 'c-3783-nested-long',
+      parentWorkId: parentTask.workId,
+      childWorkId: childWork.workId,
+      callerBotId: 'mid',
+      calleeBotId: 'worker',
+      returnAddress: parentTask.logicalAddress,
+    })
+    env.rt.coordDb.receiveMessage({
+      workId: childWork.workId,
+      kind: 'request',
+      bodyPreview: 'Produce full long report',
+      payload: { role: 'request', text: 'Produce full long report', from: 'mid' },
+    })
+    await env.rt.kickScheduler({ workId: childWork.workId })
+    assert.equal(env.rt.coordDb.getWork(childWork.workId).status, 'running')
+
+    const longBody = 'Long nested analysis line.\n'.repeat(1200) // ~32,400 chars (> TEXT_KEPT 2000 and > MESSAGE_INLINE_MAX 16000)
+    env.ctx.sessionController.deliveryStatus = async () => ({
+      status: 'completed',
+      consumed: true,
+      turn: 1,
+      assistantText: longBody,
+    })
+
+    const res = await env.rt.recoverStrandedRunningWorkAsync(childWork.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(res.settled, true)
+    assert.equal(res.outcome, 'done')
+    assert.equal(keptFiles.length, 1, 'nested non-foreground parent must persist full result file via rt.keepResultFile')
+    assert.equal(keptFiles[0].wid, childWork.workId)
+    assert.equal(keptFiles[0].length, longBody.length)
+    assert.equal(attachedCalls.length, 1, 'reply exceeding MESSAGE_INLINE_MAX must offload via rt.attachLong')
+    assert.equal(attachedCalls[0].length, longBody.length)
+
+    const settledCalls = env.rt.coordDb.listCalls({ parentWorkId: parentTask.workId })
+    const nestedCall = settledCalls.find(c => c.childWorkId === childWork.workId)
+    assert.equal(nestedCall.resultRef, `results/${childWork.workId}.txt`)
+    assert.equal(nestedCall.resultSummary.length, 2000)
+
+    const parentInbox = env.rt.coordDb.listInbox(parentTask.workId, { unreadOnly: true })
+    assert.equal(parentInbox.length, 1)
+    assert.equal(parentInbox[0].payload.resultLength, longBody.length)
+    assert.equal(parentInbox[0].payload.length, longBody.length)
+    assert.equal(parentInbox[0].payload.files?.[0]?.name, 'Answer from Worker.txt')
+    assert.ok(parentInbox[0].payload.renderedText.length < longBody.length, 'inlined renderedText must use the offloaded attachLong summary')
+  })
 })
