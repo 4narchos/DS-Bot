@@ -864,8 +864,9 @@ describe('#3783 stranded running work settlement via D2 reconciliation', () => {
     assert.equal(env.rt.coordDb.getWork(wUnknown.workId).pauseDetail?.evidence, 'unavailable')
     env.rt.coordDb.stopWork(wUnknown.workId, { reason: 'cleanup', notifyParents: false })
 
-    // Case 3: non-transient failure with interruptedTools -> fail-closed needs_verification (interrupted_tools)
-    const { work: wInterrupted } = await delegateAndDispatch(env, { workId: 'w-3783-failed-interrupted', workRef: 'W26', text: 'Migrate DB' })
+    // Case 3: non-transient failure with interruptedTools -> fail-closed needs_verification (failed_with_interrupted_tools)
+    // and delivers an interruption notice to the waiting parent instead of leaving it silent.
+    const { fgMain: fgInterrupted, work: wInterrupted } = await delegateAndDispatch(env, { workId: 'w-3783-failed-interrupted', workRef: 'W26', text: 'Migrate DB' })
     env.ctx.sessionController.deliveryStatus = async () => ({
       status: 'failed',
       consumed: true,
@@ -877,7 +878,10 @@ describe('#3783 stranded running work settlement via D2 reconciliation', () => {
     const resInterrupted = await env.rt.recoverStrandedRunningWorkAsync(wInterrupted.workId, { reason: 'periodic_reconcile', kick: false })
     assert.equal(resInterrupted.action, 'needs_verification')
     assert.equal(env.rt.coordDb.getWork(wInterrupted.workId).status, 'needs_verification')
-    assert.equal(env.rt.coordDb.getWork(wInterrupted.workId).pauseReason, 'interrupted_tools')
+    assert.equal(env.rt.coordDb.getWork(wInterrupted.workId).pauseReason, 'failed_with_interrupted_tools')
+    const interruptedNotices = env.rt.coordDb.listInbox(fgInterrupted.workId, { unreadOnly: true }).filter(m => m.payload?.replyTo === wInterrupted.workId && m.payload?.interrupted === true)
+    assert.equal(interruptedNotices.length, 1, 'non-transient failed delivery with interruptedTools must notify caller once')
+    assert.match(interruptedNotices[0].payload.renderedText, /bash/)
     env.rt.coordDb.stopWork(wInterrupted.workId, { reason: 'cleanup', notifyParents: false })
 
     // Case 4: transient failure with explicit toolCalls: 0 and no newer revision still settles failed cleanly
@@ -896,8 +900,10 @@ describe('#3783 stranded running work settlement via D2 reconciliation', () => {
     assert.equal(env.rt.coordDb.getWork(wZero.workId).status, 'failed')
 
     // Case 5: raw reconcileDeliveryStatus (as called by startup resume.js / adoptLiveRunningWork)
-    // with interruptedTools + a newer unread revision MUST pause in needs_verification rather than requeuing.
-    const { work: wStartup } = await delegateAndDispatch(env, { workId: 'w-3783-startup-interrupted', workRef: 'W28', text: 'Write config v1' })
+    // with interruptedTools + a newer unread revision MUST pause in needs_verification rather than requeuing,
+    // AND notify the waiting parent so it becomes runnable rather than staying silent.
+    const { fgMain: fgStartup, work: wStartup } = await delegateAndDispatch(env, { workId: 'w-3783-startup-interrupted', workRef: 'W28', text: 'Write config v1' })
+    env.rt.coordDb.parkWaiting(fgStartup.workId)
     const startupRev = env.rt.coordDb.receiveMessage({
       workId: wStartup.workId,
       kind: 'revise',
@@ -921,9 +927,13 @@ describe('#3783 stranded running work settlement via D2 reconciliation', () => {
     })
     assert.equal(rawReconciled.action, 'needs_verification', 'raw startup/adoption reconcile must pause on interruptedTools before revision requeue')
     assert.equal(env.rt.coordDb.getWork(wStartup.workId).status, 'needs_verification')
-    assert.equal(env.rt.coordDb.getWork(wStartup.workId).pauseReason, 'interrupted_tools')
+    assert.equal(env.rt.coordDb.getWork(wStartup.workId).pauseReason, 'failed_with_interrupted_tools')
     const startupUnread = env.rt.coordDb.listInbox(wStartup.workId, { unreadOnly: true })
     assert.equal(startupUnread.length, 1, 'newer revision stays preserved in inbox while awaiting verification')
     assert.equal(startupUnread[0].seq, startupRev.message.seq)
+    const startupNotices = env.rt.coordDb.listInbox(fgStartup.workId, { unreadOnly: true }).filter(m => m.payload?.replyTo === wStartup.workId && m.payload?.interrupted === true)
+    assert.equal(startupNotices.length, 1, 'waiting parent must receive one interruption notice on startup failed_with_interrupted_tools hold')
+    assert.match(startupNotices[0].payload.renderedText, /write_file/)
+    assert.equal(env.rt.coordDb.getWork(fgStartup.workId).status, 'queued', 'waiting parent must become runnable after interruption notice')
   })
 })

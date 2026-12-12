@@ -95,19 +95,22 @@ function failedDeliveryVerificationPause(deliveryStatus, failure, fallbackDelive
   const interruptedTools = Array.isArray(deliveryStatus.interruptedTools) ? deliveryStatus.interruptedTools : []
   const transient = isTransientTurnFailure(failure)
   if (!(transient && toolCalls !== 0) && interruptedTools.length === 0) return null
+  const toolNames = Array.isArray(deliveryStatus.toolNames) && deliveryStatus.toolNames.length > 0
+    ? deliveryStatus.toolNames.slice(0, 20)
+    : interruptedTools.slice(0, 20)
   return {
     reason: interruptedTools.length > 0 && !transient
-      ? 'interrupted_tools'
+      ? 'failed_with_interrupted_tools'
       : 'transient_failure_after_tool_execution',
     detail: {
       failure,
       toolCalls: toolCalls ?? null,
-      toolNames: Array.isArray(deliveryStatus.toolNames) ? deliveryStatus.toolNames.slice(0, 20) : [],
+      toolNames,
       ...(interruptedTools.length > 0 ? { interruptedTools } : {}),
       evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
       inputCommitted: true,
       deliveryKey: deliveryStatus.idempotencyKey ?? fallbackDeliveryKey ?? null,
-      message: 'Transient failure happened after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
+      message: 'Turn failed after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
     },
   }
 }
@@ -1396,7 +1399,7 @@ export function openCoordinationDb({
   // (dedup key per call) with the work ref, a summary of what ran, and the actionable path
   // (`cancel_work` + `delegate_work` afresh). Fail-closed semantics stay untouched: nothing
   // is auto-settled, auto-resumed, or re-run here.
-  const INTERRUPTION_NOTICE_REASONS = new Set(['transient_failure_after_tool_execution', 'transient_failure_exhausted'])
+  const INTERRUPTION_NOTICE_REASONS = new Set(['transient_failure_after_tool_execution', 'transient_failure_exhausted', 'failed_with_interrupted_tools'])
   function notifyInterruptionInternal(workRow, { ts, toolNames, toolCalls, failure } = {}) {
     if (!workRow || workRow.status !== 'needs_verification') return
     if (!INTERRUPTION_NOTICE_REASONS.has(workRow.pause_reason)) return
@@ -3782,7 +3785,7 @@ export function openCoordinationDb({
         for (const targetId of pausedWorkIds) {
           notifyInterruptionInternal(stmt.getWork.get(targetId), {
             ts,
-            toolNames: detailInfo.toolNames,
+            toolNames: Array.isArray(detailInfo.toolNames) && detailInfo.toolNames.length > 0 ? detailInfo.toolNames : detailInfo.interruptedTools,
             toolCalls: detailInfo.toolCalls,
             failure: detailInfo.failure,
           })
