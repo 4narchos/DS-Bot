@@ -780,4 +780,119 @@ describe('#3783 stranded running work settlement via D2 reconciliation', () => {
     assert.equal(settledEvents[1].work, fakeWork)
     assert.equal(settledEvents[1].outcome, 'stopped')
   })
+
+  it('requeues newer accepted revisions instead of force-failing on a consumed failed delivery in a cold session', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const workerAgent = makeFakeAgent('sess-worker')
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const env = makeHostStub('failed-cold-revision-conflict', { bots: defaultBots(), agentsMap })
+
+    const { work } = await delegateAndDispatch(env, { workId: 'w-3783-failed-rev', workRef: 'W23', text: 'Draft v1' })
+    // Simulate a cold session (no live agent currently loaded for worker) while a newer
+    // accepted revision arrives after the initial delivery was dispatched.
+    agentsMap.delete('sess-worker')
+    const revMsg = env.rt.coordDb.receiveMessage({
+      workId: work.workId,
+      kind: 'revise',
+      bodyPreview: 'Add required section v2',
+      payload: { role: 'request', text: 'Add required section v2' },
+    })
+    assert.ok(revMsg.message)
+
+    env.ctx.sessionController.deliveryStatus = async () => ({
+      status: 'failed',
+      consumed: true,
+      turn: 1,
+      error: { code: 'PROVIDER_ERROR', message: 'upstream model crashed on v1' },
+      toolCalls: 0,
+      interruptedTools: [],
+    })
+
+    const res = await env.rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(res.requeued, true, 'consumed failure must requeue when a newer revision arrived')
+    assert.equal(res.action, 'requeue')
+    const after = env.rt.coordDb.getWork(work.workId)
+    assert.equal(after.status, 'queued', 'work must return to queued rather than force-failing')
+    assert.equal(env.rt.hasActiveWorkClaim(work.workId), false)
+
+    const unread = env.rt.coordDb.listInbox(work.workId, { unreadOnly: true })
+    assert.equal(unread.length, 1, 'only the newer revision must remain unread while the failed v1 batch is acked')
+    assert.equal(unread[0].seq, revMsg.message.seq)
+  })
+
+  it('holds delegated work in needs_verification when a consumed turn hits a transient failure after tool execution or with unavailable tool evidence', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const workerAgent = makeFakeAgent('sess-worker')
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const env = makeHostStub('failed-transient-post-tool', { bots: defaultBots(), agentsMap })
+
+    // Case 1: transient failure (TIMEOUT) after tool execution (toolCalls: 2) -> needs_verification
+    const { work: wTool } = await delegateAndDispatch(env, { workId: 'w-3783-transient-tool', workRef: 'W24', text: 'Write artifact' })
+    env.ctx.sessionController.deliveryStatus = async () => ({
+      status: 'failed',
+      consumed: true,
+      turn: 1,
+      error: { code: 'TIMEOUT', message: 'provider timed out after tool call' },
+      toolCalls: 2,
+      toolNames: ['write_file'],
+      interruptedTools: [],
+    })
+    const resTool = await env.rt.recoverStrandedRunningWorkAsync(wTool.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(resTool.action, 'needs_verification')
+    assert.equal(resTool.paused, true)
+    assert.equal(resTool.requeued, false)
+    const afterTool = env.rt.coordDb.getWork(wTool.workId)
+    assert.equal(afterTool.status, 'needs_verification')
+    assert.equal(afterTool.pauseReason, 'transient_failure_after_tool_execution')
+    assert.equal(afterTool.pauseDetail?.toolCalls, 2)
+    assert.equal(afterTool.pauseDetail?.evidence, 'turn_tool_calls')
+    assert.equal(env.rt.hasActiveWorkClaim(wTool.workId), false)
+    env.rt.coordDb.stopWork(wTool.workId, { reason: 'cleanup', notifyParents: false })
+
+    // Case 2: transient failure with unavailable tool count (toolCalls omitted) -> fail-closed needs_verification
+    const { work: wUnknown } = await delegateAndDispatch(env, { workId: 'w-3783-transient-unknown', workRef: 'W25', text: 'Run deploy' })
+    env.ctx.sessionController.deliveryStatus = async () => ({
+      status: 'failed',
+      consumed: true,
+      turn: 1,
+      error: { code: 'SERVER', message: '503 upstream failure' },
+    })
+    const resUnknown = await env.rt.recoverStrandedRunningWorkAsync(wUnknown.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(resUnknown.action, 'needs_verification')
+    assert.equal(env.rt.coordDb.getWork(wUnknown.workId).status, 'needs_verification')
+    assert.equal(env.rt.coordDb.getWork(wUnknown.workId).pauseReason, 'transient_failure_after_tool_execution')
+    assert.equal(env.rt.coordDb.getWork(wUnknown.workId).pauseDetail?.evidence, 'unavailable')
+    env.rt.coordDb.stopWork(wUnknown.workId, { reason: 'cleanup', notifyParents: false })
+
+    // Case 3: non-transient failure with interruptedTools -> fail-closed needs_verification (interrupted_tools)
+    const { work: wInterrupted } = await delegateAndDispatch(env, { workId: 'w-3783-failed-interrupted', workRef: 'W26', text: 'Migrate DB' })
+    env.ctx.sessionController.deliveryStatus = async () => ({
+      status: 'failed',
+      consumed: true,
+      turn: 1,
+      error: { code: 'PROVIDER_ERROR', message: 'fatal stream break' },
+      toolCalls: 1,
+      interruptedTools: ['bash'],
+    })
+    const resInterrupted = await env.rt.recoverStrandedRunningWorkAsync(wInterrupted.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(resInterrupted.action, 'needs_verification')
+    assert.equal(env.rt.coordDb.getWork(wInterrupted.workId).status, 'needs_verification')
+    assert.equal(env.rt.coordDb.getWork(wInterrupted.workId).pauseReason, 'interrupted_tools')
+    env.rt.coordDb.stopWork(wInterrupted.workId, { reason: 'cleanup', notifyParents: false })
+
+    // Case 4: transient failure with explicit toolCalls: 0 and no newer revision still settles failed cleanly
+    const { work: wZero } = await delegateAndDispatch(env, { workId: 'w-3783-transient-zero', workRef: 'W27', text: 'Pure text answer' })
+    env.ctx.sessionController.deliveryStatus = async () => ({
+      status: 'failed',
+      consumed: true,
+      turn: 1,
+      error: { code: 'TIMEOUT', message: 'timed out before any tool call' },
+      toolCalls: 0,
+      interruptedTools: [],
+    })
+    const resZero = await env.rt.recoverStrandedRunningWorkAsync(wZero.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(resZero.settled, true)
+    assert.equal(resZero.outcome, 'failed')
+    assert.equal(env.rt.coordDb.getWork(wZero.workId).status, 'failed')
+  })
 })

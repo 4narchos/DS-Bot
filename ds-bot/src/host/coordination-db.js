@@ -2982,13 +2982,31 @@ export function openCoordinationDb({
           WHERE work_id = ?
         `).run(ackBound, ts, workId)
         if (autoSettle && work.kind !== 'foreground') {
+          if (deliveryStatus.pauseForVerification && typeof deliveryStatus.pauseForVerification === 'object') {
+            const paused = pauseWork(workId, {
+              status: 'needs_verification',
+              reason: deliveryStatus.pauseForVerification.reason ?? 'transient_failure_after_tool_execution',
+              detail: deliveryStatus.pauseForVerification.detail ?? {
+                failure,
+                deliveryKey: deliveryStatus.idempotencyKey ?? work.active_delivery_key,
+              },
+            })
+            return { action: 'needs_verification', work: paused.work }
+          }
           const settled = settleWork({
             workId,
             outcome: 'failed',
-            force: true,
+            expectedRevision: work.claimed_revision ?? undefined,
+            expectedInboxSeq: ackBound,
+            force: false,
+            respectConflictOnFailure: true,
+            releaseOnConflict: true,
             error: failure,
             ...(resultMeta && typeof resultMeta === 'object' ? { resultMeta } : {}),
           })
+          if (settled.conflict) {
+            return { action: 'requeue', ...settled }
+          }
           return { action: 'failed', ...settled }
         }
         // Release claim and return foreground (or non-autoSettled work) to a schedulable state so it never sticks in `running`.

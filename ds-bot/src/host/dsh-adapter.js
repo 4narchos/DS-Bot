@@ -2693,7 +2693,34 @@ export function install(rt) {
               }
             } else {
               const failure = effectiveStatus.error ?? { code: 'turn/failed', message: 'Turn failed before host acknowledgement' }
-              reconcileResultMeta = buildTerminalResultMeta(latestDb, current, 'failed', effectiveStatus.assistantText ?? '', failure)
+              const rawToolCount = Number.isFinite(effectiveStatus.toolCalls)
+                ? effectiveStatus.toolCalls
+                : (Number.isFinite(effectiveStatus.toolCount) ? effectiveStatus.toolCount : undefined)
+              const toolCalls = rawToolCount !== undefined ? Math.max(0, Math.trunc(rawToolCount)) : undefined
+              const interruptedTools = Array.isArray(effectiveStatus.interruptedTools) ? effectiveStatus.interruptedTools : []
+              const transient = isTransientTurnFailure(failure)
+              if ((transient && toolCalls !== 0) || interruptedTools.length > 0) {
+                reconcileDelivery = {
+                  ...effectiveStatus,
+                  pauseForVerification: {
+                    reason: interruptedTools.length > 0 && !transient
+                      ? 'interrupted_tools'
+                      : 'transient_failure_after_tool_execution',
+                    detail: {
+                      failure,
+                      toolCalls: toolCalls ?? null,
+                      toolNames: Array.isArray(effectiveStatus.toolNames) ? effectiveStatus.toolNames.slice(0, 20) : [],
+                      ...(interruptedTools.length > 0 ? { interruptedTools } : {}),
+                      evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
+                      inputCommitted: effectiveStatus.consumed === true,
+                      deliveryKey: effectiveStatus.idempotencyKey ?? current.activeDeliveryKey,
+                      message: 'Transient failure happened after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
+                    },
+                  },
+                }
+              } else {
+                reconcileResultMeta = buildTerminalResultMeta(latestDb, current, 'failed', effectiveStatus.assistantText ?? '', failure)
+              }
             }
           }
 
