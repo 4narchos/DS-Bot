@@ -169,6 +169,21 @@ function isBundleAvailable(bundle) {
     && (bundle.installed || bundle.enabled))
 }
 
+// DSH bundles shipped inside the running host installation (`installAnchor`
+// dependencies) belong to the host's own trust root: DSH always resolves them
+// from the installation before the profile, never attaches a profile `source`
+// spec, and marks them non-removable. They rotate in lockstep with DSH upgrades
+// rather than being third-party/registry code, so consent fingerprinting does
+// not apply to them (while kill-list revocations still do).
+function isInstallationShippedBundle(bundle) {
+  return Boolean(
+    bundle
+    && bundle.availability === 'installation'
+    && !bundle.source
+    && bundle.removable !== true,
+  )
+}
+
 function isSystemBundle(bundle, catalogEntries) {
   if (!bundle?.name) return true
   if (SYSTEM_BUNDLES.has(bundle.name)) return true
@@ -887,8 +902,13 @@ export function install(rt) {
       const backing = descriptor.packageName
         ? (resolveDshBundleForEntry({ kind: 'dsh', install: { packageName: descriptor.packageName } }) ?? cachedBundles.get(descriptor.packageName) ?? bundle ?? null)
         : null
+      const installationShipped = isInstallationShippedBundle(backing)
       const spec = backing?.source ?? entry?.install?.spec ?? null
-      const { contentHash, hashError, oversized } = await contentHashForPackage(descriptor.packageName ?? null, spec, { allowOversized })
+      const { contentHash, hashError, oversized } = await contentHashForPackage(
+        descriptor.packageName ?? null,
+        spec,
+        { allowOversized: !installationShipped && allowOversized },
+      )
       return {
         kind: 'provider',
         execution: tier.execution,
@@ -898,6 +918,7 @@ export function install(rt) {
         contentHash,
         hashError,
         oversized,
+        installationShipped,
         slot: assignedSlot ?? descriptor.slot ?? entry?.slot ?? null,
         replaces: descriptor.replaces ?? [],
         packageName: descriptor.packageName ?? null,
@@ -910,21 +931,31 @@ export function install(rt) {
       const tier = normalizeExecutionWithImplied(entry, ['entry', 'process', 'worker'])
       if (!tier) return { kind: 'invalid', error: `Plugin declares execution tier "${entry?.execution ?? 'data'}" but a DSH package always runs trusted worker code.` }
       const packageName = bundle?.name ?? entry?.install?.packageName ?? entry?.packageName ?? targetId.replace(/^dsh:/, '')
+      const effectiveBundle = bundle
+        ?? (entry ? resolveDshBundleForEntry(entry) : null)
+        ?? cachedBundles.get(packageName)
+        ?? null
+      const installationShipped = isInstallationShippedBundle(effectiveBundle)
       // The exact installed version is executable truth for registry/git installs; the
       // installed tree hash binds the bytes underneath it. Hashing happens only at the
       // activation boundary (never per view render) and stays inside its caps unless
       // the user has explicitly opted into hashing an oversized tree via approval.
-      const spec = bundle?.source ?? entry?.install?.spec ?? null
-      const { contentHash, hashError, oversized } = await contentHashForPackage(packageName, spec, { allowOversized })
+      const spec = effectiveBundle?.source ?? entry?.install?.spec ?? null
+      const { contentHash, hashError, oversized } = await contentHashForPackage(
+        packageName,
+        spec,
+        { allowOversized: !installationShipped && allowOversized },
+      )
       return {
         kind: 'dsh',
         execution: tier.execution,
         capabilities: tier.capabilities,
         entry: packageName,
-        version: bundle?.version ?? null,
+        version: effectiveBundle?.version ?? null,
         contentHash,
         hashError,
         oversized,
+        installationShipped,
         slot: assignedSlot ?? entry?.slot ?? null,
         replaces: entry?.replaces ?? [],
         packageName,
@@ -1105,7 +1136,7 @@ export function install(rt) {
     if (!spec || spec.activationKind === 'builtin') return null
     const allowOversized = consentRecordsForTarget(pluginStore(), targetId).some(r => Boolean(r?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
-    if (!inputs || inputs.kind === 'builtin') return null
+    if (!inputs || inputs.kind === 'builtin' || inputs.installationShipped) return null
     return { inputs, fingerprint: inputs.hashError ? null : consentFingerprint(inputs), hashError: inputs.hashError ?? null }
   }
 
@@ -1141,6 +1172,26 @@ function oversizedConsentMessage(hashError) {
         },
         inputs,
       }
+    }
+    if (inputs.installationShipped) {
+      // Installation-shipped DSH bundles are part of the host installation trust root:
+      // kill-list revocations still block activation, while hash errors, oversized caps,
+      // and consent fingerprinting do not (and no consent baseline is recorded).
+      await killListStore.load()
+      const kill = killHitForInputs(targetId, inputs)
+      if (kill) {
+        return {
+          blocked: {
+            status: 'killed',
+            error: kill.reason
+              ? `Plugin disabled by the kill list: ${kill.reason}`
+              : 'Plugin disabled by the kill list.',
+          },
+          inputs,
+          kill,
+        }
+      }
+      return { inputs, fingerprint: null, consentState: 'exempt' }
     }
     const oversized = isOversizedHashError(inputs.hashError)
     if (inputs.hashError && !oversized) {
@@ -1884,7 +1935,8 @@ function oversizedConsentMessage(hashError) {
     const store = pluginStore()
     for (const bundle of cachedBundles.values()) {
       if (!bundle?.name || isSystemBundle(bundle, catalogEntries)) continue
-      if (!isBundleAvailable(bundle)) continue
+      const installationShipped = isInstallationShippedBundle(bundle)
+      if (!isBundleAvailable(bundle) && !(installationShipped && enforcementDisabled.has(bundle.name))) continue
       const keys = consentKeysForBundle(bundle.name, catalogEntries)
       // Resolve each key first and drop any key whose activation target points at a
       // different installed bundle (e.g. a catalog entry whose primary package and
@@ -1908,7 +1960,7 @@ function oversizedConsentMessage(hashError) {
       // If any consent key resolving to THIS bundle already holds an explicit oversized
       // approval, hash the full tree so we verify every file/symlink, enforce hash-only
       // kill-list rules, and detect byte drift anywhere in the tree.
-      const allowOversized = matchedKeys.some(key => Boolean(own(store.consent, key)?.allowOversized))
+      const allowOversized = !installationShipped && matchedKeys.some(key => Boolean(own(store.consent, key)?.allowOversized))
       // Each consent key is evaluated with the inputs ITS activation path computes —
       // slot and replaces differ per entry, and the fingerprint must match what the
       // gate recorded under that key. Hash cost is bounded: keys of one package share
@@ -1930,18 +1982,20 @@ function oversizedConsentMessage(hashError) {
       const evaluated = evaluations.map(({ key, inputs }) => ({
         key,
         inputs,
-        fingerprint: (unverifiableError || oversizedError) ? null : consentFingerprint(inputs),
-        kill: unverifiableError ? null : killHitForInputs(key, inputs),
+        fingerprint: (installationShipped || unverifiableError || oversizedError) ? null : consentFingerprint(inputs),
+        kill: (!installationShipped && unverifiableError) ? null : killHitForInputs(key, inputs),
       }))
       const killHit = evaluated.map(e => e.kill).find(Boolean) ?? null
-      const states = evaluated.map(({ key, fingerprint: fp }) => ({
-        key,
-        state: fp ? evaluateConsent(own(store.consent, key), fp).state : 'baseline',
-        fingerprint: fp,
-      }))
+      const states = installationShipped
+        ? []
+        : evaluated.map(({ key, fingerprint: fp }) => ({
+            key,
+            state: fp ? evaluateConsent(own(store.consent, key), fp).state : 'baseline',
+            fingerprint: fp,
+          }))
       const consented = states.some(s => s.state === 'granted')
-      const unverifiable = Boolean(unverifiableError)
-      const oversizedUnconsented = Boolean(oversizedError) && !consented
+      const unverifiable = !installationShipped && Boolean(unverifiableError)
+      const oversizedUnconsented = !installationShipped && Boolean(oversizedError) && !consented
       const invalid = unverifiable || Boolean(killHit) || oversizedUnconsented || (!consented && states.some(s => s.state === 'required'))
 
       if (invalid) {
@@ -1983,11 +2037,11 @@ function oversizedConsentMessage(hashError) {
         continue
       }
 
-      // Bytes are consented (or never consented yet). Clear any prior blocked security
-      // status across non-native keys and consented native keys for this bundle; for
-      // unconsented native keys, clear stale `killed`/`unverifiable` (e.g. after a
-      // lifted revocation) while leaving `consent-required` untouched.
-      const keysToClear = matchedKeys.filter(k => !nativePlugins.has(k) || states.some(s => s.key === k && s.state === 'granted'))
+      // Bytes are consented (or never consented yet, or installation-shipped). Clear any
+      // prior blocked security status across non-native keys and consented/exempt keys for
+      // this bundle; for unconsented native keys, clear stale `killed`/`unverifiable`
+      // (e.g. after a lifted revocation) while leaving `consent-required` untouched.
+      const keysToClear = matchedKeys.filter(k => installationShipped || !nativePlugins.has(k) || states.some(s => s.key === k && s.state === 'granted'))
       clearBlockedStatusForKeys(keysToClear)
       for (const k of matchedKeys) {
         if (!nativePlugins.has(k) || keysToClear.includes(k)) continue
@@ -1996,15 +2050,18 @@ function oversizedConsentMessage(hashError) {
           runtimeStatus.delete(`plugin:${k}`)
         }
       }
-      const bareKey = `dsh:${bundle.name}`
-      const bareState = states.find(s => s.key === bareKey)
-      if (bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
-        recordConsentBaseline(bareKey, bareState.fingerprint, 'baseline')
+      if (!installationShipped) {
+        const bareKey = `dsh:${bundle.name}`
+        const bareState = states.find(s => s.key === bareKey)
+        if (bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
+          recordConsentBaseline(bareKey, bareState.fingerprint, 'baseline')
+        }
       }
       // Auto-re-enable only what enforcement itself disabled this session, once its
-      // bytes are covered by a valid approval again — and never for a slot-bound bundle
+      // bytes are covered by a valid approval again (or its kill-list revocation was
+      // lifted for an installation-shipped bundle) — and never for a slot-bound bundle
       // the user has since switched away from.
-      if (consented && enforcementDisabled.has(bundle.name) && bundle.enabled === false) {
+      if ((consented || installationShipped) && enforcementDisabled.has(bundle.name) && bundle.enabled === false) {
         const slotBoundKeys = evaluated
           .filter(({ key, inputs }) => Boolean(inputs?.slot || findKnownEntry(key, catalogEntries)?.slot || nativePlugins.get(key)?.slot || slotOfTarget(key)))
           .map(({ key }) => key)
@@ -3660,6 +3717,24 @@ function oversizedConsentMessage(hashError) {
     }
     if (inputs.kind === 'invalid') {
       throw Object.assign(new Error(inputs.error ?? 'Plugin manifest declares an impossible execution tier.'), { code: 'bot/refused' })
+    }
+    if (inputs.installationShipped) {
+      const kill = killHitForInputs(targetId, inputs)
+      if (kill) {
+        if (killListGeneration > lastReconciledKillGen && !stopped && !isReadOnly()) {
+          await reconcileAll()
+        }
+        throw Object.assign(
+          new Error(kill.reason ? `Plugin disabled by the kill list: ${kill.reason}` : 'Plugin disabled by the kill list.'),
+          { code: 'bot/refused' },
+        )
+      }
+      clearBlockedStatusForKeys([
+        targetId,
+        ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, peekCatalog().entries) : []),
+      ])
+      await reconcileAll()
+      return { granted: true, fingerprint: null, view: await buildPluginsView() }
     }
     if (inputs.hashError) {
       // Consent can never be recorded for escaping symlinks or unreadable trees:

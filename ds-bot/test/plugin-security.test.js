@@ -3297,3 +3297,463 @@ test('dsh:-prefixed native id is not conflated with an unrelated package of the 
   assert.equal(approved.ok, true, 'revocation on unrelated package must not block dsh:-prefixed native id backed by a different package')
   assert.equal(bundles.get('own-native-pkg').enabled, true, 'own backing bundle must enable after approval')
 })
+
+test('installation-shipped optional bundles survive stale consent on reconcile and plugin-manager/changed without writing consent baselines', async (t) => {
+  const timelinePkg = '@deepseek-ai/dsh-timeline'
+  const terminalPkg = '@deepseek-ai/dsh-experimental-terminal-bundle'
+  const profilePkg = 'third-party-drifted'
+
+  const profileDir = mkdtempSync(join(tmpdir(), 'ds-bot-profile-drifted-'))
+  writeFileSync(join(profileDir, 'index.js'), 'export const rev = 2\n')
+  t.after(() => rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    [timelinePkg, {
+      name: timelinePkg,
+      official: true,
+      availability: 'installation',
+      version: '0.2.3',
+      enabled: true,
+      installed: false,
+      optional: true,
+      removable: false,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    }],
+    [terminalPkg, {
+      name: terminalPkg,
+      official: true,
+      availability: 'installation',
+      version: '0.2.3',
+      enabled: true,
+      installed: false,
+      optional: true,
+      removable: false,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    }],
+    [profilePkg, {
+      name: profilePkg,
+      official: false,
+      availability: 'profile',
+      version: '1.0.0',
+      source: `link:${profileDir}`,
+      enabled: true,
+      installed: true,
+      optional: false,
+      removable: true,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    }],
+  ])
+
+  const pmCalls = []
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      pmCalls.push(['setBundleEnabled', name, enabled])
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+
+  // Pre-seed stale consent baselines from an earlier DSH version for both the
+  // installation-shipped timeline bundle and the profile-installed third-party bundle.
+  const staleTimelineFp = consentFingerprint({
+    kind: 'dsh',
+    execution: 'trusted-worker',
+    capabilities: ['entry', 'process', 'worker'],
+    entry: timelinePkg,
+    version: '0.2.1',
+    contentHash: null,
+  })
+  const staleProfileFp = consentFingerprint({
+    kind: 'dsh',
+    execution: 'trusted-worker',
+    capabilities: ['entry', 'process', 'worker'],
+    entry: profilePkg,
+    version: '1.0.0',
+    contentHash: '0'.repeat(64),
+  })
+
+  const { ctx, rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: {},
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {
+          [`dsh:${timelinePkg}`]: { fingerprint: staleTimelineFp, grantedAt: '2026-01-01T00:00:00.000Z' },
+          [`dsh:${profilePkg}`]: { fingerprint: staleProfileFp, grantedAt: '2026-01-01T00:00:00.000Z' },
+        },
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+
+  // 1. Direct reconcileAll must NOT disable installation-shipped bundles, must NOT
+  //    opportunistically write consent for terminalPkg, and MUST still disable drifted profilePkg.
+  await rt.plugins.reconcileAll()
+
+  assert.equal(
+    pmCalls.some(c => c[0] === 'setBundleEnabled' && c[1] === timelinePkg && c[2] === false),
+    false,
+    'reconcileAll must not roll back installation-shipped bundle with stale consent baseline',
+  )
+  assert.equal(bundles.get(timelinePkg).enabled, true)
+  assert.equal(bundles.get(terminalPkg).enabled, true)
+  assert.equal(
+    Object.hasOwn(rt.state.plugins.consent, `dsh:${terminalPkg}`),
+    false,
+    'enabling an installation-shipped bundle must not opportunistically write a dsh:<pkg> consent baseline',
+  )
+  assert.equal(
+    pmCalls.some(c => c[0] === 'setBundleEnabled' && c[1] === profilePkg && c[2] === false),
+    true,
+    'drifted profile-installed third-party bundle must still be force-disabled',
+  )
+  assert.equal(bundles.get(profilePkg).enabled, false)
+
+  // 2. Simulating DSH emitting plugin-manager/changed (250ms debounce) after enabling
+  //    timeline must also keep both installation-shipped bundles enabled.
+  pmCalls.length = 0
+  ctx.emit('plugin-manager/changed', { reason: 'bundle' })
+  await new Promise(resolveDelay => setTimeout(resolveDelay, 400))
+  await rt.plugins.reconcileAll()
+
+  assert.equal(
+    pmCalls.some(c => c[0] === 'setBundleEnabled' && c[1] === timelinePkg && c[2] === false),
+    false,
+    'debounced plugin-manager/changed reconcile must not roll back installation-shipped bundle',
+  )
+  assert.equal(bundles.get(timelinePkg).enabled, true)
+  assert.equal(bundles.get(terminalPkg).enabled, true)
+  assert.equal(Object.hasOwn(rt.state.plugins.consent, `dsh:${terminalPkg}`), false)
+
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  const timelineItem = listed.value.plugins.find(p => p.id === `dsh:${timelinePkg}`)
+  const profileItem = listed.value.plugins.find(p => p.id === `dsh:${profilePkg}`)
+  assert.equal(timelineItem.enabled, true)
+  assert.equal(timelineItem.consentRequired, false)
+  assert.equal(timelineItem.status, 'ready')
+  assert.equal(profileItem.consentRequired, true)
+  assert.equal(profileItem.status, 'consent-required')
+})
+
+test('installation-shipped bundles skip consent, hash-error, and oversized blocks in activationSecurityCheck while still enforcing kill-list revocations', async (t) => {
+  const timelinePkg = '@deepseek-ai/dsh-timeline'
+  const oversizedPkg = '@deepseek-ai/dsh-experimental-plugin-market-bundle'
+
+  // Give timelinePkg an escaping symlink (unverifiable hash error) and oversizedPkg
+  // a tree exceeding TEST_OVERSIZED_LIMITS via mocked DSH profileContext + loader.
+  const timelineDir = mkdtempSync(join(tmpdir(), 'ds-bot-inst-symlink-'))
+  writeFileSync(join(timelineDir, 'index.js'), 'export default {}\n')
+  symlinkSync(tmpdir(), join(timelineDir, 'escape-link'))
+  t.after(() => rmSync(timelineDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const oversizedDir = mkdtempSync(join(tmpdir(), 'ds-bot-inst-oversized-'))
+  writeFileSync(join(oversizedDir, 'index.js'), 'export default {}\n')
+  writeFileSync(join(oversizedDir, 'assets.bin'), '')
+  truncateSync(join(oversizedDir, 'assets.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(oversizedDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const resolvedDirs = new Map([
+    [timelinePkg, timelineDir],
+    [oversizedPkg, oversizedDir],
+  ])
+
+  let killEntries = []
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  const bundles = new Map([
+    [timelinePkg, {
+      name: timelinePkg,
+      official: true,
+      availability: 'installation',
+      version: '0.2.3',
+      enabled: false,
+      installed: false,
+      optional: true,
+      removable: false,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    }],
+    [oversizedPkg, {
+      name: oversizedPkg,
+      official: true,
+      availability: 'installation',
+      version: '0.2.3',
+      enabled: true,
+      installed: false,
+      optional: true,
+      removable: false,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    }],
+  ])
+
+  const pmCalls = []
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      pmCalls.push(['setBundleEnabled', name, enabled])
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') {
+        return { resolveBundleDir: (_bin, pkg) => resolvedDirs.get(pkg) ?? null }
+      }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+
+  // 1. Oversized installation-shipped bundle stays enabled on reconcileAll without consent.
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get(oversizedPkg).enabled, true, 'oversized installation-shipped bundle must not be disabled by hash caps')
+  assert.equal(Object.hasOwn(rt.state.plugins.consent, `dsh:${oversizedPkg}`), false)
+
+  // 2. Enabling an installation-shipped bundle whose dir fails content hashing goes through
+  //    activationSecurityCheck cleanly (no unverifiable / consent-required block, no consent written).
+  const toggledOn = await call('plugins-toggle', { id: `dsh:${timelinePkg}`, enabled: true })
+  assert.equal(toggledOn.ok, true, 'activationSecurityCheck must allow installation-shipped bundle despite hash error')
+  assert.equal(bundles.get(timelinePkg).enabled, true)
+  assert.equal(Object.hasOwn(rt.state.plugins.consent, `dsh:${timelinePkg}`), false)
+  const timelineAfterEnable = toggledOn.value.plugins.find(p => p.id === `dsh:${timelinePkg}`)
+  assert.equal(timelineAfterEnable.status, 'ready')
+  assert.equal(timelineAfterEnable.consentRequired, false)
+
+  // 3. Positive control: kill-list MUST still revoke and disable an installation-shipped bundle,
+  //    even when its directory also has an unverifiable hash error.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: `dsh:${timelinePkg}`, versions: '<=0.2.3', reason: 'emergency installation bundle kill' }]
+  pmCalls.length = 0
+  const refreshed = await call('plugins-catalog-refresh', {})
+  assert.equal(refreshed.ok, true)
+  assert.equal(
+    pmCalls.some(c => c[0] === 'setBundleEnabled' && c[1] === timelinePkg && c[2] === false),
+    true,
+    'kill-list must still force-disable a revoked installation-shipped bundle even with a hash error',
+  )
+  assert.equal(bundles.get(timelinePkg).enabled, false)
+  const killedItem = refreshed.value.plugins.find(p => p.id === `dsh:${timelinePkg}`)
+  assert.equal(killedItem.killed, true)
+  assert.equal(killedItem.status, 'killed')
+  assert.match(killedItem.error, /emergency installation bundle kill/i)
+
+  // 4. Attempting to re-enable or approve the killed installation-shipped bundle is refused.
+  const reenableBlocked = await call('plugins-toggle', { id: `dsh:${timelinePkg}`, enabled: true })
+  assert.equal(reenableBlocked.ok, false)
+  assert.match(reenableBlocked.error.message, /kill list/i)
+  assert.equal(bundles.get(timelinePkg).enabled, false)
+
+  const consentBlocked = await call('plugins-consent', { id: `dsh:${timelinePkg}` })
+  assert.equal(consentBlocked.ok, false)
+  assert.match(consentBlocked.error.message, /kill list/i)
+  assert.equal(bundles.get(timelinePkg).enabled, false)
+
+  // 5. Positive control: profile-owned bundle that spoofs availability:'installation' via
+  //    source or removable:true must NOT receive installation-shipped exemption.
+  const spoofedPkg = 'spoofed-profile-pkg'
+  bundles.set(spoofedPkg, {
+    name: spoofedPkg,
+    official: false,
+    availability: 'installation',
+    version: '1.0.0',
+    source: `link:${oversizedDir}`,
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  })
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get(spoofedPkg).enabled, false, 'bundle with profile source/removable must fail closed and not be exempted')
+})
+
+test('installation-shipped native providers stay stable without remount loops, hash kills still apply, and profile official bundles stay consent-gated', async (t) => {
+  const instPkg = '@deepseek-ai/dsh-experimental-auto-review'
+  const onDemandPkg = '@deepseek-ai/dsh-subagent-codex'
+
+  const instDir = mkdtempSync(join(tmpdir(), 'ds-bot-inst-native-'))
+  writeFileSync(join(instDir, 'index.js'), 'export const v = 1\n')
+  t.after(() => rmSync(instDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const onDemandDir = mkdtempSync(join(tmpdir(), 'ds-bot-ondemand-profile-'))
+  writeFileSync(join(onDemandDir, 'index.js'), 'export const rev = 2\n')
+  t.after(() => rmSync(onDemandDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const instHash = (await hashPluginTree(instDir)).hash
+  const staleOnDemandFp = consentFingerprint({
+    kind: 'dsh',
+    execution: 'trusted-worker',
+    capabilities: ['entry', 'process', 'worker'],
+    entry: onDemandPkg,
+    version: '0.2.3',
+    contentHash: '1'.repeat(64),
+  })
+
+  let killEntries = []
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  const bundles = new Map([
+    [instPkg, {
+      name: instPkg,
+      official: true,
+      availability: 'installation',
+      version: '0.2.3',
+      enabled: true,
+      installed: false,
+      optional: true,
+      removable: false,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    }],
+    [onDemandPkg, {
+      name: onDemandPkg,
+      official: true,
+      availability: 'profile',
+      version: '0.2.3',
+      source: `link:${onDemandDir}`,
+      enabled: true,
+      installed: true,
+      optional: false,
+      removable: true,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    }],
+  ])
+
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') {
+        return { resolveBundleDir: (_bin, pkg) => (pkg === instPkg ? instDir : null) }
+      }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: {},
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {
+          [`dsh:${onDemandPkg}`]: { fingerprint: staleOnDemandFp, grantedAt: '2026-01-01T00:00:00.000Z' },
+        },
+      },
+    },
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  let mountCount = 0
+  let disposeCount = 0
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:auto-review',
+    name: 'Auto Review',
+    packageName: instPkg,
+    mount() {
+      mountCount += 1
+      return { dispose() { disposeCount += 1 } }
+    },
+  }))
+
+  await rt.plugins.reconcileAll()
+  await rt.plugins.reconcileAll()
+
+  assert.equal(mountCount, 1, 'installation-shipped native provider must not remount-loop across reconciles')
+  assert.equal(disposeCount, 0)
+  assert.equal(bundles.get(instPkg).enabled, true)
+  assert.equal(Object.hasOwn(rt.state.plugins.consent, 'ext:auto-review'), false)
+  assert.equal(Object.hasOwn(rt.state.plugins.consent, `dsh:${instPkg}`), false)
+  assert.equal(bundles.get(onDemandPkg).enabled, false, 'profile-installed official on-demand bundle must still be consent-gated')
+
+  // Hash-only kill-list entry still revokes the installation-shipped bundle and unmounts its native provider.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: `dsh:${instPkg}`, contentHashes: [instHash], reason: 'hash-revoked installation bundle' }]
+  await call('plugins-catalog-refresh', {})
+  assert.equal(bundles.get(instPkg).enabled, false, 'hash-only kill rule must still disable an installation-shipped bundle')
+  assert.equal(disposeCount, 1, 'revoking an installation-shipped bundle must unmount its native provider')
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:auto-review'), null)
+
+  // Lifting the kill-list revocation in-session restores the enforcement-disabled installation bundle cleanly.
+  issuedAt = '2026-11-22T00:00:00.000Z'
+  killEntries = []
+  const lifted = await call('plugins-catalog-refresh', {})
+  assert.equal(lifted.ok, true)
+  assert.equal(bundles.get(instPkg).enabled, true, 'lifting revocation restores enforcement-disabled installation bundle')
+  assert.equal(mountCount, 2)
+  assert.equal(Object.hasOwn(rt.state.plugins.consent, `dsh:${instPkg}`), false)
+})
