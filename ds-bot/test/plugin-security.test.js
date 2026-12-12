@@ -3839,3 +3839,169 @@ test('installation-shipped native providers stay stable without remount loops, h
   assert.equal(mountCount, 2)
   assert.equal(Object.hasOwn(rt.state.plugins.consent, `dsh:${instPkg}`), false)
 })
+
+test('fresh hash-only kill rule unmounts an already-running oversized installation-shipped native provider (general and slot)', async (t) => {
+  const generalPkg = '@deepseek-ai/dsh-oversized-general'
+  const slotPkg = '@deepseek-ai/dsh-oversized-slot'
+  const generalDir = mkdtempSync(join(tmpdir(), 'ds-bot-inst-oversized-gen-'))
+  const slotDir = mkdtempSync(join(tmpdir(), 'ds-bot-inst-oversized-slot-'))
+  writeFileSync(join(generalDir, 'index.js'), 'export const general = 1\n')
+  writeFileSync(join(generalDir, 'big.bin'), '')
+  truncateSync(join(generalDir, 'big.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  writeFileSync(join(slotDir, 'index.js'), 'export const slot = 1\n')
+  writeFileSync(join(slotDir, 'big.bin'), '')
+  truncateSync(join(slotDir, 'big.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => {
+    rmSync(generalDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(slotDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const { hash: generalHash } = await hashPluginTree(generalDir, { maxFiles: Infinity, maxBytes: Infinity })
+  const { hash: slotHash } = await hashPluginTree(slotDir, { maxFiles: Infinity, maxBytes: Infinity })
+
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [generalPkg, { name: generalPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+    [slotPkg, { name: slotPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') {
+        return {
+          resolveBundleDir: (_bin, pkg) => (pkg === generalPkg ? generalDir : pkg === slotPkg ? slotDir : null),
+        }
+      }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+
+  let generalDisposed = 0
+  let slotDisposed = 0
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:inst-oversized-gen',
+    name: 'Oversized General',
+    packageName: generalPkg,
+    mount() { return { dispose() { generalDisposed += 1 } } },
+  }))
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:inst-oversized-slot',
+    name: 'Oversized Slot',
+    slot: 'browser',
+    packageName: slotPkg,
+    mount() { return { dispose() { slotDisposed += 1 } } },
+  }))
+  rt.state.plugins.slots.browser = 'ext:inst-oversized-slot'
+  await rt.save()
+  await rt.plugins.reconcileAll()
+
+  // Initially both oversized installation-shipped mounts run with cached contentHash === null.
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:inst-oversized-gen')?.id, 'ext:inst-oversized-gen')
+  assert.equal(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:inst-oversized-slot')
+
+  // Landing fresh hash-only kill rules must re-hash unbounded and immediately unmount both live mounts.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [
+    { id: `dsh:${generalPkg}`, contentHashes: [generalHash], reason: 'hash-killed running general' },
+    { id: `dsh:${slotPkg}`, contentHashes: [slotHash], reason: 'hash-killed running slot' },
+  ]
+  await call('plugins-catalog-refresh', {})
+
+  assert.equal(generalDisposed, 1, 'already-running oversized general mount must be unmounted on hash-only kill')
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:inst-oversized-gen'), null)
+  assert.equal(bundles.get(generalPkg).enabled, false)
+  assert.equal(slotDisposed, 1, 'already-running oversized slot mount must be unmounted on hash-only kill')
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:inst-oversized-slot')
+  assert.equal(bundles.get(slotPkg).enabled, false)
+})
+
+test('installation-shipped bundle targeted by a hash-only kill rule fails closed as unverifiable when no directory can be resolved', async (t) => {
+  const instPkg = '@deepseek-ai/dsh-missing-dir'
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [instPkg, { name: instPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') {
+        return { resolveBundleDir: () => null }
+      }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  let disposed = 0
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:inst-missing-dir',
+    name: 'Missing Dir',
+    packageName: instPkg,
+    mount() { return { dispose() { disposed += 1 } } },
+  }))
+  await rt.plugins.reconcileAll()
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:inst-missing-dir')?.id, 'ext:inst-missing-dir')
+  assert.equal(disposed, 0)
+
+  // Landing a hash-only kill rule when no directory can be hashed must fail closed (unverifiable),
+  // unmount the live mount, disable the bundle, and refuse plugins-consent.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: `dsh:${instPkg}`, contentHashes: ['a'.repeat(64)], reason: 'hash kill requires directory' }]
+  await call('plugins-catalog-refresh', {})
+
+  assert.equal(disposed, 1, 'live mount must unmount when hash-kill target directory cannot be resolved')
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:inst-missing-dir'), null)
+  assert.equal(bundles.get(instPkg).enabled, false)
+  const consentRes = await call('plugins-consent', { id: 'ext:inst-missing-dir' })
+  assert.equal(consentRes.ok, false)
+  assert.match(consentRes.error?.message ?? '', /cannot be verified/i)
+})

@@ -423,10 +423,19 @@ export function install(rt) {
       : CONTENT_HASH_LIMITS.maxBytes,
   }
 
-  async function contentHashForPackage(packageName, spec, { allowOversized = false } = {}) {
+  async function contentHashForPackage(packageName, spec, { allowOversized = false, requireDirectory = false } = {}) {
     const installedDir = await installedBundleDirOf(packageName)
     const dir = installedDir ?? localPluginDirOf(spec)
-    if (!dir) return { contentHash: null, hashError: null, oversized: false }
+    if (!dir) {
+      if (requireDirectory) {
+        return {
+          contentHash: null,
+          hashError: new Error(`Plugin directory for ${packageName ?? spec ?? 'bundle'} could not be resolved for content-hash verification.`),
+          oversized: false,
+        }
+      }
+      return { contentHash: null, hashError: null, oversized: false }
+    }
     try {
       const limits = allowOversized ? { maxFiles: Infinity, maxBytes: Infinity } : contentHashLimits
       const { hash, files, bytes } = await hashPluginTree(dir, limits)
@@ -915,7 +924,10 @@ export function install(rt) {
       const { contentHash, hashError, oversized } = await contentHashForPackage(
         descriptor.packageName ?? null,
         spec,
-        { allowOversized: hashAllowOversized },
+        {
+          allowOversized: hashAllowOversized,
+          requireDirectory: installationShipped && hashAllowOversized,
+        },
       )
       return {
         kind: 'provider',
@@ -959,7 +971,10 @@ export function install(rt) {
       const { contentHash, hashError, oversized } = await contentHashForPackage(
         packageName,
         spec,
-        { allowOversized: hashAllowOversized },
+        {
+          allowOversized: hashAllowOversized,
+          requireDirectory: installationShipped && hashAllowOversized,
+        },
       )
       return {
         kind: 'dsh',
@@ -1161,7 +1176,21 @@ export function install(rt) {
     if (!spec || spec.activationKind === 'builtin') return null
     const allowOversized = consentRecordsForTarget(pluginStore(), targetId).some(r => Boolean(r?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
-    if (!inputs || inputs.kind === 'builtin' || inputs.installationShipped) return null
+    if (!inputs || inputs.kind === 'builtin') return null
+    if (inputs.installationShipped) {
+      // Installation-shipped mounts bypass consent drift, but a newly applied hash-only
+      // kill rule must still re-hash oversized/unverifiable trees and unmount live mounts.
+      await killListStore.load()
+      const kill = killHitForInputs(targetId, inputs)
+      const unverifiable = !kill && Boolean(inputs.hashError) && hasHashKillRuleForTarget(targetId, inputs)
+      return {
+        inputs,
+        fingerprint: null,
+        hashError: unverifiable ? inputs.hashError : null,
+        kill: kill ?? null,
+        installationShipped: true,
+      }
+    }
     return { inputs, fingerprint: inputs.hashError ? null : consentFingerprint(inputs), hashError: inputs.hashError ?? null }
   }
 
@@ -1523,8 +1552,9 @@ function oversizedConsentMessage(hashError) {
       // a recomputed fingerprint that no longer matches what was mounted falls through
       // to the full remount path, where the consent gate re-evaluates and blocks.
       const live = await liveFingerprintOfMount(targetId)
-      const drifted = Boolean(live && (live.hashError
-        || (live.fingerprint ?? null) !== (current.securityFingerprint ?? null)))
+      const drifted = Boolean(live && (live.kill
+        || live.hashError
+        || (!live.installationShipped && (live.fingerprint ?? null) !== (current.securityFingerprint ?? null))))
       if (!drifted) {
         rt.reapplyToolMasks?.()
         return
@@ -1829,8 +1859,9 @@ function oversizedConsentMessage(hashError) {
           // remount path where the consent gate re-evaluates instead of silently
           // running unconsented bytes.
           const live = await liveFingerprintOfMount(id)
-          const drifted = Boolean(live && (live.hashError
-            || (live.fingerprint ?? null) !== (existing.securityFingerprint ?? null)))
+          const drifted = Boolean(live && (live.kill
+            || live.hashError
+            || (!live.installationShipped && (live.fingerprint ?? null) !== (existing.securityFingerprint ?? null))))
           if (!drifted) continue
         }
         if (existing) await unmountKey(mountKey)
