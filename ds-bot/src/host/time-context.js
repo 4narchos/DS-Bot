@@ -37,6 +37,16 @@ export function install(rt) {
 
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
     const decision = await next()
+    if (decision?.kind === 'reject' || signal?.aborted || !Array.isArray(decision?.messages)) return decision
+    if (!rt.isBotSession(agent?.id)) return decision
+    await rt.load()
+    if (signal?.aborted) return decision
+    const messages = rt.appendImChannelContext?.(decision.messages)
+    return messages && messages !== decision.messages ? { ...decision, messages } : decision
+  }, { prepend: true })
+
+  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    const decision = await next()
     if (decision.kind === 'reject' || signal.aborted) return decision
     await rt.load()
     if (!rt.isBotSession(agent.id) || signal.aborted) return decision

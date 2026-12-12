@@ -90,6 +90,8 @@ export interface HostRuntime {
   apiView: any
   /** @owner src/host/appearance.js */
   appearancePrefs: any
+  /** @owner src/host/im/index.js */
+  appendImChannelContext: any
   /** @owner src/host/parts.js */
   applyBotPreset: any
   /** @owner src/host/models.js */

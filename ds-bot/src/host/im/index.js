@@ -2501,19 +2501,16 @@ export function install(rt) {
   // Tell the model which privacy-safe IM channel each inbound IM message came from.
   // The fact rides as a snapshot user message, never inside the user's own text:
   // desktop bubbles stay clean, while DSH requests and local-agent replays both carry it.
-  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
-    const decision = await next()
-    if (decision?.kind === 'reject' || signal?.aborted || !Array.isArray(decision?.messages)) return decision
-    const sessionId = agent?.id
-    if (!rt.isBotSession(sessionId)) return decision
-    await rt.load()
-    if (signal?.aborted) return decision
-    const existingHashes = new Set(decision.messages
+  // Invoked from time-context.js's agent/pre-step hook so parts.js stays the outermost
+  // pre-step listener.
+  rt.appendImChannelContext = (inputMessages) => {
+    if (!Array.isArray(inputMessages) || inputMessages.length === 0) return inputMessages
+    const existingHashes = new Set(inputMessages
       .filter(m => m?.source?.kind === IM_CHANNEL_SOURCE_KIND && typeof m.source.rpcIdHash === 'string')
       .map(m => m.source.rpcIdHash))
     const messages = []
     let changed = false
-    for (const message of decision.messages) {
+    for (const message of inputMessages) {
       messages.push(message)
       const rpcId = message?.role === 'user' && typeof message.source?.rpcId === 'string'
         ? message.source.rpcId
@@ -2537,8 +2534,8 @@ export function install(rt) {
       }))
       changed = true
     }
-    return changed ? { ...decision, messages } : decision
-  })
+    return changed ? messages : inputMessages
+  }
 
   // Actions answered through this connection, by their platform id: telegram
   // redelivers a callback_query when the batch retries, and the second delivery
