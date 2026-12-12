@@ -283,6 +283,12 @@ export function install(rt) {
   const builtinPlugins = new Map()
   /** @type {Map<string, any>} */
   const nativePlugins = new Map()
+  // Native provider descriptors observed per DSH package during this session
+  // (`packageName -> Map<nativeId, { slot }>`). Retained across hot-reload disable
+  // (`unregisterNativePlugin`) so kill-list checks and auto-re-enablement never lose
+  // a revoked provider identity once disabling the bundle unregisters it.
+  /** @type {Map<string, Map<string, { slot: string | null }>>} */
+  const knownPackageNatives = new Map()
   /** @type {Map<string, (rt: any, plugin: any, host: any) => object>} */
   const slotContextFactories = new Map()
   /** @type {Map<string, string>} */
@@ -1083,7 +1089,7 @@ export function install(rt) {
     const addPackage = (pkg) => {
       if (typeof pkg !== 'string' || !pkg) return
       add(`dsh:${pkg}`)
-      for (const nativeId of nativeIdsForPackage(pkg)) addNativeAndAlias(nativeId)
+      for (const nativeId of knownNativeIdsForPackage(pkg)) addNativeAndAlias(nativeId)
       for (const key of consentKeysForBundle(pkg, peekCatalog().entries)) add(key)
     }
     for (const id of seedIds) {
@@ -1442,6 +1448,18 @@ function oversizedConsentMessage(hashError) {
     const ids = []
     for (const desc of nativePlugins.values()) {
       if (desc.packageName === packageName && !ids.includes(desc.id)) ids.push(desc.id)
+    }
+    return ids
+  }
+
+  function knownNativeIdsForPackage(packageName) {
+    if (!packageName) return []
+    const ids = nativeIdsForPackage(packageName)
+    const recorded = knownPackageNatives.get(packageName)
+    if (recorded) {
+      for (const id of recorded.keys()) {
+        if (!ids.includes(id)) ids.push(id)
+      }
     }
     return ids
   }
@@ -2110,10 +2128,15 @@ function oversizedConsentMessage(hashError) {
       // prior blocked security status across non-native keys and consented/exempt keys for
       // this bundle; for unconsented native keys, clear stale `killed`/`unverifiable`
       // (e.g. after a lifted revocation) while leaving `consent-required` untouched.
-      const keysToClear = matchedKeys.filter(k => installationShipped || !nativePlugins.has(k) || states.some(s => s.key === k && s.state === 'granted'))
+      const rememberedNatives = knownPackageNatives.get(bundle.name)
+      const rememberedNativeIds = rememberedNatives ? [...rememberedNatives.keys()] : []
+      const keysToClear = [
+        ...matchedKeys.filter(k => installationShipped || !nativePlugins.has(k) || states.some(s => s.key === k && s.state === 'granted')),
+        ...(installationShipped ? rememberedNativeIds : []),
+      ]
       clearBlockedStatusForKeys(keysToClear)
-      for (const k of matchedKeys) {
-        if (!nativePlugins.has(k) || keysToClear.includes(k)) continue
+      for (const k of [...matchedKeys, ...rememberedNativeIds]) {
+        if ((!nativePlugins.has(k) && !rememberedNatives?.has(k)) || keysToClear.includes(k)) continue
         const cur = runtimeStatus.get(`plugin:${k}`)
         if (cur && (cur.status === 'killed' || cur.status === 'unverifiable')) {
           runtimeStatus.delete(`plugin:${k}`)
@@ -2131,9 +2154,17 @@ function oversizedConsentMessage(hashError) {
       // lifted for an installation-shipped bundle) — and never for a slot-bound bundle
       // the user has since switched away from.
       if ((consented || installationShipped) && enforcementDisabled.has(bundle.name) && bundle.enabled === false) {
-        const slotBoundKeys = evaluated
-          .filter(({ key, inputs }) => Boolean(inputs?.slot || findKnownEntry(key, catalogEntries)?.slot || nativePlugins.get(key)?.slot || slotOfTarget(key)))
-          .map(({ key }) => key)
+        const rememberedSlotKeys = rememberedNatives
+          ? [...rememberedNatives.entries()].filter(([, meta]) => Boolean(meta.slot)).map(([id]) => id)
+          : []
+        const slotBoundKeys = [
+          ...new Set([
+            ...evaluated
+              .filter(({ key, inputs }) => Boolean(inputs?.slot || findKnownEntry(key, catalogEntries)?.slot || nativePlugins.get(key)?.slot || slotOfTarget(key)))
+              .map(({ key }) => key),
+            ...rememberedSlotKeys,
+          ]),
+        ]
         const slotAllowsAutoEnable = slotBoundKeys.length === 0
           || slotBoundKeys.some(k => slotOfTarget(k) !== null)
           || states.some(s => s.state === 'granted' && !slotBoundKeys.includes(s.key))
@@ -3467,6 +3498,8 @@ function oversizedConsentMessage(hashError) {
           if (removalResult?.application === 'failed' || removalResult?.application === 'cancelled') {
             throw Object.assign(new Error(removalResult.error?.diagnostic || removalResult.error?.code || 'Could not remove plugin.'), { code: 'bot/refused' })
           }
+          knownPackageNatives.delete(pkgName)
+          enforcementDisabled.delete(pkgName)
           if (removalResult?.application === 'restart-required') {
             pendingRestartPackages.set(pkgName, { action: 'remove', reason: removalResult.restartReason ?? 'no-hmr' })
           }
@@ -3956,6 +3989,14 @@ function oversizedConsentMessage(hashError) {
   function registerNativePlugin(spec) {
     const desc = defineBotPlugin(spec)
     nativePlugins.set(desc.id, desc)
+    if (desc.packageName) {
+      let pkgNatives = knownPackageNatives.get(desc.packageName)
+      if (!pkgNatives) {
+        pkgNatives = new Map()
+        knownPackageNatives.set(desc.packageName, pkgNatives)
+      }
+      pkgNatives.set(desc.id, { slot: desc.slot ?? null })
+    }
     if (!isReadOnly()) {
       if (desc.slot) {
         const desired = desiredSlotTarget(desc.slot)

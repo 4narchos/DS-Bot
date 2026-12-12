@@ -4070,3 +4070,234 @@ test('installation-shipped bundle targeted by a hash-only kill rule ignores loca
   assert.equal(consentRes.ok, false)
   assert.match(consentRes.error?.message ?? '', /cannot be verified/i)
 })
+
+test('hot-disabled installation-shipped bundles that unregister revoked native providers stay disabled across reconciles (ID-only and hash-only kills) until lifted', async (t) => {
+  const idPkg = '@deepseek-ai/dsh-hot-id-revoked'
+  const hashPkg = '@deepseek-ai/dsh-hot-hash-revoked'
+  const idDir = mkdtempSync(join(tmpdir(), 'ds-bot-hot-id-'))
+  const hashDir = mkdtempSync(join(tmpdir(), 'ds-bot-hot-hash-'))
+  writeFileSync(join(idDir, 'index.js'), 'export const id = 1\n')
+  writeFileSync(join(hashDir, 'index.js'), 'export const hash = 1\n')
+  writeFileSync(join(hashDir, 'big.bin'), '')
+  truncateSync(join(hashDir, 'big.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => {
+    rmSync(idDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(hashDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const { hash: hashPkgHash } = await hashPluginTree(hashDir, { maxFiles: Infinity, maxBytes: Infinity })
+
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [idPkg, { name: idPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+    [hashPkg, { name: hashPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+  ])
+
+  let idMounts = 0
+  let hashMounts = 0
+  const setCalls = []
+  let rtRef = null
+  const registerIdProvider = () => rtRef.plugins.registerNative(defineBotPlugin({
+    id: 'ext:hot-id-revoked',
+    name: 'Hot ID Revoked',
+    packageName: idPkg,
+    mount() { idMounts += 1; return { dispose() {} } },
+  }))
+  const registerHashProvider = () => rtRef.plugins.registerNative(defineBotPlugin({
+    id: 'ext:hot-hash-revoked',
+    name: 'Hot Hash Revoked',
+    packageName: hashPkg,
+    mount() { hashMounts += 1; return { dispose() {} } },
+  }))
+
+  const unregistered = []
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      setCalls.push({ name, enabled })
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      // Simulate real DSH HMR disposal/reload unregistering and re-registering native providers.
+      if (name === idPkg) {
+        if (!enabled) unregistered.push(['ext:hot-id-revoked', rtRef.plugins.unregisterNative('ext:hot-id-revoked')])
+        else registerIdProvider()
+      } else if (name === hashPkg) {
+        if (!enabled) unregistered.push(['ext:hot-hash-revoked', rtRef.plugins.unregisterNative('ext:hot-hash-revoked')])
+        else registerHashProvider()
+      }
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') {
+        return {
+          resolveBundleDir: (_bin, pkg) => (pkg === idPkg ? idDir : pkg === hashPkg ? hashDir : null),
+        }
+      }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  rtRef = rt
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  registerIdProvider()
+  registerHashProvider()
+  await rt.plugins.reconcileAll()
+
+  assert.equal(idMounts, 1)
+  assert.equal(hashMounts, 1)
+
+  // Revoke strictly by native provider IDs (never `dsh:<pkg>`), including a hash-only rule on the oversized bundle.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [
+    { id: 'ext:hot-id-revoked', reason: 'provider id revoked' },
+    { id: 'ext:hot-hash-revoked', contentHashes: [hashPkgHash], reason: 'provider hash revoked' },
+  ]
+  await call('plugins-catalog-refresh', {})
+
+  assert.equal(bundles.get(idPkg).enabled, false, 'ID-revoked bundle must be disabled')
+  assert.equal(bundles.get(hashPkg).enabled, false, 'hash-revoked oversized bundle must be disabled')
+  assert.deepEqual(unregistered, [['ext:hot-id-revoked', true], ['ext:hot-hash-revoked', true]], 'HMR disable unregistered both providers')
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:hot-id-revoked'), null)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:hot-hash-revoked'), null)
+
+  // Subsequent reconciles and refreshes MUST NOT restart either revoked bundle even though their native providers are gone.
+  await rt.plugins.reconcileAll()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get(idPkg).enabled, false, 'ID-revoked bundle must stay disabled across subsequent reconciles')
+  assert.equal(bundles.get(hashPkg).enabled, false, 'hash-revoked oversized bundle must stay disabled across subsequent reconciles')
+  assert.equal(setCalls.filter(c => c.enabled === true).length, 0, 'neither revoked bundle may be re-enabled while revocation is active')
+
+  // Manual re-enable attempt via `dsh:<pkg>` must also be refused while provider revocation is active.
+  const toggleRes = await call('plugins-toggle', { id: `dsh:${idPkg}`, enabled: true })
+  assert.equal(toggleRes.ok, false)
+  assert.match(toggleRes.error?.message ?? '', /kill list/i)
+  assert.equal(bundles.get(idPkg).enabled, false)
+
+  // Lifting both revocations restores both enforcement-disabled installation bundles cleanly.
+  issuedAt = '2026-11-22T00:00:00.000Z'
+  killEntries = []
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get(idPkg).enabled, true, 'lifting ID revocation restores bundle')
+  assert.equal(bundles.get(hashPkg).enabled, true, 'lifting hash revocation restores bundle')
+  assert.equal(idMounts, 2)
+  assert.equal(hashMounts, 2)
+})
+
+test('lifting revocation on a hot-disabled slot-bound installation-shipped provider does not re-enable after switching slot away', async (t) => {
+  const slotPkg = '@deepseek-ai/dsh-hot-slot-browser'
+  const slotDir = mkdtempSync(join(tmpdir(), 'ds-bot-hot-slot-'))
+  writeFileSync(join(slotDir, 'index.js'), 'export const slot = 1\n')
+  t.after(() => rmSync(slotDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [slotPkg, { name: slotPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+  ])
+
+  let rtRef = null
+  const registerSlotProvider = () => rtRef.plugins.registerNative(defineBotPlugin({
+    id: 'ext:hot-slot-browser',
+    name: 'Hot Slot Browser',
+    slot: 'browser',
+    packageName: slotPkg,
+    mount() { return { dispose() {} } },
+  }))
+
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      if (name === slotPkg) {
+        if (!enabled) rtRef.plugins.unregisterNative('ext:hot-slot-browser')
+        else registerSlotProvider()
+      }
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') {
+        return { resolveBundleDir: (_bin, pkg) => (pkg === slotPkg ? slotDir : null) }
+      }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'ext:hot-slot-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  rtRef = rt
+  t.after(stop)
+  await rt.load()
+  registerSlotProvider()
+  await rt.plugins.reconcileAll()
+  assert.equal(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:hot-slot-browser')
+
+  // Revoke by native slot provider ID -> HMR disable unregisters it and keeps it disabled across reconciles.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: 'ext:hot-slot-browser', reason: 'slot provider revoked' }]
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get(slotPkg).enabled, false)
+
+  // User switches browser slot back to builtin:readonly, then revocation is lifted -> bundle must NOT auto-re-enable.
+  rt.state.plugins.slots.browser = 'builtin:readonly'
+  issuedAt = '2026-11-22T00:00:00.000Z'
+  killEntries = []
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get(slotPkg).enabled, false, 'switched-away slot bundle must not auto-re-enable after revocation lift')
+})
