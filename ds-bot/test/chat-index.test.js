@@ -42,10 +42,10 @@ test('v3 marks and content are rebuilt from logs on the first read', async t => 
   assert.equal(latest.length, 12)
   assert.equal(latest[0], '[#0 · 0] User: message 会议 0')
   const db = new DatabaseSync(path)
-  try { assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7) } finally { db.close() }
+  try { assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8) } finally { db.close() }
 })
 
-test('v4 index rebuilds to v7 so previously indexed scheduled reminders become searchable', async t => {
+test('v4 index rebuilds to v8 so previously indexed scheduled reminders become searchable', async t => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-chat-index-v4-'))
   const events = [
     { seq: 0, time: 1, type: 'user/message', data: { source: { kind: 'schedule' }, content: [{ type: 'text', text: 'reminder_prompt_json: "Check nightly build status"' }] } },
@@ -81,7 +81,7 @@ test('v4 index rebuilds to v7 so previously indexed scheduled reminders become s
   assert.equal(found.lines.length, 1)
   assert.match(found.lines[0], /Check nightly build status/)
   const db = new DatabaseSync(path)
-  try { assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7) } finally { db.close() }
+  try { assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8) } finally { db.close() }
 })
 
 test('FTS and indexed history agree, including subsequent catch-up and empty reads', async t => {
@@ -190,4 +190,96 @@ test('disposing during in-flight multi-part catchUp never touches the closed dat
   await pending
   // Second part must never have been indexed against the closed DB.
   assert.equal(pageCalls, 1)
+})
+
+async function runtimeWithEvents(t, events) {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-chat-index-im-'))
+  const dispose = []
+  const { historyEntry } = await import('../src/host/parts.js')
+  const rt = {
+    home,
+    ctx: {
+      effect: fn => dispose.push(fn()),
+      sessionController: { page: async () => ({ records: events.map(event => ({ event })), hasMore: false }) },
+    },
+    partsOf: () => [{ sessionId: 's1', number: 1, startedAt: 0 }],
+    resolveAgent: async () => ({ session: { seq: events.length } }),
+    historyEntry: (event, group) => historyEntry(event, group),
+    clock: time => String(time),
+    warn: (...args) => assert.fail(args.join(' ')),
+  }
+  t.after(() => { for (const close of dispose) close(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  install(rt)
+  return { rt, home, path: join(home, 'chat-index.sqlite') }
+}
+
+const imEvent = (seq, platform, text) => ({
+  seq,
+  time: seq + 1,
+  type: 'user/message',
+  data: {
+    source: { kind: 'user', rpcId: `im:${platform}:opaque-transport-id` },
+    content: [{ type: 'text', text }],
+  },
+})
+
+test('IM messages carry a sanitized platform label into indexed browse and search', async (t) => {
+  const events = [
+    imEvent(0, 'telegram', 'hello from phone'),
+    { seq: 1, time: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello from desktop' }] } },
+  ]
+  const { rt } = await runtimeWithEvents(t, events)
+  const browse = await rt.browseOwnChat('b', { limit: 10 })
+  assert.ok(browse.lines.some(line => line.includes('User (via Telegram): hello from phone')), browse.lines.join('\n'))
+  assert.ok(browse.lines.some(line => line.includes('User: hello from desktop')), browse.lines.join('\n'))
+  const found = await rt.searchOwnChat('b', 'hello', { limit: 10 })
+  assert.ok(found.lines.some(line => line.includes('User (via Telegram): hello from phone')), found.lines.join('\n'))
+  const channel = await rt.searchOwnChat('b', 'Telegram', { limit: 10 })
+  assert.equal(channel.lines.length, 1)
+  assert.match(channel.lines[0], /User \(via Telegram\): hello from phone/)
+  assert.doesNotMatch(channel.lines[0], /opaque-transport-id/)
+
+  const qqEvents = [imEvent(0, 'qq', 'hello from qq')]
+  const qq = await runtimeWithEvents(t, qqEvents)
+  const qqChannel = await qq.rt.searchOwnChat('b', 'QQ', { limit: 10 })
+  assert.equal(qqChannel.lines.length, 1)
+  assert.match(qqChannel.lines[0], /User \(via QQ\): hello from qq/)
+})
+
+test('a v7 index upgrades without dropping rows and labels historical IM messages from source rpcIds', async (t) => {
+  const events = [imEvent(0, 'telegram', 'hello from phone')]
+  const { rt, path } = await runtimeWithEvents(t, events)
+  const old = new DatabaseSync(path)
+  old.exec(`
+    CREATE TABLE messages (id INTEGER PRIMARY KEY, text, session, seq, time, who);
+    CREATE INDEX messages_session_seq ON messages (session, seq);
+    CREATE INDEX messages_session_time ON messages (session, time DESC);
+    CREATE VIRTUAL TABLE lines USING fts5(text, session UNINDEXED, seq UNINDEXED, time UNINDEXED, who UNINDEXED, content = 'messages', content_rowid = 'id', tokenize = 'trigram');
+    CREATE TABLE tool_calls (session TEXT NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '', PRIMARY KEY (session, call_id));
+    CREATE TABLE tool_outputs (id INTEGER PRIMARY KEY, session TEXT NOT NULL, seq INTEGER NOT NULL, call_id TEXT NOT NULL, time INTEGER NOT NULL, name TEXT NOT NULL, ok INTEGER NOT NULL, args TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, UNIQUE (session, seq));
+    CREATE INDEX tool_outputs_call_lookup ON tool_outputs (call_id, session, seq DESC);
+    CREATE INDEX tool_outputs_session_seq ON tool_outputs (session, seq);
+    CREATE INDEX tool_outputs_session_ok ON tool_outputs (session, ok, seq DESC);
+    CREATE VIRTUAL TABLE tool_lines USING fts5(name, args, files, text, session UNINDEXED, seq UNINDEXED, call_id UNINDEXED, time UNINDEXED, ok UNINDEXED, content = 'tool_outputs', content_rowid = 'id', tokenize = 'trigram');
+    CREATE TABLE tool_marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, sealed INTEGER NOT NULL);
+    CREATE TABLE marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, keep INTEGER NOT NULL, sealed INTEGER NOT NULL, turn INTEGER NOT NULL);
+    INSERT INTO messages (text, session, seq, time, who) VALUES ('hello from phone', 's1', 0, 1, 'user');
+    INSERT INTO lines (rowid, text, session, seq, time, who) VALUES (1, 'hello from phone', 's1', 0, 1, 'user');
+    INSERT INTO marks VALUES ('s1', 0, 1, 1, -1);
+    PRAGMA user_version = 7;
+  `)
+  old.close()
+  const [latest, concurrent] = await Promise.all([
+    rt.latestOwnChat('b', { limit: 10 }),
+    rt.latestOwnChat('b', { limit: 10 }),
+  ])
+  assert.ok(latest.some(line => line.includes('User (via Telegram): hello from phone')), latest.join('\n'))
+  assert.ok(concurrent.some(line => line.includes('User (via Telegram): hello from phone')), concurrent.join('\n'))
+  const channel = await rt.searchOwnChat('b', 'Telegram', { limit: 10 })
+  assert.equal(channel.lines.length, 1, channel.lines.join('\n'))
+  const db = new DatabaseSync(path)
+  try {
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8)
+    assert.equal(db.prepare('SELECT text FROM messages WHERE session = ? AND seq = ?').get('s1', 0)?.text, 'hello from phone')
+  } finally { db.close() }
 })

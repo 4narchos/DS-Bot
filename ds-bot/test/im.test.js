@@ -181,7 +181,30 @@ async function start({ platform = 'telegram', adapter, seed, home, services = {}
     emitEvent(sessionId, 'turn/start', { turn: prompts.length })
     emitEvent(sessionId, 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'from the chat' }] })
   }
-  return { ctx, rt, home, fake, prompts, agents, agentOf, emitEvent, fireApprovals, imTurn, close, stop, flush, platform }
+  const preStep = async (sessionId, messages, step = 1) => {
+    const agent = agentOf(sessionId)
+    const chain = [...(ctx.listeners.get('agent/pre-step') ?? [])]
+    const run = index => (index >= chain.length
+      ? Promise.resolve({ kind: 'enter', messages })
+      : chain[index]({ agent, messages, turn: 1, step, signal: AbortSignal.timeout(60_000), modelSelection: {} }, () => run(index + 1)))
+    // The time-context hook pages Session history. Install that page only for this
+    // direct hook-chain invocation; the rest of this fixture intentionally behaves
+    // like the older controller without a page endpoint.
+    const hadPage = Object.hasOwn(ctx.sessionController, 'page')
+    const oldPage = ctx.sessionController.page
+    ctx.sessionController.page = async ({ address } = {}) => {
+      const session = agentOf(address?.sessionId).session
+      const records = (session.promptEvents ?? []).map((event, seq) => ({ event: { seq, time: 0, ...event } }))
+      return { records, hasMore: false, cursor: records.at(-1)?.event.seq ?? -1 }
+    }
+    try {
+      return await run(0)
+    } finally {
+      if (hadPage) ctx.sessionController.page = oldPage
+      else delete ctx.sessionController.page
+    }
+  }
+  return { ctx, rt, home, fake, prompts, agents, agentOf, emitEvent, fireApprovals, imTurn, preStep, close, stop, flush, platform }
 }
 
 const FIELDS = {
@@ -298,6 +321,32 @@ test('unpaired DM asks once, allow pairs it, next message prompts the Bot', asyn
   assert.equal(s.prompts[0].mode, 'queue')
   assert.match(s.prompts[0].requestId, /^im:telegram:/)
   assert.deepEqual(s.prompts[0].content, [{ type: 'text', text: 'do a thing' }])
+})
+
+test('inbound IM exposes a desensitized channel snapshot to the model without altering user text', async (t) => {
+  const s = await start({ platform: 'feishu' })
+  t.after(s.stop)
+  const conn = await add(s, { domain: 'lark', appId: 'app-1', appSecret: 'sec-1' })
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  await dm(s, 'u1', 'deploy it')
+  const prompt = s.prompts.at(-1)
+  assert.equal(prompt.content[0].text, 'deploy it')
+  assert.doesNotMatch(prompt.content[0].text, /Lark|Feishu/)
+  const userMessage = { role: 'user', content: prompt.content, source: { kind: 'user', rpcId: prompt.requestId } }
+  const stepped = await s.preStep('a', [userMessage], 1)
+  const channel = stepped.messages.find(message => message.source?.kind === 'ds-bot-im-channel')
+  assert.ok(channel, `expected an IM channel context message in ${JSON.stringify(stepped.messages.map(message => message.source))}`)
+  assert.equal(channel.source.form, 'snapshot')
+  assert.match(channel.content[0].text, /Lark/)
+  assert.doesNotMatch(channel.content[0].text, /dm-u1|User u1|app-1|sec-1|im:feishu/)
+  assert.equal(userMessage.content[0].text, 'deploy it')
+  assert.ok(stepped.messages.indexOf(channel) > stepped.messages.indexOf(userMessage), 'channel metadata follows the user message it describes')
+
+  const cardAnswer = { role: 'user', content: [{ type: 'text', text: '{"kind":"answer_to_pending_view"}' }], source: { kind: 'deep-view-reply', rpcId: prompt.requestId } }
+  const answered = await s.preStep('a', [cardAnswer], 1)
+  assert.ok(answered.messages.some(message => message.source?.kind === 'ds-bot-im-channel'), 'IM card answers carry the same channel metadata')
 })
 
 test('unbound group mention replies unbound and records the chat; binding routes mentions', async (t) => {
@@ -2054,6 +2103,48 @@ test('own-chat simple views and forms reach IM when show_view concludes the turn
     }
     assert.equal(s.rt.state.views.a, undefined)
   })
+})
+
+test('IM show_view keeps table rows in completed and interactive cards', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'show the release board')
+  s.imTurn('a')
+  const table = {
+    type: 'table',
+    caption: 'Deployment status',
+    columns: [
+      { key: 'service', label: 'Service' },
+      { key: 'status', label: 'Status' },
+      { key: 'count', label: 'Count' },
+    ],
+    rows: [
+      ['api', 'Live', 3],
+      ['worker', 'Deploying', 2],
+    ],
+  }
+  s.emitEvent('a', 'tool/call', {
+    name: 'show_view', callId: 'table-display', turn: 1,
+    arguments: { title: 'Release board', view: table },
+  })
+  const completed = await waitFor(() => s.fake.sent.find(job => job.text.includes('Release board')), {
+    label: 'completed table view was delivered to IM',
+  })
+  assert.match(completed.text, /\| api \| Live \| 3 \|/)
+  assert.match(completed.text, /\| worker \| Deploying \| 2 \|/)
+
+  s.fake.sent.length = 0
+  await s.rt.teamTools.find(tool => tool.name === 'show_view').execute({
+    title: 'Approve release',
+    view: { type: 'stack', children: [table, { type: 'confirm', id: 'go', confirmLabel: 'Deploy' }] },
+  }, { agent: { id: 'a' }, concludeTurn() {} })
+  const interactive = await waitFor(() => s.fake.sent.find(job => job.text.includes('Approve release')), {
+    label: 'interactive table view was delivered to IM',
+  })
+  assert.match(interactive.text, /\| api \| Live \| 3 \|/)
+  assert.match(interactive.text, /\| worker \| Deploying \| 2 \|/)
+  assert.ok(interactive.buttons?.some(button => button.label === 'Deploy'))
 })
 
 test('own-chat IM views accept a button answer using the shared view reply path', async (t) => {
