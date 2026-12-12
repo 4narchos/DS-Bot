@@ -2188,6 +2188,7 @@ test('IM show_view keeps table rows in completed and interactive cards', async (
   })
   assert.match(groupCard.text, /\| api \| Live \| 3 \|/)
   assert.match(groupCard.text, /\| worker \| Deploying \| 2 \|/)
+  assert.equal(Object.hasOwn(room.log.at(-1), 'imText'), false, 'ephemeral imText must not be persisted into room.log')
 })
 
 test('own-chat IM views accept a button answer using the shared view reply path', async (t) => {

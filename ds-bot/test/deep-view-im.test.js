@@ -86,6 +86,29 @@ test('small budgets never discard fitting text or overflow head length, and non-
   const infCard = viewCardImText({ title: 'Release', view: table }, { budget: Number.POSITIVE_INFINITY })
   assert.match(infCard, /\| api \| Live \| 3 \|/)
   assert.ok(infCard.length <= 6000)
+
+  // Budget smaller than omission note (~52 chars) keeps fitted items instead of wiping them to empty string.
+  const keptOnTinyOmit = viewImText({
+    type: 'stack',
+    children: [
+      { type: 'text', text: 'Keep me' },
+      { type: 'text', text: 'x'.repeat(100) },
+    ],
+  }, { budget: 30 })
+  assert.equal(keptOnTinyOmit, 'Keep me')
+
+  // Multi-line metric block pops atomically (+1 item, never split mid-block).
+  const atomicBlock = viewImText({
+    type: 'stack',
+    children: [
+      { type: 'metric', label: 'A', value: '1', caption: 'cap A' },
+      { type: 'metric', label: 'B', value: '2', caption: 'cap B' },
+      { type: 'text', text: 'x'.repeat(200) },
+    ],
+  }, { budget: 110 })
+  assert.match(atomicBlock, /Metric: A = 1\n  Caption: cap A/)
+  assert.doesNotMatch(atomicBlock, /Metric: B = 2(?!\n  Caption: cap B)/)
+  assert.match(atomicBlock, /omitted 2 items/)
 })
 
 test('tabs do not duplicate panel labels and direct viewImText tolerates malformed/circular inputs', () => {

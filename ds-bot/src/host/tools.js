@@ -2143,7 +2143,9 @@ export function install(rt) {
       if (!awaitReply) {
         if (owner !== undefined) {
           const imText = viewCardImText({ title, view }) || title
-          rt.logRoom(rt.roomOf(owner.roomId), { who: rt.botOf(owner.botId).name, botId: owner.botId, text: viewCardText({ title, view }) || title, imText })
+          const log = () => rt.logRoom(rt.roomOf(owner.roomId), { who: rt.botOf(owner.botId).name, botId: owner.botId, text: viewCardText({ title, view }) || title })
+          if (typeof rt.withRoomImText === 'function') rt.withRoomImText(owner.roomId, owner.botId, imText, log)
+          else log()
           await rt.save()
         } else if (recordedPatch) {
           await rt.save()

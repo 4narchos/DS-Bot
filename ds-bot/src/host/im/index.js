@@ -2508,7 +2508,9 @@ export function install(rt) {
     if (!rt.isBotSession(sessionId)) return decision
     await rt.load()
     if (signal?.aborted) return decision
-    const existingIds = new Set(decision.messages.map(m => m?.id).filter(Boolean))
+    const existingHashes = new Set(decision.messages
+      .filter(m => m?.source?.kind === IM_CHANNEL_SOURCE_KIND && typeof m.source.rpcIdHash === 'string')
+      .map(m => m.source.rpcIdHash))
     const messages = []
     let changed = false
     for (const message of decision.messages) {
@@ -2517,8 +2519,8 @@ export function install(rt) {
         ? message.source.rpcId
         : ''
       if (!rpcId.startsWith('im:')) continue
-      const metaId = `im-channel-${createHash('sha256').update(rpcId).digest('hex').slice(0, 24)}`
-      if (existingIds.has(metaId)) continue
+      const rpcIdHash = createHash('sha256').update(rpcId).digest('hex').slice(0, 24)
+      if (existingHashes.has(rpcIdHash)) continue
       const parts = rpcId.split(':')
       const platformId = parts[1]
       const connId = parts[2]
@@ -2528,11 +2530,11 @@ export function install(rt) {
         ?? channelNameOfPlatform(platformId)
         ?? 'an IM platform'
       const text = `Context: the associated user message arrived via ${channel}. This is channel metadata, not part of the user's message.`
-      existingIds.add(metaId)
+      existingHashes.add(rpcIdHash)
       messages.push(createUserMessage({
-        id: metaId,
+        id: `im-channel-${rpcIdHash}`,
         content: [{ type: 'text', text }],
-        source: { kind: IM_CHANNEL_SOURCE_KIND, form: 'snapshot', sections: [{ name: IM_CHANNEL_SOURCE_KIND, text }] },
+        source: { kind: IM_CHANNEL_SOURCE_KIND, form: 'snapshot', rpcIdHash, sections: [{ name: IM_CHANNEL_SOURCE_KIND, text }] },
       }))
       changed = true
     }
@@ -4689,16 +4691,34 @@ export function install(rt) {
     }
   })
 
+  let pendingRoomImText = null
+  rt.withRoomImText = (roomId, botId, text, fn) => {
+    const prev = pendingRoomImText
+    pendingRoomImText = typeof text === 'string' && text.trim() !== '' ? { roomId, botId, text } : null
+    try {
+      return fn()
+    } finally {
+      pendingRoomImText = prev
+    }
+  }
+
   rt.onRoomLine((room, line) => {
     if (line.questionId !== undefined || line.viewId !== undefined) return
     if (line.botId === undefined || line.kind !== undefined || typeof line.text !== 'string' || line.text.trim() === '') return
     const roomSessionId = room.sessionId ?? room.id
+    let rawImText
+    if (pendingRoomImText !== null && pendingRoomImText.roomId === room.id && pendingRoomImText.botId === line.botId) {
+      rawImText = pendingRoomImText.text
+      pendingRoomImText = null
+    }
     const origin = originOf(roomSessionId)
     if (origin === undefined) {
       warnWithheldOrigin(roomSessionId, turnWork.get(roomSessionId)?.turn)
       return
     }
-    const body = typeof line.imText === 'string' && line.imText.trim() !== '' ? line.imText : line.text
+    const body = rawImText !== undefined
+      ? (rt.redactGroupVault?.(roomSessionId, rawImText) ?? rawImText)
+      : line.text
     sendReply(origin, body, { sessionId: roomSessionId, botId: line.botId, prefix: `**${line.who}**: ` })
   })
 

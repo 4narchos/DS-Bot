@@ -534,6 +534,7 @@ export function install(rt) {
           insertLine.run(lastInsertRowid, text, via, session, seq, time, who)
         },
         setVia: db.prepare('UPDATE messages SET via = ? WHERE id = ? AND via IS NULL'),
+        getVia: db.prepare('SELECT via FROM messages WHERE id = ?'),
         missingViaForSession: db.prepare("SELECT id, text, session, seq, time, who FROM messages WHERE session = ? AND who = 'user' AND via IS NULL"),
         deleteLine,
         insertLine,
@@ -886,7 +887,12 @@ export function install(rt) {
     if (missing.length === 0) return
     const resolved = await backfillSessionsImVia(index, missing.map(row => row.session))
     for (const row of missing) {
-      if (resolved.has(row.id)) row.via = resolved.get(row.id)
+      if (resolved.has(row.id)) {
+        row.via = resolved.get(row.id)
+      } else if (!disposed && index === chatIndex) {
+        const persisted = index.getVia.get(row.id)?.via
+        if (typeof persisted === 'string') row.via = persisted
+      }
     }
   }
 
@@ -1430,11 +1436,6 @@ export function install(rt) {
     const scopedParts = Number.isInteger(partNumber) ? parts.filter(part => part.number === partNumber) : parts
     if (scopedParts.length === 0) return { lines: [], every: true, error: `No part ${partNumber}.`, failedParts }
     const sessions = scopedParts.map(part => part.sessionId)
-    await backfillSessionsImVia(index, sessions)
-    if (disposed || index !== chatIndex) {
-      const scanned = await scanOwnChat(botId, query, cappedLimit, askingId, { roomId, taskId, partNumber })
-      return { lines: scanned.lines, every: true, failedParts: [...new Set([...failedParts, ...scanned.failedParts])] }
-    }
     const bounds = scopedParts
       .filter(part => Number.isInteger(part.throughSeq))
       .map(part => ({ session: part.sessionId, throughSeq: part.throughSeq }))

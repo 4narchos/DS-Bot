@@ -82,14 +82,8 @@ class ImTextWriter {
   }
 
   addBlock(lines, unit = 'item') {
-    const mark = this.mark()
-    for (const line of lines) {
-      if (!this.add(line, unit)) {
-        this.rollback(mark)
-        return false
-      }
-    }
-    return true
+    if (!Array.isArray(lines) || lines.length === 0) return true
+    return this.add(lines.join('\n'), unit)
   }
 
   omitRows(count) {
@@ -118,6 +112,10 @@ class ImTextWriter {
 
   finish() {
     if (this.rowsOmitted > 0 || this.itemsOmitted > 0) {
+      const savedEntries = this.entries.slice()
+      const savedUsed = this.used
+      const savedRows = this.rowsOmitted
+      const savedItems = this.itemsOmitted
       let note = this.omissionNote()
       while (this.entries.length > 0 && this.used + this.cost(note) > this.budget) {
         this.popLast()
@@ -127,6 +125,11 @@ class ImTextWriter {
       if (this.used + cost <= this.budget) {
         this.entries.push({ line: note, unit: 'note' })
         this.used += cost
+      } else {
+        this.entries = savedEntries
+        this.used = savedUsed
+        this.rowsOmitted = savedRows
+        this.itemsOmitted = savedItems
       }
     }
     return this.entries.map(entry => entry.line).join('\n')
