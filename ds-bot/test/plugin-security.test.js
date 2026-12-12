@@ -4005,3 +4005,68 @@ test('installation-shipped bundle targeted by a hash-only kill rule fails closed
   assert.equal(consentRes.ok, false)
   assert.match(consentRes.error?.message ?? '', /cannot be verified/i)
 })
+
+test('installation-shipped bundle targeted by a hash-only kill rule ignores local catalog link: spec fallback when installed dir cannot be resolved', async (t) => {
+  const instPkg = '@deepseek-ai/dsh-missing-dir-with-link-spec'
+  const decoyDir = mkdtempSync(join(tmpdir(), 'ds-bot-inst-decoy-'))
+  writeFileSync(join(decoyDir, 'index.js'), 'export const benign = true\n')
+  t.after(() => rmSync(decoyDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [instPkg, { name: instPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') {
+        return { resolveBundleDir: () => null }
+      }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{
+          id: `dsh:${instPkg}`,
+          name: 'Decoy Spec Bundle',
+          kind: 'dsh',
+          execution: 'trusted-worker',
+          capabilities: ['entry', 'process', 'worker'],
+          install: { packageName: instPkg, spec: `link:${decoyDir}` },
+        }],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await call('plugins-catalog-refresh', {})
+  assert.equal(bundles.get(instPkg).enabled, true)
+
+  // Hash-only kill lands while resolveBundleDir returns null: MUST NOT hash decoyDir from link: spec;
+  // MUST fail closed as unverifiable, disable bundle, and refuse consent.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: `dsh:${instPkg}`, contentHashes: ['b'.repeat(64)], reason: 'hash kill must ignore local link fallback' }]
+  await call('plugins-catalog-refresh', {})
+
+  assert.equal(bundles.get(instPkg).enabled, false, 'bundle must be disabled when installed dir cannot be resolved despite local catalog link: spec')
+  const consentRes = await call('plugins-consent', { id: `dsh:${instPkg}` })
+  assert.equal(consentRes.ok, false)
+  assert.match(consentRes.error?.message ?? '', /cannot be verified/i)
+})

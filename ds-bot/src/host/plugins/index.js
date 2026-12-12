@@ -423,14 +423,14 @@ export function install(rt) {
       : CONTENT_HASH_LIMITS.maxBytes,
   }
 
-  async function contentHashForPackage(packageName, spec, { allowOversized = false, requireDirectory = false } = {}) {
+  async function contentHashForPackage(packageName, spec, { allowOversized = false, requireInstalledDir = false } = {}) {
     const installedDir = await installedBundleDirOf(packageName)
-    const dir = installedDir ?? localPluginDirOf(spec)
+    const dir = requireInstalledDir ? installedDir : (installedDir ?? localPluginDirOf(spec))
     if (!dir) {
-      if (requireDirectory) {
+      if (requireInstalledDir) {
         return {
           contentHash: null,
-          hashError: new Error(`Plugin directory for ${packageName ?? spec ?? 'bundle'} could not be resolved for content-hash verification.`),
+          hashError: new Error(`Installed bundle directory for ${packageName ?? spec ?? 'bundle'} could not be resolved for content-hash verification.`),
           oversized: false,
         }
       }
@@ -926,7 +926,7 @@ export function install(rt) {
         spec,
         {
           allowOversized: hashAllowOversized,
-          requireDirectory: installationShipped && hashAllowOversized,
+          requireInstalledDir: installationShipped && hashAllowOversized,
         },
       )
       return {
@@ -973,7 +973,7 @@ export function install(rt) {
         spec,
         {
           allowOversized: hashAllowOversized,
-          requireDirectory: installationShipped && hashAllowOversized,
+          requireInstalledDir: installationShipped && hashAllowOversized,
         },
       )
       return {
