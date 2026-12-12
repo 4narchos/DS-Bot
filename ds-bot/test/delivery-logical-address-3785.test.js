@@ -269,7 +269,7 @@ test('deliver() positive controls: no logicalAddress, fg:<botId>, foreground:<bo
     toId: 'b',
     logicalAddress: 'room:r1:b',
     role: 'report',
-    roomId: 'r2',
+    roomId: 'r1',
     exchangeId: 'ex-live-room',
     text: 'Report back to live group session',
   })
@@ -277,7 +277,21 @@ test('deliver() positive controls: no logicalAddress, fg:<botId>, foreground:<bo
   assert.equal(agents.get('gb').followups.length, 1)
   assert.equal(agents.get('dm-b').followups.length, 3, 'live room delivery must not touch foreground DM')
 
-  // 5) Resolvable active task:<taskId> -> task session, NOT foreground DM.
+  // 5) Explicit sessionId takes precedence even when logicalAddress is absent or unresolvable.
+  const idExplicitSess = await rt.deliver({
+    toId: 'b',
+    sessionId: 'gb',
+    logicalAddress: 'room:deleted-room:b',
+    role: 'report',
+    roomId: 'r1',
+    exchangeId: 'ex-explicit-session',
+    text: 'Explicit sessionId wins',
+  })
+  assert.equal(idExplicitSess, 'ex-explicit-session')
+  assert.equal(agents.get('gb').followups.length, 2)
+  assert.equal(agents.get('dm-b').followups.length, 3)
+
+  // 6) Resolvable active task:<taskId> -> task session, NOT foreground DM.
   const idTask = await rt.deliver({
     toId: 'b',
     logicalAddress: 'task:t-live',
@@ -289,7 +303,7 @@ test('deliver() positive controls: no logicalAddress, fg:<botId>, foreground:<bo
   assert.equal(agents.get('sess-t-live').followups.length, 1)
   assert.equal(agents.get('dm-b').followups.length, 3, 'live task delivery must not touch foreground DM')
 
-  // 6) Minimal mock without `rt.resolveLogicalSession`: fg:<botId> / foreground:<botId> still work,
+  // 7) Minimal mock without `rt.resolveLogicalSession`: fg:<botId> / foreground:<botId> still work,
   //    while non-foreground room:<roomId>:<botId> still fails closed.
   const minimal = makeDeliveryHarness({ withThreads: false, tag: 'minimal-no-threads' })
   assert.equal(minimal.rt.resolveLogicalSession, undefined)
@@ -306,4 +320,110 @@ test('deliver() positive controls: no logicalAddress, fg:<botId>, foreground:<bo
     undefined,
   )
   assert.equal(minimal.agents.get('dm-b').followups.length, 2, 'minimal mock must still refuse room fallback to foreground')
+})
+
+test('deliver() fails closed on cross-Bot logicalAddress mismatch, empty/invalid logicalAddress, and unresolvable api:* address', async () => {
+  const { rt, state, agents, warns } = makeDeliveryHarness({ withThreads: true, tag: 'cross-bot-mismatch' })
+  state.bots.a.tasks = [{ id: 't-owner-a', sessionId: 'sess-t-a', status: 'running' }]
+  agents.set('sess-t-a', makeFakeAgent('sess-t-a'))
+
+  // Cross-Bot foreground/fg/room/task ownership mismatches MUST fail closed without touching either Bot.
+  for (const [label, addr] of [
+    ['foreground:a', 'foreground:a'],
+    ['fg:a', 'fg:a'],
+    ['room:r1:a', 'room:r1:a'],
+    ['task:t-owner-a', 'task:t-owner-a'],
+    ['api:missing-run', 'api:missing-run'],
+    ['whitespace', '   '],
+    ['empty-string', ''],
+    ['null', null],
+  ]) {
+    const res = await rt.deliver({
+      fromId: 'a',
+      toId: 'b',
+      logicalAddress: addr,
+      role: 'request',
+      exchangeId: `ex-bad-${label}`,
+      text: `Contradictory or invalid address (${label})`,
+    })
+    assert.equal(res, undefined, `deliver() with toId='b' and logicalAddress=${String(addr)} must fail closed`)
+  }
+
+  assert.equal(agents.get('dm-a').followups.length, 0, 'cross-Bot mismatch must never deliver into Bot A foreground')
+  assert.equal(agents.get('dm-b').followups.length, 0, 'cross-Bot/invalid logicalAddress must never fall back to Bot B foreground')
+  assert.equal(agents.get('ga').followups.length, 0)
+  assert.equal(agents.get('gb').followups.length, 0)
+  assert.equal(agents.get('sess-t-a').followups.length, 0)
+  assert.equal(rt.ledger.range('pair-a-b', 1, 100).length, 0, 'rejected deliveries must not write pair ledger entries')
+  assert.equal(warns.length, 8)
+})
+
+test('deliver() with role:"room" and omitted sessionId honors live room session and fails closed on missing membership/room/roomId', async () => {
+  const { rt, state, agents, dispatchNoteCalls, warns } = makeDeliveryHarness({
+    withThreads: true,
+    withDispatchNote: true,
+    tag: 'role-room-omitted-session',
+  })
+
+  // 1) Positive control: live room + live member (wake:true and wake:false) -> delivers to gb, never dm-b.
+  const okWake = await rt.deliver({
+    fromId: 'a',
+    toId: 'b',
+    role: 'room',
+    roomId: 'r1',
+    exchangeId: 'ex-role-room-live',
+    text: 'Live room broadcast',
+  })
+  assert.equal(okWake, 'ex-role-room-live')
+  assert.equal(agents.get('gb').followups.length, 1)
+  assert.equal(agents.get('dm-b').followups.length, 0)
+
+  const okNote = await rt.deliver({
+    fromId: 'a',
+    toId: 'b',
+    role: 'room',
+    roomId: 'r1',
+    wake: false,
+    exchangeId: 'ex-role-room-note',
+    text: 'Live room silent note',
+  })
+  assert.equal(okNote, 'ex-role-room-note')
+  assert.equal(dispatchNoteCalls.length, 1)
+  assert.equal(dispatchNoteCalls[0].target, 'room:r1:b', 'wake:false role:room must pass canonical room logicalAddress to dispatchNote')
+  assert.equal(dispatchNoteCalls[0].opts?.sessionId, 'gb', 'wake:false role:room must bind resolved room session gb in dispatchNote opts')
+  assert.equal(agents.get('dm-b').followups.length, 0)
+
+  // 2) Missing roomId -> fail closed (both wake:true and wake:false), zero ledger writes.
+  assert.equal(
+    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', exchangeId: 'ex-role-room-no-id', text: 'No roomId' }),
+    undefined,
+  )
+  assert.equal(
+    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', wake: false, exchangeId: 'ex-role-room-no-id-note', text: 'No roomId note' }),
+    undefined,
+  )
+
+  // 3) Member removed from room r1 -> fail closed.
+  state.rooms.r1.members = ['a']
+  delete state.rooms.r1.sessions.b
+  assert.equal(
+    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', exchangeId: 'ex-role-room-removed', text: 'After removal' }),
+    undefined,
+  )
+  assert.equal(
+    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', wake: false, exchangeId: 'ex-role-room-removed-note', text: 'After removal note' }),
+    undefined,
+  )
+
+  // 4) Room deleted -> fail closed.
+  delete state.rooms.r1
+  assert.equal(
+    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', exchangeId: 'ex-role-room-deleted', text: 'After delete' }),
+    undefined,
+  )
+
+  assert.equal(agents.get('dm-b').followups.length, 0, 'role:room without live room session must NEVER fall back to foreground DM')
+  assert.equal(dispatchNoteCalls.length, 1, 'failed role:room wake:false deliveries must never call dispatchNote')
+  assert.equal(rt.ledger.range('pair-a-b', 1, 100).length, 0, 'role:room deliveries must not pollute pair ledger')
+  assert.equal(warns.length, 5)
 })
