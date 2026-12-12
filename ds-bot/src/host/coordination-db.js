@@ -33,6 +33,84 @@ const recoveryProcessStart = (platform, targetPid) => {
 export const SCHEMA_VERSION = 4
 
 const IS_WINDOWS = process.platform === 'win32'
+
+const TRANSIENT_FAILURE_CODES = new Set([
+  'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED',
+  'EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'MALFORMED_RESPONSE', 'LOCAL_AGENT_BUSY',
+])
+const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529])
+const TRANSIENT_CAPACITY_MESSAGE = /(?:overloaded|at capacity)/i
+const BLOCKING_FAILURE_CODES = new Set([
+  'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA',
+  'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
+  'LOCAL_AGENT_MISSING', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_ERROR',
+])
+const PERMANENT_FAILURE_CODES = new Set([
+  'BAD_REQUEST', 'INVALID_REQUEST', 'INVALID_MODEL', 'UNKNOWN_MODEL', 'NO_ADAPTER',
+  'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT', 'UNSUPPORTED_OPTION', 'INVALID_CONFIG',
+  'CONTENT_POLICY', 'CONTENT_REFUSED', 'INPUT_CONTENT_BLOCKED', 'REQUEST_TOO_LARGE',
+  'TOOL_HISTORY_INVALID', 'HOSTED_ENGINE_ROUTE',
+])
+const PERMANENT_HTTP_STATUSES = new Set([400, 401, 402, 403, 404, 422])
+const PERMANENT_FAILURE_MESSAGE = /(?:insufficient[_ -]?quota|billing|invalid[_ -]?api[_ -]?key|invalid model)/i
+
+const httpStatusOfFailure = (failure) => {
+  if (Number.isInteger(failure?.status)) return failure.status
+  const matched = /^HTTP_(\d{3})$/.exec(failure?.code ?? '')
+  return matched === null ? undefined : Number(matched[1])
+}
+
+const failureTextOf = failure => [
+  failure?.code,
+  failure?.message,
+  failure?.type,
+  failure?.error?.code,
+  failure?.error?.message,
+  failure?.details?.type,
+  failure?.details?.error?.type,
+  failure?.details?.error?.message,
+].filter(value => typeof value === 'string' && value !== '').join('\n')
+
+export const isPermanentTurnFailure = (failure) => {
+  const code = failure?.code
+  if (typeof code === 'string' && PERMANENT_FAILURE_CODES.has(code)) return true
+  if (PERMANENT_HTTP_STATUSES.has(httpStatusOfFailure(failure))) return true
+  return PERMANENT_FAILURE_MESSAGE.test(failureTextOf(failure))
+}
+
+export const isTransientTurnFailure = (failure) => {
+  const code = failure?.code
+  if (typeof code !== 'string' || code === '' || BLOCKING_FAILURE_CODES.has(code) || code === 'CONTEXT_WINDOW_EXCEEDED') return false
+  if (isPermanentTurnFailure(failure)) return false
+  if (TRANSIENT_FAILURE_CODES.has(code) || TRANSIENT_HTTP_STATUSES.has(httpStatusOfFailure(failure))) return true
+  return TRANSIENT_CAPACITY_MESSAGE.test(failure?.message ?? '')
+}
+
+function failedDeliveryVerificationPause(deliveryStatus, failure, fallbackDeliveryKey) {
+  if (deliveryStatus?.consumed !== true) return null
+  const rawToolCount = Number.isFinite(deliveryStatus.toolCalls)
+    ? deliveryStatus.toolCalls
+    : (Number.isFinite(deliveryStatus.toolCount) ? deliveryStatus.toolCount : undefined)
+  const toolCalls = rawToolCount !== undefined ? Math.max(0, Math.trunc(rawToolCount)) : undefined
+  const interruptedTools = Array.isArray(deliveryStatus.interruptedTools) ? deliveryStatus.interruptedTools : []
+  const transient = isTransientTurnFailure(failure)
+  if (!(transient && toolCalls !== 0) && interruptedTools.length === 0) return null
+  return {
+    reason: interruptedTools.length > 0 && !transient
+      ? 'interrupted_tools'
+      : 'transient_failure_after_tool_execution',
+    detail: {
+      failure,
+      toolCalls: toolCalls ?? null,
+      toolNames: Array.isArray(deliveryStatus.toolNames) ? deliveryStatus.toolNames.slice(0, 20) : [],
+      ...(interruptedTools.length > 0 ? { interruptedTools } : {}),
+      evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
+      inputCommitted: true,
+      deliveryKey: deliveryStatus.idempotencyKey ?? fallbackDeliveryKey ?? null,
+      message: 'Transient failure happened after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
+    },
+  }
+}
 const CRITICAL_CORRUPT_SUFFIXES = ['', '-wal', '-journal']
 const ALL_CORRUPT_SUFFIXES = ['', '-wal', '-shm', '-journal']
 // Only SQLite's own words mean damage. A `CoordinationError` we raised ourselves is a verdict, not
@@ -2982,11 +3060,14 @@ export function openCoordinationDb({
           WHERE work_id = ?
         `).run(ackBound, ts, workId)
         if (autoSettle && work.kind !== 'foreground') {
-          if (deliveryStatus.pauseForVerification && typeof deliveryStatus.pauseForVerification === 'object') {
+          const verifyPause = (deliveryStatus.pauseForVerification && typeof deliveryStatus.pauseForVerification === 'object')
+            ? deliveryStatus.pauseForVerification
+            : failedDeliveryVerificationPause(deliveryStatus, failure, work.active_delivery_key)
+          if (verifyPause) {
             const paused = pauseWork(workId, {
               status: 'needs_verification',
-              reason: deliveryStatus.pauseForVerification.reason ?? 'transient_failure_after_tool_execution',
-              detail: deliveryStatus.pauseForVerification.detail ?? {
+              reason: verifyPause.reason ?? 'transient_failure_after_tool_execution',
+              detail: verifyPause.detail ?? {
                 failure,
                 deliveryKey: deliveryStatus.idempotencyKey ?? work.active_delivery_key,
               },

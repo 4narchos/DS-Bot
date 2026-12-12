@@ -894,5 +894,36 @@ describe('#3783 stranded running work settlement via D2 reconciliation', () => {
     assert.equal(resZero.settled, true)
     assert.equal(resZero.outcome, 'failed')
     assert.equal(env.rt.coordDb.getWork(wZero.workId).status, 'failed')
+
+    // Case 5: raw reconcileDeliveryStatus (as called by startup resume.js / adoptLiveRunningWork)
+    // with interruptedTools + a newer unread revision MUST pause in needs_verification rather than requeuing.
+    const { work: wStartup } = await delegateAndDispatch(env, { workId: 'w-3783-startup-interrupted', workRef: 'W28', text: 'Write config v1' })
+    const startupRev = env.rt.coordDb.receiveMessage({
+      workId: wStartup.workId,
+      kind: 'revise',
+      bodyPreview: 'Update config v2',
+      payload: { role: 'request', text: 'Update config v2' },
+    })
+    assert.ok(startupRev.message)
+    const rawReconciled = env.rt.coordDb.reconcileDeliveryStatus({
+      workId: wStartup.workId,
+      deliveryStatus: {
+        status: 'failed',
+        consumed: true,
+        turn: 1,
+        error: { code: 'PROVIDER_ERROR', message: 'stream died mid-tool' },
+        toolCalls: 1,
+        interruptedTools: ['write_file'],
+      },
+      autoSettle: true,
+      expectedClaimToken: wStartup.claimToken,
+      expectedDeliveryKey: wStartup.activeDeliveryKey,
+    })
+    assert.equal(rawReconciled.action, 'needs_verification', 'raw startup/adoption reconcile must pause on interruptedTools before revision requeue')
+    assert.equal(env.rt.coordDb.getWork(wStartup.workId).status, 'needs_verification')
+    assert.equal(env.rt.coordDb.getWork(wStartup.workId).pauseReason, 'interrupted_tools')
+    const startupUnread = env.rt.coordDb.listInbox(wStartup.workId, { unreadOnly: true })
+    assert.equal(startupUnread.length, 1, 'newer revision stays preserved in inbox while awaiting verification')
+    assert.equal(startupUnread[0].seq, startupRev.message.seq)
   })
 })

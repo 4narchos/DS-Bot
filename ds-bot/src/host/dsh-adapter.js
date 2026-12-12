@@ -5,7 +5,7 @@ import { readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
-import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
+import { isTransientTurnFailure, TERMINAL_WORK_STATUSES } from './coordination-db.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { serviceOf } from './services.js'
@@ -41,52 +41,9 @@ const WRITE_LEASE_LOSS_CODES = new Set([
 const isWriteLeaseLossError = error => WRITE_LEASE_LOSS_CODES.has(error?.code)
 
 const INTERRUPTED_TOOL_ERROR_CODES = new Set(['TOOL_OUTCOME_UNKNOWN', 'TOOL_NOT_STARTED'])
-const TRANSIENT_FAILURE_CODES = new Set(['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'MALFORMED_RESPONSE', 'LOCAL_AGENT_BUSY'])
-const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529])
 const TRANSIENT_RETRY_MAX_ATTEMPTS = 3
 const TRANSIENT_RETRY_INITIAL_DELAY_MS = 500
 const TRANSIENT_RETRY_MAX_DELAY_MS = 10_000
-const TRANSIENT_CAPACITY_MESSAGE = /(?:overloaded|at capacity)/i
-const PERMANENT_FAILURE_CODES = new Set([
-  'BAD_REQUEST', 'INVALID_REQUEST', 'INVALID_MODEL', 'UNKNOWN_MODEL', 'NO_ADAPTER',
-  'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT', 'UNSUPPORTED_OPTION', 'INVALID_CONFIG',
-  'CONTENT_POLICY', 'CONTENT_REFUSED', 'INPUT_CONTENT_BLOCKED', 'REQUEST_TOO_LARGE',
-  'TOOL_HISTORY_INVALID', 'HOSTED_ENGINE_ROUTE',
-])
-const PERMANENT_HTTP_STATUSES = new Set([400, 401, 402, 403, 404, 422])
-const PERMANENT_FAILURE_MESSAGE = /(?:insufficient[_ -]?quota|billing|invalid[_ -]?api[_ -]?key|invalid model)/i
-
-const httpStatusOf = (failure) => {
-  if (Number.isInteger(failure?.status)) return failure.status
-  const matched = /^HTTP_(\d{3})$/.exec(failure?.code ?? '')
-  return matched === null ? undefined : Number(matched[1])
-}
-
-const failureText = failure => [
-  failure?.code,
-  failure?.message,
-  failure?.type,
-  failure?.error?.code,
-  failure?.error?.message,
-  failure?.details?.type,
-  failure?.details?.error?.type,
-  failure?.details?.error?.message,
-].filter(value => typeof value === 'string' && value !== '').join('\n')
-
-const isPermanentTurnFailure = (failure) => {
-  const code = failure?.code
-  if (typeof code === 'string' && PERMANENT_FAILURE_CODES.has(code)) return true
-  if (PERMANENT_HTTP_STATUSES.has(httpStatusOf(failure))) return true
-  return PERMANENT_FAILURE_MESSAGE.test(failureText(failure))
-}
-
-const isTransientTurnFailure = (failure) => {
-  const code = failure?.code
-  if (typeof code !== 'string' || code === '' || BLOCKING_CODES.has(code) || code === 'CONTEXT_WINDOW_EXCEEDED') return false
-  if (isPermanentTurnFailure(failure)) return false
-  if (TRANSIENT_FAILURE_CODES.has(code) || TRANSIENT_HTTP_STATUSES.has(httpStatusOf(failure))) return true
-  return TRANSIENT_CAPACITY_MESSAGE.test(failure?.message ?? '')
-}
 
 // Pure D2 delivery status inspector over a session's event log (+ optional live inbox).
 // Used when running on DSH 0.2.2-rc.5 without native `queryDeliveryStatus`, matching
@@ -2693,34 +2650,7 @@ export function install(rt) {
               }
             } else {
               const failure = effectiveStatus.error ?? { code: 'turn/failed', message: 'Turn failed before host acknowledgement' }
-              const rawToolCount = Number.isFinite(effectiveStatus.toolCalls)
-                ? effectiveStatus.toolCalls
-                : (Number.isFinite(effectiveStatus.toolCount) ? effectiveStatus.toolCount : undefined)
-              const toolCalls = rawToolCount !== undefined ? Math.max(0, Math.trunc(rawToolCount)) : undefined
-              const interruptedTools = Array.isArray(effectiveStatus.interruptedTools) ? effectiveStatus.interruptedTools : []
-              const transient = isTransientTurnFailure(failure)
-              if ((transient && toolCalls !== 0) || interruptedTools.length > 0) {
-                reconcileDelivery = {
-                  ...effectiveStatus,
-                  pauseForVerification: {
-                    reason: interruptedTools.length > 0 && !transient
-                      ? 'interrupted_tools'
-                      : 'transient_failure_after_tool_execution',
-                    detail: {
-                      failure,
-                      toolCalls: toolCalls ?? null,
-                      toolNames: Array.isArray(effectiveStatus.toolNames) ? effectiveStatus.toolNames.slice(0, 20) : [],
-                      ...(interruptedTools.length > 0 ? { interruptedTools } : {}),
-                      evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
-                      inputCommitted: effectiveStatus.consumed === true,
-                      deliveryKey: effectiveStatus.idempotencyKey ?? current.activeDeliveryKey,
-                      message: 'Transient failure happened after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
-                    },
-                  },
-                }
-              } else {
-                reconcileResultMeta = buildTerminalResultMeta(latestDb, current, 'failed', effectiveStatus.assistantText ?? '', failure)
-              }
+              reconcileResultMeta = buildTerminalResultMeta(latestDb, current, 'failed', effectiveStatus.assistantText ?? '', failure)
             }
           }
 
