@@ -4683,3 +4683,327 @@ test('live hot update to a newer bundle version replaces remembered providers so
   assert.equal(bundles.get(pkg).enabled, true, 'v2 bundle that dropped ext:legacy must remain enabled')
   assert.equal(rt.plugins.getActiveMount('plugin:ext:current')?.id, 'ext:current')
 })
+
+test('persisted knownNatives blocks drifted profile bundle re-enable after restart instead of re-baselining under dsh:<pkg>', async (t) => {
+  const sharedHome = mkdtempSync(join(tmpdir(), 'ds-bot-drift-restart-'))
+  const pkg = 'acme-drift-native'
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-drift-pkg-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = 1\n')
+  t.after(() => {
+    rmSync(sharedHome, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const bundles = new Map([
+    [pkg, { name: pkg, version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, optional: false, removable: true, updatable: false, rows: [], overrides: [] }],
+  ])
+
+  let rt1Ref = null
+  const pm1 = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      if (!enabled && name === pkg) rt1Ref?.plugins.unregisterNative('ext:drift-native')
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const s1 = startRuntime({ home: sharedHome, services: { pluginManager: pm1 } })
+  rt1Ref = s1.rt
+  await s1.rt.load()
+  s1.rt.plugins.registerNative(defineBotPlugin({ id: 'ext:drift-native', name: 'Drift Native', packageName: pkg, mount() { return { dispose() {} } } }))
+  await s1.rt.plugins.reconcileAll()
+  assert.ok(s1.rt.state.plugins.consent['ext:drift-native'], 'initial activation baselines under live native provider id')
+  assert.equal(Object.hasOwn(s1.rt.state.plugins.consent, `dsh:${pkg}`), false, 'bare dsh:<pkg> key has no direct baseline before restart')
+
+  // Mutate bundle bytes on disk -> enforcement disables bundle and unregisters native provider.
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = "tampered"\n')
+  await s1.rt.plugins.reconcileAll()
+  assert.equal(bundles.get(pkg).enabled, false, 'byte drift disables profile bundle')
+  await s1.stop()
+
+  // Restart with bundle disabled and native provider absent: toggle via dsh:<pkg> MUST require re-approval.
+  const enableCalls = []
+  const pm2 = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      if (enabled) enableCalls.push(name)
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const s2 = startRuntime({ home: sharedHome, services: { pluginManager: pm2 } })
+  t.after(s2.stop)
+  await s2.rt.load()
+  await s2.rt.plugins.reconcileAll()
+
+  const toggleRes = await s2.call('plugins-toggle', { id: `dsh:${pkg}`, enabled: true })
+  assert.equal(toggleRes.ok, false, 'drifted bundle must not re-baseline under dsh:<pkg> after restart')
+  assert.match(toggleRes.error?.message ?? '', /changed since it was approved/i)
+  assert.deepEqual(enableCalls, [])
+  assert.equal(Object.hasOwn(s2.rt.state.plugins.consent, `dsh:${pkg}`), false)
+})
+
+test('version-indexed knownNatives retains v1 provider across v2 upgrade so downgrading to revoked v1 is blocked before enablement', async (t) => {
+  const pkg = 'acme-downgrade-revoked'
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-downgrade-pkg-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = "1.0.0"\n')
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [pkg, { name: pkg, version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, optional: false, removable: true, updatable: true, rows: [], overrides: [] }],
+  ])
+
+  const v1EnableAfterRevoke = []
+  let trackingDowngrade = false
+  let rtRef = null
+  const registerForVer = () => {
+    const ver = bundles.get(pkg)?.version
+    if (ver === '1.0.0') rtRef.plugins.registerNative(defineBotPlugin({ id: 'ext:v1-only', name: 'V1 Only', packageName: pkg, mount() { return { dispose() {} } } }))
+    if (ver === '2.0.0') rtRef.plugins.registerNative(defineBotPlugin({ id: 'ext:v2-only', name: 'V2 Only', packageName: pkg, mount() { return { dispose() {} } } }))
+  }
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      if (trackingDowngrade && enabled) v1EnableAfterRevoke.push({ name, version: bundles.get(name)?.version })
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      if (name === pkg) {
+        if (!enabled) {
+          rtRef.plugins.unregisterNative('ext:v1-only')
+          rtRef.plugins.unregisterNative('ext:v2-only')
+        } else {
+          registerForVer()
+        }
+      }
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+    async updateBundle(name, targetVersion) {
+      writeFileSync(join(pkgDir, 'index.js'), `export const v = "${targetVersion}"\n`)
+      const b = bundles.get(name)
+      if (b) b.version = targetVersion
+      return { result: { changed: true, application: 'applied', stage: 'update', target: name, version: targetVersion } }
+    },
+    async removeBundle(name) {
+      bundles.delete(name)
+      rtRef.plugins.unregisterNative('ext:v1-only')
+      rtRef.plugins.unregisterNative('ext:v2-only')
+      return { changed: true, application: 'applied', stage: 'remove', target: name }
+    },
+    async installBundle(spec) {
+      const ver = spec.includes('@1.0.0') || spec.startsWith('link:') ? '1.0.0' : '2.0.0'
+      writeFileSync(join(pkgDir, 'index.js'), `export const v = "${ver}"\n`)
+      bundles.set(pkg, { name: pkg, version: ver, source: spec, availability: 'profile', installed: true, enabled: false, optional: false, removable: true, updatable: true, rows: [], overrides: [] })
+      return { changed: true, application: 'applied', stage: 'install', target: pkg, packageName: pkg }
+    },
+  }
+
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [], killList: { schemaVersion: 1, issuedAt, entries: killEntries } }), { status: 200 }),
+    },
+  })
+  rtRef = rt
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  registerForVer()
+  await rt.plugins.reconcileAll()
+
+  // Upgrade v1 -> v2 (v2 drops ext:v1-only).
+  const upd = await call('plugins-update', { id: `dsh:${pkg}`, version: '2.0.0' })
+  assert.equal(upd.ok, true)
+  assert.equal(bundles.get(pkg).version, '2.0.0')
+
+  // Version-scoped kill rule targets ext:v1-only <2.0.0: v2 stays enabled.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: 'ext:v1-only', versions: '<2.0.0', reason: 'v1 provider vulnerable' }]
+  await call('plugins-catalog-refresh', {})
+  assert.equal(bundles.get(pkg).enabled, true, 'v2.0.0 must stay enabled under <2.0.0 kill rule')
+
+  // Remove v2 and attempt to reinstall/downgrade v1.0.0 (both pinned registry spec and link: spec).
+  await call('plugins-remove', { id: `dsh:${pkg}` })
+  trackingDowngrade = true
+  const pinnedRes = await call('plugins-install', { spec: `${pkg}@1.0.0` })
+  assert.equal(pinnedRes.ok, false, 'pinned downgrade to revoked v1.0.0 must be blocked pre-install')
+  assert.match(pinnedRes.error?.message ?? '', /kill list/i)
+
+  await call('plugins-install', { spec: `link:${pkgDir}` })
+  assert.equal(bundles.get(pkg)?.enabled, false, 'link: downgrade to v1.0.0 must be blocked before setBundleEnabled(true)')
+  assert.deepEqual(v1EnableAfterRevoke, [], 'revoked v1.0.0 must never execute on downgrade')
+})
+
+test('state write failure during emergency revocation never blocks pm.setBundleEnabled(false)', async (t) => {
+  const pkg = '@deepseek-ai/dsh-save-fail-revoke'
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-save-fail-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = 1\n')
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [pkg, { name: pkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') return { resolveBundleDir: (_bin, p) => (p === pkg ? pkgDir : null) }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [], killList: { schemaVersion: 1, issuedAt, entries: killEntries } }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  // Simulate state write failure (ENOSPC) right before a freshly registered provider is revoked.
+  rt.save = async () => { throw new Error('ENOSPC: no space left on device') }
+  rt.plugins.registerNative(defineBotPlugin({ id: 'ext:save-fail-prov', name: 'Save Fail', packageName: pkg, mount() { return { dispose() {} } } }))
+
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: 'ext:save-fail-prov', reason: 'emergency revocation despite ENOSPC' }]
+  await call('plugins-catalog-refresh', {})
+  assert.equal(bundles.get(pkg).enabled, false, 'state write failure must never skip emergency profile disable')
+})
+
+test('async HMR slot restoration does not get re-disabled in the same reconcile and respects literal provider: catalog entries', async (t) => {
+  const slotPkg = '@deepseek-ai/dsh-async-slot'
+  const slotDir = mkdtempSync(join(tmpdir(), 'ds-bot-async-slot-'))
+  writeFileSync(join(slotDir, 'index.js'), 'export const slot = 1\n')
+  t.after(() => rmSync(slotDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  let catalogPlugins = [{
+    id: `dsh:${slotPkg}`,
+    name: 'Async Slot Browser',
+    kind: 'dsh',
+    slot: 'browser',
+    execution: 'trusted-worker',
+    capabilities: ['entry', 'process', 'worker'],
+    install: { packageName: slotPkg, spec: slotPkg },
+  }]
+  const bundles = new Map([
+    [slotPkg, { name: slotPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+  ])
+
+  let rtRef = null
+  const registerSlotProvider = () => rtRef.plugins.registerNative(defineBotPlugin({
+    id: 'ext:async-slot',
+    name: 'Async Slot',
+    slot: 'browser',
+    packageName: slotPkg,
+    mount() { return { dispose() {} } },
+  }))
+  const fakePm = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      // Disable unregisters synchronously; enable simulates async HMR (does NOT register synchronously yet).
+      if (name === slotPkg && !enabled) rtRef.plugins.unregisterNative('ext:async-slot')
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const fakeLoader = {
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') return { resolveBundleDir: (_bin, p) => (p === slotPkg ? slotDir : null) }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  }
+
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'ext:async-slot' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: {
+      pluginManager: fakePm,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: fakeLoader,
+    },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: catalogPlugins, killList: { schemaVersion: 1, issuedAt, entries: killEntries } }), { status: 200 }),
+    },
+  })
+  rtRef = rt
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  registerSlotProvider()
+  await rt.plugins.reconcileAll()
+
+  // Revoke -> hot-disabled & unregistered.
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: 'ext:async-slot', reason: 'revoked' }]
+  await call('plugins-catalog-refresh', {})
+  assert.equal(bundles.get(slotPkg).enabled, false)
+
+  // Lift revocation while setBundleEnabled(true) does NOT synchronously re-register `ext:async-slot`.
+  // `disableInactiveSlotBundles` in the same reconcileAll must see `packageForTarget('ext:async-slot') === slotPkg`
+  // and keep the bundle enabled rather than immediately disabling it again.
+  issuedAt = '2026-11-22T00:00:00.000Z'
+  killEntries = []
+  await call('plugins-catalog-refresh', {})
+  assert.equal(bundles.get(slotPkg).enabled, true, 'async HMR slot restoration must not be re-disabled in the same reconcile')
+
+  // Now re-register, revoke again, switch slot to a distinct literal catalog entry `provider:ext:async-slot`,
+  // and lift revocation -> old bundle must NOT auto-re-enable or hijack the slot.
+  registerSlotProvider()
+  await rt.plugins.reconcileAll()
+  issuedAt = '2026-11-23T00:00:00.000Z'
+  killEntries = [{ id: 'ext:async-slot', reason: 'revoked again' }]
+  await call('plugins-catalog-refresh', {})
+  assert.equal(bundles.get(slotPkg).enabled, false)
+
+  catalogPlugins = [
+    ...catalogPlugins,
+    {
+      id: 'provider:ext:async-slot',
+      name: 'Distinct Literal Provider Catalog Entry',
+      kind: 'mcp',
+      slot: 'browser',
+      execution: 'trusted-worker',
+      capabilities: ['entry', 'process', 'worker'],
+      install: { mcp: { transport: 'streamable-http', url: 'https://example.invalid/mcp' } },
+    },
+  ]
+  rt.state.plugins.slots.browser = 'provider:ext:async-slot'
+  await rt.save()
+  issuedAt = '2026-11-24T00:00:00.000Z'
+  killEntries = []
+  await call('plugins-catalog-refresh', {})
+  assert.equal(bundles.get(slotPkg).enabled, false, 'distinct literal provider: catalog entry must not be mistaken for an alias of the revoked bundle')
+})
