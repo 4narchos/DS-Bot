@@ -344,9 +344,30 @@ test('inbound IM exposes a desensitized channel snapshot to the model without al
   assert.equal(userMessage.content[0].text, 'deploy it')
   assert.ok(stepped.messages.indexOf(channel) > stepped.messages.indexOf(userMessage), 'channel metadata follows the user message it describes')
 
-  const cardAnswer = { role: 'user', content: [{ type: 'text', text: '{"kind":"answer_to_pending_view"}' }], source: { kind: 'deep-view-reply', rpcId: prompt.requestId } }
+  const cardAnswer = { role: 'user', content: [{ type: 'text', text: '{"kind":"answer_to_pending_view"}' }], source: { kind: 'user-question-reply', rpcId: prompt.requestId } }
   const answered = await s.preStep('a', [cardAnswer], 1)
   assert.ok(answered.messages.some(message => message.source?.kind === 'ds-bot-im-channel'), 'IM card answers carry the same channel metadata')
+
+  // Deduplication: re-running with an already-injected metadata id does not append a duplicate.
+  const deduped = await s.preStep('a', answered.messages, 1)
+  assert.equal(deduped.messages.filter(m => m.source?.kind === 'ds-bot-im-channel').length, 1)
+
+  // Group coordinator room session (not a Bot session) must not receive ds-bot-im-channel.
+  const roomSid = s.rt.sessionOfRoom(s.rt.roomOf('r1'))
+  const roomStepped = await s.preStep(roomSid, [userMessage], 1)
+  assert.equal(roomStepped.messages.some(m => m.source?.kind === 'ds-bot-im-channel'), false, 'room coordinator session must not receive ds-bot-im-channel')
+
+  // Default-domain Feishu connection coexisting with Lark: post-restart fallback resolves Feishu accurately without leaking connId.
+  const feishuDefault = await add(s, { appId: 'app-feishu-default', appSecret: 'sec-2' })
+  delete s.rt.state.im.connections[feishuDefault.id].settings.domain
+  await s.rt.save()
+  const staleRpcId = `im:feishu:${feishuDefault.id}:req-after-restart`
+  const feishuMsg = { role: 'user', content: [{ type: 'text', text: 'from default feishu' }], source: { kind: 'user', rpcId: staleRpcId } }
+  const feishuStepped = await s.preStep('a', [feishuMsg], 1)
+  const feishuMeta = feishuStepped.messages.find(m => m.source?.kind === 'ds-bot-im-channel')
+  assert.ok(feishuMeta)
+  assert.match(feishuMeta.content[0].text, /via Feishu\./)
+  assert.doesNotMatch(feishuMeta.content[0].text, new RegExp(feishuDefault.id))
 })
 
 test('unbound group mention replies unbound and records the chat; binding routes mentions', async (t) => {
@@ -2145,6 +2166,28 @@ test('IM show_view keeps table rows in completed and interactive cards', async (
   assert.match(interactive.text, /\| api \| Live \| 3 \|/)
   assert.match(interactive.text, /\| worker \| Deploying \| 2 \|/)
   assert.ok(interactive.buttons?.some(button => button.label === 'Deploy'))
+
+  // Non-interactive display show_view posted inside an IM-bound group must also keep table rows.
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  conn.chats.g1 = { kind: 'group', title: 'G1', target: { roomId: 'r1' }, at: 1 }
+  await s.rt.save()
+  const room = s.rt.roomOf('r1')
+  const roomSid = s.rt.sessionOfRoom(room)
+  room.sessions = { ...room.sessions, a: 'grp-r1-a' }
+  s.rt.groupOwners.set('grp-r1-a', { botId: 'a', roomId: 'r1' })
+  await gm(s, 'u1', '@fakebot show group table', { mentioned: true, chat: { key: 'g1', kind: 'group', title: 'G1' } })
+  s.imTurn(roomSid)
+  s.fake.sent.length = 0
+  await s.rt.teamTools.find(tool => tool.name === 'show_view').execute({
+    title: 'Group release board',
+    view: table,
+    await_reply: false,
+  }, { agent: { id: 'grp-r1-a' }, concludeTurn() {} })
+  const groupCard = await waitFor(() => s.fake.sent.find(job => job.chat?.key === 'g1' && job.text.includes('Group release board')), {
+    label: 'non-interactive group table view was delivered to IM',
+  })
+  assert.match(groupCard.text, /\| api \| Live \| 3 \|/)
+  assert.match(groupCard.text, /\| worker \| Deploying \| 2 \|/)
 })
 
 test('own-chat IM views accept a button answer using the shared view reply path', async (t) => {

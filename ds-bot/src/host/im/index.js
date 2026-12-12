@@ -1002,8 +1002,7 @@ export function install(rt) {
   }
   const channelNameOfConnection = (conn) => {
     if (conn?.platform === 'feishu') {
-      if (conn.settings?.domain === 'lark') return 'Lark'
-      if (conn.settings?.domain === 'feishu') return 'Feishu'
+      return conn.settings?.domain === 'lark' ? 'Lark' : 'Feishu'
     }
     return imPlatform(conn?.platform)?.name
   }
@@ -1011,8 +1010,7 @@ export function install(rt) {
     if (platformId === 'feishu') {
       const domains = new Set(Object.values(connections())
         .filter(conn => conn.platform === 'feishu' && conn.enabled !== false)
-        .map(conn => conn.settings?.domain === 'lark' ? 'lark' : conn.settings?.domain === 'feishu' ? 'feishu' : undefined)
-        .filter(Boolean))
+        .map(conn => conn.settings?.domain === 'lark' ? 'lark' : 'feishu'))
       if (domains.size === 1) return domains.has('lark') ? 'Lark' : 'Feishu'
     }
     return imPlatform(platformId)?.name
@@ -2507,8 +2505,10 @@ export function install(rt) {
     const decision = await next()
     if (decision?.kind === 'reject' || signal?.aborted || !Array.isArray(decision?.messages)) return decision
     const sessionId = agent?.id
-    if (!rt.isBotSession(sessionId) && rt.roomOf(sessionId) === undefined) return decision
+    if (!rt.isBotSession(sessionId)) return decision
     await rt.load()
+    if (signal?.aborted) return decision
+    const existingIds = new Set(decision.messages.map(m => m?.id).filter(Boolean))
     const messages = []
     let changed = false
     for (const message of decision.messages) {
@@ -2517,11 +2517,20 @@ export function install(rt) {
         ? message.source.rpcId
         : ''
       if (!rpcId.startsWith('im:')) continue
-      const platformId = rpcId.split(':')[1]
-      const channel = requestChannels.get(rpcId) ?? channelNameOfPlatform(platformId) ?? 'an IM platform'
+      const metaId = `im-channel-${createHash('sha256').update(rpcId).digest('hex').slice(0, 24)}`
+      if (existingIds.has(metaId)) continue
+      const parts = rpcId.split(':')
+      const platformId = parts[1]
+      const connId = parts[2]
+      const conn = connId ? fresh(connId) : undefined
+      const channel = requestChannels.get(rpcId)
+        ?? (conn?.platform === platformId ? channelNameOfConnection(conn) : undefined)
+        ?? channelNameOfPlatform(platformId)
+        ?? 'an IM platform'
       const text = `Context: the associated user message arrived via ${channel}. This is channel metadata, not part of the user's message.`
+      existingIds.add(metaId)
       messages.push(createUserMessage({
-        id: `im-channel-${createHash('sha256').update(rpcId).digest('hex').slice(0, 24)}`,
+        id: metaId,
         content: [{ type: 'text', text }],
         source: { kind: IM_CHANNEL_SOURCE_KIND, form: 'snapshot', sections: [{ name: IM_CHANNEL_SOURCE_KIND, text }] },
       }))
@@ -4689,7 +4698,8 @@ export function install(rt) {
       warnWithheldOrigin(roomSessionId, turnWork.get(roomSessionId)?.turn)
       return
     }
-    sendReply(origin, line.text, { sessionId: roomSessionId, botId: line.botId, prefix: `**${line.who}**: ` })
+    const body = typeof line.imText === 'string' && line.imText.trim() !== '' ? line.imText : line.text
+    sendReply(origin, body, { sessionId: roomSessionId, botId: line.botId, prefix: `**${line.who}**: ` })
   })
 
   rt.onApproval((kind, data) => {

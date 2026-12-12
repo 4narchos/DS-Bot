@@ -75,3 +75,42 @@ test('the compact archive formatter stays compact and unchanged in shape', () =>
   const compact = deepView.viewCardText({ title: 'Release board', view: table })
   assert.equal(compact, '[View card] Release board\ntable: Service/Status/Count')
 })
+
+test('small budgets never discard fitting text or overflow head length, and non-finite budgets normalize', () => {
+  assert.equal(viewImText({ type: 'text', text: 'OK' }, { budget: 10 }), 'OK')
+  const medium = 'a'.repeat(150)
+  assert.equal(viewImText({ type: 'text', text: medium }, { budget: 180 }), medium)
+  const tinyCard = viewCardImText({ title: 'Very long card title here', view: { type: 'text', text: 'Body' } }, { budget: 10 })
+  assert.equal(tinyCard.length, 10)
+  assert.equal(tinyCard, '[View card')
+  const infCard = viewCardImText({ title: 'Release', view: table }, { budget: Number.POSITIVE_INFINITY })
+  assert.match(infCard, /\| api \| Live \| 3 \|/)
+  assert.ok(infCard.length <= 6000)
+})
+
+test('tabs do not duplicate panel labels and direct viewImText tolerates malformed/circular inputs', () => {
+  const tabbed = {
+    type: 'tabs',
+    label: 'Environments',
+    children: [
+      { type: 'stack', label: 'Prod', children: [{ type: 'text', text: 'Healthy' }] },
+      { type: 'stack', label: 'Staging', children: [{ type: 'text', text: 'Warming' }] },
+    ],
+  }
+  const text = viewImText(tabbed)
+  assert.equal((text.match(/Prod/g) ?? []).length, 1, `tab panel label must not duplicate:\n${text}`)
+  assert.match(text, /Environments/)
+  assert.match(text, /Tab: Prod\nHealthy/)
+
+  const cyclic = {}
+  cyclic.self = cyclic
+  assert.doesNotThrow(() => viewImText({
+    type: 'table',
+    columns: [{ key: 'a', label: 'A' }],
+    rows: [[cyclic]],
+  }))
+  assert.doesNotThrow(() => viewImText({
+    type: 'sources',
+    items: [null, { label: 'Spec [v1]', url: 'https://example.com' }],
+  }))
+})

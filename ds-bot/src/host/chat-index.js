@@ -534,6 +534,7 @@ export function install(rt) {
           insertLine.run(lastInsertRowid, text, via, session, seq, time, who)
         },
         setVia: db.prepare('UPDATE messages SET via = ? WHERE id = ? AND via IS NULL'),
+        missingViaForSession: db.prepare("SELECT id, text, session, seq, time, who FROM messages WHERE session = ? AND who = 'user' AND via IS NULL"),
         deleteLine,
         insertLine,
         upsertToolCall: (...values) => upsertToolCall.run(...values),
@@ -839,11 +840,13 @@ export function install(rt) {
     return scan
   }
 
-  const backfillImVia = async (index, rows) => {
-    const missing = rows.filter(row => row?.who === 'user' && row.via == null && Number.isInteger(row.id))
-    if (missing.length === 0) return
-    const sessions = [...new Set(missing.map(row => row.session))]
-    for (const sessionId of sessions) {
+  const backfillSessionsImVia = async (index, sessionIds) => {
+    const resolved = new Map()
+    const unique = [...new Set(sessionIds.filter(s => typeof s === 'string' && s !== ''))]
+    for (const sessionId of unique) {
+      if (disposed || index !== chatIndex) return resolved
+      const missing = index.missingViaForSession.all(sessionId)
+      if (missing.length === 0) continue
       let channels
       try {
         channels = await scanImChannels(sessionId)
@@ -851,27 +854,39 @@ export function install(rt) {
         rt.warn('ds-bot: chat index could not scan IM channels for %s: %s', sessionId, error?.message ?? error)
         continue
       }
-      if (disposed || index !== chatIndex) return
-      const updates = missing.filter(row => row.session === sessionId).map(row => ({
+      if (disposed || index !== chatIndex) return resolved
+      const updates = missing.map(row => ({
         row,
-        before: row.via ?? '',
         via: channels.get(row.seq) ?? '',
       }))
-      if (updates.length === 0) continue
       try {
         index.db.exec('BEGIN IMMEDIATE')
-        for (const { row, before, via } of updates) {
+        for (const { row, via } of updates) {
           const updated = index.setVia.run(via, row.id)
           if (updated.changes === 0) continue
-          index.deleteLine.run(row.id, row.text, before, row.session, row.seq, row.time, row.who)
-          index.insertLine.run(row.id, row.text, via, row.session, row.seq, row.time, row.who)
+          if (via !== '') {
+            index.deleteLine.run(row.id, row.text, '', row.session, row.seq, row.time, row.who)
+            index.insertLine.run(row.id, row.text, via, row.session, row.seq, row.time, row.who)
+          }
         }
         index.db.exec('COMMIT')
-        for (const { row, via } of updates) row.via = via
+        commitsSinceCheckpoint += 1
+        maybeCheckpoint(index)
+        for (const { row, via } of updates) resolved.set(row.id, via)
       } catch (error) {
         try { index.db.exec('ROLLBACK') } catch {}
         rt.warn('ds-bot: chat index could not backfill IM channels for %s: %s', sessionId, error?.message ?? error)
       }
+    }
+    return resolved
+  }
+
+  const backfillImVia = async (index, rows) => {
+    const missing = rows.filter(row => row?.who === 'user' && row.via == null && Number.isInteger(row.id))
+    if (missing.length === 0) return
+    const resolved = await backfillSessionsImVia(index, missing.map(row => row.session))
+    for (const row of missing) {
+      if (resolved.has(row.id)) row.via = resolved.get(row.id)
     }
   }
 
@@ -1148,6 +1163,18 @@ export function install(rt) {
     }
 
     await backfillImVia(index, entries.filter(item => item.kind === 'message').map(item => item.row))
+    if (disposed || index !== chatIndex) {
+      return {
+        part,
+        totalParts: parts.length,
+        lines: [],
+        firstSeq: undefined,
+        lastSeq: undefined,
+        hasEarlier: false,
+        hasLater: false,
+        failedParts,
+      }
+    }
     const page = Number.isInteger(afterSeq) ? entries.slice(0, cappedLimit) : entries.slice(-cappedLimit)
     const firstSeq = page[0]?.seq
     const lastSeq = page.at(-1)?.seq
@@ -1326,6 +1353,11 @@ export function install(rt) {
     const scopedParts = Number.isInteger(partNumber) ? parts.filter(part => part.number === partNumber) : parts
     if (scopedParts.length === 0) return { lines: [], every: true, error: `No part ${partNumber}.`, failedParts }
     const sessions = scopedParts.map(part => part.sessionId)
+    await backfillSessionsImVia(index, sessions)
+    if (disposed || index !== chatIndex) {
+      const scanned = await scanOwnChat(botId, query, cappedLimit, askingId, { roomId, taskId, partNumber })
+      return { lines: scanned.lines, every: true, failedParts: [...new Set([...failedParts, ...scanned.failedParts])] }
+    }
     const bounds = scopedParts
       .filter(part => Number.isInteger(part.throughSeq))
       .map(part => ({ session: part.sessionId, throughSeq: part.throughSeq }))
@@ -1398,6 +1430,11 @@ export function install(rt) {
     const scopedParts = Number.isInteger(partNumber) ? parts.filter(part => part.number === partNumber) : parts
     if (scopedParts.length === 0) return { lines: [], every: true, error: `No part ${partNumber}.`, failedParts }
     const sessions = scopedParts.map(part => part.sessionId)
+    await backfillSessionsImVia(index, sessions)
+    if (disposed || index !== chatIndex) {
+      const scanned = await scanOwnChat(botId, query, cappedLimit, askingId, { roomId, taskId, partNumber })
+      return { lines: scanned.lines, every: true, failedParts: [...new Set([...failedParts, ...scanned.failedParts])] }
+    }
     const bounds = scopedParts
       .filter(part => Number.isInteger(part.throughSeq))
       .map(part => ({ session: part.sessionId, throughSeq: part.throughSeq }))

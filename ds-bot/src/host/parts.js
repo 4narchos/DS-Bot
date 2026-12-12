@@ -177,7 +177,8 @@ export function historyEntry(event, group) {
   }
   const source = event.data?.source
   if (event.type === 'user/message' && source?.kind === REPLY_KIND) {
-    return { answer: false, who: 'user', text: replyText(textOf(event.data.content)), keepAnswers: true }
+    const via = imChannelNameOfSource(source)
+    return { answer: false, who: 'user', text: replyText(textOf(event.data.content)), keepAnswers: true, ...(via === undefined ? {} : { via }) }
   }
   if (event.type === 'user/message' && source?.kind === 'schedule') {
     const prompts = reminderPrompts(textOf(event.data.content))

@@ -88,6 +88,8 @@ test('a card answer carries its question, so it reads on its own', () => {
   assert.equal(replyText(reply.text), '[Answer to question card] Start where?\nAnswer: Draft')
   const event = { type: 'user/message', data: { source: reply.source, content: [{ type: 'text', text: reply.text }] } }
   assert.deepEqual(historyEntry(event, false), { answer: false, who: 'user', text: '[Answer to question card] Start where?\nAnswer: Draft', keepAnswers: true })
+  const imReplyEvent = { type: 'user/message', data: { source: { ...reply.source, rpcId: 'im:telegram:opaque-card-1' }, content: [{ type: 'text', text: reply.text }] } }
+  assert.deepEqual(historyEntry(imReplyEvent, false), { answer: false, who: 'user', text: '[Answer to question card] Start where?\nAnswer: Draft', keepAnswers: true, via: 'Telegram' })
   assert.deepEqual(readReply(reply.text).questions[0].options, question.options)
 })
 

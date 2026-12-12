@@ -13,7 +13,6 @@ import {
 import { resolveViewInput } from './reply.js'
 
 export const IM_VIEW_TEXT_BUDGET = 6000
-const IM_OMISSION_RESERVE = 120
 
 const INTERACTIVE = ANSWER_TYPES
 const INPUTS = new Set(INPUT_TYPES)
@@ -38,52 +37,54 @@ const imLineValue = value => {
   if (Array.isArray(value)) return value.map(imLineValue).join(', ')
   if (isRecord(value)) {
     if (value.type === 'badge') return imLineValue(value.text)
-    const json = JSON.stringify(value)
-    return json === undefined ? '' : json
+    try {
+      const json = JSON.stringify(value)
+      return json === undefined ? '' : json
+    } catch {
+      return ''
+    }
   }
   return asText(value)
 }
 
 const imTableValue = value => imLineValue(value).replace(/\r?\n/g, ' / ').replaceAll('|', '\\|')
 
+const escapeLinkLabel = value => String(value ?? '').replaceAll('\\', '\\\\').replaceAll(']', '\\]')
+
 class ImTextWriter {
   constructor(budget) {
     this.budget = Math.max(0, Number.isFinite(budget) ? Math.floor(budget) : IM_VIEW_TEXT_BUDGET)
-    this.lines = []
+    this.entries = []
     this.used = 0
     this.rowsOmitted = 0
     this.itemsOmitted = 0
   }
 
-  limit() {
-    return Math.max(0, this.budget - IM_OMISSION_RESERVE)
-  }
-
   cost(line) {
-    return line.length + (this.lines.length === 0 ? 0 : 1)
+    return line.length + (this.entries.length === 0 ? 0 : 1)
   }
 
   mark() {
-    return { length: this.lines.length, used: this.used }
+    return { length: this.entries.length, used: this.used }
   }
 
   rollback(mark) {
-    this.lines.length = mark.length
+    this.entries.length = mark.length
     this.used = mark.used
   }
 
-  add(line) {
+  add(line, unit = 'item') {
     const cost = this.cost(line)
-    if (this.used + cost > this.limit()) return false
-    this.lines.push(line)
+    if (this.used + cost > this.budget) return false
+    this.entries.push({ line, unit })
     this.used += cost
     return true
   }
 
-  addBlock(lines) {
+  addBlock(lines, unit = 'item') {
     const mark = this.mark()
     for (const line of lines) {
-      if (!this.add(line)) {
+      if (!this.add(line, unit)) {
         this.rollback(mark)
         return false
       }
@@ -99,19 +100,36 @@ class ImTextWriter {
     if (count > 0) this.itemsOmitted += count
   }
 
+  omissionNote() {
+    const parts = []
+    if (this.rowsOmitted > 0) parts.push(`${this.rowsOmitted} ${this.rowsOmitted === 1 ? 'row' : 'rows'}`)
+    if (this.itemsOmitted > 0) parts.push(`${this.itemsOmitted} ${this.itemsOmitted === 1 ? 'item' : 'items'}`)
+    return `… omitted ${parts.join(' and ')} because the view is too long for IM`
+  }
+
+  popLast() {
+    const removed = this.entries.pop()
+    if (!removed) return undefined
+    this.used -= removed.line.length + (this.entries.length === 0 ? 0 : 1)
+    if (removed.unit === 'row') this.rowsOmitted += 1
+    else if (removed.unit === 'item') this.itemsOmitted += 1
+    return removed
+  }
+
   finish() {
     if (this.rowsOmitted > 0 || this.itemsOmitted > 0) {
-      const parts = []
-      if (this.rowsOmitted > 0) parts.push(`${this.rowsOmitted} ${this.rowsOmitted === 1 ? 'row' : 'rows'}`)
-      if (this.itemsOmitted > 0) parts.push(`${this.itemsOmitted} ${this.itemsOmitted === 1 ? 'item' : 'items'}`)
-      const note = `… omitted ${parts.join(' and ')} because the view is too long for IM`
+      let note = this.omissionNote()
+      while (this.entries.length > 0 && this.used + this.cost(note) > this.budget) {
+        this.popLast()
+        note = this.omissionNote()
+      }
       const cost = this.cost(note)
       if (this.used + cost <= this.budget) {
-        this.lines.push(note)
+        this.entries.push({ line: note, unit: 'note' })
         this.used += cost
       }
     }
-    return this.lines.join('\n')
+    return this.entries.map(entry => entry.line).join('\n')
   }
 }
 
@@ -131,7 +149,7 @@ function imDetailLines(writer, label, value) {
 function renderImMetric(node, writer, lookup) {
   const value = imLineValue(resolve(node.value, lookup, ''))
   const unit = imResolved(node, 'unit', lookup)
-  const lines = [`Metric: ${node.label} = ${value}${unit ? ` ${unit}` : ''}`]
+  const lines = [`Metric: ${node.label ?? ''} = ${value}${unit ? ` ${unit}` : ''}`]
   imDetail(lines, 'Caption', imResolved(node, 'caption', lookup))
   const delta = imResolved(node, 'delta', lookup)
   if (delta !== undefined) {
@@ -144,7 +162,7 @@ function renderImMetric(node, writer, lookup) {
 }
 
 function renderImTextLike(node, writer, lookup) {
-  const text = String(resolve(node.text, lookup, '') ?? '')
+  const text = asText(resolve(node.text, lookup, ''))
   const prefix = node.type === 'text' ? '' : node.type === 'callout' ? 'Note: ' : 'Badge: '
   const lines = text.split('\n').map((line, index) => `${index === 0 ? prefix : ''}${line}`)
   if (!writer.addBlock(lines)) writer.omitItems(1)
@@ -155,6 +173,7 @@ function renderImProgress(node, writer, lookup) {
   if (Array.isArray(node.segments)) {
     lines.push(`Progress:${node.label ? ` ${node.label}` : ''}`)
     for (const segment of node.segments) {
+      if (!isRecord(segment)) continue
       const label = segment.label === undefined ? '' : `${segment.label}: `
       lines.push(`  - ${label}${imLineValue(resolve(segment.value, lookup, ''))}`)
     }
@@ -171,19 +190,20 @@ function renderImProgress(node, writer, lookup) {
 
 function renderImTable(node, writer, lookup) {
   const rows = Array.isArray(node.rows) ? node.rows : []
-  const width = Math.max((node.columns ?? []).length, ...rows.map(row => Array.isArray(row) ? row.length : 0), 0)
+  const columns = Array.isArray(node.columns) ? node.columns : []
+  const width = Math.max(columns.length, ...rows.map(row => Array.isArray(row) ? row.length : 0), 0)
   if (width === 0) return
   const labels = Array.from({ length: width }, (_, index) => {
-    const column = node.columns?.[index]
+    const column = columns[index]
     return imTableValue(column?.label ?? column?.key ?? `Column ${index + 1}`)
   })
   const head = []
   head.push(`Table:${node.caption ? ` ${imLineValue(resolve(node.caption, lookup, node.caption))}` : ''}`)
   head.push(`| ${labels.join(' | ')} |`)
   head.push(`| ${labels.map(() => '---').join(' | ')} |`)
-  if (!writer.addBlock(head)) {
-    writer.omitItems(1)
-    writer.omitRows(rows.length)
+  if (!writer.addBlock(head, 'header')) {
+    if (rows.length > 0) writer.omitRows(rows.length)
+    else writer.omitItems(1)
     return
   }
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
@@ -193,7 +213,7 @@ function renderImTable(node, writer, lookup) {
       if (isRecord(cell) && cell.type === 'badge') return imTableValue(resolve(cell.text, lookup, ''))
       return imTableValue(cell)
     })
-    if (!writer.add(`| ${cells.join(' | ')} |`)) {
+    if (!writer.add(`| ${cells.join(' | ')} |`, 'row')) {
       writer.omitRows(rows.length - rowIndex)
       break
     }
@@ -203,10 +223,11 @@ function renderImTable(node, writer, lookup) {
 function renderImChart(node, writer, lookup) {
   const caption = node.caption ? ` — ${node.caption}` : ''
   const header = [`Chart: ${node.kind ?? 'bar'}${node.unit ? ` (${node.unit})` : ''}${caption}`]
-  if (!writer.addBlock(header)) {
-    writer.omitItems(1)
-    if (node.kind === 'scatter') writer.omitItems((node.data ?? []).length)
-    else writer.omitItems((node.categories ?? []).length)
+  const dataCount = node.kind === 'scatter'
+    ? (Array.isArray(node.data) ? node.data.length : 0)
+    : (Array.isArray(node.categories) ? node.categories.length : 0)
+  if (!writer.addBlock(header, 'header')) {
+    writer.omitItems(dataCount > 0 ? dataCount : 1)
     return
   }
   if (node.kind === 'scatter') {
@@ -241,25 +262,27 @@ function renderImChart(node, writer, lookup) {
     }
   }
   for (const annotation of Array.isArray(node.annotations) ? node.annotations : []) {
+    if (!isRecord(annotation)) continue
     const at = annotation.category !== undefined ? ` at ${imLineValue(annotation.category)}` : ''
     const value = annotation.value !== undefined ? ` = ${imLineValue(annotation.value)}` : ''
-    if (!writer.add(`  Annotation: ${annotation.label}${at}${value}`)) writer.omitItems(1)
+    if (!writer.add(`  Annotation: ${annotation.label ?? ''}${at}${value}`)) writer.omitItems(1)
   }
 }
 
 function renderImSteps(node, writer, lookup) {
-  if (!writer.add('Steps:')) {
-    writer.omitItems((node.items ?? []).length)
+  const items = Array.isArray(node.items) ? node.items : []
+  if (!writer.add('Steps:', 'header')) {
+    writer.omitItems(items.length > 0 ? items.length : 1)
     return
   }
-  const items = Array.isArray(node.items) ? node.items : []
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index]
+    if (!isRecord(item)) continue
     const status = imLineValue(resolve(item.status, lookup, item.status ?? 'pending'))
     const detail = resolve(item.detail, lookup, undefined)
     const time = resolve(item.time, lookup, undefined)
     const suffix = [detail === undefined ? '' : ` — ${imLineValue(detail)}`, time === undefined ? '' : ` (${imLineValue(time)})`].join('')
-    if (!writer.add(`  ${index + 1}. [${status}] ${item.label}${suffix}`)) {
+    if (!writer.add(`  ${index + 1}. [${status}] ${item.label ?? ''}${suffix}`)) {
       writer.omitItems(items.length - index)
       break
     }
@@ -267,15 +290,16 @@ function renderImSteps(node, writer, lookup) {
 }
 
 function renderImSources(node, writer) {
-  if (!writer.add('Sources:')) {
-    writer.omitItems((node.items ?? []).length)
+  const items = Array.isArray(node.items) ? node.items : []
+  if (!writer.add('Sources:', 'header')) {
+    writer.omitItems(items.length > 0 ? items.length : 1)
     return
   }
-  const items = Array.isArray(node.items) ? node.items : []
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index]
+    if (!isRecord(item)) continue
     const marker = node.numbered === false ? '-' : `${index + 1}.`
-    if (!writer.add(`  ${marker} [${item.label}](${item.url})`)) {
+    if (!writer.add(`  ${marker} [${escapeLinkLabel(item.label)}](${item.url ?? ''})`)) {
       writer.omitItems(items.length - index)
       break
     }
@@ -283,14 +307,14 @@ function renderImSources(node, writer) {
 }
 
 function renderImImage(node, writer, lookup) {
-  const alt = String(node.alt ?? '').replaceAll('\\', '\\\\').replaceAll(']', '\\]')
-  const lines = [`![${alt}](${node.src})`]
+  const alt = escapeLinkLabel(node.alt)
+  const lines = [`![${alt}](${node.src ?? ''})`]
   imDetail(lines, 'Caption', imResolved(node, 'caption', lookup))
   if (!writer.addBlock(lines)) writer.omitItems(1)
 }
 
 function renderImInput(node, writer) {
-  const label = node.label || node.id
+  const label = node.label || node.id || ''
   const lines = []
   if (node.type === 'slider' || node.type === 'number') {
     const details = []
@@ -299,7 +323,7 @@ function renderImInput(node, writer) {
     lines.push(`${node.type === 'slider' ? 'Slider' : 'Number'}: ${label} = ${imLineValue(node.value)}${details.length > 0 ? ` (${details.join(', ')})` : ''}`)
   } else if (node.type === 'choice') {
     const selected = choiceText(node, inputDefault(node))
-    const options = (node.options ?? []).map(option => option.label).join(' / ')
+    const options = (Array.isArray(node.options) ? node.options : []).filter(isRecord).map(option => option.label).join(' / ')
     lines.push(`Choice: ${label} = ${selected}; options: ${options}${node.allowCustom === true ? '; custom allowed' : ''}`)
   } else if (node.type === 'toggle') {
     lines.push(`Toggle: ${label} = ${node.value === true ? 'on' : 'off'}`)
@@ -309,26 +333,36 @@ function renderImInput(node, writer) {
     lines.push(`Input: ${label}${value}${details.length > 0 ? ` (${details.join('; ')})` : ''}`)
   } else if (node.type === 'math') {
     lines.push(`Math: ${label}`)
-    for (const point of node.mathPoints ?? []) lines.push(`  - ${point.label || point.id}: (${imLineValue(point.x)}, ${imLineValue(point.y)})`)
-    for (const curve of node.curves ?? []) {
+    for (const point of Array.isArray(node.mathPoints) ? node.mathPoints : []) {
+      if (!isRecord(point)) continue
+      lines.push(`  - ${point.label || point.id}: (${imLineValue(point.x)}, ${imLineValue(point.y)})`)
+    }
+    for (const curve of Array.isArray(node.curves) ? node.curves : []) {
+      if (!isRecord(curve)) continue
       const expression = curve.expression ?? (curve.parametric === undefined ? '' : `x=${curve.parametric.x}, y=${curve.parametric.y}`)
       lines.push(`  Curve${curve.label ? ` ${curve.label}` : ''}: ${expression}`)
     }
   } else if (node.type === 'flow') {
     lines.push(`Flow:${node.caption ? ` ${node.caption}` : ''}`)
-    for (const item of node.nodes ?? []) lines.push(`  Node ${item.label}${item.detail ? `: ${item.detail}` : ''}`)
-    for (const edge of node.edges ?? []) {
-      const source = (node.nodes ?? []).find(item => item.id === edge.source)?.label ?? edge.source
-      const target = (node.nodes ?? []).find(item => item.id === edge.target)?.label ?? edge.target
+    const nodes = (Array.isArray(node.nodes) ? node.nodes : []).filter(isRecord)
+    for (const item of nodes) lines.push(`  Node ${item.label}${item.detail ? `: ${item.detail}` : ''}`)
+    for (const edge of Array.isArray(node.edges) ? node.edges : []) {
+      if (!isRecord(edge)) continue
+      const source = nodes.find(item => item.id === edge.source)?.label ?? edge.source
+      const target = nodes.find(item => item.id === edge.target)?.label ?? edge.target
       lines.push(`  Edge ${source} → ${target}${edge.label ? `: ${edge.label}` : ''}`)
     }
   } else if (node.type === 'map') {
     lines.push(`Map:${node.caption ? ` ${node.caption}` : ''}`)
-    for (const location of node.locations ?? []) {
+    for (const location of Array.isArray(node.locations) ? node.locations : []) {
+      if (!isRecord(location)) continue
       const coordinates = Array.isArray(location.coordinates) ? ` (${imLineValue(location.coordinates[0])}, ${imLineValue(location.coordinates[1])})` : ''
       lines.push(`  Location ${location.label}${coordinates}${location.detail ? `: ${location.detail}` : ''}`)
     }
-    for (const route of node.routes ?? []) lines.push(`  Route${route.label ? ` ${route.label}` : ''}: ${(route.coordinates ?? []).length} points`)
+    for (const route of Array.isArray(node.routes) ? node.routes : []) {
+      if (!isRecord(route)) continue
+      lines.push(`  Route${route.label ? ` ${route.label}` : ''}: ${(Array.isArray(route.coordinates) ? route.coordinates : []).length} points`)
+    }
   }
   if (!writer.addBlock(lines)) writer.omitItems(1)
 }
@@ -336,13 +370,14 @@ function renderImInput(node, writer) {
 function renderImAnswer(node, writer) {
   const lines = []
   if (node.type === 'options') {
-    const options = (node.options ?? []).map(option => option.label).join(' / ')
+    const options = (Array.isArray(node.options) ? node.options : []).filter(isRecord).map(option => option.label).join(' / ')
     lines.push(`Options: ${options}${node.multi === true ? ' (choose one or more)' : ''}${node.allowCustom === true ? ' (custom allowed)' : ''}`)
   } else if (node.type === 'confirm') {
     lines.push(`Confirm: ${node.confirmLabel ?? 'Confirm'} / ${node.cancelLabel ?? 'Cancel'}`)
   } else if (node.type === 'form') {
     lines.push('Form:')
-    for (const field of node.fields ?? []) {
+    for (const field of Array.isArray(node.fields) ? node.fields : []) {
+      if (!isRecord(field)) continue
       const details = [field.value !== undefined && field.value !== '' ? `default: ${field.value}` : '', field.placeholder ? `placeholder: ${field.placeholder}` : '', field.multiline === true ? 'multiline' : '', field.readOnly === true ? 'read-only' : ''].filter(Boolean)
       lines.push(`  - ${field.label || field.id}${details.length > 0 ? ` (${details.join('; ')})` : ''}`)
     }
@@ -353,18 +388,20 @@ function renderImAnswer(node, writer) {
   if (!writer.addBlock(lines)) writer.omitItems(1)
 }
 
-function renderImNode(node, writer, lookup) {
+function renderImNode(node, writer, lookup, { skipLabel = false } = {}) {
   if (!isRecord(node)) return
   if (node.type === 'stack' || node.type === 'row') {
-    if (typeof node.label === 'string' && node.label.trim() !== '' && !writer.add(node.label)) writer.omitItems(1)
+    if (!skipLabel && typeof node.label === 'string' && node.label.trim() !== '' && !writer.add(node.label)) writer.omitItems(1)
     for (const child of Array.isArray(node.children) ? node.children : []) renderImNode(child, writer, lookup)
     return
   }
   if (node.type === 'tabs') {
+    if (!skipLabel && typeof node.label === 'string' && node.label.trim() !== '' && !writer.add(node.label)) writer.omitItems(1)
     for (const child of Array.isArray(node.children) ? node.children : []) {
-      const label = typeof child?.label === 'string' && child.label.trim() !== '' ? `Tab: ${child.label}` : 'Tab'
+      if (!isRecord(child)) continue
+      const label = typeof child.label === 'string' && child.label.trim() !== '' ? `Tab: ${child.label}` : 'Tab'
       if (!writer.add(label)) writer.omitItems(1)
-      renderImNode(child, writer, lookup)
+      renderImNode(child, writer, lookup, { skipLabel: true })
     }
     return
   }
@@ -377,7 +414,7 @@ function renderImNode(node, writer, lookup) {
   if (node.type === 'sources') return renderImSources(node, writer)
   if (node.type === 'image') return renderImImage(node, writer, lookup)
   if (node.type === 'html') {
-    if (!writer.add(`HTML: ${node.summary}`)) writer.omitItems(1)
+    if (!writer.add(`HTML: ${node.summary ?? ''}`)) writer.omitItems(1)
     return
   }
   if (INPUTS.has(node.type)) return renderImInput(node, writer)
@@ -405,8 +442,10 @@ export function viewCardImText(args, { budget = IM_VIEW_TEXT_BUDGET } = {}) {
   const shown = resolved.shown
   if (!shown.interactive && card?.await_reply === true) return ''
   if (shown.interactive && card?.await_reply === false) return ''
+  const totalBudget = Math.max(0, Number.isFinite(budget) ? Math.floor(budget) : IM_VIEW_TEXT_BUDGET)
   const head = shown.title === '' ? '[View card]' : `[View card] ${shown.title}`
-  const bodyBudget = Math.max(0, budget - head.length - 1)
+  if (head.length >= totalBudget) return head.slice(0, totalBudget)
+  const bodyBudget = Math.max(0, totalBudget - head.length - 1)
   const summary = viewImText(shown.view, { budget: bodyBudget })
   return summary === '' ? head : `${head}\n${summary}`
 }
