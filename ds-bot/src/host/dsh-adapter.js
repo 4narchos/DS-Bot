@@ -2620,7 +2620,7 @@ export function install(rt) {
         const preSenderName = rt.botOf?.(latest.botId)?.name ?? 'The other Bot'
         const preRawText = typeof status.assistantText === 'string' ? status.assistantText : ''
         const candidateFullText = !preOpenReqWaits && !preRevisionChanged
-          ? (rt.answerText?.(workId, preRawText, preSenderName) ?? preRawText)
+          ? (rt.answerText?.(workId, preRawText, preSenderName, { consume: false }) ?? preRawText)
           : ''
         if (candidateFullText.length > MESSAGE_INLINE_MAX) {
           preAttachText = candidateFullText
@@ -2690,7 +2690,7 @@ export function install(rt) {
               if (willSettleDone) {
                 const senderName = rt.botOf?.(current.botId)?.name ?? 'The other Bot'
                 const rawAssistantText = typeof effectiveStatus.assistantText === 'string' ? effectiveStatus.assistantText : ''
-                const fullText = rt.answerText?.(workId, rawAssistantText, senderName) ?? rawAssistantText
+                const fullText = rt.answerText?.(workId, rawAssistantText, senderName, { consume: false }) ?? rawAssistantText
                 const parentWork = current.parentWorkId ? latestDb.getWork(current.parentWorkId) : undefined
                 const needsResultFile = parentWork !== undefined && parentWork.kind !== 'foreground'
                 reconcileOrigLength = fullText.length > TEXT_KEPT ? fullText.length : undefined
@@ -2722,8 +2722,11 @@ export function install(rt) {
             ...(reconcileResolveResultRef !== undefined ? { resolveResultRef: reconcileResolveResultRef } : {}),
             ...(reconcileResultMeta !== undefined ? { resultMeta: reconcileResultMeta } : {}),
           })
-          if (result?.settled && reconcileOrigLength !== undefined) {
-            try { latestDb.updateApiMeta?.(workId, { resultLength: reconcileOrigLength }) } catch {}
+          if (result?.settled) {
+            if (typeof rt.clearHeldWork === 'function') rt.clearHeldWork(workId)
+            if (reconcileOrigLength !== undefined) {
+              try { latestDb.updateApiMeta?.(workId, { resultLength: reconcileOrigLength }) } catch {}
+            }
           }
           if ((status?.consumed === true || status?.status === 'completed')
             && result?.action !== 'stale_snapshot'

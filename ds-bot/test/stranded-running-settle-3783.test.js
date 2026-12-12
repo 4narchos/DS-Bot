@@ -276,6 +276,23 @@ describe('#3783 stranded running work settlement via D2 reconciliation', () => {
     assert.match(reply.payload.renderedText, new RegExp(`\\[Work #${work.workRef} completed by Builder`))
     assert.match(reply.payload.renderedText, /Builder finished without a reply\./)
     assert.match(textOf(mainAgent.followups[0].msg.content), /Builder finished without a reply\./)
+
+    // With rt.attachLong enabled and a held reply staged via holdWork, attachment precheck
+    // must NOT consume the held answer before settlement.
+    env.rt.attachLong = async () => { throw new Error('attachLong must not run for short held replies') }
+    const { work: wHeld } = await delegateAndDispatch(env, {
+      workId: 'w-3783-held-answer',
+      workRef: 'W11B',
+      text: 'Run checks and report via upstream refusal',
+    })
+    env.rt.holdWork(wHeld.workId, 'All 12 checks passed')
+    const heldRes = await env.rt.recoverStrandedRunningWorkAsync(wHeld.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(heldRes.settled, true)
+    assert.equal(env.rt.hasHeldWork(wHeld.workId), false, 'held answer is cleared once settlement succeeds')
+    const heldReply = env.rt.coordDb.listInbox(fgMain.workId, { unreadOnly: false }).find(m => m.payload?.replyTo === wHeld.workId)
+    assert.ok(heldReply)
+    assert.match(heldReply.payload.renderedText, /All 12 checks passed/)
+    assert.doesNotMatch(heldReply.payload.renderedText, /finished without a reply/)
   })
 
   it('recovers and settles via DSH 0.2.2-rc.5 event-log fallback (snapshotEvents) when native D2 is absent', async () => {
