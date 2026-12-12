@@ -1288,7 +1288,7 @@ export function install(rt) {
   const isWorkDispatching = workId => (dispatchingWorkCounts.get(workId) ?? 0) > 0
   /** @type {Map<string, Promise<void>>} workId -> in-flight async D2 pre-commit ownership check */
   const pendingTurnVerifications = new Map()
-  /** @type {Map<string, Promise<object>>} workId -> in-flight async D2 stranded-running check */
+  /** @type {Map<string, { promise: Promise<object>, requestKick: () => void }>} workId -> in-flight async D2 stranded-running check */
   const pendingStrandedVerifications = new Map()
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
@@ -2314,6 +2314,89 @@ export function install(rt) {
     retryTimer.unref?.()
   }
 
+  const ownSessionCard = (map, sessionId) => (
+    map && typeof map === 'object' && Object.prototype.hasOwnProperty.call(map, sessionId)
+      ? map[sessionId]
+      : undefined
+  )
+
+  const hasUnownedOrOwnSessionCard = (coordDb, work, sessionIds) => {
+    const questions = rt.state?.questions
+    const views = rt.state?.views
+    if (!questions && !views) return false
+    let openQuestionWaits
+    for (const sid of sessionIds) {
+      if (typeof sid !== 'string' || sid === '') continue
+      const q = ownSessionCard(questions, sid)
+      const v = ownSessionCard(views, sid)
+      if (q === undefined && v === undefined) continue
+      const targets = [
+        ...(q !== undefined ? [typeof q?.id === 'string' && q.id !== '' ? `question:${q.id}` : 'question'] : []),
+        ...(v !== undefined ? [typeof v?.id === 'string' && v.id !== '' ? `view:${v.id}` : 'view'] : []),
+      ]
+      if (openQuestionWaits === undefined) {
+        openQuestionWaits = typeof coordDb?.listWaits === 'function'
+          ? coordDb.listWaits({ status: 'open', kind: 'user_question', limit: 200 })
+          : []
+      }
+      for (const targetId of targets) {
+        const ownerWait = openQuestionWaits.find(w => w.targetId === targetId)
+        if (ownerWait === undefined || ownerWait.workId === work?.workId) return true
+      }
+    }
+    return false
+  }
+
+  const hasPendingOtherContinuation = (work, activeDeliveryKey = work?.activeDeliveryKey) => {
+    const pending = pendingContinuationsOf(work)
+    if (pending.length === 0) return false
+    const activeKey = typeof activeDeliveryKey === 'string' && activeDeliveryKey !== ''
+      ? activeDeliveryKey
+      : undefined
+    return pending.some(item => item?.source?.coordDiscardContinuation !== true && (activeKey === undefined || item.idempotencyKey !== activeKey))
+  }
+
+  const isGroupRelayStrandedWork = work => (
+    work?.kind === 'room_work' && (work.originKind === 'group' || work.originKind === 'group_report')
+  )
+
+  const isExcludedStrandedWork = work => (
+    (work?.apiRunId !== undefined && work.apiRunId !== null) || (work?.originKind ?? '') === 'request_dedup'
+  )
+
+  const buildTerminalResultMeta = (coordDb, targetWork, outcome, bodyText, failure, long) => {
+    const senderName = rt.botOf?.(targetWork.botId)?.name ?? 'The other Bot'
+    const displayBody = long?.text ?? bodyText
+    const parentWork = targetWork.parentWorkId ? coordDb.getWork(targetWork.parentWorkId) : undefined
+    const grandAsker = parentWork && parentWork.kind !== 'foreground'
+      ? rt.botOf?.(coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)?.name
+      : undefined
+    const renderedText = terminalWorkResultText({
+      outcome,
+      workRef: targetWork.workRef,
+      senderName,
+      grandAsker,
+      body: displayBody,
+      failure,
+      includeBody: outcome === 'done',
+    })
+    return {
+      role: 'reply',
+      replyTo: targetWork.workId,
+      ...(targetWork.workRef ? { workRef: targetWork.workRef } : {}),
+      senderName,
+      renderedText,
+      ...(long?.files?.length ? { files: long.files } : {}),
+      ...(long?.length !== undefined ? { length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) } : {}),
+      source: {
+        replyTo: targetWork.workId,
+        ...(targetWork.workRef ? { workRef: targetWork.workRef } : {}),
+        senderName,
+        ...(long?.length !== undefined ? { length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) } : {}),
+      },
+    }
+  }
+
   const collectExternalWaitSessions = (coordDb) => {
     const busy = collectBusySessions()
     try {
@@ -2324,6 +2407,9 @@ export function install(rt) {
         if ((rt.runningJobs?.(sid)?.length ?? 0) > 0
           || rt.hasSubagents?.(sid) === true
           || rt.waitsForApproval?.(sid) === true
+          || rt.hasPendingApproval?.(sid) === true
+          || hasUnownedOrOwnSessionCard(coordDb, work, [sid])
+          || pendingContinuationsOf(work).some(item => item?.source?.coordDiscardContinuation !== true)
           || isSessionTurnLive(sid)
           || liveInboxHasPendingMessages(sid)) {
           busy.add(sid)
@@ -2340,7 +2426,8 @@ export function install(rt) {
         || liveInboxHasPendingMessages(s)
         || (rt.runningJobs?.(s)?.length ?? 0) > 0
         || rt.hasSubagents?.(s) === true
-        || rt.waitsForApproval?.(s) === true) {
+        || rt.waitsForApproval?.(s) === true
+        || rt.hasPendingApproval?.(s) === true) {
         return true
       }
     }
@@ -2404,23 +2491,30 @@ export function install(rt) {
     }
     const work = coordDb.getWork(workId)
     if (!work || work.status !== 'running') return { requeued: false, reason: 'not_running' }
+    if (isGroupRelayStrandedWork(work)) return { requeued: false, reason: 'relay_managed', work }
+    if (isExcludedStrandedWork(work)) return { requeued: false, reason: 'excluded_work', work }
     const claimSid = activeWorkClaims.get(workId)
     const candidateSids = candidateSessionsForWork(work, claimSid)
-    if (anyCandidateSessionActive(candidateSids)) {
+    if (anyCandidateSessionActive(candidateSids) || hasUnownedOrOwnSessionCard(coordDb, work, candidateSids)) {
       return { requeued: false, reason: 'session_active' }
     }
     const activeClaim = claimSid !== undefined ? activeClaims.get(claimSid) : undefined
     const hasLiveClaimRecord = activeClaim !== undefined && activeClaim.workId === workId
     const hasLiveAgentEvidence = [...candidateSids].some(sid => ctx.get?.('agents')?.get?.(sid) !== undefined)
-    if (!hasLiveAgentEvidence && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
+    const hasActiveKey = typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== ''
+    if (!hasLiveAgentEvidence && hasActiveKey) {
       return { requeued: false, reason: 'delivery_unverified' }
     }
     // If an in-memory claim still points at this work (e.g. a mock agent before its turn
-    // flipped status), only requeue synchronously when strictly newer unread waking input
-    // arrived after the claimed inbox watermark (such as an `answer_work` reply after `ask_back`).
+    // flipped status) — OR the work carries a durable delivery key that can be verified via
+    // D2 / event-log fallback — only requeue synchronously when strictly newer unread waking
+    // input arrived after the claimed inbox watermark (such as an `answer_work` reply after
+    // `ask_back`). Otherwise let the async D2 verifier distinguish an unstarted delivery from
+    // an already-completed/failed turn so finished work is settled instead of replayed (#3783).
+    const canVerifyDelivery = hasActiveKey && [...candidateSids].some(sid => hasDeliveryStatusBackend(sid))
     let res
     try {
-      res = coordDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: hasLiveClaimRecord })
+      res = coordDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: hasLiveClaimRecord || canVerifyDelivery })
     } catch (error) {
       if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
       throw error
@@ -2431,16 +2525,21 @@ export function install(rt) {
     return res
   }
 
-  // Async companion to `recoverStrandedRunningWork`: when an in-memory claim lingers on
-  // a delivery whose unread input was ALREADY inside the claimed batch (e.g. DSH aborted
-  // before consuming the `answer` message), verifies via `queryDeliveryStatus` (native D2
-  // or DSH 0.2.2-rc.5 event-log fallback) before releasing the dead claim and requeuing
-  // so live/unverified mock deliveries are never stolen.
+  // Async companion to `recoverStrandedRunningWork`: verifies a stranded `running` work's
+  // active delivery via `queryDeliveryStatus` (native D2 or DSH 0.2.2-rc.5 event-log fallback).
+  // Unconsumed/dead deliveries requeue unread waking input; deliveries that already finished
+  // after consuming their batch (`completed` / `failed` / `aborted`) reconcile through
+  // `reconcileDeliveryStatus({ autoSettle: true })` so missed live `turn/end` events settle
+  // cleanly, release claims, emit `workSettled`, and wake parent Bots (#2947, #3783).
   const recoverStrandedRunningWorkAsync = async (workId, { reason = 'stranded_running_requeue', kick = false } = {}) => {
     const syncRes = recoverStrandedRunningWork(workId, { reason })
     if (syncRes?.requeued === true || (syncRes?.reason !== 'no_unread_waking' && syncRes?.reason !== 'delivery_unverified')) return syncRes
     const existing = pendingStrandedVerifications.get(workId)
-    if (existing !== undefined) return existing
+    if (existing !== undefined) {
+      if (kick) existing.requestKick()
+      return existing.promise
+    }
+    const dispatchLease = rt.teamWriteLease?.()
     let coordDb
     try {
       coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
@@ -2448,15 +2547,22 @@ export function install(rt) {
       if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
       throw error
     }
-    if (isStopped(coordDb)) return { requeued: false, reason: 'stopped' }
+    if (!hasDispatchLease(coordDb, dispatchLease)) return { requeued: false, reason: 'stopped' }
     const snapshot = coordDb.getWork(workId)
     if (!snapshot || snapshot.status !== 'running' || typeof snapshot.activeDeliveryKey !== 'string' || snapshot.activeDeliveryKey === '') {
       return syncRes
     }
+    if (isGroupRelayStrandedWork(snapshot)) return { requeued: false, reason: 'relay_managed', work: snapshot }
+    if (isExcludedStrandedWork(snapshot)) return { requeued: false, reason: 'excluded_work', work: snapshot }
     const snapClaimSid = activeWorkClaims.get(workId)
     const querySid = snapClaimSid ?? snapshot.sessionId ?? rt.resolveLogicalSession?.(snapshot.logicalAddress)
     if (typeof querySid !== 'string' || querySid === '' || !hasDeliveryStatusBackend(querySid)) return syncRes
 
+    let shouldKick = kick
+    const entry = {
+      promise: undefined,
+      requestKick: () => { shouldKick = true },
+    }
     const checkPromise = (async () => {
       let status
       try {
@@ -2472,7 +2578,7 @@ export function install(rt) {
         if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
         throw error
       }
-      if (isStopped(latestDb) || typeof latestDb.requeueStrandedRunningWork !== 'function') {
+      if (!hasDispatchLease(latestDb, dispatchLease) || typeof latestDb.requeueStrandedRunningWork !== 'function') {
         return { requeued: false, reason: 'stopped' }
       }
       if (isWorkDispatching(workId) || adoptionRecoveryProtects(workId, latestDb) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
@@ -2484,17 +2590,16 @@ export function install(rt) {
         || latest.activeDeliveryKey !== snapshot.activeDeliveryKey) {
         return { requeued: false, reason: 'claim_changed' }
       }
+      if (isGroupRelayStrandedWork(latest)) return { requeued: false, reason: 'relay_managed', work: latest }
+      if (isExcludedStrandedWork(latest)) return { requeued: false, reason: 'excluded_work', work: latest }
       const currentClaimSid = activeWorkClaims.get(workId)
       const currentSids = candidateSessionsForWork(latest, currentClaimSid)
       currentSids.add(querySid)
-      if (anyCandidateSessionActive(currentSids)) {
+      if (anyCandidateSessionActive(currentSids) || hasUnownedOrOwnSessionCard(latestDb, latest, currentSids)) {
         return { requeued: false, reason: 'session_active' }
       }
       const deadAndUnconsumed = (status?.status === 'not_found' && status?.truncated !== true)
         || ((status?.status === 'aborted' || status?.status === 'failed') && status?.consumed === false)
-      // A turn that ended after taking its batch only missed its settlement: input that
-      // arrived after the claimed batch (an answer, a child result) still has to wake the
-      // work. Only that newer input is requeued, so the batch the turn took is not replayed.
       const endedAfterConsuming = !deadAndUnconsumed
         && (status?.status === 'completed' || status?.status === 'aborted' || status?.status === 'failed')
       if (!deadAndUnconsumed && !endedAfterConsuming) {
@@ -2504,24 +2609,167 @@ export function install(rt) {
         return { requeued: false, reason: reasonTag }
       }
 
-      let rec
+      if (deadAndUnconsumed) {
+        let rec
+        try {
+          rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
+        } catch (error) {
+          if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+          throw error
+        }
+        if (rec?.requeued === true) {
+          releaseAllWorkClaims(workId, currentSids)
+          if (shouldKick) void kickScheduler({ workId })
+          return rec
+        }
+        if (status?.status !== 'failed' || rec?.reason !== 'no_unread_waking') {
+          return rec
+        }
+      }
+
+      if (typeof latestDb.reconcileDeliveryStatus !== 'function') {
+        let rec
+        try {
+          rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: endedAfterConsuming })
+        } catch (error) {
+          if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+          throw error
+        }
+        if (rec?.requeued === true) {
+          releaseAllWorkClaims(workId, currentSids)
+          if (shouldKick) void kickScheduler({ workId })
+        }
+        return rec
+      }
+
+      let reconciled
       try {
-        rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: endedAfterConsuming })
+        reconciled = latestDb.transaction(() => {
+          const current = latestDb.getWork(workId)
+          if (!current || current.status !== 'running'
+            || current.claimToken !== snapshot.claimToken
+            || current.activeDeliveryKey !== snapshot.activeDeliveryKey) {
+            return { action: 'stale_snapshot', work: current ?? latest }
+          }
+          if (isGroupRelayStrandedWork(current)) return { action: 'excluded', reason: 'relay_managed', work: current }
+          if (isExcludedStrandedWork(current)) return { action: 'excluded', reason: 'excluded_work', work: current }
+
+          const effectiveStatus = (status.status === 'completed' && hasPendingOtherContinuation(current))
+            ? { ...status, yielded: true }
+            : status
+          let reconcileDelivery = effectiveStatus
+          let reconcileResultMeta
+          if (current.kind !== 'foreground' && (effectiveStatus.status === 'completed' || effectiveStatus.status === 'failed')) {
+            if (effectiveStatus.status === 'completed') {
+              const openReqWaits = latestDb.listWaits({ workId, status: 'open' }).some(w => w.required)
+              const revisionChanged = current.claimedRevision != null && current.revision !== current.claimedRevision
+              const deliveryKey = effectiveStatus.idempotencyKey ?? current.activeDeliveryKey
+              const unreadInbox = latestDb.listInbox(workId, { unreadOnly: true, includeNotes: false, limit: 500 })
+              const hasKeyedRows = typeof deliveryKey === 'string' && deliveryKey !== ''
+                && unreadInbox.some(row => row.dshIdempotencyKey === deliveryKey)
+              const activeDelivery = current.meta?.activeDelivery && typeof current.meta.activeDelivery === 'object'
+                ? current.meta.activeDelivery
+                : undefined
+              const consumesBatch = hasKeyedRows
+                || (activeDelivery?.idempotencyKey === deliveryKey
+                  ? activeDelivery.consumesInbox === true
+                  : (typeof deliveryKey === 'string' && deliveryKey.startsWith('coord:') && !deliveryKey.startsWith('coord-direct:')))
+              const batchBound = Math.max(current.lastConsumedSeq ?? 0, current.lastDeliveredSeq ?? 0)
+              const hasUnreadOutsideBatch = unreadInbox.some(row => (
+                hasKeyedRows
+                  ? row.dshIdempotencyKey !== deliveryKey
+                  : (!consumesBatch || row.seq > batchBound)
+              ))
+              const willSettleDone = effectiveStatus.yielded !== true && !openReqWaits && !revisionChanged && !hasUnreadOutsideBatch
+              if (willSettleDone) {
+                const senderName = rt.botOf?.(current.botId)?.name ?? 'The other Bot'
+                const rawAssistantText = typeof effectiveStatus.assistantText === 'string' ? effectiveStatus.assistantText : ''
+                const fullText = rt.answerText?.(workId, rawAssistantText, senderName) ?? rawAssistantText
+                const summaryText = fullText !== '' ? headOf(fullText, TEXT_KEPT) : undefined
+                reconcileDelivery = summaryText !== undefined
+                  ? { ...effectiveStatus, assistantText: summaryText }
+                  : effectiveStatus
+                reconcileResultMeta = buildTerminalResultMeta(latestDb, current, 'done', fullText)
+              }
+            } else {
+              const failure = effectiveStatus.error ?? { code: 'turn/failed', message: 'Turn failed before host acknowledgement' }
+              reconcileResultMeta = buildTerminalResultMeta(latestDb, current, 'failed', effectiveStatus.assistantText ?? '', failure)
+            }
+          }
+
+          const result = latestDb.reconcileDeliveryStatus({
+            workId,
+            deliveryStatus: reconcileDelivery,
+            autoSettle: true,
+            expectedClaimToken: snapshot.claimToken,
+            expectedDeliveryKey: snapshot.activeDeliveryKey,
+            ...(reconcileResultMeta !== undefined ? { resultMeta: reconcileResultMeta } : {}),
+          })
+          if ((status?.consumed === true || status?.status === 'completed')
+            && result?.action !== 'stale_snapshot'
+            && result?.action !== 'already_terminal'
+            && result?.action !== 'keep_paused'
+            && result?.settled !== true
+            && pendingContinuationsOf(result?.work ?? current).some(item => item.idempotencyKey === snapshot.activeDeliveryKey)) {
+            dropPendingContinuation(latestDb, workId, snapshot.activeDeliveryKey)
+            return { ...result, work: latestDb.getWork(workId) ?? result.work }
+          }
+          return result
+        })
       } catch (error) {
-        if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+        if (isStopped(latestDb) || isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
         throw error
       }
-      if (rec?.requeued === true) {
-        releaseAllWorkClaims(workId, currentSids)
-        if (kick) void kickScheduler({ workId })
+
+      if (!reconciled || reconciled.action === 'stale_snapshot') {
+        return { requeued: false, reason: 'claim_changed', work: reconciled?.work }
       }
-      return rec
+      if (reconciled.action === 'excluded') {
+        return { requeued: false, reason: reconciled.reason, work: reconciled.work }
+      }
+      if (reconciled.action === 'already_terminal' || reconciled.action === 'keep_paused') {
+        releaseAllWorkClaims(workId, currentSids)
+        return { requeued: false, reason: 'not_running', action: reconciled.action, work: reconciled.work }
+      }
+
+      if (status?.consumed === true || status?.status === 'completed') {
+        markWorkDeliveredPairs(latest, latest.lastDeliveredSeq ?? latest.claimedInboxSeq ?? 0, querySid)
+      }
+      releaseAllWorkClaims(workId, currentSids)
+
+      if (reconciled.action === 'requeue') {
+        if (shouldKick) void kickScheduler({ workId })
+        return { requeued: true, action: 'requeue', work: reconciled.work }
+      }
+      if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
+        const outcome = reconciled.action === 'settled' ? 'done' : reconciled.action
+        if (reconciled.settled) {
+          emitWorkSettled({ outcome, ...reconciled })
+          if (shouldKick) void kickScheduler()
+          return { requeued: false, ...reconciled, settled: true, outcome, action: reconciled.action }
+        }
+        const requeued = reconciled.work?.status === 'queued'
+        if (shouldKick && requeued) void kickScheduler({ workId })
+        return { requeued, ...reconciled, settled: false, action: reconciled.action }
+      }
+      if (reconciled.action === 'yielded') {
+        if (hasPendingOtherContinuation(reconciled.work ?? latest, snapshot.activeDeliveryKey)) {
+          void scanPendingDirectContinuations()
+        }
+        return { requeued: false, yielded: true, action: 'yielded', work: reconciled.work }
+      }
+      if (reconciled.action === 'needs_verification') {
+        if (shouldKick) void kickScheduler()
+        return { requeued: false, paused: true, action: 'needs_verification', work: reconciled.work }
+      }
+      return { requeued: false, action: reconciled.action, work: reconciled.work }
     })().finally(() => {
-      if (pendingStrandedVerifications.get(workId) === checkPromise) {
+      if (pendingStrandedVerifications.get(workId) === entry) {
         pendingStrandedVerifications.delete(workId)
       }
     })
-    pendingStrandedVerifications.set(workId, checkPromise)
+    entry.promise = checkPromise
+    pendingStrandedVerifications.set(workId, entry)
     return checkPromise
   }
 
@@ -2575,6 +2823,11 @@ export function install(rt) {
         return { swept: recoveredRunning, kicked: false }
       }
     }
+    for (const item of healed.results ?? []) {
+      if (item?.action === 'settled_stranded_child' && item.settled === true) {
+        emitWorkSettled({ outcome: item.outcome ?? 'stopped', ...item })
+      }
+    }
     if (recoveredRunning > 0) healed = { ...healed, swept: (healed.swept ?? 0) + recoveredRunning }
     let hasReady = false
     try {
@@ -2613,6 +2866,7 @@ export function install(rt) {
             && (res?.busyCount ?? 0) === 0
             && res?.hasReady !== true
             && activeWorkClaims.size === 0
+            && pendingStrandedVerifications.size === 0
             && heldAdoptions.size === 0
             && adoptionRecoveryClaims.size === 0
           if (quiet) {
@@ -3515,38 +3769,9 @@ export function install(rt) {
         || infoMatchesClaim(event.info, active)
       if (event.type === 'turn/ended' || event.type === 'turn/yielded') resetTransientRetryCount(coordDb, active.workId)
 
-      const buildResultMeta = (outcome, bodyText, failure, long, targetWork = work) => {
-        const senderName = rt.botOf?.(targetWork.botId)?.name ?? 'The other Bot'
-        const displayBody = long?.text ?? bodyText
-        const parentWork = targetWork.parentWorkId ? coordDb.getWork(targetWork.parentWorkId) : undefined
-        const grandAsker = parentWork && parentWork.kind !== 'foreground'
-          ? rt.botOf?.(coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)?.name
-          : undefined
-        const renderedText = terminalWorkResultText({
-          outcome,
-          workRef: targetWork.workRef,
-          senderName,
-          grandAsker,
-          body: displayBody,
-          failure,
-          includeBody: outcome === 'done',
-        })
-        return {
-          role: 'reply',
-          replyTo: targetWork.workId,
-          ...(targetWork.workRef ? { workRef: targetWork.workRef } : {}),
-          senderName,
-          renderedText,
-          ...(long?.files?.length ? { files: long.files } : {}),
-          ...(long?.length !== undefined ? { length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) } : {}),
-          source: {
-            replyTo: targetWork.workId,
-            ...(targetWork.workRef ? { workRef: targetWork.workRef } : {}),
-            senderName,
-            ...(long?.length !== undefined ? { length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) } : {}),
-          },
-        }
-      }
+      const buildResultMeta = (outcome, bodyText, failure, long, targetWork = work) => (
+        buildTerminalResultMeta(coordDb, targetWork, outcome, bodyText, failure, long)
+      )
 
       let blockedBotId
       const wokenAfterFailure = []

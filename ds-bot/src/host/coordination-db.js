@@ -4095,7 +4095,17 @@ export function openCoordinationDb({
             ${legacyMigratedIdleClause}
           )
           AND w.active_delivery_key IS NULL
-          AND (w.meta_json IS NULL OR json_extract(w.meta_json, '$.child') IS NULL)
+          AND (
+            w.meta_json IS NULL
+            OR (
+              json_extract(w.meta_json, '$.child') IS NULL
+              AND CASE
+                WHEN json_type(w.meta_json, '$.pendingDirectContinuations') = 'array'
+                THEN json_array_length(w.meta_json, '$.pendingDirectContinuations')
+                ELSE 0
+              END = 0
+            )
+          )
           AND EXISTS (SELECT 1 FROM calls c WHERE c.child_work_id = w.work_id AND c.status = 'open')
           AND NOT EXISTS (SELECT 1 FROM calls oc WHERE oc.parent_work_id = w.work_id AND oc.status = 'open')
           AND NOT EXISTS (SELECT 1 FROM works ch WHERE ch.parent_work_id = w.work_id AND ch.status NOT IN ('done', 'failed', 'stopped'))
@@ -4133,7 +4143,7 @@ export function openCoordinationDb({
           error: { code: 'coordination/abandoned_idle_child', message: 'Child work was stranded idle with no pending work' },
         })
         if (settled.settled) {
-          results.push({ workId: child.work_id, action: 'settled_stranded_child', reason })
+          results.push({ workId: child.work_id, action: 'settled_stranded_child', reason, outcome: 'stopped', ...settled })
         }
       }
 
