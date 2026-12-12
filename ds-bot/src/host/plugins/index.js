@@ -862,7 +862,7 @@ export function install(rt) {
       : id
   )
 
-  function consentRecordsForTarget(store, targetId, { packageName = null, slot = undefined } = {}) {
+  function consentRecordsForTarget(store, targetId, { packageName = null, slot = undefined, activationKind = null } = {}) {
     const records = []
     const seen = new Set()
     const pushKey = (key) => {
@@ -874,12 +874,19 @@ export function install(rt) {
     pushKey(targetId)
     const canonical = canonicalSlotTarget(targetId)
     if (canonical && canonical !== targetId) pushKey(canonical)
-    if (records.length === 0 && packageName && targetId === `dsh:${packageName}`) {
+    const isDshTarget = activationKind === 'dsh' || (packageName && targetId === `dsh:${packageName}`)
+    if (records.length === 0 && packageName && isDshTarget) {
       const expectedSlot = slot ?? null
-      for (const [nativeId, meta] of knownNativeMetaMapForPackage(packageName, { includeAllVersions: true }).entries()) {
-        if (nativePlugins.has(nativeId)) continue
+      const remembered = knownNativeMetaMapForPackage(packageName, { includeAllVersions: true })
+      for (const [nativeId, meta] of remembered.entries()) {
         if (slot !== undefined && (meta?.slot ?? null) !== expectedSlot) continue
         pushKey(nativeId)
+      }
+      // If a bare/non-slot DSH activation still found no slot-matched consent record, fall
+      // back across all known providers of this package so a previously consented bundle
+      // never degrades to a fresh baseline on byte drift.
+      if (records.length === 0 && expectedSlot === null) {
+        for (const nativeId of remembered.keys()) pushKey(nativeId)
       }
     }
     return records
@@ -1021,7 +1028,7 @@ export function install(rt) {
         hashError,
         oversized,
         installationShipped,
-        slot: assignedSlot ?? entry?.slot ?? null,
+        slot: assignedSlot ?? entry?.slot ?? inferredSingleSlotForPackage(packageName) ?? null,
         replaces: entry?.replaces ?? [],
         packageName,
         nativeId,
@@ -1214,8 +1221,27 @@ export function install(rt) {
     return targetId.startsWith('dsh:') ? targetId.slice('dsh:'.length) : null
   }
 
+  function inferredSingleSlotForPackage(packageName) {
+    if (!packageName) return null
+    const metaMap = knownNativeMetaMapForPackage(packageName)
+    if (metaMap.size === 0) return null
+    let soleSlot = null
+    for (const meta of metaMap.values()) {
+      const s = meta?.slot ?? null
+      if (!s) return null
+      if (soleSlot === null) soleSlot = s
+      else if (soleSlot !== s) return null
+    }
+    return soleSlot
+  }
+
   function specSlotOf(targetId, spec) {
-    return spec?.slot ?? spec?.descriptor?.slot ?? spec?.entry?.slot ?? slotOfTarget(targetId) ?? null
+    const explicit = spec?.slot ?? spec?.descriptor?.slot ?? spec?.entry?.slot ?? slotOfTarget(targetId) ?? null
+    if (explicit) return explicit
+    if (spec?.activationKind === 'dsh') {
+      return inferredSingleSlotForPackage(specPackageName(targetId, spec))
+    }
+    return null
   }
 
   async function liveFingerprintOfMount(targetId) {
@@ -1224,6 +1250,7 @@ export function install(rt) {
     const allowOversized = consentRecordsForTarget(pluginStore(), targetId, {
       packageName: specPackageName(targetId, spec),
       slot: specSlotOf(targetId, spec),
+      activationKind: spec.activationKind ?? null,
     }).some(r => Boolean(r?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
@@ -1267,6 +1294,7 @@ function oversizedConsentMessage(hashError) {
     const consentRecords = consentRecordsForTarget(store, targetId, {
       packageName: specPackageName(targetId, spec),
       slot: specSlotOf(targetId, spec),
+      activationKind: spec?.activationKind ?? null,
     })
     const allowOversized = consentRecords.some(r => Boolean(r?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
@@ -1598,29 +1626,40 @@ function oversizedConsentMessage(hashError) {
 
   function syncKnownNativesToStore(packageNames = null) {
     const store = pluginStore()
+    const livePkgs = []
+    for (const desc of nativePlugins.values()) {
+      if (desc.packageName) livePkgs.push(desc.packageName)
+    }
     const pkgs = packageNames
       ? (Array.isArray(packageNames) ? packageNames : [packageNames])
-      : [...new Set([...knownPackageNatives.keys(), ...Object.keys(store.knownNatives)])]
+      : [...new Set([...knownPackageNatives.keys(), ...Object.keys(store.knownNatives), ...livePkgs])]
     let dirty = false
     for (const pkg of pkgs) {
       if (typeof pkg !== 'string' || !pkg) continue
       const installedVersion = cachedBundles.get(pkg)?.version ?? null
-      const inMem = knownPackageNatives.get(pkg)
-      // Promote live descriptors registered under pre-listing `'*'` into the concrete installed version.
-      if (installedVersion && inMem?.has('*')) {
-        const starBucket = inMem.get('*')
-        let verBucket = inMem.get(installedVersion)
-        for (const [id, meta] of [...starBucket.entries()]) {
-          if (nativePlugins.get(id)?.packageName === pkg) {
-            if (!verBucket) {
-              verBucket = new Map()
-              inMem.set(installedVersion, verBucket)
-            }
-            verBucket.set(id, meta)
-            starBucket.delete(id)
+      let inMem = knownPackageNatives.get(pkg)
+      // Authoritatively record every currently live native provider under the installed
+      // bundle version (never trusting self-reported `desc.version`), and promote any
+      // pre-listing `'*'` entries once `cachedBundles` knows the true version.
+      if (installedVersion) {
+        for (const desc of nativePlugins.values()) {
+          if (desc.packageName !== pkg) continue
+          if (!inMem) {
+            inMem = new Map()
+            knownPackageNatives.set(pkg, inMem)
+          }
+          let verBucket = inMem.get(installedVersion)
+          if (!verBucket) {
+            verBucket = new Map()
+            inMem.set(installedVersion, verBucket)
+          }
+          verBucket.set(desc.id, { slot: desc.slot ?? null })
+          const starBucket = inMem.get('*')
+          if (starBucket) {
+            starBucket.delete(desc.id)
+            if (starBucket.size === 0) inMem.delete('*')
           }
         }
-        if (starBucket.size === 0) inMem.delete('*')
       }
       const persistedBuckets = readPersistedNativeBuckets(pkg) ?? new Map()
       const nextByVersion = {}
@@ -1660,40 +1699,6 @@ function oversizedConsentMessage(hashError) {
     }
     if (dirty) lastSyncSignature = fingerprint(store)
     return dirty
-  }
-
-  function recordLiveNativesForVersion(packageName, version) {
-    if (!packageName || !version) return false
-    const store = pluginStore()
-    const verKey = knownVersionKey(version)
-    const live = new Map()
-    const providers = {}
-    for (const desc of nativePlugins.values()) {
-      if (desc.packageName === packageName) {
-        const slot = desc.slot ?? null
-        live.set(desc.id, { slot })
-        providers[desc.id] = { slot }
-      }
-    }
-    let pkgVersions = knownPackageNatives.get(packageName)
-    if (!pkgVersions) {
-      pkgVersions = new Map()
-      knownPackageNatives.set(packageName, pkgVersions)
-    }
-    pkgVersions.set(verKey, live)
-    const persistedBuckets = readPersistedNativeBuckets(packageName) ?? new Map()
-    const nextByVersion = {}
-    for (const [k, bucket] of persistedBuckets.entries()) {
-      const obj = {}
-      for (const [id, meta] of bucket.entries()) obj[id] = { slot: meta?.slot ?? null }
-      nextByVersion[k] = obj
-    }
-    // Replace only the bucket for `verKey`; older version buckets stay intact so downgrading
-    // or reinstalling a previously revoked version still enforces its provider-only kills.
-    nextByVersion[verKey] = providers
-    store.knownNatives[packageName] = { byVersion: nextByVersion }
-    lastSyncSignature = fingerprint(store)
-    return true
   }
 
   async function flushKnownNativesBeforeDisable(packageName) {
@@ -2293,6 +2298,7 @@ function oversizedConsentMessage(hashError) {
       const allowOversized = !installationShipped && resolvedSpecs.some(({ key, spec }) => consentRecordsForTarget(store, key, {
         packageName: bundle.name,
         slot: specSlotOf(key, spec),
+        activationKind: spec.activationKind ?? null,
       }).some(r => Boolean(r?.allowOversized)))
       // Each consent key is evaluated with the inputs ITS activation path computes —
       // slot and replaces differ per entry, and the fingerprint must match what the
@@ -2323,7 +2329,11 @@ function oversizedConsentMessage(hashError) {
         ? []
         : evaluated.map(({ key, inputs, fingerprint: fp }) => ({
             key,
-            state: fp ? evaluateTargetConsent(consentRecordsForTarget(store, key, { packageName: bundle.name, slot: inputs?.slot ?? null }), fp).state : 'baseline',
+            state: fp ? evaluateTargetConsent(consentRecordsForTarget(store, key, {
+              packageName: bundle.name,
+              slot: inputs?.slot ?? null,
+              activationKind: inputs?.kind ?? null,
+            }), fp).state : 'baseline',
             fingerprint: fp,
           }))
       const consented = states.some(s => s.state === 'granted')
@@ -2465,12 +2475,16 @@ function oversizedConsentMessage(hashError) {
 
   function packageForTarget(targetId, catalogEntries = peekCatalog().entries) {
     if (!targetId || builtinPlugins.has(targetId)) return null
-    const nativeDesc = nativePlugins.get(targetId)
-      ?? (targetId.startsWith('provider:') ? nativePlugins.get(targetId.slice('provider:'.length)) : null)
-    if (nativeDesc?.packageName) return nativeDesc.packageName
     const entry = findKnownEntry(targetId, catalogEntries)
       ?? RETIRED_CATALOG_SLOT_BUNDLES.find(e => e.id === targetId)
       ?? null
+    const isLiteralNonDshEntry = Boolean(entry && entry.kind !== 'dsh' && !nativePlugins.has(targetId))
+    const nativeDesc = isLiteralNonDshEntry
+      ? null
+      : (nativePlugins.get(targetId)
+        ?? (targetId.startsWith('provider:') ? nativePlugins.get(targetId.slice('provider:'.length)) : null))
+    if (nativeDesc?.packageName) return nativeDesc.packageName
+    if (isLiteralNonDshEntry) return null
     if (entry?.kind === 'dsh') {
       const bundle = resolveDshBundleForEntry(entry)
       return bundle?.name ?? entry.install?.packageName ?? entry.packageName ?? null
@@ -3336,9 +3350,14 @@ function oversizedConsentMessage(hashError) {
       const previousMount = activeMounts.get(`slot:${cleanSlot}`)
       const catalogEntry = findKnownEntry(id)
       if (catalogEntry && !findCustomEntry(id)) savePluginSnapshot(store, catalogEntry)
-      const nativeDescriptor = nativePlugins.get(id)
-        ?? (id.startsWith('provider:') ? nativePlugins.get(id.slice('provider:'.length)) : null)
-      const knownNativePkg = nativeDescriptor?.packageName ?? findKnownPackageForNativeId(id)
+      const isLiteralNonDshEntry = Boolean(catalogEntry && catalogEntry.kind !== 'dsh' && !nativePlugins.has(id))
+      const nativeDescriptor = isLiteralNonDshEntry
+        ? null
+        : (nativePlugins.get(id)
+          ?? (id.startsWith('provider:') ? nativePlugins.get(id.slice('provider:'.length)) : null))
+      const knownNativePkg = isLiteralNonDshEntry
+        ? null
+        : (nativeDescriptor?.packageName ?? findKnownPackageForNativeId(id))
       let nextDshPkg = null
       let pmResult = null
       if ((id.startsWith('dsh:') || catalogEntry?.kind === 'dsh' || knownNativePkg) && pluginManager()) {
@@ -3853,6 +3872,7 @@ function oversizedConsentMessage(hashError) {
     // the disable itself is a profile mutation whose HMR deactivation is DSH's — a
     // bundle already mid-execution inside this process is not preempted retroactively.
     const wasEnabled = bundle.enabled === true
+    await flushKnownNativesBeforeDisable(bundle.name)
     if (wasEnabled && typeof pm.setBundleEnabled === 'function') {
       const pre = await pm.setBundleEnabled(bundle.name, false)
       if (pre?.application === 'failed' || pre?.application === 'cancelled') {
@@ -3913,10 +3933,6 @@ function oversizedConsentMessage(hashError) {
               const enableRes = await pm.setBundleEnabled(bundle.name, true)
               if (enableRes?.application === 'restart-required') {
                 pendingRestartPackages.set(bundle.name, { action: 'enable', reason: enableRes.restartReason ?? 'no-hmr' })
-              } else if ((enableRes?.application === 'applied' || enableRes?.application === 'overridden')
-                && bundle.version && updated?.version && bundle.version !== updated.version) {
-                recordLiveNativesForVersion(bundle.name, updated.version)
-                await rt.save()
               }
             }
           }
@@ -4264,7 +4280,9 @@ function oversizedConsentMessage(hashError) {
     const desc = defineBotPlugin(spec)
     nativePlugins.set(desc.id, desc)
     if (desc.packageName) {
-      const verKey = knownVersionKey(cachedBundles.get(desc.packageName)?.version ?? desc.version ?? null)
+      // Key by authoritative installed bundle version only (never self-reported `desc.version`);
+      // pre-listing registrations use `'*'` and are promoted by `syncKnownNativesToStore`.
+      const verKey = knownVersionKey(cachedBundles.get(desc.packageName)?.version ?? null)
       let pkgVersions = knownPackageNatives.get(desc.packageName)
       if (!pkgVersions) {
         pkgVersions = new Map()

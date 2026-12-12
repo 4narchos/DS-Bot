@@ -5000,10 +5000,166 @@ test('async HMR slot restoration does not get re-disabled in the same reconcile 
       install: { mcp: { transport: 'streamable-http', url: 'https://example.invalid/mcp' } },
     },
   ]
-  rt.state.plugins.slots.browser = 'provider:ext:async-slot'
-  await rt.save()
+  await call('plugins-catalog-refresh', {})
+  // Use real `plugins-slot-set` to switch to the literal `provider:` MCP catalog entry:
+  // must clear enforcementDisabled and never treat it as an alias of `slotPkg`.
+  const switchRes = await call('plugins-slot-set', { slot: 'browser', id: 'provider:ext:async-slot' })
+  assert.equal(switchRes.ok, true)
   issuedAt = '2026-11-24T00:00:00.000Z'
   killEntries = []
   await call('plugins-catalog-refresh', {})
   assert.equal(bundles.get(slotPkg).enabled, false, 'distinct literal provider: catalog entry must not be mistaken for an alias of the revoked bundle')
+})
+
+test('drift baseline protection covers non-dsh catalog ids, single-slot bundles across restart, restart-required disables, and self-reported desc.version', async (t) => {
+  const sharedHome = mkdtempSync(join(tmpdir(), 'ds-bot-r6-drift-'))
+  const slotPkg = 'acme-slot-drift'
+  const genPkg = 'acme-restart-req-drift'
+  const fakeVerPkg = '@deepseek-ai/dsh-misleading-desc-ver'
+  const slotDir = mkdtempSync(join(tmpdir(), 'ds-bot-slot-drift-'))
+  const genDir = mkdtempSync(join(tmpdir(), 'ds-bot-gen-drift-'))
+  const fakeVerDir = mkdtempSync(join(tmpdir(), 'ds-bot-fake-ver-'))
+  writeFileSync(join(slotDir, 'index.js'), 'export const s = 1\n')
+  writeFileSync(join(genDir, 'index.js'), 'export const g = 1\n')
+  writeFileSync(join(fakeVerDir, 'index.js'), 'export const f = 1\n')
+  t.after(() => {
+    rmSync(sharedHome, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(slotDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(genDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(fakeVerDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const catalogPlugins = [{
+    id: 'acme.slot.browser',
+    name: 'Acme Slot Browser',
+    kind: 'dsh',
+    slot: 'browser',
+    execution: 'trusted-worker',
+    capabilities: ['entry', 'process', 'worker'],
+    install: { packageName: slotPkg, spec: `link:${slotDir}` },
+  }]
+  let issuedAt = '2026-11-20T00:00:00.000Z'
+  let killEntries = []
+  const bundles = new Map([
+    [slotPkg, { name: slotPkg, version: '1.0.0', source: `link:${slotDir}`, availability: 'profile', installed: true, enabled: true, optional: false, removable: true, updatable: false, rows: [], overrides: [] }],
+    [genPkg, { name: genPkg, version: '1.0.0', source: `link:${genDir}`, availability: 'profile', installed: true, enabled: true, optional: false, removable: true, updatable: false, rows: [], overrides: [] }],
+    [fakeVerPkg, { name: fakeVerPkg, version: '1.0.0', source: null, availability: 'installation', installed: true, enabled: true, optional: true, removable: false, updatable: false, rows: [], overrides: [] }],
+  ])
+  const makeLoader = () => ({
+    async import(mod) {
+      if (mod === '@deepseek-ai/dsh-app-boot') return { resolveBundleDir: (_bin, p) => (p === fakeVerPkg ? fakeVerDir : null) }
+      throw new Error(`unexpected module: ${mod}`)
+    },
+  })
+
+  // Session 1: register providers BEFORE first bundle listing (with misleading desc.version on fakeVerPkg).
+  let rt1Ref = null
+  const pm1 = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      if (!enabled && name === slotPkg) rt1Ref?.plugins.unregisterNative('ext:slot-drift')
+      if (!enabled && name === fakeVerPkg) rt1Ref?.plugins.unregisterNative('ext:misleading-ver')
+      // Simulate `restart-required` on genPkg: provider stays registered in nativePlugins!
+      if (!enabled && name === genPkg) {
+        return { changed: true, application: 'restart-required', restartReason: 'no-hmr', stage: 'enable', target: name, enabled }
+      }
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const s1 = startRuntime({
+    home: sharedHome,
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'ext:slot-drift' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: {
+      pluginManager: pm1,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: makeLoader(),
+    },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: catalogPlugins, killList: { schemaVersion: 1, issuedAt, entries: killEntries } }), { status: 200 }),
+    },
+  })
+  rt1Ref = s1.rt
+  await s1.rt.load()
+  // Register BEFORE bundle listing with misleading self-reported `version: '9.9.9'`.
+  s1.rt.plugins.registerNative(defineBotPlugin({ id: 'ext:slot-drift', name: 'Slot Drift', slot: 'browser', packageName: slotPkg, mount() { return { dispose() {} } } }))
+  s1.rt.plugins.registerNative(defineBotPlugin({ id: 'ext:gen-drift', name: 'Gen Drift', packageName: genPkg, mount() { return { dispose() {} } } }))
+  s1.rt.plugins.registerNative(defineBotPlugin({ id: 'ext:misleading-ver', name: 'Misleading Ver', version: '9.9.9', packageName: fakeVerPkg, mount() { return { dispose() {} } } }))
+  await s1.rt.plugins.reconcileAll()
+
+  // Tamper both profile bundles; revoke fakeVerPkg by native provider ID.
+  writeFileSync(join(slotDir, 'index.js'), 'export const s = "tampered"\n')
+  writeFileSync(join(genDir, 'index.js'), 'export const g = "tampered"\n')
+  issuedAt = '2026-11-21T00:00:00.000Z'
+  killEntries = [{ id: 'ext:misleading-ver', reason: 'revoked despite misleading desc.version' }]
+  await s1.call('plugins-catalog-refresh', {})
+
+  assert.equal(bundles.get(slotPkg).enabled, false)
+  assert.equal(bundles.get(genPkg).enabled, false)
+  assert.equal(bundles.get(fakeVerPkg).enabled, false)
+
+  // Same-session restart-required disable (ext:gen-drift STILL in nativePlugins): dsh:<genPkg> toggle MUST refuse drift.
+  const sameSessionGen = await s1.call('plugins-toggle', { id: `dsh:${genPkg}`, enabled: true })
+  assert.equal(sameSessionGen.ok, false, 'restart-required disabled drifted bundle must still refuse dsh:<pkg> toggle')
+  assert.match(sameSessionGen.error?.message ?? '', /changed since it was approved/i)
+  await s1.stop()
+
+  // Session 2 (restart, NO native providers registered):
+  const enableCalls = []
+  const pm2 = {
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      if (enabled) enableCalls.push(name)
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const s2 = startRuntime({
+    home: sharedHome,
+    services: {
+      pluginManager: pm2,
+      profileContext: { installAnchor: '/fake/dsh/package.json', dir: '/fake/profile' },
+      loader: makeLoader(),
+    },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: catalogPlugins, killList: { schemaVersion: 1, issuedAt, entries: killEntries } }), { status: 200 }),
+    },
+  })
+  t.after(s2.stop)
+  await s2.rt.load()
+  await s2.call('plugins-catalog-refresh', {})
+
+  // (a) Single-slot bundle toggled via bare dsh:<slotPkg> after restart MUST refuse drift.
+  const bareSlotToggle = await s2.call('plugins-toggle', { id: `dsh:${slotPkg}`, enabled: true })
+  assert.equal(bareSlotToggle.ok, false, 'single-slot drifted bundle must refuse bare dsh:<pkg> toggle after restart')
+  assert.match(bareSlotToggle.error?.message ?? '', /changed since it was approved/i)
+
+  // (b) Single-slot bundle activated via non-dsh catalog id (`acme.slot.browser`) MUST refuse drift.
+  const catSlotSet = await s2.call('plugins-slot-set', { slot: 'browser', id: 'acme.slot.browser' })
+  assert.equal(catSlotSet.ok, false, 'drifted bundle activated via non-dsh catalog id must refuse instead of re-baselining')
+  assert.match(catSlotSet.error?.message ?? '', /changed since it was approved/i)
+
+  // (c) Misleading self-reported desc.version ('9.9.9') must not prevent authoritative 1.0.0 kill enforcement after restart.
+  const fakeVerToggle = await s2.call('plugins-toggle', { id: `dsh:${fakeVerPkg}`, enabled: true })
+  assert.equal(fakeVerToggle.ok, false, 'authoritative bundle version bucket must still block revoked provider after restart')
+  assert.match(fakeVerToggle.error?.message ?? '', /kill list/i)
+
+  assert.deepEqual(enableCalls, [], 'no tampered or revoked bundle may call setBundleEnabled(true)')
 })
