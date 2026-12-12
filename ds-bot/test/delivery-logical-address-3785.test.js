@@ -427,3 +427,54 @@ test('deliver() with role:"room" and omitted sessionId honors live room session 
   assert.equal(rt.ledger.range('pair-a-b', 1, 100).length, 0, 'role:room deliveries must not pollute pair ledger')
   assert.equal(warns.length, 5)
 })
+
+test('deliver() enforces coordDb ownership for task:* and api:* (including apiRunId precedence over logicalAddress)', async () => {
+  const { rt, agents, warns } = makeDeliveryHarness({ withThreads: true, tag: 'coorddb-ownership' })
+  agents.set('sess-coord-task-b', makeFakeAgent('sess-coord-task-b'))
+  agents.set('sess-api-b', makeFakeAgent('sess-api-b'))
+  agents.set('sess-api-a', makeFakeAgent('sess-api-a'))
+
+  const worksByLogical = new Map([
+    ['task:w-coord-b', { workId: 'w-coord-b', botId: 'b', status: 'running', sessionId: 'sess-coord-task-b', logicalAddress: 'task:w-coord-b' }],
+    // Colliding logicalAddress owned by Bot B, while apiRunId 'run-a' actually resolves to Bot A's work in threads.js.
+    ['api:run-a', { workId: 'w-decoy-b', botId: 'b', status: 'running', sessionId: 'sess-api-b', logicalAddress: 'api:run-a' }],
+  ])
+  const worksByApiRunId = new Map([
+    ['run-b', { workId: 'w-api-b', apiRunId: 'run-b', botId: 'b', status: 'running', sessionId: 'sess-api-b', logicalAddress: 'custom:api-b' }],
+    ['run-a', { workId: 'w-api-a', apiRunId: 'run-a', botId: 'a', status: 'running', sessionId: 'sess-api-a', logicalAddress: 'custom:api-a' }],
+  ])
+  rt.coordDb = {
+    isClosed: () => false,
+    getWorkByLogicalAddress: addr => worksByLogical.get(addr),
+    getWork: id => worksByLogical.get(`task:${id}`) ?? worksByLogical.get(id),
+    getWorkByApiRunId: runId => worksByApiRunId.get(runId),
+  }
+
+  // 1) coordDb task:* positive (same owner b) and negative (cross-Bot owner a).
+  assert.equal(
+    await rt.deliver({ fromId: 'a', toId: 'b', logicalAddress: 'task:w-coord-b', role: 'update', exchangeId: 'ex-coord-task-ok', text: 'Same-owner task update' }),
+    'ex-coord-task-ok',
+  )
+  assert.equal(agents.get('sess-coord-task-b').followups.length, 1)
+  assert.equal(
+    await rt.deliver({ fromId: 'b', toId: 'a', logicalAddress: 'task:w-coord-b', role: 'update', exchangeId: 'ex-coord-task-cross', text: 'Cross-owner task update' }),
+    undefined,
+  )
+  assert.equal(agents.get('sess-coord-task-b').followups.length, 1, 'cross-Bot coordDb task must not deliver')
+  assert.equal(agents.get('dm-a').followups.length, 0)
+
+  // 2) coordDb api:* positive (same owner b via apiRunId) and negative (apiRunId owned by a overrides decoy logicalAddress owned by b).
+  assert.equal(
+    await rt.deliver({ fromId: 'a', toId: 'b', logicalAddress: 'api:run-b', role: 'update', exchangeId: 'ex-api-ok', text: 'Same-owner api update' }),
+    'ex-api-ok',
+  )
+  assert.equal(agents.get('sess-api-b').followups.length, 1)
+  assert.equal(
+    await rt.deliver({ fromId: 'a', toId: 'b', logicalAddress: 'api:run-a', role: 'update', exchangeId: 'ex-api-cross', text: 'Cross-owner apiRunId collision' }),
+    undefined,
+  )
+  assert.equal(agents.get('sess-api-a').followups.length, 0, 'apiRunId owned by Bot A must fail closed when toId is Bot B')
+  assert.equal(agents.get('sess-api-b').followups.length, 1, 'decoy logicalAddress must not divert or bypass apiRunId ownership')
+  assert.equal(agents.get('dm-b').followups.length, 0, 'failed cross-owner api:* must never fall back to foreground DM')
+  assert.equal(warns.length, 2)
+})

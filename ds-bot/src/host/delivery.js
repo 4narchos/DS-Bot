@@ -291,8 +291,11 @@ export function install(rt) {
     }
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (coordDb && !coordDb.isClosed?.()) {
-      const work = coordDb.getWorkByLogicalAddress?.(canonicalAddress)
-        ?? (parsed.kind === 'task' ? (coordDb.getWork?.(parsed.taskId) ?? coordDb.getWork?.(canonicalAddress)) : undefined)
+      const work = parsed.kind === 'api'
+        ? (coordDb.getWorkByApiRunId?.(parsed.apiRunId) ?? coordDb.getWorkByLogicalAddress?.(canonicalAddress))
+        : (coordDb.getWorkByLogicalAddress?.(canonicalAddress)
+          ?? coordDb.getWork?.(parsed.taskId)
+          ?? coordDb.getWork?.(canonicalAddress))
       if (typeof work?.botId === 'string' && work.botId !== '') return work.botId
     }
     return undefined
