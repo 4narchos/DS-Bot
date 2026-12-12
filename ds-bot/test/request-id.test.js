@@ -275,10 +275,24 @@ test('a request with an id that queues, or that answers the user, goes out once'
   assert.equal(rt.coordDb.listInbox('fg:b', { unreadOnly: true, includeNotes: false }).length, 1)
 
   const firstMsg = agents.get('b').calls[0][1]
-  emit('b', 'turn/start', { turn: 1 })
-  emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
-  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  for (let count = 0; count < 200 && agents.get('b').calls.length < 2; count += 1) await delay(5)
+  // Wait for the second send's own signal, not a polling window: on a slow
+  // runner the scheduler can pump fg:b again inside a poll window and land a
+  // third call before the count is read (#3771). The kick drains any in-flight
+  // pump afterwards, so a real double dispatch still fails the === 2 below.
+  const writer = agents.get('b')
+  const realFollowup = writer.followup
+  let resolveSecond
+  const secondSent = new Promise(resolve => { resolveSecond = resolve })
+  writer.followup = (message, opts) => { realFollowup(message, opts); if (writer.calls.length === 2) resolveSecond() }
+  try {
+    emit('b', 'turn/start', { turn: 1 })
+    emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
+    emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await Promise.race([secondSent, delay(10_000)])
+  } finally {
+    writer.followup = realFollowup
+  }
+  await rt.kickScheduler({ botId: 'b' })
   assert.equal(agents.get('b').calls.length, 2)
 })
 
