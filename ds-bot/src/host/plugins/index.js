@@ -868,27 +868,57 @@ export function install(rt) {
       : id
   )
 
-  function consentCandidatesForTarget(store, targetId, { packageName = null, slot = undefined, activationKind = null } = {}) {
+  function consentCandidatesForTarget(store, targetId, { packageName = null, slot = undefined, activationKind = null, descriptorId = null, descriptorSlot = undefined, entryKind = null } = {}) {
     const candidates = []
     const seen = new Set()
+    const isLiteralNonDshId = (id) => {
+      if (!id || nativePlugins.has(id)) return false
+      const known = findKnownEntry(id)
+      return Boolean(known && known.kind !== 'dsh')
+    }
     const pushKey = (key, recordSlot) => {
       if (!key || seen.has(key)) return
       seen.add(key)
       const rec = own(store.consent, key)
       if (rec) candidates.push({ record: rec, slot: recordSlot })
     }
+    const pushNativeAndAlias = (nativeId, recordSlot) => {
+      if (!nativeId) return
+      pushKey(nativeId, recordSlot)
+      const alias = `provider:${nativeId}`
+      if (!nativePlugins.has(alias) && !isLiteralNonDshId(alias)) {
+        pushKey(alias, recordSlot)
+      }
+    }
     const targetSlot = slot === undefined ? undefined : (slot ?? null)
+    const expectedSlot = slot ?? null
     pushKey(targetId, targetSlot)
     const canonical = canonicalSlotTarget(targetId)
     if (canonical && canonical !== targetId) pushKey(canonical, targetSlot)
-    const isDshTarget = activationKind === 'dsh' || (packageName && targetId === `dsh:${packageName}`)
+    if (typeof targetId === 'string' && targetId.startsWith('provider:') && !nativePlugins.has(targetId) && !isLiteralNonDshId(targetId)) {
+      const stripped = targetId.slice('provider:'.length)
+      if (stripped) pushKey(stripped, targetSlot)
+    } else if (typeof targetId === 'string' && !targetId.startsWith('provider:') && !targetId.startsWith('dsh:') && (activationKind === 'provider' || nativePlugins.has(targetId))) {
+      pushNativeAndAlias(targetId, targetSlot)
+    }
+    if (descriptorId && descriptorId !== targetId) {
+      const descSlot = descriptorSlot === undefined ? null : (descriptorSlot ?? null)
+      if (slot === undefined || expectedSlot === null || descSlot === expectedSlot) {
+        pushNativeAndAlias(descriptorId, descSlot)
+      }
+    }
+    const isDirectNativeTarget = Boolean(
+      descriptorId && (targetId === descriptorId || targetId === `provider:${descriptorId}`),
+    )
+    const isDshTarget = activationKind === 'dsh'
+      || (packageName && targetId === `dsh:${packageName}`)
+      || (entryKind === 'dsh' && !isDirectNativeTarget)
     if (candidates.length === 0 && packageName && isDshTarget) {
-      const expectedSlot = slot ?? null
       const remembered = knownNativeMetaMapForPackage(packageName, { includeAllVersions: true })
       for (const [nativeId, meta] of remembered.entries()) {
         const metaSlot = meta?.slot ?? null
         if (slot !== undefined && expectedSlot !== null && metaSlot !== expectedSlot) continue
-        pushKey(nativeId, metaSlot)
+        pushNativeAndAlias(nativeId, metaSlot)
       }
     }
     return candidates
@@ -1241,6 +1271,9 @@ export function install(rt) {
       packageName: specPackageName(targetId, spec),
       slot: specSlotOf(targetId, spec),
       activationKind: spec.activationKind ?? null,
+      descriptorId: spec.descriptor?.id ?? null,
+      descriptorSlot: spec.descriptor?.slot ?? null,
+      entryKind: spec.entry?.kind ?? null,
     }).some(c => Boolean(c.record?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
@@ -1285,6 +1318,9 @@ function oversizedConsentMessage(hashError) {
       packageName: specPackageName(targetId, spec),
       slot: specSlotOf(targetId, spec),
       activationKind: spec?.activationKind ?? null,
+      descriptorId: spec?.descriptor?.id ?? null,
+      descriptorSlot: spec?.descriptor?.slot ?? null,
+      entryKind: spec?.entry?.kind ?? null,
     })
     const allowOversized = consentCandidates.some(c => Boolean(c.record?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
@@ -2294,6 +2330,8 @@ function oversizedConsentMessage(hashError) {
         packageName: bundle.name,
         slot: specSlotOf(key, spec),
         activationKind: spec.activationKind ?? null,
+        descriptorId: spec.descriptor?.id ?? null,
+        entryKind: spec.entry?.kind ?? null,
       }).some(c => Boolean(c.record?.allowOversized)))
       // Each consent key is evaluated with the inputs ITS activation path computes —
       // slot and replaces differ per entry, and the fingerprint must match what the
@@ -2305,7 +2343,7 @@ function oversizedConsentMessage(hashError) {
           const inputs = await targetSecurityInputs(key, spec, { allowOversized })
           if (!inputs || inputs.kind === 'builtin' || inputs.kind === 'invalid') continue
           if (inputs.packageName && inputs.packageName !== bundle.name) continue
-          evaluations.push({ key, inputs })
+          evaluations.push({ key, inputs, spec })
         } catch { /* an unresolvable target contributes no consent coverage */ }
       }
       if (evaluations.length === 0) continue
@@ -2313,21 +2351,24 @@ function oversizedConsentMessage(hashError) {
       const oversizedError = unverifiableError
         ? null
         : (evaluations.map(e => e.inputs.hashError).find(err => isOversizedHashError(err)) ?? null)
-      const evaluated = evaluations.map(({ key, inputs }) => ({
+      const evaluated = evaluations.map(({ key, inputs, spec }) => ({
         key,
         inputs,
+        spec,
         fingerprint: (installationShipped || unverifiableError || oversizedError) ? null : consentFingerprint(inputs),
         kill: (!installationShipped && unverifiableError) ? null : killHitForInputs(key, inputs),
       }))
       const killHit = evaluated.map(e => e.kill).find(Boolean) ?? null
       const states = installationShipped
         ? []
-        : evaluated.map(({ key, inputs, fingerprint: fp }) => ({
+        : evaluated.map(({ key, inputs, spec, fingerprint: fp }) => ({
             key,
             state: fp ? evaluateTargetConsentInputs(consentCandidatesForTarget(store, key, {
               packageName: bundle.name,
               slot: inputs?.slot ?? null,
               activationKind: inputs?.kind ?? null,
+              descriptorId: spec?.descriptor?.id ?? null,
+              entryKind: spec?.entry?.kind ?? null,
             }), inputs, fp).state : 'baseline',
             fingerprint: fp,
           }))
@@ -3887,12 +3928,20 @@ function oversizedConsentMessage(hashError) {
         try {
           await refreshBundles()
           const restored = cachedBundles.get(bundle.name)
-          const allowOversized = Boolean(own(pluginStore().consent, targetId)?.allowOversized)
-          const inputs = await targetSecurityInputs(targetId, { activationKind: 'dsh', entry, bundle: restored ?? bundle }, { allowOversized })
+          const restoreSpec = { activationKind: 'dsh', entry, bundle: restored ?? bundle }
+          const restoreCandidates = consentCandidatesForTarget(pluginStore(), targetId, {
+            packageName: bundle.name,
+            slot: specSlotOf(targetId, restoreSpec),
+            activationKind: 'dsh',
+            descriptorId: null,
+            entryKind: entry?.kind ?? null,
+          })
+          const allowOversized = restoreCandidates.some(c => Boolean(c.record?.allowOversized))
+          const inputs = await targetSecurityInputs(targetId, restoreSpec, { allowOversized })
           await killListStore.load()
           const killed = inputs && inputs.kind === 'dsh' && !inputs.hashError ? killHitForInputs(targetId, inputs) : null
           const fp = inputs && inputs.kind === 'dsh' && !inputs.hashError ? consentFingerprint(inputs) : null
-          const consentState = fp ? evaluateConsent(own(pluginStore().consent, targetId), fp).state : null
+          const consentState = fp ? evaluateTargetConsentInputs(restoreCandidates, inputs, fp).state : null
           if (fp && !killed && consentState === 'granted') await pm.setBundleEnabled(bundle.name, true)
         } catch (reenableError) {
           rt.warn?.('ds-bot: could not re-enable restored plugin %s: %s', bundle.name, reenableError?.message ?? reenableError)
@@ -4277,20 +4326,28 @@ function oversizedConsentMessage(hashError) {
     if (desc.packageName) {
       // Key by authoritative installed bundle version only (never self-reported `desc.version`);
       // pre-listing registrations use `'*'` and are promoted by `syncKnownNativesToStore`.
-      const observedVer = cachedBundles.get(desc.packageName)?.version ?? null
-      liveNativeObservedVersion.set(desc.id, observedVer)
-      const verKey = knownVersionKey(observedVer)
-      let pkgVersions = knownPackageNatives.get(desc.packageName)
-      if (!pkgVersions) {
-        pkgVersions = new Map()
-        knownPackageNatives.set(desc.packageName, pkgVersions)
+      // While a package is pending restart (no-HMR update where old code is still loaded
+      // against a newly installed bundle version), do not stamp dynamic registrations into
+      // the new version bucket or wildcard store.
+      const bundleNow = cachedBundles.get(desc.packageName) ?? null
+      if (pendingRestartPackages.has(desc.packageName)) {
+        liveNativeObservedVersion.set(desc.id, '__pending_restart__')
+      } else {
+        const observedVer = bundleNow?.enabled === false ? null : (bundleNow?.version ?? null)
+        liveNativeObservedVersion.set(desc.id, observedVer)
+        const verKey = knownVersionKey(observedVer)
+        let pkgVersions = knownPackageNatives.get(desc.packageName)
+        if (!pkgVersions) {
+          pkgVersions = new Map()
+          knownPackageNatives.set(desc.packageName, pkgVersions)
+        }
+        let verBucket = pkgVersions.get(verKey)
+        if (!verBucket) {
+          verBucket = new Map()
+          pkgVersions.set(verKey, verBucket)
+        }
+        verBucket.set(desc.id, { slot: desc.slot ?? null })
       }
-      let verBucket = pkgVersions.get(verKey)
-      if (!verBucket) {
-        verBucket = new Map()
-        pkgVersions.set(verKey, verBucket)
-      }
-      verBucket.set(desc.id, { slot: desc.slot ?? null })
     }
     if (!isReadOnly()) {
       if (desc.slot) {

@@ -5118,6 +5118,11 @@ test('drift baseline protection covers non-dsh catalog ids, single-slot bundles 
   const sameSessionGen = await s1.call('plugins-toggle', { id: `dsh:${genPkg}`, enabled: true })
   assert.equal(sameSessionGen.ok, false, 'restart-required disabled drifted bundle must still refuse dsh:<pkg> toggle')
   assert.match(sameSessionGen.error?.message ?? '', /changed since it was approved/i)
+  // Same-session restart-required disable (ext:slot-drift STILL in nativePlugins):
+  // non-dsh catalog id (`acme.slot.browser`) MUST also refuse drift instead of re-baselining.
+  const sameSessionCatSlot = await s1.call('plugins-slot-set', { slot: 'browser', id: 'acme.slot.browser' })
+  assert.equal(sameSessionCatSlot.ok, false, 'restart-required disabled drifted bundle must refuse non-dsh catalog id slot-set')
+  assert.match(sameSessionCatSlot.error?.message ?? '', /changed since it was approved/i)
   await s1.stop()
 
   // Session 2 (restart, NO native providers registered):
@@ -5214,6 +5219,11 @@ test('restart-required update to v2 never stamps still-running v1 providers into
   // Verify pre-restart sync did NOT stamp ext:legacy-nohmr into the 2.0.0 bucket.
   assert.equal(s1.rt.state.plugins.knownNatives[pkg]?.byVersion?.['2.0.0']?.['ext:legacy-nohmr'], undefined)
   assert.ok(s1.rt.state.plugins.knownNatives[pkg]?.byVersion?.['1.0.0']?.['ext:legacy-nohmr'])
+  // A late dynamic registration from still-running v1 code while pending restart must not stamp into v2.0.0 or '*'.
+  s1.rt.plugins.registerNative(defineBotPlugin({ id: 'ext:legacy-late', name: 'Legacy Late', packageName: pkg, mount() { return { dispose() {} } } }))
+  await s1.rt.plugins.reconcileAll()
+  assert.equal(s1.rt.state.plugins.knownNatives[pkg]?.byVersion?.['2.0.0']?.['ext:legacy-late'], undefined)
+  assert.equal(s1.rt.state.plugins.knownNatives[pkg]?.byVersion?.['*']?.['ext:legacy-late'], undefined)
   await s1.stop()
 
   // Session 2 (after restart on v2.0.0): only ext:current-nohmr registers; revoking retired ext:legacy-nohmr must keep v2 enabled.
@@ -5340,4 +5350,99 @@ test('catalogless single-slot bundle stays enabled after initial install + regis
   assert.equal(reenableDrifted.ok, false, 'tampered multi-provider bundle must still fail closed on dsh:<pkg> toggle')
   assert.match(reenableDrifted.error?.message ?? '', /changed since it was approved/i)
   assert.equal(bundles.get(multiPkg).enabled, false)
+})
+
+test('legacy provider: alias-only consent is visible in fallback after restart/disable and blocks drifted re-activation', async (t) => {
+  const sharedHome = mkdtempSync(join(tmpdir(), 'ds-bot-alias-consent-'))
+  const pkg = 'acme-alias-consent'
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-alias-pkg-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = 1\n')
+  t.after(() => {
+    rmSync(sharedHome, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const catalogPlugins = [
+    { id: 'acme.alias.browser', kind: 'dsh', name: 'Alias Browser', slot: 'browser', install: { packageName: pkg, spec: `link:${pkgDir}` } },
+  ]
+  const bundles = new Map([
+    [pkg, { name: pkg, version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, optional: false, removable: true, updatable: false, rows: [], overrides: [] }],
+  ])
+
+  const makePm = (onEnable) => ({
+    async listBundles() { return [...bundles.values()].map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      if (enabled) onEnable?.(name)
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  })
+
+  // Session 1: establish consent on native provider, then simulate legacy persisted store where
+  // only the `provider:<id>` alias consent key exists and the bundle was disabled.
+  const s1 = startRuntime({
+    home: sharedHome,
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'ext:alias-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: makePm() },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: catalogPlugins }), { status: 200 }),
+    },
+  })
+  await s1.rt.load()
+  await s1.call('plugins-catalog-refresh', {})
+  s1.rt.plugins.registerNative(defineBotPlugin({ id: 'ext:alias-browser', name: 'Alias Browser', slot: 'browser', packageName: pkg, mount() { return { dispose() {} } } }))
+  await s1.rt.plugins.reconcileAll()
+  const canonicalRec = s1.rt.state.plugins.consent['ext:alias-browser']
+  assert.ok(canonicalRec, 'initial consent must be established for ext:alias-browser')
+  // Move consent to legacy alias-only key and drop all other consent keys.
+  s1.rt.state.plugins.consent = { 'provider:ext:alias-browser': { ...canonicalRec } }
+  bundles.get(pkg).enabled = false
+  await s1.rt.save()
+  await s1.stop()
+
+  // Session 2 (after restart, native provider absent): tamper bytes on disk.
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = "tampered"\n')
+  const enableCalls = []
+  const s2 = startRuntime({
+    home: sharedHome,
+    services: { pluginManager: makePm(name => enableCalls.push(name)) },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: catalogPlugins }), { status: 200 }),
+    },
+  })
+  t.after(s2.stop)
+  await s2.rt.load()
+  await s2.call('plugins-catalog-refresh', {})
+
+  const byDsh = await s2.call('plugins-toggle', { id: `dsh:${pkg}`, enabled: true })
+  assert.equal(byDsh.ok, false, 'drifted bundle with legacy provider: alias consent must refuse dsh:<pkg> toggle')
+  assert.match(byDsh.error?.message ?? '', /changed since it was approved/i)
+
+  const byCatalog = await s2.call('plugins-slot-set', { slot: 'browser', id: 'acme.alias.browser' })
+  assert.equal(byCatalog.ok, false, 'drifted bundle with legacy provider: alias consent must refuse non-dsh catalog id slot-set')
+  assert.match(byCatalog.error?.message ?? '', /changed since it was approved/i)
+
+  assert.deepEqual(enableCalls, [], 'tampered bundle with legacy alias-only consent must never call setBundleEnabled(true)')
+
+  // Restore original bytes -> legacy alias-only consent must cleanly allow re-enabling!
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = 1\n')
+  const restoredEnable = await s2.call('plugins-toggle', { id: `dsh:${pkg}`, enabled: true })
+  assert.equal(restoredEnable.ok, true, 'untampered bundle with legacy provider: alias consent should re-enable cleanly')
+  assert.equal(bundles.get(pkg).enabled, true)
 })
