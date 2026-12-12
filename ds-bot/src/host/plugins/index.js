@@ -903,11 +903,19 @@ export function install(rt) {
         ? (resolveDshBundleForEntry({ kind: 'dsh', install: { packageName: descriptor.packageName } }) ?? cachedBundles.get(descriptor.packageName) ?? bundle ?? null)
         : null
       const installationShipped = isInstallationShippedBundle(backing)
+      let hashAllowOversized = allowOversized
+      if (installationShipped) {
+        await killListStore.load()
+        hashAllowOversized = hasHashKillRuleForTarget(targetId, {
+          nativeId: descriptor.id,
+          packageName: descriptor.packageName ?? null,
+        })
+      }
       const spec = backing?.source ?? entry?.install?.spec ?? null
       const { contentHash, hashError, oversized } = await contentHashForPackage(
         descriptor.packageName ?? null,
         spec,
-        { allowOversized: !installationShipped && allowOversized },
+        { allowOversized: hashAllowOversized },
       )
       return {
         kind: 'provider',
@@ -936,15 +944,22 @@ export function install(rt) {
         ?? cachedBundles.get(packageName)
         ?? null
       const installationShipped = isInstallationShippedBundle(effectiveBundle)
+      const nativeId = findNativeForPackage(packageName)?.id ?? null
       // The exact installed version is executable truth for registry/git installs; the
       // installed tree hash binds the bytes underneath it. Hashing happens only at the
       // activation boundary (never per view render) and stays inside its caps unless
-      // the user has explicitly opted into hashing an oversized tree via approval.
+      // the user has explicitly opted into hashing an oversized tree via approval (or an
+      // installation-shipped bundle is targeted by a hash-based kill-list rule).
+      let hashAllowOversized = allowOversized
+      if (installationShipped) {
+        await killListStore.load()
+        hashAllowOversized = hasHashKillRuleForTarget(targetId, { nativeId, packageName })
+      }
       const spec = effectiveBundle?.source ?? entry?.install?.spec ?? null
       const { contentHash, hashError, oversized } = await contentHashForPackage(
         packageName,
         spec,
-        { allowOversized: !installationShipped && allowOversized },
+        { allowOversized: hashAllowOversized },
       )
       return {
         kind: 'dsh',
@@ -959,7 +974,7 @@ export function install(rt) {
         slot: assignedSlot ?? entry?.slot ?? null,
         replaces: entry?.replaces ?? [],
         packageName,
-        nativeId: findNativeForPackage(packageName)?.id ?? null,
+        nativeId,
       }
     }
     if (activationKind === 'mcp' && entry) {
@@ -1070,6 +1085,16 @@ export function install(rt) {
     return out
   }
 
+  function hasHashKillRuleForTarget(targetId, { nativeId = null, packageName = null } = {}) {
+    const ids = new Set(
+      expandKillIds([targetId, nativeId], { packageName }).map(id => id.toLowerCase()),
+    )
+    if (ids.size === 0) return false
+    return killListStore.listEntries().some(
+      entry => ids.has(entry.id) && Array.isArray(entry.contentHashes) && entry.contentHashes.length > 0,
+    )
+  }
+
   function killHitForInputs(targetId, inputs) {
     if (!inputs || inputs.kind === 'builtin') return null
     const ids = expandKillIds(
@@ -1175,8 +1200,9 @@ function oversizedConsentMessage(hashError) {
     }
     if (inputs.installationShipped) {
       // Installation-shipped DSH bundles are part of the host installation trust root:
-      // kill-list revocations still block activation, while hash errors, oversized caps,
-      // and consent fingerprinting do not (and no consent baseline is recorded).
+      // kill-list revocations still block activation (including unbounded hashing when a
+      // hash-based kill rule targets this bundle, failing closed if the tree cannot be
+      // hashed), while consent fingerprinting and baseline writes do not apply.
       await killListStore.load()
       const kill = killHitForInputs(targetId, inputs)
       if (kill) {
@@ -1189,6 +1215,15 @@ function oversizedConsentMessage(hashError) {
           },
           inputs,
           kill,
+        }
+      }
+      if (inputs.hashError && hasHashKillRuleForTarget(targetId, inputs)) {
+        return {
+          blocked: {
+            status: 'unverifiable',
+            error: unverifiableMessage(inputs.hashError),
+          },
+          inputs,
         }
       }
       return { inputs, fingerprint: null, consentState: 'exempt' }
@@ -1994,7 +2029,10 @@ function oversizedConsentMessage(hashError) {
             fingerprint: fp,
           }))
       const consented = states.some(s => s.state === 'granted')
-      const unverifiable = !installationShipped && Boolean(unverifiableError)
+      const killHashUnverifiable = installationShipped
+        && Boolean(unverifiableError)
+        && evaluated.some(({ key, inputs }) => hasHashKillRuleForTarget(key, inputs))
+      const unverifiable = (!installationShipped && Boolean(unverifiableError)) || (!killHit && killHashUnverifiable)
       const oversizedUnconsented = !installationShipped && Boolean(oversizedError) && !consented
       const invalid = unverifiable || Boolean(killHit) || oversizedUnconsented || (!consented && states.some(s => s.state === 'required'))
 
@@ -3726,6 +3764,12 @@ function oversizedConsentMessage(hashError) {
         }
         throw Object.assign(
           new Error(kill.reason ? `Plugin disabled by the kill list: ${kill.reason}` : 'Plugin disabled by the kill list.'),
+          { code: 'bot/refused' },
+        )
+      }
+      if (inputs.hashError && hasHashKillRuleForTarget(targetId, inputs)) {
+        throw Object.assign(
+          new Error(unverifiableMessage(inputs.hashError, { action: 'approve' })),
           { code: 'bot/refused' },
         )
       }

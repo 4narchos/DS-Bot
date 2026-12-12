@@ -3590,15 +3590,96 @@ test('installation-shipped bundles skip consent, hash-error, and oversized block
   assert.match(consentBlocked.error.message, /kill list/i)
   assert.equal(bundles.get(timelinePkg).enabled, false)
 
-  // 5. Positive control: profile-owned bundle that spoofs availability:'installation' via
-  //    source or removable:true must NOT receive installation-shipped exemption.
-  const spoofedPkg = 'spoofed-profile-pkg'
-  bundles.set(spoofedPkg, {
-    name: spoofedPkg,
+  // 5. Positive control: oversized installation-shipped bundle MUST still be disabled and
+  //    blocked when a hash-only kill-list entry matches its real unbounded SHA-256 digest.
+  const oversizedRealHash = (await hashPluginTree(oversizedDir, { maxFiles: Infinity, maxBytes: Infinity })).hash
+  issuedAt = '2026-11-22T00:00:00.000Z'
+  killEntries = [
+    { id: `dsh:${timelinePkg}`, versions: '<=0.2.3', reason: 'emergency installation bundle kill' },
+    { id: `dsh:${oversizedPkg}`, contentHashes: [oversizedRealHash], reason: 'oversized hash-only kill' },
+  ]
+  pmCalls.length = 0
+  const refreshedOversizedKill = await call('plugins-catalog-refresh', {})
+  assert.equal(refreshedOversizedKill.ok, true)
+  assert.equal(
+    pmCalls.some(c => c[0] === 'setBundleEnabled' && c[1] === oversizedPkg && c[2] === false),
+    true,
+    'hash-only kill rule must still force-disable an oversized installation-shipped bundle',
+  )
+  assert.equal(bundles.get(oversizedPkg).enabled, false)
+  const killedOversizedItem = refreshedOversizedKill.value.plugins.find(p => p.id === `dsh:${oversizedPkg}`)
+  assert.equal(killedOversizedItem.killed, true)
+  assert.equal(killedOversizedItem.status, 'killed')
+  assert.match(killedOversizedItem.error, /oversized hash-only kill/i)
+
+  const reenableOversizedBlocked = await call('plugins-toggle', { id: `dsh:${oversizedPkg}`, enabled: true })
+  assert.equal(reenableOversizedBlocked.ok, false)
+  assert.match(reenableOversizedBlocked.error.message, /kill list/i)
+  assert.equal(bundles.get(oversizedPkg).enabled, false)
+
+  const consentOversizedBlocked = await call('plugins-consent', { id: `dsh:${oversizedPkg}` })
+  assert.equal(consentOversizedBlocked.ok, false)
+  assert.match(consentOversizedBlocked.error.message, /kill list/i)
+
+  // 6. Positive control: an installation-shipped bundle whose tree cannot be hashed (escaping
+  //    symlink) MUST fail closed as unverifiable when a hash-only kill rule targets it, and
+  //    recover cleanly once that hash-only kill rule is lifted.
+  bundles.get(timelinePkg).enabled = true
+  issuedAt = '2026-11-23T00:00:00.000Z'
+  killEntries = [
+    { id: `dsh:${timelinePkg}`, contentHashes: ['a'.repeat(64)], reason: 'hash kill requires verifiable tree' },
+  ]
+  pmCalls.length = 0
+  const refreshedUnverifiableHashKill = await call('plugins-catalog-refresh', {})
+  assert.equal(refreshedUnverifiableHashKill.ok, true)
+  assert.equal(
+    pmCalls.some(c => c[0] === 'setBundleEnabled' && c[1] === timelinePkg && c[2] === false),
+    true,
+    'unverifiable installation-shipped bundle must fail closed when targeted by a hash-only kill rule',
+  )
+  assert.equal(bundles.get(timelinePkg).enabled, false)
+  const unverifiableTimelineItem = refreshedUnverifiableHashKill.value.plugins.find(p => p.id === `dsh:${timelinePkg}`)
+  assert.equal(unverifiableTimelineItem.status, 'unverifiable')
+
+  const reenableUnverifiableBlocked = await call('plugins-toggle', { id: `dsh:${timelinePkg}`, enabled: true })
+  assert.equal(reenableUnverifiableBlocked.ok, false)
+  assert.match(reenableUnverifiableBlocked.error.message, /cannot be verified/i)
+
+  const consentUnverifiableBlocked = await call('plugins-consent', { id: `dsh:${timelinePkg}` })
+  assert.equal(consentUnverifiableBlocked.ok, false)
+  assert.match(consentUnverifiableBlocked.error.message, /cannot be verified/i)
+
+  issuedAt = '2026-11-24T00:00:00.000Z'
+  killEntries = []
+  const liftedAllKills = await call('plugins-catalog-refresh', {})
+  assert.equal(liftedAllKills.ok, true)
+  assert.equal(bundles.get(timelinePkg).enabled, true, 'lifting hash-only kill rule restores installation-shipped bundle')
+  assert.equal(bundles.get(oversizedPkg).enabled, true, 'lifting oversized hash-only kill rule restores installation-shipped bundle')
+
+  // 7. Positive controls: profile-owned bundles spoofing availability:'installation' via
+  //    either non-empty `source` OR `removable: true` individually must fail closed.
+  const spoofedSourcePkg = 'spoofed-source-pkg'
+  const spoofedRemovablePkg = 'spoofed-removable-pkg'
+  resolvedDirs.set(spoofedRemovablePkg, oversizedDir)
+  bundles.set(spoofedSourcePkg, {
+    name: spoofedSourcePkg,
     official: false,
     availability: 'installation',
     version: '1.0.0',
     source: `link:${oversizedDir}`,
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: false,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  })
+  bundles.set(spoofedRemovablePkg, {
+    name: spoofedRemovablePkg,
+    official: false,
+    availability: 'installation',
+    version: '1.0.0',
     enabled: true,
     installed: true,
     optional: false,
@@ -3608,7 +3689,8 @@ test('installation-shipped bundles skip consent, hash-error, and oversized block
     overrides: [],
   })
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get(spoofedPkg).enabled, false, 'bundle with profile source/removable must fail closed and not be exempted')
+  assert.equal(bundles.get(spoofedSourcePkg).enabled, false, 'bundle with profile source alone must fail closed and not be exempted')
+  assert.equal(bundles.get(spoofedRemovablePkg).enabled, false, 'bundle with removable:true alone must fail closed and not be exempted')
 })
 
 test('installation-shipped native providers stay stable without remount loops, hash kills still apply, and profile official bundles stay consent-gated', async (t) => {
