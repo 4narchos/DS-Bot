@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, LONG_HEAD, MESSAGE_INLINE_MAX, READ_LINE_MAX, SOURCE_KIND, TEXT_KEPT, TEXT_SHOW_MAX } from './constants.js'
 import { headOf, textOf } from './text.js'
-import { sameConversation } from './threads.js'
+import { roomMemberAddress, sameConversation } from './threads.js'
 import { visibleCharCount } from '../shared/text-count.js'
 
 export function install(rt) {
@@ -279,6 +279,28 @@ export function install(rt) {
   const wasFailureRequestDelivered = (fromId, toId, requestId, targetSessionId, parentWork) =>
     deliveredFailuresOf(fromId, toId, requestId, targetSessionId, parentWork).length > 0
 
+  const resolveExplicitLogicalAddress = (address, toId) => {
+    const resolved = rt.resolveLogicalSession?.(address)
+    if (typeof resolved === 'string' && resolved !== '') return resolved
+    // Accept both canonical `foreground:<botId>` and coordination workId alias `fg:<botId>`.
+    // Non-foreground addresses (`room:*`, `task:*`, `api:*`, etc.) NEVER fall back to `rt.chatOf(toId)`.
+    const isFgAlias = address.startsWith('fg:')
+    const fgBotId = isFgAlias
+      ? address.slice(3)
+      : (address.startsWith('foreground:') ? address.slice('foreground:'.length) : undefined)
+    if (fgBotId !== undefined && fgBotId !== '') {
+      if (isFgAlias) {
+        const viaForeground = rt.resolveLogicalSession?.(`foreground:${fgBotId}`)
+        if (typeof viaForeground === 'string' && viaForeground !== '') return viaForeground
+      }
+      if (typeof rt.resolveLogicalSession !== 'function' && fgBotId === toId && rt.botOf(fgBotId) !== undefined) {
+        const chatId = rt.chatOf(fgBotId)
+        return typeof chatId === 'string' && chatId !== '' ? chatId : undefined
+      }
+    }
+    return undefined
+  }
+
   async function deliver({
     fromId,
     fromName: senderName,
@@ -335,6 +357,33 @@ export function install(rt) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw Object.assign(new Error(`Unknown Bot ${toId}`), { delivered: false })
+    const explicitSessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
+    const explicitLogicalAddress = typeof logicalAddress === 'string' && logicalAddress.trim() !== ''
+      ? logicalAddress.trim()
+      : undefined
+    const effectiveLogicalAddress = explicitSessionId === undefined
+      ? (explicitLogicalAddress ?? (role === 'room' ? (roomMemberAddress(roomId, toId) ?? 'room:<missing>') : undefined))
+      : explicitLogicalAddress
+    let targetSessionId
+    if (explicitSessionId !== undefined) {
+      targetSessionId = explicitSessionId
+    } else if (effectiveLogicalAddress !== undefined) {
+      targetSessionId = resolveExplicitLogicalAddress(effectiveLogicalAddress, toId)
+      if (targetSessionId === undefined) {
+        // HARD INVARIANT (threads.js): an inactive/missing task or room logical address
+        // NEVER falls back to a Bot's foreground DM.
+        rt.warn?.(
+          'ds-bot: refusing delivery %s to %s (%s): logical address %s has no live session',
+          exchangeId,
+          toId,
+          role ?? 'message',
+          effectiveLogicalAddress,
+        )
+        return undefined
+      }
+    } else {
+      targetSessionId = rt.chatOf(toId)
+    }
     const fromName = senderName ?? from?.name ?? 'You'
     const room = rt.roomOf(roomId)
     const asker = work === undefined ? undefined : rt.botOf(rt.resolveWork?.(work)?.work?.from ?? state.works?.[work]?.from)?.name
@@ -385,7 +434,6 @@ export function install(rt) {
       ...(validLedgerDispatchSeqs.length > 0 ? { ledgerDispatchSeqs: validLedgerDispatchSeqs } : {}),
       ...(validRoomMessageIdentities.length > 0 ? { roomMessageIdentities: validRoomMessageIdentities } : {}),
     }
-    const targetSessionId = sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : undefined) ?? rt.chatOf(toId)
     const bookPeer = fromId !== undefined && from !== undefined
       ? fromId
       : (pairFrom !== undefined && rt.botOf(pairFrom) !== undefined ? pairFrom : undefined)
@@ -431,7 +479,7 @@ export function install(rt) {
 
       if (wake === false) {
         if (typeof rt.dispatchNote === 'function') {
-          const noteRes = await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
+          const noteRes = await rt.dispatchNote(effectiveLogicalAddress ?? targetSessionId, message, {
             idempotencyKey: idemKey,
             dedupKey: idemKey,
             sessionId: targetSessionId,
