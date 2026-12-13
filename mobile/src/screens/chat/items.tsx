@@ -42,6 +42,7 @@ export interface ChatItem {
   images?: number
   // The IM platform a user message came in over (parts.js viaOf).
   via?: string
+  requestId?: string
   imageRefs?: ImageRef[]
   fileRefs?: FileRef[]
   files?: FileRef[]
