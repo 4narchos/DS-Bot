@@ -137,9 +137,9 @@ function wrapHardenedProgram(script, programFormat) {
     script,
     '}).call(undefined);',
   ].join('\n')
-  return programFormat === 'function-body'
+  return (programFormat ?? 'function-body') === 'function-body'
     ? lockedBody
-    : `(async () => {\n${lockedBody}\n})()`
+    : `await (async () => {\n${lockedBody}\n})()`
 }
 
 const VIEW_COORDINATES = new Set([
