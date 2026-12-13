@@ -257,7 +257,7 @@ function openAndroidRelaySocket(url: string): WebSocket {
 }
 
 function isLocalRelayHost(hostname: string): boolean {
-  if (hostname === 'localhost' || hostname === '[::1]' || /^\[(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(hostname)) return true
+  if (hostname === 'localhost' || hostname === '[::1]' || /^\[f[cd][0-9a-f]{2}:/.test(hostname)) return true
   if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(hostname)) return false
   const [a, b] = hostname.split('.').map(Number)
   // Include the shared address range used by the host's Tailscale direct-IP mode.
