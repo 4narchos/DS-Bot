@@ -446,10 +446,11 @@ function MarkdownImage({ href, alt, linkHref, p, ink, sessionId, botId }: {
   }, [open, remote, sessionId, href, botId, loaded?.isPreview, loaded?.rev, call, callBinary, cacheKey])
 
   const shownEntry = remote ? remoteEntry : loaded
+  const hasLink = linkHref !== undefined && /^https?:\/\//i.test(linkHref)
   const onPress = useCallback(() => {
-    if (linkHref && /^https?:\/\//i.test(linkHref)) void Linking.openURL(linkHref).catch(() => {})
+    if (hasLink) void Linking.openURL(linkHref).catch(() => {})
     else if (shownEntry?.uri) setOpen(true)
-  }, [linkHref, shownEntry?.uri])
+  }, [hasLink, linkHref, shownEntry?.uri])
 
   const unavailable: PhotoUnavailable | undefined = dataUri ? dataRead?.unavailable : remote ? 'external' : undefined
   const photoEntry = remote ? null : (loaded?.isPreview === true ? fullLoaded : loaded)
@@ -460,10 +461,13 @@ function MarkdownImage({ href, alt, linkHref, p, ink, sessionId, botId }: {
   }, [dataUri, dataRead, remote, photoEntry, href])
 
   if (failed || !href || blockedCleartext) {
+    const style = [styles.imgFallback, { borderColor: ink.line, backgroundColor: ink.fill }]
+    const label = <Text style={[typeScale.caption, { color: ink.muted }]}>{alt || t('Image')}</Text>
+    if (blockedCleartext && hasLink) {
+      return <Pressable accessibilityRole="link" onPress={onPress} style={style}>{label}</Pressable>
+    }
     return (
-      <View style={[styles.imgFallback, { borderColor: ink.line, backgroundColor: ink.fill }]}>
-        <Text style={[typeScale.caption, { color: ink.muted }]}>{alt || t('Image')}</Text>
-      </View>
+      <View style={style}>{label}</View>
     )
   }
 

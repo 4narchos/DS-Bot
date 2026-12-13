@@ -36,6 +36,7 @@ function mountMarkdownImage(options?: {
   const bar = actions.slice(actions.indexOf('function PhotoActions('), actions.indexOf('\nconst styles ='))
   const saved: unknown[] = []
   const shared: unknown[] = []
+  const openedLinks: string[] = []
   const stores = new Map<string, ComponentStore>()
   let activeStoreKeys = new Set<string>()
   let current: { store: ComponentStore; cursor: number; memoCursor: number; effectCursor: number; pending: (() => void)[] } | undefined
@@ -106,7 +107,7 @@ function mountMarkdownImage(options?: {
     React: { createElement },
     ...hooks,
     Image: 'Image',
-    Linking: { openURL: async () => {} },
+    Linking: { openURL: async (url: string) => { openedLinks.push(url) } },
     Modal: 'Modal',
     Platform: { OS: options?.platform ?? 'ios' },
     Pressable: 'Pressable',
@@ -137,6 +138,7 @@ function mountMarkdownImage(options?: {
   return {
     saved,
     shared,
+    openedLinks,
     render: (href: string, extra?: Record<string, unknown>) => {
       activeStoreKeys = new Set<string>()
       const tree = renderNode(createElement(screen.MarkdownImage, props(href, extra)))
@@ -174,8 +176,23 @@ test('Android uses the image fallback for HTTP URLs without loading them and sti
   assert.deepEqual(imagesOf(blocked), [])
   assert.deepEqual(textsOf(blocked), ['chart'])
   assert.deepEqual(fetchedPaths, [])
+  assert.equal(button(blocked, 'chart'), undefined)
   const secure = 'https://example.test/chart.png'
   assert.ok(imagesOf(chat.render(secure)).some(node => node.props.source.uri === secure))
+})
+
+test('an Android HTTP image placeholder still opens its enclosing web link when tapped', () => {
+  const chat = mountMarkdownImage({ platform: 'android' })
+  const href = 'http://example.test/thumb.png'
+  const linkHref = 'https://example.test/report'
+  const tree = chat.render(href, { linkHref })
+  assert.deepEqual(imagesOf(tree), [])
+  assert.deepEqual(chat.openedLinks, [])
+  const link = button(tree, 'chart')
+  assert.equal(link?.props.accessibilityRole, 'link')
+  link!.props.onPress()
+  assert.deepEqual(chat.openedLinks, [linkHref])
+  assert.equal(button(chat.render(href, { linkHref: 'file:///report' }), 'chart'), undefined)
 })
 
 test('a data image in the text is shown, saved and shared as one set of bytes without polluting markdownImageCache', async () => {
