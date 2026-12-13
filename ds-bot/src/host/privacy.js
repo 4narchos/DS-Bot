@@ -4650,7 +4650,6 @@ export function install(rt) {
     }
     return { botId: undefined, sessionId: directId }
   }
-  const callerOf = async (exec) => (await callerContextOf(exec)).botId
 
   const teamFolder = () => rt.teamFolder() ?? resolve(rt.defaultTeamFolder())
   const teamMemory = join(rt.home, 'memory', 'team')
