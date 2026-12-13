@@ -13,7 +13,7 @@ const { outputFiles } = await build({
 const react = {
   createElement: (type, props, ...children) => ({ type, props: { ...props, children: children.flat(Infinity) } }),
   useState: initial => [initial, () => {}], useEffect() {}, useLayoutEffect() {},
-  useMemo: make => make(), useCallback: fn => fn, useRef: current => ({ current }), Fragment: Symbol('Fragment'),
+  useMemo: make => make(), useCallback: fn => fn, useRef: current => ({ current }), useId: () => 'id-1', Fragment: Symbol('Fragment'),
 }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, { module, exports: module.exports, require: () => react })
@@ -311,4 +311,122 @@ test('a refused change goes through the existing error runner without changing t
   await Promise.all(pending)
   assert.deepEqual(errors, [failure])
   assert.equal(group.props.value, 'catalog')
+})
+
+test('CapabilitiesPage supports adding and re-importing Skill folder capabilities with immutable actions', async () => {
+  const states = []
+  const savedPayloads = []
+  const deletedNames = []
+  const directoryItem = { name: 'folder-guide', kind: 'skill', source: 'directory', description: 'Original desc', directory: '/tmp/skills/folder-guide' }
+  const renderPage = (caps = [directoryItem]) => {
+    const origUseState = react.useState
+    let slot = 0
+    react.useState = (initial) => {
+      const idx = slot++
+      if (!(idx in states)) states[idx] = typeof initial === 'function' ? initial() : initial
+      return [states[idx], next => { states[idx] = typeof next === 'function' ? next(states[idx]) : next }]
+    }
+    try {
+      const renderTree = node => {
+        if (!node || typeof node !== 'object') return node
+        if (Array.isArray(node)) return node.map(renderTree)
+        if (typeof node.type === 'function' && ['CapabilitiesPage', 'CapabilityForm', 'CapabilityRow', 'Field'].includes(node.type.name)) {
+          return renderTree(node.type(node.props ?? {}))
+        }
+        return node.props?.children ? { ...node, props: { ...node.props, children: renderTree(node.props.children) } } : node
+      }
+      return renderTree(CapabilitiesPage({
+        roster: { capabilities: caps },
+        actions: {
+          previewSkillDirectory: async directory => ({ name: 'folder-guide', description: 'Preview desc', directory }),
+          saveCapability: async payload => { savedPayloads.push(payload); return payload },
+          deleteCapability: async name => { deletedNames.push(name) },
+          folders: async () => ({ folders: [], team: null, picker: 'browse' }),
+        },
+        run: promise => promise,
+      }))
+    } finally {
+      react.useState = origUseState
+    }
+  }
+
+  let tree = renderPage()
+  const rowButtons = walk(tree).filter(node => node.type === 'button').map(textOf)
+  assert.equal(rowButtons.includes('Re-import from folder'), true, 'directory skill row shows Re-import from folder')
+  assert.equal(rowButtons.includes('Remove'), true, 'directory skill row shows Remove')
+  assert.equal(rowButtons.includes('Edit'), false, 'directory skill row hides text Edit')
+  assert.ok(textOf(tree).includes('Skill folder'))
+
+  // Open new capability form via Add capability button.
+  walk(tree).find(node => node.type === 'button' && textOf(node).includes('Add capability')).props.onClick()
+  tree = renderPage([])
+  const selects = () => walk(tree).filter(node => node.props?.options && typeof node.props.onChange === 'function')
+  selects()[0].props.onChange('skill')
+  tree = renderPage([])
+  const sourceSelect = selects().find(node => node.props.options.some(opt => opt.value === 'directory'))
+  assert.ok(sourceSelect, 'Skill source selector must use SelectMenu with directory option')
+  sourceSelect.props.onChange('directory')
+  tree = renderPage([])
+
+  const form = walk(tree).find(node => node.type === 'form')
+  assert.equal(walk(form).some(node => node.type === 'textarea'), false, 'directory skill omits free-text instructions textarea')
+  const fm = walk(form).find(node => node.type?.name === 'FolderMenu')
+  assert.ok(fm, 'form renders FolderMenu for Skill folder selection')
+  assert.equal(fm.props.chooseLabel, 'Choose a skill folder')
+  await fm.props.onPick('/tmp/new-skill')
+  await new Promise(resolve => setImmediate(resolve))
+
+  tree = renderPage([])
+  const submitBtn = walk(tree).find(node => node.type === 'button' && node.props.type === 'submit')
+  assert.equal(submitBtn.props.disabled, false)
+  walk(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual({ ...savedPayloads.at(-1) }, {
+    name: 'folder-guide',
+    kind: 'skill',
+    description: 'Preview desc',
+    source: 'directory',
+    originalName: undefined,
+    directory: '/tmp/new-skill',
+  })
+
+  // Open re-import flow on directoryItem: requires picking folder before submitting.
+  states.length = 0
+  tree = renderPage([directoryItem])
+  walk(tree).find(node => node.type === 'button' && textOf(node) === 'Re-import from folder').props.onClick()
+  tree = renderPage([directoryItem])
+  const reimportSubmit = walk(tree).find(node => node.type === 'button' && node.props.type === 'submit')
+  assert.equal(textOf(reimportSubmit), 'Re-import from folder')
+  assert.equal(reimportSubmit.props.disabled, true, 'must pick a folder before re-importing')
+
+  // Pick replacement folder during re-import, verify submit sends originalName + new directory.
+  const reimportForm = walk(tree).find(node => node.type === 'form')
+  const reimportFm = walk(reimportForm).find(node => node.type?.name === 'FolderMenu')
+  assert.ok(reimportFm, 're-import form renders FolderMenu')
+  assert.equal(reimportFm.props.chooseLabel, 'Re-import from folder')
+  await reimportFm.props.onPick('/tmp/reimported-skill')
+  await new Promise(resolve => setImmediate(resolve))
+  tree = renderPage([directoryItem])
+  assert.equal(walk(tree).find(node => node.type === 'button' && node.props.type === 'submit').props.disabled, false)
+  walk(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual({ ...savedPayloads.at(-1) }, {
+    name: 'folder-guide',
+    kind: 'skill',
+    description: 'Preview desc',
+    source: 'directory',
+    originalName: 'folder-guide',
+    directory: '/tmp/reimported-skill',
+  })
+
+  // Verify Remove action requires confirm click and deletes folder-guide.
+  states.length = 0
+  tree = renderPage([directoryItem])
+  walk(tree).find(node => node.type === 'button' && textOf(node) === 'Remove').props.onClick()
+  tree = renderPage([directoryItem])
+  const confirmBtn = walk(tree).find(node => node.type === 'button' && textOf(node) === 'Click again to delete.')
+  assert.ok(confirmBtn, 'first Remove click reveals confirm prompt')
+  confirmBtn.props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual([...deletedNames], ['folder-guide'])
 })
