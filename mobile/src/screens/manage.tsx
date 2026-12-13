@@ -130,7 +130,7 @@ function SwitchRow({ label, hint, on, disabled, onChange }: { label: string; hin
         <Text style={[typeScale.settingsRow, { color: p.ink }]}>{label}</Text>
         {hint ? <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}>{hint}</Text> : null}
       </View>
-      <Pressable accessibilityRole="switch" accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => onChange(!on)}
+      <Pressable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => onChange(!on)}
         style={[styles.switch, { backgroundColor: on ? p.accent : p.line }]}>
         <View style={[styles.knob, { backgroundColor: p.accentInk, alignSelf: on ? 'flex-end' : 'flex-start' }]} />
       </Pressable>
@@ -230,7 +230,7 @@ export function BotDetails({ route, navigation }: any) {
     setAvatarInView(true)
   }, [bot?.id])
   if (bot === undefined) return <Screen title=""><BackRow title="" onBack={() => navigation.goBack()} /></Screen>
-  const permissions = (team as { permissions?: { options?: { value: string; name: string }[]; defaultPreset?: string } } | null)?.permissions
+  const permissions = team?.permissions
   // The desktop's details pane (details-drawer.js): who it is, then model,
   // permission, folder, instructions, memory, usage and scheduled tasks. Its gear
   // opens the Bot settings.
@@ -298,25 +298,24 @@ function DetailTitle({ text }: { text: string }) {
   return <Text style={[typeScale.caption, { color: p.ink2, marginTop: 18, marginBottom: 8 }]}>{text}</Text>
 }
 
-const PRESET_LABELS: Record<string, string> = { 'read-only': 'Read only', 'workspace-write': 'Workspace', 'danger-full-access': 'Full access' }
+const PRESET_LABELS: Record<string, string> = { 'read-only': 'Read only', 'workspace-write': 'Workspace', 'danger-full-access': 'Full access', review: 'Review for me' }
 
-// The presets DeepSeek Harness offers, as one segmented choice (permission-picker.js);
-// a pick shows at once and the saved value catches up.
-function PermissionPicker({ options, saved, onPick }: { options: { value: string; name: string }[]; saved?: string; onPick: (value: string) => void }) {
+const presetLabel = (value: string, options?: { value: string; name: string }[]) =>
+  Object.hasOwn(PRESET_LABELS, value) ? t(PRESET_LABELS[value]) : options?.find(option => option.value === value)?.name ?? value
+
+// The presets DeepSeek Harness offers, as one segmented choice (permission-picker.js).
+function PermissionPicker({ options, saved, disabled, onPick }: { options: { value: string; name: string }[]; saved?: string; disabled?: boolean; onPick: (value: string) => void }) {
   const { p } = useTheme()
-  const [pending, setPending] = useState<string | null>(null)
-  useEffect(() => { if (pending === saved) setPending(null) }, [saved, pending])
-  const current = pending ?? saved
   return (
     <View style={[styles.segments, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
       {options.map(option => {
-        const on = option.value === current
+        const on = option.value === saved
         const danger = option.value === 'danger-full-access'
         return (
-          <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: on }} onPress={() => { if (!on) { setPending(option.value); onPick(option.value) } }}
+          <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => { if (!on) onPick(option.value) }}
             style={[styles.segment, on ? { backgroundColor: p.card } : null]}>
             <Text style={[typeScale.small, { color: danger ? p.danger : on ? p.ink : p.ink2, fontWeight: on ? '500' : '400' }]} numberOfLines={1}>
-              {PRESET_LABELS[option.value] ? t(PRESET_LABELS[option.value]) : option.name}
+              {presetLabel(option.value, options)}
             </Text>
           </Pressable>
         )
@@ -620,6 +619,14 @@ export function GroupDetails({ route, navigation }: any) {
         ))}
         <DetailTitle text={t('Who answers')} />
         <Text style={[typeScale.small, { color: p.ink }]}>{mode === 'admin' ? t('Admin leads') : t('Everyone')}</Text>
+        {room.permission !== undefined ? (
+          <>
+            <DetailTitle text={t('Permissions')} />
+            <Text style={[typeScale.small, { color: room.permission === 'danger-full-access' ? p.danger : p.ink }]}>
+              {presetLabel(room.permission, team?.permissions?.options)}
+            </Text>
+          </>
+        ) : null}
         {team?.memory === false ? null : (
           <>
             <DetailTitle text={t('Memory')} />
@@ -644,6 +651,10 @@ export function GroupSettings({ route, navigation }: any) {
   const room = roomOf(team, route.params?.roomId ?? '')
   if (room === undefined) return <Screen title=""><BackRow title="" onBack={() => navigation.goBack()} /></Screen>
   const bots = team?.bots ?? []
+  const permissions = team?.permissions
+  const permissionOptions = permissions?.options
+  const sharedPermission = room.permission !== undefined
+  const readOnly = Boolean(team?.readOnly)
   const canSetAvatar = hello?.capabilities?.includes('room-avatars') === true
   const members = new Set(room.members ?? [])
   const update = (patch: Record<string, unknown>) => void run('update-room', { id: room.id, ...patch })
@@ -681,6 +692,19 @@ export function GroupSettings({ route, navigation }: any) {
               options={ROOM_MODES.map(([id, label]) => ({ id, label: t(label) }))} />
           </View>
         </Section>
+        {permissionOptions && permissionOptions.length > 0 ? (
+          <Section label={t('Permissions')}>
+            <SwitchRow label={t('Same for every member')} hint={t("Replaces each member's own permissions in this group.")}
+              on={sharedPermission} disabled={readOnly}
+              onChange={on => update({ permission: on ? permissions?.defaultPreset ?? permissionOptions[0].value : null })} />
+            {sharedPermission ? (
+              <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
+                <PermissionPicker options={permissionOptions} saved={room.permission} disabled={readOnly}
+                  onPick={permission => update({ permission })} />
+              </View>
+            ) : null}
+          </Section>
+        ) : null}
         <Section label={t('Working folder')}>
           <Row label={t('Folder')} value={room.workDir ? folderName(room.workDir) : t("Each Bot's own folder")}
             onPress={() => navigation.navigate('Folder', { current: room.workDir, onPick: 'room', roomId: room.id })} />
