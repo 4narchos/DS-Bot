@@ -364,16 +364,17 @@ function MarkdownImage({ href, alt, linkHref, p, ink, sessionId, botId }: {
   const { call, callBinary } = useTeam()
   const dataUri = /^data:image\//i.test(href)
   const remote = /^https?:\/\//i.test(href) || dataUri
+  const blockedCleartext = Platform.OS === 'android' && /^http:\/\//i.test(href)
   const cacheKey = remote ? href : `${sessionId ?? ''}:${botId ?? ''}:${href}`
   // Inline `data:` images decode locally without writing into global `markdownImageCache`,
   // so large inline payloads never evict workspace image entries.
   const dataRead = useMemo(() => (dataUri ? photoFromDataUri(href) : null), [dataUri, href])
   const remoteEntry = useMemo<CachedImage | null>(() => {
-    if (!remote) return null
+    if (!remote || blockedCleartext) return null
     if (!dataUri) return { uri: href, bytes: 0, objectUrl: false, at: 0 }
     const uri = dataRead?.photo === undefined ? href : photoUri(dataRead.photo)
     return { uri, mime: dataRead?.photo?.mime, bytes: 0, objectUrl: false, at: 0 }
-  }, [remote, dataUri, href, dataRead])
+  }, [remote, blockedCleartext, dataUri, href, dataRead])
   const [loaded, setLoaded] = useState<CachedImage | null>(() => (remote ? remoteEntry : markdownImageCache.get(cacheKey) ?? null))
   const [fullLoaded, setFullLoaded] = useState<CachedImage | null>(null)
   const [failed, setFailed] = useState(false)
@@ -458,7 +459,7 @@ function MarkdownImage({ href, alt, linkHref, p, ink, sessionId, botId }: {
     return photoFromCachedImage(photoEntry, mdFileName(href))
   }, [dataUri, dataRead, remote, photoEntry, href])
 
-  if (failed || !href) {
+  if (failed || !href || blockedCleartext) {
     return (
       <View style={[styles.imgFallback, { borderColor: ink.line, backgroundColor: ink.fill }]}>
         <Text style={[typeScale.caption, { color: ink.muted }]}>{alt || t('Image')}</Text>

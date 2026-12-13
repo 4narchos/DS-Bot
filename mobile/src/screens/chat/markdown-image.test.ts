@@ -28,6 +28,7 @@ interface ComponentStore {
 // The real MarkdownImage with the real action bar and the real byte check, opened and tapped.
 function mountMarkdownImage(options?: {
   fetchMarkdownImage?: (call: unknown, callBinary: unknown, params: { preview: boolean; path: string }, key: string) => Promise<CachedImage | null>
+  platform?: string
 }) {
   const markdown = source('./markdown.tsx')
   const image = markdown.slice(markdown.indexOf('const MD_IMAGE_TTL_MS = '), markdown.indexOf('\nfunction HScroll('))
@@ -107,6 +108,7 @@ function mountMarkdownImage(options?: {
     Image: 'Image',
     Linking: { openURL: async () => {} },
     Modal: 'Modal',
+    Platform: { OS: options?.platform ?? 'ios' },
     Pressable: 'Pressable',
     Text: 'Text',
     View: 'View',
@@ -158,6 +160,23 @@ function openViewer(href: string) {
   chat.open(tree)
   return { chat, tree: chat.render(href) }
 }
+
+test('Android uses the image fallback for HTTP URLs without loading them and still renders HTTPS images', () => {
+  const fetchedPaths: string[] = []
+  const chat = mountMarkdownImage({
+    platform: 'android',
+    fetchMarkdownImage: async (_call, _callBinary, { path }) => {
+      fetchedPaths.push(path)
+      return null
+    },
+  })
+  const blocked = chat.render('HTTP://example.test/chart.png', { sessionId: 'session-1' })
+  assert.deepEqual(imagesOf(blocked), [])
+  assert.deepEqual(textsOf(blocked), ['chart'])
+  assert.deepEqual(fetchedPaths, [])
+  const secure = 'https://example.test/chart.png'
+  assert.ok(imagesOf(chat.render(secure)).some(node => node.props.source.uri === secure))
+})
 
 test('a data image in the text is shown, saved and shared as one set of bytes without polluting markdownImageCache', async () => {
   clearAllImageCaches()
