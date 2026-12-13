@@ -474,6 +474,57 @@ test('a network failure keeps its cause for diagnosis', async () => {
   }
 })
 
+test('WeChat preserves network messages and wrapped timeouts before and after headers (#3810)', async () => {
+  for (const [cause, expected, timeout] of [
+    [new DOMException('connection interrupted'), 'connection interrupted', false],
+    [{ code: '', message: 'socket closed' }, 'socket closed', false],
+    [{ code: 0 }, 'fetch failed', false],
+    [{ code: 'ECONNRESET', message: 'reset' }, 'ECONNRESET', false],
+    [new DOMException('cancelled', 'AbortError'), 'timeout', true],
+    [new DOMException('deadline', 'TimeoutError'), 'timeout', true],
+  ]) {
+    const failure = new TypeError('fetch failed', { cause })
+    const fail = async () => { throw failure }
+    for (const afterHeaders of [false, true]) {
+      const fetch = afterHeaders ? async () => ({ ok: true, status: 200, text: fail }) : fail
+      await assert.rejects(weixin.check(FIELDS, { fetch }), error => {
+        assert.equal(error.message, expected)
+        assert.equal(error.cause, failure)
+        assert.equal(error.timeout, timeout)
+        assert.equal(Boolean(error.afterHeaders), afterHeaders)
+        return true
+      })
+    }
+  }
+})
+
+for (const media of [false, true]) {
+  test(`WeChat logs the real ${media ? 'media' : 'poll'} failure for a numeric zero code (#3810)`, async t => {
+    const fake = await fakeIlink()
+    const runtime = { cursor: 'before' }
+    const { env: watched, warns } = tracked(fake, runtime)
+    const image = `${fake.base}image`
+    fake.replies.updates = {
+      ret: 0, get_updates_buf: 'after',
+      msgs: [{ from_user_id: 'u1', client_id: 'm1', item_list: [{ type: 2, image_item: { media: { full_url: image } } }] }],
+    }
+    watched.fetch = async (url, options) => {
+      if (media ? String(url) === image : String(url).endsWith('/getupdates')) {
+        const detail = media ? 'connection interrupted at https://cdn.invalid/image?encrypted_query_param=example' : 'connection interrupted'
+        throw new TypeError('fetch failed', { cause: new DOMException(detail) })
+      }
+      return fetch(url, options)
+    }
+    const handle = weixin.connect(FIELDS, watched, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+    t.after(() => { handle.stop(); fake.close() })
+    const prefix = media ? 'weixin media download failed:' : 'weixin poll failed:'
+    const warning = await until(() => warns.find(line => line.includes(prefix)))
+    assert.ok(warning?.includes(`${prefix} connection interrupted`), warning)
+    assert.doesNotMatch(warning, /cdn\.invalid|encrypted_query_param|example/)
+    assert.equal(runtime.cursor, 'before')
+  })
+}
+
 // A missing ret only means success when the body is a real getupdates answer: a
 // proxy error page (non-JSON) or an empty object must not read as an idle poll.
 test('check refuses a non-JSON answer and an empty object without ret', async () => {

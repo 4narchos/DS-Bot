@@ -1045,11 +1045,21 @@ const raceSignal = (promise, signal) => {
   })
 }
 
+function networkErrorMessage(error) {
+  // DOMException can have a numeric code of 0 even when its message is useful.
+  const { code, message } = error?.cause ?? {}
+  if (typeof code === 'string' && code.trim() !== '') return code
+  // A failed media request can include its signed download URL in the message.
+  return String(message || error?.message || error).replace(/https?:\/\/\S+/gi, '[hidden]')
+}
+
 const isAbortOrTimeout = (error, deadlineSignal, callerSignal) => {
   if (callerSignal?.aborted) return false
   if (deadlineSignal?.aborted) return true
   return error?.name === 'AbortError'
     || error?.name === 'TimeoutError'
+    || error?.cause?.name === 'AbortError'
+    || error?.cause?.name === 'TimeoutError'
     || /timed?\s*out|aborted/i.test(String(error?.message ?? ''))
 }
 
@@ -1138,9 +1148,8 @@ async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIM
             throw error
           }
           const timedOut = isAbortOrTimeout(error, deadlineSignal, signal)
-          const cause = error?.cause?.code ?? error?.cause?.message
           throw Object.assign(
-            new Error(timedOut ? 'timeout' : String(cause ?? error?.message ?? error), { cause: error }),
+            new Error(timedOut ? 'timeout' : networkErrorMessage(error), { cause: error }),
             { timeout: timedOut, afterHeaders: true },
           )
         }
@@ -1166,8 +1175,7 @@ async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIM
     const timedOut = isAbortOrTimeout(error, undefined, signal)
     // fetch reports "fetch failed" and hides ENOTFOUND, ECONNRESET and the like in
     // cause; surface it in the message and keep the chain for diagnosis.
-    const cause = error?.cause?.code ?? error?.cause?.message
-    throw Object.assign(new Error(timedOut ? 'timeout' : String(cause ?? error?.message ?? error), { cause: error }), { timeout: timedOut })
+    throw Object.assign(new Error(timedOut ? 'timeout' : networkErrorMessage(error), { cause: error }), { timeout: timedOut })
   }
 }
 
@@ -1266,7 +1274,7 @@ async function downloadMedia(media, fallbackHex, limit, env, signal, trustBases)
     // A network failure fetching media is transient: the same URL works once
     // the network recovers, so the batch must hold the cursor and retry rather
     // than deliver the message permanently stripped of its media.
-    throw Object.assign(new Error(`weixin media download failed: ${error?.cause?.code ?? error?.cause?.message ?? error?.message ?? error}`), { cause: error, transientMedia: true })
+    throw Object.assign(new Error(`weixin media download failed: ${networkErrorMessage(error)}`), { cause: error, transientMedia: true })
   }
   if (got === undefined) return undefined
   if (got.overLimit) {
