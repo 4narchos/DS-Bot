@@ -4639,3 +4639,696 @@ test('Devin P1-3 (#3770): background heldBack() never replays an older non-stall
     assert.equal(rt.state.switching['g-b1-1']?.stalled, true)
   }
 })
+
+test('R6 P1-1 (#3770): pumpDirectContinuation post-await TOCTOU re-check releases uncommitted claim and never calls agent.followup when target rolls over or stalls mid-resolveAgent', async (t) => {
+  // Subcase A: target B rolls over to C DURING `await rt.resolveAgent(B)` -> MUST release
+  // uncommitted claim on B, NEVER call agentB.followup, and cleanly re-pump onto live C.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-r6-p11-rollover',
+      workRef: 'W701',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'idle',
+    })
+
+    // Force `rt.resolveAgent('g-b1-1')` through `sessionController.resolveAgent` so we can
+    // pause cleanly after `adoptDirectContinuation` has already claimed `work` on B.
+    host.agents.delete('g-b1-1')
+    let resolveEntered
+    let releaseResolve
+    const enteredPromise = new Promise((resolve) => { resolveEntered = resolve })
+    const resolveGate = new Promise((resolve) => { releaseResolve = resolve })
+    const origResolve = host.ctx.sessionController.resolveAgent
+    host.ctx.sessionController.resolveAgent = async (sid) => {
+      if (sid === 'g-b1-1') {
+        resolveEntered()
+        await resolveGate
+      }
+      return origResolve(sid)
+    }
+
+    const deliveryKey = 'coord-direct:w-r6-p11-rollover:q1'
+    const sendPromise = rt.sendDirectContinuation({
+      sessionId: 'g-b1-1',
+      workId: work.workId,
+      idempotencyKey: deliveryKey,
+      content: [{ type: 'text', text: 'Continue on live part after mid-await rollover' }],
+      source: { kind: REPLY_KIND, questionId: 'q-r6-p11-a' },
+    })
+
+    await enteredPromise
+    assert.equal(db.getWork(work.workId).status, 'running', 'claim must be active on B while resolveAgent awaits')
+    assert.ok(db.getWork(work.workId).claimToken !== null)
+
+    // Rollover B ('g-b1-1') -> C ('g-b1-2') while `resolveAgent('g-b1-1')` is suspended.
+    rt.roomOf('r1').segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() }] }
+    rt.roomOf('r1').sessions.b1 = 'g-b1-2'
+    rt.pastOwners.set('g-b1-1', { botId: 'b1', roomId: 'r1' })
+    host.agentOf('g-b1-2')
+
+    releaseResolve()
+    const firstResult = await sendPromise
+    assert.equal(firstResult.sent, false)
+    assert.equal(firstResult.held, true)
+    assert.equal(firstResult.status, 'session_changed')
+    assert.equal(host.agentOf('g-b1-1').calls.length, 0, 'retired part B must NEVER receive agentB.followup after mid-await rollover')
+
+    // Automatic re-pump after releasing the uncommitted claim must rebind and deliver to C.
+    await waitFor(
+      () => host.agentOf('g-b1-2').calls.some(([, m]) => m?.source?.idempotencyKey === deliveryKey),
+      3000,
+      'automatic re-pump of continuation to live successor C',
+    )
+    assert.equal(host.agentOf('g-b1-1').calls.length, 0, 'retired part B must still have zero followup calls')
+    assert.equal(
+      host.agentOf('g-b1-2').calls.filter(([, m]) => m?.source?.idempotencyKey === deliveryKey).length,
+      1,
+      'live successor C must receive the continuation exactly once',
+    )
+    const afterWork = db.getWork(work.workId)
+    assert.equal(afterWork.sessionId, 'g-b1-2')
+    assert.equal(afterWork.status, 'running')
+    assert.equal(afterWork.activeDeliveryKey, deliveryKey)
+  }
+
+  // Subcase B: target B transitions to same-part stalled DURING `await rt.resolveAgent(B)` ->
+  // MUST release uncommitted claim on B and NEVER call agentB.followup.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-r6-p11-stall',
+      workRef: 'W702',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'idle',
+    })
+
+    host.agents.delete('g-b1-1')
+    let resolveEntered
+    let releaseResolve
+    const enteredPromise = new Promise((resolve) => { resolveEntered = resolve })
+    const resolveGate = new Promise((resolve) => { releaseResolve = resolve })
+    const origResolve = host.ctx.sessionController.resolveAgent
+    host.ctx.sessionController.resolveAgent = async (sid) => {
+      if (sid === 'g-b1-1') {
+        resolveEntered()
+        await resolveGate
+      }
+      return origResolve(sid)
+    }
+
+    const sendPromise = rt.sendDirectContinuation({
+      sessionId: 'g-b1-1',
+      workId: work.workId,
+      idempotencyKey: 'coord-direct:w-r6-p11-stall:q2',
+      content: [{ type: 'text', text: 'Must not enter stalled part B' }],
+      source: { kind: REPLY_KIND, questionId: 'q-r6-p11-b' },
+    })
+
+    await enteredPromise
+    assert.equal(db.getWork(work.workId).status, 'running')
+
+    rt.state.switching['g-b1-1'] = {
+      botId: 'b1',
+      roomId: 'r1',
+      since: Date.now() - 10_000,
+      attempts: 5,
+      stalled: true,
+      stalledAt: Date.now(),
+      lastError: 'stalled mid-resolveAgent',
+    }
+
+    releaseResolve()
+    const res = await sendPromise
+    assert.equal(res.sent, false)
+    assert.equal(res.held, true)
+    assert.equal(res.status, 'part_switch_stalled')
+    assert.equal(host.agentOf('g-b1-1').calls.length, 0, 'stalled part B must NEVER receive agentB.followup')
+    const afterWork = db.getWork(work.workId)
+    assert.equal(afterWork.status, 'idle', 'uncommitted claim on stalled B must be released back to idle')
+    assert.equal(afterWork.claimToken, null)
+    assert.equal(afterWork.activeDeliveryKey, null)
+    assert.equal(rt.hasActiveWorkClaim(work.workId), false)
+  }
+})
+
+test('R6 P1-2 + P2-2 (#3770): rebindPendingContinuation fails closed without delivery status backend, bounds hung readSessionInbox, and holds on transient queryDeliveryStatus timeout', async (t) => {
+  // Subcase A: `wasPreviouslyClaimedOnOld === true` with `!hasStatusBackend` + `hasColdInboxReader`
+  // MUST immediately fail closed (`admission_unverified`) and NEVER double-rebind to B.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-r6-p12-no-backend',
+      workRef: 'W703',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'idle',
+    })
+    const key = 'coord-direct:w-r6-p12-no-backend:q1'
+    const tok = 'tok-r6-p12-claimed-old'
+    db.updateWorkMeta(work.workId, meta => ({
+      ...meta,
+      activeDirectContinuation: {
+        idempotencyKey: key,
+        continuationToken: tok,
+        claimToken: 'clm-old-unverified',
+        sessionId: 'g-b1-1',
+        claimedAt: Date.now() - 1_000,
+      },
+      pendingDirectContinuations: [{
+        workId: work.workId,
+        sessionId: 'g-b1-1',
+        idempotencyKey: key,
+        continuationToken: tok,
+        state: 'pending',
+        content: [{ type: 'text', text: 'Previously claimed continuation without status backend' }],
+        source: { kind: REPLY_KIND, idempotencyKey: key, coordContinuationToken: tok },
+      }],
+    }))
+
+    // Remove every delivery status backend for old session 'g-b1-1', while keeping cold inbox reader.
+    host.agents.delete('g-b1-1')
+    delete host.ctx.sessionController.page
+    delete host.ctx.sessionController.deliveryStatus
+    let coldInboxReads = 0
+    rt.readSessionInbox = async () => {
+      coldInboxReads += 1
+      return { inboxPresent: true, nextStep: [], nextTurn: [] }
+    }
+
+    await rt.scanPendingDirectContinuations()
+    await settle(40)
+    assert.equal(coldInboxReads, 0, 'fail-closed check must return admission_unverified before calling readSessionInbox')
+    assert.equal(host.agentOf('g-b1-2').calls.length, 0, 'must NEVER double-rebind/deliver to B without status backend proof')
+    assert.equal(
+      db.getWork(work.workId).meta?.pendingDirectContinuations?.[0]?.sessionId,
+      'g-b1-1',
+      'pending continuation must stay unbound on old session when admission is unverified',
+    )
+  }
+
+  // Subcase B: hung `rt.readSessionInbox` times out cleanly via `activationTimeoutMs()` and
+  // releases BOTH `isWorkDispatching` and `pendingContinuationRebinds`, then succeeds on retry.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-r6-p22-hung-inbox',
+      workRef: 'W704',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    })
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Queued work blocked only while rebind is in flight' },
+    })
+    const key = 'coord-direct:w-r6-p22-hung-inbox:q1'
+    const tok = 'tok-r6-p22-hung-inbox'
+    db.updateWorkMeta(work.workId, meta => ({
+      ...meta,
+      pendingDirectContinuations: [{
+        workId: work.workId,
+        sessionId: 'g-b1-1',
+        idempotencyKey: key,
+        continuationToken: tok,
+        state: 'pending',
+        content: [{ type: 'text', text: 'Rebind after hung cold inbox timeout' }],
+        source: { kind: REPLY_KIND, idempotencyKey: key, coordContinuationToken: tok },
+      }],
+    }))
+
+    rt.dispatchActivationTimeoutMs = 45
+    rt.schedulerRetryInitialMs = 5_000
+    let inboxAttempts = 0
+    let firstInboxEntered
+    const firstInboxStarted = new Promise((resolve) => { firstInboxEntered = resolve })
+    rt.readSessionInbox = async () => {
+      inboxAttempts += 1
+      if (inboxAttempts === 1) {
+        firstInboxEntered()
+        return new Promise(() => {})
+      }
+      return { inboxPresent: true, nextStep: [], nextTurn: [] }
+    }
+
+    await rt.scanPendingDirectContinuations()
+    await firstInboxStarted
+    assert.equal(
+      rt.recoverStrandedRunningWork(work.workId, { reason: 'check_in_flight' }).reason,
+      'in_flight',
+      'beginWorkDispatch guard must be active while readSessionInbox is running',
+    )
+
+    // Wait for bounded timeout to expire and release both guards cleanly.
+    await waitFor(
+      () => rt.recoverStrandedRunningWork(work.workId, { reason: 'check_released' }).reason !== 'in_flight',
+      2000,
+      'bounded cold inbox read timeout releasing isWorkDispatching',
+    )
+    assert.equal(host.agentOf('g-b1-2').calls.length, 0, 'timed-out cold inbox read must hold unverified without rebinding')
+    assert.equal(db.getWork(work.workId).meta?.pendingDirectContinuations?.[0]?.sessionId, 'g-b1-1')
+
+    // Prove `pendingContinuationRebinds` was also released cleanly: removing the pending
+    // continuation and kicking the scheduler must immediately claim & dispatch the queued work.
+    db.updateWorkMeta(work.workId, (meta) => {
+      const next = { ...meta }
+      delete next.pendingDirectContinuations
+      return next
+    })
+    await rt.kickScheduler({ workId: work.workId })
+    assert.equal(
+      host.agentOf('g-b1-2').calls.length,
+      1,
+      'releasing pendingContinuationRebinds after cold inbox timeout must unblock kickScheduler',
+    )
+  }
+
+  // Subcase C: transient timeout from `queryDeliveryStatus` holds (`unverified`) and schedules
+  // retry EVEN when `wasPreviouslyClaimedOnOld === false`, then rebinds cleanly on recovery.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-r6-p22-status-timeout',
+      workRef: 'W705',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'idle',
+    })
+    const key = 'coord-direct:w-r6-p22-status-timeout:q1'
+    const tok = 'tok-r6-p22-status-timeout'
+    db.updateWorkMeta(work.workId, meta => ({
+      ...meta,
+      pendingDirectContinuations: [{
+        workId: work.workId,
+        sessionId: 'g-b1-1',
+        idempotencyKey: key,
+        continuationToken: tok,
+        state: 'pending',
+        content: [{ type: 'text', text: 'Rebind after transient deliveryStatus timeout' }],
+        source: { kind: REPLY_KIND, idempotencyKey: key, coordContinuationToken: tok },
+      }],
+    }))
+    assert.equal(db.getWork(work.workId).meta?.activeDirectContinuation, undefined, 'wasPreviouslyClaimedOnOld must be false')
+
+    // Force `queryDeliveryStatus` onto `sessionController.page` and time out attempt #1.
+    host.agents.delete('g-b1-1')
+    rt.dispatchActivationTimeoutMs = 40
+    rt.schedulerRetryInitialMs = 25
+    let pageAttempts = 0
+    let secondPageEntered
+    let releaseSecondPage
+    const secondPageStarted = new Promise((resolve) => { secondPageEntered = resolve })
+    const secondPageGate = new Promise((resolve) => { releaseSecondPage = resolve })
+    host.ctx.sessionController.page = async ({ address }) => {
+      if (address.sessionId === 'g-b1-1') {
+        pageAttempts += 1
+        if (pageAttempts === 1) return new Promise(() => {})
+        secondPageEntered()
+        await secondPageGate
+      }
+      return { records: [], hasMore: false }
+    }
+
+    await rt.scanPendingDirectContinuations()
+    // Scheduled retry must fire attempt #2 after attempt #1 times out, proving attempt #1 held
+    // unverified (did NOT prematurely rebind to B) AND scheduled retry.
+    await secondPageStarted
+    assert.equal(host.agentOf('g-b1-2').calls.length, 0, 'transient queryDeliveryStatus timeout must hold unverified even when wasPreviouslyClaimedOnOld is false')
+    assert.equal(db.getWork(work.workId).meta?.pendingDirectContinuations?.[0]?.sessionId, 'g-b1-1')
+
+    releaseSecondPage()
+    await waitFor(
+      () => host.agentOf('g-b1-2').calls.some(([, m]) => m?.source?.idempotencyKey === key),
+      3000,
+      'retry delivery to B after queryDeliveryStatus recovers',
+    )
+    assert.equal(host.agentOf('g-b1-2').calls.filter(([, m]) => m?.source?.idempotencyKey === key).length, 1)
+  }
+})
+
+test('R6 P1-3 (#3770): handOnHeld post-await and mid-loop stall re-checks block forwarding into newly stalled target or behind newly stalled newer source', async (t) => {
+  // Subcase A: target `s1` transitions to same-part `stalled` DURING `await rt.resolveAgent(s0)`
+  // inside `handOnHeld` -> MUST NOT forward `s0`'s prompt into stalled `s1`.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-0', endedAt: Date.now() - 10_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-1'
+    seed.switching = {
+      'g-b1-0': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 10_000,
+        attempts: 1,
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    host.agentOf('g-b1-0').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Held prompt from s0 while target s1 stalls mid-await' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r6-p13-a', userOriginated: true },
+    }))
+
+    let resolveEntered
+    let releaseResolve
+    const enteredPromise = new Promise((resolve) => { resolveEntered = resolve })
+    const resolveGate = new Promise((resolve) => { releaseResolve = resolve })
+    const origResolve = rt.resolveAgent
+    rt.resolveAgent = async (sid, opts) => {
+      if (sid === 'g-b1-0') {
+        resolveEntered()
+        await resolveGate
+      }
+      return origResolve(sid, opts)
+    }
+
+    const heldPromise = rt.heldBack()
+    await enteredPromise
+    // Target `g-b1-1` transitions to same-part stalled during `await rt.resolveAgent('g-b1-0')`.
+    rt.state.switching['g-b1-1'] = {
+      botId: 'b1',
+      roomId: 'r1',
+      since: Date.now() - 5_000,
+      attempts: 5,
+      stalled: true,
+      stalledAt: Date.now(),
+      lastError: 'target stalled during source resolve',
+    }
+    releaseResolve()
+    await heldPromise
+
+    assert.equal(host.agentOf('g-b1-1').calls.length, 0, 'handOnHeld must NOT forward s0 prompt into target s1 that stalled mid-await')
+    assert.ok(rt.state.switching['g-b1-0'] !== undefined, 's0 must remain pending until target s1 recovers')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-0'), false, 's0 must not be archived when forwarding is skipped')
+  }
+
+  // Subcase B: newer source `s1` in `[s0, s1]` targeting `s2` transitions to `stalled` DURING
+  // `await rt.resolveAgent(s0)` -> MUST NOT activate/read `s1` and MUST act as a barrier so `s0`
+  // is not forwarded ahead of stalled `s1`.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = {
+      b1: [
+        { sessionId: 'g-b1-0', endedAt: Date.now() - 20_000 },
+        { sessionId: 'g-b1-1', endedAt: Date.now() - 10_000 },
+      ],
+    }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    seed.switching = {
+      'g-b1-0': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 20_000,
+        attempts: 1,
+      },
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 10_000,
+        attempts: 4,
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    host.agentOf('g-b1-0').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'OLD prompt from s0' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r6-p13-b', userOriginated: true },
+    }))
+    host.agentOf('g-b1-1').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'NEW replacement prompt from s1' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r6-p13-b', userOriginated: true },
+    }))
+
+    const resolvedIds = []
+    const origResolve = rt.resolveAgent
+    rt.resolveAgent = async (sid, opts) => {
+      resolvedIds.push(sid)
+      if (sid === 'g-b1-0') {
+        await settle(10)
+        rt.state.switching['g-b1-1'].stalled = true
+        rt.state.switching['g-b1-1'].attempts = 5
+        rt.state.switching['g-b1-1'].stalledAt = Date.now()
+      }
+      return origResolve(sid, opts)
+    }
+
+    await rt.heldBack()
+    assert.equal(resolvedIds.includes('g-b1-1'), false, 'newly stalled newer source s1 must NOT be activated/read during background heldBack()')
+    assert.equal(host.agentOf('g-b1-2').calls.length, 0, 's0 prompt must NOT be forwarded onto s2 behind newly stalled s1')
+    assert.ok(rt.state.switching['g-b1-0'] !== undefined)
+    assert.equal(rt.state.switching['g-b1-1']?.stalled, true)
+  }
+
+  // Subcase C: target `s1` transitions to same-part `stalled` DURING `forward()` -> cleanup loop
+  // at parts.js must defer silent-note/schedule migration and archive without spinning.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-0', endedAt: Date.now() - 10_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-1'
+    seed.switching = {
+      'g-b1-0': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 10_000,
+        attempts: 1,
+      },
+    }
+    let hostRef
+    const host = await startHost({
+      seed,
+      onFollowup(sid) {
+        if (sid === 'g-b1-1' && hostRef !== undefined) {
+          hostRef.rt.state.switching['g-b1-1'] = {
+            botId: 'b1',
+            roomId: 'r1',
+            since: Date.now() - 5_000,
+            attempts: 5,
+            stalled: true,
+            stalledAt: Date.now(),
+            lastError: 'target stalled during forward',
+          }
+        }
+      },
+    })
+    hostRef = host
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    host.agentOf('g-b1-0').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Forwarded just before target s1 stalled' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r6-p13-c', userOriginated: true },
+    }))
+    let movedNotes = 0
+    let movedSchedules = 0
+    const origMoveNotes = rt.moveSilentNotes
+    const origMoveSchedules = rt.moveSchedules
+    rt.moveSilentNotes = async (...args) => { movedNotes += 1; return origMoveNotes?.(...args) }
+    rt.moveSchedules = async (...args) => { movedSchedules += 1; return origMoveSchedules?.(...args) }
+
+    await rt.heldBack()
+    assert.equal(movedNotes, 0, 'silent-note migration must defer when target stalls during forward()')
+    assert.equal(movedSchedules, 0, 'schedule migration must defer when target stalls during forward()')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-0'), false, 's0 archive must defer when target stalls during forward()')
+    assert.ok(rt.state.switching['g-b1-0'] !== undefined)
+  }
+})
+
+test('R6 P2-1 (#3770): resolveLiveContinuationSession returns undefined for deleted room, removed member, or retired work.sessionId in pastOwners', async (t) => {
+  // Subcase A: deleted room must return session_unavailable instead of targeting stale work.sessionId.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-r6-p21-deleted-room',
+      workRef: 'W706',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'idle',
+    })
+    delete rt.state.rooms.r1
+
+    const res = await rt.sendDirectContinuation({
+      sessionId: 'g-b1-1',
+      workId: work.workId,
+      idempotencyKey: 'coord-direct:w-r6-p21-deleted-room:q1',
+      content: [{ type: 'text', text: 'Reply for deleted room' }],
+      source: { kind: REPLY_KIND },
+    })
+    assert.equal(res.sent, false)
+    assert.equal(res.held, true)
+    assert.equal(res.status, 'session_unavailable')
+    assert.equal(host.agentOf('g-b1-1').calls.length, 0, 'deleted room must never deliver to stale work.sessionId')
+  }
+
+  // Subcase B: removed room member (even without logicalAddress and with stale room.sessions[botId])
+  // must return session_unavailable instead of falling through to stale session.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-r6-p21-removed-member',
+      workRef: 'W707',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      sessionId: 'g-b1-1',
+      status: 'idle',
+    })
+    rt.roomOf('r1').members = ['b2']
+    assert.equal(rt.roomOf('r1').sessions.b1, 'g-b1-1', 'stale room.sessions entry remains present')
+
+    const res = await rt.sendDirectContinuation({
+      sessionId: 'g-b1-1',
+      workId: work.workId,
+      idempotencyKey: 'coord-direct:w-r6-p21-removed-member:q1',
+      content: [{ type: 'text', text: 'Reply for removed room member' }],
+      source: { kind: REPLY_KIND },
+    })
+    assert.equal(res.sent, false)
+    assert.equal(res.held, true)
+    assert.equal(res.status, 'session_unavailable')
+    assert.equal(host.agentOf('g-b1-1').calls.length, 0, 'removed room member must never deliver to stale session')
+  }
+
+  // Subcase C: retired work.sessionId present in rt.pastOwners must return session_unavailable
+  // both when work.sessionId !== item.sessionId and when work.sessionId === item.sessionId.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    rt.pastOwners.set('retired-task-sess-1', { botId: 'b1' })
+    const { work: workDiff } = db.createWork({
+      workId: 'w-r6-p21-retired-diff',
+      workRef: 'W708',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      sessionId: 'retired-task-sess-1',
+      status: 'idle',
+    })
+    const resDiff = await rt.sendDirectContinuation({
+      sessionId: 'other-sess-1',
+      workId: workDiff.workId,
+      idempotencyKey: 'coord-direct:w-r6-p21-retired-diff:q1',
+      content: [{ type: 'text', text: 'Reply with retired work.sessionId' }],
+      source: { kind: REPLY_KIND },
+    })
+    assert.equal(resDiff.sent, false)
+    assert.equal(resDiff.held, true)
+    assert.equal(resDiff.status, 'session_unavailable')
+    assert.equal(host.agentOf('retired-task-sess-1').calls.length, 0, 'retired work.sessionId must never be treated as live')
+    assert.equal(host.agentOf('other-sess-1').calls.length, 0)
+
+    const { work: workSame } = db.createWork({
+      workId: 'w-r6-p21-retired-same',
+      workRef: 'W709',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      sessionId: 'retired-task-sess-1',
+      status: 'idle',
+    })
+    const resSame = await rt.sendDirectContinuation({
+      sessionId: 'retired-task-sess-1',
+      workId: workSame.workId,
+      idempotencyKey: 'coord-direct:w-r6-p21-retired-same:q1',
+      content: [{ type: 'text', text: 'Reply with retired work and item sessionId' }],
+      source: { kind: REPLY_KIND },
+    })
+    assert.equal(resSame.sent, false)
+    assert.equal(resSame.held, true)
+    assert.equal(resSame.status, 'session_unavailable')
+    assert.equal(host.agentOf('retired-task-sess-1').calls.length, 0)
+
+    // Contrast check: non-room task work (SQLite roomId === null) with a live sessionId
+    // NOT in rt.pastOwners MUST still resolve and deliver normally.
+    const { work: workLive } = db.createWork({
+      workId: 'w-r6-p21-live-task',
+      workRef: 'W710',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      sessionId: 'live-task-sess-1',
+      status: 'idle',
+    })
+    assert.equal(workLive.roomId, null, 'non-room task work has SQLite roomId === null')
+    const resLive = await rt.sendDirectContinuation({
+      sessionId: 'live-task-sess-1',
+      workId: workLive.workId,
+      idempotencyKey: 'coord-direct:w-r6-p21-live-task:q1',
+      content: [{ type: 'text', text: 'Reply for live non-room task' }],
+      source: { kind: REPLY_KIND },
+    })
+    assert.equal(resLive.sent, true, `live non-room task work must still deliver, got ${JSON.stringify(resLive)}`)
+    assert.equal(host.agentOf('live-task-sess-1').calls.length, 1)
+  }
+})

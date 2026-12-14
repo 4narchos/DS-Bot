@@ -4244,7 +4244,10 @@ export function install(rt) {
       insertionIndex += 1
     }
 
+    const isEntryStalled = entry => isSwitchingStalled(entry.owner) || isSwitchingStalled(state.switching?.[entry.sessionId])
+
     for (const { sessionId, owner } of samePart) {
+      if (!retryStalled && (isSwitchingStalled(owner) || isSwitchingStalled(state.switching?.[sessionId]))) continue
       if (switches.has(sessionId) || activeHeldSources.has(sessionId)) {
         if (activeHeldSources.has(sessionId)) retryNeeded = true
         continue
@@ -4277,7 +4280,7 @@ export function install(rt) {
               wokeNow = true
             }
           } else {
-            if (switches.has(sessionId)) continue
+            if (switches.has(sessionId) || (!retryStalled && (isSwitchingStalled(owner) || isSwitchingStalled(state.switching?.[sessionId])))) continue
             if (owner.toolHistoryRepair === true) {
               const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
               const currentTurn = Math.max(lastTurnEnd(agent)?.data?.turn ?? 0, rt.live?.get(sessionId)?.turn ?? 0)
@@ -4340,6 +4343,10 @@ export function install(rt) {
       }
       for (let i = stalledBarrierIdx + 1; i < group.length; i += 1) {
         const entry = group[i]
+        if (!retryStalled && isEntryStalled(entry)) {
+          blockedIdx = i
+          continue
+        }
         if (switches.has(entry.sessionId) || activeHeldSources.has(entry.sessionId)) {
           entry.active = true
           blockedIdx = i
@@ -4354,6 +4361,10 @@ export function install(rt) {
           const agent = await rt.resolveAgent(entry.sessionId, partActivationOptions())
           if (switches.has(entry.sessionId)) {
             entry.active = true
+            blockedIdx = i
+            continue
+          }
+          if (!retryStalled && isEntryStalled(entry)) {
             blockedIdx = i
             continue
           }
@@ -4399,6 +4410,10 @@ export function install(rt) {
                   blockedIdx = i
                   continue
                 }
+                if (!retryStalled && isEntryStalled(entry)) {
+                  blockedIdx = i
+                  continue
+                }
                 entry.agent = coldInbox.agent
                 entry.held = [...coldInbox.nextStep, ...coldInbox.nextTurn]
                 continue
@@ -4431,6 +4446,10 @@ export function install(rt) {
                     blockedIdx = i
                     continue
                   }
+                  if (!retryStalled && isEntryStalled(entry)) {
+                    blockedIdx = i
+                    continue
+                  }
                   entry.sourceArchived = true
                   entry.held = [...(coldInbox.nextStep ?? []), ...(coldInbox.nextTurn ?? [])]
                   if (coldUnread !== undefined) entry.coldRuntimeLostUnread = coldUnread
@@ -4451,20 +4470,31 @@ export function install(rt) {
           rt.warn('ds-bot: input kept in part %s was not handed on: %s', entry.sessionId, error)
         }
       }
+      // Re-check for any entry after `blockedIdx` that transitioned to stalled during a
+      // subsequent source's async read, so it acts as a silent barrier in background retries.
+      if (!retryStalled) {
+        for (let i = group.length - 1; i > blockedIdx; i -= 1) {
+          if (isEntryStalled(group[i])) {
+            blockedIdx = i
+            break
+          }
+        }
+      }
       // If a newer source part targeting the same successor is actively switching or
       // failed to resolve, keep earlier parts untouched so stale originals are never
       // forwarded ahead of a newer merged replacement. When the newest blocker is
       // stalled, keep earlier parts blocked silently without spinning retries.
-      const blockerStalled = blockedIdx !== -1 && isSwitchingStalled(group[blockedIdx].owner)
-      if (blockedIdx !== -1 && !blockerStalled && group.slice(stalledBarrierIdx + 1, blockedIdx).some(entry => !entry.active && entry.error === undefined && !isSwitchingStalled(entry.owner))) {
+      const blockerStalled = blockedIdx !== -1 && isEntryStalled(group[blockedIdx])
+      if (blockedIdx !== -1 && !blockerStalled && group.slice(stalledBarrierIdx + 1, blockedIdx).some(entry => !entry.active && entry.error === undefined && !isEntryStalled(entry))) {
         retryNeeded = true
       }
       let ready = group.slice(blockedIdx + 1)
       if (ready.length === 0) continue
 
       // Re-verify destination after async source resolution: if the destination started
-      // switching or already moved on to a newer part, defer so we never deliver handoffs,
-      // input, or reminders onto a retiring part.
+      // switching, stalled on a same-part switch, or already moved on to a newer part,
+      // defer so we never deliver handoffs, input, or reminders onto a retiring/stalled part.
+      if (!retryStalled && isSamePartStalledSwitch(target)) continue
       if (switches.has(target)
         || ready.some(entry => activeHeldSources.has(entry.sessionId)
           || (unit?.key !== undefined && heldBackKeyOf(entry.sessionId, entry.owner) !== unit.key)
@@ -4534,6 +4564,11 @@ export function install(rt) {
             await rt.save()
           }
           if (ready.length === 0) continue
+          if (!retryStalled && isSamePartStalledSwitch(target)) continue
+          if (switches.has(target) || ready.some(entry => threadTargetOf(entry.sessionId, entry.owner) !== target)) {
+            retryNeeded = true
+            continue
+          }
         }
 
         // Resolve competing copies across successive source parts so a newer merged
@@ -4603,11 +4638,18 @@ export function install(rt) {
 
       for (const { sessionId, owner, sourceMissing, sourceArchived } of ready) {
         try {
-          // If the destination switched or started switching while handoff/forward ran,
-          // defer silent-note/schedule migration and archive rather than moving reminders
-          // onto a retiring part.
+          // If the destination switched, started switching, or stalled on a same-part
+          // switch while handoff/forward ran, defer silent-note/schedule migration and
+          // archive rather than moving reminders onto a retiring/stalled part.
           const liveTarget = threadTargetOf(sessionId, owner)
-          if (liveTarget !== target || switches.has(target)) {
+          if (switches.has(target)) {
+            retryNeeded = true
+            continue
+          }
+          if (!retryStalled && isSamePartStalledSwitch(liveTarget)) {
+            continue
+          }
+          if (liveTarget !== target) {
             retryNeeded = true
             continue
           }

@@ -1904,22 +1904,25 @@ export function install(rt) {
     return rebound
   }
   const resolveLiveContinuationSession = (work, item) => {
+    const isRetired = sid => typeof sid === 'string' && sid !== '' && rt.pastOwners?.has?.(sid) === true
+    const liveCandidate = sid => (typeof sid === 'string' && sid !== '' && !isRetired(sid) ? sid : undefined)
     const logicalSid = work?.logicalAddress ? rt.resolveLogicalSession?.(work.logicalAddress) : undefined
-    if (typeof logicalSid === 'string' && logicalSid !== '') return logicalSid
-    if (work?.roomId !== undefined && work?.botId !== undefined) {
-      const room = rt.roomOf?.(work.roomId)
-      if (room !== undefined) {
-        const roomSid = room.sessions?.[work.botId]
-        return typeof roomSid === 'string' && roomSid !== '' ? roomSid : undefined
-      }
+    const liveLogicalSid = liveCandidate(logicalSid)
+    if (liveLogicalSid !== undefined) return liveLogicalSid
+    if (typeof work?.roomId === 'string' && work.roomId !== '' && typeof work?.botId === 'string' && work.botId !== '' && typeof rt.roomOf === 'function') {
+      const room = rt.roomOf(work.roomId)
+      if (room === undefined) return undefined
+      if (!Array.isArray(room.members) || !room.members.includes(work.botId)) return undefined
+      return liveCandidate(room.sessions?.[work.botId])
     }
-    if (typeof work?.sessionId === 'string' && work.sessionId !== '' && work.sessionId !== item?.sessionId) {
-      return work.sessionId
-    }
-    if (typeof item?.sessionId === 'string' && item.sessionId !== '' && rt.pastOwners?.has?.(item.sessionId) === true) {
+    if (typeof work?.logicalAddress === 'string' && work.logicalAddress.startsWith('room:') && typeof rt.resolveLogicalSession === 'function') {
       return undefined
     }
-    return work?.sessionId || item?.sessionId
+    if (typeof work?.sessionId === 'string' && work.sessionId !== '' && work.sessionId !== item?.sessionId) {
+      return liveCandidate(work.sessionId)
+    }
+    if (isRetired(item?.sessionId)) return undefined
+    return liveCandidate(work?.sessionId) ?? liveCandidate(item?.sessionId)
   }
 
   const liveSessionForFlush = (sessionId) => {
@@ -2008,6 +2011,7 @@ export function install(rt) {
     const pumpKey = `${workId}:${wantedKey ?? '*'}`
     const existing = continuationPumps.get(pumpKey)
     if (existing !== undefined) return existing
+    let rescanKey
     const run = (async () => {
       let work = coordDb.getWork(workId)
       let item = pendingContinuationsOf(work).find(candidate => wantedKey === undefined || candidate.idempotencyKey === wantedKey)
@@ -2079,6 +2083,11 @@ export function install(rt) {
           && binding?.continuationToken === item.continuationToken
         const hasStatusBackend = hasDeliveryStatusBackend(oldSessionId)
         const hasColdInboxReader = typeof rt.readSessionInbox === 'function'
+        // `readSessionInbox` only exposes unconsumed inbox entries and cannot prove
+        // a previously-claimed continuation was never consumed on `oldSessionId`.
+        if (wasPreviouslyClaimedOnOld && !hasStatusBackend) {
+          return { sent: false, held: true, status: 'admission_unverified' }
+        }
         if (hasStatusBackend || hasColdInboxReader) {
           let admittedOnOld = false
           let unverified = false
@@ -2098,20 +2107,33 @@ export function install(rt) {
                   unverified = true
                 }
               } catch (error) {
-                if (wasPreviouslyClaimedOnOld) {
+                if (isActivationClassDispatchError(error)) {
                   unverified = true
-                  if (isActivationClassDispatchError(error)) schedulePendingContinuationRetry()
+                  schedulePendingContinuationRetry()
+                } else if (wasPreviouslyClaimedOnOld) {
+                  unverified = true
                 }
               }
             }
             if (!admittedOnOld && !unverified && hasColdInboxReader) {
               try {
-                const coldInbox = await rt.readSessionInbox(oldSessionId, { allowHydration: false })
+                const coldInbox = await boundedDispatchStage(
+                  Promise.resolve().then(() => rt.readSessionInbox(oldSessionId, { allowHydration: false })),
+                  'cold inbox check',
+                  oldSessionId,
+                  activationTimeoutMs(),
+                )
                 if ([...(coldInbox?.nextStep ?? []), ...(coldInbox?.nextTurn ?? [])].some(msg => matchesPendingMessage(item, msg))) {
                   admittedOnOld = true
                 }
-              } catch {
-                if (wasPreviouslyClaimedOnOld) unverified = true
+              } catch (error) {
+                if (isActivationClassDispatchError(error)) {
+                  unverified = true
+                  schedulePendingContinuationRetry()
+                } else if (wasPreviouslyClaimedOnOld || !hasStatusBackend) {
+                  unverified = true
+                  if (!hasStatusBackend) schedulePendingContinuationRetry()
+                }
               }
             }
           } finally {
@@ -2138,8 +2160,6 @@ export function install(rt) {
           }
           liveSessionId = resolveLiveContinuationSession(work, item)
           if (liveSessionId === undefined) return { sent: false, held: true, status: 'session_unavailable' }
-        } else if (wasPreviouslyClaimedOnOld) {
-          return { sent: false, held: true, status: 'admission_unverified' }
         }
         if (liveSessionId !== item.sessionId) {
           if (!hasDispatchLease(coordDb, dispatchLease)) return { sent: false, held: false, stopped: true }
@@ -2209,6 +2229,41 @@ export function install(rt) {
           releaseUncommittedClaim(coordDb, claim)
           return { sent: false, held: false, stopped: true }
         }
+        const latestItem = pendingContinuationsOf(latest).find(candidate =>
+          candidate.idempotencyKey === item.idempotencyKey
+          && candidate.continuationToken === item.continuationToken)
+        const latestLiveSessionId = resolveLiveContinuationSession(latest, latestItem ?? item)
+        const targetBlocked = isSessionDispatchBlockedBySwitch(targetSessionId)
+        if (latest.sessionId !== targetSessionId || latestLiveSessionId !== targetSessionId || targetBlocked) {
+          releaseUncommittedClaim(coordDb, claim)
+          const afterRelease = coordDb.getWork(workId)
+          const stillNeedsPump = afterRelease !== undefined
+            && !continuationTerminal(afterRelease)
+            && afterRelease.status !== 'paused'
+            && afterRelease.status !== 'needs_verification'
+            && afterRelease.status !== 'stopping'
+            && rt.startupDispatchHoldReason?.(afterRelease) === undefined
+            && latestItem !== undefined
+            && latestItem.source?.coordDiscardContinuation !== true
+          const hasLiveUnblockedSuccessor = typeof latestLiveSessionId === 'string'
+            && latestLiveSessionId !== ''
+            && latestLiveSessionId !== targetSessionId
+            && !isSessionDispatchBlockedBySwitch(latestLiveSessionId)
+          if (stillNeedsPump) {
+            if (hasLiveUnblockedSuccessor) {
+              rescanKey = latestItem.idempotencyKey
+            } else if (latestLiveSessionId !== undefined && !isSessionSamePartStalled(latestLiveSessionId)) {
+              schedulePendingContinuationRetry()
+            }
+          }
+          return {
+            sent: false,
+            held: true,
+            status: targetBlocked
+              ? (isSessionSamePartStalled(targetSessionId) ? 'part_switch_stalled' : 'part_switching')
+              : (latestLiveSessionId === undefined ? 'session_unavailable' : 'session_changed'),
+          }
+        }
         agent.followup(createUserMessage({
           content: item.content,
           source: { ...source, coordClaimToken: claim.claimToken, coordDeliveryKey: claim.deliveryKey },
@@ -2257,6 +2312,13 @@ export function install(rt) {
       return { sent: true, held: false }
     })().finally(() => {
       if (continuationPumps.get(pumpKey) === run) continuationPumps.delete(pumpKey)
+      if (rescanKey !== undefined && !disposed) {
+        const retryKey = rescanKey
+        queueMicrotask(() => {
+          if (disposed) return
+          void pumpDirectContinuation(workId, retryKey).catch(() => {})
+        })
+      }
     })
     continuationPumps.set(pumpKey, run)
     return run
