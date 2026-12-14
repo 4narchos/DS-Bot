@@ -708,6 +708,8 @@ export interface HostRuntime {
   hasGroupVaultHistory: any
   /** @owner src/host/parts.js */
   hasHeldPartDelivery: any
+  /** @owner src/host/parts.js */
+  hasHeldPartSwitchingSource: any
   /** @owner src/host/handoffs.js */
   hasHeldWork: any
   /** @owner src/host/store.js */

@@ -5267,10 +5267,15 @@ export function install(rt) {
     if (rt.hasRoomTasks?.(room.id, botId, ignoreTaskId) === true) return true
     if (sessionId !== undefined && (rt.unreadOf?.(sessionId) ?? []).some((args) => {
       if (missedExchanges.has(args.exchangeId)) return false
+      const samePartStalled = rt.isSamePartStalledSwitch?.(sessionId) === true
+      // Direct `rt.deliver()` entries in `pendingDirectBySession` lack `workId`; once a
+      // same-part switch stalls before `user/message` clears the entry, ignore it so
+      // `activeInRoom` does not stay wedged forever.
+      if (args.workId === undefined && samePartStalled) return false
       // Non-group coordDb work queued behind a same-part stalled switch (or an in-flight
       // manual /new-part rotation off that part) is held in SQLite until the new part opens;
       // it must not make the member appear busy and deadlock /new-part recovery.
-      if (args.workId !== undefined && (rt.isSamePartStalledSwitch?.(sessionId) === true || ignoreSessionSwitch === sessionId)) {
+      if (args.workId !== undefined && (samePartStalled || ignoreSessionSwitch === sessionId)) {
         const work = existingDb()?.getWork?.(args.workId)
         if (work !== undefined && work.status === 'queued' && !(work.kind === 'room_work' && work.originKind === 'group')) {
           return false

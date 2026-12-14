@@ -509,6 +509,54 @@ export function install(rt) {
     owner.deliveryKey = work.activeDeliveryKey
   }
 
+  const heldPartTargetsForWork = (work, ...extras) => {
+    const resolvedSid = work?.logicalAddress ? rt.resolveLogicalSession?.(work.logicalAddress) : undefined
+    const roomSid = work?.roomId !== undefined && work?.botId !== undefined
+      ? rt.roomOf?.(work.roomId)?.sessions?.[work.botId]
+      : undefined
+    return [...new Set([resolvedSid, roomSid, ...extras, work?.sessionId]
+      .filter(s => typeof s === 'string' && s !== ''))]
+  }
+
+  const hasPendingHeldPartForTargets = (targets) => {
+    if (!Array.isArray(targets) || targets.length === 0) return false
+    if (typeof rt.hasHeldPartSwitchingSource === 'function') {
+      return targets.some(target => rt.hasHeldPartSwitchingSource(target) === true)
+    }
+    const switching = rt.state?.switching
+    if (!switching || typeof switching !== 'object') return false
+    const targetSet = new Set(targets)
+    for (const [sid, owner] of Object.entries(switching)) {
+      if (owner == null || owner.missing || owner.contentBlocked || owner.archiveOnly === true) continue
+      const dest = owner.roomId !== undefined && owner.botId !== undefined
+        ? rt.roomOf?.(owner.roomId)?.sessions?.[owner.botId]
+        : (owner.next ?? (owner.botId !== undefined ? rt.chatOf?.(owner.botId) : undefined))
+      if (typeof dest === 'string' && dest !== '' && dest !== sid && targetSet.has(dest)) return true
+    }
+    return false
+  }
+
+  async function checkHeldPartDeliveryForWork(work, ...extras) {
+    const targets = heldPartTargetsForWork(work, ...extras)
+    if (typeof rt.hasHeldPartDelivery !== 'function') {
+      return { status: 'missing_helper', target: targets[0] }
+    }
+    if (targets.length === 0) return { status: 'absent', target: undefined }
+    let unknownTarget
+    for (const target of targets) {
+      let held = 'unknown'
+      try {
+        held = await rt.hasHeldPartDelivery(target, work) ?? 'unknown'
+      } catch {
+        held = 'unknown'
+      }
+      if (held === 'found') return { status: 'found', target }
+      if (held === 'unknown' && unknownTarget === undefined) unknownTarget = target
+    }
+    if (unknownTarget !== undefined) return { status: 'unknown', target: unknownTarget }
+    return { status: 'absent', target: targets[0] }
+  }
+
   // Startup can prove that the successor has no copy while an earlier part is still
   // unreadable. That unknown state must own the delivery just as strongly as a held
   // adoption: otherwise the runtime sweeper treats a missing current-session D2 row as
@@ -522,7 +570,9 @@ export function install(rt) {
       owner = { inflight: 0 }
       adoptionRecoveryClaims.set(work.workId, owner)
     }
-    owner.sessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : work.sessionId
+    owner.sessionId = typeof sessionId === 'string' && sessionId !== ''
+      ? sessionId
+      : (heldPartTargetsForWork(work)[0] ?? work.sessionId)
     owner.claimToken = work.claimToken
     owner.deliveryKey = work.activeDeliveryKey
     owner.heldPart = true
@@ -545,15 +595,24 @@ export function install(rt) {
         clearAdoptionRecovery(workId)
         return
       }
-      const target = work.sessionId ?? rt.resolveLogicalSession?.(work.logicalAddress) ?? owner.sessionId
-      const held = typeof rt.hasHeldPartDelivery === 'function'
-        ? await rt.hasHeldPartDelivery(target, work)
-        : 'unknown'
-      if (held === 'absent') {
+      const held = await checkHeldPartDeliveryForWork(work, owner.sessionId)
+      if (held.status === 'missing_helper') return
+      if (disposed || rt.readOnly?.() !== undefined) return
+      const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      const latest = latestDb?.getWork?.(workId)
+      if (latest?.status !== 'running'
+        || latest.claimToken !== owner.claimToken
+        || latest.activeDeliveryKey !== owner.deliveryKey
+        || activeWorkClaims.has(workId)) {
         clearAdoptionRecovery(workId)
         return
       }
-      if (held === 'found') {
+      if (held.status === 'absent') {
+        clearAdoptionRecovery(workId)
+        return
+      }
+      if (typeof held.target === 'string' && held.target !== '') owner.sessionId = held.target
+      if (held.status === 'found') {
         void rt.heldBack?.().catch(error => {
           rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
         })
@@ -2505,7 +2564,7 @@ export function install(rt) {
     const hasLiveClaimRecord = activeClaim !== undefined && activeClaim.workId === workId
     const hasLiveAgentEvidence = [...candidateSids].some(sid => ctx.get?.('agents')?.get?.(sid) !== undefined)
     const hasActiveKey = typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== ''
-    if (!hasLiveAgentEvidence && hasActiveKey) {
+    if (hasActiveKey && (!hasLiveAgentEvidence || hasPendingHeldPartForTargets(heldPartTargetsForWork(work, claimSid)))) {
       return { requeued: false, reason: 'delivery_unverified' }
     }
     // If an in-memory claim still points at this work (e.g. a mock agent before its turn
@@ -2558,8 +2617,14 @@ export function install(rt) {
     if (isGroupRelayStrandedWork(snapshot)) return { requeued: false, reason: 'relay_managed', work: snapshot }
     if (isExcludedStrandedWork(snapshot)) return { requeued: false, reason: 'excluded_work', work: snapshot }
     const snapClaimSid = activeWorkClaims.get(workId)
-    const querySid = snapClaimSid ?? snapshot.sessionId ?? rt.resolveLogicalSession?.(snapshot.logicalAddress)
-    if (typeof querySid !== 'string' || querySid === '' || !hasDeliveryStatusBackend(querySid)) return syncRes
+    const snapResolvedSid = snapshot.logicalAddress ? rt.resolveLogicalSession?.(snapshot.logicalAddress) : undefined
+    const queryCandidates = [...new Set([snapClaimSid, snapshot.sessionId, snapResolvedSid]
+      .filter(s => typeof s === 'string' && s !== ''))]
+    const initialQuerySid = queryCandidates.find(sid => hasDeliveryStatusBackend(sid))
+    const canQueryStatus = initialQuerySid !== undefined
+    const snapHeldTargets = heldPartTargetsForWork(snapshot, snapClaimSid)
+    const canCheckHeldPart = typeof rt.hasHeldPartDelivery === 'function' && hasPendingHeldPartForTargets(snapHeldTargets)
+    if (!canQueryStatus && !canCheckHeldPart) return syncRes
 
     let shouldKick = kick
     const entry = {
@@ -2567,44 +2632,90 @@ export function install(rt) {
       requestKick: () => { shouldKick = true },
     }
     const checkPromise = (async () => {
+      let querySid = initialQuerySid
+      const revalidatePostAwait = () => {
+        if (disposed || rt.readOnly?.() !== undefined) {
+          return { ok: false, result: { requeued: false, reason: 'stopped' } }
+        }
+        let db
+        try {
+          db = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+        } catch (error) {
+          if (isWriteLeaseLossError(error)) return { ok: false, result: { requeued: false, reason: 'stopped' } }
+          throw error
+        }
+        if (!hasDispatchLease(db, dispatchLease) || typeof db.requeueStrandedRunningWork !== 'function') {
+          return { ok: false, result: { requeued: false, reason: 'stopped' } }
+        }
+        if (isWorkDispatching(workId) || adoptionRecoveryProtects(workId, db) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+          return { ok: false, result: { requeued: false, reason: 'in_flight' } }
+        }
+        const current = db.getWork(workId)
+        if (!current || current.status !== 'running'
+          || current.claimToken !== snapshot.claimToken
+          || current.activeDeliveryKey !== snapshot.activeDeliveryKey) {
+          return { ok: false, result: { requeued: false, reason: 'claim_changed' } }
+        }
+        if (isGroupRelayStrandedWork(current)) return { ok: false, result: { requeued: false, reason: 'relay_managed', work: current } }
+        if (isExcludedStrandedWork(current)) return { ok: false, result: { requeued: false, reason: 'excluded_work', work: current } }
+        const currentClaimSid = activeWorkClaims.get(workId)
+        if (currentClaimSid !== undefined && currentClaimSid !== snapClaimSid) {
+          return { ok: false, result: { requeued: false, reason: 'claim_changed' } }
+        }
+        const currentSids = candidateSessionsForWork(current, currentClaimSid)
+        if (typeof querySid === 'string' && querySid !== '') currentSids.add(querySid)
+        if (anyCandidateSessionActive(currentSids) || hasUnownedOrOwnSessionCard(db, current, currentSids)) {
+          return { ok: false, result: { requeued: false, reason: 'session_active' } }
+        }
+        return { ok: true, db, work: current, claimSid: currentClaimSid, candidateSids: currentSids }
+      }
+
+      if (!canQueryStatus) {
+        const held = await checkHeldPartDeliveryForWork(snapshot, snapClaimSid)
+        const afterHeld = revalidatePostAwait()
+        if (!afterHeld.ok) return afterHeld.result
+        if (held.status === 'found' || held.status === 'unknown') {
+          noteHeldPartDeliveryRecovery(afterHeld.work, held.target)
+          return { requeued: false, reason: 'held_in_earlier_part' }
+        }
+        const hasLiveAgentEvidence = [...afterHeld.candidateSids].some(sid => ctx.get?.('agents')?.get?.(sid) !== undefined)
+        if (!hasLiveAgentEvidence) return { requeued: false, reason: 'delivery_unverified' }
+        const activeClaim = afterHeld.claimSid !== undefined ? activeClaims.get(afterHeld.claimSid) : undefined
+        const hasLiveClaimRecord = activeClaim !== undefined && activeClaim.workId === workId
+        let rec
+        try {
+          rec = afterHeld.db.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: hasLiveClaimRecord })
+        } catch (error) {
+          if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+          throw error
+        }
+        if (rec?.requeued === true) {
+          releaseAllWorkClaims(workId, afterHeld.candidateSids)
+          if (shouldKick) void kickScheduler({ workId })
+        }
+        return rec
+      }
+
       let status
       try {
         status = await queryDeliveryStatusCancellable(querySid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
       } catch {
         return { requeued: false, reason: 'delivery_status_error' }
       }
-      if (disposed || rt.readOnly?.() !== undefined) return { requeued: false, reason: 'stopped' }
-      let latestDb
-      try {
-        latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-      } catch (error) {
-        if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
-        throw error
+      let checked = revalidatePostAwait()
+      if (!checked.ok) return checked.result
+      let latestDb = checked.db
+      let latest = checked.work
+      let currentClaimSid = checked.claimSid
+      let currentSids = checked.candidateSids
+
+      const classifyStatus = (s) => {
+        const dead = (s?.status === 'not_found' && s?.truncated !== true)
+          || ((s?.status === 'aborted' || s?.status === 'failed') && s?.consumed === false)
+        const ended = !dead && (s?.status === 'completed' || s?.status === 'aborted' || s?.status === 'failed')
+        return { dead, ended }
       }
-      if (!hasDispatchLease(latestDb, dispatchLease) || typeof latestDb.requeueStrandedRunningWork !== 'function') {
-        return { requeued: false, reason: 'stopped' }
-      }
-      if (isWorkDispatching(workId) || adoptionRecoveryProtects(workId, latestDb) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
-        return { requeued: false, reason: 'in_flight' }
-      }
-      const latest = latestDb.getWork(workId)
-      if (!latest || latest.status !== 'running'
-        || latest.claimToken !== snapshot.claimToken
-        || latest.activeDeliveryKey !== snapshot.activeDeliveryKey) {
-        return { requeued: false, reason: 'claim_changed' }
-      }
-      if (isGroupRelayStrandedWork(latest)) return { requeued: false, reason: 'relay_managed', work: latest }
-      if (isExcludedStrandedWork(latest)) return { requeued: false, reason: 'excluded_work', work: latest }
-      const currentClaimSid = activeWorkClaims.get(workId)
-      const currentSids = candidateSessionsForWork(latest, currentClaimSid)
-      currentSids.add(querySid)
-      if (anyCandidateSessionActive(currentSids) || hasUnownedOrOwnSessionCard(latestDb, latest, currentSids)) {
-        return { requeued: false, reason: 'session_active' }
-      }
-      const deadAndUnconsumed = (status?.status === 'not_found' && status?.truncated !== true)
-        || ((status?.status === 'aborted' || status?.status === 'failed') && status?.consumed === false)
-      const endedAfterConsuming = !deadAndUnconsumed
-        && (status?.status === 'completed' || status?.status === 'aborted' || status?.status === 'failed')
+      let { dead: deadAndUnconsumed, ended: endedAfterConsuming } = classifyStatus(status)
       if (!deadAndUnconsumed && !endedAfterConsuming) {
         const reasonTag = status?.truncated === true && status?.status === 'not_found'
           ? 'delivery_history_truncated'
@@ -2613,18 +2724,52 @@ export function install(rt) {
       }
 
       if (deadAndUnconsumed) {
-        if (status?.status === 'not_found' && status?.truncated !== true && typeof rt.hasHeldPartDelivery === 'function') {
-          let held = 'unknown'
-          try {
-            held = await rt.hasHeldPartDelivery(querySid, latest) ?? 'unknown'
-          } catch {
-            held = 'unknown'
-          }
-          if (held === 'found' || held === 'unknown') {
-            noteHeldPartDeliveryRecovery(latest, querySid)
+        const heldTargets = heldPartTargetsForWork(latest, currentClaimSid)
+        const shouldCheckHeldPart = typeof rt.hasHeldPartDelivery === 'function'
+          && ((status?.status === 'not_found' && status?.truncated !== true)
+            || hasPendingHeldPartForTargets(heldTargets))
+        if (shouldCheckHeldPart) {
+          const held = await checkHeldPartDeliveryForWork(latest, currentClaimSid)
+          checked = revalidatePostAwait()
+          if (!checked.ok) return checked.result
+          latestDb = checked.db
+          latest = checked.work
+          currentClaimSid = checked.claimSid
+          currentSids = checked.candidateSids
+          if (held.status === 'found' || held.status === 'unknown') {
+            noteHeldPartDeliveryRecovery(latest, held.target)
             return { requeued: false, reason: 'held_in_earlier_part' }
           }
         }
+        if (status?.status === 'not_found' && status?.truncated !== true) {
+          const currentResolvedSid = latest.logicalAddress ? rt.resolveLogicalSession?.(latest.logicalAddress) : undefined
+          if (typeof currentResolvedSid === 'string' && currentResolvedSid !== '' && currentResolvedSid !== querySid && hasDeliveryStatusBackend(currentResolvedSid)) {
+            let destStatus
+            try {
+              destStatus = await queryDeliveryStatusCancellable(currentResolvedSid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
+            } catch {
+              return { requeued: false, reason: 'delivery_status_error' }
+            }
+            querySid = currentResolvedSid
+            checked = revalidatePostAwait()
+            if (!checked.ok) return checked.result
+            latestDb = checked.db
+            latest = checked.work
+            currentClaimSid = checked.claimSid
+            currentSids = checked.candidateSids
+            status = destStatus
+            ;({ dead: deadAndUnconsumed, ended: endedAfterConsuming } = classifyStatus(status))
+            if (!deadAndUnconsumed && !endedAfterConsuming) {
+              const reasonTag = status?.truncated === true && status?.status === 'not_found'
+                ? 'delivery_history_truncated'
+                : `delivery_${status?.status ?? 'unknown'}`
+              return { requeued: false, reason: reasonTag }
+            }
+          }
+        }
+      }
+
+      if (deadAndUnconsumed) {
         let rec
         try {
           rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
@@ -2875,8 +3020,12 @@ export function install(rt) {
             recoveredRunning += 1
           } else if ((rec?.reason === 'no_unread_waking' || rec?.reason === 'delivery_unverified') && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
             const claimSid = activeWorkClaims.get(work.workId)
-            const querySid = claimSid ?? work.sessionId ?? rt.resolveLogicalSession?.(work.logicalAddress)
-            if (hasDeliveryStatusBackend(querySid)) {
+            const resolvedSid = work.logicalAddress ? rt.resolveLogicalSession?.(work.logicalAddress) : undefined
+            const hasStatusBackend = [claimSid, work.sessionId, resolvedSid]
+              .some(sid => typeof sid === 'string' && sid !== '' && hasDeliveryStatusBackend(sid))
+            const hasHeldCheck = typeof rt.hasHeldPartDelivery === 'function'
+              && hasPendingHeldPartForTargets(heldPartTargetsForWork(work, claimSid))
+            if (hasStatusBackend || hasHeldCheck) {
               void recoverStrandedRunningWorkAsync(work.workId, { reason, kick }).catch(() => {})
             }
           }

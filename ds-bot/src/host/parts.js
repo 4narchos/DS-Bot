@@ -3353,6 +3353,34 @@ export function install(rt) {
     if (owner == null || owner.archiveOnly === true || owner.stalled !== true) return false
     return threadTargetOf(sessionId, owner) === sessionId
   }
+  const hasHeldPartSwitchingSource = (target) => {
+    if (typeof target !== 'string' || target === '') return false
+    for (const [sid, owner] of Object.entries(state.switching ?? {})) {
+      if (owner == null || sid === target || owner.missing || owner.contentBlocked || owner.archiveOnly === true) continue
+      if (threadTargetOf(sid, owner) === target) return true
+    }
+    return false
+  }
+  const forgetParkedDirectDeliveries = (sessionId, messages = [], extraSources = []) => {
+    if (typeof rt.forgetDelivery !== 'function') return
+    const ids = new Set()
+    const addExchange = (source) => {
+      if (typeof source?.exchangeId === 'string' && source.exchangeId !== '') ids.add(source.exchangeId)
+    }
+    for (const src of extraSources) {
+      if (typeof src === 'string' && src !== '') ids.add(src)
+      else {
+        addExchange(src)
+        addExchange(src?.info)
+      }
+    }
+    for (const msg of messages) addExchange(msg?.source)
+    const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
+    for (const msg of [...(liveAgent?.inbox?.nextStep ?? []), ...(liveAgent?.inbox?.nextTurn ?? [])]) {
+      addExchange(msg?.source)
+    }
+    for (const exId of ids) rt.forgetDelivery(exId)
+  }
   const hasActiveSwitchingEntries = () => Object.values(state.switching ?? {}).some(owner => owner != null && !isSwitchingStalled(owner))
   const formatSwitchError = (error, fallback = 'part switch failed') => (
     String(error?.message ?? error ?? fallback).replace(/\s+/g, ' ').trim().slice(0, 300) || fallback
@@ -3404,10 +3432,11 @@ export function install(rt) {
     rt.reconcileScheduler?.({ reason: 'part_switch_stalled' })
   }
 
-  function hasPendingPartSwitch(botId, roomId) {
+  function hasPendingPartSwitch(botId, roomId, { excludeSessionId } = {}) {
     if (typeof botId !== 'string' || botId === '') return false
-    return Object.values(state.switching ?? {}).some(entry => (
-      entry != null
+    return Object.entries(state.switching ?? {}).some(([sid, entry]) => (
+      sid !== excludeSessionId
+      && entry != null
       && entry.archiveOnly !== true
       && entry.botId === botId
       && (roomId !== undefined ? entry.roomId === roomId : entry.roomId === undefined)
@@ -3435,6 +3464,7 @@ export function install(rt) {
       owner.stalledAt = Date.now()
       if (newlyStalled) {
         if (surfaceOnStall && owner.archiveOnly !== true) {
+          if (threadTargetOf(sessionId, owner) === sessionId) forgetParkedDirectDeliveries(sessionId)
           surfacePartSwitchFailure(currentSessionId ?? sessionId, owner, error)
         } else {
           rt.warn('ds-bot: stopping background cleanup retries for retired part %s after %d attempt(s): %s', sessionId, owner.attempts, owner.lastError)
@@ -4629,7 +4659,6 @@ export function install(rt) {
       return { attempted: false, recovered: true, backgroundOnly: false, wokeSession: false }
     }
     const backgroundOnly = roomId === undefined && matched.every(([sid, owner]) => isTaskSwitchingEntry(sid, owner))
-    const matchedTargets = new Set(matched.flatMap(([sid, owner]) => [sid, threadTargetOf(sid, owner)]).filter(Boolean))
     const now = Date.now()
     for (const [sid, owner] of matched) {
       delete owner.stalled
@@ -4664,12 +4693,11 @@ export function install(rt) {
       ? (rt.roomOf(roomId)?.sessions?.[botId] ?? sessionId)
       : (botId !== undefined ? (rt.chatOf?.(botId) ?? sessionId) : sessionId)
     const wokeForeground = liveCurrentSid !== undefined && result?.wokeSessions?.has(liveCurrentSid) === true
-    const wokeBackground = backgroundOnly && [...matchedTargets].some(target => result?.wokeSessions?.has(target) === true)
     return {
       attempted: true,
       recovered,
       backgroundOnly,
-      wokeSession: wokeForeground || wokeBackground,
+      wokeSession: wokeForeground,
     }
   }
 
@@ -4759,6 +4787,7 @@ export function install(rt) {
           // The folder may have changed again while the switch ran.
           void followFolder(job)
           if (job.roomId !== undefined) void rt.settleRoomReports?.(job.roomId).catch(error => rt.warn('ds-bot: settling reports after part switch failed: %s', error))
+          if (job.unloaded !== true && job.kept !== true) rt.reconcileScheduler?.({ reason: 'part_switched' })
           return
         }
         if (folder) folderRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
@@ -4778,7 +4807,10 @@ export function install(rt) {
           if (Array.isArray(job.joined)) {
             for (const item of job.joined) {
               if (typeof item === 'string' && item !== '') failedKeys.add(item)
-              else addSourceFailureKeys(failedKeys, item)
+              else {
+                addSourceFailureKeys(failedKeys, item)
+                addSourceFailureKeys(failedKeys, item?.info)
+              }
             }
           }
           for (const id of job.carriedIds) {
@@ -4816,6 +4848,9 @@ export function install(rt) {
           } else {
             scheduleHeldBackRetry()
           }
+          if (job.unloaded !== true && job.kept !== true && !preCommitExhausted && !isStalledSwitchingEntry(agent.id)) {
+            rt.reconcileScheduler?.({ reason: 'part_switch_cancelled' })
+          }
           return
         }
         if (preCommitExhausted && rollbackTarget === agent.id) {
@@ -4840,6 +4875,7 @@ export function install(rt) {
           sw.stalledAt = Date.now()
           job.kept = true
           if (!job.originSent) rt.dropImOrigin?.(job.resumeOrigin)
+          forgetParkedDirectDeliveries(agent.id, toPark, [job.info, ...(Array.isArray(job.joined) ? job.joined : [])])
           surfacePartSwitchFailure(agent.id, sw, preCommitError)
           await rt.save().catch(() => {})
           if (job.roomId !== undefined) void rt.settleRoomReports?.(job.roomId).catch(error => rt.warn('ds-bot: settling reports after part switch failed: %s', error))
@@ -4988,6 +5024,9 @@ export function install(rt) {
         if (!job.originSent) rt.dropImOrigin?.(job.resumeOrigin)
         await rt.save()
         if (job.roomId !== undefined) void rt.settleRoomReports?.(job.roomId).catch(error => rt.warn('ds-bot: settling reports after part switch failed: %s', error))
+        if (job.unloaded !== true && job.kept !== true && !preCommitExhausted && !isStalledSwitchingEntry(agent.id)) {
+          rt.reconcileScheduler?.({ reason: 'part_switch_cancelled' })
+        }
       })
       // A state write that fails here (full disk, a file another program holds, a lost lock)
       // must not end up as an unhandled rejection, which stops the whole host.
@@ -5000,8 +5039,9 @@ export function install(rt) {
     // back, so a restart knows where to look without resolving every earlier part.
     // Merge with any existing switching record so retry count, age, and orphan freshId survive.
     const prev = state.switching[agent.id]
-    const prevSince = Number.isFinite(prev?.since) ? prev.since : undefined
-    const prevAttempts = Number.isInteger(prev?.attempts) && prev.attempts > 0 ? prev.attempts : undefined
+    const resetBudget = job.manualClean === true || job.allowStalled === true
+    const prevSince = !resetBudget && Number.isFinite(prev?.since) ? prev.since : undefined
+    const prevAttempts = !resetBudget && Number.isInteger(prev?.attempts) && prev.attempts > 0 ? prev.attempts : undefined
     state.switching[agent.id] = {
       ...prev,
       botId: job.botId,
@@ -5011,10 +5051,16 @@ export function install(rt) {
       since: prevSince ?? job.since,
       ...(prevAttempts !== undefined ? { attempts: prevAttempts } : {}),
     }
-    if (job.manualClean === true || job.allowStalled === true) {
-      delete state.switching[agent.id].stalled
-      delete state.switching[agent.id].stalledAt
-      delete state.switching[agent.id].archiveOnly
+    if (resetBudget) {
+      switchFailures.delete(agent.id)
+      const sw = state.switching[agent.id]
+      sw.attempts = 0
+      sw.since = Date.now()
+      delete sw.stalled
+      delete sw.stalledAt
+      delete sw.archiveOnly
+      delete sw.lastError
+      delete sw.lastErrorCode
     }
     await rt.save()
     for (let attempt = 1; ; attempt += 1) {
@@ -5413,7 +5459,14 @@ export function install(rt) {
             room.cleanFloor[bot.id] = Math.max(room.cleanFloor[bot.id] ?? 0, anchorSeq)
           }
         }
-        if (bot.blocked?.roomId === room.id && bot.blocked.sessionId === agent.id) delete bot.blocked
+        if (bot.blocked?.roomId === room.id && bot.blocked.sessionId === agent.id) {
+          if (bot.blocked.code === PART_SWITCH_FAILED_CODE
+            && hasPendingPartSwitch(bot.id, room.id, { excludeSessionId: agent.id })) {
+            bot.blocked = { ...bot.blocked, sessionId: freshId }
+          } else {
+            delete bot.blocked
+          }
+        }
       } else if (!foregroundRecovery) {
         pushThreadPart(bot, agent.id, freshId, segment)
         // Read the thread again: a part the user opened meanwhile turned this one into a
@@ -7882,6 +7935,7 @@ export function install(rt) {
     )) {
       throw new Error('Wait for the current turn to finish before starting a new part')
     }
+    const hadStalledSwitch = isStalledSwitchingEntry(targetId)
     const moved = manualClean
       ? await startSwitch(agent, { hard: true, idle: true, manualClean: true, allowStalled: true, bare: true, resume: false })
       : contentBlocked
@@ -7893,6 +7947,7 @@ export function install(rt) {
       if (Object.keys(bot.failures).length === 0) delete bot.failures
       await rt.save()
     }
+    if (hadStalledSwitch) rt.reconcileScheduler?.({ reason: 'part_switched' })
     const nextId = place.roomId === undefined ? (threadCurrentOfPart(bot, targetId) ?? rt.chatOf(bot.id)) : rt.roomOf(place.roomId)?.sessions?.[bot.id]
     return { sessionId: nextId }
   }
@@ -8226,7 +8281,13 @@ export function install(rt) {
                 if (Object.keys(bot.failures).length === 0) delete bot.failures
               }
               if (bot.blocked?.roomId === room.id && bot.blocked.sessionId === targetSid) {
-                delete bot.blocked
+                if (bot.blocked.code === PART_SWITCH_FAILED_CODE
+                  && hasPendingPartSwitch(bot.id, room.id, { excludeSessionId: targetSid })) {
+                  const { sessionId: _retired, ...rest } = bot.blocked
+                  bot.blocked = rest
+                } else {
+                  delete bot.blocked
+                }
               }
               state.switching[targetSid] = {
                 botId: bot.id,
@@ -8444,7 +8505,7 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, isGroupNewPartActive, waitForGroupNewPart, recoverMissingSession, restoreStepInput: restore, redriveInbox, removeInboxMessageForMove: removeMessageForMove, cancelIdleCompaction, isSwitchingPart: id => switches.has(id), isSamePartStalledSwitch, hasPendingPartSwitch, isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearPartSwitchBackoff, retryStalledPartSwitches, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, hasHeldPartSwitchingSource, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, isGroupNewPartActive, waitForGroupNewPart, recoverMissingSession, restoreStepInput: restore, redriveInbox, removeInboxMessageForMove: removeMessageForMove, cancelIdleCompaction, isSwitchingPart: id => switches.has(id), isSamePartStalledSwitch, hasPendingPartSwitch, isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearPartSwitchBackoff, retryStalledPartSwitches, clearToolHistoryRecovery })
 }
 
 export function partsRoutes(rt) {

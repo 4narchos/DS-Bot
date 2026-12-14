@@ -1683,3 +1683,959 @@ test('R1 P2 (#3770): quick second manual Retry, sourceMissing block cleanup, bac
     assert.equal(notices.length, 0, 'running source session must NOT be marked permanently unverifiable')
   }
 })
+
+test('R2 P0 (#3770): post-commit stalled A->B with work.sessionId still pointing at old part A checks destination B in both recoverStrandedRunningWorkAsync and verifyHeldPartDeliveryRecovery', async (t) => {
+  const seed = makeGroupTeam()
+  seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000, fallback: 'overflow' }] }
+  seed.rooms.r1.sessions.b1 = 'g-b1-2'
+  seed.switching = {
+    'g-b1-1': {
+      botId: 'b1',
+      roomId: 'r1',
+      since: Date.now() - 60_000,
+      attempts: 5,
+      lastError: 'target part temporarily unavailable',
+      stalled: true,
+      stalledAt: Date.now() - 1_000,
+    },
+  }
+  seed.bots.b1.blocked = {
+    code: 'PART_SWITCH_FAILED',
+    roomId: 'r1',
+    sessionId: 'g-b1-2',
+    at: Date.now() - 1_000,
+  }
+
+  let refuseNewPart = true
+  const host = await startHost({
+    seed,
+    onFollowup(sid) {
+      if (sid === 'g-b1-2' && refuseNewPart) throw new Error('target part temporarily unavailable')
+    },
+  })
+  t.after(async () => { await host.stop() })
+  const { rt } = host
+  const db = rt.coordDb
+
+  // Realistic post-commit work: originally dispatched to old part A (`g-b1-1`),
+  // while `room.sessions.b1` already committed to new part B (`g-b1-2`).
+  const work = db.createWork({
+    workId: 'w-r2-p0-old-sid',
+    workRef: 'W301',
+    botId: 'b1',
+    kind: 'task',
+    originKind: 'handoff',
+    logicalAddress: 'room:r1:b1',
+    sessionId: 'g-b1-1',
+    status: 'queued',
+  }).work
+  db.receiveMessage({
+    workId: work.workId,
+    kind: 'request',
+    wake: true,
+    payload: { role: 'request', renderedText: 'Parked in old part A' },
+  })
+  const claimed = db.claimReady({ workId: work.workId })
+  const { deliveryKey } = db.beginDeliveryAttempt({
+    workId: work.workId,
+    claimToken: claimed.claimToken,
+    throughSeq: claimed.claimedInboxSeq,
+    sessionId: 'g-b1-1',
+  })
+
+  const parkedMsg = createUserMessage({
+    content: [{ type: 'text', text: 'Parked in old part A' }],
+    source: {
+      kind: SOURCE_KIND,
+      form: 'relay',
+      role: 'request',
+      coordWorkId: work.workId,
+      idempotencyKey: deliveryKey,
+      coordDeliveryKey: deliveryKey,
+      coordClaimToken: claimed.claimToken,
+    },
+  })
+  // Persist parked M into old part A and evict A from live `agents` (cold post-restart source)
+  // so `anyCandidateSessionActive` does not short-circuit before `hasHeldPartDelivery`.
+  host.agentOf('g-b1-1').inbox.nextTurn.push(parkedMsg)
+  host.agents.delete('g-b1-1')
+  const origReadInbox = rt.readSessionInbox
+  rt.readSessionInbox = async (sid, opts) => {
+    if (sid === 'g-b1-1') return { nextStep: [], nextTurn: [parkedMsg], inboxPresent: true }
+    return origReadInbox(sid, opts)
+  }
+
+  const checkedTargets = []
+  const origHasHeld = rt.hasHeldPartDelivery
+  rt.hasHeldPartDelivery = async (target, w) => {
+    checkedTargets.push(target)
+    return origHasHeld(target, w)
+  }
+
+  // 1. recoverStrandedRunningWorkAsync must resolve destination `g-b1-2` (NOT skip `g-b1-1`),
+  //    return `held_in_earlier_part`, and record held-part recovery ownership.
+  const rec = await rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: true })
+  assert.equal(rec.requeued, false)
+  assert.equal(rec.reason, 'held_in_earlier_part', `expected held_in_earlier_part, got ${JSON.stringify(rec)}`)
+  assert.equal(checkedTargets[0], 'g-b1-2', `expected destination g-b1-2 checked first, got ${JSON.stringify(checkedTargets)}`)
+  assert.equal(db.getWork(work.workId).status, 'running')
+  assert.equal(db.getWork(work.workId).activeDeliveryKey, deliveryKey)
+  assert.equal(host.agentOf('g-b1-2').calls.length, 0)
+
+  // 2. Subsequent reconcileScheduler runs verifyHeldPartDeliveryRecovery: MUST also check
+  //    destination `g-b1-2` (NOT stale `work.sessionId = g-b1-1`) and keep protection intact.
+  checkedTargets.length = 0
+  rt.reconcileScheduler({ reason: 'periodic_reconcile', kick: true })
+  await waitFor(() => checkedTargets.length > 0, 2000, 'verifyHeldPartDeliveryRecovery called')
+  await settle(40)
+  assert.equal(checkedTargets[0], 'g-b1-2', `verifyHeldPartDeliveryRecovery must check g-b1-2 first, got ${JSON.stringify(checkedTargets)}`)
+  assert.equal(db.getWork(work.workId).status, 'running', 'verifyHeldPartDeliveryRecovery must not drop protection and requeue')
+  assert.equal(db.getWork(work.workId).activeDeliveryKey, deliveryKey)
+  assert.equal(host.agentOf('g-b1-2').calls.length, 0)
+
+  // 3. Once target heals and user clicks Retry, parked M forwards ONCE with original deliveryKey.
+  refuseNewPart = false
+  rt.readSessionInbox = origReadInbox
+  host.agentOf('g-b1-1').inbox.nextTurn.push(parkedMsg)
+  const retryRes = await host.call('resume', { botId: 'b1', roomId: 'r1', sessionId: 'g-b1-2' })
+  assert.equal(retryRes.ok, true, JSON.stringify(retryRes))
+  await settle(40)
+  const delivered = host.agentOf('g-b1-2').calls.filter(([, m]) => m?.source?.coordWorkId === work.workId)
+  assert.equal(delivered.length, 1, `expected single delivery on Retry, got ${delivered.length}`)
+  assert.equal(delivered[0][1].source.idempotencyKey, deliveryKey)
+})
+
+test('R2 P1-1 (#3770): sync recoverStrandedRunningWork must NOT bypass hasHeldPartDelivery when newer unread waking row arrives (with or without delivery-status backend)', async (t) => {
+  const seed = makeGroupTeam()
+  seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000, fallback: 'overflow' }] }
+  seed.rooms.r1.sessions.b1 = 'g-b1-2'
+  seed.switching = {
+    'g-b1-1': {
+      botId: 'b1',
+      roomId: 'r1',
+      since: Date.now() - 60_000,
+      attempts: 5,
+      lastError: 'target part temporarily unavailable',
+      stalled: true,
+      stalledAt: Date.now() - 1_000,
+    },
+  }
+  seed.bots.b1.blocked = {
+    code: 'PART_SWITCH_FAILED',
+    roomId: 'r1',
+    sessionId: 'g-b1-2',
+    at: Date.now() - 1_000,
+  }
+
+  let refuseNewPart = true
+  const host = await startHost({
+    seed,
+    onFollowup(sid) {
+      if (sid === 'g-b1-2' && refuseNewPart) throw new Error('target part temporarily unavailable')
+    },
+  })
+  t.after(async () => { await host.stop() })
+  const { rt } = host
+  const db = rt.coordDb
+
+  const work = db.createWork({
+    workId: 'w-r2-p11-newer-row',
+    workRef: 'W302',
+    botId: 'b1',
+    kind: 'task',
+    originKind: 'handoff',
+    logicalAddress: 'room:r1:b1',
+    sessionId: 'g-b1-1',
+    status: 'queued',
+  }).work
+  db.receiveMessage({
+    workId: work.workId,
+    kind: 'request',
+    wake: true,
+    payload: { role: 'request', renderedText: 'First message M parked in A' },
+  })
+  const claimed = db.claimReady({ workId: work.workId })
+  const { deliveryKey } = db.beginDeliveryAttempt({
+    workId: work.workId,
+    claimToken: claimed.claimToken,
+    throughSeq: claimed.claimedInboxSeq,
+    sessionId: 'g-b1-1',
+  })
+
+  // Second unread waking row N arrives AFTER claimedInboxSeq while M is parked in stalled A!
+  db.receiveMessage({
+    workId: work.workId,
+    kind: 'answer',
+    wake: true,
+    payload: { role: 'answer', renderedText: 'Second waking row N after claimedInboxSeq' },
+  })
+
+  const parkedMsg = createUserMessage({
+    content: [{ type: 'text', text: 'First message M parked in A' }],
+    source: {
+      kind: SOURCE_KIND,
+      form: 'relay',
+      role: 'request',
+      coordWorkId: work.workId,
+      idempotencyKey: deliveryKey,
+      coordDeliveryKey: deliveryKey,
+      coordClaimToken: claimed.claimToken,
+    },
+  })
+  // Cold stalled source `g-b1-1` (evicted from live `agents`), live destination `g-b1-2`.
+  host.agentOf('g-b1-1').inbox.nextTurn.push(parkedMsg)
+  host.agents.delete('g-b1-1')
+  const origReadInbox = rt.readSessionInbox
+  rt.readSessionInbox = async (sid, opts) => {
+    if (sid === 'g-b1-1') return { nextStep: [], nextTurn: [parkedMsg], inboxPresent: true }
+    return origReadInbox(sid, opts)
+  }
+
+  assert.equal(rt.hasHeldPartSwitchingSource('g-b1-2'), true, 'parts.js must report pending held-part switching source for g-b1-2')
+
+  // 1. Sync recoverStrandedRunningWork MUST refuse to requeue and return delivery_unverified
+  //    even though unread waking row N > claimedInboxSeq exists!
+  const syncRes = rt.recoverStrandedRunningWork(work.workId, { reason: 'periodic_reconcile' })
+  assert.equal(syncRes.requeued, false, `sync path must NOT requeue while earlier part holds delivery: ${JSON.stringify(syncRes)}`)
+  assert.equal(syncRes.reason, 'delivery_unverified')
+  assert.equal(db.getWork(work.workId).status, 'running')
+  assert.equal(db.getWork(work.workId).activeDeliveryKey, deliveryKey)
+
+  // 2. Even WITHOUT any delivery-status backend (no deliveryStatus, no page, no sessionQuery,
+  //    no snapshotEvents on live agent), sync still defers AND async still runs hasHeldPartDelivery!
+  const origPage = host.ctx.sessionController.page
+  const origSnapshotEvents = host.agentOf('g-b1-2').session.snapshotEvents
+  host.ctx.sessionController.page = undefined
+  host.agentOf('g-b1-2').session.snapshotEvents = undefined
+  try {
+    const syncNoBackend = rt.recoverStrandedRunningWork(work.workId, { reason: 'periodic_reconcile' })
+    assert.equal(syncNoBackend.requeued, false)
+    assert.equal(syncNoBackend.reason, 'delivery_unverified')
+
+    const asyncNoBackend = await rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: true })
+    assert.equal(asyncNoBackend.requeued, false)
+    assert.equal(asyncNoBackend.reason, 'held_in_earlier_part', `expected held_in_earlier_part without status backend, got ${JSON.stringify(asyncNoBackend)}`)
+    assert.equal(db.getWork(work.workId).status, 'running')
+    assert.equal(db.getWork(work.workId).activeDeliveryKey, deliveryKey)
+    assert.equal(host.agentOf('g-b1-2').calls.length, 0)
+  } finally {
+    host.ctx.sessionController.page = origPage
+    host.agentOf('g-b1-2').session.snapshotEvents = origSnapshotEvents
+  }
+
+  // 3. Reconcile must keep work running and activeDeliveryKey preserved until Retry.
+  rt.reconcileScheduler({ reason: 'periodic_reconcile', kick: true })
+  await settle(40)
+  assert.equal(db.getWork(work.workId).status, 'running')
+  assert.equal(db.getWork(work.workId).activeDeliveryKey, deliveryKey)
+  assert.equal(host.agentOf('g-b1-2').calls.length, 0)
+
+  // 4. Heal g-b1-2 and Retry -> parked M delivers ONCE with original deliveryKey.
+  refuseNewPart = false
+  rt.readSessionInbox = origReadInbox
+  host.agentOf('g-b1-1').inbox.nextTurn.push(parkedMsg)
+  const retryRes = await host.call('resume', { botId: 'b1', roomId: 'r1', sessionId: 'g-b1-2' })
+  assert.equal(retryRes.ok, true, JSON.stringify(retryRes))
+  await settle(40)
+  const delivered = host.agentOf('g-b1-2').calls.filter(([, m]) => m?.source?.coordWorkId === work.workId)
+  assert.equal(delivered.length, 1, `expected single delivery of parked M on Retry, got ${delivered.length}`)
+  assert.equal(delivered[0][1].source.idempotencyKey, deliveryKey)
+})
+
+test('R2 P1-2 (#3770): recoverStrandedRunningWorkAsync re-validates claimToken, active session/claim, and dispatch lease after awaiting hasHeldPartDelivery', async (t) => {
+  // Subcase A: claimToken changes while hasHeldPartDelivery is awaiting -> aborts with claim_changed.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const work = db.createWork({
+      workId: 'w-r2-p12-claim',
+      workRef: 'W303',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Race claimToken' },
+    })
+    const claim1 = db.claimReady({ workId: work.workId })
+    db.beginDeliveryAttempt({
+      workId: work.workId,
+      claimToken: claim1.claimToken,
+      throughSeq: claim1.claimedInboxSeq,
+      sessionId: 'g-b1-1',
+    })
+
+    const entered = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    rt.hasHeldPartDelivery = async () => {
+      entered.resolve()
+      return release.promise
+    }
+
+    const pending = rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    await entered.promise
+
+    // While hasHeldPartDelivery awaits, work is requeued and re-claimed with a fresh claimToken.
+    db.requeueStrandedRunningWork(work.workId, { reason: 'concurrent_owner', afterClaimedOnly: false })
+    const claim2 = db.claimReady({ workId: work.workId })
+    const { deliveryKey: key2 } = db.beginDeliveryAttempt({
+      workId: work.workId,
+      claimToken: claim2.claimToken,
+      throughSeq: claim2.claimedInboxSeq,
+      sessionId: 'g-b1-1',
+    })
+    assert.notEqual(claim2.claimToken, claim1.claimToken)
+
+    release.resolve('absent')
+    const res = await pending
+    assert.equal(res.requeued, false)
+    assert.equal(res.reason, 'claim_changed')
+    const latest = db.getWork(work.workId)
+    assert.equal(latest.status, 'running', 'stale recovery must NOT requeue newer claim')
+    assert.equal(latest.claimToken, claim2.claimToken)
+    assert.equal(latest.activeDeliveryKey, key2)
+  }
+
+  // Subcase B: destination s2 becomes active & gets live claim while hasHeldPartDelivery awaits ->
+  // aborts without requeuing or releasing s2's active claim.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 1_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const work = db.createWork({
+      workId: 'w-r2-p12-s2-active',
+      workRef: 'W304',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Race s2 active' },
+    })
+    const claim1 = db.claimReady({ workId: work.workId })
+    const { deliveryKey } = db.beginDeliveryAttempt({
+      workId: work.workId,
+      claimToken: claim1.claimToken,
+      throughSeq: claim1.claimedInboxSeq,
+      sessionId: 'g-b1-1',
+    })
+
+    const entered = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    rt.hasHeldPartDelivery = async () => {
+      entered.resolve()
+      return release.promise
+    }
+
+    const pending = rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    await entered.promise
+
+    // Simulate heldBack finishing handoff to s2 while hasHeldPartDelivery was awaiting:
+    // s2 becomes running and restores its live claim via the real movePartDeliveryClaim hook.
+    host.agentOf('g-b1-2').status = 'running'
+    rt.movePartDeliveryClaim({
+      source: {
+        kind: SOURCE_KIND,
+        coordWorkId: work.workId,
+        idempotencyKey: deliveryKey,
+        coordDeliveryKey: deliveryKey,
+        coordClaimToken: claim1.claimToken,
+      },
+    }, 'g-b1-2', 'g-b1-1')
+    assert.equal(rt.hasActiveWorkClaim(work.workId, claim1.claimToken), true)
+
+    release.resolve('absent')
+    const res = await pending
+    assert.equal(res.requeued, false)
+    assert.ok(res.reason === 'claim_changed' || res.reason === 'session_active', `unexpected reason: ${res.reason}`)
+    assert.equal(db.getWork(work.workId).status, 'running', 'must NOT requeue while s2 is active')
+    assert.equal(rt.hasActiveWorkClaim(work.workId, claim1.claimToken), true, 'must NOT release s2 live claim')
+  }
+
+  // Subcase C: dispatch lease is lost while hasHeldPartDelivery awaits -> aborts with stopped,
+  // performing zero DB writes and NOT installing held-part recovery ownership.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const work = db.createWork({
+      workId: 'w-r2-p12-lease',
+      workRef: 'W305',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Race lost lease' },
+    })
+    const claim1 = db.claimReady({ workId: work.workId })
+    const { deliveryKey } = db.beginDeliveryAttempt({
+      workId: work.workId,
+      claimToken: claim1.claimToken,
+      throughSeq: claim1.claimedInboxSeq,
+      sessionId: 'g-b1-1',
+    })
+
+    let activeLease = rt.teamWriteLease()
+    const origLease = activeLease
+    rt.teamWriteLease = () => activeLease
+
+    const entered = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    rt.hasHeldPartDelivery = async () => {
+      entered.resolve()
+      return release.promise
+    }
+
+    let requeueCalls = 0
+    const origRequeue = db.requeueStrandedRunningWork.bind(db)
+    db.requeueStrandedRunningWork = (...args) => {
+      requeueCalls += 1
+      return origRequeue(...args)
+    }
+
+    const pending = rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    await entered.promise
+    // Reset counter after the pre-await sync check; losing lease mid-await must perform zero writes after await!
+    requeueCalls = 0
+    // Lose write lease mid-await!
+    activeLease = { lost: true }
+    release.resolve('absent')
+
+    const res = await pending
+    assert.equal(res.requeued, false)
+    assert.equal(res.reason, 'stopped')
+    assert.equal(requeueCalls, 0, 'lost dispatch lease must perform zero DB requeue writes')
+    // Restore original lease to verify the durable work row remained untouched.
+    activeLease = origLease
+    const persisted = rt.coordDb.getWork(work.workId)
+    assert.equal(persisted.status, 'running')
+    assert.equal(persisted.activeDeliveryKey, deliveryKey)
+  }
+})
+
+test('R2 P1-3 (#3770): queued work blocked by isSwitchingPart dispatches immediately upon switch finish, switch cancellation, and DM recoverNewPart without waiting for 10s sweep', async (t) => {
+  // Subcase A: normal switch completion wakes queued work immediately.
+  {
+    const host = await startHost({
+      services: { tokenMeter: { measure: () => ({ totalTokens: 98_000 }) } },
+    })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const createEntered = Promise.withResolvers()
+    const releaseCreate = Promise.withResolvers()
+    const origCreate = host.ctx.sessionController.create
+    host.ctx.sessionController.create = async (opts) => {
+      createEntered.resolve()
+      await releaseCreate.promise
+      return origCreate(opts)
+    }
+
+    // Start a real mid-turn overflow switch on g-b1-1 and pause inside createSession.
+    const b1Agent = host.agentOf('g-b1-1')
+    host.emit('g-b1-1', 'turn/start', { turn: 1 })
+    for (const listener of host.ctx.listeners.get('agent/request-error') ?? []) {
+      await listener(
+        { agent: b1Agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'overflow' }, signal: AbortSignal.timeout(5_000) },
+        async () => undefined,
+      )
+    }
+    host.emit('g-b1-1', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
+    await createEntered.promise
+    assert.equal(rt.isSwitchingPart('g-b1-1'), true)
+
+    // Queue a work targeting room:r1:b1 while g-b1-1 is switching -> must stay blocked!
+    const w = db.createWork({
+      workId: 'w-r2-p13-finish',
+      workRef: 'W306',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: w.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Blocked until switch finishes' },
+    })
+    await rt.kickScheduler({ botId: 'b1' })
+    await settle(30)
+    assert.equal(db.getWork(w.workId).status, 'queued', 'queued work must stay blocked while isSwitchingPart is true')
+
+    // Release switch completion WITHOUT manually kicking scheduler -> must dispatch immediately (<1s)!
+    releaseCreate.resolve()
+    await waitFor(() => {
+      const nextSid = rt.roomOf('r1').sessions.b1
+      return nextSid !== 'g-b1-1'
+        && host.agentOf(nextSid).calls.some(([, m]) => m?.source?.coordWorkId === w.workId)
+    }, 1500, 'queued work immediately dispatched after part switch finished')
+  }
+
+  // Subcase B: pre-commit cancelled/failed (non-exhausted) switch wakes queued work immediately.
+  {
+    const host = await startHost({
+      services: { tokenMeter: { measure: () => ({ totalTokens: 98_000 }) } },
+    })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const createEntered = Promise.withResolvers()
+    const releaseCreate = Promise.withResolvers()
+    host.ctx.sessionController.create = async () => {
+      createEntered.resolve()
+      await releaseCreate.promise
+      throw new Error('transient single create failure')
+    }
+
+    const b1Agent = host.agentOf('g-b1-1')
+    host.emit('g-b1-1', 'turn/start', { turn: 1 })
+    for (const listener of host.ctx.listeners.get('agent/request-error') ?? []) {
+      await listener(
+        { agent: b1Agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'overflow' }, signal: AbortSignal.timeout(5_000) },
+        async () => undefined,
+      )
+    }
+    host.emit('g-b1-1', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
+    await createEntered.promise
+    assert.equal(rt.isSwitchingPart('g-b1-1'), true)
+
+    const w = db.createWork({
+      workId: 'w-r2-p13-cancel',
+      workRef: 'W307',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: w.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Blocked until cancelled switch settles' },
+    })
+    await rt.kickScheduler({ botId: 'b1' })
+    await settle(30)
+    assert.equal(db.getWork(w.workId).status, 'queued')
+
+    releaseCreate.resolve()
+    await waitFor(
+      () => host.agentOf('g-b1-1').calls.some(([, m]) => m?.source?.coordWorkId === w.workId),
+      1500,
+      'queued work immediately dispatched after cancelled switch settled',
+    )
+  }
+
+  // Subcase C: DM recoverNewPart lifting a stalled DM switch immediately dispatches queued work.
+  {
+    const seed = makeGroupTeam()
+    seed.switching = {
+      'dm-b1': {
+        botId: 'b1',
+        since: Date.now() - 60_000,
+        attempts: 5,
+        lastError: 'createSession failed',
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const w = db.createWork({
+      workId: 'w-r2-p13-dm',
+      workRef: 'W308',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      logicalAddress: 'foreground:b1',
+      sessionId: 'dm-b1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: w.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Blocked on stalled DM' },
+    })
+    await rt.kickScheduler({ botId: 'b1' })
+    await settle(30)
+    assert.equal(db.getWork(w.workId).status, 'queued', 'queued work must stay blocked on stalled DM')
+
+    // Call DM recoverNewPart WITHOUT manually calling kickScheduler or reconcileScheduler!
+    const { sessionId: freshDmSid } = await rt.recoverNewPart('b1', 'dm-b1', { manual: true, clean: true })
+    assert.ok(typeof freshDmSid === 'string' && freshDmSid !== 'dm-b1')
+    await waitFor(
+      () => host.agentOf(freshDmSid).calls.some(([, m]) => m?.source?.coordWorkId === w.workId),
+      1500,
+      'queued DM work immediately dispatched after recoverNewPart lifted stall',
+    )
+  }
+})
+
+test('R2 P2-1 (#3770): stale pendingDirectBySession entry from real rt.deliver does NOT keep isRoomMemberActive stuck true after pre-step switch stalls', async (t) => {
+  const fail = { create: new Error('persistent pre-step create outage') }
+  const host = await startHost({
+    fail,
+    services: { tokenMeter: { measure: () => ({ totalTokens: 98_000 }) } },
+  })
+  t.after(async () => { await host.stop() })
+  const { rt } = host
+  const b1Agent = host.agentOf('g-b1-1')
+
+  // 1. Deliver a real group room message via rt.deliver -> populates pendingDirectBySession (no workId).
+  const exId = await rt.deliver({
+    toId: 'b1',
+    sessionId: 'g-b1-1',
+    roomId: 'r1',
+    role: 'room',
+    userOriginated: true,
+    note: 'the user mentioned you',
+    text: '@Chief please inspect this now',
+  })
+  assert.ok(typeof exId === 'string' && exId.length > 0)
+  assert.ok(
+    rt.unreadOf('g-b1-1').some(entry => entry.exchangeId === exId && entry.workId === undefined),
+    'real rt.deliver must record direct pendingDirectBySession entry lacking workId',
+  )
+  assert.equal(rt.isRoomMemberActive('r1', 'b1'), true, 'member must be active before stall')
+
+  // 2. Claim the delivered message into agent/pre-step (BEFORE user/message ever fires!)
+  //    and drive 5 pre-commit rollover failures until preCommitExhausted stalls g-b1-1.
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const claimed = [...b1Agent.inbox.nextStep, ...b1Agent.inbox.nextTurn]
+    b1Agent.inbox.nextStep.length = 0
+    b1Agent.inbox.nextTurn.length = 0
+    assert.ok(claimed.length > 0, `attempt ${attempt}: expected message in g-b1-1 inbox`)
+
+    host.emit('g-b1-1', 'turn/start', { turn: attempt })
+    const decision = await runPreStepChain(host, {
+      agent: b1Agent,
+      step: 1,
+      messages: claimed,
+      signal: AbortSignal.timeout(5_000),
+    })
+    assert.equal(decision.kind, 'enter', `attempt ${attempt}: expected pre-step takeOverStep to intercept step for rollover`)
+    assert.equal(
+      decision.messages.some(m => m?.source?.exchangeId === exId),
+      false,
+      `attempt ${attempt}: intercepted pre-step must not pass original room message to LLM`,
+    )
+    host.emit('g-b1-1', 'turn/end', { turn: attempt, reason: { kind: 'aborted' } })
+    await waitFor(() => !rt.isSwitchingPart('g-b1-1'), 3000, `P2-1 pre-step attempt #${attempt}`)
+    await settle(25)
+  }
+
+  await waitFor(() => host.readDiskState().switching?.['g-b1-1']?.stalled === true, 3000, 'P2-1 pre-step stall persisted')
+  assert.equal(rt.isRoomMemberActive('r1', 'b1'), false, 'real rt.deliver pendingDirectBySession must NOT keep isRoomMemberActive stuck true after pre-step stall')
+
+  // 3. Also verify activeInRoom guard directly if a pendingDirectBySession entry lingers on a
+  //    same-part stalled session (e.g. stalled via heldBack retries), while a non-stalled member
+  //    still treats pendingDirectBySession as active.
+  rt.notePendingDelivery('g-b1-1', { exchangeId: 'ex-stalled-direct-linger', role: 'room' })
+  assert.equal(rt.isRoomMemberActive('r1', 'b1'), false, 'same-part stalled session must ignore lingering direct pendingDirectBySession entry')
+
+  rt.notePendingDelivery('g-b2-1', { exchangeId: 'ex-live-direct-b2', role: 'room' })
+  assert.equal(rt.isRoomMemberActive('r1', 'b2'), true, 'non-stalled session must still treat pendingDirectBySession as active')
+  assert.equal(rt.isRoomMemberActive('r1', 'b2', { ignoreSessionSwitch: 'g-b2-1' }), true, 'normal non-stalled /new-part ignoreSessionSwitch must NOT ignore concurrent rt.deliver')
+})
+
+test('R2 P2-2 (#3770): manual /new-part and recoverNewPart reset attempts/since/lastError so 1 transient error gets a fresh retry budget instead of immediately re-stalling', async (t) => {
+  const fail = { create: Object.assign(new Error('old outage'), { code: 'OLD_OUTAGE' }) }
+  const host = await startHost({ fail })
+  t.after(async () => { await host.stop() })
+  const { rt } = host
+  const b1Agent = host.agentOf('g-b1-1')
+
+  // Exhaust 5 pre-commit attempts so BOTH state.switching and in-memory switchFailures hold count=5 + old since.
+  for (let i = 1; i <= 5; i += 1) {
+    host.emit('g-b1-1', 'turn/start', { turn: i })
+    for (const listener of host.ctx.listeners.get('agent/request-error') ?? []) {
+      await listener(
+        { agent: b1Agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'overflow' }, signal: AbortSignal.timeout(5_000) },
+        async () => undefined,
+      )
+    }
+    host.emit('g-b1-1', 'turn/end', { turn: i, reason: { kind: 'aborted' } })
+    await waitFor(() => !rt.isSwitchingPart('g-b1-1'), 3000, `P2-2 exhaust #${i}`)
+    await settle(20)
+  }
+  await waitFor(() => host.readDiskState().switching?.['g-b1-1']?.stalled === true, 3000, 'P2-2 initial stall')
+  const oldSince = Date.now() - 20 * 60_000
+  rt.state.switching['g-b1-1'].since = oldSince
+  await rt.save()
+
+  // Clear inbox so manual /new-part is allowed to attempt, then fail ONCE with a fresh transient error
+  // (+ flush error so state.switching['g-b1-1'] remains persisted and inspectable).
+  b1Agent.inbox.nextStep.length = 0
+  b1Agent.inbox.nextTurn.length = 0
+  fail.create = new Error('one-off transient blip')
+  fail.flush = new Error('transient flush blip')
+
+  const beforeManual = Date.now()
+  const res = await host.call('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+  assert.equal(res.ok, true, JSON.stringify(res))
+  assert.equal(res.value.skipped[0]?.reason, 'failed')
+  await waitFor(() => !rt.isSwitchingPart('g-b1-1'), 3000, 'manual /new-part single failure settled')
+
+  const swAfter = host.readDiskState().switching?.['g-b1-1']
+  assert.ok(swAfter !== undefined, 'switching entry retained due to flush blip for inspection')
+  assert.notEqual(swAfter.stalled, true, '1 transient error after manual /new-part must NOT immediately re-stall')
+  assert.equal(swAfter.attempts, 1, `expected fresh retry budget (attempts=1), got ${swAfter.attempts}`)
+  assert.ok(swAfter.since >= beforeManual - 5, `expected since reset near now, got ${swAfter.since} vs ${beforeManual}`)
+  assert.match(swAfter.lastError, /one-off transient blip/)
+  assert.equal(swAfter.lastErrorCode, undefined, 'old lastErrorCode must be cleared on fresh manual /new-part')
+})
+
+test('R2 P2-3 (#3770): s1->s2 stalled followed by s2->s3 move rebinds bot.blocked to s3 (and missing-session cleanup retains PART_SWITCH_FAILED)', async (t) => {
+  // Subcase A: publishMove on s2 -> s3 while s1 remains stalled in state.switching.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000, fallback: 'overflow' }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 60_000,
+        attempts: 5,
+        lastError: 'target unavailable',
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+      },
+    }
+    seed.bots.b1.blocked = {
+      code: 'PART_SWITCH_FAILED',
+      roomId: 'r1',
+      sessionId: 'g-b1-2',
+      at: Date.now() - 1_000,
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    // Move g-b1-2 -> s3 via manual /new-part while g-b1-1 is still stalled in state.switching.
+    const res = await host.call('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(res.value.switched.length, 1)
+    const s3 = res.value.switched[0].sessionId
+    assert.ok(typeof s3 === 'string' && s3 !== 'g-b1-2' && s3 !== 'g-b1-1')
+
+    const b1 = rt.botOf('b1')
+    assert.equal(b1.blocked?.code, 'PART_SWITCH_FAILED', 'PART_SWITCH_FAILED must be retained while s1 remains in state.switching')
+    assert.equal(b1.blocked?.roomId, 'r1')
+    assert.equal(b1.blocked?.sessionId, s3, `bot.blocked must rebind to new current session ${s3}`)
+    const inboxItem = rt.inboxView().items.find(item => item.id === 'blocked:b1')
+    assert.ok(inboxItem !== undefined && inboxItem.sessionId === s3 && inboxItem.text === 'PART_SWITCH_FAILED')
+  }
+
+  // Subcase B: missing-session recovery on s2 while s1 remains stalled in state.switching.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000, fallback: 'overflow' }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 60_000,
+        attempts: 5,
+        lastError: 'target unavailable',
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+      },
+    }
+    seed.bots.b1.blocked = {
+      code: 'PART_SWITCH_FAILED',
+      roomId: 'r1',
+      sessionId: 'g-b1-2',
+      at: Date.now() - 1_000,
+    }
+    const missingErr = Object.assign(new Error('Session not found'), { code: 'session/not-found' })
+    const host = await startHost({
+      seed,
+      fail: { resolve: new Set(['g-b1-2']), resolveError: missingErr },
+    })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    const res = await host.call('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(res.value.switched.length, 1)
+    assert.equal(res.value.switched[0].recovered, true)
+
+    const b1 = rt.botOf('b1')
+    assert.equal(b1.blocked?.code, 'PART_SWITCH_FAILED', 'missing-session recovery must retain PART_SWITCH_FAILED while s1 remains in state.switching')
+    assert.equal(b1.blocked?.roomId, 'r1')
+    assert.equal(b1.blocked?.sessionId, undefined, 'retired missing sessionId should be dropped so next live session binds cleanly')
+  }
+})
+
+test('R2 P2-4 (#3770): job.joined item.info failure keys are tracked so re-queued joined userOriginated message does NOT reset preCommitExhausted', async (t) => {
+  const fail = { create: new Error('persistent outage for joined test') }
+  const host = await startHost({
+    fail,
+    services: { tokenMeter: { measure: () => ({ totalTokens: 1_000 }) } },
+  })
+  t.after(async () => { await host.stop() })
+  const { rt } = host
+  const b1Agent = host.agentOf('g-b1-1')
+
+  const primaryMsg = createUserMessage({
+    content: [{ type: 'text', text: '[Group chat: Ops Room] First message in turn' }],
+    source: {
+      kind: SOURCE_KIND,
+      form: 'relay',
+      role: 'room',
+      roomId: 'r1',
+      exchangeId: 'ex-p24-primary',
+      userOriginated: true,
+    },
+  })
+  const joinedMsg = createUserMessage({
+    content: [{ type: 'text', text: '[Group chat: Ops Room] Joined second message in turn' }],
+    source: {
+      kind: SOURCE_KIND,
+      form: 'relay',
+      role: 'room',
+      roomId: 'r1',
+      exchangeId: 'ex-p24-joined',
+      userOriginated: true,
+    },
+  })
+
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    host.emit('g-b1-1', 'turn/start', { turn: attempt })
+    let decision = { kind: 'proceed' }
+    if (attempt === 1) {
+      // Two user/message events in the same turn populate `entry.info` + `entry.joined = [{ info: joinedMsg.source, ... }]`.
+      host.emit('g-b1-1', 'user/message', { content: primaryMsg.content, source: primaryMsg.source })
+      host.emit('g-b1-1', 'user/message', { content: joinedMsg.content, source: joinedMsg.source })
+    } else {
+      const claimed = [...b1Agent.inbox.nextStep, ...b1Agent.inbox.nextTurn]
+      b1Agent.inbox.nextStep.length = 0
+      b1Agent.inbox.nextTurn.length = 0
+      const pauseMsg = claimed.find(m => String(m?.content?.[0]?.text ?? '').includes('paused your turn for a context check'))
+      assert.ok(pauseMsg !== undefined, `attempt ${attempt}: expected rollback PAUSE_NOTE in inbox`)
+      // Re-queued joined message passes through REAL agent/pre-step alongside rollback PAUSE_NOTE ->
+      // MUST be recognized in failedKeys via `item?.info` and MUST NOT reset switchFailures!
+      decision = await runPreStepChain(host, {
+        agent: b1Agent,
+        step: 1,
+        messages: [pauseMsg, joinedMsg],
+        signal: AbortSignal.timeout(5_000),
+      })
+      if (decision.kind === 'proceed') {
+        host.emit('g-b1-1', 'user/message', { content: pauseMsg.content, source: pauseMsg.source })
+      }
+    }
+
+    if (decision.kind === 'proceed') {
+      for (const listener of host.ctx.listeners.get('agent/request-error') ?? []) {
+        await listener(
+          { agent: b1Agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'overflow' }, signal: AbortSignal.timeout(5_000) },
+          async () => undefined,
+        )
+      }
+    }
+    host.emit('g-b1-1', 'turn/end', { turn: attempt, reason: { kind: 'aborted' } })
+    await waitFor(() => !rt.isSwitchingPart('g-b1-1'), 3000, `P2-4 attempt #${attempt}`)
+    if (attempt < 5) {
+      await waitFor(
+        () => [...b1Agent.inbox.nextStep, ...b1Agent.inbox.nextTurn]
+          .some(m => String(m?.content?.[0]?.text ?? '').includes('paused your turn for a context check')),
+        3000,
+        `P2-4 rollback PAUSE_NOTE after attempt #${attempt}`,
+      )
+    }
+  }
+
+  await waitFor(() => host.readDiskState().switching?.['g-b1-1']?.stalled === true, 3000, 'P2-4 preCommitExhausted despite re-queued joined message')
+  assert.equal(rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED')
+})
+
+test('R2 P2-5 (#3770): simultaneous stalled background task:* and foreground DM error still runs foreground DM Retry', async (t) => {
+  const seed = makeGroupTeam()
+  const host = await startHost({ seed })
+  t.after(async () => { await host.stop() })
+  const b1 = host.rt.botOf('b1')
+  b1.tasks = [{ id: 't1', sessionId: 'task-b1-1', status: 'running', segments: [] }]
+  host.rt.taskOwners.set('task-b1-1', { botId: 'b1', taskId: 't1' })
+  host.rt.state.switching['task-b1-1'] = {
+    botId: 'b1',
+    since: Date.now() - 60_000,
+    attempts: 5,
+    stalled: true,
+    stalledAt: Date.now() - 1_000,
+  }
+  // Foreground DM is blocked by a non-host provider error (`dmBlockedByOther === true`)
+  // at the same time a background task:* switch is stalled with parked input.
+  b1.blocked = {
+    code: 'PROVIDER_ERROR',
+    sessionId: 'dm-b1',
+    at: Date.now() - 500,
+  }
+  await host.rt.save()
+
+  const taskAgent = host.agentOf('task-b1-1')
+  taskAgent.inbox.nextTurn.push(createUserMessage({
+    content: [{ type: 'text', text: 'Resume background task' }],
+    source: { kind: SOURCE_KIND, form: 'relay', role: 'task', exchangeId: 'ex-task-p25' },
+  }))
+
+  const dmDeliveries = []
+  const origDeliver = host.rt.deliver
+  host.rt.deliver = async (opts) => {
+    dmDeliveries.push(opts)
+    return origDeliver(opts)
+  }
+
+  const retryRes = await host.call('resume', { botId: 'b1', sessionId: 'dm-b1' })
+  assert.equal(retryRes.ok, true, JSON.stringify(retryRes))
+  assert.equal(host.readDiskState().switching['task-b1-1'], undefined, 'stalled background task switch must be recovered')
+  assert.ok(taskAgent.calls.length > 0, 'background task session must be woken')
+  assert.equal(dmDeliveries.length, 1, 'foreground DM Retry must STILL run when dmBlockedByOther is true even though background task woke')
+  assert.equal(dmDeliveries[0].toId, 'b1')
+  assert.equal(dmDeliveries[0].role, 'continue')
+  assert.ok(
+    host.agentOf('dm-b1').calls.some(([, m]) => String(m?.content?.[0]?.text ?? '').includes('PROVIDER_ERROR')),
+    'foreground DM session must receive its PROVIDER_ERROR continue prompt',
+  )
+})
