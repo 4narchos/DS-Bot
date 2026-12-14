@@ -8032,11 +8032,14 @@ export function install(rt) {
           loggedSeq = say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })?.seq
         } else {
           const presented = presentedFiles(post.presented)
-          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: post.externalPost === true })?.seq
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), ...(post.inviteReplyExchangeId === undefined ? { session: true } : {}), ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: post.externalPost === true })?.seq
         }
         const postWithSeq = typeof loggedSeq === 'number' ? { ...post, logged: loggedSeq } : post
-        if (namedExternalPost(postWithSeq) && Number.isInteger(loggedSeq)) {
+        if ((namedExternalPost(postWithSeq) || post.inviteReplyExchangeId !== undefined) && Number.isInteger(loggedSeq)) {
           await lineWrites.get(lineWriteKey(room, loggedSeq))?.catch(() => {})
+        }
+        if (post.inviteReplyExchangeId !== undefined) {
+          finishExternalInviteExchange(post.inviteReplyExchangeId, 'done', loggedSeq)
         }
         const callOutcome = callPost(room, round, sender, post.text ?? '', postWithSeq)
         if (callOutcome === 'closed') {
@@ -8372,7 +8375,7 @@ export function install(rt) {
       const text = [post.text, ...readings, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
       const who = post.botId ? rt.botOf(post.botId)?.name ?? post.name ?? 'Bot' : 'User'
       const presented = presentedFiles(post.presented)
-      say(room, {
+      const record = say(room, {
         who,
         ...(post.botId ? { botId: post.botId } : {}),
         ...(post.botId && post.exchangeId ? { exchangeId: post.exchangeId } : {}),
@@ -8391,9 +8394,13 @@ export function install(rt) {
         ...(post.claims === undefined ? {} : { claims: post.claims }),
         ...(post.changes === undefined ? {} : { changes: post.changes }),
         ...(post.duration === undefined ? {} : { duration: post.duration }),
-        ...(post.goal === 'draft' ? {} : { session: true }),
+        ...(post.goal === 'draft' || post.inviteReplyExchangeId !== undefined ? {} : { session: true }),
         ...(post.botId !== undefined && post.late !== true && post.progress !== true ? { openingPost: true } : {}),
       }, post.references, { externalPost: post.externalPost === true })
+      if (post.inviteReplyExchangeId !== undefined) {
+        await lineWrites.get(lineWriteKey(room, record.seq))?.catch(() => {})
+        finishExternalInviteExchange(post.inviteReplyExchangeId, 'done', record.seq)
+      }
       post._afterSeq = room.seq + 1
     }
     const escapeRegExp = str => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -9394,7 +9401,7 @@ export function install(rt) {
 
   async function postToRoom(room, sender, text, extra = {}, files = []) {
     text = rt.redactGroupVault?.(rt.sessionOfRoom(room), text, { storage: true }) ?? text
-    const { imOrigin, callerOrigin, called, trackedInviteReply, ...postExtra } = extra
+    const { imOrigin, callerOrigin, called, ...postExtra } = extra
     const presented = presentedFiles(postExtra.presented)
     if (presented.length > 0) postExtra.presented = presented
     else delete postExtra.presented
@@ -9506,7 +9513,7 @@ export function install(rt) {
               failure.delivered = true
               throw failure
             }
-            return undefined
+            return postExtra.inviteReplyExchangeId !== undefined ? { seq: record.seq } : undefined
           }
         }
         callOutcome = callPost(room, running, sender, text, typeof loggedSeq === 'number' ? { ...postExtra, logged: loggedSeq } : postExtra)
@@ -9553,7 +9560,7 @@ export function install(rt) {
     const hasAnchor = typeof rt.ledger.hasAnchor === 'function'
       ? rt.ledger.hasAnchor(bookOf(room.id))
       : rt.ledger.records(bookOf(room.id)).some(record => record.event === 'anchor')
-    if (hasAnchor && isVisibleRoute(postExtra.route) && postExtra.reportBack !== true && (postExtra.late !== true || trackedInviteReply === true) && !noticeOnly && postExtra.done !== true && postExtra.stopped !== true && postExtra.failed === undefined) {
+    if (hasAnchor && isVisibleRoute(postExtra.route) && postExtra.reportBack !== true && postExtra.late !== true && !noticeOnly && postExtra.done !== true && postExtra.stopped !== true && postExtra.failed === undefined) {
       const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
       // Nobody waits on this path, so the line is drawn only once the book has it; a refusal
       // tells the room and stays out of the rows (see rowsView).
@@ -9566,7 +9573,6 @@ export function install(rt) {
         ...(presented.length > 0 ? { presented } : {}),
         ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }),
         ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }),
-        ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }),
       }, undefined, { externalPost: postExtra.externalPost === true, called })
       try {
         // `written` is part of the ledger contract; only a partial test facade can lack it.
@@ -9667,7 +9673,7 @@ export function install(rt) {
     // no result can ever come back from it, so the entry caller (and the request receipt it
     // persists) must say exactly that instead of the false promise "Its result returns in
     // the group" that a cold round used to write before dedup even ran.
-    return coldDuplicate ? { duplicate: true } : undefined
+    return coldDuplicate ? { duplicate: true } : postExtra.inviteReplyExchangeId !== undefined ? { inviteReplyQueued: true } : undefined
   }
   rt.postToRoom = postToRoom
 
@@ -9678,6 +9684,7 @@ export function install(rt) {
     if (room === undefined || member === undefined || !room.members.includes(member.id)) return
     enterLate(room.id)
     let keepExplicit = false
+    let inviteReplyQueued = false
     try {
       // Held step narration publishes strictly BEFORE the final reply (#2731): the flush
       // is awaited here, so a ledger-gated step line is drawn (and relayed to IM/mobile)
@@ -9894,7 +9901,7 @@ export function install(rt) {
       } else if (!isPass(text) || hasFiles) {
         const posted = await postToRoom(room, member, isPass(text) ? '' : text, {
           late: true,
-          trackedInviteReply: externalInviteByExchange(info?.exchangeId) !== undefined,
+          ...(externalInviteByExchange(info?.exchangeId) === undefined ? {} : { inviteReplyExchangeId: info.exchangeId }),
           called: explicitCalls,
           route: askedBy ? roomResult(askedBy) : roomVisible(),
           ...(askedBy ? { askedBy } : {}),
@@ -9903,7 +9910,8 @@ export function install(rt) {
           ...(changes === undefined ? {} : { changes }),
           ...(duration === undefined ? {} : { duration }),
         })
-        finishExternalInviteExchange(info?.exchangeId, 'done', posted?.seq)
+        inviteReplyQueued = posted?.inviteReplyQueued === true
+        if (!inviteReplyQueued) finishExternalInviteExchange(info?.exchangeId, 'done', posted?.seq)
       } else if (changes !== undefined) {
         await postToRoom(room, member, '', {
           late: true,
@@ -9917,7 +9925,7 @@ export function install(rt) {
     } finally {
       // The true end of a turn that outlived its round's view (work grace / busy steering):
       // the invites it snapshotted retire exactly now, never before.
-      if (info?.exchangeId !== undefined) finishLateRoomExchange(info.exchangeId)
+      if (info?.exchangeId !== undefined) finishLateRoomExchange(info.exchangeId, { publishing: inviteReplyQueued })
       if (!keepExplicit && info?.exchangeId !== undefined) explicitCallsByExchange.delete(info.exchangeId)
       leaveLate(room.id)
       void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))

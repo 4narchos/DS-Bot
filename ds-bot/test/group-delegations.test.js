@@ -201,9 +201,12 @@ test('an external named request stays running after yielding and links its late 
   await round
   assert.equal(rt.roomDelegationsView().r1[0].status, 'running')
   host.finish('gb', 'The release reply is ready.')
+  await waitFor(() => host.next('r1'))
+  await host.run()
   await waitFor(() => rt.roomDelegationsView().r1[0].status === 'done')
   const [row] = rt.roomDelegationsView().r1
-  assert.equal(rt.groupRows('r1', 1).find(line => line.roomSeq === row.resultSeq)?.text, 'The release reply is ready.')
+  assert.ok(Number.isInteger(row.resultSeq))
+  assert.equal(rt.groupRows('r1', row.resultSeq, row.resultSeq)[0]?.text, 'The release reply is ready.')
   await waitFor(() => host.next('d'))
   assert.match(host.next('d').content[0].text, /Writer: The release reply is ready\./)
 })

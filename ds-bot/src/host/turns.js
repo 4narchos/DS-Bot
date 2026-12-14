@@ -2895,6 +2895,7 @@ export function install(rt) {
             ...(source.route ? { route: source.route } : {}),
             ...(source.sub ? { sub: source.sub } : {}),
             ...(source.late ? { late: true } : {}),
+            ...(typeof source.inviteReplyExchangeId === 'string' ? { inviteReplyExchangeId: source.inviteReplyExchangeId } : {}),
             ...(source.worked ? { worked: true } : {}),
             ...(source.progress ? { progress: true } : {}),
             ...(source.quiet ? { quiet: true } : {}),
