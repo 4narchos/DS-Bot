@@ -259,6 +259,14 @@ test('deepseek-services adopts upstream DSH 0.3.0 deepseek-asr provider without 
   assert.equal(readyStatus.speech.ready, true)
   assert.equal(readyStatus.speech.reason, undefined)
 
+  // Turning DeepSeek dictation off keeps ready=true (so Settings can re-enable it) while fail-closing transcription.
+  rt.state.prefs.deepseekServices = { asr: false }
+  const disabledStatus = await rt.servicesStatus()
+  assert.equal(disabledStatus.speech.enabled, false)
+  assert.equal(disabledStatus.speech.ready, true, 'ready stays true when upstream is ready so ServicesForm can re-enable')
+  assert.equal(rt.isDeepseekAsrDisabled(), true, 'upstream deepseek-asr is blocked when prefs.asr === false')
+  rt.state.prefs.deepseekServices = {}
+
   preparation = { phase: 'unavailable', reason: 'sign-in-required' }
   const unavailableStatus = await rt.servicesStatus()
   assert.equal(unavailableStatus.speech.registered, true)

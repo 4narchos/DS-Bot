@@ -727,7 +727,10 @@ export function install(rt) {
         source: 'upstream',
         enabled: prefs.asr !== false,
         configured: upstreamReady || key.configured === true,
-        ready: prefs.asr !== false && upstreamReady,
+        // Keep `ready` reflecting upstream availability so Settings → DeepSeek Services
+        // lets users re-enable dictation after stopping it (`enabled: false` still gates
+        // transcription fail-closed via `isDeepseekAsrDisabled` and client `allowDeepseekAsr`).
+        ready: upstreamReady,
         reason: upstreamReason,
       }
     } else {

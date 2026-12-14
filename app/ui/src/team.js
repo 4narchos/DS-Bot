@@ -1354,28 +1354,18 @@ export function createTeam({ onPluginsChange } = {}) {
   }
 
   let lastStatusForPending = null
-  let lastPendingInteractions = new Map()
+  let lastPending = new Map()
   const pendingInteractions = {
     getSnapshot: () => {
-      const current = status.getSnapshot()
-      if (current === lastStatusForPending) return lastPendingInteractions
-      lastStatusForPending = current
+      const cur = status.getSnapshot()
+      if (cur === lastStatusForPending) return lastPending
+      lastStatusForPending = cur
       const next = new Map()
-      for (const [id, entry] of current) {
-        if (entry?.pendingInteraction !== undefined && entry.pendingInteraction !== null) {
-          next.set(id, entry.pendingInteraction)
-        }
-      }
-      if (
-        next.size === lastPendingInteractions.size
-        && Array.from(next).every(([id, value]) => lastPendingInteractions.get(id) === value)
-      ) {
-        return lastPendingInteractions
-      }
-      lastPendingInteractions = next
-      return next
+      for (const [id, entry] of cur) if (entry?.pendingInteraction != null) next.set(id, entry.pendingInteraction)
+      if (next.size === lastPending.size && [...next].every(([id, v]) => lastPending.get(id) === v)) return lastPending
+      return (lastPending = next)
     },
-    subscribe: listener => status.subscribe(listener),
+    subscribe: status.subscribe,
   }
 
   const use = source => selector => useSelect(source, selector)

@@ -14,7 +14,7 @@ import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-h
 import { STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { ChangesReview } from './changes-review.js'
 import { FilePreview, OpenInAppMenu } from './file-preview.js'
-import { defaultSlots, RIGHT_PANE_TAB_SLOT, SlotErrorBoundary, useSlotEntries } from './slots.js'
+import { defaultSlots, RIGHT_PANE_TAB_SLOT, SlotComponent, SlotErrorBoundary, useSlotEntries } from './slots.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
 import { setActiveWorkspaceDrag } from './workspace-drag.js'
 export { buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel-tabs.js'
@@ -2585,7 +2585,11 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
           }
           : undefined,
       },
-      h(plugin.component, { sessionId, team, actions, visible: isVisible, active: isVisible })))
+      h(SlotComponent, {
+        entry: plugin.entry ?? { component: plugin.component, pluginId: plugin.pluginId },
+        owner: { sessionId, team, actions, visible: isVisible, active: isVisible },
+        registry,
+      })))
     }))
 }
 

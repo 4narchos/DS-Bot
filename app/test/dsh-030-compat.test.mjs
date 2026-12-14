@@ -187,6 +187,19 @@ test('SlotComponent and SlotOutlet supply DSH 0.3.0 GlobalStandardProps', () => 
   }
   renderToStaticMarkup(h(SlotComponent, { entry, owner: {}, registry }))
   assert.equal(overridden, 'dark')
+
+  // Settings sections without custom bindings and right-pane plugin tabs also route through SlotComponent.
+  let settingsTheme = null
+  const PlainSettingsSection = ({ useTheme }) => { settingsTheme = useTheme?.(s => s.active.colorScheme); return null }
+  registry.register({ name: 'settings.section', id: 'plain-sec', pluginId: 'pkg-plain' }, PlainSettingsSection)
+  renderToStaticMarkup(h(SlotComponent, { entry: registry.list('settings.section').find(e => e.id === 'plain-sec'), owner: {}, registry }))
+  assert.equal(settingsTheme, 'light', 'plain settings section receives useTheme via SlotComponent')
+
+  let paneMobile = null
+  const PlainRightTab = ({ useMobile }) => { paneMobile = useMobile?.(); return null }
+  registry.register({ name: 'sidebar.right.pane.tab', id: 'plain-tab', pluginId: 'pkg-plain' }, PlainRightTab)
+  renderToStaticMarkup(h(SlotComponent, { entry: registry.list('sidebar.right.pane.tab').find(e => e.id === 'plain-tab'), owner: { visible: true }, registry }))
+  assert.equal(paneMobile, false, 'right-pane plugin tab receives useMobile via SlotComponent')
 })
 
 test('dsh-session-services and dsh-client-bridge expose pendingInteractions, dotted uiSession.*, and uiResponsive', async () => {
