@@ -82462,9 +82462,10 @@ function TeamSidebar(props) {
   (0, import_react67.useEffect)(() => {
     if (mode !== "drawer") return void 0;
     const onDown = (event) => {
+      if (event.isPrimary === false || typeof event.button === "number" && event.button !== 0) return;
       const target = event.target;
       const el = target?.nodeType === 1 ? target : target?.parentElement;
-      if (typeof el?.closest === "function" && el.closest(".bt-leftcol,.bt-title-toggle,.dsb-mobile-menu")) return;
+      if (typeof el?.closest === "function" && el.closest(".bt-leftcol,.bt-title-toggle,.dsb-mobile-menu,.bt-menu,.bt-sec-add-menu,.bt-update-pop")) return;
       actions.setLeftDrawer?.(false);
     };
     window.addEventListener("pointerdown", onDown);
@@ -108085,13 +108086,13 @@ var DESKTOP_SIDEBAR_SURFACE = ".dshDesktopSidebarSurface";
 var isDshDrawerLayout = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (typeof document === "undefined") return false;
   if (document.documentElement?.getAttribute?.("data-dsh-app-layout") === "drawer") return true;
-  if (column && column.closest?.("[data-sidebar-drawer]") !== null) return true;
-  return false;
+  if (column) return Boolean(column.closest?.("[data-sidebar-drawer]"));
+  return Boolean(document.querySelector?.("[data-sidebar-drawer]"));
 };
 var hasOpenDshDrawer = () => {
   if (typeof document === "undefined") return false;
   if (document.documentElement?.getAttribute?.("data-dsh-app-layout") === "drawer") return false;
-  return document.querySelector?.("[data-sidebar-drawer]:not([data-sidebar-collapsed])") !== null;
+  return Boolean(document.querySelector?.("[data-sidebar-drawer]:not([data-sidebar-collapsed])"));
 };
 var sidebarTrackWidth = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (!column) return null;
@@ -108103,7 +108104,7 @@ var sidebarTrackWidth = (column = typeof document === "undefined" ? null : docum
 var dshCollapsed2 = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (typeof document === "undefined") return null;
   if (!column || isDshDrawerLayout(column)) return null;
-  return column.closest("[data-sidebar-collapsed]") !== null;
+  return Boolean(column.closest?.("[data-sidebar-collapsed]"));
 };
 var collapsedTrackWidth = () => document.documentElement.hasAttribute("data-windows-titlebar") || document.documentElement.dataset.platform === "darwin" ? 0 : 56;
 var COLUMNS = `[class*="_sidebarCol"],[class*="_centerCol"],${DESKTOP_SIDEBAR_SURFACE}`;
@@ -108120,9 +108121,9 @@ function installFrameWatch(frame3) {
     const column = sidebarColumn?.isConnected ? sidebarColumn : sidebarColumn = document.querySelector('[class*="_sidebarCol"]');
     const drawerLayout = isDshDrawerLayout(column);
     const hasDesktopSidebar = column !== null && !drawerLayout;
-    const animating = hasDesktopSidebar && column.closest("[data-animating]") != null;
+    const animating = hasDesktopSidebar && column.closest?.("[data-animating]") != null;
     const width = animating ? null : hasDesktopSidebar ? sidebarTrackWidth(column) : null;
-    const collapsed = hasDesktopSidebar ? dshCollapsed2(column) : null;
+    const collapsed = hasDesktopSidebar ? Boolean(column.closest?.("[data-sidebar-collapsed]")) : null;
     collapsedWidth = nextCollapsedWidth({ measured: width, collapsed, animating, last: collapsedWidth });
     frame3.set((state) => {
       const next = {

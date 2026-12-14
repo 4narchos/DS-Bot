@@ -10,8 +10,8 @@ const DESKTOP_SIDEBAR_SURFACE = '.dshDesktopSidebarSurface'
 export const isDshDrawerLayout = (column = typeof document === 'undefined' ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (typeof document === 'undefined') return false
   if (document.documentElement?.getAttribute?.('data-dsh-app-layout') === 'drawer') return true
-  if (column && column.closest?.('[data-sidebar-drawer]') !== null) return true
-  return false
+  if (column) return Boolean(column.closest?.('[data-sidebar-drawer]'))
+  return Boolean(document.querySelector?.('[data-sidebar-drawer]'))
 }
 
 // True only when DSH Web's narrow overlay drawer is actively open (e.g. clicking
@@ -20,7 +20,7 @@ export const isDshDrawerLayout = (column = typeof document === 'undefined' ? nul
 export const hasOpenDshDrawer = () => {
   if (typeof document === 'undefined') return false
   if (document.documentElement?.getAttribute?.('data-dsh-app-layout') === 'drawer') return false
-  return document.querySelector?.('[data-sidebar-drawer]:not([data-sidebar-collapsed])') !== null
+  return Boolean(document.querySelector?.('[data-sidebar-drawer]:not([data-sidebar-collapsed])'))
 }
 
 export const sidebarTrackWidth = (column = typeof document === 'undefined' ? null : document.querySelector('[class*="_sidebarCol"]')) => {
@@ -38,7 +38,7 @@ export const sidebarTrackWidth = (column = typeof document === 'undefined' ? nul
 export const dshCollapsed = (column = typeof document === 'undefined' ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (typeof document === 'undefined') return null
   if (!column || isDshDrawerLayout(column)) return null
-  return column.closest('[data-sidebar-collapsed]') !== null
+  return Boolean(column.closest?.('[data-sidebar-collapsed]'))
 }
 
 // The track the collapsed shell sidebar keeps: nothing under a frameless window
@@ -69,9 +69,9 @@ export function installFrameWatch(frame) {
     const column = sidebarColumn?.isConnected ? sidebarColumn : (sidebarColumn = document.querySelector('[class*="_sidebarCol"]'))
     const drawerLayout = isDshDrawerLayout(column)
     const hasDesktopSidebar = column !== null && !drawerLayout
-    const animating = hasDesktopSidebar && column.closest('[data-animating]') != null
+    const animating = hasDesktopSidebar && column.closest?.('[data-animating]') != null
     const width = animating ? null : (hasDesktopSidebar ? sidebarTrackWidth(column) : null)
-    const collapsed = hasDesktopSidebar ? dshCollapsed(column) : null
+    const collapsed = hasDesktopSidebar ? Boolean(column.closest?.('[data-sidebar-collapsed]')) : null
     collapsedWidth = nextCollapsedWidth({ measured: width, collapsed, animating, last: collapsedWidth })
     frame.set((state) => {
       const next = {

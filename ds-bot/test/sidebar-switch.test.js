@@ -2219,14 +2219,15 @@ test('TeamSidebar desktop control: moving from mobile drawer layout to expanded 
   })
 })
 
-test('#3751 TeamSidebar floating drawer dismisses on touch pointerdown outside without misfiring on inside, triggers, or compatibility mousedown', async () => {
+test('#3751 TeamSidebar floating drawer dismisses on primary pointerdown outside without misfiring on inside, triggers, portalled menus, secondary buttons, or compatibility mousedown', async () => {
   await withDom(
-    '<!doctype html><body><div class="bt-leftcol"><button class="inside-btn">Bot</button></div><button class="bt-title-toggle"><span class="ico"></span></button><button class="dsb-mobile-menu"><span class="ico"></span></button><div class="x_centerCol">chat body</div></body>',
-    async ({ document, Element: DomElement, Event: DomEvent, MouseEvent: DomMouseEvent }) => {
+    '<!doctype html><body><div class="bt-leftcol"><button class="inside-btn">Bot</button></div><button class="bt-title-toggle"><span class="ico"></span></button><button class="dsb-mobile-menu"><span class="ico"></span></button><div class="bt-menu bt-account-menu"><button class="acct-item">Settings</button></div><div class="bt-update-pop"><button class="upd-item">Update</button></div><div class="bt-sec-add-menu"><button class="sec-item">Group</button></div><div class="x_centerCol">chat body</div></body>',
+    async ({ document, Event: DomEvent, MouseEvent: DomMouseEvent }) => {
       viewport.innerWidth = 600
       const prevElement = sandbox.Element
       const prevUseEffect = react.useEffect
-      sandbox.Element = DomElement
+      // Deliberately expose a foreign Element constructor to prove target resolution is cross-realm safe.
+      sandbox.Element = class ForeignElement {}
       const cleanups = []
       react.useEffect = (effect) => {
         const off = effect()
@@ -2265,29 +2266,48 @@ test('#3751 TeamSidebar floating drawer dismisses on touch pointerdown outside w
           if (typeof off === 'function') cleanups.push(off)
         }
 
-        const firePointerDown = (target) => {
+        const firePointerDown = (target, extra = {}) => {
           const ev = new DomEvent('pointerdown', { bubbles: true, cancelable: true })
+          for (const [key, value] of Object.entries(extra)) {
+            Object.defineProperty(ev, key, { value, configurable: true })
+          }
           target.dispatchEvent(ev)
         }
 
-        // Pressing inside the drawer or on its toggle triggers must not dismiss it.
+        // Pressing inside the drawer, on its toggle triggers, or inside portalled drawer menus/popovers must not dismiss it.
         firePointerDown(document.querySelector('.bt-leftcol'))
         firePointerDown(document.querySelector('.inside-btn'))
         firePointerDown(document.querySelector('.bt-title-toggle'))
         firePointerDown(document.querySelector('.bt-title-toggle .ico'))
         firePointerDown(document.querySelector('.dsb-mobile-menu'))
         firePointerDown(document.querySelector('.dsb-mobile-menu .ico'))
+        firePointerDown(document.querySelector('.bt-account-menu'))
+        firePointerDown(document.querySelector('.acct-item'))
+        firePointerDown(document.querySelector('.bt-update-pop'))
+        firePointerDown(document.querySelector('.upd-item'))
+        firePointerDown(document.querySelector('.bt-sec-add-menu .sec-item'))
         assert.deepEqual(drawerCalls, [])
 
-        // Touch/pointer tap outside closes the drawer once; a trailing compatibility mousedown does not double-fire.
+        // Secondary mouse buttons (right/middle click) and non-primary multi-touch pointers outside must not dismiss.
         const outside = document.querySelector('.x_centerCol')
-        firePointerDown(outside)
+        firePointerDown(outside, { button: 2, isPrimary: true })
+        firePointerDown(outside, { button: 1, isPrimary: true })
+        firePointerDown(outside, { button: 0, isPrimary: false })
+        assert.deepEqual(drawerCalls, [])
+
+        // Primary touch/pointer tap outside closes the drawer once; a trailing compatibility mousedown does not double-fire.
+        firePointerDown(outside, { button: 0, isPrimary: true })
         assert.deepEqual(drawerCalls, [false])
         outside.dispatchEvent(new DomMouseEvent('mousedown', { bubbles: true, cancelable: true }))
         assert.deepEqual(drawerCalls, [false])
 
         // Pressing a text node outside also resolves to its parent element and dismisses.
         firePointerDown(outside.firstChild)
+        assert.deepEqual(drawerCalls, [false, false])
+
+        // Unmounting cleans up the window pointerdown listener.
+        for (const off of cleanups.splice(0)) off()
+        firePointerDown(outside, { button: 0, isPrimary: true })
         assert.deepEqual(drawerCalls, [false, false])
       } finally {
         for (const off of cleanups.splice(0)) off()
@@ -2299,7 +2319,7 @@ test('#3751 TeamSidebar floating drawer dismisses on touch pointerdown outside w
   )
 })
 
-test('hasOpenDshDrawer and isDshDrawerLayout distinguish open web AppFrame drawers from closed or root drawer hosts', async () => {
+test('hasOpenDshDrawer, isDshDrawerLayout, and setSurface ordering handle open/closed/detached drawers and desktop frames (#3751)', async () => {
   await withDom('<!doctype html><body><div class="pI_x6G_frame" data-sidebar-drawer="true"><div class="pI_x6G_sidebarCol"></div></div></body>', () => {
     assert.equal(isDshDrawerLayout(), true)
     assert.equal(hasOpenDshDrawer(), true)
@@ -2307,6 +2327,15 @@ test('hasOpenDshDrawer and isDshDrawerLayout distinguish open web AppFrame drawe
   await withDom('<!doctype html><body><div class="pI_x6G_frame" data-sidebar-drawer="true" data-sidebar-collapsed="true"><div class="pI_x6G_sidebarCol"></div></div></body>', () => {
     assert.equal(isDshDrawerLayout(), true)
     assert.equal(hasOpenDshDrawer(), false)
+  })
+  // Even when a drawer host unmounts _sidebarCol while collapsed, [data-sidebar-drawer] still identifies drawer layout.
+  await withDom('<!doctype html><body><div class="pI_x6G_frame" data-sidebar-drawer="true" data-sidebar-collapsed="true"></div></body>', () => {
+    assert.equal(isDshDrawerLayout(null), true)
+    assert.equal(hasOpenDshDrawer(), false)
+  })
+  // Stub column without closest() must not misclassify as drawer layout.
+  await withDom('<!doctype html><body><div class="dshDesktopFrame"></div></body>', () => {
+    assert.equal(isDshDrawerLayout({}), false)
   })
   await withDom('<!doctype html><html data-dsh-app-layout="drawer"><body><div class="pI_x6G_frame" data-sidebar-drawer="true"><div class="pI_x6G_sidebarCol"></div></div></body></html>', () => {
     assert.equal(isDshDrawerLayout(), true)
@@ -2316,4 +2345,12 @@ test('hasOpenDshDrawer and isDshDrawerLayout distinguish open web AppFrame drawe
     assert.equal(isDshDrawerLayout(), false)
     assert.equal(hasOpenDshDrawer(), false)
   })
+  // Verify index.js setSurface preserves strict collapsed === true on agent switch and closes an open
+  // DSH narrow drawer BEFORE calling selectPanel(null) so upstream narrowExpanded mutation cannot flip it back open.
+  const indexSrc = readFileSync(new URL('../src/client/index.js', import.meta.url), 'utf8')
+  const agentToggleIdx = indexSrc.indexOf("if (mode === 'agent' && window.innerWidth >= DSH_NARROW && frame.getSnapshot().collapsed === true) ctx.layout.toggleSidebar()")
+  const botDrawerIdx = indexSrc.indexOf('if (hasOpenDshDrawer()) ctx.layout.toggleSidebar()')
+  const selectPanelIdx = indexSrc.indexOf('if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)')
+  assert.ok(agentToggleIdx > 0, 'setSurface(agent) must require strict collapsed === true')
+  assert.ok(botDrawerIdx > agentToggleIdx && selectPanelIdx > botDrawerIdx, 'setSurface(bot) must check hasOpenDshDrawer() before selectPanel(null)')
 })

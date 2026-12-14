@@ -1458,14 +1458,17 @@ export function TeamSidebar(props) {
     return undefined
   }, [wide, frameSnap.viewport, frameSnap.collapsed, frameSnap.hasDesktopSidebar, frameSnap.drawerLayout, lapsed])
 
-  // The drawer closes on a row pick, on Escape and on a press outside it.
+  // The drawer closes on a row pick, on Escape and on a primary press outside it.
+  // Exclude drawer triggers and menus/popovers portalled from the drawer to document.body
+  // so tapping Account, Update, or context menu items never unmounts them before click.
   useEscape(() => actions.setLeftDrawer?.(false), mode === 'drawer')
   useEffect(() => {
     if (mode !== 'drawer') return undefined
     const onDown = (event) => {
+      if (event.isPrimary === false || (typeof event.button === 'number' && event.button !== 0)) return
       const target = event.target
       const el = target?.nodeType === 1 ? target : target?.parentElement
-      if (typeof el?.closest === 'function' && el.closest('.bt-leftcol,.bt-title-toggle,.dsb-mobile-menu')) return
+      if (typeof el?.closest === 'function' && el.closest('.bt-leftcol,.bt-title-toggle,.dsb-mobile-menu,.bt-menu,.bt-sec-add-menu,.bt-update-pop')) return
       actions.setLeftDrawer?.(false)
     }
     window.addEventListener('pointerdown', onDown)
