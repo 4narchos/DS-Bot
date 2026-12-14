@@ -623,7 +623,7 @@ export function install(rt) {
   }
 
   const MAX_LOST_USER_PROMPTS = 64
-  const lostUserPrompts = new Map() // sessionId -> Array<{ rpcId?: string, content: any[] }>
+  const lostUserPrompts = new Map()
   const rememberLostUserPrompt = (sessionId, items) => {
     if (typeof sessionId !== 'string' || sessionId === '' || !Array.isArray(items) || items.length === 0) return
     lostUserPrompts.delete(sessionId)
@@ -2490,8 +2490,6 @@ export function install(rt) {
     void rt.settleRoomReports?.(owner.roomId).catch(error => rt.warn('ds-bot: group report settle failed: %s', error))
   })
 
-  // Track non-coordDb legacy Bot messages claimed out of an Agent's inbox during preStep
-  // before `user/message` is appended so preStep failures still settle cleanly.
   ctx.on('agent/inbox/claimed', ({ agent, message } = {}) => {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined || !rt.isBotSession(id)) return

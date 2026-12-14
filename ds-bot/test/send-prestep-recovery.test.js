@@ -100,7 +100,6 @@ test('retrying a burned requestId mints a fresh DSH prompt id on live and cold s
   assert.equal(fail1.body.ok, false)
   await waitAgentIdle(host1, chief1.sessionId)
 
-  // Model issue fixed: retrying with the exact same burned requestId must succeed cleanly.
   burnedIds.delete(reqLive)
   const retryLive = await host1.postBot('send', {
     sessionId: chief1.id,
@@ -115,7 +114,6 @@ test('retrying a burned requestId mints a fresh DSH prompt id on live and cold s
   assert.equal(liveMatches.length, 1, 'retried burned prompt must land exactly once')
   assert.notEqual(liveMatches[0].data?.source?.rpcId, reqLive, 'burned requestId must be reissued under a fresh DSH rpcId')
 
-  // A duplicate retry of the same caller requestId after the reissued prompt succeeded must deduplicate.
   const duplicateAfterReissue = await host1.postBot('send', {
     sessionId: chief1.id,
     requestId: reqLive,
@@ -130,7 +128,6 @@ test('retrying a burned requestId mints a fresh DSH prompt id on live and cold s
     'repeating the original requestId after a successful reissue must not duplicate the message',
   )
 
-  // Cold-session recovery: burn a second requestId, persist to disk, restart host, then retry same requestId.
   const reqCold = `req-burned-cold-${randomUUID()}`
   const coldBody = `COLD-RETRY-BODY-${randomUUID()}`
   burnedIds.add(reqCold)
@@ -187,7 +184,6 @@ test('resumeBot re-delivers a lost pre-step user message and never double-sends 
   })
   t.after(off)
 
-  // 1) Pre-step failure drops claimed user message -> FailureCell Retry (`resume`) re-delivers original content.
   const lostQuestion = `What is the exact rollback command for staging? ${randomUUID()}`
   const fail1 = await host.postBot('send', {
     sessionId: chief.id,
@@ -218,7 +214,6 @@ test('resumeBot re-delivers a lost pre-step user message and never double-sends 
   assert.equal(resumedUserMsgs.length, 1)
   assert.equal(resumedUserMsgs[0].data?.source?.kind, 'user')
 
-  // 2) Manual resend via sendUser clears stashed prompt so a later resume does not double-send it.
   failPreStep = true
   const manualQuestion = `Manual resend question ${randomUUID()}`
   const fail2 = await host.postBot('send', {
@@ -250,7 +245,6 @@ test('resumeBot re-delivers a lost pre-step user message and never double-sends 
     'resume after manual resend must never duplicate the user message',
   )
 
-  // 3) Post-user/message failure (stream error) keeps normal continue behavior without duplicating user/message.
   failStreamOnce = true
   const postWriteQuestion = `Post-write failure question ${randomUUID()}`
   const postWriteSend = await host.postBot('send', {
@@ -292,7 +286,6 @@ test('already-admitted prompts still deduplicate and abort-without-turnError sta
     return origPrompt(req, sig)
   }
 
-  // 1) Admitted user/message deduplicates on retry.
   const admittedReqId = `req-admitted-${randomUUID()}`
   const admittedText = `ADMITTED-ONCE-${randomUUID()}`
   const first = await host.postBot('send', { sessionId: chief.id, requestId: admittedReqId, text: admittedText })
@@ -304,7 +297,6 @@ test('already-admitted prompts still deduplicate and abort-without-turnError sta
   assert.deepEqual(dupAdmitted.body, { ok: true, value: true })
   assert.equal(promptCalls, 1, 'already persisted user/message must deduplicate without re-prompting DSH')
 
-  // 2) Pending inbox message while Bot is busy deduplicates on retry.
   const holdSend = await host.postBot('send', { sessionId: chief.id, requestId: `req-hold-${randomUUID()}`, text: holdMarker })
   assert.deepEqual(holdSend.body, { ok: true, value: true })
   await host.holdStarted.promise
@@ -322,8 +314,6 @@ test('already-admitted prompts still deduplicate and abort-without-turnError sta
   host.holdGate.resolve()
   await waitAgentIdle(host, chief.sessionId)
 
-  // 3) Claimed message aborted in pre-step WITHOUT a turn error keeps bot/unavailable + requestId,
-  //    and retrying with that same requestId recovers cleanly instead of looping no-evidence.
   const abortReqId = `req-abort-prestep-${randomUUID()}`
   const abortText = `ABORTED-PRESTEP-${randomUUID()}`
   let abortOnce = true

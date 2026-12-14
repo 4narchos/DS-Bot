@@ -34,7 +34,7 @@ export function install(rt) {
   const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable, durableSessionId, userMessage }>
   const sessionRpcDurability = new Map() // sessionId -> Map<rpcId, { durable, userMessage }>
   const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Map<rpcId, { userMessage: boolean }>
-  const reissuedRpcIds = new Map() // scopeKey -> Map<oldRpcId, newRpcId>
+  const reissuedRpcIds = new Map()
 
   ctx.effect?.(() => () => {
     disposed = true
