@@ -866,35 +866,78 @@ test('X connector tile opens dual-mode detail view supporting both Grok CLI mana
   assert.deepEqual(structuredClone(connectCalls.at(-1)), { id: 'x', body: { mode: 'api', bearerToken: 'AAAA-DEMO-TOKEN' } })
 })
 
-test('Outlook is offered in the mail form only when the host reports Microsoft sign-in configured', () => {
-  props = { mail: { accounts: [] }, actions: {} }
-  slots.length = 0
-  render()
-  click('Connect')
-  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Outlook').length, 0, 'Outlook is hidden without Microsoft configuration')
-  props = { mail: { accounts: [], microsoft: true }, actions: {} }
-  slots.length = 0
-  render()
-  click('Connect')
-  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Outlook').length, 1, 'Outlook is offered once Microsoft is configured')
+test('Outlook is offered in the mail form unconditionally, like Gmail', () => {
+  for (const microsoft of [undefined, false, true]) {
+    props = { mail: { accounts: [], ...(microsoft === undefined ? {} : { microsoft }) }, actions: {} }
+    slots.length = 0
+    render()
+    click('Connect')
+    const labels = ['QQ', '163', '126', 'Gmail', 'Outlook', 'iCloud', 'Other']
+      .map(label => collect(n => n.type === 'button' && flatten(n).join('') === label).length)
+    assert.deepEqual(labels, [1, 1, 1, 1, 1, 1, 1], `every provider tab is offered when microsoft=${microsoft}`)
+  }
 })
 
-test('an Outlook address guesses Outlook only when configured', () => {
-  props = { mail: { accounts: [], microsoft: true }, actions: {} }
-  slots.length = 0
-  render()
-  click('Connect')
-  fill('Email address', 'me@hotmail.com')
-  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in with Microsoft').length, 1, 'Hotmail selects Outlook')
-  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Password or app password').length, 0, 'Outlook asks for no password')
+test('Outlook addresses select Outlook and offer Microsoft sign-in regardless of host readiness', () => {
+  for (const microsoft of [undefined, false, true]) {
+    for (const domain of ['outlook.com', 'hotmail.com', 'live.com', 'msn.com']) {
+      props = { mail: { accounts: [], ...(microsoft === undefined ? {} : { microsoft }) }, actions: {} }
+      slots.length = 0
+      render()
+      click('Connect')
+      fill('Email address', addressAt(domain))
+      assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in with Microsoft').length, 1, `${domain} offers Microsoft sign-in with microsoft=${microsoft}`)
+      assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Password or app password').length, 0, `${domain} asks for no password with microsoft=${microsoft}`)
+      assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Add').length, 0, `${domain} has no password Add path with microsoft=${microsoft}`)
+    }
+  }
+})
 
+test('choosing Outlook manually offers Microsoft sign-in and no password or Add control', () => {
   props = { mail: { accounts: [], microsoft: false }, actions: {} }
   slots.length = 0
   render()
   click('Connect')
-  fill('Email address', 'me@hotmail.com')
-  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in with Microsoft').length, 0, 'no Outlook sign-in without configuration')
-  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] !== 'Email address').length, 1, 'an unconfigured Outlook address falls back to a password provider')
+  click('Outlook')
+  fill('Email address', addressAt('example.com'))
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in with Microsoft').length, 1, 'Outlook offers Microsoft sign-in')
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Password or app password').length, 0, 'Outlook asks for no password')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Add').length, 0, 'Outlook has no password Add path')
+})
+
+test('Other stays an IMAP escape hatch with password and Add controls', () => {
+  props = { mail: { accounts: [], microsoft: false }, actions: {} }
+  slots.length = 0
+  render()
+  click('Connect')
+  click('Other')
+  fill('Email address', addressAt('example.com'))
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in with Microsoft').length, 0, 'Other is not Outlook')
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Password or app password').length, 1, 'Other asks for a password')
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'IMAP host').length, 1, 'Other asks for the IMAP host')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Add').length, 1, 'Other keeps the Add button')
+})
+
+test('Sign in with Microsoft shows the host configuration error when the host lacks credentials', async () => {
+  const adds = []
+  const setupError = 'Microsoft sign-in is not configured on this host: set DS_BOT_MICROSOFT_OAUTH_CLIENT_ID and DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET and restart DS Bot.'
+  const actions = {
+    mailAccountAdd: (body) => { adds.push(body); return Promise.reject(new Error(setupError)) },
+  }
+  props = { mail: { accounts: [], microsoft: false }, actions }
+  slots.length = 0
+  render()
+  click('Connect')
+  fill('Email address', addressAt('hotmail.com'))
+  click('Sign in with Microsoft')
+  await flush()
+  assert.equal(adds.length, 1)
+  assert.deepEqual(structuredClone(adds[0]), { address: addressAt('hotmail.com'), microsoft: true })
+  const alert = collect(n => n.props?.role === 'alert')[0]
+  assert.ok(alert, 'the host error is shown')
+  assert.match(flatten(alert).join(''), /Microsoft sign-in is not configured on this host/)
+  assert.match(flatten(alert).join(''), /DS_BOT_MICROSOFT_OAUTH_CLIENT_ID/)
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Add').length, 0, 'no password Add fallback appears')
 })
 
 test('Sign in with Microsoft asks the host for a Microsoft sign-in and opens the returned page', async () => {

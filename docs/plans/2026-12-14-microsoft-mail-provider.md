@@ -30,7 +30,7 @@ paths.
 ## User experience
 
 1. In Settings -> Connectors -> Mailbox, the user sees **Outlook** beside the other
-   providers only when the Microsoft app is configured on the host.
+   providers unconditionally, like Gmail, whether or not the Microsoft app is configured.
 2. They choose Outlook, enter the address, and press **Sign in with Microsoft**.
    No password field or Add button is shown for this provider.
 3. The browser opens Microsoft's sign-in. On return, DS Bot records the address
@@ -38,11 +38,14 @@ paths.
    shows the account as an Outlook mailbox.
 4. The account works in every normal mail view and tool. A failed refresh changes
    the row to "Sign in again"; signing in again replaces that account's tokens.
-5. The provider is hidden when the app is not configured. The endpoint refuses a
-   Microsoft sign-in in that state, so a stale client cannot start an unusable flow.
+5. The provider and its sign-in button render even when the app is not configured,
+   so a typed Hotmail/Outlook/Live/MSN address still selects Outlook. Pressing
+   **Sign in with Microsoft** then fails with a setup error naming the two env vars;
+   the endpoint also refuses a direct sign-in request, so no unusable flow starts.
+   Outlook never offers a password/Add fallback; **Other** remains the IMAP path.
 
-The UI label is "Outlook". Hotmail and Live addresses are recognized as Outlook when
-guessing the provider.
+The UI label is "Outlook". Hotmail, Outlook, Live, and MSN addresses are recognized
+as Outlook when guessing the provider, independent of host configuration.
 
 ## Authentication
 
@@ -119,7 +122,7 @@ A body is never fetched from a URL supplied by message data.
 
 ## Failure behavior
 
-- App not configured: Outlook is absent, and a direct sign-in request is refused.
+- App not configured: Outlook and its sign-in button still render; pressing it or sending a direct sign-in request is refused with a setup error naming `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` and `DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET`.
 - User cancels or Microsoft returns an error: the pending row goes away, the user
   can try again.
 - Exchange or `/me` fails: no account is saved; the error is shown on the form.

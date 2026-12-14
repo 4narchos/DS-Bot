@@ -75011,12 +75011,12 @@ function MailRules({ mail, bots, actions, run: run2, readOnly = false }) {
 }
 var PROVIDERS = [["qq", "QQ"], ["163", "163"], ["126", "126"], ["gmail", "Gmail"], ["outlook", "Outlook"], ["icloud", "iCloud"], ["other", "Other"]];
 var OUTLOOK_DOMAINS = ["outlook.com", "hotmail.com", "live.com", "msn.com"];
-var guessProvider = (address, microsoft = false) => {
+var guessProvider = (address) => {
   const domain = address.split("@")[1]?.toLowerCase() ?? "";
   if (["qq.com", "foxmail.com"].includes(domain)) return "qq";
   if (["163.com", "126.com"].includes(domain)) return domain.slice(0, 3);
   if (["gmail.com", "googlemail.com"].includes(domain)) return "gmail";
-  if (microsoft && OUTLOOK_DOMAINS.includes(domain)) return "outlook";
+  if (OUTLOOK_DOMAINS.includes(domain)) return "outlook";
   if (["icloud.com", "me.com", "mac.com"].includes(domain)) return "icloud";
   return "";
 };
@@ -75047,11 +75047,11 @@ function MailForm({ mail, actions, onClose }) {
   const [copies, setCopies] = (0, import_react56.useState)(0);
   const busyRef = (0, import_react56.useRef)(false);
   const set = (key, value) => setFields((current2) => ({ ...current2, [key]: value }));
-  const providers = PROVIDERS.filter(([id]) => id !== "outlook" || mail?.microsoft === true);
-  const chosen = fields.provider || guessProvider(fields.address, mail?.microsoft === true) || "qq";
+  const providers = PROVIDERS;
+  const chosen = fields.provider || guessProvider(fields.address) || "qq";
   const guide = MAIL_GUIDES[chosen];
   const google = chosen === "gmail" && mail?.google === true;
-  const outlook = chosen === "outlook" && mail?.microsoft === true;
+  const outlook = chosen === "outlook";
   const go = (task, done) => {
     if (busyRef.current) return;
     busyRef.current = true;

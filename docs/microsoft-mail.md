@@ -15,11 +15,11 @@ DS Bot talks to Microsoft through one app registration that you own and configur
    - `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` — the Application (client) ID
    - `DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET` — the client secret Value
 
-The two values are read from the process environment, like `DS_BOT_GOOGLE_OAUTH_CLIENT_ID/SECRET`. They are not saved in `state.json` or the repository. The Outlook option and its sign-in button appear only when both are set.
+The two values are read from the process environment, like `DS_BOT_GOOGLE_OAUTH_CLIENT_ID/SECRET`. They are not saved in `state.json` or the repository. The **Outlook** tab and **Sign in with Microsoft** button are always shown, like Gmail's; the credentials are needed when you sign in, not to render the button. Without them, pressing **Sign in with Microsoft** shows a setup error naming both variables.
 
 ## Sign in
 
-Open **Settings → Connectors → Mailbox**, choose **Outlook**, enter the address, and press **Sign in with Microsoft**. Finish signing in in the browser window; the account is added under the address Microsoft actually signed in with, and its access and refresh tokens go into the Secrets vault like a Gmail account.
+Open **Settings → Connectors → Mailbox**, choose **Outlook** (or type a Hotmail, Outlook, Live, or MSN address), enter the address, and press **Sign in with Microsoft**. Outlook has no password field or Add button; use **Other** with an IMAP app password only for a mailbox that cannot use Microsoft sign-in. Finish signing in in the browser window; the account is added under the address Microsoft actually signed in with, and its access and refresh tokens go into the Secrets vault like a Gmail account.
 
 The app needs the delegated scopes `offline_access openid email profile User.Read Mail.ReadWrite Mail.Send`. Work or school tenants may require an administrator to grant consent the first time; personal Microsoft accounts do not.
 

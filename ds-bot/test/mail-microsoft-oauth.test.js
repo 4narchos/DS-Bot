@@ -83,17 +83,27 @@ const microsoftFetch = ({ me = { mail: 'real@outlook.com', userPrincipalName: 'r
   return { fetch, calls }
 }
 
-test('Microsoft sign-in appears in the mail view only when both env vars are set', async (t) => {
+test('Microsoft sign-in reports readiness only when both env vars are set and refuses a sign-in otherwise with a setup error', async (t) => {
   withMicrosoftEnv(t, { id: null, secret: null })
   const { mail } = harness(t, async () => notFound())
   assert.equal(mail.mailView().microsoft, false)
-  await assert.rejects(mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true }), /Microsoft sign-in is not available/)
+  await assert.rejects(mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true }), (error) => {
+    assert.match(error.message, /Microsoft sign-in is not configured on this host/)
+    assert.match(error.message, /DS_BOT_MICROSOFT_OAUTH_CLIENT_ID/)
+    assert.match(error.message, /DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET/)
+    return true
+  })
   withMicrosoftEnv(t, { id: 'ms-client', secret: null })
   assert.equal(mail.mailView().microsoft, false)
+  await assert.rejects(mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true }), /Microsoft sign-in is not configured on this host/)
   withMicrosoftEnv(t, { id: null, secret: 'ms-client-secret' })
   assert.equal(mail.mailView().microsoft, false)
   withMicrosoftEnv(t)
   assert.equal(mail.mailView().microsoft, true)
+  const pending = await mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true })
+  assert.equal(pending.pending[0].provider, 'microsoft')
+  assert.match(pending.pending[0].url, /^https:\/\/login\.microsoftonline\.com\/authorize\?/)
+  assert.match(pending.pending[0].url, /redirect_uri=http%3A%2F%2Flocalhost%3A/)
 })
 
 test('Microsoft sign-in URL uses the common issuer, localhost callback, PKCE, and the requested scopes', async (t) => {

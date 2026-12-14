@@ -226,6 +226,7 @@ export function install(rt, host) {
   const oauthProviders = {
     google: {
       label: 'Google',
+      env: ['DS_BOT_GOOGLE_OAUTH_CLIENT_ID', 'DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET'],
       issuer: GOOGLE_ISSUER,
       tokenOrigin: GOOGLE_TOKEN_ORIGIN,
       scopes: GOOGLE_SCOPES,
@@ -250,6 +251,7 @@ export function install(rt, host) {
     },
     microsoft: {
       label: 'Microsoft',
+      env: ['DS_BOT_MICROSOFT_OAUTH_CLIENT_ID', 'DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET'],
       issuer: MICROSOFT_ISSUER,
       tokenOrigin: MICROSOFT_TOKEN_ORIGIN,
       scopes: MICROSOFT_SCOPES,
@@ -1121,7 +1123,7 @@ export function install(rt, host) {
       if (body.google === true || body.microsoft === true) {
         const providerId = body.microsoft === true ? 'microsoft' : 'google'
         const provider = oauthProvider(providerId)
-        if (!oauthReady(provider.client())) throw new Error(`${provider.label} sign-in is not available in this build`)
+        if (!oauthReady(provider.client())) throw new Error(`${provider.label} sign-in is not configured on this host: set ${provider.env[0]} and ${provider.env[1]} and restart DS Bot.`)
         if (address !== '' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) throw new Error('Enter an email address')
         return beginOAuth(address, providerId)
       }
