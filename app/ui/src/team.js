@@ -17,7 +17,7 @@ import {
   createSessionHistory,
   isNavigationTargetReachable,
 } from '../../../ds-bot/src/client/session-history.js'
-import { writeMode } from '../../../ds-bot/src/client/surface.js'
+import { watchPluginSurface, writeMode } from '../../../ds-bot/src/client/surface.js'
 import {
   assembleTeamActions,
   createBrowserController,
@@ -1235,6 +1235,7 @@ export function createTeam({ onPluginsChange } = {}) {
         startTimer()
       }
     }
+    const stopPluginSurface = watchPluginSurface(surface, call, error => actions.reportError(error, 'surface'))
     read()
     const stopUpdates = updateCtrl.start()
     const stopAccountExternal = accountBridge.subscribeExternal()
@@ -1321,6 +1322,7 @@ export function createTeam({ onPluginsChange } = {}) {
     if (typeof document?.addEventListener === 'function') document.addEventListener('visibilitychange', onVisibility)
     return () => {
       stopped = true
+      stopPluginSurface()
       stopUpdates()
       restartFeed = () => {}
       stopAccountExternal()

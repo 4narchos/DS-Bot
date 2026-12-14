@@ -284,6 +284,8 @@ export function install(rt) {
   let cachedBundles = new Map()
   let mcpPluginPromise = null
   let stopped = false
+  let slotsSuspended = false
+  let slotResumePending = false
   let lastSyncSignature = null
   let reconcileQueue = Promise.resolve()
 
@@ -1396,7 +1398,7 @@ function oversizedConsentMessage(hashError) {
 
   // Reconcile one exclusive slot (e.g. `browser`) to match desired target.
   async function reconcileSlotInner(slot, { allowFallback = true } = {}) {
-    if (stopped || isReadOnly()) return
+    if (stopped || isReadOnly() || slotsSuspended) return
     const mountKey = `slot:${slot}`
     const targetId = desiredSlotTarget(slot)
     const fallbackId = slotDefaults.get(slot) ?? null
@@ -1407,7 +1409,7 @@ function oversizedConsentMessage(hashError) {
     const entry = targetId ? findKnownEntry(targetId, catalogEntries) : null
 
     const desired = await resolveSlotDesired(targetId, entry)
-    if (stopped || isReadOnly()) return
+    if (stopped || isReadOnly() || slotsSuspended) return
 
     if (current && current.slotTargetId === targetId && currentStatus?.status === 'ready' && mountMatchesDesired(current, desired)) {
       // A running slot mount still answers to the circuit breaker: a freshly applied
@@ -1446,9 +1448,10 @@ function oversizedConsentMessage(hashError) {
     }
 
     await unmountKey(mountKey)
-    if (stopped || isReadOnly()) return
+    if (stopped || isReadOnly() || slotsSuspended) return
 
     const activateFallback = async (statusInfo) => {
+      if (slotsSuspended) return
       runtimeStatus.set(mountKey, statusInfo)
       if (allowFallback && fallbackId && fallbackId !== targetId && builtinPlugins.has(fallbackId)) {
         try {
@@ -1591,6 +1594,7 @@ function oversizedConsentMessage(hashError) {
         return
       }
       if (!bundle.enabled) {
+        if (slotsSuspended) return
         if (!enforcementDisabled.has(actualPkg) || typeof pluginManager()?.setBundleEnabled !== 'function') {
           await activateFallback({
             status: 'unavailable',
@@ -2008,6 +2012,7 @@ function oversizedConsentMessage(hashError) {
         const slotBoundKeys = evaluated
           .filter(({ key, inputs }) => Boolean(inputs?.slot || findKnownEntry(key, catalogEntries)?.slot || nativePlugins.get(key)?.slot || slotOfTarget(key)))
           .map(({ key }) => key)
+        if (slotsSuspended && slotBoundKeys.length > 0) continue
         const slotAllowsAutoEnable = slotBoundKeys.length === 0
           || slotBoundKeys.some(k => slotOfTarget(k) !== null)
           || states.some(s => s.state === 'granted' && !slotBoundKeys.includes(s.key))
@@ -2189,7 +2194,7 @@ function oversizedConsentMessage(hashError) {
   // Disable any slot-bound DSH bundle that is still enabled in DSH even though another
   // plugin now owns its slot (e.g. left behind across a restart or after catalog removal).
   async function disableInactiveSlotBundles(onlySlot = null) {
-    if (stopped || isReadOnly()) return
+    if (stopped || isReadOnly() || slotsSuspended) return
     const pm = pluginManager()
     if (!pm || typeof pm.setBundleEnabled !== 'function') return
     const store = pluginStore()
@@ -2209,6 +2214,7 @@ function oversizedConsentMessage(hashError) {
     let changed = false
     for (const entry of candidates) {
       for (const bundle of installedBundlesForEntry(entry)) {
+        if (slotsSuspended) return
         if (!bundle?.name || !bundle.enabled) continue
         if (checkedPkgs.has(bundle.name)) continue
         checkedPkgs.add(bundle.name)
@@ -2237,6 +2243,7 @@ function oversizedConsentMessage(hashError) {
 
   function reconcileSlot(slot) {
     return enqueueReconcile(async () => {
+      if (slotsSuspended) return
       // A reconcile that leaves the slot without what it asked for used to fail silently: the panel
       // then reads `getActive()`'s default and shows a read-only browser as if it were in use. One
       // line naming the three values answers "did it land?"; it stays quiet when nothing moved.
@@ -2272,8 +2279,10 @@ function oversizedConsentMessage(hashError) {
       await applyCatalogKillLists(snapshot)
       const reconciledKillGen = killListGeneration
       lastReconciledCatalogInputsSig = installedCatalogInputsSignature(peekCatalog().entries)
-      const slots = new Set([...slotDefaults.keys(), ...Object.keys(pluginStore().slots)])
-      for (const slot of slots) await reconcileSlotInner(slot)
+      if (!slotsSuspended) {
+        const slots = new Set([...slotDefaults.keys(), ...Object.keys(pluginStore().slots)])
+        for (const slot of slots) await reconcileSlotInner(slot)
+      }
       await reconcileGeneralPluginsInner()
       await enforceBundleGateAlignment()
       await disableInactiveSlotBundles()
@@ -3809,7 +3818,7 @@ function oversizedConsentMessage(hashError) {
     if (!isReadOnly()) {
       if (desc.slot) {
         const desired = desiredSlotTarget(desc.slot)
-        if (desired === desc.id || desired === `provider:${desc.id}` || (desc.packageName && desired === `dsh:${desc.packageName}`)) {
+        if (!slotsSuspended && !slotResumePending && (desired === desc.id || desired === `provider:${desc.id}` || (desc.packageName && desired === `dsh:${desc.packageName}`))) {
           void reconcileSlot(desc.slot)
         }
       } else {
@@ -3824,7 +3833,7 @@ function oversizedConsentMessage(hashError) {
     if (!desc) return false
     nativePlugins.delete(id)
     if (desc.slot) {
-      void reconcileSlot(desc.slot)
+      if (!slotsSuspended && !slotResumePending) void reconcileSlot(desc.slot)
     } else {
       void enqueueReconcile(() => unmountKey(`plugin:${id}`))
     }
@@ -3865,6 +3874,8 @@ function oversizedConsentMessage(hashError) {
         return saveRegistrySource(body)
       case 'source-remove':
         return removeRegistrySource(String(body.id ?? ''))
+      case 'surface':
+        return setPluginSurface(body.mode)
       case 'retry': {
         ensureWritable()
         await rt.load()
@@ -3917,8 +3928,36 @@ function oversizedConsentMessage(hashError) {
   let pmChangedTimer = null
   let pmChangedInFlight = false
   let pmChangedDirty = false
+  let surfaceGeneration = 0
+  async function setPluginSurface(mode) {
+    if (mode !== 'agent' && mode !== 'bot') {
+      throw Object.assign(new Error('Plugin surface must be bot or agent.'), { code: 'bot/invalid' })
+    }
+    const suspend = mode === 'agent'
+    if (slotsSuspended === suspend) return { changed: false }
+    slotsSuspended = suspend
+    surfaceGeneration += 1
+    if (suspend) {
+      if (pmChangedTimer !== null) {
+        clearTimeout(pmChangedTimer)
+        pmChangedTimer = null
+      }
+      pmChangedDirty = false
+      await reconcileQueue
+    } else {
+      const generation = surfaceGeneration
+      slotResumePending = true
+      try {
+        await withHostMutation(reconcileAll)
+      } finally {
+        if (slotsSuspended || generation === surfaceGeneration) slotResumePending = false
+      }
+    }
+    return { changed: true }
+  }
+
   schedulePmChangedReconcile = () => {
-    if (stopped || isReadOnly() || hostMutationDepth > 0) return
+    if (stopped || isReadOnly() || slotsSuspended || hostMutationDepth > 0) return
     if (pmChangedInFlight) {
       pmChangedDirty = true
       return
@@ -3926,10 +3965,13 @@ function oversizedConsentMessage(hashError) {
     if (pmChangedTimer !== null) return
     pmChangedTimer = setTimeout(() => {
       pmChangedTimer = null
-      if (stopped || isReadOnly() || hostMutationDepth > 0) return
+      if (stopped || isReadOnly() || slotsSuspended || hostMutationDepth > 0) return
       pmChangedInFlight = true
+      const generation = surfaceGeneration
       void refreshBundles()
-        .then(() => reconcileAll())
+        .then(() => {
+          if (generation === surfaceGeneration) return reconcileAll()
+        })
         .catch(() => {})
         .finally(() => {
           pmChangedInFlight = false

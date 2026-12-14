@@ -32244,6 +32244,30 @@ function noteLeft(seen, ids, now3) {
 function groupsFor({ mode, plain = false }) {
   return { shell: mode === "bot", conversation: mode === "bot" && !plain };
 }
+function watchPluginSurface(surface, call2, reportError2) {
+  let mode;
+  let pending = Promise.resolve();
+  let stopped = false;
+  const sync2 = () => {
+    const next = surface.getSnapshot().mode;
+    if (mode === next) return;
+    mode = next;
+    pending = pending.then(async () => {
+      if (stopped || mode !== next) return;
+      try {
+        await call2("plugins-surface", { mode: next });
+      } catch (error) {
+        if (!stopped && error?.code !== "bot/read-only") reportError2(error);
+      }
+    });
+  };
+  sync2();
+  const off = surface.subscribe(sync2);
+  return () => {
+    stopped = true;
+    off();
+  };
+}
 var GROUPS = ["shell", "conversation"];
 function disposeAll(disposers, label) {
   for (const dispose of [...disposers].reverse()) {
@@ -124148,6 +124172,7 @@ ${rules.join("\n")}` : rules.join("\n");
     };
   }, "ds-bot: mouse navigation history");
   ctx.effect(() => {
+    const offPluginSurface = watchPluginSurface(surface, call, (error) => actions.reportError(error, "surface"));
     const groups = surfaceGroups({ shell: installShell, conversation: installConversation }, {
       onError: (_group, error) => actions.reportError(new Error(t("Bot mode could not be set up here: {error}", { error: error?.message ?? String(error) })), "surface")
     });
@@ -124188,6 +124213,7 @@ ${rules.join("\n")}` : rules.join("\n");
     if (surface.getSnapshot().mode === "bot") ensureBotHome();
     const unsub = surface.subscribe(reconcile);
     return () => {
+      offPluginSurface();
       unsub();
       clearTimeout(verifyTimer);
       groups.dispose();
