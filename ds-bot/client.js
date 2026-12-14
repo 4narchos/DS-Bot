@@ -32513,7 +32513,9 @@ function createTeamStore({
     viewport: initialViewport,
     sidebarWidth: sidebarSaved.width,
     collapsedWidth: 0,
-    collapsed: false
+    collapsed: null,
+    hasDesktopSidebar: false,
+    drawerLayout: false
   });
   const surface = createSource({ mode: readMode(), ...surfaceExtra });
   const activity = createSource({});
@@ -49664,6 +49666,9 @@ function registerHostCollapsed(reader) {
   return () => {
     if (hostCollapsedReader === reader) hostCollapsedReader = null;
   };
+}
+function hasHostCollapsedReader() {
+  return hostCollapsedReader !== null;
 }
 function dshCollapsed() {
   return hostCollapsedReader ? hostCollapsedReader() : null;
@@ -82409,12 +82414,21 @@ function TeamSidebar(props) {
   (0, import_react67.useEffect)(() => () => quiet2(false), []);
   (0, import_react67.useLayoutEffect)(() => {
     if (typeof document === "undefined" || typeof actions.toggleSidebar !== "function") return void 0;
+    const collapsed = hasHostCollapsedReader() ? dshCollapsed() : frameSnap.drawerLayout === true || frameSnap.hasDesktopSidebar === false ? null : props.useFrame ? typeof frameSnap.collapsed === "boolean" ? frameSnap.collapsed : null : typeof wide === "boolean" ? !wide : null;
+    if (collapsed === null) {
+      retryScope.current = { wide, collapsed: frameSnap.collapsed };
+      clearTimeout(requestLapse.current);
+      requested.current = false;
+      collapseRetries.current = 0;
+      dsh.current = null;
+      quiet2(false);
+      return void 0;
+    }
     const scope = retryScope.current;
     if (scope.wide !== wide || scope.collapsed !== frameSnap.collapsed) {
       retryScope.current = { wide, collapsed: frameSnap.collapsed };
       collapseRetries.current = 0;
     }
-    const collapsed = dshCollapsed() ?? (props.useFrame ? frameSnap.collapsed : !wide);
     const prev = dsh.current;
     const viewport = window.innerWidth;
     dsh.current = { collapsed, viewport };
@@ -82443,17 +82457,19 @@ function TeamSidebar(props) {
       setLapsed((value) => value + 1);
     }, 300);
     return void 0;
-  }, [wide, frameSnap.viewport, frameSnap.collapsed, lapsed]);
+  }, [wide, frameSnap.viewport, frameSnap.collapsed, frameSnap.hasDesktopSidebar, frameSnap.drawerLayout, lapsed]);
   useEscape(() => actions.setLeftDrawer?.(false), mode === "drawer");
   (0, import_react67.useEffect)(() => {
     if (mode !== "drawer") return void 0;
     const onDown = (event) => {
-      if (event.target instanceof Element && event.target.closest(".bt-leftcol")) return;
+      const target = event.target;
+      const el = target?.nodeType === 1 ? target : target?.parentElement;
+      if (typeof el?.closest === "function" && el.closest(".bt-leftcol,.bt-title-toggle,.dsb-mobile-menu")) return;
       actions.setLeftDrawer?.(false);
     };
-    window.addEventListener("mousedown", onDown);
+    window.addEventListener("pointerdown", onDown);
     return () => {
-      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("pointerdown", onDown);
     };
   }, [mode]);
   const leftDrawerRef = (0, import_react67.useRef)(leftDrawer);
@@ -108066,6 +108082,17 @@ var SETTINGS_SHELL_CSS = `
 
 // src/client/frame-watch.js
 var DESKTOP_SIDEBAR_SURFACE = ".dshDesktopSidebarSurface";
+var isDshDrawerLayout = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
+  if (typeof document === "undefined") return false;
+  if (document.documentElement?.getAttribute?.("data-dsh-app-layout") === "drawer") return true;
+  if (column && column.closest?.("[data-sidebar-drawer]") !== null) return true;
+  return false;
+};
+var hasOpenDshDrawer = () => {
+  if (typeof document === "undefined") return false;
+  if (document.documentElement?.getAttribute?.("data-dsh-app-layout") === "drawer") return false;
+  return document.querySelector?.("[data-sidebar-drawer]:not([data-sidebar-collapsed])") !== null;
+};
 var sidebarTrackWidth = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (!column) return null;
   const track = column.closest?.(DESKTOP_SIDEBAR_SURFACE) ?? column;
@@ -108075,7 +108102,8 @@ var sidebarTrackWidth = (column = typeof document === "undefined" ? null : docum
 };
 var dshCollapsed2 = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (typeof document === "undefined") return null;
-  return column ? column.closest("[data-sidebar-collapsed]") !== null : null;
+  if (!column || isDshDrawerLayout(column)) return null;
+  return column.closest("[data-sidebar-collapsed]") !== null;
 };
 var collapsedTrackWidth = () => document.documentElement.hasAttribute("data-windows-titlebar") || document.documentElement.dataset.platform === "darwin" ? 0 : 56;
 var COLUMNS = `[class*="_sidebarCol"],[class*="_centerCol"],${DESKTOP_SIDEBAR_SURFACE}`;
@@ -108090,13 +108118,22 @@ function installFrameWatch(frame3) {
   const observer2 = typeof ResizeObserver === "function" ? new ResizeObserver(() => schedule()) : null;
   const read = () => {
     const column = sidebarColumn?.isConnected ? sidebarColumn : sidebarColumn = document.querySelector('[class*="_sidebarCol"]');
-    const animating = column?.closest("[data-animating]") != null;
-    const width = animating ? null : sidebarTrackWidth(column);
-    const collapsed = dshCollapsed2(column);
+    const drawerLayout = isDshDrawerLayout(column);
+    const hasDesktopSidebar = column !== null && !drawerLayout;
+    const animating = hasDesktopSidebar && column.closest("[data-animating]") != null;
+    const width = animating ? null : hasDesktopSidebar ? sidebarTrackWidth(column) : null;
+    const collapsed = hasDesktopSidebar ? dshCollapsed2(column) : null;
     collapsedWidth = nextCollapsedWidth({ measured: width, collapsed, animating, last: collapsedWidth });
     frame3.set((state) => {
-      const next = { ...state, viewport: window.innerWidth, collapsedWidth, collapsed: collapsed === true };
-      return state.viewport === next.viewport && state.collapsedWidth === next.collapsedWidth && state.collapsed === next.collapsed ? state : next;
+      const next = {
+        ...state,
+        viewport: window.innerWidth,
+        collapsedWidth,
+        collapsed,
+        hasDesktopSidebar,
+        drawerLayout
+      };
+      return state.viewport === next.viewport && state.collapsedWidth === next.collapsedWidth && state.collapsed === next.collapsed && state.hasDesktopSidebar === next.hasDesktopSidebar && state.drawerLayout === next.drawerLayout ? state : next;
     });
   };
   const measure = () => {
@@ -108150,7 +108187,7 @@ function installFrameWatch(frame3) {
   const mutations = new MutationObserver((records) => {
     if (relevant(records)) schedule();
   });
-  mutations.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-sidebar-collapsed", "data-animating"] });
+  mutations.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-sidebar-collapsed", "data-animating", "data-sidebar-drawer", "data-dsh-app-layout"] });
   window.addEventListener("resize", schedule);
   return () => {
     offCollapsed();
@@ -123548,8 +123585,9 @@ ${rules.join("\n")}` : rules.join("\n");
         }
         writeMode(mode);
         surface.set((state) => ({ ...state, mode }));
-        if (mode === "agent" && window.innerWidth >= DSH_NARROW && frame3.getSnapshot().collapsed) ctx.layout.toggleSidebar();
+        if (mode === "agent" && window.innerWidth >= DSH_NARROW && frame3.getSnapshot().collapsed === true) ctx.layout.toggleSidebar();
         if (mode !== "bot") return;
+        if (hasOpenDshDrawer()) ctx.layout.toggleSidebar();
         if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null);
         ensureBotHome();
       },

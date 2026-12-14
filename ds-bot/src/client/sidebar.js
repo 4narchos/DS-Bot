@@ -20,7 +20,7 @@ import { clientErrors } from './diagnostics.js'
 import { showsDshRow } from './dsh-offer.js'
 import { quietly } from './diagnostics.js'
 import { frameLayout, dragColumn, RAIL_WIDTH, FALLBACK_SIDEBAR_WIDTH, userSidebarToggle, measuredLeftInset } from './frame-layout.js'
-import { chatRoom, dshCollapsed } from './chat-room.js'
+import { chatRoom, dshCollapsed, hasHostCollapsedReader } from './chat-room.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { Dialog } from './ui/dialog.js'
 import { LAYER } from './ui/layers.js'
@@ -1408,12 +1408,30 @@ export function TeamSidebar(props) {
   useEffect(() => () => quiet(false), [])
   useLayoutEffect(() => {
     if (typeof document === 'undefined' || typeof actions.toggleSidebar !== 'function') return undefined
+    // Only auto-collapse when the host actually exposes a collapsible desktop
+    // sidebar column: mobile/drawer layouts and absent columns stay null so we
+    // never toggle a mobile drawer open or spin the 300ms retry loop (#3751, #3688).
+    const collapsed = hasHostCollapsedReader()
+      ? dshCollapsed()
+      : (frameSnap.drawerLayout === true || frameSnap.hasDesktopSidebar === false
+          ? null
+          : (props.useFrame
+              ? (typeof frameSnap.collapsed === 'boolean' ? frameSnap.collapsed : null)
+              : (typeof wide === 'boolean' ? !wide : null)))
+    if (collapsed === null) {
+      retryScope.current = { wide, collapsed: frameSnap.collapsed }
+      clearTimeout(requestLapse.current)
+      requested.current = false
+      collapseRetries.current = 0
+      dsh.current = null
+      quiet(false)
+      return undefined
+    }
     const scope = retryScope.current
     if (scope.wide !== wide || scope.collapsed !== frameSnap.collapsed) {
       retryScope.current = { wide, collapsed: frameSnap.collapsed }
       collapseRetries.current = 0
     }
-    const collapsed = dshCollapsed() ?? (props.useFrame ? frameSnap.collapsed : !wide)
     const prev = dsh.current
     const viewport = window.innerWidth
     dsh.current = { collapsed, viewport }
@@ -1438,18 +1456,20 @@ export function TeamSidebar(props) {
     clearTimeout(requestLapse.current)
     requestLapse.current = setTimeout(() => { requested.current = false; quiet(false); setLapsed(value => value + 1) }, 300)
     return undefined
-  }, [wide, frameSnap.viewport, frameSnap.collapsed, lapsed])
+  }, [wide, frameSnap.viewport, frameSnap.collapsed, frameSnap.hasDesktopSidebar, frameSnap.drawerLayout, lapsed])
 
   // The drawer closes on a row pick, on Escape and on a press outside it.
   useEscape(() => actions.setLeftDrawer?.(false), mode === 'drawer')
   useEffect(() => {
     if (mode !== 'drawer') return undefined
     const onDown = (event) => {
-      if (event.target instanceof Element && event.target.closest('.bt-leftcol')) return
+      const target = event.target
+      const el = target?.nodeType === 1 ? target : target?.parentElement
+      if (typeof el?.closest === 'function' && el.closest('.bt-leftcol,.bt-title-toggle,.dsb-mobile-menu')) return
       actions.setLeftDrawer?.(false)
     }
-    window.addEventListener('mousedown', onDown)
-    return () => { window.removeEventListener('mousedown', onDown) }
+    window.addEventListener('pointerdown', onDown)
+    return () => { window.removeEventListener('pointerdown', onDown) }
   }, [mode])
 
   const leftDrawerRef = useRef(leftDrawer)

@@ -22,7 +22,7 @@ const { outputFiles } = await build({
       "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'",
       "export { DSH_SHELL_CSS } from './src/client/styles-dsh.js'",
       "export { SIDEBAR_CSS, TeamSidebar, PluginsButton } from './src/client/sidebar.js'",
-      "export { dshCollapsed, installFrameWatch, sidebarTrackWidth, chatRoom } from './src/client/frame-watch.js'",
+      "export { dshCollapsed, hasOpenDshDrawer, installFrameWatch, isDshDrawerLayout, sidebarTrackWidth, chatRoom } from './src/client/frame-watch.js'",
       "export { installDshAdapter } from './src/client/adapter-dsh.js'",
     ].join('\n'),
     resolveDir: PLUGIN,
@@ -67,7 +67,7 @@ const sandbox = {
   window: viewport,
 }
 runInNewContext(outputFiles[0].text, sandbox)
-const { SHELL_CSS, botOwnCss, DSH_SHELL_CSS, SIDEBAR_CSS, TeamSidebar, PluginsButton, dshCollapsed, installFrameWatch, sidebarTrackWidth, chatRoom, installDshAdapter } = module.exports
+const { SHELL_CSS, botOwnCss, DSH_SHELL_CSS, SIDEBAR_CSS, TeamSidebar, PluginsButton, dshCollapsed, hasOpenDshDrawer, installFrameWatch, isDshDrawerLayout, sidebarTrackWidth, chatRoom, installDshAdapter } = module.exports
 
 function navigationSidebar(wide, { leftDrawer = false, room = { id: 'room', name: 'Team', members: [], createdAt: 2 } } = {}) {
   const calls = []
@@ -2017,4 +2017,303 @@ test('spring settle clears inline margin-left and col.style.transform before cor
     document.head.replaceChildren()
     for (const name of Object.keys(globals)) delete sandbox[name]
   }
+})
+
+// #3751, #3688: mobile / drawer host layouts have no collapsible desktop sidebar
+// column; frame-watch must keep `collapsed: null` (never coerce null -> false)
+// and TeamSidebar must never call toggleSidebar() or set data-bt-collapsing.
+test('#3751 #3688 dshCollapsed and installFrameWatch report collapsed=null and hasDesktopSidebar=false in mobile/drawer layouts', async () => {
+  const cases = [
+    ['root drawer without _sidebarCol', '<!doctype html><html data-dsh-app-layout="drawer"><body><div class="x_centerCol"></div></body></html>', true],
+    ['root drawer even with _sidebarCol', '<!doctype html><html data-dsh-app-layout="drawer"><body><div class="x_frame"><div class="x_sidebarCol"></div><div class="x_centerCol"></div></div></body></html>', true],
+    ['web AppFrame narrow drawer', '<!doctype html><body><div class="pI_x6G_frame" data-sidebar-drawer="true"><div class="pI_x6G_sidebarCol"></div><div class="pI_x6G_centerCol"></div></div></body>', true],
+    ['mobile shell without _sidebarCol', '<!doctype html><body><div class="x_centerCol"></div></body>', false],
+  ]
+  for (const [label, html, expectDrawer] of cases) {
+    await withDom(html, async () => {
+      viewport.innerWidth = 390
+      assert.equal(dshCollapsed(), null, `${label}: dshCollapsed() must be null`)
+      const frame = createSource({ viewport: 390, sidebarWidth: 280, collapsedWidth: 56, collapsed: false })
+      const stop = installFrameWatch(frame)
+      try {
+        const snap = frame.getSnapshot()
+        assert.equal(snap.collapsed, null, `${label}: frame.collapsed must stay null, not coerced to false`)
+        assert.equal(snap.hasDesktopSidebar, false, `${label}: hasDesktopSidebar must be false`)
+        assert.equal(snap.drawerLayout, expectDrawer, `${label}: drawerLayout`)
+        assert.equal(snap.collapsedWidth, 0, `${label}: collapsedWidth must be 0`)
+      } finally { stop() }
+    })
+  }
+})
+
+test('#3751 #3688 TeamSidebar never toggles DSH sidebar or sets data-bt-collapsing in mobile drawer layouts across 300ms ticks and resizes', async () => {
+  const layouts = [
+    ['data-dsh-app-layout="drawer"', '<!doctype html><html data-dsh-app-layout="drawer"><body><div class="x_centerCol"></div></body></html>'],
+    ['missing _sidebarCol', '<!doctype html><body><div class="x_centerCol"></div></body></html>'],
+    ['AppFrame data-sidebar-drawer', '<!doctype html><body><div class="pI_x6G_frame" data-sidebar-drawer="true"><div class="pI_x6G_sidebarCol"></div><div class="pI_x6G_centerCol"></div></div></body></html>'],
+  ]
+  for (const [label, html] of layouts) {
+    await withDom(html, async ({ document, Event: DomEvent }) => {
+      viewport.innerWidth = 390
+      const refs = []
+      const states = []
+      const cleanups = []
+      let toggles = 0
+      let everCollapsing = false
+      let timerSeq = 0
+      const timers = new Map()
+      const origSetAttr = document.documentElement.setAttribute.bind(document.documentElement)
+      document.documentElement.setAttribute = (name, value) => {
+        if (name === 'data-bt-collapsing') everCollapsing = true
+        return origSetAttr(name, value)
+      }
+      const prevSetTimeout = sandbox.setTimeout
+      const prevClearTimeout = sandbox.clearTimeout
+      sandbox.setTimeout = (fn, ms) => { timerSeq += 1; timers.set(timerSeq, { fn, ms }); return timerSeq }
+      sandbox.clearTimeout = (id) => { timers.delete(id) }
+
+      const frame = createSource({ viewport: 390, sidebarWidth: 280, collapsedWidth: 0, collapsed: null })
+      const stopWatch = installFrameWatch(frame)
+      const roster = { bots: [], rooms: [], agents: [], byId: {}, ready: true }
+      const actions = {
+        toggleSidebar() { toggles += 1 },
+        setLeftDrawer() {},
+        toggleLeftHidden() {},
+      }
+      let wideProp = true
+      const render = () => {
+        renderRefs = refs
+        refIndex = 0
+        renderStates = states
+        stateIndex = 0
+        layoutEffects = []
+        scheduleStateRender = () => { queueMicrotask(render) }
+        const snap = frame.getSnapshot()
+        TeamSidebar({
+          wide: wideProp,
+          actions,
+          useRoster: pick => pick(roster),
+          useUi: pick => pick({ unread: {} }),
+          useRegistry: pick => pick({}),
+          useSessions: pick => pick({ ids: [], byId: {} }),
+          useUpdate: () => ({}),
+          useFrame: pick => pick(snap),
+        })
+        renderRefs = undefined
+        renderStates = undefined
+        scheduleStateRender = undefined
+        const effects = layoutEffects
+        layoutEffects = undefined
+        for (const effect of effects) {
+          const off = effect()
+          if (typeof off === 'function') cleanups.push(off)
+        }
+      }
+      const offFrame = frame.subscribe(render)
+      try {
+        render()
+        // Advance through multiple 300ms retry windows + repeated mobile viewport resizes / wide flips.
+        for (const nextWidth of [390, 391, 390, 412, 390, 375]) {
+          for (const [id, entry] of Array.from(timers.entries())) {
+            if (entry.ms === 300) {
+              timers.delete(id)
+              entry.fn()
+            }
+          }
+          await Promise.resolve()
+          viewport.innerWidth = nextWidth
+          document.defaultView.dispatchEvent(new DomEvent('resize'))
+          await new Promise(resolve => prevSetTimeout(resolve, 25))
+          wideProp = !wideProp
+          render()
+        }
+        assert.equal(toggles, 0, `${label}: actions.toggleSidebar must never be called`)
+        assert.equal(everCollapsing, false, `${label}: data-bt-collapsing must never be set`)
+        assert.equal(document.documentElement.hasAttribute('data-bt-collapsing'), false, `${label}: data-bt-collapsing must remain absent`)
+      } finally {
+        offFrame()
+        stopWatch()
+        for (const off of cleanups) off()
+        sandbox.setTimeout = prevSetTimeout
+        sandbox.clearTimeout = prevClearTimeout
+        document.documentElement.removeAttribute('data-bt-collapsing')
+      }
+    })
+  }
+})
+
+test('TeamSidebar desktop control: moving from mobile drawer layout to expanded desktop sidebar auto-collapses once', async () => {
+  await withDom('<!doctype html><body><div class="pI_x6G_frame" data-sidebar-drawer="true"><div class="pI_x6G_sidebarCol"></div><div class="pI_x6G_centerCol"></div></div></body>', async ({ document, Event: DomEvent }) => {
+    viewport.innerWidth = 390
+    const frameEl = document.querySelector('.pI_x6G_frame')
+    const refs = []
+    const states = []
+    const cleanups = []
+    let toggles = 0
+    let scheduled = false
+    const frame = createSource({ viewport: 390, sidebarWidth: 280, collapsedWidth: 0, collapsed: null })
+    const stopWatch = installFrameWatch(frame)
+    const roster = { bots: [], rooms: [], agents: [], byId: {}, ready: true }
+    const actions = {
+      toggleSidebar() {
+        toggles += 1
+        if (frameEl.hasAttribute('data-sidebar-collapsed')) frameEl.removeAttribute('data-sidebar-collapsed')
+        else frameEl.setAttribute('data-sidebar-collapsed', '')
+      },
+      toggleLeftHidden() {},
+    }
+    let disposed = false
+    const render = () => {
+      if (disposed) return
+      renderRefs = refs
+      refIndex = 0
+      renderStates = states
+      stateIndex = 0
+      layoutEffects = []
+      scheduleStateRender = () => {
+        if (scheduled || disposed) return
+        scheduled = true
+        queueMicrotask(() => { scheduled = false; render() })
+      }
+      const snap = frame.getSnapshot()
+      TeamSidebar({
+        wide: snap.collapsed !== true,
+        actions,
+        useRoster: pick => pick(roster),
+        useUi: pick => pick({ unread: {} }),
+        useRegistry: pick => pick({}),
+        useSessions: pick => pick({ ids: [], byId: {} }),
+        useUpdate: () => ({}),
+        useFrame: pick => pick(snap),
+      })
+      renderRefs = undefined
+      renderStates = undefined
+      scheduleStateRender = undefined
+      const effects = layoutEffects
+      layoutEffects = undefined
+      for (const effect of effects) {
+        const off = effect()
+        if (typeof off === 'function') cleanups.push(off)
+      }
+    }
+    const offFrame = frame.subscribe(() => queueMicrotask(render))
+    try {
+      render()
+      await new Promise(resolve => setTimeout(resolve, 350))
+      assert.equal(toggles, 0, 'mobile drawer layout must not trigger collapse')
+      // Resize to desktop and exit drawer mode with an expanded desktop sidebar.
+      viewport.innerWidth = 1280
+      frameEl.removeAttribute('data-sidebar-drawer')
+      document.defaultView.dispatchEvent(new DomEvent('resize'))
+      await new Promise(resolve => setTimeout(resolve, 400))
+      assert.equal(toggles, 1, 'expanded desktop sidebar must still auto-collapse once')
+      assert.equal(frameEl.hasAttribute('data-sidebar-collapsed'), true)
+      assert.equal(document.documentElement.hasAttribute('data-bt-collapsing'), false)
+    } finally {
+      disposed = true
+      offFrame()
+      stopWatch()
+      for (const off of cleanups) off()
+      document.documentElement.removeAttribute('data-bt-collapsing')
+    }
+  })
+})
+
+test('#3751 TeamSidebar floating drawer dismisses on touch pointerdown outside without misfiring on inside, triggers, or compatibility mousedown', async () => {
+  await withDom(
+    '<!doctype html><body><div class="bt-leftcol"><button class="inside-btn">Bot</button></div><button class="bt-title-toggle"><span class="ico"></span></button><button class="dsb-mobile-menu"><span class="ico"></span></button><div class="x_centerCol">chat body</div></body>',
+    async ({ document, Element: DomElement, Event: DomEvent, MouseEvent: DomMouseEvent }) => {
+      viewport.innerWidth = 600
+      const prevElement = sandbox.Element
+      const prevUseEffect = react.useEffect
+      sandbox.Element = DomElement
+      const cleanups = []
+      react.useEffect = (effect) => {
+        const off = effect()
+        if (typeof off === 'function') cleanups.push(off)
+      }
+      const drawerCalls = []
+      const roster = { bots: [], rooms: [], agents: [], byId: {}, ready: true }
+      const actions = {
+        setLeftDrawer: on => drawerCalls.push(on),
+        toggleSidebar() {},
+        toggleLeftHidden() {},
+      }
+      try {
+        renderRefs = []
+        refIndex = 0
+        renderStates = []
+        stateIndex = 0
+        layoutEffects = []
+        TeamSidebar({
+          wide: false,
+          actions,
+          useRoster: pick => pick(roster),
+          useUi: pick => pick({ unread: {}, leftDrawer: true }),
+          useRegistry: pick => pick({}),
+          useSessions: pick => pick({ ids: [], byId: {} }),
+          useUpdate: () => ({}),
+          useFrame: pick => pick({ viewport: 600, sidebarWidth: 280, collapsedWidth: 0, collapsed: null, hasDesktopSidebar: false, drawerLayout: true }),
+          useSidebarPref: pick => pick('open'),
+        })
+        const effects = layoutEffects
+        layoutEffects = undefined
+        renderRefs = undefined
+        renderStates = undefined
+        for (const effect of effects) {
+          const off = effect()
+          if (typeof off === 'function') cleanups.push(off)
+        }
+
+        const firePointerDown = (target) => {
+          const ev = new DomEvent('pointerdown', { bubbles: true, cancelable: true })
+          target.dispatchEvent(ev)
+        }
+
+        // Pressing inside the drawer or on its toggle triggers must not dismiss it.
+        firePointerDown(document.querySelector('.bt-leftcol'))
+        firePointerDown(document.querySelector('.inside-btn'))
+        firePointerDown(document.querySelector('.bt-title-toggle'))
+        firePointerDown(document.querySelector('.bt-title-toggle .ico'))
+        firePointerDown(document.querySelector('.dsb-mobile-menu'))
+        firePointerDown(document.querySelector('.dsb-mobile-menu .ico'))
+        assert.deepEqual(drawerCalls, [])
+
+        // Touch/pointer tap outside closes the drawer once; a trailing compatibility mousedown does not double-fire.
+        const outside = document.querySelector('.x_centerCol')
+        firePointerDown(outside)
+        assert.deepEqual(drawerCalls, [false])
+        outside.dispatchEvent(new DomMouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        assert.deepEqual(drawerCalls, [false])
+
+        // Pressing a text node outside also resolves to its parent element and dismisses.
+        firePointerDown(outside.firstChild)
+        assert.deepEqual(drawerCalls, [false, false])
+      } finally {
+        for (const off of cleanups.splice(0)) off()
+        react.useEffect = prevUseEffect
+        if (prevElement === undefined) delete sandbox.Element
+        else sandbox.Element = prevElement
+      }
+    },
+  )
+})
+
+test('hasOpenDshDrawer and isDshDrawerLayout distinguish open web AppFrame drawers from closed or root drawer hosts', async () => {
+  await withDom('<!doctype html><body><div class="pI_x6G_frame" data-sidebar-drawer="true"><div class="pI_x6G_sidebarCol"></div></div></body>', () => {
+    assert.equal(isDshDrawerLayout(), true)
+    assert.equal(hasOpenDshDrawer(), true)
+  })
+  await withDom('<!doctype html><body><div class="pI_x6G_frame" data-sidebar-drawer="true" data-sidebar-collapsed="true"><div class="pI_x6G_sidebarCol"></div></div></body>', () => {
+    assert.equal(isDshDrawerLayout(), true)
+    assert.equal(hasOpenDshDrawer(), false)
+  })
+  await withDom('<!doctype html><html data-dsh-app-layout="drawer"><body><div class="pI_x6G_frame" data-sidebar-drawer="true"><div class="pI_x6G_sidebarCol"></div></div></body></html>', () => {
+    assert.equal(isDshDrawerLayout(), true)
+    assert.equal(hasOpenDshDrawer(), false)
+  })
+  await withDom('<!doctype html><body><div class="dshDesktopFrame"><aside class="dshDesktopSidebarSurface"><div class="dshDesktop_sidebarCol"></div></aside></div></body>', () => {
+    assert.equal(isDshDrawerLayout(), false)
+    assert.equal(hasOpenDshDrawer(), false)
+  })
 })
