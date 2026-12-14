@@ -30,6 +30,17 @@ const escapeKql = (value) => `"${String(value).replace(/\\/g, '\\\\').replace(/"
 // double quotes and backslashes inside it escaped again for the outer layer.
 const quoteSearch = (query) => `"${String(query).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 const escapeOData = (value) => String(value).replace(/'/g, "''")
+const searchDateMs = (value) => {
+  if (value === undefined || value === null || value === '') return undefined
+  const ms = new Date(value).getTime()
+  if (!Number.isFinite(ms)) throw new Error(`Invalid mail search date: ${value}`)
+  return ms
+}
+const shiftDay = (day, days) => {
+  const date = new Date(`${day}T00:00:00.000Z`)
+  date.setUTCDate(date.getUTCDate() + days)
+  return date.toISOString().slice(0, 10)
+}
 const MAX_429_RETRIES = 3
 const MAX_RETRY_WAIT_MS = 10_000
 const MAX_SEARCH_PAGES = 10
@@ -202,10 +213,12 @@ export function connectMicrosoft(account, deps = {}) {
       closeController.abort(closeError())
     },
     async search({ folder, from, to, subject, text, since, before, unread, limit = 20 }) {
-      const sinceMs = since ? new Date(since).getTime() : undefined
-      const beforeMs = before ? new Date(before).getTime() : undefined
-      const sinceDay = Number.isFinite(sinceMs) ? new Date(sinceMs).toISOString().slice(0, 10) : undefined
-      const beforeDay = Number.isFinite(beforeMs) ? new Date(beforeMs).toISOString().slice(0, 10) : undefined
+      const sinceMs = searchDateMs(since)
+      const beforeMs = searchDateMs(before)
+      // KQL dates are mailbox-local calendar days, so widen the server
+      // prefilter and let `precise` below enforce the exact UTC bounds.
+      const sinceDay = sinceMs === undefined ? undefined : shiftDay(new Date(sinceMs).toISOString().slice(0, 10), -1)
+      const beforeDay = beforeMs === undefined ? undefined : shiftDay(new Date(beforeMs).toISOString().slice(0, 10), 2)
       const params = new URLSearchParams()
       const pageSize = Math.min(100, Math.max(limit * 4, 50))
       params.set('$top', String(pageSize))
@@ -220,8 +233,8 @@ export function connectMicrosoft(account, deps = {}) {
         // Exchange rejects $search together with $filter, so the unread/date
         // conditions go into the KQL query and are applied precisely below.
         if (unread) kql.push('isread:false')
-        if (sinceDay) kql.push(`received:>=${sinceDay}`)
-        if (beforeDay) kql.push(`received:<=${beforeDay}`)
+        if (sinceDay) kql.push(`received>=${sinceDay}`)
+        if (beforeDay) kql.push(`received<=${beforeDay}`)
         params.set('$search', quoteSearch(kql.join(' ')))
       } else {
         const filter = []
@@ -260,7 +273,7 @@ export function connectMicrosoft(account, deps = {}) {
       const main = await fetchFull(uid)
       if (!thread || main.threadId === '') return { messages: [main] }
       const params = new URLSearchParams({
-        $filter: `conversationId eq '${escapeOData(main.threadId)}' and receivedDateTime ge 1970-01-01T00:00:00Z`,
+        $filter: `receivedDateTime ge 1970-01-01T00:00:00Z and conversationId eq '${escapeOData(main.threadId)}'`,
         $orderby: 'receivedDateTime asc',
         $select: MESSAGE_FIELDS,
         $top: '50',

@@ -59,7 +59,7 @@ test('search builds KQL search and OData filter and maps rows', async () => {
   assert.equal(url.origin + url.pathname, `${GRAPH}/mailFolders/inbox/messages`)
   assert.equal(url.searchParams.get('$top'), '50')
   const search = url.searchParams.get('$search')
-  assert.equal(search, String.raw`"from:\"ana@example.com\" subject:\"Cita médica\" \"resultado\" isread:false received:>=2026-01-01 received:<=2026-02-01"`)
+  assert.equal(search, String.raw`"from:\"ana@example.com\" subject:\"Cita médica\" \"resultado\" isread:false received>=2025-12-31 received<=2026-02-03"`)
   assert.equal(url.searchParams.get('$filter'), null)
   assert.deepEqual(rows, [{
     uid: 'AAMkAGI2', folder: 'microsoft', from: 'Ana <ana@example.com>',
@@ -98,6 +98,14 @@ test('search filters server-chosen rows precisely and pages through nextLink', a
   assert.equal(calls.length, 2)
   assert.equal(new URL(calls[0].url).searchParams.get('$filter'), null)
   assert.ok(calls[0].url.includes('mailFolders/inbox/messages'))
+})
+
+test('search rejects invalid since and before dates before calling Graph', async () => {
+  const { session, calls } = sessionOf(() => { throw new Error('fetch must not be called') })
+  await assert.rejects(session.search({ subject: 'Cita', since: 'not-a-date' }), /Invalid mail search date: not-a-date/)
+  await assert.rejects(session.search({ subject: 'Cita', before: '2026-13-45' }), /Invalid mail search date: 2026-13-45/)
+  await assert.rejects(session.search({ since: 'nope' }), /Invalid mail search date: nope/)
+  assert.equal(calls.length, 0)
 })
 
 test('search escapes quotes and backslashes in KQL values', async () => {
@@ -176,8 +184,10 @@ test('read with thread lists conversation messages oldest first without duplicat
   assert.ok(calls.some(call => call.url.includes('/messages?')))
   const threadCall = calls.find(call => call.url.includes('/messages?'))
   const threadUrl = new URL(threadCall.url)
-  assert.match(threadUrl.searchParams.get('$filter'), /conversationId eq 'conv-1'/)
-  assert.match(threadUrl.searchParams.get('$filter'), /receivedDateTime ge 1970-01-01T00:00:00Z/)
+  assert.equal(
+    threadUrl.searchParams.get('$filter'),
+    "receivedDateTime ge 1970-01-01T00:00:00Z and conversationId eq 'conv-1'",
+  )
   assert.equal(threadUrl.searchParams.get('$orderby'), 'receivedDateTime asc')
   assert.equal(messages.filter(m => m.uid === 'm2').length, 1)
 })

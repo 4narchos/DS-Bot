@@ -16,8 +16,8 @@
 - **回调与状态**：回环监听器和 `mail-sign-in-code` 粘贴回调都要求 `state` 与待处理尝试完全一致；缺失或不匹配时拒绝且不消费待处理尝试。Google 的原始 code 粘贴路径保持原有行为。
 - **发现与端点固定**：登录与刷新前校验 `authorization_endpoint` 和 `token_endpoint` 都位于微软授权源与令牌源；发现失败时回退到完整的内置元数据（含授权端点）；跨源元数据在发给浏览器或发送令牌前被拒绝；刷新仍固定令牌端点来源。
 - **身份**：地址取自 Graph `/me`（`mail`，否则 `userPrincipalName`）；`/me` 失败时不回退到表单输入地址。账户为 `provider: 'outlook'`、`auth: 'microsoft'`，令牌沿用 `MAIL_<address>_TOKEN` / `MAIL_<address>_REFRESH`，刷新失败标记 **Sign in again**，重新登录合并到同一账户。
-- **搜索**：默认或 `inbox` 走 `/mailFolders/inbox/messages`（不再落到含已删除/垃圾邮件的全邮箱列表）；文件夹名规范化后映射到 `mailFolders/<id>`，未知名称报错。KQL `$search` 整值用双引号包裹并转义内部引号/反斜杠；有 KQL 条件（发件人、收件人、主题、正文、未读、日期）时把它们全部并入 KQL，不与 `$filter` 混用；未读和日期再在客户端做精确过滤并分页取够行数。无 KQL 条件时用 OData `$filter` 过滤未读/日期。
-- **会话与重试**：按 `conversationId` 读会话时同时带 `receivedDateTime ge 1970-01-01T00:00:00Z` 与 `$orderby=receivedDateTime asc`，避免 `InefficientFilter`。Graph 返回 `401` 时刷新令牌并重试一次；仅 `GET` 请求对 `429` 按 `Retry-After`（有上限、受取消/关闭中止）有限重试，`POST`/`PATCH` 与发信绝不重试。
+- **搜索**：默认或 `inbox` 走 `/mailFolders/inbox/messages`（不再落到含已删除/垃圾邮件的全邮箱列表）；文件夹名规范化后映射到 `mailFolders/<id>`，未知名称报错。KQL `$search` 整值用双引号包裹并转义内部引号/反斜杠；有 KQL 条件（发件人、收件人、主题、正文、未读、日期）时把它们全部并入 KQL，不与 `$filter` 混用；KQL 日期比较用 `received>=YYYY-MM-DD` 与 `received<=YYYY-MM-DD`（不是 `received:>=` / `received:<=`）。KQL 日期按邮箱时区的日历日解析，因此服务端预过滤把起始日向前放宽一天、结束日向后放宽两天，未读和日期再由客户端按精确 UTC 毫秒过滤并分页取够行数；无效的 `since`/`before` 在调用 Graph 前报错。无 KQL 条件时用 OData `$filter` 过滤未读/日期。
+- **会话与重试**：按 `conversationId` 读会话时 `$filter` 写成 `receivedDateTime ge 1970-01-01T00:00:00Z and conversationId eq '...'`，配合 `$orderby=receivedDateTime asc`（排序属性必须先出现在 `$filter` 中），避免 `InefficientFilter`。Graph 返回 `401` 时刷新令牌并重试一次；仅 `GET` 请求对 `429` 按 `Retry-After`（有上限、受取消/关闭中止）有限重试，`POST`/`PATCH` 与发信绝不重试。
 - **传输操作**：支持搜索、读信（HTML 转文本）、会话、附件（有界下载）、草稿（共享 MIME，标准 base64，`POST /me/messages`）、发信（`POST /me/sendMail`，发送前运行 `assertBeforeDispatch`）、已读/旗标（`PATCH`）、移动/回收站（`POST /move`）。超过约 3 MiB 的简单发信在请求前明确拒绝。
 
 ## 不做什么
@@ -35,3 +35,4 @@
 
 - 2026-12-14：初版设计随 PR #3984 合入；随后按评审修正：Outlook 始终显示、公开客户端去密钥、回调状态校验、发现端点固定、Graph 搜索与 429/会话处理、中文设计文档与索引归位。
 - 2026-12-14：增加应用内 Microsoft 引导设置：未配置时显示 Entra 注册步骤与安全 Client ID 输入，经 `mail-microsoft-configure` 存入 Secrets 保险库，保存后无需重启即可发起普通 Microsoft OAuth；仅接受 GUID，不回显、不覆盖其他凭据，环境变量仍优先。
+- 2026-12-14：按增量评审修正 Graph 查询协议细节：KQL 日期比较改为 `received>=` / `received<=` 并放宽服务端日历日预过滤、拒绝无效日期；会话读取把 `receivedDateTime` 条件放到 `conversationId` 之前以配合 `$orderby`。
