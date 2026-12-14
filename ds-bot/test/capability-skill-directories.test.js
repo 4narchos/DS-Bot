@@ -30,6 +30,7 @@ import {
   discardDirectorySkill,
   isManagedSkillResource,
   loadDirectorySkill,
+  makeRemovable,
   previewDirectorySkill,
   stageDirectorySkill,
   sweepSkillBundles,
@@ -48,7 +49,11 @@ const realBeyond = async (targetPath) => {
 
 function makeEnv(t, { inData = () => false, privateClash = () => false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'dsb-skill-dirs-'))
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  // Committed bundles are sealed read-only, so the tear-down unseals before removing.
+  t.after(async () => {
+    await makeRemovable(join(root, 'bot-home', 'capability-skills')).catch(() => {})
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
   const home = join(root, 'bot-home')
   const dshHome = join(root, 'dsh-home')
   mkdirSync(home, { recursive: true })
@@ -273,4 +278,85 @@ test('sweepSkillBundles removes stale .import-* dirs and unreferenced bundles wh
   assert.equal(existsSync(join(capRoot, orphanUuid)), false)
   assert.equal(existsSync(freshImport), true)
   assert.equal(existsSync(join(capRoot, liveUuid)), true)
+})
+
+test('a committed bundle is sealed read-only so a skill script cannot rewrite its own snapshot', async t => {
+  const { root, home, rt } = makeEnv(t)
+  const src = join(root, 'sealed-skill')
+  mkdirSync(join(src, 'references'), { recursive: true })
+  mkdirSync(join(src, 'scripts'), { recursive: true })
+  writeFileSync(join(src, 'SKILL.md'), '---\nname: sealed-skill\ndescription: Sealed.\n---\nBody.\n')
+  writeFileSync(join(src, 'references', 'guide.txt'), 'Guide body')
+  writeFileSync(join(src, 'scripts', 'check.sh'), '#!/bin/sh\necho ok\n')
+  chmodSync(join(src, 'scripts', 'check.sh'), 0o755)
+
+  const staged = await stageDirectorySkill(rt, src, 'sealed-skill', validateCapabilityName)
+  await commitStagedDirectorySkill(staged)
+
+  if (process.platform !== 'win32') {
+    for (const rel of ['SKILL.md', join('references', 'guide.txt'), join('scripts', 'check.sh')]) {
+      assert.equal(statSync(join(staged.finalPath, rel)).mode & 0o222, 0, `${rel} must not be writable`)
+    }
+    // Clearing the write bits in a directory also stops creating and deleting entries in it.
+    for (const rel of ['', 'references', 'scripts']) {
+      assert.equal(statSync(join(staged.finalPath, rel)).mode & 0o222, 0, `${rel || '.'} must not be writable`)
+    }
+    assert.equal(statSync(join(staged.finalPath, 'scripts', 'check.sh')).mode & 0o100, 0o100, 'a script keeps the execute bit')
+    // Root ignores mode bits, so only a normal user proves the seal.
+    if (process.getuid?.() !== 0) {
+      assert.throws(() => writeFileSync(join(staged.finalPath, 'references', 'guide.txt'), 'changed'), /EACCES|EPERM|permission denied/i)
+      assert.throws(() => writeFileSync(join(staged.finalPath, 'references', 'new.txt'), 'new'), /EACCES|EPERM|permission denied/i)
+    }
+  }
+
+  // A sealed tree is still replaceable: the host unseals it before removing.
+  assert.deepEqual(await loadDirectorySkill(rt, { name: 'sealed-skill', description: 'Sealed.', bundleId: staged.bundleId }, validateCapabilityName).then(skill => skill.content), 'Body.')
+  await discardDirectorySkill(rt, staged.bundleId)
+  assert.equal(existsSync(staged.finalPath), false)
+  assert.deepEqual(listStaged(home), [])
+})
+
+test('a skill folder holding a secret dotfile is refused, while environment templates stay allowed', async t => {
+  const { root, home, rt } = makeEnv(t)
+  for (const name of ['.env', '.env.local', '.npmrc', '.pypirc', '.netrc']) {
+    const src = join(root, `secret-skill-${name.replace(/\W/g, '')}`)
+    mkdirSync(join(src, 'references'), { recursive: true })
+    writeFileSync(join(src, 'SKILL.md'), '---\nname: secret-skill\ndescription: Holds a secret.\n---\nBody.\n')
+    writeFileSync(join(src, name), 'TOKEN=halfdollar-EXAMPLE\n')
+    await assert.rejects(stageDirectorySkill(rt, src, 'secret-skill', validateCapabilityName), /secret files/i, `${name} must be refused`)
+    assert.deepEqual(listStaged(home), [], `${name} must leave nothing staged`)
+  }
+
+  const ok = join(root, 'template-skill')
+  mkdirSync(join(ok, 'references'), { recursive: true })
+  writeFileSync(join(ok, 'SKILL.md'), '---\nname: template-skill\ndescription: Templates.\n---\nBody.\n')
+  for (const name of ['.env.example', '.env.sample', '.env.template']) writeFileSync(join(ok, name), 'TOKEN=\n')
+  const staged = await stageDirectorySkill(rt, ok, 'template-skill', validateCapabilityName)
+  await commitStagedDirectorySkill(staged)
+  for (const name of ['.env.example', '.env.sample', '.env.template']) {
+    assert.equal(existsSync(join(staged.finalPath, name)), true, `${name} must be copied`)
+  }
+  await discardDirectorySkill(rt, staged.bundleId)
+})
+
+test('sweepSkillBundles asks for live references per bundle so an import committing mid-sweep keeps its bundle', async t => {
+  const { home, rt } = makeEnv(t)
+  const capRoot = join(home, 'capability-skills')
+  mkdirSync(capRoot, { recursive: true })
+  const orphanUuid = '33333333-3333-4333-8333-333333333333'
+  const liveUuid = '44444444-4444-4444-8444-444444444444'
+  mkdirSync(join(capRoot, orphanUuid))
+  mkdirSync(join(capRoot, liveUuid))
+
+  // The first lookup answers before the import commits; the next one already sees it.
+  const live = new Set()
+  let calls = 0
+  await sweepSkillBundles(rt, () => {
+    calls += 1
+    live.add(liveUuid)
+    return live
+  })
+  assert.equal(calls, 2, 'the sweep must resolve references again for every candidate bundle')
+  assert.equal(existsSync(join(capRoot, liveUuid)), true)
+  assert.equal(existsSync(join(capRoot, orphanUuid)), false)
 })

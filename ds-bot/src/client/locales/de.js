@@ -554,6 +554,7 @@ export const DE = {
   'Skill source': 'Skill-Quelle',
   'Skill text': 'Text',
   'Skill folder': 'Skill-Ordner',
+  'Managed on the computer that runs DS Bot.': 'Wird auf dem Computer verwaltet, auf dem DS Bot läuft.',
   'Choose a skill folder': 'Skill-Ordner auswählen',
   'Re-import from folder': 'Aus Ordner neu importieren',
   'Original folder': 'Ursprünglicher Ordner',

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -9,6 +9,7 @@ import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRuntime } from '../index.js'
 import { canBotEditCapability, capabilityEditBlocker, capabilityUsedByOthers, expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
+import { makeRemovable } from '../src/host/capability-skill-directories.js'
 import { fakeContext } from './fake-ctx.js'
 
 let rt
@@ -90,6 +91,8 @@ async function setup({ state = team(), secret, beforeLoad } = {}) {
       ctx.dispose()
       await rt.scheduleCapabilitiesReconcile()
       await new Promise(resolve => setImmediate(resolve))
+      // Imported skill bundles are sealed read-only; unseal before the tree goes away.
+      await makeRemovable(home).catch(() => {})
       rmSync(home, { recursive: true, force: true, maxRetries: 5 })
     },
   }
@@ -1334,6 +1337,39 @@ Open references/guide.txt.
   assert.deepEqual(registered.metadata, { topic: 'ref' })
   assert.equal(registered.resourceBase?.kind, 'directory')
   assert.ok(registered.resourceBase?.path.endsWith(stored.bundleId))
+})
+
+test('a paired remote client cannot import a Skill folder and never sees its host path', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt } = env
+  const workspace = mkdtempSync(join(tmpdir(), 'dsb-skill-remote-'))
+  t.after(() => rmSync(workspace, { recursive: true, force: true, maxRetries: 5 }))
+
+  const dir = join(workspace, 'folder-guide')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'SKILL.md'), '---\nname: folder-guide\ndescription: Folder guide.\n---\nUse it.\n')
+  await rt.capabilitySave({ name: 'folder-guide', kind: 'skill', source: 'directory', directory: dir }, { ui: true })
+
+  // The computer sees the folder to re-import from; a phone or browser never gets the host path.
+  const local = await rt.channelCall('state', {})
+  assert.equal(typeof local.value.capabilities.find(item => item.name === 'folder-guide').directory, 'string')
+  assert.equal(rt.capabilityLibraryView({ remote: false }).find(item => item.name === 'folder-guide').directory, realpathSync(dir))
+  const remote = await rt.channelCall('state', {}, undefined, { remote: true })
+  const seen = remote.value.capabilities.find(item => item.name === 'folder-guide')
+  assert.equal('directory' in seen, false, 'a remote client must not learn the host folder')
+  assert.equal(seen.source, 'directory', 'the remote client still knows it is a Skill folder')
+
+  // Importing re-reads the host folder, so it stays a computer-only action.
+  const body = { name: 'folder-guide', kind: 'skill', source: 'directory', directory: dir, originalName: 'folder-guide' }
+  const refused = await rt.channelCall('capability-save', body, undefined, { remote: true })
+  assert.equal(refused.ok, false)
+  assert.match(refused.error.message, /computer that runs DS Bot/i)
+  await assert.rejects(rt.capabilityEndpoint('capability-save', body, { remote: true }), /computer that runs DS Bot/i)
+  // Saving this name as a plain skill would still edit the folder skill, so it is refused too.
+  assert.equal((await rt.channelCall('capability-save', { name: 'folder-guide', kind: 'skill', source: 'directory' }, undefined, { remote: true })).ok, false)
+  // A text skill from a remote client keeps working.
+  assert.equal((await rt.channelCall('capability-save', { name: 'remote-note', kind: 'skill', content: 'Hi.' }, undefined, { remote: true })).ok, true)
 })
 
 test('hot reimport preserves active-turn bundles until turn/end and writable startup sweeps orphans', async t => {

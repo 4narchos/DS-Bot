@@ -16,7 +16,10 @@ const react = {
   useMemo: make => make(), useCallback: fn => fn, useRef: current => ({ current }), useId: () => 'id-1', Fragment: Symbol('Fragment'),
 }
 const module = { exports: {} }
-runInNewContext(outputFiles[0].text, { module, exports: module.exports, require: () => react })
+runInNewContext(outputFiles[0].text, {
+  module, exports: module.exports, require: () => react,
+  setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: timer => clearTimeout(timer),
+})
 const { BotCapabilitiesCard, CapabilitiesPage } = module.exports
 const Card = () => {}
 const items = [{ name: 'echo', kind: 'mcp' }, { name: 'guide', kind: 'skill' }, { name: 'bundle', kind: 'pack' }]
@@ -318,8 +321,17 @@ test('CapabilitiesPage supports adding and re-importing Skill folder capabilitie
   const savedPayloads = []
   const deletedNames = []
   const directoryItem = { name: 'folder-guide', kind: 'skill', source: 'directory', description: 'Original desc', directory: '/tmp/skills/folder-guide' }
+  // Effects run where renderPage renders, so a form that previews on open is exercised.
+  let effects = []
   const renderPage = (caps = [directoryItem]) => {
+    for (const cleanup of effects) cleanup()
+    effects = []
     const origUseState = react.useState
+    const origUseEffect = react.useEffect
+    react.useEffect = effect => {
+      const cleanup = effect()
+      if (typeof cleanup === 'function') effects.push(cleanup)
+    }
     let slot = 0
     react.useState = (initial) => {
       const idx = slot++
@@ -338,7 +350,10 @@ test('CapabilitiesPage supports adding and re-importing Skill folder capabilitie
       return renderTree(CapabilitiesPage({
         roster: { capabilities: caps },
         actions: {
-          previewSkillDirectory: async directory => ({ name: 'folder-guide', description: 'Preview desc', directory }),
+          previewSkillDirectory: async directory => {
+            if (directory === '/tmp/moved') throw new Error('The selected skill folder does not exist.')
+            return { name: 'folder-guide', description: 'Preview desc', directory }
+          },
           saveCapability: async payload => { savedPayloads.push(payload); return payload },
           deleteCapability: async name => { deletedNames.push(name) },
           folders: async () => ({ folders: [], team: null, picker: 'browse' }),
@@ -347,6 +362,7 @@ test('CapabilitiesPage supports adding and re-importing Skill folder capabilitie
       }))
     } finally {
       react.useState = origUseState
+      react.useEffect = origUseEffect
     }
   }
 
@@ -390,14 +406,36 @@ test('CapabilitiesPage supports adding and re-importing Skill folder capabilitie
     directory: '/tmp/new-skill',
   })
 
-  // Open re-import flow on directoryItem: requires picking folder before submitting.
+  // Re-import opens on the folder already saved, previews it once, and is ready to save.
   states.length = 0
   tree = renderPage([directoryItem])
   walk(tree).find(node => node.type === 'button' && textOf(node) === 'Re-import from folder').props.onClick()
   tree = renderPage([directoryItem])
+  await new Promise(resolve => setImmediate(resolve))
+  tree = renderPage([directoryItem])
   const reimportSubmit = walk(tree).find(node => node.type === 'button' && node.props.type === 'submit')
   assert.equal(textOf(reimportSubmit), 'Re-import from folder')
-  assert.equal(reimportSubmit.props.disabled, true, 'must pick a folder before re-importing')
+  assert.equal(reimportSubmit.props.disabled, false, 'opening a re-import previews its current folder')
+  assert.equal(walk(tree).find(node => node.type?.name === 'FolderMenu').props.value, '/tmp/skills/folder-guide', 'the saved folder is shown while previewing')
+
+  // A folder that moved fails the preview, says so, and waits for the picker instead.
+  states.length = 0
+  const movedItem = { ...directoryItem, directory: '/tmp/moved' }
+  tree = renderPage([movedItem])
+  walk(tree).find(node => node.type === 'button' && textOf(node) === 'Re-import from folder').props.onClick()
+  tree = renderPage([movedItem])
+  await new Promise(resolve => setImmediate(resolve))
+  tree = renderPage([movedItem])
+  assert.equal(walk(tree).find(node => node.type === 'button' && node.props.type === 'submit').props.disabled, true, 'a moved folder does not make Save ready')
+  assert.ok(textOf(tree).includes('The selected skill folder does not exist.'), 'the preview error is shown')
+
+  // Open the re-import form again on a folder that still exists.
+  states.length = 0
+  tree = renderPage([directoryItem])
+  walk(tree).find(node => node.type === 'button' && textOf(node) === 'Re-import from folder').props.onClick()
+  tree = renderPage([directoryItem])
+  await new Promise(resolve => setImmediate(resolve))
+  tree = renderPage([directoryItem])
 
   // Pick replacement folder during re-import, verify submit sends originalName + new directory.
   const reimportForm = walk(tree).find(node => node.type === 'form')

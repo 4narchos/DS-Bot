@@ -62,6 +62,16 @@ function CapabilityForm({ draft, setDraft, items, actions, busy, setBusy, onClos
       set('selectedSkill', preview)
     }))
   }
+  // Re-importing a Skill folder opens on its current folder: preview it once so Save is
+  // ready without asking the user to pick the same folder again. A folder that moved fails
+  // the preview, shows its error, and the picker stays the way to choose another one.
+  const [autoPreviewed, setAutoPreviewed] = useState(false)
+  useEffect(() => {
+    if (autoPreviewed || !directorySkill || draft.originalName === undefined) return
+    if (typeof draft.directory !== 'string' || draft.directory === '') return
+    setAutoPreviewed(true)
+    void pickDirectory(draft.directory)
+  }, [autoPreviewed])
   const changeSource = (source) => {
     setError('')
     set('source', source)
@@ -167,13 +177,16 @@ function CapabilityForm({ draft, setDraft, items, actions, busy, setBusy, onClos
 
 function CapabilityRow({ item, onEdit, onDelete, onApprove, confirming, disabled = false }) {
   const isDirectorySkill = item.kind === 'skill' && item.source === 'directory'
+  // A remote client gets no host path, so the folder is re-imported on the computer.
+  const managedElsewhere = isDirectorySkill && typeof item.directory !== 'string'
   const detail = item.kind === 'pack' ? `${t('Pack')}: ${(item.items ?? []).join(', ') || t('No items')}`
     : item.kind === 'mcp' ? item.transport === 'stdio' ? t('Local command') : t('HTTP server')
       : t('Skill')
   const badge = item.kind === 'mcp' ? 'MCP' : item.kind === 'skill' ? t(isDirectorySkill ? 'Skill folder' : 'Skill') : t('Pack')
   const secondary = item.kind === 'pack'
     ? [item.description, (item.items ?? []).join(', ') || t('No items')].filter(Boolean).join(' · ')
-    : item.description || detail
+    : managedElsewhere ? [item.description, t('Managed on the computer that runs DS Bot.')].filter(Boolean).join(' · ')
+      : item.description || detail
   return h('div', { className: 'bt-connector' },
     h('div', { className: 'bt-connector-head' },
       h('span', { className: 'bt-connector-text' },
@@ -184,7 +197,7 @@ function CapabilityRow({ item, onEdit, onDelete, onApprove, confirming, disabled
       h('span', { className: 'bt-connector-actions' },
         item.kind === 'mcp' && item.transport === 'stdio' && !item.approved
           ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onApprove }, t('Allow')) : null,
-        item.builtin ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onEdit }, t(isDirectorySkill ? 'Re-import from folder' : 'Edit')),
+        item.builtin || managedElsewhere ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onEdit }, t(isDirectorySkill ? 'Re-import from folder' : 'Edit')),
         item.builtin ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onDelete }, confirming ? t('Click again to delete.') : t(isDirectorySkill ? 'Remove' : 'Delete')))))
 }
 

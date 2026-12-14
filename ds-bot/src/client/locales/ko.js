@@ -554,6 +554,7 @@ export const KO = {
   'Skill source': '스킬 소스',
   'Skill text': '텍스트',
   'Skill folder': '스킬 폴더',
+  'Managed on the computer that runs DS Bot.': 'DS Bot이 실행되는 컴퓨터에서 관리합니다.',
   'Choose a skill folder': '스킬 폴더 선택',
   'Re-import from folder': '폴더에서 다시 가져오기',
   'Original folder': '원본 폴더',

@@ -551,6 +551,7 @@ export const FR = {
   "Skill source": "Source de la compétence",
   "Skill text": "Texte",
   "Skill folder": "Dossier de la compétence",
+  "Managed on the computer that runs DS Bot.": "Se gère sur l'ordinateur qui exécute DS Bot.",
   "Choose a skill folder": "Choisir un dossier de compétence",
   "Re-import from folder": "Réimporter depuis le dossier",
   "Original folder": "Dossier d’origine",

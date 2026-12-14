@@ -461,6 +461,7 @@ var init_zh = __esm({
       "Skill source": "技能来源",
       "Skill text": "文本",
       "Skill folder": "技能文件夹",
+      "Managed on the computer that runs DS Bot.": "在运行 DS Bot 的电脑上管理。",
       "Choose a skill folder": "选择技能文件夹",
       "Re-import from folder": "从文件夹重新导入",
       "Original folder": "原始文件夹",
@@ -4743,6 +4744,7 @@ var init_ja = __esm({
       "Skill source": "スキルのソース",
       "Skill text": "テキスト",
       "Skill folder": "スキルフォルダー",
+      "Managed on the computer that runs DS Bot.": "DS Bot を実行しているコンピューターで管理します。",
       "Choose a skill folder": "スキルフォルダーを選択",
       "Re-import from folder": "フォルダーから再インポート",
       "Original folder": "元のフォルダー",
@@ -9326,6 +9328,7 @@ var init_ko = __esm({
       "Skill source": "스킬 소스",
       "Skill text": "텍스트",
       "Skill folder": "스킬 폴더",
+      "Managed on the computer that runs DS Bot.": "DS Bot이 실행되는 컴퓨터에서 관리합니다.",
       "Choose a skill folder": "스킬 폴더 선택",
       "Re-import from folder": "폴더에서 다시 가져오기",
       "Original folder": "원본 폴더",
@@ -13952,6 +13955,7 @@ var init_es = __esm({
       "Skill source": "Origen de la habilidad",
       "Skill text": "Texto",
       "Skill folder": "Carpeta de la habilidad",
+      "Managed on the computer that runs DS Bot.": "Se gestiona en el ordenador que ejecuta DS Bot.",
       "Choose a skill folder": "Elegir una carpeta de habilidad",
       "Re-import from folder": "Reimportar desde carpeta",
       "Original folder": "Carpeta original",
@@ -18576,6 +18580,7 @@ var init_fr = __esm({
       "Skill source": "Source de la compétence",
       "Skill text": "Texte",
       "Skill folder": "Dossier de la compétence",
+      "Managed on the computer that runs DS Bot.": "Se gère sur l'ordinateur qui exécute DS Bot.",
       "Choose a skill folder": "Choisir un dossier de compétence",
       "Re-import from folder": "Réimporter depuis le dossier",
       "Original folder": "Dossier d’origine",
@@ -23159,6 +23164,7 @@ var init_de = __esm({
       "Skill source": "Skill-Quelle",
       "Skill text": "Text",
       "Skill folder": "Skill-Ordner",
+      "Managed on the computer that runs DS Bot.": "Wird auf dem Computer verwaltet, auf dem DS Bot läuft.",
       "Choose a skill folder": "Skill-Ordner auswählen",
       "Re-import from folder": "Aus Ordner neu importieren",
       "Original folder": "Ursprünglicher Ordner",
@@ -71174,6 +71180,13 @@ function CapabilityForm({ draft, setDraft, items, actions, busy, setBusy, onClos
       set("selectedSkill", preview);
     }));
   };
+  const [autoPreviewed, setAutoPreviewed] = (0, import_react48.useState)(false);
+  (0, import_react48.useEffect)(() => {
+    if (autoPreviewed || !directorySkill || draft.originalName === void 0) return;
+    if (typeof draft.directory !== "string" || draft.directory === "") return;
+    setAutoPreviewed(true);
+    void pickDirectory(draft.directory);
+  }, [autoPreviewed]);
   const changeSource = (source) => {
     setError("");
     set("source", source);
@@ -71310,9 +71323,10 @@ function CapabilityForm({ draft, setDraft, items, actions, busy, setBusy, onClos
 }
 function CapabilityRow({ item, onEdit, onDelete, onApprove, confirming, disabled = false }) {
   const isDirectorySkill = item.kind === "skill" && item.source === "directory";
+  const managedElsewhere = isDirectorySkill && typeof item.directory !== "string";
   const detail = item.kind === "pack" ? `${t("Pack")}: ${(item.items ?? []).join(", ") || t("No items")}` : item.kind === "mcp" ? item.transport === "stdio" ? t("Local command") : t("HTTP server") : t("Skill");
   const badge = item.kind === "mcp" ? "MCP" : item.kind === "skill" ? t(isDirectorySkill ? "Skill folder" : "Skill") : t("Pack");
-  const secondary = item.kind === "pack" ? [item.description, (item.items ?? []).join(", ") || t("No items")].filter(Boolean).join(" · ") : item.description || detail;
+  const secondary = item.kind === "pack" ? [item.description, (item.items ?? []).join(", ") || t("No items")].filter(Boolean).join(" · ") : managedElsewhere ? [item.description, t("Managed on the computer that runs DS Bot.")].filter(Boolean).join(" · ") : item.description || detail;
   return (0, import_react48.createElement)(
     "div",
     { className: "bt-connector" },
@@ -71334,7 +71348,7 @@ function CapabilityRow({ item, onEdit, onDelete, onApprove, confirming, disabled
         "span",
         { className: "bt-connector-actions" },
         item.kind === "mcp" && item.transport === "stdio" && !item.approved ? (0, import_react48.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onApprove }, t("Allow")) : null,
-        item.builtin ? null : (0, import_react48.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onEdit }, t(isDirectorySkill ? "Re-import from folder" : "Edit")),
+        item.builtin || managedElsewhere ? null : (0, import_react48.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onEdit }, t(isDirectorySkill ? "Re-import from folder" : "Edit")),
         item.builtin ? null : (0, import_react48.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onDelete }, confirming ? t("Click again to delete.") : t(isDirectorySkill ? "Remove" : "Delete"))
       )
     )

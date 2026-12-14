@@ -6187,6 +6187,32 @@ export function install(rt) {
     }
   }
 
+  // Managed skill snapshots belong to the host, not to a Bot: they are read-only copies of
+  // a folder the user imported. Personal privacy is not involved, so this runs for every
+  // team and every Bot; the folder is sealed on disk too, this closes the tools earlier.
+  async function guardManagedSkillSnapshots(exec, memo = new Map()) {
+    const args = exec.arguments ?? {}
+    const paths = []
+    if (exec.name in FILE_TOOLS) {
+      if (!WRITE_TOOLS.includes(exec.name)) return
+      paths.push(args[FILE_TOOLS[exec.name]])
+    } else if (exec.name === 'apply_patch') {
+      paths.push(...patchPathsOf(args))
+    } else {
+      return
+    }
+    const targets = paths.filter(path => typeof path === 'string' && path !== '')
+    if (targets.length === 0) return
+    const root = await spellings(join(rt.home, 'capability-skills'), memo)
+    const base = rt.sessionFolder(exec.agent?.session ?? exec.agent)
+    for (const path of targets) {
+      const keys = await spellings(expandHome(path), memo, base)
+      if (keys.some(key => root.some(dir => within(key, dir)))) {
+        throw new Error('Skill folders are managed by DS Bot. Edit the source folder and re-import it in DS Bot settings.')
+      }
+    }
+  }
+
   async function guardHostDataFiles(exec, memo = new Map(), termCtx, execCache) {
     const args = exec.arguments ?? {}
     const name = exec.name
@@ -6773,6 +6799,7 @@ export function install(rt) {
         await guardApiFiles(exec, execCache.memo, termCtx, execCache)
         await guardSecretFiles(exec, self, execCache.memo, termCtx, execCache)
         await guardPresentData(exec)
+        await guardManagedSkillSnapshots(exec, execCache.memo)
         await guardHostDataFiles(exec, execCache.memo, termCtx, execCache)
       }
       if (termCtx?.uncertainCwdBlocked && hasGuardedScope) {

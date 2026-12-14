@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { constants, createWriteStream } from 'node:fs'
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -22,7 +22,15 @@ export const IGNORED_ENTRIES = Object.freeze(new Set([
   'build',
 ]))
 
+export const SECRET_FILE = /^\.env(?:\..+)?$|^\.(?:npmrc|pypirc|netrc)$/u
+const PUBLIC_ENV_FILE = Object.freeze(new Set(['.env.example', '.env.sample', '.env.template']))
+export const isSecretFile = name => SECRET_FILE.test(name) && !PUBLIC_ENV_FILE.has(name)
+
 const BUNDLE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u
+const SEALED_FILE_MODE = 0o400
+const SEALED_DIRECTORY_MODE = 0o500
+const WRITABLE_FILE_MODE = 0o600
+const WRITABLE_DIRECTORY_MODE = 0o700
 const READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
 
 export function withinPath(inner, outer, platform = process.platform) {
@@ -115,6 +123,9 @@ async function copySkillFiles(source, destination, counters, depth = 0) {
   if (depth > MAX_DEPTH) throw new Error(`Skill bundles cannot exceed a folder depth of ${MAX_DEPTH}.`)
   for (const entry of await readdir(source, { withFileTypes: true })) {
     if (IGNORED_ENTRIES.has(entry.name)) continue
+    if (entry.isFile() && isSecretFile(entry.name)) {
+      throw new Error(`Skill bundles cannot contain secret files such as ${entry.name}. Remove it from the folder and try again.`)
+    }
     if (entry.isSymbolicLink()) throw new Error('Skill bundles cannot contain symbolic links.')
     const from = join(source, entry.name)
     const to = join(destination, entry.name)
@@ -159,6 +170,39 @@ async function copySkillFiles(source, destination, counters, depth = 0) {
       throw new Error('Skill bundles cannot contain symbolic links or special files.')
     }
   }
+}
+
+async function sealTree(path) {
+  for (const entry of await readdir(path, { withFileTypes: true })) {
+    const full = join(path, entry.name)
+    if (entry.isDirectory()) {
+      await sealTree(full)
+      continue
+    }
+    const info = await lstat(full)
+    await chmod(full, SEALED_FILE_MODE | (info.mode & 0o100))
+  }
+  await chmod(path, SEALED_DIRECTORY_MODE)
+}
+
+// Undo the seal before deleting a bundle tree: a sealed directory has no write bit, so a
+// plain recursive remove fails (EACCES, or EPERM on Windows).
+export async function makeRemovable(path) {
+  const info = await lstat(path).catch(() => undefined)
+  if (!info) return
+  if (!info.isDirectory()) {
+    await chmod(path, WRITABLE_FILE_MODE).catch(() => {})
+    return
+  }
+  await chmod(path, WRITABLE_DIRECTORY_MODE).catch(() => {})
+  for (const entry of await readdir(path, { withFileTypes: true }).catch(() => [])) {
+    await makeRemovable(join(path, entry.name))
+  }
+}
+
+async function removeTree(path) {
+  await makeRemovable(path).catch(() => {})
+  await rm(path, { recursive: true, force: true })
 }
 
 async function sourceFolder(rt, directory) {
@@ -208,11 +252,12 @@ export async function stageDirectorySkill(rt, input, expectedName, validateName)
     if (expectedName !== undefined && name !== expectedName) {
       throw new Error('The skill name in SKILL.md does not match this capability.')
     }
+    await sealTree(stagingPath)
     const bundleId = randomUUID()
     const finalPath = join(root, bundleId)
     return { directory, bundleId, stagingPath, finalPath, name, description }
   } catch (error) {
-    await rm(stagingPath, { recursive: true, force: true }).catch(() => {})
+    await removeTree(stagingPath).catch(() => {})
     throw error
   }
 }
@@ -223,8 +268,8 @@ export async function commitStagedDirectorySkill(staged) {
 
 export async function abortStagedDirectorySkill(staged) {
   if (!staged) return
-  if (staged.stagingPath) await rm(staged.stagingPath, { recursive: true, force: true }).catch(() => {})
-  if (staged.finalPath) await rm(staged.finalPath, { recursive: true, force: true }).catch(() => {})
+  if (staged.stagingPath) await removeTree(staged.stagingPath).catch(() => {})
+  if (staged.finalPath) await removeTree(staged.finalPath).catch(() => {})
 }
 
 async function managedDirectory(rt, id) {
@@ -242,7 +287,7 @@ export async function loadDirectorySkill(rt, item, validateName) {
 
 export async function discardDirectorySkill(rt, id) {
   const directory = await managedDirectory(rt, id)
-  await rm(directory, { recursive: true, force: true })
+  await removeTree(directory)
 }
 
 export async function isManagedSkillResource(rt, id, targetPath, { platform } = {}) {
@@ -267,12 +312,14 @@ export async function sweepSkillBundles(rt, referencedIds, { staleImportMs = STA
     if (entry.name.startsWith('.import-')) {
       const info = await lstat(full).catch(() => undefined)
       if (info && now - info.mtimeMs >= staleImportMs) {
-        await rm(full, { recursive: true, force: true }).catch(() => {})
+        await removeTree(full).catch(() => {})
       }
       continue
     }
-    if (BUNDLE_ID.test(entry.name) && !referencedIds?.has?.(entry.name)) {
-      await rm(full, { recursive: true, force: true }).catch(() => {})
+    // Resolve references per candidate: an import that commits during this sweep must keep its bundle.
+    const referenced = typeof referencedIds === 'function' ? referencedIds() : referencedIds
+    if (BUNDLE_ID.test(entry.name) && !referenced?.has?.(entry.name)) {
+      await removeTree(full).catch(() => {})
     }
   }
 }

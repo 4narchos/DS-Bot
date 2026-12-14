@@ -551,6 +551,7 @@ export const JA = {
   "Skill source": "スキルのソース",
   "Skill text": "テキスト",
   "Skill folder": "スキルフォルダー",
+  'Managed on the computer that runs DS Bot.': 'DS Bot を実行しているコンピューターで管理します。',
   "Choose a skill folder": "スキルフォルダーを選択",
   "Re-import from folder": "フォルダーから再インポート",
   "Original folder": "元のフォルダー",

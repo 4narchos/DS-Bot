@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { referencesApiFile } from '../src/host/privacy.js'
 import { manualDirectory } from '../src/host/manual-skills.js'
+import { makeRemovable } from '../src/host/capability-skill-directories.js'
 import { fakeApproval, fakeContext } from './fake-ctx.js'
 
 let rt
@@ -122,6 +123,8 @@ async function start({ services = {}, privateBot = true, archives, memberPick = 
     await ctx.dispose()
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
+    // Imported skill bundles are sealed read-only; unseal before the tree goes away.
+    await makeRemovable(join(home, 'capability-skills')).catch(() => {})
     rmSync(root, { recursive: true, force: true, maxRetries: 5 })
   }
   // Loading once fills the Session-owner indexes.
@@ -4324,4 +4327,32 @@ test('read, glob, and grep access managed skill bundles only for always skills o
   assert.deepEqual(await run('read', { file_path: join(packBundle, 'references', 'pack.txt') }, 'sub-gb', subagent), { ran: true })
   assert.deepEqual(await run('glob', { pattern: `${packBundle}/**/*.txt` }, 'sub-gb', subagent), { ran: true })
   assert.match((await run('read', { file_path: join(packBundle, 'references', 'pack.txt') }, 'sub-b', deniedSubagent)).error, CLOSED)
+})
+
+test('managed skill snapshots stay read-only for a Bot even on a team without private Bots', async t => {
+  const { rt, home, project, run, stop } = await start({ privateBot: false })
+  t.after(stop)
+
+  const src = join(project, 'src-guard')
+  mkdirSync(join(src, 'references'), { recursive: true })
+  writeFileSync(join(src, 'SKILL.md'), '---\nname: write-guard\ndescription: Guard guide.\n---\nRead references/guide.txt.\n')
+  writeFileSync(join(src, 'references', 'guide.txt'), 'Guide body')
+  await rt.capabilitySave({ name: 'write-guard', kind: 'skill', source: 'directory', directory: src }, { ui: true })
+  const bundle = join(home, 'capability-skills', rt.state.capabilities.items['write-guard'].bundleId)
+  const guide = join(bundle, 'references', 'guide.txt')
+
+  // Reading the snapshot the Bot may use stays allowed.
+  assert.deepEqual(await run('read', { file_path: guide }, 'b'), { ran: true })
+
+  // Writing it, however, is the host's job: the folder is re-imported, not patched.
+  const MANAGED = /managed by DS Bot/i
+  assert.match((await run('write', { file_path: guide, content: 'changed' }, 'b')).error, MANAGED)
+  assert.match((await run('edit', { file_path: guide, old_string: 'Guide body', new_string: 'changed' }, 'b')).error, MANAGED)
+  assert.match((await run('write', { file_path: join(bundle, 'references', 'new.txt'), content: 'new' }, 'b')).error, MANAGED)
+  assert.match((await run('apply_patch', { input: `*** Begin Patch\n*** Update File: ${guide}\n@@\n-Guide body\n+changed\n*** End Patch` }, 'b')).error, MANAGED)
+  // A path that climbs out and back in is still inside the snapshot.
+  assert.match((await run('write', { file_path: join(bundle, 'references', '..', 'references', 'guide.txt'), content: 'changed' }, 'b')).error, MANAGED)
+
+  // Nothing else in the workspace is affected.
+  assert.deepEqual(await run('write', { file_path: join(project, 'notes.txt'), content: 'mine' }, 'b'), { ran: true })
 })

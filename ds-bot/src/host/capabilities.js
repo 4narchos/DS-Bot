@@ -22,6 +22,8 @@ const SECRET_REFERENCE = /\$\{DSH_SECRET_([A-Z][A-Z0-9_]*)\}|\$DSH_SECRET_([A-Z]
 const ENSURE_TIMEOUT_MS = 15_000
 const directorySkill = item => item?.kind === 'skill' && item.source === 'directory'
 const viewItem = ({ bundleId: _bundleId, ...item }) => item
+// A remote client cannot read host paths, so a directory skill shows as managed elsewhere.
+const remoteViewItem = ({ directory: _directory, ...item }) => item
 
 export function capabilityRoutes(rt) {
   return {
@@ -166,6 +168,8 @@ export function install(rt) {
   const pendingDrops = new Map()
   const frozenCatalogs = new Map()
   const retiredBundles = new Set()
+  // Bundles staged for an import: they are live on disk before state.json records them.
+  const inFlightBundles = new Set()
   const turnPinnedBundles = new Map()
   const deferredDirReconcile = new Set()
   let statusesCache
@@ -425,6 +429,13 @@ export function install(rt) {
       for (const bundleId of pinned) ids.add(bundleId)
     }
     for (const bundleId of retiredBundles) ids.add(bundleId)
+    for (const bundleId of inFlightBundles) ids.add(bundleId)
+    return ids
+  }
+  // Resolved per candidate by the startup sweep so an import that commits mid-sweep keeps its bundle.
+  const liveReferencedBundleIds = () => {
+    const ids = allReferencedBundleIds()
+    for (const bundleId of inFlightBundles) ids.add(bundleId)
     return ids
   }
   const isBundleInUse = bundleId => isSavedUsingBundle(bundleId) || isSessionMountUsingBundle(bundleId)
@@ -443,10 +454,11 @@ export function install(rt) {
       if (!isBundleInUse(bundleId)) await retireBundle(bundleId)
     }
   }
-  const saveDirectoryCapability = async (input, { ui } = {}) => {
+  const saveDirectoryCapability = async (input, { ui, remote = false } = {}) => {
     await rt.load()
     writeCheck()
     if (!ui) throw new Error('Import directory skills in DS Bot settings.')
+    if (remote) throw new Error('Skill folders are managed on the computer that runs DS Bot. Import them there.')
     const name = validateCapabilityName(input.name)
     if (builtinOnly(name)) throw new Error(`${name} is a built-in DS Bot capability and cannot be changed. Save a copy under another name.`)
     const prePrevious = own(ensureLibrary(), name)
@@ -458,49 +470,54 @@ export function install(rt) {
       throw new Error('Choose a skill folder or enter its full path.')
     }
     const staged = await stageDirectorySkill(rt, input.directory, name, validateCapabilityName)
-    return serializeMutation(async () => {
-      try {
-        await rt.load()
-        writeCheck()
-        if (builtinOnly(name)) throw new Error(`${name} is a built-in DS Bot capability and cannot be changed. Save a copy under another name.`)
-        const lib = ensureLibrary()
-        const previous = own(lib, name)
-        if (input.originalName === undefined && previous) throw new Error(`A capability named ${name} already exists.`)
-        if (input.originalName !== undefined && (input.originalName !== name || !directorySkill(previous))) {
-          throw new Error(`No directory skill named ${name}.`)
+    inFlightBundles.add(staged.bundleId)
+    try {
+      return await serializeMutation(async () => {
+        try {
+          await rt.load()
+          writeCheck()
+          if (builtinOnly(name)) throw new Error(`${name} is a built-in DS Bot capability and cannot be changed. Save a copy under another name.`)
+          const lib = ensureLibrary()
+          const previous = own(lib, name)
+          if (input.originalName === undefined && previous) throw new Error(`A capability named ${name} already exists.`)
+          if (input.originalName !== undefined && (input.originalName !== name || !directorySkill(previous))) {
+            throw new Error(`No directory skill named ${name}.`)
+          }
+          await commitStagedDirectorySkill(staged)
+          const now = Date.now()
+          const item = {
+            name,
+            kind: 'skill',
+            source: 'directory',
+            directory: staged.directory,
+            bundleId: staged.bundleId,
+            description: staged.description,
+            createdBy: previous?.createdBy ?? null,
+            createdAt: previous?.createdAt ?? now,
+            updatedAt: now,
+          }
+          await commitMutation({
+            apply: () => { ensureLibrary()[item.name] = item },
+            rollback: () => {
+              const current = ensureLibrary()
+              if (current[item.name] === item) {
+                if (previous !== undefined) current[item.name] = previous
+                else delete current[item.name]
+              }
+            },
+          })
+          if (directorySkill(previous) && previous.bundleId !== item.bundleId) {
+            await retireBundle(previous.bundleId)
+          }
+          return viewItem(item)
+        } catch (error) {
+          await abortStagedDirectorySkill(staged)
+          throw error
         }
-        await commitStagedDirectorySkill(staged)
-        const now = Date.now()
-        const item = {
-          name,
-          kind: 'skill',
-          source: 'directory',
-          directory: staged.directory,
-          bundleId: staged.bundleId,
-          description: staged.description,
-          createdBy: previous?.createdBy ?? null,
-          createdAt: previous?.createdAt ?? now,
-          updatedAt: now,
-        }
-        await commitMutation({
-          apply: () => { ensureLibrary()[item.name] = item },
-          rollback: () => {
-            const current = ensureLibrary()
-            if (current[item.name] === item) {
-              if (previous !== undefined) current[item.name] = previous
-              else delete current[item.name]
-            }
-          },
-        })
-        if (directorySkill(previous) && previous.bundleId !== item.bundleId) {
-          await retireBundle(previous.bundleId)
-        }
-        return viewItem(item)
-      } catch (error) {
-        await abortStagedDirectorySkill(staged)
-        throw error
-      }
-    })
+      })
+    } finally {
+      inFlightBundles.delete(staged.bundleId)
+    }
   }
   const capabilitySave = async (body, options = {}) => {
     const input = body ?? {}
@@ -796,8 +813,8 @@ export function install(rt) {
     statusesCache = result
     return result
   }
-  const libraryView = () => Object.values(library()).map(item => ({
-    ...viewItem(item),
+  const libraryView = ({ remote = false } = {}) => Object.values(library()).map(item => ({
+    ...(remote ? remoteViewItem(item) : viewItem(item)),
     ...(item.env ? { env: { ...item.env } } : {}),
     ...(item.headers ? { headers: { ...item.headers } } : {}),
     ...(item.items ? { items: [...item.items] } : {}),
@@ -1024,7 +1041,7 @@ export function install(rt) {
     await loadInputs()
     if (stopped) return
     if (startupSweepPromise === null && rt.readOnly?.() === undefined) {
-      startupSweepPromise = sweepSkillBundles(rt, allReferencedBundleIds())
+      startupSweepPromise = sweepSkillBundles(rt, liveReferencedBundleIds)
         .catch((error) => {
           startupSweepPromise = null
           rt.warn('ds-bot: skill bundle sweep failed: %s', error)
@@ -1182,8 +1199,8 @@ export function install(rt) {
     }
   }
 
-  async function capabilityEndpoint(endpoint, body = {}) {
-    if (endpoint === 'capability-save') return capabilitySave(body, { ui: true })
+  async function capabilityEndpoint(endpoint, body = {}, options = {}) {
+    if (endpoint === 'capability-save') return capabilitySave(body, { ui: true, remote: options.remote === true })
     if (endpoint === 'capability-delete') return capabilityDelete(body.name, { ui: true })
     if (endpoint === 'capability-approve') return serializeMutation(async () => {
       await rt.load()
@@ -1437,6 +1454,7 @@ export function install(rt) {
       pendingDrops.clear()
       frozenCatalogs.clear()
       retiredBundles.clear()
+      inFlightBundles.clear()
       turnPinnedBundles.clear()
       deferredDirReconcile.clear()
       startupSweepPromise = null

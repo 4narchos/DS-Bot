@@ -554,6 +554,7 @@ export const ES = {
   'Skill source': 'Origen de la habilidad',
   'Skill text': 'Texto',
   'Skill folder': 'Carpeta de la habilidad',
+  'Managed on the computer that runs DS Bot.': 'Se gestiona en el ordenador que ejecuta DS Bot.',
   'Choose a skill folder': 'Elegir una carpeta de habilidad',
   'Re-import from folder': 'Reimportar desde carpeta',
   'Original folder': 'Carpeta original',

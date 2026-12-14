@@ -414,6 +414,7 @@ export const ZH = {
   'Skill source': '技能来源',
   'Skill text': '文本',
   'Skill folder': '技能文件夹',
+  'Managed on the computer that runs DS Bot.': '在运行 DS Bot 的电脑上管理。',
   'Choose a skill folder': '选择技能文件夹',
   'Re-import from folder': '从文件夹重新导入',
   'Original folder': '原始文件夹',
