@@ -64,15 +64,13 @@ const LOCAL_IMAGE_REQUEST_BUDGET = {
 }
 
 const PRIVATE_IPV4 = /^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/
+const LOOPBACK_HOSTS = new Set(['localhost', '::1'])
 const isLocalEndpoint = (baseURL) => {
   if (typeof baseURL !== 'string') return false
   let url
   try { url = new URL(baseURL) } catch { return false }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  return host === 'localhost'
-    || host.endsWith('.local')
-    || host === '::1'
-    || PRIVATE_IPV4.test(host)
+  return LOOPBACK_HOSTS.has(host) || PRIVATE_IPV4.test(host)
 }
 const CUSTOM_COMPAT = {
   'openai-completions': {
