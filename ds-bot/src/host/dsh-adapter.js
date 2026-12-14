@@ -1892,6 +1892,35 @@ export function install(rt) {
         : item
     )))
   }
+  const rebindPendingContinuation = (coordDb, workId, idempotencyKey, continuationToken, nextSessionId) => {
+    let rebound
+    updatePendingContinuations(coordDb, workId, items => items.map((item) => {
+      if (item.idempotencyKey === idempotencyKey && item.continuationToken === continuationToken) {
+        rebound = { ...item, sessionId: nextSessionId }
+        return rebound
+      }
+      return item
+    }))
+    return rebound
+  }
+  const resolveLiveContinuationSession = (work, item) => {
+    const logicalSid = work?.logicalAddress ? rt.resolveLogicalSession?.(work.logicalAddress) : undefined
+    if (typeof logicalSid === 'string' && logicalSid !== '') return logicalSid
+    if (work?.roomId !== undefined && work?.botId !== undefined) {
+      const room = rt.roomOf?.(work.roomId)
+      if (room !== undefined) {
+        const roomSid = room.sessions?.[work.botId]
+        return typeof roomSid === 'string' && roomSid !== '' ? roomSid : undefined
+      }
+    }
+    if (typeof work?.sessionId === 'string' && work.sessionId !== '' && work.sessionId !== item?.sessionId) {
+      return work.sessionId
+    }
+    if (typeof item?.sessionId === 'string' && item.sessionId !== '' && rt.pastOwners?.has?.(item.sessionId) === true) {
+      return undefined
+    }
+    return work?.sessionId || item?.sessionId
+  }
 
   const liveSessionForFlush = (sessionId) => {
     const sessionsSvc = serviceOf(ctx, 'sessions')
@@ -1963,6 +1992,15 @@ export function install(rt) {
   }
 
   const continuationPumps = new Map()
+  const pendingContinuationRebinds = new Map()
+  const beginContinuationRebind = (id) => {
+    pendingContinuationRebinds.set(id, (pendingContinuationRebinds.get(id) ?? 0) + 1)
+  }
+  const endContinuationRebind = (id) => {
+    const next = (pendingContinuationRebinds.get(id) ?? 0) - 1
+    if (next <= 0) pendingContinuationRebinds.delete(id)
+    else pendingContinuationRebinds.set(id, next)
+  }
   async function pumpDirectContinuation(workId, wantedKey) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     const dispatchLease = rt.teamWriteLease?.()
@@ -1971,8 +2009,8 @@ export function install(rt) {
     const existing = continuationPumps.get(pumpKey)
     if (existing !== undefined) return existing
     const run = (async () => {
-      const work = coordDb.getWork(workId)
-      const item = pendingContinuationsOf(work).find(candidate => wantedKey === undefined || candidate.idempotencyKey === wantedKey)
+      let work = coordDb.getWork(workId)
+      let item = pendingContinuationsOf(work).find(candidate => wantedKey === undefined || candidate.idempotencyKey === wantedKey)
       if (item === undefined) return { sent: false, held: false, missing: true }
       if (continuationTerminal(work) || item.source?.coordDiscardContinuation === true) {
         dropPendingContinuation(coordDb, workId, item.idempotencyKey)
@@ -1981,14 +2019,149 @@ export function install(rt) {
       if (work.status === 'paused' || work.status === 'needs_verification' || work.status === 'stopping') {
         return { sent: false, held: true, status: work.status }
       }
-      if (isSessionDispatchBlockedBySwitch(item.sessionId)) {
-        return { sent: false, held: true, status: 'part_switch_stalled' }
+      const matchesContinuationClaim = (claim, entry) => claim !== undefined
+        && claim.workId === workId
+        && claim.deliveryKey === entry.idempotencyKey
+        && claim.continuationToken === entry.continuationToken
+      const activeClaimForItem = (entry) => {
+        const sid = activeWorkClaims.get(workId)
+        return sid !== undefined ? activeClaims.get(sid) : activeClaims.get(entry.sessionId)
       }
-      const activeForItem = activeClaims.get(item.sessionId)
-      if (item.state === 'enqueued'
-        && activeForItem?.workId === workId
-        && activeForItem.deliveryKey === item.idempotencyKey
-        && activeForItem.continuationToken === item.continuationToken) {
+      if (item.state === 'enqueued' && matchesContinuationClaim(activeClaimForItem(item), item)) {
+        return { sent: true, held: false, alreadyEnqueued: true }
+      }
+      const isContinuationAlreadyAdmittedMeta = (workRow, entry) => {
+        if (entry.state === 'enqueued') return true
+        if (typeof entry.claimToken === 'string' && entry.claimToken !== '') return true
+        if (matchesContinuationClaim(activeClaimForItem(entry), entry)) return true
+        const binding = workRow?.meta?.activeDirectContinuation && typeof workRow.meta.activeDirectContinuation === 'object'
+          ? workRow.meta.activeDirectContinuation
+          : undefined
+        if (workRow?.status === 'running' && (
+          workRow.activeDeliveryKey === entry.idempotencyKey
+          || (binding?.idempotencyKey === entry.idempotencyKey
+            && binding?.continuationToken === entry.continuationToken
+            && binding?.claimToken === workRow.claimToken)
+        )) {
+          return true
+        }
+        return false
+      }
+      const matchesPendingMessage = (entry, msg) => msg?.source?.coordDirectContinuation === true
+        && msg?.source?.coordWorkId === workId
+        && msg?.source?.idempotencyKey === entry.idempotencyKey
+        && msg?.source?.coordContinuationToken === entry.continuationToken
+
+      let liveSessionId = resolveLiveContinuationSession(work, item)
+      let targetSessionId = item.sessionId
+      if (liveSessionId === undefined) {
+        return {
+          sent: false,
+          held: true,
+          status: isContinuationAlreadyAdmittedMeta(work, item) ? 'already_admitted' : 'session_unavailable',
+        }
+      } else if (liveSessionId !== item.sessionId) {
+        // Keep already-admitted continuations on the existing exact-delivery handoff path.
+        if (isContinuationAlreadyAdmittedMeta(work, item)) {
+          return { sent: false, held: true, status: 'already_admitted' }
+        }
+        const oldSessionId = item.sessionId
+        const oldLiveAgent = ctx.get?.('agents')?.get?.(oldSessionId)
+        const inOldLiveInbox = [...(oldLiveAgent?.inbox?.nextStep ?? []), ...(oldLiveAgent?.inbox?.nextTurn ?? [])]
+          .some(msg => matchesPendingMessage(item, msg))
+        if (inOldLiveInbox) {
+          return { sent: false, held: true, status: 'already_admitted' }
+        }
+        const binding = work.meta?.activeDirectContinuation && typeof work.meta.activeDirectContinuation === 'object'
+          ? work.meta.activeDirectContinuation
+          : undefined
+        const wasPreviouslyClaimedOnOld = binding?.idempotencyKey === item.idempotencyKey
+          && binding?.continuationToken === item.continuationToken
+        const hasStatusBackend = hasDeliveryStatusBackend(oldSessionId)
+        const hasColdInboxReader = typeof rt.readSessionInbox === 'function'
+        if (hasStatusBackend || hasColdInboxReader) {
+          let admittedOnOld = false
+          let unverified = false
+          beginContinuationRebind(workId)
+          beginWorkDispatch(workId)
+          try {
+            if (hasStatusBackend) {
+              try {
+                const status = await queryDeliveryStatusCancellable(
+                  oldSessionId,
+                  { idempotencyKey: item.idempotencyKey },
+                  activationTimeoutMs(),
+                )
+                if (status?.consumed === true || (status?.status !== undefined && status.status !== 'not_found')) {
+                  admittedOnOld = true
+                } else if (status?.truncated === true && wasPreviouslyClaimedOnOld) {
+                  unverified = true
+                }
+              } catch (error) {
+                if (wasPreviouslyClaimedOnOld) {
+                  unverified = true
+                  if (isActivationClassDispatchError(error)) schedulePendingContinuationRetry()
+                }
+              }
+            }
+            if (!admittedOnOld && !unverified && hasColdInboxReader) {
+              try {
+                const coldInbox = await rt.readSessionInbox(oldSessionId, { allowHydration: false })
+                if ([...(coldInbox?.nextStep ?? []), ...(coldInbox?.nextTurn ?? [])].some(msg => matchesPendingMessage(item, msg))) {
+                  admittedOnOld = true
+                }
+              } catch {
+                if (wasPreviouslyClaimedOnOld) unverified = true
+              }
+            }
+          } finally {
+            endWorkDispatch(workId)
+            endContinuationRebind(workId)
+          }
+          if (admittedOnOld) return { sent: false, held: true, status: 'already_admitted' }
+          if (unverified) return { sent: false, held: true, status: 'admission_unverified' }
+          if (!hasDispatchLease(coordDb, dispatchLease)) return { sent: false, held: false, stopped: true }
+          work = coordDb.getWork(workId)
+          item = pendingContinuationsOf(work).find(candidate =>
+            candidate.idempotencyKey === item.idempotencyKey
+            && candidate.continuationToken === item.continuationToken)
+          if (item === undefined) return { sent: false, held: false, missing: true }
+          if (continuationTerminal(work) || item.source?.coordDiscardContinuation === true) {
+            dropPendingContinuation(coordDb, workId, item.idempotencyKey)
+            return { sent: false, held: false, terminal: true, discarded: item.source?.coordDiscardContinuation === true }
+          }
+          if (work.status === 'paused' || work.status === 'needs_verification' || work.status === 'stopping') {
+            return { sent: false, held: true, status: work.status }
+          }
+          if (isContinuationAlreadyAdmittedMeta(work, item)) {
+            return { sent: false, held: true, status: 'already_admitted' }
+          }
+          liveSessionId = resolveLiveContinuationSession(work, item)
+          if (liveSessionId === undefined) return { sent: false, held: true, status: 'session_unavailable' }
+        } else if (wasPreviouslyClaimedOnOld) {
+          return { sent: false, held: true, status: 'admission_unverified' }
+        }
+        if (liveSessionId !== item.sessionId) {
+          if (!hasDispatchLease(coordDb, dispatchLease)) return { sent: false, held: false, stopped: true }
+          try {
+            const rebound = rebindPendingContinuation(coordDb, workId, item.idempotencyKey, item.continuationToken, liveSessionId)
+            if (rebound !== undefined) item = rebound
+            else item = { ...item, sessionId: liveSessionId }
+          } catch (rebindError) {
+            if (isWriteLeaseLossError(rebindError)) return { sent: false, held: false, stopped: true }
+            throw rebindError
+          }
+        }
+        targetSessionId = item.sessionId
+      }
+      if (isSessionDispatchBlockedBySwitch(targetSessionId)) {
+        return {
+          sent: false,
+          held: true,
+          status: isSessionSamePartStalled(targetSessionId) ? 'part_switch_stalled' : 'part_switching',
+        }
+      }
+      if (item.state === 'enqueued' && matchesContinuationClaim(activeClaimForItem(item), item)) {
         return { sent: true, held: false, alreadyEnqueued: true }
       }
       const source = {
@@ -1999,15 +2172,15 @@ export function install(rt) {
         idempotencyKey: item.idempotencyKey,
         coordContinuationToken: item.continuationToken,
       }
-      const claim = adoptDirectContinuation(item.sessionId, source)
+      const claim = adoptDirectContinuation(targetSessionId, source)
       if (claim === undefined) return { sent: false, held: true, status: coordDb.getWork(workId)?.status }
       let enqueued = false
       beginWorkDispatch(workId)
       try {
         await boundedDispatchStage(
-          Promise.resolve().then(() => rt.ensureCapabilities?.(item.sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+          Promise.resolve().then(() => rt.ensureCapabilities?.(targetSessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
           'capability check',
-          item.sessionId,
+          targetSessionId,
           capabilityCheckTimeoutMs(),
         )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
@@ -2015,9 +2188,9 @@ export function install(rt) {
           return { sent: false, held: false, stopped: true }
         }
         const agent = await boundedDispatchStage(
-          Promise.resolve().then(() => rt.resolveAgent(item.sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+          Promise.resolve().then(() => rt.resolveAgent(targetSessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
           'session activation',
-          item.sessionId,
+          targetSessionId,
           activationTimeoutMs(),
         )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
@@ -2026,9 +2199,9 @@ export function install(rt) {
         }
         const latest = coordDb.getWork(workId)
         if (!latest || latest.status !== 'running' || latest.claimToken !== claim.claimToken || latest.activeDeliveryKey !== claim.deliveryKey) {
-          if (activeClaims.get(item.sessionId)?.claimToken === claim.claimToken) {
-            activeClaims.delete(item.sessionId)
-            if (activeWorkClaims.get(workId) === item.sessionId) activeWorkClaims.delete(workId)
+          if (activeClaims.get(targetSessionId)?.claimToken === claim.claimToken) {
+            activeClaims.delete(targetSessionId)
+            if (activeWorkClaims.get(workId) === targetSessionId) activeWorkClaims.delete(workId)
           }
           return { sent: false, held: true, status: latest?.status }
         }
@@ -2044,11 +2217,11 @@ export function install(rt) {
         await boundedDispatchStage(
           Promise.resolve().then(() => ctx.sessions?.flush?.(agent.session)),
           'session flush',
-          item.sessionId,
+          targetSessionId,
           flushTimeoutMs(),
         )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
-          releaseClaimRecord(item.sessionId, claim)
+          releaseClaimRecord(targetSessionId, claim)
           return { sent: false, held: false, stopped: true }
         }
       } catch (error) {
@@ -2058,7 +2231,7 @@ export function install(rt) {
           if (isActivationClassDispatchError(error)) schedulePendingContinuationRetry()
         } else {
           if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
-            releaseClaimRecord(item.sessionId, claim)
+            releaseClaimRecord(targetSessionId, claim)
             return { sent: false, held: false, stopped: true }
           }
           try {
@@ -2072,7 +2245,7 @@ export function install(rt) {
         endWorkDispatch(workId)
       }
       if (!hasDispatchLease(coordDb, dispatchLease)) {
-        releaseClaimRecord(item.sessionId, claim)
+        releaseClaimRecord(targetSessionId, claim)
         return { sent: false, held: false, stopped: true }
       }
       try {
@@ -3743,6 +3916,7 @@ export function install(rt) {
                   excludeSessionIds: collectBusySessions(),
                   candidateFilter: (candidate) => {
                     if (rt.startupDispatchHoldReason?.(candidate) !== undefined) return false
+                    if (pendingContinuationRebinds.has(candidate?.workId)) return false
                     const resolvedSid = candidate?.logicalAddress ? rt.resolveLogicalSession?.(candidate.logicalAddress) : undefined
                     const targetSid = resolvedSid ?? candidate?.sessionId
                     if (isSessionDispatchBlockedBySwitch(targetSid)) return false

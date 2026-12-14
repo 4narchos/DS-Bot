@@ -4165,9 +4165,10 @@ export function install(rt) {
     const byTarget = new Map()
     let insertionIndex = 0
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
-      if (!retryStalled && isSwitchingStalled(owner)) continue
-      if (unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
+      const stalled = isSwitchingStalled(owner)
       if (isCleanupOnlySwitching(owner)) {
+        if (!retryStalled && stalled) continue
+        if (unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
         const cleanupTarget = threadTargetOf(sessionId, owner)
         if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
         if (unit?.kind === 'target' && (cleanupTarget === sessionId || cleanupTarget !== unit.target)) continue
@@ -4190,8 +4191,8 @@ export function install(rt) {
               clearPartSwitchBlock(owner)
               await rt.save()
             } else {
-              const { stalled } = recordSwitchingFailure(sessionId, owner, orphanError ?? new Error('orphan fresh part archive failed'), { surfaceOnStall: false })
-              if (!stalled) retryNeeded = true
+              const { stalled: orphanStalled } = recordSwitchingFailure(sessionId, owner, orphanError ?? new Error('orphan fresh part archive failed'), { surfaceOnStall: false })
+              if (!orphanStalled) retryNeeded = true
               await rt.save().catch(() => {})
             }
           } else {
@@ -4207,8 +4208,8 @@ export function install(rt) {
             await rt.save()
           }
         } catch (error) {
-          const { stalled } = recordSwitchingFailure(sessionId, owner, error, { surfaceOnStall: false })
-          if (!stalled) retryNeeded = true
+          const { stalled: cleanupStalled } = recordSwitchingFailure(sessionId, owner, error, { surfaceOnStall: false })
+          if (!cleanupStalled) retryNeeded = true
           await rt.save().catch(() => {})
           rt.warn('ds-bot: retired group part %s was not archived yet: %s', sessionId, error)
         } finally {
@@ -4218,18 +4219,28 @@ export function install(rt) {
       }
       const target = threadTargetOf(sessionId, owner)
       if (typeof target !== 'string' || target === '') continue
-      if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
-      if (unit?.kind === 'target' && (target === sessionId || target !== unit.target)) continue
       if (target === sessionId) {
+        if (!retryStalled && stalled) continue
+        if (unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
+        if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
+        if (unit?.kind === 'target') continue
         samePart.push({ sessionId, owner })
-      } else {
-        let group = byTarget.get(target)
-        if (group === undefined) {
-          group = []
-          byTarget.set(target, group)
-        }
-        group.push({ sessionId, owner, order: partOrderIndex(sessionId, owner, target, insertionIndex) })
+        insertionIndex += 1
+        continue
       }
+      if (unit?.kind === 'same') continue
+      if (unit?.kind === 'target' && target !== unit.target) continue
+      // Non-stalled sources follow `unit.key`; stalled non-cleanup sources targeting the
+      // same destination stay in `byTarget` as ordering/supersession barriers so an older
+      // retained prompt can never jump ahead of a stalled newer replacement.
+      if (!stalled && unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
+      if (stalled && unit?.kind !== 'target' && unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
+      let group = byTarget.get(target)
+      if (group === undefined) {
+        group = []
+        byTarget.set(target, group)
+      }
+      group.push({ sessionId, owner, stalled, order: partOrderIndex(sessionId, owner, target, insertionIndex) })
       insertionIndex += 1
     }
 
@@ -4314,9 +4325,20 @@ export function install(rt) {
     }
 
     for (const [target, group] of byTarget) {
+      if (!retryStalled && isSamePartStalledSwitch(target)) continue
       group.sort((a, b) => a.order - b.order)
       let blockedIdx = -1
-      for (let i = 0; i < group.length; i += 1) {
+      let stalledBarrierIdx = -1
+      if (!retryStalled) {
+        for (let i = group.length - 1; i >= 0; i -= 1) {
+          if (group[i].stalled === true) {
+            stalledBarrierIdx = i
+            blockedIdx = i
+            break
+          }
+        }
+      }
+      for (let i = stalledBarrierIdx + 1; i < group.length; i += 1) {
         const entry = group[i]
         if (switches.has(entry.sessionId) || activeHeldSources.has(entry.sessionId)) {
           entry.active = true
@@ -4431,8 +4453,10 @@ export function install(rt) {
       }
       // If a newer source part targeting the same successor is actively switching or
       // failed to resolve, keep earlier parts untouched so stale originals are never
-      // forwarded ahead of a newer merged replacement.
-      if (blockedIdx !== -1 && group.slice(0, blockedIdx).some(entry => !entry.active && entry.error === undefined && !isSwitchingStalled(entry.owner))) {
+      // forwarded ahead of a newer merged replacement. When the newest blocker is
+      // stalled, keep earlier parts blocked silently without spinning retries.
+      const blockerStalled = blockedIdx !== -1 && isSwitchingStalled(group[blockedIdx].owner)
+      if (blockedIdx !== -1 && !blockerStalled && group.slice(stalledBarrierIdx + 1, blockedIdx).some(entry => !entry.active && entry.error === undefined && !isSwitchingStalled(entry.owner))) {
         retryNeeded = true
       }
       let ready = group.slice(blockedIdx + 1)
@@ -7971,7 +7995,9 @@ export function install(rt) {
         (repeatedFailure && !overflow && !toolHistoryBroken)
         || (manualAllowed && !overflow && !toolHistoryBroken)
       ))
+    const samePartStalled = isSamePartStalledSwitch(targetId)
     const hasQueuedGroupInput = place.roomId !== undefined
+      && !samePartStalled
       && ((agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0)
     if (manualClean && (
       activeWorkSignals(agent).hasLiveActivity
@@ -8395,12 +8421,14 @@ export function install(rt) {
           skipped.push({ botId, name: bot.name, reason: 'switching' })
           continue
         }
-        const hasQueuedInput = (agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0
+        const samePartStalled = isSamePartStalledSwitch(targetSid)
+        const hasQueuedInput = !samePartStalled
+          && ((agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0)
         if (!isAgentIdle(agent) || rt.isRoomMemberActive?.(room.id, botId) === true || activeWorkSignals(agent).hasLiveActivity || hasQueuedInput) {
           skipped.push({ botId, name: bot.name, reason: 'busy' })
           continue
         }
-        const moved = await startSwitch(agent, { hard: true, idle: true, manualClean: true, bare: true, resume: false })
+        const moved = await startSwitch(agent, { hard: true, idle: true, manualClean: true, allowStalled: true, bare: true, resume: false })
         if (moved !== true) {
           const reason = switches.has(targetSid)
             ? 'switching'

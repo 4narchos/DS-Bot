@@ -3533,7 +3533,7 @@ test('R4 P1-2 (#3770): readOnly and lost-lock guards block resumeBot, ensureGrou
     writeFileSync(join(home, 'state.lock'), JSON.stringify({
       pid: process.ppid,
       host: hostname(),
-      token: 'primary-host-lock-token',
+      token: 'test-lock-1',
     }))
     const readonlyHost = await startHost({ home })
     t.after(async () => { await readonlyHost.stop() })
@@ -3595,7 +3595,7 @@ test('R4 P1-2 (#3770): readOnly and lost-lock guards block resumeBot, ensureGrou
       writeFileSync(join(host.home, 'state.lock'), JSON.stringify({
         pid: process.ppid,
         host: hostname(),
-        token: 'foreign-lock-token',
+        token: 'test-lock-2',
       }))
       return res
     }
@@ -4227,4 +4227,415 @@ test('R4 P2-7 (#3770): after missing-session /new-part during non-stalled state.
     'automatic heldBack delivery from g-b1-1 to newly created s3',
   )
   assert.equal(host.archived.some(([sid]) => sid === 'g-b1-1'), true, 'g-b1-1 must be archived after automatic delivery to s3')
+})
+
+test('Devin P1-1 (#3770): deferred card continuation rebinds to live successor B after A -> B rollover without duplicating already-admitted A replies', async (t) => {
+  // Subcase A: user submits work card reply while part A is rolling to B -> pumpDirectContinuation
+  // defers -> rollover commits A -> B -> scheduler/scan wakes -> reply delivers to B (NOT retired A)
+  // with original continuationToken and idempotencyKey preserved.
+  {
+    const seed = makeGroupTeam()
+    const host = await startHost({
+      seed,
+      services: {
+        tokenMeter: { measure: () => ({ totalTokens: 100_000 }) },
+      },
+    })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-devin-p1-card-rebind',
+      workRef: 'W601',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'waiting',
+    })
+    const waitTarget = 'question:q-devin-p1-1'
+    db.addWait({
+      workId: work.workId,
+      kind: 'user_question',
+      targetId: waitTarget,
+      required: true,
+    })
+
+    // Pause createSession mid-rollover so g-b1-1 stays actively switching while the card reply arrives.
+    let createEntered
+    let releaseCreate
+    const createStarted = new Promise((resolve) => { createEntered = resolve })
+    const createGate = new Promise((resolve) => { releaseCreate = resolve })
+    const origCreate = host.ctx.sessionController.create
+    host.ctx.sessionController.create = async (opts) => {
+      createEntered()
+      await createGate
+      return origCreate(opts)
+    }
+
+    const triggerMsg = createUserMessage({
+      content: [{ type: 'text', text: 'Trigger overflow rollover on part A' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-devin-p1-1-roll', userOriginated: true },
+    })
+    const preStepListener = host.ctx.listeners.get('agent/pre-step').at(-1)
+    const rolloverPromise = preStepListener(
+      { agent: host.agentOf('g-b1-1'), messages: [triggerMsg], step: 1, signal: AbortSignal.timeout(5_000) },
+      async () => ({ kind: 'enter', messages: [triggerMsg] }),
+    )
+    await createStarted
+    assert.equal(rt.isSwitchingPart('g-b1-1'), true, 'g-b1-1 must be actively rolling over')
+
+    const deliveryKey = 'coord-direct:w-devin-p1-card-rebind:q1'
+    const deferred = await rt.sendDirectContinuation({
+      sessionId: 'g-b1-1',
+      workId: work.workId,
+      coordWaitTarget: waitTarget,
+      idempotencyKey: deliveryKey,
+      content: [{ type: 'text', text: 'Proceed with Plan B' }],
+      source: { kind: REPLY_KIND, questionId: 'q-devin-p1-1' },
+    })
+    assert.equal(deferred.sent, false)
+    assert.equal(deferred.held, true)
+    assert.equal(
+      host.agentOf('g-b1-1').calls.some(([, m]) => m?.source?.idempotencyKey === deliveryKey),
+      false,
+      'deferred continuation must not enter A inbox during rollover',
+    )
+
+    const pendingBefore = db.getWork(work.workId).meta?.pendingDirectContinuations ?? []
+    assert.equal(pendingBefore.length, 1)
+    const originalToken = pendingBefore[0].continuationToken
+    assert.equal(typeof originalToken, 'string')
+    assert.ok(originalToken.length > 0)
+    assert.equal(pendingBefore[0].sessionId, 'g-b1-1')
+    assert.equal(pendingBefore[0].state, 'pending')
+
+    // Mirror answerQuestion resolving the user_question wait right after sendDirectContinuation.
+    db.resolveWait({
+      workId: work.workId,
+      kind: 'user_question',
+      targetId: waitTarget,
+      status: 'resolved',
+      resolution: { answer: 'Plan B' },
+    })
+
+    // Release rollover commit A -> B.
+    releaseCreate()
+    await rolloverPromise
+    await waitFor(
+      () => rt.roomOf('r1').sessions.b1 !== 'g-b1-1' && host.archived.some(([sid]) => sid === 'g-b1-1'),
+      3000,
+      'rollover A -> B commit and archive of A',
+    )
+    const nextSid = rt.roomOf('r1').sessions.b1
+    assert.ok(typeof nextSid === 'string' && nextSid !== 'g-b1-1', `expected live successor B, got ${nextSid}`)
+
+    // Scheduler/scan triggered by part_switched / group_new_part must rebind and deliver to B.
+    await waitFor(
+      () => host.agentOf(nextSid).calls.some(([, m]) => m?.source?.idempotencyKey === deliveryKey),
+      3000,
+      'deferred card continuation delivery to live successor B',
+    )
+
+    const callsOnOldA = host.agentOf('g-b1-1').calls.filter(([, m]) => m?.source?.idempotencyKey === deliveryKey)
+    assert.equal(callsOnOldA.length, 0, 'retired part A must NEVER receive the deferred card reply')
+
+    const callsOnNewB = host.agentOf(nextSid).calls.filter(([, m]) => m?.source?.idempotencyKey === deliveryKey)
+    assert.equal(callsOnNewB.length, 1, 'live successor B must receive the deferred card reply exactly once')
+    const deliveredMsg = callsOnNewB[0][1]
+    assert.equal(deliveredMsg.source.idempotencyKey, deliveryKey, 'original idempotencyKey must be preserved')
+    assert.equal(deliveredMsg.source.coordContinuationToken, originalToken, 'original continuationToken must be preserved')
+    assert.equal(deliveredMsg.content[0].text, 'Proceed with Plan B')
+
+    const workAfter = db.getWork(work.workId)
+    assert.equal(workAfter.sessionId, nextSid, 'work.sessionId must bind to live successor B')
+    assert.equal(workAfter.status, 'running')
+    assert.equal(workAfter.activeDeliveryKey, deliveryKey)
+    const pendingAfter = workAfter.meta?.pendingDirectContinuations ?? []
+    assert.equal(pendingAfter.length, 1)
+    assert.equal(pendingAfter[0].sessionId, nextSid, 'durable pending continuation must rebind to B')
+    assert.equal(pendingAfter[0].continuationToken, originalToken, 'durable pending continuation must preserve original token')
+    assert.equal(pendingAfter[0].state, 'enqueued')
+  }
+
+  // Subcase B: continuation already admitted to A (present in A's persisted events) must NOT be
+  // rebound or re-sent onto successor B.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const { work } = db.createWork({
+      workId: 'w-devin-p1-card-already-admitted',
+      workRef: 'W602',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'idle',
+    })
+    const admittedKey = 'coord-direct:w-devin-p1-card-already-admitted:q2'
+    const admittedTok = 'test-tok-admitted-2'
+    db.updateWorkMeta(work.workId, meta => ({
+      ...meta,
+      pendingDirectContinuations: [{
+        workId: work.workId,
+        sessionId: 'g-b1-1',
+        idempotencyKey: admittedKey,
+        continuationToken: admittedTok,
+        state: 'pending',
+        content: [{ type: 'text', text: 'Already admitted reply on A' }],
+        source: { kind: REPLY_KIND, idempotencyKey: admittedKey, coordContinuationToken: admittedTok },
+      }],
+    }))
+    host.agentOf('g-b1-1').events.push(
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          content: [{ type: 'text', text: 'Already admitted reply on A' }],
+          source: {
+            kind: REPLY_KIND,
+            coordDirectContinuation: true,
+            coordWorkId: work.workId,
+            idempotencyKey: admittedKey,
+            coordContinuationToken: admittedTok,
+          },
+        },
+      },
+      { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    )
+
+    await rt.scanPendingDirectContinuations()
+    await settle(40)
+    assert.equal(
+      host.agentOf('g-b1-2').calls.some(([, m]) => m?.source?.idempotencyKey === admittedKey),
+      false,
+      'already-admitted continuation on A must NOT be rebound/sent to B',
+    )
+    const pending = db.getWork(work.workId).meta?.pendingDirectContinuations ?? []
+    assert.equal(pending[0]?.sessionId, 'g-b1-1', 'already-admitted continuation must stay on A exact-delivery handoff path')
+  }
+})
+
+test('Devin P1-2 (#3770): recoverGroupNewPart (/new-part) succeeds on stalled idle group part with parked inbox input while preserving busy checks', async (t) => {
+  // Subcase A: real pre-commit rollover stall parks input into idle g-b1-1 inbox -> /new-part
+  // must NOT skip as busy and must cleanly rotate & forward parked input to the fresh part.
+  {
+    const seed = makeGroupTeam()
+    // Seed 4 prior failed attempts so the next pre-commit createSession failure exhausts the
+    // retry budget and executes the stall/park path at parts.js:4898-4925.
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        attempts: 4,
+        since: Date.now() - 10_000,
+        lastError: 'transient createSession failure',
+      },
+    }
+    const fail = { create: new Error('persistent createSession failure') }
+    const host = await startHost({
+      seed,
+      fail,
+      services: {
+        tokenMeter: { measure: () => ({ totalTokens: 100_000 }) },
+      },
+    })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    const parkedMsg = createUserMessage({
+      content: [{ type: 'text', text: 'Parked prompt waiting for group /new-part recovery' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-devin-p1-2-parked', userOriginated: true },
+    })
+
+    // Trigger pre-step overflow rollover on g-b1-1 -> fails createSession on attempt 5 -> stalls
+    // and parks `parkedMsg` back into idle g-b1-1's inbox.
+    const preStepListener = host.ctx.listeners.get('agent/pre-step').at(-1)
+    await preStepListener(
+      { agent: host.agentOf('g-b1-1'), messages: [parkedMsg], step: 1, signal: AbortSignal.timeout(5_000) },
+      async () => ({ kind: 'enter', messages: [parkedMsg] }),
+    )
+    await waitFor(
+      () => rt.isSamePartStalledSwitch('g-b1-1') === true && host.agentOf('g-b1-1').inbox.nextTurn.length > 0,
+      3000,
+      'g-b1-1 rollover stall with parked input in inbox',
+    )
+    assert.equal(host.agentOf('g-b1-1').status, 'idle')
+    assert.equal(rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED')
+
+    // Underlying failure clears; user runs /new-part in the group.
+    fail.create = false
+    const res = await host.call('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.deepEqual(res.value.skipped, [], `stalled idle member with parked input must NOT be skipped as busy: ${JSON.stringify(res.value)}`)
+    assert.equal(res.value.switched.length, 1)
+    assert.equal(res.value.switched[0].botId, 'b1')
+    assert.equal(res.value.switched[0].previousSessionId, 'g-b1-1')
+    const freshSid = res.value.switched[0].sessionId
+    assert.ok(typeof freshSid === 'string' && freshSid !== 'g-b1-1')
+    assert.equal(rt.roomOf('r1').sessions.b1, freshSid)
+    assert.equal(
+      host.agentOf(freshSid).calls.some(([, m]) => String(m?.content?.[0]?.text ?? '').includes('Parked prompt waiting for group /new-part recovery')),
+      true,
+      'parked message from stalled g-b1-1 must be forwarded to the fresh part',
+    )
+    assert.equal(host.agentOf('g-b1-1').inbox.nextTurn.length, 0, 'old g-b1-1 inbox must be drained after moving to fresh part')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-1'), true, 'stalled g-b1-1 must be archived after /new-part recovery')
+    assert.equal(host.readDiskState().switching['g-b1-1'], undefined)
+    assert.equal(rt.botOf('b1').blocked, undefined, 'PART_SWITCH_FAILED block must clear after /new-part recovery')
+  }
+
+  // Subcase B: busy guard must STILL skip an actually running stalled member AND a non-stalled
+  // idle member with queued inbox input.
+  {
+    const seed = makeGroupTeam()
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+        attempts: 5,
+        since: Date.now() - 60_000,
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    host.agentOf('g-b1-1').status = 'running'
+    host.agentOf('g-b1-1').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Parked while running' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-running', userOriginated: true },
+    }))
+    host.agentOf('g-b2-1').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Normal queued input on non-stalled member' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-non-stalled', userOriginated: true },
+    }))
+
+    const res = await host.call('group-new-part', { roomId: 'r1' })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.deepEqual(
+      res.value.skipped.map(entry => [entry.botId, entry.reason]),
+      [['b1', 'busy'], ['b2', 'busy']],
+      'running stalled member and non-stalled queued member must remain busy',
+    )
+    assert.deepEqual(res.value.switched, [])
+  }
+})
+
+test('Devin P1-3 (#3770): background heldBack() never replays an older non-stalled prompt ahead of a stalled newer replacement', async (t) => {
+  // Subcase A: s0 -> s2 (older, non-stalled) and s1 -> s2 (newer, stalled).
+  // Background heldBack() must keep s0 blocked behind stalled s1, and manual retryStalledPartSwitches
+  // must then forward only s1's newer replacement while superseding s0's older prompt.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = {
+      b1: [
+        { sessionId: 'g-b1-0', endedAt: Date.now() - 20_000 },
+        { sessionId: 'g-b1-1', endedAt: Date.now() - 10_000 },
+      ],
+    }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    seed.switching = {
+      'g-b1-0': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 20_000,
+        attempts: 1,
+      },
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 10_000,
+        attempts: 5,
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+        lastError: 'transient source read failure',
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    host.agentOf('g-b1-0').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'OLD superseded prompt from s0' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-devin-p1-3-shared', userOriginated: true },
+    }))
+    host.agentOf('g-b1-1').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'NEW replacement prompt from stalled s1' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-devin-p1-3-shared', userOriginated: true },
+    }))
+
+    // Background heldBack() (retryStalled=false) MUST NOT replay s0 over stalled s1.
+    await rt.heldBack()
+    assert.equal(host.agentOf('g-b1-2').calls.length, 0, 'background heldBack() must NOT replay s0 superseded prompt over stalled s1')
+    assert.ok(rt.state.switching['g-b1-0'] !== undefined, 'older s0 must stay pending behind stalled s1')
+    assert.equal(rt.state.switching['g-b1-1']?.stalled, true, 'stalled s1 must remain untouched during background heldBack()')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-0'), false, 'older s0 must not be archived before supersession resolves')
+
+    // Manual recovery retries both s0 and s1 together so s1 supersedes s0 cleanly.
+    const retryRes = await rt.retryStalledPartSwitches({ botId: 'b1', roomId: 'r1' })
+    assert.equal(retryRes.recovered, true, JSON.stringify(retryRes))
+    const deliveredTexts = host.agentOf('g-b1-2').calls.map(([, m]) => String(m?.content?.[0]?.text ?? ''))
+    assert.deepEqual(deliveredTexts, ['NEW replacement prompt from stalled s1'])
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-0'), true)
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-1'), true)
+    assert.equal(host.readDiskState().switching['g-b1-0'], undefined)
+    assert.equal(host.readDiskState().switching['g-b1-1'], undefined)
+  }
+
+  // Subcase B: older s0 -> s1 (non-stalled) while target s1 itself is a same-part stalled switch.
+  // Background heldBack() must NOT forward s0 onto stalled s1 or wake s1's broken rollover loop.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = {
+      b1: [{ sessionId: 'g-b1-0', endedAt: Date.now() - 10_000 }],
+    }
+    seed.rooms.r1.sessions.b1 = 'g-b1-1'
+    seed.switching = {
+      'g-b1-0': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 10_000,
+        attempts: 1,
+      },
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 5_000,
+        attempts: 5,
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+        lastError: 'same-part rollover stalled',
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    host.agentOf('g-b1-0').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'OLD prompt from s0 targeting same-part stalled s1' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-devin-p1-3-same', userOriginated: true },
+    }))
+    host.agentOf('g-b1-1').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'NEW parked prompt on same-part stalled s1' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-devin-p1-3-same', userOriginated: true },
+    }))
+
+    await rt.heldBack()
+    assert.equal(host.agentOf('g-b1-1').calls.length, 0, 'background heldBack() must NOT forward s0 onto same-part stalled s1')
+    assert.ok(rt.state.switching['g-b1-0'] !== undefined)
+    assert.equal(rt.state.switching['g-b1-1']?.stalled, true)
+  }
 })
