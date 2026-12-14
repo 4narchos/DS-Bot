@@ -2978,14 +2978,14 @@ function recordLocalVar(map, name, values, { append = false, conditional = false
 // returns null and keeps the existing analysis of the raw text.
 const PS_PLAIN_MAX_LENGTH = 16384
 const PS_PLAIN_STATEMENTS = new Set(['throw', 'return', 'exit'])
-const PS_PLAIN_COMMANDS = new Set(['echo', 'cat', 'type', 'gc', 'ls', 'dir', 'gci', 'git', 'node', 'python', 'python3'])
-const PS_PLAIN_DENIED_COMMANDS = new Set([
-  'set-location', 'push-location', 'pop-location', 'foreach-object', 'where-object', 'tee-object',
-  'set-variable', 'new-variable', 'remove-variable', 'clear-variable', 'get-variable',
-  'set-item', 'new-item', 'new-psdrive', 'remove-psdrive', 'set-alias', 'new-alias', 'import-alias',
-  'import-module', 'start-job', 'start-threadjob', 'start-process', 'import-localizeddata',
+// Read and output commands only: anything that writes (`Set-Content variable:a`), loads code or
+// changes location falls back to the raw-text analysis.
+const PS_PLAIN_COMMANDS = new Set([
+  'cat', 'convertfrom-json', 'convertto-json', 'dir', 'echo', 'gc', 'gci', 'get-childitem', 'get-content',
+  'get-date', 'get-filehash', 'get-item', 'get-location', 'join-path', 'ls', 'out-null', 'out-string',
+  'resolve-path', 'select-string', 'split-path', 'start-sleep', 'test-path', 'type', 'write-error',
+  'write-host', 'write-output', 'write-verbose', 'write-warning',
 ])
-const PS_PLAIN_DENIED_VERBS = new Set(['invoke', 'enter', 'register'])
 const PS_PLAIN_VARIABLE_PARAMS = [
   'outvariable', 'errorvariable', 'warningvariable', 'informationvariable', 'pipelinevariable',
   'sessionvariable', 'bindingvariable', 'variable',
@@ -3014,14 +3014,16 @@ export function plainPowerShellAsPosix(text) {
   const nameAt = (j) => /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(j, j + 128))?.[0]
   const varAt = (j) => {
     const name = nameAt(j + 1)
-    if (name === undefined || text[j + 1 + name.length] === ':') reject()
+    // pwsh names may run past the slice and may contain `?` or a drive `:`.
+    if (name === undefined || name.length >= 128 || /[\w:?]/.test(text[j + 1 + name.length] ?? '')) reject()
     return name
   }
   try {
     let spaced = true
     for (let i = 0; i < text.length;) {
       const ch = text[i]
-      if (ch === ' ' || ch === '\t') {
+      // An unquoted `,` builds an array, so each element is its own path argument.
+      if (ch === ' ' || ch === '\t' || ch === ',') {
         spaced = true
         i += 1
       } else if (ch === '\n' || ch === '\r' || ch === ';') {
@@ -3069,7 +3071,7 @@ export function plainPowerShellAsPosix(text) {
         spaced = false
         i += 1 + name.length
       } else {
-        const m = /^[A-Za-z0-9_\-./\\:,*?~+=]+/.exec(text.slice(i, i + 4096))
+        const m = /^[A-Za-z0-9_\-./\\:*?~+=]+/.exec(text.slice(i, i + 4096))
         if (m === null) reject()
         atoms.push({ t: 'bare', v: m[0], spaced })
         spaced = false
@@ -3112,8 +3114,9 @@ export function plainPowerShellAsPosix(text) {
       words.map(w => w.map(a => emitAtom(a, inCondition)).join('')).join(' ')
     const checkParams = (words) => {
       for (const w of words) {
-        const m = /^-([A-Za-z]+)/.exec(w[0].t === 'bare' ? w[0].v : '')
+        const m = /^-([A-Za-z]+)(:?)/.exec(w[0].t === 'bare' ? w[0].v : '')
         if (m === null) continue
+        if (m[2] === ':') reject()
         const param = m[1].toLowerCase()
         if (param.includes('var') || ['ov', 'ev', 'wv', 'iv', 'pv'].includes(param)
           || PS_PLAIN_VARIABLE_PARAMS.some(p => p.startsWith(param))) reject()
@@ -3129,6 +3132,14 @@ export function plainPowerShellAsPosix(text) {
     const ifStatement = () => {
       let out = ''
       let keyword = 'if'
+      const before = { assigned: new Set(assigned), strings: new Set(stringVars) }
+      const restore = (state) => {
+        assigned.clear()
+        stringVars.clear()
+        for (const v of state.assigned) assigned.add(v)
+        for (const v of state.strings) stringVars.add(v)
+      }
+      const paths = []
       for (;;) {
         k += 1
         if (keyword === 'else') {
@@ -3142,6 +3153,8 @@ export function plainPowerShellAsPosix(text) {
         expect('{')
         const body = statements(true)
         expect('}')
+        paths.push({ assigned: new Set(assigned), strings: new Set(stringVars) })
+        restore(before)
         out += `${body.length > 0 ? body.join('; ') : ':'}; `
         let j = k
         while (atoms[j]?.t === 'sep' && atoms[j].nl) j += 1
@@ -3150,6 +3163,10 @@ export function plainPowerShellAsPosix(text) {
         k = j
         keyword = next
       }
+      // After the block a variable is assigned (or a string) only if it is on every path.
+      if (keyword !== 'else') paths.push(before)
+      const onEvery = key => [...paths[0][key]].filter(v => paths.every(path => path[key].has(v)))
+      restore({ assigned: onEvery('assigned'), strings: onEvery('strings') })
       return `${out}fi`
     }
     const assignment = () => {
@@ -3184,10 +3201,7 @@ export function plainPowerShellAsPosix(text) {
       const head = words[0].length === 1 ? words[0][0] : undefined
       if (head?.t === 'bare') {
         const lower = head.v.toLowerCase()
-        const verbNoun = /^([a-z]+)-[a-z0-9]+$/.exec(lower)
-        const allowed = PS_PLAIN_STATEMENTS.has(lower) || PS_PLAIN_COMMANDS.has(lower)
-          || (verbNoun !== null && !PS_PLAIN_DENIED_VERBS.has(verbNoun[1]) && !PS_PLAIN_DENIED_COMMANDS.has(lower))
-        if (!allowed) reject()
+        if (!PS_PLAIN_STATEMENTS.has(lower) && !PS_PLAIN_COMMANDS.has(lower)) reject()
       } else if (head?.t === 'sq' || head?.t === 'dq') {
         if (words.some(w => w.some(a => a.t === 'bare' && /[=+]|--/.test(a.v)))) reject()
       } else {
@@ -6028,14 +6042,16 @@ export function install(rt) {
         ...await cache.getExpandedShellTexts(text, effectiveBase, flatOptions),
         ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
       ]
-      const bot = await ownerInText(text, self, memo, {
+      const ownerOptions = {
         base: effectiveBase,
         bases: initialBases,
         localVars: initialLocalVars,
         vars,
         isCode: name === 'run_code',
         flats,
-      })
+      }
+      const bot = await ownerInText(text, self, memo, ownerOptions)
+        || (plainText === null ? undefined : await ownerInText(plainText, self, memo, ownerOptions))
       if (bot) refuse(bot)
       if (name === 'run_code') {
         for (const candidate of cache.getCodeCandidates(text, true)) {
