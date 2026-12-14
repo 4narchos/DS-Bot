@@ -1067,4 +1067,248 @@ describe('update channels and anti-rollback', () => {
       'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
     ])
   })
+
+  test('setChannel waits for an in-flight electron-updater check instead of reusing its stale promise', async (t) => {
+    class ReuseFakeUpdater extends FakeUpdater {
+      channel = 'latest'
+      checkForUpdatesPromise = null
+      actualChannels = []
+      firstGate = null
+      checkForUpdates() {
+        this.checks += 1
+        if (this.checkForUpdatesPromise !== null) return this.checkForUpdatesPromise
+        const startedChannel = this.channel
+        this.actualChannels.push(startedChannel)
+        this.emit('checking-for-update')
+        const doCheck = async () => {
+          if (startedChannel === 'latest') {
+            await new Promise((resolve) => { this.firstGate = resolve })
+            const info = { version: '0.4.12' }
+            this.emit('update-not-available', info)
+            return { isUpdateAvailable: false, updateInfo: info }
+          }
+          const info = { version: '0.4.14-alpha.1' }
+          this.emit('update-available', info)
+          return {
+            isUpdateAvailable: true,
+            updateInfo: info,
+            downloadPromise: Promise.resolve(['installer.exe']),
+          }
+        }
+        const promise = doCheck().then(
+          (result) => {
+            this.checkForUpdatesPromise = null
+            return result
+          },
+          (error) => {
+            this.checkForUpdatesPromise = null
+            throw error
+          },
+        )
+        this.checkForUpdatesPromise = promise
+        return promise
+      }
+    }
+
+    const updater = new ReuseFakeUpdater()
+    updater.currentVersion = '0.4.12'
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'stable',
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+
+    const seen = []
+    updates.subscribe((state) => { seen.push({ phase: state.phase, channel: state.channel, version: state.version }) })
+    assert.deepEqual(updater.actualChannels, ['latest'])
+    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true, channel: 'stable' })
+
+    // Switch to alpha while the stable check is still pending.
+    updates.setChannel('alpha')
+    assert.equal(updates.state().channel, 'alpha')
+    assert.equal(updates.state().phase, 'checking')
+
+    // Now the stale stable check settles with update-not-available.
+    updater.firstGate()
+    const latest = await updates.latest()
+    assert.deepEqual(updater.actualChannels, ['latest', 'alpha'], 'must run a fresh check on alpha instead of reusing stable promise')
+    assert.equal(latest?.version, '0.4.14-alpha.1')
+    assert.equal(await latest.downloaded, true)
+    assert.equal(updates.state().channel, 'alpha')
+    assert.equal(updates.state().phase, 'downloading')
+    assert.equal(updates.state().version, '0.4.14-alpha.1')
+    assert.equal(seen.some((entry) => entry.channel === 'alpha' && entry.phase === 'current'), false, 'stale stable update-not-available must not flash current on alpha')
+
+    // Stopping while a channel switch is waiting for an in-flight check must not start another check.
+    const stopUpdater = new ReuseFakeUpdater()
+    stopUpdater.currentVersion = '0.4.12'
+    const stoppedUpdates = watchUpdates({
+      updater: stopUpdater,
+      current: '0.4.12',
+      channel: 'stable',
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    stoppedUpdates.setChannel('alpha')
+    stoppedUpdates.stop()
+    stopUpdater.firstGate()
+    await stoppedUpdates.latest()
+    await sleep(10)
+    assert.deepEqual(stopUpdater.actualChannels, ['latest'], 'stopped watcher must not launch queued check after in-flight settles')
+  })
+
+  test('setChannel preserves an eligible downloaded update across failure, no-update, and older candidates, and upgrades only on strictly newer releases', async (t) => {
+    const setupDownloaded = () => {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      updater.isUpdateAvailable = async (info) => info.version !== updater.currentVersion
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      t.after(updates.stop)
+      updater.emit('update-available', { version: '0.4.13', releaseNotes: '- Stable bugfix' })
+      updater.emit('update-downloaded', { version: '0.4.13', releaseNotes: '- Stable bugfix' })
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: true,
+        notes: '• Stable bugfix',
+        autoUpdate: true,
+        channel: 'stable',
+      })
+      return { updater, updates }
+    }
+
+    // 1. Alpha check fails: ready 0.4.13 must stay downloaded with its notes intact.
+    {
+      const { updater, updates } = setupDownloaded()
+      await updates.latest()
+      const phases = []
+      updates.subscribe((state) => { phases.push(state.phase) })
+      updater.failCheck = true
+      updates.setChannel('alpha')
+      await updates.latest()
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: true,
+        notes: '• Stable bugfix',
+        autoUpdate: true,
+        channel: 'alpha',
+      })
+      assert.equal(phases.includes('checking'), false, 'must not overwrite downloaded with checking')
+      assert.equal(phases.includes('failed'), false, 'must not overwrite downloaded with failed')
+    }
+
+    // 2. Alpha check finds no update: ready 0.4.13 must stay downloaded.
+    {
+      const { updater, updates } = setupDownloaded()
+      await updates.latest()
+      updater.found = () => ({ isUpdateAvailable: false, updateInfo: { version: '0.4.12' } })
+      updates.setChannel('alpha')
+      await updates.latest()
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: true,
+        notes: '• Stable bugfix',
+        autoUpdate: true,
+        channel: 'alpha',
+      })
+    }
+
+    // 3. Alpha feed advertises older 0.4.13-alpha.5: must stay downloaded at 0.4.13 and cancel unwanted download.
+    {
+      const { updater, updates } = setupDownloaded()
+      await updates.latest()
+      let olderCancelled = 0
+      updater.found = () => ({
+        isUpdateAvailable: true,
+        updateInfo: { version: '0.4.13-alpha.5', releaseNotes: '- Older alpha' },
+        cancellationToken: { cancel: () => { olderCancelled += 1 } },
+        downloadPromise: Promise.resolve(['older.exe']),
+      })
+      updates.setChannel('alpha')
+      assert.equal(await updater.isUpdateAvailable({ version: '0.4.13-alpha.5' }), false, 'older alpha must not beat downloaded 0.4.13')
+      assert.equal(await updater.isUpdateAvailable({ version: '0.4.13' }), false, 'same version must not re-download')
+      assert.equal(await updater.isUpdateAvailable({ version: '0.4.14-alpha.1' }), true, 'strictly newer alpha must be eligible')
+      assert.equal(await updates.latest(), null)
+      assert.equal(olderCancelled, 1, 'unwanted download for older alpha must be cancelled')
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: true,
+        notes: '• Stable bugfix',
+        autoUpdate: true,
+        channel: 'alpha',
+      })
+    }
+
+    // 4. Alpha feed advertises strictly newer 0.4.14-alpha.1: upgrades cleanly out of downloaded.
+    {
+      const { updater, updates } = setupDownloaded()
+      await updates.latest()
+      updater.found = () => ({
+        isUpdateAvailable: true,
+        updateInfo: { version: '0.4.14-alpha.1', releaseNotes: '- New alpha feature' },
+        downloadPromise: Promise.resolve(['alpha.exe']),
+      })
+      updates.setChannel('alpha')
+      const latest = await updates.latest()
+      assert.equal(latest?.version, '0.4.14-alpha.1')
+      assert.equal(await latest.downloaded, true)
+      assert.deepEqual(updates.state(), {
+        phase: 'downloading',
+        version: '0.4.14-alpha.1',
+        notes: '• New alpha feature',
+        autoUpdate: true,
+        channel: 'alpha',
+      })
+      updater.emit('update-downloaded', { version: '0.4.14-alpha.1', releaseNotes: '- New alpha feature' })
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.14-alpha.1',
+        autoInstall: true,
+        notes: '• New alpha feature',
+        autoUpdate: true,
+        channel: 'alpha',
+      })
+    }
+  })
+
+  test('late ineligible alpha update-available event after switching back to stable is ignored', async (t) => {
+    for (const autoUpdate of [true, false]) {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'alpha',
+        autoUpdate,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      t.after(updates.stop)
+      await updates.latest()
+
+      updates.setChannel('stable')
+      await updates.latest()
+      assert.deepEqual(updates.state(), { phase: 'current', autoUpdate, channel: 'stable' })
+
+      updater.emit('update-available', { version: '0.4.14-alpha.1', releaseNotes: '- Leaked alpha' })
+      assert.deepEqual(updates.state(), { phase: 'current', autoUpdate, channel: 'stable' })
+
+      // Eligible stable update-available still works normally.
+      updater.emit('update-available', { version: '0.4.13', releaseNotes: '- Stable release' })
+      assert.equal(updates.state().version, '0.4.13')
+      assert.equal(updates.state().phase, autoUpdate ? 'downloading' : 'available')
+    }
+  })
 })
