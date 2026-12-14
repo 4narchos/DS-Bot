@@ -758,12 +758,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       return
     }
     if (action.kind === 'side' && bot !== undefined && sessionId !== undefined) {
-      try {
-        await call('side-ask', { sessionId, recent: true, text: action.text })
-        navigation.navigate('Side', { bot, sessionId })
-      } catch (failure) {
-        setLoadError(t(failure instanceof Error ? failure.message : String(failure)))
-      }
+      const res = await call('side-ask', { sessionId, recent: true, text: action.text }) as { chatId?: string } | undefined
+      navigation.navigate('Side', { bot, sessionId, chatId: res?.chatId })
     }
   }, [bot, room, sessionId, call, navigation])
 

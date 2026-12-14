@@ -10,20 +10,22 @@ import type { Bot } from '../connection.ts'
 import { Markdown } from './chat/markdown.tsx'
 
 interface SideEntry { id: string; question?: string; answer?: string; status?: string; failure?: string }
-interface SideChat { chatId: string; entries?: SideEntry[] }
+interface SideChat { chatId?: string; id?: string; entries?: SideEntry[] }
+const sideChatId = (chat: SideChat): string => chat.chatId ?? chat.id ?? ''
 
-export function Side({ bot, sessionId, navigation }: { bot: Bot; sessionId: string; navigation: any }) {
+export function Side({ bot, sessionId, initialChatId, navigation }: { bot: Bot; sessionId: string; initialChatId?: string; navigation: any }) {
   const { p, dark } = useTheme()
   const insets = useSafeAreaInsets()
   const { team, call } = useTeam()
-  const [openId, setOpenId] = useState<string | null>(null)
+  const [openId, setOpenId] = useState<string | null>(initialChatId ?? null)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const chats = ((team as { sideChats?: Record<string, SideChat[]> } | null)?.sideChats?.[bot.id] ?? [])
-  const chat = chats.find(c => c.chatId === openId)
+  const chat = openId === null ? undefined : chats.find(c => sideChatId(c) === openId)
+  const activeChatId = chat !== undefined ? sideChatId(chat) : undefined
   const entries = chat?.entries ?? []
-  const running = entries.some(e => e.status === 'answering')
+  const running = entries.some(e => e.status === 'answering') || (openId !== null && chat === undefined)
   const send = async () => {
     const text = draft.trim()
     if (text === '' || busy) return
@@ -34,7 +36,7 @@ export function Side({ bot, sessionId, navigation }: { bot: Bot; sessionId: stri
         if (created?.chatId !== undefined) setOpenId(created.chatId)
         await call('side-ask', { sessionId, chatId: created?.chatId, recent: true, text })
       } else {
-        await call('side-ask', { sessionId, chatId: chat.chatId, recent: true, text })
+        await call('side-ask', { sessionId, chatId: activeChatId, recent: true, text })
       }
       setDraft('')
       setError(null)
@@ -58,7 +60,7 @@ export function Side({ bot, sessionId, navigation }: { bot: Bot; sessionId: stri
             <Text style={[typeScale.caption, { color: p.ink3 }]} numberOfLines={1}>{t('Side chat')}</Text>
           </View>
           {chat !== undefined ? (
-            <Pressable accessibilityRole="button" accessibilityLabel={t('Close')} onPress={() => { void call('side-close', { chatId: chat.chatId }).then(() => setOpenId(null)).catch(() => {}) }} style={styles.headBtn}>
+            <Pressable accessibilityRole="button" accessibilityLabel={t('Close')} onPress={() => { void call('side-close', { chatId: activeChatId }).then(() => setOpenId(null)).catch(() => {}) }} style={styles.headBtn}>
               <CloseIcon size={18} color={p.ink2} />
             </Pressable>
           ) : <View style={styles.headBtn} />}
@@ -68,9 +70,10 @@ export function Side({ bot, sessionId, navigation }: { bot: Bot; sessionId: stri
         {chat === undefined ? (
           <>
             {chats.map(item => {
+              const itemId = sideChatId(item)
               const last = (item.entries ?? []).at(-1)
               return (
-                <Pressable key={item.chatId} accessibilityRole="button" onPress={() => setOpenId(item.chatId)}
+                <Pressable key={itemId} accessibilityRole="button" onPress={() => setOpenId(itemId)}
                   style={[styles.card, { backgroundColor: p.card, borderColor: p.line }]}>
                   <Text style={[typeScale.settingsRow, { color: p.ink }]} numberOfLines={1}>{last?.question ?? t('New side chat')}</Text>
                   <Text style={[typeScale.small, { color: p.ink3, marginTop: 3 }]}>{t('{count} questions', { count: (item.entries ?? []).length })}</Text>
@@ -89,7 +92,7 @@ export function Side({ bot, sessionId, navigation }: { bot: Bot; sessionId: stri
                 {entry.status === 'answering' ? (
                   <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginTop: 6 }}>
                     <Text style={[typeScale.small, { color: p.ink3 }]}>{t('Answering…')}</Text>
-                    <Pressable onPress={() => void call('side-cancel', { chatId: chat.chatId, entryId: entry.id })}><Text style={{ color: p.ink2, fontSize: 13 }}>{t('Cancel this side question')}</Text></Pressable>
+                    <Pressable onPress={() => void call('side-cancel', { chatId: activeChatId, entryId: entry.id })}><Text style={{ color: p.ink2, fontSize: 13 }}>{t('Cancel this side question')}</Text></Pressable>
                   </View>
                 ) : (
                   <View style={{ marginTop: 6 }}>
