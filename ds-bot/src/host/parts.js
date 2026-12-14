@@ -3291,6 +3291,9 @@ export function install(rt) {
   // The start timer and a direct call can overlap on a slow start; both share one pass,
   // so kept input is handed on once.
   const HELD_RETRY_MS = [5_000, 15_000, 60_000, 300_000]
+  // Successor sessions whose handoff was claimed mid-preStep during heldBack() recovery:
+  // re-run heldBack() as soon as that turn returns to idle instead of stalling on HELD_RETRY_MS.
+  const handoffClaimedTargets = new Set()
   let heldRetryTimer
   let heldRetryCount = 0
   function scheduleHeldBackRetry() {
@@ -3359,10 +3362,13 @@ export function install(rt) {
   // entry remained unspliced across the flush. Returns false when the handoff is currently
   // claimed mid-preStep (before `user/message` is logged) so the caller defers without
   // duplicating the handoff or clearing `handoffPending`.
-  async function confirmHandoffFlushed(fresh, match, { justQueued = false, requireDurable = false } = {}) {
+  async function confirmHandoffFlushed(fresh, match, { justQueued = false, requireDurable = false, onClaimed } = {}) {
     for (let pass = 0; pass < 4; pass += 1) {
       const before = inspectHandoffState(fresh, match)
-      if (before.state === 'claimed') return false
+      if (before.state === 'claimed') {
+        onClaimed?.()
+        return false
+      }
       if (before.state === 'missing') {
         // Minimal test stubs that record `followup()` without mutating `inbox` or
         // `snapshotEvents` still flush once when called right after `fresh.followup()`.
@@ -3383,6 +3389,7 @@ export function install(rt) {
         if (after.state === 'logged' || after.state === 'queued' || after.state === 'queued-live') return true
       }
     }
+    if (inspectHandoffState(fresh, match).state === 'claimed') onClaimed?.()
     return false
   }
 
@@ -3455,9 +3462,15 @@ export function install(rt) {
         existing = inspectHandoffState(fresh, matchesExistingHandoff)
       }
     }
-    if (existing.state === 'claimed') return false
+    const noteClaimed = () => {
+      if (typeof fresh.id === 'string' && fresh.id !== '') handoffClaimedTargets.add(fresh.id)
+    }
+    if (existing.state === 'claimed') {
+      noteClaimed()
+      return false
+    }
     if (existing.state !== 'missing') {
-      return confirmHandoffFlushed(fresh, matchesExistingHandoff, { requireDurable: sourceCorrupt })
+      return confirmHandoffFlushed(fresh, matchesExistingHandoff, { requireDurable: sourceCorrupt, onClaimed: noteClaimed })
     }
     if (sourceCorrupt) return false
     const number = targetPart?.number ?? Math.max(2, parts.length)
@@ -3556,7 +3569,7 @@ export function install(rt) {
       content: [{ type: 'text', text }],
       source: handoffSource(recoveredJob, resume, { from: oldSessionId, omitOrigin: hasRuntimeLostUnread }),
     }))
-    return confirmHandoffFlushed(fresh, matchesExistingHandoff, { justQueued: true })
+    return confirmHandoffFlushed(fresh, matchesExistingHandoff, { justQueued: true, onClaimed: noteClaimed })
   }
 
   // Splits stacked pending handoffs into batches with at most one distinct primary
@@ -4342,8 +4355,13 @@ export function install(rt) {
         }
       }
     }
-    if (!retryNeeded) heldRetryCount = 0
-    else scheduleHeldBackRetry()
+    if (!retryNeeded) {
+      heldRetryCount = 0
+      if (Object.keys(state.switching ?? {}).length === 0 && heldRetryTimer !== undefined) {
+        clearTimeout(heldRetryTimer)
+        heldRetryTimer = undefined
+      }
+    } else scheduleHeldBackRetry()
     return { driftedKeys, driftedSameKey }
   }
 
@@ -6268,12 +6286,16 @@ export function install(rt) {
   }
 
   ctx.effect(() => {
-    const timer = setTimeout(() => void heldBack().catch(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error)), RESUME_DELAY_MS)
-    timer.unref?.()
+    const startupDelay = config.heldBackStartupDelayMs === undefined ? RESUME_DELAY_MS : config.heldBackStartupDelayMs
+    const timer = startupDelay === null
+      ? undefined
+      : setTimeout(() => void heldBack().catch(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error)), startupDelay)
+    timer?.unref?.()
     return () => {
       clearTimeout(timer)
       clearTimeout(heldRetryTimer)
       heldRetryTimer = undefined
+      handoffClaimedTargets.clear()
     }
   }, 'ds-bot: hand on input kept in earlier parts')
 
@@ -6296,6 +6318,10 @@ export function install(rt) {
     if (status === 'idle') {
       inFlightRouteEpoch.delete(agent.id)
       rt.retireSettledTasksAfterIdle?.(agent.id)
+      if (handoffClaimedTargets.delete(agent.id) && !readOnly() && ctx.fiber?.uid !== null) {
+        void Promise.resolve().then(() => heldBack())
+          .catch(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error))
+      }
     }
     if (status === 'idle' && rt.isBotSession(agent.id)) {
       releaseRescued(agent)
