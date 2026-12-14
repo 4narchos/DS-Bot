@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
+import { terminateChild } from './local-agents/discover.js'
 import {
   CHECK_TTL_MS, cleanVersion, encodeName, fetchJson, installSpecOf,
   newer, registryPlan, repoSlug, sourceOf,
@@ -22,8 +23,10 @@ const DSH_PACKAGE = '@deepseek-ai/dsh'
 // The Windows command interpreter, spelled whatever case the environment uses.
 function comspecOf(env) {
   if (env && typeof env === 'object') {
-    const key = Object.keys(env).find(name => name.toUpperCase() === 'COMSPEC')
-    if (key && typeof env[key] === 'string' && env[key].trim() !== '') return env[key].trim()
+    const key = Object.keys(env).find(
+      name => name.toUpperCase() === 'COMSPEC' && typeof env[name] === 'string' && env[name].trim() !== '',
+    )
+    if (key) return env[key].trim()
   }
   return 'cmd.exe'
 }
@@ -61,9 +64,22 @@ function failureText(error, output = '') {
   return `${error?.message ?? error}${output ? ` — ${output.trim().slice(-400)}` : ''}`.slice(0, 600)
 }
 
+/** Tear down an active install child without orphaning npm under Windows cmd.exe. */
+export function stopInstallChild(child, options) {
+  if (!child) return
+  if (Number.isSafeInteger(child.pid) && child.pid > 0) {
+    terminateChild(child, options)
+    return
+  }
+  try { child.kill?.() } catch {}
+}
+
 export function install(rt) {
   const { ctx, config } = rt
   const enabled = config.updateCheck !== false
+  // Logging can fail after the Cordis context disposes (e.g. a killed install closing
+  // during plugin teardown); keep warning calls best-effort so status updates never abort.
+  const note = (...args) => { try { rt.warn?.(...args) } catch {} }
 
   const status = {
     current: null, verified: null, kind: 'npm', blockedBy: null,
@@ -162,10 +178,10 @@ export function install(rt) {
         : null
       status.error = null
     } catch (error) {
-      rt.warn('ds-bot: dsh update check failed: %s', error?.message ?? error)
       status.verified = null
       status.blockedBy = null
       target = null
+      note('ds-bot: dsh update check failed: %s', error?.message ?? error)
     }
     status.checkedAt = Date.now()
   }
@@ -205,8 +221,8 @@ export function install(rt) {
       // spawn() throws synchronously for a launch it cannot even start (on
       // Windows a shell-less `.cmd` EINVALs this way); the error belongs in
       // the report — never a silent wedge in 'installing' only a restart undid.
-      rt.warn('ds-bot: dsh update to %s failed to start: %s', chosen.version, error?.message ?? error)
       Object.assign(status, { phase: 'failed', error: failureText(error) })
+      note('ds-bot: dsh update to %s failed to start: %s', chosen.version, error?.message ?? error)
       return view()
     }
     if (!child || typeof child.once !== 'function') {
@@ -226,15 +242,15 @@ export function install(rt) {
     void done
       .then(() => Object.assign(status, { phase: 'installed', installed: chosen.version }))
       .catch((error) => {
-        rt.warn('ds-bot: dsh update to %s failed: %s', chosen.version, error?.message ?? error)
         Object.assign(status, { phase: 'failed', error: failureText(error, output) })
+        note('ds-bot: dsh update to %s failed: %s', chosen.version, error?.message ?? error)
       })
       .finally(() => { if (running === child) running = null })
     return view()
   }
 
   // Whatever npm is still running when the plugin unloads dies with it.
-  ctx.effect(() => () => running?.kill?.(), 'ds-bot: dsh update install')
+  ctx.effect(() => () => stopInstallChild(running), 'ds-bot: dsh update install')
 
   Object.assign(rt, { dshUpdateCheck: check, dshUpdateStart: start, dshUpdateView: view })
 }

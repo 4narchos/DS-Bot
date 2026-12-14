@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
 import * as dshUpdate from '../src/host/dsh-update.js'
 
-const { install, npmInstallLaunch } = dshUpdate
+const { install, npmInstallLaunch, stopInstallChild } = dshUpdate
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const flush = async () => { for (let index = 0; index < 8; index += 1) await Promise.resolve() }
@@ -39,14 +39,21 @@ function start({ current = '0.1.0', source, answers = {}, app = false, spawn, co
     listBundles: async () => (source === undefined ? [] : [{ name: PKG.name, source }]),
     registries: async () => ({ registry: null, fallbackRegistries: ['https://registry.npmmirror.com/'], resolved: 'https://registry.npmjs.org/' }),
   }
+  const cleanups = []
   const rt = {
-    ctx: { get: name => ({ loader, pluginManager, profileContext })[name], effect() {} },
+    ctx: {
+      get: name => ({ loader, pluginManager, profileContext })[name],
+      effect(fn) {
+        const dispose = fn?.()
+        if (typeof dispose === 'function') cleanups.push(dispose)
+      },
+    },
     config,
     warn: (...args) => warnings.push(args),
     dshSpawn: spawn ?? ((command, argv, options) => { spawns.push([command, argv, options]); return fakeChild([['close', 0]]) }),
   }
   install(rt)
-  return { rt, fetched, spawns, warnings }
+  return { rt, fetched, spawns, warnings, dispose: () => { for (const fn of cleanups) fn() } }
 }
 
 // A scripted child process: `script` entries of ['close', code] or ['error', err]
@@ -101,12 +108,98 @@ test('a fresh check in flight answers late concurrent callers with the fresh vie
         : target[key]),
     }),
   })
-  const first = rt.dshUpdateCheck({ fresh: true })
+  const first = rt.dshUpdateCheck({ fresh: false })
   const second = rt.dshUpdateCheck({ fresh: true })
   release()
   const [one, two] = await Promise.all([first, second])
   assert.equal(one.verified, '9.9.9')
   assert.equal(two.verified, '9.9.9')
+})
+
+test('a throwing runCheck clears the in-flight slot so a later check still runs', async () => {
+  let failOnce = true
+  const { rt, fetched, warnings } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    answers: registryLatest({ verifiedDsh: '9.9.9' }),
+  })
+  const origGet = rt.ctx.get
+  rt.ctx.get = (name) => {
+    if (name === 'profileContext' && failOnce) {
+      failOnce = false
+      throw new Error('profile context temporarily unavailable')
+    }
+    return origGet(name)
+  }
+  const failed = await rt.dshUpdateCheck({ fresh: true })
+  assert.equal(failed.verified, null)
+  assert.equal(failed.available, false)
+  assert.equal(warnings.length, 1)
+  // A fresh check afterwards must not stay wedged on the earlier promise.
+  const recovered = await rt.dshUpdateCheck({ fresh: true })
+  assert.equal(recovered.verified, '9.9.9')
+  assert.equal(recovered.available, true)
+  assert.equal(fetched.length, 1)
+})
+
+test('a throwing rt.warn during sync spawn failure or disposed teardown never leaves status installing or rejects unhandled', async () => {
+  const unhandled = []
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    // 1. Synchronous spawn failure when rt.warn itself throws must still converge status to failed.
+    const syncCase = start({
+      ...OFFER,
+      spawn: () => { throw Object.assign(new Error('spawn EINVAL'), { code: 'EINVAL' }) },
+    })
+    await syncCase.rt.dshUpdateCheck()
+    syncCase.rt.warn = () => { throw new Error('context already disposed') }
+    const syncView = syncCase.rt.dshUpdateStart()
+    assert.equal(syncView.phase, 'failed')
+    assert.match(syncView.error, /EINVAL/)
+
+    // 2. Active install killed during plugin dispose when rt.warn throws must still settle cleanly.
+    const liveChild = new EventEmitter()
+    liveChild.stdout = new EventEmitter()
+    liveChild.stderr = new EventEmitter()
+    let killed = false
+    liveChild.kill = () => {
+      killed = true
+      queueMicrotask(() => liveChild.emit('close', null))
+    }
+    const disposeCase = start({ ...OFFER, spawn: () => liveChild })
+    await disposeCase.rt.dshUpdateCheck()
+    assert.equal(disposeCase.rt.dshUpdateStart().phase, 'installing')
+    disposeCase.rt.warn = () => { throw new Error('context already disposed') }
+    disposeCase.dispose()
+    await flush()
+    assert.equal(killed, true)
+    assert.equal(disposeCase.rt.dshUpdateView().phase, 'failed')
+    assert.equal(unhandled.length, 0)
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+test('stopInstallChild kills the Windows process tree via taskkill so cmd.exe does not orphan npm', () => {
+  const calls = []
+  const fakeWinChild = Object.assign(new EventEmitter(), {
+    pid: 4321,
+    exitCode: null,
+    signalCode: null,
+    killed: false,
+    kill() { calls.push(['kill']) },
+  })
+  stopInstallChild(fakeWinChild, {
+    platform: 'win32',
+    spawnKiller: (cmd, args, opts) => {
+      calls.push([cmd, args, opts])
+      return Object.assign(new EventEmitter(), { unref() {} })
+    },
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'taskkill')
+  assert.deepEqual(calls[0][1], ['/pid', '4321', '/T', '/F'])
+  assert.equal(calls[0][2].windowsHide, true)
 })
 
 test('a synchronously throwing spawn reports failed instead of wedging installing, and retry works', async () => {
@@ -178,6 +271,8 @@ test('the npm install spec stays exactly npm install -g on this platform', async
   const [command, argv, options] = spawns[0]
   if (process.platform === 'win32') {
     assert.match(command, /cmd\.exe$/i)
+    assert.deepEqual(argv, ['/d', '/s', '/c', '"npm.cmd install -g @deepseek-ai/dsh@9.9.9"'])
+    assert.equal(options.windowsHide, true)
     assert.equal(options.windowsVerbatimArguments, true)
   } else {
     assert.equal(command, 'npm')
@@ -193,9 +288,19 @@ test('npmInstallLaunch on Windows goes through ComSpec, never a bare npm.cmd', (
   assert.equal(launch.options.windowsVerbatimArguments, true)
   assert.equal(launch.options.windowsHide, true)
   assert.deepEqual(launch.options.stdio, ['ignore', 'pipe', 'pipe'])
-  // The environment spelling of ComSpec is case-insensitive; absent means cmd.exe.
+  // The environment spelling of ComSpec is case-insensitive; blank duplicates are skipped and absent means cmd.exe.
   assert.equal(npmInstallLaunch('9.9.9', { platform: 'win32', env: { COMSPEC: 'D:\\cmd.exe' } }).command, 'D:\\cmd.exe')
+  assert.equal(
+    npmInstallLaunch('9.9.9', { platform: 'win32', env: { comspec: '   ', ComSpec: 'C:\\Windows\\System32\\cmd.exe' } }).command,
+    'C:\\Windows\\System32\\cmd.exe',
+  )
+  assert.equal(npmInstallLaunch('9.9.9', { platform: 'win32', env: { COMSPEC: '   ' } }).command, 'cmd.exe')
   assert.equal(npmInstallLaunch('9.9.9', { platform: 'win32', env: {} }).command, 'cmd.exe')
+  // Build metadata is stripped by cleanVersion before reaching cmd.exe.
+  assert.deepEqual(
+    npmInstallLaunch('1.2.3-rc.1+build.1', { platform: 'win32', env: {} }).args,
+    ['/d', '/s', '/c', '"npm.cmd install -g @deepseek-ai/dsh@1.2.3-rc.1"'],
+  )
 })
 
 test('npmInstallLaunch off Windows spawns npm directly with the package spec', () => {
@@ -211,6 +316,12 @@ test('npmInstallLaunch refuses versions that are no plain semver', () => {
     '9.9.9; calc.exe',
     '9.9.9"&calc',
     '9.9.9 && echo pwned',
+    '9.9.9%PATH%',
+    '9.9.9!VAR!',
+    '9.9.9^calc',
+    '9.9.9|calc',
+    '9.9.9<in>out',
+    '9.9.9(1)',
     '$(rm -rf ~)',
     '9.9.9\nmalicious',
     '../etc/passwd',
