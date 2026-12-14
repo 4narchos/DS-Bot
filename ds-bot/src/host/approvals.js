@@ -279,8 +279,15 @@ export function install(rt) {
 
   // Async-local evidence belongs to one request, even when a script makes several
   // concurrent requests with the same outer call id. The host API stays unchanged.
-  const requestActionApproval = (request, evidence) => actionScope.run(evidence,
-    () => ctx.get('approval').request(request))
+  // Under Full access (`danger-full-access`), DSH pairs the preset with `approval: 'never'`
+  // (which auto-rejects every `approval.request()` before any answerer sees it); DS Bot
+  // action approvals honor Full access by proceeding without prompting, while keeping
+  // aborted signals fail-closed as `'cancelled'`.
+  const requestActionApproval = (request, evidence) => {
+    if (request?.signal?.aborted) return Promise.resolve('cancelled')
+    if (rt.isFullAccessSession?.(request?.agent)) return Promise.resolve('allowed-once')
+    return actionScope.run(evidence, () => ctx.get('approval').request(request))
+  }
 
   const ownerAt = (sessionId, id, seen) => {
     const group = rt.groupOwners.get(id)

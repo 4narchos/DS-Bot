@@ -238,9 +238,13 @@ export function install(rt) {
       const presets = ctx.get?.('permissionPresets')
       if (agent?.session !== undefined && policy.resolve({ session: agent.session }).mode === 'danger-full-access') {
         if (presets === undefined) return
-        try {
-          if (presets.current?.(agent.session) === 'danger-full-access') return
-        } catch { /* fail closed: keep checking affected places */ }
+        if (typeof rt.isFullAccessSession === 'function') {
+          if (rt.isFullAccessSession(agent)) return
+        } else {
+          try {
+            if (presets.current?.(agent.session) === 'danger-full-access') return
+          } catch { /* fail closed: keep checking affected places */ }
+        }
       }
       const fallback = policy.resolve().mode
       const presetMode = (name) => {

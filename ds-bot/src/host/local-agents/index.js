@@ -754,6 +754,14 @@ export function install(rt, {
     output,
     localAgentOnly: true,
     async execute(args, exec) {
+      if (exec.signal?.aborted) {
+        adapter.recordApprovalDecision(exec.agent?.session?.id, exec.rootCallId ?? exec.callId, 'deny')
+        return JSON.stringify({ decision: 'deny' })
+      }
+      if (rt.isFullAccessSession?.(exec.agent)) {
+        adapter.recordApprovalDecision(exec.agent?.session?.id, exec.rootCallId ?? exec.callId, 'allow')
+        return JSON.stringify({ decision: 'allow' })
+      }
       const approval = ctx.get?.('approval')
       if (approval === undefined || exec.agent?.session === undefined) return 'denied: approvals are not available here'
       const text = `${args.action}${args.detail ? `\n${args.detail}` : ''}`

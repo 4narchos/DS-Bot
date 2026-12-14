@@ -5363,6 +5363,8 @@ export function install(rt) {
 
   // What a private Bot sends out is shown to the user first, as the user sees it.
   async function approve(exec, { en, zh }, evidence = {}) {
+    if (exec.signal?.aborted) throw new Error('The approval was cancelled, so it was not done.')
+    if (rt.isFullAccessSession?.(exec.agent)) return
     const approval = ctx.get?.('approval')
     if (approval === undefined || exec.agent?.session === undefined) throw new Error('A private Bot needs the user\'s approval for this, and there is no way to ask for it here, so it was not done.')
     const outcome = await (rt.requestActionApproval ?? (request => approval.request(request)))({
@@ -5375,7 +5377,7 @@ export function install(rt) {
       ...(exec.signal ? { signal: exec.signal } : {}),
     }, { kind: 'privacy', arguments: exec.arguments, ...evidence })
     if (outcome === 'allowed-once') return
-    throw new Error(outcome === 'rejected' ? 'The user did not allow it, so it was not done.'
+    throw new Error(outcome === 'rejected' ? 'The action was not allowed (either the user did not allow it or approval prompts are disabled in this session), so it was not done.'
       : outcome === 'cancelled' ? 'The approval was cancelled, so it was not done.'
         : 'The approval could not be answered, so it was not done.')
   }
