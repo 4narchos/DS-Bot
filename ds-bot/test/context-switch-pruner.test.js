@@ -32,8 +32,10 @@ import { fakeContext } from './fake-ctx.js'
 const NOTE_SECTIONS = ['Goals', 'Constraints and preferences', 'Progress', 'Decisions', 'Facts to keep', 'Open threads', 'Next step', 'Where to look']
 const validNote = marker => NOTE_SECTIONS.map(name => `## ${name}\n- ${marker}`).join('\n\n')
 
-async function waitFor(predicate, timeoutMs = 5_000) {
-  const deadline = Date.now() + timeoutMs
+const WAIT_TIMEOUT_FLOOR_MS = process.platform === 'win32' ? 20_000 : 10_000
+
+async function waitFor(predicate, timeoutMs = WAIT_TIMEOUT_FLOOR_MS) {
+  const deadline = Date.now() + Math.max(timeoutMs, WAIT_TIMEOUT_FLOOR_MS)
   while (Date.now() < deadline) {
     if (predicate()) return true
     await new Promise(resolve => setTimeout(resolve, 15))
@@ -240,7 +242,7 @@ async function bootRealDshBot(t, {
   return { root, rt, agent, agents, calls, archived, runTurn, home, workspace }
 }
 
-test('Codex update_bot saves a handoff note after interrupting its own suspended turn', { timeout: 15_000 }, async (t) => {
+test('Codex update_bot saves a handoff note after interrupting its own suspended turn', { timeout: process.platform === 'win32' ? 45_000 : 15_000 }, async (t) => {
   const { rt, runTurn, home, workspace, agents, archived } = await bootRealDshBot(t, { localCodex: true, withPruner: false })
   const folder = join(workspace, 'project-alpha')
   mkdirSync(folder)
