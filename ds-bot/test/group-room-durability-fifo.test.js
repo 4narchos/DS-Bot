@@ -423,13 +423,15 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
     const atFinalizingB = Promise.withResolvers()
     const releaseFinalizingB = Promise.withResolvers()
     let pausedFinalizing = false
-    // Arm the one-shot opening EIO by holder identity, not by ambient timing: the
-    // wrapped saves below only fire while the exact P-holder (the first starting
-    // round with no user identities) is the active round AND the save call entered
-    // after that holder was seen starting. Unrelated state writes (room-agent turns,
-    // saves queued before P opened) must never consume the shot — on a slow runner
-    // they raced P's own opening save and left pEio=0 with no recovery at all (#3663).
+    // Bind the opening EIO to holder identity, not to ambient timing, and raise it
+    // at the real `writeFile` injection point — a genuine state.json EIO is a
+    // serialized shared write failing inside the store (snapshotting, revision,
+    // merge-queue and temp-write/rename semantics all in play), never a per-caller
+    // pre-save throw (#3737 review). The chain below keeps the #3663 race closed:
+    // the write the EIO lands on is provably the one P's opening save settles on.
     let armedPHolder = null
+    let pOpeningSaveArmed = false
+    let pOpeningSaveSettled = false
     let pEioCount = 0
     let dAppendEioCount = 0
     let readFaultActive = false
@@ -479,26 +481,62 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
       // starting round is P's opening save: startRound registers the holder
       // synchronously and runRoundFrom reaches its opening `rt.save()` without
       // yielding to unrelated work, so no ambient save can slip in ahead of it.
-      // Raising the EIO here (instead of a process-global writeFile hook) makes
-      // the shot consumption deterministic — an unrelated state write on a slow
-      // runner previously consumed it and left P's opening untouched (#3663).
-      if (armedPHolder !== null && active === armedPHolder && armedPHolder.starting === true && pEioCount === 0) {
+      // The save itself is NOT where the failure is raised — it only opens the
+      // fault window; the `writeFile` hook below fails the real serialized write.
+      // Only the exact entry that opened the window may close it: a later ambient
+      // save observed under the same holder must not disarm the hook mid-flight.
+      let isPOpeningSave = false
+      if (armedPHolder !== null && active === armedPHolder && armedPHolder.starting === true && !pOpeningSaveArmed && !pOpeningSaveSettled) {
+        pOpeningSaveArmed = true
+        isPOpeningSave = true
+      }
+      try {
+        return await realSave.apply(this, args)
+      } finally {
+        if (isPOpeningSave) {
+          pOpeningSaveArmed = false
+          pOpeningSaveSettled = true
+        }
+      }
+    }
+    // A real state.json EIO is a serialized shared write failing inside the store —
+    // through snapshotting, `state.revision`, the merge queue and the temp
+    // write/rename — not a per-caller pre-save throw. Fail exactly the write P's
+    // opening save settles on: it provably carries P's opening mutation (markerP in
+    // room.log), because store snapshots are taken when a write RUNS and the write
+    // chain is strictly serialized. Any write that started before P mutated (the
+    // straggler that consumed the shot in #3663) snapshotted markerP-free state and
+    // is excluded by content, while every write P can settle on — the one it
+    // created, a queued write it joined, or that write's join-retry — carries it.
+    // The hook fires on every qualifying write until the opening save settles, so a
+    // joined write's single retry fails too and the opening save rejects with EIO
+    // in both the creator and the joiner case, exactly like consecutive real disk
+    // failures of one save chain — never an unrelated caller's pre-save throw.
+    fsPromises.writeFile = async function (path, data, ...rest) {
+      if (
+        pOpeningSaveArmed
+        && typeof path === 'string'
+        && path.startsWith(join(host.baseDir, 'bot-home') + sep)
+        && path.includes('state.json')
+        && typeof data === 'string'
+        && data.includes(markerP)
+      ) {
         pEioCount += 1
-        if (mode === 'd-cold-receipt-unreadable-timed') {
+        if (pEioCount === 1 && mode === 'd-cold-receipt-unreadable-timed') {
           readFaultActive = true
           readFaultTimer = setTimeout(() => { readFaultActive = false }, 350)
         }
         throw Object.assign(new Error('R29 opening state.json EIO (P)'), { code: 'EIO' })
       }
-      return await realSave.apply(this, args)
+      return realWriteFile.call(this, path, data, ...rest)
     }
-    // NOTE: no fsPromises.writeFile wrapper here. The injected opening failure is
-    // raised by the save wrapper above for the save entered under the pinned
-    // holder, so unrelated state writes can never consume the one shot.
     if (mode === 'd-append-eio') {
       realAppendFile.set(async (path, data, proceed) => {
         if (
-          pEioCount === 1
+          // `>= 1`, not exactly one: when P's opening save joined an already queued
+          // write, the join-retry chain fails TWO writes before settling rejected —
+          // the D reconstruction head must still arm after either chain shape.
+          pEioCount >= 1
           && dAppendEioCount === 0
           && typeof path === 'string'
           && path.startsWith(join(host.baseDir, 'bot-home') + sep)
@@ -566,7 +604,10 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
 
     releaseFinalizingB.resolve()
     await settle(() => (
-      pEioCount === 1
+      // Recovery must follow at least one injected opening write failure; the count
+      // itself is chain-shape dependent (1 for a creator write, 2 for a joined
+      // write plus its retry), so the gate checks occurrence, not an exact count.
+      pEioCount >= 1
       && (mode === 'd-append-eio' ? dAppendEioCount === 1 : readFaultHits > 0 && !readFaultActive)
       && !host.rt.roomActive(room.id)
       && deliveryOrder.includes('D')
