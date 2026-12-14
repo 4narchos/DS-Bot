@@ -1,6 +1,19 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'Set up Microsoft access': 'Microsoft アクセスを設定',
+  'Open Microsoft Entra admin center → App registrations → New registration.': 'Microsoft Entra 管理センターを開き、アプリの登録 → 新規登録 を選びます。',
+  'Name the app DS Bot Mail and choose Personal Microsoft accounts.': 'アプリ名を DS Bot Mail にし、個人用 Microsoft アカウント を選びます。',
+  'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.': 'リダイレクト URI でモバイルとデスクトップのアプリケーション を選び、http://localhost と入力します。',
+  'Copy the Application (client) ID from the app overview.': 'アプリの概要からアプリケーション (クライアント) ID をコピーします。',
+  'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.': 'そのクライアント ID を下に貼り付けます。アプリの公開識別子であり、クライアント シークレットやメールボックスのパスワードではありません。',
+  'Application (client) ID': 'アプリケーション (クライアント) ID',
+  'Save Client ID': 'クライアント ID を保存',
+  'Enter the Application (client) ID.': 'アプリケーション (クライアント) ID を入力してください。',
+  'Enter a valid Application (client) ID. It looks like a GUID with letters, digits, and hyphens.': '有効なアプリケーション (クライアント) ID を入力してください。文字、数字、ハイフンからなる GUID の形式です。',
+  'Microsoft sign-in is ready. Press Sign in with Microsoft to continue.': 'Microsoft サインインの準備ができました。[Microsoft でサインイン] を押して続行してください。',
+  'Microsoft sign-in is not set up yet. Enter the Application (client) ID above.': 'Microsoft サインインはまだ設定されていません。上にアプリケーション (クライアント) ID を入力してください。',
+
   'Install Grok CLI': 'Grok CLI をインストール',
   'Downloading Grok CLI…': 'Grok CLI をダウンロード中…',
   'Downloading Grok CLI… {percent}%': 'Grok CLI をダウンロード中… {percent}%',

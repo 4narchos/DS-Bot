@@ -1,6 +1,19 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
+  'Set up Microsoft access': 'Microsoft 액세스 설정',
+  'Open Microsoft Entra admin center → App registrations → New registration.': 'Microsoft Entra 관리 센터를 열고 앱 등록 → 새 등록을 선택합니다.',
+  'Name the app DS Bot Mail and choose Personal Microsoft accounts.': '앱 이름을 DS Bot Mail로 정하고 개인 Microsoft 계정을 선택합니다.',
+  'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.': '리디렉션 URI에서 모바일 및 데스크톱 애플리케이션을 선택하고 http://localhost를 입력합니다.',
+  'Copy the Application (client) ID from the app overview.': '앱 개요에서 애플리케이션(클라이언트) ID를 복사합니다.',
+  'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.': '그 클라이언트 ID를 아래에 붙여 넣습니다. 앱의 공개 식별자이며 클라이언트 비밀번호나 사서함 비밀번호가 아닙니다.',
+  'Application (client) ID': '애플리케이션(클라이언트) ID',
+  'Save Client ID': '클라이언트 ID 저장',
+  'Enter the Application (client) ID.': '애플리케이션(클라이언트) ID를 입력하세요.',
+  'Enter a valid Application (client) ID. It looks like a GUID with letters, digits, and hyphens.': '유효한 애플리케이션(클라이언트) ID를 입력하세요. 문자, 숫자, 하이픈으로 된 GUID 형식입니다.',
+  'Microsoft sign-in is ready. Press Sign in with Microsoft to continue.': 'Microsoft 로그인이 준비되었습니다. Microsoft로 로그인을 눌러 계속하세요.',
+  'Microsoft sign-in is not set up yet. Enter the Application (client) ID above.': 'Microsoft 로그인이 아직 설정되지 않았습니다. 위에 애플리케이션(클라이언트) ID를 입력하세요.',
+
   'Install Grok CLI': 'Grok CLI 설치',
   'Downloading Grok CLI…': 'Grok CLI 다운로드 중…',
   'Downloading Grok CLI… {percent}%': 'Grok CLI 다운로드 중… {percent}%',

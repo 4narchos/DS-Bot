@@ -4,17 +4,18 @@ DS Bot can add an Outlook.com, Hotmail, Live, or Microsoft 365 work/school mailb
 
 ## One-time app setup
 
-DS Bot talks to Microsoft through one app registration that you own and configure on the machine that runs DS Bot. The site does not ship a shared app, so each installation needs its own free registration.
+DS Bot talks to Microsoft through one public app registration that you own. The site does not ship a shared app, so each installation needs its own free registration. You can do the whole setup from the mailbox form.
 
-1. Open the [Microsoft Entra admin center](https://entra.microsoft.com) → **App registrations** → **New registration**.
-2. Name it (for example "DS Bot Mail") and choose **Accounts in any organizational directory and personal Microsoft accounts** as the supported account type.
-3. Under **Redirect URI**, choose the **Mobile and desktop applications** platform and enter `http://localhost`. Do not use the Web platform. Microsoft matches the dynamic loopback port for `localhost`, and DS Bot answers on `http://localhost:<port>/callback`.
-4. Copy the **Application (client) ID** from the app's Overview page.
-5. Set `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` to the Application (client) ID in the process that runs DS Bot, then restart it.
+1. Open **Settings → Connectors → Mailbox**, choose **Outlook** (or type a Hotmail, Outlook, Live, or MSN address), and press **Set up Microsoft access**.
+2. In the [Microsoft Entra admin center](https://entra.microsoft.com), go to **App registrations** → **New registration**.
+3. Name it **DS Bot Mail** and choose **Personal Microsoft accounts** (or the option that includes personal accounts if you also need work/school).
+4. Under **Redirect URI**, choose **Mobile and desktop applications** and enter `http://localhost`. Do not use the Web platform. Microsoft matches the dynamic loopback port for `localhost`, and DS Bot answers on `http://localhost:<port>/callback`.
+5. Copy the **Application (client) ID** from the app's Overview page, paste it into **Application (client) ID** in the guided setup, and press **Save Client ID**.
+6. Press **Sign in with Microsoft** and finish in the browser. No restart is needed: the ID is saved in DS Bot's Secrets vault and the host reads it immediately.
 
-Do not create a client secret: this is a public/native app using PKCE, and Microsoft rejects secret-based token requests from such registrations (`AADSTS700025`). DS Bot sends only the client ID.
+Do not create or paste a client secret: this is a public/native app using PKCE, and Microsoft rejects secret-based token requests from such registrations (`AADSTS700025`). DS Bot sends only the client ID. The Client ID is the public app identifier, not your mailbox password.
 
-The client ID is read from the process environment, like `DS_BOT_GOOGLE_OAUTH_CLIENT_ID/SECRET`. It is not saved in `state.json` or the repository. The **Outlook** tab and **Sign in with Microsoft** button are always shown, like Gmail's; the client ID is needed when you sign in, not to render the button. Without it, pressing **Sign in with Microsoft** shows a setup error naming `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`.
+The saved value lives in the Secrets vault under `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` with host-only access (not `state.json` or the repository). Setting `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` in the process environment also works and takes precedence over the vault value. The **Outlook** tab and **Sign in with Microsoft** button are always shown, like Gmail's; without a configured ID, pressing **Sign in with Microsoft** opens the guided setup instead of starting OAuth.
 
 ## Sign in
 

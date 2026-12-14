@@ -918,26 +918,98 @@ test('Other stays an IMAP escape hatch with password and Add controls', () => {
   assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Add').length, 1, 'Other keeps the Add button')
 })
 
-test('Sign in with Microsoft shows the host configuration error when the host lacks credentials', async () => {
+test('unconfigured Outlook shows guided Microsoft setup instead of calling the host or showing a raw env error', async () => {
   const adds = []
-  const setupError = 'Microsoft sign-in is not configured on this host: set DS_BOT_MICROSOFT_OAUTH_CLIENT_ID and restart DS Bot.'
-  const actions = {
-    mailAccountAdd: (body) => { adds.push(body); return Promise.reject(new Error(setupError)) },
-  }
+  const actions = { mailAccountAdd: (body) => { adds.push(body); return Promise.resolve({}) } }
   props = { mail: { accounts: [], microsoft: false }, actions }
+  opened.length = 0
   slots.length = 0
   render()
   click('Connect')
   fill('Email address', addressAt('hotmail.com'))
+  const text = flatten(concrete).join('')
+  assert.match(text, /Set up Microsoft access/)
+  assert.match(text, /New registration/)
+  assert.match(text, /DS Bot Mail/)
+  assert.match(text, /Personal Microsoft accounts/)
+  assert.match(text, /Mobile and desktop applications/)
+  assert.match(text, /http:\/\/localhost/)
+  assert.match(text, /Application \(client\) ID/)
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Application (client) ID').length, 1, 'the Client ID uses the secure input')
+  assert.equal(collect(n => n.props?.role === 'alert').length, 0, 'no raw host error is shown')
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Password or app password').length, 0, 'no mailbox password field appears')
+  click('Sign in with Microsoft')
+  await flush()
+  assert.equal(adds.length, 0, 'unconfigured sign-in does not call the host')
+  assert.equal(opened.at(-1), 'https://entra.microsoft.com')
+  click('Set up Microsoft access')
+  await flush()
+  assert.equal(opened.at(-1), 'https://entra.microsoft.com')
+})
+
+test('saving a valid Microsoft Client ID configures sign-in in place and then starts OAuth', async () => {
+  const configs = []
+  const adds = []
+  const actions = {
+    mailMicrosoftConfigure: (body) => { configs.push(body); return Promise.resolve({ microsoft: true, accounts: [], pending: [] }) },
+    mailAccountAdd: (body) => { adds.push(body); return Promise.resolve({ pending: [{ kind: 'browser', provider: 'microsoft', url: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?state=ready' }] }) },
+  }
+  props = { mail: { accounts: [], microsoft: false }, actions }
+  opened.length = 0
+  slots.length = 0
+  render()
+  click('Connect')
+  fill('Email address', addressAt('hotmail.com'))
+  fill('Application (client) ID', '  12345678-1234-1234-1234-123456789abc  ')
+  click('Save Client ID')
+  await flush()
+  assert.equal(configs.length, 1)
+  assert.deepEqual(structuredClone(configs[0]), { clientId: '12345678-1234-1234-1234-123456789abc' })
+  const afterSave = flatten(concrete).join('')
+  assert.match(afterSave, /Microsoft sign-in is ready/)
+  assert.doesNotMatch(afterSave, /New registration/, 'the setup panel closes after saving')
+  assert.equal(afterSave.includes('12345678-1234-1234-1234-123456789abc'), false, 'the saved ID is not echoed back')
   click('Sign in with Microsoft')
   await flush()
   assert.equal(adds.length, 1)
   assert.deepEqual(structuredClone(adds[0]), { address: addressAt('hotmail.com'), microsoft: true })
-  const alert = collect(n => n.props?.role === 'alert')[0]
-  assert.ok(alert, 'the host error is shown')
-  assert.match(flatten(alert).join(''), /Microsoft sign-in is not configured on this host/)
-  assert.match(flatten(alert).join(''), /DS_BOT_MICROSOFT_OAUTH_CLIENT_ID/)
-  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Add').length, 0, 'no password Add fallback appears')
+  assert.equal(opened.at(-1), 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?state=ready')
+})
+
+test('invalid or empty Microsoft Client IDs are rejected in the form without calling the host', async () => {
+  const configs = []
+  const actions = { mailMicrosoftConfigure: (body) => { configs.push(body); return Promise.resolve({ microsoft: true }) } }
+  for (const [label, value] of [
+    ['empty', ''],
+    ['whitespace', '   '],
+    ['not a GUID', 'my-app'],
+    ['too long', `${'1'.repeat(57)}-1234-5678-9abc`],
+  ]) {
+    props = { mail: { accounts: [], microsoft: false }, actions }
+    slots.length = 0
+    render()
+    click('Connect')
+    click('Outlook')
+    fill('Application (client) ID', value)
+    click('Save Client ID')
+    await flush()
+    assert.equal(configs.length, 0, `${label} must not call the host`)
+    const alert = collect(n => n.props?.role === 'alert')[0]
+    assert.ok(alert, `${label} shows an error`)
+    assert.match(flatten(alert).join(''), /Application \(client\) ID/)
+  }
+})
+
+test('a configured Microsoft host does not show the setup panel and still starts OAuth', async () => {
+  const actions = { mailMicrosoftConfigure: () => { throw new Error('must not configure again') } }
+  props = { mail: { accounts: [], microsoft: true }, actions }
+  slots.length = 0
+  render()
+  click('Connect')
+  click('Outlook')
+  const text = flatten(concrete).join('')
+  assert.doesNotMatch(text, /New registration/)
+  assert.match(text, /Sign in with Microsoft/)
 })
 
 test('Sign in with Microsoft asks the host for a Microsoft sign-in and opens the returned page', async () => {

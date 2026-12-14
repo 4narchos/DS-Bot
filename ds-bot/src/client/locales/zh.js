@@ -1,6 +1,19 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'Set up Microsoft access': '设置 Microsoft 访问权限',
+  'Open Microsoft Entra admin center → App registrations → New registration.': '打开 Microsoft Entra 管理中心 → 应用注册 → 新注册。',
+  'Name the app DS Bot Mail and choose Personal Microsoft accounts.': '将应用命名为 DS Bot Mail，并选择个人 Microsoft 账户。',
+  'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.': '在重定向 URI 下选择移动与桌面应用程序，并填写 http://localhost。',
+  'Copy the Application (client) ID from the app overview.': '从应用概述页复制应用程序（客户端）ID。',
+  'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.': '将客户端 ID 粘贴到下方。它是应用的公开标识符，不是客户端密钥或邮箱密码。',
+  'Application (client) ID': '应用程序（客户端）ID',
+  'Save Client ID': '保存客户端 ID',
+  'Enter the Application (client) ID.': '请输入应用程序（客户端）ID。',
+  'Enter a valid Application (client) ID. It looks like a GUID with letters, digits, and hyphens.': '请输入有效的应用程序（客户端）ID，格式为包含字母、数字和连字符的 GUID。',
+  'Microsoft sign-in is ready. Press Sign in with Microsoft to continue.': 'Microsoft 登录已就绪。按“使用 Microsoft 登录”继续。',
+  'Microsoft sign-in is not set up yet. Enter the Application (client) ID above.': 'Microsoft 登录尚未设置。请在上方输入应用程序（客户端）ID。',
+
   'Install Grok CLI': '安装 Grok CLI',
   'Downloading Grok CLI…': '正在下载 Grok CLI…',
   'Downloading Grok CLI… {percent}%': '正在下载 Grok CLI… {percent}%',

@@ -468,3 +468,75 @@ test('a Microsoft account is removed with its secrets', async (t) => {
   assert.equal(secrets.has(mailSecretName('remove@outlook.com', 'TOKEN')), false)
   assert.equal(secrets.has(mailSecretName('remove@outlook.com', 'REFRESH')), false)
 })
+
+test('guided setup saves a public Microsoft client ID in the vault and enables sign-in without a restart', async (t) => {
+  withMicrosoftEnv(t, { id: null, secret: null })
+  const clientId = '12345678-1234-1234-1234-123456789abc'
+  const fake = microsoftFetch()
+  const { mail, secrets, logs } = harness(t, fake.fetch)
+  assert.equal(mail.mailView().microsoft, false)
+  const view = await mail.endpoint('mail-microsoft-configure', { clientId: `  ${clientId.toUpperCase()}  ` })
+  assert.equal(view.microsoft, true)
+  assert.equal(secrets.get('DS_BOT_MICROSOFT_OAUTH_CLIENT_ID'), clientId)
+  assert.equal(JSON.stringify(view).includes(clientId), false, 'the saved ID is not echoed back')
+  assert.equal(logs.join('\n').includes(clientId), false, 'the saved ID is not logged')
+  const pending = await mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true })
+  assert.equal(pending.pending[0].provider, 'microsoft')
+  const auth = new URL(pending.pending[0].url)
+  assert.equal(auth.searchParams.get('client_id'), clientId)
+  assert.equal(auth.searchParams.has('client_secret'), false)
+
+  const callback = new URL(auth.searchParams.get('redirect_uri'))
+  callback.search = `?code=MS-CODE&state=${auth.searchParams.get('state')}`
+  assert.match(await (await fetch(callback)).text(), /Signed in/)
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline && !secrets.has(mailSecretName('real@outlook.com', 'TOKEN'))) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(mail.mailView().accounts[0]?.address, 'real@outlook.com')
+  const tokenCall = fake.calls.find(call => call.url === MICROSOFT_METADATA.token_endpoint)
+  const params = new URLSearchParams(tokenCall.body)
+  assert.equal(params.get('client_id'), clientId)
+  assert.equal(params.get('client_secret'), null)
+})
+
+test('guided setup rejects empty, whitespace, malformed, oversized, and non-string client IDs without writing secrets', async (t) => {
+  withMicrosoftEnv(t, { id: null, secret: null })
+  const { mail, secrets } = harness(t, async () => notFound())
+  secrets.set('DS_BOT_GOOGLE_OAUTH_CLIENT_ID', 'google-keep')
+  secrets.set('OTHER_CREDENTIAL', 'keep-me')
+  const invalid = [
+    {}, { clientId: '' }, { clientId: '   ' }, { clientId: 'not-a-guid' }, { clientId: 42 },
+    { clientId: `${'1'.repeat(57)}-1234-5678-9abc` },
+  ]
+  for (const body of invalid) {
+    await assert.rejects(mail.endpoint('mail-microsoft-configure', body), /Application \(client\) ID/)
+    assert.equal(secrets.has('DS_BOT_MICROSOFT_OAUTH_CLIENT_ID'), false, `${JSON.stringify(body)} must not write the credential`)
+    assert.equal(secrets.get('DS_BOT_GOOGLE_OAUTH_CLIENT_ID'), 'google-keep')
+    assert.equal(secrets.get('OTHER_CREDENTIAL'), 'keep-me')
+    assert.equal(mail.mailView().microsoft, false)
+  }
+  const valid = '12345678-1234-1234-1234-123456789abc'
+  await mail.endpoint('mail-microsoft-configure', { clientId: valid })
+  await assert.rejects(mail.endpoint('mail-microsoft-configure', { clientId: 'broken' }), /Application \(client\) ID/)
+  assert.equal(secrets.get('DS_BOT_MICROSOFT_OAUTH_CLIENT_ID'), valid, 'an invalid retry keeps the saved ID')
+  assert.equal(secrets.get('DS_BOT_GOOGLE_OAUTH_CLIENT_ID'), 'google-keep')
+  assert.equal(secrets.get('OTHER_CREDENTIAL'), 'keep-me')
+  assert.equal(mail.mailView().microsoft, true)
+})
+
+test('guided setup refuses writes on a read-only host', async (t) => {
+  withMicrosoftEnv(t, { id: null, secret: null })
+  const { mail, secrets, rt } = harness(t, async () => notFound())
+  rt.readOnly = () => 'The team is read-only'
+  await assert.rejects(
+    mail.endpoint('mail-microsoft-configure', { clientId: '12345678-1234-1234-1234-123456789abc' }),
+    (error) => {
+      assert.equal(error.code, 'bot/read-only')
+      assert.match(error.message, /read-only/)
+      return true
+    },
+  )
+  assert.equal(secrets.size, 0)
+  assert.equal(mail.mailView().microsoft, false)
+})

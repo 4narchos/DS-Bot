@@ -627,11 +627,24 @@ export function mailDiagnostics(code, provider) {
 // The add form opens under the Mailbox catalog row. While the host verifies the
 // login every field is disabled, so a second click cannot add twice; a good add
 // closes the form and drops what was typed.
+const MICROSOFT_CLIENT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const MICROSOFT_ENTRA_URL = 'https://entra.microsoft.com'
+const MICROSOFT_SETUP_STEPS = [
+  'Open Microsoft Entra admin center → App registrations → New registration.',
+  'Name the app DS Bot Mail and choose Personal Microsoft accounts.',
+  'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.',
+  'Copy the Application (client) ID from the app overview.',
+  'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.',
+]
+
 function MailForm({ mail, actions, onClose }) {
   const [fields, setFields] = useState({ address: '', password: '', provider: '', imapHost: '', smtpHost: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const [copies, setCopies] = useState(0)
+  const [clientId, setClientId] = useState('')
+  const [microsoftConfigured, setMicrosoftConfigured] = useState(mail?.microsoft === true)
+  const [setupNote, setSetupNote] = useState(null)
   const busyRef = useRef(false)
   const set = (key, value) => setFields(current => ({ ...current, [key]: value }))
   const providers = PROVIDERS
@@ -639,6 +652,26 @@ function MailForm({ mail, actions, onClose }) {
   const guide = MAIL_GUIDES[chosen]
   const google = chosen === 'gmail' && mail?.google === true
   const outlook = chosen === 'outlook'
+  const microsoftSetup = outlook && !microsoftConfigured
+  const clientIdText = clientId.trim()
+  const saveMicrosoft = () => {
+    if (busyRef.current) return
+    if (clientIdText === '') {
+      setError({ message: t('Enter the Application (client) ID.'), code: 'local', provider: chosen })
+      return
+    }
+    if (clientIdText.length > 64 || !MICROSOFT_CLIENT_ID_RE.test(clientIdText)) {
+      setError({ message: t('Enter a valid Application (client) ID. It looks like a GUID with letters, digits, and hyphens.'), code: 'local', provider: chosen })
+      return
+    }
+    go(() => actions.mailMicrosoftConfigure({ clientId: clientIdText }), (view) => {
+      const ready = view?.microsoft ?? view?.mail?.microsoft
+      if (ready === false) throw new Error(t('Microsoft sign-in is not set up yet. Enter the Application (client) ID above.'))
+      setMicrosoftConfigured(true)
+      setClientId('')
+      setSetupNote('Microsoft sign-in is ready. Press Sign in with Microsoft to continue.')
+    })
+  }
   const go = (task, done) => {
     if (busyRef.current) return
     busyRef.current = true
@@ -657,7 +690,14 @@ function MailForm({ mail, actions, onClose }) {
   const add = () => go(() => actions.mailAccountAdd({ address: fields.address.trim(), password: fields.password, provider: chosen, imapHost: fields.imapHost.trim(), smtpHost: fields.smtpHost.trim() }), onClose)
   const signIn = (provider, flag) => {
     const win = reserveWindow()
-    go(() => actions.mailAccountAdd({ address: fields.address.trim(), [flag]: true }).catch((failure) => { win.close(); throw failure }), (view) => {
+    go(() => actions.mailAccountAdd({ address: fields.address.trim(), [flag]: true }).catch((failure) => {
+      win.close()
+      if (provider === 'microsoft' && /not configured/i.test(String(failure?.message ?? ''))) {
+        setMicrosoftConfigured(false)
+        throw new Error(t('Microsoft sign-in is not set up yet. Enter the Application (client) ID above.'))
+      }
+      throw failure
+    }), (view) => {
       const pending = [...(view?.mail?.pending ?? view?.pending ?? [])]
       const url = pending.find(entry => entry.provider === provider)?.url ?? pending.at(-1)?.url
       if (url) win.go(url)
@@ -666,7 +706,13 @@ function MailForm({ mail, actions, onClose }) {
     })
   }
   const signInWithGoogle = () => signIn('google', 'google')
-  const signInWithMicrosoft = () => signIn('microsoft', 'microsoft')
+  const signInWithMicrosoft = () => {
+    if (microsoftSetup) {
+      openPage(MICROSOFT_ENTRA_URL)
+      return
+    }
+    signIn('microsoft', 'microsoft')
+  }
   const input = (key, label, extra = {}) => h('input', { className: 'bt-input', 'aria-label': label, placeholder: label, value: fields[key], autoComplete: 'off', spellCheck: false, disabled: busy, onChange: e => set(key, e.target.value), ...extra })
   return h('div', { className: 'bt-connector-form bt-mail-form' },
     h(Segmented, { label: t('Provider'), value: chosen, className: 'bt-mail-seg' },
@@ -677,6 +723,15 @@ function MailForm({ mail, actions, onClose }) {
         h('button', { type: 'button', className: 'bt-connector-link', onClick: () => openPage(guide.open) }, t('Open {host}', { host: guide.host })),
         h('button', { type: 'button', className: 'bt-connector-link', onClick: () => openPage(guide.help) }, t('Official help')))) : null,
     input('address', t('Email address'), { type: 'email' }),
+    microsoftSetup ? h('div', { className: 'bt-mail-guide bt-mail-setup' },
+      h('strong', { className: 'bt-mail-setup-title' }, t('Set up Microsoft access')),
+      h('ol', null, MICROSOFT_SETUP_STEPS.map(step => h('li', { key: step }, t(step)))),
+      h('div', { className: 'bt-mail-links' },
+        h('button', { type: 'button', className: 'bt-connector-link', onClick: () => openPage(MICROSOFT_ENTRA_URL) }, t('Set up Microsoft access'))),
+      h('label', { className: 'bt-q-field bt-secret-field' }, h(MaskedInput, { value: clientId, onChange: setClientId, onEnter: saveMicrosoft, label: t('Application (client) ID'), disabled: busy })),
+      h('div', { className: 'bt-secret-row-actions' },
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: saveMicrosoft }, busy ? t('Saving…') : t('Save Client ID')))) : null,
+    outlook && setupNote ? h('div', { className: 'bt-set-hint', role: 'status' }, t(setupNote)) : null,
     outlook ? null : h('label', { className: 'bt-q-field bt-secret-field' }, h(MaskedInput, { value: fields.password, onChange: value => set('password', value), onEnter: add, label: t(guide?.label ?? 'Password or app password'), disabled: busy })),
     chosen === 'other' ? h('div', { className: 'bt-provider-pair' }, input('imapHost', t('IMAP host')), input('smtpHost', t('SMTP host'))) : null,
     busy && chosen === 'gmail' ? h('div', { className: 'bt-set-hint', role: 'status' }, t('Checking Gmail. This can take up to 20 seconds.')) : null,

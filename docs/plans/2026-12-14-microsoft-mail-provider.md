@@ -11,7 +11,8 @@
 
 - **入口始终显示**：设置 → 连接器 → 邮箱里 **Outlook** 与 Gmail 一样无条件出现（选项卡始终存在，输入 Hotmail/Outlook/Live/MSN 地址也识别为 Outlook）。选中后只显示 **Sign in with Microsoft**，不显示密码框或添加按钮；**Other** 仍是 IMAP 逃生口，Gmail 行为不变。
 - **公开客户端 PKCE**：应用注册为 Mobile and desktop applications，重定向 URI `http://localhost`；监听 `http://localhost:<临时端口>/callback`。只需要 `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`，不创建也不发送 `client_secret`（微软对公开客户端带密钥会报 `AADSTS700025`）；换码与刷新只发 `client_id`、PKCE verifier 与 refresh_token。作用域为 `offline_access openid email profile User.Read Mail.ReadWrite Mail.Send`，使用 `common` 租户。
-- **未配置**：按钮仍渲染；点击或在宿主直接发起登录会得到明确设置错误，指出缺少 `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`，不会启动不可用流程，也不会要求密码。
+- **未配置的引导设置**：**Outlook** 与 **Sign in with Microsoft** 仍始终渲染。未配置时表单直接显示 **Configurar acceso a Microsoft**（英文 `Set up Microsoft access`）引导面板：打开 `https://entra.microsoft.com`，列出 New registration、DS Bot Mail、Personal Microsoft accounts、Mobile and desktop applications + `http://localhost`、复制 Application (client) ID 的简短步骤。未配置时点击 **Sign in with Microsoft** 只打开 Entra 引导页，不调用宿主 OAuth，也不显示原始环境变量错误；宿主直连接口仍返回明确的未配置错误。
+- **保存 Client ID**：应用标识通过现有安全输入框（`MaskedInput`）输入，并由 `mail-microsoft-configure` 端点校验：去除首尾空白、只接受 GUID 形式（大小写均可，保存为小写，最长 64），空值、纯空白、格式错误或非字符串一律拒绝且不写任何密钥。通过现有 `host.secrets.writeSecret` 存入 Secrets 保险库（键名 `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`，主机专用范围），不改 `state.json`，响应、日志和界面都不回显该值；环境变量同名值优先于保险库。保存后宿主立即读取（`rt.secretValue`），`mailView().microsoft` 变为 true，无需重启即可进行普通 Microsoft 浏览器 OAuth。保存不会覆盖其他保险库凭据。只读宿主拒绝写入。
 - **回调与状态**：回环监听器和 `mail-sign-in-code` 粘贴回调都要求 `state` 与待处理尝试完全一致；缺失或不匹配时拒绝且不消费待处理尝试。Google 的原始 code 粘贴路径保持原有行为。
 - **发现与端点固定**：登录与刷新前校验 `authorization_endpoint` 和 `token_endpoint` 都位于微软授权源与令牌源；发现失败时回退到完整的内置元数据（含授权端点）；跨源元数据在发给浏览器或发送令牌前被拒绝；刷新仍固定令牌端点来源。
 - **身份**：地址取自 Graph `/me`（`mail`，否则 `userPrincipalName`）；`/me` 失败时不回退到表单输入地址。账户为 `provider: 'outlook'`、`auth: 'microsoft'`，令牌沿用 `MAIL_<address>_TOKEN` / `MAIL_<address>_REFRESH`，刷新失败标记 **Sign in again**，重新登录合并到同一账户。
@@ -25,7 +26,7 @@
 
 ## 已知限制
 
-- 真实 Microsoft 账号的端到端登录、刷新、搜索、读信、附件、发信尚未由实现者验证：需要用户在自己的 Microsoft Entra 注册应用并只在 DS Bot 进程设置 `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`，然后在浏览器完成一次登录。
+- 真实 Microsoft 账号的端到端登录、刷新、搜索、读信、附件、发信尚未由实现者验证：需要用户在自己的 Microsoft Entra 注册应用，把 Application (client) ID 填入引导设置（或设置 `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`），然后在浏览器完成一次登录。
 - 租户若限制应用注册或同意授权则无法使用，可改用 **Other** 的 IMAP 应用密码。
 - 原始 MIME 超过约 3 MiB 的邮件不通过简单发信发送。
 - 自动测试使用伪造的 Graph/元数据响应，覆盖请求形状、状态防伪、端点固定、过滤与重试。
@@ -33,3 +34,4 @@
 ## 变更
 
 - 2026-12-14：初版设计随 PR #3984 合入；随后按评审修正：Outlook 始终显示、公开客户端去密钥、回调状态校验、发现端点固定、Graph 搜索与 429/会话处理、中文设计文档与索引归位。
+- 2026-12-14：增加应用内 Microsoft 引导设置：未配置时显示 Entra 注册步骤与安全 Client ID 输入，经 `mail-microsoft-configure` 存入 Secrets 保险库，保存后无需重启即可发起普通 Microsoft OAuth；仅接受 GUID，不回显、不覆盖其他凭据，环境变量仍优先。

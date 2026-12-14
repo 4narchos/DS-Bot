@@ -28,6 +28,8 @@ const MICROSOFT_TOKEN_ENDPOINT = 'https://login.microsoftonline.com/common/oauth
 const MICROSOFT_TOKEN_ORIGIN = new URL(MICROSOFT_TOKEN_ENDPOINT).origin
 const MICROSOFT_SCOPES = 'offline_access openid email profile User.Read Mail.ReadWrite Mail.Send'
 const MICROSOFT_GRAPH_ME = 'https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName'
+const MICROSOFT_CLIENT_ID_SECRET = 'DS_BOT_MICROSOFT_OAUTH_CLIENT_ID'
+const MICROSOFT_CLIENT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const GMAIL_VERIFY_TIMEOUT_MS = 20_000
 const MAX_REQUESTS = 20
 const MAX_KNOWN_SEND_OUTCOMES = 64
@@ -220,9 +222,12 @@ export function install(rt, host) {
     id: process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_ID,
     secret: process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET,
   })
-  const microsoftClient = () => ({
-    id: process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID,
-  })
+  const microsoftClient = () => {
+    const env = process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID
+    const id = typeof env === 'string' ? env.trim() : ''
+    const stored = id === '' && typeof rt.secretValue === 'function' ? rt.secretValue(MICROSOFT_CLIENT_ID_SECRET) : undefined
+    return { id: id || (typeof stored === 'string' ? stored.trim() : '') || undefined }
+  }
   const googleReady = () => Boolean(googleClient().id && googleClient().secret)
   const microsoftReady = () => Boolean(microsoftClient().id)
   const oauthProviders = {
@@ -1146,6 +1151,16 @@ export function install(rt, host) {
   }
 
   const endpoints = {
+    async 'mail-microsoft-configure'(body) {
+      if (disposed) throw new Error('Mail connector is closed')
+      const readOnly = rt.readOnly?.()
+      if (readOnly !== undefined) throw readOnlyError(readOnly)
+      const raw = typeof body.clientId === 'string' ? body.clientId.trim() : ''
+      if (raw === '') throw new Error('Enter the Microsoft Application (client) ID')
+      if (raw.length > 64 || !MICROSOFT_CLIENT_ID_RE.test(raw)) throw new Error('Enter a valid Microsoft Application (client) ID')
+      await host.secrets.writeSecret(MICROSOFT_CLIENT_ID_SECRET, raw.toLowerCase(), 'Microsoft mail sign-in app')
+      return mailView()
+    },
     async 'mail-account-add'(body) {
       const address = String(body.address ?? '').trim().toLowerCase()
       if (body.google === true || body.microsoft === true) {
