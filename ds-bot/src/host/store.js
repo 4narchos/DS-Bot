@@ -35,7 +35,7 @@ export function pendingPartSwitchSession(switching, rooms, botId, blocked) {
   if (!Array.isArray(room?.members) || !room.members.includes(botId)) return undefined
   if (switching == null || typeof switching !== 'object' || Array.isArray(switching)) return undefined
   for (const [sid, entry] of Object.entries(switching)) {
-    if (entry != null && entry.archiveOnly !== true && entry.botId === botId && entry.roomId === blocked.roomId) {
+    if (entry != null && entry.archiveOnly !== true && entry.orphanOnly !== true && entry.botId === botId && entry.roomId === blocked.roomId) {
       return sid
     }
   }

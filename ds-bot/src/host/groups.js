@@ -3870,47 +3870,133 @@ export function install(rt) {
     }
   }
 
+  const creatingGroupSessions = new Map()
+
   async function groupSessionFor(room, member) {
-    return withActiveGroupMember(room.id, member.id, async () => {
+    const isGone = () => disposed
+      || rt.roomOf(room.id) !== room
+      || rt.deletingRooms?.has(room.id)
+      || !room.members.includes(member.id)
+      || rt.botOf(member.id) !== member
+    const key = `${room.id}:${member.id}`
+    const inflight = creatingGroupSessions.get(key)
+    if (inflight !== undefined) {
+      if (isGone()) return undefined
+      const resolved = await inflight
+      if (resolved === undefined || isGone()) return undefined
+      return resolved
+    }
+    if (isGone()) return undefined
+
+    let createdNewSession = false
+    const run = withActiveGroupMember(room.id, member.id, async () => {
       await rt.waitForGroupNewPart?.(room.id, member.id)
-      if (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(member.id) || rt.botOf(member.id) === undefined) return undefined
+      if (isGone()) return undefined
       room.sessions ??= {}
       const known = room.sessions[member.id]
       if (known !== undefined) {
         await rt.ensureCapabilities(known)
-        return { id: known, brief: undefined }
+        return isGone() ? undefined : { id: known, brief: undefined }
       }
+      if (rt.readOnly?.() !== undefined) return undefined
+      const hasLeaseFence = rt.hasLoaded?.() === true && typeof rt.teamWriteLease === 'function'
+      const writeLease = hasLeaseFence ? rt.teamWriteLease() : undefined
+      if (hasLeaseFence && writeLease === undefined) return undefined
       const dir = rt.workDirOf({ botId: member.id, roomId: room.id })
       const id = await rt.createSession(`${member.name} · ${room.name}`, { dir, bot: member })
-      const gone = rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(member.id) || rt.botOf(member.id) === undefined
-      if (gone || room.sessions?.[member.id] !== undefined) {
-        void ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
+      const archiveUnused = async () => {
+        await ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
           .catch(error => rt.warn('ds-bot: unused group Session of %s in %s not archived: %s', member.name, room.name, error))
-        return gone ? undefined : groupSessionFor(room, member)
       }
+      const leaseLost = () => {
+        if (rt.readOnly?.() !== undefined) return true
+        if (writeLease !== undefined && typeof rt.assertTeamWriteLease === 'function') {
+          try { rt.assertTeamWriteLease(writeLease) } catch { return true }
+        }
+        return false
+      }
+      if (isGone() || leaseLost()) {
+        await archiveUnused()
+        return undefined
+      }
+      if (room.sessions?.[member.id] !== undefined) {
+        await archiveUnused()
+        const existing = room.sessions[member.id]
+        await rt.ensureCapabilities(existing)
+        return isGone() ? undefined : { id: existing, brief: undefined }
+      }
+      const hadAnchoredSeen = Number.isInteger(room.seen?.[member.id]) || Number.isInteger(room.cleanFloor?.[member.id])
+      try {
+        const ref = await rt.desiredModel(member)
+        if (ref !== undefined) {
+          const modelScope = await rt.sessionModelScope?.(id, { cwd: dir }, ref) ?? { cwd: dir }
+          const effort = await rt.desiredEffort(member, ref, modelScope)
+          await rt.selectSessionModel(id, { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, { modelScope })
+            .catch(error => rt.warn('ds-bot: model for %s in %s not applied: %s', member.name, room.name, error))
+        }
+        await rt.applyPermission(member, id, room)
+          .catch(error => rt.warn('ds-bot: permission for %s in %s not applied: %s', member.name, room.name, error))
+      } catch (configError) {
+        await archiveUnused()
+        throw configError
+      }
+      if (isGone() || leaseLost()) {
+        await archiveUnused()
+        return undefined
+      }
+      if (room.sessions?.[member.id] !== undefined) {
+        await archiveUnused()
+        const existing = room.sessions[member.id]
+        await rt.ensureCapabilities(existing)
+        return isGone() ? undefined : { id: existing, brief: undefined }
+      }
+      room.sessions ??= {}
       room.sessions[member.id] = id
       rt.groupOwners.set(id, { botId: member.id, roomId: room.id })
+      const hadBlocked = Object.hasOwn(member, 'blocked')
+      const prevBlocked = member.blocked
+      let updatedBlocked
       if (member.blocked?.roomId === room.id
         && member.blocked.code === 'PART_SWITCH_FAILED'
         && member.blocked.sessionId === undefined) {
-        member.blocked = { ...member.blocked, sessionId: id }
+        updatedBlocked = { ...member.blocked, sessionId: id }
+        member.blocked = updatedBlocked
       }
-      const hadAnchoredSeen = Number.isInteger(room.seen?.[member.id]) || Number.isInteger(room.cleanFloor?.[member.id])
-      const ref = await rt.desiredModel(member)
-      if (ref !== undefined) {
-        const modelScope = await rt.sessionModelScope?.(id, { cwd: dir }, ref) ?? { cwd: dir }
-        const effort = await rt.desiredEffort(member, ref, modelScope)
-        await rt.selectSessionModel(id, { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, { modelScope })
-          .catch(error => rt.warn('ds-bot: model for %s in %s not applied: %s', member.name, room.name, error))
+      try {
+        await rt.save({ required: true, ...(writeLease !== undefined ? { lease: writeLease } : {}) })
+      } catch (saveError) {
+        if (room.sessions?.[member.id] === id) delete room.sessions[member.id]
+        if (rt.groupOwners.get(id)?.roomId === room.id && rt.groupOwners.get(id)?.botId === member.id) {
+          rt.groupOwners.delete(id)
+        }
+        if (updatedBlocked !== undefined && member.blocked === updatedBlocked) {
+          if (hadBlocked) member.blocked = prevBlocked
+          else delete member.blocked
+        }
+        await archiveUnused()
+        if (disposed || rt.readOnly?.() !== undefined || saveError?.code === 'ELOCKLOST' || saveError?.code === 'bot/read-only') {
+          return undefined
+        }
+        throw saveError
       }
-      await rt.applyPermission(member, id, room)
-        .catch(error => rt.warn('ds-bot: permission for %s in %s not applied: %s', member.name, room.name, error))
-      await rt.save()
+      createdNewSession = true
       await rt.resolveAgent(id)
         .catch(error => rt.warn('ds-bot: scoped tools for %s in %s not applied: %s', member.name, room.name, error))
       await rt.ensureCapabilities(id)
+      if (isGone()) return undefined
       return { id, brief: hadAnchoredSeen ? undefined : await rt.ownChatBrief(member) }
     })
+
+    const tracked = run.finally(() => {
+      if (creatingGroupSessions.get(key) === tracked) creatingGroupSessions.delete(key)
+    })
+    creatingGroupSessions.set(key, tracked)
+    const result = await tracked
+    if (createdNewSession && result !== undefined && !isGone() && rt.readOnly?.() === undefined
+      && rt.hasPendingPartSwitch?.(member.id, room.id) === true) {
+      void rt.heldBack?.().catch(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error))
+    }
+    return result
   }
 
   // ---------------------------------------------------------------------------
@@ -5452,7 +5538,9 @@ export function install(rt) {
   rt.reconcileWedgedRoomWorks = reconcileWedgedRoomWorks
 
   async function retryRoomMember(room, member, sessionId) {
-    const canRetry = () => rt.roomOf(room.id) === room && !rt.deletingRooms?.has(room.id)
+    if (rt.readOnly?.() !== undefined) return
+    const canRetry = () => rt.readOnly?.() === undefined
+      && rt.roomOf(room.id) === room && !rt.deletingRooms?.has(room.id)
       && room.members.includes(member.id) && room.sessions?.[member.id] === sessionId
       && !activeInRoom(room, member.id) && rt.isSwitchingPart?.(sessionId) !== true
       && rt.isGroupNewPartActive?.(room.id, member.id) !== true
@@ -8286,6 +8374,7 @@ export function install(rt) {
   // Rounds stop with the plugin.
   ctx.effect(() => () => {
     disposed = true
+    creatingGroupSessions.clear()
     presented.clear()
     explicitCallsByExchange.clear()
     pendingResumedRoomWorks.clear()

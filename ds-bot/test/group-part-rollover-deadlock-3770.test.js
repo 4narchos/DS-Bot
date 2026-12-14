@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import { createRuntime } from '../index.js'
-import { AUTO_SWITCH_RESUME_LIMIT, SOURCE_KIND } from '../src/host/constants.js'
+import { AUTO_SWITCH_RESUME_LIMIT, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 import { inspectDeliveryStatusFromEvents } from '../src/host/dsh-adapter.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -3362,4 +3362,869 @@ test('R3 P2-3 (#3770): missing-session /new-part preserves PART_SWITCH_FAILED in
   const host3 = await startHost({ home: host2.home })
   t.after(async () => { await host3.stop() })
   assert.equal(host3.rt.botOf('b1').blocked, undefined, 'reload from disk must prune PART_SWITCH_FAILED when only archiveOnly switching remains')
+})
+
+test('R4 P1-1 (#3770): samePart orphan freshId exhaustion marks orphanOnly (not archiveOnly) and Retry NEVER archives the active session', async (t) => {
+  // Subcase A: active g-b1-1 has unarchived orphan freshId g-b1-orphan that exhausts 5 retries ->
+  // marks orphanOnly=true (never archiveOnly=true), never sets PART_SWITCH_FAILED, and Retry for a
+  // co-existing stalled g-b1-0 -> g-b1-1 retires the orphan without EVER archiving active g-b1-1.
+  {
+    const seed = makeGroupTeam()
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        freshId: 'g-b1-orphan',
+        woken: true,
+        since: Date.now() - 10_000,
+      },
+    }
+    const fail = {
+      archive: new Set(['g-b1-orphan']),
+      archiveError: new Error('orphan busy'),
+    }
+    const host = await startHost({ seed, fail })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    for (let i = 0; i < 6; i += 1) {
+      await rt.heldBack()
+    }
+
+    const swAfterExhaust = host.readDiskState().switching['g-b1-1']
+    assert.ok(swAfterExhaust !== undefined, 'active session keeps orphanOnly cleanup record until orphan retires')
+    assert.equal(swAfterExhaust.orphanOnly, true, 'samePart orphan exhaustion must set orphanOnly=true')
+    assert.equal(swAfterExhaust.archiveOnly, undefined, 'samePart orphan exhaustion must NEVER set archiveOnly=true')
+    assert.equal(swAfterExhaust.stalled, true)
+    assert.equal(swAfterExhaust.freshId, 'g-b1-orphan')
+    assert.equal(rt.botOf('b1').blocked, undefined, 'orphanOnly entry must not surface PART_SWITCH_FAILED')
+    assert.equal(rt.hasPendingPartSwitch('b1', 'r1'), false, 'orphanOnly must not count as pending part switch')
+    assert.equal(rt.isSamePartStalledSwitch('g-b1-1'), false, 'orphanOnly must not block same-part dispatch')
+    assert.equal(rt.hasHeldPartSwitchingSource('g-b1-1'), false)
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-1'), false, 'active session g-b1-1 must not be archived')
+
+    // Subcase A1: add stalled older part g-b1-0 -> g-b1-1 while orphan archive STILL fails ->
+    // Retry must recover g-b1-0 -> g-b1-1, keep state.switching['g-b1-1'] until orphan retires,
+    // and NEVER call archiveSession('g-b1-1').
+    rt.roomOf('r1').segments = { b1: [{ sessionId: 'g-b1-0', endedAt: Date.now() - 5_000 }] }
+    rt.state.switching['g-b1-0'] = {
+      botId: 'b1',
+      roomId: 'r1',
+      since: Date.now() - 60_000,
+      attempts: 5,
+      stalled: true,
+      stalledAt: Date.now() - 1_000,
+      lastError: 'target busy',
+    }
+    rt.botOf('b1').blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', sessionId: 'g-b1-1', at: Date.now() - 1_000 }
+    host.agentOf('g-b1-0').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Held input from g-b1-0 during still-failing orphan' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r4-p11-a1', userOriginated: true },
+    }))
+    await rt.save()
+
+    const retry1 = await host.call('resume', { botId: 'b1', roomId: 'r1', sessionId: 'g-b1-1' })
+    assert.equal(retry1.ok, true, JSON.stringify(retry1))
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-1'), false, 'Retry must NEVER archive active session g-b1-1')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-0'), true, 'stalled older part g-b1-0 must be archived')
+    assert.equal(host.readDiskState().switching['g-b1-0'], undefined)
+    assert.equal(host.readDiskState().switching['g-b1-1']?.orphanOnly, true, 'orphanOnly record must stay until orphan retires')
+    assert.equal(host.readDiskState().switching['g-b1-1']?.freshId, 'g-b1-orphan')
+    assert.equal(rt.botOf('b1').blocked, undefined, 'bot.blocked must clear once real stalled switch g-b1-0 recovers')
+    assert.ok(
+      host.agentOf('g-b1-1').calls.some(([, m]) => String(m?.content?.[0]?.text ?? '').includes('Held input from g-b1-0 during still-failing orphan')),
+      'g-b1-0 held message must be delivered to active g-b1-1',
+    )
+
+    // Subcase A2: orphan archive now succeeds on next Retry -> retires g-b1-orphan and clears
+    // state.switching['g-b1-1'], still NEVER archiving active g-b1-1.
+    fail.archive.clear()
+    rt.roomOf('r1').segments.b1.push({ sessionId: 'g-b1-prev', endedAt: Date.now() - 2_000 })
+    rt.state.switching['g-b1-prev'] = {
+      botId: 'b1',
+      roomId: 'r1',
+      since: Date.now() - 60_000,
+      attempts: 5,
+      stalled: true,
+      stalledAt: Date.now() - 1_000,
+      lastError: 'target busy',
+    }
+    rt.botOf('b1').blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', sessionId: 'g-b1-1', at: Date.now() - 500 }
+    host.agentOf('g-b1-prev').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Held input from g-b1-prev once orphan recovers' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r4-p11-a2', userOriginated: true },
+    }))
+    await rt.save()
+
+    const retry2 = await host.call('resume', { botId: 'b1', roomId: 'r1', sessionId: 'g-b1-1' })
+    assert.equal(retry2.ok, true, JSON.stringify(retry2))
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-1'), false, 'active session g-b1-1 must NEVER be archived')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-orphan'), true, 'orphan freshId g-b1-orphan must be archived on Retry')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-prev'), true, 'stalled older part g-b1-prev must be archived')
+    assert.equal(host.readDiskState().switching['g-b1-1'], undefined, 'orphanOnly record cleared once orphan retires')
+    assert.equal(host.readDiskState().switching['g-b1-prev'], undefined)
+    assert.ok(
+      host.agentOf('g-b1-1').calls.some(([, m]) => String(m?.content?.[0]?.text ?? '').includes('Held input from g-b1-prev once orphan recovers')),
+      'g-b1-prev held message must be delivered to active g-b1-1',
+    )
+  }
+
+  // Subcase B: defensive guard for a legacy persisted `archiveOnly: true` on active `g-b1-1`
+  // with `freshId: 'g-b1-legacy-orphan'` -> Retry retires only the orphan, NEVER archiving `g-b1-1`.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-0', endedAt: Date.now() - 5_000 }] }
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        freshId: 'g-b1-legacy-orphan',
+        woken: true,
+        archiveOnly: true,
+        stalled: true,
+        attempts: 5,
+        since: Date.now() - 60_000,
+      },
+      'g-b1-0': {
+        botId: 'b1',
+        roomId: 'r1',
+        stalled: true,
+        attempts: 5,
+        since: Date.now() - 60_000,
+      },
+    }
+    seed.bots.b1.blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', sessionId: 'g-b1-1', at: Date.now() - 1_000 }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    host.agentOf('g-b1-0').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Held input under legacy archiveOnly active entry' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r4-p11-b', userOriginated: true },
+    }))
+
+    const retryRes = await host.call('resume', { botId: 'b1', roomId: 'r1', sessionId: 'g-b1-1' })
+    assert.equal(retryRes.ok, true, JSON.stringify(retryRes))
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-1'), false, 'defensive guard must NEVER archive active g-b1-1 even for legacy archiveOnly')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-legacy-orphan'), true, 'legacy orphan freshId must be retired')
+    assert.equal(host.archived.some(([sid]) => sid === 'g-b1-0'), true)
+    assert.equal(host.readDiskState().switching['g-b1-1'], undefined)
+    assert.equal(host.readDiskState().switching['g-b1-0'], undefined)
+  }
+})
+
+test('R4 P1-2 (#3770): readOnly and lost-lock guards block resumeBot, ensureGroupMemberSession, and retryRoomMember from creating orphans or firing LLM turns', async (t) => {
+  // Subcase A: true read-only host (state.lock held by live external pid).
+  {
+    const seed = makeGroupTeam()
+    delete seed.rooms.r1.sessions.b1
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 5_000 }] }
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        stalled: true,
+        attempts: 5,
+        since: Date.now() - 60_000,
+      },
+    }
+    seed.bots.b1.blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', at: Date.now() - 1_000 }
+    const seedHost = await startHost({ seed })
+    const home = seedHost.home
+    await seedHost.stop({ keep: true })
+    writeFileSync(join(home, 'state.lock'), JSON.stringify({
+      pid: process.ppid,
+      host: hostname(),
+      token: 'primary-host-lock-token',
+    }))
+    const readonlyHost = await startHost({ home })
+    t.after(async () => { await readonlyHost.stop() })
+
+    assert.match(String(readonlyHost.rt.readOnly() ?? ''), /another dsh/, 'host sharing lock with live external pid must be read-only')
+    const delivered = []
+    const origDeliver = readonlyHost.rt.deliver
+    readonlyHost.rt.deliver = async (opts) => {
+      delivered.push(opts)
+      return origDeliver(opts)
+    }
+
+    const ensured = await readonlyHost.rt.ensureGroupMemberSession(readonlyHost.rt.roomOf('r1'), readonlyHost.rt.botOf('b1'))
+    assert.equal(ensured, undefined, 'read-only ensureGroupMemberSession must return undefined')
+    assert.equal(readonlyHost.created.length, 0, 'read-only ensureGroupMemberSession must not create any session')
+    assert.equal(readonlyHost.rt.roomOf('r1').sessions.b1, undefined)
+
+    await readonlyHost.rt.resumeBot(readonlyHost.rt.botOf('b1'), { roomId: 'r1', sessionId: 'g-b1-1' })
+    assert.equal(readonlyHost.created.length, 0, 'read-only resumeBot must not create any session')
+    assert.equal(delivered.length, 0, 'read-only resumeBot must not fire any LLM turn')
+
+    // Even if retryRoomMember is invoked directly for an existing session on a read-only host,
+    // it must NOT deliver a turn.
+    await readonlyHost.rt.retryRoomMember(readonlyHost.rt.roomOf('r1'), readonlyHost.rt.botOf('b2'), 'g-b2-1')
+    assert.equal(delivered.length, 0, 'read-only retryRoomMember must not deliver any LLM turn')
+  }
+
+  // Subcase B: writable host loses lock during createSession -> archives uncommitted session,
+  // rolls back in-memory state, and does NOT fire retryRoomMember / LLM turn.
+  {
+    const seed = makeGroupTeam()
+    delete seed.rooms.r1.sessions.b1
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 5_000 }] }
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        stalled: true,
+        attempts: 5,
+        since: Date.now() - 60_000,
+      },
+    }
+    seed.bots.b1.blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', at: Date.now() - 1_000 }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    const delivered = []
+    const origDeliver = rt.deliver
+    rt.deliver = async (opts) => {
+      delivered.push(opts)
+      return origDeliver(opts)
+    }
+
+    const origCreate = host.ctx.sessionController.create
+    host.ctx.sessionController.create = async (opts) => {
+      const res = await origCreate(opts)
+      // Another live host process takes over state.lock while createSession is in flight.
+      writeFileSync(join(host.home, 'state.lock'), JSON.stringify({
+        pid: process.ppid,
+        host: hostname(),
+        token: 'foreign-lock-token',
+      }))
+      return res
+    }
+
+    await rt.resumeBot(rt.botOf('b1'), { roomId: 'r1', sessionId: 'g-b1-1' })
+    assert.equal(host.created.length, 1, 'createSession ran once before lock loss was observed')
+    const orphanSid = host.created[0]
+    assert.equal(host.archived.some(([sid]) => sid === orphanSid), true, 'uncommitted orphan session must be archived cleanly on lock loss')
+    assert.equal(rt.roomOf('r1').sessions.b1, undefined, 'room.sessions.b1 must remain undefined after lock loss')
+    assert.equal(rt.groupOwners.has(orphanSid), false, 'rt.groupOwners must not retain uncommitted session')
+    assert.equal(rt.botOf('b1').blocked?.sessionId, undefined, 'bot.blocked.sessionId must not bind to uncommitted session')
+    assert.equal(delivered.length, 0, 'lost-lock resumeBot must not fire any LLM turn')
+  }
+
+  // Subcase C: required rt.save() rejects with ELOCKLOST after in-memory assignment ->
+  // rolls back room.sessions, rt.groupOwners, and member.blocked and archives uncommitted session.
+  {
+    const seed = makeGroupTeam()
+    delete seed.rooms.r1.sessions.b1
+    seed.bots.b1.blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', at: Date.now() - 1_000 }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    let sawRequired = false
+    const origSave = rt.save
+    rt.save = async (opts = {}) => {
+      if (opts.required === true) {
+        sawRequired = true
+        throw Object.assign(new Error('ds-bot lost the state lock to another dsh'), { code: 'ELOCKLOST' })
+      }
+      return origSave(opts)
+    }
+
+    const ensured = await rt.ensureGroupMemberSession(rt.roomOf('r1'), rt.botOf('b1'))
+    assert.equal(sawRequired, true, 'groupSessionFor must persist via rt.save({ required: true })')
+    assert.equal(ensured, undefined, 'ELOCKLOST during required save must return undefined')
+    assert.equal(host.created.length, 1)
+    const rolledBackSid = host.created[0]
+    assert.equal(host.archived.some(([sid]) => sid === rolledBackSid), true, 'uncommitted session must be archived on required-save failure')
+    assert.equal(rt.roomOf('r1').sessions.b1, undefined, 'room.sessions.b1 must be rolled back')
+    assert.equal(rt.groupOwners.has(rolledBackSid), false, 'rt.groupOwners must be rolled back')
+    assert.equal(rt.botOf('b1').blocked?.sessionId, undefined, 'member.blocked must be rolled back')
+  }
+})
+
+test('R4 P1-3 (#3770): groupSessionFor serializes concurrent callers per (roomId, botId) until model, permission, and required save all finish', async (t) => {
+  const seed = makeGroupTeam()
+  delete seed.rooms.r1.sessions.b1
+  const host = await startHost({ seed })
+  t.after(async () => { await host.stop() })
+  const { rt } = host
+
+  const selectEntered = Promise.withResolvers()
+  const releaseSelect = Promise.withResolvers()
+  const permEntered = Promise.withResolvers()
+  const releasePerm = Promise.withResolvers()
+  const saveEntered = Promise.withResolvers()
+  const releaseSave = Promise.withResolvers()
+
+  let selectDone = false
+  let permDone = false
+  let saveDone = false
+
+  rt.desiredModel = async () => 'deepseek/deepseek-chat'
+  rt.desiredEffort = async () => undefined
+  const origSelect = rt.selectSessionModel
+  rt.selectSessionModel = async (...args) => {
+    selectEntered.resolve()
+    await releaseSelect.promise
+    const res = await origSelect(...args)
+    selectDone = true
+    return res
+  }
+  const origPerm = rt.applyPermission
+  rt.applyPermission = async (...args) => {
+    permEntered.resolve()
+    await releasePerm.promise
+    const res = await origPerm(...args)
+    permDone = true
+    return res
+  }
+  const origSave = rt.save
+  rt.save = async (opts = {}) => {
+    if (opts.required === true) {
+      saveEntered.resolve()
+      await releaseSave.promise
+      const res = await origSave(opts)
+      saveDone = true
+      return res
+    }
+    return origSave(opts)
+  }
+
+  const room = rt.roomOf('r1')
+  const bot = rt.botOf('b1')
+  const settled = []
+  const p1 = rt.ensureGroupMemberSession(room, bot).then((val) => {
+    settled.push({ caller: 1, val, selectDone, permDone, saveDone })
+    return val
+  })
+  const p2 = rt.ensureGroupMemberSession(room, bot).then((val) => {
+    settled.push({ caller: 2, val, selectDone, permDone, saveDone })
+    return val
+  })
+
+  await selectEntered.promise
+  await settle(20)
+  assert.equal(host.created.length, 1, 'concurrent callers must share a single createSession call')
+  assert.equal(room.sessions.b1, undefined, 'room.sessions.b1 must not be exposed before model/permission finish')
+  assert.equal(settled.length, 0, 'neither caller may resolve before selectSessionModel finishes')
+
+  releaseSelect.resolve()
+  await permEntered.promise
+  await settle(20)
+  assert.equal(selectDone, true)
+  assert.equal(permDone, false)
+  assert.equal(room.sessions.b1, undefined, 'room.sessions.b1 must not be exposed before applyPermission finishes')
+  assert.equal(settled.length, 0, 'neither caller may resolve before applyPermission finishes')
+
+  releasePerm.resolve()
+  await saveEntered.promise
+  await settle(20)
+  assert.equal(permDone, true)
+  assert.equal(saveDone, false)
+  assert.equal(settled.length, 0, 'neither caller may resolve before required save finishes')
+
+  releaseSave.resolve()
+  const [res1, res2] = await Promise.all([p1, p2])
+  assert.ok(typeof res1?.id === 'string' && res1.id === host.created[0])
+  assert.equal(res2?.id, res1.id, 'both concurrent callers must receive the exact same initialized session')
+  assert.equal(host.created.length, 1, 'exactly one session created')
+  assert.equal(host.archived.length, 0, 'no duplicate session created/archived')
+  assert.equal(settled.length, 2)
+  for (const entry of settled) {
+    assert.equal(entry.selectDone, true, `caller ${entry.caller} resolved before selectSessionModel finished`)
+    assert.equal(entry.permDone, true, `caller ${entry.caller} resolved before applyPermission finished`)
+    assert.equal(entry.saveDone, true, `caller ${entry.caller} resolved before required save finished`)
+  }
+  assert.equal(host.readDiskState().rooms.r1.sessions.b1, res1.id)
+})
+
+test('R4 P2-4 (#3770): resumeBot never falls back to stale room.sessions and re-checks live room/member/session after awaits', async (t) => {
+  // Subcase A: concurrent room deletion during ensureGroupMemberSession -> even if stale room object
+  // still holds a session reference, resumeBot must NOT fall back, mutate blocked, or call retryRoomMember.
+  {
+    const seed = makeGroupTeam()
+    delete seed.rooms.r1.sessions.b1
+    seed.switching = {
+      'g-b1-1': { botId: 'b1', roomId: 'r1', stalled: true, attempts: 5, since: Date.now() - 60_000 },
+    }
+    seed.bots.b1.blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', at: Date.now() - 1_000 }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    const staleRoom = rt.roomOf('r1')
+    let retryPartCalled = false
+    let retryMemberCalled = false
+    rt.retryStalledPartSwitches = async () => {
+      retryPartCalled = true
+      return { attempted: false, recovered: true, backgroundOnly: false, wokeSession: false }
+    }
+    rt.retryRoomMember = async () => {
+      retryMemberCalled = true
+    }
+    rt.ensureGroupMemberSession = async () => {
+      // Room is deleted concurrently while stale object happens to hold a stale session id.
+      staleRoom.sessions.b1 = 'stale-ghost-session'
+      delete rt.state.rooms.r1
+      return undefined
+    }
+
+    await rt.resumeBot(rt.botOf('b1'), { roomId: 'r1', sessionId: 'g-b1-1' })
+    assert.equal(retryPartCalled, false, 'must not call retryStalledPartSwitches when ensureGroupMemberSession returns undefined')
+    assert.equal(retryMemberCalled, false, 'must not call retryRoomMember on deleted room')
+    assert.equal(rt.botOf('b1').blocked?.sessionId, undefined, 'must not bind bot.blocked.sessionId to stale room session')
+  }
+
+  // Subcase B: concurrent room deletion during retryStalledPartSwitches -> must NOT clear blocked,
+  // call reconcileWedgedRoomWorks, or call retryRoomMember.
+  {
+    const seed = makeGroupTeam()
+    seed.switching = {
+      'g-b1-1': { botId: 'b1', roomId: 'r1', stalled: true, attempts: 5, since: Date.now() - 60_000 },
+    }
+    seed.bots.b1.blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', sessionId: 'g-b1-1', at: Date.now() - 1_000 }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    let reconcileCalled = false
+    let retryMemberCalled = false
+    rt.reconcileWedgedRoomWorks = async () => { reconcileCalled = true }
+    rt.retryRoomMember = async () => { retryMemberCalled = true }
+    rt.retryStalledPartSwitches = async () => {
+      delete rt.state.rooms.r1
+      return { attempted: true, recovered: true, backgroundOnly: false, wokeSession: false }
+    }
+
+    await rt.resumeBot(rt.botOf('b1'), { roomId: 'r1', sessionId: 'g-b1-1' })
+    assert.equal(reconcileCalled, false, 'must not reconcile wedged works after room was deleted mid-recovery')
+    assert.equal(retryMemberCalled, false, 'must not call retryRoomMember after room was deleted mid-recovery')
+    assert.equal(rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED', 'must not mutate blocked on deleted room')
+  }
+
+  // Subcase C: member session replaced concurrently during retryStalledPartSwitches -> must NOT call retryRoomMember.
+  {
+    const seed = makeGroupTeam()
+    seed.bots.b1.blocked = { code: 'PART_SWITCH_FAILED', roomId: 'r1', sessionId: 'g-b1-1', at: Date.now() - 1_000 }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+
+    let retryMemberCalled = false
+    rt.retryRoomMember = async () => { retryMemberCalled = true }
+    rt.retryStalledPartSwitches = async () => {
+      rt.roomOf('r1').sessions.b1 = 'g-b1-replaced'
+      return { attempted: true, recovered: true, backgroundOnly: false, wokeSession: false }
+    }
+
+    await rt.resumeBot(rt.botOf('b1'), { roomId: 'r1', sessionId: 'g-b1-1' })
+    assert.equal(retryMemberCalled, false, 'must not call retryRoomMember when live room session changed mid-recovery')
+    assert.equal(rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED', 'must not clear blocked when live session changed mid-recovery')
+  }
+})
+
+test('R4 P2-5 (#3770): hasHeldPartDelivery recognizes REPLY_KIND with coordDirectContinuation=true in handoffPending and inbox, while rejecting plain REPLY_KIND', async (t) => {
+  const seed = makeGroupTeam()
+  seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
+  seed.rooms.r1.sessions.b1 = 'g-b1-2'
+  const host = await startHost({ seed })
+  t.after(async () => { await host.stop() })
+  const { rt } = host
+  const db = rt.coordDb
+
+  const work = db.createWork({
+    workId: 'w-r4-p25-reply-cont',
+    workRef: 'W501',
+    botId: 'b1',
+    kind: 'task',
+    originKind: 'handoff',
+    roomId: 'r1',
+    logicalAddress: 'room:r1:b1',
+    sessionId: 'g-b1-1',
+    status: 'queued',
+  }).work
+  db.receiveMessage({
+    workId: work.workId,
+    kind: 'request',
+    wake: true,
+    payload: { role: 'request', renderedText: 'Card reply direct continuation work' },
+  })
+  const claimed = db.claimReady({ workId: work.workId })
+  const { deliveryKey } = db.beginDeliveryAttempt({
+    workId: work.workId,
+    claimToken: claimed.claimToken,
+    throughSeq: claimed.claimedInboxSeq,
+    sessionId: 'g-b1-1',
+  })
+  const runningWork = db.getWork(work.workId)
+
+  // 1. Stalled handoffPending with REPLY_KIND + coordDirectContinuation: true in handoffMeta.info.
+  rt.state.switching['g-b1-1'] = {
+    botId: 'b1',
+    roomId: 'r1',
+    handoffPending: true,
+    stalled: true,
+    attempts: 5,
+    since: Date.now() - 60_000,
+    handoffMeta: {
+      resume: true,
+      info: {
+        kind: REPLY_KIND,
+        coordDirectContinuation: true,
+        coordWorkId: work.workId,
+        idempotencyKey: deliveryKey,
+        coordDeliveryKey: deliveryKey,
+        coordClaimToken: claimed.claimToken,
+      },
+    },
+  }
+  await rt.save()
+  assert.equal(
+    await rt.hasHeldPartDelivery('g-b1-2', runningWork),
+    'found',
+    'hasHeldPartDelivery must detect REPLY_KIND + coordDirectContinuation=true in handoffPending.info',
+  )
+
+  // Full recoverStrandedRunningWorkAsync must treat it as held_in_earlier_part instead of requeuing/dropping.
+  host.agents.delete('g-b1-1')
+  host.agents.delete('g-b1-2')
+  const rec = await rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+  assert.equal(rec.requeued, false, JSON.stringify(rec))
+  assert.equal(rec.reason, 'held_in_earlier_part', `expected held_in_earlier_part for direct continuation, got ${JSON.stringify(rec)}`)
+  assert.equal(db.getWork(work.workId).status, 'running')
+
+  // 2. Also detect REPLY_KIND + coordDirectContinuation: true parked in an earlier part's inbox.
+  rt.state.switching['g-b1-1'] = {
+    botId: 'b1',
+    roomId: 'r1',
+    since: Date.now() - 5_000,
+  }
+  host.agentOf('g-b1-1').inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: 'User card answer continuation' }],
+    source: {
+      kind: REPLY_KIND,
+      coordDirectContinuation: true,
+      coordWorkId: work.workId,
+      idempotencyKey: deliveryKey,
+      coordDeliveryKey: deliveryKey,
+      coordClaimToken: claimed.claimToken,
+    },
+  }))
+  assert.equal(
+    await rt.hasHeldPartDelivery('g-b1-2', runningWork),
+    'found',
+    'hasHeldPartDelivery must detect REPLY_KIND + coordDirectContinuation=true in source inbox',
+  )
+
+  // 3. Contrast check: plain REPLY_KIND without coordDirectContinuation=true must be rejected.
+  host.agentOf('g-b1-1').inbox.nextTurn.length = 0
+  rt.state.switching['g-b1-1'] = {
+    botId: 'b1',
+    roomId: 'r1',
+    handoffPending: true,
+    since: Date.now() - 5_000,
+    handoffMeta: {
+      resume: true,
+      info: {
+        kind: REPLY_KIND,
+        coordWorkId: work.workId,
+        idempotencyKey: deliveryKey,
+        coordDeliveryKey: deliveryKey,
+        coordClaimToken: claimed.claimToken,
+      },
+    },
+  }
+  assert.equal(
+    await rt.hasHeldPartDelivery('g-b1-2', runningWork),
+    'absent',
+    'plain REPLY_KIND without coordDirectContinuation=true must not match',
+  )
+})
+
+test('R4 P2-6 (#3770): recoverStrandedRunningWorkAsync re-checks latestDestSid even when latestDestSid === querySid, and ensureHandoffDelivered passes oldSessionId to followupPartInput', async (t) => {
+  // Subcase A: B initially returns not_found -> while querying failed A, handoff completes and B
+  // finishes completed -> reconciler MUST re-check B and settle done (never overwriting with A's failed).
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const work = db.createWork({
+      workId: 'w-r4-p26-recheck-b',
+      workRef: 'W502',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Finish on B after A failed' },
+    })
+    const claimed = db.claimReady({ workId: work.workId })
+    const { deliveryKey } = db.beginDeliveryAttempt({
+      workId: work.workId,
+      claimToken: claimed.claimToken,
+      throughSeq: claimed.claimedInboxSeq,
+      sessionId: 'g-b1-1',
+    })
+    const msgSource = {
+      kind: SOURCE_KIND,
+      coordWorkId: work.workId,
+      idempotencyKey: deliveryKey,
+      coordDeliveryKey: deliveryKey,
+      coordClaimToken: claimed.claimToken,
+    }
+    const oldFailedEvents = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: 'Work' }], source: msgSource } },
+      { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'overflow on A' } } } },
+    ]
+    const destCompletedEvents = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: 'Handoff work' }], source: { ...msgSource, handoff: true } } },
+      { seq: 3, type: 'assistant/message', data: { content: [{ type: 'text', text: 'All done on B' }] } },
+      { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+
+    host.agents.delete('g-b1-1')
+    host.agents.delete('g-b1-2')
+    let bQueryCount = 0
+    let bCompletedMidAwait = false
+    host.ctx.sessionController.page = async ({ address }) => {
+      if (address.sessionId === 'g-b1-2') {
+        bQueryCount += 1
+        return {
+          records: (bCompletedMidAwait ? destCompletedEvents : []).map(event => ({ event })),
+          hasMore: false,
+        }
+      }
+      if (address.sessionId === 'g-b1-1') {
+        // Simulate heldBack() completing handoff + turn on B while querying A.
+        bCompletedMidAwait = true
+        return { records: oldFailedEvents.map(event => ({ event })), hasMore: false }
+      }
+      return { records: [], hasMore: false }
+    }
+
+    const rec = await rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(bQueryCount, 2, `must re-query latestDestSid B even when latestDestSid === querySid, got ${bQueryCount}`)
+    assert.equal(rec.requeued, false, JSON.stringify(rec))
+    const settled = db.getWork(work.workId)
+    assert.equal(settled.status, 'done', `work completed on B must settle done instead of being overwritten failed by A, got ${settled.status}`)
+  }
+
+  // Subcase A2: B initially not_found -> while querying failed A, B receives and aborts unconsumed
+  // (destClass.dead) -> reconciler MUST requeue instead of settling failed from A.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const work = db.createWork({
+      workId: 'w-r4-p26-recheck-dead-b',
+      workRef: 'W504',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Aborted unconsumed on B after A failed' },
+    })
+    const claimed = db.claimReady({ workId: work.workId })
+    const { deliveryKey } = db.beginDeliveryAttempt({
+      workId: work.workId,
+      claimToken: claimed.claimToken,
+      throughSeq: claimed.claimedInboxSeq,
+      sessionId: 'g-b1-1',
+    })
+    const msgSource = {
+      kind: SOURCE_KIND,
+      coordWorkId: work.workId,
+      idempotencyKey: deliveryKey,
+      coordDeliveryKey: deliveryKey,
+      coordClaimToken: claimed.claimToken,
+    }
+    const oldFailedEvents = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: 'Work' }], source: msgSource } },
+      { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'overflow on A' } } } },
+    ]
+    const destAbortedUnconsumedEvents = [
+      { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: 'm-b', source: msgSource }] } },
+      { seq: 2, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } },
+    ]
+
+    host.agents.delete('g-b1-1')
+    host.agents.delete('g-b1-2')
+    let bAbortedMidAwait = false
+    host.ctx.sessionController.page = async ({ address }) => {
+      if (address.sessionId === 'g-b1-2') {
+        return {
+          records: (bAbortedMidAwait ? destAbortedUnconsumedEvents : []).map(event => ({ event })),
+          hasMore: false,
+        }
+      }
+      if (address.sessionId === 'g-b1-1') {
+        bAbortedMidAwait = true
+        return { records: oldFailedEvents.map(event => ({ event })), hasMore: false }
+      }
+      return { records: [], hasMore: false }
+    }
+
+    const rec = await rt.recoverStrandedRunningWorkAsync(work.workId, { reason: 'periodic_reconcile', kick: false })
+    assert.equal(rec.requeued, true, `unconsumed abort on B must requeue work instead of failing from A, got ${JSON.stringify(rec)}`)
+    assert.equal(db.getWork(work.workId).status, 'queued')
+  }
+
+  // Subcase B: ensureHandoffDelivered passes 3rd arg oldSessionId to followupPartInput so
+  // movePartDeliveryClaim restores & moves the active delivery claim to the fresh part after restart.
+  {
+    const seed = makeGroupTeam()
+    seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
+    seed.rooms.r1.sessions.b1 = 'g-b1-2'
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const work = db.createWork({
+      workId: 'w-r4-p26-claim-move',
+      workRef: 'W503',
+      botId: 'b1',
+      kind: 'task',
+      originKind: 'handoff',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'queued',
+    }).work
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      wake: true,
+      payload: { role: 'request', renderedText: 'Move claim during ensureHandoffDelivered' },
+    })
+    const claimed = db.claimReady({ workId: work.workId })
+    const { deliveryKey } = db.beginDeliveryAttempt({
+      workId: work.workId,
+      claimToken: claimed.claimToken,
+      throughSeq: claimed.claimedInboxSeq,
+      sessionId: 'g-b1-1',
+    })
+
+    rt.state.switching['g-b1-1'] = {
+      botId: 'b1',
+      roomId: 'r1',
+      handoffPending: true,
+      since: Date.now() - 1_000,
+      handoffMeta: {
+        resume: true,
+        overflow: true,
+        bare: true,
+        info: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'work',
+          coordWorkId: work.workId,
+          idempotencyKey: deliveryKey,
+          coordDeliveryKey: deliveryKey,
+          coordClaimToken: claimed.claimToken,
+        },
+      },
+    }
+    await rt.save()
+
+    const moveCalls = []
+    const origMoveClaim = rt.movePartDeliveryClaim
+    rt.movePartDeliveryClaim = (message, target, heldSessionId) => {
+      moveCalls.push({ target, heldSessionId, workId: message?.source?.coordWorkId })
+      return origMoveClaim(message, target, heldSessionId)
+    }
+
+    await rt.heldBack()
+    assert.ok(
+      moveCalls.some(c => c.target === 'g-b1-2' && c.heldSessionId === 'g-b1-1' && c.workId === work.workId),
+      `ensureHandoffDelivered must pass oldSessionId='g-b1-1' to followupPartInput/movePartDeliveryClaim, got ${JSON.stringify(moveCalls)}`,
+    )
+    assert.equal(host.readDiskState().switching['g-b1-1'], undefined)
+    // Verify the live active claim was actually restored and attached to g-b1-2.
+    assert.equal(
+      rt.recoverStrandedRunningWork(work.workId, { reason: 'verify_moved_claim' }).reason,
+      'session_active',
+      'restored claim on g-b1-2 must protect the handed-off work from premature stranded recovery',
+    )
+  }
+})
+
+test('R4 P2-7 (#3770): after missing-session /new-part during non-stalled state.switching[s1], groupSessionFor creating s3 automatically resumes heldBack delivery without restart', async (t) => {
+  const seed = makeGroupTeam()
+  seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000, fallback: 'overflow' }] }
+  seed.rooms.r1.sessions.b1 = 'g-b1-2'
+  seed.switching = {
+    'g-b1-1': {
+      botId: 'b1',
+      roomId: 'r1',
+      since: Date.now() - 1_000,
+      attempts: 1,
+      lastError: 'transient target blip',
+    },
+  }
+  const missingErr = Object.assign(new Error('Session not found'), { code: 'session/not-found' })
+  const host = await startHost({
+    seed,
+    fail: { resolve: new Set(['g-b1-2']), resolveError: missingErr },
+  })
+  t.after(async () => { await host.stop() })
+  const { rt } = host
+
+  host.agentOf('g-b1-1').inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: 'Held input across non-stalled missing s2' }],
+    source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r4-p27', userOriginated: true },
+  }))
+
+  // 1. Missing-session /new-part retires missing g-b1-2 and clears room.sessions.b1.
+  const newPartRes = await host.call('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+  assert.equal(newPartRes.ok, true, JSON.stringify(newPartRes))
+  assert.equal(rt.roomOf('r1').sessions.b1, undefined)
+  assert.equal(rt.state.switching['g-b1-1']?.stalled, undefined, 'g-b1-1 must remain non-stalled')
+
+  // 2. Simulate heldBack() firing while room.sessions.b1 is undefined: handOnHeld skips g-b1-1
+  //    with retryNeeded=false, leaving heldRetryTimer stopped.
+  await rt.heldBack()
+  assert.ok(rt.state.switching['g-b1-1'] !== undefined, 'g-b1-1 must still wait for a live replacement session')
+
+  // 3. groupSessionFor creates s3 -> must automatically kick heldBack() and deliver g-b1-1's held
+  //    input onto s3 without any manual heldBack() call or host restart!
+  const ensured = await rt.ensureGroupMemberSession(rt.roomOf('r1'), rt.botOf('b1'))
+  assert.ok(typeof ensured?.id === 'string' && ensured.id !== 'g-b1-1' && ensured.id !== 'g-b1-2')
+  const s3 = ensured.id
+
+  await waitFor(
+    () => host.readDiskState().switching['g-b1-1'] === undefined
+      && host.agentOf(s3).calls.some(([, m]) => String(m?.content?.[0]?.text ?? '').includes('Held input across non-stalled missing s2')),
+    3000,
+    'automatic heldBack delivery from g-b1-1 to newly created s3',
+  )
+  assert.equal(host.archived.some(([sid]) => sid === 'g-b1-1'), true, 'g-b1-1 must be archived after automatic delivery to s3')
 })

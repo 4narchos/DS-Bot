@@ -3343,20 +3343,21 @@ export function install(rt) {
   let heldRetryCount = 0
 
   const isSwitchingStalled = owner => owner?.stalled === true
+  const isCleanupOnlySwitching = owner => owner?.archiveOnly === true || owner?.orphanOnly === true
   const isStalledSwitchingEntry = (sessionId) => {
     const owner = state.switching?.[sessionId]
-    return owner != null && owner.archiveOnly !== true && owner.stalled === true
+    return owner != null && !isCleanupOnlySwitching(owner) && owner.stalled === true
   }
   const isSamePartStalledSwitch = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return false
     const owner = state.switching?.[sessionId]
-    if (owner == null || owner.archiveOnly === true || owner.stalled !== true) return false
+    if (owner == null || isCleanupOnlySwitching(owner) || owner.stalled !== true) return false
     return threadTargetOf(sessionId, owner) === sessionId
   }
   const hasHeldPartSwitchingSource = (target) => {
     if (typeof target !== 'string' || target === '') return false
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
-      if (owner == null || sid === target || owner.missing || owner.contentBlocked || owner.archiveOnly === true) continue
+      if (owner == null || sid === target || owner.missing || owner.contentBlocked || isCleanupOnlySwitching(owner)) continue
       if (threadTargetOf(sid, owner) === target) return true
     }
     return false
@@ -3440,7 +3441,7 @@ export function install(rt) {
     return Object.entries(state.switching ?? {}).some(([sid, entry]) => (
       sid !== excludeSessionId
       && entry != null
-      && entry.archiveOnly !== true
+      && !isCleanupOnlySwitching(entry)
       && entry.botId === botId
       && (roomId !== undefined ? entry.roomId === roomId : entry.roomId === undefined)
     ))
@@ -3466,7 +3467,7 @@ export function install(rt) {
       owner.stalled = true
       owner.stalledAt = Date.now()
       if (newlyStalled) {
-        if (surfaceOnStall && owner.archiveOnly !== true) {
+        if (surfaceOnStall && !isCleanupOnlySwitching(owner)) {
           if (threadTargetOf(sessionId, owner) === sessionId) forgetParkedDirectDeliveries(sessionId)
           surfacePartSwitchFailure(currentSessionId ?? sessionId, owner, error)
         } else {
@@ -3740,7 +3741,7 @@ export function install(rt) {
     followupPartInput(fresh, createUserMessage({
       content: [{ type: 'text', text }],
       source: handoffSource(recoveredJob, resume, { from: oldSessionId, omitOrigin: hasRuntimeLostUnread }),
-    }))
+    }), oldSessionId)
     return confirmHandoffFlushed(fresh, matchesExistingHandoff, { justQueued: true })
   }
 
@@ -3844,12 +3845,14 @@ export function install(rt) {
   async function hasHeldPartDelivery(target, work) {
     if (!work.activeDeliveryKey) return 'absent'
     const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
+    const isCoordSourceKind = (source) => source?.kind === SOURCE_KIND
+      || (source?.kind === REPLY_KIND && source.coordDirectContinuation === true)
     const matchesSource = (source) => source != null
-      && (source.kind === undefined || source.kind === SOURCE_KIND)
+      && (source.kind === undefined || isCoordSourceKind(source))
       && source.coordWorkId === work.workId
       && (source.idempotencyKey === work.activeDeliveryKey || source.coordDeliveryKey === work.activeDeliveryKey)
       && source.coordClaimToken === work.claimToken
-    const matches = (msg) => msg?.source?.kind === SOURCE_KIND && matchesSource(msg.source)
+    const matches = (msg) => isCoordSourceKind(msg?.source) && matchesSource(msg.source)
     const readColdInbox = async (sid, options) => {
       let timer
       try {
@@ -3868,7 +3871,7 @@ export function install(rt) {
     }
     let unknown = false
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
-      if (sid === target || owner.missing || owner.contentBlocked || owner.archiveOnly === true || threadTargetOf(sid, owner) !== target) continue
+      if (sid === target || owner.missing || owner.contentBlocked || isCleanupOnlySwitching(owner) || threadTargetOf(sid, owner) !== target) continue
       if (owner.handoffPending === true) {
         const meta = owner.handoffMeta
         if (matchesSource(meta?.info)) return 'found'
@@ -4164,22 +4167,45 @@ export function install(rt) {
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
       if (!retryStalled && isSwitchingStalled(owner)) continue
       if (unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
-      if (owner?.archiveOnly === true) {
+      if (isCleanupOnlySwitching(owner)) {
+        const cleanupTarget = threadTargetOf(sessionId, owner)
+        if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
+        if (unit?.kind === 'target' && (cleanupTarget === sessionId || cleanupTarget !== unit.target)) continue
         if (switches.has(sessionId) || activeHeldSources.has(sessionId)) {
           if (activeHeldSources.has(sessionId)) retryNeeded = true
           continue
         }
         activeHeldSources.add(sessionId)
         try {
-          try {
-            await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
-          } catch (archiveError) {
-            if (!isSessionArchiveTerminal(sessionId, archiveError)) throw archiveError
+          if (owner.orphanOnly === true || cleanupTarget === sessionId) {
+            let orphanError
+            const orphanPending = await retireOrphanFresh(sessionId, owner, { onError: (err) => { orphanError = err } })
+            if (!orphanPending) {
+              if (owner.missing === true) {
+                rt.forgetLocalAgentSession?.(sessionId)
+                rt.releaseSession?.(sessionId, { reason: 'part-switched' })
+              }
+              switchFailures.delete(sessionId)
+              delete state.switching[sessionId]
+              clearPartSwitchBlock(owner)
+              await rt.save()
+            } else {
+              const { stalled } = recordSwitchingFailure(sessionId, owner, orphanError ?? new Error('orphan fresh part archive failed'), { surfaceOnStall: false })
+              if (!stalled) retryNeeded = true
+              await rt.save().catch(() => {})
+            }
+          } else {
+            try {
+              await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
+            } catch (archiveError) {
+              if (!isSessionArchiveTerminal(sessionId, archiveError)) throw archiveError
+            }
+            rt.forgetLocalAgentSession?.(sessionId)
+            rt.releaseSession?.(sessionId, { reason: 'group-new-part' })
+            switchFailures.delete(sessionId)
+            delete state.switching[sessionId]
+            await rt.save()
           }
-          rt.forgetLocalAgentSession?.(sessionId)
-          rt.releaseSession?.(sessionId, { reason: 'group-new-part' })
-          delete state.switching[sessionId]
-          await rt.save()
         } catch (error) {
           const { stalled } = recordSwitchingFailure(sessionId, owner, error, { surfaceOnStall: false })
           if (!stalled) retryNeeded = true
@@ -4269,7 +4295,8 @@ export function install(rt) {
         } else {
           const { stalled } = recordSwitchingFailure(sessionId, owner, orphanError ?? new Error('orphan fresh part archive failed'), { surfaceOnStall: false })
           if (stalled && (owner.woken === true || owner.contentBlocked === true || owner.missing === true)) {
-            owner.archiveOnly = true
+            owner.orphanOnly = true
+            clearPartSwitchBlock(owner)
           }
           if (!stalled) retryNeeded = true
           if ((hadFresh && owner.freshId === undefined) || wokeNow || orphanPending) {
@@ -4622,7 +4649,7 @@ export function install(rt) {
           if (error?.code === 'schedule/pending') noteInfo('ds-bot: keeping earlier part %s until schedules attach', sessionId)
           else {
             const { stalled } = recordSwitchingFailure(sessionId, owner, error, {
-              surfaceOnStall: owner.archiveOnly !== true,
+              surfaceOnStall: !isCleanupOnlySwitching(owner),
               currentSessionId: target,
             })
             if (!stalled) retryNeeded = true
@@ -4664,7 +4691,7 @@ export function install(rt) {
     const matched = []
     const affectedKeys = new Set()
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
-      if (owner == null || owner.archiveOnly === true) continue
+      if (owner == null || isCleanupOnlySwitching(owner)) continue
       if (botId !== undefined && owner.botId !== botId) continue
       if (roomId !== undefined ? owner.roomId !== roomId : owner.roomId !== undefined) continue
       matched.push([sid, owner])
@@ -4696,7 +4723,7 @@ export function install(rt) {
     }
     const remaining = Object.entries(state.switching ?? {}).filter(([, owner]) => (
       owner != null
-      && owner.archiveOnly !== true
+      && !isCleanupOnlySwitching(owner)
       && (botId === undefined || owner.botId === botId)
       && (roomId !== undefined ? owner.roomId === roomId : owner.roomId === undefined)
     ))
@@ -5053,14 +5080,14 @@ export function install(rt) {
     // Marks the part while the switch runs; it stays marked whenever input was put
     // back, so a restart knows where to look without resolving every earlier part.
     // Construct the new record selectively so stale per-run/terminal flags from an
-    // earlier record (`archiveOnly`, `stalled`, `woken`, `contentBlocked`, `handoffPending`, …)
+    // earlier record (`archiveOnly`, `orphanOnly`, `stalled`, `woken`, `contentBlocked`, `handoffPending`, …)
     // never bleed into a brand-new rollover.
     const prev = state.switching[agent.id]
     const resetBudget = job.manualClean === true || job.allowStalled === true
     if (resetBudget && isSamePartStalledSwitch(agent.id)) {
       forgetParkedDirectDeliveries(agent.id)
     }
-    const carryBudget = !resetBudget && prev?.archiveOnly !== true
+    const carryBudget = !resetBudget && !isCleanupOnlySwitching(prev)
     const prevSince = carryBudget && Number.isFinite(prev?.since) ? prev.since : undefined
     const prevAttempts = carryBudget && Number.isInteger(prev?.attempts) && prev.attempts > 0 ? prev.attempts : undefined
     const prevFreshId = typeof prev?.freshId === 'string' && prev.freshId !== '' && prev.freshId !== agent.id

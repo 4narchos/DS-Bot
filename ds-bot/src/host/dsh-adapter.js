@@ -536,7 +536,7 @@ export function install(rt) {
     if (!switching || typeof switching !== 'object') return false
     const targetSet = new Set(targets)
     for (const [sid, owner] of Object.entries(switching)) {
-      if (owner == null || owner.missing || owner.contentBlocked || owner.archiveOnly === true) continue
+      if (owner == null || owner.missing || owner.contentBlocked || owner.archiveOnly === true || owner.orphanOnly === true) continue
       const dest = owner.roomId !== undefined && owner.botId !== undefined
         ? rt.roomOf?.(owner.roomId)?.sessions?.[owner.botId]
         : (owner.next ?? (owner.botId !== undefined ? rt.chatOf?.(owner.botId) : undefined))
@@ -1692,7 +1692,7 @@ export function install(rt) {
       return rt.isSamePartStalledSwitch(s) === true
     }
     const sw = rt.state?.switching?.[s]
-    if (!sw || sw.archiveOnly === true || sw.stalled !== true) return false
+    if (!sw || sw.archiveOnly === true || sw.orphanOnly === true || sw.stalled !== true) return false
     if (sw.roomId !== undefined && sw.botId !== undefined) {
       return rt.roomOf?.(sw.roomId)?.sessions?.[sw.botId] === s
     }
@@ -2466,9 +2466,9 @@ export function install(rt) {
       || rt.isCheckingContext?.(s) === true
       || rt.isHandingOff?.(s) === true) return true
     const sw = rt.state?.switching?.[s]
-    // Stalled (retry-exhausted) or archiveOnly markers are no longer actively transitioning
+    // Stalled (retry-exhausted), archiveOnly, or orphanOnly markers are no longer actively transitioning
     // and must not permanently suppress coordination recovery or work claims.
-    return Boolean(sw && sw.archiveOnly !== true && sw.stalled !== true)
+    return Boolean(sw && sw.archiveOnly !== true && sw.orphanOnly !== true && sw.stalled !== true)
   }
 
   const collectExternalWaitSessions = (coordDb) => {
@@ -2868,29 +2868,40 @@ export function install(rt) {
               if (heldCheck.held) return heldCheck.result
             }
             const latestDestSid = resolveCurrentDestSid(latest)
-            if (typeof latestDestSid === 'string' && latestDestSid !== '' && latestDestSid !== querySid && latestDestSid !== oldSid && hasDeliveryStatusBackend(latestDestSid)) {
-              let destStatus
-              try {
-                destStatus = await queryDeliveryStatusCancellable(latestDestSid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
-              } catch {
-                return { requeued: false, reason: 'delivery_status_error' }
-              }
-              checked = revalidatePostAwait()
-              if (!checked.ok) return checked.result
-              latestDb = checked.db
-              latest = checked.work
-              currentClaimSid = checked.claimSid
-              currentSids = checked.candidateSids
-              const destClass = classifyStatus(destStatus)
-              if (!destClass.dead && !destClass.ended) {
-                return { requeued: false, reason: nonTerminalReason(destStatus) }
-              }
-              if (destClass.ended) {
+            if (typeof latestDestSid === 'string' && latestDestSid !== '' && latestDestSid !== oldSid) {
+              if (hasDeliveryStatusBackend(latestDestSid)) {
+                let destStatus
+                try {
+                  destStatus = await queryDeliveryStatusCancellable(latestDestSid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
+                } catch {
+                  return { requeued: false, reason: 'delivery_status_error' }
+                }
+                const prevQuerySid = querySid
                 querySid = latestDestSid
-                status = destStatus
-                deadAndUnconsumed = false
-                endedAfterConsuming = true
-                break
+                checked = revalidatePostAwait()
+                if (!checked.ok) return checked.result
+                latestDb = checked.db
+                latest = checked.work
+                currentClaimSid = checked.claimSid
+                currentSids = checked.candidateSids
+                const destClass = classifyStatus(destStatus)
+                if (!destClass.dead && !destClass.ended) {
+                  return { requeued: false, reason: nonTerminalReason(destStatus) }
+                }
+                if (destClass.ended || !(destStatus?.status === 'not_found' && destStatus?.truncated !== true)) {
+                  status = destStatus
+                  deadAndUnconsumed = destClass.dead
+                  endedAfterConsuming = destClass.ended
+                  break
+                }
+                querySid = prevQuerySid
+                if (hasPendingHeldPartForTargets(heldPartTargetsForWork(latest, currentClaimSid))) {
+                  const heldCheck = await runHeldPartCheck()
+                  if (heldCheck.abort !== undefined) return heldCheck.abort
+                  if (heldCheck.held) return heldCheck.result
+                }
+              } else if (!(oldStatus?.status === 'completed' && oldStatus?.consumed === true)) {
+                return { requeued: false, reason: 'delivery_unverified' }
               }
             }
             querySid = oldSid

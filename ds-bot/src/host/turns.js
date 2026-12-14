@@ -2402,6 +2402,7 @@ export function install(rt) {
   // answers the user's last message, which is not sent again. A greeting on its way, or
   // a turn under way in the Bot's chat, answers already: a turn on top answers twice.
   async function resumeBot(bot, { sessionId, roomId } = {}) {
+    if (rt.readOnly?.() !== undefined) return
     const currentId = rt.chatOf(bot.id)
     const blocked = bot.blocked
     const targetId = sessionId ?? (roomId === undefined || roomId === blocked?.roomId ? blocked?.sessionId : undefined)
@@ -2414,7 +2415,9 @@ export function install(rt) {
         && rt.state?.switching?.[targetId]?.botId === bot.id
         && rt.state?.switching?.[targetId]?.roomId === targetRoom
         && rt.state?.switching?.[targetId]?.archiveOnly !== true
+        && rt.state?.switching?.[targetId]?.orphanOnly !== true
       const pendingPartSwitch = room !== undefined
+        && !rt.deletingRooms?.has(targetRoom)
         && room.members.includes(bot.id)
         && currentRoomSession === undefined
         && rt.hasPendingPartSwitch?.(bot.id, targetRoom) === true
@@ -2422,46 +2425,73 @@ export function install(rt) {
       let memberSession = targetIsPendingSwitch && currentRoomSession !== undefined
         ? currentRoomSession
         : (targetId ?? currentRoomSession)
-      if (pendingPartSwitch) {
-        const ensured = await rt.ensureGroupMemberSession?.(room, bot)
-        memberSession = ensured?.id ?? room.sessions?.[bot.id]
-        if (memberSession === undefined) return
-        if (bot.blocked?.roomId === targetRoom && bot.blocked.code === 'PART_SWITCH_FAILED' && bot.blocked.sessionId !== memberSession) {
-          bot.blocked = { ...bot.blocked, sessionId: memberSession }
-          await rt.save().catch(() => {})
+      const checkLiveGroupMember = (expectedSession) => {
+        if (rt.readOnly?.() !== undefined) return undefined
+        const liveRoom = rt.roomOf(targetRoom)
+        const liveBot = rt.botOf(bot.id)
+        if (liveRoom === undefined || liveRoom !== room || liveBot === undefined || liveBot !== bot
+          || rt.deletingRooms?.has(targetRoom)
+          || !liveRoom.members.includes(liveBot.id)) {
+          return undefined
         }
-      } else if (currentRoomSession !== memberSession || memberSession === undefined || !room.members.includes(bot.id)) {
+        if (expectedSession !== undefined && liveRoom.sessions?.[liveBot.id] !== expectedSession) {
+          return undefined
+        }
+        return { liveRoom, liveBot }
+      }
+      if (pendingPartSwitch) {
+        if (typeof rt.ensureGroupMemberSession !== 'function') return
+        const ensured = await rt.ensureGroupMemberSession(room, bot)
+        memberSession = ensured?.id
+        if (memberSession === undefined) return
+        const liveAfterEnsure = checkLiveGroupMember(memberSession)
+        if (liveAfterEnsure === undefined) return
+        if (liveAfterEnsure.liveBot.blocked?.roomId === targetRoom
+          && liveAfterEnsure.liveBot.blocked.code === 'PART_SWITCH_FAILED'
+          && liveAfterEnsure.liveBot.blocked.sessionId !== memberSession) {
+          liveAfterEnsure.liveBot.blocked = { ...liveAfterEnsure.liveBot.blocked, sessionId: memberSession }
+          await rt.save().catch(() => {})
+          if (checkLiveGroupMember(memberSession) === undefined) return
+        }
+      } else if (room === undefined || rt.deletingRooms?.has(targetRoom) || currentRoomSession !== memberSession || memberSession === undefined || !room.members.includes(bot.id)) {
         if (targetId === undefined || blocked?.sessionId === targetId) unblockBot(bot, blocked?.sessionId, targetRoom)
         return
       }
       const partRecovery = await rt.retryStalledPartSwitches?.({ botId: bot.id, roomId: targetRoom, sessionId: memberSession })
+      const liveAfterRecovery = checkLiveGroupMember(memberSession)
+      if (liveAfterRecovery === undefined) return
+      const { liveRoom, liveBot } = liveAfterRecovery
       if (partRecovery?.attempted === true) {
         if (partRecovery.recovered !== true) return
-        if (bot.blocked?.roomId === targetRoom && HOST_BLOCKING_CODES.has(bot.blocked.code)) {
-          delete bot.blocked
+        if (liveBot.blocked?.roomId === targetRoom && HOST_BLOCKING_CODES.has(liveBot.blocked.code)) {
+          delete liveBot.blocked
           await rt.save().catch(() => {})
+          if (checkLiveGroupMember(memberSession) === undefined) return
         }
-        await rt.reconcileWedgedRoomWorks?.(targetRoom, bot.id)
-        void rt.kickScheduler?.({ botId: bot.id })?.catch?.(() => {})
+        await rt.reconcileWedgedRoomWorks?.(targetRoom, liveBot.id)
+        if (checkLiveGroupMember(memberSession) === undefined) return
+        void rt.kickScheduler?.({ botId: liveBot.id })?.catch?.(() => {})
         void rt.recoverPendingRoomLedgerDispatches?.(targetRoom)?.catch?.(() => {})
-        const latestSession = room.sessions?.[bot.id]
-        if (latestSession !== undefined && partRecovery.wokeSession !== true) {
-          await rt.retryRoomMember(room, bot, latestSession)
+        if (partRecovery.wokeSession !== true) {
+          await rt.retryRoomMember(liveRoom, liveBot, memberSession)
         }
         return
       }
-      await rt.reconcileWedgedRoomWorks?.(targetRoom, bot.id)
-      await rt.retryRoomMember(room, bot, memberSession)
+      await rt.reconcileWedgedRoomWorks?.(targetRoom, liveBot.id)
+      if (checkLiveGroupMember(memberSession) === undefined) return
+      await rt.retryRoomMember(liveRoom, liveBot, memberSession)
       return
     }
     if (sessionId !== undefined && sessionId !== currentId) return
     const partRecovery = await rt.retryStalledPartSwitches?.({ botId: bot.id, sessionId: currentId })
+    if (rt.readOnly?.() !== undefined || rt.botOf(bot.id) !== bot || rt.chatOf(bot.id) !== currentId) return
     if (partRecovery?.attempted === true) {
       if (partRecovery.recovered !== true) return
       const dmBlockedByOther = blocked?.roomId === undefined && blocked?.code !== undefined && !HOST_BLOCKING_CODES.has(blocked.code)
       if (bot.blocked?.roomId === undefined && HOST_BLOCKING_CODES.has(bot.blocked?.code)) {
         delete bot.blocked
         await rt.save().catch(() => {})
+        if (rt.readOnly?.() !== undefined || rt.botOf(bot.id) !== bot || rt.chatOf(bot.id) !== currentId) return
       }
       void rt.kickScheduler?.({ botId: bot.id })?.catch?.(() => {})
       if (partRecovery.wokeSession === true || (partRecovery.backgroundOnly === true && !dmBlockedByOther)) return
@@ -2475,6 +2505,7 @@ export function install(rt) {
     rt.clearPartSwitchBackoff?.(currentId)
     rt.clearToolHistoryRecovery?.(currentId)
     if (await rt.releaseKickoff(bot)) return
+    if (rt.readOnly?.() !== undefined || rt.botOf(bot.id) !== bot || rt.chatOf(bot.id) !== currentId) return
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
     const code = (blocked?.roomId === undefined ? blocked?.code : undefined) ?? bot.failures?.[currentId]?.code
     const text = PAUSED_CODES.has(code)
