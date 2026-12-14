@@ -189,6 +189,16 @@ const CLIS = {
 // route -> engine, e.g. 'local-codex-cli'. `id` is the CLI's name without the prefix.
 export const ENGINES = Object.fromEntries(Object.entries(CLIS).map(([id, spec]) => [`${ROUTE_PREFIX}${id}`, { ...spec, id }]))
 
+// Whether an engine can isolate per-session DS Bot Secrets ($DSH_SECRET_*) in a
+// dedicated child process environment without leaking them to sibling sessions.
+// An engine spec may opt out with `supportsSecretEnv: false` when its shell runs
+// inside an externally shared daemon process.
+export function supportsSecretEnv(spec) {
+  if (spec === undefined || spec === null) return false
+  if (spec.supportsSecretEnv === false) return false
+  return spec.kind === 'codex' || spec.kind === 'claude' || spec.kind === 'acp'
+}
+
 const executableCommand = path => typeof path === 'string' ? win32.basename(path).replace(/\.(cmd|exe|bat|com)$/i, '') : undefined
 
 function hasControlChars(value) {

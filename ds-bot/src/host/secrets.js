@@ -2241,10 +2241,16 @@ export function install(rt) {
         return !saved.groupPrivate || (!group && saved.approvedRequesters?.includes(self) && canUse(saved, self))
       })
       if (visible.length === 0) return 'No keys are saved yet. Ask for one with request_secret.'
+      const shellEnvSupported = rt.localAgentCapability?.(self)?.supportsSecretEnv !== false
       const varFor = name => (shellMode() === 'file' ? `$${envFileName(name)}` : `$${envName(name)}`)
+      const accessText = (secret) => {
+        if (!canUse(secrets.get(secret.name), self)) return 'you may not use it; ask with request_secret'
+        if (!shellEnvSupported) return 'you may use it, but shell environment injection ($DSH_SECRET_*) is unavailable on this local agent; request delivery="ref" for Bot host tools or delivery="file" for a private 0600 file'
+        return `you may use it as ${varFor(secret.name)}`
+      }
       return [
         'Saved keys (values are never shown):',
-        ...visible.map(secret => `- ${secret.name}${secret.kind === 'external' ? ` (${providerRegistry.get(secret.providerId)?.label ?? secret.providerId})` : ''}${secret.purpose ? ` — ${secret.purpose}` : ''} — for ${scopeText(secret.scope)} — ${canUse(secrets.get(secret.name), self) ? `you may use it as ${varFor(secret.name)}` : 'you may not use it; ask with request_secret'}`),
+        ...visible.map(secret => `- ${secret.name}${secret.kind === 'external' ? ` (${providerRegistry.get(secret.providerId)?.label ?? secret.providerId})` : ''}${secret.purpose ? ` — ${secret.purpose}` : ''} — for ${scopeText(secret.scope)} — ${accessText(secret)}`),
       ].join('\n')
     },
   }))

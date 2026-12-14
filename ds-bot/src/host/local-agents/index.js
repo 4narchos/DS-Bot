@@ -33,6 +33,7 @@ import {
   signedInFor,
   splitProfileRoute,
   supportsProfiles,
+  supportsSecretEnv,
   validateCustom,
   validateProfile,
   validateProfileDirUnique,
@@ -714,6 +715,7 @@ export function install(rt, {
         allowForkHandoff: true,
         exclusiveWorkspace: false,
         cwdPerProcess: false,
+        supportsSecretEnv: true,
       }
     }
     const route = splitRef(ref)?.provider ?? null
@@ -735,6 +737,7 @@ export function install(rt, {
       // Kept false intentionally so multiple local CLI Bots can work concurrently in a shared folder.
       exclusiveWorkspace: false,
       cwdPerProcess: spec?.cwdPerProcess === true,
+      supportsSecretEnv: supportsSecretEnv(spec),
     }
   }
 

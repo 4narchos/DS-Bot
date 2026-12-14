@@ -60,7 +60,7 @@ const REPORTED_TOOL_CALLS_MAX = 1_000
 const modeRefused = (name, preset) => Object.assign(new Error(`${name} did not switch to a ${preset} mode, so the turn did not start. Pick a permission preset for this Session.`), { code: 'LOCAL_AGENT_MODE' })
 
 export class AcpEngine {
-  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, closeTimeoutMs = 15_000, unloadWaitTimeoutMs = 30_000, onListedUpdate, catalog } = {}) {
+  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, closeTimeoutMs = 15_000, unloadWaitTimeoutMs = 30_000, onListedUpdate, catalog, secretEnv, secretIsolated = false } = {}) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
@@ -112,11 +112,14 @@ export class AcpEngine {
     this.commands = new Map()
     // Workers isolate either a CLI's process cwd or a session's MCP connection.
     this.usesWorkers = Boolean(engine?.cwdPerProcess || engine?.sessionPerProcess)
+    this.secretEnv = secretEnv !== undefined && secretEnv !== null && Object.keys(secretEnv).length > 0 ? { ...secretEnv } : undefined
+    this.secretIsolated = secretIsolated === true || this.secretEnv !== undefined
     this.workers = new Map()
     this.sessionWorkers = new Map()
     this.pendingOpens = new Map()
     this.probeWorkers = new Set()
     this.recoveryWorkers = new Set()
+    this.secretWorkers = new Set()
     this.sessionOwner = new WeakMap()
     // Lifecycle state for a child worker owned by this coordinator:
     // a worker stays alive iff !retired && (inFlight > 0 || committed.size > 0 || keepWarm).
@@ -129,7 +132,7 @@ export class AcpEngine {
   activeWorker() {
     let fallback
     for (const worker of this.workers.values()) {
-      if (worker.retired || worker.peer === undefined) continue
+      if (worker.retired || worker.secretIsolated || worker.peer === undefined) continue
       if (worker.keepWarm) return worker
       fallback ??= worker
     }
@@ -307,6 +310,91 @@ export class AcpEngine {
     return false
   }
 
+  maybeRetireSecretWorker(worker, key) {
+    if (!this.secretWorkers.has(worker)) return undefined
+    if (worker.inFlight > 0 || worker.committed.size > 0 || worker.recoveryWorkers.size > 0) return undefined
+    this.secretWorkers.delete(worker)
+    worker.retired = true
+    if (key !== undefined && this.sessionWorkers.get(key) === worker) {
+      this.sessionWorkers.delete(key)
+    }
+    for (const [sid, w] of this.sessionWorkers) if (w === worker) this.sessionWorkers.delete(sid)
+    return worker
+  }
+
+  uncommitSecretWorker(worker, key, { expectedSession } = {}) {
+    const entry = worker.committed.get(key)
+    if (entry !== undefined && (expectedSession === undefined || entry.session === expectedSession)) {
+      worker.committed.delete(key)
+      if (this.sessionWorkers.get(key) === worker) this.sessionWorkers.delete(key)
+    }
+    if (expectedSession === undefined || worker.sessions.get(key) === expectedSession || worker.sessions.get(expectedSession?.dshSessionId) === expectedSession) {
+      worker.forget(expectedSession?.dshSessionId ?? key, { expectedSession })
+    }
+    return this.maybeRetireSecretWorker(worker, key)
+  }
+
+  async openInSecretWorker(dshSessionId, openArgs) {
+    const { env: secretEnv, ...workerOpenArgs } = openArgs
+    const key = String(dshSessionId)
+    if (workerOpenArgs.expectedPeer !== undefined || workerOpenArgs.expectedRetainedEntry !== undefined) {
+      throw Object.assign(new Error(`${this.engine.name} expected peer is no longer active`), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
+    }
+    const worker = this.spawnWorker(undefined, { secretEnv, secretIsolated: true })
+    this.secretWorkers.add(worker)
+    const openToken = { forgotten: false }
+    let pending = this.pendingOpens.get(key)
+    if (pending === undefined) {
+      pending = new Set()
+      this.pendingOpens.set(key, pending)
+    }
+    pending.add(openToken)
+    worker.inFlight += 1
+    try {
+      const session = await worker.open(dshSessionId, workerOpenArgs)
+      if (openToken.forgotten || worker.retired) {
+        if (worker.sessions.get(dshSessionId) === session) worker.forget(dshSessionId)
+        if (openToken.forgotten && !worker.retired && (worker.committed.size > 0 || worker.inFlight > 1)) {
+          await worker.closeSession(session).catch(() => {})
+        }
+        throw Object.assign(new Error(`${this.engine.name} session closed while opening`), { code: 'LOCAL_AGENT_EXIT' })
+      }
+      const prevWorker = this.sessionWorkers.get(key)
+      let retiredPrev
+      if (prevWorker !== undefined && prevWorker !== worker) {
+        if (this.secretWorkers.has(prevWorker)) {
+          retiredPrev = this.uncommitSecretWorker(prevWorker, key)
+        } else if (this.recoveryWorkers.has(prevWorker)) {
+          this.retireIdleRecoveryTree(prevWorker, key)
+        }
+      }
+      worker.committed.set(key, { session, ephemeral: workerOpenArgs.ephemeral === true })
+      this.sessionOwner.set(session, worker)
+      this.sessionWorkers.set(key, worker)
+      this.caps.image = worker.caps.image
+      if (retiredPrev !== undefined) void retiredPrev.close().catch(() => {})
+      return session
+    } finally {
+      pending.delete(openToken)
+      if (pending.size === 0) this.pendingOpens.delete(key)
+      worker.inFlight -= 1
+      const retired = this.maybeRetireSecretWorker(worker, key)
+      if (retired !== undefined) await retired.close().catch(() => {})
+    }
+  }
+
+  markSessionStale(session) {
+    if (session === undefined || session === null) return
+    const worker = this.workerOf(session)
+    if (worker !== undefined && worker !== this) {
+      worker.markSessionStale(session)
+      return
+    }
+    if (session._peer !== undefined && typeof session.acpSessionId === 'string' && session.acpSessionId !== '') {
+      this.markUnloadWedged(session._peer, session.acpSessionId)
+    }
+  }
+
   async openInRecoveryWorker(dshSessionId, openArgs) {
     const key = String(dshSessionId)
     let worker = this.sessionWorkers.get(key)
@@ -471,7 +559,7 @@ export class AcpEngine {
     }
   }
 
-  spawnWorker(cwd, { isolated = false, isolatedEfforts = isolated, catalog } = {}) {
+  spawnWorker(cwd, { isolated = false, isolatedEfforts = isolated, catalog, secretEnv, secretIsolated = false } = {}) {
     return new AcpEngine(
       this.route,
       { ...this.engine, cwdPerProcess: false, sessionPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
@@ -484,6 +572,8 @@ export class AcpEngine {
         unloadWaitTimeoutMs: this.unloadWaitTimeoutMs,
         ...(catalog !== undefined ? {} : { onListedUpdate: (update, configSeq, extra) => this.remember(update, { ...(configSeq === undefined ? {} : { configSeq }), ...extra }) }),
         ...(isolated ? {} : { catalog: catalog ?? this.catalog }),
+        ...(secretEnv !== undefined ? { secretEnv } : {}),
+        ...(secretIsolated ? { secretIsolated: true } : {}),
       },
     )
   }
@@ -500,10 +590,10 @@ export class AcpEngine {
     if (this.usesWorkers) {
       return session?._worker ?? (dshSessionId !== undefined ? this.sessionWorkers.get(dshSessionId) : undefined)
     }
-    const recovery = session !== undefined
+    const owned = session !== undefined
       ? this.sessionOwner.get(session)
       : (dshSessionId !== undefined ? this.sessionWorkers.get(String(dshSessionId)) : undefined)
-    return recovery !== undefined && this.recoveryWorkers.has(recovery) ? recovery : undefined
+    return owned !== undefined && (this.recoveryWorkers.has(owned) || this.secretWorkers.has(owned)) ? owned : undefined
   }
 
   async ensure({ probe = false } = {}) {
@@ -551,9 +641,10 @@ export class AcpEngine {
         if (this.launchProbe === controller) this.launchProbe = undefined
       }
     }
+    const baseEnv = this.engine.env ?? {}
     const child = spawnAgent(bin, args, {
       ...(spawnCwd !== undefined ? { cwd: spawnCwd } : {}),
-      env: (probe ? probeEnv : cleanEnv)(this.engine.env ?? {}),
+      env: probe ? probeEnv(baseEnv) : cleanEnv(this.secretEnv !== undefined ? { ...baseEnv, ...this.secretEnv } : baseEnv),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })
@@ -956,20 +1047,26 @@ export class AcpEngine {
   }
 
   async openInWorker(dshSessionId, openArgs) {
-    const ephemeral = openArgs.ephemeral === true
-    const cwd = openArgs.cwd ? resolve(openArgs.cwd) : ''
-    // Each new bridge needs a fresh Devin runtime, even when opens overlap.
-    const key = this.engine.sessionPerProcess ? Symbol(dshSessionId) : cwd
-    const pinned = openArgs.expectedPeer !== undefined || openArgs.expectedRetainedEntry !== undefined
-    const existing = !pinned && ephemeral && this.engine.cwdPerProcess && !this.engine.sessionPerProcess ? this.activeWorker() : undefined
+    const { env: secretEnv, ...workerOpenArgs } = openArgs
+    const hasSecretEnv = secretEnv !== undefined && secretEnv !== null && Object.keys(secretEnv).length > 0
+    const ephemeral = workerOpenArgs.ephemeral === true
+    const cwd = workerOpenArgs.cwd ? resolve(workerOpenArgs.cwd) : ''
+    const isolateProcess = this.engine.sessionPerProcess === true || hasSecretEnv
+    // Each new bridge or secret-bearing session needs a fresh runtime, even when opens overlap.
+    const key = isolateProcess ? Symbol(dshSessionId) : cwd
+    const pinned = workerOpenArgs.expectedPeer !== undefined || workerOpenArgs.expectedRetainedEntry !== undefined
+    const existing = !pinned && ephemeral && this.engine.cwdPerProcess && !isolateProcess ? this.activeWorker() : undefined
     let worker = existing ?? this.workers.get(key)
     if (pinned) {
-      if (worker === undefined || !worker.matchesPinned(dshSessionId, openArgs)) {
+      if (worker === undefined || !worker.matchesPinned(dshSessionId, workerOpenArgs)) {
         throw Object.assign(new Error(`${this.engine.name} expected peer is no longer active`), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
       }
     }
     if (worker === undefined) {
-      worker = this.spawnWorker(this.engine.cwdPerProcess ? cwd : undefined)
+      worker = this.spawnWorker(
+        this.engine.cwdPerProcess ? cwd : undefined,
+        hasSecretEnv ? { secretEnv, secretIsolated: true } : undefined,
+      )
       this.workers.set(key, worker)
     }
     const openToken = { forgotten: false }
@@ -981,7 +1078,7 @@ export class AcpEngine {
     pending.add(openToken)
     worker.inFlight += 1
     try {
-      const session = await worker.open(dshSessionId, openArgs)
+      const session = await worker.open(dshSessionId, workerOpenArgs)
       if (openToken.forgotten || worker.retired) {
         if (worker.sessions.get(dshSessionId) === session) worker.forget(dshSessionId)
         // Skip session/close if this worker will shut down right after in finally.
@@ -995,7 +1092,7 @@ export class AcpEngine {
         ? this.uncommitSession(prevWorker, dshSessionId, { forget: true })
         : undefined
       worker.committed.set(dshSessionId, { session, ephemeral })
-      if (!ephemeral && this.engine.cwdPerProcess && !this.engine.sessionPerProcess) worker.keepWarm = true
+      if (!ephemeral && this.engine.cwdPerProcess && !isolateProcess) worker.keepWarm = true
       session._worker = worker
       this.sessionWorkers.set(dshSessionId, worker)
       this.caps.image = worker.caps.image
@@ -1096,6 +1193,8 @@ export class AcpEngine {
   // A new or resumed ACP session for one DS Bot Session.
   async open(dshSessionId, openArgs) {
     if (this.usesWorkers) return this.openInWorker(dshSessionId, openArgs)
+    const hasSecretEnv = openArgs.env !== undefined && openArgs.env !== null && Object.keys(openArgs.env).length > 0
+    if (hasSecretEnv && !this.secretIsolated) return this.openInSecretWorker(dshSessionId, openArgs)
     const { cwd, mcp, resumeId, resumeOnly = false, expectedPeer, expectedRetainedEntry, preset, model, onAttach, signal } = openArgs
     const recoveryKey = String(dshSessionId)
     const existingRecovery = this.sessionWorkers.get(recoveryKey)
@@ -1632,7 +1731,18 @@ export class AcpEngine {
       }
       return unloaded
     }
-    const recoveryWorker = this.workerOf(session)
+    const ownedWorker = this.workerOf(session)
+    if (ownedWorker !== undefined && ownedWorker !== this && this.secretWorkers.has(ownedWorker)) {
+      const unloaded = await ownedWorker.closeSession(session, { forget })
+      const key = session?.dshSessionId === undefined ? undefined : String(session.dshSessionId)
+      const retired = this.uncommitSecretWorker(ownedWorker, key, { expectedSession: session })
+      if (retired !== undefined) {
+        await retired.close().catch(() => {})
+        return true
+      }
+      return unloaded
+    }
+    const recoveryWorker = ownedWorker
     if (recoveryWorker !== undefined && recoveryWorker !== this) {
       const unloaded = await recoveryWorker.closeSession(session, { forget })
       if (forget) {
@@ -1691,12 +1801,25 @@ export class AcpEngine {
       if (retired !== undefined) void retired.close().catch(() => {})
       return
     }
+    const key = String(dshSessionId)
+    const pendingSecretOpens = this.pendingOpens.get(key)
+    if (pendingSecretOpens !== undefined) {
+      for (const token of pendingSecretOpens) token.forgotten = true
+    }
+    const secretWorker = expectedSession !== undefined
+      ? this.sessionOwner.get(expectedSession)
+      : this.sessionWorkers.get(key)
+    if (secretWorker !== undefined && secretWorker !== this && this.secretWorkers.has(secretWorker)) {
+      const retired = this.uncommitSecretWorker(secretWorker, key, { expectedSession })
+      if (retired !== undefined) void retired.close().catch(() => {})
+      if (expectedSession !== undefined) return
+    }
     const recoveryWorker = expectedSession !== undefined
       ? this.sessionOwner.get(expectedSession)
-      : this.sessionWorkers.get(String(dshSessionId))
+      : this.sessionWorkers.get(key)
     if (recoveryWorker !== undefined && recoveryWorker !== this && this.recoveryWorkers.has(recoveryWorker)) {
       recoveryWorker.forget(dshSessionId, { expectedSession })
-      const retired = this.maybeRetireRecoveryWorker(recoveryWorker, String(dshSessionId))
+      const retired = this.maybeRetireRecoveryWorker(recoveryWorker, key)
       if (retired !== undefined) void retired.close().catch(() => {})
       if (expectedSession !== undefined) return
     }
@@ -1724,17 +1847,17 @@ export class AcpEngine {
   }
 
   retainMcp(dshSessionId, session, mcp, { cliSessionId, servedToolSig } = {}) {
-    if (this.engine.sessionPerProcess || this.retired) return false
+    if (this.engine.sessionPerProcess || this.secretIsolated || this.retired) return false
     const key = String(dshSessionId)
     if (this.engine.cwdPerProcess) {
       const worker = this.workerOf(session, dshSessionId)
-      if (worker === undefined || worker.retired) return false
+      if (worker === undefined || worker.retired || worker.secretIsolated) return false
       return worker.retainMcp(key, session, mcp, { cliSessionId, servedToolSig })
     }
-    const recoveryWorker = this.workerOf(session, key)
-    if (recoveryWorker !== undefined && recoveryWorker !== this) {
-      if (recoveryWorker.retired) return false
-      return recoveryWorker.retainMcp(key, session, mcp, { cliSessionId, servedToolSig })
+    const ownedWorker = this.workerOf(session, key)
+    if (ownedWorker !== undefined && ownedWorker !== this) {
+      if (ownedWorker.retired || ownedWorker.secretIsolated || this.secretWorkers.has(ownedWorker)) return false
+      return ownedWorker.retainMcp(key, session, mcp, { cliSessionId, servedToolSig })
     }
     const effectiveCliId = typeof cliSessionId === 'string' && cliSessionId !== ''
       ? cliSessionId
@@ -1755,7 +1878,7 @@ export class AcpEngine {
   }
 
   async claimRetainedMcp(dshSessionId, { cwd, cliSessionId, signal, canClaim, onClaimed } = {}) {
-    if (this.engine.sessionPerProcess) return undefined
+    if (this.engine.sessionPerProcess || this.secretIsolated) return undefined
     const key = String(dshSessionId)
     if (this.engine.cwdPerProcess) {
       const target = this.workers.get(cwd ? resolve(cwd) : '')
@@ -1765,11 +1888,11 @@ export class AcpEngine {
           .map(worker => worker.closeRetainedSession(key).catch(() => {})),
       )
       if (canClaim?.() === false) return undefined
-      if (target === undefined || target.retired) return undefined
+      if (target === undefined || target.retired || target.secretIsolated) return undefined
       return target.claimRetainedMcp(key, { cliSessionId, signal, canClaim, onClaimed })
     }
     const recoveryWorker = this.sessionWorkers.get(key)
-    if (recoveryWorker !== undefined && recoveryWorker !== this && !recoveryWorker.retired) {
+    if (recoveryWorker !== undefined && recoveryWorker !== this && !recoveryWorker.retired && this.recoveryWorkers.has(recoveryWorker)) {
       const claimedFromRecovery = await recoveryWorker.claimRetainedMcp(key, { cliSessionId, signal, canClaim, onClaimed })
       if (claimedFromRecovery !== undefined || canClaim?.() === false) return claimedFromRecovery
     }
@@ -1829,7 +1952,7 @@ export class AcpEngine {
   }
 
   reRetainMcp(dshSessionId, claimed, mcp, { servedToolSig } = {}) {
-    if (this.engine.sessionPerProcess || this.retired || claimed === undefined) return false
+    if (this.engine.sessionPerProcess || this.secretIsolated || this.retired || claimed === undefined) return false
     const key = String(dshSessionId)
     const target = claimed.worker ?? this
     if (target !== this) return target.reRetainMcp(key, { ...claimed, worker: target }, mcp, { servedToolSig })
@@ -1858,14 +1981,14 @@ export class AcpEngine {
   }
 
   retainedMcpEntry(dshSessionId, { cwd, cliSessionId } = {}) {
-    if (this.engine.sessionPerProcess) return undefined
+    if (this.engine.sessionPerProcess || this.secretIsolated) return undefined
     const key = String(dshSessionId)
     if (this.engine.cwdPerProcess) {
       const worker = this.workers.get(cwd ? resolve(cwd) : '')
-      return worker !== undefined && !worker.retired ? worker.retainedMcpEntry(key, { cliSessionId }) : undefined
+      return worker !== undefined && !worker.retired && !worker.secretIsolated ? worker.retainedMcpEntry(key, { cliSessionId }) : undefined
     }
     const recoveryWorker = this.sessionWorkers.get(key)
-    if (recoveryWorker !== undefined && recoveryWorker !== this && !recoveryWorker.retired) {
+    if (recoveryWorker !== undefined && recoveryWorker !== this && !recoveryWorker.retired && this.recoveryWorkers.has(recoveryWorker)) {
       const recoveryEntry = recoveryWorker.retainedMcpEntry(key, { cliSessionId })
       if (recoveryEntry !== undefined) return recoveryEntry
     }
@@ -1890,13 +2013,14 @@ export class AcpEngine {
     return this.retainedMcpEntry(dshSessionId, opts) !== undefined
   }
 
-  async closeRetainedSession(dshSessionId, { unloadedTarget, excludeMcp, onUnloaded } = {}) {
-    if (this.engine.sessionPerProcess) return true
+  async closeRetainedSession(dshSessionId, { unloadedTarget, excludeMcp, onUnloaded, forceRelease = false } = {}) {
+    if (this.engine.sessionPerProcess || this.secretIsolated) return true
     const key = String(dshSessionId)
     if (this.engine.cwdPerProcess) {
       const results = await Promise.all([...this.workers.values()].map(worker => worker.closeRetainedSession(key, {
         unloadedTarget,
         excludeMcp,
+        forceRelease,
         onUnloaded: () => {
           if (this.maybeRetireWorker(worker)) void worker.close().catch(() => {})
           onUnloaded?.()
@@ -1923,6 +2047,7 @@ export class AcpEngine {
       recoveryClosed = await recoveryWorker.closeRetainedSession(key, {
         unloadedTarget,
         excludeMcp,
+        forceRelease,
         onUnloaded: retireRecoveryIfIdle,
       })
       if (recoveryClosed && recoveryWorker.inFlight === 0 && recoveryWorker.sessions.size === 0
@@ -1964,6 +2089,15 @@ export class AcpEngine {
       return false
     }
     if (!this.caps.close || typeof entry.cliSessionId !== 'string' || entry.cliSessionId === '') {
+      if (forceRelease) {
+        if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
+        entry.mcp?.close()
+        if (entry.peer !== undefined && typeof entry.cliSessionId === 'string' && entry.cliSessionId !== '') {
+          this.markUnloadWedged(entry.peer, entry.cliSessionId)
+        }
+        onUnloaded?.()
+        return true
+      }
       return false
     }
     const peer = entry.peer
@@ -1984,7 +2118,18 @@ export class AcpEngine {
     } else if (onUnloaded !== undefined) {
       void unloadPromise.then((unloaded) => { if (unloaded) onUnloaded() })
     }
-    const tracked = this.awaitSessionClose(unloadPromise).finally(() => {
+    const tracked = this.awaitSessionClose(unloadPromise).then((unloaded) => {
+      if (!unloaded && forceRelease) {
+        if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
+        entry.mcp?.close()
+        if (entry.peer !== undefined && typeof entry.cliSessionId === 'string' && entry.cliSessionId !== '') {
+          this.markUnloadWedged(entry.peer, entry.cliSessionId)
+        }
+        onUnloaded?.()
+        return true
+      }
+      return unloaded
+    }).finally(() => {
       if (entry.closing === tracked) entry.closing = undefined
     })
     entry.closing = tracked
@@ -2010,6 +2155,11 @@ export class AcpEngine {
       toClose.add(worker)
     }
     this.recoveryWorkers.clear()
+    for (const worker of this.secretWorkers) {
+      this.detachWorker(worker)
+      toClose.add(worker)
+    }
+    this.secretWorkers.clear()
     this.sessionWorkers.clear()
     await Promise.all([...toClose].map(worker => worker.close({ forceKillAfterMs }).catch(() => {})))
     for (const session of this.sessions.values()) {

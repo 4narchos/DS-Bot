@@ -21,7 +21,7 @@
 // lists no compact command, `--no-usage` reports no usage.
 // `--cursor-modes` lists the modes cursor-agent 2026.11.05 does (agent, plan, ask)
 // and refuses any other, as it does.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
@@ -337,6 +337,24 @@ async function runPrompt(session, prompt, requestId) {
   }
   if (text.includes('count-sessions')) { finish(`sessions: ${sessions.size}`); return }
   if (/\bhang\b/.test(text)) { session.pendingPrompt = requestId; return }
+  if (text.includes('show-shell-env')) {
+    const probe = spawnSync(process.execPath, ['-e', `
+      const { existsSync, readFileSync } = require('node:fs');
+      const filePath = process.env.DSH_SECRET_FILE_ENV_PROBE;
+      const fileGranted = typeof filePath === 'string' && existsSync(filePath) && readFileSync(filePath, 'utf8') === 'scoped-file-value';
+      console.log(JSON.stringify({
+        granted: process.env.DSH_SECRET_ENV_PROBE === 'scoped-test-value',
+        rotated: process.env.DSH_SECRET_ENV_PROBE === 'rotated-test-value',
+        inherited: process.env.DSH_SECRET_ENV_PROBE === 'unscoped-test-value',
+        internal: process.env.DSH_INTERNAL_PROBE !== undefined,
+        otherBot: process.env.DSH_SECRET_OTHER_PROBE === 'other-bot-value',
+        fileGranted,
+        pid: process.ppid,
+      }));
+    `], { encoding: 'utf8' })
+    finish((probe.stdout ?? '').trim())
+    return
+  }
   if (text.includes('show-state')) { finish(`cwd: ${process.cwd()}; effort: ${session.thoughtLevel ?? 'default'}${legacyModels ? `; model: ${session.model ?? 'default'}` : ''}`); return }
   if (text.includes('error-then-flip')) {
     // One stdout write: the turn fails, then a mode notice follows.

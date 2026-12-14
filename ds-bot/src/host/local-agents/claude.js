@@ -59,14 +59,14 @@ export class ClaudeEngine {
   }
 
   // A live process holds its own event queue; the adapter drains it.
-  open(dshSessionId, { cwd, resumeId, forkSession = false, system, mode, mcp, model, extraDirs }) {
+  open(dshSessionId, { cwd, resumeId, forkSession = false, system, mode, mcp, model, extraDirs, env }) {
     let session = this.sessions.get(dshSessionId)
     if (session !== undefined && session.dead) session = undefined
     if (session === undefined) {
       session = new ClaudeSession(this, dshSessionId)
       this.sessions.set(dshSessionId, session)
     }
-    return session.start({ cwd, resumeId, forkSession, system, mode, mcp, model, extraDirs })
+    return session.start({ cwd, resumeId, forkSession, system, mode, mcp, model, extraDirs, env })
   }
 
   prompt(session, blocks, options) {
@@ -115,8 +115,13 @@ export class ClaudeEngine {
 
   // The adapter stopped reading this session. A process takes its model and tool
   // server when it starts, so it leaves too; a later open resumes the CLI session.
-  forget(dshSessionId) {
-    this.sessions.get(dshSessionId)?.kill()
+  forget(dshSessionId, { expectedSession } = {}) {
+    const current = this.sessions.get(dshSessionId)
+    if (expectedSession !== undefined && current !== expectedSession) {
+      expectedSession.kill?.()
+      return
+    }
+    current?.kill()
     this.sessions.delete(dshSessionId)
   }
 
@@ -179,7 +184,7 @@ class ClaudeSession {
     }
   }
 
-  async start({ cwd, resumeId, forkSession = false, system, mode, mcp, model, extraDirs }) {
+  async start({ cwd, resumeId, forkSession = false, system, mode, mcp, model, extraDirs, env }) {
     if (this.child !== undefined) return this
     let bin = findEngineExecutableForLaunch(this.engine.engine, this.engine.findExecutable)
     if (bin instanceof Promise) {
@@ -275,7 +280,8 @@ class ClaudeSession {
     this.cwd = resumeId === undefined ? cwd : undefined
     let child
     try {
-      const specEnv = cleanEnv(this.engine.engine.env ?? this.engine.env ?? {})
+      const baseEnv = this.engine.engine.env ?? this.engine.env ?? {}
+      const specEnv = cleanEnv(env !== undefined && env !== null ? { ...baseEnv, ...env } : baseEnv)
       child = this.child = spawnAgent(bin, args, {
         // Team tools ride a loopback HTTP MCP server. Bun-backed claude.exe
         // routes even 127.0.0.1 through HTTP_PROXY/HTTPS_PROXY unless loopback
