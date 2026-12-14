@@ -5304,6 +5304,15 @@ test('Outside-workspace file preview shows Outside workspace badge, skips watch/
     if (endpoint === 'workspace-read' && body.path === '/var/demo/.dsh/bot/secrets.json') {
       throw Object.assign(new Error('Path is inside protected data'), { code: 'bot/refused' })
     }
+    if (endpoint === 'workspace-read' && body.path === '/outside/folder') {
+      return {
+        kind: 'dir',
+        name: 'folder',
+        path: '/outside/folder',
+        root: null,
+        outsideWorkspace: true,
+      }
+    }
     if (endpoint === 'workspace-open') return { ok: true, action: body.action, path: body.path, outsideWorkspace: true }
     return {}
   }
@@ -5380,6 +5389,19 @@ test('Outside-workspace file preview shows Outside workspace badge, skips watch/
     assert.equal(all(tree, n => n.type === 'button' && textOf(n) === 'Retry').length, 0)
     assert.equal(all(tree, n => n.type === 'button' && /Show in folder/.test(textOf(n))).length, 0)
     assert.equal(all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n))).length, 0)
+
+    // Opening an outside-workspace folder path without trailing slash closes the preview tab and
+    // reveals it in the OS file manager via workspace-open(action: 'reveal') rather than Files tree.
+    const opensBeforeDir = calls.filter(c => c.endpoint === 'workspace-open').length
+    team.actions.openFile({ path: '/outside/folder', sessionId: 'b1' })
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    const afterDirOpens = calls.filter(c => c.endpoint === 'workspace-open')
+    assert.equal(afterDirOpens.length, opensBeforeDir + 1)
+    assert.equal(afterDirOpens.at(-1).body.action, 'reveal')
+    assert.equal(afterDirOpens.at(-1).body.path, '/outside/folder')
+    assert.equal(afterDirOpens.at(-1).body.root, undefined)
+    assert.equal(uiProbe.render().props.tabs.some(tab => tab.path === '/outside/folder'), false)
   } finally {
     body.unmount()
     uiProbe.unmount()

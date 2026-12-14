@@ -7,7 +7,7 @@
 // (phone.js, remote.js), and terminal output rides local SSE only (`publishLocalFeed`).
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { close as fsClose, constants as fsConstants, fstat as fsFstat, read as fsRead, watch as fsWatch } from 'node:fs'
+import { constants as fsConstants, watch as fsWatch } from 'node:fs'
 import { access, lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, statfs, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
@@ -163,7 +163,8 @@ const WIN32_STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
 const WIN32_STATUS_OBJECT_PATH_NOT_FOUND = 0xC000003A
 const WIN32_STATUS_FILE_IS_A_DIRECTORY = 0xC00000BA
 const WIN32_STATUS_NOT_A_DIRECTORY = 0xC0000103
-const WIN32_O_BINARY = 0x8000
+const WIN32_FILE_BEGIN = 0
+const WIN32_FILETIME_EPOCH_DIFF_100NS = 116444736000000000n
 const WIN32_FSCTL_GET_REPARSE_POINT = 0x000900A8
 const WIN32_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 const WIN32_IO_REPARSE_TAG_SYMLINK = 0xA000000C
@@ -204,23 +205,74 @@ export function parseWindowsReparseBuffer(buf, bytesReturned = buf?.length ?? 0)
   return { target, isRelative }
 }
 
-function wrapCrtFdHandle(fd, fsOps = { fstat: fsFstat, read: fsRead, close: fsClose }) {
+// Wraps a live Win32 kernel HANDLE directly via kernel32.dll (`GetFileInformationByHandle`,
+// `SetFilePointerEx`, `ReadFile`, `CloseHandle`) — avoiding CRT `_open_osfhandle` completely,
+// because Node.js on Windows links a static CRT that cannot see fds created by `ucrtbase.dll`.
+function wrapWin32KernelHandle(hFile, winOps) {
   let closed = false
+  const ensureOpen = () => {
+    if (closed) {
+      const err = new Error('EBADF: bad file descriptor')
+      err.code = 'EBADF'
+      throw err
+    }
+  }
   return {
-    fd,
-    stat: (opts) => new Promise((resolveStat, rejectStat) => {
-      fsOps.fstat(fd, opts ?? {}, (err, st) => (err ? rejectStat(err) : resolveStat(st)))
-    }),
-    read: (buffer, offset, length, position) => new Promise((resolveRead, rejectRead) => {
-      fsOps.read(fd, buffer, offset, length, position, (err, bytesRead, outBuf) => (
-        err ? rejectRead(err) : resolveRead({ bytesRead, buffer: outBuf ?? buffer })
-      ))
-    }),
-    close: () => new Promise((resolveClose, rejectClose) => {
-      if (closed) { resolveClose(); return }
+    fd: -1,
+    stat: async (opts = {}) => {
+      ensureOpen()
+      const infoBuf = new Uint32Array(13)
+      if (!winOps.getFileInfoByHandle(hFile, infoBuf)) {
+        const err = new Error('EIO: GetFileInformationByHandle failed')
+        err.code = 'EIO'
+        throw err
+      }
+      const attrs = infoBuf[0] >>> 0
+      const isDir = (attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) !== 0
+      const ft = (BigInt(infoBuf[6] >>> 0) << 32n) | BigInt(infoBuf[5] >>> 0)
+      const mtimeMsBig = ft > WIN32_FILETIME_EPOCH_DIFF_100NS
+        ? (ft - WIN32_FILETIME_EPOCH_DIFF_100NS) / 10000n
+        : 0n
+      const devBig = BigInt(infoBuf[7] >>> 0)
+      const sizeBig = (BigInt(infoBuf[8] >>> 0) << 32n) | BigInt(infoBuf[9] >>> 0)
+      const inoBig = (BigInt(infoBuf[11] >>> 0) << 32n) | BigInt(infoBuf[12] >>> 0)
+      const useBigInt = Boolean(opts?.bigint)
+      return {
+        isFile: () => !isDir,
+        isDirectory: () => isDir,
+        dev: useBigInt ? devBig : Number(devBig),
+        ino: useBigInt ? inoBig : Number(inoBig),
+        size: useBigInt ? sizeBig : Number(sizeBig),
+        mtimeMs: useBigInt ? mtimeMsBig : Number(mtimeMsBig),
+      }
+    },
+    read: async (buffer, offset = 0, length = buffer.length - offset, position = null) => {
+      ensureOpen()
+      if (length <= 0) return { bytesRead: 0, buffer }
+      if (position !== null && position !== undefined) {
+        if (!winOps.setFilePointerEx(hFile, position, null, WIN32_FILE_BEGIN)) {
+          const err = new Error('EIO: SetFilePointerEx failed')
+          err.code = 'EIO'
+          throw err
+        }
+      }
+      const bytesReadBuf = new Uint32Array(1)
+      const direct = offset === 0 && length === buffer.length
+      const target = direct ? buffer : Buffer.allocUnsafe(length)
+      if (!winOps.readFile(hFile, target, length, bytesReadBuf, null)) {
+        const err = new Error('EIO: ReadFile failed')
+        err.code = 'EIO'
+        throw err
+      }
+      const bytesRead = bytesReadBuf[0] >>> 0
+      if (!direct && bytesRead > 0) target.copy(buffer, offset, 0, bytesRead)
+      return { bytesRead, buffer }
+    },
+    close: async () => {
+      if (closed) return
       closed = true
-      fsOps.close(fd, err => (err ? rejectClose(err) : resolveClose()))
-    }),
+      winOps.closeHandle(hFile)
+    },
   }
 }
 
@@ -279,16 +331,10 @@ export function createWinFdPathProbe(koffi) {
 // Atomic Windows segment-by-segment opener via koffi (`CreateFileW` on validated root +
 // `NtOpenFile` with `RootDirectory` + `OBJ_DONT_REPARSE` + `FILE_OPEN_REPARSE_POINT` +
 // `GetFileInformationByHandle` reparse-attribute check + `GetFileType(FILE_TYPE_DISK)` +
-// `GetFinalPathNameByHandleW` + `_open_osfhandle`). Prevents Windows from following ANY
-// reparse point or emitting an unauthorized SMB request even under concurrent directory swaps.
-export function createWinNoReparseOpener(koffi, fsWrap = wrapCrtFdHandle) {
-  let crt
-  try {
-    crt = koffi.load('ucrtbase.dll')
-  } catch {
-    crt = koffi.load('msvcrt.dll')
-  }
-  const openOsfHandle = crt.func('int _open_osfhandle(intptr_t osfhandle, int flags)')
+// `GetFinalPathNameByHandleW` + direct kernel32 `ReadFile`/`SetFilePointerEx`/`CloseHandle`).
+// Prevents Windows from following ANY unauthorized reparse point or emitting an unauthorized
+// SMB request even under concurrent directory swaps, without relying on CRT fd tables.
+export function createWinNoReparseOpener(koffi, handleWrap = wrapWin32KernelHandle) {
   const kernel32 = koffi.load('kernel32.dll')
   const ntdll = koffi.load('ntdll.dll')
   const createFileW = kernel32.func('intptr_t __stdcall CreateFileW(str16 lpFileName, uint32 dwDesiredAccess, uint32 dwShareMode, void * lpSecurityAttributes, uint32 dwCreationDisposition, uint32 dwFlagsAndAttributes, intptr_t hTemplateFile)')
@@ -297,6 +343,9 @@ export function createWinNoReparseOpener(koffi, fsWrap = wrapCrtFdHandle) {
   const getFileInfoByHandle = kernel32.func('int32 __stdcall GetFileInformationByHandle(intptr_t hFile, _Out_ uint32 * lpFileInformation)')
   const getFinalPathNameByHandleW = kernel32.func('uint32 __stdcall GetFinalPathNameByHandleW(intptr_t hFile, _Out_ uint16 * lpszFilePath, uint32 cchFilePath, uint32 dwFlags)')
   const deviceIoControl = kernel32.func('int32 __stdcall DeviceIoControl(intptr_t hDevice, uint32 dwIoControlCode, void * lpInBuffer, uint32 nInBufferSize, _Out_ uint8 * lpOutBuffer, uint32 nOutBufferSize, _Out_ uint32 * lpBytesReturned, void * lpOverlapped)')
+  const setFilePointerEx = kernel32.func('int32 __stdcall SetFilePointerEx(intptr_t hFile, int64 liDistanceToMove, void * lpNewFilePointer, uint32 dwMoveMethod)')
+  const readFileWin = kernel32.func('int32 __stdcall ReadFile(intptr_t hFile, _Out_ uint8 * lpBuffer, uint32 nNumberOfBytesToRead, _Out_ uint32 * lpNumberOfBytesRead, void * lpOverlapped)')
+  const winOps = { getFileInfoByHandle, setFilePointerEx, readFile: readFileWin, closeHandle }
   const UnicodeString = koffi.struct({
     Length: 'uint16',
     MaximumLength: 'uint16',
@@ -482,14 +531,9 @@ export function createWinNoReparseOpener(koffi, fsWrap = wrapCrtFdHandle) {
             closeHandle(nextHandle)
             throw refused('File cannot be verified safely')
           }
-          const fd = openOsfHandle(nextHandle, WIN32_O_BINARY)
-          if (!Number.isInteger(fd) || fd < 0) {
-            closeHandle(nextHandle)
-            throw refused('File cannot be verified safely')
-          }
           closeHandle(curHandle)
           curHandle = 0
-          return { handle: fsWrap(fd), fdPath, isDirectory: false }
+          return { handle: handleWrap(nextHandle, winOps), fdPath, isDirectory: false }
         }
         if ((attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) === 0) {
           closeHandle(nextHandle)
@@ -1855,7 +1899,7 @@ export function install(rt, hooks = {}) {
       if (own.ino === 0n) throw refused('File cannot be verified safely')
 
       let fdObjectPath = preResolvedFdPath
-      if (fdObjectPath === null && typeof hooks.resolveFdPath === 'function') {
+      if (typeof hooks.resolveFdPath === 'function') {
         fdObjectPath = await hooks.resolveFdPath(handle, plat)
       } else if (fdObjectPath === null && plat === 'linux') {
         const fdProcPath = `/proc/self/fd/${handle.fd}`
@@ -2021,15 +2065,36 @@ export function install(rt, hooks = {}) {
       if (isUncPath(expanded, 'win32') && !withinAllowedRoots(candidate, allowedRoots)) {
         throw refused('Path is outside the active workspace')
       }
-      if (mustBeInWorkspace && !withinAllowedRoots(candidate, allowedRoots)) {
-        throw refused('Path is outside the active workspace')
-      }
       if (await isProtectedData(candidate) || await isPrivateOwned([expanded, candidate], { self, base, lexical: true })) {
         throw refused('Path is inside protected data')
       }
       const winOpener = resolveWinNoReparseOpener()
       if (!winOpener) throw refused('File cannot be verified safely')
-      const preOpened = await winOpener(candidate, allowedRoots, { allowDir: true, followReparse: true })
+      let preOpened
+      try {
+        preOpened = await winOpener(candidate, allowedRoots, { allowDir: true, followReparse: true })
+      } catch (error) {
+        if (error?.code === 'bot/not-found' && mustBeInWorkspace && !withinAllowedRoots(candidate, allowedRoots)) {
+          // Verify whether the nearest existing ancestor (e.g. a Windows 8.3 short alias
+          // like `RUNNER~1`) resolves inside an allowed root before reporting not-found.
+          let insideAllowed = false
+          let cur = dirname(candidate)
+          for (let hops = 0; hops < 64 && cur && cur !== dirname(cur); hops += 1) {
+            try {
+              const probe = await winOpener(cur, allowedRoots, { allowDir: true, followReparse: true })
+              const probePath = probe?.fdPath
+              await probe?.handle?.close?.().catch(() => {})
+              if (probePath && withinAllowedRoots(probePath, allowedRoots)) insideAllowed = true
+              break
+            } catch (probeErr) {
+              if (probeErr?.code !== 'bot/not-found') break
+              cur = dirname(cur)
+            }
+          }
+          if (!insideAllowed) throw refused('Path is outside the active workspace')
+        }
+        throw error
+      }
       try {
         const realTarget = preOpened?.fdPath
         if (!realTarget || isWindowsDeviceNamespace(realTarget, 'win32')) {
@@ -2041,7 +2106,8 @@ export function install(rt, hooks = {}) {
         if (await isProtectedData(realTarget) || await isPrivateOwned([expanded, realTarget], { self, base, lexical: true })) {
           throw refused('Path is inside protected data')
         }
-        const targetRoot = deepestAllowedRoot(realTarget, allowedRoots, realRoot)
+        const keepSelectedRoot = (hasExplicitRoot || !absInput) && realRoot !== null && withinRoot(realTarget, realRoot)
+        const targetRoot = keepSelectedRoot ? realRoot : deepestAllowedRoot(realTarget, allowedRoots, realRoot)
         if (mustBeInWorkspace && targetRoot === null) {
           throw refused('Path is outside the active workspace')
         }
@@ -2061,7 +2127,8 @@ export function install(rt, hooks = {}) {
       if (await isPrivateOwned([expanded, target], { self, base })) {
         throw refused('Path is inside protected data')
       }
-      const targetRoot = deepestAllowedRoot(target, allowedRoots, realRoot) ?? realRoot
+      const keepSelectedRoot = (hasExplicitRoot || !absInput) && withinRoot(target, realRoot)
+      const targetRoot = keepSelectedRoot ? realRoot : (deepestAllowedRoot(target, allowedRoots, realRoot) ?? realRoot)
       return { target, targetRoot, outsideWorkspace: false, preOpened: null }
     }
     const candidate = resolve(expanded)

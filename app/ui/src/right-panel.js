@@ -2135,6 +2135,19 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       .then((res) => {
         if (fileReqsRef.current.get(entry.id) !== reqId) return
         if (res?.kind === 'dir') {
+          if (res.outsideWorkspace) {
+            const targetPath = res.path ?? entry.path
+            actions.closeWorkspaceTab?.(entry.id)
+            void call('workspace-open', {
+              sessionId: effectiveSessionId,
+              path: targetPath,
+              action: 'reveal',
+              ...(entry.botId ? { botId: entry.botId } : {}),
+            }).catch((err) => {
+              actions.notice?.(hostText(err?.message ?? String(err)))
+            })
+            return
+          }
           const revealPath = res.root
             ? (res.path ? `${res.root.replace(/[\\/]+$/, '')}/${res.path}` : res.root)
             : (res.path ?? entry.path)
