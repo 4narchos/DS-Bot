@@ -3620,6 +3620,15 @@ export function openCoordinationDb({
         if (parent) {
           const shouldNotifyParent = parentLive && notifyParents && (suppressParentBotId === undefined || parent.bot_id !== suppressParentBotId)
           const dedupKey = `call:${call.call_id}:result`
+          const resultPayload = {
+            ...(resultMeta && typeof resultMeta === 'object' ? resultMeta : {}),
+            ...(work.meta_json ? { workMeta: fromJson(work.meta_json) } : {}),
+            ...(call.meta_json ? { callMeta: fromJson(call.meta_json) } : {}),
+            outcome,
+            returnAddress: call.return_address,
+            visibleScope: effectiveScope,
+            ...(error !== undefined ? { error } : {}),
+          }
           const existingMsg = stmt.getInboxByDedup.get(parent.work_id, dedupKey)
           if (!existingMsg) {
             const seq = stmt.nextInboxSeq.get(parent.work_id).next_seq
@@ -3635,20 +3644,66 @@ export function openCoordinationDb({
               work.revision,
               toSql(effectiveResultRef),
               toSql(summary),
-              toJson({
-                ...(resultMeta && typeof resultMeta === 'object' ? resultMeta : {}),
-                ...(work.meta_json ? { workMeta: fromJson(work.meta_json) } : {}),
-                ...(call.meta_json ? { callMeta: fromJson(call.meta_json) } : {}),
-                outcome,
-                returnAddress: call.return_address,
-                visibleScope: effectiveScope,
-                ...(error !== undefined ? { error } : {}),
-              }),
+              toJson(resultPayload),
               shouldNotifyParent ? null : ts,
               shouldNotifyParent ? 0 : 1,
               null,
               ts,
             )
+          }
+
+          // #3965: the parent work of a report-back (`post_to_group` with `report_back`) can
+          // already be terminal when the group's replies finally arrive — the caller cancelled
+          // or crashed out of the delegation, the wait was abandoned, or the parent settled
+          // through another path. The archive on the terminal parent is correct history, but a
+          // terminal work can never be woken, so the contract "the final outcome comes back to
+          // you as a new message" silently broke: the result rotted unread forever. Report-back
+          // is a promise to the caller BOT (whose foreground chat is permanent), not to the
+          // parent work row — unlike `delegate_work` results, which belong to the parent work
+          // alone and correctly archive with it. Re-anchor such results onto the caller's
+          // foreground work INSIDE this same transaction: the terminal work row stays
+          // immutable (never re-queued, never re-run), the copy dedups against redelivery, and
+          // the foreground chat consumes it in one normal turn.
+          if (!parentLive && fromJson(call.meta_json)?.kind === 'room_report' && typeof parent.bot_id === 'string') {
+            const foreground = ensureForegroundWork({ botId: parent.bot_id }).work
+            if (foreground.workId !== parent.work_id && !TERMINAL_WORK_STATUSES.has(foreground.status)) {
+              const fallbackRow = stmt.getWork.get(foreground.workId)
+              if (fallbackRow !== undefined) {
+                if (!stmt.getInboxByDedup.get(foreground.workId, dedupKey)) {
+                  const fgSeq = stmt.nextInboxSeq.get(foreground.workId).next_seq
+                  stmt.insertInbox.run(
+                    foreground.workId,
+                    fgSeq,
+                    dedupKey,
+                    'result',
+                    work.logical_address,
+                    work.bot_id,
+                    call.call_id,
+                    null,
+                    work.revision,
+                    toSql(effectiveResultRef),
+                    toSql(summary),
+                    toJson({
+                      ...resultPayload,
+                      reparentedFrom: parent.work_id,
+                      reparentedParentStatus: parent.status,
+                    }),
+                    null,
+                    0,
+                    null,
+                    ts,
+                  )
+                }
+                const latestForeground = stmt.getWork.get(foreground.workId)
+                if (latestForeground && wakeWorkIfSchedulable(latestForeground, {
+                  priority: 'foreground',
+                  reason: 'reparented_report_result',
+                  ts,
+                }) === 'woken' && !wokenParents.includes(foreground.workId)) {
+                  wokenParents.push(foreground.workId)
+                }
+              }
+            }
           }
 
           const waitRow = stmt.getOpenWaitByTarget.get(parent.work_id, 'call', call.call_id)

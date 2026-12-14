@@ -1312,6 +1312,104 @@ test('a report-back post a Bot wrote from another group comes back to that conve
   assert.match(text(host.agentOf('ga').calls[0]), /^\[Group chat "Design" · replies to your post\]/)
 })
 
+// #3965: in a nested delegation (Tester -> Chief -> group via post_to_group report_back), the
+// group's replies arrive AFTER Chief's delegated work already ended terminal (stopped). The
+// terminal work must stay immutable — but report-back is a promise to the caller BOT, whose
+// foreground chat is permanent, so the result re-anchors there and Chief still consumes it.
+test('a report-back result reaches the caller chat even when its delegated parent work ended stopped (#3965)', async (t) => {
+  const host = await start(t)
+  await host.tool('delegate_work', { to: 'Chief', goal: '让群里看一下文档' }, 'c')
+  host.begin('a')
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'a')
+  host.finish('a', '已经让 Writer 去看了。')
+
+  // Chief's delegated work ends terminal (stopped) BEFORE the group round finishes — e.g. its
+  // turn crashed out or was stopped without cascading into the group it asked to work on.
+  const delegated = rt.coordDb.listWorks({ botId: 'a', activeOnly: false, limit: 50 })
+    .filter(work => work.kind !== 'foreground' && !work.logicalAddress?.startsWith('room-report:') && work.status !== 'done')
+    .find(work => work.logicalAddress?.includes('bot:a') || work.title === '让群里看一下文档')
+  assert.ok(delegated, 'the delegated work exists')
+  rt.coordDb.stopWork(delegated.workId, { reason: 'stopped without cascading into the group' })
+  assert.equal(rt.coordDb.getWork(delegated.workId).status, 'stopped')
+  // The report tracker outlives its caller work, exactly like the live incidents.
+  const reports = rt.coordDb.listWorks({ kind: 'room_work', roomId: 'r1', activeOnly: true, limit: 20 })
+    .filter(work => work.meta?.kind === 'room_report')
+  assert.equal(reports.length, 1)
+
+  const done = host.round('c1', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '文档没问题。')
+  await waitRound(done)
+
+  // The result must reach Chief's own chat as a new message; before #3965 it rotted unread
+  // in the terminal work's inbox forever.
+  await settle(() => host.agentOf('a').calls.length === 2)
+  const report = host.agentOf('a').calls.at(-1)
+  assert.match(text(report), /^\[Group chat "Ops" · replies to your post\]/)
+  assert.match(text(report), /Writer: 文档没问题。/)
+
+  // The terminal delegated work itself never re-queued or re-ran; its archived row stays history.
+  assert.equal(rt.coordDb.getWork(delegated.workId).status, 'stopped')
+  assert.equal(rt.coordDb.peekReady({}).some(row => row.workId === delegated.workId), false)
+  const parentRows = rt.coordDb.listInbox(delegated.workId)
+  assert.ok(parentRows.some(row => row.kind === 'result' && row.archived === true), 'the terminal work keeps the archived copy as history')
+})
+
+test('a report-back result is not duplicated when the parent ended terminal and foreground already runs (#3965)', async (t) => {
+  const host = await start(t)
+  await host.tool('delegate_work', { to: 'Chief', goal: '让群里看一下文档' }, 'c')
+  host.begin('a')
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'a')
+  host.finish('a', '已经让 Writer 去看了。')
+
+  const delegated = rt.coordDb.listWorks({ botId: 'a', activeOnly: false, limit: 50 })
+    .filter(work => work.kind !== 'foreground' && !work.logicalAddress?.startsWith('room-report:') && work.status !== 'done')
+    .find(work => work.logicalAddress?.includes('bot:a') || work.title === '让群里看一下文档')
+  rt.coordDb.stopWork(delegated.workId, { reason: 'stopped without cascading' })
+
+  const done = host.round('c1', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '文档没问题。')
+  await waitRound(done)
+  await settle(() => host.agentOf('a').calls.length === 2)
+
+  // Replay guard: settling the report work again is already-terminal, so no second copy exists.
+  const reports = rt.coordDb.listWorks({ kind: 'room_work', roomId: 'r1', activeOnly: false, limit: 20 })
+    .filter(work => work.meta?.kind === 'room_report')
+  assert.equal(reports.length, 1)
+  const replay = rt.coordDb.settleWork({ workId: reports[0].workId, outcome: 'done', force: true, summary: 'replayed' })
+  assert.equal(replay.alreadyTerminal, true)
+  const fg = rt.coordDb.getForegroundWork('a')
+  const resultRows = rt.coordDb.listInbox(fg.workId).filter(row => row.kind === 'result' && row.payload?.role === 'report')
+  assert.equal(resultRows.length, 1, 'exactly one report copy ever lands in the foreground inbox')
+})
+
+test('a report-back result reaches the caller chat normally while its delegated parent work is still waiting (#3965 baseline)', async (t) => {
+  const host = await start(t)
+  await host.tool('delegate_work', { to: 'Chief', goal: '让群里看一下文档' }, 'c')
+  host.begin('a')
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'a')
+  host.finish('a', '已经让 Writer 去看了。')
+  const done = host.round('c1', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '文档没问题。')
+  await waitRound(done)
+  // Live-parent delivery is untouched: the result arrives on the delegated turn, nothing extra
+  // lands in the foreground inbox as a duplicate copy.
+  await settle(() => host.agentOf('a').calls.length === 2)
+  const report = host.begin('a')
+  assert.match(text(report), /^\[Group chat "Ops" · replies to your post\]/)
+  const fg = rt.coordDb.getForegroundWork('a')
+  const reparented = fg === undefined ? [] : rt.coordDb.listInbox(fg.workId).filter(row => row.payload?.reparentedFrom !== undefined)
+  assert.equal(reparented.length, 0, 'no reparented copy exists while the parent consumed the result itself')
+  host.finish('a', 'Writer 看过了，没问题。')
+  await settle(() => host.agentOf('c').calls.length === 1)
+  assert.match(text(host.agentOf('c').calls[0]), /completed by Chief/)
+})
+
 test('a report-back post whose origin background task has settled falls back to the current foreground chat', async (t) => {
   const host = await start(t, {}, undefined, {}, {
     a: { sessionId: 'a-fg' },

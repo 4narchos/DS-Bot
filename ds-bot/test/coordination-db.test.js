@@ -2489,3 +2489,154 @@ test('importLegacyState and addWait remain idempotent after deterministic legacy
   assert.equal(crossWorkSecretRes.imported.waits, 0)
   assert.equal(db2.listWaits({ kind: 'secret', targetId: 'secret:sec_cross_work', status: 'open' }).length, 1)
 })
+
+// #3965: when a report-back tracker (`post_to_group` with `report_back`) settles while its
+// caller parent work is already terminal (stopped / done / failed), the result archives on
+// the terminal work — correct history — AND is re-anchored onto the caller's live foreground
+// work in the same transaction, so the caller chat wakes and consumes it. Report-back is a
+// promise to the caller Bot (its foreground chat is permanent), unlike delegate_work results
+// which belong to the parent work alone and correctly stay archived.
+function setupReportCall(db, { reportBacked = true } = {}) {
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-a' }).work
+  const parent = db.createWork({ botId: 'botA', kind: 'task', logicalAddress: 'bot:botA:delegated', title: 'delegated turn' }).work
+  const child = db.createWork({
+    botId: 'botA',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-1',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-1',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botA',
+    calleeBotId: 'botA',
+    ...(reportBacked ? { meta: { kind: 'room_report', reportId: 'rep-1', roomId: 'r1', role: 'report' } } : {}),
+  })
+  return { fg, parent, child }
+}
+
+for (const terminalOutcome of ['stopped', 'done', 'failed']) {
+  test(`#3965: a report-back result re-anchors onto the caller foreground work when the parent is terminal (${terminalOutcome})`, (t) => {
+    const { db } = makeDb(t)
+    const { fg, parent, child } = setupReportCall(db)
+    db.settleWork({ workId: parent.workId, outcome: terminalOutcome, force: true, summary: `parent ${terminalOutcome}` })
+
+    const settled = db.settleWork({
+      workId: child.workId,
+      outcome: 'done',
+      force: true,
+      summary: 'Group replies arrived',
+      resultMeta: { role: 'report', renderedText: '[Group chat "Ops" · replies to your post]\nWriter: 文档没问题。' },
+    })
+    assert.equal(settled.settled, true)
+
+    // The terminal parent keeps correct archived history and is never re-queued or re-run.
+    const parentRows = db.listInbox(parent.workId)
+    assert.equal(parentRows.length, 1)
+    assert.equal(parentRows[0].kind, 'result')
+    assert.equal(parentRows[0].archived, true)
+    assert.equal(db.getWork(parent.workId).status, terminalOutcome)
+    assert.equal(db.peekReady({}).some(row => row.workId === parent.workId), false)
+
+    // The caller's foreground work holds a LIVE unread copy and is woken to consume it.
+    const fgRows = db.listInbox(fg.workId)
+    assert.equal(fgRows.length, 1)
+    assert.equal(fgRows[0].kind, 'result')
+    assert.equal(fgRows[0].archived, false)
+    assert.equal(fgRows[0].readAt, null)
+    assert.equal(fgRows[0].payload.renderedText, '[Group chat "Ops" · replies to your post]\nWriter: 文档没问题。')
+    assert.equal(fgRows[0].payload.reparentedFrom, parent.workId)
+    assert.equal(db.getWork(fg.workId).status, 'queued')
+    assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), true)
+    assert.ok(settled.wokenParents.includes(fg.workId), 'settleWork reports the foreground wake so the caller can kick the scheduler')
+
+    const call = db.listCalls({ childWorkId: child.workId })[0]
+    assert.equal(call.deliveryStatus, 'archived', 'the terminal-parent call edge stays honestly archived')
+  })
+}
+
+test('#3965: a live report-back parent keeps the original delivery untouched (no foreground copy)', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: '[Group chat "Ops" · replies to your post]\nWriter: 文档没问题。' },
+  })
+  assert.equal(settled.settled, true)
+
+  const parentRows = db.listInbox(parent.workId)
+  assert.equal(parentRows.length, 1)
+  assert.equal(parentRows[0].archived, false, 'a live parent receives the live unread result as before')
+  assert.equal(db.listInbox(fg.workId).length, 0, 'no foreground copy exists while the parent consumes the result')
+  assert.equal(db.getWork(parent.workId).status, 'queued')
+  assert.ok(settled.wokenParents.includes(parent.workId))
+
+  const call = db.listCalls({ childWorkId: child.workId })[0]
+  assert.equal(call.deliveryStatus, 'delivered')
+})
+
+test('#3965: delegate_work results stay archived on a terminal parent with no foreground copy (scoped to report-back)', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db, { reportBacked: false })
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+
+  const settled = db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'worker finished' })
+  assert.equal(settled.settled, true)
+  assert.equal(db.listInbox(parent.workId).length, 1)
+  assert.equal(db.listInbox(parent.workId)[0].archived, true)
+  assert.equal(db.listInbox(fg.workId).length, 0, 'a plain delegated result NEVER re-anchors: it belongs to the parent work alone')
+})
+
+test('#3965: a report-back result never re-anchors twice and a terminal caller bot re-anchors nowhere', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+
+  db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Group replies arrived' })
+  // A replayed settlement attempt is alreadyTerminal, so nothing re-inserts.
+  const replay = db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Group replies arrived' })
+  assert.equal(replay.alreadyTerminal, true)
+  assert.equal(db.listInbox(fg.workId).length, 1, 'exactly one foreground copy ever exists')
+  // And a manual re-delivery dedups on the same call key.
+  db.receiveMessage({
+    workId: fg.workId,
+    kind: 'result',
+    dedupKey: 'call:call-rep-1:result',
+    senderAddress: 'room-report:r1:rep-1',
+    senderBotId: 'botA',
+    callId: 'call-rep-1',
+    bodyPreview: 'duplicate',
+    wake: true,
+  })
+  assert.equal(db.listInbox(fg.workId).length, 1, 'receiveMessage dedups the same result copy')
+})
+
+test('#3965: a report-back result re-anchors even when the terminal parent holds no open wait row', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+  db.settleWork({ workId: parent.workId, outcome: 'failed', force: true, summary: 'model failure' })
+  // Resolve/remove every wait the parent may hold so no wait row exists at delivery.
+  for (const wait of db.listWaits({ workId: parent.workId, status: 'open' })) {
+    db.resolveWait({ waitId: wait.waitId, status: 'cancelled', resolution: { reason: 'test cleanup' } })
+  }
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+  })
+  assert.equal(settled.settled, true)
+  assert.equal(db.listInbox(fg.workId).length, 1)
+  assert.equal(db.listInbox(fg.workId)[0].archived, false)
+  assert.equal(db.getWork(fg.workId).status, 'queued')
+})
