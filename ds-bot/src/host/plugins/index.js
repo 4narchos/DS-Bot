@@ -3937,10 +3937,15 @@ function oversizedConsentMessage(hashError) {
   }
 
   // Provide real Cordis services so third-party DSH plugins can inject `dsBotPlugins` / `dsBotBrowser`.
+  // Project browser-slot descriptors through `browserSurfaceFor` so runtime surface metadata
+  // (`controlsPane`, `windowMode`) stays single-source across built-in and native providers.
+  const serializePluginMeta = ({ mount, ...meta }) => (
+    meta.slot === 'browser' ? { ...meta, ...browserSurfaceFor(meta.id, meta.controlsPane) } : meta
+  )
   const dsBotPluginsService = {
     registerPlugin: registerNativePlugin,
     unregisterPlugin: unregisterNativePlugin,
-    listPlugins: () => [...builtinPlugins.values(), ...nativePlugins.values()].map(({ mount, ...meta }) => meta),
+    listPlugins: () => [...builtinPlugins.values(), ...nativePlugins.values()].map(serializePluginMeta),
     getSlotActive: slot => activeMounts.get(`slot:${slot}`)?.slotTargetId ?? null,
     defineBotPlugin,
   }
@@ -3949,7 +3954,7 @@ function oversizedConsentMessage(hashError) {
     unregisterProvider: unregisterNativePlugin,
     listProviders: () => [...builtinPlugins.values(), ...nativePlugins.values()]
       .filter(p => p.slot === 'browser')
-      .map(({ mount, ...meta }) => meta),
+      .map(serializePluginMeta),
     getActive: () => activeMounts.get('slot:browser')?.slotTargetId ?? 'builtin:readonly',
     defineBrowserProvider,
   }

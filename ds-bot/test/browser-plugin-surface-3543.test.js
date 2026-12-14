@@ -8,7 +8,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime, defineBrowserProvider } from '../index.js'
-import { canControlAppPane, hostCanControlAppPane } from '../src/host/browser-plugins.js'
+import { appBrowserEndpoint, canControlAppPane, hostCanControlAppPane } from '../src/host/browser-plugins.js'
 import { browserPaneMode, isExternalBrowserPlugin } from '../src/client/browser-plugin-mode.js'
 import { browserMetaFor } from '../src/client/plugin-marks.js'
 import { fakeContext } from './fake-ctx.js'
@@ -292,9 +292,23 @@ test('plugin mode also keeps native defineBrowserProvider(toolDefs) honest when 
   assert.equal(observedConnectCdp, undefined)
   assert.equal(probeRes.value.slots.browser.controlsPane, false)
   assert.equal(probeRes.value.slots.browser.windowMode, 'external')
+
+  // Cordis services (`dsBotBrowser.listProviders()` and `dsBotPlugins.listPlugins()`) must project
+  // runtime surface metadata through the same `browserSurfaceFor` truth as views/summaries.
+  const listedProviders = rt.ctx.get('dsBotBrowser').listProviders()
+  for (const id of ['provider:default-tools', 'provider:cdp-probe-off', 'builtin:refs', 'builtin:script']) {
+    const entry = listedProviders.find(p => p.id === id)
+    assert.ok(entry, `expected ${id} in dsBotBrowser.listProviders()`)
+    assert.equal(entry.controlsPane, false, `${id} controlsPane must be false in plugin mode`)
+    assert.equal(entry.windowMode, 'external', `${id} windowMode must be external in plugin mode`)
+  }
+  const listedPlugins = rt.ctx.get('dsBotPlugins').listPlugins()
+  const nativeMeta = listedPlugins.find(p => p.id === 'provider:default-tools')
+  assert.equal(nativeMeta?.controlsPane, false)
+  assert.equal(nativeMeta?.windowMode, 'external')
 })
 
-test('canControlAppPane truth table, DI overrides, and builtin:injected parity (#3543)', async (t) => {
+test('canControlAppPane truth table, DI overrides, null IPC/env handling, and appBrowserEndpoint safety (#3543)', async (t) => {
   const send = () => true
   assert.equal(canControlAppPane({ env: { DS_BOT_APP: '1' }, ipc: { send } }), true)
   assert.equal(canControlAppPane({ env: {}, ipc: { send } }), false)
@@ -303,6 +317,17 @@ test('canControlAppPane truth table, DI overrides, and builtin:injected parity (
   assert.equal(canControlAppPane({ env: {}, ipc: {} }), false)
   assert.equal(hostCanControlAppPane({ config: { browserPaneEnv: { DS_BOT_APP: '1' }, browserPaneIpc: { send } } }), true)
   assert.equal(hostCanControlAppPane({ config: { browserPaneEnv: {}, browserPaneIpc: { send } } }), false)
+  // Explicit null DI overrides must stay false instead of falling back to global process/process.env.
+  assert.equal(hostCanControlAppPane({ config: { browserPaneEnv: { DS_BOT_APP: '1' }, browserPaneIpc: null } }), false)
+  assert.equal(hostCanControlAppPane({ config: { browserPaneEnv: null, browserPaneIpc: { send } } }), false)
+
+  // appBrowserEndpoint rejects cleanly when IPC lacks on/off or when send() throws synchronously,
+  // without leaking listeners or dangling timers.
+  assert.throws(() => appBrowserEndpoint('bot-1', [], { send() {} }), /relay is unavailable/i)
+  const failingIpc = new EventEmitter()
+  failingIpc.send = () => { throw new Error('ERR_IPC_CHANNEL_CLOSED') }
+  await assert.rejects(() => appBrowserEndpoint('bot-1', [], failingIpc), /ERR_IPC_CHANNEL_CLOSED/)
+  assert.equal(failingIpc.listenerCount('message'), 0)
 
   // Plugin mode with injected browserPluginApi via pure DI (no global env/IPC mutation).
   const injectedApi = {

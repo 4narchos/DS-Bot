@@ -15,24 +15,42 @@ import * as task from './browser/task.js'
 export const browserPlugins = { refs, script, task }
 
 export function appBrowserEndpoint(botId, downloadRoots, ipc = process) {
-  if (typeof ipc?.send !== 'function') throw new Error('The app browser relay is unavailable.')
+  if (typeof ipc?.send !== 'function' || typeof ipc?.on !== 'function' || typeof ipc?.off !== 'function') {
+    throw new Error('The app browser relay is unavailable.')
+  }
   const id = randomUUID()
   return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timeout)
+      ipc.off('message', receive)
+    }
     const timeout = setTimeout(() => {
+      if (settled) return
+      settled = true
       ipc.off('message', receive)
       reject(new Error('The app browser relay did not respond.'))
     }, 10_000)
     const receive = message => {
+      if (settled) return
       if (message?.type !== 'ds-bot:browser-endpoint-response' || message.id !== id) return
-      clearTimeout(timeout)
-      ipc.off('message', receive)
+      settled = true
+      cleanup()
       if (typeof message.url === 'string') resolve(message.url)
       else reject(new Error(message.error || 'The app browser relay is unavailable.'))
     }
     ipc.on('message', receive)
-    ipc.send({ type: 'ds-bot:browser-endpoint', id, botId, downloadRoots }, error => {
-      if (error) receive({ type: 'ds-bot:browser-endpoint-response', id, error: error.message })
-    })
+    try {
+      ipc.send({ type: 'ds-bot:browser-endpoint', id, botId, downloadRoots }, error => {
+        if (error) receive({ type: 'ds-bot:browser-endpoint-response', id, error: error.message })
+      })
+    } catch (error) {
+      if (!settled) {
+        settled = true
+        cleanup()
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    }
   })
 }
 
@@ -44,9 +62,10 @@ export function canControlAppPane({ env = process.env, ipc = process } = {}) {
 }
 
 export function hostCanControlAppPane(rt) {
+  const cfg = rt?.config
   return canControlAppPane({
-    env: rt?.config?.browserPaneEnv ?? process.env,
-    ipc: rt?.config?.browserPaneIpc ?? process,
+    env: cfg?.browserPaneEnv !== undefined ? cfg.browserPaneEnv : process.env,
+    ipc: cfg?.browserPaneIpc !== undefined ? cfg.browserPaneIpc : process,
   })
 }
 
@@ -206,7 +225,7 @@ export function install(rt) {
 
   let activeMounted = null
   rt.browserFrame = undefined
-  const paneIpc = rt.config.browserPaneIpc ?? process
+  const paneIpc = rt.config.browserPaneIpc !== undefined ? rt.config.browserPaneIpc : process
   const controlsAppPane = hostCanControlAppPane(rt)
   const cdpConnect = controlsAppPane
     ? (paneIpc === process ? appBrowserEndpoint : (botId, roots) => appBrowserEndpoint(botId, roots, paneIpc))
