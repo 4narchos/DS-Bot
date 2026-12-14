@@ -7620,7 +7620,8 @@ export function install(rt) {
         }
         if (slot.resultWorkIds !== undefined) {
           for (const rwId of slot.resultWorkIds) {
-            if (dbOpen && TERMINAL_STATUSES.has(handle.getWork(rwId)?.status)) continue
+            const rwStatus = dbOpen ? handle.getWork(rwId)?.status : undefined
+            if (rwStatus === 'stopped' || rwStatus === 'failed') continue
             markResultWakeDelivered(rwId)
             const maxSeq = dbOpen
               ? (handle.listInbox(rwId, { unreadOnly: false, includeNotes: false, limit: 500 }).at(-1)?.seq ?? 0)

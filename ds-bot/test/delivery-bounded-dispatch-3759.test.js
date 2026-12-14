@@ -18,6 +18,7 @@ import { install as installDelivery } from '../src/host/delivery.js'
 import { boundedDispatchStage, dispatchStageTimeout, formatDispatchTimings, positiveTimeoutMs, safeDispatchErrorCode } from '../src/host/dispatch-stage.js'
 import { install as installAdapter } from '../src/host/dsh-adapter.js'
 import { install as installLedger } from '../src/host/ledger.js'
+import { roomResult } from '../src/host/room-message.js'
 import { install as installSessionLifecycle } from '../src/host/session-lifecycle.js'
 import { install as installSessionPool } from '../src/host/session-pool.js'
 import { install as installStore } from '../src/host/store.js'
@@ -4432,6 +4433,73 @@ test('Issue #3759 (R6 P1-1 & P2-1): single-member cancel while round stays open 
       0,
       'late onFlushSettled({ ok: true }) MUST NOT call markWorkDeliveredPairs for an already-terminal work',
     )
+    await h.ctx.dispose()
+  }
+
+  // Subcase C (R7 P1): Top-level SQLite `room_caller` fan-out (`slot.resultWorkIds`) settles
+  // `status === 'done'` BEFORE attaching to the caller's result-wake slot -> `finalizeDurableDelivery`
+  // MUST NOT skip `'done'` (it MUST run `markResultWakeDelivered` & `markWorkDeliveredPairs`),
+  // while still skipping `'stopped'` / `'failed'`.
+  {
+    const h = await makeGroupFlushHost('r7-p1-room-caller-result-work-ids', { flushTimeoutMs: 5000 })
+    const markedPairs = []
+    const origMarkPairs = h.rt.markWorkDeliveredPairs
+    h.rt.markWorkDeliveredPairs = (...args) => {
+      markedPairs.push(args)
+      return origMarkPairs?.(...args)
+    }
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief top-level fan-out check' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { agent: h.ensureAgent('r1'), callId: 'call-r7-p1', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Top-level fan-out leaf' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegated to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer child turn')
+    const callerWork = h.rt.coordDb.listWorks({ botId: 'a', limit: 20 })
+      .find(w => w.workId.startsWith('rw_caller_') && w.roomId === 'r1')
+    assert.ok(callerWork, 'top-level room_caller work exists in SQLite')
+
+    h.beginMemberTurn('gb')
+    h.finishMemberTurn('gb', 'Top-level leaf finished.')
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 2, 3000, 'Chief receives top-level result wake')
+    assert.equal(h.rt.coordDb.getWork(callerWork.workId)?.status, 'done', 'room_caller is already done before result wake')
+    assert.ok(
+      markedPairs.some(([wid]) => wid === callerWork.workId),
+      'finalizeDurableDelivery MUST call markWorkDeliveredPairs for done top-level room_caller in resultWorkIds',
+    )
+
+    h.beginMemberTurn('ga')
+    h.finishMemberTurn('ga', 'Received top-level result.')
+    await h.until(() => round1Done, 3000, 'Round 1 finishes cleanly')
+
+    // Replaying a duplicate roomResult for the already-delivered `callerWork.workId` onto an open round
+    // must be deduplicated by `markResultWakeDelivered(callerWork.workId)` (0 slots added).
+    const probeRound = {
+      roomId: 'r1',
+      room: h.rt.roomOf('r1'),
+      slots: [],
+      abort: new AbortController(),
+      nudge() {},
+      closed: false,
+      starting: false,
+    }
+    h.rt.roomProgress.set('r-after-done', probeRound)
+    await h.rt.postToRoom(h.rt.roomOf('r1'), h.rt.botOf('b'), 'Duplicate replay of top-level result', {
+      done: true,
+      askedBy: 'a',
+      parentWorkId: callerWork.workId,
+      route: roomResult('a', callerWork.workId),
+    })
+    assert.equal(probeRound.slots.length, 0, 'markResultWakeDelivered MUST deduplicate replayed roomResult for done room_caller')
+    h.rt.roomProgress.delete('r-after-done')
     await h.ctx.dispose()
   }
 
