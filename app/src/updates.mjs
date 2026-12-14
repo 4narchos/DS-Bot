@@ -420,6 +420,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   let activeDownload = null
   let cancelling = null
   let inFlightCheck = null
+  const timedOutRawChecks = new WeakSet()
   let manualDownload = false
   let autoInstallReady = false
   let downloadedVersion = null
@@ -689,6 +690,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       set({ phase: 'checking' })
     }
     const startCheck = async () => {
+      let timedOutCheck = null
       while (!stopped && seq === checkSeq) {
         if (cancelling !== null) {
           const pendingCancel = cancelling
@@ -702,13 +704,18 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
         // electron-updater reuses its internal checkForUpdatesPromise while a previous check is
         // still unsettled; wait for that promise to settle before issuing a new channel's check,
         // bounded so a hung network request on the old channel never wedges channel switching.
-        // If the wait times out, electron-updater may still reuse its memoized promise; proceeding
-        // is an intentional anti-wedge trade-off while isCandidateEligible still gates versions.
+        // If the wait times out and electron-updater returns the exact same memoized promise,
+        // do not adopt it as the new channel's check; wait for it to clear and trigger a fresh check.
         if (inFlightCheck !== null && (waitInFlight || !inFlightCheck.eventSettled || inFlightCheck.channel !== activeChannel)) {
           const pendingCheck = inFlightCheck
           const settledCheck = await waitBounded(pendingCheck.promise, inFlightWaitMs)
           if (!settledCheck && inFlightCheck === pendingCheck) {
             log.warn?.('DS Bot: timed out waiting for previous update check; proceeding with new channel check')
+            timedOutCheck = pendingCheck
+            pendingCheck.eventSettled = false
+            if (pendingCheck.rawCheck !== null && (typeof pendingCheck.rawCheck === 'object' || typeof pendingCheck.rawCheck === 'function')) {
+              timedOutRawChecks.add(pendingCheck.rawCheck)
+            }
             inFlightCheck = null
             break
           }
@@ -718,15 +725,30 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       }
       if (stopped || seq !== checkSeq) return null
       const downloadFloor = hasEligibleReadyUpdate() ? downloadedVersion : null
-      const entry = { promise: null, seq, channel: checkChannel, eventSettled: false }
+      const entry = { rawCheck: null, promise: null, seq, channel: checkChannel, eventSettled: false, settled: false }
       inFlightCheck = entry
       let rawCheck
       try {
         rawCheck = updater.checkForUpdates()
       } catch (error) {
-        if (inFlightCheck === entry) inFlightCheck = null
+        if (inFlightCheck === entry) {
+          inFlightCheck = timedOutCheck !== null && !timedOutCheck.settled ? timedOutCheck : null
+        }
         throw error
       }
+      if (rawCheck !== null && (typeof rawCheck === 'object' || typeof rawCheck === 'function') && timedOutRawChecks.has(rawCheck)) {
+        if (inFlightCheck === entry) {
+          inFlightCheck = timedOutCheck !== null && !timedOutCheck.settled ? timedOutCheck : null
+        }
+        settled({ phase: 'failed' })
+        if (timedOutCheck !== null) {
+          void timedOutCheck.promise.then(() => {
+            if (!stopped && seq === checkSeq) run({ waitInFlight: true })
+          })
+        }
+        return null
+      }
+      entry.rawCheck = rawCheck
       const checkPromise = Promise.resolve(rawCheck)
       const waitPromise = checkPromise.then(
         (result) => {
@@ -736,6 +758,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
         },
         () => {},
       ).finally(() => {
+        entry.settled = true
         if (inFlightCheck === entry) inFlightCheck = null
       })
       entry.promise = waitPromise

@@ -1491,4 +1491,148 @@ describe('update channels and anti-rollback', () => {
     updates.stop()
     assert.deepEqual(cancelCalls, ['cancelled'])
   })
+
+  test('memoizing electron-updater timeout does not leave downloads stuck after cancelling the reused check', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.12'
+    let memoizedPromise = null
+    let resolveSlowStable
+    let freshCheckCount = 0
+    let stableCancelCount = 0
+    let alphaDownloadedResolve
+    const alphaDownloaded = new Promise((resolve) => { alphaDownloadedResolve = resolve })
+
+    updater.checkForUpdates = () => {
+      // Mirrors electron-updater AppUpdater.checkForUpdates(): returns the exact same in-flight
+      // checkForUpdatesPromise until the upstream request settles and clears the slot.
+      if (memoizedPromise !== null) return memoizedPromise
+      freshCheckCount += 1
+      if (freshCheckCount === 1) {
+        const p = new Promise((resolve) => {
+          resolveSlowStable = () => {
+            memoizedPromise = null
+            const info = { version: '0.4.13', releaseNotes: '- Stable release' }
+            let rejectDownload
+            const downloadPromise = new Promise((_res, rej) => { rejectDownload = rej })
+            const cancellationToken = {
+              cancelled: false,
+              cancel() {
+                if (this.cancelled) return
+                this.cancelled = true
+                stableCancelCount += 1
+                // electron-updater emits update-cancelled (never 'error') on download cancellation.
+                updater.emit('update-cancelled', info)
+                rejectDownload(new Error('Cancelled'))
+              },
+            }
+            updater.emit('update-available', info)
+            resolve({ isUpdateAvailable: true, updateInfo: info, cancellationToken, downloadPromise })
+          }
+        })
+        memoizedPromise = p
+        return p
+      }
+      // Fresh alpha check after the timed-out stable check and its cancellation settle.
+      const info = { version: '0.4.14-alpha.1', releaseNotes: '- Alpha release' }
+      const p = Promise.resolve().then(() => {
+        memoizedPromise = null
+        updater.emit('update-available', info)
+        const downloadPromise = Promise.resolve().then(() => {
+          updater.emit('update-downloaded', info)
+          alphaDownloadedResolve()
+          return ['alpha.exe']
+        })
+        return {
+          isUpdateAvailable: true,
+          updateInfo: info,
+          cancellationToken: { cancelled: false, cancel() { this.cancelled = true } },
+          downloadPromise,
+        }
+      })
+      memoizedPromise = p
+      return p
+    }
+
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'stable',
+      autoUpdate: true,
+      inFlightWaitMs: 25,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+
+    // Switch to alpha while the slow stable check is still pending; bounded wait times out.
+    updates.setChannel('alpha')
+    const afterTimeout = await updates.latest()
+    assert.equal(afterTimeout, null, 'reused memoized promise must not be adopted as the alpha check')
+    assert.equal(updates.state().phase, 'failed', 'timeout on reused promise must leave a retryable state, not stuck checking/downloading')
+    assert.equal(freshCheckCount, 1)
+
+    // Now the old stable check finally resolves with 0.4.13 (eligible on alpha too):
+    // watchUpdates must cancel the obsolete download once, ignore the stale update-available,
+    // never get stuck in 'downloading', and automatically run a fresh alpha check once cleared.
+    resolveSlowStable()
+    await alphaDownloaded
+    await updates.latest()
+
+    assert.equal(stableCancelCount, 1, 'obsolete stable download must be cancelled exactly once')
+    assert.equal(freshCheckCount, 2, 'fresh alpha check must run automatically once the memoized promise clears')
+    assert.deepEqual(updates.state(), {
+      phase: 'downloaded',
+      version: '0.4.14-alpha.1',
+      autoInstall: true,
+      notes: '• Alpha release',
+      autoUpdate: true,
+      channel: 'alpha',
+    })
+  })
+
+  test('onError emitted during active background download cancellation does not clobber state to failed', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.12'
+    let rejectBgDownload
+    const bgDownload = new Promise((_res, rej) => { rejectBgDownload = rej })
+    updater.checkForUpdates = async () => {
+      const info = { version: '0.4.13' }
+      updater.emit('update-available', info)
+      return {
+        isUpdateAvailable: true,
+        updateInfo: info,
+        cancellationToken: {
+          cancelled: false,
+          cancel() {
+            this.cancelled = true
+            // Simulate a late non-cancel error arriving while cancellation cleanup is still pending.
+            updater.emit('error', new Error('late socket reset during cancel'))
+            rejectBgDownload(new Error('Cancelled'))
+          },
+        },
+        downloadPromise: bgDownload,
+      }
+    }
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'stable',
+      autoUpdate: true,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+    await updates.latest()
+    assert.equal(updates.state().phase, 'downloading')
+
+    updates.setAutoUpdate(false)
+    await bgDownload.catch(() => {})
+    assert.deepEqual(updates.state(), {
+      phase: 'available',
+      version: '0.4.13',
+      canDownload: true,
+      autoUpdate: false,
+      channel: 'stable',
+    })
+  })
 })
