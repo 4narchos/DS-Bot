@@ -113,6 +113,7 @@ export function Composer({
   const [dragging, setDragging] = useState(false)
   const [pickError, setPickError] = useState<string | null>(null)
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null)
+  const submittingSlashRef = useRef(false)
   const mountedRef = useRef(true)
   const attachmentsRef = useRef<DraftAttachment[]>([])
   const activeUploadsRef = useRef(0)
@@ -426,11 +427,25 @@ export function Composer({
           setPickError(slash.message)
           return
         }
+        if (submittingSlashRef.current) return
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
         setPickError(null)
         setMenuOpen(false)
-        changeText('', 0)
-        void onSlashAction(slash)
+        if (slash.kind !== 'side') {
+          changeText('', 0)
+          void onSlashAction(slash)
+          return
+        }
+        submittingSlashRef.current = true
+        void Promise.resolve(onSlashAction(slash))
+          .then(() => {
+            if (mountedRef.current) changeText('', 0)
+          }, failure => {
+            if (mountedRef.current) setPickError(t(failure instanceof Error ? failure.message : String(failure)))
+          })
+          .finally(() => {
+            submittingSlashRef.current = false
+          })
         return
       }
     }
