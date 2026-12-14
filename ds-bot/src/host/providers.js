@@ -463,11 +463,8 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     return windows
   }
 
-  // Backfill compatibility defaults onto custom routes (and catalog routes pointed at a
-  // custom gateway) and strip stored model `maxTokens` entries that violate DSH's
-  // compaction-basic budget so existing configs self-heal idempotently at boot.
   let repairing = Promise.resolve()
-  async function ensureCustomCompat() {
+  async function repairStoredRoutes() {
     const found = seams()
     if (found === undefined || found.settings.writable === false) return
     const map = sections(found.settings)
@@ -561,7 +558,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     }
   }
   function repairRoutes() {
-    repairing = repairing.then(ensureCustomCompat, ensureCustomCompat).catch(() => {})
+    repairing = repairing.then(repairStoredRoutes, repairStoredRoutes).catch(() => {})
     return repairing
   }
   repairRoutes()

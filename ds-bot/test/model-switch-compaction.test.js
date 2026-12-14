@@ -409,7 +409,6 @@ test('model switch through real BasicCompactionEngine succeeds after boot repair
     () => ({ provider: 'gw', model }),
   )
 
-  // Before repair: real BasicCompactionEngine rejects both oversized models with MODEL_SWITCH_COMPACTION_FAILED.
   const broken = await makeEngine(dirtyProfile)
   for (const model of ['k3.1-pro', 'MiniMax-M2.7']) {
     await assert.rejects(
@@ -419,7 +418,6 @@ test('model switch through real BasicCompactionEngine succeeds after boot repair
     )
   }
 
-  // Run DS Bot's boot-time route repair over the stored settings.
   let revision = 0
   let stored = { providers: { gw: structuredClone(dirtyProfile) } }
   const settings = {
@@ -451,7 +449,6 @@ test('model switch through real BasicCompactionEngine succeeds after boot repair
   installProviders(rt)
   await rt.providersView()
 
-  // After repair: real BasicCompactionEngine accepts every switch cleanly, while valid maxTokens stays intact.
   const repaired = await makeEngine(stored.providers.gw)
   for (const model of ['k3.1-pro', 'MiniMax-M2.7', 'qwen4-max-preview']) {
     const resolved = await switchTo(repaired, model)

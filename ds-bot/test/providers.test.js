@@ -1657,7 +1657,6 @@ test('saveProviderModels never resurrects stale dirty maxTokens and cleans incom
   }
   const { rt, writes } = dsh({ user })
   await rt.providersView()
-  // Inject a stale dirty saved maxTokens directly in settings to test the merge resurrection guard.
   const rev = rt.ctx.get('settings').describe().find(s => s.ns === 'llm-pi-ai').revision
   await rt.ctx.get('settings').mutate('llm-pi-ai', [{
     op: 'set',
@@ -1767,7 +1766,6 @@ test('boot-time repairRoutes self-heals oversized maxTokens idempotently across 
     { id: 'deepseek-ok', contextWindow: 128_000, maxTokens: 16_384 },
   ])
 
-  // Idempotent: a second pass writes nothing and does not churn window caches.
   writes.length = 0
   const beforeSecond = clearedWindows
   await rt.providersView()
