@@ -61,51 +61,36 @@ test('PR #3128 R3 P1-1: live /api/bot/session SSE user/message before disk flush
   //
   // Failing `sessions.flush` alone is NOT enough to keep the message off disk:
   // the JSONL backend also auto-drains its live buffer on a 200ms batch timer
-  // (`enqueueLive` -> `setTimeout(drainLive, 200)`), completely bypassing the
-  // `sessions.flush` service this stub replaces. On a slow/shared runner the
-  // test's remaining awaits (second reconcile, SSE reopen) outlast that timer,
-  // the background drain commits the event, and the crash snapshot then
-  // legitimately contains it — the flake behind #3728/#3737 (S17-D).
+  // (`enqueueLive` -> `setTimeout(drainLive, 200)`), which never passes through
+  // the `sessions.flush` service stubbed here. Vetoing the service-level drain
+  // barriers (`sessionPersistence.flush()` / `tracker.flushAll()`) is equally
+  // useless — they are not the path `drainLive()` writes through (Devin Review
+  // on #3790, P2). On a slow/shared runner the test's remaining awaits
+  // (second reconcile, SSE reopen) outlast that timer, the background drain
+  // commits the event, and the crash snapshot then legitimately contains it —
+  // the flake behind #3728/#3737 (S17-D).
   //
-  // Deterministic gate instead: while `failFlush` is armed, also veto the
-  // persistence drain barrier (`sessionPersistence.flush()` /
-  // `tracker.flushAll()`), so no commit path can land the buffer. Events stay
-  // buffered in memory, exactly like a failed explicit flush; the crash point
-  // is then strictly before any possible commit, with no wall-clock window.
+  // Deterministic gate instead: block this session's disk writes at the real
+  // storage layer via the shared `blockSessionDiskWrites()` helper (POSIX:
+  // real chmod EACCES; Windows/root: fs.open hook), BEFORE the failing send.
+  // Every commit path — the explicit `sessions.flush` below and the 200ms
+  // `drainLive()` timer — then fails at the filesystem no matter how long the
+  // runner stalls, so the crash point is strictly before any possible commit
+  // with no wall-clock window. The `sessions.flush` stub stays (returns false
+  // while armed): it models "flush failed but the live wire already delivered"
+  // for the `/api/bot/send` response, while the storage block is the only
+  // thing trusted to keep bytes off disk; unblocking before Timing 3 lets the
+  // recovery send persist for real.
   const origFlush = host.root.sessions.flush
   let failFlush = true
   host.root.sessions.flush = async (session) => {
     if (failFlush) return false
     return await origFlush.call(host.root.sessions, session)
   }
-  const persistence = host.root.get('sessionPersistence')
-  const origPersistenceFlush = persistence?.flush?.bind(persistence)
-  const origFlushAll = persistence?.tracker?.flushAll?.bind(persistence.tracker)
-  let vetoedDrains = 0
-  // The service-level `flush()` delegates to `tracker.flushAll()`; veto at
-  // BOTH seams so every service-routed drain barrier fails while armed.
-  if (origPersistenceFlush) {
-    persistence.flush = async (...args) => {
-      if (failFlush) {
-        vetoedDrains += 1
-        throw Object.assign(new Error('R3 injected flush failure: drain vetoed'), { code: 'EIO' })
-      }
-      return origPersistenceFlush(...args)
-    }
-  }
-  if (origFlushAll) {
-    persistence.tracker.flushAll = async (...args) => {
-      if (failFlush) {
-        vetoedDrains += 1
-        throw Object.assign(new Error('R3 injected flush failure: drain vetoed'), { code: 'EIO' })
-      }
-      return origFlushAll(...args)
-    }
-  }
+  const sessionWriteBlock = blockSessionDiskWrites(host.dshDir, sid)
   t.after(() => {
+    sessionWriteBlock.unblock()
     host.root.sessions.flush = origFlush
-    if (origPersistenceFlush) persistence.flush = origPersistenceFlush
-    if (origFlushAll) persistence.tracker.flushAll = origFlushAll
   })
 
   const reqFail = `r3-flush-fail-${randomUUID()}`
@@ -168,20 +153,35 @@ test('PR #3128 R3 P1-1: live /api/bot/session SSE user/message before disk flush
     await reopened.close()
   }
 
-  // Proof of mechanism (not a pass condition): report how many drains the
-  // vetoes actually intercepted. Which seam fired depends on host wiring, but
-  // the crash assertion below is the real contract — the event must be absent
-  // because every commit path was vetoed, never because a timer lost a race.
-  t.diagnostic(`R3 drain vetoes while armed: ${vetoedDrains}`)
+  // Hold the crash point past the 200ms batch timer on purpose: with the
+  // storage block armed, `drainLive()` fires during this wait and still cannot
+  // land a byte — the absence asserted below is caused by the block, not by
+  // winning a race against the timer. (Verified by hand: dropping the block
+  // turns this exact wait into a deterministic red.)
+  await delay(300)
+  t.diagnostic(`R3 storage-blocked crash point held past the 200ms batch timer (active=${sessionWriteBlock.active})`)
 
   // Simulated restart from crash disk snapshot right now confirms the message is NOT on disk.
   const crashDir = host.snapshotCrashDisk()
+  // The snapshot copy inherits the blocked (write-denied) modes on POSIX;
+  // restore them on the copy only (the live dir stays blocked) so the cold
+  // host can read it — on POSIX reads already work with write bits stripped,
+  // so no live-dir change is needed. On Windows the open hook denies non-read
+  // opens for this session id while armed; the cold host writes session/state
+  // files on boot that the hook would EACCES, so lift the hook for the cold
+  // read and rely on the snapshot modes (disk content itself is unchanged by
+  // lifting the hook — the unflushed bytes never reached disk either way).
+  // unblock() is idempotent, so the t.after/Timing 3 path below is unaffected.
+  sessionWriteBlock.restoreSnapshotModes(crashDir, host.baseDir)
+  sessionWriteBlock.unblock()
   const restarted = await createRealDshWebHost(t, { baseDir: crashDir })
   const diskEvents = await readAllHistoryEvents(restarted, sid)
   assert.equal(diskEvents.some(ev => ev?.data?.source?.rpcId === reqFail), false, 'unflushed message must be absent on disk after crash')
   assert.equal(pendingFailedByChat.get(chief.id)?.length, 1, 'FailedSendBar must still hold the unflushed send after restart')
 
   // Timing 3: Now flush succeeds -> host emits send-confirmed AND reopened snapshot stamps durable:true -> FailedSendBar clears!
+  // (The storage block is already lifted above for the cold read; Timing 3
+  // writes must persist for real, so nothing to re-arm here.)
   failFlush = false
   const reqOk = `r3-flush-ok-${randomUUID()}`
   const bodyOk = `FLUSHED-${randomUUID()}`
