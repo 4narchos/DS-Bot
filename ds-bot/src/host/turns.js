@@ -24,11 +24,15 @@ export const BLOCKING_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL
 // Automatic loop/runaway pauses: stop visibly so the user can steer or click Continue,
 // without auto-waking queued inbox messages behind them.
 export const PAUSED_CODES = new Set(['TURN_PAUSED_LOOP', 'TURN_PAUSED_SWITCH_LIMIT'])
+// Host-originated structural recovery failures that require user intervention or retry
+// once bounded automatic retries are exhausted (e.g. a stalled part rollover).
+export const HOST_BLOCKING_CODES = new Set(['PART_SWITCH_FAILED'])
 // Failures where the session itself cannot safely run a deferred coordination handback
 // without user repair/unpause or fresh part recovery (which already ran via `switched`).
 const UNRECOVERABLE_SESSION_FAILURE_CODES = new Set([
   ...BLOCKING_CODES,
   ...PAUSED_CODES,
+  ...HOST_BLOCKING_CODES,
   'CONTEXT_WINDOW_EXCEEDED',
   REQUEST_TOO_LARGE,
   TOOL_HISTORY_INVALID,
@@ -2079,8 +2083,15 @@ export function install(rt) {
 
   const blockBot = (id, session, failure) => {
     const bot = rt.botOf(rt.selfOf(id))
-    if (bot === undefined || !BLOCKING_CODES.has(failure.code)) return false
+    if (bot === undefined || failure?.code === undefined) return false
     const roomId = (rt.groupOwners.get(id) ?? rt.pastOwners?.get(id))?.roomId
+    // In a group chat, the member's underlying DSH session is hidden from the user, so
+    // automatic pauses (`TURN_PAUSED_SWITCH_LIMIT`, `TURN_PAUSED_LOOP`) must also surface
+    // via `bot.blocked` / Inbox so the member never goes silently dark.
+    const blocksSession = BLOCKING_CODES.has(failure.code)
+      || HOST_BLOCKING_CODES.has(failure.code)
+      || (roomId !== undefined && PAUSED_CODES.has(failure.code))
+    if (!blocksSession) return false
     if (roomId !== undefined) {
       const room = rt.roomOf(roomId)
       if (room?.sessions?.[bot.id] !== id || !room.members.includes(bot.id) || rt.deletingRooms?.has(roomId)) return false
@@ -2098,6 +2109,7 @@ export function install(rt) {
     void rt.save().catch(() => {})
     return true
   }
+  rt.blockBot = blockBot
   const unblockBot = (bot, sessionId, roomId) => {
     const blocked = bot?.blocked
     if (blocked == null || blocked.roomId !== roomId || (roomId !== undefined && blocked.sessionId !== sessionId)) return
@@ -2401,16 +2413,44 @@ export function install(rt) {
         if (targetId === undefined || blocked?.sessionId === targetId) unblockBot(bot, blocked?.sessionId, targetRoom)
         return
       }
+      const partRecovery = await rt.retryStalledPartSwitches?.({ botId: bot.id, roomId: targetRoom, sessionId: memberSession })
+      if (partRecovery?.attempted === true) {
+        if (partRecovery.recovered !== true) return
+        if (bot.blocked?.roomId === targetRoom && HOST_BLOCKING_CODES.has(bot.blocked.code)) {
+          delete bot.blocked
+          await rt.save().catch(() => {})
+        }
+        await rt.reconcileWedgedRoomWorks?.(targetRoom, bot.id)
+        void rt.kickScheduler?.({ botId: bot.id })?.catch?.(() => {})
+        void rt.recoverPendingRoomLedgerDispatches?.(targetRoom)?.catch?.(() => {})
+        const latestSession = room.sessions?.[bot.id]
+        if (latestSession !== undefined && partRecovery.wokeSession !== true) {
+          await rt.retryRoomMember(room, bot, latestSession)
+        }
+        return
+      }
+      await rt.reconcileWedgedRoomWorks?.(targetRoom, bot.id)
       await rt.retryRoomMember(room, bot, memberSession)
       return
     }
     if (sessionId !== undefined && sessionId !== currentId) return
+    const partRecovery = await rt.retryStalledPartSwitches?.({ botId: bot.id, sessionId: currentId })
+    if (partRecovery?.attempted === true) {
+      if (partRecovery.recovered !== true) return
+      if (bot.blocked?.roomId === undefined && HOST_BLOCKING_CODES.has(bot.blocked?.code)) {
+        delete bot.blocked
+        await rt.save().catch(() => {})
+      }
+      void rt.kickScheduler?.({ botId: bot.id })?.catch?.(() => {})
+      if (partRecovery.wokeSession === true) return
+    }
     // A runaway pause keeps a compact note of what kept failing: the Continue below must
     // carry it to the model or it repeats the same calls and pauses again in a ping-pong
     // (#3003). Read it before the guard clears, then reset the counters for the retry.
     const pauseNote = runawayGuards.get(currentId)?.pauseNote
     clearRunawayGuard(currentId)
     rt.clearAutoSwitchChain?.(currentId)
+    rt.clearPartSwitchBackoff?.(currentId)
     rt.clearToolHistoryRecovery?.(currentId)
     if (await rt.releaseKickoff(bot)) return
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return

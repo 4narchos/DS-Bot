@@ -2362,12 +2362,15 @@ export function install(rt) {
     }
   }
 
-  const isSessionPartTransitioning = (s) => (
-    rt.isSwitchingPart?.(s) === true
-    || rt.isCheckingContext?.(s) === true
-    || rt.isHandingOff?.(s) === true
-    || Boolean(rt.state?.switching?.[s] && rt.state.switching[s]?.archiveOnly !== true)
-  )
+  const isSessionPartTransitioning = (s) => {
+    if (rt.isSwitchingPart?.(s) === true
+      || rt.isCheckingContext?.(s) === true
+      || rt.isHandingOff?.(s) === true) return true
+    const sw = rt.state?.switching?.[s]
+    // Stalled (retry-exhausted) or archiveOnly markers are no longer actively transitioning
+    // and must not permanently suppress coordination recovery or work claims.
+    return Boolean(sw && sw.archiveOnly !== true && sw.stalled !== true)
+  }
 
   const collectExternalWaitSessions = (coordDb) => {
     const busy = collectBusySessions()

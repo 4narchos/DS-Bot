@@ -57,7 +57,7 @@ import { ensureSessionInboxFlushed, markSessionInboxDirty } from './services.js'
 import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, stripReasoning, textOf } from './text.js'
 import { foregroundAddress, roomMemberAddress } from './threads.js'
 import { GROUP_REF, output } from './tools.js'
-import { failureLine } from './turns.js'
+import { failureLine, PAUSED_CODES } from './turns.js'
 import { REPLY_ELISION, parseReplies, presentedFiles, relayRange, stripRelayPrefix } from '../shared/group-replies.js'
 import { viaIsIm, viaOf } from '../shared/im-platforms.js'
 import { captureMentionRefs, mentionSpans, referenceSpans, speakerOf } from '../shared/mentions.js'
@@ -879,7 +879,8 @@ export function install(rt) {
       case 'paused': return { kind: 'paused', idle: record.idle, ...(record.cause !== undefined ? { cause: record.cause } : {}), ...who, name: bot?.name ?? record.from, count: record.count ?? record.limit, limit: record.limit, names: record.names, time }
       case 'folder': return { kind: 'folder', text: noticeText(record), time }
       // A line the book refused is said in the room; the history draws it as plain text.
-      case 'unsaved': return { kind: 'folder', text: noticeText(record), time }
+      case 'unsaved':
+      case 'unverifiable': return { kind: 'folder', text: noticeText(record), time }
       case 'goal': {
         const { who: _who, kind: _kind, reason: _reason, seq: _seq, time: _time, about: _about, ...fields } = record
         return { kind: 'goal', ...fields, time }
@@ -911,6 +912,26 @@ export function install(rt) {
     if (!set.has(seq)) {
       set.add(seq)
       rt.warn?.('ds-bot: holding pending room line #%s in %s without auto-dispatch because %s', seq, room.id, reason)
+      rt.noteFailure?.({
+        level: 'warn',
+        source: 'group',
+        code: 'ROOM_LINE_UNVERIFIABLE',
+        text: `Skipped automatic recovery of earlier group message #${seq} (${reason}); send it again if it still needs a reply`,
+        where: room.name,
+        sessionId: rt.sessionOfRoom?.(room),
+      })
+      const book = bookOf(room.id)
+      const alreadyNoted = (typeof rt.ledger?.hasBook !== 'function' || rt.ledger.hasBook(book))
+        && (rt.ledger?.records?.(book) ?? []).some(r => r?.kind === 'notice' && r?.reason === 'unverifiable' && r?.targetSeq === seq)
+      if (!alreadyNoted && rt.readOnly?.() === undefined && !disposed && !rt.deletingRooms?.has(room.id)) {
+        say(room, {
+          who: 'DS Bot',
+          kind: 'notice',
+          reason: 'unverifiable',
+          targetSeq: seq,
+          text: `An earlier pending group message (#${seq}) could not be verified after its source session or reference snapshot became unavailable, so it was not auto-replayed. Send it again if it still needs a reply.`,
+        })
+      }
     }
   }
   const isPermanentlyUnverifiablePendingSeq = (roomId, seq) => (
@@ -3764,6 +3785,22 @@ export function install(rt) {
     const { code, status, requestId, message } = failure
     say(room, { who: 'DS Bot', kind: 'notice', reason: 'failed', names: [member.name], about: member.id, detail: failureLine(failure), code, ...(status ? { status } : {}), ...(requestId ? { requestId } : {}), message })
   }
+  const noteGroupFailure = (roomId, botId, failure) => {
+    const room = rt.roomOf(roomId)
+    if (room === undefined || rt.deletingRooms?.has(roomId) || rt.readOnly?.() !== undefined) return false
+    if (botId !== undefined) {
+      const member = rt.botOf(botId)
+      if (member === undefined || !room.members.includes(botId)) return false
+      noteFailure(room, member, failure)
+      void rt.save().catch(() => {})
+      return true
+    }
+    const text = String(failure?.message ?? failure?.detail ?? failure?.code ?? 'Group conversation part rollover failed').slice(0, 300)
+    say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text })
+    void rt.save().catch(() => {})
+    return true
+  }
+  rt.noteGroupFailure = noteGroupFailure
 
   const noteHelperFailure = async (sessionId, { stopReason, helper, closing } = {}) => {
     if (rt.readOnly() !== undefined) return
@@ -5237,6 +5274,35 @@ export function install(rt) {
   // work and its waiter have already settled, so do not reuse their exchange.
   const retryingRoomSessions = new Set()
 
+  const warnedWedgedRoomWorks = new Set()
+  const isLiveRoomDelegationWork = (handle, room, botId, memberSid, work) => {
+    if (!isDelegationWork(work) || isHeldRoomStatus(work.status)) return false
+    if (adoptedRoomMonitors.has(work.workId)) return true
+    if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) return true
+    if (rt.isAdoptingLiveWork?.() === true) return true
+    if (typeof handle.listWaits === 'function' && handle.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0) {
+      return true
+    }
+    if (unreadChildResultsOf(work.workId).length > 0) return true
+    const { asking, answer } = pendingRoomClarification(handle, work.workId)
+    if (asking || answer !== undefined) return true
+    const workSids = new Set([work.sessionId, memberSid].filter(sid => typeof sid === 'string' && sid !== ''))
+    for (const sid of workSids) {
+      const workAgent = ctx.get?.('agents')?.get?.(sid)
+      if (workAgent !== undefined && (workAgent.status === 'running'
+        || (workAgent.inbox?.nextStep?.length ?? 0) > 0
+        || (workAgent.inbox?.nextTurn?.length ?? 0) > 0)) {
+        return true
+      }
+    }
+    if (!warnedWedgedRoomWorks.has(work.workId)) {
+      warnedWedgedRoomWorks.add(work.workId)
+      if (warnedWedgedRoomWorks.size > 200) warnedWedgedRoomWorks.delete(warnedWedgedRoomWorks.values().next().value)
+      rt.warn('ds-bot: ignoring wedged %s room_work %s for %s in %s with no live turn, waiter, or open waits', work.status, work.workId, botId, room.id)
+    }
+    return false
+  }
+
   const isRoomMemberActive = (roomId, botId) => {
     const room = rt.roomOf(roomId)
     if (room === undefined || !room.members.includes(botId)) return false
@@ -5275,7 +5341,7 @@ export function install(rt) {
     } else {
       try {
         const works = handle.listWorks({ botId, kind: 'room_work', roomId: room.id, activeOnly: true, limit: null })
-        if (works.some(work => isDelegationWork(work) && !isHeldRoomStatus(work.status))) {
+        if (works.some(work => isLiveRoomDelegationWork(handle, room, botId, memberSid, work))) {
           return true
         }
       } catch (error) {
@@ -5289,6 +5355,49 @@ export function install(rt) {
   }
   rt.isRoomMemberActive = isRoomMemberActive
 
+  async function reconcileWedgedRoomWorks(roomId, botId) {
+    const room = rt.roomOf(roomId)
+    if (room === undefined || rt.deletingRooms?.has(roomId) || rt.readOnly?.() !== undefined) return 0
+    if (activeInRoom(room, botId)) return 0
+    for (const waiter of rt.roomWaiters.values()) {
+      if (waiter.roomId === room.id && waiter.botId === botId) return 0
+    }
+    const handle = existingWritableDb()
+    if (handle === null) return 0
+    const member = rt.botOf(botId)
+    const memberSid = room.sessions?.[botId]
+    let works
+    try {
+      works = handle.listWorks({ botId, kind: 'room_work', roomId: room.id, activeOnly: true, limit: null })
+    } catch {
+      return 0
+    }
+    let reconciled = 0
+    for (const snapshot of works) {
+      const work = handle.getWork(snapshot.workId)
+      if (!work || TERMINAL_STATUSES.has(work.status) || !isDelegationWork(work) || isHeldRoomStatus(work.status)) continue
+      if (isLiveRoomDelegationWork(handle, room, botId, memberSid, work)) continue
+      if (isCallWork(work)) {
+        if (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
+          handle.pauseWork(work.workId, {
+            status: 'needs_verification',
+            reason: 'wedged_room_work_recovered',
+            detail: { sessionId: work.sessionId ?? memberSid ?? null },
+          })
+          reconciled += 1
+        } else {
+          await settleRoomCallWork(room, work.workId, 'stopped', { member })
+          reconciled += 1
+        }
+      } else {
+        handle.stopWork(work.workId, { reason: 'Cleared wedged room work during recovery' })
+        reconciled += 1
+      }
+    }
+    return reconciled
+  }
+  rt.reconcileWedgedRoomWorks = reconcileWedgedRoomWorks
+
   async function retryRoomMember(room, member, sessionId) {
     const canRetry = () => rt.roomOf(room.id) === room && !rt.deletingRooms?.has(room.id)
       && room.members.includes(member.id) && room.sessions?.[member.id] === sessionId
@@ -5297,13 +5406,20 @@ export function install(rt) {
     if (retryingRoomSessions.has(sessionId) || !canRetry()) return
     retryingRoomSessions.add(sessionId)
     try {
+      const blockedCode = member.blocked?.roomId === room.id && member.blocked?.sessionId === sessionId
+        ? member.blocked.code
+        : member.failures?.[sessionId]?.code
       rt.clearRunawayGuard?.(sessionId)
       rt.clearAutoSwitchChain?.(sessionId)
+      rt.clearPartSwitchBackoff?.(sessionId)
       rt.clearToolHistoryRecovery?.(sessionId)
+      const isPaused = PAUSED_CODES.has(blockedCode)
       await rt.deliver({
         toId: member.id, sessionId, roomId: room.id, role: 'room', userOriginated: true,
-        note: 'the user retried your failed turn',
-        text: 'Continue from the group conversation.',
+        note: isPaused ? 'the user clicked Continue after an automatic pause' : 'the user retried your failed turn',
+        text: isPaused
+          ? 'Your last turn in this group was automatically paused, and the user clicked Continue. Carry on from the group conversation.'
+          : 'Continue from the group conversation.',
         shouldEnqueue: canRetry,
       })
     } finally {
@@ -8131,6 +8247,7 @@ export function install(rt) {
     failedRoomLedgerHandovers.clear()
     pendingColdRoomReconstructions.clear()
     permanentlyUnverifiablePendingSeqs.clear()
+    warnedWedgedRoomWorks.clear()
     reconstructingRoomLedger.clear()
     inFlightPreStepRoomMessages.clear()
     rewakeAfterStrippedPreStep.clear()
@@ -11955,15 +12072,37 @@ export function install(rt) {
       if (candidates.some(sid => isSessionUnverified(sid))) return false
       return candidates.some(sid => permanentlyMissingSessions.has(sid))
     }
+    const currentRoomAgentRunning = (agent ?? ctx.get?.('agents')?.get?.(currentRoomSid))?.status === 'running'
+    const isSourceSessionCheckedWithoutReferences = (record) => {
+      if (record?.hasReferences !== true) return false
+      const srcSid = typeof record.eventSession === 'string' && record.eventSession !== ''
+        ? record.eventSession
+        : undefined
+      if (srcSid !== undefined) {
+        if (srcSid === currentRoomSid && currentRoomAgentRunning) return false
+        return checkedSessions.has(srcSid) && !unreadableSessions.has(srcSid)
+      }
+      if (currentRoomAgentRunning) return false
+      const candidates = []
+      if (typeof currentRoomSid === 'string' && currentRoomSid !== '') candidates.push(currentRoomSid)
+      for (const segment of room.parts ?? []) {
+        if (typeof segment?.sessionId === 'string' && segment.sessionId !== '') candidates.push(segment.sessionId)
+      }
+      return candidates.length > 0 && candidates.every(sid => checkedSessions.has(sid) && !unreadableSessions.has(sid))
+    }
     const isPermanentlyUnverifiablePendingItem = (item) => {
       const record = item?.record
-      if (record === undefined || !isSourceSessionPermanentlyMissing(record)) return false
+      if (record === undefined) return false
+      const sourceMissing = isSourceSessionPermanentlyMissing(record)
       const isAmbiguousLegacyCold = (
-        hasLegacyOrTruncatedHistory
+        sourceMissing
+        && hasLegacyOrTruncatedHistory
         && Number.isFinite(record.originTime)
         && !(Number.isInteger(record.seq) && verifiedModernSeqs.has(record.seq))
       )
-      const isLostReferences = record.hasReferences === true && item.references === undefined
+      const isLostReferences = record.hasReferences === true
+        && item.references === undefined
+        && (sourceMissing || isSourceSessionCheckedWithoutReferences(record))
       return isAmbiguousLegacyCold || isLostReferences
     }
     const resolveReferences = (record) => {
@@ -11989,7 +12128,9 @@ export function install(rt) {
     for (const item of rawBeforeMemberCheck) {
       if (isPermanentlyUnverifiablePendingItem(item)) {
         const reason = item.record.hasReferences === true && item.references === undefined
-          ? `source session ${item.record.eventSession ?? 'segment'} is permanently missing and its reference snapshot cannot be recovered`
+          ? (isSourceSessionPermanentlyMissing(item.record)
+              ? `source session ${item.record.eventSession ?? 'segment'} is permanently missing and its reference snapshot cannot be recovered`
+              : `source session ${item.record.eventSession ?? 'segment'} was read durably without a matching reference snapshot`)
           : `source session ${item.record.eventSession ?? 'segment'} is permanently missing so legacy vs modern origin cannot be verified`
         markPermanentlyUnverifiablePendingSeq(room, item.record.seq, reason)
         continue
@@ -12100,7 +12241,9 @@ export function install(rt) {
         }
         if (isPermanentlyUnverifiablePendingItem(item)) {
           const reason = item.record.hasReferences === true && item.references === undefined
-            ? `source session ${item.record.eventSession ?? 'segment'} is permanently missing and its reference snapshot cannot be recovered`
+            ? (isSourceSessionPermanentlyMissing(item.record)
+                ? `source session ${item.record.eventSession ?? 'segment'} is permanently missing and its reference snapshot cannot be recovered`
+                : `source session ${item.record.eventSession ?? 'segment'} was read durably without a matching reference snapshot`)
             : `source session ${item.record.eventSession ?? 'segment'} is permanently missing so legacy vs modern origin cannot be verified`
           markPermanentlyUnverifiablePendingSeq(room, seq, reason)
           continue

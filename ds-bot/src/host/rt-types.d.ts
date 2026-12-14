@@ -156,6 +156,8 @@ export interface HostRuntime {
   backgroundWaitMs: any
   /** @owner src/host/room-reports.js */
   beginWithdrawingRelay: any
+  /** @owner src/host/turns.js */
+  blockBot: any
   /** @owner src/host/schedules.js */
   blockedScheduleSessionIds: any
   /** @owner src/host/tasks.js */
@@ -328,6 +330,8 @@ export interface HostRuntime {
   clearGroupPresented: any
   /** @owner src/host/im/index.js */
   clearImOrigin: any
+  /** @owner src/host/parts.js */
+  clearPartSwitchBackoff: any
   /** @owner src/host/providers.js */
   clearProviderKey: any
   /** @owner src/host/groups.js */
@@ -1038,6 +1042,8 @@ export interface HostRuntime {
   noteDefaultPresetPending: any
   /** @owner src/host/diagnostics.js */
   noteFailure: any
+  /** @owner src/host/groups.js */
+  noteGroupFailure: any
   /** @owner src/host/dsh-adapter.js */
   noteHeldPartDeliveryRecovery: any
   /** @owner src/host/turns.js */
@@ -1296,6 +1302,8 @@ export interface HostRuntime {
   reconcileStoppedRoomTask: any
   /** @owner src/host/bot-tasks.js */
   reconcileTasksAfterRestart: any
+  /** @owner src/host/groups.js */
+  reconcileWedgedRoomWorks: any
   /** @owner src/host/handoffs.js */
   recordPairExchange: any
   /** @owner src/host/usage.js */
@@ -1438,6 +1446,8 @@ export interface HostRuntime {
   retryModel: any
   /** @owner src/host/groups.js */
   retryRoomMember: any
+  /** @owner src/host/parts.js */
+  retryStalledPartSwitches: any
   /** @owner src/host/threads.js */
   returnAddress: any
   /** @owner src/host/groups.js */
