@@ -5090,9 +5090,12 @@ export function openCoordinationDb({
   function addExternalGroupInvite(roomId, postSeq, posterId, botId) {
     ensureWritable()
     prepareCached(`
-      INSERT OR IGNORE INTO external_group_invites
+      INSERT INTO external_group_invites
         (room_id, post_seq, poster_id, bot_id, status, started_at)
       VALUES (?, ?, ?, ?, 'running', ?)
+      ON CONFLICT (room_id, post_seq, bot_id) DO UPDATE SET
+        status = 'running', started_at = excluded.started_at, finished_at = NULL, result_seq = NULL
+      WHERE external_group_invites.status = 'stopped'
     `).run(roomId, postSeq, posterId, botId, now())
   }
 
@@ -5126,6 +5129,15 @@ export function openCoordinationDb({
   function deleteExternalGroupInvites(roomId) {
     ensureWritable()
     prepareCached('DELETE FROM external_group_invites WHERE room_id = ?').run(roomId)
+  }
+
+  function stopRunningExternalGroupInvites(roomId) {
+    ensureWritable()
+    const scope = roomId === undefined ? '' : ' AND room_id = ?'
+    prepareCached(`
+      UPDATE external_group_invites SET status = 'stopped', finished_at = ?
+      WHERE status = 'running'${scope}
+    `).run(now(), ...(roomId === undefined ? [] : [roomId]))
   }
 
   function listWorks({ botId, kind, status, statuses, roomId, rootWorkId, activeOnly = false, limit = 200 } = {}) {
@@ -5348,6 +5360,7 @@ export function openCoordinationDb({
     settleExternalGroupInvite,
     listExternalGroupInvites,
     deleteExternalGroupInvites,
+    stopRunningExternalGroupInvites,
     getCall,
     listCalls,
     listInbox,
@@ -5395,6 +5408,8 @@ export function install(rt) {
     }
     handleLease = undefined
   }
+  let recoveredInviteLease
+  let recoveredInvites = false
 
   const openHandle = ({ propagateFatal = false, forceRetry = false } = {}) => {
     if (disposed) return null
@@ -5426,12 +5441,18 @@ export function install(rt) {
           ? () => assertLease(lease)
           : undefined,
       })
+      if (!access.readonly && (!recoveredInvites || !sameLease(recoveredInviteLease, lease))) {
+        handle.stopRunningExternalGroupInvites()
+        recoveredInviteLease = lease
+        recoveredInvites = true
+      }
       handleLease = access.readonly ? undefined : lease
       lastError = null
       lastErrorIsReadOnly = null
       // The database opened: a later failure with the same words is a new event, not a repeat.
       lastWarnedReason = null
     } catch (error) {
+      closeHandle()
       lastError = error
       lastErrorIsReadOnly = access.readonly
       // Two different failures can share a message, so the code is part of what makes a repeat.
@@ -5440,8 +5461,6 @@ export function install(rt) {
         lastWarnedReason = reason
         rt.warn?.('ds-bot: coordination database unavailable: %s', error?.message ?? error)
       }
-      handle = null
-      handleLease = undefined
       if (propagateFatal && isFatalCorruptError(error)) {
         throw error
       }

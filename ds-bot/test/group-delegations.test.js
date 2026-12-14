@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
+import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { fakeContext } from './fake-ctx.js'
 import { afterRound, loopTurn } from './relay-rows.js'
 import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
@@ -43,7 +44,7 @@ async function startHost(t, configure) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-delegations-'))
   const state = seed()
   const ctx = fakeContext()
-  configure?.(state, ctx)
+  configure?.(state, ctx, home)
   writeFileSync(join(home, 'state.json'), JSON.stringify(state))
   const rt = createRuntime(ctx, { home })
   await rt.load()
@@ -189,7 +190,7 @@ test('hot external named requests coexist with native delegations without duplic
   await round
 })
 
-test('an external named request stays running after yielding and links its late reply', async (t) => {
+async function yieldExternalInvite(t) {
   const host = await startExternalHost(t)
   const { rt } = host
   await host.post('@Writer Wait for the release input.', { report_back: true })
@@ -200,15 +201,75 @@ test('an external named request stays running after yielding and links its late 
   waiter.resolve({ working: true })
   await round
   assert.equal(rt.roomDelegationsView().r1[0].status, 'running')
+  return host
+}
+
+test('an external named request stays running after yielding and links one public late reply', async (t) => {
+  const host = await yieldExternalInvite(t)
+  const { rt } = host
   host.finish('gb', 'The release reply is ready.')
   await waitFor(() => host.next('r1'))
-  await host.run()
+  const relay = host.next('r1')
+  await host.run(relay)
   await waitFor(() => rt.roomDelegationsView().r1[0].status === 'done')
   const [row] = rt.roomDelegationsView().r1
   assert.ok(Number.isInteger(row.resultSeq))
+  assert.equal(relay.source.logged, row.resultSeq)
   assert.equal(rt.groupRows('r1', row.resultSeq, row.resultSeq)[0]?.text, 'The release reply is ready.')
+  assert.equal(rt.ledger.records('group-r1').filter(record => record.text === 'The release reply is ready.').length, 1)
   await waitFor(() => host.next('d'))
   assert.match(host.next('d').content[0].text, /Writer: The release reply is ready\./)
+})
+
+test('a changes-only late reply has a public result anchor', async (t) => {
+  const host = await yieldExternalInvite(t)
+  const { rt } = host
+  const changes = { sessionId: 'gb', turn: 1, files: [{ path: 'notes.md', status: 'modified' }] }
+  rt.turnChanges = async () => changes
+  host.finish('gb', '[PASS]')
+  await waitFor(() => host.next('r1'))
+  const relay = host.next('r1')
+  await host.run(relay)
+  await waitFor(() => rt.roomDelegationsView().r1[0].status === 'done')
+  const [{ resultSeq }] = rt.roomDelegationsView().r1
+  assert.ok(Number.isInteger(resultSeq))
+  assert.equal(relay.source.logged, resultSeq)
+  const [result] = rt.groupRows('r1', resultSeq, resultSeq)
+  assert.equal(result.roomSeq, resultSeq)
+  assert.deepEqual(result.changes, changes)
+})
+
+test('an external invite stops when its member leaves before the late reply', async (t) => {
+  const host = await yieldExternalInvite(t)
+  const { rt } = host
+  const room = rt.roomOf('r1')
+  room.members = room.members.filter(id => id !== 'b')
+  host.finish('gb', 'This reply should not land.')
+  await waitFor(() => rt.roomDelegationsView().r1[0].status === 'stopped')
+  assert.equal(rt.roomDelegationsView().r1[0].resultSeq, undefined)
+  assert.equal(host.next('r1'), undefined)
+})
+
+test('startup stops orphaned external invites, and room stop catches untracked rows', async (t) => {
+  const { rt } = await startHost(t, (_state, _ctx, home) => {
+    const db = openCoordinationDb({ home })
+    db.addExternalGroupInvite('r1', 1, 'a', 'b')
+    db.addExternalGroupInvite('r1', 2, 'a', 'c')
+    db.settleExternalGroupInvite('r1', 2, 'c', 'done', 3)
+    db.close()
+  })
+  const db = rt.coordDb
+  const list = (roomId, active) => db.listExternalGroupInvites(roomId, { active, limit: 10 })
+  assert.deepEqual(list('r1', true), [])
+  assert.equal(list('r1', false).find(row => row.postSeq === 1).status, 'stopped')
+  db.addExternalGroupInvite('r1', 1, 'a', 'b')
+  db.addExternalGroupInvite('r1', 2, 'a', 'c')
+  db.addExternalGroupInvite('r2', 1, 'a', 'b')
+  assert.deepEqual(list('r1', true).map(row => row.postSeq), [1])
+  await rt.stopRoomWork('r1')
+  assert.deepEqual(list('r1', true), [])
+  assert.equal(list('r1', false).find(row => row.postSeq === 2).resultSeq, 3)
+  assert.equal(list('r2', true)[0].status, 'running')
 })
 
 test('notices, unnamed requests and private invite targets never appear in the group delegations', async (t) => {
