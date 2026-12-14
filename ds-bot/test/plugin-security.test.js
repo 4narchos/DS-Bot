@@ -1105,6 +1105,140 @@ test('content hashing binds the installed bundle directory and byte drift invali
 
 // --- 9. Bundle-level enforcement ---
 
+test('never-enabled bundles do not gain consent baselines or count as installed just because they ship with DSH', async (t) => {
+  const bundles = [
+    { name: 'unused-shipped', availability: 'installation', installed: false, enabled: false, official: true, optional: true },
+    { name: 'unused-profile', availability: 'profile', installed: true, enabled: false },
+  ]
+  const { call, stop, rt } = startRuntime({
+    services: { pluginManager: {
+      async listBundles() { return bundles },
+      async setBundleEnabled() { assert.fail('never-enabled bundles must not be toggled') },
+    } },
+  })
+  t.after(stop)
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:unused-shipped').installed, false)
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:unused-profile').installed, true)
+  assert.deepEqual(Object.keys(rt.state.plugins.consent), [])
+  assert.equal(rt.pluginsSummary().installedCount, listed.value.plugins.filter(p => p.builtin).length + 1)
+})
+
+test('a failed enforcement disable does not let reconciliation undo a subsequent user disable', async (t) => {
+  const bundle = { name: 'failed-drift', version: '1.0.0', availability: 'profile', installed: true, enabled: true }
+  const toggles = []
+  const { call, stop, rt } = startRuntime({
+    services: { pluginManager: {
+      async listBundles() { return [{ ...bundle }] },
+      async setBundleEnabled(name, enabled) {
+        toggles.push([name, enabled])
+        return { application: 'failed', error: { diagnostic: 'profile write failed' } }
+      },
+    } },
+  })
+  t.after(stop)
+  await call('plugins-retry', {})
+  assert.ok(rt.state.plugins.consent['dsh:failed-drift'])
+  bundle.version = '2.0.0'
+  await call('plugins-retry', {})
+  assert.deepEqual(toggles, [[bundle.name, false]])
+  assert.equal(bundle.enabled, true)
+
+  bundle.enabled = false
+  bundle.version = '1.0.0'
+  const reconciled = await call('plugins-retry', {})
+  assert.equal(reconciled.ok, true)
+  assert.equal(reconciled.value.plugins.find(p => p.packageName === bundle.name).consentRequired, false)
+  assert.deepEqual(toggles, [[bundle.name, false]])
+})
+
+test('a blocked engine bundle warns about consent drift without pointing to Settings', async (t) => {
+  const bundle = {
+    name: '@deepseek-ai/dsh-subagent-codex', version: '1.0.0',
+    availability: 'installation', installed: false, enabled: true,
+  }
+  const { call, stop, rt } = startRuntime({
+    services: { pluginManager: {
+      async listBundles() { return [{ ...bundle }] },
+      async setBundleEnabled(name, enabled) {
+        assert.equal(name, bundle.name)
+        bundle.enabled = enabled
+        return { application: 'applied' }
+      },
+    } },
+  })
+  t.after(stop)
+  const warnings = []
+  rt.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
+  await call('plugins-retry', {})
+  bundle.version = '2.0.0'
+  await call('plugins-retry', {})
+  assert.equal(bundle.enabled, false)
+  assert.match(warnings.join('\n'), /disabled plugin bundle .*dsh-subagent-codex.*changed since it was approved/)
+  assert.doesNotMatch(warnings.join('\n'), /Settings → Plugins/)
+})
+
+test('first plugins-list reconciles a disabled profile bundle with persisted drift', async (t) => {
+  const bundle = { name: 'cold-profile', version: '1.0.0', availability: 'profile', installed: true, enabled: true }
+  const services = { pluginManager: {
+    async listBundles() { return [{ ...bundle }] },
+    async setBundleEnabled() { assert.fail('a deselected bundle must not be toggled on cold start') },
+  } }
+  const first = startRuntime({ services })
+  t.after(first.stop)
+  await first.call('plugins-retry', {})
+  const state = structuredClone(first.rt.state)
+  const id = 'dsh:cold-profile'
+  assert.ok(state.plugins.consent[id])
+  await first.stop()
+
+  bundle.enabled = false
+  bundle.version = '2.0.0'
+  const restarted = startRuntime({ services, state })
+  t.after(restarted.stop)
+  restarted.rt.onPluginsStoreSync = undefined
+  const listed = await restarted.call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  const item = listed.value.plugins.find(p => p.id === id)
+  assert.equal(item.installed, true)
+  assert.equal(item.enabled, false)
+  assert.equal(item.status, 'consent-required')
+  assert.equal(item.consentRequired, true)
+})
+
+test('first plugins-list applies cached kill rules and finds oversized disabled bundles without prior consent', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-cold-oversized-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  const { call, stop, rt, home } = startRuntime({
+    services: { pluginManager: {
+      async listBundles() {
+        return [
+          { name: 'cold-killed', availability: 'profile', installed: true, enabled: false },
+          { name: 'cold-oversized', availability: 'profile', installed: true, enabled: false, source: `link:${dir}` },
+        ]
+      },
+      async setBundleEnabled() { assert.fail('deselected bundles must not be toggled on cold start') },
+    } },
+    config: { pluginContentHashLimits: TEST_OVERSIZED_LIMITS },
+  })
+  t.after(stop)
+  rt.onPluginsStoreSync = undefined
+  writeFileSync(join(home, 'plugin-kill-list.json'), JSON.stringify({
+    schemaVersion: 1,
+    sources: { cached: {
+      schemaVersion: 1, issuedAt: new Date().toISOString(), entries: [{ id: 'dsh:cold-killed' }],
+    } },
+  }))
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:cold-killed').status, 'killed')
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:cold-oversized').status, 'consent-required')
+  assert.deepEqual(Object.keys(rt.state.plugins.consent), [])
+})
+
 test('deselected installation-owned bundles remain approvable after consent drift and restart', async (t) => {
   const bundle = {
     name: 'shipped-optional', version: '1.0.0', official: true, optional: true,

@@ -5,6 +5,7 @@
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { isBlockedEngineBundle } from '../../shared/engine-bundles.js'
 import { own } from '../store.js'
 import { encodeUrlComponent } from '../secrets.js'
 import {
@@ -165,6 +166,11 @@ function formatBundleError(error) {
 }
 
 function isBundleAvailable(bundle) {
+  return Boolean(bundle && (bundle.availability === 'installation' || bundle.availability === 'profile')
+    && (bundle.installed || bundle.enabled))
+}
+
+function isBundleResolvable(bundle) {
   return bundle?.availability === 'installation'
     || (bundle?.availability === 'profile' && Boolean(bundle.installed || bundle.enabled))
 }
@@ -1572,7 +1578,7 @@ function oversizedConsentMessage(hashError) {
         rt.reapplyToolMasks?.()
         return
       }
-      if (!isBundleAvailable(bundle)) {
+      if (!isBundleResolvable(bundle)) {
         await activateFallback({
           status: 'unavailable',
           desiredId: targetId,
@@ -1815,6 +1821,13 @@ function oversizedConsentMessage(hashError) {
     return keys
   }
 
+  function isManagedBundle(bundle, catalogEntries) {
+    return isBundleAvailable(bundle) || (bundle?.availability === 'installation' && (
+      enforcementDisabled.has(bundle.name) || pendingRestartPackages.has(bundle.name)
+      || consentKeysForBundle(bundle.name, catalogEntries).some(key => own(pluginStore().consent, key))
+    ))
+  }
+
   const BLOCKED_SECURITY_STATUSES = new Set(['killed', 'consent-required', 'invalid-manifest', 'unverifiable'])
 
   function clearBlockedStatusForKeys(keys) {
@@ -1846,7 +1859,7 @@ function oversizedConsentMessage(hashError) {
     // mirroring `enforceBundleGateAlignment`) so catalog capability/tier/metadata drift
     // on package-only bundles triggers reconciliation on refresh without hashing files.
     for (const bundle of cachedBundles.values()) {
-      if (!bundle?.name || isSystemBundle(bundle, catalogEntries) || !isBundleAvailable(bundle)) continue
+      if (isSystemBundle(bundle, catalogEntries) || !isManagedBundle(bundle, catalogEntries)) continue
       for (const key of consentKeysForBundle(bundle.name, catalogEntries)) ids.add(key)
     }
     const items = [...ids].sort().map((id) => {
@@ -1883,7 +1896,7 @@ function oversizedConsentMessage(hashError) {
     const store = pluginStore()
     for (const bundle of cachedBundles.values()) {
       if (!bundle?.name || isSystemBundle(bundle, catalogEntries)) continue
-      if (!isBundleAvailable(bundle)) continue
+      if (!isManagedBundle(bundle, catalogEntries)) continue
       const keys = consentKeysForBundle(bundle.name, catalogEntries)
       // Resolve each key first and drop any key whose activation target points at a
       // different installed bundle (e.g. a catalog entry whose primary package and
@@ -1953,23 +1966,27 @@ function oversizedConsentMessage(hashError) {
               ? oversizedConsentMessage(oversizedError)
               : 'This plugin changed since it was approved (capabilities, execution tier, executable entry, content, or placement). It needs explicit approval before it can run again.'
         if (bundle.enabled) {
-          enforcementDisabled.add(bundle.name)
+          enforcementDisabled.delete(bundle.name)
           try {
             const res = await pm.setBundleEnabled(bundle.name, false)
             const current = (await refreshBundles()).get(bundle.name)
-            if (res?.application === 'failed' || res?.application === 'cancelled' || res?.application === 'overridden' || current?.enabled) {
+            if ((res?.application !== 'applied' && res?.application !== 'restart-required') || current?.enabled) {
               rt.warn?.('ds-bot: could not disable plugin bundle %s: %s', bundle.name, res?.error?.diagnostic ?? res?.error?.code
-                ?? (current?.enabled ? 'still enabled in the profile' : res.application))
-            } else if (!enforcementWarned.has(bundle.name)) {
-              enforcementWarned.add(bundle.name)
-              const why = status === 'consent-required' && oversizedUnconsented
-                ? `Plugin files exceed the content hash limit (${oversizedError?.message ?? oversizedError}).`
-                : error
-              const recovery = status === 'consent-required' && isBundleAvailable(current) && !current.error && !current.readOnlyReason
-                ? (oversizedUnconsented ? ' Approve it in Settings → Plugins to re-enable.' : ' Approve it again in Settings → Plugins to re-enable.')
-                : ''
-              const restart = res?.application === 'restart-required' ? ' Restart the host to apply the disable.' : ''
-              rt.warn?.('ds-bot: disabled plugin bundle %s in the profile: %s%s%s', bundle.name, why, restart, recovery)
+                ?? (current?.enabled ? 'still enabled in the profile' : res?.application ?? 'unknown error'))
+            } else {
+              enforcementDisabled.add(bundle.name)
+              if (!enforcementWarned.has(bundle.name)) {
+                enforcementWarned.add(bundle.name)
+                const why = status === 'consent-required' && oversizedUnconsented
+                  ? `Plugin files exceed the content hash limit (${oversizedError?.message ?? oversizedError}).`
+                  : error
+                const recovery = status === 'consent-required' && isBundleResolvable(current)
+                  && !current.error && !current.readOnlyReason && !isBlockedEngineBundle(bundle.name)
+                  ? (oversizedUnconsented ? ' Approve it in Settings → Plugins to re-enable.' : ' Approve it again in Settings → Plugins to re-enable.')
+                  : ''
+                const restart = res.application === 'restart-required' ? ' Restart the host to apply the disable.' : ''
+                rt.warn?.('ds-bot: disabled plugin bundle %s in the profile: %s%s%s', bundle.name, why, restart, recovery)
+              }
             }
           } catch (error) {
             rt.warn?.('ds-bot: could not disable plugin bundle %s: %s', bundle.name, error?.message ?? error)
@@ -1996,7 +2013,7 @@ function oversizedConsentMessage(hashError) {
       }
       const bareKey = `dsh:${bundle.name}`
       const bareState = states.find(s => s.key === bareKey)
-      if (bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
+      if (bundle.enabled && bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
         recordConsentBaseline(bareKey, bareState.fingerprint, 'baseline')
       }
       // Auto-re-enable only what enforcement itself disabled this session, once its
@@ -2269,12 +2286,13 @@ function oversizedConsentMessage(hashError) {
       // so later view reads know whether newer kills or catalog changes need reconcile.
       await applyCatalogKillLists(snapshot)
       const reconciledKillGen = killListGeneration
-      lastReconciledCatalogInputsSig = installedCatalogInputsSignature(peekCatalog().entries)
+      const catalogInputsSig = installedCatalogInputsSignature(peekCatalog().entries)
       const slots = new Set([...slotDefaults.keys(), ...Object.keys(pluginStore().slots)])
       for (const slot of slots) await reconcileSlotInner(slot)
       await reconcileGeneralPluginsInner()
       await enforceBundleGateAlignment()
       await disableInactiveSlotBundles()
+      lastReconciledCatalogInputsSig = catalogInputsSig
       lastReconciledKillGen = Math.max(lastReconciledKillGen, reconciledKillGen)
     })
   }
@@ -2462,9 +2480,9 @@ function oversizedConsentMessage(hashError) {
     const catalogInputsChanged = lastReconciledCatalogInputsSig !== null
       && nextCatalogInputsSig !== lastReconciledCatalogInputsSig
     const needsInitialConsentCheck = lastReconciledCatalogInputsSig === null
-      && [...cachedBundles.values()].some(bundle => bundle.availability === 'installation' && !bundle.enabled
-        && !isSystemBundle(bundle, catalogSnapshot.entries)
-        && consentKeysForBundle(bundle.name, catalogSnapshot.entries).some(key => own(store.consent, key)))
+      && (Object.keys(store.consent).length > 0 || killListStore.listEntries().length > 0
+        || [...cachedBundles.values()].some(bundle => !isSystemBundle(bundle, catalogSnapshot.entries)
+          && isManagedBundle(bundle, catalogSnapshot.entries)))
     if ((killChanged || killListGeneration > lastReconciledKillGen || catalogInputsChanged || needsInitialConsentCheck) && !stopped && !isReadOnly()) {
       await reconcileAll()
     } else if (lastReconciledCatalogInputsSig === null) {
@@ -2650,7 +2668,7 @@ function oversizedConsentMessage(hashError) {
       const nativeBacking = findNativeForPackage(pkgName)
       if (nativeBacking) matchedNativeIds.add(nativeBacking.id)
 
-      const installed = isBundleAvailable(bundle) || Boolean(nativeBacking)
+      const installed = isManagedBundle(bundle, catalogSnapshot.entries) || Boolean(nativeBacking)
       const pending = pendingRestartPackages.get(pkgName)
       const active = slot
         ? (activeSlotTarget(slot) === entry.id || (nativeBacking && activeSlotTarget(slot) === nativeBacking.id))
@@ -2765,7 +2783,7 @@ function oversizedConsentMessage(hashError) {
       const id = `dsh:${bundle.name}`
       if (seenIds.has(id)) continue
       seenIds.add(id)
-      const installed = isBundleAvailable(bundle)
+      const installed = isManagedBundle(bundle, catalogSnapshot.entries)
       const pending = pendingRestartPackages.get(bundle.name)
       // A bare `dsh:` bundle can still occupy a slot (or belong to a retired catalog slot):
       // preserve its slot, browser surface, tool prefixes, and blocked states.
@@ -2930,7 +2948,7 @@ function oversizedConsentMessage(hashError) {
             ? cachedBundles.get(nativeDescriptor.packageName)
             : cachedBundles.get(id.slice('dsh:'.length)))
         nextDshPkg = bundle?.name ?? catalogEntry?.install?.packageName ?? catalogEntry?.packageName ?? nativeDescriptor?.packageName ?? id.slice('dsh:'.length)
-        if (bundle && !bundle.enabled && typeof pluginManager().setBundleEnabled === 'function') {
+        if (isBundleResolvable(bundle) && !bundle.enabled && typeof pluginManager().setBundleEnabled === 'function') {
           // The full activation gate rules before enablement starts the bundle's code:
           // the kill list first, then consent. A drifted or unverifiable bundle must
           // never execute because a user re-picked its slot — changing what it is
@@ -3275,7 +3293,7 @@ function oversizedConsentMessage(hashError) {
         // a drifted (consent-required), unverifiable, or unresolvable bundle must never
         // execute because its switch flipped; the explicit approval path is the only way back.
         await assertNotKilled({ ids: [targetId], packageName: pkgName, version: bundle?.version ?? null })
-        if (!bundle) {
+        if (!isBundleResolvable(bundle)) {
           throw Object.assign(new Error(`Plugin "${pkgName}" is not installed or cannot be verified.`), { code: 'bot/refused' })
         }
         const spec = securitySpecForTarget(targetId) ?? { activationKind: 'dsh', entry, bundle }
@@ -3646,7 +3664,7 @@ function oversizedConsentMessage(hashError) {
     const blockedSlot = runtimeStatus.get(`plugin:${targetId}`)?.slot ?? null
     const intendedSlot = slotOfTarget(targetId) ?? knownEntry?.slot ?? blockedSlot ?? null
     const spec = securitySpecForTarget(targetId, intendedSlot ? { slot: intendedSlot } : {})
-    if (!spec) {
+    if (!spec || (spec.activationKind === 'dsh' && !isBundleResolvable(spec.bundle))) {
       throw Object.assign(new Error(`Plugin "${targetId}" is not installed or loaded.`), { code: 'bot/not-found' })
     }
     if (spec.activationKind === 'builtin') {
@@ -3743,7 +3761,7 @@ function oversizedConsentMessage(hashError) {
     if (inputs.packageName && shouldEnableBundle) {
       const pm = pluginManager()
       const bundle = cachedBundles.get(inputs.packageName)
-      if (pm && bundle?.enabled === false && typeof pm.setBundleEnabled === 'function'
+      if (pm && isBundleResolvable(bundle) && bundle.enabled === false && typeof pm.setBundleEnabled === 'function'
         && own(store.enabled, targetId) !== false) {
         try {
           const res = await pm.setBundleEnabled(bundle.name, true)
@@ -3961,6 +3979,7 @@ function oversizedConsentMessage(hashError) {
 
   installPluginManagerBridge(rt, {
     buildPluginsView,
+    isBundleInstalled: name => isBundleAvailable(cachedBundles.get(name)),
     installPlugin,
     removePlugin: removePluginInternal,
     togglePlugin: togglePluginInternal,
