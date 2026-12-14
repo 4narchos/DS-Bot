@@ -1,15 +1,27 @@
 import * as Haptics from 'expo-haptics'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react'
 import { ActivityIndicator, Alert, Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 import { pickFiles, pickImages, prepareWebFiles } from '../../team/attachment-picker'
 import { useTeam } from '../../team/context.tsx'
 import { abortStagedAttachment, formatBytes, uploadAttachment, type PickedAttachment, type UploadedStage } from '../../team/upload.ts'
 import { noteInput } from '../../ui/avatar/host.ts'
-import { t } from '../../ui/i18n.ts'
-import { ArrowUpIcon, CloseIcon, FileIcon, ImageIcon, PlusIcon, StopIcon } from '../../ui/icons.tsx'
+import { isZh, t } from '../../ui/i18n.ts'
+import { ArrowUpIcon, CloseIcon, FileIcon, ImageIcon, PeopleIcon, PlusIcon, StopIcon } from '../../ui/icons.tsx'
+import { Avatar } from '../../ui/marks.tsx'
 import { radius, shadow, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import { enterHandler, submitProps } from './composer.enter'
+import {
+  activeComposerTrigger,
+  applyTriggerText,
+  buildMentionItems,
+  buildSlashItems,
+  estimateCaretAfterEdit,
+  parseLocalSlashSubmit,
+  type ComposerPickerItem,
+  type LocalSlashAction,
+} from './composer-picker.ts'
 import { checkDocumentCount } from './documents.ts'
 import { draftTextOf, keepDraftText } from './draft-text.ts'
 
@@ -42,6 +54,15 @@ const MAX_CONCURRENT_PRE_UPLOADS = 2
 // pre-staging uploads immediately over chunked binary RPC so sending is instant.
 export function Composer({
   chatKey,
+  chatKind = 'bot',
+  bot,
+  room,
+  bots = [],
+  capabilities = [],
+  canSide = false,
+  canSchedules = false,
+  canDetails = false,
+  canMemory = false,
   name,
   running,
   canStop,
@@ -52,10 +73,21 @@ export function Composer({
   maxFileBytes = DEFAULT_MAX_FILE_BYTES,
   sends,
   onSend,
+  onSlashAction,
   onStop,
   p,
+  dark = false,
 }: {
   chatKey: string
+  chatKind?: 'bot' | 'room' | 'agent'
+  bot?: Bot
+  room?: Room
+  bots?: Bot[]
+  capabilities?: CapabilityItem[]
+  canSide?: boolean
+  canSchedules?: boolean
+  canDetails?: boolean
+  canMemory?: boolean
   name: string
   running: boolean
   canStop: boolean
@@ -66,16 +98,21 @@ export function Composer({
   maxFileBytes?: number
   sends: boolean
   onSend: (text: string, attachments: DraftAttachment[]) => Promise<void>
+  onSlashAction?: (action: Exclude<LocalSlashAction, { kind: 'side-error' }>) => Promise<void> | void
   onStop: () => void
   p: Palette
+  dark?: boolean
 }) {
   const { call, callBinary } = useTeam()
   const [text, setText] = useState(() => draftTextOf(chatKey))
+  const [caret, setCaret] = useState(() => draftTextOf(chatKey).length)
+  const [pendingSelection, setPendingSelection] = useState<{ start: number; end: number } | undefined>(undefined)
   const [attachments, setAttachments] = useState<DraftAttachment[]>([])
   const [preparing, setPreparing] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [pickError, setPickError] = useState<string | null>(null)
+  const inputRef = useRef<ComponentRef<typeof TextInput>>(null)
   const mountedRef = useRef(true)
   const attachmentsRef = useRef<DraftAttachment[]>([])
   const activeUploadsRef = useRef(0)
@@ -283,10 +320,69 @@ export function Composer({
     }
   }, [canAttach, canAttachFiles, enqueueItems])
 
-  const changeText = (value: string) => {
+  const changeText = (value: string, nextCaret?: number) => {
     keepDraftText(chatKey, value)
     setText(value)
+    setCaret(prev => (nextCaret !== undefined ? nextCaret : estimateCaretAfterEdit(text, value, prev)))
   }
+
+  const trigger = useMemo(() => activeComposerTrigger(text, caret), [text, caret])
+  const pickerItems: ComposerPickerItem[] = useMemo(() => {
+    if (trigger === null) return []
+    if (trigger.kind === 'mention') {
+      return buildMentionItems({
+        chatKind,
+        bot,
+        room,
+        bots,
+        query: trigger.query,
+        everyoneLabel: isZh() ? '所有人' : 'Everyone',
+        membersLabel: count => t('{count} members', { count }),
+      })
+    }
+    return buildSlashItems({
+      chatKind,
+      bot,
+      room,
+      bots,
+      capabilities,
+      canSide,
+      canSchedules,
+      canDetails,
+      canMemory,
+      query: trigger.query,
+      labels: {
+        sideLabel: t('Side chat'),
+        sideDesc: t('Ask without interrupting'),
+        scheduleLabel: t('Scheduled task'),
+        scheduleDesc: t('Open the scheduled tasks of this chat'),
+        detailsLabel: t('Details'),
+        detailsDesc: t('View conversation details'),
+        memoryLabel: t('Memory'),
+        memoryDesc: t('View and edit saved memories'),
+        skillBadge: t('Skill'),
+      },
+    })
+  }, [trigger, chatKind, bot, room, bots, capabilities, canSide, canSchedules, canDetails, canMemory])
+  const pickerOpen = pickerItems.length > 0
+
+  const pickCandidate = (item: ComposerPickerItem) => {
+    if (trigger === null) return
+    void Haptics.selectionAsync()
+    const applied = applyTriggerText(text, trigger, item.insertText)
+    setPickError(null)
+    changeText(applied.text, applied.caret)
+    if (applied.caret !== applied.text.length) {
+      setPendingSelection({ start: applied.caret, end: applied.caret })
+    }
+    inputRef.current?.focus()
+  }
+
+  useEffect(() => {
+    if (pendingSelection === undefined) return
+    const timer = setTimeout(() => setPendingSelection(undefined), 60)
+    return () => clearTimeout(timer)
+  }, [pendingSelection])
 
   const removeAttachment = (entry: DraftAttachment) => {
     entry.handle.abort?.abort()
@@ -310,12 +406,40 @@ export function Composer({
   // The message shows in the chat at once; the composer is free for the next one.
   const send = () => {
     if (!ready) return
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
     const sending = attachmentsRef.current
+    if (onSlashAction !== undefined) {
+      const slash = parseLocalSlashSubmit(draft, {
+        chatKind,
+        hasAttachments: sending.length > 0,
+        canSide,
+        canSchedules,
+        canDetails,
+        canMemory,
+        errors: {
+          sidePrivateOnly: t("Side chat is only available in a Bot's private chat."),
+          sideNoAttachments: t('/side does not take attachments.'),
+          sideNeedsQuestion: t('Write a question after /side.'),
+        },
+      })
+      if (slash !== null) {
+        if (slash.kind === 'side-error') {
+          setPickError(slash.message)
+          return
+        }
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+        setPickError(null)
+        setMenuOpen(false)
+        changeText('', 0)
+        void onSlashAction(slash)
+        return
+      }
+    }
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
     for (const entry of sending) transferredIdsRef.current.add(entry.item.id)
     pendingQueueRef.current = []
+    setPickError(null)
     setMenuOpen(false)
-    changeText('')
+    changeText('', 0)
     commitAttachments([])
     void onSend(draft, sending)
   }
@@ -353,10 +477,61 @@ export function Composer({
     }
   }
 
-  const multi = text.includes('\n') || text.length > 80 || attachments.length > 0 || menuOpen || pickError !== null || dragging
+  const multi = text.includes('\n') || text.length > 80 || attachments.length > 0 || menuOpen || pickerOpen || pickError !== null || dragging
   return (
     <View style={{ marginBottom: bottom }}>
       <View style={[styles.card, { backgroundColor: p.card, borderRadius: multi ? radius.composerLong : radius.composer, borderColor: dragging ? p.accent : p.line2 }]}>
+        {pickerOpen ? (
+          <ScrollView
+            style={[styles.pickerWrap, { borderBottomColor: p.line }]}
+            contentContainerStyle={styles.pickerContent}
+            keyboardShouldPersistTaps="always"
+            nestedScrollEnabled
+            showsVerticalScrollIndicator={false}
+            accessibilityLabel={trigger?.kind === 'command' ? t('Commands') : t('Mention')}
+          >
+            {pickerItems.map(item => (
+              <Pressable
+                key={item.key}
+                accessibilityRole="button"
+                accessibilityLabel={item.kind === 'command' ? `${item.command} ${item.label}` : `@${item.label}`}
+                onPress={() => pickCandidate(item)}
+                style={({ pressed }) => [styles.pickerRow, pressed && { backgroundColor: p.hover }]}
+              >
+                {item.kind === 'mention' ? (
+                  item.bot !== undefined ? (
+                    <Avatar bot={item.bot} dark={dark} size={28} ring={p.card} />
+                  ) : (
+                    <View style={[styles.icon, { backgroundColor: p.hover }]}>
+                      <PeopleIcon size={15} color={p.ink2} />
+                    </View>
+                  )
+                ) : (
+                  <View style={[styles.icon, { backgroundColor: p.hover }]}>
+                    <Text style={[typeScale.small, { color: p.accent, fontWeight: '700' }]}>/</Text>
+                  </View>
+                )}
+                <View style={styles.pickerText}>
+                  <View style={styles.pickerTitleRow}>
+                    <Text style={[typeScale.small, { color: p.ink, fontWeight: '600', flexShrink: 1 }]} numberOfLines={1}>
+                      {item.kind === 'command' ? item.command : item.label}
+                    </Text>
+                    {item.kind === 'command' && item.badge !== undefined ? (
+                      <View style={[styles.chip, { backgroundColor: p.hover }]}>
+                        <Text style={[typeScale.caption, { color: p.ink3, fontWeight: '500' }]}>{item.badge}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  {item.description !== '' ? (
+                    <Text style={[typeScale.caption, { color: p.ink3 }]} numberOfLines={1}>
+                      {item.description}
+                    </Text>
+                  ) : null}
+                </View>
+              </Pressable>
+            ))}
+          </ScrollView>
+        ) : null}
         {dragging ? (
           <View style={[styles.dropHint, { borderColor: p.accent }]}>
             <Text style={[typeScale.small, { color: p.accent, fontWeight: '500' }]}>{t('Drop photos or files to attach')}</Text>
@@ -456,8 +631,15 @@ export function Composer({
             </Pressable>
           ) : null}
           <TextInput
+            ref={inputRef}
             value={text}
+            selection={pendingSelection}
             onChangeText={next => { noteInput(); changeText(next) }}
+            onSelectionChange={event => {
+              const end = event.nativeEvent.selection.end
+              setCaret(end)
+              if (pendingSelection !== undefined && end === pendingSelection.end) setPendingSelection(undefined)
+            }}
             onFocus={() => { if (menuOpen) setMenuOpen(false) }}
             placeholder={t('Message {name}', { name })}
             placeholderTextColor={p.ink3}
@@ -484,6 +666,13 @@ export function Composer({
 }
 
 const styles = StyleSheet.create({
+  pickerWrap: { borderBottomWidth: StyleSheet.hairlineWidth, marginBottom: 4, maxHeight: 204 },
+  pickerContent: { paddingVertical: 2 },
+  pickerRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 10, paddingVertical: 8, minHeight: 44, borderRadius: 10 },
+  pickerText: { flex: 1, minWidth: 0, gap: 1 },
+  pickerTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  icon: { width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
+  chip: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: 6 },
   dropHint: { marginHorizontal: 4, marginBottom: 6, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderStyle: 'dashed', alignItems: 'center' },
   attachMenu: { flexDirection: 'row', alignItems: 'center', borderBottomWidth: StyleSheet.hairlineWidth, marginBottom: 4, paddingBottom: 4 },
   attachMenuItem: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 44, borderRadius: 10 },

@@ -1,0 +1,340 @@
+import type { Bot, CapabilityItem, Room } from '../../connection.ts'
+
+export const ROOM_ALL_WORDS = ['all', 'everyone', '所有人', '全体'] as const
+
+const TRAILING_TOKEN_CHAR = /[\p{L}\p{N}_-]/u
+
+export interface ComposerTrigger {
+  kind: 'mention' | 'command'
+  start: number
+  end: number
+  query: string
+}
+
+export interface MentionPickerItem {
+  key: string
+  kind: 'mention'
+  bot?: Bot
+  everyone?: boolean
+  label: string
+  description: string
+  insertText: string
+}
+
+export interface SlashPickerItem {
+  key: string
+  kind: 'command'
+  command: string
+  label: string
+  description: string
+  insertText: string
+  badge?: string
+  aliases?: string[]
+}
+
+export type ComposerPickerItem = MentionPickerItem | SlashPickerItem
+
+export type LocalSlashAction =
+  | { kind: 'side'; text: string }
+  | { kind: 'side-error'; message: string }
+  | { kind: 'schedules' }
+  | { kind: 'details' }
+  | { kind: 'memory' }
+
+export function activeComposerTrigger(text: string, caret?: number): ComposerTrigger | null {
+  if (typeof text !== 'string') return null
+  const pos = typeof caret === 'number' && Number.isInteger(caret)
+    ? Math.max(0, Math.min(caret, text.length))
+    : text.length
+  const before = text.slice(0, pos)
+
+  if (before.startsWith('/')) {
+    const query = before.slice(1)
+    if (!/\s/.test(query)) {
+      let end = pos
+      while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
+      return { kind: 'command', start: 0, end, query }
+    }
+  }
+
+  const at = before.lastIndexOf('@')
+  if (at >= 0) {
+    const charBefore = at === 0 ? '' : before[at - 1]
+    if (at === 0 || /\s/.test(charBefore)) {
+      const query = before.slice(at + 1)
+      if (!/[\s@]/.test(query)) {
+        let end = pos
+        while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
+        return { kind: 'mention', start: at, end, query }
+      }
+    }
+  }
+
+  return null
+}
+
+export function applyTriggerText(
+  text: string,
+  trigger: Pick<ComposerTrigger, 'start' | 'end'>,
+  replacement: string,
+): { text: string; caret: number } {
+  const start = Math.max(0, Math.min(trigger.start, text.length))
+  const end = Math.max(start, Math.min(trigger.end, text.length))
+  const needsTrim = replacement.endsWith(' ') && text[end] === ' '
+  const after = needsTrim ? text.slice(end + 1) : text.slice(end)
+  const next = text.slice(0, start) + replacement + after
+  return { text: next, caret: start + replacement.length }
+}
+
+/**
+ * React Native fires `onChangeText` before `onSelectionChange` on Android.
+ * Estimating the caret synchronously from the edit diff lets the picker open
+ * on the first `@` or `/` keystroke instead of lagging behind by one event.
+ */
+export function estimateCaretAfterEdit(prevText: string, nextText: string, prevCaret: number): number {
+  const clampedPrev = Math.max(0, Math.min(prevCaret, prevText.length))
+  if (clampedPrev === prevText.length && nextText.startsWith(prevText)) return nextText.length
+  let prefix = 0
+  const maxPrefix = Math.min(prevText.length, nextText.length)
+  while (prefix < maxPrefix && prevText[prefix] === nextText[prefix]) prefix += 1
+  let suffix = 0
+  const maxSuffix = Math.min(prevText.length - prefix, nextText.length - prefix)
+  while (
+    suffix < maxSuffix
+    && prevText[prevText.length - 1 - suffix] === nextText[nextText.length - 1 - suffix]
+  ) {
+    suffix += 1
+  }
+  return nextText.length - suffix
+}
+
+export function buildMentionItems({
+  chatKind,
+  bot,
+  room,
+  bots,
+  query,
+  everyoneLabel,
+  membersLabel,
+}: {
+  chatKind: 'bot' | 'room' | 'agent'
+  bot?: Bot
+  room?: Room
+  bots: Bot[]
+  query: string
+  everyoneLabel: string
+  membersLabel: (count: number) => string
+}): MentionPickerItem[] {
+  if (chatKind === 'agent') return []
+  const needle = query.trim().toLowerCase()
+  const byId = new Map(bots.map(entry => [entry.id, entry]))
+
+  const candidates: Bot[] = chatKind === 'room' && room !== undefined
+    ? (room.members ?? []).map(id => byId.get(id)).filter((entry): entry is Bot => entry !== undefined)
+    : chatKind === 'bot' && bot !== undefined
+      ? bots.filter(entry => entry.id !== bot.id && entry.hidden !== true)
+      : []
+
+  const items: MentionPickerItem[] = candidates
+    .filter(entry => entry.name.toLowerCase().includes(needle))
+    .map(entry => ({
+      key: `bot:${entry.id}`,
+      kind: 'mention',
+      bot: entry,
+      label: entry.name,
+      description: entry.role ?? '',
+      insertText: `@${entry.name} `,
+    }))
+
+  if (chatKind === 'room' && room !== undefined && candidates.length > 1) {
+    const words = [everyoneLabel, ...ROOM_ALL_WORDS]
+    if (words.some(word => word.toLowerCase().startsWith(needle))) {
+      const everyoneText = ROOM_ALL_WORDS.includes(everyoneLabel.toLowerCase() as (typeof ROOM_ALL_WORDS)[number])
+        ? `@${everyoneLabel} `
+        : '@everyone '
+      items.push({
+        key: 'everyone',
+        kind: 'mention',
+        everyone: true,
+        label: everyoneLabel,
+        description: membersLabel(candidates.length),
+        insertText: everyoneText,
+      })
+    }
+  }
+
+  return items
+}
+
+export function buildSlashItems({
+  chatKind,
+  bot,
+  room,
+  bots,
+  capabilities = [],
+  canSide = false,
+  canSchedules = false,
+  canDetails = false,
+  canMemory = false,
+  query,
+  labels,
+}: {
+  chatKind: 'bot' | 'room' | 'agent'
+  bot?: Bot
+  room?: Room
+  bots?: Bot[]
+  capabilities?: CapabilityItem[]
+  canSide?: boolean
+  canSchedules?: boolean
+  canDetails?: boolean
+  canMemory?: boolean
+  query: string
+  labels: {
+    sideLabel: string
+    sideDesc: string
+    scheduleLabel: string
+    scheduleDesc: string
+    detailsLabel: string
+    detailsDesc: string
+    memoryLabel: string
+    memoryDesc: string
+    skillBadge: string
+  }
+}): SlashPickerItem[] {
+  const all: SlashPickerItem[] = []
+
+  if (chatKind === 'bot' && canSide) {
+    all.push({
+      key: 'cmd:side',
+      kind: 'command',
+      command: '/side',
+      label: labels.sideLabel,
+      description: labels.sideDesc,
+      insertText: '/side ',
+      aliases: ['side'],
+    })
+  }
+
+  if (chatKind === 'bot' && canSchedules) {
+    all.push({
+      key: 'cmd:scheduled-task',
+      kind: 'command',
+      command: '/scheduled-task',
+      label: labels.scheduleLabel,
+      description: labels.scheduleDesc,
+      insertText: '/scheduled-task ',
+      aliases: ['schedule', 'scheduled-task', 'cron'],
+    })
+  }
+
+  if ((chatKind === 'bot' || chatKind === 'room') && canDetails) {
+    all.push({
+      key: 'cmd:details',
+      kind: 'command',
+      command: '/details',
+      label: labels.detailsLabel,
+      description: labels.detailsDesc,
+      insertText: '/details ',
+      aliases: ['details', 'info'],
+    })
+  }
+
+  if ((chatKind === 'bot' || chatKind === 'room') && canMemory) {
+    all.push({
+      key: 'cmd:memory',
+      kind: 'command',
+      command: '/memory',
+      label: labels.memoryLabel,
+      description: labels.memoryDesc,
+      insertText: '/memory ',
+      aliases: ['memory'],
+    })
+  }
+
+  // Include approved skills available to the active Bot or group members.
+  const enabledSkillNames = new Set<string>()
+  let filterByBotSkills = false
+  if (chatKind === 'bot' && bot !== undefined && Array.isArray(bot.capabilities)) {
+    filterByBotSkills = true
+    for (const cap of bot.capabilities) enabledSkillNames.add(cap)
+  } else if (chatKind === 'room' && room !== undefined && Array.isArray(bots)) {
+    const byId = new Map(bots.map(entry => [entry.id, entry]))
+    for (const memberId of room.members ?? []) {
+      const member = byId.get(memberId)
+      if (member !== undefined && Array.isArray(member.capabilities)) {
+        filterByBotSkills = true
+        for (const cap of member.capabilities) enabledSkillNames.add(cap)
+      }
+    }
+  }
+
+  const seenCommands = new Set(all.map(item => item.command.toLowerCase()))
+  for (const cap of capabilities) {
+    if (cap.kind !== 'skill' || !cap.name) continue
+    if (cap.approved === false || cap.status === 'needs-approval') continue
+    if (filterByBotSkills && !enabledSkillNames.has(cap.name)) continue
+    const command = `/${cap.name}`
+    if (seenCommands.has(command.toLowerCase())) continue
+    seenCommands.add(command.toLowerCase())
+    all.push({
+      key: `skill:${cap.name}`,
+      kind: 'command',
+      command,
+      label: cap.name,
+      description: cap.description ?? '',
+      insertText: `${command} `,
+      badge: labels.skillBadge,
+    })
+  }
+
+  const needle = query.trim().toLowerCase()
+  if (needle === '') return all
+  return all.filter(item => {
+    const fields = [item.command, item.command.slice(1), item.label, item.description, ...(item.aliases ?? [])]
+    return fields.some(field => field.toLowerCase().includes(needle))
+  })
+}
+
+export function parseLocalSlashSubmit(
+  rawText: string,
+  {
+    chatKind,
+    hasAttachments,
+    canSide,
+    canSchedules,
+    canDetails,
+    canMemory,
+    errors,
+  }: {
+    chatKind: 'bot' | 'room' | 'agent'
+    hasAttachments: boolean
+    canSide: boolean
+    canSchedules: boolean
+    canDetails: boolean
+    canMemory: boolean
+    errors: {
+      sidePrivateOnly: string
+      sideNoAttachments: string
+      sideNeedsQuestion: string
+    }
+  },
+): LocalSlashAction | null {
+  const trimmed = rawText.trim()
+  if (!trimmed.startsWith('/')) return null
+
+  const sideMatch = trimmed.match(/^\/side(?:\s+([\s\S]*))?$/i)
+  if (sideMatch !== null) {
+    if (hasAttachments) return { kind: 'side-error', message: errors.sideNoAttachments }
+    if (chatKind !== 'bot' || !canSide) return { kind: 'side-error', message: errors.sidePrivateOnly }
+    const question = (sideMatch[1] ?? '').trim()
+    if (question === '') return { kind: 'side-error', message: errors.sideNeedsQuestion }
+    return { kind: 'side', text: question }
+  }
+
+  if (hasAttachments) return null
+  const lower = trimmed.toLowerCase()
+  if (lower === '/scheduled-task' && chatKind === 'bot' && canSchedules) return { kind: 'schedules' }
+  if (lower === '/details' && (chatKind === 'bot' || chatKind === 'room') && canDetails) return { kind: 'details' }
+  if (lower === '/memory' && (chatKind === 'bot' || chatKind === 'room') && canMemory) return { kind: 'memory' }
+  return null
+}

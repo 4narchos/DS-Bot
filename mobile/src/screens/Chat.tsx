@@ -32,6 +32,7 @@ import { DraftProvider, keepDrafts, type Drafts } from './chat/draft-state.ts'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type DraftAttachment } from './chat/composer.tsx'
+import type { LocalSlashAction } from './chat/composer-picker.ts'
 import { abortStagedAttachment, uploadAttachment } from '../team/upload.ts'
 import { queueStagedSend } from './chat/staged-send.ts'
 import { createOutboxHistory, keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
@@ -737,6 +738,34 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     else if (bot !== undefined) void call('stop-chat', { botId: bot.id }).catch(() => {})
     else if (agent !== undefined) void call('stop-agent', { agentId: agent.id }).catch(() => {})
   }
+  const canSide = kind === 'bot' && bot !== undefined && sessionId !== undefined
+  const canSchedules = kind === 'bot' && bot !== undefined
+  const canDetails = (kind === 'bot' && bot !== undefined) || (kind === 'room' && room !== undefined)
+  const canMemory = team?.memory !== false && ((kind === 'bot' && bot !== undefined) || (kind === 'room' && room !== undefined))
+  const handleSlashAction = useCallback(async (action: Exclude<LocalSlashAction, { kind: 'side-error' }>) => {
+    if (action.kind === 'schedules') {
+      if (bot !== undefined) navigation.navigate('Schedules', { botId: bot.id, name: bot.name, sessionId: bot.sessionId })
+      return
+    }
+    if (action.kind === 'details') {
+      if (bot !== undefined) navigation.navigate('BotDetails', { botId: bot.id })
+      else if (room !== undefined) navigation.navigate('GroupDetails', { roomId: room.id })
+      return
+    }
+    if (action.kind === 'memory') {
+      if (bot !== undefined) navigation.navigate('Memory', { id: bot.id, name: bot.name, group: false })
+      else if (room !== undefined) navigation.navigate('Memory', { id: room.id, name: roomTitle(room), group: true })
+      return
+    }
+    if (action.kind === 'side' && bot !== undefined && sessionId !== undefined) {
+      try {
+        await call('side-ask', { sessionId, recent: true, text: action.text })
+        navigation.navigate('Side', { bot, sessionId })
+      } catch (failure) {
+        setLoadError(t(failure instanceof Error ? failure.message : String(failure)))
+      }
+    }
+  }, [bot, room, sessionId, call, navigation])
 
   // Chronological rows (oldest first) with stable keys and the desktop's time stamps.
   const items = useMemo(() => [...older, ...(page?.items ?? [])], [page, older])
@@ -1059,6 +1088,15 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       <Composer
         key={chatKey}
         chatKey={chatKey}
+        chatKind={kind}
+        bot={bot}
+        room={room}
+        bots={team?.bots ?? []}
+        capabilities={team?.capabilities ?? []}
+        canSide={canSide}
+        canSchedules={canSchedules}
+        canDetails={canDetails}
+        canMemory={canMemory}
         name={bot?.name ?? (room && roomTitle(room)) ?? agent?.name ?? ''}
         running={running}
         canStop={canStop}
@@ -1069,8 +1107,10 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         maxFileBytes={team?.imageLimits?.maxFileBytes}
         sends={sends}
         onSend={send}
+        onSlashAction={handleSlashAction}
         onStop={stop}
         p={p}
+        dark={dark}
       />
       <Actions visible={menuText !== null} text={menuText ?? ''} p={p}
         onClose={() => setMenuText(null)}
