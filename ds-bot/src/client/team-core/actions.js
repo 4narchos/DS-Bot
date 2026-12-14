@@ -1105,7 +1105,10 @@ export function createBrowserController({
         const target = ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id)
         if (!target) return false
         inst.ensureTabs(target.ownerId)
-        const tabId = inst.openTab(target.ownerId, url)
+        // The tab opens blank and navigate drives it: the answer to the host's
+        // open_browser waits until the navigation is accepted (or queued for a guest
+        // that is not ready), so `opened: true` never claims a page that never started.
+        const tabId = inst.openTab(target.ownerId)
         if (!tabId) return false
         ui.set(state => ({
           ...state,
@@ -1116,7 +1119,7 @@ export function createBrowserController({
           tab: null,
           panelYield: yieldBrowser(state),
         }))
-        return true
+        return Promise.resolve(inst.navigate(tabId, url)).catch(() => false)
       },
       browserCommand: (tabId, name) => ensureBrowsers()?.command(tabId, name),
       browserFocus: tabId => ensureBrowsers()?.focus(tabId),

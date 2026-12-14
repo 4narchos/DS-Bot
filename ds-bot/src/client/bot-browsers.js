@@ -213,6 +213,7 @@ export function createBotBrowsers({ bridge, createSource, storage = globalThis.l
       entry.ready = cleanChange.live !== false && cleanChange.loading !== true
       entry.element.update(cleanChange, { silent: true })
       if (entry.ready) {
+        consumePending(entry)
         observe(entry, cleanChange)
         const nextUrl = entry.element.getURL()
         if (wasLoading || nextUrl !== prevUrl) {
@@ -305,6 +306,18 @@ export function createBotBrowsers({ bridge, createSource, storage = globalThis.l
     } catch { return false } finally { clearTimeout(timer); previewing.delete(tabId) }
   }
 
+  // A navigation queued while the guest could not take it goes out the moment the
+  // entry can load again: dom-ready for a webview, a settled native view for an app
+  // view. The newest navigation wins (it overwrote pending), the entry must still own
+  // its tab, and clearing before loadURL keeps a re-entrant call a no-op.
+  const consumePending = (entry) => {
+    if (!entry.ready || entry.pending === undefined) return
+    if (views.get(entry.tabId) !== entry) { entry.pending = undefined; return }
+    const url = entry.pending
+    entry.pending = undefined
+    void entry.element.loadURL(url).catch(() => {})
+  }
+
   const observe = (entry, extra) => {
     const { element } = entry
     if (!entry.ready) return
@@ -357,11 +370,7 @@ export function createBotBrowsers({ bridge, createSource, storage = globalThis.l
     element.addEventListener('dom-ready', () => {
       entry.ready = true
       observe(entry)
-      if (entry.pending) {
-        const url = entry.pending
-        entry.pending = undefined
-        void element.loadURL(url).catch(() => {})
-      }
+      consumePending(entry)
     }, { signal })
     for (const name of ['did-navigate', 'did-navigate-in-page', 'did-start-loading', 'did-stop-loading', 'page-title-updated']) {
       element.addEventListener(name, () => observe(entry), { signal })
@@ -424,6 +433,7 @@ export function createBotBrowsers({ bridge, createSource, storage = globalThis.l
           entry.ready = cleanState.loading !== true
           element.update(cleanState, { silent: true })
           if (entry.ready) {
+            consumePending(entry)
             observe(entry, cleanState)
             void preview(tabId)
           } else {
@@ -576,8 +586,13 @@ export function createBotBrowsers({ bridge, createSource, storage = globalThis.l
     if (entry === undefined) return false
     publish(tabId, { url, loading: true, error: null })
     persist(owner.get(tabId))
-    if (!entry.ready) entry.pending = url
-    else void entry.element.loadURL(url).catch(() => {})
+    // An app view is a live WebContentsView the moment its create call returned:
+    // the main process accepts a navigation at once (interrupting the bootstrap
+    // about:blank load, or resurrecting an evicted view), and its proxy never fires
+    // dom-ready, so queueing for it would wait forever. Only a webview guest must
+    // wait for dom-ready before its first loadURL.
+    if (entry.appView || entry.ready) void entry.element.loadURL(url).catch(() => {})
+    else entry.pending = url
     return true
   }
 
@@ -807,13 +822,20 @@ export function serveBrowserReads({ browsers, post, clientId = globalThis.crypto
       stopBackoff = undefined
     }
   }
-  const offPages = browsers.pages.subscribe(() => {
+  // Both sources feed openPages(): pages carries each tab's state, tabs carries which
+  // tab is active. Switching the active tab touches only the tabs source, and the host
+  // must still learn at once which page a read would reach. The serialized signature
+  // keeps the poll alive when a change does not alter what a read sees.
+  const reReport = () => {
     if (JSON.stringify(browsers.openPages()) !== reported) poll?.abort()
-  })
+  }
+  const offPages = browsers.pages.subscribe(reReport)
+  const offTabs = browsers.tabs?.subscribe?.(reReport) ?? (() => {})
   void loop()
   return () => {
     stopped = true
     offPages()
+    offTabs()
     poll?.abort()
     stopBackoff?.()
   }

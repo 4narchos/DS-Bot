@@ -38593,6 +38593,7 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
       entry.ready = cleanChange.live !== false && cleanChange.loading !== true;
       entry.element.update(cleanChange, { silent: true });
       if (entry.ready) {
+        consumePending(entry);
         observe(entry, cleanChange);
         const nextUrl = entry.element.getURL();
         if (wasLoading || nextUrl !== prevUrl) {
@@ -38687,6 +38688,17 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
       previewing.delete(tabId);
     }
   }
+  const consumePending = (entry) => {
+    if (!entry.ready || entry.pending === void 0) return;
+    if (views.get(entry.tabId) !== entry) {
+      entry.pending = void 0;
+      return;
+    }
+    const url = entry.pending;
+    entry.pending = void 0;
+    void entry.element.loadURL(url).catch(() => {
+    });
+  };
   const observe = (entry, extra) => {
     const { element } = entry;
     if (!entry.ready) return;
@@ -38736,12 +38748,7 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
     element.addEventListener("dom-ready", () => {
       entry.ready = true;
       observe(entry);
-      if (entry.pending) {
-        const url = entry.pending;
-        entry.pending = void 0;
-        void element.loadURL(url).catch(() => {
-        });
-      }
+      consumePending(entry);
     }, { signal });
     for (const name of ["did-navigate", "did-navigate-in-page", "did-start-loading", "did-stop-loading", "page-title-updated"]) {
       element.addEventListener(name, () => observe(entry), { signal });
@@ -38799,6 +38806,7 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
           entry.ready = cleanState.loading !== true;
           element.update(cleanState, { silent: true });
           if (entry.ready) {
+            consumePending(entry);
             observe(entry, cleanState);
             void preview(tabId);
           } else {
@@ -38928,9 +38936,9 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
     if (entry === void 0) return false;
     publish2(tabId, { url, loading: true, error: null });
     persist(owner.get(tabId));
-    if (!entry.ready) entry.pending = url;
-    else void entry.element.loadURL(url).catch(() => {
+    if (entry.appView || entry.ready) void entry.element.loadURL(url).catch(() => {
     });
+    else entry.pending = url;
     return true;
   }
   async function forget(botId) {
@@ -39148,13 +39156,17 @@ function serveBrowserReads({ browsers, post, clientId = globalThis.crypto.random
       stopBackoff = void 0;
     }
   };
-  const offPages = browsers.pages.subscribe(() => {
+  const reReport = () => {
     if (JSON.stringify(browsers.openPages()) !== reported) poll?.abort();
+  };
+  const offPages = browsers.pages.subscribe(reReport);
+  const offTabs = browsers.tabs?.subscribe?.(reReport) ?? (() => {
   });
   void loop2();
   return () => {
     stopped = true;
     offPages();
+    offTabs();
     poll?.abort();
     stopBackoff?.();
   };
@@ -40351,7 +40363,7 @@ function createBrowserController({
         const target = ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id);
         if (!target) return false;
         inst.ensureTabs(target.ownerId);
-        const tabId = inst.openTab(target.ownerId, url);
+        const tabId = inst.openTab(target.ownerId);
         if (!tabId) return false;
         ui.set((state) => ({
           ...state,
@@ -40362,7 +40374,7 @@ function createBrowserController({
           tab: null,
           panelYield: yieldBrowser(state)
         }));
-        return true;
+        return Promise.resolve(inst.navigate(tabId, url)).catch(() => false);
       },
       browserCommand: (tabId, name) => ensureBrowsers()?.command(tabId, name),
       browserFocus: (tabId) => ensureBrowsers()?.focus(tabId),
