@@ -3041,11 +3041,16 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
     dirAtLeaf = false,
     missingAtSeg = null,
     leafFileType = 1,
+    driveTypes = {},
+    deferRead = false,
     finalPath = '\\\\?\\C:\\outside\\sub\\note.txt',
   } = {}) => {
     let nextH = 100
     const openHandles = new Set()
     const seenSegs = []
+    const createFileRoots = []
+    const pendingReads = []
+    let usedAsyncRead = false
     const buildReparseBuf = (tag, target, flags = 0) => {
       const targetBuf = Buffer.from(target, 'utf16le')
       const header = tag === 0xA000000C ? 20 : 16
@@ -3069,7 +3074,10 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
         func: (...args) => {
           const sig = args.filter(a => typeof a === 'string').join(' ')
           if (dll === 'kernel32.dll' && sig.includes('CreateFileW')) {
-            return () => { const h = ++nextH; openHandles.add(h); return h }
+            return (rootName) => { createFileRoots.push(rootName); const h = ++nextH; openHandles.add(h); return h }
+          }
+          if (dll === 'kernel32.dll' && sig.includes('GetDriveTypeW')) {
+            return (rootName) => (driveTypes[rootName] ?? driveTypes[String(rootName).toUpperCase()] ?? 3)
           }
           if (dll === 'kernel32.dll' && sig.includes('CloseHandle')) {
             return (h) => { openHandles.delete(h); fileCursor.delete(h); return 1 }
@@ -3099,7 +3107,7 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
             }
           }
           if (dll === 'kernel32.dll' && sig.includes('ReadFile')) {
-            return (h, outBuf, toRead, bytesRet) => {
+            const syncRead = (h, outBuf, toRead, bytesRet) => {
               const cur = fileCursor.get(h) ?? 0
               const slice = filePayload.subarray(cur, cur + toRead)
               slice.copy(outBuf, 0)
@@ -3107,6 +3115,13 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
               bytesRet[0] = slice.length
               return 1
             }
+            syncRead.async = (h, outBuf, toRead, bytesRet, _ov, cb) => {
+              usedAsyncRead = true
+              const run = () => cb(null, syncRead(h, outBuf, toRead, bytesRet))
+              if (deferRead) pendingReads.push(run)
+              else queueMicrotask(run)
+            }
+            return syncRead
           }
           if (dll === 'kernel32.dll' && sig.includes('DeviceIoControl')) {
             return (h, code, _in, _inLen, outBuf, _outLen, bytesRet) => {
@@ -3145,7 +3160,16 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
         },
       }),
     }
-    return { koffi, openHandles, seenSegs, buildReparseBuf, filePayload }
+    return {
+      koffi,
+      openHandles,
+      seenSegs,
+      createFileRoots,
+      pendingReads,
+      didUseAsyncRead: () => usedAsyncRead,
+      buildReparseBuf,
+      filePayload,
+    }
   }
   const okWin = makeFakeWinOpenerKoffi()
   // Unit-test REPARSE_DATA_BUFFER parser (symlink, junction, UNC stripping, unknown tag rejection).
@@ -3170,10 +3194,51 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
   const r2 = await okOpened.handle.read(readBuf, 5, 6, 6)
   assert.equal(r2.bytesRead, 6)
   assert.equal(readBuf.subarray(0, 11).toString('utf8'), 'hellowin32-')
+  assert.equal(okWin.didUseAsyncRead(), true, 'ReadFile must run through koffi .async worker-thread binding')
   await okOpened.handle.close()
   await okOpened.handle.close()
   assert.equal(okWin.openHandles.size, 0, 'closing kernel32 handle wrapper releases the underlying Win32 handle')
   await assert.rejects(() => okOpened.handle.stat(), { code: 'EBADF' })
+
+  // Deferred close waits for any in-flight worker-thread ReadFile before calling CloseHandle.
+  const deferWin = makeFakeWinOpenerKoffi({ deferRead: true })
+  const deferOpened = createWinNoReparseOpener(deferWin.koffi)('C:\\outside\\sub\\note.txt', [])
+  const deferBuf = Buffer.alloc(5)
+  const inFlightRead = deferOpened.handle.read(deferBuf, 0, 5, 0)
+  await new Promise(r => setImmediate(r))
+  assert.equal(deferWin.pendingReads.length, 1, 'async ReadFile must be in flight')
+  const closePromise = deferOpened.handle.close()
+  await new Promise(r => setImmediate(r))
+  assert.equal(deferWin.openHandles.size, 1, 'CloseHandle must wait until in-flight ReadFile finishes')
+  await assert.rejects(() => deferOpened.handle.read(Buffer.alloc(1), 0, 1, 0), { code: 'EBADF' })
+  deferWin.pendingReads.shift()()
+  const deferRes = await inFlightRead
+  await closePromise
+  assert.equal(deferRes.bytesRead, 5)
+  assert.equal(deferBuf.toString('utf8'), 'hello')
+  assert.equal(deferWin.openHandles.size, 0, 'CloseHandle runs once the in-flight ReadFile completes')
+
+  // Mapped network drives (DRIVE_REMOTE = 4) outside allowedRoots must be rejected BEFORE CreateFileW runs
+  // (both direct requests and local junctions targeting mapped network drives), while authorized subtrees succeed.
+  const remoteDriveWin = makeFakeWinOpenerKoffi({ driveTypes: { 'Z:\\': 4 }, finalPath: '\\\\?\\Z:\\team\\doc.md' })
+  const remoteOpener = createWinNoReparseOpener(remoteDriveWin.koffi)
+  assert.throws(() => remoteOpener('Z:\\secret\\loot.txt', ['C:\\work']), { code: 'bot/refused' })
+  assert.throws(() => remoteOpener('Z:\\other\\loot.txt', ['Z:\\team']), { code: 'bot/refused' })
+  assert.equal(remoteDriveWin.createFileRoots.includes('Z:\\'), false, 'CreateFileW must never touch unauthorized DRIVE_REMOTE root')
+  const remoteAllowed = remoteOpener('Z:\\team\\doc.md', ['Z:\\team'])
+  assert.equal(remoteAllowed.fdPath, 'Z:\\team\\doc.md')
+  await remoteAllowed.handle.close()
+  assert.equal(remoteDriveWin.openHandles.size, 0)
+  const juncToRemoteWin = makeFakeWinOpenerKoffi({
+    driveTypes: { 'Z:\\': 4 },
+    reparseTargetBySeg: { evilMap: { tag: 0xA0000003, target: '\\??\\Z:\\secret\\loot.txt' } },
+  })
+  assert.throws(
+    () => createWinNoReparseOpener(juncToRemoteWin.koffi)('C:\\work\\evilMap\\a.txt', ['C:\\work'], { allowDir: true, followReparse: true }),
+    { code: 'bot/refused' },
+  )
+  assert.equal(juncToRemoteWin.createFileRoots.includes('Z:\\'), false, 'junction targeting unauthorized DRIVE_REMOTE must be refused before CreateFileW')
+  assert.equal(juncToRemoteWin.openHandles.size, 0)
   const dirWin = makeFakeWinOpenerKoffi({ dirAtLeaf: true, finalPath: '\\\\?\\C:\\outside\\sub' })
   const dirOpened = createWinNoReparseOpener(dirWin.koffi)('C:\\outside\\sub', [], { allowDir: true })
   assert.equal(dirOpened.fdPath, 'C:\\outside\\sub')

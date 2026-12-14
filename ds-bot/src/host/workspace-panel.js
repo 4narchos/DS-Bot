@@ -163,6 +163,9 @@ const WIN32_STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
 const WIN32_STATUS_OBJECT_PATH_NOT_FOUND = 0xC000003A
 const WIN32_STATUS_FILE_IS_A_DIRECTORY = 0xC00000BA
 const WIN32_STATUS_NOT_A_DIRECTORY = 0xC0000103
+const WIN32_DRIVE_UNKNOWN = 0
+const WIN32_DRIVE_NO_ROOT_DIR = 1
+const WIN32_DRIVE_REMOTE = 4
 const WIN32_FILE_BEGIN = 0
 const WIN32_FILETIME_EPOCH_DIFF_100NS = 116444736000000000n
 const WIN32_FSCTL_GET_REPARSE_POINT = 0x000900A8
@@ -205,24 +208,44 @@ export function parseWindowsReparseBuffer(buf, bytesReturned = buf?.length ?? 0)
   return { target, isRelative }
 }
 
+// Executes a koffi binding on koffi's libuv worker thread via `.async(...)` when available
+// so blocking Win32 file I/O (e.g. authorized SMB reads) never stalls the Node.js event loop.
+const callWinAsync = (fn, ...args) => (
+  typeof fn.async === 'function'
+    ? new Promise((resolveCall, rejectCall) => {
+        fn.async(...args, (err, value) => (err ? rejectCall(err) : resolveCall(value)))
+      })
+    : Promise.resolve().then(() => fn(...args))
+)
+
 // Wraps a live Win32 kernel HANDLE directly via kernel32.dll (`GetFileInformationByHandle`,
-// `SetFilePointerEx`, `ReadFile`, `CloseHandle`) — avoiding CRT `_open_osfhandle` completely,
-// because Node.js on Windows links a static CRT that cannot see fds created by `ucrtbase.dll`.
+// `SetFilePointerEx`, `ReadFile`, `CloseHandle`) on worker threads — avoiding CRT
+// `_open_osfhandle` (incompatible with Windows Node's static CRT) while serializing handle
+// access and deferring `CloseHandle` until any in-flight read/stat finishes.
 function wrapWin32KernelHandle(hFile, winOps) {
+  let closing = false
   let closed = false
-  const ensureOpen = () => {
-    if (closed) {
-      const err = new Error('EBADF: bad file descriptor')
-      err.code = 'EBADF'
-      throw err
-    }
+  let tail = Promise.resolve()
+  const makeClosedErr = () => {
+    const err = new Error('EBADF: bad file descriptor')
+    err.code = 'EBADF'
+    return err
+  }
+  const runExclusive = (fn) => {
+    if (closing || closed) return Promise.reject(makeClosedErr())
+    const job = tail.then(() => {
+      if (closing || closed) throw makeClosedErr()
+      return fn()
+    })
+    tail = job.then(() => {}, () => {})
+    return job
   }
   return {
     fd: -1,
-    stat: async (opts = {}) => {
-      ensureOpen()
+    stat: (opts = {}) => runExclusive(async () => {
       const infoBuf = new Uint32Array(13)
-      if (!winOps.getFileInfoByHandle(hFile, infoBuf)) {
+      const ok = await callWinAsync(winOps.getFileInfoByHandle, hFile, infoBuf)
+      if (!ok) {
         const err = new Error('EIO: GetFileInformationByHandle failed')
         err.code = 'EIO'
         throw err
@@ -245,12 +268,12 @@ function wrapWin32KernelHandle(hFile, winOps) {
         size: useBigInt ? sizeBig : Number(sizeBig),
         mtimeMs: useBigInt ? mtimeMsBig : Number(mtimeMsBig),
       }
-    },
-    read: async (buffer, offset = 0, length = buffer.length - offset, position = null) => {
-      ensureOpen()
+    }),
+    read: (buffer, offset = 0, length = buffer.length - offset, position = null) => runExclusive(async () => {
       if (length <= 0) return { bytesRead: 0, buffer }
       if (position !== null && position !== undefined) {
-        if (!winOps.setFilePointerEx(hFile, position, null, WIN32_FILE_BEGIN)) {
+        const okSeek = await callWinAsync(winOps.setFilePointerEx, hFile, position, null, WIN32_FILE_BEGIN)
+        if (!okSeek) {
           const err = new Error('EIO: SetFilePointerEx failed')
           err.code = 'EIO'
           throw err
@@ -259,7 +282,8 @@ function wrapWin32KernelHandle(hFile, winOps) {
       const bytesReadBuf = new Uint32Array(1)
       const direct = offset === 0 && length === buffer.length
       const target = direct ? buffer : Buffer.allocUnsafe(length)
-      if (!winOps.readFile(hFile, target, length, bytesReadBuf, null)) {
+      const okRead = await callWinAsync(winOps.readFile, hFile, target, length, bytesReadBuf, null)
+      if (!okRead) {
         const err = new Error('EIO: ReadFile failed')
         err.code = 'EIO'
         throw err
@@ -267,11 +291,16 @@ function wrapWin32KernelHandle(hFile, winOps) {
       const bytesRead = bytesReadBuf[0] >>> 0
       if (!direct && bytesRead > 0) target.copy(buffer, offset, 0, bytesRead)
       return { bytesRead, buffer }
-    },
-    close: async () => {
-      if (closed) return
-      closed = true
-      winOps.closeHandle(hFile)
+    }),
+    close: () => {
+      closing = true
+      const finish = tail.then(async () => {
+        if (closed) return
+        closed = true
+        await callWinAsync(winOps.closeHandle, hFile)
+      })
+      tail = finish.then(() => {}, () => {})
+      return finish
     },
   }
 }
@@ -338,6 +367,7 @@ export function createWinNoReparseOpener(koffi, handleWrap = wrapWin32KernelHand
   const kernel32 = koffi.load('kernel32.dll')
   const ntdll = koffi.load('ntdll.dll')
   const createFileW = kernel32.func('intptr_t __stdcall CreateFileW(str16 lpFileName, uint32 dwDesiredAccess, uint32 dwShareMode, void * lpSecurityAttributes, uint32 dwCreationDisposition, uint32 dwFlagsAndAttributes, intptr_t hTemplateFile)')
+  const getDriveTypeW = kernel32.func('uint32 __stdcall GetDriveTypeW(str16 lpRootPathName)')
   const closeHandle = kernel32.func('int32 __stdcall CloseHandle(intptr_t hObject)')
   const getFileType = kernel32.func('uint32 __stdcall GetFileType(intptr_t hFile)')
   const getFileInfoByHandle = kernel32.func('int32 __stdcall GetFileInformationByHandle(intptr_t hFile, _Out_ uint32 * lpFileInformation)')
@@ -408,6 +438,17 @@ export function createWinNoReparseOpener(koffi, handleWrap = wrapWin32KernelHand
       const resolvedLocal = win32Path.resolve(norm)
       const driveMatch = /^([A-Za-z]:\\)(.*)$/.exec(resolvedLocal)
       if (!driveMatch) throw refused('Path is outside the active workspace')
+      const driveType = getDriveTypeW(driveMatch[1]) >>> 0
+      if (driveType === WIN32_DRIVE_NO_ROOT_DIR) {
+        throw notFound('File or folder not found')
+      }
+      if (driveType === WIN32_DRIVE_UNKNOWN) {
+        throw refused('Path is outside the active workspace')
+      }
+      if (driveType === WIN32_DRIVE_REMOTE) {
+        const allowed = allowedRoots.some(root => withinWin32(resolvedLocal, win32Path.resolve(root)))
+        if (!allowed) throw refused('Path is outside the active workspace')
+      }
       rootSpec = driveMatch[1]
       parts = driveMatch[2].split('\\').filter(Boolean)
     }
