@@ -526,6 +526,23 @@ CREATE INDEX IF NOT EXISTS idx_ready_dispatch ON ready (priority_rank ASC, enque
 CREATE INDEX IF NOT EXISTS idx_ready_bot_dispatch ON ready (bot_id, priority_rank ASC, enqueued_at ASC, work_id ASC);
 `
 
+const EXTERNAL_GROUP_INVITES_SQL = `
+CREATE TABLE IF NOT EXISTS external_group_invites (
+  room_id TEXT NOT NULL,
+  post_seq INTEGER NOT NULL,
+  poster_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed', 'stopped')),
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  result_seq INTEGER,
+  PRIMARY KEY (room_id, post_seq, bot_id)
+);
+CREATE INDEX IF NOT EXISTS idx_external_group_invites_room_status
+  ON external_group_invites (room_id, status, finished_at DESC, started_at);
+`
+const HAS_EXTERNAL_GROUP_INVITES_SQL = "SELECT 1 FROM sqlite_schema WHERE name = 'external_group_invites' AND type = 'table'"
+
 export function openCoordinationDb({
   path: explicitPath,
   home,
@@ -904,6 +921,9 @@ export function openCoordinationDb({
                 )
             `)
           })
+        }
+        if (!conn.prepare(HAS_EXTERNAL_GROUP_INVITES_SQL).get()) {
+          schemaTransaction(() => conn.exec(EXTERNAL_GROUP_INVITES_SQL))
         }
         if (!inMemory && targetJournalMode === 'DELETE') {
           // On Windows, DELETE rollback journal avoids lingering NTFS WAL/SHM locks
@@ -5067,6 +5087,47 @@ export function openCoordinationDb({
     ensureOpen()
     return stmt.listInterruptedWorks.all().map(mapWork)
   }
+  function addExternalGroupInvite(roomId, postSeq, posterId, botId) {
+    ensureWritable()
+    prepareCached(`
+      INSERT OR IGNORE INTO external_group_invites
+        (room_id, post_seq, poster_id, bot_id, status, started_at)
+      VALUES (?, ?, ?, ?, 'running', ?)
+    `).run(roomId, postSeq, posterId, botId, now())
+  }
+
+  function settleExternalGroupInvite(roomId, postSeq, botId, status, resultSeq) {
+    ensureWritable()
+    prepareCached(`
+      UPDATE external_group_invites
+      SET status = ?, finished_at = ?, result_seq = ?
+      WHERE room_id = ? AND post_seq = ? AND bot_id = ? AND status = 'running'
+    `).run(status, now(), resultSeq ?? null, roomId, postSeq, botId)
+  }
+
+  function listExternalGroupInvites(roomId, { active, limit }) {
+    ensureOpen()
+    if (readonly && !prepareCached(HAS_EXTERNAL_GROUP_INVITES_SQL).get()) return []
+    const rows = prepareCached(`
+      SELECT post_seq AS postSeq, poster_id AS posterId, bot_id AS botId,
+        status, started_at AS startedAt, finished_at AS finishedAt, result_seq AS resultSeq
+      FROM external_group_invites
+      WHERE room_id = ? AND status ${active ? '=' : '<>'} 'running'
+      ORDER BY ${active ? 'started_at ASC' : 'finished_at DESC'}, post_seq, bot_id
+      LIMIT ?
+    `).all(roomId, limit)
+    return rows.map(row => ({
+      ...row,
+      workId: `room-invite:${roomId}:${row.postSeq}:${row.botId}`,
+      resultRef: row.resultSeq === null ? undefined : `G${row.resultSeq}`,
+    }))
+  }
+
+  function deleteExternalGroupInvites(roomId) {
+    ensureWritable()
+    prepareCached('DELETE FROM external_group_invites WHERE room_id = ?').run(roomId)
+  }
+
   function listWorks({ botId, kind, status, statuses, roomId, rootWorkId, activeOnly = false, limit = 200 } = {}) {
     ensureOpen()
     const where = []
@@ -5283,6 +5344,10 @@ export function openCoordinationDb({
     getWorkByLogicalAddress,
     listInterruptedWorks,
     listWorks,
+    addExternalGroupInvite,
+    settleExternalGroupInvite,
+    listExternalGroupInvites,
+    deleteExternalGroupInvites,
     getCall,
     listCalls,
     listInbox,
