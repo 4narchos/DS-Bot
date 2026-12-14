@@ -6821,11 +6821,11 @@ export function install(rt) {
         },
       })
       } catch (error) {
-        if (error?.delivered === true && !lostSession(error)) {
-          // Post-enqueue flush timed out or errored after the message was already
-          // enqueued into the member's session: keep the waiter alive so the Bot's
-          // live turn finishes cleanly, while deferring ledger `dispatched` marks
-          // until persisted-receipt verification succeeds.
+        if (error?.delivered === true && error?.code === 'coordination/dispatch-timeout' && !lostSession(error)) {
+          // Post-enqueue flush timed out while the write is still in flight: keep the
+          // waiter alive so the Bot's live turn finishes cleanly, while deferring ledger
+          // `dispatched` marks until persisted-receipt verification succeeds. Genuine
+          // flush write failures still throw so the round marks the slot failed (#510).
           flushConfirmed = false
           rt.warn('ds-bot: group delivery to %s enqueued but post-enqueue flush did not complete: %s', member.name, error)
         } else {
