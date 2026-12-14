@@ -4334,7 +4334,7 @@ export function install(rt) {
       let stalledBarrierIdx = -1
       if (!retryStalled) {
         for (let i = group.length - 1; i >= 0; i -= 1) {
-          if (group[i].stalled === true) {
+          if (isEntryStalled(group[i])) {
             stalledBarrierIdx = i
             blockedIdx = i
             break
@@ -4525,6 +4525,15 @@ export function install(rt) {
         // source transcripts and reply routing); trailing non-resuming hops consolidate.
         if (pendingHandoffs.length > 0) {
           for (const { entries, newest, resumedEntry, mergedMeta } of planPendingHandoffs(pendingHandoffs)) {
+            if (!retryStalled && isSamePartStalledSwitch(target)) {
+              ready = []
+              break
+            }
+            if (switches.has(target) || entries.some(entry => threadTargetOf(entry.sessionId, entry.owner) !== target)) {
+              retryNeeded = true
+              ready = []
+              break
+            }
             const delivered = await ensureHandoffDelivered(newest.sessionId, newest.owner, target, {
               metaOverride: mergedMeta,
               fallbackSessionId: resumedEntry?.sessionId,

@@ -1786,12 +1786,15 @@ export function install(rt) {
       : undefined
     const existingForWork = activeWorkClaims.get(workId)
     if (existingForWork !== undefined) {
-      const existing = existingForWork === sessionId ? activeClaims.get(sessionId) : undefined
-      return existing !== undefined
-        && existing.deliveryKey === deliveryKey
-        && existing.continuationToken === continuationToken
-        ? existing
-        : undefined
+      const existing = pruneStaleActiveClaim(existingForWork)
+      if (existing !== undefined && existing.workId === workId) {
+        return existingForWork === sessionId
+          && existing.deliveryKey === deliveryKey
+          && existing.continuationToken === continuationToken
+          ? { ...existing, alreadyClaimed: true, reusedInMemory: true, claimRecord: existing }
+          : undefined
+      }
+      if (activeWorkClaims.get(workId) === existingForWork) activeWorkClaims.delete(workId)
     }
     if (pruneStaleActiveClaim(sessionId) !== undefined) return undefined
     let claim
@@ -1825,7 +1828,12 @@ export function install(rt) {
     }
     activeClaims.set(sessionId, claimRecord)
     activeWorkClaims.set(workId, sessionId)
-    return claimRecord
+    return {
+      ...claimRecord,
+      alreadyClaimed: claim.alreadyClaimed === true,
+      reusedInMemory: false,
+      claimRecord,
+    }
   }
 
   const clearPendingContinuationRetryTimer = () => {
@@ -1973,25 +1981,83 @@ export function install(rt) {
     pendingContinuationFlushes.set(flushKey, run)
   }
   const continuationTerminal = work => work === undefined || work.status === 'done' || work.status === 'failed' || work.status === 'stopped'
-  const releaseUncommittedClaim = (coordDb, active) => {
+  const releaseUncommittedClaim = (coordDb, active, { sessionId, dispatchLease } = {}) => {
     if (!active) return
-    try {
-      const work = coordDb.getWork(active.workId)
-      if (work?.status === 'running' && work.claimToken === active.claimToken) {
-        coordDb.yieldWork({
-          workId: active.workId,
-          claimToken: active.claimToken,
-          expectedRevision: active.claimedRevision,
-          expectedInboxSeq: active.claimedInboxSeq,
-        })
+    const record = active.claimRecord ?? active
+    const leaseHeld = hasDispatchLease(coordDb, dispatchLease)
+    const dropMatchingInMemoryClaim = () => {
+      if (typeof sessionId === 'string' && sessionId !== '') {
+        if (releaseClaimRecord(sessionId, record)) return
       }
-    } catch {}
-    for (const [sid, claim] of activeClaims.entries()) {
-      if (claim === active || (claim.workId === active.workId && claim.claimToken === active.claimToken)) {
-        activeClaims.delete(sid)
-        if (activeWorkClaims.get(active.workId) === sid) activeWorkClaims.delete(active.workId)
+      for (const [sid, claim] of activeClaims.entries()) {
+        if (claim === record || (claim.workId === active.workId && claim.claimToken === active.claimToken)) {
+          releaseClaimRecord(sid, claim)
+        }
       }
     }
+
+    if (active.alreadyClaimed === true) {
+      if (!leaseHeld) {
+        if (typeof sessionId === 'string' && sessionId !== '') {
+          releaseClaimRecord(sessionId, record)
+        } else {
+          dropMatchingInMemoryClaim()
+        }
+      } else if (active.reusedInMemory !== true) {
+        const sid = typeof sessionId === 'string' && sessionId !== '' ? sessionId : activeWorkClaims.get(active.workId)
+        if (typeof sid === 'string' && sid !== '' && !hasOpenTurnDeliveryEvidence(sid, active.deliveryKey)) {
+          releaseClaimRecord(sid, record)
+        }
+      }
+      return
+    }
+
+    if (leaseHeld) {
+      try {
+        const work = coordDb.getWork(active.workId)
+        if (work?.status === 'running' && work.claimToken === active.claimToken && work.activeDeliveryKey === active.deliveryKey) {
+          coordDb.yieldWork({
+            workId: active.workId,
+            claimToken: active.claimToken,
+            expectedRevision: active.claimedRevision,
+            expectedInboxSeq: active.claimedInboxSeq,
+          })
+        }
+        const after = coordDb.getWork(active.workId)
+        if (after && after.claimToken !== active.claimToken && typeof coordDb.updateWorkMeta === 'function') {
+          const binding = after.meta?.activeDirectContinuation
+          const matchesBinding = binding && typeof binding === 'object'
+            && binding.claimToken === active.claimToken
+            && binding.idempotencyKey === active.deliveryKey
+            && binding.continuationToken === active.continuationToken
+          if (matchesBinding) {
+            coordDb.updateWorkMeta(active.workId, (meta) => {
+              const nextMeta = { ...meta }
+              const curBinding = nextMeta.activeDirectContinuation
+              if (curBinding && typeof curBinding === 'object'
+                && curBinding.claimToken === active.claimToken
+                && curBinding.idempotencyKey === active.deliveryKey
+                && curBinding.continuationToken === active.continuationToken) {
+                delete nextMeta.activeDirectContinuation
+                const curDelivery = nextMeta.activeDelivery
+                if (after.activeDeliveryKey !== active.deliveryKey
+                  && curDelivery && typeof curDelivery === 'object'
+                  && curDelivery.idempotencyKey === active.deliveryKey
+                  && curDelivery.consumesInbox === false) {
+                  delete nextMeta.activeDelivery
+                }
+              }
+              return nextMeta
+            })
+          }
+        }
+      } catch (error) {
+        if (!disposed && !isWriteLeaseLossError(error)) {
+          rt.warn?.('ds-bot: releasing uncommitted direct continuation claim for work %s failed: %s', active.workId, error?.message ?? error)
+        }
+      }
+    }
+    dropMatchingInMemoryClaim()
   }
 
   const continuationPumps = new Map()
@@ -2194,6 +2260,7 @@ export function install(rt) {
       }
       const claim = adoptDirectContinuation(targetSessionId, source)
       if (claim === undefined) return { sent: false, held: true, status: coordDb.getWork(workId)?.status }
+      const claimRecord = claim.claimRecord ?? claim
       let enqueued = false
       beginWorkDispatch(workId)
       try {
@@ -2204,7 +2271,7 @@ export function install(rt) {
           capabilityCheckTimeoutMs(),
         )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
-          releaseUncommittedClaim(coordDb, claim)
+          releaseUncommittedClaim(coordDb, claim, { sessionId: targetSessionId, dispatchLease })
           return { sent: false, held: false, stopped: true }
         }
         const agent = await boundedDispatchStage(
@@ -2214,19 +2281,24 @@ export function install(rt) {
           activationTimeoutMs(),
         )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
-          releaseUncommittedClaim(coordDb, claim)
+          releaseUncommittedClaim(coordDb, claim, { sessionId: targetSessionId, dispatchLease })
           return { sent: false, held: false, stopped: true }
         }
         const latest = coordDb.getWork(workId)
         if (!latest || latest.status !== 'running' || latest.claimToken !== claim.claimToken || latest.activeDeliveryKey !== claim.deliveryKey) {
-          if (activeClaims.get(targetSessionId)?.claimToken === claim.claimToken) {
-            activeClaims.delete(targetSessionId)
-            if (activeWorkClaims.get(workId) === targetSessionId) activeWorkClaims.delete(workId)
+          if (claim.alreadyClaimed !== true) {
+            releaseUncommittedClaim(coordDb, claim, { sessionId: targetSessionId, dispatchLease })
+          } else if (claim.reusedInMemory !== true) {
+            if (!hasOpenTurnDeliveryEvidence(targetSessionId, claim.deliveryKey)) {
+              releaseClaimRecord(targetSessionId, claimRecord)
+            }
+          } else {
+            pruneStaleActiveClaim(targetSessionId)
           }
           return { sent: false, held: true, status: latest?.status }
         }
         if (!hasDispatchLease(coordDb, dispatchLease)) {
-          releaseUncommittedClaim(coordDb, claim)
+          releaseUncommittedClaim(coordDb, claim, { sessionId: targetSessionId, dispatchLease })
           return { sent: false, held: false, stopped: true }
         }
         const latestItem = pendingContinuationsOf(latest).find(candidate =>
@@ -2235,7 +2307,16 @@ export function install(rt) {
         const latestLiveSessionId = resolveLiveContinuationSession(latest, latestItem ?? item)
         const targetBlocked = isSessionDispatchBlockedBySwitch(targetSessionId)
         if (latest.sessionId !== targetSessionId || latestLiveSessionId !== targetSessionId || targetBlocked) {
-          releaseUncommittedClaim(coordDb, claim)
+          releaseUncommittedClaim(coordDb, claim, { sessionId: targetSessionId, dispatchLease })
+          if (claim.alreadyClaimed === true) {
+            return {
+              sent: false,
+              held: true,
+              status: targetBlocked
+                ? (isSessionSamePartStalled(targetSessionId) ? 'part_switch_stalled' : 'part_switching')
+                : 'already_admitted',
+            }
+          }
           const afterRelease = coordDb.getWork(workId)
           const stillNeedsPump = afterRelease !== undefined
             && !continuationTerminal(afterRelease)
@@ -2276,17 +2357,17 @@ export function install(rt) {
           flushTimeoutMs(),
         )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
-          releaseClaimRecord(targetSessionId, claim)
+          releaseClaimRecord(targetSessionId, claimRecord)
           return { sent: false, held: false, stopped: true }
         }
       } catch (error) {
         if (!enqueued) {
-          releaseUncommittedClaim(coordDb, claim)
-          if (isStopped(coordDb) || isWriteLeaseLossError(error)) return { sent: false, held: false, stopped: true }
+          releaseUncommittedClaim(coordDb, claim, { sessionId: targetSessionId, dispatchLease })
+          if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) return { sent: false, held: false, stopped: true }
           if (isActivationClassDispatchError(error)) schedulePendingContinuationRetry()
         } else {
           if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
-            releaseClaimRecord(targetSessionId, claim)
+            releaseClaimRecord(targetSessionId, claimRecord)
             return { sent: false, held: false, stopped: true }
           }
           try {
@@ -2300,7 +2381,7 @@ export function install(rt) {
         endWorkDispatch(workId)
       }
       if (!hasDispatchLease(coordDb, dispatchLease)) {
-        releaseClaimRecord(targetSessionId, claim)
+        releaseClaimRecord(targetSessionId, claimRecord)
         return { sent: false, held: false, stopped: true }
       }
       try {
@@ -2527,7 +2608,7 @@ export function install(rt) {
     }
 
     for (const key of acceptedKeys) preStepAcceptedContinuations.add(key)
-    for (const active of new Set(invalidReleases)) releaseUncommittedClaim(coordDb, active)
+    for (const active of new Set(invalidReleases)) releaseUncommittedClaim(coordDb, active, { sessionId })
 
     const remainingValidCounts = new Map(validCounts)
     const messages = decision.messages.filter((message) => {
