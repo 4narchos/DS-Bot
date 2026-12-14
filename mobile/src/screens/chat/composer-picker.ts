@@ -252,39 +252,58 @@ export function buildSlashItems({
   }
 
   // Include approved skills available to the active Bot or group members.
-  const enabledSkillNames = new Set<string>()
-  let filterByBotSkills = false
-  if (chatKind === 'bot' && bot !== undefined && Array.isArray(bot.capabilities)) {
-    filterByBotSkills = true
-    for (const cap of bot.capabilities) enabledSkillNames.add(cap)
-  } else if (chatKind === 'room' && room !== undefined && Array.isArray(bots)) {
-    const byId = new Map(bots.map(entry => [entry.id, entry]))
-    for (const memberId of room.members ?? []) {
-      const member = byId.get(memberId)
-      if (member !== undefined && Array.isArray(member.capabilities)) {
-        filterByBotSkills = true
-        for (const cap of member.capabilities) enabledSkillNames.add(cap)
+  // Plain DSH Agent chats do not load Bot capabilities on the host, so skip skills there.
+  if (chatKind === 'bot' || chatKind === 'room') {
+    const capByName = new Map(capabilities.map(entry => [entry.name, entry]))
+    const expandNames = (roots: readonly string[], into: Set<string>) => {
+      const seen = new Set<string>()
+      const stack = [...roots]
+      while (stack.length > 0) {
+        const name = stack.pop()!
+        if (seen.has(name)) continue
+        seen.add(name)
+        into.add(name)
+        const entry = capByName.get(name)
+        if (entry?.kind === 'pack' && Array.isArray(entry.items)) {
+          for (const child of entry.items) stack.push(child)
+        }
       }
     }
-  }
 
-  const seenCommands = new Set(all.map(item => item.command.toLowerCase()))
-  for (const cap of capabilities) {
-    if (cap.kind !== 'skill' || !cap.name) continue
-    if (cap.approved === false || cap.status === 'needs-approval') continue
-    if (filterByBotSkills && !enabledSkillNames.has(cap.name)) continue
-    const command = `/${cap.name}`
-    if (seenCommands.has(command.toLowerCase())) continue
-    seenCommands.add(command.toLowerCase())
-    all.push({
-      key: `skill:${cap.name}`,
-      kind: 'command',
-      command,
-      label: cap.name,
-      description: cap.description ?? '',
-      insertText: `${command} `,
-      badge: labels.skillBadge,
-    })
+    const enabledSkillNames = new Set<string>()
+    let filterByBotSkills = false
+    if (chatKind === 'bot' && bot !== undefined && Array.isArray(bot.capabilities)) {
+      filterByBotSkills = true
+      expandNames(bot.capabilities, enabledSkillNames)
+    } else if (chatKind === 'room' && room !== undefined && Array.isArray(bots)) {
+      const byId = new Map(bots.map(entry => [entry.id, entry]))
+      for (const memberId of room.members ?? []) {
+        const member = byId.get(memberId)
+        if (member !== undefined && Array.isArray(member.capabilities)) {
+          filterByBotSkills = true
+          expandNames(member.capabilities, enabledSkillNames)
+        }
+      }
+    }
+
+    const seenCommands = new Set(all.map(item => item.command.toLowerCase()))
+    for (const cap of capabilities) {
+      if (cap.kind !== 'skill' || !cap.name) continue
+      if (cap.approved === false || cap.status === 'needs-approval') continue
+      if (filterByBotSkills && !enabledSkillNames.has(cap.name)) continue
+      const command = `/${cap.name}`
+      if (seenCommands.has(command.toLowerCase())) continue
+      seenCommands.add(command.toLowerCase())
+      all.push({
+        key: `skill:${cap.name}`,
+        kind: 'command',
+        command,
+        label: cap.name,
+        description: cap.description ?? '',
+        insertText: `${command} `,
+        badge: labels.skillBadge,
+      })
+    }
   }
 
   const needle = query.trim().toLowerCase()

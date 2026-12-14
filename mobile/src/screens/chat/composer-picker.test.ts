@@ -167,6 +167,36 @@ test('buildSlashItems lists mobile-safe commands and approved skills and filters
     labels: LABELS,
   })
   assert.deepEqual(filtered.map(i => i.command), ['/review'])
+
+  const packCaps: CapabilityItem[] = [
+    ...CAPS,
+    { name: 'eng-pack', kind: 'pack', items: ['review', 'design-audit'], approved: true },
+  ]
+  const packBot: Bot = { id: 'bot-p', name: 'PackBot', capabilities: ['eng-pack'] }
+  const packCommands = buildSlashItems({
+    chatKind: 'bot',
+    bot: packBot,
+    capabilities: packCaps,
+    canSide: false,
+    canSchedules: false,
+    canDetails: false,
+    canMemory: false,
+    query: '',
+    labels: LABELS,
+  })
+  assert.deepEqual(packCommands.map(i => i.command), ['/review', '/design-audit'])
+
+  const agentCommands = buildSlashItems({
+    chatKind: 'agent',
+    capabilities: CAPS,
+    canSide: false,
+    canSchedules: false,
+    canDetails: false,
+    canMemory: false,
+    query: '',
+    labels: LABELS,
+  })
+  assert.deepEqual(agentCommands, [])
 })
 
 test('parseLocalSlashSubmit intercepts local slash commands and validates /side', () => {
