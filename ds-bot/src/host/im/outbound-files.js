@@ -51,15 +51,27 @@ const cleanLocalPath = raw => cleanLocalTarget(raw, {
 
 const realOf = async (rt, path) => (rt.realBeyond?.(path) ?? rt.real(path))
 
+const validFolder = dir => (typeof dir === 'string' && dir.trim() !== '' && isAbsolute(dir) ? dir : undefined)
+
 // A Session's working folder without waking or resuming the Agent: live memory
 // first, then cold on-disk state, so archived segments keep resolving to the
 // folder they actually ran in. `resolveAgent` resumes dormant Agents and
 // refuses archived segments outright, so it is only the compatibility fallback
 // for minimal test stubs that omit `readSessionFolder`; when `readSessionFolder`
-// exists its answer (including `undefined`) is final and never falls back.
-const readFolderForSession = async (rt, sessionId) => (rt.readSessionFolder !== undefined
-  ? rt.readSessionFolder(sessionId).catch(() => undefined)
-  : rt.resolveAgent?.(sessionId).then(agent => rt.sessionFolder?.(agent?.session), () => undefined))
+// exists its answer (including `undefined`, invalid values, or errors) is final
+// and never falls back.
+const readFolderForSession = async (rt, sessionId) => {
+  if (typeof rt.readSessionFolder === 'function') {
+    try { return validFolder(await rt.readSessionFolder(sessionId)) } catch { return undefined }
+  }
+  if (typeof rt.resolveAgent !== 'function') return undefined
+  try {
+    const agent = await rt.resolveAgent(sessionId)
+    return validFolder(rt.sessionFolder?.(agent?.session))
+  } catch {
+    return undefined
+  }
+}
 
 const readBoundedFile = async (root, path, maxBytes) => {
   try {
@@ -198,7 +210,11 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
   // not of its author, so no Bot is `self` there. A symlink or a case-only
   // spelling can make the opened chain diverge from the real target, so both
   // spellings are checked.
-  const self = room !== undefined ? undefined : authorId ?? botId
+  const isGroup = room !== undefined
+    || groupOwner?.roomId !== undefined
+    || pastOwner?.roomId !== undefined
+    || rt.taskOwners?.get(sessionId)?.roomId !== undefined
+  const self = isGroup ? undefined : authorId ?? botId
   const privateOwnerOf = typeof rt.privateOwnerOf === 'function'
     ? async (target, base) => rt.privateOwnerOf(target, { self, base })
     : async () => undefined

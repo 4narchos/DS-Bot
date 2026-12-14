@@ -301,6 +301,34 @@ test('resolveOutboundFile never falls back to resolveAgent when readSessionFolde
   const got = await resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a' })
   assert.equal(got.bytes.toString(), 'workspace file')
   assert.equal(resolveAgentCalls, 0)
+
+  // Empty strings, whitespace, relative paths, non-strings, and sync/async errors from
+  // readSessionFolder must also fall back to the Bot/team workspace without waking agents
+  // or authorizing process.cwd().
+  for (const stub of [
+    async () => '',
+    async () => '   ',
+    async () => '.',
+    async () => 'relative/sub',
+    async () => 42,
+    () => { throw new Error('sync readSessionFolder failure') },
+    async () => { throw new Error('async readSessionFolder failure') },
+  ]) {
+    rt.readSessionFolder = stub
+    const res = await resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a' })
+    assert.equal(res.bytes.toString(), 'workspace file')
+    assert.equal(resolveAgentCalls, 0)
+  }
+
+  // A relative path from readSessionFolder must never turn process.cwd() into an allowed root.
+  const cwdFile = join(process.cwd(), 'package.json')
+  rt.readSessionFolder = async () => '.'
+  rt.partsOf = () => [{ sessionId: 'part-rel' }]
+  await assert.rejects(
+    () => resolveOutboundFile(rt, { sessionId: 's', path: cwdFile, trustedAuthorId: 'a' }),
+    /File outside workspace/,
+  )
+  assert.equal(resolveAgentCalls, 0)
 })
 
 test('resolveOutboundFile keeps working for legacy stubs without readSessionFolder', async (t) => {
@@ -351,6 +379,29 @@ test('resolveOutboundFile treats no Bot as self when checking private ownership 
   )
   assert.ok(seen.length > 0, 'privateOwnerOf must be consulted')
   assert.ok(seen.every(self => self === undefined), `group reads must not pass a self, got ${JSON.stringify(seen)}`)
+
+  // Archived/deleted group sessions (`pastOwners`) and group task sessions (`taskOwners`)
+  // also treat no Bot as self even when the room is no longer present in `rt.roomOf`.
+  for (const [label, extra] of [
+    ['pastOwner', { pastOwners: new Map([['old-grp-sess', { roomId: 'deleted-r', botId: 'a' }]]) }],
+    ['taskOwner', { taskOwners: new Map([['task-grp-sess', { roomId: 'r-task' }]]), chatOwners: new Map([['task-grp-sess', 'a']]) }],
+  ]) {
+    const staleRt = makeRt({ home, workspace, sessionDir: groupDir, workDirs: { a: privateDir } })
+    Object.assign(staleRt, extra)
+    const staleSeen = []
+    staleRt.privateOwnerOf = async (target, options = {}) => {
+      staleSeen.push(options.self)
+      if (options.self !== 'a' && within(target, realPrivate)) return { id: 'a' }
+      return undefined
+    }
+    const sid = label === 'pastOwner' ? 'old-grp-sess' : 'task-grp-sess'
+    await assert.rejects(
+      () => resolveOutboundFile(staleRt, { sessionId: sid, path: join(privateDir, 'report.pdf'), trustedAuthorId: 'a' }),
+      /File outside workspace/,
+    )
+    assert.ok(staleSeen.length > 0, `${label}: privateOwnerOf must be consulted`)
+    assert.ok(staleSeen.every(self => self === undefined), `${label}: must pass self=undefined, got ${JSON.stringify(staleSeen)}`)
+  }
 })
 
 test('resolveOutboundFile still lets a Bot serve its own private folder in a DM', async (t) => {
