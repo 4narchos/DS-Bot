@@ -2731,13 +2731,6 @@ function decodePowerShellBracedName(raw) {
   return /^(?:[A-Za-z_]\w*:)?[A-Za-z_]\w*$/.test(out) ? out : null
 }
 
-// Whether the unescaped `=` of an assignment operator comes right before `text[i]`, past blanks.
-function followsPowerShellAssignOp(text, i) {
-  let k = i - 1
-  while (k >= 0 && (text[k] === ' ' || text[k] === '\t')) k -= 1
-  return text[k] === '=' && text[k - 1] !== '`'
-}
-
 function parseShellFlow(text, { powerShell = false } = {}) {
   const events = []
   let current = []
@@ -2782,6 +2775,15 @@ function parseShellFlow(text, { powerShell = false } = {}) {
       current = []
     }
     nextRedir = false
+  }
+  // Whether the statement so far is a chain of assignment prefixes (`$u = `, `$u += $c =`).
+  const endsWithPowerShellAssignOp = (at) => {
+    const toks = hasToken
+      ? [...current, { value: buf, redir: tokenRedir, quoted: tokenQuoted, cleanLen: tokenCleanLen === -1 ? buf.length : tokenCleanLen, src: text, start: tokenStart, end: at }]
+      : current
+    let assign = powerShellAssignment(toks)
+    while (assign !== null && assign.restTokens.length > 0) assign = powerShellAssignment(assign.restTokens)
+    return assign !== null && !PS_UNARY_ASSIGN_OPS.has(assign.op)
   }
   const startToken = () => {
     if (!hasToken) {
@@ -3032,7 +3034,7 @@ function parseShellFlow(text, { powerShell = false } = {}) {
     }
     // A statement-leading `&`, or one right after an assignment's `=` (`$u = & $a`), is
     // PowerShell's call operator, part of the command.
-    if (powerShell && ch === '&' && ((!hasToken && current.length === 0) || followsPowerShellAssignOp(text, i))) {
+    if (powerShell && ch === '&' && ((!hasToken && current.length === 0) || endsWithPowerShellAssignOp(i))) {
       flushToken()
       startToken()
       tokenBare = true
@@ -3285,7 +3287,15 @@ function powerShellBlockRunsOnce(events, openIdx) {
     if (depth > 0) continue
     if (ev.kind !== 'cmd') return false
     const first = ev.tokens[0]
-    return isCleanToken(first) && !first.quoted && PS_RUN_ONCE_KEYWORDS.has(first.value.toLowerCase())
+    if (!isCleanToken(first) || first.quoted) return false
+    const keyword = first.value.toLowerCase()
+    if (!PS_RUN_ONCE_KEYWORDS.has(keyword) || (keyword !== 'catch' && ev.tokens.length !== 1)) return false
+    const prev = events[j - 1]
+    if (prev?.kind === 'cmd' && prev.nextSep === '|') return false
+    // `if (...)` / `elseif (...)` need a condition; `elseif` / `else` / `catch` / `finally`
+    // follow a closed block; the others open their block directly.
+    if (keyword !== 'if' && keyword !== 'try' && prev?.kind !== 'close') return false
+    return keyword === 'if' || keyword === 'elseif' ? j < openIdx - 1 : j === openIdx - 1
   }
   return false
 }
@@ -3335,6 +3345,7 @@ function stripPowerShellTypeCasts(tokens) {
   return out
 }
 
+const PS_UNARY_ASSIGN_OPS = new Set(['++', '--'])
 const PS_ASSIGN_OP_RE = /\+\+|--|\?\?=|[+\-*/%]?=/
 // Statement ends after which an assignment's value is complete: the RHS did not continue
 // into a `(...)`, `$(...)`, `{...}` or pipeline.
@@ -3422,7 +3433,7 @@ function powerShellAssignment(tokens) {
       ? rest
       : [{ ...tok, value: after, cleanLen: cleanLength(tok) - opEnd, start: rhsAt }, ...rest]
     const rhs = rest.some(t => t.redir) ? null : tok.src.slice(rhsAt, tokens[tokens.length - 1].end)
-    const inner = match[0] === '=' ? powerShellAssignment(restTokens) : null
+    const inner = PS_UNARY_ASSIGN_OPS.has(match[0]) ? null : powerShellAssignment(restTokens)
     return {
       targets: inner === null ? targets : [...targets, ...inner.targets],
       casts: inner === null ? casts : [...casts, ...inner.casts],
@@ -3439,12 +3450,12 @@ function powerShellAssignment(tokens) {
 
 // What follows an assignment's `=` when it is a command (`$u = python3 -c ...`), past a chain
 // of assignments and `&` / `.` call operators; the tokens unchanged otherwise.
-const isPowerShellCommandWord = tok => isCleanToken(tok) && !tok.quoted && /^[A-Za-z_.\\/&]/.test(tok.value)
+const isPowerShellCommandWord = tok => !tok.redir && !tok.quoted && /^[A-Za-z_.\\/~&]/.test(tok.value)
 function powerShellCommandTokens(tokens) {
   let out = tokens
   for (;;) {
     const assign = powerShellAssignment(out)
-    if (assign !== null && assign.op === '=' && assign.restTokens.length > 0
+    if (assign !== null && !PS_UNARY_ASSIGN_OPS.has(assign.op) && assign.restTokens.length > 0
       && (isPowerShellCommandWord(assign.restTokens[0]) || powerShellAssignment(assign.restTokens) !== null)) {
       out = assign.restTokens
     } else if (out.length > 1 && isCleanToken(out[0]) && (out[0].value === '&' || out[0].value === '.')) {
@@ -3486,7 +3497,7 @@ function powerShellNameTraits(src) {
   const paramLists = []
   for (let j = 0; j < events.length; j += 1) {
     const ev = events[j]
-    if (ev.kind === 'push') paramLists.push(opensPowerShellParamList(events[j - 1]))
+    if (ev.kind === 'push') paramLists.push(opensPowerShellParamList(events, j))
     else if (ev.kind === 'pop') paramLists.pop()
     if (ev.kind !== 'cmd') continue
     if (paramLists.at(-1) === true) {
@@ -3554,11 +3565,16 @@ function powerShellKeepsLiteral(traits, name, casts, piece) {
   return false
 }
 
-// Whether `ev` opens the parameter list of `param(...)`, `function f(...)` or `filter f(...)`.
-function opensPowerShellParamList(ev) {
-  if (ev?.kind !== 'cmd' || ev.nextSep !== '(') return false
-  const words = ev.tokens.filter(isCleanToken).map(t => t.value.toLowerCase())
-  return words.at(-1) === 'param' || words.at(-2) === 'function' || words.at(-2) === 'filter'
+// Whether the `push` at `events[j]` opens the parameter list of `function f(...)` /
+// `filter f(...)`, or of a `param(...)` starting the script or a block.
+function opensPowerShellParamList(events, j) {
+  const ev = events[j - 1]
+  if (ev?.kind !== 'cmd' || !ev.tokens.every(t => isCleanToken(t) && !t.quoted)) return false
+  const words = ev.tokens.map(t => t.value.toLowerCase())
+  if (words.length === 2 && (words[0] === 'function' || words[0] === 'filter')) return ev.nextSep === '('
+  const before = events[j - 2]
+  return words.length === 1 && words[0] === 'param' && ['(', '\n', '\r'].includes(ev.nextSep)
+    && (before === undefined || before.kind === 'open')
 }
 const PS_PARAM_DECL_RE = /^(?:\[[^\]$]*\]+)*\$(?:\{[^}]*\}|[A-Za-z_][\w:]*),?$/
 
@@ -3638,6 +3654,10 @@ function bindPowerShellForeachVar(rawTokens, nextSep, targetVars, vars, bases, a
     || tokens[1].value.toLowerCase() !== 'in') return
   const name = powerShellVarName(tokens[0].value)
   if (name === null) return
+  const header = rawTokens.slice(0, rawTokens.length - tokens.length + 1).map(t => t.value).join(' ')
+  const casts = [...header.slice(0, header.lastIndexOf('$')).matchAll(/\[([^\]$]*)\]/g)].map(m => m[1].replace(/\s+/g, '').toLowerCase())
+  const types = [...(rawTokens[0].src === undefined ? [] : powerShellNameTraits(rawTokens[0].src).types.get(name.toLowerCase()) ?? []), ...casts]
+  const converts = !types.every(t => PS_STRING_TYPES.has(t) || PS_INT_TYPES.has(t))
   const words = tokens.slice(2).filter(t => !t.redir)
   const listed = nextSep === ')' && words.length === 1 && (words[0].quoted
     ? !words[0].bare
@@ -3665,6 +3685,7 @@ function bindPowerShellForeachVar(rawTokens, nextSep, targetVars, vars, bases, a
       }
     }
   }
+  if (converts) values.push(SHELL_VAR_INDETERMINATE)
   recordLocalVar(targetVars, name, values, { conditional: true })
 }
 
@@ -4767,7 +4788,7 @@ function analyzeShellFlow(rawText, initialBase, vars, {
       varStack.push(localVars)
       if (!psMode) localVars = createLocalVarOverlay(localVars)
       branchStack.push({ branchDepth, loopDepth, psBlocks })
-      psParamLists.push(psMode && opensPowerShellParamList(events[evIdx - 1]))
+      psParamLists.push(psMode && opensPowerShellParamList(events, evIdx))
       andFallback = null
       prevSep = ''
       continue
@@ -4965,7 +4986,8 @@ function analyzeShellFlow(rawText, initialBase, vars, {
       const tok = tokens[i]
       if (cdInfo !== null && !tok.redir) continue
       // A parameter declaration (`param([string]$p, $q)`) names variables; defaults are still checked.
-      if (inParamList && isCleanToken(tok) && PS_PARAM_DECL_RE.test(tok.value)) continue
+      if (inParamList && isCleanToken(tok) && PS_PARAM_DECL_RE.test(tok.value)
+        && (i === 0 || tokens[i - 1].value.endsWith(','))) continue
       const val = tok.value
       if (!val || val.length > 4096) continue
       const ci = i - cmdOff
