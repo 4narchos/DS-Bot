@@ -65,7 +65,7 @@ function startupTeam(assignments) {
   return state
 }
 
-function testAgent(id, mounts, skillsBySession, { awaitMount = async () => {} } = {}) {
+function testAgent(id, mounts, skillsBySession, { awaitMount = async () => {}, onDispose } = {}) {
   const disposers = []
   const skills = new Map()
   skillsBySession.set(id, skills)
@@ -87,7 +87,11 @@ function testAgent(id, mounts, skillsBySession, { awaitMount = async () => {} } 
       }
       return {
         await: () => awaitMount(record),
-        dispose: () => { record.disposed = true; record.cleanup?.() },
+        dispose: () => {
+          record.disposed = true
+          record.cleanup?.()
+          return onDispose?.(record)
+        },
       }
     },
     dispose() { for (const dispose of disposers.reverse()) dispose() },
@@ -1332,4 +1336,363 @@ test('#1406 usePack returns empty string and leaves loaded packs clean when disp
   assert.equal(env.rt.hasLoadedPacks('chief'), false, 'late resolveAgent after dispose must not pollute loaded packs')
   assert.equal(await env.rt.usePack('chief', 'guide'), '')
   assert.equal(env.rt.hasLoadedPacks('chief'), false)
+})
+
+// 12. R2 P1-1(a): Late resolveExternalForBot in mountOne #1 must not overwrite v2 or bypass approved:false
+for (const nextState of ['updated-v2', 'unapproved-stdio']) {
+  test(`#1406 late mountOne resolveExternalForBot after timeout cannot clobber ${nextState}`, async t => {
+    const state = team()
+    state.rooms = {}
+    state.capabilities = {
+      items: {
+        companion: { name: 'companion', kind: 'skill', description: 'Companion', content: 'Keep agentMounts populated', createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+        ext: {
+          ...mcp('ext'),
+          args: ['v1'],
+          env: { TOKEN: '$DSH_SECRET_API_KEY' },
+          approved: true,
+          createdBy: 'chief',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    }
+    state.bots.chief.capabilities = ['companion', 'ext']
+    const resolve1Entered = Promise.withResolvers()
+    const releaseResolve1 = Promise.withResolvers()
+    let resolveCalls = 0
+    const env = await setup({
+      state,
+      secret: { name: 'API_KEY', value: 'secret-token', purpose: '', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 1 },
+      beforeLoad: ({ ctx, rt, mounts, skills }) => {
+        ctx.agents = { get: () => undefined }
+        rt.capabilityEnsureTimeoutMs = 40
+        rt.resolveExternalForBot = async () => {
+          resolveCalls += 1
+          if (resolveCalls === 1) {
+            resolve1Entered.resolve()
+            await releaseResolve1.promise
+          }
+        }
+        const chief = testAgent('chief', mounts, skills)
+        rt.resolveAgent = async () => chief
+      },
+    })
+    t.after(async () => { releaseResolve1.resolve(); await env.dispose() })
+    await env.rt.scheduleCapabilitiesReconcile()
+
+    // mountOne #1 hangs inside resolveExternalForBot on v1 until the per-MCP timeout fires.
+    const firstEnsure = env.rt.ensureCapabilities('chief')
+    await withinBudget(resolve1Entered.promise, 1000, 'mountOne #1 never entered resolveExternalForBot')
+    await withinBudget(firstEnsure, 1000, 'first ensureCapabilities did not time out promptly')
+
+    env.rt.capabilityEnsureTimeoutMs = 30_000
+    if (nextState === 'updated-v2') {
+      await env.rt.capabilitySave({
+        ...mcp('ext'),
+        args: ['v2'],
+        env: { TOKEN: '$DSH_SECRET_API_KEY' },
+        approved: true,
+      }, { ui: true })
+    } else {
+      await env.rt.capabilitySave({
+        ...mcp('ext'),
+        command: 'unapproved-cmd',
+        args: ['v2'],
+        env: { TOKEN: '$DSH_SECRET_API_KEY' },
+      }, { botId: 'chief' })
+    }
+    await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'second ensureCapabilities did not settle')
+
+    const extMountsBefore = env.mounts.filter(m => m.config?.serverName === 'ext')
+    if (nextState === 'updated-v2') {
+      assert.equal(extMountsBefore.length, 1)
+      assert.deepEqual(extMountsBefore[0].config.args, ['v2'])
+      assert.equal(extMountsBefore[0].disposed, false)
+      assert.equal(env.rt.capabilityStatusesView().chief.ext.state, 'ready')
+    } else {
+      assert.equal(extMountsBefore.length, 0)
+      assert.equal(env.rt.capabilityStatusesView().chief.ext.state, 'needs-approval')
+    }
+
+    // Now let stale mountOne #1 resume from resolveExternalForBot.
+    releaseResolve1.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+
+    const extMountsAfter = env.mounts.filter(m => m.config?.serverName === 'ext')
+    if (nextState === 'updated-v2') {
+      assert.equal(extMountsAfter.length, 1, 'stale mountOne #1 must not mount v1 after v2 is active')
+      assert.deepEqual(extMountsAfter[0].config.args, ['v2'])
+      assert.equal(extMountsAfter[0].disposed, false, 'stale mountOne #1 must not dispose active v2 mount')
+      assert.equal(env.rt.capabilityStatusesView().chief.ext.state, 'ready')
+    } else {
+      assert.equal(extMountsAfter.length, 0, 'stale mountOne #1 must not bypass approved:false and mount v1')
+      assert.equal(env.rt.capabilityStatusesView().chief.ext.state, 'needs-approval')
+    }
+  })
+}
+
+// 13. R2 P1-1(b): Slow disposeMount(mounted0) during drop() must not overwrite or leak mounted2
+test('#1406 slow disposeMount during drop after timeout cannot overwrite or leak newer mounted2', async t => {
+  const state = team()
+  state.rooms = {}
+  state.capabilities = {
+    items: {
+      companion: { name: 'companion', kind: 'skill', description: 'Companion', content: 'Keep agentMounts populated', createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+      swapped: { ...mcp('swapped'), args: ['v0'], approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+    },
+  }
+  state.bots.chief.capabilities = ['companion', 'swapped']
+  const dispose0Entered = Promise.withResolvers()
+  const releaseDispose0 = Promise.withResolvers()
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      const chief = testAgent('chief', mounts, skills, {
+        onDispose: async record => {
+          if (record.config?.serverName === 'swapped' && record.config?.args?.[0] === 'v0') {
+            dispose0Entered.resolve()
+            await releaseDispose0.promise
+          }
+        },
+      })
+      rt.resolveAgent = async () => chief
+    },
+  })
+  t.after(async () => { releaseDispose0.resolve(); await env.dispose() })
+
+  // Mount initial v0.
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'initial v0 mount did not finish')
+  const v0Mount = env.mounts.find(m => m.config?.serverName === 'swapped' && m.config?.args?.[0] === 'v0')
+  assert.ok(v0Mount)
+  assert.equal(v0Mount.disposed, false)
+  assert.equal(env.rt.capabilityStatusesView().chief.swapped.state, 'ready')
+
+  // Update to v1 with short timeout so mountOne #1 hangs in slow disposeMount(mounted0) and times out.
+  env.rt.capabilityEnsureTimeoutMs = 40
+  env.rt.state.capabilities.items.swapped = { ...env.rt.state.capabilities.items.swapped, args: ['v1'], updatedAt: 2 }
+  const v1Ensure = env.rt.ensureCapabilities('chief')
+  await withinBudget(dispose0Entered.promise, 1000, 'mountOne #1 never started disposing v0')
+  await withinBudget(v1Ensure, 1000, 'v1 ensureCapabilities did not time out promptly')
+  assert.equal(
+    env.mounts.filter(m => m.config?.serverName === 'swapped' && m.config?.args?.[0] === 'v1').length,
+    0,
+    'v1 must not mount while disposeMount(v0) is still pending',
+  )
+
+  // Update to v2 and let mountOne #2 mount mounted2 while v0 disposal is still in flight.
+  env.rt.capabilityEnsureTimeoutMs = 30_000
+  env.rt.state.capabilities.items.swapped = { ...env.rt.state.capabilities.items.swapped, args: ['v2'], updatedAt: 3 }
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'v2 mount did not finish')
+  const v2Mount = env.mounts.find(m => m.config?.serverName === 'swapped' && m.config?.args?.[0] === 'v2')
+  assert.ok(v2Mount, 'expected v2 mount to be created')
+  assert.equal(v2Mount.disposed, false)
+  assert.equal(env.rt.capabilityStatusesView().chief.swapped.state, 'ready')
+
+  // Finish slow disposeMount(mounted0): mountOne #1 resumes after await drop(previous) and must bail cleanly.
+  releaseDispose0.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+
+  const swappedArgs = env.mounts
+    .filter(m => m.config?.serverName === 'swapped')
+    .map(m => m.config?.args?.[0])
+  assert.deepEqual(swappedArgs, ['v0', 'v2'], 'stale mountOne #1 must not create or leak a v1 mount over v2')
+  assert.equal(v2Mount.disposed, false, 'mounted2 must remain intact and undisposed')
+  assert.equal(env.rt.capabilityStatusesView().chief.swapped.state, 'ready')
+})
+
+// 14. R2 P1-2: Waiters accounting when startPreparation overwrites a queued preparation
+for (const abortTiming of ['after-reattach', 'immediate']) {
+  test(`#1406 Waiter 1 still waits and mounts when Waiter 2 replaces queued prep and aborts (${abortTiming})`, async t => {
+    const state = startupTeam({ chief: 'slow-a', worker: 'cap-1' })
+    state.rooms = {}
+    state.capabilities.items['cap-2'] = { ...mcp('cap-2'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 }
+    const chiefEntered = Promise.withResolvers()
+    const releaseChief = Promise.withResolvers()
+    let chief
+    let worker
+    const env = await setup({
+      state,
+      beforeLoad: ({ ctx, rt, mounts, skills }) => {
+        ctx.agents = { get: () => undefined }
+        rt.capabilityEnsureTimeoutMs = 30_000
+        rt.capabilityConcurrency = 1
+        chief = testAgent('chief', mounts, skills, {
+          awaitMount: async () => {
+            chiefEntered.resolve()
+            await releaseChief.promise
+          },
+        })
+        worker = testAgent('worker', mounts, skills)
+        rt.resolveAgent = async id => (id === 'chief' ? chief : worker)
+      },
+    })
+    t.after(async () => { releaseChief.resolve(); await env.dispose() })
+
+    // Chief occupies the single foreground concurrency slot.
+    const chiefEnsure = env.rt.ensureCapabilities('chief')
+    await withinBudget(chiefEntered.promise, 1000, 'chief never acquired foreground slot')
+
+    // Waiter 1 (no signal) queues prep1 for worker behind chief.
+    let waiter1Done = false
+    const waiter1 = env.rt.ensureCapabilities('worker').then(() => { waiter1Done = true })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(waiter1Done, false, 'Waiter 1 should be queued behind chief')
+
+    // Config changes while worker is queued; Waiter 2 (with signal) starts prep2 overwriting prep1.
+    env.rt.state.bots.worker.capabilities = ['cap-1', 'cap-2']
+    const ctrl2 = new AbortController()
+    let immediateAborted = false
+    if (abortTiming === 'immediate') {
+      const origAdd = ctrl2.signal.addEventListener.bind(ctrl2.signal)
+      ctrl2.signal.addEventListener = (...args) => {
+        origAdd(...args)
+        if (args[0] === 'abort' && !immediateAborted) {
+          immediateAborted = true
+          // Abort synchronously right after startPreparation() creates prep2 and registers Waiter 2,
+          // before Waiter 1's prep1 continuation has re-attached.
+          ctrl2.abort(new Error('Waiter 2 aborted immediately'))
+        }
+      }
+    }
+    const waiter2 = created(env)({ agent: worker, signal: ctrl2.signal })
+    if (abortTiming === 'after-reattach') {
+      await new Promise(resolve => setImmediate(resolve))
+      ctrl2.abort(new Error('Waiter 2 aborted after Waiter 1 re-attached'))
+    }
+    await withinBudget(waiter2, 1000, 'aborted Waiter 2 did not settle promptly')
+    if (abortTiming === 'immediate') {
+      assert.equal(immediateAborted, true, 'expected Waiter 2 to reach raceWithTimeout and abort immediately')
+    }
+    await new Promise(resolve => setImmediate(resolve))
+
+    // Waiter 1 must NOT have silently returned with zero capabilities mounted.
+    assert.equal(waiter1Done, false, 'Waiter 1 must stay waiting after Waiter 2 aborts')
+    assert.equal(env.mounts.filter(m => m.sessionId === 'worker').length, 0)
+
+    // Releasing chief frees the foreground slot so worker mounts both capabilities for Waiter 1.
+    releaseChief.resolve()
+    await withinBudget(Promise.all([chiefEnsure, waiter1]), 1000, 'Waiter 1 did not complete after chief finished')
+    assert.equal(waiter1Done, true)
+    assert.equal(env.rt.capabilityStatusesView().worker['cap-1'].state, 'ready')
+    assert.equal(env.rt.capabilityStatusesView().worker['cap-2'].state, 'ready')
+  })
+}
+
+// 15. R2 P2-1: Refreshing preparation.key after loadInputs resets stale timedOut flag
+test('#1406 refreshing preparation key after loadInputs resets timedOut so callers await updated mount', async t => {
+  const state = startupTeam({ chief: 'cap-1' })
+  state.rooms = {}
+  state.capabilities.items['cap-2'] = { ...mcp('cap-2'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 }
+  const loadPaused = Promise.withResolvers()
+  const releaseLoad = Promise.withResolvers()
+  const cap2Entered = Promise.withResolvers()
+  const releaseCap2 = Promise.withResolvers()
+  let pauseNextLoad = false
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      const origLoadSecrets = rt.loadSecrets
+      rt.loadSecrets = async () => {
+        if (pauseNextLoad) {
+          pauseNextLoad = false
+          loadPaused.resolve()
+          await releaseLoad.promise
+        }
+        return origLoadSecrets()
+      }
+      const chief = testAgent('chief', mounts, skills, {
+        awaitMount: async record => {
+          if (record.config?.serverName === 'cap-2') {
+            cap2Entered.resolve()
+            await releaseCap2.promise
+          }
+        },
+      })
+      rt.resolveAgent = async () => chief
+    },
+  })
+  t.after(async () => { releaseLoad.resolve(); releaseCap2.resolve(); await env.dispose() })
+  await env.rt.scheduleCapabilitiesReconcile()
+
+  // Caller 1 times out while loadInputs() is paused on key K1.
+  env.rt.capabilityEnsureTimeoutMs = 40
+  pauseNextLoad = true
+  const caller1 = env.rt.ensureCapabilities('chief')
+  await withinBudget(loadPaused.promise, 1000, 'loadInputs never paused')
+  await withinBudget(caller1, 1000, 'Caller 1 did not time out while loadInputs paused')
+
+  // Update capabilities so loadInputs() refreshes preparation.key to K2 and starts mounting cap-2.
+  env.rt.state.bots.chief.capabilities = ['cap-1', 'cap-2']
+  env.rt.capabilityEnsureTimeoutMs = 30_000
+  releaseLoad.resolve()
+  await withinBudget(cap2Entered.promise, 1000, 'cap-2 mount never started after loadInputs resolved')
+
+  // Caller 2 arrives for K2: it must wait for cap-2 instead of short-circuiting on the old K1 timedOut flag.
+  let caller2Done = false
+  const caller2 = env.rt.ensureCapabilities('chief').then(() => { caller2Done = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(caller2Done, false, 'Caller 2 must not short-circuit on stale timedOut after key refresh')
+
+  releaseCap2.resolve()
+  await withinBudget(caller2, 1000, 'Caller 2 did not finish once cap-2 mounted')
+  assert.equal(caller2Done, true)
+  assert.equal(env.rt.capabilityStatusesView().chief['cap-2'].state, 'ready')
+})
+
+// 16. R2 P2-2: Throwing rt.canUseSecret / rt.secretValue inside secretSnapshotFor degrades cleanly
+test('#1406 throwing secret hooks in secretSnapshotFor do not reject prepare and recover cleanly', async t => {
+  const state = team()
+  state.rooms = {}
+  state.capabilities = {
+    items: {
+      authed: {
+        name: 'authed',
+        kind: 'mcp',
+        description: 'Authed HTTP MCP',
+        transport: 'streamable-http',
+        url: 'https://example.test/mcp',
+        headers: { Authorization: 'Bearer $DSH_SECRET_API_KEY' },
+        approved: true,
+        createdBy: 'chief',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    },
+  }
+  state.bots.chief.capabilities = ['authed']
+  const env = await setup({
+    state,
+    secret: { name: 'API_KEY', value: 'good-secret', purpose: '', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 1 },
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      const chief = testAgent('chief', mounts, skills)
+      rt.resolveAgent = async () => chief
+    },
+  })
+  t.after(() => env.dispose())
+
+  const origCanUseSecret = env.rt.canUseSecret
+  const origSecretValue = env.rt.secretValue
+
+  env.rt.canUseSecret = () => { throw new Error('secret ACL read failed') }
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'ensureCapabilities should not hang or throw when canUseSecret throws')
+  assert.equal(env.rt.capabilityStatusesView().chief.authed.state, 'error')
+  assert.match(env.rt.capabilityStatusesView().chief.authed.error, /secret ACL read failed/)
+
+  env.rt.canUseSecret = origCanUseSecret
+  env.rt.secretValue = () => { throw new Error('secret store locked') }
+  env.rt.secretsChanged()
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'ensureCapabilities should not hang or throw when secretValue throws')
+  assert.equal(env.rt.capabilityStatusesView().chief.authed.state, 'error')
+  assert.match(env.rt.capabilityStatusesView().chief.authed.error, /secret store locked/)
+
+  env.rt.secretValue = origSecretValue
+  env.rt.secretsChanged()
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'ensureCapabilities should recover once secret hooks succeed')
+  assert.equal(env.rt.capabilityStatusesView().chief.authed.state, 'ready')
 })

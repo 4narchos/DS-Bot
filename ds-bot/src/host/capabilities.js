@@ -154,6 +154,19 @@ export function install(rt) {
   let stopped = false
   const stopWaiters = new Set()
   const preparations = new WeakMap()
+  const mountAttempts = new WeakMap()
+  let nextMountAttempt = 0
+  const beginMountAttempt = (agent, name) => {
+    let attempts = mountAttempts.get(agent)
+    if (!attempts) mountAttempts.set(agent, attempts = new Map())
+    const token = ++nextMountAttempt
+    attempts.set(name, token)
+    return token
+  }
+  const isMountAttemptCurrent = (agent, name, token) => mountAttempts.get(agent)?.get(name) === token
+  const invalidateMountAttempt = (agent, name) => {
+    mountAttempts.get(agent)?.delete(name)
+  }
   const startupSessions = new Map()
   const inflightResolutions = new Map()
 
@@ -294,7 +307,7 @@ export function install(rt) {
       signal?.addEventListener?.('abort', onAbort, { once: true })
       timer = setTimeout(() => finish(resolve, 'timeout'), timeoutMs)
       promise.then(
-        value => finish(resolve, value === 'timeout' ? 'timeout' : 'completed'),
+        value => finish(resolve, value === 'timeout' || value === 'replaced' ? value : 'completed'),
         error => finish(reject, error),
       )
     })
@@ -877,17 +890,33 @@ export function install(rt) {
   const mountOne = async (agent, bot, agentMounts, name) => {
     const sessionId = agent.session.id
     const item = own(library(), name)
-    if (!item) return
+    if (!item) {
+      invalidateMountAttempt(agent, name)
+      return
+    }
+    const attempt = beginMountAttempt(agent, name)
+    const isAttemptCurrent = () => isMountAttemptCurrent(agent, name, attempt)
     const isStale = () => stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts
+    const isSuperseded = () => isStale() || !isAttemptCurrent()
+    const isUnapprovedStdio = candidate => candidate?.kind === 'mcp' && candidate.transport === 'stdio' && candidate.approved !== true
+    const desiredStillIncludes = () => {
+      try {
+        return desiredFor(agent, botOfSession(sessionId)).has(name)
+      } catch {
+        return false
+      }
+    }
     const drop = async expected => {
+      if (expected === undefined) return
       const mount = agentMounts.get(name)
-      if (expected !== undefined && mount !== expected) return
+      if (mount !== expected) return
       agentMounts.delete(name)
       await disposeMount(mount)
     }
-    if (item.kind === 'mcp' && item.transport === 'stdio' && item.approved !== true) {
-      await drop()
-      if (isStale()) return
+    if (isUnapprovedStdio(item)) {
+      const previous = agentMounts.get(name)
+      if (previous !== undefined) await drop(previous)
+      if (isSuperseded() || own(library(), name) !== item || !isUnapprovedStdio(item) || !desiredStillIncludes()) return
       statusSet(bot.id, name, sessionId, { state: 'needs-approval' })
       return
     }
@@ -895,24 +924,31 @@ export function install(rt) {
       const secretNames = referencedSecretNames(item)
       if (secretNames.size > 0) {
         await rt.resolveExternalForBot(bot.id, { names: secretNames }).catch(() => {})
-        if (isStale()) return
+        if (isSuperseded()) return
+        const currentItem = own(library(), name)
+        if (currentItem !== item || isUnapprovedStdio(currentItem) || !desiredStillIncludes()) return
       }
     }
     let config
     try {
       config = configFor(item, bot.id)
     } catch (error) {
-      await drop()
-      if (isStale()) return
+      const previous = agentMounts.get(name)
+      if (previous !== undefined) await drop(previous)
+      if (isSuperseded() || own(library(), name) !== item || isUnapprovedStdio(item) || !desiredStillIncludes()) return
       statusSet(bot.id, name, sessionId, { state: 'error', error: redact(error.message).slice(0, 300) })
       return
     }
     const key = `${name}:${createHash('sha256').update(JSON.stringify(config)).digest('hex')}`
-    if (agentMounts.get(name)?.key === key) return
-    await drop()
-    if (isStale() || !desiredFor(agent, botOfSession(sessionId)).has(name)) return
+    const previous = agentMounts.get(name)
+    if (previous?.key === key) {
+      previous.attempt = attempt
+      return
+    }
+    if (previous !== undefined) await drop(previous)
+    if (isSuperseded() || agentMounts.has(name) || own(library(), name) !== item || isUnapprovedStdio(item) || !desiredStillIncludes()) return
     statusSet(bot.id, name, sessionId, { state: 'connecting' })
-    const mounted = { key, active: true, registrations: new Set(), name, sessionId }
+    const mounted = { key, active: true, registrations: new Set(), name, sessionId, attempt }
     agentMounts.set(name, mounted)
     try {
       const register = create => {
@@ -938,7 +974,7 @@ export function install(rt) {
         mounted.active = false
         return
       }
-      if (!desiredFor(agent, botOfSession(sessionId)).has(name)) {
+      if (!desiredStillIncludes() || isUnapprovedStdio(own(library(), name))) {
         await drop(mounted)
         return
       }
@@ -963,7 +999,7 @@ export function install(rt) {
         return
       }
       await drop(mounted)
-      if (isStale()) return
+      if (isStale() || !isMountAttemptCurrent(agent, name, mounted.attempt) || agentMounts.has(name) || !desiredStillIncludes()) return
       const message = redact([error, error?.cause].filter(Boolean).map(part => String(part?.message ?? part)).join(': ') || 'Connection failed').slice(0, 300)
       statusSet(bot.id, name, sessionId, { state: 'error', error: message })
       rt.warn('ds-bot: capability %s mount for %s failed: %s', name, sessionId, message)
@@ -1004,8 +1040,15 @@ export function install(rt) {
     const agentMounts = mounts.get(agent)
     for (const [name, mount] of agentMounts ?? []) {
       if (desired.has(name)) continue
+      invalidateMountAttempt(agent, name)
       agentMounts.delete(name)
       void disposeMount(mount)
+    }
+    const attempts = mountAttempts.get(agent)
+    if (attempts) {
+      for (const name of attempts.keys()) {
+        if (!desired.has(name)) attempts.delete(name)
+      }
     }
   }
   const safePruneAgent = agent => {
@@ -1046,7 +1089,7 @@ export function install(rt) {
       const outcome = await raceWithTimeout(mountPromise, ensureTimeoutMs())
       if (outcome === 'timeout') anyTimedOut = true
     })
-    if (agentMounts.size === 0 && mounts.get(agent) === agentMounts) mounts.delete(agent)
+    if (!anyTimedOut && agentMounts.size === 0 && mounts.get(agent) === agentMounts) mounts.delete(agent)
     return anyTimedOut ? 'timeout' : 'completed'
   }
   const botOfSession = sessionId => (rt.isBotSession(sessionId) ? rt.botOf(rt.selfOf(sessionId)) : undefined)
@@ -1156,6 +1199,11 @@ export function install(rt) {
   }
   const releasePreparationSlot = preparation => {
     if (!preparation) return
+    const stopWaiter = preparation.stopWaiter
+    if (stopWaiter) {
+      preparation.stopWaiter = null
+      stopWaiters.delete(stopWaiter)
+    }
     const cancelAcquire = preparation.cancelAcquire
     if (cancelAcquire) {
       preparation.cancelAcquire = null
@@ -1171,11 +1219,15 @@ export function install(rt) {
     const names = [...referencedSecretNames(item)].sort()
     if (names.length === 0) return null
     return names.map(name => {
-      const owned = Array.isArray(item?.ownedSecrets) && item.ownedSecrets.includes(name)
-      const allowed = Boolean(botId && (rt.canUseSecret?.(name, botId) || owned))
-      const value = allowed ? rt.secretValue?.(name) : undefined
-      if (value === undefined) return [name, false, null]
-      return [name, true, createHash('sha256').update(String(value)).digest('hex')]
+      try {
+        const owned = Array.isArray(item?.ownedSecrets) && item.ownedSecrets.includes(name)
+        const allowed = Boolean(botId && (rt.canUseSecret?.(name, botId) || owned))
+        const value = allowed ? rt.secretValue?.(name) : undefined
+        if (value === undefined) return [name, false, null]
+        return [name, true, createHash('sha256').update(String(value)).digest('hex')]
+      } catch {
+        return [name, 'error', null]
+      }
     })
   }
   const preparationKeyFor = (agent, sessionId) => {
@@ -1210,14 +1262,17 @@ export function install(rt) {
       timedOut: false,
       started: false,
       abandoned: false,
+      replaced: false,
       waiters: 0,
       run: null,
       releaseSlot: null,
       cancelAcquire: null,
+      stopWaiter: null,
     }
     preparations.set(agent, preparation)
     if (previous) {
       previous.abandoned = true
+      previous.replaced = true
       releasePreparationSlot(previous)
     }
     const releaseOnStop = () => releasePreparationSlot(preparation)
@@ -1236,8 +1291,7 @@ export function install(rt) {
           }
           if (current !== preparation) {
             release?.()
-            if (current && preparation.waiters > 0) return current.run
-            return 'completed'
+            return preparation.replaced ? 'replaced' : 'completed'
           }
           if (preparation.abandoned) {
             release?.()
@@ -1251,6 +1305,7 @@ export function install(rt) {
             return 'completed'
           } else {
             preparation.releaseSlot = release
+            preparation.stopWaiter = releaseOnStop
             stopWaiters.add(releaseOnStop)
           }
         }
@@ -1259,18 +1314,19 @@ export function install(rt) {
         if (stopped || agents.get(sessionId)?.deref() !== agent) return 'completed'
         const current = preparations.get(agent)
         if (current !== preparation) {
-          stopWaiters.delete(releaseOnStop)
           releasePreparationSlot(preparation)
-          if (current && preparation.waiters > 0) return current.run
-          return 'completed'
+          return preparation.replaced ? 'replaced' : 'completed'
         }
-        preparation.key = preparationKeyFor(agent, sessionId)
+        const refreshedKey = preparationKeyFor(agent, sessionId)
+        if (refreshedKey !== preparation.key) {
+          preparation.key = refreshedKey
+          preparation.timedOut = false
+        }
         return await reconcileOne(agent)
       } catch (error) {
         if (!stopped) rt.warn('ds-bot: capability mount for %s failed: %s', sessionId, redact(error))
         return 'completed'
       } finally {
-        stopWaiters.delete(releaseOnStop)
         releasePreparationSlot(preparation)
         if (preparations.get(agent) === preparation) preparations.delete(agent)
       }
@@ -1286,41 +1342,61 @@ export function install(rt) {
     signal?.throwIfAborted?.()
     safePruneAgent(agent)
     if (stopped || agents.get(sessionId)?.deref() !== agent) return
-    const key = preparationKeyFor(agent, sessionId)
-    let preparation = preparations.get(agent)
+    const totalTimeoutMs = ensureTimeoutMs()
+    const deadline = Date.now() + totalTimeoutMs
     const isStartup = background || startupSessions.has(sessionId)
-    // A request after a settings, secret, or pack change must wait for the updated preparation.
-    if (!preparation || preparation.key !== key) {
-      preparation = startPreparation(agent, sessionId, key, { background: isStartup })
-    }
-    if (preparation.timedOut) return
-    const timeoutMs = ensureTimeoutMs()
-    preparation.waiters += 1
-    let outcome
-    let failed = false
-    let firstTimeout = false
-    try {
-      outcome = await raceWithTimeout(preparation.run, timeoutMs, { signal })
-    } catch (error) {
-      failed = true
-      throw error
-    } finally {
-      preparation.waiters -= 1
-      if (outcome === 'timeout' && !preparation.timedOut) {
-        preparation.timedOut = true
-        firstTimeout = true
+    let firstPass = true
+    while (true) {
+      if (!firstPass) {
+        if (stopped || agents.get(sessionId)?.deref() !== agent) return
+        signal?.throwIfAborted?.()
+        safePruneAgent(agent)
+        if (stopped || agents.get(sessionId)?.deref() !== agent) return
       }
-      if (preparation.waiters === 0 || outcome === 'timeout') {
-        if (failed && preparation.waiters === 0 && !preparation.timedOut && !preparation.started) {
-          preparation.abandoned = true
-          if (preparations.get(agent) === preparation) preparations.delete(agent)
+      const remainingMs = firstPass ? totalTimeoutMs : Math.max(0, deadline - Date.now())
+      firstPass = false
+      const key = preparationKeyFor(agent, sessionId)
+      let preparation = preparations.get(agent)
+      // A request after a settings, secret, or pack change must wait for the updated preparation.
+      if (!preparation || preparation.key !== key) {
+        preparation = startPreparation(agent, sessionId, key, { background: isStartup })
+      }
+      if (preparation.timedOut) return
+      preparation.waiters += 1
+      let outcome
+      let failed = false
+      let firstTimeout = false
+      try {
+        outcome = await raceWithTimeout(preparation.run, remainingMs, { signal })
+      } catch (error) {
+        failed = true
+        throw error
+      } finally {
+        preparation.waiters -= 1
+        if (outcome === 'timeout' && !preparation.timedOut) {
+          preparation.timedOut = true
+          firstTimeout = true
         }
-        releasePreparationSlot(preparation)
+        if (preparation.waiters === 0 || outcome === 'timeout') {
+          if (failed && preparation.waiters === 0 && !preparation.timedOut && !preparation.started) {
+            preparation.abandoned = true
+            if (preparations.get(agent) === preparation) preparations.delete(agent)
+          }
+          releasePreparationSlot(preparation)
+        }
       }
-    }
-    if (outcome === 'completed' || outcome === 'stopped' || stopped) return
-    if (firstTimeout) {
-      rt.warn('ds-bot: capability mount for %s did not finish within %dms; continuing', sessionId, timeoutMs)
+      if (outcome === 'replaced') {
+        if (Date.now() >= deadline) {
+          rt.warn('ds-bot: capability mount for %s did not finish within %dms; continuing', sessionId, totalTimeoutMs)
+          return
+        }
+        continue
+      }
+      if (outcome === 'completed' || outcome === 'stopped' || stopped) return
+      if (firstTimeout) {
+        rt.warn('ds-bot: capability mount for %s did not finish within %dms; continuing', sessionId, totalTimeoutMs)
+      }
+      return
     }
   }
   const resolveCapabilityAgent = async (sessionId, { options, rethrowTimeouts = false, quietMissing = false } = {}) => {
@@ -1384,6 +1460,7 @@ export function install(rt) {
     const pending = [...(agentMounts?.values() ?? [])].map(mount => disposeMount(mount))
     agentMounts?.clear()
     mounts.delete(target)
+    mountAttempts.delete(target)
     chains.delete(target)
     queued.delete(target)
     activeReconciles.delete(target)
@@ -1418,6 +1495,7 @@ export function install(rt) {
       }
       activeReconciles.delete(tracked)
       reconcileStalled.delete(tracked)
+      mountAttempts.delete(tracked)
     }
   })
   const liveAgentsService = () => {

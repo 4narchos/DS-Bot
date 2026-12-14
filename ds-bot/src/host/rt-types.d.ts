@@ -1902,8 +1902,16 @@ export interface HostRuntime {
   yieldToolTurn: any
 
   // Documented external / host / test injection seams
+  /** @externalHook test concurrency override in capabilities.js */
+  capabilityConcurrency?: any
   /** @externalHook test timing override in capabilities.js */
   capabilityEnsureTimeoutMs?: any
+  /** @externalHook test concurrency override in capabilities.js */
+  capabilityMountConcurrency?: any
+  /** @externalHook test concurrency override in capabilities.js */
+  capabilityPrepareConcurrency?: any
+  /** @externalHook test concurrency override in capabilities.js */
+  capabilityStartupConcurrency?: any
   /** @externalHook test/host fetch override in cloud-auth.js */
   cloudAuthFetch?: any
   /** @externalHook desktop/test PDF converter hook in workspace-panel.js */
