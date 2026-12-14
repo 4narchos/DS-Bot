@@ -2396,6 +2396,7 @@ var init_zh = __esm({
       "Paste the code on {host} and authorize.": "在 {host} 粘贴这个码并授权。",
       "Add another": "再添加一个",
       "QQ, 163, 126, Gmail, iCloud, and other IMAP mail": "QQ、163、126、Gmail、iCloud 等 IMAP 邮箱",
+      "QQ, 163, 126, Gmail, Outlook, iCloud, and other IMAP mail": "QQ、163、126、Gmail、Outlook、iCloud 等 IMAP 邮箱",
       "Other MCP server": "其他 MCP 服务器",
       "An address, a command, or one from Claude Desktop, Cursor, or VS Code": "填地址或命令，或从 Claude Desktop、Cursor、VS Code 导入",
       "Kind of server": "服务器类型",
@@ -2462,6 +2463,7 @@ var init_zh = __esm({
       "IMAP host": "IMAP 服务器",
       "SMTP host": "SMTP 服务器",
       "Sign in with Google": "使用 Google 登录",
+      "Sign in with Microsoft": "使用 Microsoft 登录",
       "Verifying…": "正在验证…",
       "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail 在 20 秒内没有响应。请检查你的网络或代理能否访问 Gmail，然后重试。",
       "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "无法连接 Gmail。请检查网络、防火墙或代理，然后重试。",
@@ -6425,6 +6427,7 @@ var init_ja = __esm({
       "Paste the code on {host} and authorize.": "{host} でコードを貼り付けて認証してください。",
       "Add another": "さらに追加",
       "QQ, 163, 126, Gmail, iCloud, and other IMAP mail": "QQ、163、126、Gmail、iCloud などの IMAP メール",
+      "QQ, 163, 126, Gmail, Outlook, iCloud, and other IMAP mail": "QQ、163、126、Gmail、Outlook、iCloud などの IMAP メール",
       "Other MCP server": "その他の MCP サーバー",
       "An address, a command, or one from Claude Desktop, Cursor, or VS Code": "URL・コマンドを指定、または Claude Desktop、Cursor、VS Code からインポート",
       "Kind of server": "サーバーの種類",
@@ -6491,6 +6494,7 @@ var init_ja = __esm({
       "IMAP host": "IMAP サーバー",
       "SMTP host": "SMTP サーバー",
       "Sign in with Google": "Google でサインイン",
+      "Sign in with Microsoft": "Microsoft でサインイン",
       "Verifying…": "確認中…",
       "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail から 20 秒以内に応答がありませんでした。ネットワークまたはプロキシから Gmail に接続できるか確認して、もう一度お試しください。",
       "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail に接続できませんでした。ネットワーク、ファイアウォール、またはプロキシを確認して、もう一度お試しください。",
@@ -11046,6 +11050,7 @@ var init_ko = __esm({
       "Paste the code on {host} and authorize.": "{host}에 코드를 붙여넣고 권한을 승인하세요.",
       "Add another": "추가 연결",
       "QQ, 163, 126, Gmail, iCloud, and other IMAP mail": "QQ, 163, 126, Gmail, iCloud 및 기타 IMAP 메일",
+      "QQ, 163, 126, Gmail, Outlook, iCloud, and other IMAP mail": "QQ, 163, 126, Gmail, Outlook, iCloud 및 기타 IMAP 메일",
       "Other MCP server": "기타 MCP 서버",
       "An address, a command, or one from Claude Desktop, Cursor, or VS Code": "주소나 명령어를 입력하거나 Claude Desktop, Cursor, VS Code에서 가져오기",
       "Kind of server": "서버 유형",
@@ -11112,6 +11117,7 @@ var init_ko = __esm({
       "IMAP host": "IMAP 서버",
       "SMTP host": "SMTP 서버",
       "Sign in with Google": "Google로 로그인",
+      "Sign in with Microsoft": "Microsoft로 로그인",
       "Verifying…": "확인 중…",
       "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail이 20초 안에 응답하지 않았습니다. 네트워크나 프록시에서 Gmail에 연결할 수 있는지 확인한 뒤 다시 시도하세요.",
       "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail에 연결할 수 없습니다. 네트워크, 방화벽 또는 프록시를 확인한 뒤 다시 시도하세요.",
@@ -15670,6 +15676,7 @@ var init_es = __esm({
       "Paste the code on {host} and authorize.": "Pega el código en {host} y autoriza.",
       "Add another": "Añadir otro",
       "QQ, 163, 126, Gmail, iCloud, and other IMAP mail": "QQ, 163, 126, Gmail, iCloud y otros correos IMAP",
+      "QQ, 163, 126, Gmail, Outlook, iCloud, and other IMAP mail": "QQ, 163, 126, Gmail, Outlook, iCloud y otros correos IMAP",
       "Other MCP server": "Otro servidor MCP",
       "An address, a command, or one from Claude Desktop, Cursor, or VS Code": "Una dirección, un comando o uno de Claude Desktop, Cursor o VS Code",
       "Kind of server": "Tipo de servidor",
@@ -15736,6 +15743,7 @@ var init_es = __esm({
       "IMAP host": "Servidor IMAP",
       "SMTP host": "Servidor SMTP",
       "Sign in with Google": "Iniciar sesión con Google",
+      "Sign in with Microsoft": "Iniciar sesión con Microsoft",
       "Verifying…": "Verificando…",
       "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail no respondió en 20 segundos. Comprueba que tu red o proxy puede llegar a Gmail y vuelve a intentarlo.",
       "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "No se pudo conectar con Gmail. Revisa tu red, cortafuegos o proxy y vuelve a intentarlo.",
@@ -20252,6 +20260,7 @@ var init_fr = __esm({
       "Paste the code on {host} and authorize.": "Collez le code sur {host} et autorisez l’accès.",
       "Add another": "En ajouter un autre",
       "QQ, 163, 126, Gmail, iCloud, and other IMAP mail": "QQ, 163, 126, Gmail, iCloud et autres messageries IMAP",
+      "QQ, 163, 126, Gmail, Outlook, iCloud, and other IMAP mail": "QQ, 163, 126, Gmail, Outlook, iCloud et autres messageries IMAP",
       "Other MCP server": "Autre serveur MCP",
       "An address, a command, or one from Claude Desktop, Cursor, or VS Code": "Une adresse, une commande ou une importation depuis Claude Desktop, Cursor ou VS Code",
       "Kind of server": "Type de serveur",
@@ -20318,6 +20327,7 @@ var init_fr = __esm({
       "IMAP host": "Serveur IMAP",
       "SMTP host": "Serveur SMTP",
       "Sign in with Google": "Se connecter avec Google",
+      "Sign in with Microsoft": "Se connecter avec Microsoft",
       "Verifying…": "Vérification…",
       "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail n'a pas répondu en 20 secondes. Vérifiez que votre réseau ou proxy peut joindre Gmail, puis réessayez.",
       "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Impossible de joindre Gmail. Vérifiez votre réseau, pare-feu ou proxy, puis réessayez.",
@@ -24873,6 +24883,7 @@ var init_de = __esm({
       "Paste the code on {host} and authorize.": "Füge den Code auf {host} ein und autorisiere den Zugriff.",
       "Add another": "Weiteres hinzufügen",
       "QQ, 163, 126, Gmail, iCloud, and other IMAP mail": "QQ, 163, 126, Gmail, iCloud und andere IMAP-Postfächer",
+      "QQ, 163, 126, Gmail, Outlook, iCloud, and other IMAP mail": "QQ, 163, 126, Gmail, Outlook, iCloud und andere IMAP-Postfächer",
       "Other MCP server": "Anderer MCP-Server",
       "An address, a command, or one from Claude Desktop, Cursor, or VS Code": "Adresse, Befehl oder Import aus Claude Desktop, Cursor oder VS Code",
       "Kind of server": "Servertyp",
@@ -24939,6 +24950,7 @@ var init_de = __esm({
       "IMAP host": "IMAP-Server",
       "SMTP host": "SMTP-Server",
       "Sign in with Google": "Mit Google anmelden",
+      "Sign in with Microsoft": "Mit Microsoft anmelden",
       "Verifying…": "Wird überprüft…",
       "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail hat nicht innerhalb von 20 Sekunden geantwortet. Prüfe, ob dein Netzwerk oder Proxy Gmail erreicht, und versuche es erneut.",
       "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail ist nicht erreichbar. Prüfe Netzwerk, Firewall oder Proxy und versuche es erneut.",
@@ -74305,6 +74317,7 @@ var MARKS = {
   "mail-126": EnvelopeRed,
   "mail-other": EnvelopeBlue,
   "mail-gmail": GmailMark,
+  "mail-outlook": MslearnMark,
   "mail-icloud": siMarks.icloud,
   "mail-qq": siMarks.qq
 };
@@ -74949,17 +74962,18 @@ function MailAccount({ account, actions, run: run2, readOnly = false }) {
   );
 }
 function MailPending({ pending }) {
+  const outlook = pending.provider === "microsoft";
   return (0, import_react56.createElement)(
     "div",
     { className: "bt-connector", "data-state": "connecting" },
     (0, import_react56.createElement)(
       "div",
       { className: "bt-connector-head" },
-      (0, import_react56.createElement)("span", { className: "bt-connector-mark" }, (0, import_react56.createElement)(ConnectorMark, { connector: { id: "mail-gmail", name: "Google" } })),
+      (0, import_react56.createElement)("span", { className: "bt-connector-mark" }, (0, import_react56.createElement)(ConnectorMark, { connector: { id: outlook ? "mail-outlook" : "mail-gmail", name: outlook ? "Outlook" : "Google" } })),
       (0, import_react56.createElement)(
         "span",
         { className: "bt-connector-text" },
-        (0, import_react56.createElement)("span", { className: "bt-connector-name" }, pending.address ?? "Gmail"),
+        (0, import_react56.createElement)("span", { className: "bt-connector-name" }, pending.address ?? t(outlook ? "Outlook" : "Gmail")),
         (0, import_react56.createElement)("span", { className: "bt-connector-status" }, t("Finish signing in in your browser."))
       ),
       (0, import_react56.createElement)(
@@ -74995,12 +75009,14 @@ function MailRules({ mail, bots, actions, run: run2, readOnly = false }) {
     direct.map((botId) => rule(`b:${botId}`, (bots ?? []).find((b2) => b2.id === botId)?.name ?? botId, t("Allow this Bot to send directly"), () => void run2(actions.mailRuleSet({ botId, noDraft: false }))))
   );
 }
-var PROVIDERS = [["qq", "QQ"], ["163", "163"], ["126", "126"], ["gmail", "Gmail"], ["icloud", "iCloud"], ["other", "Other"]];
-var guessProvider = (address) => {
+var PROVIDERS = [["qq", "QQ"], ["163", "163"], ["126", "126"], ["gmail", "Gmail"], ["outlook", "Outlook"], ["icloud", "iCloud"], ["other", "Other"]];
+var OUTLOOK_DOMAINS = ["outlook.com", "hotmail.com", "live.com", "msn.com"];
+var guessProvider = (address, microsoft = false) => {
   const domain = address.split("@")[1]?.toLowerCase() ?? "";
   if (["qq.com", "foxmail.com"].includes(domain)) return "qq";
   if (["163.com", "126.com"].includes(domain)) return domain.slice(0, 3);
   if (["gmail.com", "googlemail.com"].includes(domain)) return "gmail";
+  if (microsoft && OUTLOOK_DOMAINS.includes(domain)) return "outlook";
   if (["icloud.com", "me.com", "mac.com"].includes(domain)) return "icloud";
   return "";
 };
@@ -75031,9 +75047,11 @@ function MailForm({ mail, actions, onClose }) {
   const [copies, setCopies] = (0, import_react56.useState)(0);
   const busyRef = (0, import_react56.useRef)(false);
   const set = (key, value) => setFields((current2) => ({ ...current2, [key]: value }));
-  const chosen = fields.provider || guessProvider(fields.address) || "qq";
+  const providers = PROVIDERS.filter(([id]) => id !== "outlook" || mail?.microsoft === true);
+  const chosen = fields.provider || guessProvider(fields.address, mail?.microsoft === true) || "qq";
   const guide = MAIL_GUIDES[chosen];
   const google = chosen === "gmail" && mail?.google === true;
+  const outlook = chosen === "outlook" && mail?.microsoft === true;
   const go = (task, done) => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -75054,18 +75072,21 @@ function MailForm({ mail, actions, onClose }) {
     });
   };
   const add = () => go(() => actions.mailAccountAdd({ address: fields.address.trim(), password: fields.password, provider: chosen, imapHost: fields.imapHost.trim(), smtpHost: fields.smtpHost.trim() }), onClose);
-  const signInWithGoogle = () => {
+  const signIn = (provider, flag) => {
     const win = reserveWindow();
-    go(() => actions.mailAccountAdd({ address: fields.address.trim(), google: true }).catch((failure) => {
+    go(() => actions.mailAccountAdd({ address: fields.address.trim(), [flag]: true }).catch((failure) => {
       win.close();
       throw failure;
     }), (view) => {
-      const url = view?.mail?.pending?.at(-1)?.url ?? view?.pending?.at(-1)?.url;
+      const pending = [...view?.mail?.pending ?? view?.pending ?? []];
+      const url = pending.find((entry) => entry.provider === provider)?.url ?? pending.at(-1)?.url;
       if (url) win.go(url);
       else win.close();
       onClose();
     });
   };
+  const signInWithGoogle = () => signIn("google", "google");
+  const signInWithMicrosoft = () => signIn("microsoft", "microsoft");
   const input = (key, label, extra = {}) => (0, import_react56.createElement)("input", { className: "bt-input", "aria-label": label, placeholder: label, value: fields[key], autoComplete: "off", spellCheck: false, disabled: busy, onChange: (e) => set(key, e.target.value), ...extra });
   return (0, import_react56.createElement)(
     "div",
@@ -75073,7 +75094,7 @@ function MailForm({ mail, actions, onClose }) {
     (0, import_react56.createElement)(
       Segmented,
       { label: t("Provider"), value: chosen, className: "bt-mail-seg" },
-      PROVIDERS.map(([id, label]) => (0, import_react56.createElement)("button", { key: id, type: "button", "aria-pressed": chosen === id, disabled: busy, onClick: () => set("provider", id) }, id === "other" ? t(label) : label))
+      providers.map(([id, label]) => (0, import_react56.createElement)("button", { key: id, type: "button", "aria-pressed": chosen === id, disabled: busy, onClick: () => set("provider", id) }, id === "other" ? t(label) : label))
     ),
     guide ? (0, import_react56.createElement)(
       "div",
@@ -75087,7 +75108,7 @@ function MailForm({ mail, actions, onClose }) {
       )
     ) : null,
     input("address", t("Email address"), { type: "email" }),
-    (0, import_react56.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react56.createElement)(MaskedInput, { value: fields.password, onChange: (value) => set("password", value), onEnter: add, label: t(guide?.label ?? "Password or app password"), disabled: busy })),
+    outlook ? null : (0, import_react56.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react56.createElement)(MaskedInput, { value: fields.password, onChange: (value) => set("password", value), onEnter: add, label: t(guide?.label ?? "Password or app password"), disabled: busy })),
     chosen === "other" ? (0, import_react56.createElement)("div", { className: "bt-provider-pair" }, input("imapHost", t("IMAP host")), input("smtpHost", t("SMTP host"))) : null,
     busy && chosen === "gmail" ? (0, import_react56.createElement)("div", { className: "bt-set-hint", role: "status" }, t("Checking Gmail. This can take up to 20 seconds.")) : null,
     error ? (0, import_react56.createElement)("div", { className: "bt-mail-error", role: "alert" }, gmailFailure ? t(gmailFailure) : hostText(error.message)) : null,
@@ -75105,9 +75126,10 @@ function MailForm({ mail, actions, onClose }) {
       "div",
       { className: "bt-secret-row-actions" },
       google ? (0, import_react56.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: signInWithGoogle }, t("Sign in with Google")) : null,
+      outlook ? (0, import_react56.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: signInWithMicrosoft }, t("Sign in with Microsoft")) : null,
       (0, import_react56.createElement)("span", { className: "bt-set-hint" }),
       (0, import_react56.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: onClose }, t("Cancel")),
-      (0, import_react56.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || !fields.address.includes("@") || fields.password === "" || chosen === "other" && (fields.imapHost.trim() === "" || fields.smtpHost.trim() === ""), onClick: add }, busy ? t("Verifying…") : t("Add"))
+      outlook ? null : (0, import_react56.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || !fields.address.includes("@") || fields.password === "" || chosen === "other" && (fields.imapHost.trim() === "" || fields.smtpHost.trim() === ""), onClick: add }, busy ? t("Verifying…") : t("Add"))
     )
   );
 }
@@ -75126,7 +75148,7 @@ function MailCatalogRow({ mail, actions, readOnly = false }) {
         "span",
         { className: "bt-connector-text" },
         (0, import_react56.createElement)("span", { className: "bt-connector-name" }, t("Mailbox")),
-        (0, import_react56.createElement)("span", { className: "bt-connector-status" }, t("QQ, 163, 126, Gmail, iCloud, and other IMAP mail"))
+        (0, import_react56.createElement)("span", { className: "bt-connector-status" }, t("QQ, 163, 126, Gmail, Outlook, iCloud, and other IMAP mail"))
       ),
       open ? null : (0, import_react56.createElement)(
         "span",
@@ -88961,7 +88983,7 @@ function ConnectorsPage({ roster, actions }) {
         "div",
         { className: "bt-set-card bt-connectors-card" },
         accounts.map((account) => (0, import_react80.createElement)(MailAccount, { key: account.id, account, actions, run: run2, readOnly })),
-        (mail.pending ?? []).map((p) => (0, import_react80.createElement)(MailPending, { key: p.address ?? "google", pending: p })),
+        (mail.pending ?? []).map((p) => (0, import_react80.createElement)(MailPending, { key: `${p.provider ?? "google"}:${p.address ?? ""}`, pending: p })),
         (0, import_react80.createElement)(MailCatalogRow, { mail, actions, readOnly }),
         (0, import_react80.createElement)(MailRules, { mail, bots: roster?.bots, actions, run: run2, readOnly })
       )
@@ -88988,7 +89010,7 @@ function ConnectorsPage({ roster, actions }) {
         count === 0 ? (0, import_react80.createElement)("div", { className: "bt-set-row" }, (0, import_react80.createElement)("span", { className: "bt-set-hint" }, t("No connectors connected"))) : null,
         rows2.map((app) => (0, import_react80.createElement)(ConnectorRow, { key: app.id, connector: app, actions, readOnly })),
         accounts.map((account) => (0, import_react80.createElement)(MailAccount, { key: account.id, account, actions, run: run2, readOnly })),
-        (mail.pending ?? []).map((p) => (0, import_react80.createElement)(MailPending, { key: p.address ?? "google", pending: p })),
+        (mail.pending ?? []).map((p) => (0, import_react80.createElement)(MailPending, { key: `${p.provider ?? "google"}:${p.address ?? ""}`, pending: p })),
         (0, import_react80.createElement)(MailRules, { mail, bots: roster?.bots, actions, run: run2, readOnly })
       )
     );

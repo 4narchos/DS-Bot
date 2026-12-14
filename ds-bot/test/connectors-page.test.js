@@ -865,3 +865,58 @@ test('X connector tile opens dual-mode detail view supporting both Grok CLI mana
   await flush()
   assert.deepEqual(structuredClone(connectCalls.at(-1)), { id: 'x', body: { mode: 'api', bearerToken: 'AAAA-DEMO-TOKEN' } })
 })
+
+test('Outlook is offered in the mail form only when the host reports Microsoft sign-in configured', () => {
+  props = { mail: { accounts: [] }, actions: {} }
+  slots.length = 0
+  render()
+  click('Connect')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Outlook').length, 0, 'Outlook is hidden without Microsoft configuration')
+  props = { mail: { accounts: [], microsoft: true }, actions: {} }
+  slots.length = 0
+  render()
+  click('Connect')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Outlook').length, 1, 'Outlook is offered once Microsoft is configured')
+})
+
+test('an Outlook address guesses Outlook only when configured', () => {
+  props = { mail: { accounts: [], microsoft: true }, actions: {} }
+  slots.length = 0
+  render()
+  click('Connect')
+  fill('Email address', 'me@hotmail.com')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in with Microsoft').length, 1, 'Hotmail selects Outlook')
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Password or app password').length, 0, 'Outlook asks for no password')
+
+  props = { mail: { accounts: [], microsoft: false }, actions: {} }
+  slots.length = 0
+  render()
+  click('Connect')
+  fill('Email address', 'me@hotmail.com')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in with Microsoft').length, 0, 'no Outlook sign-in without configuration')
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] !== 'Email address').length, 1, 'an unconfigured Outlook address falls back to a password provider')
+})
+
+test('Sign in with Microsoft asks the host for a Microsoft sign-in and opens the returned page', async () => {
+  const adds = []
+  const actions = {
+    mailAccountAdd: (body) => {
+      adds.push(body)
+      return Promise.resolve({ mail: { pending: [{ kind: 'browser', provider: 'microsoft', url: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?state=s' }] } })
+    },
+  }
+  props = { mail: { accounts: [], microsoft: true }, actions }
+  opened.length = 0
+  slots.length = 0
+  render()
+  click('Connect')
+  fill('Email address', addressAt('outlook.com'))
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Add').length, 0, 'Outlook has no Add button')
+  click('Sign in with Microsoft')
+  await flush()
+  assert.equal(adds.length, 1)
+  assert.equal(adds[0].address, addressAt('outlook.com'))
+  assert.equal(adds[0].microsoft, true)
+  assert.deepEqual(Object.keys(adds[0]), ['address', 'microsoft'])
+  assert.equal(opened.at(-1), 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?state=s')
+})

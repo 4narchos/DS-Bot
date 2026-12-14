@@ -559,13 +559,14 @@ export function MailAccount({ account, actions, run, readOnly = false }) {
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || readOnly, onClick: remove }, t('Remove')))))
 }
 
-// A Google sign-in the host started; its page opened with the click.
+// A sign-in the host started; its page opened with the click.
 export function MailPending({ pending }) {
+  const outlook = pending.provider === 'microsoft'
   return h('div', { className: 'bt-connector', 'data-state': 'connecting' },
     h('div', { className: 'bt-connector-head' },
-      h('span', { className: 'bt-connector-mark' }, h(ConnectorMark, { connector: { id: 'mail-gmail', name: 'Google' } })),
+      h('span', { className: 'bt-connector-mark' }, h(ConnectorMark, { connector: { id: outlook ? 'mail-outlook' : 'mail-gmail', name: outlook ? 'Outlook' : 'Google' } })),
       h('span', { className: 'bt-connector-text' },
-        h('span', { className: 'bt-connector-name' }, pending.address ?? 'Gmail'),
+        h('span', { className: 'bt-connector-name' }, pending.address ?? t(outlook ? 'Outlook' : 'Gmail')),
         h('span', { className: 'bt-connector-status' }, t('Finish signing in in your browser.'))),
       h('span', { className: 'bt-connector-actions' },
         h('button', { type: 'button', className: 'bt-connector-link', onClick: () => openPage(pending.url) }, t('Open again')))))
@@ -587,12 +588,14 @@ export function MailRules({ mail, bots, actions, run, readOnly = false }) {
     direct.map(botId => rule(`b:${botId}`, (bots ?? []).find(b => b.id === botId)?.name ?? botId, t('Allow this Bot to send directly'), () => void run(actions.mailRuleSet({ botId, noDraft: false })))))
 }
 
-const PROVIDERS = [['qq', 'QQ'], ['163', '163'], ['126', '126'], ['gmail', 'Gmail'], ['icloud', 'iCloud'], ['other', 'Other']]
-const guessProvider = (address) => {
+const PROVIDERS = [['qq', 'QQ'], ['163', '163'], ['126', '126'], ['gmail', 'Gmail'], ['outlook', 'Outlook'], ['icloud', 'iCloud'], ['other', 'Other']]
+const OUTLOOK_DOMAINS = ['outlook.com', 'hotmail.com', 'live.com', 'msn.com']
+const guessProvider = (address, microsoft = false) => {
   const domain = address.split('@')[1]?.toLowerCase() ?? ''
   if (['qq.com', 'foxmail.com'].includes(domain)) return 'qq'
   if (['163.com', '126.com'].includes(domain)) return domain.slice(0, 3)
   if (['gmail.com', 'googlemail.com'].includes(domain)) return 'gmail'
+  if (microsoft && OUTLOOK_DOMAINS.includes(domain)) return 'outlook'
   if (['icloud.com', 'me.com', 'mac.com'].includes(domain)) return 'icloud'
   return ''
 }
@@ -631,9 +634,11 @@ function MailForm({ mail, actions, onClose }) {
   const [copies, setCopies] = useState(0)
   const busyRef = useRef(false)
   const set = (key, value) => setFields(current => ({ ...current, [key]: value }))
-  const chosen = fields.provider || guessProvider(fields.address) || 'qq'
+  const providers = PROVIDERS.filter(([id]) => id !== 'outlook' || mail?.microsoft === true)
+  const chosen = fields.provider || guessProvider(fields.address, mail?.microsoft === true) || 'qq'
   const guide = MAIL_GUIDES[chosen]
   const google = chosen === 'gmail' && mail?.google === true
+  const outlook = chosen === 'outlook' && mail?.microsoft === true
   const go = (task, done) => {
     if (busyRef.current) return
     busyRef.current = true
@@ -650,26 +655,29 @@ function MailForm({ mail, actions, onClose }) {
     void navigator.clipboard?.writeText(mailDiagnostics(error.code, error.provider)).then(() => setCopies(n => n + 1), () => {})
   }
   const add = () => go(() => actions.mailAccountAdd({ address: fields.address.trim(), password: fields.password, provider: chosen, imapHost: fields.imapHost.trim(), smtpHost: fields.smtpHost.trim() }), onClose)
-  const signInWithGoogle = () => {
+  const signIn = (provider, flag) => {
     const win = reserveWindow()
-    go(() => actions.mailAccountAdd({ address: fields.address.trim(), google: true }).catch((failure) => { win.close(); throw failure }), (view) => {
-      const url = view?.mail?.pending?.at(-1)?.url ?? view?.pending?.at(-1)?.url
+    go(() => actions.mailAccountAdd({ address: fields.address.trim(), [flag]: true }).catch((failure) => { win.close(); throw failure }), (view) => {
+      const pending = [...(view?.mail?.pending ?? view?.pending ?? [])]
+      const url = pending.find(entry => entry.provider === provider)?.url ?? pending.at(-1)?.url
       if (url) win.go(url)
       else win.close()
       onClose()
     })
   }
+  const signInWithGoogle = () => signIn('google', 'google')
+  const signInWithMicrosoft = () => signIn('microsoft', 'microsoft')
   const input = (key, label, extra = {}) => h('input', { className: 'bt-input', 'aria-label': label, placeholder: label, value: fields[key], autoComplete: 'off', spellCheck: false, disabled: busy, onChange: e => set(key, e.target.value), ...extra })
   return h('div', { className: 'bt-connector-form bt-mail-form' },
     h(Segmented, { label: t('Provider'), value: chosen, className: 'bt-mail-seg' },
-      PROVIDERS.map(([id, label]) => h('button', { key: id, type: 'button', 'aria-pressed': chosen === id, disabled: busy, onClick: () => set('provider', id) }, id === 'other' ? t(label) : label))),
+      providers.map(([id, label]) => h('button', { key: id, type: 'button', 'aria-pressed': chosen === id, disabled: busy, onClick: () => set('provider', id) }, id === 'other' ? t(label) : label))),
     guide ? h('div', { className: 'bt-mail-guide' },
       h('ol', null, guide.steps.map(step => h('li', { key: step }, t(step, { host: guide.host })))),
       h('div', { className: 'bt-mail-links' },
         h('button', { type: 'button', className: 'bt-connector-link', onClick: () => openPage(guide.open) }, t('Open {host}', { host: guide.host })),
         h('button', { type: 'button', className: 'bt-connector-link', onClick: () => openPage(guide.help) }, t('Official help')))) : null,
     input('address', t('Email address'), { type: 'email' }),
-    h('label', { className: 'bt-q-field bt-secret-field' }, h(MaskedInput, { value: fields.password, onChange: value => set('password', value), onEnter: add, label: t(guide?.label ?? 'Password or app password'), disabled: busy })),
+    outlook ? null : h('label', { className: 'bt-q-field bt-secret-field' }, h(MaskedInput, { value: fields.password, onChange: value => set('password', value), onEnter: add, label: t(guide?.label ?? 'Password or app password'), disabled: busy })),
     chosen === 'other' ? h('div', { className: 'bt-provider-pair' }, input('imapHost', t('IMAP host')), input('smtpHost', t('SMTP host'))) : null,
     busy && chosen === 'gmail' ? h('div', { className: 'bt-set-hint', role: 'status' }, t('Checking Gmail. This can take up to 20 seconds.')) : null,
     error ? h('div', { className: 'bt-mail-error', role: 'alert' }, gmailFailure ? t(gmailFailure) : hostText(error.message)) : null,
@@ -679,9 +687,10 @@ function MailForm({ mail, actions, onClose }) {
         copies > 0 ? h('span', { key: copies, className: 'bt-connector-copied-text' }, h(CheckIcon), t('Copied to clipboard')) : null)) : null,
     h('div', { className: 'bt-secret-row-actions' },
       google ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: signInWithGoogle }, t('Sign in with Google')) : null,
+      outlook ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: signInWithMicrosoft }, t('Sign in with Microsoft')) : null,
       h('span', { className: 'bt-set-hint' }),
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: onClose }, t('Cancel')),
-      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || !fields.address.includes('@') || fields.password === '' || (chosen === 'other' && (fields.imapHost.trim() === '' || fields.smtpHost.trim() === '')), onClick: add }, busy ? t('Verifying…') : t('Add'))))
+      outlook ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || !fields.address.includes('@') || fields.password === '' || (chosen === 'other' && (fields.imapHost.trim() === '' || fields.smtpHost.trim() === '')), onClick: add }, busy ? t('Verifying…') : t('Add'))))
 }
 
 // The Mailbox in the catalog: one row for every mail service, with the add form.
@@ -694,7 +703,7 @@ export function MailCatalogRow({ mail, actions, readOnly = false }) {
       h('span', { className: 'bt-connector-mark' }, h(ConnectorMark, { connector: { id: 'mail', name: t('Mailbox') } })),
       h('span', { className: 'bt-connector-text' },
         h('span', { className: 'bt-connector-name' }, t('Mailbox')),
-        h('span', { className: 'bt-connector-status' }, t('QQ, 163, 126, Gmail, iCloud, and other IMAP mail'))),
+        h('span', { className: 'bt-connector-status' }, t('QQ, 163, 126, Gmail, Outlook, iCloud, and other IMAP mail'))),
       open ? null : h('span', { className: 'bt-connector-actions' },
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => { if (!readOnly) setOpen(true) } }, (mail?.accounts?.length ?? 0) > 0 ? t('Add another') : t('Connect')))),
     !readOnly && open ? h(MailForm, { mail, actions, onClose: () => setOpen(false) }) : null)
