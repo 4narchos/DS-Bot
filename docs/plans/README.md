@@ -109,6 +109,7 @@
 | 文档 | 说明 |
 |---|---|
 | [一个 Bot 同时跑两个会话](2026-11-13-parallel-sessions.md) | 已废除（#2039、#2042）：由单 Bot 单连续对话 + [Bot 异步工作](2026-11-16-async-work.md)取代 |
+| [Microsoft 邮件（Outlook）](2026-12-14-microsoft-mail-provider.md) | 用 Microsoft 登录添加 Outlook/Hotmail/Live/Microsoft 365 邮箱；Graph 负责读写发；UI 与 Google 一样只在两个环境变量配置后出现；设置见 [microsoft-mail.md](../microsoft-mail.md) |
 
 ## 新文档模板
 
