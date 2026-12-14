@@ -1049,7 +1049,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
                 initialNumToRender={14}
                 maxToRenderPerBatch={10}
                 windowSize={11}
-                onEndReached={() => void loadMore()}
+                // An empty new part stays empty until Load earlier is tapped, instead of filling with the last part.
+                onEndReached={() => { if (page.items.length > 0 || older.length > 0) void loadMore() }}
                 onEndReachedThreshold={0.6}
                 maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: awayFromLatest ? undefined : 60 }}
                 onContentSizeChange={() => {
