@@ -48,6 +48,32 @@ const MAX_MODELS = 500
 // `max_completion_tokens`). Every OpenAI-compatible server accepts `system` and
 // `max_tokens`, and reasoning models such as Kimi and DeepSeek require
 // `reasoning_content` on replayed assistant messages.
+//
+// Local OpenAI-compatible vision servers (llama.cpp on loopback or a private LAN
+// address) decode images with stb_image, which has no WebP decoder: any WebP data
+// URL is refused with "Failed to load image or audio file" (#3964). Upstream, an
+// alpha-bearing screenshot is re-encoded to WebP at the request layer whenever it
+// exceeds the route's 1 MiB / 2048^2px inline budget, so even a PNG tool screenshot
+// reached llama.cpp as WebP. Raising those two budgets past the attachment
+// normalization caps (4 MiB, 2048x2048) makes the request layer pass the already
+// normalized PNG/JPEG bytes through untouched. Remote endpoints keep pi-ai's
+// defaults: their payloads get no larger, and hosted vision APIs accept WebP.
+const LOCAL_IMAGE_REQUEST_BUDGET = {
+  requestImagePixelBudget: 2048 * 2048,
+  requestImageMaxBytes: 4 * 1024 * 1024,
+}
+
+const PRIVATE_IPV4 = /^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/
+const isLocalEndpoint = (baseURL) => {
+  if (typeof baseURL !== 'string') return false
+  let url
+  try { url = new URL(baseURL) } catch { return false }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  return host === 'localhost'
+    || host.endsWith('.local')
+    || host === '::1'
+    || PRIVATE_IPV4.test(host)
+}
 const CUSTOM_COMPAT = {
   'openai-completions': {
     supportsDeveloperRole: false,
@@ -207,6 +233,23 @@ function compatForRoute(id, profile) {
   const current = typeof profile.compat === 'object' && profile.compat !== null ? profile.compat : {}
   if (Object.keys(defaults).every(key => current[key] !== undefined)) return undefined
   return { ...defaults, ...current }
+}
+
+// The route's inline image budgets: a local vision server keeps the normalized
+// PNG/JPEG bytes (see LOCAL_IMAGE_REQUEST_BUDGET); anything else inherits pi-ai's
+// defaults by leaving the fields unset. Explicit user settings win per field.
+function imageBudgetForRoute(id, profile) {
+  if (typeof profile !== 'object' || profile === null) return undefined
+  const api = typeof profile.api === 'string'
+    ? profile.api
+    : (typeof profile.baseURL === 'string' || Array.isArray(profile.models)) ? catalogProtocol(id) : undefined
+  if (api !== 'openai-completions' || !isLocalEndpoint(profile.baseURL)) return undefined
+  const budget = {}
+  for (const field of Object.keys(LOCAL_IMAGE_REQUEST_BUDGET)) {
+    const value = whole(profile[field]) ?? LOCAL_IMAGE_REQUEST_BUDGET[field]
+    if (!sameValue(profile[field], value)) budget[field] = value
+  }
+  return Object.keys(budget).length > 0 ? budget : undefined
 }
 
 const stale = () => Object.assign(new Error('The provider settings changed in another window; open the provider again and retry'), { code: 'bot/stale' })
@@ -428,6 +471,12 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     for (const [id, profile] of Object.entries(userProviders)) {
       const nextCompat = compatForRoute(id, profile)
       if (nextCompat !== undefined) ops.push({ op: 'set', path: ['providers', id, 'compat'], value: nextCompat })
+      const budget = imageBudgetForRoute(id, profile)
+      if (budget !== undefined) {
+        for (const [field, value] of Object.entries(budget)) {
+          ops.push({ op: 'set', path: ['providers', id, field], value })
+        }
+      }
     }
     if (ops.length === 0) return
     await found.settings.mutate(PI_AI, ops, section.revision)
@@ -784,11 +833,13 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     const baseCompat = CUSTOM_COMPAT[api]
     const extraCompat = official ? presetCompat(preset, api) : undefined
     const compat = baseCompat || extraCompat ? { ...baseCompat, ...extraCompat } : undefined
+    const imageBudget = imageBudgetForRoute(preset.id, { api, baseURL })
     return {
       displayName,
       api,
       baseURL,
       ...(compat ? { compat } : {}),
+      ...(imageBudget ?? {}),
       models,
       ...(retryPolicy !== undefined ? { retryPolicy } : {}),
     }
@@ -803,11 +854,14 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     if (new Set(models.map(model => model.id)).size !== models.length) throw invalid('Two models have the same id')
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : ''
     const compat = CUSTOM_COMPAT[body.api]
+    const baseURL = checkEndpoint(body.baseURL)
+    const imageBudget = imageBudgetForRoute(body.provider, { api: body.api, baseURL })
     return {
       ...(name ? { displayName: name } : {}),
       api: body.api,
-      baseURL: checkEndpoint(body.baseURL),
+      baseURL,
       ...(compat ? { compat: { ...compat } } : {}),
+      ...(imageBudget ?? {}),
       models,
     }
   }

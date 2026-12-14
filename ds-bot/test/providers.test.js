@@ -221,6 +221,78 @@ test('existing custom routes and custom-endpoint catalog routes backfill missing
   assert.deepEqual(writes, [])
 })
 
+test('local OpenAI-compatible routes keep images inline in PNG/JPEG instead of WebP (#3964)', async () => {
+  const user = {
+    providers: {
+      // llama.cpp on loopback: stb_image there cannot decode WebP, so the route
+      // must carry budgets past the normalization caps and pass bytes through.
+      'mini-local': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        models: [{ id: 'qwen-vl' }],
+      },
+      // A LAN address counts as local too; an explicit byte budget is kept.
+      'lan-box': {
+        api: 'openai-completions',
+        baseURL: 'http://192.168.1.20:1234/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 2 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+      // A remote gateway accepts WebP and keeps pi-ai's inline defaults untouched.
+      relay: {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        models: [{ id: 'qwen-vl' }],
+      },
+      // A local Anthropic-messages route is not an OpenAI-completions route.
+      'local-Muse': {
+        api: 'anthropic-messages',
+        baseURL: 'http://localhost:9999/v1',
+        models: [{ id: 'claude-a' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user, catalog: { anthropic: ['claude-a'] } })
+  await rt.providersView()
+  assert.deepEqual(writes, [['llm-pi-ai', [
+    { op: 'set', path: ['providers', 'mini-local', 'requestImagePixelBudget'], value: 2048 * 2048 },
+    { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+    { op: 'set', path: ['providers', 'lan-box', 'requestImagePixelBudget'], value: 2048 * 2048 },
+  ]]])
+  // A second read sees every budget in place and writes nothing again.
+  writes.length = 0
+  await rt.providersView()
+  assert.deepEqual(writes, [])
+  // The written budgets satisfy the real dsh-llm-pi-ai schema.
+  const section = rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai')
+  const validated = PiAiConfig(section.value).providers.get()
+  assert.equal(validated['mini-local'].requestImagePixelBudget, 2048 * 2048)
+  assert.equal(validated['mini-local'].requestImageMaxBytes, 4 * 1024 * 1024)
+  assert.equal(validated['lan-box'].requestImageMaxBytes, 2 * 1024 * 1024)
+  assert.equal(validated['relay'].requestImageMaxBytes, 1024 * 1024)
+})
+
+test('a newly added local custom route carries the inline image budgets (#3964)', async () => {
+  const { rt, writes } = dsh()
+  await rt.addProvider({
+    custom: true,
+    name: 'MiniLocal',
+    provider: 'mini-local',
+    api: 'openai-completions',
+    baseURL: 'http://localhost:8686/v1',
+    models: [{ id: 'qwen-vl', inputModalities: ['text', 'image'] }],
+  })
+  const profile = writes.at(-1)[1].find(op => op.op === 'set' && op.path[0] === 'providers').value
+  assert.equal(profile.requestImagePixelBudget, 2048 * 2048)
+  assert.equal(profile.requestImageMaxBytes, 4 * 1024 * 1024)
+  // And the profile validates against the real dsh-llm-pi-ai schema.
+  const validated = PiAiConfig({ providers: { 'mini-local': profile } }).providers.get()['mini-local']
+  assert.equal(validated.requestImageMaxBytes, 4 * 1024 * 1024)
+})
+
 test('a custom gateway model whose id matches a built-in catalog model inherits its context window and image support when the endpoint omits them', async () => {
   const { rt, writes } = dsh({ catalog: { 'kimi-coding': ['k3.1-pro'] } })
   const origList = rt.ctx.llm.listConfigurableProviders
