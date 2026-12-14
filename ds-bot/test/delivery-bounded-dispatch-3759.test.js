@@ -5,7 +5,7 @@
 // finish without blocking message injection), release session leases cleanly with zero
 // unhandledRejections, and emit redacted per-stage timing diagnostics on timeout or slow sends.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
@@ -2060,6 +2060,1160 @@ test('Issue #3759 (P1-2 silent notes after late cold activation): pending SQLite
     genGate.resolve()
     await delay(40)
     assert.equal(hGen.writerAgent.notes.length, 0, 'late replay must respect foregroundNoteGeneration and skip retired notes')
+  }
+
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (R3 F1 Trace A & B + lease/chat guards): overlapping cold dispatchNote and mid-resolve Turn 1 ack never duplicate or re-deliver silent notes', async () => {
+  const unhandled = trackUnhandledRejections()
+
+  const runPreStepWaterfall = async (ctx, payload, terminalNext) => {
+    const raw = ctx.listeners.get('agent/pre-step') ?? []
+    let idx = 0
+    const next = async () => {
+      if (idx < raw.length) {
+        const fn = raw[idx++]
+        return fn(payload, next)
+      }
+      return terminalNext()
+    }
+    return next()
+  }
+
+  const makeColdNoteHost = async (tag, { activationTimeoutMs = 40 } = {}) => {
+    const home = makeHome(tag)
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotIds: ['a'],
+      bots: {
+        a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'dm-a', createdAt: 1 },
+        b: { id: 'b', name: 'Writer', role: 'Write', sessionId: 'dm-b', createdAt: 2 },
+      },
+      rooms: {},
+      agents: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+      prefs: {},
+      revision: 0,
+    }))
+    const agentsMap = new Map()
+    const turns = new Map()
+    const turnInputs = []
+    let seq = 0
+    let msgId = 0
+    const makeAgent = (sessionId) => {
+      const events = []
+      const notes = []
+      const inboxNotes = []
+      return {
+        id: sessionId,
+        status: 'idle',
+        capabilities: { zeroWakeNote: true, idempotency: true },
+        session: {
+          id: sessionId,
+          header: {},
+          requestHeader: () => undefined,
+          snapshotEvents: () => [...events],
+        },
+        inbox: {
+          nextStep: [],
+          nextTurn: [],
+          notes: inboxNotes,
+          remove() { return false },
+        },
+        notes,
+        events,
+        followup() {},
+        steer() {},
+        appendNote(msg, opts) {
+          const entry = msg?.id !== undefined ? msg : { ...msg, id: `n-${sessionId}-${++msgId}` }
+          events.push({
+            seq: ++seq,
+            type: 'agent/inbox/spliced',
+            data: { target: 'note', start: 0, removedCount: 0, inserted: [entry] },
+          })
+          notes.push({ msg: entry, opts })
+          inboxNotes.push(entry)
+        },
+        async whenIdle() {},
+      }
+    }
+    const writerAgent = makeAgent('dm-b')
+    agentsMap.set('dm-a', makeAgent('dm-a'))
+
+    let resolveWriter = async () => {
+      agentsMap.set('dm-b', writerAgent)
+      return writerAgent
+    }
+    const ctx = fakeContext({
+      services: {
+        agents: {
+          get: id => agentsMap.get(id),
+          list: () => [...agentsMap.values()],
+        },
+      },
+    })
+    const emit = (id, type, data) => {
+      const ev = { type, seq: ++seq, data }
+      const ag = agentsMap.get(id)
+      if (ag?.events) ag.events.push(ev)
+      for (const listener of ctx.listeners.get('session/event') ?? []) {
+        if (listener.length >= 2) listener({ id }, ev)
+      }
+    }
+    Object.assign(ctx, {
+      llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+      workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
+      sessionTitle: { rename: async () => {} },
+      sessions: { flush: async () => true },
+      sessionController: {
+        capabilities: { zeroWakeNote: true, idempotency: true },
+        create: async () => ({ sessionId: 's-new' }),
+        selectModel: async () => {},
+        page: async () => ({ events: [], hasMore: false }),
+        async resolveAgent(sessionId) {
+          if (sessionId === 'dm-b') return { agent: await resolveWriter() }
+          const ag = agentsMap.get(sessionId)
+          return ag ? { agent: ag } : { error: { code: 'session/not-found', message: `missing ${sessionId}` } }
+        },
+        async prompt(request) {
+          const sid = request.sessionId
+          let ag = agentsMap.get(sid)
+          if (!ag && sid === 'dm-b') {
+            ag = writerAgent
+            agentsMap.set(sid, ag)
+          }
+          const turn = (turns.get(sid) ?? 0) + 1
+          turns.set(sid, turn)
+          ag.status = 'running'
+          const claimedNotes = ag.inbox.notes.splice(0)
+          if (claimedNotes.length > 0) {
+            ag.events.push({
+              seq: ++seq,
+              type: 'agent/inbox/spliced',
+              data: { target: 'note', start: 0, removedCount: claimedNotes.length, inserted: [], outcome: 'claimed' },
+            })
+          }
+          const userMsg = createUserMessage({
+            content: request.content,
+            source: { kind: 'user', rpcId: request.requestId },
+          })
+          const claimed = [...claimedNotes, userMsg]
+          const decision = await runPreStepWaterfall(
+            ctx,
+            { agent: ag, step: 1, messages: claimed, signal: new AbortController().signal },
+            async () => ({ kind: 'enter', messages: claimed }),
+          )
+          const finalMessages = decision?.kind === 'enter' && Array.isArray(decision.messages) ? decision.messages : []
+          turnInputs.push({ sessionId: sid, turn, messages: finalMessages })
+          emit(sid, 'turn/start', { turn })
+          for (const msg of finalMessages) {
+            emit(sid, 'user/message', { content: msg.content, source: msg.source })
+          }
+          emit(sid, 'assistant/message', { message: { content: [{ type: 'text', text: 'Done.' }] } })
+          ag.status = 'idle'
+          emit(sid, 'turn/end', { turn, reason: { kind: 'completed' } })
+          return { accepted: true, sessionId: sid }
+        },
+      },
+    })
+    const rt = createRuntime(ctx, { home })
+    rt.dispatchActivationTimeoutMs = activationTimeoutMs
+    rt.dispatchFlushTimeoutMs = 40
+    rt.ensureCapabilities = async () => {}
+    cleanups.push(async () => {
+      await rt.ledger?.flush?.()
+      await ctx.dispose()
+    })
+    await rt.load()
+    return {
+      ctx,
+      rt,
+      agentsMap,
+      writerAgent,
+      turnInputs,
+      setResolveWriter(fn) { resolveWriter = fn },
+    }
+  }
+
+  // Trace A: Overlapping cold dispatchNote calls (Call 1 times out, Call 2 is still in-budget
+  // when shared activation settles and Call 1's onLateSettle replays BOTH A and B).
+  // Both note A and note B must be appended STRICTLY ONCE, and session leases must stay clean.
+  {
+    const h = await makeColdNoteHost('r3-f1-trace-a', { activationTimeoutMs: 55 })
+    const actGate = Promise.withResolvers()
+    const sharedActivation = actGate.promise.then(() => {
+      h.agentsMap.set('dm-b', h.writerAgent)
+      return h.writerAgent
+    })
+    let leaseCount = 0
+    const origWithLease = h.rt.withSessionLease
+    h.rt.withSessionLease = (sid, fn) => {
+      if (sid === 'dm-b') leaseCount += 1
+      return origWithLease(sid, fn)
+    }
+    h.setResolveWriter(() => sharedActivation)
+
+    // Call 1 (note A) starts at t=0 (deadline t=55ms).
+    const p1 = h.rt.dispatchNote('fg:b', 'Note A', { idempotencyKey: 'trace-a-note-1' })
+    // Call 2 (note B) starts at t=35ms (deadline t=90ms).
+    await delay(35)
+    const p2 = h.rt.dispatchNote('fg:b', 'Note B', { idempotencyKey: 'trace-a-note-2' })
+
+    // Wait for Call 1 to time out (~55ms), while Call 2 is STILL in-budget.
+    const res1 = await waitWithin(p1, 400, 'Call 1 must time out at actBudgetMs')
+    assert.equal(res1.delivered, false)
+    assert.equal(res1.queuedInDb, true)
+    assert.equal(h.writerAgent.notes.length, 0)
+
+    // Settle shared activation (~65ms total -> within Call 2's budget, after Call 1's timeout!).
+    actGate.resolve()
+    const res2 = await waitWithin(p2, 400, 'Call 2 must complete within budget')
+    await delay(30)
+
+    assert.equal(res2.delivered, true)
+    assert.equal(res2.queuedInDb, true)
+    assert.ok(leaseCount >= 2, `direct dispatchNote must acquire session lease (got ${leaseCount})`)
+    assert.equal(h.rt.sessionPoolStats().activeLeases, 0, 'all session leases must be released')
+    const keys = h.writerAgent.notes.map(n => n.opts?.idempotencyKey ?? n.msg?.source?.idempotencyKey)
+    assert.equal(keys.filter(k => k === 'trace-a-note-1').length, 1, `Note A must be appended strictly once, got: ${JSON.stringify(keys)}`)
+    assert.equal(keys.filter(k => k === 'trace-a-note-2').length, 1, `Note B must be appended strictly once, got: ${JSON.stringify(keys)}`)
+    assert.equal(h.writerAgent.notes.length, 2, `expected exactly 2 appended notes (A and B), got ${h.writerAgent.notes.length}`)
+  }
+
+  // Trace B: dispatchNote inserts note 1 into SQLite and awaits resolveAgent (in-budget);
+  // meanwhile Turn 1 delivers & acks note 1 via pre-step; then dispatchNote's resolveAgent
+  // finishes -> MUST NOT append already-acked note 1 into Turn 2!
+  {
+    const h = await makeColdNoteHost('r3-f1-trace-b', { activationTimeoutMs: 500 })
+    const resolveGate = Promise.withResolvers()
+    const resolveEntered = Promise.withResolvers()
+    let resolveCalls = 0
+    h.setResolveWriter(async () => {
+      resolveCalls += 1
+      if (resolveCalls === 1) {
+        resolveEntered.resolve()
+        await resolveGate.promise
+      }
+      h.agentsMap.set('dm-b', h.writerAgent)
+      return h.writerAgent
+    })
+
+    const notePromise = h.rt.dispatchNote('fg:b', 'Note 1 consumed during Turn 1', { idempotencyKey: 'trace-b-note-1' })
+    await waitWithin(resolveEntered.promise, 400, 'dispatchNote must enter cold resolveAgent')
+    assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 1)
+
+    // Turn 1 runs via raw prompt -> agent/pre-step delivers note 1 and user/message acks it in SQLite.
+    await h.ctx.sessionController.prompt({
+      requestId: 'req-trace-b-turn-1',
+      sessionId: 'dm-b',
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Turn 1 user prompt' }],
+    })
+    assert.equal(h.turnInputs.length, 1)
+    assert.equal(h.turnInputs[0].messages.filter(m => m?.source?.silent === true).length, 1, 'Turn 1 must receive note 1 once')
+    assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 0, 'Turn 1 must ack note 1 in SQLite')
+
+    // Now dispatchNote's in-budget resolveAgent finishes!
+    resolveGate.resolve()
+    const noteRes = await waitWithin(notePromise, 400, 'dispatchNote must finish cleanly')
+    assert.equal(noteRes.delivered, false, 'already-acked note must not be re-appended on direct cold path')
+    assert.equal(h.writerAgent.notes.length, 0, 'appendNote must NOT be called after note was already consumed and acked in Turn 1')
+
+    // Turn 2 must receive ZERO silent notes.
+    await h.ctx.sessionController.prompt({
+      requestId: 'req-trace-b-turn-2',
+      sessionId: 'dm-b',
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Turn 2 user prompt' }],
+    })
+    assert.equal(h.turnInputs.length, 2)
+    assert.equal(h.turnInputs[1].messages.filter(m => m?.source?.silent === true).length, 0, 'Turn 2 must NOT receive already-consumed note 1')
+    assert.equal(h.rt.sessionPoolStats().activeLeases, 0)
+  }
+
+  // Live chat ownership guard: if Bot switches foreground part during cold resolveAgent,
+  // dispatchNote must refuse to append to the stale session.
+  {
+    const h = await makeColdNoteHost('r3-f1-chat-ownership', { activationTimeoutMs: 500 })
+    const resolveGate = Promise.withResolvers()
+    const resolveEntered = Promise.withResolvers()
+    h.setResolveWriter(async () => {
+      resolveEntered.resolve()
+      await resolveGate.promise
+      h.agentsMap.set('dm-b', h.writerAgent)
+      return h.writerAgent
+    })
+
+    const notePromise = h.rt.dispatchNote('fg:b', 'Note racing part switch', { idempotencyKey: 'trace-part-switch-1' })
+    await waitWithin(resolveEntered.promise, 400, 'dispatchNote must enter resolveAgent')
+    h.rt.state.bots.b.sessionId = 'dm-b-new-part'
+    resolveGate.resolve()
+    const res = await waitWithin(notePromise, 400, 'dispatchNote must settle cleanly')
+    assert.equal(res.delivered, false)
+    assert.equal(h.writerAgent.notes.length, 0, 'dispatchNote must not append to stale chat session after part switch')
+  }
+
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (R3 F4 idle B3/B4 crash recovery): collectAlreadyPresentNoteIdentities ignores unclosed claimedInCurrentTurn when agent is idle', async () => {
+  const unhandled = trackUnhandledRejections()
+  const home = makeHome('r3-f4-idle-claimed')
+  const agentsMap = new Map()
+  const ctx = {
+    get: name => (name === 'agents' ? agentsMap : undefined),
+    sessionController: { capabilities: { zeroWakeNote: true, idempotency: true } },
+    sessions: { flush: async () => true },
+    on: () => () => {},
+    effect: (fn) => {
+      const d = fn()
+      if (typeof d === 'function') cleanups.push(d)
+      return () => {}
+    },
+  }
+  const state = {
+    bots: {
+      b: { id: 'b', name: 'Writer', sessionId: 'dm-b' },
+    },
+    rooms: {},
+    exchanges: [],
+  }
+  const rt = {
+    ctx,
+    home,
+    state,
+    readOnly: () => undefined,
+    warn: () => {},
+    botOf: id => state.bots[id],
+    chatOf: id => state.bots[id]?.sessionId,
+    chatOwners: new Map([['dm-b', 'b']]),
+  }
+  installCoordDb(rt)
+  installAdapter(rt)
+  cleanups.push(() => { rt.coordDb?.close?.() })
+
+  const { work } = rt.coordDb.ensureForegroundWork({ botId: 'b', sessionId: 'dm-b' })
+  const recv = rt.coordDb.receiveMessage({
+    workId: work.workId,
+    kind: 'note',
+    dedupKey: 'crash-claimed-note-1',
+    dshIdempotencyKey: 'crash-claimed-note-1',
+    bodyPreview: 'Must survive B3/B4 crash',
+    payload: { renderedText: '[Note from Chief · FYI only, no reply needed]\nMust survive B3/B4 crash', role: 'note' },
+    wake: false,
+  })
+  const crashedEvents = [
+    {
+      seq: 1,
+      type: 'agent/inbox/spliced',
+      data: {
+        target: 'note',
+        start: 0,
+        removedCount: 0,
+        inserted: [{
+          id: 'n-crash-1',
+          source: { idempotencyKey: 'crash-claimed-note-1', coordWorkId: work.workId, coordNoteSeq: recv.message.seq },
+        }],
+      },
+    },
+    { seq: 2, type: 'turn/start', data: { turn: 1 } },
+    {
+      seq: 3,
+      type: 'agent/inbox/spliced',
+      data: { target: 'note', start: 0, removedCount: 1, inserted: [], outcome: 'claimed' },
+    },
+  ]
+
+  // 1. Live running agent with claimed note in current turn -> treated as present (do NOT duplicate).
+  const runningNotes = []
+  const runningAgent = {
+    id: 'dm-b',
+    status: 'running',
+    capabilities: { zeroWakeNote: true, idempotency: true },
+    session: { id: 'dm-b', snapshotEvents: () => crashedEvents },
+    inbox: { nextStep: [], nextTurn: [], notes: [] },
+    appendNote(msg, opts) { runningNotes.push({ msg, opts }) },
+  }
+  agentsMap.set('dm-b', runningAgent)
+  assert.equal(await rt.drainPendingNotes('dm-b'), 0, 'running agent with in-flight claimed note must not be double-appended')
+  assert.equal(runningNotes.length, 0)
+
+  // 2. Recovered idle agent after B3/B4 crash (unclosed turn/start + spliced(claimed), no user/message/turn/end)
+  //    -> drainPendingNotes MUST still re-deliver the unread SQLite note!
+  const recoveredNotes = []
+  const recoveredIdleAgent = {
+    id: 'dm-b',
+    status: 'idle',
+    capabilities: { zeroWakeNote: true, idempotency: true },
+    session: { id: 'dm-b', snapshotEvents: () => crashedEvents },
+    inbox: { nextStep: [], nextTurn: [], notes: [] },
+    appendNote(msg, opts) { recoveredNotes.push({ msg, opts }) },
+  }
+  agentsMap.set('dm-b', recoveredIdleAgent)
+  assert.equal(await rt.drainPendingNotes('dm-b'), 1, 'recovered idle agent must re-deliver unread SQLite note after unclosed claimed turn crash')
+  assert.equal(recoveredNotes.length, 1)
+  assert.equal(recoveredNotes[0].opts?.idempotencyKey, 'crash-claimed-note-1')
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (R3 F5 late flush guards in delivery.js): late flush resolving after ctx.dispose(), bot deletion, or readOnly never writes/recreates pair ledger files', async () => {
+  const unhandled = trackUnhandledRejections()
+
+  // 1. Late flush resolves after ctx.dispose() -> no delivered record / no recreated pair ledger file.
+  {
+    const flushGate = Promise.withResolvers()
+    const { rt, disposeEffects } = makeHarness('r3-f5-dispose', {
+      flush: async () => { await flushGate.promise; return true },
+      rt: { dispatchFlushTimeoutMs: 30 },
+    })
+    await assert.rejects(
+      () => rt.deliver({
+        fromId: 'a',
+        toId: 'b',
+        sessionId: 'dm-b',
+        role: 'request',
+        exchangeId: 'ex-f5-dispose',
+        text: 'Before dispose',
+      }),
+      err => err?.code === 'coordination/dispatch-timeout' && err?.delivered === true,
+    )
+    await rt.ledger.flush()
+    const bookPath = join(rt.home, 'ledger', 'pair-a-b.jsonl')
+    assert.equal(existsSync(bookPath), true)
+    assert.equal(rt.exchangesOf('a', 'b').length, 0, 'not marked delivered before flush settles')
+    rmSync(bookPath, { force: true })
+    assert.equal(existsSync(bookPath), false)
+
+    disposeEffects()
+    flushGate.resolve()
+    await delay(40)
+    await rt.ledger.flush()
+    assert.equal(existsSync(bookPath), false, 'late flush after dispose must NOT recreate pair ledger file')
+    assert.equal(rt.exchangesOf('a', 'b').length, 0)
+  }
+
+  // 2. Late flush resolves after target Bot deletion -> no delivered record / no recreated pair ledger file.
+  {
+    const flushGate = Promise.withResolvers()
+    const { rt, state } = makeHarness('r3-f5-delete-to', {
+      flush: async () => { await flushGate.promise; return true },
+      rt: { dispatchFlushTimeoutMs: 30 },
+    })
+    await assert.rejects(
+      () => rt.deliver({
+        fromId: 'a',
+        toId: 'b',
+        sessionId: 'dm-b',
+        role: 'request',
+        exchangeId: 'ex-f5-del-to',
+        text: 'Before delete to',
+      }),
+      err => err?.code === 'coordination/dispatch-timeout' && err?.delivered === true,
+    )
+    await rt.ledger.flush()
+    const bookPath = join(rt.home, 'ledger', 'pair-a-b.jsonl')
+    rmSync(bookPath, { force: true })
+    delete state.bots.b
+
+    flushGate.resolve()
+    await delay(40)
+    await rt.ledger.flush()
+    assert.equal(existsSync(bookPath), false, 'late flush after deleting target Bot must NOT recreate pair ledger file')
+  }
+
+  // 3. Late flush resolves after sender Bot deletion -> no delivered record / no recreated pair ledger file.
+  {
+    const flushGate = Promise.withResolvers()
+    const { rt, state } = makeHarness('r3-f5-delete-from', {
+      flush: async () => { await flushGate.promise; return true },
+      rt: { dispatchFlushTimeoutMs: 30 },
+    })
+    await assert.rejects(
+      () => rt.deliver({
+        fromId: 'a',
+        toId: 'b',
+        sessionId: 'dm-b',
+        role: 'request',
+        exchangeId: 'ex-f5-del-from',
+        text: 'Before delete from',
+      }),
+      err => err?.code === 'coordination/dispatch-timeout' && err?.delivered === true,
+    )
+    await rt.ledger.flush()
+    const bookPath = join(rt.home, 'ledger', 'pair-a-b.jsonl')
+    rmSync(bookPath, { force: true })
+    delete state.bots.a
+
+    flushGate.resolve()
+    await delay(40)
+    await rt.ledger.flush()
+    assert.equal(existsSync(bookPath), false, 'late flush after deleting sender Bot must NOT recreate pair ledger file')
+  }
+
+  // 4. Late flush resolves after entering readOnly mode -> must NOT mark delivered.
+  {
+    const flushGate = Promise.withResolvers()
+    let readOnlyReason
+    const { rt } = makeHarness('r3-f5-readonly', {
+      flush: async () => { await flushGate.promise; return true },
+      rt: {
+        dispatchFlushTimeoutMs: 30,
+        readOnly: () => readOnlyReason,
+      },
+    })
+    await assert.rejects(
+      () => rt.deliver({
+        fromId: 'a',
+        toId: 'b',
+        sessionId: 'dm-b',
+        role: 'request',
+        exchangeId: 'ex-f5-ro',
+        text: 'Before readonly',
+      }),
+      err => err?.code === 'coordination/dispatch-timeout' && err?.delivered === true,
+    )
+    await rt.ledger.flush()
+    readOnlyReason = 'another host holds state.lock'
+    flushGate.resolve()
+    await delay(40)
+    await rt.ledger.flush()
+    assert.equal(rt.exchangesOf('a', 'b').length, 0, 'late flush in readOnly mode must NOT mark pair ledger delivered')
+  }
+
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (R3 F2, F3 & F6 in groups.js): hung flush >250ms while idle never duplicates followup or wedges recovery, defers parent result consumption until persistence/reply, and resetBackoff shortens armed long retry timer', async () => {
+  const unhandled = trackUnhandledRejections()
+
+  const makeGroupFlushHost = async (tag, { flushTimeoutMs = 40 } = {}) => {
+    const home = makeHome(tag)
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotIds: ['a'],
+      bots: {
+        a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 },
+        b: { id: 'b', name: 'Writer', role: 'Write', sessionId: 'b', createdAt: 2 },
+        c: { id: 'c', name: 'Reviewer', role: 'Review', sessionId: 'c', createdAt: 3 },
+      },
+      rooms: {
+        r1: {
+          id: 'r1',
+          name: 'Ops',
+          members: ['a', 'b', 'c'],
+          mode: 'admin',
+          admin: 'a',
+          named: true,
+          sessions: { a: 'ga', b: 'gb', c: 'gc' },
+          log: [],
+          seq: 0,
+          seen: {},
+        },
+      },
+      agents: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+      prefs: {},
+      revision: 0,
+    }))
+
+    const liveEvents = new Map()
+    const diskEvents = new Map()
+    const agentsMap = new Map()
+    const turns = new Map()
+    let eventSeq = 0
+    let msgCounter = 0
+    const flushHandlers = new Map()
+
+    const ensureAgent = (sessionId) => {
+      if (agentsMap.has(sessionId)) return agentsMap.get(sessionId)
+      const events = []
+      liveEvents.set(sessionId, events)
+      diskEvents.set(sessionId, [])
+      const calls = []
+      const held = []
+      const nextStep = []
+      const recordSplice = (target, msg) => {
+        const entry = msg?.id !== undefined ? msg : { ...msg, id: `m-${sessionId}-${++msgCounter}` }
+        events.push({
+          seq: ++eventSeq,
+          type: 'agent/inbox/spliced',
+          data: { target, start: 0, removedCount: 0, inserted: [entry] },
+        })
+        return entry
+      }
+      const agent = {
+        id: sessionId,
+        status: 'idle',
+        session: {
+          id: sessionId,
+          header: {},
+          snapshotEvents: () => [...events],
+        },
+        calls,
+        inbox: {
+          nextStep,
+          nextTurn: held,
+          remove(id) {
+            for (const list of [nextStep, held]) {
+              const at = list.findIndex(m => m.id === id)
+              if (at !== -1) { list.splice(at, 1); return true }
+            }
+            return false
+          },
+        },
+        followup(msg) {
+          const entry = recordSplice('next-turn', msg)
+          calls.push(entry)
+          held.push(entry)
+        },
+        steer(msg) {
+          const entry = recordSplice('next-step', msg)
+          calls.push(entry)
+          nextStep.push(entry)
+        },
+        cancel() {},
+        async whenIdle() {},
+      }
+      agentsMap.set(sessionId, agent)
+      return agent
+    }
+
+    const ctx = fakeContext({
+      services: {
+        agents: {
+          get: id => agentsMap.get(id),
+          list: () => [...agentsMap.values()],
+        },
+        sessionPersistence: {
+          async open(sessionId) {
+            return {
+              async read() {
+                return { events: [...(diskEvents.get(sessionId) ?? [])] }
+              },
+              async close() {},
+            }
+          },
+        },
+      },
+    })
+    Object.assign(ctx, {
+      llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+      workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
+      sessionController: {
+        create: async () => ({ sessionId: 's-new' }),
+        resolveAgent: async sessionId => ({ agent: ensureAgent(sessionId) }),
+        selectModel: async () => {},
+      },
+      sessionTitle: { rename: async () => {} },
+      sessions: {
+        flush: async (session) => {
+          const sid = session?.id
+          const custom = flushHandlers.get(sid)
+          if (custom !== undefined) {
+            const ok = await custom(session)
+            if (ok === false) return false
+          }
+          if (typeof sid === 'string' && liveEvents.has(sid)) {
+            diskEvents.set(sid, [...liveEvents.get(sid)])
+          }
+          return true
+        },
+      },
+    })
+
+    const rt = createRuntime(ctx, { home })
+    rt.dispatchFlushTimeoutMs = flushTimeoutMs
+    cleanups.push(async () => {
+      await rt.ledger?.flush?.()
+      await ctx.dispose()
+    })
+
+    const emit = (id, type, data) => {
+      const ev = { type, seq: ++eventSeq, data }
+      if (liveEvents.has(id)) liveEvents.get(id).push(ev)
+      for (const listener of ctx.listeners.get('session/event') ?? []) {
+        if (listener.length >= 2) listener({ id }, ev)
+      }
+    }
+    const tool = (name, args, sessionId, exec = {}) =>
+      rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId }, ...exec })
+    const beginMemberTurn = (sessionId) => {
+      const ag = ensureAgent(sessionId)
+      const msg = ag.calls.at(-1)
+      ag.inbox.nextTurn.length = 0
+      ag.inbox.nextStep.length = 0
+      ag.status = 'running'
+      const turn = (turns.get(sessionId) ?? 0) + 1
+      turns.set(sessionId, turn)
+      emit(sessionId, 'turn/start', { turn })
+      emit(sessionId, 'user/message', { content: msg.content, source: msg.source })
+      return msg
+    }
+    const finishMemberTurn = (sessionId, replyText) => {
+      const ag = ensureAgent(sessionId)
+      emit(sessionId, 'assistant/message', { message: { content: [{ type: 'text', text: replyText }] } })
+      ag.status = 'idle'
+      emit(sessionId, 'turn/end', { turn: turns.get(sessionId), reason: { kind: 'completed' } })
+    }
+    const until = async (check, maxMs = 4000, label = 'condition') => {
+      const deadline = Date.now() + maxMs
+      while (!check() && Date.now() < deadline) await delay(15)
+      assert.ok(check(), `Timed out waiting for ${label}`)
+    }
+    await tool('list_bots', {}, 'a')
+    ensureAgent('r1')
+    return { ctx, rt, ensureAgent, emit, tool, beginMemberTurn, finishMemberTurn, until, flushHandlers, liveEvents, diskEvents }
+  }
+
+  // Finding 2: flushSession hangs >250ms (past the 200ms ledger retry timer) while the member
+  // is still `idle` with the message parked in `inbox.nextTurn` -> MUST NOT call followup()
+  // a second time and MUST NOT wedge ledger recovery or session leases!
+  {
+    const h = await makeGroupFlushHost('r3-f2-idle-250ms', { flushTimeoutMs: 40 })
+    const gbHold = Promise.withResolvers()
+    const gbFlushEntered = Promise.withResolvers()
+    let gbFlushCount = 0
+    h.flushHandlers.set('gb', async () => {
+      gbFlushCount += 1
+      if (gbFlushCount === 1) {
+        gbFlushEntered.resolve()
+        await gbHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbHold.resolve() })
+
+    const room = h.rt.roomOf('r1')
+    const book = `group-${room.id}`
+    const seq = room.seq + 1
+    room.seq = seq
+    h.rt.ledger.append(book, {
+      seq,
+      who: 'User',
+      text: '@Writer check status after slow flush',
+      time: Date.now(),
+      dispatch: 'pending',
+      rpcId: 'rpc-f2-idle-250',
+    })
+    await h.rt.ledger.written(book)
+    h.rt.roomInbox.set('r1', [{
+      text: '@Writer check status after slow flush',
+      logged: seq,
+      ledgerDispatchSeq: seq,
+      rpcId: 'rpc-f2-idle-250',
+    }])
+
+    let roundResult
+    let roundError
+    const stop = new AbortController()
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-f2', signal: stop.signal })
+      .then(async (val) => { roundResult = await afterRound(h.rt, 'r1', val) })
+      .catch((err) => { roundError = err })
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial enqueue')
+    await waitWithin(gbFlushEntered.promise, 2000, 'Writer flush entered')
+    // Keep Writer idle with the message parked in inbox.nextTurn strictly past the 200ms retry timer!
+    assert.equal(h.ensureAgent('gb').status, 'idle')
+    assert.equal(h.ensureAgent('gb').inbox.nextTurn.length, 1)
+    await delay(290)
+
+    assert.equal(h.ensureAgent('gb').calls.length, 1, '200ms ledger retry MUST NOT call followup() a second time while live waiter is active')
+    assert.equal(h.ensureAgent('gb').inbox.nextTurn.length, 1, 'parked message must stay untouched while live waiter is active')
+    assert.equal(h.rt.sessionPoolStats().activeLeases, 0, 'session lease must not be wedged by hung flush or retry')
+    assert.equal(h.rt.roomWaiters.size, 1, 'live room waiter must remain active')
+
+    // Now Writer runs its turn and the slow flush settles -> round and ledger both converge cleanly!
+    h.beginMemberTurn('gb')
+    gbHold.resolve()
+    h.finishMemberTurn('gb', 'All clear after 290ms flush stall.')
+
+    await h.until(() => roundResult !== undefined, 3000, 'F2 round completion')
+    assert.equal(roundError, undefined)
+    await h.until(
+      () => h.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq && (rec.all === true || rec.botId === 'b')),
+      3000,
+      'F2 ledger dispatched mark after late flush settles',
+    )
+    assert.equal(h.ensureAgent('gb').calls.length, 1, 'total followups must remain strictly 1')
+  }
+
+  // Finding 2 Part B: When there is NO live waiter (orphaned parked message recovered by
+  // ledger reconciler -> wakeParkedRoomDelivery), a hanging ctx.sessions.flush MUST time out
+  // within dispatchFlushTimeoutMs and release withSessionLease instead of wedging forever!
+  {
+    const h = await makeGroupFlushHost('r3-f2-wake-parked-flush-bound', { flushTimeoutMs: 35 })
+    const room = h.rt.roomOf('r1')
+    const book = `group-${room.id}`
+    const seq = room.seq + 1
+    room.seq = seq
+    h.rt.ledger.append(book, {
+      seq,
+      who: 'User',
+      text: '@Writer orphaned parked message',
+      time: Date.now(),
+      dispatch: 'pending',
+      rpcId: 'rpc-f2-parked-orphan',
+    })
+    await h.rt.ledger.written(book)
+    // Seed an orphaned parked message directly into idle Writer's inbox.nextTurn (no live waiter).
+    const gbAgent = h.ensureAgent('gb')
+    gbAgent.followup(createUserMessage({
+      content: [{ type: 'text', text: '[Group chat "Ops" · the user mentioned you]\n@Writer orphaned parked message' }],
+      source: {
+        kind: 'bot',
+        form: 'relay',
+        role: 'room',
+        roomId: 'r1',
+        exchangeId: `room-ledger:r1:${seq}:b`,
+        idempotencyKey: `room-ledger:r1:${seq}:b`,
+        ledgerDispatchSeqs: [seq],
+      },
+    }))
+    assert.equal(h.rt.roomWaiters.size, 0)
+    // Hang gb flush indefinitely during recovery wake.
+    let wakeFlushCalls = 0
+    h.flushHandlers.set('gb', () => {
+      wakeFlushCalls += 1
+      return new Promise(() => {})
+    })
+    await waitWithin(
+      h.rt.recoverPendingRoomLedgerDispatches('r1'),
+      600,
+      'wakeParkedRoomDelivery must bound hanging flush and not wedge ledger recovery',
+    )
+    assert.equal(wakeFlushCalls, 1, 'wakeParkedRoomDelivery must have genuinely invoked ctx.sessions.flush')
+    assert.equal(gbAgent.calls.length, 2, 'wakeParkedRoomDelivery must have woken the orphaned parked message')
+    assert.equal(h.rt.sessionPoolStats().activeLeases, 0, 'session lease must be released after wakeParkedRoomDelivery flush timeout')
+    await h.ctx.dispose()
+  }
+
+  // Finding 3: Flush-timeout path in roomTurn defers durable parent-result consumption
+  // (`consumeParentResults` & `markWorkDeliveredPairs`) until persistence confirms or reply finishes.
+  // Nested 3-bot delegation (Chief -> Writer [nested parent room_call] -> Reviewer [child room_call]).
+  // Case 3A: Writer's synthesis wake flush times out AND subsequently REJECTS while round aborts ->
+  // unread SQLite parent results and apiMeta.results remain intact so recovery can still re-wake Writer!
+  {
+    const h = await makeGroupFlushHost('r3-f3-reject-preserves', { flushTimeoutMs: 40 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+        throw new Error('simulated post-timeout disk flush EIO')
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate to Writer who delegates to Reviewer' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-f3a', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+      .catch(() => { round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate metrics report' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating report coordination to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Collect metrics' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating metrics collection to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork, 'expected nested room_work for Writer')
+    const markedPairs = []
+    const origMarkPairs = h.rt.markWorkDeliveredPairs
+    h.rt.markWorkDeliveredPairs = (...args) => {
+      markedPairs.push(args)
+      return origMarkPairs?.(...args)
+    }
+
+    // Arm flush hold on Writer's synthesis wake BEFORE Reviewer finishes!
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Metrics collected: latency=12ms.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer synthesis wake enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer synthesis flush entered')
+    // Wait strictly past the 40ms flush timeout so roomTurn enters the unconfirmed flush path.
+    await delay(85)
+
+    // While flush is unconfirmed, SQLite unread parent results, apiMeta.results, and pair marks MUST remain untouched!
+    const unreadDuringHang = h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false })
+      .filter(m => m.kind === 'result')
+    assert.ok(unreadDuringHang.length >= 1, 'unread parent result row must NOT be acked before flush confirms')
+    const metaDuringHang = h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta
+    assert.ok((metaDuringHang?.results?.length ?? 0) >= 1, `apiMeta.results must NOT be cleared before flush confirms, got: ${JSON.stringify(metaDuringHang)}`)
+    assert.equal(
+      markedPairs.some(([wid]) => wid === writerParentWork.workId),
+      false,
+      'markWorkDeliveredPairs must NOT fire before flush confirms',
+    )
+
+    // Now the hung flush REJECTS and the round aborts before Writer ever runs!
+    gbSynthHold.resolve()
+    await delay(40)
+    stop.abort()
+    h.rt.stopRoomRound?.('r1')
+    await h.until(() => round1Done, 3000, 'F3A aborted round completion')
+
+    const unreadAfterReject = h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false })
+      .filter(m => m.kind === 'result')
+    assert.ok(unreadAfterReject.length >= 1, 'failed post-timeout flush must leave parent result unread for recovery')
+    const metaAfterReject = h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta
+    assert.ok((metaAfterReject?.results?.length ?? 0) >= 1, 'failed post-timeout flush must preserve apiMeta.results for recovery')
+    assert.equal(
+      markedPairs.some(([wid]) => wid === writerParentWork.workId),
+      false,
+      'failed post-timeout flush must NOT call markWorkDeliveredPairs',
+    )
+    await h.ctx.dispose()
+  }
+
+  // Case 3B: Writer's synthesis flush times out, unread parent results stay intact while pending,
+  // then Writer finishes answering BEFORE late flush settles -> reply completion finalizes
+  // SQLite unread results & apiMeta.results cleanly without triggering a duplicate synthesis wake!
+  {
+    const h = await makeGroupFlushHost('r3-f3-reply-finalizes', { flushTimeoutMs: 40 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let roundResult
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate report to Writer' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-f3b', signal: stop.signal })
+      .then(async (val) => { roundResult = await afterRound(h.rt, 'r1', val) })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate summary' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating summary to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Draft summary' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating draft to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Summary drafted.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer synthesis enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer synthesis flush entered')
+    await delay(85)
+
+    assert.ok(
+      h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).some(m => m.kind === 'result'),
+      'parent result must still be unread while flush is unconfirmed',
+    )
+    assert.ok((h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta?.results?.length ?? 0) >= 1)
+
+    // Writer finishes answering BEFORE the hung flush settles -> reply completion MUST finalize
+    // parent result consumption cleanly so Writer settles done without a duplicate synthesis wake!
+    h.beginMemberTurn('gb')
+    h.finishMemberTurn('gb', 'Final synthesized report from Writer.')
+
+    await h.until(() => h.rt.coordDb.getWork(writerParentWork.workId)?.status === 'done', 3000, 'Writer nested work settles done before late flush resolves')
+    assert.equal(
+      h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).filter(m => m.kind === 'result').length,
+      0,
+      'completing synthesis reply must ack SQLite unread parent results even before late flush resolves',
+    )
+    assert.deepEqual(h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta?.results ?? [], [])
+    assert.equal(h.ensureAgent('gb').calls.length, 2, 'must not trigger a spurious second synthesis wake')
+
+    // Chief wakes with Writer's final report and closes the round cleanly.
+    await h.until(() => h.ensureAgent('ga').calls.length === 2, 3000, 'Chief final wake')
+    h.beginMemberTurn('ga')
+    h.finishMemberTurn('ga', 'All done.')
+    await h.until(() => roundResult !== undefined, 3000, 'F3B round completion')
+
+    // Releasing the late flush afterwards must be an idempotent no-op.
+    gbSynthHold.resolve()
+    await delay(30)
+  }
+
+  // Case 3C: Late flush settles `{ ok: true }` BEFORE Writer finishes answering -> finalizes immediately!
+  {
+    const h = await makeGroupFlushHost('r3-f3-flush-ok-finalizes', { flushTimeoutMs: 40 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let roundResult
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate audit to Writer' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-f3c', signal: stop.signal })
+      .then(async (val) => { roundResult = await afterRound(h.rt, 'r1', val) })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate audit' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating audit.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Run audit' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating audit checks to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Audit passed.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer synthesis enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer synthesis flush entered')
+    await delay(85)
+    assert.ok(h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).some(m => m.kind === 'result'))
+    assert.ok((h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta?.results?.length ?? 0) >= 1)
+
+    // Release flush BEFORE Writer answers -> onFlushSettled({ ok: true }) immediately consumes results!
+    gbSynthHold.resolve()
+    await h.until(
+      () => h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).filter(m => m.kind === 'result').length === 0,
+      2000,
+      'onFlushSettled({ ok: true }) must finalize parent results',
+    )
+    assert.deepEqual(h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta?.results ?? [], [])
+
+    h.beginMemberTurn('gb')
+    h.finishMemberTurn('gb', 'Audit complete from Writer.')
+    await h.until(() => h.rt.coordDb.getWork(writerParentWork.workId)?.status === 'done', 3000, 'Writer done')
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 2, 3000, 'Chief final wake')
+    h.beginMemberTurn('ga')
+    h.finishMemberTurn('ga', 'Audit signed off.')
+    await h.until(() => roundResult !== undefined, 3000, 'F3C round completion')
+  }
+
+  // Finding 6: schedulePendingRoomLedgerRetry(room.id, { resetBackoff: true }) cancels an
+  // already-armed long backoff timer (>=1600ms) and reschedules immediately at 200ms so late
+  // flush settlement converges promptly.
+  {
+    const h = await makeGroupFlushHost('r3-f6-reset-backoff', { flushTimeoutMs: 30 })
+    const initialFlushHold = Promise.withResolvers()
+    const initialFlushEntered = Promise.withResolvers()
+    let blockAllGbFlushes = true
+    let gbFlushAttempts = 0
+    h.flushHandlers.set('gb', async () => {
+      gbFlushAttempts += 1
+      if (gbFlushAttempts === 1) {
+        initialFlushEntered.resolve()
+        await initialFlushHold.promise
+        return true
+      }
+      if (blockAllGbFlushes) {
+        await new Promise(() => {})
+      }
+      return true
+    })
+    cleanups.push(() => { blockAllGbFlushes = false; initialFlushHold.resolve() })
+
+    const room = h.rt.roomOf('r1')
+    const book = `group-${room.id}`
+    const seq = room.seq + 1
+    room.seq = seq
+    h.rt.ledger.append(book, {
+      seq,
+      who: 'User',
+      text: '@Writer escalate backoff then recover fast',
+      time: Date.now(),
+      dispatch: 'pending',
+      rpcId: 'rpc-f6-backoff',
+    })
+    await h.rt.ledger.written(book)
+    h.rt.roomInbox.set('r1', [{
+      text: '@Writer escalate backoff then recover fast',
+      logged: seq,
+      ledgerDispatchSeq: seq,
+      rpcId: 'rpc-f6-backoff',
+    }])
+
+    let roundResult
+    const stop = new AbortController()
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-f6', signal: stop.signal })
+      .then(async (val) => { roundResult = await afterRound(h.rt, 'r1', val) })
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'F6 Writer enqueue')
+    await waitWithin(initialFlushEntered.promise, 2000, 'F6 initial flush entered')
+    await delay(50)
+
+    // Complete Writer's turn in memory while ALL gb flushes remain blocked so disk receipt stays missing
+    // across retry delays 200ms (attempt 1), 400ms (attempt 2), 800ms (attempt 3) -> arms 1600ms timer!
+    h.beginMemberTurn('gb')
+    h.finishMemberTurn('gb', 'Done in memory while disk flush is stalled.')
+    await h.until(() => roundResult !== undefined, 2000, 'F6 round finishes in memory')
+
+    // Wait until retry attempt #4 has executed a blocked flush check and armed the 1600ms backoff timer
+    // (gbFlushAttempts: 1=deliver, 2=retry@200ms, 3=retry@400ms, 4=retry@800ms -> arms 1600ms timer).
+    await h.until(() => gbFlushAttempts >= 4, 3000, 'backoff retries climb to 1600ms timer')
+    // Let the 4th flush attempt time out (30ms) and arm the 1600ms timer.
+    await delay(70)
+    assert.equal(
+      h.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq),
+      false,
+      'ledger must still be pending before slow flush settles',
+    )
+
+    // Unblock flushes and resolve the original slow flush -> triggers onFlushSettled({ ok: true })
+    // -> schedulePendingRoomLedgerRetry(room.id, { resetBackoff: true }) MUST shorten the 1600ms timer to 200ms!
+    const releasedAt = performance.now()
+    blockAllGbFlushes = false
+    initialFlushHold.resolve()
+
+    await h.until(
+      () => h.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq && (rec.all === true || rec.botId === 'b')),
+      1200,
+      'F6 resetBackoff must shorten armed 1600ms timer and converge promptly',
+    )
+    const convergeMs = performance.now() - releasedAt
+    assert.ok(convergeMs < 900, `expected resetBackoff convergence well under 900ms (200ms timer), took ${Math.round(convergeMs)}ms`)
   }
 
   assert.deepEqual(unhandled, [])

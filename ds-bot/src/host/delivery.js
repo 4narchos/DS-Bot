@@ -128,6 +128,7 @@ export function install(rt) {
       inFlightCapabilities.delete(oldest)
     }
   }
+  let disposed = false
   const offSessionReleased = rt.onSessionReleased?.((sessionId) => {
     if (typeof sessionId === 'string' && sessionId !== '') inFlightCapabilities.delete(sessionId)
   })
@@ -135,6 +136,7 @@ export function install(rt) {
     if (typeof sessionId === 'string' && sessionId !== '') inFlightCapabilities.delete(sessionId)
   })
   ctx.effect?.(() => () => {
+    disposed = true
     if (typeof offSessionReleased === 'function') offSessionReleased()
     if (typeof offSessionArchived === 'function') offSessionArchived()
     inFlightCapabilities.clear()
@@ -870,8 +872,16 @@ export function install(rt) {
                     )
                   },
                   onLateSettle: ({ rejected, value }) => {
+                    if (disposed) return
                     const ok = !rejected && value !== false
-                    if (ok && ledgerMeta !== undefined) {
+                    if (
+                      ok
+                      && ledgerMeta !== undefined
+                      && rt.readOnly?.() === undefined
+                      && rt.botOf?.(toId) !== undefined
+                      && (from === undefined || rt.botOf?.(fromId) !== undefined)
+                      && (bookPeer === undefined || rt.botOf?.(bookPeer) !== undefined)
+                    ) {
                       void markLedgerDelivered(ledgerMeta, targetSessionId)
                     }
                     if (typeof onFlushSettled === 'function') {

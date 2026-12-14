@@ -926,8 +926,7 @@ export function install(rt) {
     const addNoteWork = (w) => {
       if (!w || seenWorkIds.has(w.workId)) return
       if (w.kind === 'foreground') {
-        const currentChat = rt.chatOf?.(w.botId)
-        if (currentChat !== undefined && currentChat !== sessionId) return
+        if (typeof rt.chatOf === 'function' && rt.chatOf(w.botId) !== sessionId) return
       } else if (typeof w.sessionId === 'string' && w.sessionId !== '' && w.sessionId !== sessionId) {
         return
       }
@@ -1031,7 +1030,9 @@ export function install(rt) {
       for (const queue of Object.values(queues)) {
         for (const msg of queue) addSource(msg?.source)
       }
-      for (const msg of claimedInCurrentTurn) addSource(msg?.source)
+      if (agent?.status === 'running') {
+        for (const msg of claimedInCurrentTurn) addSource(msg?.source)
+      }
     }
 
     return { keys, seqKeys }
@@ -1040,7 +1041,7 @@ export function install(rt) {
   const isNoteAlreadyPresent = (already, workId, note, key, exchangeId) => {
     if (already.keys.has(key)) return true
     if (exchangeId !== undefined && already.keys.has(exchangeId)) return true
-    const sk = noteSeqKey(workId, note.seq)
+    const sk = noteSeqKey(workId, note?.seq)
     if (sk !== undefined && already.seqKeys.has(sk)) return true
     return false
   }
@@ -1346,77 +1347,109 @@ export function install(rt) {
     }
 
     if (sessionId) {
-      const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
-      const actBudgetMs = activationTimeoutMs()
-      let actTimedOut = false
-      const actStartedAt = performance.now()
-      const agent = liveAgent ?? (dshCapabilities().zeroWakeNote && typeof rt.resolveAgent === 'function'
-        ? await boundedDispatchStage(
-            () => rt.resolveAgent(sessionId, { activationTimeoutMs: actBudgetMs, activationCancelTimeoutMs: activationCancelTimeoutMs() }),
-            'session activation',
-            sessionId,
-            actBudgetMs,
-            {
-              onTimeout: ({ elapsedMs, timeoutMs }) => {
-                actTimedOut = true
+      const runNative = async () => {
+        const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
+        const actBudgetMs = activationTimeoutMs()
+        let actTimedOut = false
+        const actStartedAt = performance.now()
+        const agent = liveAgent ?? (dshCapabilities().zeroWakeNote && typeof rt.resolveAgent === 'function'
+          ? await boundedDispatchStage(
+              () => rt.resolveAgent(sessionId, { activationTimeoutMs: actBudgetMs, activationCancelTimeoutMs: activationCancelTimeoutMs() }),
+              'session activation',
+              sessionId,
+              actBudgetMs,
+              {
+                onTimeout: ({ elapsedMs, timeoutMs }) => {
+                  actTimedOut = true
+                  rt.warn?.(
+                    'ds-bot: dispatchNote stage timed out stage=%s sessionId=%s idempotencyKey=%s queuedInDb=%s elapsedMs=%d budgetMs=%d',
+                    'session activation',
+                    sessionId,
+                    idempotencyKey,
+                    queuedInDb,
+                    elapsedMs,
+                    Math.round(timeoutMs),
+                  )
+                },
+                onLateRejection: (lateError, { elapsedMs }) => {
+                  rt.warn?.(
+                    'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
+                    'session activation',
+                    sessionId,
+                    idempotencyKey,
+                    elapsedMs,
+                    safeDispatchErrorCode(lateError),
+                  )
+                },
+                onLateSettle: ({ rejected, value: lateAgent }) => {
+                  if (rejected || !lateAgent) return
+                  void replayPendingNotesToAgent(sessionId, {
+                    agent: lateAgent,
+                    dispatchLease,
+                    hintWorkId: workId,
+                    flush: true,
+                  }).catch((lateReplayError) => {
+                    rt.warn?.(
+                      'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
+                      'note replay',
+                      sessionId,
+                      idempotencyKey,
+                      Math.max(0, Math.round(performance.now() - actStartedAt)),
+                      safeDispatchErrorCode(lateReplayError),
+                    )
+                  })
+                },
+              },
+            ).catch((error) => {
+              if (!actTimedOut && error?.code === 'session/activation-timeout') {
                 rt.warn?.(
                   'ds-bot: dispatchNote stage timed out stage=%s sessionId=%s idempotencyKey=%s queuedInDb=%s elapsedMs=%d budgetMs=%d',
                   'session activation',
                   sessionId,
                   idempotencyKey,
                   queuedInDb,
-                  elapsedMs,
-                  Math.round(timeoutMs),
+                  Math.max(0, Math.round(performance.now() - actStartedAt)),
+                  Math.round(actBudgetMs),
                 )
-              },
-              onLateRejection: (lateError, { elapsedMs }) => {
-                rt.warn?.(
-                  'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
-                  'session activation',
-                  sessionId,
-                  idempotencyKey,
-                  elapsedMs,
-                  safeDispatchErrorCode(lateError),
-                )
-              },
-              onLateSettle: ({ rejected, value: lateAgent }) => {
-                if (rejected || !lateAgent) return
-                void replayPendingNotesToAgent(sessionId, {
-                  agent: lateAgent,
-                  dispatchLease,
-                  hintWorkId: workId,
-                  flush: true,
-                }).catch((lateReplayError) => {
-                  rt.warn?.(
-                    'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
-                    'note replay',
-                    sessionId,
-                    idempotencyKey,
-                    Math.max(0, Math.round(performance.now() - actStartedAt)),
-                    safeDispatchErrorCode(lateReplayError),
-                  )
-                })
-              },
-            },
-          ).catch((error) => {
-            if (!actTimedOut && error?.code === 'session/activation-timeout') {
-              rt.warn?.(
-                'ds-bot: dispatchNote stage timed out stage=%s sessionId=%s idempotencyKey=%s queuedInDb=%s elapsedMs=%d budgetMs=%d',
-                'session activation',
-                sessionId,
-                idempotencyKey,
-                queuedInDb,
-                Math.max(0, Math.round(performance.now() - actStartedAt)),
-                Math.round(actBudgetMs),
-              )
+              }
+              return undefined
+            })
+          : undefined)
+        const currentDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : coordDb
+        if ((coordDb && (!currentDb || currentDb.isClosed())) || !hasNoteWriteLease(currentDb ?? coordDb, dispatchLease)) {
+          return { delivered: false, queuedInDb, idempotencyKey }
+        }
+        const liveNow = ctx.get?.('agents')?.get?.(sessionId)
+        const targetAgent = liveNow ?? agent
+        if (!targetAgent || targetAgent.status === 'disposed' || typeof targetAgent.appendNote !== 'function') {
+          return { delivered: false, queuedInDb, idempotencyKey }
+        }
+        const latestWork = (workId && currentDb && !currentDb.isClosed())
+          ? (currentDb.getWork(workId) ?? work)
+          : work
+        if (latestWork?.kind === 'foreground') {
+          if (typeof rt.chatOf === 'function' && rt.chatOf(latestWork.botId) !== sessionId) {
+            return { delivered: false, queuedInDb, idempotencyKey }
+          }
+        } else if (typeof latestWork?.sessionId === 'string' && latestWork.sessionId !== '' && latestWork.sessionId !== sessionId) {
+          return { delivered: false, queuedInDb, idempotencyKey }
+        }
+        if (note !== undefined) {
+          if (!queuedInDb || !currentNote(latestWork, note)) {
+            return { delivered: false, queuedInDb, idempotencyKey }
+          }
+          if (workId && currentDb && !currentDb.isClosed() && Number.isInteger(note.seq) && typeof currentDb.listInbox === 'function') {
+            const unreadRow = currentDb.listInbox(workId, {
+              afterSeq: note.seq - 1,
+              unreadOnly: true,
+              includeNotes: true,
+              limit: 1,
+            })[0]
+            if (unreadRow === undefined || unreadRow.seq !== note.seq || unreadRow.kind !== 'note' || !currentNote(latestWork, unreadRow)) {
+              return { delivered: false, queuedInDb, idempotencyKey }
             }
-            return undefined
-          })
-        : undefined)
-      if (!hasNoteWriteLease(coordDb, dispatchLease)) {
-        return { delivered: false, queuedInDb, idempotencyKey }
-      }
-      if (agent && typeof agent.appendNote === 'function' && (note === undefined || currentNote(work, note))) {
+          }
+        }
         const baseMsg = typeof msgSpec === 'string'
           ? createUserMessage({
               content: [{ type: 'text', text: msgSpec }],
@@ -1437,8 +1470,15 @@ export function install(rt) {
             ...(Number.isInteger(note?.seq) ? { coordNoteSeq: note.seq } : {}),
           },
         }
-        agent.appendNote(userMessage, { idempotencyKey })
-        recordAppendedNativeNote(agent, {
+        const already = collectAlreadyPresentNoteIdentities(targetAgent, [], {
+          sessionId,
+          includePendingPreStep: targetAgent.status === 'running',
+        })
+        if (isNoteAlreadyPresent(already, workId, note, idempotencyKey, userMessage.source?.exchangeId)) {
+          return { delivered: true, queuedInDb, idempotencyKey }
+        }
+        targetAgent.appendNote(userMessage, { idempotencyKey })
+        recordAppendedNativeNote(targetAgent, {
           key: idempotencyKey,
           workId,
           seq: note?.seq,
@@ -1447,7 +1487,7 @@ export function install(rt) {
         if (typeof ctx.sessions?.flush === 'function') {
           const flBudgetMs = flushTimeoutMs()
           await boundedDispatchStage(
-            () => ctx.sessions.flush(agent.session),
+            () => ctx.sessions.flush(targetAgent.session),
             'session flush',
             sessionId,
             flBudgetMs,
@@ -1478,6 +1518,9 @@ export function install(rt) {
         }
         return { delivered: true, queuedInDb, idempotencyKey }
       }
+      return typeof rt.withSessionLease === 'function'
+        ? await rt.withSessionLease(sessionId, runNative)
+        : await runNative()
     }
     return { delivered: false, queuedInDb, idempotencyKey }
   }
