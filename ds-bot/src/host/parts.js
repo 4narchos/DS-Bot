@@ -6497,10 +6497,11 @@ export function install(rt) {
           .map(({ attachment }) => fileMetadata({ attachmentId: attachment.attachmentId, name: attachment.name, bytes: attachment.bytes }))
         const images = content.filter(block => block?.type === 'image').length
         const via = viaOf(source)
+        const requestId = typeof source.rpcId === 'string' ? source.rpcId.trim() : ''
         const mentionRefs = rt.sessionMentionRefs?.(partId, event.seq)
         const raw = textOf(content)
         const text = safeText(raw)
-        stamp(event, { kind: 'user', text, ...(mentionRefs === undefined || text !== raw ? {} : { mentionRefs }), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
+        stamp(event, { kind: 'user', text, ...(mentionRefs === undefined || text !== raw ? {} : { mentionRefs }), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : requestId !== '' ? { requestId } : {}), time: event.time })
       } else if (source?.kind === REPLY_KIND) {
         const text = textOf(event.data.content)
         const reply = readReply(text)
