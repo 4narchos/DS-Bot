@@ -1,0 +1,510 @@
+// Pure compatibility tests for DeepSeek Harness (DSH) 0.3.0-rc.2 changes while
+// preserving full backward compatibility with DSH 0.2.2-rc.5.
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { test } from 'node:test'
+import { createRuntime } from '../index.js'
+import { classify, isComputerTool, PROVIDERS } from '../src/host/computer/catalog.js'
+import { prepareComputerHelper, resolveHelperDirectory } from '../src/host/computer/mac-helper.js'
+import { install as installDeepseekServices } from '../src/host/deepseek-services.js'
+import { install as installModels } from '../src/host/models.js'
+import { install as installUsage } from '../src/host/usage.js'
+import { DEFAULT_PROGRAM_TOOLS, isProgramTool } from '../src/host/code-mode/sdk-gen.js'
+import { preparationStep, transcribeWave } from '../src/client/speech.js'
+import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS } from '../src/client/styles-dsh.js'
+import { createSessionStatusSource } from '../src/client/host-service.js'
+import { makeTailContext } from '../src/client/request-registry.js'
+import { fakeContext } from './fake-ctx.js'
+
+const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
+const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN_DIR, '..', 'deepseek-harness'), 'package.json'))('jsdom')
+
+// --- 1. Computer Use 0.3.0-rc.2 catalog, helper, consent & provider mount ---
+
+test('catalog classifies DSH 0.3.0 CUA methods, unified useSystemInput, and cua_run_code', () => {
+  assert.deepEqual(classify('cua', { method: 'getActionSchema', params: {} }), {
+    provider: PROVIDERS.cua, kind: 'observe', method: 'getActionSchema',
+  })
+  assert.deepEqual(classify('cua', { method: 'toggleMouse', params: {} }), {
+    provider: PROVIDERS.cua, kind: 'background', method: 'toggleMouse',
+  })
+  assert.deepEqual(classify('cua', { method: 'mouseMove', params: {} }), {
+    provider: PROVIDERS.cua, kind: 'background', method: 'mouseMove',
+  })
+  for (const method of ['click', 'scroll', 'drag', 'typeText', 'paste', 'pressKey', 'sendKeyEvent', 'mouseMove', 'toggleMouse']) {
+    assert.equal(
+      classify('cua', { method, params: { useSystemInput: true } }).kind,
+      'foreground',
+      `cua.${method} with useSystemInput: true must classify as foreground`,
+    )
+  }
+  assert.equal(classify('cua', { method: 'mouseMove', params: { useSystemPointer: true } }).kind, 'foreground')
+  assert.equal(isComputerTool('cua_run_code'), true)
+  assert.deepEqual(classify('cua_run_code', { code: 'await cua.listApps()' }), {
+    provider: PROVIDERS.cua, kind: 'observe', method: 'runCode',
+  })
+})
+
+test('mac-helper resolves DSH 0.3.0 dsh-cua-macos first and falls back to 0.2.2 dsh-experimental-cua-macos', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-mac-helper-030-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const bundle = 'c'.repeat(64)
+  const exeRel = join('DSH Computer Use.app', 'Contents', 'MacOS', 'dsh-cua-native')
+  const runtimeDir = join(root, 'DS Bot.app', 'Contents', 'Resources')
+  const dir030 = join(runtimeDir, 'app.asar.unpacked', 'node_modules', '@deepseek-ai', 'dsh-cua-macos', 'native', 'bin', 'darwin-arm64')
+  mkdirSync(dirname(join(dir030, bundle, exeRel)), { recursive: true })
+  writeFileSync(join(dir030, bundle, exeRel), 'helper-030')
+  writeFileSync(join(dir030, 'current.json'), JSON.stringify({ bundle }))
+
+  assert.equal(resolveHelperDirectory({ runtimeDir, arch: 'arm64' }), dir030)
+  const out = await prepareComputerHelper({
+    runtimeDir,
+    home: join(root, 'support'),
+    arch: 'arm64',
+    copy: (from, to) => cpSync(from, to, { recursive: true }),
+    verify: () => {},
+  })
+  assert.equal(readFileSync(out, 'utf8'), 'helper-030')
+})
+
+const TEST_TEAM = {
+  version: 1,
+  mainBotIds: ['m1'],
+  revision: 1,
+  bots: {
+    m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+    w1: { id: 'w1', sessionId: 'w1', name: 'Writer', role: '', instructions: '', createdAt: 2 },
+  },
+  rooms: {},
+  exchanges: [],
+  exchangeTurns: {},
+  questions: {},
+}
+
+test('computer host intercepts DSH 0.3.0 cua-system-input and 0.2.2 cua-mouse-control, mounts 0.3.0 packages with blockSystemInput:false, and gates cua_run_code', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-cua-030-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEST_TEAM))
+  const ctx = fakeContext()
+  const mountedConfigs = []
+  const services = {
+    computerUse: { providerName: undefined },
+    agents: { list: () => [] },
+    loader: {
+      import: async (name) => {
+        if (name === '@deepseek-ai/dsh-experimental-cua-macos' || name === '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native') {
+          throw Object.assign(new Error(`Cannot find package '${name}'`), { code: 'ERR_MODULE_NOT_FOUND' })
+        }
+        return { name }
+      },
+    },
+  }
+  ctx.get = name => services[name]
+  ctx.plugin = (plugin, config) => {
+    mountedConfigs.push({ name: plugin?.name, config })
+    services.computerUse.providerName = 'dsh-cua'
+    return { await: async () => {}, dispose: async () => { services.computerUse.providerName = undefined } }
+  }
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+  const expectedPkg = process.platform === 'darwin'
+    ? '@deepseek-ai/dsh-cua-macos'
+    : (process.platform === 'win32' ? '@deepseek-ai/dsh-cua-windows' : undefined)
+  if (expectedPkg) {
+    assert.equal(mountedConfigs[0]?.name, expectedPkg)
+    assert.deepEqual(mountedConfigs[0]?.config, { agentPreset: false, blockSystemInput: false })
+  }
+
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const askInput = (sessionId, id) => consent({
+    agent: { id: sessionId, session: { id: sessionId } },
+    questions: [{
+      id,
+      intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny' },
+      options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+    }],
+  }, async () => 'passed-through')
+
+  // Default Bot level is background -> denies both cua-system-input and cua-mouse-control.
+  assert.deepEqual(await askInput('w1', 'cua-system-input'), { answers: [{ id: 'cua-system-input', selected: ['Deny'] }] })
+  assert.deepEqual(await askInput('w1', 'cua-mouse-control'), { answers: [{ id: 'cua-mouse-control', selected: ['Deny'] }] })
+  // Foreground Bot approves both, preserving each question's id.
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' })
+  assert.deepEqual(await askInput('w1', 'cua-system-input'), { answers: [{ id: 'cua-system-input', selected: ['Allow for this session'] }] })
+  assert.deepEqual(await askInput('w1', 'cua-mouse-control'), { answers: [{ id: 'cua-mouse-control', selected: ['Allow for this session'] }] })
+  // Plain sessions pass through untouched.
+  assert.equal(await askInput('plain', 'cua-system-input'), 'passed-through')
+
+  // cua_run_code is gated by Bot level (allowed at view+, denied at off).
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const runGate = (sessionId, name, args = {}) => gate({ name, arguments: args, agent: { id: sessionId }, callId: `c-${sessionId}` }, async () => 'allowed')
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
+  assert.equal((await runGate('w1', 'cua_run_code', { code: 'cua.listApps()' })).kind, 'deny')
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
+  assert.equal(await runGate('w1', 'cua_run_code', { code: 'cua.listApps()' }), 'allowed')
+  assert.equal((await runGate('w1', 'cua', { method: 'click', params: { useSystemInput: true } })).kind, 'deny')
+})
+
+test('shared dsh-cua fails closed if DSH unloads its provider while DS Bot is enabled', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-cua-shared-gone-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEST_TEAM))
+  const ctx = fakeContext()
+  const services = {
+    computerUse: { providerName: 'dsh-cua' },
+    agents: { list: () => [] },
+    loader: { import: async name => ({ name }) },
+  }
+  ctx.get = name => services[name]
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+
+  // Nested `cua` inside `cua_run_code` sharing the same callId never evicts outer `inFlight` abort tracking,
+  // and mid-run unload of shared `dsh-cua` immediately reconciles providerStatus to `error` & aborts running calls.
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
+  let outerSignalAborted = false
+  let releaseOuter
+  const outerDone = new Promise(resolve => { releaseOuter = resolve })
+  const outerExec = {
+    name: 'cua_run_code',
+    callId: 'shared-call-1',
+    arguments: { code: 'await cua.getState()' },
+    agent: { id: 'w1', session: { id: 'w1' } },
+  }
+  const innerExec = {
+    name: 'cua',
+    callId: 'shared-call-1',
+    arguments: { method: 'getState', params: {} },
+    agent: { id: 'w1', session: { id: 'w1' } },
+  }
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const outerRun = track(outerExec, async () => {
+    outerExec.signal.addEventListener('abort', () => { outerSignalAborted = true }, { once: true })
+    await track(innerExec, async () => ({ isError: false, content: [] }))
+    await outerDone
+    return { isError: false, content: [] }
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  services.computerUse.providerName = undefined
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const result = await gate({ name: 'cua', arguments: { method: 'getCapabilities', params: {} }, agent: { id: 'w1' }, callId: 'c1' }, async () => 'allowed')
+  assert.equal(result.kind, 'deny')
+  assert.match(result.reason, /no longer running/i)
+  assert.equal(rt.computerStatus().state, 'error', 'reconciles shared dsh-cua unload out of ready state')
+  assert.equal(outerSignalAborted, true, 'aborting outer cua_run_code still fires after nested cua with same callId completed')
+  releaseOuter()
+  await outerRun
+
+  // When computer use is disabled, Bot `cua-app-access` consent denies instead of leaking to DSH UI.
+  await rt.computerEndpoint('set-enabled', { enabled: false })
+  let leakedToNext = false
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const disabledConsent = await consent(
+    {
+      agent: { id: 'w1', session: { id: 'w1' } },
+      questions: [{ id: 'cua-app-access', options: [{ label: 'Allow' }, { label: 'Deny' }] }],
+    },
+    () => { leakedToNext = true; return 'next' },
+  )
+  assert.equal(leakedToNext, false, 'disabled computer use must not leak Bot cua-app-access to next()')
+  assert.equal(disabledConsent?.answers?.[0]?.selected?.[0], 'Deny')
+})
+
+// --- 2. DeepSeek Services ASR adoption & Speech 0.3.0-rc.2 ---
+
+test('deepseek-services adopts upstream DSH 0.3.0 deepseek-asr provider without collision', async () => {
+  let registerCalls = 0
+  let preparation = { phase: 'ready' }
+  const speechToText = {
+    register() { registerCalls += 1; throw new Error('Speech provider already registered: deepseek-asr') },
+    snapshot: () => ({
+      providers: [{ id: 'deepseek-asr', name: 'DeepSeek', location: 'cloud', languages: ['auto'], preparation }],
+      selection: { mode: 'auto', providerId: 'deepseek-asr', language: 'auto' },
+    }),
+  }
+  const ctx = {
+    get: name => ({
+      credentials: { describe: async () => ({ configured: false, writable: true }) },
+      settings: { describe: () => [] },
+      launchEnvironment: { get: () => undefined },
+      speechToText,
+    })[name],
+    llm: { listConfigurableProviders: () => [] },
+    on: () => () => {},
+    effect: fn => fn(),
+    inject: (_deps, fn) => fn({ effect: run => run() }),
+  }
+  const rt = { ctx, state: { prefs: {} }, teamTools: [], warn: () => {}, load: async () => {}, save: async () => {} }
+  installDeepseekServices(rt)
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(registerCalls, 0, 'must not call register() when upstream deepseek-asr is already present')
+  const readyStatus = await rt.servicesStatus()
+  assert.equal(readyStatus.speech.registered, true)
+  assert.equal(readyStatus.speech.source, 'upstream')
+  assert.equal(readyStatus.speech.configured, true, 'upstream ready via DeepSeek account counts as configured')
+  assert.equal(readyStatus.speech.ready, true)
+  assert.equal(readyStatus.speech.reason, undefined)
+
+  preparation = { phase: 'unavailable', reason: 'sign-in-required' }
+  const unavailableStatus = await rt.servicesStatus()
+  assert.equal(unavailableStatus.speech.registered, true)
+  assert.equal(unavailableStatus.speech.ready, false)
+  assert.match(unavailableStatus.speech.reason, /sign-in|API key/i)
+
+  preparation = { phase: 'failed', message: 'endpoint invalid' }
+  const failedStatus = await rt.servicesStatus()
+  assert.equal(failedStatus.speech.ready, false)
+  assert.equal(failedStatus.speech.reason, 'endpoint invalid')
+})
+
+test('speech preparationStep terminates on unavailable and transcribeWave omits DSH 0.3.0 selection.mode', async () => {
+  const unavailableCatalog = {
+    providers: [{ id: 'deepseek-asr', preparation: { phase: 'unavailable', reason: 'sign-in-required' } }],
+    selection: { mode: 'auto', providerId: 'deepseek-asr', language: 'auto' },
+    maxAudioBytes: 1000,
+    maxDurationSeconds: 30,
+  }
+  assert.deepEqual(preparationStep(unavailableCatalog), {
+    state: 'done',
+    failed: false,
+    reason: 'sign-in-required',
+  })
+
+  let sent
+  const speech = { transcribe: async req => { sent = req; return { ok: true, value: { text: 'ok' } } } }
+  const readyAutoCatalog = {
+    ...unavailableCatalog,
+    providers: [{ id: 'deepseek-asr', preparation: { phase: 'ready' } }],
+  }
+  assert.equal(await transcribeWave(speech, readyAutoCatalog, new Uint8Array([1, 2, 3])), 'ok')
+  assert.deepEqual(sent, { audioBase64: 'AQID', providerId: 'deepseek-asr', language: 'auto' })
+  assert.equal('mode' in sent, false)
+
+  // Null/empty providerId from auto mode with no provider is omitted rather than forwarded as null.
+  await transcribeWave(speech, { ...readyAutoCatalog, selection: { mode: 'auto', providerId: null, language: '' } }, new Uint8Array([1, 2, 3]))
+  assert.deepEqual(sent, { audioBase64: 'AQID' })
+
+  // allowDeepseekAsr: false fails closed even when upstream deepseek-asr is selected.
+  await assert.rejects(
+    () => transcribeWave(speech, readyAutoCatalog, new Uint8Array([1, 2, 3]), undefined, { allowDeepseekAsr: false }),
+    /DeepSeek speech recognition is off/,
+  )
+})
+
+// --- 3. Plugin-mode CSS & pendingInteractions bridge ---
+
+test('styles-dsh selectors match BOTH DSH 0.2.2 flat DOM and DSH 0.3.0 [data-slot-item] DOM without nested :has', () => {
+  const css = `${DSH_SHELL_CSS}\n${DSH_CONVERSATION_CSS}`
+  assert.doesNotMatch(css, /:has\([^)]*:has\(/, 'CSS Level 4 forbids nested :has()')
+  assert.doesNotMatch(css, />:is\([^)]*\[data-slot-item\]>/, 'must not combine child combinator with :is([data-slot-item]>...)')
+
+  const dom = new JSDOM(`<!doctype html><body>
+    <div id="v022">
+      <div class="bt-settings-icon"><div data-slot="settings.section.icon"><svg id="svg2"></svg></div></div>
+      <div class="bt-dsh-section"><div data-slot="s"><div><h2 id="h2a2">Title</h2></div></div></div>
+      <div class="bt-dsh-item" data-item="appearance"><div data-slot="i"><div id="item2" class="bt-set-row"><span id="first2">x</span></div></div></div>
+      <div data-composer-card id="card2">
+        <div data-slot="conversation.input.attachments"><div id="rail2" class="x_rail"></div></div>
+        <div data-input-scroll id="scroll2"></div>
+      </div>
+    </div>
+    <div id="v030">
+      <div class="bt-settings-icon"><div data-slot="settings.section.icon"><div data-slot-item><svg id="svg3"></svg></div></div></div>
+      <div class="bt-dsh-section"><div data-slot="s"><div data-slot-item><div><h2 id="h2a3">Title</h2></div></div></div></div>
+      <div class="bt-dsh-item" data-item="appearance"><div data-slot="i"><div data-slot-item><div id="item3" class="bt-set-row"><span id="first3">x</span></div></div></div></div>
+      <div data-composer-card id="card3">
+        <div data-slot="conversation.input.attachments"><div data-slot-item><div id="rail3" class="x_rail"></div></div></div>
+        <div data-input-scroll id="scroll3"></div>
+      </div>
+    </div>
+  </body>`)
+  const doc = dom.window.document
+
+  const iconSel = '.bt-settings-icon>[data-slot="settings.section.icon"]>svg,.bt-settings-icon>[data-slot="settings.section.icon"]>[data-slot-item]>svg'
+  assert.ok(css.includes(iconSel))
+  assert.equal(doc.querySelector('#v022').querySelector(iconSel)?.id, 'svg2')
+  assert.equal(doc.querySelector('#v030').querySelector(iconSel)?.id, 'svg3')
+
+  const headingSel = '.bt-dsh-section>[data-slot]>:not([data-slot-item])>h2:first-child,.bt-dsh-section>[data-slot]>[data-slot-item]>*>h2:first-child,.bt-dsh-section>[data-slot]>:not([data-slot-item])>:first-child>h2:first-child,.bt-dsh-section>[data-slot]>[data-slot-item]>*>:first-child>h2:first-child'
+  assert.ok(css.includes(headingSel))
+  assert.equal(doc.querySelector('#v022').querySelector(headingSel)?.id, 'h2a2')
+  assert.equal(doc.querySelector('#v030').querySelector(headingSel)?.id, 'h2a3')
+
+  const rowSel = '.bt-dsh-item>[data-slot]>.bt-set-row,.bt-dsh-item>[data-slot]>[data-slot-item]>.bt-set-row'
+  assert.ok(css.includes(rowSel))
+  assert.equal(doc.querySelector('#v022').querySelector(rowSel)?.id, 'item2')
+  assert.equal(doc.querySelector('#v030').querySelector(rowSel)?.id, 'item3')
+
+  const appearanceSel = '.bt-dsh-item[data-item=appearance]>[data-slot]>:not([data-slot-item])>:first-child,.bt-dsh-item[data-item=appearance]>[data-slot]>[data-slot-item]>*>:first-child'
+  assert.ok(css.includes(appearanceSel))
+  assert.equal(doc.querySelector('#v022').querySelector(appearanceSel)?.id, 'first2')
+  assert.equal(doc.querySelector('#v030').querySelector(appearanceSel)?.id, 'first3')
+
+  const railSel = '[data-composer-card]>[data-slot="conversation.input.attachments"]>[class*="_rail"],[data-composer-card]>[data-slot="conversation.input.attachments"]>[data-slot-item]>[class*="_rail"]'
+  assert.ok(css.includes(railSel))
+  assert.equal(doc.querySelector('#v022').querySelector(railSel)?.id, 'rail2')
+  assert.equal(doc.querySelector('#v030').querySelector(railSel)?.id, 'rail3')
+})
+
+test('createSessionStatusSource merges DSH 0.3.0 dotted uiSession.pendingInteractions and makeTailContext exposes usePendingInteractions', () => {
+  const statusListeners = new Set()
+  const pendingListeners = new Set()
+  let statusMap = new Map([['s1', { running: true }]])
+  let pendingMap = new Map()
+  const statusObservable = {
+    getSnapshot: () => statusMap,
+    subscribe: fn => { statusListeners.add(fn); return () => statusListeners.delete(fn) },
+  }
+  const pendingObservable = {
+    getSnapshot: () => pendingMap,
+    subscribe: fn => { pendingListeners.add(fn); return () => pendingListeners.delete(fn) },
+  }
+  const ctx = {
+    uiSession: {},
+    reflect: { props: { 'uiSession.sessionStatus': true, 'uiSession.pendingInteractions': true } },
+    inject: (deps, run) => {
+      const scope = {
+        'uiSession.sessionStatus': statusObservable,
+        'uiSession.pendingInteractions': pendingObservable,
+        effect: fn => fn(),
+      }
+      run(scope)
+      return { dispose: () => {} }
+    },
+  }
+  const bridge = createSessionStatusSource(ctx)
+  // Empty pendingInteractions returns the upstream status map directly (zero copy).
+  assert.equal(bridge.source.getSnapshot(), statusMap)
+
+  const approval = { kind: 'approval', id: 'apv-1', toolName: 'bash', command: 'ls', answer: () => {} }
+  let updates = 0
+  bridge.source.subscribe(() => { updates += 1 })
+  pendingMap = new Map([['s1', approval]])
+  for (const fn of pendingListeners) fn()
+
+  assert.equal(updates, 1)
+  assert.equal(bridge.source.getSnapshot().get('s1')?.running, true)
+  assert.equal(bridge.source.getSnapshot().get('s1')?.pendingInteraction, approval)
+  assert.equal(bridge.pendingInteractions.getSnapshot().get('s1'), approval)
+
+  // makeTailContext always exposes use.pendingInteractions (and defaults to safe empty-map hook).
+  const tailCtx = makeTailContext({
+    sessionId: 's1',
+    hooks: {
+      usePendingInteractions: sel => sel(bridge.pendingInteractions.getSnapshot()),
+    },
+  })
+  assert.equal(tailCtx.use.pendingInteractions(map => map.get('s1')), approval)
+  const fallbackCtx = makeTailContext({ sessionId: 's1' })
+  assert.equal(fallbackCtx.use.pendingInteractions(map => map.get('s1')), undefined)
+  bridge.dispose()
+})
+
+// --- 4. Host projection cache API & code-mode document_render ---
+
+test('models.js and usage.js prefer DSH 0.3.0 sessionProjections.getProjectionsFromCache over cachedSnapshot', async (t) => {
+  const calls = []
+  const sessionListEntry = { header: { id: 's-cached', createdAt: 1000 }, persisted: true, live: false }
+  let selectModelCalls = 0
+  const ctx = {
+    sessions: { get: () => undefined, list: () => [] },
+    sessionController: { selectModel: async () => { selectModelCalls += 1 } },
+    get: name => ({
+      sessions: { get: () => undefined, list: () => [] },
+      sessionQuery: { listSessions: async () => [sessionListEntry] },
+      sessionPersistence: {
+        list: async () => [sessionListEntry],
+      },
+      sessionProjections: {
+        summaryKeys: () => ['sessionListMetadata'],
+        getProjectionsFromCache: (header, keys) => {
+          calls.push({ api: 'getProjectionsFromCache', id: header.id, keys })
+          return {
+            asOfSeq: 5,
+            values: {
+              modelSelection: { next: { provider: 'deepseek-official', model: 'deepseek-chat' } },
+              sessionListMetadata: { lastPromptAt: 2000, blank: false },
+            },
+          }
+        },
+      },
+      sessionProjectionCache: {
+        cachedSnapshot: () => {
+          calls.push({ api: 'cachedSnapshot' })
+          throw new Error('should not call legacy cachedSnapshot when getProjectionsFromCache exists')
+        },
+      },
+      llm: { listProviders: () => [{ id: 'deepseek-official' }], listModels: async () => [{ id: 'deepseek-chat' }], listConfigurableProviders: () => [] },
+    })[name],
+    on: () => () => {},
+    effect: fn => fn(),
+  }
+  const rt = {
+    ctx,
+    state: {
+      bots: {},
+      rooms: {},
+      sessionModelSelections: { 's-cached': { provider: 'deepseek-official', model: 'deepseek-chat' } },
+      prefs: {},
+    },
+    warn: () => {},
+    load: async () => {},
+    save: async () => {},
+    readOnly: () => undefined,
+  }
+  installModels(rt)
+  await rt.selectSessionModel('s-cached', { provider: 'deepseek-official', model: 'deepseek-chat' })
+  assert.equal(selectModelCalls, 0, 'cold session matching getProjectionsFromCache skips selectModel')
+  assert.ok(
+    calls.some(c => c.api === 'getProjectionsFromCache' && c.id === 's-cached' && c.keys?.includes('modelSelection')),
+    `expected models.js to call getProjectionsFromCache, got ${JSON.stringify(calls)}`,
+  )
+
+  const home = mkdtempSync(join(tmpdir(), 'dsb-usage-030-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const usageRt = {
+    ...rt,
+    home,
+    botOf: () => undefined,
+    roomOf: () => undefined,
+    selfOf: () => undefined,
+    isBotSession: () => false,
+    isTeamSession: () => false,
+    chatOwners: new Map(),
+    groupOwners: new Map(),
+    roomOwners: new Map(),
+    taskOwners: new Map(),
+    pastOwners: new Map(),
+  }
+  installUsage(usageRt)
+  await usageRt.usageView({ refresh: true })
+  assert.ok(
+    calls.some(c => c.api === 'getProjectionsFromCache' && c.id === 's-cached' && c.keys?.includes('sessionListMetadata')),
+    `expected usage.js to call getProjectionsFromCache, got ${JSON.stringify(calls)}`,
+  )
+  assert.equal(calls.some(c => c.api === 'cachedSnapshot'), false)
+})
+
+test('code-mode includes DSH 0.3.0 document_* tools alongside 0.2.2 office_* tools', () => {
+  assert.equal(DEFAULT_PROGRAM_TOOLS.has('document_render'), true)
+  assert.equal(DEFAULT_PROGRAM_TOOLS.has('document_convert'), true)
+  assert.equal(DEFAULT_PROGRAM_TOOLS.has('document_recalculate'), true)
+  assert.equal(DEFAULT_PROGRAM_TOOLS.has('office_render'), true)
+  assert.equal(isProgramTool('document_convert', 'script'), true)
+  assert.equal(isProgramTool('document_recalculate', 'script'), true)
+  assert.equal(isProgramTool('document_custom', 'script'), true)
+})

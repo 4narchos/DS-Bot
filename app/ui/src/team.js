@@ -1353,6 +1353,31 @@ export function createTeam({ onPluginsChange } = {}) {
     }
   }
 
+  let lastStatusForPending = null
+  let lastPendingInteractions = new Map()
+  const pendingInteractions = {
+    getSnapshot: () => {
+      const current = status.getSnapshot()
+      if (current === lastStatusForPending) return lastPendingInteractions
+      lastStatusForPending = current
+      const next = new Map()
+      for (const [id, entry] of current) {
+        if (entry?.pendingInteraction !== undefined && entry.pendingInteraction !== null) {
+          next.set(id, entry.pendingInteraction)
+        }
+      }
+      if (
+        next.size === lastPendingInteractions.size
+        && Array.from(next).every(([id, value]) => lastPendingInteractions.get(id) === value)
+      ) {
+        return lastPendingInteractions
+      }
+      lastPendingInteractions = next
+      return next
+    },
+    subscribe: listener => status.subscribe(listener),
+  }
+
   const use = source => selector => useSelect(source, selector)
   const hooks = {
     useRoster: use(roster),
@@ -1377,6 +1402,7 @@ export function createTeam({ onPluginsChange } = {}) {
     useBotCompletions: use(botCompletions),
     useSessions: use(sessions),
     useSessionStatus: use(status),
+    usePendingInteractions: use(pendingInteractions),
     useSessionRetainInfo: (id, selector) => useSelect(sessions, list => selector(list.byId[id])),
     useFrame: use(withResizeTracking(frame)),
     useSidebarPref: use(withResizeTracking(effectiveSidebarPref)),

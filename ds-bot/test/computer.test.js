@@ -610,10 +610,10 @@ test('a plain Session keeps DSH\'s own computer use while the DS Bot switch is o
   assert.deepEqual(denied, [['w1', ['cua']]])
 })
 
-test('with DSH\'s own provider in place Bots are refused and a plain Session is not', async (t) => {
+test('with an unknown third-party provider in place Bots are refused and a plain Session is not', async (t) => {
   const { ctx, home, rt } = setup()
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
-  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] }, computerUse: { providerName: 'dsh-cua' } }
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] }, computerUse: { providerName: 'other-provider' } }
   ctx.get = name => services[name]
   await rt.load()
   await rt.computerEndpoint('set-enabled', { enabled: true })
@@ -622,6 +622,34 @@ test('with DSH\'s own provider in place Bots are refused and a plain Session is 
   const call = gateOf(ctx)
   assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
   assert.equal((await call('w1', 'cua', { method: 'getState', params: {} })).kind, 'deny')
+})
+
+test('with DSH\'s own dsh-cua provider in place DS Bot adopts it for Bots while leaving plain Sessions untouched (#3890)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  let importCalls = 0
+  const services = {
+    loader: { import: async name => { importCalls += 1; return { name } } },
+    agents: { list: () => [] },
+    computerUse: { providerName: 'dsh-cua' },
+  }
+  ctx.get = name => services[name]
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  assert.equal(importCalls, 0, 'adopting DSH dsh-cua must not mount a second provider')
+  const call = gateOf(ctx)
+  assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+  assert.equal(await call('w1', 'cua', { method: 'getCapabilities', params: {} }), 'allowed')
+  // Bot governance still applies: background Bot cannot run foreground or useSystemInput.
+  assert.equal((await call('w1', 'cua', { method: 'activate', params: {} })).kind, 'deny')
+  assert.equal((await call('w1', 'cua', { method: 'click', params: { useSystemInput: true } })).kind, 'deny')
+  // Turning DS Bot's global switch off denies Bots without disposing DSH's own provider.
+  await rt.computerEndpoint('set-enabled', { enabled: false })
+  assert.equal(services.computerUse.providerName, 'dsh-cua')
+  assert.equal((await call('w1', 'cua', { method: 'getCapabilities', params: {} })).kind, 'deny')
+  assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
 })
 
 test('a plain Session is refused on the provider DS Bot mounted', async (t) => {

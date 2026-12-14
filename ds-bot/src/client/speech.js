@@ -28,17 +28,29 @@ export async function requestPreparation(speech, providerId) {
 
 // One catalog poll while the voice pane waits on preparation: 'usable' starts
 // listening; 'done' is a terminal state that left the provider unusable —
-// cancelled, failed, back at unprepared, or the provider gone — where the
-// setup step shows again and can be retried; anything else keeps waiting,
-// 'pct' carrying download progress when the provider reports byte totals.
+// cancelled, failed, unavailable (DSH 0.3.0 cloud sign-in required), back at
+// unprepared, or the provider gone — where the setup step shows again and can
+// be retried; anything else keeps waiting, 'pct' carrying download progress
+// when the provider reports byte totals.
 export function preparationStep(catalog) {
   const provider = catalog.providers.find(item => item.id === catalog.selection.providerId)
   if (provider === undefined) return { state: 'done', failed: false }
   const { preparation } = provider
   if (preparation === undefined) return { state: 'usable' }
   if (USABLE.has(preparation.phase)) return { state: 'usable' }
-  if (preparation.phase === 'failed' || preparation.phase === 'cancelled' || preparation.phase === 'unprepared') {
-    return { state: 'done', failed: preparation.phase === 'failed' }
+  if (
+    preparation.phase === 'failed'
+    || preparation.phase === 'cancelled'
+    || preparation.phase === 'unprepared'
+    || preparation.phase === 'unavailable'
+  ) {
+    return {
+      state: 'done',
+      failed: preparation.phase === 'failed',
+      ...(preparation.phase === 'unavailable' && typeof preparation.reason === 'string'
+        ? { reason: preparation.reason }
+        : {}),
+    }
   }
   const pct = preparation.phase === 'downloading' && preparation.totalBytes
     ? Math.floor((preparation.completedBytes / preparation.totalBytes) * 100)
@@ -144,9 +156,25 @@ export async function openCapture() {
   }
 }
 
-export async function transcribeWave(speech, catalog, wave, signal) {
+export async function transcribeWave(speech, catalog, wave, signal, options = undefined) {
   if (wave.byteLength > catalog.maxAudioBytes) throw captureError('too-long')
-  const result = await speech.transcribe({ audioBase64: base64Of(wave), ...catalog.selection }, signal)
+  // Pick only `providerId` and `language`: DSH 0.3.0 adds `mode: 'auto' | 'explicit'`
+  // to `catalog.selection`, which is not part of the `transcribe` request schema.
+  const selection = catalog.selection ?? {}
+  const providerId = typeof selection.providerId === 'string' && selection.providerId !== '' ? selection.providerId : undefined
+  const language = typeof selection.language === 'string' && selection.language !== '' ? selection.language : undefined
+  if (options?.allowDeepseekAsr === false && providerId === 'deepseek-asr') {
+    throw Object.assign(
+      new Error('DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.'),
+      { kind: 'service' },
+    )
+  }
+  const request = {
+    audioBase64: base64Of(wave),
+    ...(providerId !== undefined ? { providerId } : {}),
+    ...(language !== undefined ? { language } : {}),
+  }
+  const result = await speech.transcribe(request, signal)
   if (!result?.ok) throw Object.assign(new Error(result?.error?.message ?? 'Transcription failed'), { kind: 'service' })
   return String(result.value?.text ?? '').trim()
 }

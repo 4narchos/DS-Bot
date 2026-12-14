@@ -1,4 +1,5 @@
-import { Component, Fragment, createElement as h, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
+import { Component, Fragment, createElement as h, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { getAppLocale } from './locale.js'
@@ -124,6 +125,146 @@ export function bindInjectedObject(injected) {
 
 const NOOP_SUBSCRIBE = () => () => {}
 const ZERO_SNAPSHOT = () => 0
+
+// DSH 0.3.0 `GlobalStandardProps` framework hooks (`useTheme`, `useMediaQuery`,
+// `useMobile`, `useDocumentPortal`, `useDocumentViewport`) for third-party DSH client
+// plugins mounted inside DS Bot's slot host.
+const LIGHT_THEME_SNAPSHOT = Object.freeze({
+  active: Object.freeze({ id: 'light', colorScheme: 'light' }),
+  preference: 'light',
+})
+const DARK_THEME_SNAPSHOT = Object.freeze({
+  active: Object.freeze({ id: 'dark', colorScheme: 'dark' }),
+  preference: 'dark',
+})
+const readThemeSnapshot = () => (
+  typeof document !== 'undefined' && document.body?.hasAttribute?.('data-ds-dark-theme')
+    ? DARK_THEME_SNAPSHOT
+    : LIGHT_THEME_SNAPSHOT
+)
+const themeListeners = new Set()
+let themeObserver = null
+const defaultThemeSource = {
+  getSnapshot: readThemeSnapshot,
+  subscribe(listener) {
+    themeListeners.add(listener)
+    if (!themeObserver && typeof document !== 'undefined' && document.body && typeof globalThis.MutationObserver === 'function') {
+      themeObserver = new globalThis.MutationObserver(() => {
+        for (const cb of Array.from(themeListeners)) {
+          try { cb() } catch { /* ignore */ }
+        }
+      })
+      themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    }
+    return () => {
+      themeListeners.delete(listener)
+      if (themeListeners.size === 0 && themeObserver) {
+        themeObserver.disconnect()
+        themeObserver = null
+      }
+    }
+  },
+}
+const defaultUseTheme = makeSourceHook(defaultThemeSource)
+
+function useDefaultMediaQuery(query) {
+  const subscribe = useCallback((listener) => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function' || typeof query !== 'string' || query === '') {
+      return NOOP_SUBSCRIBE()
+    }
+    const mql = window.matchMedia(query)
+    if (!mql) return NOOP_SUBSCRIBE()
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', listener)
+      return () => mql.removeEventListener('change', listener)
+    }
+    if (typeof mql.addListener === 'function') {
+      mql.addListener(listener)
+      return () => mql.removeListener(listener)
+    }
+    return NOOP_SUBSCRIBE()
+  }, [query])
+  const getSnapshot = useCallback(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function' || typeof query !== 'string' || query === '') {
+      return false
+    }
+    return Boolean(window.matchMedia(query)?.matches)
+  }, [query])
+  return useSyncExternalStore(subscribe, getSnapshot, () => false)
+}
+
+function useDefaultMobile() {
+  return useDefaultMediaQuery('(pointer: coarse) and (max-width: 767px)')
+}
+
+const DEFAULT_VIEWPORT = Object.freeze({ width: 1280, height: 800 })
+let cachedViewport = DEFAULT_VIEWPORT
+function readViewportSnapshot() {
+  if (typeof window === 'undefined') return DEFAULT_VIEWPORT
+  const width = (typeof document !== 'undefined' && document.documentElement?.clientWidth) || window.innerWidth || DEFAULT_VIEWPORT.width
+  const height = (typeof document !== 'undefined' && document.documentElement?.clientHeight) || window.innerHeight || DEFAULT_VIEWPORT.height
+  if (cachedViewport.width === width && cachedViewport.height === height) return cachedViewport
+  cachedViewport = Object.freeze({ width, height })
+  return cachedViewport
+}
+function subscribeViewport(listener) {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return NOOP_SUBSCRIBE()
+  window.addEventListener('resize', listener)
+  return () => window.removeEventListener('resize', listener)
+}
+function useDefaultDocumentViewport() {
+  return useSyncExternalStore(subscribeViewport, readViewportSnapshot, () => DEFAULT_VIEWPORT)
+}
+
+const portalComponentCache = new Map()
+function getDocumentPortalComponent(pluginId) {
+  const cacheKey = typeof pluginId === 'string' && pluginId !== '' ? pluginId : ''
+  let Portal = portalComponentCache.get(cacheKey)
+  if (Portal) return Portal
+  Portal = function DocumentPortal({ children, onKeyDown, onKeyDownCapture }) {
+    const keyDownRef = useRef(onKeyDown)
+    keyDownRef.current = onKeyDown
+    const keyDownCaptureRef = useRef(onKeyDownCapture)
+    keyDownCaptureRef.current = onKeyDownCapture
+    const hasKeyDown = typeof onKeyDown === 'function'
+    const hasKeyDownCapture = typeof onKeyDownCapture === 'function'
+    useEffect(() => {
+      if (typeof document === 'undefined' || (!hasKeyDown && !hasKeyDownCapture)) return undefined
+      const onCapture = (event) => { keyDownCaptureRef.current?.(event) }
+      const onBubble = (event) => { keyDownRef.current?.(event) }
+      if (hasKeyDownCapture) document.addEventListener('keydown', onCapture, true)
+      if (hasKeyDown) document.addEventListener('keydown', onBubble, false)
+      return () => {
+        if (hasKeyDownCapture) document.removeEventListener('keydown', onCapture, true)
+        if (hasKeyDown) document.removeEventListener('keydown', onBubble, false)
+      }
+    }, [hasKeyDown, hasKeyDownCapture])
+    const body = h('div', {
+      'data-document-portal': '',
+      ...(cacheKey ? { 'data-plugin': cacheKey } : {}),
+      style: { display: 'contents' },
+    }, children)
+    if (typeof document !== 'undefined' && document.body) {
+      return createPortal(body, document.body)
+    }
+    return body
+  }
+  portalComponentCache.set(cacheKey, Portal)
+  return Portal
+}
+
+const DEFAULT_PORTAL_HOOK = () => getDocumentPortalComponent('')
+const portalHookCache = new Map()
+function makeDocumentPortalHook(pluginId) {
+  if (typeof pluginId !== 'string' || pluginId === '') return DEFAULT_PORTAL_HOOK
+  let hook = portalHookCache.get(pluginId)
+  if (!hook) {
+    const Portal = getDocumentPortalComponent(pluginId)
+    hook = () => Portal
+    portalHookCache.set(pluginId, hook)
+  }
+  return hook
+}
 
 function useEntryLocale(namespace) {
   const service = getAppLocale()
@@ -444,7 +585,7 @@ export function SlotOutlet({ registry = slots, name, slotKey, resetKey, props, f
         Registered?.reset?.()
         onRetry?.()
       },
-    }, typeof resolved === 'object' && resolved !== null && (resolved.inject || resolved.locale || resolved.store)
+    }, typeof resolved === 'object' && resolved !== null && 'component' in resolved
       ? h(SlotComponent, { entry: resolved, owner: props, registry })
       : h(Registered, props))
   }
@@ -495,7 +636,15 @@ export function SlotComponent({ entry, owner, registry = slots, children }) {
     }
     : undefined
   const childProps = entry.children ? { renderSlot: makeChildRenderSlot(registry) } : undefined
+  const standardProps = {
+    useTheme: defaultUseTheme,
+    useMediaQuery: useDefaultMediaQuery,
+    useMobile: useDefaultMobile,
+    useDocumentPortal: makeDocumentPortalHook(entry.pluginId),
+    useDocumentViewport: useDefaultDocumentViewport,
+  }
   const merged = {
+    ...standardProps,
     ...storeProps,
     ...injectedProps,
     ...childProps,

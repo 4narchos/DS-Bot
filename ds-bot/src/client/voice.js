@@ -29,13 +29,13 @@ const CAPTURE_NOTES = { blocked: 'Microphone access is blocked', unavailable: 'V
 // submitting to a Session the pane left. `ctl` is the shared transcription
 // slot: the abort that pause/close/unmount sends lands on it, and only the
 // utterance that installed it may clear it.
-export async function transcribeUtterance({ speech, catalog, capture, isCurrent, ctl, submit, resume, fail }) {
+export async function transcribeUtterance({ speech, catalog, capture, isCurrent, ctl, submit, resume, fail, allowDeepseekAsr }) {
   const controller = new AbortController()
   try {
     const wave = await capture.finish(catalog.maxDurationSeconds)
     if (!wave || !isCurrent() || controller.signal.aborted) { if (isCurrent()) resume(); return }
     ctl.current = controller
-    const text = await transcribeWave(speech, catalog, wave, controller.signal)
+    const text = await transcribeWave(speech, catalog, wave, controller.signal, { allowDeepseekAsr })
     if (!isCurrent() || controller.signal.aborted) return
     if (text) submit(text)
     else resume()
@@ -237,6 +237,7 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
       setPhase('transcribing')
       void transcribeUtterance({
         speech, catalog, capture: current,
+        allowDeepseekAsr: roster?.prefs?.deepseekServices?.asr !== false,
         isCurrent: () => turn.current === own,
         ctl: transcribeCtl,
         submit,

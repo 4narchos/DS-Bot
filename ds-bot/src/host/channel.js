@@ -2036,6 +2036,12 @@ export function install(rt) {
             ...(body?.providerId === undefined ? {} : { providerId: String(body.providerId) }),
             ...(body?.language === undefined ? {} : { language: String(body.language) }),
           }
+          if (rt.isDeepseekAsrDisabled?.() === true) {
+            const effectiveProvider = req.providerId ?? (await speech.catalog().catch(() => null))?.value?.selection?.providerId
+            if (effectiveProvider === 'deepseek-asr') {
+              return fail('DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.', 'bot/refused')
+            }
+          }
           return ok(await speech.transcribe(req, signal ?? new AbortController().signal))
         }
         default:

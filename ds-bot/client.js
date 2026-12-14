@@ -49501,12 +49501,12 @@ html[data-bt-collapsing] ${SHELL_FRAME}${SHELL_SIDEBAR}{transition:none!importan
 .bt-bubble [class*="_markdown"] :not(pre)>code{line-height:1;-webkit-box-decoration-break:clone;box-decoration-break:clone}
 [data-chat-flow] [class*="_bubble"] :is(img,video){max-width:100%;height:auto}
 [class*="_centerCol"]{transition:margin-right ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}}
-.bt-settings-icon>[data-slot="settings.section.icon"]>svg{display:block!important}
-.bt-dsh-section>[data-slot]>*>h2:first-child,.bt-dsh-section>[data-slot]>*>:first-child>h2:first-child{display:none}
-.bt-dsh-item>[data-slot]>*{padding-left:16px;padding-right:16px;border-bottom-width:0}
-.bt-dsh-item>[data-slot]>.bt-set-row{padding:12px 16px}
-.bt-dsh-item:has(>[data-slot]:empty){display:none}
-.bt-dsh-item[data-item=appearance]>[data-slot]>*>:first-child{display:none}
+.bt-settings-icon>[data-slot="settings.section.icon"]>svg,.bt-settings-icon>[data-slot="settings.section.icon"]>[data-slot-item]>svg{display:block!important}
+.bt-dsh-section>[data-slot]>:not([data-slot-item])>h2:first-child,.bt-dsh-section>[data-slot]>[data-slot-item]>*>h2:first-child,.bt-dsh-section>[data-slot]>:not([data-slot-item])>:first-child>h2:first-child,.bt-dsh-section>[data-slot]>[data-slot-item]>*>:first-child>h2:first-child{display:none}
+.bt-dsh-item>[data-slot]>:not([data-slot-item]),.bt-dsh-item>[data-slot]>[data-slot-item]>*{padding-left:16px;padding-right:16px;border-bottom-width:0}
+.bt-dsh-item>[data-slot]>.bt-set-row,.bt-dsh-item>[data-slot]>[data-slot-item]>.bt-set-row{padding:12px 16px}
+.bt-dsh-item:has(>[data-slot]:empty),.bt-dsh-item:has(>[data-slot]>[data-slot-item]):not(:has(>[data-slot]>:not([data-slot-item]),>[data-slot]>[data-slot-item]:not(:empty))){display:none}
+.bt-dsh-item[data-item=appearance]>[data-slot]>:not([data-slot-item])>:first-child,.bt-dsh-item[data-item=appearance]>[data-slot]>[data-slot-item]>*>:first-child{display:none}
 [class*="_newSession"],nav[class*="_panelList"],[class*="_logoRow"]>[class*="_brand"],[class*="_logoRow"]:not(:has([class*="_toggle"])){display:none!important}
 html:not([data-windows-titlebar]) :not([class*="_collapsed"])>[class*="_logoRow"]{display:none!important}
 html[data-windows-titlebar] :not([class*="_collapsed"])>[class*="_logoRow"]{height:0!important;margin:0!important}
@@ -49570,7 +49570,7 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 @property --dsh-conversation-column-width{syntax:"*";inherits:false}
 @property --dsh-chat-user-width{syntax:"*";inherits:false}
 [data-turn-tail]>:not([data-slot="conversation.chat.turnTail"]){display:none!important}
-[class*="_flowItem"][data-chat-flow-kind="turn-tail"]:not(:has([data-slot="conversation.chat.turnTail"]:not(:empty))){display:none!important}
+[class*="_flowItem"][data-chat-flow-kind="turn-tail"]:not(:has([data-slot="conversation.chat.turnTail"]:not(:empty))),[class*="_flowItem"][data-chat-flow-kind="turn-tail"]:has([data-slot="conversation.chat.turnTail"]>[data-slot-item]):not(:has([data-slot="conversation.chat.turnTail"]>:not([data-slot-item]),[data-slot="conversation.chat.turnTail"]>[data-slot-item]:not(:empty))){display:none!important}
 [data-content-phase=hero] [class*="_scrollBody"]{justify-content:flex-end!important}
 [data-content-phase=hero] [class*="_composerHero"]{align-self:stretch!important;width:auto!important;padding-bottom:0!important}
 [data-content-phase=hero] [class*="_composerHero"]>[class$="_root"],[data-content-phase=hero] [class*="_heroWorkspaceRow"]{display:none!important}
@@ -49578,7 +49578,7 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 [class*="_scroll"]:has(> [class*="_column"]){padding:calc(60px + env(safe-area-inset-top,0px)) calc(11px + env(safe-area-inset-right,0px)) calc(16px + env(safe-area-inset-bottom,0px)) calc(16px + env(safe-area-inset-left,0px))!important}
 body[data-bt-goal] [class*="_scroll"]:has(> [class*="_column"]){padding-top:calc(90px + env(safe-area-inset-top,0px))!important}
 body[data-bt-goal="2"] [class*="_scroll"]:has(> [class*="_column"]){padding-top:calc(120px + env(safe-area-inset-top,0px))!important}
-[data-composer-card]:has(> [data-slot="conversation.input.attachments"] *),[data-composer-card]:has([data-composer-input] br + *),[data-composer-card]:has([data-composer-input] > :nth-child(2)){border-radius:18px!important}
+[data-composer-card]:has(> [data-slot="conversation.input.attachments"] :not([data-slot-item])),[data-composer-card]:has([data-composer-input] br + *),[data-composer-card]:has([data-composer-input] > :nth-child(2)){border-radius:18px!important}
 [class*="_root"]:has(> [data-composer-card]){padding:0 11px 13px 16px!important}
 [class*="_root"]:has(> [data-composer-card])>[data-composer-card]{max-width:min(992px,100%)!important}
 @media (max-width:${DSH_NARROW - 1}px) and (pointer:coarse){
@@ -49588,10 +49588,10 @@ body[data-bt-goal="2"] [class*="_scroll"]:has(> [class*="_column"]){padding-top:
 [data-composer-card] [class*="_tools"]{order:1!important;flex:none!important;align-self:flex-end!important;margin:0!important}
 [data-composer-card]>[data-input-scroll]{order:2!important;flex:1 1 0!important;min-width:0!important;padding:0 8px!important;margin:0!important;box-sizing:border-box}
 [data-composer-card] [class*="_trailing"]{order:3!important;flex:none!important;align-self:flex-end!important;margin:0!important}
-[data-composer-card]>[data-slot="conversation.input.attachments"]>[class*="_rail"]{order:0!important;flex:0 0 100%!important;margin:0!important;padding:2px 8px 6px!important}
-[data-composer-card]:has(> [data-slot="conversation.input.attachments"] > [class*="_rail"])>[data-input-scroll]{order:1!important;flex:0 0 100%!important;margin:0 0 6px!important}
-[data-composer-card]:has(> [data-slot="conversation.input.attachments"] > [class*="_rail"]) [class*="_tools"]{order:2!important}
-[data-composer-card]:has(> [data-slot="conversation.input.attachments"] > [class*="_rail"]) [class*="_trailing"]{margin-left:auto!important}
+[data-composer-card]>[data-slot="conversation.input.attachments"]>[class*="_rail"],[data-composer-card]>[data-slot="conversation.input.attachments"]>[data-slot-item]>[class*="_rail"]{order:0!important;flex:0 0 100%!important;margin:0!important;padding:2px 8px 6px!important}
+[data-composer-card]:has(> [data-slot="conversation.input.attachments"] > [class*="_rail"], > [data-slot="conversation.input.attachments"] > [data-slot-item] > [class*="_rail"])>[data-input-scroll]{order:1!important;flex:0 0 100%!important;margin:0 0 6px!important}
+[data-composer-card]:has(> [data-slot="conversation.input.attachments"] > [class*="_rail"], > [data-slot="conversation.input.attachments"] > [data-slot-item] > [class*="_rail"]) [class*="_tools"]{order:2!important}
+[data-composer-card]:has(> [data-slot="conversation.input.attachments"] > [class*="_rail"], > [data-slot="conversation.input.attachments"] > [data-slot-item] > [class*="_rail"]) [class*="_trailing"]{margin-left:auto!important}
 @media (max-width:600px), (max-width:${DSH_NARROW - 1}px) and (max-height:500px) and (pointer:coarse){
 [data-composer-card]>[data-input-scroll]{order:1!important;flex:0 0 100%!important;margin:0 0 6px!important}
 [data-composer-card] [class*="_tools"]{order:2!important}
@@ -49604,7 +49604,7 @@ body[data-bt-goal="2"] [class*="_scroll"]:has(> [class*="_column"]){padding-top:
 [data-composer-card] button[class*="_add"]{display:none!important}
 [data-composer-card] [class*="_tools"]{gap:0!important}
 [data-composer-card] [class*="_modes"]:empty{display:none!important}
-[data-composer-card] [class*="_activity"]:not(:has([data-slot] > *)){display:none!important}
+[data-composer-card] [class*="_activity"]:not(:has([data-slot] > :not([data-slot-item]), [data-slot] > [data-slot-item] > *)){display:none!important}
 [data-composer-card] [class*="_trailing"]{gap:8px!important}
 [data-composer-card] [class*="_standardControls"]{align-items:center!important;gap:8px!important}
 [data-composer-card] button[class*="_primary"]{width:28px!important;height:28px!important;background:var(--bt-accent)!important;color:var(--bt-accent-ink)!important;border-radius:50%!important;transition:background-color .15s ease,${spring(SPRING_TAP, "scale")};animation:bt-icon-swap ${SPRING_POP.duration}ms ${SPRING_POP.easing}}
@@ -107198,6 +107198,19 @@ function createConnectionFeedback(onChange, {
 
 // src/client/host-service.js
 var EMPTY_SESSION_STATUS = /* @__PURE__ */ new Map();
+var EMPTY_PENDING_INTERACTIONS = /* @__PURE__ */ new Map();
+function mergeSessionStatusAndPending(statusMap, pendingMap) {
+  if (!pendingMap || pendingMap.size === 0) return statusMap ?? EMPTY_SESSION_STATUS;
+  const base = statusMap ?? EMPTY_SESSION_STATUS;
+  const merged = new Map(base);
+  for (const [sessionId, entry] of pendingMap) {
+    const interaction = entry?.pendingInteraction ?? (entry?.kind ? entry : void 0);
+    if (interaction === void 0) continue;
+    const existing = merged.get(sessionId);
+    merged.set(sessionId, { ...existing ?? { running: false }, pendingInteraction: interaction });
+  }
+  return merged;
+}
 function hasContextProperty(ctx, name) {
   const props = ctx?.reflect?.props;
   return Boolean(props && Object.prototype.hasOwnProperty.call(props, name));
@@ -107220,14 +107233,37 @@ function callServiceMethod(ctx, serviceName, methodName, ...args) {
 function createSessionStatusSource(ctx) {
   const uiSession = ctx.uiSession;
   const listeners6 = /* @__PURE__ */ new Set();
+  const pendingListeners = /* @__PURE__ */ new Set();
   let disposed = false;
   let active = null;
   let unsubActive = null;
   let dottedSource = null;
   let fallbackSource = null;
+  let activePending = null;
+  let unsubPending = null;
+  let dottedPending = null;
+  let fallbackPending = null;
+  let cachedStatusRef;
+  let cachedPendingRef;
+  let cachedMerged = EMPTY_SESSION_STATUS;
   const emit = () => {
     if (disposed) return;
-    for (const listener of Array.from(listeners6)) listener();
+    for (const listener of Array.from(listeners6)) {
+      try {
+        listener();
+      } catch {
+      }
+    }
+  };
+  const emitPending = () => {
+    if (disposed) return;
+    for (const listener of Array.from(pendingListeners)) {
+      try {
+        listener();
+      } catch {
+      }
+    }
+    emit();
   };
   const rebind = () => {
     if (disposed) return;
@@ -107240,6 +107276,18 @@ function createSessionStatusSource(ctx) {
       unsubActive = active.subscribe(emit);
     }
     emit();
+  };
+  const rebindPending = () => {
+    if (disposed) return;
+    const next = dottedPending ?? fallbackPending ?? null;
+    if (next === activePending) return;
+    unsubPending?.();
+    unsubPending = null;
+    activePending = next;
+    if (activePending && typeof activePending.subscribe === "function") {
+      unsubPending = activePending.subscribe(emitPending);
+    }
+    emitPending();
   };
   const dottedFiber = typeof ctx.inject === "function" ? ctx.inject(["uiSession.sessionStatus"], (scope) => {
     scope.effect(() => {
@@ -107254,6 +107302,19 @@ function createSessionStatusSource(ctx) {
       };
     }, "ds-bot: uiSession.sessionStatus");
   }) : null;
+  const pendingFiber = typeof ctx.inject === "function" ? ctx.inject(["uiSession.pendingInteractions"], (scope) => {
+    scope.effect(() => {
+      if (disposed) return () => {
+      };
+      const pending = scope["uiSession.pendingInteractions"];
+      dottedPending = pending && typeof pending.getSnapshot === "function" ? pending : null;
+      rebindPending();
+      return () => {
+        dottedPending = null;
+        rebindPending();
+      };
+    }, "ds-bot: uiSession.pendingInteractions");
+  }) : null;
   if (!hasContextProperty(ctx, "uiSession.sessionStatus")) {
     const direct = uiSession?.sessionStatus;
     if (direct && typeof direct.getSnapshot === "function") {
@@ -107261,15 +107322,44 @@ function createSessionStatusSource(ctx) {
       rebind();
     }
   }
+  if (!hasContextProperty(ctx, "uiSession.pendingInteractions")) {
+    const directPending = uiSession?.pendingInteractions;
+    if (directPending && typeof directPending.getSnapshot === "function") {
+      fallbackPending = directPending;
+      rebindPending();
+    }
+  }
+  const getMergedSnapshot = () => {
+    if (disposed) return EMPTY_SESSION_STATUS;
+    const statusMap = active?.getSnapshot?.() ?? EMPTY_SESSION_STATUS;
+    const pendingMap = activePending?.getSnapshot?.() ?? EMPTY_PENDING_INTERACTIONS;
+    if (statusMap === cachedStatusRef && pendingMap === cachedPendingRef) return cachedMerged;
+    cachedStatusRef = statusMap;
+    cachedPendingRef = pendingMap;
+    cachedMerged = mergeSessionStatusAndPending(statusMap, pendingMap);
+    return cachedMerged;
+  };
   return {
+    hasActiveSource: () => !disposed && (active !== null || activePending !== null),
     source: {
-      getSnapshot: () => disposed ? EMPTY_SESSION_STATUS : active?.getSnapshot?.() ?? EMPTY_SESSION_STATUS,
+      getSnapshot: getMergedSnapshot,
       subscribe: (listener) => {
         if (disposed) return () => {
         };
         listeners6.add(listener);
         return () => {
           listeners6.delete(listener);
+        };
+      }
+    },
+    pendingInteractions: {
+      getSnapshot: () => disposed ? EMPTY_PENDING_INTERACTIONS : activePending?.getSnapshot?.() ?? EMPTY_PENDING_INTERACTIONS,
+      subscribe: (listener) => {
+        if (disposed) return () => {
+        };
+        pendingListeners.add(listener);
+        return () => {
+          pendingListeners.delete(listener);
         };
       }
     },
@@ -107281,8 +107371,18 @@ function createSessionStatusSource(ctx) {
       active = null;
       dottedSource = null;
       fallbackSource = null;
+      unsubPending?.();
+      unsubPending = null;
+      activePending = null;
+      dottedPending = null;
+      fallbackPending = null;
+      cachedStatusRef = void 0;
+      cachedPendingRef = void 0;
+      cachedMerged = EMPTY_SESSION_STATUS;
       listeners6.clear();
+      pendingListeners.clear();
       dottedFiber?.dispose?.();
+      pendingFiber?.dispose?.();
     }
   };
 }
@@ -110368,8 +110468,12 @@ function preparationStep(catalog) {
   const { preparation } = provider;
   if (preparation === void 0) return { state: "usable" };
   if (USABLE.has(preparation.phase)) return { state: "usable" };
-  if (preparation.phase === "failed" || preparation.phase === "cancelled" || preparation.phase === "unprepared") {
-    return { state: "done", failed: preparation.phase === "failed" };
+  if (preparation.phase === "failed" || preparation.phase === "cancelled" || preparation.phase === "unprepared" || preparation.phase === "unavailable") {
+    return {
+      state: "done",
+      failed: preparation.phase === "failed",
+      ...preparation.phase === "unavailable" && typeof preparation.reason === "string" ? { reason: preparation.reason } : {}
+    };
   }
   const pct = preparation.phase === "downloading" && preparation.totalBytes ? Math.floor(preparation.completedBytes / preparation.totalBytes * 100) : void 0;
   return { state: "waiting", pct };
@@ -110480,9 +110584,23 @@ async function openCapture() {
     }
   };
 }
-async function transcribeWave(speech, catalog, wave2, signal) {
+async function transcribeWave(speech, catalog, wave2, signal, options = void 0) {
   if (wave2.byteLength > catalog.maxAudioBytes) throw captureError("too-long");
-  const result = await speech.transcribe({ audioBase64: base64Of(wave2), ...catalog.selection }, signal);
+  const selection = catalog.selection ?? {};
+  const providerId = typeof selection.providerId === "string" && selection.providerId !== "" ? selection.providerId : void 0;
+  const language2 = typeof selection.language === "string" && selection.language !== "" ? selection.language : void 0;
+  if (options?.allowDeepseekAsr === false && providerId === "deepseek-asr") {
+    throw Object.assign(
+      new Error("DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer."),
+      { kind: "service" }
+    );
+  }
+  const request2 = {
+    audioBase64: base64Of(wave2),
+    ...providerId !== void 0 ? { providerId } : {},
+    ...language2 !== void 0 ? { language: language2 } : {}
+  };
+  const result = await speech.transcribe(request2, signal);
   if (!result?.ok) throw Object.assign(new Error(result?.error?.message ?? "Transcription failed"), { kind: "service" });
   return String(result.value?.text ?? "").trim();
 }
@@ -110618,6 +110736,7 @@ function formatDictationTime(seconds) {
 }
 function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voiceChat = true, disabled = false }) {
   const enterToSend = useRoster((state) => sendsOnEnter(state.prefs));
+  const allowDeepseekAsr = useRoster((state) => state.prefs?.deepseekServices?.asr !== false);
   const composerRoot = (0, import_react117.useRef)(null);
   (0, import_react117.useEffect)(() => {
     syncHostAncestors(composerRoot.current);
@@ -110743,7 +110862,7 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
     );
     void cap.finish(maxSec).then(async (wave2) => {
       if (!wave2 || ctl.signal.aborted || !mounted2.current) return;
-      const text = await transcribeWave(speech, cat, wave2, ctl.signal);
+      const text = await transcribeWave(speech, cat, wave2, ctl.signal, { allowDeepseekAsr });
       if (text && inputActions && !ctl.signal.aborted && mounted2.current) {
         const at3 = inputActions.captureInsertion();
         const area = composerRoot.current?.closest?.("[data-bt-composer]")?.querySelector?.("textarea");
@@ -112011,6 +112130,7 @@ function makeTailContext({
     connection: hBag.useConnection ?? NO_CONN_HOOK,
     ui: hBag.useUi ?? NO_OBJ_HOOK,
     sessionStatus: hBag.useSessionStatus ?? NO_MAP_HOOK,
+    pendingInteractions: hBag.usePendingInteractions ?? NO_MAP_HOOK,
     sessions: hBag.useSessions ?? NO_SESSIONS_HOOK,
     userQuestions: NO_LIST_HOOK
   };
@@ -112161,8 +112281,11 @@ function RequestTail({ ctx, entries: entries3, className = "" }) {
 
 // src/client/plugin-tail.js
 var import_react120 = require("react");
+var interactionFromEntry = (entry) => entry?.pendingInteraction ?? (entry?.kind ? entry : void 0);
 function InteractionTail({ ctx }) {
-  const raw = ctx.use.sessionStatus((map) => map?.get?.(ctx.sessionId)?.pendingInteraction) ?? ctx.pendingInteraction;
+  const fromPending = ctx.use.pendingInteractions((map) => interactionFromEntry(map?.get?.(ctx.sessionId)));
+  const fromStatus = ctx.use.sessionStatus((map) => interactionFromEntry(map?.get?.(ctx.sessionId)));
+  const raw = fromPending ?? fromStatus ?? ctx.pendingInteraction;
   const apv = interactionApprovalOf(raw);
   const drawn = ctx.use.cards((state) => apv ? isApprovalDrawnInSession(state, ctx.sessionId, apv) : false);
   const botName = ctx.use.roster((r) => ctx.botId ? r?.byId?.[ctx.botId]?.name ?? r?.byId?.[ctx.sessionId]?.name ?? "" : "");
@@ -112284,6 +112407,7 @@ function PluginTail({
   useWork,
   useUi,
   useSessionStatus,
+  usePendingInteractions,
   useSessions,
   pendingInteraction = null
 }) {
@@ -112308,6 +112432,7 @@ function PluginTail({
       useWork,
       useUi,
       useSessionStatus,
+      usePendingInteractions,
       useSessions
     }
   });
@@ -114807,7 +114932,7 @@ var VOICE_LABELS = {
   unsupported: "Voice chat is not available in this browser"
 };
 var CAPTURE_NOTES = { blocked: "Microphone access is blocked", unavailable: "Voice chat is not available in this browser", "too-long": "That was too long to recognize", service: "Couldn't reach the speech service" };
-async function transcribeUtterance({ speech, catalog, capture, isCurrent, ctl, submit, resume, fail: fail2 }) {
+async function transcribeUtterance({ speech, catalog, capture, isCurrent, ctl, submit, resume, fail: fail2, allowDeepseekAsr }) {
   const controller = new AbortController();
   try {
     const wave2 = await capture.finish(catalog.maxDurationSeconds);
@@ -114816,7 +114941,7 @@ async function transcribeUtterance({ speech, catalog, capture, isCurrent, ctl, s
       return;
     }
     ctl.current = controller;
-    const text = await transcribeWave(speech, catalog, wave2, controller.signal);
+    const text = await transcribeWave(speech, catalog, wave2, controller.signal, { allowDeepseekAsr });
     if (!isCurrent() || controller.signal.aborted) return;
     if (text) submit(text);
     else resume();
@@ -115019,6 +115144,7 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
         speech,
         catalog,
         capture: current2,
+        allowDeepseekAsr: roster?.prefs?.deepseekServices?.asr !== false,
         isCurrent: () => turn.current === own,
         ctl: transcribeCtl,
         submit,
@@ -123740,7 +123866,7 @@ ${rules.join("\n")}` : rules.join("\n");
     onStop: (botId, all) => actions.computerStop(botId, all),
     onAllowForeground: (botId) => actions.computerAllowForeground(botId)
   }), "ds-bot: computer bridge");
-  const face = () => ({ actions, hooks: { roster, ui, activity, work, memoryNews, registry: registry2, turnClock, live: live2, computer, cards, heldCards, rescuedDrafts: questionDrafts.rescued, browserPages, browserTabs, browserHolds, botCompletions, surface, update, frame: frame3, sidebarPref, settingsShellHeld } });
+  const face = () => ({ actions, hooks: { roster, ui, activity, work, memoryNews, registry: registry2, turnClock, live: live2, computer, cards, heldCards, rescuedDrafts: questionDrafts.rescued, browserPages, browserTabs, browserHolds, botCompletions, surface, update, frame: frame3, sidebarPref, settingsShellHeld, pendingInteractions: sessionStatus.pendingInteractions, mergedSessionStatus: sessionStatus.source } });
   const hostDrawsUserText = typeof ctx.uiConversation.userText?.register === "function";
   ctx.effect(() => installCommandActions(ctx, { roster, actions }), "ds-bot: bot command actions");
   ctx.inject(["shortcuts"], (scope) => {
@@ -123881,11 +124007,15 @@ ${rules.join("\n")}` : rules.join("\n");
       };
     }, "ds-bot: one right panel");
   });
+  const resolveSessionStatusHook = (props) => sessionStatus.hasActiveSource() && typeof props.useMergedSessionStatus === "function" ? props.useMergedSessionStatus : props.useSessionStatus;
   const pinnedComponents = /* @__PURE__ */ new WeakMap();
   const pinActions = (Comp) => {
     let Bound = pinnedComponents.get(Comp);
     if (Bound === void 0) {
-      Bound = (props) => (0, import_react145.createElement)(Comp, { ...props, actions });
+      Bound = (props) => {
+        const useSessionStatus = resolveSessionStatusHook(props);
+        return (0, import_react145.createElement)(Comp, { ...props, ...useSessionStatus !== void 0 ? { useSessionStatus } : {}, actions });
+      };
       Bound.displayName = `DsBot(${Comp.displayName || Comp.name || "Slot"})`;
       pinnedComponents.set(Comp, Bound);
     }
@@ -123899,7 +124029,8 @@ ${rules.join("\n")}` : rules.join("\n");
         sidebarMounts -= 1;
       };
     }, []);
-    return (0, import_react145.createElement)(TeamSidebar, { ...props, actions });
+    const useSessionStatus = resolveSessionStatusHook(props);
+    return (0, import_react145.createElement)(TeamSidebar, { ...props, ...useSessionStatus !== void 0 ? { useSessionStatus } : {}, actions });
   };
   SidebarSeat.displayName = "DsBot(TeamSidebar)";
   pinnedComponents.set(SidebarSeat, SidebarSeat);

@@ -74,8 +74,29 @@ const markdownParseOnly = {
     return null
   },
 }
+export function resolveDshClientEntry(pkg, resolve = import.meta.resolve, toPath = fileURLToPath, sep = nativeSep) {
+  try {
+    return toVitePath(toPath(resolve(`${pkg}/client`)), sep)
+  } catch {
+    return toVitePath(toPath(resolve(pkg)), sep)
+  }
+}
+
+export function tryResolveDshClientSubpath(pkg, resolve = import.meta.resolve, toPath = fileURLToPath, sep = nativeSep) {
+  try {
+    return toVitePath(toPath(resolve(`${pkg}/client`)), sep)
+  } catch {
+    return null
+  }
+}
+
+const dshClientUiSlotsClient = tryResolveDshClientSubpath('@deepseek-ai/dsh-client-ui-slots')
 const appResolved = new Map([
   ['@deepseek-ai/dsh-client-store', dshClientStoreCompat],
+  ...(dshClientUiSlotsClient ? [
+    ['@deepseek-ai/dsh-client-ui-slots', dshClientUiSlotsClient],
+    ['@deepseek-ai/dsh-client-ui-slots/client', dshClientUiSlotsClient],
+  ] : []),
   ['@deepseek-ai/dsh-llm/assistant-stream', toVitePath(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream')))],
   ['@deepseek-ai/dsh-util-values', toVitePath(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values')))],
   ['qrcode-generator', toVitePath(fileURLToPath(import.meta.resolve('qrcode-generator')))],
@@ -320,7 +341,11 @@ const dsBotEagerCss = {
 // and cold-start optional modules also alias to React.lazy wrappers in the desktop build
 // while staying static in the plugin bundle. Bare packages imported by ../ds-bot/src/client/
 // resolve from app/node_modules so CI packaging works without a separate ds-bot install.
-const dshClientPrimitivesReal = toVitePath(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-client-ui-primitives')))
+// DSH 0.3.0 moved browser exports of `@deepseek-ai/dsh-client-ui-primitives` and
+// `@deepseek-ai/dsh-client-ui-slots` onto their `/client` subpath while keeping the
+// package root as a Node Host plugin stub. Prefer `/client` and fall back to the root
+// so both DSH 0.3.0+ and 0.2.2-rc.5 build cleanly.
+const dshClientPrimitivesReal = resolveDshClientEntry('@deepseek-ai/dsh-client-ui-primitives')
 const normalizeTargetMap = (entries, sep = nativeSep) => new Map(
   Array.from(entries, ([key, target]) => [key, toVitePath(target, sep)]),
 )

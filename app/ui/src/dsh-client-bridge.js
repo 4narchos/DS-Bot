@@ -561,6 +561,27 @@ export function createDshClientLoader({
     ctx.effect(() => () => themeBridge.dispose())
 
     const locale = getAppLocale()
+    const uiResponsive = {
+      isMobile: () => (
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          ? Boolean(window.matchMedia('(pointer: coarse) and (max-width: 767px)').matches)
+          : false
+      ),
+      matchMedia: (query) => (
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          ? window.matchMedia(query)
+          : {
+              matches: false,
+              media: String(query ?? ''),
+              onchange: null,
+              addEventListener: () => {},
+              removeEventListener: () => {},
+              addListener: () => {},
+              removeListener: () => {},
+              dispatchEvent: () => false,
+            }
+      ),
+    }
     const eventBus = new Map()
     const localServices = new Map([
       ['slots', ctx.slots],
@@ -568,6 +589,7 @@ export function createDshClientLoader({
       ['connection', connection],
       ['remote', remote],
       ['theme', themeBridge.service],
+      ['uiResponsive', uiResponsive],
     ])
 
     const fallbackLayout = {
@@ -584,6 +606,12 @@ export function createDshClientLoader({
       if (localServices.has(name)) return localServices.get(name)
       if (typeof name === 'string' && name.startsWith('remote.')) {
         return remote[name.slice('remote.'.length)]
+      }
+      if (name === 'uiSession.sessionStatus') {
+        return ctx.get?.(name) ?? runtime?.get?.(name) ?? resolveService('uiSession')?.sessionStatus
+      }
+      if (name === 'uiSession.pendingInteractions') {
+        return ctx.get?.(name) ?? runtime?.get?.(name) ?? resolveService('uiSession')?.pendingInteractions
       }
       return ctx.get?.(name) ?? runtime?.get?.(name)
     }
@@ -612,13 +640,19 @@ export function createDshClientLoader({
       connection,
       remote,
       theme: themeBridge.service,
+      uiResponsive,
       get layout() { return resolveLayout() },
       get uiSession() { return resolveService('uiSession') },
+      get 'uiSession.sessionStatus'() { return resolveService('uiSession.sessionStatus') },
+      get 'uiSession.pendingInteractions'() { return resolveService('uiSession.pendingInteractions') },
       get sessions() { return resolveService('sessions') },
       get workspaces() { return resolveService('workspaces') },
       logger,
       get: resolveService,
-      has: (name) => name === 'layout' || localServices.has(name) || Boolean(ctx.has?.(name)),
+      has: (name) => name === 'layout'
+        || localServices.has(name)
+        || Boolean(ctx.has?.(name))
+        || ((name === 'uiSession.sessionStatus' || name === 'uiSession.pendingInteractions') && resolveService(name) !== undefined),
       provide: (name, value) => {
         localServices.set(name, value)
         const disposeRuntime = ctx.provide?.(name, value)

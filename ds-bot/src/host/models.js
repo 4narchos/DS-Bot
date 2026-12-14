@@ -1045,11 +1045,20 @@ export function install(rt) {
       const record = (await listedSessions())?.get(sessionId)
       if (record === undefined || !record.persisted || record.live) return undefined
       if (ctx.sessions?.get?.(sessionId) !== undefined || serviceOf(ctx, 'agents')?.get?.(sessionId) !== undefined) return undefined
+      // DSH 0.3.0 moved zero-I/O projection reads onto `sessionProjections.getProjectionsFromCache`;
+      // fall back to 0.2.2's `sessionProjectionCache.cachedSnapshot` when absent.
+      const projections = serviceOf(ctx, 'sessionProjections')
       const cache = serviceOf(ctx, 'sessionProjectionCache')
-      if (cache?.cachedSnapshot !== undefined) {
-        const selection = cache.cachedSnapshot(record.header, ['modelSelection'])?.values?.modelSelection
-        if (selection !== undefined) return selection?.next ?? selection?.pending ?? selection?.lastUsed ?? undefined
+      let cached
+      try {
+        cached = typeof projections?.getProjectionsFromCache === 'function'
+          ? projections.getProjectionsFromCache(record.header, ['modelSelection'])
+          : (typeof cache?.cachedSnapshot === 'function' ? cache.cachedSnapshot(record.header, ['modelSelection']) : undefined)
+      } catch {
+        cached = undefined
       }
+      const selection = cached?.values?.modelSelection
+      if (selection !== undefined) return selection?.next ?? selection?.pending ?? selection?.lastUsed ?? undefined
       if (typeof rt.observeSession === 'function') {
         const selection = await rt.observeSession(sessionId, observed => observed.projections?.values?.modelSelection, { projectionMode: 'all' })
         if (selection !== undefined) return selection?.next ?? selection?.pending ?? selection?.lastUsed ?? undefined

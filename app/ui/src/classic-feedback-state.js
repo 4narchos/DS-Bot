@@ -28,6 +28,7 @@ export function feedbackErrorMessage(error, fallback) {
     case 'target-not-found':
       return t('This message can no longer receive feedback')
     case 'session-not-found':
+    case 'session/not-found':
       return t('This session is no longer available')
     case 'bot/read-only':
       return t('This window is read-only')
