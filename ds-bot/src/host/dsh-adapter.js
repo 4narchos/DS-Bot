@@ -173,6 +173,7 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
             if (!consumed) {
               if (event.data?.outcome === 'canceled' || event.data?.outcome === 'cancelled') {
                 state = 'aborted'
+                targetTurn = wantedTurn
               } else if (currentTurn !== undefined) {
                 // Claimed into the active turn before user/message is logged (B3/B4 crash window).
                 targetTurn = currentTurn
@@ -182,9 +183,17 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
           }
         }
         for (const msg of inserted) {
-          if (matchesIdempotency(msg?.source, wantedKey)) {
-            matchedMessageId = msg.id
-            if (!consumed) state = 'queued'
+          if (matchesIdempotency(msg?.source, wantedKey) || (matchedMessageId !== undefined && msg?.id === matchedMessageId)) {
+            if (msg?.id !== undefined) matchedMessageId = msg.id
+            if (!consumed) {
+              // Message was parked/re-queued back into the inbox before consumption
+              // (e.g. step-1 `switchBeforeStep` / `takeOverStep`); clear any turn
+              // binding from the prior claim so `turn/end` cannot fabricate a
+              // completed/aborted turn for an unexecuted delivery.
+              state = 'queued'
+              targetTurn = wantedTurn
+              boundTurnSummary = undefined
+            }
           }
         }
       }
@@ -500,7 +509,7 @@ export function install(rt) {
     if (byWork === undefined) heldAdoptions.set(sessionId, byWork = new Map())
     byWork.set(work.workId, { work: { ...work }, deliveryStatus, retryAfter })
     let owner = adoptionRecoveryClaims.get(work.workId)
-    if (owner === undefined) {
+    if (owner === undefined || owner.claimToken !== work.claimToken || owner.deliveryKey !== work.activeDeliveryKey) {
       owner = { inflight: 0 }
       adoptionRecoveryClaims.set(work.workId, owner)
     }
@@ -566,7 +575,7 @@ export function install(rt) {
       || typeof work.claimToken !== 'string' || work.claimToken === ''
       || typeof work.activeDeliveryKey !== 'string' || work.activeDeliveryKey === '') return false
     let owner = adoptionRecoveryClaims.get(work.workId)
-    if (owner === undefined) {
+    if (owner === undefined || owner.claimToken !== work.claimToken || owner.deliveryKey !== work.activeDeliveryKey) {
       owner = { inflight: 0 }
       adoptionRecoveryClaims.set(work.workId, owner)
     }
@@ -581,28 +590,33 @@ export function install(rt) {
 
   function verifyHeldPartDeliveryRecovery(workId, owner) {
     if ((owner?.inflight ?? 0) > 0) return
+    const expectedClaimToken = owner.claimToken
+    const expectedDeliveryKey = owner.deliveryKey
     owner.inflight += 1
     void (async () => {
       const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
       const work = coordDb?.getWork?.(workId)
       if (work?.status !== 'running'
-        || work.claimToken !== owner.claimToken
-        || work.activeDeliveryKey !== owner.deliveryKey) {
-        clearAdoptionRecovery(workId)
+        || work.claimToken !== expectedClaimToken
+        || work.activeDeliveryKey !== expectedDeliveryKey) {
+        if (adoptionRecoveryClaims.get(workId) === owner) clearAdoptionRecovery(workId)
         return
       }
       if (activeWorkClaims.has(workId)) {
-        clearAdoptionRecovery(workId)
+        if (adoptionRecoveryClaims.get(workId) === owner) clearAdoptionRecovery(workId)
         return
       }
       const held = await checkHeldPartDeliveryForWork(work, owner.sessionId)
+      if (adoptionRecoveryClaims.get(workId) !== owner
+        || owner.claimToken !== expectedClaimToken
+        || owner.deliveryKey !== expectedDeliveryKey) return
       if (held.status === 'missing_helper') return
       if (disposed || rt.readOnly?.() !== undefined) return
       const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
       const latest = latestDb?.getWork?.(workId)
       if (latest?.status !== 'running'
-        || latest.claimToken !== owner.claimToken
-        || latest.activeDeliveryKey !== owner.deliveryKey
+        || latest.claimToken !== expectedClaimToken
+        || latest.activeDeliveryKey !== expectedDeliveryKey
         || activeWorkClaims.has(workId)) {
         clearAdoptionRecovery(workId)
         return
@@ -2616,9 +2630,22 @@ export function install(rt) {
     }
     if (isGroupRelayStrandedWork(snapshot)) return { requeued: false, reason: 'relay_managed', work: snapshot }
     if (isExcludedStrandedWork(snapshot)) return { requeued: false, reason: 'excluded_work', work: snapshot }
+    const resolveCurrentDestSid = (work) => {
+      const resolved = work?.logicalAddress ? rt.resolveLogicalSession?.(work.logicalAddress) : undefined
+      if (typeof resolved === 'string' && resolved !== '') return resolved
+      const roomSid = work?.roomId !== undefined && work?.botId !== undefined
+        ? rt.roomOf?.(work.roomId)?.sessions?.[work.botId]
+        : undefined
+      return typeof roomSid === 'string' && roomSid !== '' ? roomSid : undefined
+    }
     const snapClaimSid = activeWorkClaims.get(workId)
     const snapResolvedSid = snapshot.logicalAddress ? rt.resolveLogicalSession?.(snapshot.logicalAddress) : undefined
-    const queryCandidates = [...new Set([snapClaimSid, snapshot.sessionId, snapResolvedSid]
+    const snapRoomSid = snapshot.roomId !== undefined && snapshot.botId !== undefined
+      ? rt.roomOf?.(snapshot.roomId)?.sessions?.[snapshot.botId]
+      : undefined
+    // Query the current live destination BEFORE older part/claim sessionIds so a mid-turn
+    // rollover A -> B never mistakes A's pre-switch error/abort for terminal failure on B.
+    const queryCandidates = [...new Set([snapResolvedSid, snapRoomSid, snapClaimSid, snapshot.sessionId]
       .filter(s => typeof s === 'string' && s !== ''))]
     const initialQuerySid = queryCandidates.find(sid => hasDeliveryStatusBackend(sid))
     const canQueryStatus = initialQuerySid !== undefined
@@ -2715,56 +2742,162 @@ export function install(rt) {
         const ended = !dead && (s?.status === 'completed' || s?.status === 'aborted' || s?.status === 'failed')
         return { dead, ended }
       }
+      const nonTerminalReason = (s) => (
+        s?.truncated === true && s?.status === 'not_found'
+          ? 'delivery_history_truncated'
+          : `delivery_${s?.status ?? 'unknown'}`
+      )
       let { dead: deadAndUnconsumed, ended: endedAfterConsuming } = classifyStatus(status)
       if (!deadAndUnconsumed && !endedAfterConsuming) {
-        const reasonTag = status?.truncated === true && status?.status === 'not_found'
-          ? 'delivery_history_truncated'
-          : `delivery_${status?.status ?? 'unknown'}`
-        return { requeued: false, reason: reasonTag }
+        return { requeued: false, reason: nonTerminalReason(status) }
       }
 
-      if (deadAndUnconsumed) {
-        const heldTargets = heldPartTargetsForWork(latest, currentClaimSid)
-        const shouldCheckHeldPart = typeof rt.hasHeldPartDelivery === 'function'
-          && ((status?.status === 'not_found' && status?.truncated !== true)
-            || hasPendingHeldPartForTargets(heldTargets))
-        if (shouldCheckHeldPart) {
-          const held = await checkHeldPartDeliveryForWork(latest, currentClaimSid)
-          checked = revalidatePostAwait()
-          if (!checked.ok) return checked.result
-          latestDb = checked.db
-          latest = checked.work
-          currentClaimSid = checked.claimSid
-          currentSids = checked.candidateSids
-          if (held.status === 'found' || held.status === 'unknown') {
-            noteHeldPartDeliveryRecovery(latest, held.target)
-            return { requeued: false, reason: 'held_in_earlier_part' }
-          }
+      let checkedHeldPart = false
+      const runHeldPartCheck = async () => {
+        if (typeof rt.hasHeldPartDelivery !== 'function') return { held: false }
+        checkedHeldPart = true
+        const held = await checkHeldPartDeliveryForWork(latest, currentClaimSid)
+        checked = revalidatePostAwait()
+        if (!checked.ok) return { abort: checked.result }
+        latestDb = checked.db
+        latest = checked.work
+        currentClaimSid = checked.claimSid
+        currentSids = checked.candidateSids
+        if (held.status === 'found' || held.status === 'unknown') {
+          noteHeldPartDeliveryRecovery(latest, held.target)
+          return { held: true, result: { requeued: false, reason: 'held_in_earlier_part' } }
         }
-        if (status?.status === 'not_found' && status?.truncated !== true) {
-          const currentResolvedSid = latest.logicalAddress ? rt.resolveLogicalSession?.(latest.logicalAddress) : undefined
-          if (typeof currentResolvedSid === 'string' && currentResolvedSid !== '' && currentResolvedSid !== querySid && hasDeliveryStatusBackend(currentResolvedSid)) {
+        return { held: false }
+      }
+
+      // Never trust an old part's terminal/dead state (or any result while a pending
+      // held-part source targets this work) without first checking held-part handoffs/inboxes
+      // and inspecting the current live destination.
+      const heldTargets = heldPartTargetsForWork(latest, currentClaimSid)
+      const currentDestSid = resolveCurrentDestSid(latest)
+      const queriedOldPart = typeof currentDestSid === 'string' && currentDestSid !== '' && currentDestSid !== querySid
+      const shouldCheckHeldPart = typeof rt.hasHeldPartDelivery === 'function'
+        && (hasPendingHeldPartForTargets(heldTargets)
+          || queriedOldPart
+          || (deadAndUnconsumed && status?.status === 'not_found' && status?.truncated !== true))
+      if (shouldCheckHeldPart) {
+        const heldCheck = await runHeldPartCheck()
+        if (heldCheck.abort !== undefined) return heldCheck.abort
+        if (heldCheck.held) return heldCheck.result
+      }
+
+      const nextDestSid = resolveCurrentDestSid(latest)
+      if (typeof nextDestSid === 'string' && nextDestSid !== '' && nextDestSid !== querySid) {
+        if (!checkedHeldPart && typeof rt.hasHeldPartDelivery === 'function') {
+          const heldCheck = await runHeldPartCheck()
+          if (heldCheck.abort !== undefined) return heldCheck.abort
+          if (heldCheck.held) return heldCheck.result
+        }
+        const liveDestSid = resolveCurrentDestSid(latest)
+        if (typeof liveDestSid === 'string' && liveDestSid !== '' && liveDestSid !== querySid) {
+          if (hasDeliveryStatusBackend(liveDestSid)) {
             let destStatus
             try {
-              destStatus = await queryDeliveryStatusCancellable(currentResolvedSid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
+              destStatus = await queryDeliveryStatusCancellable(liveDestSid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
             } catch {
               return { requeued: false, reason: 'delivery_status_error' }
             }
-            querySid = currentResolvedSid
+            const prevQuerySid = querySid
+            querySid = liveDestSid
             checked = revalidatePostAwait()
             if (!checked.ok) return checked.result
             latestDb = checked.db
             latest = checked.work
             currentClaimSid = checked.claimSid
             currentSids = checked.candidateSids
-            status = destStatus
-            ;({ dead: deadAndUnconsumed, ended: endedAfterConsuming } = classifyStatus(status))
-            if (!deadAndUnconsumed && !endedAfterConsuming) {
-              const reasonTag = status?.truncated === true && status?.status === 'not_found'
-                ? 'delivery_history_truncated'
-                : `delivery_${status?.status ?? 'unknown'}`
-              return { requeued: false, reason: reasonTag }
+            const destClass = classifyStatus(destStatus)
+            if (!destClass.dead && !destClass.ended) {
+              return { requeued: false, reason: nonTerminalReason(destStatus) }
             }
+            if (destClass.ended || !(destStatus?.status === 'not_found' && destStatus?.truncated !== true && endedAfterConsuming)) {
+              status = destStatus
+              deadAndUnconsumed = destClass.dead
+              endedAfterConsuming = destClass.ended
+            } else {
+              // Destination has no record while the older part had a consumed terminal turn
+              // (e.g. finished on old part before an idle rollover); re-check held parts if a
+              // switching source appeared mid-await before trusting the older part.
+              querySid = prevQuerySid
+              if (hasPendingHeldPartForTargets(heldPartTargetsForWork(latest, currentClaimSid))) {
+                const heldCheck = await runHeldPartCheck()
+                if (heldCheck.abort !== undefined) return heldCheck.abort
+                if (heldCheck.held) return heldCheck.result
+              }
+            }
+          } else if (!(status?.status === 'completed' && status?.consumed === true)) {
+            return { requeued: false, reason: 'delivery_unverified' }
+          }
+        }
+      }
+
+      if (deadAndUnconsumed && status?.status === 'not_found' && status?.truncated !== true) {
+        // When the current destination has no record and no earlier part holds a pending
+        // handoff/inbox copy, check older work/claim sessions so a work that already ran
+        // to completion on an earlier part before a clean idle rollover is settled instead
+        // of replayed on the new part.
+        const destSid = resolveCurrentDestSid(latest)
+        const olderCandidates = [...new Set([currentClaimSid, latest.sessionId]
+          .filter(s => typeof s === 'string' && s !== '' && s !== querySid && s !== destSid))]
+        for (const oldSid of olderCandidates) {
+          if (!hasDeliveryStatusBackend(oldSid)) continue
+          let oldStatus
+          try {
+            oldStatus = await queryDeliveryStatusCancellable(oldSid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
+          } catch {
+            return { requeued: false, reason: 'delivery_status_error' }
+          }
+          checked = revalidatePostAwait()
+          if (!checked.ok) return checked.result
+          latestDb = checked.db
+          latest = checked.work
+          currentClaimSid = checked.claimSid
+          currentSids = checked.candidateSids
+          const oldClass = classifyStatus(oldStatus)
+          if (!oldClass.dead && !oldClass.ended) {
+            return { requeued: false, reason: nonTerminalReason(oldStatus) }
+          }
+          if (oldClass.ended) {
+            if (hasPendingHeldPartForTargets(heldPartTargetsForWork(latest, currentClaimSid))) {
+              const heldCheck = await runHeldPartCheck()
+              if (heldCheck.abort !== undefined) return heldCheck.abort
+              if (heldCheck.held) return heldCheck.result
+            }
+            const latestDestSid = resolveCurrentDestSid(latest)
+            if (typeof latestDestSid === 'string' && latestDestSid !== '' && latestDestSid !== querySid && latestDestSid !== oldSid && hasDeliveryStatusBackend(latestDestSid)) {
+              let destStatus
+              try {
+                destStatus = await queryDeliveryStatusCancellable(latestDestSid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
+              } catch {
+                return { requeued: false, reason: 'delivery_status_error' }
+              }
+              checked = revalidatePostAwait()
+              if (!checked.ok) return checked.result
+              latestDb = checked.db
+              latest = checked.work
+              currentClaimSid = checked.claimSid
+              currentSids = checked.candidateSids
+              const destClass = classifyStatus(destStatus)
+              if (!destClass.dead && !destClass.ended) {
+                return { requeued: false, reason: nonTerminalReason(destStatus) }
+              }
+              if (destClass.ended) {
+                querySid = latestDestSid
+                status = destStatus
+                deadAndUnconsumed = false
+                endedAfterConsuming = true
+                break
+              }
+            }
+            querySid = oldSid
+            status = oldStatus
+            deadAndUnconsumed = false
+            endedAfterConsuming = true
+            break
           }
         }
       }
@@ -3021,7 +3154,10 @@ export function install(rt) {
           } else if ((rec?.reason === 'no_unread_waking' || rec?.reason === 'delivery_unverified') && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
             const claimSid = activeWorkClaims.get(work.workId)
             const resolvedSid = work.logicalAddress ? rt.resolveLogicalSession?.(work.logicalAddress) : undefined
-            const hasStatusBackend = [claimSid, work.sessionId, resolvedSid]
+            const roomSid = work.roomId !== undefined && work.botId !== undefined
+              ? rt.roomOf?.(work.roomId)?.sessions?.[work.botId]
+              : undefined
+            const hasStatusBackend = [resolvedSid, roomSid, claimSid, work.sessionId]
               .some(sid => typeof sid === 'string' && sid !== '' && hasDeliveryStatusBackend(sid))
             const hasHeldCheck = typeof rt.hasHeldPartDelivery === 'function'
               && hasPendingHeldPartForTargets(heldPartTargetsForWork(work, claimSid))

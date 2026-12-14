@@ -3890,6 +3890,11 @@ export function install(rt) {
       }
       room.sessions[member.id] = id
       rt.groupOwners.set(id, { botId: member.id, roomId: room.id })
+      if (member.blocked?.roomId === room.id
+        && member.blocked.code === 'PART_SWITCH_FAILED'
+        && member.blocked.sessionId === undefined) {
+        member.blocked = { ...member.blocked, sessionId: id }
+      }
       const hadAnchoredSeen = Number.isInteger(room.seen?.[member.id]) || Number.isInteger(room.cleanFloor?.[member.id])
       const ref = await rt.desiredModel(member)
       if (ref !== undefined) {
@@ -5475,6 +5480,7 @@ export function install(rt) {
     }
   }
   rt.retryRoomMember = retryRoomMember
+  rt.ensureGroupMemberSession = groupSessionFor
 
   const unreadCount = (room, botId) => unseenLines(room, botId).length
   const minutesSince = at => Math.max(1, Math.round((Date.now() - at) / 60000))

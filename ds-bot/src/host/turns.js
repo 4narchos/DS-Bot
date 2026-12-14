@@ -2409,8 +2409,28 @@ export function install(rt) {
       ?? (sessionId === undefined ? blocked?.roomId : undefined)
     if (targetRoom !== undefined) {
       const room = rt.roomOf(targetRoom)
-      const memberSession = targetId ?? room?.sessions?.[bot.id]
-      if (room?.sessions?.[bot.id] !== memberSession || memberSession === undefined || !room.members.includes(bot.id)) {
+      const currentRoomSession = room?.sessions?.[bot.id]
+      const targetIsPendingSwitch = typeof targetId === 'string' && targetId !== ''
+        && rt.state?.switching?.[targetId]?.botId === bot.id
+        && rt.state?.switching?.[targetId]?.roomId === targetRoom
+        && rt.state?.switching?.[targetId]?.archiveOnly !== true
+      const pendingPartSwitch = room !== undefined
+        && room.members.includes(bot.id)
+        && currentRoomSession === undefined
+        && rt.hasPendingPartSwitch?.(bot.id, targetRoom) === true
+        && (targetId === undefined || targetIsPendingSwitch)
+      let memberSession = targetIsPendingSwitch && currentRoomSession !== undefined
+        ? currentRoomSession
+        : (targetId ?? currentRoomSession)
+      if (pendingPartSwitch) {
+        const ensured = await rt.ensureGroupMemberSession?.(room, bot)
+        memberSession = ensured?.id ?? room.sessions?.[bot.id]
+        if (memberSession === undefined) return
+        if (bot.blocked?.roomId === targetRoom && bot.blocked.code === 'PART_SWITCH_FAILED' && bot.blocked.sessionId !== memberSession) {
+          bot.blocked = { ...bot.blocked, sessionId: memberSession }
+          await rt.save().catch(() => {})
+        }
+      } else if (currentRoomSession !== memberSession || memberSession === undefined || !room.members.includes(bot.id)) {
         if (targetId === undefined || blocked?.sessionId === targetId) unblockBot(bot, blocked?.sessionId, targetRoom)
         return
       }

@@ -526,6 +526,8 @@ export interface HostRuntime {
   ensureCapabilities: any
   /** @owner src/host/handoffs.js */
   ensureForegroundWorkForBot: any
+  /** @owner src/host/groups.js */
+  ensureGroupMemberSession: any
   /** @owner src/host/local-agents/index.js */
   ensureLocalAgentForkCapability: any
   /** @owner src/host/groups.js */

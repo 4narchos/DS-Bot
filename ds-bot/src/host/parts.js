@@ -3379,6 +3379,9 @@ export function install(rt) {
     for (const msg of [...(liveAgent?.inbox?.nextStep ?? []), ...(liveAgent?.inbox?.nextTurn ?? [])]) {
       addExchange(msg?.source)
     }
+    for (const entry of rt.unreadOf?.(sessionId) ?? []) {
+      if (entry?.workId === undefined) addExchange(entry)
+    }
     for (const exId of ids) rt.forgetDelivery(exId)
   }
   const hasActiveSwitchingEntries = () => Object.values(state.switching ?? {}).some(owner => owner != null && !isSwitchingStalled(owner))
@@ -3841,8 +3844,12 @@ export function install(rt) {
   async function hasHeldPartDelivery(target, work) {
     if (!work.activeDeliveryKey) return 'absent'
     const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
-    const matches = ({ source }) => source?.kind === SOURCE_KIND && source.coordWorkId === work.workId
-      && source.idempotencyKey === work.activeDeliveryKey && source.coordClaimToken === work.claimToken
+    const matchesSource = (source) => source != null
+      && (source.kind === undefined || source.kind === SOURCE_KIND)
+      && source.coordWorkId === work.workId
+      && (source.idempotencyKey === work.activeDeliveryKey || source.coordDeliveryKey === work.activeDeliveryKey)
+      && source.coordClaimToken === work.claimToken
+    const matches = (msg) => msg?.source?.kind === SOURCE_KIND && matchesSource(msg.source)
     const readColdInbox = async (sid, options) => {
       let timer
       try {
@@ -3862,6 +3869,13 @@ export function install(rt) {
     let unknown = false
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
       if (sid === target || owner.missing || owner.contentBlocked || owner.archiveOnly === true || threadTargetOf(sid, owner) !== target) continue
+      if (owner.handoffPending === true) {
+        const meta = owner.handoffMeta
+        if (matchesSource(meta?.info)) return 'found'
+        if (Array.isArray(meta?.joined) && meta.joined.some(item => matchesSource(item) || matchesSource(item?.info))) {
+          return 'found'
+        }
+      }
       if (owner.sourceCorrupt === true) {
         unknown = true
         continue
@@ -4177,6 +4191,7 @@ export function install(rt) {
         continue
       }
       const target = threadTargetOf(sessionId, owner)
+      if (typeof target !== 'string' || target === '') continue
       if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
       if (unit?.kind === 'target' && (target === sessionId || target !== unit.target)) continue
       if (target === sessionId) {
@@ -5037,30 +5052,29 @@ export function install(rt) {
   async function runSwitch(agent, job) {
     // Marks the part while the switch runs; it stays marked whenever input was put
     // back, so a restart knows where to look without resolving every earlier part.
-    // Merge with any existing switching record so retry count, age, and orphan freshId survive.
+    // Construct the new record selectively so stale per-run/terminal flags from an
+    // earlier record (`archiveOnly`, `stalled`, `woken`, `contentBlocked`, `handoffPending`, …)
+    // never bleed into a brand-new rollover.
     const prev = state.switching[agent.id]
     const resetBudget = job.manualClean === true || job.allowStalled === true
-    const prevSince = !resetBudget && Number.isFinite(prev?.since) ? prev.since : undefined
-    const prevAttempts = !resetBudget && Number.isInteger(prev?.attempts) && prev.attempts > 0 ? prev.attempts : undefined
+    if (resetBudget && isSamePartStalledSwitch(agent.id)) {
+      forgetParkedDirectDeliveries(agent.id)
+    }
+    const carryBudget = !resetBudget && prev?.archiveOnly !== true
+    const prevSince = carryBudget && Number.isFinite(prev?.since) ? prev.since : undefined
+    const prevAttempts = carryBudget && Number.isInteger(prev?.attempts) && prev.attempts > 0 ? prev.attempts : undefined
+    const prevFreshId = typeof prev?.freshId === 'string' && prev.freshId !== '' && prev.freshId !== agent.id
+      ? prev.freshId
+      : undefined
+    if (!carryBudget) switchFailures.delete(agent.id)
     state.switching[agent.id] = {
-      ...prev,
       botId: job.botId,
       ...(job.roomId !== undefined ? { roomId: job.roomId } : {}),
+      ...(prevFreshId !== undefined ? { freshId: prevFreshId } : {}),
       ...(job.contentBlocked ? { contentBlocked: true } : {}),
       ...(job.toolHistoryRepair === true ? { toolHistoryRepair: true } : {}),
-      since: prevSince ?? job.since,
-      ...(prevAttempts !== undefined ? { attempts: prevAttempts } : {}),
-    }
-    if (resetBudget) {
-      switchFailures.delete(agent.id)
-      const sw = state.switching[agent.id]
-      sw.attempts = 0
-      sw.since = Date.now()
-      delete sw.stalled
-      delete sw.stalledAt
-      delete sw.archiveOnly
-      delete sw.lastError
-      delete sw.lastErrorCode
+      since: resetBudget ? Date.now() : (prevSince ?? job.since),
+      ...(resetBudget ? { attempts: 0 } : (prevAttempts !== undefined ? { attempts: prevAttempts } : {})),
     }
     await rt.save()
     for (let attempt = 1; ; attempt += 1) {
@@ -5325,8 +5339,12 @@ export function install(rt) {
     const presetAtCreation = bot?.agentPreset
     const freshId = await rt.createSession(effectiveRoom === undefined ? name : bot === undefined ? effectiveRoom.name : `${name} · ${effectiveRoom.name}`, { dir, bot })
     if (state.switching[agent.id] !== undefined) {
+      const priorOrphan = state.switching[agent.id].freshId
       state.switching[agent.id].freshId = freshId
       await rt.save()
+      if (typeof priorOrphan === 'string' && priorOrphan !== '' && priorOrphan !== freshId && priorOrphan !== agent.id) {
+        void retireOrphanFresh(agent.id, { freshId: priorOrphan })
+      }
     }
     // The group's own Session never asks the model, so selectRoomSession picks an
     // image-capable route when available; the earlier part's route may no longer be served (#1310).
@@ -8319,6 +8337,7 @@ export function install(rt) {
           rt.renewMemory?.(targetSid)
           await rt.closeLocalAgentSession?.(targetSid)?.catch(closeError => rt.warn('ds-bot: the local agent of retired group part %s did not stop: %s', targetSid, closeError))
           rt.forgetLocalAgentSession?.(targetSid)
+          forgetParkedDirectDeliveries(targetSid)
           forgetSessionParts(targetSid)
           rt.forgetSessionTurn?.(targetSid)
           rt.forgetSessionModel?.(targetSid)
