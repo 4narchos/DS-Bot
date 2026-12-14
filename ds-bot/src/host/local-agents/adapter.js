@@ -1271,85 +1271,90 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.engineSession = undefined
         live.started = false
       }
-      for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
-
-      if (isSharedAcp && !forceCloseMcp && stillUsed && live.mcp === undefined && mcpInitPromise !== undefined) {
-        await mcpInitPromise.catch(() => {})
-      }
-      if (isSharedAcp && !forceCloseMcp && stillUsed && engineSession === undefined && openPromise !== undefined) {
-        live._closeLiveAwaitsOpen = true
-        const lateSession = await openPromise.catch(() => undefined)
-        if (lateSession !== undefined) {
-          engineSession = lateSession
-          live.engine.abortSession?.(engineSession)
+      try {
+        if (isSharedAcp && !forceCloseMcp && stillUsed && live.mcp === undefined && mcpInitPromise !== undefined) {
+          await mcpInitPromise.catch(() => {})
         }
-      }
-      const pendingAttachMeta = live.pendingAttachMeta ?? live.claimedMcpMeta
-      live.pendingAttachMeta = undefined
-      live.claimedMcpMeta = undefined
-
-      let unloaded = sessionClosed
-      let unloadedTarget
-      if (isSharedAcp && wantsRelease && !forceCloseMcp && this.engineInUse(live.engine) && !unloaded) {
-        if (engineSession !== undefined) {
-          unloaded = await live.engine.closeSession?.(engineSession, { forget: true }).catch(() => false) === true
-          if (unloaded && engineSession._peer !== undefined) {
-            unloadedTarget = {
-              peer: engineSession._peer,
-              cliSessionId: engineSession.acpSessionId,
-              generation: engineSession._generation,
-            }
-          }
-        } else if (pendingAttachMeta !== undefined) {
-          unloaded = await live.engine.closeClaimedSession?.(pendingAttachMeta).catch(() => false) === true
-          if (unloaded && pendingAttachMeta.peer !== undefined) {
-            unloadedTarget = {
-              peer: pendingAttachMeta.peer,
-              cliSessionId: pendingAttachMeta.cliSessionId,
-              generation: pendingAttachMeta.generation,
-            }
+        if (isSharedAcp && !forceCloseMcp && stillUsed && engineSession === undefined && openPromise !== undefined) {
+          live._closeLiveAwaitsOpen = true
+          const lateSession = await openPromise.catch(() => undefined)
+          if (lateSession !== undefined) {
+            engineSession = lateSession
+            live.engine.abortSession?.(engineSession)
           }
         }
-        if (!unloaded && !retainOnUnloadFailure && engineSession !== undefined) {
-          live.engine.markSessionStale?.(engineSession)
-        }
-      }
-      const forgotten = live.engine.forget?.(live.sessionId, { expectedSession: engineSession })
+        const pendingAttachMeta = live.pendingAttachMeta ?? live.claimedMcpMeta
+        live.pendingAttachMeta = undefined
+        live.claimedMcpMeta = undefined
 
-      const stillUsedAfter = this.engineInUse(live.engine)
-      let retainedCurrentMcp
-      if (live.mcp !== undefined) {
-        if (forceCloseMcp || !stillUsedAfter) {
-          live.mcp.close()
-        } else if (isSharedAcp && (!wantsRelease || (!unloaded && retainOnUnloadFailure))) {
-          const servedToolSig = live.mcp.lastServedToolSig ?? live.servedToolSig
-          const retained = engineSession !== undefined
-            ? live.engine.retainMcp?.(live.sessionId, engineSession, live.mcp, {
-                cliSessionId: engineSession.acpSessionId ?? live.cliSessionId,
-                servedToolSig,
-              }) === true
-            : pendingAttachMeta !== undefined
-              ? live.engine.reRetainMcp?.(live.sessionId, pendingAttachMeta, live.mcp, {
+        let unloaded = sessionClosed
+        let unloadedTarget
+        if (isSharedAcp && wantsRelease && !forceCloseMcp && this.engineInUse(live.engine) && !unloaded) {
+          if (engineSession !== undefined) {
+            unloaded = await live.engine.closeSession?.(engineSession, { forget: true }).catch(() => false) === true
+            if (unloaded && engineSession._peer !== undefined) {
+              unloadedTarget = {
+                peer: engineSession._peer,
+                cliSessionId: engineSession.acpSessionId,
+                generation: engineSession._generation,
+              }
+            }
+          } else if (pendingAttachMeta !== undefined) {
+            unloaded = await live.engine.closeClaimedSession?.(pendingAttachMeta).catch(() => false) === true
+            if (unloaded && pendingAttachMeta.peer !== undefined) {
+              unloadedTarget = {
+                peer: pendingAttachMeta.peer,
+                cliSessionId: pendingAttachMeta.cliSessionId,
+                generation: pendingAttachMeta.generation,
+              }
+            }
+          }
+          if (!unloaded && !retainOnUnloadFailure && engineSession !== undefined) {
+            live.engine.markSessionStale?.(engineSession)
+          }
+        }
+        const forgotten = live.engine.forget?.(live.sessionId, { expectedSession: engineSession })
+
+        const stillUsedAfter = this.engineInUse(live.engine)
+        let retainedCurrentMcp
+        if (live.mcp !== undefined) {
+          if (forceCloseMcp || !stillUsedAfter) {
+            live.mcp.close()
+          } else if (isSharedAcp && (!wantsRelease || (!unloaded && retainOnUnloadFailure))) {
+            const servedToolSig = live.mcp.lastServedToolSig ?? live.servedToolSig
+            const retained = engineSession !== undefined
+              ? live.engine.retainMcp?.(live.sessionId, engineSession, live.mcp, {
+                  cliSessionId: engineSession.acpSessionId ?? live.cliSessionId,
                   servedToolSig,
                 }) === true
-              : false
-          if (retained) retainedCurrentMcp = live.mcp
-          else live.mcp.close()
-        } else {
-          live.mcp.close()
+              : pendingAttachMeta !== undefined
+                ? live.engine.reRetainMcp?.(live.sessionId, pendingAttachMeta, live.mcp, {
+                    servedToolSig,
+                  }) === true
+                : false
+            if (retained) retainedCurrentMcp = live.mcp
+            else live.mcp.close()
+          } else {
+            live.mcp.close()
+          }
         }
-      }
-      if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsedAfter) {
-        const opts = {}
-        if (unloadedTarget !== undefined) opts.unloadedTarget = unloadedTarget
-        if (retainedCurrentMcp !== undefined) opts.excludeMcp = retainedCurrentMcp
-        if (!retainOnUnloadFailure) opts.forceRelease = true
-        await live.engine.closeRetainedSession?.(live.sessionId, opts).catch(() => {})
-      }
+        if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsedAfter) {
+          const opts = {}
+          if (unloadedTarget !== undefined) opts.unloadedTarget = unloadedTarget
+          if (retainedCurrentMcp !== undefined) opts.excludeMcp = retainedCurrentMcp
+          if (!retainOnUnloadFailure) opts.forceRelease = true
+          await live.engine.closeRetainedSession?.(live.sessionId, opts).catch(() => {})
+        }
 
-      if (forgotten !== undefined) await Promise.resolve(forgotten).catch(() => {})
-      if (!stillUsedAfter) {
-        await live.engine.close?.().catch(() => {})
+        if (forgotten !== undefined) await Promise.resolve(forgotten).catch(() => {})
+        if (!this.engineInUse(live.engine)) {
+          await live.engine.close?.().catch(() => {})
+        }
+      } finally {
+        // Wake parked stream waiters only after child exit settles so callers
+        // awaiting closeLive/closeRoute before attaching a rejection handler
+        // never hit an unhandledRejection across the subprocess teardown turn.
+        for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
       }
     })()
     live._closeLivePromise = run

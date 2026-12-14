@@ -1713,3 +1713,66 @@ test('R2 P2-2: synchronous re-entrant secretsChanged() during secretEnvForSessio
   assert.ok(s1Child.exitCode !== null || s1Child.signalCode !== null)
   assert.ok(s2Child.exitCode !== null || s2Child.signalCode !== null)
 })
+
+test('closeLive rechecks engineInUse after awaiting worker exit so a sibling turn on the same cached route survives', async (t) => {
+  withHostProbeEnv(t)
+  const gateDir = mkdtempSync(join(tmpdir(), 'dsb-3755-sibling-'))
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }))
+  const siblingGate = join(gateDir, 'sibling-gate')
+
+  let grantedA = true
+  const adapter = makeAdapter({
+    acpArgs: ['--agy-modes'],
+    secretEnvForSession: sessionId => (grantedA && sessionId === 'bot-a' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+  })
+  t.after(() => adapter.dispose())
+
+  // Bot A is the sole active session on the cached local-antigravity route.
+  const firstA = await collect(adapter.stream(options('bot-a', [user('a1', 'show-shell-env')], { provider: 'local-antigravity' })))
+  assert.equal(firstA.finish?.kind, 'stop')
+  assert.equal(JSON.parse(firstA.text).granted, true)
+
+  const engine = adapter.live.get('bot-a').engine
+  let releaseForget
+  let engineCloseCalls = 0
+  const origForget = engine.forget.bind(engine)
+  engine.forget = (sessionId, opts) => {
+    const inner = origForget(sessionId, opts)
+    if (sessionId !== 'bot-a') return inner
+    return new Promise((resolve) => {
+      releaseForget = async () => {
+        await Promise.resolve(inner)
+        resolve()
+      }
+    })
+  }
+  const origClose = engine.close.bind(engine)
+  engine.close = async (...args) => {
+    engineCloseCalls += 1
+    return origClose(...args)
+  }
+
+  // Revoke Bot A's secret: closeLive deletes bot-a from adapter.live, sees engineInUse === false,
+  // and suspends on awaiting engine.forget().
+  grantedA = false
+  const revokePromise = adapter.secretsChanged()
+  for (let i = 0; releaseForget === undefined && i < 100; i += 1) await delay(5)
+  assert.ok(releaseForget, 'closeLive must reach and await engine.forget()')
+
+  // While Bot A's worker exit is still pending, Bot B starts an active turn on the same cached route.
+  const botBStream = collect(adapter.stream(options('bot-b', [user('b1', `wait-file:${siblingGate}`)], { provider: 'local-antigravity' })))
+  for (let i = 0; adapter.live.get('bot-b')?.state !== 'running' && i < 200; i += 1) await delay(10)
+  assert.equal(adapter.live.get('bot-b')?.state, 'running', 'Bot B started on the cached route while Bot A was closing')
+  assert.equal(adapter.live.get('bot-b')?.engine, engine, 'Bot B shares the same cached engine instance')
+
+  // Now let Bot A's worker exit finish. closeLive must recheck engineInUse() and NOT close the engine.
+  await releaseForget()
+  await revokePromise
+  assert.equal(engineCloseCalls, 0, 'closeLive must not call engine.close() once a sibling Bot has acquired the engine')
+
+  // Release Bot B's gate and confirm Bot B finishes its turn cleanly.
+  writeFileSync(siblingGate, 'go')
+  const botBOut = await botBStream
+  assert.equal(botBOut.finish?.kind, 'stop')
+  assert.match(botBOut.text, /^waited-ok: pid=\d+$/)
+})
