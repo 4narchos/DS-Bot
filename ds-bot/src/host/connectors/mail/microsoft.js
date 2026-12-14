@@ -26,7 +26,31 @@ const folderId = (name) => {
 }
 
 const escapeKql = (value) => `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+// Graph requires the whole `$search` value to be one double-quoted string, with
+// double quotes and backslashes inside it escaped again for the outer layer.
+const quoteSearch = (query) => `"${String(query).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 const escapeOData = (value) => String(value).replace(/'/g, "''")
+const MAX_429_RETRIES = 3
+const MAX_RETRY_WAIT_MS = 10_000
+const MAX_SEARCH_PAGES = 10
+const GRAPH_ORIGIN = new URL(GRAPH).origin
+
+const retryAfterMs = (header, fallbackMs = 1000) => {
+  if (header === null || header === undefined || String(header).trim() === '') return fallbackMs
+  const text = String(header).trim()
+  const seconds = Number(text)
+  if (Number.isFinite(seconds)) return Math.min(MAX_RETRY_WAIT_MS, Math.max(0, seconds * 1000))
+  const at = Date.parse(text)
+  if (Number.isFinite(at)) return Math.min(MAX_RETRY_WAIT_MS, Math.max(0, at - Date.now()))
+  return Math.min(MAX_RETRY_WAIT_MS, fallbackMs)
+}
+const waitMs = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(signal.reason); return }
+  const timer = setTimeout(() => { cleanup(); resolve() }, ms)
+  const onAbort = () => { clearTimeout(timer); cleanup(); reject(signal.reason) }
+  const cleanup = () => signal?.removeEventListener('abort', onAbort)
+  signal?.addEventListener('abort', onAbort, { once: true })
+})
 
 const formatAddress = (recipient) => {
   const email = recipient?.emailAddress?.address ?? ''
@@ -116,8 +140,11 @@ export function connectMicrosoft(account, deps = {}) {
       combined.removeEventListener('abort', onAbort)
     }
   }
-  const request = async (path, init = {}, retried = false) => {
+  const request = async (path, init = {}, state = {}) => {
     const { assertBeforeDispatch, ...fetchInit } = init
+    const method = String(fetchInit.method ?? 'GET').toUpperCase()
+    const retried = state.retried === true
+    const rateRetries = state.rateRetries ?? 0
     ensureOpen(fetchInit.signal)
     assertBeforeDispatch?.()
     ensureOpen(fetchInit.signal)
@@ -133,7 +160,14 @@ export function connectMicrosoft(account, deps = {}) {
       ensureOpen(fetchInit.signal)
       const refreshed = await awaitOpen(Promise.resolve(deps.refresh()), fetchInit.signal)
       ensureOpen(fetchInit.signal)
-      if (refreshed === true || refreshed?.accessToken) return request(path, init, true)
+      if (refreshed === true || refreshed?.accessToken) return request(path, init, { ...state, retried: true })
+    }
+    if (response.status === 429 && method === 'GET' && rateRetries < MAX_429_RETRIES) {
+      const delay = retryAfterMs(response.headers?.get?.('retry-after'))
+      await response.body?.cancel?.().catch(() => {})
+      const waitSignal = AbortSignal.any([...(fetchInit.signal ? [fetchInit.signal] : []), closeController.signal])
+      await awaitOpen(waitMs(delay, waitSignal), fetchInit.signal)
+      return request(path, init, { ...state, rateRetries: rateRetries + 1 })
     }
     if (!response.ok) {
       await response.body?.cancel?.().catch(() => {})
@@ -168,32 +202,66 @@ export function connectMicrosoft(account, deps = {}) {
       closeController.abort(closeError())
     },
     async search({ folder, from, to, subject, text, since, before, unread, limit = 20 }) {
+      const sinceMs = since ? new Date(since).getTime() : undefined
+      const beforeMs = before ? new Date(before).getTime() : undefined
+      const sinceDay = Number.isFinite(sinceMs) ? new Date(sinceMs).toISOString().slice(0, 10) : undefined
+      const beforeDay = Number.isFinite(beforeMs) ? new Date(beforeMs).toISOString().slice(0, 10) : undefined
       const params = new URLSearchParams()
-      params.set('$top', String(limit))
+      const pageSize = Math.min(100, Math.max(limit * 4, 50))
+      params.set('$top', String(pageSize))
       params.set('$select', MESSAGE_FIELDS)
-      const query = [
+      const kql = [
         from ? `from:${escapeKql(from)}` : '',
         to ? `to:${escapeKql(to)}` : '',
         subject ? `subject:${escapeKql(subject)}` : '',
         text ? escapeKql(text) : '',
-      ].filter(Boolean).join(' ')
-      if (query !== '') params.set('$search', query)
-      const filter = []
-      if (unread) filter.push('isRead eq false')
-      if (since) filter.push(`receivedDateTime ge ${new Date(since).toISOString()}`)
-      if (before) filter.push(`receivedDateTime le ${new Date(before).toISOString()}`)
-      if (filter.length > 0) params.set('$filter', filter.join(' and '))
-      const named = folder !== undefined && String(folder).trim() !== '' && String(folder).trim().toLowerCase() !== 'inbox'
-      const path = named ? `/mailFolders/${enc(folderId(folder))}/messages?${params}` : `/messages?${params}`
-      const response = await request(path)
-      const body = await json(response)
-      return (Array.isArray(body.value) ? body.value : []).map(rowOf)
+      ].filter(Boolean)
+      if (kql.length > 0) {
+        // Exchange rejects $search together with $filter, so the unread/date
+        // conditions go into the KQL query and are applied precisely below.
+        if (unread) kql.push('isread:false')
+        if (sinceDay) kql.push(`received:>=${sinceDay}`)
+        if (beforeDay) kql.push(`received:<=${beforeDay}`)
+        params.set('$search', quoteSearch(kql.join(' ')))
+      } else {
+        const filter = []
+        if (unread) filter.push('isRead eq false')
+        if (sinceMs !== undefined) filter.push(`receivedDateTime ge ${new Date(sinceMs).toISOString()}`)
+        if (beforeMs !== undefined) filter.push(`receivedDateTime le ${new Date(beforeMs).toISOString()}`)
+        if (filter.length > 0) params.set('$filter', filter.join(' and '))
+      }
+      const folderName = folder === undefined || String(folder).trim() === '' ? 'inbox' : folder
+      let path = `/mailFolders/${enc(folderId(folderName))}/messages?${params}`
+      const precise = (row) => {
+        if (unread && row.seen) return false
+        if (sinceMs !== undefined && !(Date.parse(row.date) >= sinceMs)) return false
+        if (beforeMs !== undefined && !(Date.parse(row.date) <= beforeMs)) return false
+        return true
+      }
+      const rows = []
+      for (let page = 0; page < MAX_SEARCH_PAGES && rows.length < limit; page++) {
+        const body = await json(await request(path))
+        const values = Array.isArray(body.value) ? body.value : []
+        for (const value of values) {
+          const row = rowOf(value)
+          if (precise(row)) rows.push(row)
+          if (rows.length >= limit) break
+        }
+        const next = body['@odata.nextLink']
+        if (typeof next !== 'string' || next === '') break
+        let nextUrl
+        try { nextUrl = new URL(next) } catch { break }
+        if (nextUrl.origin !== GRAPH_ORIGIN || !next.startsWith(GRAPH)) break
+        path = next.slice(GRAPH.length)
+      }
+      return rows
     },
     async read({ uid, thread = false }) {
       const main = await fetchFull(uid)
       if (!thread || main.threadId === '') return { messages: [main] }
       const params = new URLSearchParams({
-        $filter: `conversationId eq '${escapeOData(main.threadId)}'`,
+        $filter: `conversationId eq '${escapeOData(main.threadId)}' and receivedDateTime ge 1970-01-01T00:00:00Z`,
+        $orderby: 'receivedDateTime asc',
         $select: MESSAGE_FIELDS,
         $top: '50',
       })
@@ -205,7 +273,7 @@ export function connectMicrosoft(account, deps = {}) {
       }
       if (!ids.includes(main.uid)) ids.push(main.uid)
       const messages = []
-      for (const id of ids) messages.push(id === main.uid ? main : await fetchFull(id))
+      for (const id of ids.slice(0, 50)) messages.push(id === main.uid ? main : await fetchFull(id))
       messages.sort((a, b) => String(a.date).localeCompare(String(b.date)))
       return { messages }
     },

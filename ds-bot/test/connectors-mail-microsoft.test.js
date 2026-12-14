@@ -56,14 +56,11 @@ test('search builds KQL search and OData filter and maps rows', async () => {
   })
   assert.equal(calls.length, 1)
   const url = new URL(calls[0].url)
-  assert.equal(url.origin + url.pathname, `${GRAPH}/messages`)
-  assert.equal(url.searchParams.get('$top'), '10')
+  assert.equal(url.origin + url.pathname, `${GRAPH}/mailFolders/inbox/messages`)
+  assert.equal(url.searchParams.get('$top'), '50')
   const search = url.searchParams.get('$search')
-  assert.match(search, /^from:"ana@example\.com"/)
-  assert.match(search, /subject:"Cita médica"/)
-  assert.ok(search.endsWith('"resultado"'), `free text is quoted: ${search}`)
-  const filter = url.searchParams.get('$filter')
-  assert.equal(filter, 'isRead eq false and receivedDateTime ge 2026-01-01T00:00:00.000Z and receivedDateTime le 2026-02-01T00:00:00.000Z')
+  assert.equal(search, String.raw`"from:\"ana@example.com\" subject:\"Cita médica\" \"resultado\" isread:false received:>=2026-01-01 received:<=2026-02-01"`)
+  assert.equal(url.searchParams.get('$filter'), null)
   assert.deepEqual(rows, [{
     uid: 'AAMkAGI2', folder: 'microsoft', from: 'Ana <ana@example.com>',
     to: 'Owner <owner@outlook.test>', subject: 'Cita médica',
@@ -71,11 +68,43 @@ test('search builds KQL search and OData filter and maps rows', async () => {
   }])
 })
 
+test('search without a query filters with OData and targets the inbox folder', async () => {
+  const { session, calls } = sessionOf(() => Response.json({ value: [graphMessage()] }))
+  await session.search({ unread: true, since: '2026-01-01', before: '2026-02-01', limit: 10 })
+  const url = new URL(calls[0].url)
+  assert.equal(url.origin + url.pathname, `${GRAPH}/mailFolders/inbox/messages`)
+  assert.equal(url.searchParams.get('$search'), null)
+  assert.equal(url.searchParams.get('$filter'), 'isRead eq false and receivedDateTime ge 2026-01-01T00:00:00.000Z and receivedDateTime le 2026-02-01T00:00:00.000Z')
+})
+
+test('search filters server-chosen rows precisely and pages through nextLink', async () => {
+  const next = `${GRAPH}/mailFolders/inbox/messages?$skiptoken=next`
+  const { session, calls } = sessionOf((entry) => {
+    if (entry.url.includes('skiptoken=next')) {
+      return Response.json({ value: [graphMessage({ id: 'm-ok-2', receivedDateTime: '2026-01-20T09:00:00Z', isRead: false })] })
+    }
+    return Response.json({
+      value: [
+        graphMessage({ id: 'm-read', isRead: true }),
+        graphMessage({ id: 'm-old', receivedDateTime: '2025-12-31T23:59:59Z' }),
+        graphMessage({ id: 'm-future', receivedDateTime: '2026-02-02T00:00:00Z' }),
+        graphMessage({ id: 'm-ok-1', receivedDateTime: '2026-01-10T09:00:00Z' }),
+      ],
+      '@odata.nextLink': next,
+    })
+  })
+  const rows = await session.search({ subject: 'Cita', unread: true, since: '2026-01-01T00:00:00.000Z', before: '2026-02-01T00:00:00.000Z', limit: 2 })
+  assert.deepEqual(rows.map(r => r.uid), ['m-ok-1', 'm-ok-2'])
+  assert.equal(calls.length, 2)
+  assert.equal(new URL(calls[0].url).searchParams.get('$filter'), null)
+  assert.ok(calls[0].url.includes('mailFolders/inbox/messages'))
+})
+
 test('search escapes quotes and backslashes in KQL values', async () => {
   const { session, calls } = sessionOf(() => Response.json({ value: [] }))
   await session.search({ subject: 'say "hi" \\ there', text: '' })
   const search = new URL(calls[0].url).searchParams.get('$search')
-  assert.equal(search, 'subject:"say \\"hi\\" \\\\ there"')
+  assert.equal(search, String.raw`"subject:\"say \\\"hi\\\" \\\\ there\""`)
 })
 
 test('search normalizes folder names and rejects unknown folders', async () => {
@@ -85,7 +114,7 @@ test('search normalizes folder names and rejects unknown folders', async () => {
   await session.search({ folder: 'Junk Email' })
   assert.equal(new URL(calls[1].url).pathname, '/v1.0/me/mailFolders/junkemail/messages')
   await session.search({ folder: 'INBOX' })
-  assert.equal(new URL(calls[2].url).pathname, '/v1.0/me/messages')
+  assert.equal(new URL(calls[2].url).pathname, '/v1.0/me/mailFolders/inbox/messages')
   await assert.rejects(session.search({ folder: 'Archivo viejo' }), /Unknown mail folder: Archivo viejo/)
   assert.equal(calls.length, 3)
 })
@@ -145,6 +174,11 @@ test('read with thread lists conversation messages oldest first without duplicat
   const { messages } = await session.read({ uid: 'm2', thread: true })
   assert.deepEqual(messages.map(m => m.uid), ['m1', 'm2', 'm3'])
   assert.ok(calls.some(call => call.url.includes('/messages?')))
+  const threadCall = calls.find(call => call.url.includes('/messages?'))
+  const threadUrl = new URL(threadCall.url)
+  assert.match(threadUrl.searchParams.get('$filter'), /conversationId eq 'conv-1'/)
+  assert.match(threadUrl.searchParams.get('$filter'), /receivedDateTime ge 1970-01-01T00:00:00Z/)
+  assert.equal(threadUrl.searchParams.get('$orderby'), 'receivedDateTime asc')
   assert.equal(messages.filter(m => m.uid === 'm2').length, 1)
 })
 
@@ -205,6 +239,37 @@ test('a failed refresh does not loop and surfaces the Graph status', async () =>
   })
   await assert.rejects(session.search({ subject: 'Hola' }), /Microsoft Graph answered 401/)
   assert.equal(refreshCalls, 1)
+  assert.equal(calls.length, 1)
+})
+
+test('a GET 429 waits for Retry-After and retries, bounded', async () => {
+  let first = true
+  const { session, calls } = sessionOf(() => {
+    if (first) {
+      first = false
+      return new Response(null, { status: 429, headers: { 'retry-after': '0' } })
+    }
+    return Response.json({ value: [graphMessage()] })
+  })
+  const rows = await session.search({ subject: 'Hola' })
+  assert.equal(rows.length, 1)
+  assert.equal(calls.length, 2)
+
+  const always = sessionOf(() => new Response(null, { status: 429, headers: { 'retry-after': '0' } }))
+  await assert.rejects(always.session.search({ subject: 'Hola' }), /Microsoft Graph answered 429/)
+  assert.equal(always.calls.length, 4)
+})
+
+test('a POST 429 is not retried', async () => {
+  let first = true
+  const { session, calls } = sessionOf(() => {
+    if (first) {
+      first = false
+      return new Response(null, { status: 429, headers: { 'retry-after': '0' } })
+    }
+    return new Response(null, { status: 202 })
+  })
+  await assert.rejects(session.send({ to: 'dest@example.com', subject: 'x', text: 'y' }), /Microsoft Graph answered 429/)
   assert.equal(calls.length, 1)
 })
 
