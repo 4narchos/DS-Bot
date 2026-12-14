@@ -4592,7 +4592,7 @@ export function install(rt) {
   // instead of stranding a zombie invite.
   /** @type {Map<string, Set<object>>} exchangeId -> invites pending true turn end */
   const pendingLateTurnInvites = new Map()
-  /** @type {Map<string, Function>} exchangeId -> deferred durable delivery finalizer after flush timeout */
+  /** @type {Map<string, Function>} exchangeId -> pending durable delivery finalizer (registered before deliver, popped once on confirm/reply or dropped on abort/failure) */
   const pendingLateTurnDeliveries = new Map()
   /** @type {Set<string>} bounded set of room exchanges already terminated before deferral */
   const endedLateRoomExchanges = new Set()
@@ -6458,7 +6458,7 @@ export function install(rt) {
     })
   }
 
-  async function roomTurn(room, member, sessionId, { text, images = [], files = [], meta }, note, signal, round, slot, said = [], heard = () => {}, onWork = () => {}, onTurn = () => {}, onDelivered = () => {}) {
+  async function roomTurn(room, member, sessionId, { text, images = [], files = [], meta }, note, signal, round, slot, said = [], heard = () => {}, onWork = () => {}, onTurn = () => {}, onDelivered = () => {}, onPrepareDelivery = () => {}) {
     const by = slot.by
     if (signal.aborted) return null
     let ledgerDispatchSeqs = slot.ledgerDispatchSeqs instanceof Set
@@ -6592,16 +6592,24 @@ export function install(rt) {
         }
       }
     }
+    let doneSettled = false
+    let doneValue
     const done = new Promise((resolve) => {
       let timer
       let grace
       const onAbort = () => finish(null)
       const finish = (value) => {
+        if (doneSettled) return
+        doneSettled = true
+        doneValue = value
         clearTimeout(timer)
         clearTimeout(grace)
         signal.removeEventListener('abort', onAbort)
         rt.roomWaiters.delete(exchangeId)
         if (value?.missed === true) rememberMissedExchange(exchangeId)
+        if (value === null || value?.failure !== undefined || value?.missed === true || value?.left === true) {
+          dropLateTurnDelivery(exchangeId)
+        }
         resolve(value)
       }
       const touch = () => {
@@ -6657,6 +6665,7 @@ export function install(rt) {
       for (const key of roomLedgerIdentityKeysForSeq(room.id, seq)) roomMessageIdentitySet.add(key)
     }
     const roomMessageIdentities = [...roomMessageIdentitySet]
+    onPrepareDelivery(exchangeId)
     try {
       let flushConfirmed = true
       try {
@@ -6691,7 +6700,7 @@ export function install(rt) {
               && slot.status !== 'failed'
               && slot.status !== 'missed'
             ) {
-              onDelivered({ persisted: true, markLedger: false })
+              finalizeLateTurnDelivery(exchangeId)
             }
             if (ledgerDispatchSeqs.length > 0) {
               schedulePendingRoomLedgerRetry(room.id, { resetBackoff: true })
@@ -6817,6 +6826,7 @@ export function install(rt) {
         }
       }
       if (enqueueSkipped) {
+        dropLateTurnDelivery(exchangeId)
         const markBackfilledSeqs = async (seqs) => {
           if (!Array.isArray(seqs) || seqs.length === 0) return
           const book = bookOf(room.id)
@@ -6900,6 +6910,9 @@ export function install(rt) {
       if (lost && room.sessions?.[member.id] === sessionId) {
         rt.retireGroupSession(room, member.id)
         saveSoon()
+      }
+      if (error?.delivered !== true || (lost && typeof doneValue !== 'string' && !(doneValue?.answer === true && doneSettled))) {
+        dropLateTurnDelivery(exchangeId)
       }
       rt.roomWaiters.get(exchangeId)?.fail({ code: lost ? 'SESSION_RESET' : 'SESSION', message: String(error?.message ?? error).slice(0, 300) })
     }
@@ -7610,20 +7623,21 @@ export function install(rt) {
         line => publish(line, undefined, undefined, { interim: true }),
         onWork,
         (turnNumber) => { finishedTurn = turnNumber },
-        ({ persisted = true, markLedger = true } = {}) => {
-          if (markLedger) {
-            const hadLedgerSeqs = slot.ledgerDispatchSeqs !== undefined && slot.ledgerDispatchSeqs.size > 0
-            markSlotLedgerDispatched(room, slot)
-            if (hadLedgerSeqs) round.nudge?.()
-          }
+        ({ persisted = true } = {}) => {
+          slot.deliveredResultWake = true
+          const hadLedgerSeqs = slot.ledgerDispatchSeqs !== undefined && slot.ledgerDispatchSeqs.size > 0
+          markSlotLedgerDispatched(room, slot)
+          if (hadLedgerSeqs) round.nudge?.()
           if (slot.pendingResultPosts !== undefined) slot.pendingResultPosts = []
-          if (persisted) finalizeDurableDelivery()
-          else if (!durableDeliveryFinalized) deferDeliveryFinalizationForLateTurn(slot.exchangeId, finalizeDurableDelivery)
+          if (persisted) finalizeLateTurnDelivery(slot.exchangeId)
+        },
+        (exchangeId) => {
+          deferDeliveryFinalizationForLateTurn(exchangeId, finalizeDurableDelivery)
         },
       )
       if (!durableDeliveryFinalized) {
         if (typeof reply === 'string' || (reply?.answer === true && finishedTurn !== undefined)) {
-          finalizeDurableDelivery()
+          finalizeLateTurnDelivery(slot.exchangeId)
         } else if (reply?.working !== true && reply?.answer !== true && reply?.approval !== true) {
           dropLateTurnDelivery(slot.exchangeId)
         }
