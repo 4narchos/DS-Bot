@@ -7610,15 +7610,19 @@ export function install(rt) {
         durableDeliveryFinalized = true
         pendingLateTurnDeliveries.delete(slot.exchangeId)
         slot.deliveredResultWake = true
-        consumeParentResults(slot.workId, consumedResultSeq, consumedFinished)
-        if (slot.workId !== undefined && consumedResultSeq > 0) {
-          rt.markWorkDeliveredPairs?.(slot.workId, consumedResultSeq, session.id)
+        const handle = existingDb()
+        const dbOpen = handle && !handle.isClosed?.()
+        if (slot.workId === undefined || !dbOpen || !TERMINAL_STATUSES.has(handle.getWork(slot.workId)?.status)) {
+          consumeParentResults(slot.workId, consumedResultSeq, consumedFinished)
+          if (slot.workId !== undefined && consumedResultSeq > 0) {
+            rt.markWorkDeliveredPairs?.(slot.workId, consumedResultSeq, session.id)
+          }
         }
         if (slot.resultWorkIds !== undefined) {
-          const handle = existingDb()
           for (const rwId of slot.resultWorkIds) {
+            if (dbOpen && TERMINAL_STATUSES.has(handle.getWork(rwId)?.status)) continue
             markResultWakeDelivered(rwId)
-            const maxSeq = handle && !handle.isClosed?.()
+            const maxSeq = dbOpen
               ? (handle.listInbox(rwId, { unreadOnly: false, includeNotes: false, limit: 500 }).at(-1)?.seq ?? 0)
               : 0
             if (maxSeq > 0) rt.markWorkDeliveredPairs?.(rwId, maxSeq, session.id)
@@ -7768,10 +7772,9 @@ export function install(rt) {
         const persisted = handle?.getWork(slot.workId)
         if (persisted && !isHeldRoomStatus(persisted.status) && !TERMINAL_STATUSES.has(persisted.status)) {
           const pendingChildren = hasPendingChildWork(slot.workId) || handle.listWaits({ workId: slot.workId, status: 'open' }).length > 0
-          const roundAborted = signal.aborted || round.abort?.signal?.aborted === true
           const failedTurn = slot.status === 'failed'
-          const abortedCancel = slot.status === 'cancelled' && roundAborted
-          const answer = (pendingChildren || failedTurn || abortedCancel) ? undefined : resumeRoomClarificationAnswer(slot.workId)
+          const cancelledTurn = slot.status === 'cancelled'
+          const answer = (pendingChildren || failedTurn || cancelledTurn) ? undefined : resumeRoomClarificationAnswer(slot.workId)
           const alreadyQueuedResume = round.slots.some(s => s !== slot && s.id === member.id && s.status === 'waiting' && s.workId === slot.workId && s.resumedUpstream === true)
           const unreadResults = (pendingChildren || alreadyQueuedResume) ? [] : unreadChildResultsOf(slot.workId)
           if (answer !== undefined) {
@@ -7788,9 +7791,9 @@ export function install(rt) {
               ...(reply?.failure ? { error: reply.failure } : {}),
             })
             handle.parkWaiting?.(slot.workId)
-          } else if (unreadResults.length > 0 && !failedTurn && !abortedCancel) {
+          } else if (unreadResults.length > 0 && !failedTurn && !cancelledTurn) {
             await resumeParentWithUnreadResults(room, member, persisted, { round, signal, unreadResults })
-          } else if (!(abortedCancel && unreadResults.length > 0 && slot.deliveredResultWake !== true)) {
+          } else if (!(cancelledTurn && unreadResults.length > 0 && slot.deliveredResultWake !== true)) {
             const outcome = slot.status === 'posted' ? 'done' : slot.status === 'failed' ? 'failed' : 'stopped'
             await settleRoomCallWork(room, slot.workId, outcome, {
               round,

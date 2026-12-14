@@ -4266,3 +4266,174 @@ test('Issue #3759 (R5 P2-1): stopRoomTurn removing queued late turn from agent.i
 
   assert.deepEqual(unhandled, [])
 })
+
+test('Issue #3759 (R6 P1-1 & P2-1): single-member cancel while round stays open settles stopped without resurrecting synthesis, and late flush skips already-terminal works', async () => {
+  const unhandled = trackUnhandledRejections()
+
+  // Subcase A (R6 P1-1): Writer synthesis wake hits flush timeout (`slot.deliveredResultWake = true`,
+  // SQLite unread result still present). While Round 1 stays open (`roundAborted === false`),
+  // single-member cancel (`turn/end aborted` / `stopMemberWork`) cancels ONLY Writer ->
+  // `memberTurn` MUST NOT call `resumeParentWithUnreadResults` to resurrect Writer and MUST
+  // settle `writerParentWork` as `stopped`.
+  {
+    const h = await makeGroupFlushHost('r6-p1-1-single-member-cancel', { flushTimeoutMs: 40 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate single-member cancel check' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { agent: h.ensureAgent('r1'), callId: 'call-r6-p1-1', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate single-member cancel check' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Collect single-member cancel data' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Single-member cancel data ready.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer synthesis wake enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer synthesis flush entered')
+    await delay(85)
+
+    // Keep Round 1 open with an active Reviewer slot so `roundAborted === false` during cancel.
+    await h.tool('post_to_group', { group: 'Ops', message: '@Reviewer stay busy while Writer is cancelled', intent: 'request', report_back: false }, 'a')
+    await h.until(() => h.ensureAgent('gc').calls.length === 2, 3000, 'Reviewer second slot keeps Round 1 open')
+    h.beginMemberTurn('gc')
+
+    // Cancel ONLY Writer (simulating `stopMemberWork` / `agent.cancel`) while Round 1 stays open.
+    h.beginMemberTurn('gb')
+    h.emit('gb', 'turn/end', { turn: h.ensureAgent('gb').turn, reason: { kind: 'aborted' } })
+    h.ensureAgent('gb').status = 'idle'
+    await h.until(() => h.rt.coordDb.getWork(writerParentWork.workId)?.status === 'stopped', 3000, 'writerParentWork settles stopped without resurrecting')
+
+    assert.equal(h.ensureAgent('gb').calls.length, 2, 'single-member cancel MUST NOT resurrect Writer with a new synthesis turn')
+    assert.equal(round1Done, false, 'Round 1 remained open (roundAborted === false) during single-member cancel')
+
+    // Let slow flush settle `{ ok: true }` after cancel -> MUST NOT ack unread results.
+    gbSynthHold.resolve()
+    await delay(40)
+    assert.ok(
+      h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).some(m => m.kind === 'result'),
+      'late flush after single-member cancel MUST preserve SQLite unread results',
+    )
+
+    // Finish Reviewer & Chief so Round 1 wraps cleanly.
+    h.finishMemberTurn('gc', 'Reviewer done.')
+    await h.until(() => h.ensureAgent('ga').calls.length === 2 || round1Done, 3000, 'Chief wakes or Round 1 closes')
+    if (!round1Done && h.ensureAgent('ga').calls.length === 2) {
+      h.beginMemberTurn('ga')
+      h.finishMemberTurn('ga', 'Noted Writer stopped.')
+    }
+    await h.until(() => round1Done, 3000, 'Round 1 finishes cleanly')
+    await h.ctx.dispose()
+  }
+
+  // Subcase B (R6 P2-1): Yielded synthesis turn ends Round 1 naturally, then `writerParentWork`
+  // is stopped out-of-band (`coordDb.stopWork`) before slow `flush()` resolves `{ ok: true }` ->
+  // `finalizeDurableDelivery` MUST see terminal status and skip `consumeParentResults` & `markWorkDeliveredPairs`.
+  {
+    const h = await makeGroupFlushHost('r6-p2-1-terminal-out-of-band', { flushTimeoutMs: 40 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate out-of-band stop check' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { agent: h.ensureAgent('r1'), callId: 'call-r6-p2-1', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate out-of-band stop check' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Collect out-of-band stop data' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    const markedPairs = []
+    const origMarkPairs = h.rt.markWorkDeliveredPairs
+    h.rt.markWorkDeliveredPairs = (...args) => {
+      markedPairs.push(args)
+      return origMarkPairs?.(...args)
+    }
+
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Out-of-band stop data ready.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer synthesis wake enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer synthesis flush entered')
+    await delay(85)
+
+    // Writer yields `{ approval: true }` and Round 1 closes naturally (no abort!).
+    h.rt.yieldRoomTurn('gb')
+    await h.until(() => round1Done, 3000, 'Round 1 closes naturally after approval yield')
+
+    // Stop `writerParentWork` out-of-band in SQLite while `pendingLateTurnDeliveries` still holds the entry.
+    h.rt.coordDb.stopWork(writerParentWork.workId, { summary: 'stopped out of band' })
+    assert.equal(h.rt.coordDb.getWork(writerParentWork.workId)?.status, 'stopped')
+
+    // Now the slow flush resolves `{ ok: true }` -> MUST NOT ack unread results or mark pairs delivered!
+    gbSynthHold.resolve()
+    await delay(60)
+    assert.ok(
+      h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).some(m => m.kind === 'result'),
+      'late onFlushSettled({ ok: true }) MUST NOT ack unread results for an already-terminal work',
+    )
+    assert.ok(
+      (h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta?.results?.length ?? 0) >= 1,
+      'late onFlushSettled({ ok: true }) MUST preserve apiMeta.results for an already-terminal work',
+    )
+    assert.equal(
+      markedPairs.filter(([wid]) => wid === writerParentWork.workId).length,
+      0,
+      'late onFlushSettled({ ok: true }) MUST NOT call markWorkDeliveredPairs for an already-terminal work',
+    )
+    await h.ctx.dispose()
+  }
+
+  assert.deepEqual(unhandled, [])
+})
