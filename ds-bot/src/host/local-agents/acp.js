@@ -362,7 +362,12 @@ export class AcpEngine {
     worker.keepWarm = false
     worker.superseded = true
     worker.closeRetainedMcps()
-    for (const nested of worker.recoveryWorkers) {
+    for (const [sid, session] of Array.from(worker.sessions)) {
+      worker.abortSession(session)
+      const closing = worker.forget(sid, { expectedSession: session })
+      if (closing !== undefined) worker.trackClosing(closing)
+    }
+    for (const nested of Array.from(worker.recoveryWorkers)) {
       const retiredNested = worker.drainSupersededRecoveryTree(nested, key)
       if (retiredNested !== undefined) worker.closeWorkerTracked(retiredNested)
     }
@@ -459,7 +464,7 @@ export class AcpEngine {
   async openInRecoveryWorker(dshSessionId, openArgs) {
     const key = String(dshSessionId)
     let worker = this.sessionWorkers.get(key)
-    if (worker === undefined || worker.retired || !this.recoveryWorkers.has(worker)) {
+    if (worker === undefined || worker.retired || worker.superseded || !this.recoveryWorkers.has(worker)) {
       worker = this.spawnWorker(openArgs.cwd ? resolve(openArgs.cwd) : undefined)
       this.recoveryWorkers.add(worker)
       this.sessionWorkers.set(key, worker)
@@ -467,9 +472,18 @@ export class AcpEngine {
     worker.inFlight += 1
     try {
       const session = await worker.open(dshSessionId, openArgs)
-      if (openArgs.ephemeral !== true && !worker.superseded) worker.keepWarm = true
+      if (worker.superseded || worker.retired) {
+        worker.abortSession(session)
+        const closing = worker.forget(dshSessionId, { expectedSession: session })
+        if (closing !== undefined) await worker.trackClosing(closing)
+        if (!worker.retired && (worker.sessions.size > 0 || worker.inFlight > 1)) {
+          await worker.closeSession(session).catch(() => {})
+        }
+        throw Object.assign(new Error(`${this.engine.name} session closed while opening`), { code: 'LOCAL_AGENT_EXIT' })
+      }
+      if (openArgs.ephemeral !== true) worker.keepWarm = true
       this.sessionOwner.set(session, worker)
-      if (!worker.superseded) this.sessionWorkers.set(key, worker)
+      this.sessionWorkers.set(key, worker)
       this.caps.image = worker.caps.image
       return session
     } finally {

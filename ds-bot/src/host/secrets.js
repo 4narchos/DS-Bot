@@ -2196,7 +2196,7 @@ export function install(rt) {
       const secret = delivery === 'vault' ? secrets.get(name) : undefined
       if (delivery === 'vault' && canUse(secret, bot.id)) {
         if (roomId !== undefined) return groupKeyReady('The key you requested is already available.')
-        const status = shellSecretEnvStatus(bot.id)
+        const status = shellSecretEnvStatus(bot.id, { group: isGroupExecution(exec) })
         if (status !== 'available') {
           return `${name} is already saved and you may use it, but ${shellEnvUnavailableGuidance(status)}. You cannot see the value; never print it.`
         }

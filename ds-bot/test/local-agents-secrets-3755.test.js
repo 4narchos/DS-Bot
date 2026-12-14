@@ -1061,54 +1061,112 @@ test('P1-4: revoking secrets mid-open immediately kills hanging dedicated secret
   }
 })
 
-test('P2-2: openInSecretWorker drains and retires a superseded non-idle recovery worker', async (t) => {
+test('P2-2: openInSecretWorker drains and automatically retires a superseded recovery worker with active session or in-flight open', async (t) => {
   withHostProbeEnv(t)
   const cwd = mkdtempSync(join(tmpdir(), 'dsb-3755-p22-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
 
-  const engine = new AcpEngine(
-    'local-acp-fake',
-    { name: 'Fake ACP', kind: 'acp', command: process.execPath, args: [FIXTURES.acp] },
-    { findExecutable: path => path },
-  )
-  t.after(() => engine.close())
+  // Sub-case A: recovery worker has an active session (sessions.size === 1) + retained MCP when superseded.
+  {
+    const engine = new AcpEngine(
+      'local-acp-fake',
+      { name: 'Fake ACP', kind: 'acp', command: process.execPath, args: [FIXTURES.acp] },
+      { findExecutable: path => path },
+    )
+    t.after(() => engine.close())
 
-  // Open on shared peer and wedge unload so s1 moves to a recovery worker.
-  const s1Shared = await engine.open('s1', { cwd, preset: 'workspace-write', model: 'default' })
-  engine.markUnloadWedged(engine.peer, s1Shared.acpSessionId)
+    const s1Shared = await engine.open('s1', { cwd, preset: 'workspace-write', model: 'default' })
+    engine.markUnloadWedged(engine.peer, s1Shared.acpSessionId)
 
-  const mcp = new LoopbackMcp(() => [], async () => ({ text: 'ok' }))
-  await mcp.listen()
-  t.after(() => mcp.close())
+    const mcp = new LoopbackMcp(() => [], async () => ({ text: 'ok' }))
+    await mcp.listen()
+    t.after(() => mcp.close())
 
-  const s1Recovery = await engine.open('s1', { cwd, mcp, resumeId: s1Shared.acpSessionId, preset: 'workspace-write', model: 'default' })
-  const recoveryWorker = engine.sessionWorkers.get('s1')
-  assert.ok(recoveryWorker && engine.recoveryWorkers.has(recoveryWorker), 's1 opened in recoveryWorker')
-  assert.equal(recoveryWorker.keepWarm, true)
-  assert.equal(engine.retainMcp('s1', s1Recovery, mcp, { cliSessionId: s1Recovery.acpSessionId }), true)
-  assert.equal(recoveryWorker.retainedMcps.size, 1)
+    const s1Recovery = await engine.open('s1', { cwd, mcp, resumeId: s1Shared.acpSessionId, preset: 'workspace-write', model: 'default' })
+    const recoveryWorker = engine.sessionWorkers.get('s1')
+    assert.ok(recoveryWorker && engine.recoveryWorkers.has(recoveryWorker), 's1 opened in recoveryWorker')
+    assert.equal(recoveryWorker.sessions.size, 1, 'recoveryWorker holds active session')
+    assert.equal(recoveryWorker.keepWarm, true)
+    assert.equal(engine.retainMcp('s1', s1Recovery, mcp, { cliSessionId: s1Recovery.acpSessionId }), true)
+    assert.equal(recoveryWorker.retainedMcps.size, 1)
+    const recoveryChild = recoveryWorker.child
+    assert.ok(recoveryChild && recoveryChild.exitCode === null)
 
-  // Simulate non-idle recoveryWorker (inFlight > 0) while openInSecretWorker replaces it.
-  recoveryWorker.sessions.clear()
-  recoveryWorker.inFlight = 1
+    // Supersede recoveryWorker with a secret-isolated worker while s1Recovery is still active.
+    const s1Secret = await engine.open('s1', {
+      cwd,
+      preset: 'workspace-write',
+      model: 'default',
+      env: { DSH_SECRET_ENV_PROBE: 'scoped-test-value' },
+    })
+    assert.ok(s1Secret)
+    assert.equal(s1Recovery._aborted, true, 'active recovery session was aborted on supersession')
+    assert.equal(recoveryWorker.keepWarm, false, 'superseded recoveryWorker had keepWarm cleared')
+    assert.equal(recoveryWorker.sessions.size, 0, 'superseded recoveryWorker forgot active sessions')
+    assert.equal(recoveryWorker.retainedMcps.size, 0, 'superseded recoveryWorker closed retained MCPs')
+    assert.equal(mcp.closed, true, 'retained MCP on superseded recoveryWorker was closed')
+    assert.equal(engine.recoveryWorkers.has(recoveryWorker), false, 'superseded recoveryWorker retired without engine.close()')
+    await waitForChildExit(recoveryChild)
+  }
 
-  const s1Secret = await engine.open('s1', {
-    cwd,
-    preset: 'workspace-write',
-    model: 'default',
-    env: { DSH_SECRET_ENV_PROBE: 'scoped-test-value' },
-  })
-  assert.ok(s1Secret)
-  assert.equal(recoveryWorker.keepWarm, false, 'superseded recoveryWorker had keepWarm cleared')
-  assert.equal(recoveryWorker.retainedMcps.size, 0, 'superseded recoveryWorker closed retained MCPs')
-  assert.equal(mcp.closed, true, 'retained MCP on superseded recoveryWorker was closed')
+  // Sub-case B: real in-flight openInRecoveryWorker racing with openInSecretWorker.
+  {
+    const engine = new AcpEngine(
+      'local-acp-fake',
+      { name: 'Fake ACP', kind: 'acp', command: process.execPath, args: [FIXTURES.acp, '--delay-load=300'] },
+      { findExecutable: path => path },
+    )
+    t.after(() => engine.close())
 
-  // Once inFlight hits zero, recoveryWorker retires immediately instead of staying orphaned.
-  recoveryWorker.inFlight = 0
-  const retired = engine.maybeRetireRecoveryWorker(recoveryWorker, 's1')
-  assert.equal(retired, recoveryWorker, 'superseded recoveryWorker auto-retires once inFlight hits zero')
-  await retired.close()
-  assert.equal(engine.recoveryWorkers.has(recoveryWorker), false)
+    const s1Shared = await engine.open('s1', { cwd, preset: 'workspace-write', model: 'default' })
+    engine.markUnloadWedged(engine.peer, s1Shared.acpSessionId)
+
+    // Start a real slow recovery open (session/load delayed by 300ms).
+    const recoveryOpen = engine.open('s1', { cwd, resumeId: s1Shared.acpSessionId, preset: 'workspace-write', model: 'default' })
+    let recoveryWorker
+    for (let i = 0; i < 200; i += 1) {
+      const candidate = engine.sessionWorkers.get('s1')
+      if (candidate !== undefined && engine.recoveryWorkers.has(candidate) && candidate.inFlight > 0 && candidate.child !== undefined) {
+        recoveryWorker = candidate
+        break
+      }
+      await delay(5)
+    }
+    assert.ok(recoveryWorker, 'in-flight recoveryWorker spawned and waiting on session/load')
+    const recoveryChild = recoveryWorker.child
+    assert.equal(recoveryChild.exitCode, null)
+
+    // Supersede with openInSecretWorker while recoveryOpen is still in flight.
+    const s1Secret = await engine.open('s1', {
+      cwd,
+      preset: 'workspace-write',
+      model: 'default',
+      env: { DSH_SECRET_ENV_PROBE: 'scoped-test-value' },
+    })
+    assert.ok(s1Secret)
+    assert.equal(recoveryWorker.superseded, true)
+    assert.equal(recoveryWorker.keepWarm, false)
+
+    // In-flight recoveryOpen must reject with LOCAL_AGENT_EXIT and auto-retire recoveryWorker without engine.close().
+    await assert.rejects(recoveryOpen, err => err?.code === 'LOCAL_AGENT_EXIT')
+    assert.equal(recoveryWorker.inFlight, 0)
+    assert.equal(recoveryWorker.sessions.size, 0)
+    assert.equal(engine.recoveryWorkers.has(recoveryWorker), false, 'in-flight superseded recoveryWorker auto-retired')
+    await waitForChildExit(recoveryChild)
+
+    // Secret worker session remains intact and holds its scoped secret.
+    await engine.prompt(s1Secret, [{ type: 'text', text: 'show-shell-env' }])
+    let text = ''
+    for (;;) {
+      const event = await s1Secret.next()
+      if (event.type === 'text') text += event.text
+      if (event.type === 'done') break
+      if (event.type === 'error') throw event.error
+    }
+    const probe = JSON.parse(text)
+    assert.equal(probe.granted, true)
+    assert.equal(probe.inherited, false)
+  }
 })
 
 test('createRuntime end-to-end secret-set, file-mode 0600 creation, onSecretPrefsChanged, and secret-delete cleanup', async (t) => {
@@ -1300,6 +1358,25 @@ test('P2-1: list_secrets, request_secret, savedNote, and adapter instructions st
   const groupModelListed = await listTool.execute({}, { agent: { id: 'g-m1', session: { id: 'g-m1' } } })
   assert.match(groupModelListed, /you may use it as \$DSH_SECRET_ALREADY_TOKEN/)
 
+  // 2b) Group background task calling request_secret on an already-saved key must respect group local-agent status.
+  rt.taskOwners.set('task-g-b1', { botId: 'b1', taskId: 'task-1', roomId: 'r1' })
+  rt.chatOwners.set('task-g-b1', 'b1')
+  rt.taskOwners.set('task-g-m1', { botId: 'm1', taskId: 'task-2', roomId: 'r1' })
+  rt.chatOwners.set('task-g-m1', 'm1')
+
+  const groupTaskLocalReq = await reqTool.execute(
+    { name: 'ALREADY_TOKEN', purpose: 'use in group task' },
+    { agent: { id: 'task-g-b1', session: { id: 'task-g-b1' } } },
+  )
+  assert.match(groupTaskLocalReq, /unavailable for local agents in group sessions/i)
+  assert.doesNotMatch(groupTaskLocalReq, /may use it: \$DSH_SECRET_ALREADY_TOKEN/)
+
+  const groupTaskModelReq = await reqTool.execute(
+    { name: 'ALREADY_TOKEN', purpose: 'use in group task' },
+    { agent: { id: 'task-g-m1', session: { id: 'task-g-m1' } } },
+  )
+  assert.match(groupTaskModelReq, /may use it: \$DSH_SECRET_ALREADY_TOKEN/)
+
   // 3) Adapter instructions for a group local-agent session explicitly append group no-secret-env rule.
   const recDir = mkdtempSync(join(tmpdir(), 'dsb-3755-grp-rec-'))
   t.after(() => rmSync(recDir, { recursive: true, force: true }))
@@ -1364,6 +1441,275 @@ test('secretsChangedPending re-entrancy processes mutations arriving during an i
 
   assert.equal(adapter.live.has('s1'), false, 's1 closed in pass 1')
   assert.equal(adapter.live.has('s2'), false, 's2 closed in re-entrant pass 2 before p2 resolved')
+  assert.ok(s1Child.exitCode !== null || s1Child.signalCode !== null)
+  assert.ok(s2Child.exitCode !== null || s2Child.signalCode !== null)
+})
+
+test('R2 P1-2: aborting during slow openEngineSession or before sendInput inside reopenStaleLive preserves queued m3 and retries cleanly', async (t) => {
+  withHostProbeEnv(t)
+  const gateDir = mkdtempSync(join(tmpdir(), 'dsb-3755-r2-p12-'))
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }))
+
+  // Sub-case 1: abort options.signal while openEngineSession() is slow inside reopenStaleLive().
+  {
+    const gateFile = join(gateDir, 'perm-gate-slow-open')
+    let granted = true
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      acpArgs: ['--agy-modes', `--wait-file-after-permission=${gateFile}`],
+      secretEnvForSession: sessionId => (granted && sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    t.after(() => adapter.dispose())
+
+    const first = user('m1', 'ask-permission')
+    const ask = await collect(adapter.stream(options('s1', [first], { provider: 'local-antigravity' })))
+    const call = ask.calls.find(entry => entry.name === 'approve_agent_action')
+    assert.ok(call)
+    const live1 = adapter.live.get('s1')
+    const turn1Child = live1.engine.workerOf(live1.engineSession).child
+    const turn1Pid = turn1Child.pid
+
+    // Intercept the second engine.open() call (inside reopenStaleLive) with a slow gate.
+    const agyEngine = live1.engine
+    const origEngineOpen = agyEngine.open.bind(agyEngine)
+    let holdReopen = true
+    let reopenEntered
+    let reopenOpenArgs
+    let releaseSlowOpen
+    const slowOpenReady = new Promise((resolve) => { reopenEntered = resolve })
+    agyEngine.open = (sid, openArgs) => {
+      if (holdReopen) {
+        holdReopen = false
+        reopenOpenArgs = openArgs
+        reopenEntered()
+        return new Promise((resolve) => { releaseSlowOpen = resolve }).then(() => origEngineOpen(sid, openArgs))
+      }
+      return origEngineOpen(sid, openArgs)
+    }
+
+    const controller = new AbortController()
+    const approval = toolResult('m2', call.id, JSON.stringify({ decision: 'allow' }), false)
+    const followup = user('m3', 'show-shell-env')
+    const runningStream = collect(adapter.stream(options('s1', [first, approval, followup], {
+      provider: 'local-antigravity',
+      signal: controller.signal,
+    })))
+
+    for (let i = 0; (live1.state !== 'running' || live1.queue.length !== 1) && i < 200; i += 1) await delay(10)
+    assert.equal(live1.state, 'running')
+    assert.equal(live1.queue.length, 1)
+
+    // Revoke secret while Turn 1 runs, then release Turn 1 so drain() enters reopenStaleLive().
+    granted = false
+    await adapter.secretsChanged()
+    assert.equal(live1.secretsStale, true)
+    writeFileSync(gateFile, 'go')
+
+    await slowOpenReady
+    assert.equal(reopenOpenArgs?.signal, controller.signal, 'reopenStaleLive forwarded options.signal into openEngineSession')
+
+    // Abort while slow openEngineSession() is pending -> must finish aborted immediately without advancing handedId.
+    const abortStart = Date.now()
+    controller.abort(new Error('user stopped during reopen'))
+    const aborted = await runningStream
+    assert.ok(Date.now() - abortStart < 3_000, 'abort during slow openEngineSession returned promptly')
+    assert.equal(aborted.finish?.kind, 'aborted')
+    assert.notEqual(records.s1?.handedId, 'm3', 'records.s1.handedId must NOT advance to m3 when aborted before dispatch')
+    await waitForChildExit(turn1Child)
+
+    // Release the orphaned slow open promise so late cleanup can finish cleanly.
+    releaseSlowOpen?.()
+    await delay(30)
+
+    // Retrying with the same message list must deliver m3 on a fresh process with revoked secrets.
+    const retried = await collect(adapter.stream(options('s1', [first, approval, followup], {
+      provider: 'local-antigravity',
+    })))
+    assert.equal(retried.finish?.kind, 'stop')
+    const probe = JSON.parse(retried.text)
+    assert.notEqual(probe.pid, turn1Pid)
+    assert.equal(probe.granted, false)
+    assert.equal(probe.inherited, false)
+    assert.equal(records.s1?.handedId, 'm3', 'retrying delivered m3 and advanced handedId')
+  }
+
+  // Sub-case 2: abort right before sendInput() inside reopenStaleLive() leaves no bogus dispatched/turnConfirmed flags and preserves m3.
+  {
+    const gateFile = join(gateDir, 'perm-gate-pre-send')
+    let granted = true
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      acpArgs: ['--agy-modes', `--wait-file-after-permission=${gateFile}`],
+      secretEnvForSession: sessionId => (granted && sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    t.after(() => adapter.dispose())
+
+    const first = user('m1', 'ask-permission')
+    const ask = await collect(adapter.stream(options('s1', [first], { provider: 'local-antigravity' })))
+    const call = ask.calls.find(entry => entry.name === 'approve_agent_action')
+    assert.ok(call)
+    const live1 = adapter.live.get('s1')
+
+    const controller = new AbortController()
+    const origOpenEngineSession = adapter.openEngineSession.bind(adapter)
+    let intercepted = false
+    let sendInputCallsAfterAbort = 0
+    const origSendInput = adapter.sendInput.bind(adapter)
+    adapter.sendInput = (...args) => {
+      if (controller.signal.aborted) sendInputCallsAfterAbort += 1
+      return origSendInput(...args)
+    }
+    adapter.openEngineSession = async (...args) => {
+      const result = await origOpenEngineSession(...args)
+      if (!intercepted) {
+        intercepted = true
+        controller.abort(new Error('aborted right before sendInput'))
+      }
+      return result
+    }
+
+    const approval = toolResult('m2', call.id, JSON.stringify({ decision: 'allow' }), false)
+    const followup = user('m3', 'show-shell-env')
+    const runningStream = collect(adapter.stream(options('s1', [first, approval, followup], {
+      provider: 'local-antigravity',
+      signal: controller.signal,
+    })))
+
+    for (let i = 0; (live1.state !== 'running' || live1.queue.length !== 1) && i < 200; i += 1) await delay(10)
+    granted = false
+    await adapter.secretsChanged()
+    writeFileSync(gateFile, 'go')
+
+    const aborted = await runningStream
+    assert.equal(aborted.finish?.kind, 'aborted')
+    assert.equal(sendInputCallsAfterAbort, 0, 'sendInput must not be called when already aborted')
+    assert.notEqual(records.s1?.handedId, 'm3', 'handedId must not advance when aborted before sendInput')
+    const freshLive = adapter.live.get('s1')
+    if (freshLive !== undefined) {
+      assert.equal(freshLive.dispatched, false, 'freshLive must not retain bogus dispatched: true')
+      assert.equal(freshLive.turnConfirmed, false, 'freshLive must not retain bogus turnConfirmed: true')
+    }
+
+    const retried = await collect(adapter.stream(options('s1', [first, approval, followup], {
+      provider: 'local-antigravity',
+    })))
+    assert.equal(retried.finish?.kind, 'stop')
+    const probe = JSON.parse(retried.text)
+    assert.equal(probe.granted, false)
+    assert.equal(records.s1?.handedId, 'm3')
+  }
+})
+
+test('R2 P1-3: non-fatal prompt error on a secretsStale live with pending calls still closes stale process immediately', async (t) => {
+  withHostProbeEnv(t)
+  const gateDir = mkdtempSync(join(tmpdir(), 'dsb-3755-r2-p13-'))
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }))
+  const gateFile = join(gateDir, 'error-pending-gate')
+
+  let granted = true
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    acpArgs: ['--agy-modes'],
+    secretEnvForSession: sessionId => (granted && sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+  })
+  t.after(() => adapter.dispose())
+
+  const pendingStream = collect(adapter.stream(options('s1', [user('m1', `wait-file:${gateFile}`)], { provider: 'local-antigravity' })))
+  for (let i = 0; adapter.live.get('s1')?.state !== 'running' && i < 200; i += 1) await delay(10)
+  const live = adapter.live.get('s1')
+  assert.equal(live.state, 'running')
+  const child = live.engine.workerOf(live.engineSession).child
+  assert.ok(child && child.exitCode === null)
+
+  // Attach an active pending bridged call while the turn is running.
+  let pendingResolution
+  live.pending.set('call-stale-1', {
+    name: 'message_bot',
+    resolve: (result) => { pendingResolution = result },
+  })
+  assert.equal(live.pending.size, 1)
+
+  // Revoke secret while running -> marked secretsStale, allowed to finish current turn.
+  granted = false
+  await adapter.secretsChanged()
+  assert.equal(live.secretsStale, true)
+  assert.equal(live.dead, false)
+
+  // Inject a non-fatal prompt error while live.pending.size > 0.
+  live.push({ type: 'error', error: Object.assign(new Error('non-fatal prompt failure'), { code: 'LOCAL_AGENT_ERROR' }) })
+
+  await assert.rejects(pendingStream, err => err?.code === 'LOCAL_AGENT_ERROR')
+  assert.equal(adapter.live.has('s1'), false, 'stale live with pending.size > 0 must be closed immediately on error')
+  assert.ok(child.exitCode !== null || child.signalCode !== null, 'old secret-bearing process exited immediately on error')
+  assert.deepEqual(pendingResolution, { text: 'secret access changed for this conversation', isError: true })
+  assert.equal(adapter.carriedSessionState.get('s1')?.orphanedPending?.has('call-stale-1'), true, 'pending call was stashed into carriedSessionState before stopTurn')
+  assert.equal(records.s1?.handedId, undefined, 'unread turn rolled back on error')
+
+  // Next turn opens a fresh process without the revoked secret.
+  const next = await collect(adapter.stream(options('s1', [user('m2', 'show-shell-env')], { provider: 'local-antigravity' })))
+  assert.equal(next.finish?.kind, 'stop')
+  const probe = JSON.parse(next.text)
+  assert.equal(probe.granted, false)
+  assert.equal(probe.inherited, false)
+})
+
+test('R2 P2-2: synchronous re-entrant secretsChanged() during secretEnvForSession() awaits full completion', async (t) => {
+  withHostProbeEnv(t)
+  const envBySession = {
+    s1: { DSH_SECRET_ENV_PROBE: 'scoped-test-value' },
+    s2: { DSH_SECRET_OTHER_PROBE: 'other-bot-value' },
+  }
+  let triggerReentrant = false
+  let reentrantPromise
+  const adapter = makeAdapter({
+    acpArgs: ['--agy-modes'],
+    secretEnvForSession: (sessionId) => {
+      if (triggerReentrant && sessionId === 's1') {
+        triggerReentrant = false
+        // Mutate s2 and re-enter secretsChanged() SYNCHRONOUSLY during pass 1.
+        envBySession.s2 = {}
+        reentrantPromise = adapter.secretsChanged()
+      }
+      return { ...envBySession[sessionId] }
+    },
+  })
+  t.after(() => adapter.dispose())
+
+  await collect(adapter.stream(options('s1', [user('m1', 'show-shell-env')], { provider: 'local-antigravity' })))
+  await collect(adapter.stream(options('s2', [user('m1', 'show-shell-env')], { provider: 'local-antigravity' })))
+  const s1Child = adapter.live.get('s1').engine.workerOf(adapter.live.get('s1').engineSession).child
+  const s2Child = adapter.live.get('s2').engine.workerOf(adapter.live.get('s2').engineSession).child
+
+  let releaseClose
+  const origCloseLive = adapter.closeLive.bind(adapter)
+  let held = false
+  adapter.closeLive = async (live, opts) => {
+    if (!held && live.sessionId === 's1') {
+      held = true
+      await new Promise((resolve) => { releaseClose = resolve })
+    }
+    return origCloseLive(live, opts)
+  }
+
+  envBySession.s1 = {}
+  triggerReentrant = true
+  const outerPromise = adapter.secretsChanged()
+  assert.ok(reentrantPromise && typeof reentrantPromise.then === 'function', 'synchronous re-entrant secretsChanged() returned a real completion promise')
+
+  let reentrantSettled = false
+  void reentrantPromise.then(() => { reentrantSettled = true })
+  for (let i = 0; releaseClose === undefined && i < 100; i += 1) await delay(5)
+  await delay(30)
+  assert.equal(reentrantSettled, false, 'synchronous re-entrant caller must not resolve before in-flight passes complete')
+
+  releaseClose()
+  await Promise.all([outerPromise, reentrantPromise])
+  assert.equal(reentrantSettled, true)
+  assert.equal(adapter.live.has('s1'), false)
+  assert.equal(adapter.live.has('s2'), false)
   assert.ok(s1Child.exitCode !== null || s1Child.signalCode !== null)
   assert.ok(s2Child.exitCode !== null || s2Child.signalCode !== null)
 })

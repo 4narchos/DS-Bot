@@ -917,6 +917,7 @@ class ClaudeSession {
     this.resetTurnState()
     this.pendingPermissions.clear()
     this.running = false
+    let closing
     if (retireChild) {
       this.retired = true
       this.dead = true
@@ -924,9 +925,10 @@ class ClaudeSession {
       for (const resolve of this.idWaiters.splice(0)) resolve(this.cliSessionId)
       const child = this.child
       this.child = undefined
-      terminateChild(child)
+      closing = this.engine.trackClosing(closeClaudeChild(child))
     }
     this.emit({ type: 'done', reason: 'stop', usage })
+    return closing
   }
 
   // The CLI reports its session id with `system/init`, which arrives after
