@@ -656,7 +656,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   }
   // A downloaded update stays ready: a later failed check does not hide it.
   const onError = (error) => {
-    if (stopped || isStaleInFlightEvent()) return
+    if (stopped || cancelling !== null || isStaleInFlightEvent()) return
     if (inFlightCheck !== null && inFlightCheck.seq === checkSeq) inFlightCheck.eventSettled = true
     activeCancel = null
     activeDownload = null
@@ -702,6 +702,8 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
         // electron-updater reuses its internal checkForUpdatesPromise while a previous check is
         // still unsettled; wait for that promise to settle before issuing a new channel's check,
         // bounded so a hung network request on the old channel never wedges channel switching.
+        // If the wait times out, electron-updater may still reuse its memoized promise; proceeding
+        // is an intentional anti-wedge trade-off while isCandidateEligible still gates versions.
         if (inFlightCheck !== null && (waitInFlight || !inFlightCheck.eventSettled || inFlightCheck.channel !== activeChannel)) {
           const pendingCheck = inFlightCheck
           const settledCheck = await waitBounded(pendingCheck.promise, inFlightWaitMs)

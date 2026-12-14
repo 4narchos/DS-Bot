@@ -769,17 +769,79 @@ describe('createMacUpdater (unit)', () => {
       autoUpdate: true,
       channel: 'alpha',
     })
+  })
 
-    // Now advertise strictly newer 0.4.14-alpha.1 whose download fails mid-flight:
-    // staged 0.4.13 stays on disk and watchUpdates must restore phase='downloaded' (0.4.13), not 'failed'.
+  test('failed newer alpha upgrade download on macOS preserves staged stable bundle and restores downloaded state', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-failed-upgrade-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const stagingRoot = join(root, 'staging')
+    const stableZipBytes = Buffer.from('stable-0.4.13-zip')
+    const stableZipHash = sha256Hex(stableZipBytes)
+    const alphaZipHash = sha256Hex(Buffer.from('alpha-0.4.14-zip'))
+    const stableRel = makeRelease('0.4.13', { arch: 'arm64', body: '- Stable polish' })
     const newerAlphaRel = makeRelease('0.4.14-alpha.1', { arch: 'arm64', prerelease: true, body: '- Broken alpha' })
-    feedReleases = [newerAlphaRel]
-    const failFetch = updater.checkForUpdates
-    assert.equal(typeof failFetch, 'function')
-    updates.check()
-    // Wait for the check/download attempt against 0.4.14-alpha.1 (which fails because SHA256SUMS only lists 0.4.13).
-    const res = await updates.latest()
-    if (res?.downloaded) await res.downloaded
+    const { execFile } = makeFakeExecFile({
+      plist: { CFBundleIdentifier: 'io.github.fei2411.dsbot', CFBundleShortVersionString: '0.4.13', CFBundleExecutable: 'DS Bot' },
+    })
+
+    let feedReleases = [stableRel]
+    let stableZipFetches = 0
+    let alphaZipFetches = 0
+    const errors = []
+    const spawned = []
+    const log = {
+      info() {},
+      warn() {},
+      error(msg) { errors.push(String(msg)) },
+    }
+    const updater = createMacUpdater({
+      current: '0.4.12',
+      arch: 'arm64',
+      channel: 'stable',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot,
+      execFile,
+      spawn: (cmd, args) => { spawned.push({ cmd, args }); return { unref() {} } },
+      quit: () => {},
+      log,
+      fetch: async (url) => {
+        if (url.includes('api.github.com')) return makeResponse(feedReleases, { url })
+        if (url.endsWith('SHA256SUMS.txt')) {
+          return makeResponse(
+            `${stableZipHash}  DS-Bot-0.4.13-mac-arm64.zip\n${alphaZipHash}  DS-Bot-0.4.14-alpha.1-mac-arm64.zip\n`,
+            { url },
+          )
+        }
+        if (url.includes('0.4.14-alpha.1')) {
+          alphaZipFetches += 1
+          return makeResponse('upstream outage', { status: 500, url })
+        }
+        stableZipFetches += 1
+        return makeResponse(stableZipBytes, { url })
+      },
+    })
+
+    const updates = watchUpdates({ updater, current: '0.4.12', channel: 'stable', beforeInstall: async () => {}, log })
+    t.after(updates.stop)
+    const first = await updates.latest()
+    assert.equal(first?.version, '0.4.13')
+    assert.equal(await first.downloaded, true)
+    assert.equal(stableZipFetches, 1)
+    const stagedEntries = readdirSync(stagingRoot)
+    assert.equal(stagedEntries.length, 1)
+    assert.equal(updater.getStagedVersion(), '0.4.13')
+
+    // Switch to alpha with a strictly newer 0.4.14-alpha.1 whose zip download fails with HTTP 500.
+    // createMacUpdater must attempt the download, clean up only the failed alpha stage dir, keep
+    // staged 0.4.13 intact on disk, and watchUpdates must restore phase='downloaded' for 0.4.13.
+    feedReleases = [newerAlphaRel, stableRel]
+    updates.setChannel('alpha')
+    const upgrade = await updates.latest()
+    assert.equal(upgrade?.version, '0.4.14-alpha.1', 'setChannel must trigger a real upgrade check for 0.4.14-alpha.1')
+    assert.equal(await upgrade.downloaded, false, '0.4.14-alpha.1 download must actually fail')
+    assert.equal(alphaZipFetches, 1, 'must actually fetch the 0.4.14-alpha.1 zip before failing')
+    assert.ok(errors.some(line => line.includes('HTTP 500')), 'must emit and log the failed upgrade download error')
+    assert.deepEqual(readdirSync(stagingRoot), stagedEntries, 'failed upgrade dir must be removed while staged 0.4.13 stays on disk')
     assert.equal(updater.getStagedVersion(), '0.4.13', 'failed newer download must leave staged 0.4.13 intact')
     assert.deepEqual(updates.state(), {
       phase: 'downloaded',
@@ -789,6 +851,10 @@ describe('createMacUpdater (unit)', () => {
       autoUpdate: true,
       channel: 'alpha',
     })
+
+    // Preserved 0.4.13 bundle must still be installable after the failed upgrade attempt.
+    await updates.install()
+    assert.equal(spawned.length, 1)
   })
 })
 
