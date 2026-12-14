@@ -4286,10 +4286,29 @@ test('plainPowerShellAsPosix only translates the plain PowerShell subset', () =>
     `$${'a'.repeat(128)}='x'; Write-Output 1`,
     "$b='x'; if ($false) { $a = 'safe' }; Get-Content \"./$a/$b\"",
     "$x='1'; if ($x) { $a = 'x' } else { $a = 5 }; $s = $a + 'y'",
+    "$p = 'FileSystem:' + ':'; $d = 'dsh/bot/state.json'; Get-Content \"$p$d\"",
+    "$p = 'Tem' + 'p:/x'; Get-Content $p",
+    "Get-Content Temp:/x",
+    "$p = 'C:/x'; Get-Content \"x$p\"",
+    "$x='1'; if ($x) { $p = 'C:/x' }; Get-Content \"x$p\"",
+    "$p = ,'safe' + 'dsh/bot/state.json'; Get-Content $p",
+    "Get-Content a,,b",
+    "Get-Content a,",
+    "$a = 'x'; Get-Content -Delimiter 'ZZZZZ'\"$a/state.json\"",
+    "$p='x'; Select-String 'e'$p",
+    "$e='x'; $p='y'; Select-String $e\"$p\"",
+    "$p = 'x'; if (Set-Content $p 'dsh') { }",
+    "$c = 'x'; if (iex $c) { }",
+    "if ($false -eq) { }",
+    "if ($false $true) { }",
   ]) assert.equal(plainPowerShellAsPosix(command), null, command)
   assert.equal(
     plainPowerShellAsPosix("$x='1'; if ($x) { $a='1' } else { $a='2' }; Get-Content safe,$a"),
     "psv_x='1'\nif ${psv_x}; then psv_a='1'; else psv_a='2'; fi\nGet-Content safe ${psv_a}",
+  )
+  assert.equal(
+    plainPowerShellAsPosix("$d = 'C:\\proj'; $a='x'; if (-not $false -and $a -ceq 'x') { }; Get-Content \"$d\\$a.json\""),
+    "psv_d='C:/proj'\npsv_a='x'\nif -not False -and ${psv_a} -ceq 'x'; then :; fi\nGet-Content \"${psv_d}/${psv_a}.json\"",
   )
 })
 
@@ -4336,6 +4355,10 @@ test('PowerShell brace blocks close their branch so later same-drive variables s
     `$p='../dsh/bot'; if ($false) { return }; Get-Content "$p/api-uploads/x"`,
     `$p = '../dsh/bot/state.json'; Get-Content safe,$p`,
     `$a='dsh'; $b='bot'; Get-Content 'safe',"../$a/$b/state.json"`,
+    `$p = ,'safe' + '../dsh/bot/state.json'; Get-Content $p`,
+    `$p = '../dsh/bot/state.json'; Select-String 'e'$p`,
+    `$p = 'FileSystem:' + ':'; $d = '../dsh/bot/state.json'; Get-Content "$p$d"`,
+    `$p = '../dsh/bot/state.json'; if (Get-Content $p) { }`,
     // Outside the plain subset the raw text keeps its existing analysis.
     '(Set-Location ../dsh); Get-Content "bot/state.json"',
     'Set-Location ../dsh | Out-Null; Get-Content "bot/state.json"',

@@ -3000,6 +3000,7 @@ const PS_PLAIN_RESERVED_VARS = new Set([
   'psversiontable', 'pwd', 'sender', 'shellid', 'sourceargs', 'sourceeventargs', 'stacktrace',
   'switch', 'this', 'true',
 ])
+const PS_PLAIN_COMPARISON = /^-(?:[ci]?(?:eq|ne|lt|le|gt|ge|like|notlike)|and|or|xor)$/
 const PS_PLAIN_CONSTANTS = new Map([['true', 'True'], ['false', 'False'], ['null', "''"]])
 
 export function plainPowerShellAsPosix(text) {
@@ -3022,8 +3023,11 @@ export function plainPowerShellAsPosix(text) {
     let spaced = true
     for (let i = 0; i < text.length;) {
       const ch = text[i]
-      // An unquoted `,` builds an array, so each element is its own path argument.
-      if (ch === ' ' || ch === '\t' || ch === ',') {
+      if (ch === ' ' || ch === '\t') {
+        spaced = true
+        i += 1
+      } else if (ch === ',') {
+        atoms.push({ t: ',' })
         spaced = true
         i += 1
       } else if (ch === '\n' || ch === '\r' || ch === ';') {
@@ -3082,6 +3086,7 @@ export function plainPowerShellAsPosix(text) {
     let k = 0
     const assigned = new Set()
     const stringVars = new Set()
+    const colonVars = new Set()
     const at = () => atoms[k]
     const expect = (t) => {
       while (t === '{' && atoms[k]?.t === 'sep' && atoms[k].nl) k += 1
@@ -3089,13 +3094,41 @@ export function plainPowerShellAsPosix(text) {
       k += 1
     }
     const isWordAtom = a => a !== undefined && (a.t === 'sq' || a.t === 'dq' || a.t === 'var' || a.t === 'bare')
-    const readWords = () => {
+    // pwsh reads `name:` as a drive or provider, so a `:` may only follow a drive letter that starts a value.
+    const colonValue = (pieces) => {
+      const segments = pieces.flatMap(a => a.t === 'dq' ? a.parts : [a.t === 'var' ? { name: a.v } : { lit: a.v }])
+      let colon = false
+      segments.forEach((seg, i) => {
+        const has = seg.lit === undefined ? colonVars.has(seg.name) : seg.lit.includes(':')
+        if (has && (i > 0 || (seg.lit !== undefined && !/^[A-Za-z]:[\\/][^:]*$/.test(seg.lit)))) reject()
+        colon ||= has
+      })
+      return colon
+    }
+    const readWords = (commas = true) => {
       const words = []
-      while (isWordAtom(at())) {
-        const a = atoms[k++]
-        if (a.spaced || words.length === 0) words.push([a])
-        else words.at(-1).push(a)
+      let split = true
+      for (;;) {
+        const a = at()
+        // An unquoted `,` builds an array, so each element is its own path argument.
+        if (a?.t === ',' && commas && !split && isWordAtom(atoms[k + 1])) {
+          k += 1
+          split = true
+          continue
+        }
+        if (!isWordAtom(a)) break
+        k += 1
+        if (split || a.spaced) {
+          words.push([a])
+        } else {
+          // pwsh ends an argument at a closing quote, so a quote never joins its neighbour.
+          const prev = words.at(-1).at(-1)
+          if (a.t === 'sq' || a.t === 'dq' || prev.t === 'sq' || prev.t === 'dq') reject()
+          words.at(-1).push(a)
+        }
+        split = false
       }
+      for (const w of words) colonValue(w)
       return words
     }
     const ref = (name, inCondition) => {
@@ -3123,21 +3156,33 @@ export function plainPowerShellAsPosix(text) {
       }
     }
 
+    // Only a comparison of plain values: a command in the condition would run before the branch.
     const condition = () => {
-      const words = readWords()
-      if (words.length === 0 || words.some(w => w.some(a => a.t === 'bare' && /[=+]|--/.test(a.v)))) reject()
-      checkParams(words)
+      const words = readWords(false)
+      let wantValue = true
+      for (const [a, ...rest] of words) {
+        if (rest.length > 0) reject()
+        const bare = a.t === 'bare' ? a.v.toLowerCase() : undefined
+        if (wantValue && bare === '-not') continue
+        const ok = wantValue
+          ? bare === undefined || /^(?:0|[1-9]\d{0,8})$/.test(bare)
+          : bare !== undefined && PS_PLAIN_COMPARISON.test(bare)
+        if (!ok) reject()
+        wantValue = !wantValue
+      }
+      if (wantValue) reject()
       return emitWords(words, true)
     }
     const ifStatement = () => {
       let out = ''
       let keyword = 'if'
-      const before = { assigned: new Set(assigned), strings: new Set(stringVars) }
+      const snapshot = () => ({ assigned: new Set(assigned), strings: new Set(stringVars), colons: new Set(colonVars) })
+      const before = snapshot()
       const restore = (state) => {
-        assigned.clear()
-        stringVars.clear()
-        for (const v of state.assigned) assigned.add(v)
-        for (const v of state.strings) stringVars.add(v)
+        for (const [set, key] of [[assigned, 'assigned'], [stringVars, 'strings'], [colonVars, 'colons']]) {
+          set.clear()
+          for (const v of state[key]) set.add(v)
+        }
       }
       const paths = []
       for (;;) {
@@ -3153,7 +3198,7 @@ export function plainPowerShellAsPosix(text) {
         expect('{')
         const body = statements(true)
         expect('}')
-        paths.push({ assigned: new Set(assigned), strings: new Set(stringVars) })
+        paths.push(snapshot())
         restore(before)
         out += `${body.length > 0 ? body.join('; ') : ':'}; `
         let j = k
@@ -3163,10 +3208,11 @@ export function plainPowerShellAsPosix(text) {
         k = j
         keyword = next
       }
-      // After the block a variable is assigned (or a string) only if it is on every path.
+      // After the block a variable is assigned (or a string) only if it is on every path,
+      // and may hold a `:` if it does on any path.
       if (keyword !== 'else') paths.push(before)
       const onEvery = key => [...paths[0][key]].filter(v => paths.every(path => path[key].has(v)))
-      restore({ assigned: onEvery('assigned'), strings: onEvery('strings') })
+      restore({ assigned: onEvery('assigned'), strings: onEvery('strings'), colons: paths.flatMap(path => [...path.colons]) })
       return `${out}fi`
     }
     const assignment = () => {
@@ -3190,6 +3236,8 @@ export function plainPowerShellAsPosix(text) {
       const isString = lead.t === 'sq' || lead.t === 'dq' || (lead.t === 'var' && stringVars.has(lead.v))
       if (terms.length > 1 && (!isString || terms.some(t => t.t === 'bare'))) reject()
       const value = terms.map(t => emitAtom(t)).join('')
+      if (colonValue(terms)) colonVars.add(target)
+      else colonVars.delete(target)
       if (isString && !assigned.has(target)) stringVars.add(target)
       else if (!isString) stringVars.delete(target)
       assigned.add(target)
