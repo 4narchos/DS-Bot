@@ -5033,6 +5033,7 @@ export function install(rt) {
     if ((pendingQueuedChildRelays.get(workId)?.size ?? 0) > 0) return true
     return openChildWaitsOf(workId).length > 0
   }
+  rt.hasPendingRoomChildWork = hasPendingChildWork
 
   const unreadChildResultsOf = (workId) => {
     const handle = existingDb()
@@ -5255,7 +5256,7 @@ export function install(rt) {
     return []
   })
 
-  const activeInRoom = (room, botId, ignoreTaskId) => {
+  const activeInRoom = (room, botId, ignoreTaskId, { ignoreSessionSwitch } = {}) => {
     if (room === undefined || !room.members.includes(botId)) return false
     const sessionId = room.sessions?.[botId]
     if (sessionId !== undefined) {
@@ -5264,7 +5265,19 @@ export function install(rt) {
       if (rt.hasSubagents?.(sessionId) === true) return true
     }
     if (rt.hasRoomTasks?.(room.id, botId, ignoreTaskId) === true) return true
-    if (sessionId !== undefined && (rt.unreadOf?.(sessionId) ?? []).some(args => !missedExchanges.has(args.exchangeId))) return true
+    if (sessionId !== undefined && (rt.unreadOf?.(sessionId) ?? []).some((args) => {
+      if (missedExchanges.has(args.exchangeId)) return false
+      // Non-group coordDb work queued behind a same-part stalled switch (or an in-flight
+      // manual /new-part rotation off that part) is held in SQLite until the new part opens;
+      // it must not make the member appear busy and deadlock /new-part recovery.
+      if (args.workId !== undefined && (rt.isSamePartStalledSwitch?.(sessionId) === true || ignoreSessionSwitch === sessionId)) {
+        const work = existingDb()?.getWork?.(args.workId)
+        if (work !== undefined && work.status === 'queued' && !(work.kind === 'room_work' && work.originKind === 'group')) {
+          return false
+        }
+      }
+      return true
+    })) return true
     if ([...rt.roomProgress.values()].some(round => round.roomId === room.id
       && round.slots.some(slot => slot.id === botId && (slot.status === 'waiting' || slot.status === 'speaking')))) return true
     return false
@@ -5275,36 +5288,25 @@ export function install(rt) {
   const retryingRoomSessions = new Set()
 
   const warnedWedgedRoomWorks = new Set()
-  const isLiveRoomDelegationWork = (handle, room, botId, memberSid, work) => {
-    if (!isDelegationWork(work) || isHeldRoomStatus(work.status)) return false
-    if (adoptedRoomMonitors.has(work.workId)) return true
-    if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) return true
-    if (rt.isAdoptingLiveWork?.() === true) return true
-    if (typeof handle.listWaits === 'function' && handle.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0) {
+  const isLiveSessionWorkSignal = (sid, { ignoreSessionSwitch } = {}) => {
+    if (typeof sid !== 'string' || sid === '') return false
+    const liveEntry = rt.live.get(sid)
+    if (liveEntry?.turn !== undefined || liveEntry?.pending !== undefined) return true
+    if ((rt.runningJobs?.(sid)?.length ?? 0) > 0) return true
+    if (rt.waitsForApproval?.(sid) === true || rt.hasPendingApproval?.(sid) === true) return true
+    if (rt.hasSubagents?.(sid) === true) return true
+    if (rt.state?.questions?.[sid] !== undefined || rt.state?.views?.[sid] !== undefined) return true
+    if ((ignoreSessionSwitch !== sid && rt.isSwitchingPart?.(sid) === true) || rt.isHandingOff?.(sid) === true) return true
+    const workAgent = ctx.get?.('agents')?.get?.(sid)
+    if (workAgent !== undefined && (workAgent.status === 'running'
+      || (workAgent.inbox?.nextStep?.length ?? 0) > 0
+      || (workAgent.inbox?.nextTurn?.length ?? 0) > 0)) {
       return true
-    }
-    if (unreadChildResultsOf(work.workId).length > 0) return true
-    const { asking, answer } = pendingRoomClarification(handle, work.workId)
-    if (asking || answer !== undefined) return true
-    const workSids = new Set([work.sessionId, memberSid].filter(sid => typeof sid === 'string' && sid !== ''))
-    for (const sid of workSids) {
-      const workAgent = ctx.get?.('agents')?.get?.(sid)
-      if (workAgent !== undefined && (workAgent.status === 'running'
-        || (workAgent.inbox?.nextStep?.length ?? 0) > 0
-        || (workAgent.inbox?.nextTurn?.length ?? 0) > 0)) {
-        return true
-      }
-    }
-    if (!warnedWedgedRoomWorks.has(work.workId)) {
-      warnedWedgedRoomWorks.add(work.workId)
-      if (warnedWedgedRoomWorks.size > 200) warnedWedgedRoomWorks.delete(warnedWedgedRoomWorks.values().next().value)
-      rt.warn('ds-bot: ignoring wedged %s room_work %s for %s in %s with no live turn, waiter, or open waits', work.status, work.workId, botId, room.id)
     }
     return false
   }
 
-  const isRoomMemberActive = (roomId, botId) => {
-    const room = rt.roomOf(roomId)
+  const hasInFlightRoomMemberFence = (room, botId, options = {}) => {
     if (room === undefined || !room.members.includes(botId)) return false
     const memberSid = room.sessions?.[botId]
     if (memberSid !== undefined && retryingRoomSessions.has(memberSid)) return true
@@ -5326,10 +5328,45 @@ export function install(rt) {
       }
     }
     if ([...rt.roomProgress.values()].some(round => round.roomId === room.id && round.starting === true)) return true
-    if (activeInRoom(room, botId)) return true
+    if (activeInRoom(room, botId, undefined, options)) return true
     for (const waiter of rt.roomWaiters.values()) {
       if (waiter.roomId === room.id && waiter.botId === botId) return true
     }
+    return false
+  }
+
+  const isLiveRoomDelegationWork = (handle, room, botId, memberSid, work, options = {}) => {
+    if (!isDelegationWork(work) || isHeldRoomStatus(work.status)) return false
+    if (adoptedRoomMonitors.has(work.workId)) return true
+    if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) return true
+    if (rt.isAdoptingLiveWork?.() === true) return true
+    if (typeof handle.listWaits === 'function' && handle.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0) {
+      return true
+    }
+    if (hasPendingChildWork(work.workId)) return true
+    if (typeof handle.listInbox === 'function' && handle.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length > 0) {
+      return true
+    }
+    if (unreadChildResultsOf(work.workId).length > 0) return true
+    const { asking, answer } = pendingRoomClarification(handle, work.workId)
+    if (asking || answer !== undefined) return true
+    const workSids = new Set([work.sessionId, memberSid].filter(sid => typeof sid === 'string' && sid !== ''))
+    for (const sid of workSids) {
+      if (isLiveSessionWorkSignal(sid, options)) return true
+    }
+    if (!warnedWedgedRoomWorks.has(work.workId)) {
+      warnedWedgedRoomWorks.add(work.workId)
+      if (warnedWedgedRoomWorks.size > 200) warnedWedgedRoomWorks.delete(warnedWedgedRoomWorks.values().next().value)
+      rt.warn('ds-bot: ignoring wedged %s room_work %s for %s in %s with no live turn, waiter, or open waits', work.status, work.workId, botId, room.id)
+    }
+    return false
+  }
+
+  const isRoomMemberActive = (roomId, botId, options = {}) => {
+    const room = rt.roomOf(roomId)
+    if (room === undefined || !room.members.includes(botId)) return false
+    if (hasInFlightRoomMemberFence(room, botId, options)) return true
+    const memberSid = room.sessions?.[botId]
     const handle = existingDb()
     if (handle === null) {
       if (rt.hasExistingCoordDb?.() === true || rt.coordDbError?.() != null) {
@@ -5341,7 +5378,7 @@ export function install(rt) {
     } else {
       try {
         const works = handle.listWorks({ botId, kind: 'room_work', roomId: room.id, activeOnly: true, limit: null })
-        if (works.some(work => isLiveRoomDelegationWork(handle, room, botId, memberSid, work))) {
+        if (works.some(work => isLiveRoomDelegationWork(handle, room, botId, memberSid, work, options))) {
           return true
         }
       } catch (error) {
@@ -5356,16 +5393,18 @@ export function install(rt) {
   rt.isRoomMemberActive = isRoomMemberActive
 
   async function reconcileWedgedRoomWorks(roomId, botId) {
-    const room = rt.roomOf(roomId)
-    if (room === undefined || rt.deletingRooms?.has(roomId) || rt.readOnly?.() !== undefined) return 0
-    if (activeInRoom(room, botId)) return 0
-    for (const waiter of rt.roomWaiters.values()) {
-      if (waiter.roomId === room.id && waiter.botId === botId) return 0
+    const canReconcile = () => {
+      const currentRoom = rt.roomOf(roomId)
+      if (currentRoom === undefined || rt.deletingRooms?.has(roomId) || rt.readOnly?.() !== undefined) return undefined
+      if (!currentRoom.members.includes(botId)) return undefined
+      if (hasInFlightRoomMemberFence(currentRoom, botId)) return undefined
+      return currentRoom
     }
+    const room = canReconcile()
+    if (room === undefined) return 0
     const handle = existingWritableDb()
     if (handle === null) return 0
     const member = rt.botOf(botId)
-    const memberSid = room.sessions?.[botId]
     let works
     try {
       works = handle.listWorks({ botId, kind: 'room_work', roomId: room.id, activeOnly: true, limit: null })
@@ -5374,9 +5413,12 @@ export function install(rt) {
     }
     let reconciled = 0
     for (const snapshot of works) {
+      const liveRoom = canReconcile()
+      if (liveRoom === undefined) break
+      const memberSid = liveRoom.sessions?.[botId]
       const work = handle.getWork(snapshot.workId)
       if (!work || TERMINAL_STATUSES.has(work.status) || !isDelegationWork(work) || isHeldRoomStatus(work.status)) continue
-      if (isLiveRoomDelegationWork(handle, room, botId, memberSid, work)) continue
+      if (isLiveRoomDelegationWork(handle, liveRoom, botId, memberSid, work)) continue
       if (isCallWork(work)) {
         if (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
           handle.pauseWork(work.workId, {
@@ -5386,8 +5428,9 @@ export function install(rt) {
           })
           reconciled += 1
         } else {
-          await settleRoomCallWork(room, work.workId, 'stopped', { member })
+          await settleRoomCallWork(liveRoom, work.workId, 'stopped', { member })
           reconciled += 1
+          if (canReconcile() === undefined) break
         }
       } else {
         handle.stopWork(work.workId, { reason: 'Cleared wedged room work during recovery' })
@@ -5787,8 +5830,11 @@ export function install(rt) {
 
   function pendingRoomClarification(handle, workId) {
     return {
-      asking: handle.listWaits({ workId, kind: 'ask', status: 'open', limit: 1 }).length > 0,
-      answer: roomClarification(workId, 'answer'),
+      asking: typeof handle?.listWaits === 'function'
+        && handle.listWaits({ workId, kind: 'ask', status: 'open', limit: 1 }).length > 0,
+      answer: typeof handle?.listInbox === 'function'
+        ? handle.listInbox(workId, { unreadOnly: true, includeNotes: false, limit: Infinity }).find(message => message.kind === 'answer')
+        : undefined,
     }
   }
 
@@ -12080,6 +12126,7 @@ export function install(rt) {
         : undefined
       if (srcSid !== undefined) {
         if (srcSid === currentRoomSid && currentRoomAgentRunning) return false
+        if (ctx.get?.('agents')?.get?.(srcSid)?.status === 'running') return false
         return checkedSessions.has(srcSid) && !unreadableSessions.has(srcSid)
       }
       if (currentRoomAgentRunning) return false
@@ -12088,6 +12135,7 @@ export function install(rt) {
       for (const segment of room.parts ?? []) {
         if (typeof segment?.sessionId === 'string' && segment.sessionId !== '') candidates.push(segment.sessionId)
       }
+      if (candidates.some(sid => ctx.get?.('agents')?.get?.(sid)?.status === 'running')) return false
       return candidates.length > 0 && candidates.every(sid => checkedSessions.has(sid) && !unreadableSessions.has(sid))
     }
     const isPermanentlyUnverifiablePendingItem = (item) => {

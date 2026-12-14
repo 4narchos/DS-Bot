@@ -1613,10 +1613,33 @@ export function install(rt) {
     return claim
   }
 
+  const isSessionSamePartStalled = (s) => {
+    if (typeof s !== 'string' || s === '') return false
+    if (typeof rt.isSamePartStalledSwitch === 'function') {
+      return rt.isSamePartStalledSwitch(s) === true
+    }
+    const sw = rt.state?.switching?.[s]
+    if (!sw || sw.archiveOnly === true || sw.stalled !== true) return false
+    if (sw.roomId !== undefined && sw.botId !== undefined) {
+      return rt.roomOf?.(sw.roomId)?.sessions?.[sw.botId] === s
+    }
+    if (sw.botId !== undefined) {
+      return rt.chatOf?.(sw.botId) === s || rt.taskOwners?.has?.(s) === true
+    }
+    return true
+  }
+
+  const isSessionDispatchBlockedBySwitch = (s) => (
+    isSessionSamePartStalled(s) || rt.isSwitchingPart?.(s) === true
+  )
+
   const collectBusySessions = () => {
     const busy = new Set()
     for (const sid of [...activeClaims.keys()]) {
       if (pruneStaleActiveClaim(sid) !== undefined) busy.add(sid)
+    }
+    for (const sid of Object.keys(rt.state?.switching ?? {})) {
+      if (isSessionDispatchBlockedBySwitch(sid)) busy.add(sid)
     }
     return busy
   }
@@ -1884,6 +1907,9 @@ export function install(rt) {
       }
       if (work.status === 'paused' || work.status === 'needs_verification' || work.status === 'stopping') {
         return { sent: false, held: true, status: work.status }
+      }
+      if (isSessionDispatchBlockedBySwitch(item.sessionId)) {
+        return { sent: false, held: true, status: 'part_switch_stalled' }
       }
       const activeForItem = activeClaims.get(item.sessionId)
       if (item.state === 'enqueued'
@@ -2587,6 +2613,18 @@ export function install(rt) {
       }
 
       if (deadAndUnconsumed) {
+        if (status?.status === 'not_found' && status?.truncated !== true && typeof rt.hasHeldPartDelivery === 'function') {
+          let held = 'unknown'
+          try {
+            held = await rt.hasHeldPartDelivery(querySid, latest) ?? 'unknown'
+          } catch {
+            held = 'unknown'
+          }
+          if (held === 'found' || held === 'unknown') {
+            noteHeldPartDeliveryRecovery(latest, querySid)
+            return { requeued: false, reason: 'held_in_earlier_part' }
+          }
+        }
         let rec
         try {
           rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
@@ -3050,6 +3088,10 @@ export function install(rt) {
     // absent so Bots (including multiple local CLI Bots) can work concurrently in a shared folder;
     // file-level safety belongs to per-file locking and CAS version checks in the filesystem layer.
     const cliCap = rt.localAgentCapability?.(work.botId)
+    if (isSessionDispatchBlockedBySwitch(sessionId)) {
+      coordDb.requeueInterruptedWork(work.workId, { reason: isSessionSamePartStalled(sessionId) ? 'part_switch_stalled' : 'part_switching' })
+      return 'deferred'
+    }
     if (pruneStaleActiveClaim(sessionId) !== undefined) {
       coordDb.requeueInterruptedWork(work.workId, { reason: cliCap?.serialPerSession ? 'cli_session_busy' : 'session_busy' })
       return 'deferred'
@@ -3403,7 +3445,13 @@ export function install(rt) {
                   ...filter,
                   excludeWorkIds: deferredWorkIds,
                   excludeSessionIds: collectBusySessions(),
-                  candidateFilter: candidate => rt.startupDispatchHoldReason?.(candidate) === undefined,
+                  candidateFilter: (candidate) => {
+                    if (rt.startupDispatchHoldReason?.(candidate) !== undefined) return false
+                    const resolvedSid = candidate?.logicalAddress ? rt.resolveLogicalSession?.(candidate.logicalAddress) : undefined
+                    const targetSid = resolvedSid ?? candidate?.sessionId
+                    if (isSessionDispatchBlockedBySwitch(targetSid)) return false
+                    return true
+                  },
                 })
                 if (!claim) return false
                 beginWorkDispatch(claim.work.workId)

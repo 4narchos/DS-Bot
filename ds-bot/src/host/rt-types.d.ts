@@ -720,8 +720,12 @@ export interface HostRuntime {
   hasPendingApproval: any
   /** @owner src/host/turns.js */
   hasPendingHandback: any
+  /** @owner src/host/parts.js */
+  hasPendingPartSwitch: any
   /** @owner src/host/resume.js */
   hasPendingRecovery: any
+  /** @owner src/host/groups.js */
+  hasPendingRoomChildWork: any
   /** @owner src/host/resume.js */
   hasPendingTaskReport: any
   /** @owner src/host/turns.js */
@@ -862,6 +866,8 @@ export interface HostRuntime {
   isRoomIdentityCancelled: any
   /** @owner src/host/groups.js */
   isRoomMemberActive: any
+  /** @owner src/host/parts.js */
+  isSamePartStalledSwitch: any
   /** @owner src/host/session-pool.js */
   isSessionDisposing: any
   /** @owner src/host/bot-tasks.js */

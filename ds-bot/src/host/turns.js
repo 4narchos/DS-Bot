@@ -2113,6 +2113,7 @@ export function install(rt) {
   const unblockBot = (bot, sessionId, roomId) => {
     const blocked = bot?.blocked
     if (blocked == null || blocked.roomId !== roomId || (roomId !== undefined && blocked.sessionId !== sessionId)) return
+    if (blocked.code === 'PART_SWITCH_FAILED' && rt.hasPendingPartSwitch?.(bot.id, blocked.roomId) === true) return
     delete bot.blocked
     void rt.save().catch(() => {})
   }
@@ -2437,12 +2438,13 @@ export function install(rt) {
     const partRecovery = await rt.retryStalledPartSwitches?.({ botId: bot.id, sessionId: currentId })
     if (partRecovery?.attempted === true) {
       if (partRecovery.recovered !== true) return
+      const dmBlockedByOther = blocked?.roomId === undefined && blocked?.code !== undefined && !HOST_BLOCKING_CODES.has(blocked.code)
       if (bot.blocked?.roomId === undefined && HOST_BLOCKING_CODES.has(bot.blocked?.code)) {
         delete bot.blocked
         await rt.save().catch(() => {})
       }
       void rt.kickScheduler?.({ botId: bot.id })?.catch?.(() => {})
-      if (partRecovery.wokeSession === true) return
+      if (partRecovery.wokeSession === true || (partRecovery.backgroundOnly === true && !dmBlockedByOther)) return
     }
     // A runaway pause keeps a compact note of what kept failing: the Continue below must
     // carry it to the model or it repeats the same calls and pauses again in a ping-pong
@@ -2827,7 +2829,7 @@ export function install(rt) {
         if (source?.kind === SOURCE_KIND && typeof source.exchangeId === 'string' && source.exchangeId !== '') {
           rt.forgetDelivery?.(source.exchangeId)
         }
-        if (source?.handoff !== true && (source?.kind === 'user' || (source?.kind === SOURCE_KIND && source.role === 'continue'))) {
+        if (source?.handoff !== true && source?.resume !== true && (source?.kind === 'user' || (source?.kind === SOURCE_KIND && source.role === 'continue'))) {
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id)
         }

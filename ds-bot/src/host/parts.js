@@ -2257,13 +2257,14 @@ export function install(rt) {
         }
         if (!reasons.includes('waiting-work') && works.some((work) => {
           if (work.status !== 'waiting') return false
-          // A `room_work` parked in `waiting` with zero open waits and zero unread inbox rows
-          // is wedged rather than live and must not block part rollover/recovery.
+          // A `room_work` parked in `waiting` with zero open waits, zero pending child relays,
+          // and zero unread inbox rows is wedged rather than live and must not block part rollover/recovery.
           if (work.kind === 'room_work' && typeof existingDb.listWaits === 'function') {
             const hasOpenWaits = existingDb.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0
+            const hasPendingChildren = rt.hasPendingRoomChildWork?.(work.workId) === true
             const hasUnread = typeof existingDb.listInbox === 'function'
               && existingDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length > 0
-            if (!hasOpenWaits && !hasUnread) return false
+            if (!hasOpenWaits && !hasPendingChildren && !hasUnread) return false
           }
           return true
         })) {
@@ -3306,10 +3307,52 @@ export function install(rt) {
   const HELD_RETRY_MAX_AGE_MS = 15 * 60_000
   const PART_SWITCH_FAILED_CODE = 'PART_SWITCH_FAILED'
   const switchFailures = new Map()
+  const addSourceFailureKeys = (keys, source) => {
+    if (!source || typeof source !== 'object') return
+    if (source.exchangeId !== undefined) keys.add(source.exchangeId)
+    if (source.transferId !== undefined) keys.add(source.transferId)
+    if (source.rpcId !== undefined) keys.add(source.rpcId)
+  }
+  const addMessageFailureKeys = (keys, message) => {
+    if (!message) return
+    if (message.id !== undefined) keys.add(message.id)
+    addSourceFailureKeys(keys, message.source)
+  }
+  const messageFailureKeysOf = (message) => {
+    const keys = []
+    if (message?.id !== undefined) keys.push(message.id)
+    const src = message?.source
+    if (src?.exchangeId !== undefined) keys.push(src.exchangeId)
+    if (src?.transferId !== undefined) keys.push(src.transferId)
+    if (src?.rpcId !== undefined) keys.push(src.rpcId)
+    return keys
+  }
+  const isFreshUserOriginatedRoomMessage = (message) => {
+    const source = message?.source
+    if (source == null || source.kind !== SOURCE_KIND || source.role !== 'room' || source.userOriginated !== true) return false
+    if (source.handoff === true
+      || source.resume === true
+      || source.deferred === true
+      || source.retried === true
+      || source.resumed === true
+      || source.resumedUpstream === true) return false
+    if (textOf(message.content) === PAUSE_NOTE) return false
+    return true
+  }
   let heldRetryTimer
   let heldRetryCount = 0
 
   const isSwitchingStalled = owner => owner?.stalled === true
+  const isStalledSwitchingEntry = (sessionId) => {
+    const owner = state.switching?.[sessionId]
+    return owner != null && owner.archiveOnly !== true && owner.stalled === true
+  }
+  const isSamePartStalledSwitch = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    const owner = state.switching?.[sessionId]
+    if (owner == null || owner.archiveOnly === true || owner.stalled !== true) return false
+    return threadTargetOf(sessionId, owner) === sessionId
+  }
   const hasActiveSwitchingEntries = () => Object.values(state.switching ?? {}).some(owner => owner != null && !isSwitchingStalled(owner))
   const formatSwitchError = (error, fallback = 'part switch failed') => (
     String(error?.message ?? error ?? fallback).replace(/\s+/g, ' ').trim().slice(0, 300) || fallback
@@ -3350,7 +3393,9 @@ export function install(rt) {
       const liveSession = ctx.get?.('agents')?.get?.(liveSessionId)?.session
       rt.blockBot?.(liveSessionId, liveSession, failure)
       if (room !== undefined && room.members.includes(bot.id)) {
-        rt.noteGroupFailure?.(room.id, bot.id, failure)
+        const failedLiveTurn = rt.failRoomTurn?.(liveSessionId, failure) === true
+          || (liveSessionId !== sessionId && rt.failRoomTurn?.(sessionId, failure) === true)
+        if (!failedLiveTurn) rt.noteGroupFailure?.(room.id, bot.id, failure)
         rt.blockTasks?.(room.id, bot.id, { cause: 'failed', code: PART_SWITCH_FAILED_CODE })
       }
     } else if (room !== undefined) {
@@ -3359,18 +3404,22 @@ export function install(rt) {
     rt.reconcileScheduler?.({ reason: 'part_switch_stalled' })
   }
 
+  function hasPendingPartSwitch(botId, roomId) {
+    if (typeof botId !== 'string' || botId === '') return false
+    return Object.values(state.switching ?? {}).some(entry => (
+      entry != null
+      && entry.archiveOnly !== true
+      && entry.botId === botId
+      && (roomId !== undefined ? entry.roomId === roomId : entry.roomId === undefined)
+    ))
+  }
+
   function clearPartSwitchBlock(owner) {
     if (owner?.botId === undefined) return
     const bot = rt.botOf(owner.botId)
     if (bot?.blocked?.code !== PART_SWITCH_FAILED_CODE) return
     if (owner.roomId !== undefined ? bot.blocked.roomId !== owner.roomId : bot.blocked.roomId !== undefined) return
-    const stillSwitching = Object.values(state.switching ?? {}).some(entry => (
-      entry != null
-      && entry.archiveOnly !== true
-      && entry.botId === owner.botId
-      && (owner.roomId !== undefined ? entry.roomId === owner.roomId : entry.roomId === undefined)
-    ))
-    if (!stillSwitching) delete bot.blocked
+    if (!hasPendingPartSwitch(owner.botId, owner.roomId)) delete bot.blocked
   }
 
   function recordSwitchingFailure(sessionId, owner, error, { surfaceOnStall = true, currentSessionId } = {}) {
@@ -3764,11 +3813,11 @@ export function install(rt) {
     const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
     const matches = ({ source }) => source?.kind === SOURCE_KIND && source.coordWorkId === work.workId
       && source.idempotencyKey === work.activeDeliveryKey && source.coordClaimToken === work.claimToken
-    const readColdInbox = async (sid) => {
+    const readColdInbox = async (sid, options) => {
       let timer
       try {
         return await Promise.race([
-          rt.readSessionInbox(sid),
+          rt.readSessionInbox(sid, options),
           new Promise((_, reject) => {
             timer = setTimeout(() => reject(Object.assign(
               new Error(`Earlier part inbox read for ${sid} did not finish within ${timeoutMs}ms`),
@@ -3782,16 +3831,17 @@ export function install(rt) {
     }
     let unknown = false
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
-      if (sid === target || owner.missing || owner.contentBlocked || owner.archiveOnly === true || owner.stalled === true || threadTargetOf(sid, owner) !== target) continue
+      if (sid === target || owner.missing || owner.contentBlocked || owner.archiveOnly === true || threadTargetOf(sid, owner) !== target) continue
       if (owner.sourceCorrupt === true) {
         unknown = true
         continue
       }
+      const stalled = owner.stalled === true
       let coldVerified = false
       if (typeof rt.readSessionInbox === 'function') {
         let inbox
         try {
-          inbox = await readColdInbox(sid)
+          inbox = await readColdInbox(sid, stalled ? { allowHydration: false } : undefined)
         } catch {
           unknown = true
           continue
@@ -3802,7 +3852,21 @@ export function install(rt) {
         }
         if ([...(inbox.nextStep ?? []), ...(inbox.nextTurn ?? [])].some(matches)) return 'found'
         coldVerified = inbox.inboxPresent === true
-        if (coldVerified) continue
+        if (coldVerified) {
+          if (stalled && owner.runtimeLost === true) unknown = true
+          continue
+        }
+      }
+      if (stalled) {
+        const liveAgent = ctx.get?.('agents')?.get?.(sid)
+        if (liveAgent !== undefined) {
+          if ([...(liveAgent.inbox?.nextStep ?? []), ...(liveAgent.inbox?.nextTurn ?? [])].some(matches)) return 'found'
+          if (owner.runtimeLost === true) unknown = true
+          continue
+        }
+        // Never activate/wake a cold stalled source session or silently report it absent.
+        unknown = true
+        continue
       }
       let agent
       try {
@@ -4469,6 +4533,7 @@ export function install(rt) {
             rt.releaseSession?.(sessionId, { reason: 'part-switched' })
             switchFailures.delete(sessionId)
             delete state.switching[sessionId]
+            clearPartSwitchBlock(owner)
             await rt.save()
             continue
           }
@@ -4539,9 +4604,18 @@ export function install(rt) {
     if ((partBase.get(sessionId) ?? 0) > 0) partBase.set(sessionId, 0)
   }
 
+  const isTaskSwitchingEntry = (sid, owner) => {
+    if (owner?.roomId !== undefined || owner?.botId === undefined) return false
+    const bot = rt.botOf(owner.botId)
+    if (bot !== undefined && threadOfPart(bot, sid)?.thread === 'task') return true
+    if (rt.taskOwners?.has(sid) === true) return true
+    if (owner.next !== undefined && rt.taskOwners?.has(owner.next) === true) return true
+    return heldBackKeyOf(sid, owner).startsWith('task:')
+  }
+
   async function retryStalledPartSwitches({ botId, roomId, sessionId } = {}) {
     await rt.load()
-    if (readOnly()) return { attempted: false, recovered: false, wokeSession: false }
+    if (readOnly()) return { attempted: false, recovered: false, backgroundOnly: false, wokeSession: false }
     const matched = []
     const affectedKeys = new Set()
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
@@ -4550,10 +4624,12 @@ export function install(rt) {
       if (roomId !== undefined ? owner.roomId !== roomId : owner.roomId !== undefined) continue
       matched.push([sid, owner])
     }
-    if (matched.length === 0 || !matched.some(([, owner]) => isSwitchingStalled(owner))) {
+    if (matched.length === 0) {
       if (typeof sessionId === 'string' && sessionId !== '') clearPartSwitchBackoff(sessionId)
-      return { attempted: false, recovered: true, wokeSession: false }
+      return { attempted: false, recovered: true, backgroundOnly: false, wokeSession: false }
     }
+    const backgroundOnly = roomId === undefined && matched.every(([sid, owner]) => isTaskSwitchingEntry(sid, owner))
+    const matchedTargets = new Set(matched.flatMap(([sid, owner]) => [sid, threadTargetOf(sid, owner)]).filter(Boolean))
     const now = Date.now()
     for (const [sid, owner] of matched) {
       delete owner.stalled
@@ -4587,10 +4663,13 @@ export function install(rt) {
     const liveCurrentSid = roomId !== undefined && botId !== undefined
       ? (rt.roomOf(roomId)?.sessions?.[botId] ?? sessionId)
       : (botId !== undefined ? (rt.chatOf?.(botId) ?? sessionId) : sessionId)
+    const wokeForeground = liveCurrentSid !== undefined && result?.wokeSessions?.has(liveCurrentSid) === true
+    const wokeBackground = backgroundOnly && [...matchedTargets].some(target => result?.wokeSessions?.has(target) === true)
     return {
       attempted: true,
       recovered,
-      wokeSession: liveCurrentSid !== undefined && result?.wokeSessions?.has(liveCurrentSid) === true,
+      backgroundOnly,
+      wokeSession: wokeForeground || wokeBackground,
     }
   }
 
@@ -4612,9 +4691,10 @@ export function install(rt) {
     autoSwitchChains.delete(id)
   }
 
-  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, blockedRoomSeq: recoveryRoomSeq, manualClean = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
+  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, blockedRoomSeq: recoveryRoomSeq, manualClean = false, allowStalled = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
+    if (!manualClean && !allowStalled && isStalledSwitchingEntry(agent.id)) return false
     if (idle && !isAgentIdle(agent)) return false
     if (idle && (!hard || manualClean)) {
       const liveSignals = activeWorkSignals(agent)
@@ -4629,7 +4709,7 @@ export function install(rt) {
     if (contentBlocked && place.roomId !== undefined) {
       blockedRoomSeq = Number.isSafeInteger(recoveryRoomSeq) ? recoveryRoomSeq : rt.roomOf(place.roomId)?.seq
     }
-    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, blockedRoomSeq, manualClean, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
+    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, blockedRoomSeq, manualClean, allowStalled, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
     const done = runSwitch(agent, job)
       .catch(error => {
@@ -4693,7 +4773,22 @@ export function install(rt) {
           const nextCount = prevCount + 1
           const since = prevFail?.since ?? (Number.isFinite(swPrev?.since) ? swPrev.since : job.since)
           const lastError = formatSwitchError(preCommitError)
-          switchFailures.set(agent.id, { count: nextCount, since, lastError })
+          const failedKeys = prevFail?.failedKeys instanceof Set ? prevFail.failedKeys : new Set()
+          addSourceFailureKeys(failedKeys, job.info)
+          if (Array.isArray(job.joined)) {
+            for (const item of job.joined) {
+              if (typeof item === 'string' && item !== '') failedKeys.add(item)
+              else addSourceFailureKeys(failedKeys, item)
+            }
+          }
+          for (const id of job.carriedIds) {
+            if (id !== undefined) failedKeys.add(id)
+          }
+          for (const msg of job.carry) addMessageFailureKeys(failedKeys, msg)
+          for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
+            if (msg?.id !== undefined && job.carriedIds.has(msg.id)) addMessageFailureKeys(failedKeys, msg)
+          }
+          switchFailures.set(agent.id, { count: nextCount, since, lastError, failedKeys })
           if (swPrev !== undefined) {
             swPrev.since = since
             swPrev.attempts = nextCount
@@ -4758,6 +4853,7 @@ export function install(rt) {
                 ...carryOriginSource(job, job.info
                   ? { ...job.info, ...(job.joined?.length ? { joined: job.joined } : {}) }
                   : { kind: SOURCE_KIND, form: 'relay', role: 'resume', exchangeId: randomUUID(), senderName: 'DS Bot', ...(job.joined?.length ? { joined: job.joined } : {}) }),
+                resume: true,
                 transferId: randomUUID(),
               },
             })
@@ -4902,12 +4998,23 @@ export function install(rt) {
   async function runSwitch(agent, job) {
     // Marks the part while the switch runs; it stays marked whenever input was put
     // back, so a restart knows where to look without resolving every earlier part.
+    // Merge with any existing switching record so retry count, age, and orphan freshId survive.
+    const prev = state.switching[agent.id]
+    const prevSince = Number.isFinite(prev?.since) ? prev.since : undefined
+    const prevAttempts = Number.isInteger(prev?.attempts) && prev.attempts > 0 ? prev.attempts : undefined
     state.switching[agent.id] = {
+      ...prev,
       botId: job.botId,
       ...(job.roomId !== undefined ? { roomId: job.roomId } : {}),
       ...(job.contentBlocked ? { contentBlocked: true } : {}),
       ...(job.toolHistoryRepair === true ? { toolHistoryRepair: true } : {}),
-      since: job.since,
+      since: prevSince ?? job.since,
+      ...(prevAttempts !== undefined ? { attempts: prevAttempts } : {}),
+    }
+    if (job.manualClean === true || job.allowStalled === true) {
+      delete state.switching[agent.id].stalled
+      delete state.switching[agent.id].stalledAt
+      delete state.switching[agent.id].archiveOnly
     }
     await rt.save()
     for (let attempt = 1; ; attempt += 1) {
@@ -5193,7 +5300,7 @@ export function install(rt) {
         : rt.botOf(bot.id) === undefined || (effectiveRoom !== undefined
           && (rt.roomOf(effectiveRoom.id) !== effectiveRoom || rt.deletingRooms?.has(effectiveRoom.id) === true || !effectiveRoom.members.includes(bot.id)))
       const manualRoomBusy = job.manualClean === true && room !== undefined && bot !== undefined
-        && rt.isRoomMemberActive?.(room.id, bot.id) === true
+        && rt.isRoomMemberActive?.(room.id, bot.id, { ignoreSessionSwitch: agent.id }) === true
       return gone || current !== agent.id || manualRoomBusy
     }
     const archiveUnusedFresh = async () => {
@@ -5843,11 +5950,11 @@ export function install(rt) {
     // Check runaway tool loops before any folder/engine/context switch so a stuck loop
     // pauses immediately instead of spending extra handoff or switch work.
     if (place.botId !== undefined) rt.checkRunawayBeforeStep?.(agent, payload)
-    if (!readOnly() && await folderMove(agent, { midTurn: payload.step > 1 }) !== undefined) return switchBeforeStep(agent, payload, { folder: true })
+    if (!readOnly() && !isStalledSwitchingEntry(agent.id) && await folderMove(agent, { midTurn: payload.step > 1 }) !== undefined) return switchBeforeStep(agent, payload, { folder: true })
     // The group's own Session moves only for its folder, never for its size: its turns
     // are synthesized relay calls, so the steward's lines do not apply to it.
     if (place.botId === undefined) return next()
-    if (!readOnly() && engineMoved(agent, place, payload.modelSelection)) return switchBeforeStep(agent, payload, { engine: true })
+    if (!readOnly() && !isStalledSwitchingEntry(agent.id) && engineMoved(agent, place, payload.modelSelection)) return switchBeforeStep(agent, payload, { engine: true })
     if (offEngine(agent, place, payload.modelSelection)) return holdStep(agent, payload)
     rememberInFlightRoute(agent.id, payload.modelSelection?.provider && payload.modelSelection?.model ? payload.modelSelection : agent.session?.requestHeader?.()?.config)
     // A local agent CLI condenses on its own inside a running turn, and DS Bot cannot
@@ -5857,9 +5964,14 @@ export function install(rt) {
     // before Layer 1 inspects the session history, and clears any group auto-switch chain.
     if (Array.isArray(payload.messages)) {
       for (const msg of payload.messages) {
-        if (msg?.source?.kind === SOURCE_KIND && msg.source.role === 'room' && msg.source.userOriginated === true) {
-          clearAutoSwitchChain(agent.id)
-          clearPartSwitchBackoff(agent.id)
+        if (isFreshUserOriginatedRoomMessage(msg)) {
+          const failState = switchFailures.get(agent.id)
+          const isRequeuedFailed = failState?.failedKeys instanceof Set
+            && messageFailureKeysOf(msg).some(key => failState.failedKeys.has(key))
+          if (!isRequeuedFailed) {
+            clearAutoSwitchChain(agent.id)
+            clearPartSwitchBackoff(agent.id)
+          }
         }
         if (toolHistoryRecovered.has(agent.id) && msg?.source !== undefined) {
           clearToolHistoryRecovery(agent.id, { source: msg.source, messageId: msg.id })
@@ -5869,7 +5981,7 @@ export function install(rt) {
     // Layer 1 (#2841): proactively detect malformed tool-call/tool-result history at
     // this closed step boundary before sending a request that providers reject with 400.
     // Pure read-only check: zero mutation and zero Prompt Cache impact on healthy parts.
-    if (!readOnly() && !toolHistoryRecovered.has(agent.id) && typeof agent.session?.deriveMessages === 'function') {
+    if (!readOnly() && !isStalledSwitchingEntry(agent.id) && !toolHistoryRecovered.has(agent.id) && typeof agent.session?.deriveMessages === 'function') {
       let malformed
       try {
         malformed = findMalformedToolHistory(agent.session.deriveMessages())
@@ -6053,6 +6165,7 @@ export function install(rt) {
       return next()
     }
     hardPreStepBackoff.delete(agent.id)
+    if (isStalledSwitchingEntry(agent.id)) return next()
     return switchBeforeStep(agent, payload, { hard: true, ...(outcome.overflow ? { overflow: true } : {}) })
   }, { prepend: true })
 
@@ -6083,7 +6196,14 @@ export function install(rt) {
       }
       return takeOverStep(agent, payload)
     }
-    startSwitch(agent, { resume: midTurn, carry, carriedIds, info: midTurn ? entry.info : undefined, joined: midTurn ? [...(entry.joined ?? [])] : undefined, ...options })
+    const started = startSwitch(agent, { resume: midTurn, carry, carriedIds, info: midTurn ? entry.info : undefined, joined: midTurn ? [...(entry.joined ?? [])] : undefined, ...options })
+    if (started === false) {
+      entry.switched = false
+      if (carry.length > 0) {
+        try { restore(agent, carry) } catch {}
+      }
+      return { kind: 'reject' }
+    }
     return takeOverStep(agent, payload)
   }
 
@@ -6219,11 +6339,11 @@ export function install(rt) {
     if (decided !== undefined || payload.signal?.aborted) return decided
     await rt.load()
     const { agent } = payload
-    if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || rescued.get(agent.id) === 'bare') return decided
+    if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || isStalledSwitchingEntry(agent.id) || rescued.get(agent.id) === 'bare') return decided
     const entry = rt.liveOf(agent.id)
-    entry.switched = true
     // The latest messages carried into a rescued part may be what breaks the request.
-    startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], overflow: true, failed: failure.code, bare: rescued.has(agent.id) })
+    const started = startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], overflow: true, failed: failure.code, bare: rescued.has(agent.id) })
+    if (started !== false) entry.switched = true
     return undefined
   }, { prepend: true })
 
@@ -6252,15 +6372,15 @@ export function install(rt) {
     if (code === 'LOCAL_AGENT_SESSION_LOST') {
       await rt.load()
       const { agent } = payload
-      if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly()) return next()
+      if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || isStalledSwitchingEntry(agent.id)) return next()
       if ((autoSwitchChains.get(agent.id)?.runtimeLostSwitches ?? 0) >= LOCAL_AGENT_SESSION_LOST_LIMIT) {
         autoSwitchChains.delete(agent.id)
         rt.warn('ds-bot: stopping LOCAL_AGENT_SESSION_LOST auto-switch for %s after %d consecutive switches', agent.id, LOCAL_AGENT_SESSION_LOST_LIMIT)
         return next()
       }
       const entry = rt.liveOf(agent.id)
-      entry.switched = true
-      startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], runtimeLost: true, hard: true })
+      const started = startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], runtimeLost: true, hard: true })
+      if (started !== false) entry.switched = true
       return undefined
     }
     // Layer 2 (#2841): reactively recover when an upstream provider/gateway rejects a
@@ -6270,7 +6390,7 @@ export function install(rt) {
     if (isOrphanToolUseError(payload.failure)) {
       await rt.load()
       const { agent } = payload
-      if (!rt.isBotSession(agent.id) || readOnly() || localPart(agent.session)) return next()
+      if (!rt.isBotSession(agent.id) || readOnly() || isStalledSwitchingEntry(agent.id) || localPart(agent.session)) return next()
       const running = switches.get(agent.id)
       if (running !== undefined) {
         const entry = rt.liveOf(agent.id)
@@ -6307,7 +6427,7 @@ export function install(rt) {
       && normalizedCode !== OVERFLOW && normalizedCode !== REQUEST_TOO_LARGE) return next()
     await rt.load()
     const { agent } = payload
-    if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || !await overflowed(agent, payload.failure)) return next()
+    if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || isStalledSwitchingEntry(agent.id) || !await overflowed(agent, payload.failure)) return next()
     if (isSizeError(payload.failure)) {
       const route = agent.session?.requestHeader?.()?.config
       if (route?.provider && route?.model) {
@@ -6338,8 +6458,8 @@ export function install(rt) {
       return next()
     }
     const entry = rt.liveOf(agent.id)
-    entry.switched = true
-    startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], overflow: true })
+    const started = startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], overflow: true })
+    if (started !== false) entry.switched = true
     return undefined
   }, { prepend: true })
 
@@ -7763,10 +7883,10 @@ export function install(rt) {
       throw new Error('Wait for the current turn to finish before starting a new part')
     }
     const moved = manualClean
-      ? await startSwitch(agent, { hard: true, idle: true, manualClean: true, bare: true, resume: false })
+      ? await startSwitch(agent, { hard: true, idle: true, manualClean: true, allowStalled: true, bare: true, resume: false })
       : contentBlocked
-        ? await startSwitch(agent, { hard: true, idle: true, contentBlocked: true, blockedRoomSeq, bare: true, resume: false })
-        : await startSwitch(agent, { hard: true, idle: true, overflow, contentBlocked, toolHistoryRepair: toolHistoryBroken, bare: !toolHistoryBroken, resume: false })
+        ? await startSwitch(agent, { hard: true, idle: true, contentBlocked: true, blockedRoomSeq, allowStalled: true, bare: true, resume: false })
+        : await startSwitch(agent, { hard: true, idle: true, overflow, contentBlocked, toolHistoryRepair: toolHistoryBroken, allowStalled: true, bare: !toolHistoryBroken, resume: false })
     if (moved !== true) throw new Error('Could not start a new part right now')
     if (bot.failures?.[targetId] !== undefined) {
       delete bot.failures[targetId]
@@ -8201,7 +8321,10 @@ export function install(rt) {
       }
     }
 
-    if (switched.length > 0) rt.notifyLive?.()
+    if (switched.length > 0) {
+      rt.notifyLive?.()
+      rt.reconcileScheduler?.({ reason: 'group_new_part' })
+    }
     return { roomId: room.id, explicit, switched, alreadyClean, skipped }
   }
 
@@ -8321,7 +8444,7 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, isGroupNewPartActive, waitForGroupNewPart, recoverMissingSession, restoreStepInput: restore, redriveInbox, removeInboxMessageForMove: removeMessageForMove, cancelIdleCompaction, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearPartSwitchBackoff, retryStalledPartSwitches, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, isGroupNewPartActive, waitForGroupNewPart, recoverMissingSession, restoreStepInput: restore, redriveInbox, removeInboxMessageForMove: removeMessageForMove, cancelIdleCompaction, isSwitchingPart: id => switches.has(id), isSamePartStalledSwitch, hasPendingPartSwitch, isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearPartSwitchBackoff, retryStalledPartSwitches, clearToolHistoryRecovery })
 }
 
 export function partsRoutes(rt) {
