@@ -13,13 +13,17 @@ import { connectMicrosoft } from './microsoft.js'
 import { output } from '../../tools.js'
 import { preferredCallbackLang, sendOAuthCallbackPage } from '../../oauth-callback-page.js'
 import { matchSecretRefs } from '../../secret-refs.js'
-import { refreshTokens, invalidGrant, discover, rediscover, beginBrowser, exchange } from '../oauth.js'
+import { refreshTokens, invalidGrant, discover, rediscover, beginBrowser, exchange, originOf, tokenEndpointOrigin, lockError } from '../oauth.js'
 
 const GOOGLE_ISSUER = 'https://accounts.google.com'
+const GOOGLE_AUTHORIZE_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth'
+const GOOGLE_AUTH_ORIGIN = new URL(GOOGLE_AUTHORIZE_ENDPOINT).origin
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 const GOOGLE_TOKEN_ORIGIN = new URL(GOOGLE_TOKEN_ENDPOINT).origin
 const GOOGLE_SCOPES = 'openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.modify'
 const MICROSOFT_ISSUER = 'https://login.microsoftonline.com/common/v2.0'
+const MICROSOFT_AUTHORIZE_ENDPOINT = 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize'
+const MICROSOFT_AUTH_ORIGIN = new URL(MICROSOFT_AUTHORIZE_ENDPOINT).origin
 const MICROSOFT_TOKEN_ENDPOINT = 'https://login.microsoftonline.com/common/oauth2/v2.0/token'
 const MICROSOFT_TOKEN_ORIGIN = new URL(MICROSOFT_TOKEN_ENDPOINT).origin
 const MICROSOFT_SCOPES = 'offline_access openid email profile User.Read Mail.ReadWrite Mail.Send'
@@ -218,20 +222,20 @@ export function install(rt, host) {
   })
   const microsoftClient = () => ({
     id: process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID,
-    secret: process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET,
   })
-  const oauthReady = client => Boolean(client.id && client.secret)
-  const googleReady = () => oauthReady(googleClient())
-  const microsoftReady = () => oauthReady(microsoftClient())
+  const googleReady = () => Boolean(googleClient().id && googleClient().secret)
+  const microsoftReady = () => Boolean(microsoftClient().id)
   const oauthProviders = {
     google: {
       label: 'Google',
       env: ['DS_BOT_GOOGLE_OAUTH_CLIENT_ID', 'DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET'],
       issuer: GOOGLE_ISSUER,
+      authOrigin: GOOGLE_AUTH_ORIGIN,
       tokenOrigin: GOOGLE_TOKEN_ORIGIN,
       scopes: GOOGLE_SCOPES,
       callbackHost: '127.0.0.1',
       client: googleClient,
+      ready: googleReady,
       originFallback: true,
       issuerPin: true,
       idPrefix: 'g',
@@ -245,18 +249,21 @@ export function install(rt, host) {
       identify: googleEmail,
       fallbackMetadata: {
         issuer: GOOGLE_ISSUER,
+        authorization_endpoint: GOOGLE_AUTHORIZE_ENDPOINT,
         token_endpoint: GOOGLE_TOKEN_ENDPOINT,
         token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
       },
     },
     microsoft: {
       label: 'Microsoft',
-      env: ['DS_BOT_MICROSOFT_OAUTH_CLIENT_ID', 'DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET'],
+      env: ['DS_BOT_MICROSOFT_OAUTH_CLIENT_ID'],
       issuer: MICROSOFT_ISSUER,
+      authOrigin: MICROSOFT_AUTH_ORIGIN,
       tokenOrigin: MICROSOFT_TOKEN_ORIGIN,
       scopes: MICROSOFT_SCOPES,
       callbackHost: 'localhost',
       client: microsoftClient,
+      ready: microsoftReady,
       originFallback: false,
       issuerPin: false,
       idPrefix: 'm',
@@ -275,8 +282,11 @@ export function install(rt, host) {
       }),
       fallbackMetadata: {
         issuer: MICROSOFT_ISSUER,
+        authorization_endpoint: MICROSOFT_AUTHORIZE_ENDPOINT,
         token_endpoint: MICROSOFT_TOKEN_ENDPOINT,
-        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        token_endpoint_auth_methods_supported: ['none'],
         code_challenge_methods_supported: ['S256'],
       },
     },
@@ -285,6 +295,22 @@ export function install(rt, host) {
     const provider = oauthProviders[providerId]
     if (provider === undefined) throw new Error(`Unknown mail sign-in provider: ${providerId}`)
     return provider
+  }
+  // Public clients (Microsoft native/desktop registration) must never send a
+  // client secret; Google stays a confidential client with its own secret.
+  const oauthClientInfo = (provider) => {
+    const client = provider.client()
+    return provider.auth === 'google'
+      ? { client_id: client.id, client_secret: client.secret }
+      : { client_id: client.id }
+  }
+  const endpointsTrusted = (provider, metadata) => {
+    if (metadata === null || typeof metadata !== 'object') return false
+    if (originOf(metadata.authorization_endpoint) !== provider.authOrigin) return false
+    return tokenEndpointOrigin(provider.issuer, metadata) === provider.tokenOrigin && typeof metadata.token_endpoint === 'string'
+  }
+  const assertTrustedEndpoints = (provider, metadata) => {
+    if (!endpointsTrusted(provider, metadata)) throw lockError()
   }
 
   async function openImap(account, password, expectedGen, signal) {
@@ -430,6 +456,7 @@ export function install(rt, host) {
         const resolved = provider.normalizeMetadata !== undefined
           ? { ...found, metadata: provider.normalizeMetadata(found.metadata) }
           : found
+        assertTrustedEndpoints(provider, resolved.metadata)
         oauthDiscoveries.set(providerId, resolved)
         return resolved
       }
@@ -437,6 +464,7 @@ export function install(rt, host) {
       if (error?.code !== 'oauth-discovery') throw error
     }
     // Without metadata the OAuth SDK falls back to the issuer's bare /token path, which returns 400.
+    assertTrustedEndpoints(provider, provider.fallbackMetadata)
     return {
       authorizationServerUrl: provider.issuer,
       metadata: provider.fallbackMetadata,
@@ -521,12 +549,12 @@ export function install(rt, host) {
         return true
       }
       try {
-        const client = provider.client()
+        const clientInfo = oauthClientInfo(provider)
         const discovery = await resolveOAuthDiscovery(providerId)
         if (gone() || epochChanged()) return false
         const tokens = await refreshTokens(
           discovery,
-          { client_id: client.id, client_secret: client.secret },
+          clientInfo,
           refresh,
           { scope: provider.scopes, expectedTokenEndpointOrigin: provider.tokenOrigin, fetch: rt.config.mail?.fetch },
         )
@@ -1123,7 +1151,7 @@ export function install(rt, host) {
       if (body.google === true || body.microsoft === true) {
         const providerId = body.microsoft === true ? 'microsoft' : 'google'
         const provider = oauthProvider(providerId)
-        if (!oauthReady(provider.client())) throw new Error(`${provider.label} sign-in is not configured on this host: set ${provider.env[0]} and ${provider.env[1]} and restart DS Bot.`)
+        if (!provider.ready()) throw new Error(`${provider.label} sign-in is not configured on this host: set ${provider.env.join(' and ')} and restart DS Bot.`)
         if (address !== '' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) throw new Error('Enter an email address')
         return beginOAuth(address, providerId)
       }
@@ -1706,16 +1734,20 @@ export function install(rt, host) {
     if (disposed) throw new Error('Mail connector is closed')
     if (rt.readOnly?.() !== undefined) throw new Error(rt.readOnly())
     const provider = oauthProvider(providerId)
-    const client = provider.client()
     const discovery = await discover(provider.issuer, { originFallback: provider.originFallback, fetch: rt.config.mail?.fetch ?? fetch })
     if (disposed) throw new Error('Mail connector is closed')
+    const hasMetadata = discovery.metadata !== undefined
+    const metadata = hasMetadata
+      ? (provider.normalizeMetadata !== undefined ? provider.normalizeMetadata(discovery.metadata) : discovery.metadata)
+      : provider.fallbackMetadata
+    assertTrustedEndpoints(provider, metadata)
     const attemptDiscovery = {
       authorizationServerUrl: discovery.authorizationServerUrl,
-      metadata: provider.normalizeMetadata !== undefined && discovery.metadata !== undefined ? provider.normalizeMetadata(discovery.metadata) : discovery.metadata,
+      metadata,
       resource: providerId === 'google' ? discovery.resource : undefined,
       scope: provider.scopes,
     }
-    if (discovery.metadata?.token_endpoint) oauthDiscoveries.set(providerId, attemptDiscovery)
+    if (hasMetadata) oauthDiscoveries.set(providerId, attemptDiscovery)
     const key = pendingKeyOf(providerId, address)
     dropOAuthPending(key)
     const pending = { provider: providerId, discovery: attemptDiscovery, address: address || undefined, key }
@@ -1732,6 +1764,18 @@ export function install(rt, host) {
         try { url = new URL(req.url ?? '/', `http://${provider.callbackHost}`) } catch { res.writeHead(400); res.end(); return }
         if (url.pathname !== '/callback') { res.writeHead(404); res.end(); return }
         const lang = preferredCallbackLang(req.headers['accept-language'])
+        if (typeof pending.state !== 'string' || url.searchParams.get('state') !== pending.state) {
+          sendOAuthCallbackPage(res, {
+            status: 200,
+            ok: false,
+            title: lang === 'zh' ? `${label} 登录未完成` : `${label} sign-in failed`,
+            body: lang === 'zh' ? '此链接不属于当前登录尝试，请返回 DS Bot 重试。' : 'This link is not for the current sign-in attempt. Go back to DS Bot and try again.',
+            lang,
+            closeConnection: true,
+          })
+          rt.warn('ds-bot: mail %s sign-in callback rejected: state does not match', label)
+          return
+        }
         if (!url.searchParams.get('code')) {
           sendOAuthCallbackPage(res, {
             status: 200,
@@ -1768,7 +1812,7 @@ export function install(rt, host) {
       pending.listener = listener
       pending.redirectUri = `http://${provider.callbackHost}:${listener.address().port}/callback`
       const state = randomUUID()
-      const { url, codeVerifier } = await beginBrowser(attemptDiscovery, { client_id: client.id, client_secret: client.secret }, pending.redirectUri, { state, scope: provider.scopes })
+      const { url, codeVerifier } = await beginBrowser(attemptDiscovery, oauthClientInfo(provider), pending.redirectUri, { state, scope: provider.scopes })
       if (disposed || oauthPendings.get(key) !== pending) {
         closeOAuthListener(listener, { immediate: true })
         if (disposed) throw new Error('Mail connector is closed')
@@ -1799,16 +1843,17 @@ export function install(rt, host) {
     const code = url ? url.searchParams.get('code') : input
     if (!code) throw new Error('The address has no code')
     const given = url?.searchParams.get('state')
-    if (given !== null && pending.state !== undefined && given !== pending.state) throw new Error('The sign-in answer is not for this attempt')
+    if (url !== undefined && given !== pending.state) throw new Error('The sign-in answer is not for this attempt')
+    assertTrustedEndpoints(provider, pending.discovery.metadata)
     oauthPendings.delete(pending.key)
     if (pending.timer !== undefined) clearTimeout(pending.timer)
     closeOAuthListener(pending.listener, { response })
-    const client = provider.client()
-    const tokens = await exchange(pending.discovery, { client_id: client.id, client_secret: client.secret }, { code, codeVerifier: pending.codeVerifier, redirectUri: pending.redirectUri, iss: url?.searchParams.get('iss') ?? undefined }, { fetch: rt.config.mail?.fetch })
+    const tokens = await exchange(pending.discovery, oauthClientInfo(provider), { code, codeVerifier: pending.codeVerifier, redirectUri: pending.redirectUri, iss: url?.searchParams.get('iss') ?? undefined }, { fetch: rt.config.mail?.fetch })
     if (disposed) throw new Error('Mail connector is closed')
-    // Prefer the address the provider actually authorized; fall back to the form address only if the lookup is unavailable.
+    // Prefer the address the provider actually authorized. Google may use the form
+    // address when userinfo is unavailable; Microsoft must never guess the account.
     const email = await provider.identify(tokens.access_token).catch((error) => {
-      if (pending.address) return pending.address
+      if (provider.auth !== 'microsoft' && pending.address) return pending.address
       throw error
     })
     if (disposed) throw new Error('Mail connector is closed')

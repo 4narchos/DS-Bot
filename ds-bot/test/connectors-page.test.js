@@ -920,7 +920,7 @@ test('Other stays an IMAP escape hatch with password and Add controls', () => {
 
 test('Sign in with Microsoft shows the host configuration error when the host lacks credentials', async () => {
   const adds = []
-  const setupError = 'Microsoft sign-in is not configured on this host: set DS_BOT_MICROSOFT_OAUTH_CLIENT_ID and DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET and restart DS Bot.'
+  const setupError = 'Microsoft sign-in is not configured on this host: set DS_BOT_MICROSOFT_OAUTH_CLIENT_ID and restart DS Bot.'
   const actions = {
     mailAccountAdd: (body) => { adds.push(body); return Promise.reject(new Error(setupError)) },
   }

@@ -56,11 +56,10 @@ const harness = (t, fetch) => {
   return { mail, secrets, logs, saves, rt }
 }
 
-const hasClientCredentials = (call) => {
+const isPublicClientCall = (call) => {
   const params = new URLSearchParams(call.body)
   const headers = new Headers(call.headers ?? {})
-  const basic = `Basic ${Buffer.from('ms-client:ms-client-secret').toString('base64')}`
-  return (params.get('client_id') === 'ms-client' && params.get('client_secret') === 'ms-client-secret') || headers.get('authorization') === basic
+  return params.get('client_id') === 'ms-client' && params.get('client_secret') === null && !headers.get('authorization')
 }
 
 const microsoftFetch = ({ me = { mail: 'real@outlook.com', userPrincipalName: 'real@outlook.com' }, tokenStatus = 200 } = {}) => {
@@ -83,26 +82,23 @@ const microsoftFetch = ({ me = { mail: 'real@outlook.com', userPrincipalName: 'r
   return { fetch, calls }
 }
 
-test('Microsoft sign-in reports readiness only when both env vars are set and refuses a sign-in otherwise with a setup error', async (t) => {
+test('Microsoft sign-in requires only the client ID and refuses a sign-in otherwise with a setup error', async (t) => {
   withMicrosoftEnv(t, { id: null, secret: null })
   const { mail } = harness(t, async () => notFound())
   assert.equal(mail.mailView().microsoft, false)
   await assert.rejects(mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true }), (error) => {
     assert.match(error.message, /Microsoft sign-in is not configured on this host/)
     assert.match(error.message, /DS_BOT_MICROSOFT_OAUTH_CLIENT_ID/)
-    assert.match(error.message, /DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET/)
+    assert.doesNotMatch(error.message, /DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET/)
     return true
   })
-  withMicrosoftEnv(t, { id: 'ms-client', secret: null })
-  assert.equal(mail.mailView().microsoft, false)
-  await assert.rejects(mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true }), /Microsoft sign-in is not configured on this host/)
   withMicrosoftEnv(t, { id: null, secret: 'ms-client-secret' })
   assert.equal(mail.mailView().microsoft, false)
-  withMicrosoftEnv(t)
+  withMicrosoftEnv(t, { id: 'ms-client', secret: null })
   assert.equal(mail.mailView().microsoft, true)
   const pending = await mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true })
   assert.equal(pending.pending[0].provider, 'microsoft')
-  assert.match(pending.pending[0].url, /^https:\/\/login\.microsoftonline\.com\/authorize\?/)
+  assert.match(pending.pending[0].url, /^https:\/\/login\.microsoftonline\.com\/.*\/authorize\?/)
   assert.match(pending.pending[0].url, /redirect_uri=http%3A%2F%2Flocalhost%3A/)
 })
 
@@ -161,25 +157,135 @@ test('completing the Microsoft callback stores the real address and its tokens o
   const params = new URLSearchParams(tokenCall.body)
   assert.equal(params.get('code'), 'MS-CODE')
   assert.equal(params.get('grant_type'), 'authorization_code')
-  assert.equal(hasClientCredentials(tokenCall), true)
+  assert.equal(isPublicClientCall(tokenCall), true)
   assert.equal(params.get('redirect_uri'), auth.searchParams.get('redirect_uri'))
   assert.ok(params.get('code_verifier'))
 })
 
-test('a Microsoft callback with another state is rejected and creates no account', async (t) => {
+test('a Microsoft callback with a missing or mismatched state is rejected without consuming the pending sign-in', async (t) => {
   withMicrosoftEnv(t)
   const fake = microsoftFetch()
   const { mail, secrets, logs } = harness(t, fake.fetch)
   const view = await mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true })
   const auth = new URL(view.pending[0].url)
   const callback = new URL(auth.searchParams.get('redirect_uri'))
-  callback.search = '?code=MS-CODE&state=not-this-attempt'
-  const response = await fetch(callback)
+
+  callback.search = '?code=MS-CODE'
+  let response = await fetch(callback)
   assert.equal(response.status, 200)
+  assert.match(await response.text(), /not for the current sign-in attempt/)
+  callback.search = '?code=MS-CODE&state=not-this-attempt'
+  response = await fetch(callback)
+  assert.equal(response.status, 200)
+  assert.match(await response.text(), /not for the current sign-in attempt/)
   await new Promise(resolve => setTimeout(resolve, 100))
   assert.equal(secrets.size, 0)
   assert.equal(mail.mailView().accounts.length, 0)
-  assert.ok(logs.some(line => /not for this attempt/.test(line)))
+  assert.equal(mail.mailView().pending.length, 1)
+  assert.ok(logs.some(line => /sign-in callback rejected: state does not match/.test(line)))
+
+  callback.search = `?code=MS-CODE&state=${auth.searchParams.get('state')}`
+  response = await fetch(callback)
+  assert.match(await response.text(), /Signed in/)
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline && !secrets.has(mailSecretName('real@outlook.com', 'TOKEN'))) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(mail.mailView().accounts.length, 1)
+  assert.equal(secrets.get(mailSecretName('real@outlook.com', 'TOKEN')), 'ms-access')
+})
+
+test('a pasted callback URL without an exact state is rejected and keeps the pending sign-in', async (t) => {
+  withMicrosoftEnv(t)
+  const fake = microsoftFetch()
+  const { mail, secrets } = harness(t, fake.fetch)
+  const view = await mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true })
+  const auth = new URL(view.pending[0].url)
+  const redirect = auth.searchParams.get('redirect_uri')
+  await assert.rejects(
+    mail.endpoint('mail-sign-in-code', { address: 'alias@hotmail.com', provider: 'microsoft', input: `${redirect}?code=MS-CODE` }),
+    /not for this attempt/,
+  )
+  await assert.rejects(
+    mail.endpoint('mail-sign-in-code', { address: 'alias@hotmail.com', provider: 'microsoft', input: `${redirect}?code=MS-CODE&state=other` }),
+    /not for this attempt/,
+  )
+  assert.equal(secrets.size, 0)
+  assert.equal(mail.mailView().pending.length, 1)
+  assert.equal(fake.calls.some(call => call.url === MICROSOFT_METADATA.token_endpoint), false)
+  await mail.endpoint('mail-sign-in-code', {
+    address: 'alias@hotmail.com', provider: 'microsoft',
+    input: `${redirect}?code=MS-CODE&state=${auth.searchParams.get('state')}`,
+  })
+  assert.equal(mail.mailView().accounts.length, 1)
+  assert.equal(secrets.get(mailSecretName('real@outlook.com', 'TOKEN')), 'ms-access')
+})
+
+test('Microsoft sign-in rejects cross-origin authorization or token metadata before starting the browser flow', async (t) => {
+  withMicrosoftEnv(t)
+  for (const malicious of [
+    { ...MICROSOFT_METADATA, authorization_endpoint: 'https://attacker.example/authorize' },
+    { ...MICROSOFT_METADATA, token_endpoint: 'https://attacker.example/token' },
+  ]) {
+    const calls = []
+    const { mail } = harness(t, async (url) => {
+      calls.push(String(url))
+      return String(url).includes('oauth-protected-resource') ? notFound() : json(malicious)
+    })
+    await assert.rejects(
+      mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true }),
+      /service changed its sign-in server identity/,
+    )
+    assert.equal(mail.mailView().pending, undefined)
+    assert.equal(calls.some(url => url.includes('attacker.example')), false)
+  }
+})
+
+test('Microsoft sign-in falls back to the fixed endpoints when metadata discovery fails', async (t) => {
+  withMicrosoftEnv(t)
+  const fake = microsoftFetch()
+  const fetchWith404 = async (url, init = {}) => {
+    if (String(url).includes('well-known')) return notFound()
+    return fake.fetch(url, init)
+  }
+  const { mail, secrets } = harness(t, fetchWith404)
+  const view = await mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true })
+  const auth = new URL(view.pending[0].url)
+  assert.equal(auth.host, 'login.microsoftonline.com')
+  assert.match(auth.pathname, /\/authorize$/)
+  const callback = new URL(auth.searchParams.get('redirect_uri'))
+  callback.search = `?code=MS-CODE&state=${auth.searchParams.get('state')}`
+  const response = await fetch(callback)
+  assert.match(await response.text(), /Signed in/)
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline && !secrets.has(mailSecretName('real@outlook.com', 'TOKEN'))) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  const tokenCall = fake.calls.find(call => call.url === MICROSOFT_METADATA.token_endpoint)
+  assert.ok(tokenCall, 'exchange uses the fixed fallback token endpoint')
+  assert.equal(isPublicClientCall(tokenCall), true)
+})
+
+test('a Microsoft callback does not fall back to the typed address when /me fails', async (t) => {
+  withMicrosoftEnv(t)
+  const fake = microsoftFetch()
+  const fetchWithMeFailure = async (url, init = {}) => {
+    if (String(url).startsWith('https://graph.microsoft.com/v1.0/me')) return json({ error: { code: 'ErrorAccessDenied' } }, 403)
+    return fake.fetch(url, init)
+  }
+  const { mail, secrets } = harness(t, fetchWithMeFailure)
+  const view = await mail.endpoint('mail-account-add', { address: 'alias@hotmail.com', microsoft: true })
+  const auth = new URL(view.pending[0].url)
+  const redirect = auth.searchParams.get('redirect_uri')
+  await assert.rejects(
+    mail.endpoint('mail-sign-in-code', {
+      address: 'alias@hotmail.com', provider: 'microsoft',
+      input: `${redirect}?code=MS-CODE&state=${auth.searchParams.get('state')}`,
+    }),
+    /Microsoft Graph answered 403/,
+  )
+  assert.equal(secrets.size, 0)
+  assert.equal(mail.mailView().accounts.length, 0)
 })
 
 const seedAccount = (secrets, { id = 'm1', address = 'real@outlook.com' } = {}) => {
@@ -229,7 +335,7 @@ test('Microsoft refresh rotates tokens, deduplicates, and marks the account on i
   const params = new URLSearchParams(tokenCalls[0].body)
   assert.equal(params.get('grant_type'), 'refresh_token')
   assert.equal(params.get('refresh_token'), 'ms-refresh-old')
-  assert.equal(hasClientCredentials(tokenCalls[0]), true)
+  assert.equal(isPublicClientCall(tokenCalls[0]), true)
   assert.equal(secrets.get(mailSecretName('real@outlook.com', 'TOKEN')), 'ms-access-new')
   assert.equal(secrets.get(mailSecretName('real@outlook.com', 'REFRESH')), 'ms-refresh-rotated')
   assert.equal(liveAccount.error, undefined)
@@ -274,6 +380,36 @@ test('Microsoft refresh refuses a token endpoint on another origin without sendi
   assert.equal(liveAccount.error, 'Sign in again')
 })
 
+test('Microsoft refresh refuses metadata with an authorization endpoint on another origin', async (t) => {
+  withMicrosoftEnv(t)
+  const secrets = new Map()
+  const tokenCalls = []
+  const liveAccount = seedAccount(secrets)
+  const rt = {
+    state: { connectors: { mail: { accounts: { m1: liveAccount } } } },
+    readOnly: () => undefined,
+    loadSecrets: async () => {},
+    secretValue: key => secrets.get(key),
+    save: async () => {},
+    warn: () => {},
+    config: { mail: { fetch: async (url) => {
+      const href = String(url)
+      if (href.includes('.well-known/openid-configuration') || href.includes('.well-known/oauth-authorization-server')) {
+        return json({ ...MICROSOFT_METADATA, authorization_endpoint: 'https://attacker.example/authorize' })
+      }
+      if (href === MICROSOFT_METADATA.token_endpoint) tokenCalls.push(href)
+      return notFound()
+    } } },
+  }
+  const mail = install(rt, { secrets: { writeSecret: async () => {} } })
+  t.after(() => mail.dispose())
+  assert.equal(await mail._internals.refreshMicrosoft({ id: 'm1', address: 'real@outlook.com' }), false)
+  assert.equal(tokenCalls.length, 0)
+  assert.equal(secrets.get(mailSecretName('real@outlook.com', 'TOKEN')), 'ms-access-old')
+  assert.equal(secrets.get(mailSecretName('real@outlook.com', 'REFRESH')), 'ms-refresh-old')
+  assert.equal(liveAccount.error, 'Sign in again')
+})
+
 test('Microsoft refresh falls back to the fixed token endpoint when metadata discovery fails', async (t) => {
   withMicrosoftEnv(t)
   const secrets = new Map()
@@ -304,6 +440,9 @@ test('Microsoft refresh falls back to the fixed token endpoint when metadata dis
   assert.equal(await mail._internals.refreshMicrosoft({ id: 'm2', address: 'fallback@outlook.com' }), true)
   assert.equal(calls.length, 1)
   assert.equal(calls[0].url, 'https://login.microsoftonline.com/common/oauth2/v2.0/token')
+  const fallbackParams = new URLSearchParams(calls[0].body)
+  assert.equal(fallbackParams.get('client_id'), 'ms-client')
+  assert.equal(fallbackParams.get('client_secret'), null)
   assert.equal(secrets.get(tokenKey), 'ms-access-fallback')
 })
 

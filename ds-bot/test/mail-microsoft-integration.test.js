@@ -95,7 +95,7 @@ const graphFetch = (calls, overrides = {}) => async (url, init = {}) => {
   if (href === MICROSOFT_METADATA.token_endpoint) {
     return json({ access_token: 'ms-access-new', refresh_token: 'ms-refresh-new', token_type: 'Bearer' })
   }
-  if (href.startsWith('https://graph.microsoft.com/v1.0/me/messages?')) {
+  if (href.startsWith('https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?')) {
     if (overrides.failGraph) return json({ error: { code: 'ErrorAccessDenied' } }, 403)
     return json({ value: [ROW] })
   }
@@ -116,7 +116,7 @@ test('mail_search and mail_read work over Microsoft Graph with the stored token'
   assert.match(read, /From: Sender <sender@example\.test>/)
   assert.match(read, /Subject: Hello from Outlook/)
   assert.match(read, /Hi there/)
-  const searchCall = calls.find(c => c.url.startsWith('https://graph.microsoft.com/v1.0/me/messages?'))
+  const searchCall = calls.find(c => c.url.startsWith('https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?'))
   assert.equal(searchCall.authorization, 'Bearer ms-access')
   assert.match(searchCall.url, /\$search=subject%3A%22Outlook%22|%24search=/)
   assert.equal(calls.some(c => c.url.includes('oauth2.googleapis.com')), false)
@@ -126,14 +126,14 @@ test('a Graph 401 refreshes the Microsoft token once and retries the call', asyn
   let graphCalls = 0
   const { rt, calls } = await setup(t, calls => async (url, init = {}) => {
     const href = String(url)
-    if (href.startsWith('https://graph.microsoft.com/v1.0/me/messages?')) {
+    if (href.startsWith('https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?')) {
       graphCalls += 1
       const headers = new Headers(init.headers ?? {})
       calls.push({ url: href, authorization: headers.get('authorization') })
       if (graphCalls === 1) return json({ error: { code: 'InvalidAuthenticationToken' } }, 401)
       return json({ value: [ROW] })
     }
-    calls.push({ url: href })
+    calls.push({ url: href, body: init.body })
     return graphFetch([])(url, init)
   })
   const listed = await tool(rt, 'mail_search').execute({}, exec('s2'))
@@ -142,6 +142,9 @@ test('a Graph 401 refreshes the Microsoft token once and retries the call', asyn
   assert.deepEqual(graphAuth, ['Bearer ms-access', 'Bearer ms-access-new'])
   const tokenCall = calls.find(c => c.url === MICROSOFT_METADATA.token_endpoint)
   assert.ok(tokenCall, 'token refresh must hit the Microsoft token endpoint')
+  const tokenBody = String(tokenCall.body ?? '')
+  assert.match(tokenBody, /client_id=ms-client/)
+  assert.doesNotMatch(tokenBody, /client_secret/)
   assert.equal(rt.secretValue(mailSecretName(ADDRESS, 'TOKEN')), 'ms-access-new')
   assert.equal(rt.secretValue(mailSecretName(ADDRESS, 'REFRESH')), 'ms-refresh-new')
 })
