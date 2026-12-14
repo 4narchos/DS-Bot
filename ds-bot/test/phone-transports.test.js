@@ -176,8 +176,10 @@ test('probeTailscale injects TERM=dumb for the CLI when the environment has no t
   const validStatus = JSON.stringify({ BackendState: 'Running', Self: { TailscaleIPs: ['100.64.0.1'] } })
   for (const [label, baseEnv, expectedTerm] of [
     ['missing TERM', { PATH: '/usr/bin', DS_TEST_MARK: 'kept' }, 'dumb'],
+    ['undefined TERM', { PATH: '/usr/bin', TERM: undefined }, 'dumb'],
     ['empty TERM', { PATH: '/usr/bin', TERM: '' }, 'dumb'],
     ['whitespace TERM', { PATH: '/usr/bin', TERM: '   ' }, 'dumb'],
+    ['non-string TERM', { PATH: '/usr/bin', TERM: 123 }, 'dumb'],
     ['real TERM', { PATH: '/usr/bin', TERM: 'xterm-256color' }, 'xterm-256color'],
   ]) {
     const seen = []
@@ -203,6 +205,48 @@ test('probeTailscale injects TERM=dumb for the CLI when the environment has no t
     networkInterfacesFn: () => ({}),
   })
   assert.deepEqual(env, { PATH: '/usr/bin' }, 'never mutates the caller environment')
+
+  // Passing env: null falls back to process.env rather than dropping PATH.
+  let nullEnvSeen = null
+  await probeTailscale({
+    env: null,
+    execFileFn: async (_bin, _args, options) => {
+      nullEnvSeen = options.env
+      return { stdout: validStatus }
+    },
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(nullEnvSeen.PATH, process.env.PATH, 'env: null preserves process.env')
+  assert.ok(typeof nullEnvSeen.TERM === 'string' && nullEnvSeen.TERM.trim() !== '', 'env: null still guarantees TERM')
+
+  // On win32, case-insensitive Term/term keys are deduplicated so neither duplicates nor
+  // blank mixed-case keys shadow the injected TERM=dumb.
+  let winKept = null
+  await probeTailscale({
+    platform: 'win32',
+    env: { Path: 'C:\\Windows', Term: 'xterm-256color' },
+    execFileFn: async (_bin, _args, options) => {
+      winKept = options.env
+      return { stdout: validStatus }
+    },
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(winKept.TERM, 'xterm-256color')
+  assert.equal('Term' in winKept, false, 'win32 removes mixed-case duplicate Term key')
+
+  let winBlank = null
+  await probeTailscale({
+    platform: 'win32',
+    env: { Path: 'C:\\Windows', Term: '', term: '   ' },
+    execFileFn: async (_bin, _args, options) => {
+      winBlank = options.env
+      return { stdout: validStatus }
+    },
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(winBlank.TERM, 'dumb')
+  assert.equal('Term' in winBlank, false)
+  assert.equal('term' in winBlank, false)
 })
 
 test('probeTailscale reports readable CLI text instead of raw JSON parse errors', async () => {
@@ -275,6 +319,53 @@ test('probeTailscale reports readable CLI text instead of raw JSON parse errors'
     assert.equal(probe.running, false, JSON.stringify(badStdout))
     assert.equal(probe.error, 'tailscaled stopped', JSON.stringify(badStdout))
   }
+
+  // Whitespace-only or empty-Buffer stderr must fall through to stdout rather than masking
+  // it or returning an empty error string.
+  const blankStderrExit0 = await probeTailscale({
+    execFileFn: async () => ({ stdout: `${guiError}\n`, stderr: '   \n' }),
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(blankStderrExit0.error, guiError)
+
+  const blankStderrNonZero = await probeTailscale({
+    execFileFn: async () => {
+      throw Object.assign(new Error('Command failed'), { code: 1, stdout: `${guiError}\n`, stderr: '  \n' })
+    },
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(blankStderrNonZero.error, guiError)
+
+  const bufferStderrNonZero = await probeTailscale({
+    execFileFn: async () => {
+      throw Object.assign(new Error('Command failed'), { code: 1, stdout: `${guiError}\n`, stderr: Buffer.alloc(0) })
+    },
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(bufferStderrNonZero.error, guiError)
+
+  // All-blank error fields fall back to the default message rather than empty string "".
+  const allBlankError = await probeTailscale({
+    execFileFn: async () => {
+      throw { code: 1, stdout: ' \n', stderr: '\n', message: '   ', toString: () => '   ' }
+    },
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(allBlankError.error, 'Tailscale is not running')
+
+  // ANSI color escapes, control-only leading lines, and oversized lines are sanitized cleanly.
+  const ansiAndControl = await probeTailscale({
+    execFileFn: async () => ({ stdout: '\x00\n  \n\x1b[31mThe Tailscale GUI failed\x1b[0m\nnext line\n', stderr: '' }),
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(ansiAndControl.error, 'The Tailscale GUI failed')
+
+  const longLine = await probeTailscale({
+    execFileFn: async () => ({ stdout: `${'x'.repeat(300)}\n`, stderr: '' }),
+    networkInterfacesFn: () => ({}),
+  })
+  assert.equal(longLine.error.length, 241)
+  assert.ok(longLine.error.endsWith('…'))
 
   // The interface fallback still applies unchanged when the CLI answers with non-JSON text.
   const iface = await probeTailscale({
@@ -353,7 +444,8 @@ test('TailscaleServeBridge really spawns the CLI with TERM=dumb when the environ
     '',
   ].join('\n'))
   const cli = join(dir, 'tailscale')
-  writeFileSync(cli, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`)
+  const shQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`
+  writeFileSync(cli, `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(script)} "$@"\n`)
   chmodSync(cli, 0o755)
 
   // Phase 1: no TERM anywhere — every real child process must still see TERM=dumb.
@@ -401,6 +493,36 @@ test('TailscaleServeBridge fails closed with readable CLI text when serve status
     assert.equal(serveCallsOnly(broken.state).length, 0, 'no write attempted against unverifiable routes')
     await bridge.stop()
   }
+
+  // Non-zero `serve status --json` error with text only on stdout (and blank stderr) surfaces
+  // the CLI stdout line instead of `Command failed: ...`.
+  const nonZeroStdoutBridge = new TailscaleServeBridge({
+    cliPath: 'tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn: async () => {
+      throw Object.assign(new Error('Command failed: tailscale serve status --json'), {
+        code: 1,
+        stdout: `${guiError}\n`,
+        stderr: '  \n',
+      })
+    },
+  })
+  const nonZeroErr = await nonZeroStdoutBridge.start().then(() => null, err => err)
+  assert.ok(nonZeroErr instanceof Error)
+  assert.ok(nonZeroErr.message.includes(guiError), `expected stdout error line, got: ${nonZeroErr.message}`)
+  assert.ok(!nonZeroErr.message.includes('Command failed'))
+
+  // Exit 0 with empty stdout and readable stderr still fails closed and reports stderr.
+  const emptyStdoutWithStderrBridge = new TailscaleServeBridge({
+    cliPath: 'tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn: async () => ({ stdout: '', stderr: 'tailscaled is not running\n' }),
+  })
+  const emptyStdoutErr = await emptyStdoutWithStderrBridge.start().then(() => null, err => err)
+  assert.ok(emptyStdoutErr instanceof Error)
+  assert.ok(emptyStdoutErr.message.includes('tailscaled is not running'), `got: ${emptyStdoutErr.message}`)
 
   // Teardown stays fail closed too: a non-JSON status on stop() means nothing is removed.
   const running = makeFakeTailscale()
