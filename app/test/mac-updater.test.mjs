@@ -550,6 +550,88 @@ describe('createMacUpdater (unit)', () => {
     assert.equal(manualUpdates.state().channel, 'stable')
     assert.equal(manualUpdates.state().phase, 'current')
   })
+
+  test('falls back to /releases/latest on both stable and alpha when 100 page-1 entries miss assets, and skips /releases/latest when already up to date on page 1', async () => {
+    const stableUrls = []
+    const prereleases = Array.from({ length: 100 }, (_, i) => ({
+      ...makeRelease(`0.4.9-alpha.${i + 1}`, { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' }),
+      prerelease: true,
+    }))
+    const stableRelease = makeRelease('0.4.8', { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' })
+    const stableUpdater = createMacUpdater({
+      current: '0.4.7',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: '/tmp/unused',
+      logFile: '/tmp/unused.log',
+      channel: 'stable',
+      fetch: async (url) => {
+        stableUrls.push(String(url))
+        const body = String(url).endsWith('/releases/latest') ? stableRelease : prereleases
+        return { ok: true, status: 200, url: String(url), json: async () => body }
+      },
+      log: quietLog(),
+    })
+    stableUpdater.autoDownload = false
+    const stableResult = await stableUpdater.checkForUpdates()
+    assert.equal(stableResult.isUpdateAvailable, true)
+    assert.equal(stableResult.updateInfo.version, '0.4.8')
+    assert.deepEqual(stableUrls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
+
+    const alphaUrls = []
+    const missingMacAssets = Array.from({ length: 100 }, (_, i) => ({
+      tag_name: `v0.4.9-alpha.${i + 1}`,
+      draft: false,
+      prerelease: true,
+      assets: [],
+    }))
+    const alphaUpdater = createMacUpdater({
+      current: '0.4.7',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: '/tmp/unused',
+      logFile: '/tmp/unused.log',
+      channel: 'alpha',
+      fetch: async (url) => {
+        alphaUrls.push(String(url))
+        const body = String(url).endsWith('/releases/latest') ? stableRelease : missingMacAssets
+        return { ok: true, status: 200, url: String(url), json: async () => body }
+      },
+      log: quietLog(),
+    })
+    alphaUpdater.autoDownload = false
+    const alphaResult = await alphaUpdater.checkForUpdates()
+    assert.equal(alphaResult.isUpdateAvailable, true)
+    assert.equal(alphaResult.updateInfo.version, '0.4.8')
+    assert.deepEqual(alphaUrls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
+
+    // Already on the current stable present on page 1 -> must NOT spend a second API call on /releases/latest.
+    const upToDateUrls = []
+    const pageWithCurrentStable = [stableRelease, ...missingMacAssets.slice(0, 99)]
+    const upToDateUpdater = createMacUpdater({
+      current: '0.4.8',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: '/tmp/unused',
+      logFile: '/tmp/unused.log',
+      channel: 'stable',
+      fetch: async (url) => {
+        upToDateUrls.push(String(url))
+        return { ok: true, status: 200, url: String(url), json: async () => pageWithCurrentStable }
+      },
+      log: quietLog(),
+    })
+    upToDateUpdater.autoDownload = false
+    const upToDateResult = await upToDateUpdater.checkForUpdates()
+    assert.equal(upToDateResult.isUpdateAvailable, false)
+    assert.deepEqual(upToDateUrls, ['https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100'])
+  })
 })
 
 describe('createMacUpdater (real macOS bundle contract)', { skip: process.platform !== 'darwin' }, () => {
@@ -792,36 +874,5 @@ describe('createMacUpdater (real macOS bundle contract)', { skip: process.platfo
     chmodSync(installDir, 0o755)
     assert.deepEqual(readdirSync(installDir), ['DS Bot.app'])
     assert.equal(execFileSync(join(targetApp, 'Contents', 'MacOS', 'DS Bot'), [], { encoding: 'utf8' }).trim(), '0.4.0')
-  })
-
-  test('createMacUpdater falls back to /releases/latest on stable channel when 100 prereleases fill page 1', async () => {
-    const urls = []
-    const prereleases = Array.from({ length: 100 }, (_, i) => ({
-      ...makeRelease(`0.4.9-alpha.${i + 1}`, { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' }),
-      prerelease: true,
-    }))
-    const stableRelease = makeRelease('0.4.8', { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' })
-    const updater = createMacUpdater({
-      current: '0.4.7',
-      arch: 'arm64',
-      appPath: '/Applications/DS Bot.app',
-      stagingRoot: '/tmp/unused',
-      logFile: '/tmp/unused.log',
-      channel: 'stable',
-      fetch: async (url) => {
-        urls.push(String(url))
-        const body = String(url).endsWith('/releases/latest') ? stableRelease : prereleases
-        return { ok: true, status: 200, url: String(url), json: async () => body }
-      },
-      log: quietLog(),
-    })
-    updater.autoDownload = false
-    const result = await updater.checkForUpdates()
-    assert.equal(result.isUpdateAvailable, true)
-    assert.equal(result.updateInfo.version, '0.4.8')
-    assert.deepEqual(urls, [
-      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
-      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
-    ])
   })
 })

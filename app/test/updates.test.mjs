@@ -1049,20 +1049,35 @@ describe('update channels and anti-rollback', () => {
     assert.equal(manual.state().phase, 'current')
   })
 
-  test('watchReleases falls back to /releases/latest on stable channel when 100 prereleases fill page 1', async (t) => {
-    const urls = []
+  test('watchReleases falls back to /releases/latest on both stable and alpha channels when 100 page-1 entries have no eligible asset', async (t) => {
+    const stableUrls = []
     const prereleases = Array.from({ length: 100 }, (_, i) => release(`0.4.9-alpha.${i + 1}`, { prerelease: true }))
     const stableRelease = release('0.4.8', { page: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.8' })
-    const fetch = async (url) => {
-      urls.push(String(url))
+    const stableFetch = async (url) => {
+      stableUrls.push(String(url))
       if (String(url).endsWith('/releases/latest')) return releaseResponse(stableRelease)
       return releaseResponse(prereleases)
     }
-    const updates = watchReleases({ current: '0.4.7', arch: 'arm64', channel: 'stable', fetch, ask: async () => false, log: quietLog() })
+    const updates = watchReleases({ current: '0.4.7', arch: 'arm64', channel: 'stable', fetch: stableFetch, ask: async () => false, log: quietLog() })
     t.after(updates.stop)
     const found = await updates.latest()
     assert.equal(found?.version, '0.4.8')
-    assert.deepEqual(urls, [
+    assert.deepEqual(stableUrls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
+
+    const alphaUrls = []
+    const missingAssets = Array.from({ length: 100 }, (_, i) => release(`0.4.9-alpha.${i + 1}`, { prerelease: true, assets: [] }))
+    const alphaFetch = async (url) => {
+      alphaUrls.push(String(url))
+      if (String(url).endsWith('/releases/latest')) return releaseResponse(stableRelease)
+      return releaseResponse(missingAssets)
+    }
+    const alphaUpdates = watchReleases({ current: '0.4.7', arch: 'arm64', channel: 'alpha', fetch: alphaFetch, ask: async () => false, log: quietLog() })
+    t.after(alphaUpdates.stop)
+    assert.equal((await alphaUpdates.latest())?.version, '0.4.8')
+    assert.deepEqual(alphaUrls, [
       'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
       'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
     ])

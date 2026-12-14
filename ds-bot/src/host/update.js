@@ -445,16 +445,27 @@ export function install(rt) {
       const releases = await fetchJson(`https://api.github.com/repos/${source.owner}/${source.repo}/releases?per_page=100`, { 'user-agent': `${PKG.name}/${PKG.version}` })
       if (!Array.isArray(releases)) return null
       let best = null
-      for (const release of releases) {
-        if (!release || release.draft === true) continue
+      let sawCurrentOrNewerStable = false
+      const acceptRelease = (release) => {
+        if (!release || release.draft === true) return
         const version = cleanVersion(release.tag_name)
-        if (!version || !isEligiblePluginUpdate(version, status.current, 'alpha')) continue
+        if (!version) return
+        if (release.prerelease !== true && !version.includes('-') && !newer(status.current, version)) {
+          sawCurrentOrNewerStable = true
+        }
+        if (!isEligiblePluginUpdate(version, status.current, 'alpha')) return
         if (best === null || newer(version, best.version)) {
           const current = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/releases\//.exec(release.html_url ?? '')
           const [owner, repo] = current ? [current[1], current[2]] : [source.owner, source.repo]
           const fragment = [release.tag_name, ...source.rest].join('&')
           best = { version, spec: `github:${owner}/${repo}#${fragment}` }
         }
+      }
+      for (const release of releases) acceptRelease(release)
+      if (best === null && !sawCurrentOrNewerStable && releases.length >= 100) {
+        try {
+          acceptRelease(await fetchJson(`https://api.github.com/repos/${source.owner}/${source.repo}/releases/latest`, { 'user-agent': `${PKG.name}/${PKG.version}` }))
+        } catch { /* non-fatal fallback */ }
       }
       return best
     }

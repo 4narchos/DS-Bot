@@ -390,20 +390,26 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
     throw new Error(`Update check failed (HTTP ${response.status})`)
   }
 
-  const etag = response.headers.get('etag') ?? undefined
+  let etag = response.headers.get('etag') ?? undefined
   const releases = await response.json()
   if (!Array.isArray(releases)) throw new Error('Invalid releases response.')
 
   let chosen: { release: GitHubRelease; version: string; apk: GitHubAsset; sums?: GitHubAsset } | undefined
+  let sawCurrentOrNewerStable = false
   const consider = (item: GitHubRelease) => {
     if (item === null || typeof item !== 'object' || item.draft === true) return
-    if (item.prerelease === true && !allowPrerelease) return
     const version = typeof item.tag_name === 'string' ? item.tag_name.replace(/^v/u, '') : ''
-    if (!isEligibleVersion(version, currentVersion, channel)) return
+    const parsedVer = parseVersion(version)
+    if (parsedVer === null) return
     const apkName = androidApkName(version)
     const assets = Array.isArray(item.assets) ? item.assets : []
     const apk = assets.find(asset => asset?.name === apkName && isSafeUpdateUrl(asset?.browser_download_url, urlOpts))
     if (apk === undefined) return
+    if (item.prerelease !== true && parsedVer.pre === null && !isNewerVersion(currentVersion, version)) {
+      sawCurrentOrNewerStable = true
+    }
+    if (item.prerelease === true && !allowPrerelease) return
+    if (!isEligibleVersion(version, currentVersion, channel)) return
     const sums = assets.find(asset => asset?.name === SUMS_NAME && isSafeUpdateUrl(asset?.browser_download_url, urlOpts))
     if (chosen === undefined || isNewerVersion(version, chosen.version)) {
       chosen = { release: item, version, apk, sums }
@@ -411,17 +417,22 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
   }
   for (const item of releases as GitHubRelease[]) consider(item)
 
-  if (chosen === undefined && !allowPrerelease && !options.releasesApiUrl && releases.length >= 100) {
+  if (chosen === undefined && !sawCurrentOrNewerStable && !options.releasesApiUrl && releases.length >= 100) {
+    let latestResolved = false
     try {
       const latestResp = await fetchSafe(fetchFn, LATEST_RELEASE_API_URL, {
         headers: { accept: 'application/vnd.github+json', 'user-agent': userAgent },
       }, urlOpts)
       if (latestResp.ok) {
         consider(await latestResp.json() as GitHubRelease)
+        latestResolved = true
       }
     } catch {
       // Fall back to up-to-date if /releases/latest lookup fails transiently
     }
+    // Do not return page-1's ETag when the secondary /releases/latest lookup failed:
+    // otherwise the next check gets 304 Not Modified on page 1 and never retries /releases/latest.
+    if (!latestResolved) etag = undefined
   }
 
   if (chosen === undefined) {

@@ -1510,4 +1510,30 @@ test('plugin update channel supports alpha dist-tag and allows same-core stable 
   assert.equal(ghAlphaView.available, true)
   assert.equal(ghAlphaView.latest, '9.2.0-alpha.1')
   assert.deepEqual(ghAlphaFetched, ['https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100'])
+
+  // Alpha channel falls back to /releases/latest when 100 page-1 entries have no eligible release.
+  const { rt: ghAlphaFallbackRt, fetched: ghAlphaFallbackFetched } = start({
+    source: 'github:Fei-Craft/DS-Bot#v0.4.0&path:/ds-bot',
+    config: { updateChannel: 'alpha' },
+    answers: {
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100': Array.from({ length: 100 }, (_, i) => ({
+        tag_name: `v0.0.1-alpha.${i + 1}`,
+        draft: false,
+        prerelease: true,
+      })),
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest': {
+        tag_name: 'v9.3.0',
+        draft: false,
+        prerelease: false,
+        html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v9.3.0',
+      },
+    },
+  })
+  const ghAlphaFallbackView = await ghAlphaFallbackRt.updateCheck({ fresh: true })
+  assert.equal(ghAlphaFallbackView.available, true)
+  assert.equal(ghAlphaFallbackView.latest, '9.3.0')
+  assert.deepEqual(ghAlphaFallbackFetched, [
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+  ])
 })

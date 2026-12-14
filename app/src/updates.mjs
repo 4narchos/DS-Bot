@@ -2,6 +2,8 @@
 // read-only/translocated macOS installs and Linux debs ask before opening the release page.
 // main.mjs asks the questions, in the dialog.update.* copy of start/text.mjs.
 
+import { installChannelAwareProvider } from './updater-channel-provider.mjs'
+
 const CHECK_EVERY_MS = 4 * 60 * 60_000
 export const RELEASES_URL = 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100'
 export const LATEST_RELEASE_API_URL = 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest'
@@ -258,12 +260,18 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
         }
         const allowPrerelease = channelForCheck === 'alpha'
         let found
+        let sawCurrentOrNewerStable = false
         const consider = (release) => {
-          if (release === null || typeof release !== 'object' || release.draft === true
-            || (release.prerelease === true && !allowPrerelease)) return
+          if (release === null || typeof release !== 'object' || release.draft === true) return
           const version = typeof release.tag_name === 'string' ? release.tag_name.replace(/^v/u, '') : ''
-          if (!isEligibleUpdate(version, current, channelForCheck)) return
+          const parsedVer = parseVersion(version)
+          if (parsedVer === null) return
           if (!Array.isArray(release.assets) || !release.assets.some(entry => entry?.name === assetName(version))) return
+          if (release.prerelease !== true && parsedVer.pre === null && !isNewer(current, version)) {
+            sawCurrentOrNewerStable = true
+          }
+          if (release.prerelease === true && !allowPrerelease) return
+          if (!isEligibleUpdate(version, current, channelForCheck)) return
           if (!isHttpsPage(release.html_url)) {
             log.error('DS Bot: update check failed: release page URL is not HTTPS')
             return
@@ -274,14 +282,18 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
           }
         }
         for (const release of releases) consider(release)
-        if (found === undefined && !allowPrerelease && feed === RELEASES_URL && releases.length >= 100) {
-          const latestResponse = await fetch(LATEST_RELEASE_API_URL, {
-            headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },
-          })
-          if (seq !== checkSeq) return null
-          if (latestResponse.ok) {
-            consider(await latestResponse.json())
+        if (found === undefined && !sawCurrentOrNewerStable && feed === RELEASES_URL && releases.length >= 100) {
+          try {
+            const latestResponse = await fetch(LATEST_RELEASE_API_URL, {
+              headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },
+            })
             if (seq !== checkSeq) return null
+            if (latestResponse.ok) {
+              consider(await latestResponse.json())
+              if (seq !== checkSeq) return null
+            }
+          } catch {
+            // Non-fatal: keep page-1 result if the secondary /releases/latest lookup fails.
           }
         }
         if (found === undefined) {
@@ -423,6 +435,8 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   let downloadedVersion = null
   let disarmedDownload = false
   let checkSeq = 0
+  let activeCheckSeq = 0
+  const isWaitingSupersededCheck = () => activeCheckSeq !== checkSeq
   const syncQuitInstall = () => {
     updater.autoInstallOnAppQuit = auto && !disarmedDownload
   }
@@ -437,14 +451,28 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     // keep downgrades strictly disabled (SemVer `isNewer` still allows same-core stable promotion).
     updater.allowDowngrade = false
   }
+  let uninstallEligibility = () => {}
   if (typeof updater.isUpdateAvailable === 'function' && currentVersion !== '' && !updater.__dsbEligibilityWrapped) {
-    const origIsUpdateAvailable = updater.isUpdateAvailable.bind(updater)
+    const hadOwnEligibility = Object.prototype.hasOwnProperty.call(updater, 'isUpdateAvailable')
+    const rawIsUpdateAvailable = updater.isUpdateAvailable
+    const origIsUpdateAvailable = rawIsUpdateAvailable.bind(updater)
     updater.isUpdateAvailable = async (updateInfo) => {
+      if (isWaitingSupersededCheck()) return false
       if (!isEligibleUpdate(updateInfo?.version, currentVersion, activeChannel)) return false
       return origIsUpdateAvailable(updateInfo)
     }
     updater.__dsbEligibilityWrapped = true
+    uninstallEligibility = () => {
+      if (hadOwnEligibility) updater.isUpdateAvailable = rawIsUpdateAvailable
+      else delete updater.isUpdateAvailable
+      delete updater.__dsbEligibilityWrapped
+    }
   }
+  const uninstallChannelProvider = installChannelAwareProvider(updater, {
+    currentVersion,
+    getChannel: () => activeChannel,
+    log,
+  })
   updater.autoDownload = auto
   syncQuitInstall()
   applyChannel(activeChannel)
@@ -480,12 +508,14 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     set({ phase: 'checking' })
   })
   updater.on('update-not-available', () => {
+    if (isWaitingSupersededCheck()) return
     activeCancel = null
     activeDownload = null
     pendingNotes = ''
     set({ phase: 'current' })
   })
   updater.on('update-available', (info) => {
+    if (isWaitingSupersededCheck()) return
     const notes = summarizeReleaseNotes(info?.releaseNotes)
     pendingNotes = notes
     if (auto && updater.autoDownload) set({ phase: 'downloading', version: info?.version, ...(notes ? { notes } : {}) })
@@ -528,6 +558,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   })
   // A downloaded update stays ready: a later failed check does not hide it.
   updater.on('error', (error) => {
+    if (isWaitingSupersededCheck()) return
     activeCancel = null
     activeDownload = null
     manualDownload = false
@@ -546,6 +577,14 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     const startCheck = async () => {
       if (cancelling !== null) await cancelling
       if (seq !== checkSeq) return null
+      // electron-updater's AppUpdater.checkForUpdates() returns its in-flight
+      // checkForUpdatesPromise if one is still running. Wait for any previous-channel
+      // check to settle before starting a fresh check on the active channel.
+      while (updater.checkForUpdatesPromise != null) {
+        await Promise.resolve(updater.checkForUpdatesPromise).catch(() => {})
+        if (seq !== checkSeq) return null
+      }
+      activeCheckSeq = seq
       const result = await updater.checkForUpdates()
       if (seq !== checkSeq) return null
       const version = result?.updateInfo?.version
@@ -685,5 +724,10 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     run()
     startTimer()
   }
-  return { stop: stopTimer, latest: () => latest, install, download, state: holder.state, subscribe: holder.subscribe, check, setAutoUpdate, setChannel }
+  const stop = () => {
+    stopTimer()
+    uninstallEligibility()
+    uninstallChannelProvider()
+  }
+  return { stop, latest: () => latest, install, download, state: holder.state, subscribe: holder.subscribe, check, setAutoUpdate, setChannel }
 }

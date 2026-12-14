@@ -1,0 +1,663 @@
+// Channel-aware provider resolver for electron-updater (Windows NSIS & Linux AppImage).
+//
+// electron-updater's built-in GitHubProvider and GenericProvider have two gaps when
+// tracking the Alpha channel alongside Stable releases:
+// 1. GitHubProvider reads only the 10-entry releases.atom feed and stops at the first
+//    matching entry in publication order instead of picking the highest SemVer release.
+//    When a stable release and an alpha release publish out of order (or a newer alpha
+//    lacks a platform's yml asset), alpha users can miss a newer stable release or fail
+//    with 404. On the stable channel, releases.atom can also return an alpha entry's
+//    release notes when >10 prereleases push the latest stable out of the Atom window.
+// 2. GenericProvider only fetches `<channel>.yml` (e.g. `alpha.yml`), ignoring a newer
+//    `latest.yml` on the same generic feed when the user is on the Alpha channel.
+//
+// Wrapping the resolved provider's `getLatestVersion()` preserves electron-updater's
+// native Electron HTTP/proxy stack (`provider.httpRequest`), differential blockmap
+// downloads, SHA-512 verification, and NSIS/AppImage installation unmodified.
+
+import { load as parseYaml } from 'js-yaml'
+import {
+  defaultUpdateChannel,
+  isEligibleUpdate,
+  isNewer,
+  normalizeUpdateChannel,
+  parseVersion,
+} from './updates.mjs'
+
+const SAFE_TAG_RE = /^[A-Za-z0-9._+-]+$/u
+const SAFE_CHANNEL_RE = /^[a-z][0-9a-z-]*$/iu
+const ATOM_TAG_HREF_RE = /\/releases\/tag\/([^"'\s<>/?#]+)/u
+const GENERIC_RETRY_ATTEMPTS = 3
+const DEFAULT_GENERIC_RETRY_DELAY_MS = 1000
+
+const XML_ENTITIES = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+}
+
+function decodeXmlEntities(text) {
+  return String(text ?? '').replace(/&(?:#x([0-9a-f]+)|#(\d+)|(lt|gt|quot|apos|amp));/giu, (match, hex, dec, named) => {
+    if (named) return XML_ENTITIES[named.toLowerCase()] ?? match
+    const cp = hex ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10)
+    return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+      ? String.fromCodePoint(cp)
+      : match
+  })
+}
+
+/** Decode XML text content while preserving literal `<![CDATA[...]]>` segments intact. */
+function decodeXmlText(raw) {
+  const text = String(raw ?? '')
+  if (!text.includes('<![CDATA[')) return decodeXmlEntities(text)
+  let out = ''
+  let lastIndex = 0
+  const cdataRe = /<!\[CDATA\[([\s\S]*?)\]\]>/gu
+  let match
+  while ((match = cdataRe.exec(text)) !== null) {
+    if (match.index > lastIndex) out += decodeXmlEntities(text.slice(lastIndex, match.index))
+    out += match[1]
+    lastIndex = match.index + match[0].length
+  }
+  if (lastIndex < text.length) out += decodeXmlEntities(text.slice(lastIndex))
+  return out
+}
+
+function isSafeTag(tag) {
+  return typeof tag === 'string' && tag.length > 0 && !tag.includes('..') && SAFE_TAG_RE.test(tag)
+}
+
+function cleanTagVersion(tag) {
+  return typeof tag === 'string' ? tag.trim().replace(/^v/u, '') : ''
+}
+
+function isSameVersion(a, b) {
+  const left = parseVersion(a)
+  const right = parseVersion(b)
+  if (left === null || right === null) return false
+  return !isNewer(a, b) && !isNewer(b, a)
+}
+
+function compareVersionDesc(a, b) {
+  if (isNewer(a, b)) return -1
+  if (isNewer(b, a)) return 1
+  return 0
+}
+
+function isNotFoundError(error) {
+  return error?.statusCode === 404
+    || error?.status === 404
+    || error?.code === 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND'
+}
+
+function ensureBaseUrl(url) {
+  const base = url instanceof URL ? new URL(url.href) : new URL(String(url))
+  if (!base.pathname.endsWith('/')) base.pathname += '/'
+  return base
+}
+
+function buildUrlFromBase(pathname, baseUrl, addNoCacheQuery = false) {
+  const base = ensureBaseUrl(baseUrl)
+  const result = new URL(pathname, base)
+  if (base.search && base.search.length > 0) {
+    result.search = base.search
+  } else if (addNoCacheQuery) {
+    result.search = `noCache=${Date.now().toString(32)}`
+  }
+  return result
+}
+
+function defaultYmlName(provider) {
+  return `${provider.getDefaultChannelName()}.yml`
+}
+
+function customYmlName(provider, channelName) {
+  return `${provider.getCustomChannelName(channelName)}.yml`
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
+
+/**
+ * Return the ordered channel yml filenames to inspect for a release version.
+ * Prereleases (e.g. `0.4.13-alpha.3`) prefer their prerelease manifest (`alpha[-linux].yml`)
+ * with fallback to the default manifest (`latest[-linux].yml`); stable releases only use
+ * the default manifest.
+ */
+export function candidateYmlNamesForVersion(provider, version) {
+  const defaultFile = defaultYmlName(provider)
+  const pre = parseVersion(version)?.pre
+  if (pre !== null && pre !== undefined && SAFE_CHANNEL_RE.test(pre[0] ?? '')) {
+    const customFile = customYmlName(provider, pre[0].toLowerCase())
+    return customFile === defaultFile ? [defaultFile] : [customFile, defaultFile]
+  }
+  return [defaultFile]
+}
+
+function extractEntryTagHref(block) {
+  const linkRe = /<link\b([^>]*)\/?>/giu
+  let fallbackHref = null
+  let match
+  while ((match = linkRe.exec(block)) !== null) {
+    const attrs = match[1]
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/iu.exec(attrs)
+    if (!hrefMatch) continue
+    const href = decodeXmlEntities(hrefMatch[1] ?? hrefMatch[2] ?? '')
+    const tagMatch = ATOM_TAG_HREF_RE.exec(href)
+    if (!tagMatch) continue
+    const relMatch = /\brel\s*=\s*(?:"([^"]+)"|'([^']+)')/iu.exec(attrs)
+    const rel = (relMatch?.[1] ?? relMatch?.[2] ?? '').trim().toLowerCase()
+    if (rel === 'alternate') return tagMatch[1]
+    if (fallbackHref === null) fallbackHref = tagMatch[1]
+  }
+  return fallbackHref
+}
+
+/** Parse a GitHub `releases.atom` XML document into `{ tag, version, title, notes }[]`. */
+export function parseGitHubAtomEntries(xml) {
+  if (typeof xml !== 'string' || xml.trim() === '') return []
+  const entries = []
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/giu
+  let match
+  while ((match = entryRe.exec(xml)) !== null) {
+    const block = match[1]
+    const rawTag = extractEntryTagHref(block)
+    if (!rawTag) continue
+    let tag
+    try { tag = decodeURIComponent(rawTag) } catch { continue }
+    if (!isSafeTag(tag)) continue
+    const version = cleanTagVersion(tag)
+    if (parseVersion(version) === null) continue
+    const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/iu.exec(block)
+    const contentMatch = /<content\b[^>]*>([\s\S]*?)<\/content>/iu.exec(block)
+    const title = titleMatch ? decodeXmlText(titleMatch[1]).trim() : tag
+    const rawNotes = contentMatch ? decodeXmlText(contentMatch[1]).trim() : ''
+    const notes = rawNotes === 'No content.' ? '' : rawNotes
+    entries.push({ tag, version, title, notes })
+  }
+  return entries
+}
+
+function parseYamlUpdateInfo(rawData, channelFile, channelFileUrl) {
+  if (typeof rawData !== 'string' || rawData.trim() === '') {
+    throw new Error(`Cannot parse empty update info from ${channelFile} (${channelFileUrl})`)
+  }
+  const parsed = parseYaml(rawData)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid update info from ${channelFile} (${channelFileUrl})`)
+  }
+  if (typeof parsed.version !== 'string' || parseVersion(parsed.version) === null) {
+    throw new Error(`Update info ${channelFile} (${channelFileUrl}) has invalid version: ${String(parsed.version)}`)
+  }
+  return parsed
+}
+
+function noUpdateInfo(currentVersion, fallbackTag) {
+  const version = cleanTagVersion(currentVersion) || '0.0.0'
+  return {
+    tag: fallbackTag ?? `v${version}`,
+    version,
+    files: [],
+  }
+}
+
+function isGitHubProvider(provider) {
+  return provider?.options?.provider === 'github'
+    && typeof provider.getBaseDownloadPath === 'function'
+    && typeof provider.httpRequest === 'function'
+    && typeof provider.getDefaultChannelName === 'function'
+    && typeof provider.getCustomChannelName === 'function'
+    && provider.baseUrl instanceof URL
+}
+
+function isGenericProvider(provider) {
+  return provider?.configuration?.provider === 'generic'
+    && typeof provider.httpRequest === 'function'
+    && typeof provider.getDefaultChannelName === 'function'
+    && typeof provider.getCustomChannelName === 'function'
+    && provider.baseUrl instanceof URL
+}
+
+function githubApiReleasesPath(provider) {
+  const raw = `/repos/${provider.options.owner}/${provider.options.repo}/releases`
+  return typeof provider.computeGithubBasePath === 'function'
+    ? provider.computeGithubBasePath(raw)
+    : raw
+}
+
+/**
+ * Compute the GitHub REST API URL for `provider`.
+ * Note: electron-updater's BaseGitHubProvider computes `baseApiUrl` via `githubUrl(options, "api.github.com")`,
+ * which uses `options.host` verbatim when set — so an explicit `host: "github.com"` produces
+ * `https://github.com/` instead of `https://api.github.com/`. Normalize that host back to `api.github.com`.
+ */
+export function githubApiUrl(provider, pathnameWithQuery) {
+  let base = provider.baseApiUrl instanceof URL ? new URL(provider.baseApiUrl.href) : new URL('https://api.github.com/')
+  if (base.hostname === 'github.com') {
+    base = new URL(`${base.protocol}//api.github.com/`)
+  }
+  return new URL(pathnameWithQuery, ensureBaseUrl(base))
+}
+
+async function fetchGitHubYml(provider, tag, ymlName) {
+  const relPath = provider.getBaseDownloadPath(String(tag), ymlName)
+  const url = buildUrlFromBase(relPath, provider.baseUrl)
+  const raw = await provider.httpRequest(url)
+  const parsed = parseYamlUpdateInfo(raw, ymlName, url.href)
+  // Always keep our validated release tag authoritative even if the YAML contains a `tag` key.
+  return {
+    ...parsed,
+    tag: String(tag),
+  }
+}
+
+async function fetchGitHubLatestTagJson(provider) {
+  if (typeof provider.getLatestTagName === 'function') {
+    const tag = await provider.getLatestTagName()
+    return typeof tag === 'string' ? tag.trim() : null
+  }
+  const url = buildUrlFromBase(`${provider.basePath}/latest`, provider.baseUrl)
+  const raw = await provider.httpRequest(url, { accept: 'application/json' })
+  if (!raw) return null
+  const info = JSON.parse(raw)
+  return typeof info?.tag_name === 'string' ? info.tag_name.trim() : null
+}
+
+async function fetchGitHubReleasesFromApi(provider, { currentVersion, channel }) {
+  const apiPath = githubApiReleasesPath(provider)
+  const url = githubApiUrl(provider, `${apiPath}?per_page=100`)
+  const headers = {
+    accept: 'application/vnd.github+json',
+    'User-Agent': `DS-Bot/${cleanTagVersion(currentVersion) || '0.0.0'}`,
+  }
+  const raw = await provider.httpRequest(url, headers)
+  const releases = JSON.parse(raw)
+  if (!Array.isArray(releases)) {
+    throw new Error('GitHub releases API response is not an array')
+  }
+
+  const allowPrerelease = channel === 'alpha'
+  const byTag = new Map()
+  let sawCurrentOrNewerStable = false
+  const consider = (release) => {
+    if (release === null || typeof release !== 'object' || release.draft === true) return
+    const tag = typeof release.tag_name === 'string' ? release.tag_name.trim() : ''
+    if (!isSafeTag(tag)) return
+    const version = cleanTagVersion(tag)
+    const parsedVer = parseVersion(version)
+    if (parsedVer === null) return
+    const assets = Array.isArray(release.assets) ? release.assets : []
+    const assetNames = new Set(assets.map(entry => entry?.name).filter(name => typeof name === 'string'))
+    const ymlNames = candidateYmlNamesForVersion(provider, version).filter(name => assetNames.has(name))
+    if (ymlNames.length === 0) return
+    if (release.prerelease !== true && parsedVer.pre === null
+      && (isSameVersion(version, currentVersion) || isNewer(version, currentVersion))) {
+      sawCurrentOrNewerStable = true
+    }
+    if (release.prerelease === true && !allowPrerelease) return
+    if (!isEligibleUpdate(version, currentVersion, channel)) return
+    if (!byTag.has(tag)) {
+      byTag.set(tag, {
+        tag,
+        version,
+        ymlNames,
+        releaseName: typeof release.name === 'string' && release.name.trim() !== '' ? release.name.trim() : tag,
+        releaseNotes: typeof release.body === 'string' ? release.body : '',
+      })
+    }
+  }
+
+  for (const release of releases) consider(release)
+
+  // Only hit /releases/latest when page 1 is full (100 items), no eligible update was
+  // found, AND no current-or-newer stable release with this platform's asset appeared on
+  // page 1 (avoids doubling GitHub API quota usage for already-up-to-date users).
+  if (byTag.size === 0 && !sawCurrentOrNewerStable && releases.length >= 100) {
+    try {
+      const latestUrl = githubApiUrl(provider, `${apiPath}/latest`)
+      const latestRaw = await provider.httpRequest(latestUrl, headers)
+      consider(JSON.parse(latestRaw))
+    } catch {
+      // Non-fatal: continue with empty candidate set.
+    }
+  }
+
+  return [...byTag.values()].sort((a, b) => compareVersionDesc(a.version, b.version))
+}
+
+async function resolveCandidates(provider, candidates, { currentVersion, channel, log }) {
+  if (candidates.length === 0) return noUpdateInfo(currentVersion)
+  for (const candidate of candidates) {
+    for (const ymlName of candidate.ymlNames) {
+      try {
+        const info = await fetchGitHubYml(provider, candidate.tag, ymlName)
+        const parsedVer = cleanTagVersion(info.version)
+        if (parsedVer !== candidate.version) {
+          log?.error?.(`DS Bot: skipping ${candidate.tag} (${ymlName}): manifest version ${info.version} does not match tag`)
+          continue
+        }
+        if (!isEligibleUpdate(parsedVer, currentVersion, channel)) continue
+        if (info.releaseName == null && candidate.releaseName) info.releaseName = candidate.releaseName
+        if (info.releaseNotes == null && candidate.releaseNotes) info.releaseNotes = candidate.releaseNotes
+        return info
+      } catch (error) {
+        // Only skip when the manifest is genuinely absent (404). Transient 5xx, network
+        // failures, or corrupted YAML must fail the check instead of silently installing
+        // an older runner-up release.
+        if (isNotFoundError(error)) continue
+        throw error
+      }
+    }
+  }
+  return noUpdateInfo(currentVersion)
+}
+
+async function fetchAtomEntriesSafe(provider) {
+  try {
+    const atomUrl = buildUrlFromBase(`${provider.basePath}.atom`, provider.baseUrl)
+    const xml = await provider.httpRequest(atomUrl, {
+      accept: 'application/xml, application/atom+xml, text/xml, */*',
+    })
+    if (typeof xml !== 'string' || !/<feed\b/iu.test(xml)) return null
+    return parseGitHubAtomEntries(xml)
+  } catch {
+    return null
+  }
+}
+
+async function resolveGitHubAlphaFallback(provider, { currentVersion, log, apiError }) {
+  const [atomEntries, latestTag] = await Promise.all([
+    fetchAtomEntriesSafe(provider),
+    fetchGitHubLatestTagJson(provider).catch(() => null),
+  ])
+  if (atomEntries === null && !latestTag) throw apiError
+
+  const byTag = new Map()
+  for (const entry of atomEntries ?? []) {
+    if (!isEligibleUpdate(entry.version, currentVersion, 'alpha')) continue
+    if (!byTag.has(entry.tag)) {
+      byTag.set(entry.tag, {
+        tag: entry.tag,
+        version: entry.version,
+        ymlNames: candidateYmlNamesForVersion(provider, entry.version),
+        releaseName: entry.title,
+        releaseNotes: entry.notes,
+      })
+    }
+  }
+  if (latestTag && isSafeTag(latestTag) && !byTag.has(latestTag)) {
+    const version = cleanTagVersion(latestTag)
+    if (isEligibleUpdate(version, currentVersion, 'alpha')) {
+      byTag.set(latestTag, {
+        tag: latestTag,
+        version,
+        ymlNames: candidateYmlNamesForVersion(provider, version),
+        releaseName: latestTag,
+        releaseNotes: '',
+      })
+    }
+  }
+
+  const sorted = [...byTag.values()].sort((a, b) => compareVersionDesc(a.version, b.version))
+  // If both the Releases API and releases.atom failed, /releases/latest alone cannot see
+  // prereleases. Only succeed if /releases/latest actually resolves to an eligible stable
+  // update; otherwise surface the original API error instead of reporting up-to-date.
+  if (atomEntries === null && sorted.length === 0) throw apiError
+  const resolved = await resolveCandidates(provider, sorted, { currentVersion, channel: 'alpha', log })
+  if (atomEntries === null && !isEligibleUpdate(resolved?.version, currentVersion, 'alpha')) {
+    throw apiError
+  }
+  return resolved
+}
+
+async function fetchReleaseNotesForStableTag(provider, tag, currentVersion) {
+  // Check releases.atom only for an exact tag match; never fall back to the first Atom entry,
+  // because when >10 prereleases follow a stable release, entry[0] belongs to an alpha build.
+  const atomEntries = await fetchAtomEntriesSafe(provider)
+  const exact = atomEntries?.find(entry => entry.tag === tag)
+  if (exact) {
+    return { releaseName: exact.title, releaseNotes: exact.notes }
+  }
+  try {
+    const apiPath = githubApiReleasesPath(provider)
+    const tagUrl = githubApiUrl(provider, `${apiPath}/tags/${encodeURIComponent(tag)}`)
+    const raw = await provider.httpRequest(tagUrl, {
+      accept: 'application/vnd.github+json',
+      'User-Agent': `DS-Bot/${cleanTagVersion(currentVersion) || '0.0.0'}`,
+    })
+    const release = JSON.parse(raw)
+    if (release && typeof release === 'object') {
+      return {
+        releaseName: typeof release.name === 'string' && release.name.trim() !== '' ? release.name.trim() : tag,
+        releaseNotes: typeof release.body === 'string' ? release.body : '',
+      }
+    }
+  } catch {
+    // Release notes are optional; never fail an eligible update check over them.
+  }
+  return { releaseName: tag, releaseNotes: '' }
+}
+
+async function resolveGitHubLatestVersion(provider, { currentVersion, channel, log }) {
+  if (channel === 'alpha') {
+    try {
+      const candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'alpha' })
+      return await resolveCandidates(provider, candidates, { currentVersion, channel: 'alpha', log })
+    } catch (apiError) {
+      return await resolveGitHubAlphaFallback(provider, { currentVersion, log, apiError })
+    }
+  }
+
+  // Stable channel: prefer the lightweight /releases/latest JSON redirect (no GitHub API quota).
+  let tag = null
+  let latestTagError = null
+  try {
+    tag = await fetchGitHubLatestTagJson(provider)
+  } catch (error) {
+    latestTagError = error
+  }
+
+  if (tag && isSafeTag(tag)) {
+    const version = cleanTagVersion(tag)
+    const parsedTag = parseVersion(version)
+    if (parsedTag !== null && parsedTag.pre === null) {
+      if (!isEligibleUpdate(version, currentVersion, 'stable')) {
+        return noUpdateInfo(currentVersion, tag)
+      }
+      const ymlName = defaultYmlName(provider)
+      try {
+        const info = await fetchGitHubYml(provider, tag, ymlName)
+        const parsedVer = cleanTagVersion(info.version)
+        if (parsedVer === version && isEligibleUpdate(parsedVer, currentVersion, 'stable')) {
+          if (info.releaseName == null || info.releaseNotes == null) {
+            const meta = await fetchReleaseNotesForStableTag(provider, tag, currentVersion)
+            if (info.releaseName == null && meta.releaseName) info.releaseName = meta.releaseName
+            if (info.releaseNotes == null && meta.releaseNotes) info.releaseNotes = meta.releaseNotes
+          }
+          return info
+        }
+        log?.error?.(`DS Bot: skipping ${tag} (${ymlName}): manifest version ${info.version} does not match tag`)
+      } catch (ymlError) {
+        // Non-404 errors (5xx, network errors, invalid YAML) must surface immediately
+        // instead of silently downgrading to an older stable release via API fallback.
+        if (!isNotFoundError(ymlError)) throw ymlError
+      }
+    }
+  }
+
+  try {
+    const candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'stable' })
+    return await resolveCandidates(provider, candidates, { currentVersion, channel: 'stable', log })
+  } catch (apiError) {
+    throw latestTagError ?? apiError
+  }
+}
+
+async function requestGenericYmlWithRetry(provider, channelUrl, retryDelayMs) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await provider.httpRequest(channelUrl)
+    } catch (error) {
+      if (error?.code === 'ECONNREFUSED' && attempt < GENERIC_RETRY_ATTEMPTS) {
+        if (retryDelayMs > 0 && attempt > 0) await sleep(retryDelayMs * attempt)
+        continue
+      }
+      throw error
+    }
+  }
+}
+
+async function resolveGenericLatestVersion(provider, { currentVersion, channel, retryDelayMs }) {
+  const defaultFile = defaultYmlName(provider)
+  const files = channel === 'alpha'
+    ? [...new Set([customYmlName(provider, 'alpha'), defaultFile])]
+    : [defaultFile]
+  const addNoCache = Boolean(provider.updater?.isAddNoCacheQuery)
+
+  const infos = []
+  let last404Error = null
+
+  for (const channelFile of files) {
+    const channelUrl = buildUrlFromBase(channelFile, provider.baseUrl, addNoCache)
+    try {
+      const raw = await requestGenericYmlWithRetry(provider, channelUrl, retryDelayMs)
+      infos.push(parseYamlUpdateInfo(raw, channelFile, channelUrl.href))
+    } catch (error) {
+      // Only tolerate missing manifest files (404, e.g. a mirror that only hosts latest.yml).
+      // Any server error (5xx), connection failure, or malformed YAML must fail the check
+      // instead of silently falling back to a potentially older channel manifest.
+      if (!isNotFoundError(error)) throw error
+      last404Error = error
+    }
+  }
+
+  if (infos.length === 0) {
+    throw last404Error ?? new Error(`Cannot find update info (${files.join(', ')})`)
+  }
+
+  const eligible = infos
+    .filter(info => isEligibleUpdate(info.version, currentVersion, channel))
+    .sort((a, b) => compareVersionDesc(a.version, b.version))
+  if (eligible.length > 0) return eligible[0]
+
+  return noUpdateInfo(currentVersion)
+}
+
+/**
+ * Patch an electron-updater provider instance in place so `getLatestVersion()` evaluates
+ * SemVer across Alpha and Stable releases consistently with DS Bot's channel policy.
+ */
+export function patchElectronUpdaterProvider(provider, { currentVersion, getChannel, log = console, retryDelayMs = DEFAULT_GENERIC_RETRY_DELAY_MS }) {
+  if (!provider || provider.__dsbChannelPatched) return null
+  if (typeof provider.getLatestVersion !== 'function') return null
+
+  const hadOwn = Object.prototype.hasOwnProperty.call(provider, 'getLatestVersion')
+  const origGetLatestVersion = provider.getLatestVersion
+
+  const resolveCurrentVersion = () => {
+    if (typeof currentVersion === 'string' && currentVersion.trim() !== '') return currentVersion
+    const cv = provider.updater?.currentVersion
+    if (typeof cv === 'string' && cv.trim() !== '') return cv
+    if (typeof cv?.raw === 'string' && cv.raw.trim() !== '') return cv.raw
+    if (typeof cv?.version === 'string' && cv.version.trim() !== '') return cv.version
+    return ''
+  }
+  const resolveChannel = () => normalizeUpdateChannel(getChannel?.()) ?? defaultUpdateChannel(resolveCurrentVersion())
+
+  if (isGitHubProvider(provider)) {
+    provider.getLatestVersion = () => resolveGitHubLatestVersion(provider, {
+      currentVersion: resolveCurrentVersion(),
+      channel: resolveChannel(),
+      log,
+    })
+  } else if (isGenericProvider(provider)) {
+    provider.getLatestVersion = () => resolveGenericLatestVersion(provider, {
+      currentVersion: resolveCurrentVersion(),
+      channel: resolveChannel(),
+      retryDelayMs,
+    })
+  } else {
+    return null
+  }
+
+  provider.__dsbChannelPatched = true
+  return () => {
+    if (hadOwn) provider.getLatestVersion = origGetLatestVersion
+    else delete provider.getLatestVersion
+    delete provider.__dsbChannelPatched
+  }
+}
+
+/**
+ * Install the channel-aware provider wrapper onto a real electron-updater AppUpdater.
+ * No-ops on custom updaters (e.g. mac-updater) or test doubles that do not expose
+ * `getUpdateInfoAndProvider` + `setFeedURL`.
+ *
+ * Returns a cleanup callback that restores the original methods.
+ */
+export function installChannelAwareProvider(updater, { currentVersion, getChannel, log = console, retryDelayMs = DEFAULT_GENERIC_RETRY_DELAY_MS }) {
+  if (
+    !updater
+    || typeof updater.getUpdateInfoAndProvider !== 'function'
+    || typeof updater.setFeedURL !== 'function'
+    || updater.__dsbChannelProviderWrapped
+  ) {
+    return () => {}
+  }
+
+  const hadOwn = Object.prototype.hasOwnProperty.call(updater, 'getUpdateInfoAndProvider')
+  const origGetUpdateInfoAndProvider = updater.getUpdateInfoAndProvider
+  const boundOrig = origGetUpdateInfoAndProvider.bind(updater)
+  const patchedClients = new Map()
+  let pendingConfigInit = null
+
+  updater.getUpdateInfoAndProvider = async () => {
+    await updater.app?.whenReady?.()
+    if (updater.clientPromise == null && updater.configOnDisk?.value != null) {
+      if (pendingConfigInit === null) {
+        pendingConfigInit = Promise.resolve(updater.configOnDisk.value)
+          .then((cfg) => {
+            if (updater.clientPromise == null && cfg != null) {
+              updater.setFeedURL(cfg)
+            }
+          })
+          .finally(() => { pendingConfigInit = null })
+      }
+      await pendingConfigInit
+    }
+    if (updater.clientPromise != null) {
+      const client = await updater.clientPromise
+      if (client && !client.__dsbChannelPatched) {
+        const unpatch = patchElectronUpdaterProvider(client, { currentVersion, getChannel, log, retryDelayMs })
+        if (unpatch !== null) {
+          // Prune any previous client unpatcher if setFeedURL replaced the provider.
+          for (const [prevClient, prevUnpatch] of patchedClients) {
+            if (prevClient !== client) {
+              try { prevUnpatch() } catch { /* ignore */ }
+              patchedClients.delete(prevClient)
+            }
+          }
+          patchedClients.set(client, unpatch)
+        }
+      }
+    }
+    return boundOrig()
+  }
+  updater.__dsbChannelProviderWrapped = true
+
+  return () => {
+    if (hadOwn) updater.getUpdateInfoAndProvider = origGetUpdateInfoAndProvider
+    else delete updater.getUpdateInfoAndProvider
+    delete updater.__dsbChannelProviderWrapped
+    for (const unpatch of patchedClients.values()) {
+      try { unpatch() } catch { /* ignore */ }
+    }
+    patchedClients.clear()
+  }
+}

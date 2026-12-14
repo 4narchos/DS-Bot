@@ -314,4 +314,29 @@ test('channel switching allows stable->alpha opt-in and same-core stable promoti
     'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
     'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
   ])
+
+  // Alpha channel also falls back to /releases/latest when 100 page-1 entries lack Android APKs.
+  const alphaSeenUrls: string[] = []
+  const alphaStarvedFetch: typeof globalThis.fetch = async (url) => {
+    alphaSeenUrls.push(String(url))
+    if (String(url).endsWith('/releases/latest')) return new Response(JSON.stringify(stableLatest), { status: 200 })
+    return new Response(JSON.stringify(page1Prereleases), { status: 200 })
+  }
+  const alphaUnstarved = await checkAndroidUpdate({ currentVersion: '0.4.7', channel: 'alpha', fetch: alphaStarvedFetch })
+  assert.equal(alphaUnstarved.status, 'available')
+  assert.equal(alphaUnstarved.release.version, '0.4.8')
+  assert.deepEqual(alphaSeenUrls, [
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+  ])
+
+  // If the secondary /releases/latest fallback fails transiently, must NOT return page 1's ETag
+  // (otherwise subsequent checks receive 304 Not Modified and never retry /releases/latest).
+  const transientFallbackFailFetch: typeof globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/releases/latest')) return new Response('service unavailable', { status: 503 })
+    return new Response(JSON.stringify(page1Prereleases), { status: 200, headers: { etag: 'W/"page1-etag"' } })
+  }
+  const transientResult = await checkAndroidUpdate({ currentVersion: '0.4.7', channel: 'alpha', fetch: transientFallbackFailFetch })
+  assert.equal(transientResult.status, 'up-to-date')
+  assert.equal(transientResult.etag, undefined)
 })

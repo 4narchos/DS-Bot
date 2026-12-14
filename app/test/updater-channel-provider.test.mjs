@@ -1,0 +1,846 @@
+// Real-contract tests for channel-aware electron-updater resolution (NsisUpdater /
+// AppImageUpdater with GitHubProvider and GenericProvider against a loopback HTTP server).
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, test } from 'node:test'
+import electronUpdater from 'electron-updater'
+import { githubApiUrl, installChannelAwareProvider, parseGitHubAtomEntries } from '../src/updater-channel-provider.mjs'
+import { watchUpdates } from '../src/updates.mjs'
+
+const { AppImageUpdater, NsisUpdater } = electronUpdater
+
+function quietLog() {
+  return { info() {}, warn() {}, error() {}, debug() {} }
+}
+
+function makeYml({ version, file, sha512 = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==', releaseDate = '2026-12-14T00:00:00.000Z' }) {
+  return [
+    `version: ${version}`,
+    'files:',
+    `  - url: ${file}`,
+    `    sha512: ${sha512}`,
+    '    size: 123456',
+    `path: ${file}`,
+    `sha512: ${sha512}`,
+    `releaseDate: '${releaseDate}'`,
+    '',
+  ].join('\n')
+}
+
+function makeAtom(entries) {
+  const body = entries.map(({ tag, title = tag, content = '' }) => [
+    '  <entry>',
+    `    <id>tag:github.com,2008:Repository/1/${tag}</id>`,
+    `    <link rel="alternate" type="text/html" href="https://github.com/Fei-Craft/DS-Bot/releases/tag/${tag}"/>`,
+    `    <title>${title}</title>`,
+    `    <content type="html">${content}</content>`,
+    '  </entry>',
+  ].join('\n')).join('\n')
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<feed xmlns="http://www.w3.org/2005/Atom">\n  <title>Release notes from DS-Bot</title>\n${body}\n</feed>\n`
+}
+
+class LoopbackHttpExecutor {
+  async request(options) {
+    const protocol = options.protocol || 'http:'
+    const host = options.hostname || '127.0.0.1'
+    const port = options.port ? `:${options.port}` : ''
+    const path = options.path || '/'
+    const url = `${protocol}//${host}${port}${path}`
+    const response = await fetch(url, {
+      method: options.method || 'GET',
+      headers: options.headers || {},
+    })
+    const text = await response.text()
+    if (!response.ok) {
+      const error = new Error(`HTTP ${response.status} for ${url}`)
+      error.statusCode = response.status
+      throw error
+    }
+    return text
+  }
+}
+
+async function startFixtureServer(t, handler) {
+  const requests = []
+  const server = createServer((req, res) => {
+    const parsed = new URL(req.url ?? '/', 'http://127.0.0.1')
+    requests.push({ path: parsed.pathname, query: parsed.search, accept: req.headers.accept ?? '' })
+    handler(parsed, req, res)
+  })
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve) })
+  t.after(() => new Promise((resolve) => { server.close(resolve) }))
+  const { port } = server.address()
+  return { port, origin: `http://127.0.0.1:${port}`, requests }
+}
+
+function createUpdater({ UpdaterClass = NsisUpdater, version, platform = 'win32', configDir, appUpdateYml }) {
+  const userDataPath = join(configDir, 'userData')
+  const configPath = join(configDir, 'app-update.yml')
+  if (appUpdateYml) writeFileSync(configPath, appUpdateYml)
+  const appAdapter = {
+    version,
+    name: 'DS Bot',
+    isPackaged: true,
+    appUpdateConfigPath: configPath,
+    userDataPath,
+    baseCachePath: join(configDir, 'cache'),
+    whenReady: () => Promise.resolve(),
+    onQuit: () => {},
+  }
+  const updater = new UpdaterClass(null, appAdapter)
+  updater.httpExecutor = new LoopbackHttpExecutor()
+  updater.logger = quietLog()
+  updater._testOnlyOptions = { platform, isUseDifferentialDownload: false }
+  updater.autoDownload = false
+  return updater
+}
+
+function githubConfigYml() {
+  return [
+    'provider: github',
+    'owner: Fei-Craft',
+    'repo: DS-Bot',
+    'updaterCacheDirName: ds-bot-updater',
+    '',
+  ].join('\n')
+}
+
+function createGitHubConfigUpdater(t, { UpdaterClass = NsisUpdater, version, platform = 'win32', port }) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-updater-channel-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const updater = createUpdater({ UpdaterClass, version, platform, configDir: dir, appUpdateYml: githubConfigYml() })
+  // Override setFeedURL so GitHubProvider uses the loopback server for both baseUrl and baseApiUrl
+  // while keeping production host semantics (`options.host` unset -> github.com).
+  const origSetFeedURL = updater.setFeedURL.bind(updater)
+  updater.setFeedURL = (options) => {
+    origSetFeedURL(options)
+    if (updater.clientPromise) {
+      updater.clientPromise = updater.clientPromise.then((client) => {
+        if (client?.options?.provider === 'github') {
+          client.baseUrl = new URL(`http://127.0.0.1:${port}/`)
+          client.baseApiUrl = new URL(`http://127.0.0.1:${port}/`)
+        }
+        return client
+      })
+    }
+  }
+  return updater
+}
+
+describe('updater-channel-provider', () => {
+  test('parseGitHubAtomEntries decodes real GitHub Atom entry tags, titles, and HTML notes', () => {
+    const atom = makeAtom([
+      {
+        tag: 'v0.4.13-alpha.3',
+        title: 'v0.4.13-alpha.3 (Alpha)',
+        content: '&lt;ul&gt;&lt;li&gt;Fix &amp; polish&lt;/li&gt;&lt;/ul&gt;',
+      },
+      {
+        tag: 'v0.4.12',
+        title: 'v0.4.12',
+        content: 'No content.',
+      },
+    ])
+    assert.deepEqual(parseGitHubAtomEntries(atom), [
+      { tag: 'v0.4.13-alpha.3', version: '0.4.13-alpha.3', title: 'v0.4.13-alpha.3 (Alpha)', notes: '<ul><li>Fix & polish</li></ul>' },
+      { tag: 'v0.4.12', version: '0.4.12', title: 'v0.4.12', notes: '' },
+    ])
+  })
+
+  test('GitHub alpha channel picks a newer stable release even when an older alpha was published later', async (t) => {
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        // Mimics the real repo timeline where v0.4.10-alpha.6 published after v0.4.10.
+        res.end(JSON.stringify([
+          {
+            tag_name: 'v0.4.10-alpha.6',
+            name: 'v0.4.10-alpha.6 (Alpha)',
+            draft: false,
+            prerelease: true,
+            body: '- Alpha 6 notes',
+            assets: [{ name: 'alpha.yml' }, { name: 'DS-Bot-0.4.10-alpha.6-win-x64.exe' }],
+          },
+          {
+            tag_name: 'v0.4.10',
+            name: 'v0.4.10',
+            draft: false,
+            prerelease: false,
+            body: '- Stable 0.4.10 highlight',
+            assets: [{ name: 'latest.yml' }, { name: 'DS-Bot-0.4.10-win-x64.exe' }],
+          },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.10/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.10', file: 'DS-Bot-0.4.10-win-x64.exe' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.10-alpha.6/alpha.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.10-alpha.6', file: 'DS-Bot-0.4.10-alpha.6-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    // User on 0.4.10-alpha.5 on alpha channel must promote directly to 0.4.10 (not 0.4.10-alpha.6).
+    const updaterA = createGitHubConfigUpdater(t, { version: '0.4.10-alpha.5', port })
+    const watcherA = watchUpdates({ updater: updaterA, current: '0.4.10-alpha.5', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcherA.stop)
+    watcherA.check()
+    await watcherA.latest()
+    assert.equal(watcherA.state().phase, 'available')
+    assert.equal(watcherA.state().version, '0.4.10')
+    assert.match(watcherA.state().notes ?? '', /Stable 0\.4\.10 highlight/u)
+
+    // Verify electron-updater's native resolveFiles points at the stable tag's installer.
+    const resolvedFiles = updaterA.updateInfoAndProvider.provider.resolveFiles(updaterA.updateInfoAndProvider.info)
+    assert.equal(resolvedFiles[0].url.pathname, '/Fei-Craft/DS-Bot/releases/download/v0.4.10/DS-Bot-0.4.10-win-x64.exe')
+
+    // User already on 0.4.10-alpha.6 on alpha channel must also see and promote to 0.4.10.
+    const updaterB = createGitHubConfigUpdater(t, { version: '0.4.10-alpha.6', port })
+    const watcherB = watchUpdates({ updater: updaterB, current: '0.4.10-alpha.6', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcherB.stop)
+    watcherB.check()
+    await watcherB.latest()
+    assert.equal(watcherB.state().phase, 'available')
+    assert.equal(watcherB.state().version, '0.4.10')
+  })
+
+  test('GitHub alpha channel skips an incomplete alpha release missing this platform yml and falls back to the next highest complete release', async (t) => {
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          {
+            tag_name: 'v0.4.14-alpha.1',
+            draft: false,
+            prerelease: true,
+            // Only macOS asset uploaded; Windows alpha.yml failed to publish.
+            assets: [{ name: 'DS-Bot-0.4.14-alpha.1-mac-arm64.zip' }],
+          },
+          {
+            tag_name: 'v0.4.13',
+            draft: false,
+            prerelease: false,
+            body: '- Complete stable 0.4.13',
+            assets: [{ name: 'latest.yml' }, { name: 'DS-Bot-0.4.13-win-x64.exe' }],
+          },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const updater = createGitHubConfigUpdater(t, { version: '0.4.13-alpha.3', port })
+    const watcher = watchUpdates({ updater, current: '0.4.13-alpha.3', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcher.stop)
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.13')
+  })
+
+  test('GitHub alpha channel falls back to releases.atom + /releases/latest on API 403 rate limit and still picks highest SemVer', async (t) => {
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname.startsWith('/repos/')) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ message: 'API rate limit exceeded' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases.atom') {
+        res.writeHead(200, { 'content-type': 'application/atom+xml' })
+        // Put broken 0.4.14-alpha.1 and older 0.4.12-alpha.2 ahead of 0.4.12 stable.
+        res.end(makeAtom([
+          { tag: 'v0.4.14-alpha.1', title: 'v0.4.14-alpha.1', content: '&lt;p&gt;Missing win build&lt;/p&gt;' },
+          { tag: 'v0.4.12-alpha.2', title: 'v0.4.12-alpha.2', content: '&lt;p&gt;Older alpha&lt;/p&gt;' },
+          { tag: 'v0.4.12', title: 'v0.4.12', content: '&lt;ul&gt;&lt;li&gt;Atom stable notes&lt;/li&gt;&lt;/ul&gt;' },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.12' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.12/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.12', file: 'DS-Bot-0.4.12-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const updater = createGitHubConfigUpdater(t, { version: '0.4.12-alpha.1', port })
+    const watcher = watchUpdates({ updater, current: '0.4.12-alpha.1', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcher.stop)
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.12')
+    assert.match(watcher.state().notes ?? '', /Atom stable notes/u)
+  })
+
+  test('GitHub stable channel promotes from alpha to same-core stable and does not leak alpha release notes when >10 alphas push stable out of Atom', async (t) => {
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.12' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.12/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.12', file: 'DS-Bot-0.4.12-win-x64.exe' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases.atom') {
+        res.writeHead(200, { 'content-type': 'application/atom+xml' })
+        const alphaOnly = Array.from({ length: 10 }, (_, i) => ({
+          tag: `v0.4.13-alpha.${10 - i}`,
+          title: `v0.4.13-alpha.${10 - i} (Alpha)`,
+          content: '&lt;ul&gt;&lt;li&gt;ALPHA ONLY SECRET NOTES&lt;/li&gt;&lt;/ul&gt;',
+        }))
+        res.end(makeAtom(alphaOnly))
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases/tags/v0.4.12') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.12', name: 'v0.4.12', body: '- Real stable 0.4.12 notes' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const updater = createGitHubConfigUpdater(t, { version: '0.4.12-alpha.1', port })
+    const watcher = watchUpdates({ updater, current: '0.4.12-alpha.1', channel: 'stable', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcher.stop)
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.12')
+    assert.match(watcher.state().notes ?? '', /Real stable 0\.4\.12 notes/u)
+    assert.doesNotMatch(watcher.state().notes ?? '', /ALPHA ONLY/u)
+  })
+
+  test('GitHub stable channel refuses downgrade from higher alpha without fetching latest.yml, and alpha reports current cleanly when up to date', async (t) => {
+    const { port, requests } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.12' }))
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          {
+            tag_name: 'v0.4.13-alpha.3',
+            draft: false,
+            prerelease: true,
+            assets: [{ name: 'alpha.yml' }],
+          },
+          {
+            tag_name: 'v0.4.12',
+            draft: false,
+            prerelease: false,
+            assets: [{ name: 'latest.yml' }],
+          },
+        ]))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const stableUpdater = createGitHubConfigUpdater(t, { version: '0.4.13-alpha.3', port })
+    const stableWatcher = watchUpdates({ updater: stableUpdater, current: '0.4.13-alpha.3', channel: 'stable', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(stableWatcher.stop)
+    stableWatcher.check()
+    await stableWatcher.latest()
+    assert.equal(stableWatcher.state().phase, 'current')
+    assert.equal(requests.some(r => r.path.endsWith('.yml')), false, 'must not fetch latest.yml when latest stable is older than current alpha')
+
+    const alphaUpdater = createGitHubConfigUpdater(t, { version: '0.4.13-alpha.3', port })
+    const alphaWatcher = watchUpdates({ updater: alphaUpdater, current: '0.4.13-alpha.3', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(alphaWatcher.stop)
+    alphaWatcher.check()
+    await alphaWatcher.latest()
+    assert.equal(alphaWatcher.state().phase, 'current')
+  })
+
+  test('Linux AppImageUpdater uses alpha-linux.yml and latest-linux.yml on GitHubProvider', async (t) => {
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          {
+            tag_name: 'v0.4.13-alpha.3',
+            draft: false,
+            prerelease: true,
+            assets: [{ name: 'alpha-linux.yml' }, { name: 'DS-Bot-0.4.13-alpha.3-linux-x86_64.AppImage' }],
+          },
+          {
+            tag_name: 'v0.4.12',
+            draft: false,
+            prerelease: false,
+            assets: [{ name: 'latest-linux.yml' }, { name: 'DS-Bot-0.4.12-linux-x86_64.AppImage' }],
+          },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13-alpha.3/alpha-linux.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.13-alpha.3', file: 'DS-Bot-0.4.13-alpha.3-linux-x86_64.AppImage' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const origArch = process.env.TEST_UPDATER_ARCH
+    const origAppImage = process.env.APPIMAGE
+    process.env.TEST_UPDATER_ARCH = 'x64'
+    process.env.APPIMAGE = '/tmp/DS-Bot-0.4.12-linux-x86_64.AppImage'
+    t.after(() => {
+      if (origArch === undefined) delete process.env.TEST_UPDATER_ARCH
+      else process.env.TEST_UPDATER_ARCH = origArch
+      if (origAppImage === undefined) delete process.env.APPIMAGE
+      else process.env.APPIMAGE = origAppImage
+    })
+
+    const updater = createGitHubConfigUpdater(t, { UpdaterClass: AppImageUpdater, version: '0.4.12', platform: 'linux', port })
+    const watcher = watchUpdates({ updater, current: '0.4.12', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcher.stop)
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.13-alpha.3')
+  })
+
+  test('GitHub stable channel falls back to Releases API when /releases/latest lacks this platform yml', async (t) => {
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.14' }))
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          {
+            tag_name: 'v0.4.14',
+            draft: false,
+            prerelease: false,
+            // Missing latest.yml on Windows.
+            assets: [{ name: 'DS-Bot-0.4.14-mac-arm64.zip' }],
+          },
+          {
+            tag_name: 'v0.4.13',
+            draft: false,
+            prerelease: false,
+            body: '- Complete 0.4.13 stable',
+            assets: [{ name: 'latest.yml' }, { name: 'DS-Bot-0.4.13-win-x64.exe' }],
+          },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const updater = createGitHubConfigUpdater(t, { version: '0.4.12', port })
+    const watcher = watchUpdates({ updater, current: '0.4.12', channel: 'stable', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcher.stop)
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.13')
+  })
+
+  test('GenericProvider alpha channel compares alpha.yml and latest.yml and picks whichever is higher SemVer (and survives missing alpha.yml)', async (t) => {
+    let mode = 'stable-newer'
+    const { origin } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/alpha.yml') {
+        if (mode === 'no-alpha') {
+          res.writeHead(404)
+          res.end('missing')
+          return
+        }
+        const ver = mode === 'alpha-newer' ? '0.4.13-alpha.1' : '0.4.12-alpha.1'
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: ver, file: `DS-Bot-${ver}-win-x64.exe` }))
+        return
+      }
+      if (url.pathname === '/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.12', file: 'DS-Bot-0.4.12-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-generic-channel-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const updater = createUpdater({ version: '0.4.12-alpha.1', configDir: dir })
+    const watcher = watchUpdates({
+      updater,
+      current: '0.4.12-alpha.1',
+      channel: 'alpha',
+      feed: origin,
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(watcher.stop)
+
+    // 1. latest.yml (0.4.12) beats alpha.yml (0.4.12-alpha.1) on alpha channel.
+    mode = 'stable-newer'
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.12')
+
+    // 2. alpha.yml missing (404) still resolves latest.yml (0.4.12).
+    mode = 'no-alpha'
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.12')
+
+    // 3. alpha.yml (0.4.13-alpha.1) beats latest.yml (0.4.12) on alpha channel.
+    mode = 'alpha-newer'
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.13-alpha.1')
+
+    // 4. Switching to stable ignores alpha.yml (0.4.13-alpha.1) and picks latest.yml (0.4.12).
+    watcher.setChannel('stable')
+    await watcher.latest()
+    assert.equal(watcher.state().channel, 'stable')
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.12')
+  })
+
+  test('installChannelAwareProvider uninstall restores original methods cleanly', async (t) => {
+    const { origin } = await startFixtureServer(t, (_url, _req, res) => {
+      res.writeHead(200, { 'content-type': 'text/yaml' })
+      res.end(makeYml({ version: '0.4.12', file: 'DS-Bot-0.4.12-win-x64.exe' }))
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-uninstall-channel-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const updater = createUpdater({ version: '0.4.11', configDir: dir })
+    updater.setFeedURL({ provider: 'generic', url: origin })
+    const origMethod = updater.getUpdateInfoAndProvider
+    const uninstall = installChannelAwareProvider(updater, { currentVersion: '0.4.11', getChannel: () => 'alpha', log: quietLog() })
+    assert.notEqual(updater.getUpdateInfoAndProvider, origMethod)
+    await updater.getUpdateInfoAndProvider()
+    const client = await updater.clientPromise
+    assert.equal(client.__dsbChannelPatched, true)
+    uninstall()
+    assert.equal(updater.getUpdateInfoAndProvider, origMethod)
+    assert.equal(Object.prototype.hasOwnProperty.call(updater, 'getUpdateInfoAndProvider'), false, 'uninstall must restore prototype method via delete')
+    assert.equal(client.__dsbChannelPatched, undefined)
+  })
+
+  test('githubApiUrl normalizes explicit host: github.com to api.github.com and preserves GHE /api/v3 hosts', () => {
+    const ghExplicit = {
+      options: { provider: 'github', host: 'github.com', owner: 'Fei-Craft', repo: 'DS-Bot' },
+      baseApiUrl: new URL('https://github.com/'),
+    }
+    assert.equal(githubApiUrl(ghExplicit, '/repos/Fei-Craft/DS-Bot/releases?per_page=100').href, 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100')
+
+    const ghe = {
+      options: { provider: 'github', host: 'git.corp.internal', owner: 'Fei-Craft', repo: 'DS-Bot' },
+      baseApiUrl: new URL('https://git.corp.internal/'),
+    }
+    assert.equal(githubApiUrl(ghe, '/api/v3/repos/Fei-Craft/DS-Bot/releases?per_page=100').href, 'https://git.corp.internal/api/v3/repos/Fei-Craft/DS-Bot/releases?per_page=100')
+  })
+
+  test('parseGitHubAtomEntries handles multiple <link> tags, CDATA sections, and rejects unsafe tags', () => {
+    const atom = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<feed xmlns="http://www.w3.org/2005/Atom">',
+      '  <entry>',
+      '    <link rel="self" href="https://github.com/Fei-Craft/DS-Bot/releases.atom"/>',
+      '    <link href="https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.5.0" rel="alternate"/>',
+      '    <title><![CDATA[v0.5.0 <Stable & Ready>]]></title>',
+      '    <content type="html"><![CDATA[<ul><li>Literal &amp; preserved</li></ul>]]></content>',
+      '  </entry>',
+      '  <entry>',
+      '    <link rel="alternate" href="https://github.com/Fei-Craft/DS-Bot/releases/tag/..%2Fevil"/>',
+      '    <title>Evil</title>',
+      '  </entry>',
+      '</feed>',
+    ].join('\n')
+    assert.deepEqual(parseGitHubAtomEntries(atom), [
+      {
+        tag: 'v0.5.0',
+        version: '0.5.0',
+        title: 'v0.5.0 <Stable & Ready>',
+        notes: '<ul><li>Literal &amp; preserved</li></ul>',
+      },
+    ])
+  })
+
+  test('mid-flight setChannel during an active checkForUpdates waits and re-runs on the newly selected channel', async (t) => {
+    let releaseAlphaGate
+    const alphaGate = new Promise((resolve) => { releaseAlphaGate = resolve })
+    const { port } = await startFixtureServer(t, async (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        await alphaGate
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          {
+            tag_name: 'v0.4.13-alpha.1',
+            draft: false,
+            prerelease: true,
+            assets: [{ name: 'alpha.yml' }],
+          },
+          {
+            tag_name: 'v0.4.12',
+            draft: false,
+            prerelease: false,
+            assets: [{ name: 'latest.yml' }],
+          },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13-alpha.1/alpha.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.13-alpha.1', file: 'DS-Bot-0.4.13-alpha.1-win-x64.exe' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.12' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.12/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.12', file: 'DS-Bot-0.4.12-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const updater = createGitHubConfigUpdater(t, { version: '0.4.12-alpha.1', port })
+    const watcher = watchUpdates({ updater, current: '0.4.12-alpha.1', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcher.stop)
+
+    // Start an alpha check that blocks on the Releases API, then switch to stable mid-flight.
+    watcher.check()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    watcher.setChannel('stable')
+    releaseAlphaGate()
+    await watcher.latest()
+
+    assert.equal(watcher.state().channel, 'stable')
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.12')
+  })
+
+  test('security & error propagation: skips version-mismatched yml, ignores YAML tag override, surfaces 5xx and double-failure instead of hiding errors', async (t) => {
+    let scenario = 'mismatch-and-tag-override'
+    const { port, requests } = await startFixtureServer(t, (url, _req, res) => {
+      if (scenario === 'mismatch-and-tag-override') {
+        if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify([
+            { tag_name: 'v0.4.14-alpha.1', draft: false, prerelease: true, assets: [{ name: 'alpha.yml' }] },
+            { tag_name: 'v0.4.13', draft: false, prerelease: false, assets: [{ name: 'latest.yml' }] },
+          ]))
+          return
+        }
+        if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14-alpha.1/alpha.yml') {
+          // Manifest claims wrong version 0.4.12 -> must be skipped.
+          res.writeHead(200, { 'content-type': 'text/yaml' })
+          res.end(makeYml({ version: '0.4.12', file: 'DS-Bot-0.4.12-win-x64.exe' }))
+          return
+        }
+        if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13/latest.yml') {
+          // Malicious `tag:` field in YAML must NOT override the verified release tag v0.4.13.
+          res.writeHead(200, { 'content-type': 'text/yaml' })
+          res.end(`${makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe' })}tag: v0.1.0-evil\n`)
+          return
+        }
+      } else if (scenario === 'yml-500') {
+        if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify([
+            { tag_name: 'v0.4.14-alpha.1', draft: false, prerelease: true, assets: [{ name: 'alpha.yml' }] },
+            { tag_name: 'v0.4.13', draft: false, prerelease: false, assets: [{ name: 'latest.yml' }] },
+          ]))
+          return
+        }
+        if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14-alpha.1/alpha.yml') {
+          res.writeHead(500)
+          res.end('server error')
+          return
+        }
+        if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13/latest.yml') {
+          res.writeHead(200, { 'content-type': 'text/yaml' })
+          res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe' }))
+          return
+        }
+      } else if (scenario === 'api-and-atom-fail') {
+        if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+          res.writeHead(403)
+          res.end('rate limited')
+          return
+        }
+        if (url.pathname === '/Fei-Craft/DS-Bot/releases.atom') {
+          // Captive portal HTML masquerading as HTTP 200 -> must NOT be treated as an empty Atom feed.
+          res.writeHead(200, { 'content-type': 'text/html' })
+          res.end('<html><body>Captive portal login</body></html>')
+          return
+        }
+        if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ tag_name: 'v0.4.12' }))
+          return
+        }
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    // 1. Version mismatch skipped; verified tag preserved against YAML `tag:` injection.
+    scenario = 'mismatch-and-tag-override'
+    const u1 = createGitHubConfigUpdater(t, { version: '0.4.12', port })
+    const w1 = watchUpdates({ updater: u1, current: '0.4.12', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(w1.stop)
+    w1.check()
+    await w1.latest()
+    assert.equal(w1.state().phase, 'available')
+    assert.equal(w1.state().version, '0.4.13')
+    assert.equal(u1.updateInfoAndProvider.info.tag, 'v0.4.13')
+    assert.equal(requests.some(r => r.path === '/repos/Fei-Craft/DS-Bot/releases' && r.query === '?per_page=100'), true)
+
+    // 2. Transient 500 on top candidate fails instead of silently installing older 0.4.13.
+    scenario = 'yml-500'
+    const u2 = createGitHubConfigUpdater(t, { version: '0.4.12', port })
+    const w2 = watchUpdates({ updater: u2, current: '0.4.12', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(w2.stop)
+    w2.check()
+    await w2.latest()
+    assert.equal(w2.state().phase, 'failed')
+
+    // 3. API 403 + captive portal Atom + /releases/latest returning current version fails instead of reporting current.
+    scenario = 'api-and-atom-fail'
+    const u3 = createGitHubConfigUpdater(t, { version: '0.4.12', port })
+    const w3 = watchUpdates({ updater: u3, current: '0.4.12', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(w3.stop)
+    w3.check()
+    await w3.latest()
+    assert.equal(w3.state().phase, 'failed')
+  })
+
+  test('GenericProvider supports subpath + query string and surfaces non-404 errors without masking alpha.yml failures', async (t) => {
+    let failAlphaWith500 = false
+    const { origin, requests } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/mirror/win/alpha.yml') {
+        if (failAlphaWith500) {
+          res.writeHead(500)
+          res.end('internal error')
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.12-alpha.1', file: 'DS-Bot-0.4.12-alpha.1-win-x64.exe' }))
+        return
+      }
+      if (url.pathname === '/mirror/win/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.12', file: 'DS-Bot-0.4.12-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-generic-subpath-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const updater = createUpdater({ version: '0.4.12-alpha.1', configDir: dir })
+    const watcher = watchUpdates({
+      updater,
+      current: '0.4.12-alpha.1',
+      channel: 'alpha',
+      feed: `${origin}/mirror/win?token=abc`,
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(watcher.stop)
+
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.12')
+    assert.ok(requests.some(r => r.path === '/mirror/win/latest.yml' && r.query === '?token=abc'))
+
+    // When alpha.yml returns 500, check must fail instead of silently serving latest.yml.
+    failAlphaWith500 = true
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'failed')
+  })
+
+  test('Linux arm64 AppImageUpdater requests alpha-linux-arm64.yml and latest-linux-arm64.yml', async (t) => {
+    const { port, requests } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          { tag_name: 'v0.4.13-alpha.1', draft: false, prerelease: true, assets: [{ name: 'alpha-linux-arm64.yml' }] },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13-alpha.1/alpha-linux-arm64.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.13-alpha.1', file: 'DS-Bot-0.4.13-alpha.1-linux-arm64.AppImage' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const origArch = process.env.TEST_UPDATER_ARCH
+    const origAppImage = process.env.APPIMAGE
+    process.env.TEST_UPDATER_ARCH = 'arm64'
+    process.env.APPIMAGE = '/tmp/DS-Bot-0.4.12-linux-arm64.AppImage'
+    t.after(() => {
+      if (origArch === undefined) delete process.env.TEST_UPDATER_ARCH
+      else process.env.TEST_UPDATER_ARCH = origArch
+      if (origAppImage === undefined) delete process.env.APPIMAGE
+      else process.env.APPIMAGE = origAppImage
+    })
+
+    const updater = createGitHubConfigUpdater(t, { UpdaterClass: AppImageUpdater, version: '0.4.12', platform: 'linux', port })
+    const watcher = watchUpdates({ updater, current: '0.4.12', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcher.stop)
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.13-alpha.1')
+    assert.ok(requests.some(r => r.path === '/Fei-Craft/DS-Bot/releases/download/v0.4.13-alpha.1/alpha-linux-arm64.yml'))
+  })
+})
