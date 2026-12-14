@@ -420,6 +420,7 @@ test('read_browser with a connected desktop window but no readable page does not
   assert.doesNotMatch(connected, /browser panel is not open/)
   assert.doesNotMatch(connected, /exists only in the desktop apps/)
   assert.match(connected, /open_browser/)
+  await stop()
   await poll
 })
 

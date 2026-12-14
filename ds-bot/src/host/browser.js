@@ -126,7 +126,7 @@ export function createBrowserChannel({ now = Date.now, waitMs = WAIT_MS, staleMs
 
   /**
    * Ask the window that shows this Bot's browser to read its page.
-   * @returns {Promise<{page?:any, error?:string, absent?:boolean}>}
+   * @returns {Promise<{page?:any, error?:string, absent?:boolean, clientPresent?:boolean}>}
    */
   function read(botId, request = {}) {
     const client = clientFor(botId)

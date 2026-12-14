@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { browserAddress, createBotBrowsers, PREVIEW_SCRIPT, serveBrowserReads } from '../src/client/bot-browsers.js'
+import { createBrowserController } from '../src/client/team-core/actions.js'
 import { READ_PAGE_SCRIPT } from '../src/client/read-page.js'
 import { migrateStorage, STORAGE } from '../src/client/storage.js'
 
@@ -383,7 +384,25 @@ test('serveBrowserReads re-polls at once when the active tab switches to another
   const waits = calls.filter(([endpoint]) => endpoint === 'browser-wait')
   assert.ok(waits.length >= 2, 'switching the active tab must interrupt the long poll')
   assert.equal(waits.at(-1)[1].open.a.url, 'https://one.example.com/')
+  // Switching to a blank tab clears open[a] immediately, and switching back restores it.
+  const blank = browsers.openTab('a')
+  await tick(); await tick()
+  assert.equal(calls.filter(([endpoint]) => endpoint === 'browser-wait').at(-1)[1].open.a, undefined)
+  browsers.activate('a', t1)
+  await tick(); await tick()
+  assert.equal(calls.filter(([endpoint]) => endpoint === 'browser-wait').at(-1)[1].open.a.url, 'https://one.example.com/')
   stop()
+  void blank
+})
+
+test('blank webview tab dom-ready does not call loadURL with an empty string', async () => {
+  const desktop = fakeDesktop()
+  const browsers = createBotBrowsers({ bridge: desktop.bridge, createSource, storage: desktop.storage, document: desktop.doc })
+  const blank = browsers.openTab('a')
+  await browsers.show(blank, BOX)
+  desktop.created[0].emit('dom-ready')
+  assert.deepEqual(desktop.created[0].loads, [], 'blank tab must never call loadURL("") on dom-ready')
+  browsers.dispose()
 })
 
 test('an app-view tab navigates natively even while its first load is still in flight', async () => {
@@ -420,6 +439,123 @@ test('an app-view tab navigates natively even while its first load is still in f
   await tick()
   assert.deepEqual(browsers.openPages(), { a: { url: 'https://example.com/', title: 'Example' } })
   browsers.dispose()
+})
+
+test('app-view native navigate refusal clears loading, records error, and returns false without swallowing', async () => {
+  const created = []
+  const doc = { body: { append() {} }, createElement: () => ({ style: {}, isConnected: true, append() {}, remove() {} }) }
+  let mode = 'reject'
+  const bridge = {
+    views: {
+      subscribe() { return () => {} },
+      async sync(botId) {
+        return created.filter(item => item.botId === botId).map(item => ({
+          botId, tabId: item.tabId, url: 'about:blank', title: '', live: true, loading: false,
+        }))
+      },
+      async create(botId, tabId) { created.push({ botId, tabId }); return tabId },
+      async place() {},
+      async navigate() {
+        if (mode === 'reject') throw new Error('This address is not allowed')
+        if (mode === 'false') return false
+        if (mode === 'abort') throw Object.assign(new Error('ERR_ABORTED (-3)'), { errno: -3, code: 'ERR_ABORTED' })
+        return undefined
+      },
+      async command() {},
+      async focus() {},
+      async read() {},
+      async close() {},
+    },
+  }
+  const browsers = createBotBrowsers({ bridge, createSource, storage: fakeDesktop().storage, document: doc })
+  const tabId = browsers.openTab('a')
+  assert.equal(await browsers.navigate(tabId, 'http://127.0.0.1:4321/'), false)
+  assert.equal(browsers.pages.getSnapshot()[tabId].loading, false)
+  assert.equal(browsers.pages.getSnapshot()[tabId].error, 'This address is not allowed')
+
+  mode = 'false'
+  assert.equal(await browsers.navigate(tabId, 'https://example.com/'), false)
+  assert.equal(browsers.pages.getSnapshot()[tabId].loading, false)
+  assert.equal(browsers.pages.getSnapshot()[tabId].error, 'Could not open that page.')
+
+  mode = 'abort'
+  assert.equal(await browsers.navigate(tabId, 'https://example.com/ok'), true)
+  assert.equal(browsers.pages.getSnapshot()[tabId].error, null)
+  browsers.dispose()
+})
+
+test('browserOpenUrl failure cleans up orphan tab, restores active page, keeps ui unchanged, and reports real error', async () => {
+  const created = []
+  const closed = []
+  let receive
+  let failNext = false
+  const doc = { body: { append() {} }, createElement: () => ({ style: {}, isConnected: true, append() {}, remove() {} }) }
+  const bridge = {
+    views: {
+      subscribe(listener) { receive = listener; return () => {} },
+      async sync(botId) {
+        return created.filter(item => item.botId === botId).map(item => ({
+          botId, tabId: item.tabId, url: 'about:blank', title: '', live: true, loading: false,
+        }))
+      },
+      async create(botId, tabId) { created.push({ botId, tabId }); return tabId },
+      async place() {},
+      async navigate() {
+        if (failNext) throw new Error('This address is not allowed')
+        return undefined
+      },
+      async command() {},
+      async focus() {},
+      async read() {},
+      async close(botId, tabId) { closed.push({ botId, tabId }) },
+    },
+  }
+  const roster = createSource({ ready: true, browser: true, bots: [{ id: 'a' }], byId: { a: { id: 'a' } } })
+  const ui = createSource({ details: 'a', view: 'details', inbox: false, renaming: false, tab: null, panelYield: false })
+  const results = []
+  const polls = []
+  const call = (endpoint, payload, signal) => {
+    if (endpoint === 'browser-result') { results.push(payload); return Promise.resolve(true) }
+    if (endpoint !== 'browser-wait') return Promise.resolve(true)
+    return new Promise((resolve, reject) => {
+      polls.push(resolve)
+      signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })))
+    })
+  }
+  const ctl = createBrowserController({
+    bridge,
+    call,
+    store: { roster, ui },
+    resolveOwner: id => (id === 'a' ? { ownerId: 'a', detailsId: 'a', isClassic: false } : null),
+    yieldBrowser: () => false,
+  })
+  const stop = ctl.start()
+  const inst = ctl.browsers
+  const existing = inst.openTab('a')
+  assert.equal(await inst.navigate(existing, 'https://existing.example.com/'), true)
+  receive({ type: 'changed', botId: 'a', tabId: existing, url: 'https://existing.example.com/', title: 'Existing', loading: false, live: true })
+  await tick(); await tick()
+  assert.deepEqual(inst.openPages(), { a: { url: 'https://existing.example.com/', title: 'Existing' } })
+
+  // Native navigate refusal via open_browser: orphan tab is closed, existing tab stays
+  // active and readable, ui stays on 'details', and the real error is returned (not
+  // "no browser panel").
+  failNext = true
+  polls.at(-1)([{ id: 'open-denied', botId: 'a', open: true, url: 'http://127.0.0.1:4321/' }])
+  await tick(); await tick(); await tick()
+  assert.deepEqual(results.at(-1), { id: 'open-denied', ok: false, error: 'This address is not allowed' })
+  assert.deepEqual(inst.tabs.getSnapshot().a.ids, [existing])
+  assert.equal(inst.tabs.getSnapshot().a.active, existing)
+  assert.deepEqual(inst.openPages(), { a: { url: 'https://existing.example.com/', title: 'Existing' } })
+  assert.equal(ui.getSnapshot().view, 'details')
+  assert.equal(closed.length, 1)
+
+  // Metadata-blocked URL fails before even creating a tab.
+  assert.equal(await ctl.actions.browserOpenUrl('a', 'http://169.254.169.254/latest/meta-data'), false)
+  assert.deepEqual(inst.tabs.getSnapshot().a.ids, [existing])
+  assert.equal(ui.getSnapshot().view, 'details')
+  stop()
+  void doc
 })
 
 test('serveBrowserReads answers a resend from the cache when the first submit failed', async () => {
