@@ -277,19 +277,27 @@ test('a request with an id that queues, or that answers the user, goes out once'
   const firstMsg = agents.get('b').calls[0][1]
   // Wait for the second send's own signal, not a polling window: on a slow
   // runner the scheduler can pump fg:b again inside a poll window and land a
-  // third call before the count is read (#3771). The kick drains any in-flight
-  // pump afterwards, so a real double dispatch still fails the === 2 below.
+  // third call before the count is read (#3771). The turn/end auto-dequeue
+  // must resolve secondSent on its own: a timeout here fails the test before
+  // any kickScheduler call, so the kick can never mask a broken auto path by
+  // fabricating the second call. Only after the automatic send is proven do
+  // we kick once more to drain any in-flight pump, so a real double dispatch
+  // still fails the === 2 below.
   const writer = agents.get('b')
   const realFollowup = writer.followup
   let resolveSecond
   const secondSent = new Promise(resolve => { resolveSecond = resolve })
   writer.followup = (message, opts) => { realFollowup(message, opts); if (writer.calls.length === 2) resolveSecond() }
+  let timeoutId
   try {
     emit('b', 'turn/start', { turn: 1 })
     emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
     emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-    await Promise.race([secondSent, delay(10_000)])
+    const timedOut = new Promise(resolve => { timeoutId = setTimeout(() => resolve('timeout'), 10_000) })
+    const winner = await Promise.race([secondSent.then(() => 'sent'), timedOut])
+    assert.equal(winner, 'sent', 'second send never arrived via the turn/end auto path')
   } finally {
+    clearTimeout(timeoutId)
     writer.followup = realFollowup
   }
   await rt.kickScheduler({ botId: 'b' })
