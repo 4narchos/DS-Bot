@@ -38711,6 +38711,17 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
       previewing.delete(tabId);
     }
   }
+  const consumePending = (entry) => {
+    if (!entry.ready || !entry.pending) return;
+    if (views.get(entry.tabId) !== entry) {
+      entry.pending = void 0;
+      return;
+    }
+    const url = entry.pending;
+    entry.pending = void 0;
+    void entry.element.loadURL(url).catch(() => {
+    });
+  };
   const observe = (entry, extra) => {
     const { element } = entry;
     if (!entry.ready) return;
@@ -38729,7 +38740,7 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
   async function create(tabId) {
     const botId = owner.get(tabId);
     const guest = await makeGuest({ bridge: bridge3, document: doc, botId, tabId });
-    const pending = pages.getSnapshot()[tabId]?.url || savedTab(botId, tabId)?.url;
+    const pending = pages.getSnapshot()[tabId]?.url || savedTab(botId, tabId)?.url || void 0;
     const reservation = guest.appView ? void 0 : await bridge3.acquire(`bot:${botId}`);
     if (disposed) {
       if (reservation) await bridge3.release(reservation.lease).catch(() => {
@@ -38760,12 +38771,7 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
     element.addEventListener("dom-ready", () => {
       entry.ready = true;
       observe(entry);
-      if (entry.pending) {
-        const url = entry.pending;
-        entry.pending = void 0;
-        void element.loadURL(url).catch(() => {
-        });
-      }
+      consumePending(entry);
     }, { signal });
     for (const name of ["did-navigate", "did-navigate-in-page", "did-start-loading", "did-stop-loading", "page-title-updated"]) {
       element.addEventListener(name, () => observe(entry), { signal });
@@ -38942,6 +38948,12 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
     entry.usedAt = Date.now();
     place(entry);
   }
+  const NAV_SETTLE_MS = 8e3;
+  const isAbortedNavError = (error) => {
+    if (!error || typeof error !== "object") return false;
+    if (error.errno === -3 || error.code === "ERR_ABORTED") return true;
+    return typeof error.message === "string" && error.message.includes("ERR_ABORTED");
+  };
   async function navigate(tabId, input) {
     const url = browserAddress(input);
     if (url === null || blockedAddress(url)) {
@@ -38950,11 +38962,42 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
     }
     const entry = await open(tabId);
     if (entry === void 0) return false;
+    const seq = entry.navSeq = (entry.navSeq ?? 0) + 1;
     publish2(tabId, { url, loading: true, error: null });
     persist(owner.get(tabId));
-    if (!entry.ready) entry.pending = url;
-    else void entry.element.loadURL(url).catch(() => {
+    if (entry.appView) {
+      const nav = Promise.resolve().then(() => entry.element.loadURL(url)).then((result) => {
+        if (result === false) {
+          if (views.get(tabId) === entry && entry.navSeq === seq) {
+            publish2(tabId, { loading: false, error: "Could not open that page." });
+          }
+          return false;
+        }
+        return true;
+      }, (error) => {
+        if (isAbortedNavError(error)) return true;
+        const message = error instanceof Error && error.message ? error.message : String(error || "Could not open that page.");
+        if (views.get(tabId) === entry && entry.navSeq === seq) {
+          publish2(tabId, { loading: false, error: message });
+        }
+        return false;
+      });
+      let timer3;
+      try {
+        return await Promise.race([
+          nav,
+          new Promise((resolve2) => {
+            timer3 = setTimeout(() => resolve2(true), NAV_SETTLE_MS);
+            timer3.unref?.();
+          })
+        ]);
+      } finally {
+        clearTimeout(timer3);
+      }
+    }
+    if (entry.ready) void entry.element.loadURL(url).catch(() => {
     });
+    else entry.pending = url;
     return true;
   }
   async function forget(botId) {
@@ -39122,8 +39165,9 @@ function serveBrowserReads({ browsers, post, clientId = globalThis.crypto.random
         try {
           if (wantOpen) {
             const opened = await browsers.openUrl?.(botId, url);
-            if (opened !== true) throw new Error("This Bot has no browser panel here.");
-            return { id, ok: true, opened: true };
+            if (opened === true || opened?.ok === true) return { id, ok: true, opened: true };
+            const message = typeof opened?.error === "string" && opened.error.trim() !== "" ? opened.error.trim() : "This Bot has no browser panel here.";
+            throw new Error(message);
           }
           const result = { id, ok: true, page: await browsers.read(botId) };
           browsers.noteRead(botId);
@@ -39172,13 +39216,17 @@ function serveBrowserReads({ browsers, post, clientId = globalThis.crypto.random
       stopBackoff = void 0;
     }
   };
-  const offPages = browsers.pages.subscribe(() => {
+  const reReport = () => {
     if (JSON.stringify(browsers.openPages()) !== reported) poll?.abort();
+  };
+  const offPages = browsers.pages.subscribe(reReport);
+  const offTabs = browsers.tabs?.subscribe?.(reReport) ?? (() => {
   });
   void loop2();
   return () => {
     stopped = true;
     offPages();
+    offTabs();
     poll?.abort();
     stopBackoff?.();
   };
@@ -40369,25 +40417,7 @@ function createBrowserController({
       browserNavigate: (tabId, input) => ensureBrowsers()?.navigate(tabId, input),
       // `open_browser` (host) and a clicked local-preview link both land here: a fresh
       // tab for that Bot, in its own strip, and the right panel switches to the browser.
-      browserOpenUrl: (botId, url) => {
-        const inst = ensureBrowsers();
-        if (!inst || typeof botId !== "string" || botId === "") return false;
-        const target = ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id);
-        if (!target) return false;
-        inst.ensureTabs(target.ownerId);
-        const tabId = inst.openTab(target.ownerId, url);
-        if (!tabId) return false;
-        ui.set((state) => ({
-          ...state,
-          inbox: false,
-          details: target.detailsId,
-          view: "browser",
-          renaming: false,
-          tab: null,
-          panelYield: yieldBrowser(state)
-        }));
-        return true;
-      },
+      browserOpenUrl: (botId, url) => openBrowserUrlResult(botId, url).then((result) => result.ok),
       browserCommand: (tabId, name) => ensureBrowsers()?.command(tabId, name),
       browserFocus: (tabId) => ensureBrowsers()?.focus(tabId),
       browserExecute: (tabId, script, options) => ensureBrowsers()?.execute(tabId, script, options),
@@ -40429,6 +40459,46 @@ function createBrowserController({
       } : null
     });
   }
+  async function openBrowserUrlResult(botId, url) {
+    const inst = ensureBrowsers();
+    if (!inst || typeof botId !== "string" || botId === "") return { ok: false, error: "This Bot has no browser panel here." };
+    const target = ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id);
+    if (!target) return { ok: false, error: "This Bot has no browser panel here." };
+    const resolved = browserAddress(url);
+    if (resolved === null || blockedAddress(resolved)) {
+      return { ok: false, error: resolved === null ? "Only http and https addresses open here." : "Cloud metadata addresses do not open here." };
+    }
+    inst.ensureTabs(target.ownerId);
+    const prevActive = inst.tabs.getSnapshot()[target.ownerId]?.active ?? null;
+    const tabId = inst.openTab(target.ownerId);
+    if (!tabId) return { ok: false, error: "Could not open a browser tab." };
+    let opened = false;
+    let navError;
+    try {
+      opened = await inst.navigate(tabId, resolved) === true;
+      if (!opened) navError = inst.pages.getSnapshot()[tabId]?.error;
+    } catch (error) {
+      navError = error instanceof Error ? error.message : String(error);
+    }
+    if (!opened) {
+      await inst.closeTab(target.ownerId, tabId).catch(() => {
+      });
+      if (prevActive && inst.tabs.getSnapshot()[target.ownerId]?.ids.includes(prevActive)) {
+        inst.activate(target.ownerId, prevActive);
+      }
+      return { ok: false, error: navError || "Could not open that page." };
+    }
+    ui.set((state) => ({
+      ...state,
+      inbox: false,
+      details: target.detailsId,
+      view: "browser",
+      renaming: false,
+      tab: null,
+      panelYield: yieldBrowser(state)
+    }));
+    return { ok: true };
+  }
   const start = () => {
     if (!hasBrowser) return () => {
     };
@@ -40442,7 +40512,7 @@ function createBrowserController({
       const snapshot = roster.getSnapshot();
       if (!snapshot.ready) return;
       const on2 = snapshot.browser === true;
-      if (on2 && !stopReads) stopReads = serveBrowserReads({ browsers: { ...inst, openUrl: (botId, url) => actions.browserOpenUrl(botId, url) }, post: call2 });
+      if (on2 && !stopReads) stopReads = serveBrowserReads({ browsers: { ...inst, openUrl: openBrowserUrlResult }, post: call2 });
       if (!on2 && stopReads) {
         stopReads();
         stopReads = null;
@@ -66700,7 +66770,11 @@ function WidgetCell({ sessionId, callId, args, done, isError, roster, actions, h
       (0, import_react40.createElement)(SettledView, { title: shown.title, view: shown.view, closed, sessionId })
     );
   }
-  return (0, import_react40.createElement)("div", { ref: cellRef, className: "bt-q-inline" }, (0, import_react40.createElement)(BlueprintCard, { title: shown.title, view: shown.view, sessionId }));
+  return (0, import_react40.createElement)(TranscriptView, { cellRef, title: shown.title, view: shown.view, sessionId });
+}
+function TranscriptView({ cellRef, title, view, sessionId }) {
+  if (view === null || typeof view !== "object" || Array.isArray(view)) return (0, import_react40.createElement)(CellEmpty);
+  return (0, import_react40.createElement)("div", { ref: cellRef, className: "bt-q-inline" }, (0, import_react40.createElement)(BlueprintCard, { title, view, sessionId }));
 }
 function ClosedView({ title, view, closed, sessionId }) {
   return (0, import_react40.createElement)("div", { className: "bt-q-inline" }, (0, import_react40.createElement)(SettledView, { title, view, closed, sessionId }));
@@ -66765,7 +66839,7 @@ function AnsweredView({ node }) {
   if (view === null || typeof view !== "object" || view.view === void 0) return (0, import_react40.createElement)(CellEmpty);
   const answers = Array.isArray(payload.answers) ? payload.answers : [];
   const answer = answers.find((entry) => entry?.id === view.id) ?? answers[0] ?? null;
-  return (0, import_react40.createElement)("div", { className: "bt-q-inline" }, (0, import_react40.createElement)(SettledView, { id: view.id, title: view.title ?? "", view: view.view, answer }));
+  return (0, import_react40.createElement)("div", { className: "bt-q-inline" }, (0, import_react40.createElement)(SettledView, { id: view.id, title: view.title ?? "", view: view.view, answer, sessionId: data.sessionId }));
 }
 function AnsweredReply({ node }) {
   const data = node?.data ?? {};
@@ -79196,7 +79270,6 @@ var MemoBubbles = memo(Bubbles, void 0, "Bubbles");
 var MemoRelayEvent = memo(RelayEvent, void 0, "RelayEvent");
 var fallbackBotCache = /* @__PURE__ */ new WeakMap();
 var wholeLoaderCache = /* @__PURE__ */ new WeakMap();
-var viewArgsCache = /* @__PURE__ */ new WeakMap();
 function stableFallbackBot(row, id, name, color) {
   let cached = fallbackBotCache.get(row);
   if (!cached || cached.id !== id || cached.name !== name || cached.color !== color) {
@@ -79222,18 +79295,6 @@ function stableWhole(row, actions) {
       }
     };
     wholeLoaderCache.set(row, cached);
-  }
-  return cached.value;
-}
-function stableViewArgs(row) {
-  let cached = viewArgsCache.get(row);
-  if (!cached || cached.title !== row.title || cached.view !== row.view) {
-    cached = {
-      title: row.title,
-      view: row.view,
-      value: { text: (name) => name === "title" ? row.title : void 0, value: (name) => name === "view" ? row.view : void 0 }
-    };
-    viewArgsCache.set(row, cached);
   }
   return cached.value;
 }
@@ -79276,10 +79337,10 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
       return cardBoundary("answer", (0, import_react63.createElement)(AnsweredReply, { key, node: { data: row } }));
     // A question or view card closed without an answer on it.
     case "closed":
-      return cardBoundary("closed", row.view === void 0 ? (0, import_react63.createElement)("div", { key, className: "bt-q-inline" }, (0, import_react63.createElement)(SettledQuestion, { question: row.question, closed: row.closed })) : (0, import_react63.createElement)(ClosedView, { key, title: row.title, view: row.view, closed: row.closed }));
+      return cardBoundary("closed", row.view === void 0 ? (0, import_react63.createElement)("div", { key, className: "bt-q-inline" }, (0, import_react63.createElement)(SettledQuestion, { question: row.question, closed: row.closed })) : (0, import_react63.createElement)(ClosedView, { key, title: row.title, view: row.view, closed: row.closed, sessionId: row.sessionId ?? sessionId }));
     // A display-only view replays from the blueprint the host kept on the call.
     case "view":
-      return cardBoundary("view", (0, import_react63.createElement)(WidgetCell, { key, sessionId, callId: row.callId, args: stableViewArgs(row), done: true, isError: false, roster, actions }));
+      return cardBoundary("view", (0, import_react63.createElement)(TranscriptView, { key, title: row.title, view: row.view, sessionId: row.sessionId ?? sessionId }));
     case "bot": {
       const partSessionId = row.sessionId ?? sessionId;
       const reactionId = hasUi ? botReactionIdentity({
@@ -109569,8 +109630,8 @@ function findCleanHistoryAnchor(scope, ownHost) {
   }
   const scroller = scope.querySelector("[data-bt-scroll]");
   if (!scroller) return null;
-  const column = scroller.querySelector("[data-bt-column]");
-  if (!column || hasForeignEarlier(column)) return null;
+  const column = scroller.querySelector("[data-bt-column]") ?? scroller;
+  if (hasForeignEarlier(column)) return null;
   return { parent: column, before: column.firstChild };
 }
 function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi, onMountedChange }) {
@@ -112310,7 +112371,7 @@ function presentedFileTarget(actionUrl) {
 // src/client/file-save.js
 var import_react121 = require("react");
 init_i18n();
-function SaveFileAction({ actionUrl, available = true, pending = false }) {
+function SaveFileAction({ actionUrl, pending = false }) {
   const [busy, setBusy] = (0, import_react121.useState)(false);
   const [error, setError] = (0, import_react121.useState)(null);
   const target = presentedFileTarget(actionUrl);
@@ -112338,7 +112399,7 @@ function SaveFileAction({ actionUrl, available = true, pending = false }) {
     { className: "bt-file-save" },
     (0, import_react121.createElement)(
       "button",
-      { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || pending || available !== true, onClick: save },
+      { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || pending, onClick: save },
       busy ? t("Saving…") : t("Save")
     ),
     error === null ? null : (0, import_react121.createElement)("span", { className: "bt-set-hint", role: "alert" }, error)
