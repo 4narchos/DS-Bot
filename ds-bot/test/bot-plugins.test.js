@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -123,6 +123,68 @@ test('A plugin manager listing error does not lose the saved slot on resume', as
   assert.equal((await call('plugins-surface', { mode: 'agent' })).ok, true)
   assert.equal((await call('plugins-surface', { mode: 'bot' })).ok, true)
   assert.equal(rt.state.plugins.slots.browser, 'provider:missing-browser')
+})
+
+test('Classic suspension survives a cold start before the client reports its mode', async (t) => {
+  const bundle = { name: 'dsh-ego-browser', availability: 'profile', installed: true, enabled: true, version: '1.0.0' }
+  const toggles = []
+  const services = { pluginManager: {
+    async listBundles() { return [{ ...bundle }] },
+    async setBundleEnabled(name, enabled) {
+      toggles.push([name, enabled])
+      bundle.enabled = enabled
+      return { changed: true, application: 'applied', target: name, enabled }
+    },
+  } }
+  const first = startRuntime({
+    state: { version: 1, plugins: { slots: { browser: 'builtin:refs' } } },
+    services,
+  })
+  t.after(first.stop)
+  bundle.enabled = false
+  assert.deepEqual((await first.call('plugins-surface', { mode: 'agent' })).value, { changed: true })
+  assert.equal((await first.call('engine-plugins-toggle-bundle', { name: bundle.name, enabled: true })).ok, true)
+  const saved = JSON.parse(readFileSync(join(first.home, 'state.json'), 'utf8'))
+
+  const restarted = startRuntime({ state: saved, services })
+  t.after(restarted.stop)
+  restarted.ctx.emit('plugin-manager/changed')
+  await restarted.rt.load()
+  await restarted.rt.plugins.reconcileAll()
+  assert.equal(bundle.enabled, true)
+  assert.deepEqual(toggles, [[bundle.name, true]])
+  assert.equal(restarted.rt.state.plugins.slots.browser, 'builtin:refs')
+  assert.deepEqual((await restarted.call('plugins-surface', { mode: 'bot' })).value, { changed: true })
+  assert.equal(bundle.enabled, false)
+  assert.equal(restarted.rt.plugins.getSlotActiveId('browser'), 'builtin:refs')
+})
+
+test('A matching native provider registered late during resume still mounts', async (t) => {
+  const a = { name: 'saved-browser', availability: 'profile', installed: true, enabled: true, version: '1.0.0' }
+  const b = { ...a, name: 'dsh-ego-browser', enabled: true }
+  let mounts = 0
+  const pluginManager = {
+    async listBundles() { return [{ ...a }, { ...b }] },
+    async setBundleEnabled(name, enabled) {
+      assert.equal(name, b.name)
+      b.enabled = enabled
+      rt.plugins.registerNative(defineBrowserProvider({
+        id: 'native-saved-browser',
+        name: 'Native Saved Browser',
+        packageName: a.name,
+        mount() { mounts += 1; return { dispose() {} } },
+      }))
+      return { changed: true, application: 'applied', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: { version: 1, plugins: { slots: { browser: `dsh:${a.name}` }, slotsSuspended: true } },
+    services: { pluginManager },
+  })
+  t.after(stop)
+  assert.deepEqual((await call('plugins-surface', { mode: 'bot' })).value, { changed: true })
+  assert.equal(mounts, 1)
+  assert.equal(rt.plugins.getActiveMount('slot:browser')?.kind, 'provider')
 })
 
 // --- Catalog, SSRF, splitArgs, MCP security ---
