@@ -829,6 +829,10 @@ export function install(rt) {
         sessionId: payload?.request?.sessionId,
       })
       if (decision.kind !== 'pass') return decision
+      const targetSid = payload?.request?.sessionId
+      if (typeof targetSid === 'string' && targetSid !== '') {
+        await drainPendingNotes(targetSid).catch(() => {})
+      }
       return next()
     })
   }
@@ -849,7 +853,236 @@ export function install(rt) {
   const foregroundNoteGeneration = work => work?.kind === 'foreground' ? rt.botOf?.(work.botId)?.foregroundNoteGeneration : undefined
   const currentNote = (work, note) => work?.kind !== 'foreground' || note?.payload?.foregroundGeneration === foregroundNoteGeneration(work)
 
-  // D1 fallback + D4 fallback pre-step hook (never marks SQLite notes read in pre-step; waits for user/message).
+  // Tracks native `appendNote` deliveries already handed to a live `agent` instance in
+  // this process so late activation replay, pre-prompt drains, scheduler drains, and
+  // step-1 `agent/pre-step` never double-deliver the same SQLite note. Keyed by live
+  // `agent` object via WeakMap so agent eviction/restart starts fresh and falls back to
+  // inspecting `agent.session.snapshotEvents()` + `agent.inbox`.
+  const appendedNativeNotes = new WeakMap()
+
+  const noteSeqKey = (workId, seq) => (
+    typeof workId === 'string' && workId !== '' && Number.isInteger(seq)
+      ? `${workId}:${seq}`
+      : undefined
+  )
+
+  const recordAppendedNativeNote = (agent, { key, workId, seq, exchangeId } = {}) => {
+    if (!agent || typeof agent !== 'object') return
+    let entry = appendedNativeNotes.get(agent)
+    if (entry === undefined) {
+      entry = { keys: new Set(), seqKeys: new Set() }
+      appendedNativeNotes.set(agent, entry)
+    }
+    if (typeof key === 'string' && key !== '') entry.keys.add(key)
+    if (typeof exchangeId === 'string' && exchangeId !== '') entry.keys.add(exchangeId)
+    const sk = noteSeqKey(workId, seq)
+    if (sk !== undefined) entry.seqKeys.add(sk)
+  }
+
+  const storedNoteIdempotencyKey = (workId, note) => (
+    note.dshIdempotencyKey ?? note.dedupKey ?? `coord-note:${workId}:${note.seq}`
+  )
+
+  const buildStoredNoteMessage = (workId, note) => {
+    const text = note.payload?.renderedText ?? note.bodyPreview ?? ''
+    if (text === '') return undefined
+    const key = storedNoteIdempotencyKey(workId, note)
+    const files = Array.isArray(note.payload?.files) ? note.payload.files : []
+    const images = Array.isArray(note.payload?.images) ? note.payload.images : []
+    const senderName = note.payload?.fromName ?? note.payload?.senderName
+    const exchangeId = typeof note.payload?.exchangeId === 'string' && note.payload.exchangeId !== ''
+      ? note.payload.exchangeId
+      : undefined
+    return {
+      key,
+      exchangeId,
+      message: createUserMessage({
+        content: [
+          { type: 'text', text },
+          ...images.map(attachment => ({ type: 'image', attachment })),
+          ...files.map(attachment => ({ type: 'file', attachment })),
+        ],
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: note.payload?.role ?? 'note',
+          silent: true,
+          idempotencyKey: key,
+          coordWorkId: workId,
+          coordNoteSeq: note.seq,
+          ...(exchangeId ? { exchangeId } : {}),
+          ...(typeof senderName === 'string' && senderName !== '' ? { senderName } : {}),
+          ...(typeof note.payload?.workRef === 'string' && note.payload.workRef !== '' ? { workRef: note.payload.workRef } : {}),
+          ...(note.senderBotId ? { senderSessionId: note.senderBotId } : {}),
+        },
+      }),
+    }
+  }
+
+  const collectUnreadNotesForSession = (coordDb, sessionId, { hintWorkId } = {}) => {
+    if (!coordDb || coordDb.isClosed() || typeof sessionId !== 'string' || sessionId === '') return []
+    const noteWorks = []
+    const seenWorkIds = new Set()
+    const addNoteWork = (w) => {
+      if (!w || seenWorkIds.has(w.workId)) return
+      if (w.kind === 'foreground') {
+        const currentChat = rt.chatOf?.(w.botId)
+        if (currentChat !== undefined && currentChat !== sessionId) return
+      } else if (typeof w.sessionId === 'string' && w.sessionId !== '' && w.sessionId !== sessionId) {
+        return
+      }
+      seenWorkIds.add(w.workId)
+      noteWorks.push(w)
+    }
+    const botId = rt.chatOwners?.get?.(sessionId)
+    if (botId !== undefined) addNoteWork(coordDb.getForegroundWork(botId))
+    addNoteWork(coordDb.getWorkBySessionId(sessionId))
+    if (typeof hintWorkId === 'string' && hintWorkId !== '' && !seenWorkIds.has(hintWorkId)) {
+      addNoteWork(coordDb.getWork(hintWorkId))
+    }
+    if (noteWorks.length === 0) return []
+    const unreadNotes = []
+    for (const w of noteWorks) {
+      for (const m of coordDb.listInbox(w.workId, { unreadOnly: true, noteGeneration: foregroundNoteGeneration(w) })) {
+        if (m.kind === 'note' && currentNote(w, m)) unreadNotes.push({ work: w, workId: w.workId, note: m })
+      }
+    }
+    return unreadNotes
+  }
+
+  const collectAlreadyPresentNoteIdentities = (agent, extraMessages = [], { sessionId, includePendingPreStep = false } = {}) => {
+    const keys = new Set()
+    const seqKeys = new Set()
+    const addSource = (src) => {
+      if (!src || typeof src !== 'object') return
+      if (typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '') keys.add(src.idempotencyKey)
+      if (typeof src.exchangeId === 'string' && src.exchangeId !== '') keys.add(src.exchangeId)
+      const sk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
+      if (sk !== undefined) seqKeys.add(sk)
+    }
+
+    for (const msg of Array.isArray(extraMessages) ? extraMessages : []) {
+      addSource(msg?.source)
+    }
+
+    const tracked = agent && typeof agent === 'object' ? appendedNativeNotes.get(agent) : undefined
+    if (tracked !== undefined) {
+      for (const k of tracked.keys) keys.add(k)
+      for (const sk of tracked.seqKeys) seqKeys.add(sk)
+    }
+
+    if (includePendingPreStep && typeof sessionId === 'string' && sessionId !== '') {
+      const pendingAck = pendingFallbackNoteAcks.get(sessionId)
+      for (const entry of Array.isArray(pendingAck?.entries) ? pendingAck.entries : []) {
+        if (typeof entry?.key === 'string' && entry.key !== '') keys.add(entry.key)
+        const sk = noteSeqKey(entry?.workId, entry?.seq)
+        if (sk !== undefined) seqKeys.add(sk)
+      }
+    }
+
+    const inbox = agent?.inbox
+    if (inbox && typeof inbox === 'object') {
+      for (const bucket of [inbox.notes, inbox.note, inbox.nextStep, inbox.nextTurn]) {
+        for (const msg of Array.isArray(bucket) ? bucket : []) addSource(msg?.source)
+      }
+    }
+
+    const events = typeof agent?.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : undefined
+    if (Array.isArray(events) && events.length > 0) {
+      const queues = { 'next-step': [], 'next-turn': [], note: [] }
+      let currentTurn
+      const claimedInCurrentTurn = []
+      for (const ev of events) {
+        if (!ev || typeof ev !== 'object') continue
+        if (ev.type === 'session/end-seed' && ev.data?.inherited === true) {
+          queues.note.length = 0
+          claimedInCurrentTurn.length = 0
+          continue
+        }
+        if (ev.type === 'turn/start') {
+          currentTurn = ev.data?.turn
+          claimedInCurrentTurn.length = 0
+          continue
+        }
+        if (ev.type === 'turn/end') {
+          currentTurn = undefined
+          claimedInCurrentTurn.length = 0
+          continue
+        }
+        if (ev.type === 'user/message') {
+          addSource(ev.data?.source)
+          continue
+        }
+        if (ev.type === 'agent/inbox/spliced' || ev.type === 'agent/inbox/note-spliced') {
+          const targetName = ev.type === 'agent/inbox/note-spliced' ? 'note' : ev.data?.target
+          const queue = queues[targetName]
+          const inserted = Array.isArray(ev.data?.inserted) ? ev.data.inserted : []
+          let removed = []
+          if (queue !== undefined) {
+            const start = Number.isInteger(ev.data?.start) && ev.data.start >= 0 ? ev.data.start : 0
+            const removedCount = Number.isInteger(ev.data?.removedCount) && ev.data.removedCount >= 0 ? ev.data.removedCount : 0
+            removed = queue.splice(start, removedCount, ...inserted)
+          }
+          if (currentTurn !== undefined && ev.data?.outcome !== 'canceled' && ev.data?.outcome !== 'cancelled') {
+            for (const msg of removed) claimedInCurrentTurn.push(msg)
+          }
+        }
+      }
+      for (const queue of Object.values(queues)) {
+        for (const msg of queue) addSource(msg?.source)
+      }
+      for (const msg of claimedInCurrentTurn) addSource(msg?.source)
+    }
+
+    return { keys, seqKeys }
+  }
+
+  const isNoteAlreadyPresent = (already, workId, note, key, exchangeId) => {
+    if (already.keys.has(key)) return true
+    if (exchangeId !== undefined && already.keys.has(exchangeId)) return true
+    const sk = noteSeqKey(workId, note.seq)
+    if (sk !== undefined && already.seqKeys.has(sk)) return true
+    return false
+  }
+
+  const markNoteSeenInSet = (already, workId, note, key, exchangeId) => {
+    already.keys.add(key)
+    if (exchangeId !== undefined) already.keys.add(exchangeId)
+    const sk = noteSeqKey(workId, note.seq)
+    if (sk !== undefined) already.seqKeys.add(sk)
+  }
+
+  const appendStoredNotesToAgent = (agent, unreadNotes, { sessionId } = {}) => {
+    if (!agent || agent.status === 'disposed' || typeof agent.appendNote !== 'function') return 0
+    if (!Array.isArray(unreadNotes) || unreadNotes.length === 0) return 0
+    const already = collectAlreadyPresentNoteIdentities(agent, [], {
+      sessionId: sessionId ?? agent.id ?? agent.session?.id,
+      includePendingPreStep: agent.status === 'running',
+    })
+    let appended = 0
+    for (const { work, workId: noteWorkId, note } of unreadNotes) {
+      if (work !== undefined && !currentNote(work, note)) continue
+      const built = buildStoredNoteMessage(noteWorkId, note)
+      if (built === undefined) continue
+      if (isNoteAlreadyPresent(already, noteWorkId, note, built.key, built.exchangeId)) continue
+      agent.appendNote(built.message, { idempotencyKey: built.key })
+      recordAppendedNativeNote(agent, {
+        key: built.key,
+        workId: noteWorkId,
+        seq: note.seq,
+        exchangeId: built.exchangeId,
+      })
+      markNoteSeenInSet(already, noteWorkId, note, built.key, built.exchangeId)
+      appended += 1
+    }
+    return appended
+  }
+
+  // D1 fallback + native safety net + D4 fallback pre-step hook (never marks SQLite notes
+  // read in pre-step; waits for durable `user/message` commit). Even when native `zeroWakeNote`
+  // is supported, any unread SQLite note that missed immediate `appendNote` (e.g. cold
+  // activation timeout or restart before flush) and is not yet present on `agent` or in
+  // `decision.messages` is prepended here so direct chat turns never drop queued notes.
   ctx.on('agent/pre-step', async ({ agent, step, messages, signal }, next) => {
     const id = agent?.id ?? agent?.session?.id
     if (id !== undefined && step > 1 && fallbackYieldedSessions.has(id)) {
@@ -874,52 +1107,25 @@ export function install(rt) {
     if (!decision.messages.some(isWakingPreStepMessage) || (Array.isArray(messages) && !messages.some(isWakingPreStepMessage))) {
       return decision
     }
-    if (dshCapabilities(agent).zeroWakeNote) return decision
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (!coordDb || coordDb.isClosed()) return decision
-    const noteWorks = []
-    const seenWorkIds = new Set()
-    const addNoteWork = (w) => {
-      if (w && !seenWorkIds.has(w.workId)) {
-        seenWorkIds.add(w.workId)
-        noteWorks.push(w)
-      }
-    }
-    const botId = rt.chatOwners?.get?.(id)
-    if (botId !== undefined) addNoteWork(coordDb.getForegroundWork(botId))
-    addNoteWork(coordDb.getWorkBySessionId(id))
-    if (noteWorks.length === 0) return decision
-    const unreadNotes = []
-    for (const w of noteWorks) {
-      for (const m of coordDb.listInbox(w.workId, { unreadOnly: true, noteGeneration: foregroundNoteGeneration(w) })) {
-        if (m.kind === 'note' && currentNote(w, m)) unreadNotes.push({ workId: w.workId, note: m })
-      }
-    }
+    const unreadNotes = collectUnreadNotesForSession(coordDb, id)
     if (unreadNotes.length === 0) return decision
 
-    const alreadyKeys = new Set(decision.messages.map(m => m?.source?.idempotencyKey ?? m?.source?.exchangeId).filter(Boolean))
+    const already = collectAlreadyPresentNoteIdentities(
+      agent,
+      [...(Array.isArray(messages) ? messages : []), ...decision.messages],
+      { sessionId: id, includePendingPreStep: false },
+    )
     const toPrepend = []
     const attachedEntries = []
     for (const { workId: noteWorkId, note } of unreadNotes) {
-      const key = note.dshIdempotencyKey ?? note.dedupKey ?? `coord-note:${noteWorkId}:${note.seq}`
-      if (alreadyKeys.has(key)) continue
-      alreadyKeys.add(key)
-      const text = note.payload?.renderedText ?? note.bodyPreview ?? ''
-      if (text === '') continue
-      toPrepend.push(createUserMessage({
-        content: [{ type: 'text', text }],
-        source: {
-          kind: SOURCE_KIND,
-          form: 'relay',
-          role: note.payload?.role ?? 'note',
-          silent: true,
-          idempotencyKey: key,
-          coordWorkId: noteWorkId,
-          coordNoteSeq: note.seq,
-          ...(note.senderBotId ? { senderSessionId: note.senderBotId } : {}),
-        },
-      }))
-      attachedEntries.push({ workId: noteWorkId, seq: note.seq })
+      const built = buildStoredNoteMessage(noteWorkId, note)
+      if (built === undefined) continue
+      if (isNoteAlreadyPresent(already, noteWorkId, note, built.key, built.exchangeId)) continue
+      markNoteSeenInSet(already, noteWorkId, note, built.key, built.exchangeId)
+      toPrepend.push(built.message)
+      attachedEntries.push({ workId: noteWorkId, seq: note.seq, key: built.key })
     }
     if (toPrepend.length === 0) return decision
     pendingFallbackNoteAcks.set(id, { entries: attachedEntries })
@@ -950,6 +1156,96 @@ export function install(rt) {
   const activationTimeoutMs = () => positiveTimeoutMs(rt.dispatchActivationTimeoutMs, DISPATCH_ACTIVATION_TIMEOUT_MS)
   const flushTimeoutMs = () => positiveTimeoutMs(rt.dispatchFlushTimeoutMs, DISPATCH_FLUSH_TIMEOUT_MS)
   const activationCancelTimeoutMs = () => positiveTimeoutMs(rt.dispatchActivationCancelTimeoutMs, DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS)
+
+  async function replayPendingNotesToAgent(sessionId, {
+    agent: initialAgent,
+    dispatchLease,
+    hintWorkId,
+    resolveIfCold = false,
+    flush = false,
+  } = {}) {
+    if (disposed || rt.readOnly?.() !== undefined || typeof sessionId !== 'string' || sessionId === '') return 0
+    const lease = dispatchLease !== undefined ? dispatchLease : rt.teamWriteLease?.()
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (!coordDb || coordDb.isClosed() || !hasNoteWriteLease(coordDb, lease)) return 0
+    if (collectUnreadNotesForSession(coordDb, sessionId, { hintWorkId }).length === 0) return 0
+
+    const run = async () => {
+      const currentDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      if (disposed || !currentDb || currentDb.isClosed() || !hasNoteWriteLease(currentDb, lease)) return 0
+      const live = ctx.get?.('agents')?.get?.(sessionId)
+      let agent = live ?? (initialAgent?.status !== 'disposed' ? initialAgent : undefined)
+      if (!agent && resolveIfCold && dshCapabilities().zeroWakeNote && typeof rt.resolveAgent === 'function') {
+        const actBudgetMs = activationTimeoutMs()
+        agent = await boundedDispatchStage(
+          () => rt.resolveAgent(sessionId, { activationTimeoutMs: actBudgetMs, activationCancelTimeoutMs: activationCancelTimeoutMs() }),
+          'session activation',
+          sessionId,
+          actBudgetMs,
+          {
+            onLateRejection: (lateError, { elapsedMs }) => {
+              rt.warn?.(
+                'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s elapsedMs=%d errorCode=%s',
+                'session activation',
+                sessionId,
+                elapsedMs,
+                safeDispatchErrorCode(lateError),
+              )
+            },
+          },
+        ).catch(() => undefined)
+      }
+      if (!agent || agent.status === 'disposed' || typeof agent.appendNote !== 'function') return 0
+      const postDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      if (disposed || !postDb || postDb.isClosed() || !hasNoteWriteLease(postDb, lease)) return 0
+      const unreadNotes = collectUnreadNotesForSession(postDb, sessionId, { hintWorkId })
+      if (unreadNotes.length === 0) return 0
+      const appended = appendStoredNotesToAgent(agent, unreadNotes, { sessionId })
+      if (appended > 0 && flush && typeof ctx.sessions?.flush === 'function') {
+        const flBudgetMs = flushTimeoutMs()
+        await boundedDispatchStage(
+          () => ctx.sessions.flush(agent.session),
+          'session flush',
+          sessionId,
+          flBudgetMs,
+          {
+            onLateRejection: (lateError, { elapsedMs }) => {
+              rt.warn?.(
+                'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s elapsedMs=%d errorCode=%s',
+                'session flush',
+                sessionId,
+                elapsedMs,
+                safeDispatchErrorCode(lateError),
+              )
+            },
+          },
+        ).catch(() => {})
+      }
+      return appended
+    }
+
+    return typeof rt.withSessionLease === 'function'
+      ? await rt.withSessionLease(sessionId, run)
+      : await run()
+  }
+
+  async function drainPendingNotes(sessionId, { agent, flush = false } = {}) {
+    try {
+      return await replayPendingNotesToAgent(sessionId, {
+        agent,
+        resolveIfCold: true,
+        flush,
+      })
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return 0
+      rt.warn?.(
+        'ds-bot: draining pending silent notes for %s failed errorCode=%s',
+        sessionId,
+        safeDispatchErrorCode(error),
+      )
+      return 0
+    }
+  }
 
   async function dispatchNote(target, msgSpec, opts = {}) {
     const idempotencyKey = opts.idempotencyKey ?? opts.dedupKey ?? msgSpec?.source?.idempotencyKey ?? msgSpec?.source?.exchangeId ?? `note_${randomUUID()}`
@@ -1014,6 +1310,21 @@ export function install(rt) {
       const renderedText = typeof msgSpec === 'string'
         ? msgSpec
         : (typeof msgSpec?.text === 'string' ? msgSpec.text : textOf(msgSpec?.content))
+      const contentBlocks = Array.isArray(msgSpec?.content) ? msgSpec.content : []
+      const msgFiles = contentBlocks.filter(b => b?.type === 'file' && b.attachment !== undefined).map(b => b.attachment)
+      const msgImages = contentBlocks.filter(b => b?.type === 'image' && b.attachment !== undefined).map(b => b.attachment)
+      const basePayload = opts.payload && typeof opts.payload === 'object' ? opts.payload : {}
+      const notePayload = {
+        ...basePayload,
+        renderedText,
+        ...(basePayload.role === undefined && typeof msgSpec?.source?.role === 'string' ? { role: msgSpec.source.role } : {}),
+        ...(basePayload.exchangeId === undefined && typeof msgSpec?.source?.exchangeId === 'string' ? { exchangeId: msgSpec.source.exchangeId } : {}),
+        ...(basePayload.fromName === undefined && basePayload.senderName === undefined && typeof msgSpec?.source?.senderName === 'string' ? { senderName: msgSpec.source.senderName } : {}),
+        ...(basePayload.workRef === undefined && typeof msgSpec?.source?.workRef === 'string' ? { workRef: msgSpec.source.workRef } : {}),
+        ...(!Array.isArray(basePayload.files) && msgFiles.length > 0 ? { files: msgFiles } : {}),
+        ...(!Array.isArray(basePayload.images) && msgImages.length > 0 ? { images: msgImages } : {}),
+        ...(generation !== undefined ? { foregroundGeneration: generation } : {}),
+      }
       try {
         const recv = coordDb.receiveMessage({
           workId,
@@ -1022,7 +1333,7 @@ export function install(rt) {
           senderAddress: opts.senderAddress,
           senderBotId: opts.senderBotId,
           bodyPreview: opts.bodyPreview ?? renderedText.slice(0, 400),
-          payload: { ...(opts.payload ?? {}), renderedText, ...(generation !== undefined ? { foregroundGeneration: generation } : {}) },
+          payload: notePayload,
           dshIdempotencyKey: idempotencyKey,
           wake: false,
         })
@@ -1068,6 +1379,24 @@ export function install(rt) {
                   safeDispatchErrorCode(lateError),
                 )
               },
+              onLateSettle: ({ rejected, value: lateAgent }) => {
+                if (rejected || !lateAgent) return
+                void replayPendingNotesToAgent(sessionId, {
+                  agent: lateAgent,
+                  dispatchLease,
+                  hintWorkId: workId,
+                  flush: true,
+                }).catch((lateReplayError) => {
+                  rt.warn?.(
+                    'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
+                    'note replay',
+                    sessionId,
+                    idempotencyKey,
+                    Math.max(0, Math.round(performance.now() - actStartedAt)),
+                    safeDispatchErrorCode(lateReplayError),
+                  )
+                })
+              },
             },
           ).catch((error) => {
             if (!actTimedOut && error?.code === 'session/activation-timeout') {
@@ -1109,6 +1438,12 @@ export function install(rt) {
           },
         }
         agent.appendNote(userMessage, { idempotencyKey })
+        recordAppendedNativeNote(agent, {
+          key: idempotencyKey,
+          workId,
+          seq: note?.seq,
+          exchangeId: userMessage.source?.exchangeId,
+        })
         if (typeof ctx.sessions?.flush === 'function') {
           const flBudgetMs = flushTimeoutMs()
           await boundedDispatchStage(
@@ -3167,24 +3502,11 @@ export function install(rt) {
       const caps = dshCapabilities(agent)
 
       if (notes.length > 0 && caps.zeroWakeNote && typeof agent.appendNote === 'function') {
-        for (const note of notes) {
-          if (!currentNote(work, note)) continue
-          const text = note.payload?.renderedText ?? note.bodyPreview ?? ''
-          if (text === '') continue
-          const noteKey = note.dshIdempotencyKey ?? note.dedupKey ?? `coord-note:${work.workId}:${note.seq}`
-          agent.appendNote(createUserMessage({
-            content: [{ type: 'text', text }],
-            source: {
-              kind: SOURCE_KIND,
-              form: 'relay',
-              role: note.payload?.role ?? 'note',
-              silent: true,
-              idempotencyKey: noteKey,
-              coordWorkId: work.workId,
-              coordNoteSeq: note.seq,
-            },
-          }), { idempotencyKey: noteKey })
-        }
+        appendStoredNotesToAgent(
+          agent,
+          notes.map(note => ({ work, workId: work.workId, note })),
+          { sessionId },
+        )
       }
 
       const body = formatInboxBatch(work, unreadMessages)
@@ -4932,6 +5254,7 @@ export function install(rt) {
       if (pending !== undefined) await pending.catch(() => {})
     },
     dispatchNote,
+    drainPendingNotes,
     moveSilentNotes,
     movePartDeliveryClaim,
     noteHeldPartDeliveryRecovery,

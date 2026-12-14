@@ -470,6 +470,8 @@ export interface HostRuntime {
   displayItems: any
   /** @owner src/host/turns.js */
   doingOf: any
+  /** @owner src/host/dsh-adapter.js */
+  drainPendingNotes: any
   /** @owner src/host/delivery.js */
   dropBotLedgers: any
   /** @owner src/host/models.js */

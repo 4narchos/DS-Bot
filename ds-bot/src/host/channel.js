@@ -3022,6 +3022,7 @@ export function install(rt) {
         try {
           if (beforeGroupPrompt?.(sessionId) === false) return false
           await reconcileCommittedRoomRetry(sessionId)
+          await rt.drainPendingNotes?.(sessionId)
           beforePrompt?.()
           await ctx.sessionController.prompt({
             requestId,
@@ -3078,6 +3079,7 @@ export function install(rt) {
       } else {
         await rt.ensureCapabilities(sessionId)
         const agent = await rt.resolveAgent(sessionId)
+        await rt.drainPendingNotes?.(sessionId, { agent })
         agent.followup(createUserMessage({ content, source }))
         await ctx.sessions.flush(agent.session)
       }
@@ -3132,6 +3134,7 @@ export function install(rt) {
           source,
         })
       } else {
+        await rt.drainPendingNotes?.(sessionId, { agent })
         agent.followup(createUserMessage({ content, source }))
         await ctx.sessions.flush(agent.session)
       }

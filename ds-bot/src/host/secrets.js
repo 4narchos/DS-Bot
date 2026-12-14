@@ -1167,6 +1167,7 @@ export function install(rt) {
       })
       delivered = true
     } catch (error) {
+      if (error?.delivered === true) delivered = true
       rt.warn('ds-bot: secret note to %s failed: %s', botId, error)
     }
     if (!db || !request?.id) return

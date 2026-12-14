@@ -5,12 +5,14 @@
 // finish without blocking message injection), release session leases cleanly with zero
 // unhandledRejections, and emit redacted per-stage timing diagnostics on timeout or slow sends.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { format } from 'node:util'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createRuntime } from '../index.js'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
 import { install as installDelivery } from '../src/host/delivery.js'
 import { boundedDispatchStage, dispatchStageTimeout, formatDispatchTimings, positiveTimeoutMs, safeDispatchErrorCode } from '../src/host/dispatch-stage.js'
@@ -18,6 +20,9 @@ import { install as installAdapter } from '../src/host/dsh-adapter.js'
 import { install as installLedger } from '../src/host/ledger.js'
 import { install as installSessionLifecycle } from '../src/host/session-lifecycle.js'
 import { install as installSessionPool } from '../src/host/session-pool.js'
+import { install as installStore } from '../src/host/store.js'
+import { fakeContext } from './fake-ctx.js'
+import { afterRound } from './relay-rows.js'
 
 const tempDirs = []
 const cleanups = []
@@ -1333,6 +1338,729 @@ test('shared dispatch-stage primitive handles fast path, sync throws, strict/deg
   // Non-positive timeoutMs passes through without timing out
   const unbounded = await boundedDispatchStage(async () => { await delay(15); return 7 }, 'unbounded', 's1', 0)
   assert.equal(unbounded, 7)
+
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (P1-1 group flush timeout): slow flushSession crossing delivery flush budget after enqueue keeps roomTurn waiter alive, completes group round and room_work cleanly, and defers ledger dispatched until disk receipt persists', async () => {
+  const unhandled = trackUnhandledRejections()
+  const home = makeHome('p1-group-flush-timeout')
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['a'],
+    bots: {
+      a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 },
+      b: { id: 'b', name: 'Writer', role: 'Write', sessionId: 'b', createdAt: 2 },
+    },
+    rooms: {
+      r1: {
+        id: 'r1',
+        name: 'Ops',
+        members: ['a', 'b'],
+        mode: 'admin',
+        admin: 'a',
+        named: true,
+        sessions: { a: 'ga', b: 'gb' },
+        log: [],
+        seq: 0,
+        seen: {},
+      },
+    },
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    prefs: {},
+    revision: 0,
+  }))
+
+  const liveEvents = new Map()
+  const diskEvents = new Map()
+  const agentsMap = new Map()
+  const turns = new Map()
+  let eventSeq = 0
+  let msgCounter = 0
+
+  let gbFlushHold
+  let gbFlushActive
+  let gbFlushEntered
+  let gbFlushCalls = 0
+  const armGbFlushHold = () => {
+    gbFlushHold = Promise.withResolvers()
+    gbFlushActive = gbFlushHold
+    gbFlushEntered = Promise.withResolvers()
+  }
+  const releaseGbFlushHold = () => {
+    gbFlushActive?.resolve()
+    gbFlushActive = undefined
+  }
+
+  const ensureAgent = (sessionId) => {
+    if (agentsMap.has(sessionId)) return agentsMap.get(sessionId)
+    const events = []
+    liveEvents.set(sessionId, events)
+    diskEvents.set(sessionId, [])
+    const calls = []
+    const held = []
+    const nextStep = []
+    const recordSplice = (target, msg) => {
+      const entry = msg?.id !== undefined ? msg : { ...msg, id: `m-${sessionId}-${++msgCounter}` }
+      events.push({
+        seq: ++eventSeq,
+        type: 'agent/inbox/spliced',
+        data: { target, start: 0, removedCount: 0, inserted: [entry] },
+      })
+      return entry
+    }
+    const agent = {
+      id: sessionId,
+      status: 'idle',
+      session: {
+        id: sessionId,
+        header: {},
+        snapshotEvents: () => [...events],
+      },
+      calls,
+      inbox: {
+        nextStep,
+        nextTurn: held,
+        remove(id) {
+          for (const list of [nextStep, held]) {
+            const at = list.findIndex(m => m.id === id)
+            if (at !== -1) { list.splice(at, 1); return true }
+          }
+          return false
+        },
+      },
+      followup(msg) {
+        const entry = recordSplice('next-turn', msg)
+        calls.push(entry)
+        held.push(entry)
+      },
+      steer(msg) {
+        const entry = recordSplice('next-step', msg)
+        calls.push(entry)
+        nextStep.push(entry)
+      },
+      cancel() {},
+      async whenIdle() {},
+    }
+    agentsMap.set(sessionId, agent)
+    return agent
+  }
+
+  const ctx = fakeContext({
+    services: {
+      agents: {
+        get: id => agentsMap.get(id),
+        list: () => [...agentsMap.values()],
+      },
+      sessionPersistence: {
+        async open(sessionId) {
+          return {
+            async read() {
+              return { events: [...(diskEvents.get(sessionId) ?? [])] }
+            },
+            async close() {},
+          }
+        },
+      },
+    },
+  })
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
+    sessionController: {
+      create: async () => ({ sessionId: 's-new' }),
+      resolveAgent: async sessionId => ({ agent: ensureAgent(sessionId) }),
+      selectModel: async () => {},
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: {
+      flush: async (session) => {
+        const sid = session?.id
+        if (sid === 'gb') {
+          gbFlushCalls += 1
+          if (gbFlushHold !== undefined) {
+            const hold = gbFlushHold
+            gbFlushHold = undefined
+            gbFlushEntered?.resolve()
+            await hold.promise
+          }
+        }
+        if (typeof sid === 'string' && liveEvents.has(sid)) {
+          diskEvents.set(sid, [...liveEvents.get(sid)])
+        }
+        return true
+      },
+    },
+  })
+
+  const rt = createRuntime(ctx, { home })
+  rt.dispatchFlushTimeoutMs = 45
+  cleanups.push(async () => {
+    await rt.ledger?.flush?.()
+    await ctx.dispose()
+  })
+
+  const emit = (id, type, data) => {
+    const ev = { type, seq: ++eventSeq, data }
+    if (liveEvents.has(id)) liveEvents.get(id).push(ev)
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id }, ev)
+    }
+  }
+  const tool = (name, args, sessionId, exec = {}) =>
+    rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId }, ...exec })
+
+  const beginMemberTurn = (sessionId) => {
+    const ag = ensureAgent(sessionId)
+    const msg = ag.calls.at(-1)
+    ag.inbox.nextTurn.length = 0
+    ag.inbox.nextStep.length = 0
+    ag.status = 'running'
+    const turn = (turns.get(sessionId) ?? 0) + 1
+    turns.set(sessionId, turn)
+    emit(sessionId, 'turn/start', { turn })
+    emit(sessionId, 'user/message', { content: msg.content, source: msg.source })
+    return msg
+  }
+  const finishMemberTurn = (sessionId, replyText) => {
+    const ag = ensureAgent(sessionId)
+    emit(sessionId, 'assistant/message', { message: { content: [{ type: 'text', text: replyText }] } })
+    ag.status = 'idle'
+    emit(sessionId, 'turn/end', { turn: turns.get(sessionId), reason: { kind: 'completed' } })
+  }
+
+  const until = async (check, maxMs = 4000, label = 'condition') => {
+    const deadline = Date.now() + maxMs
+    while (!check() && Date.now() < deadline) await delay(15)
+    assert.ok(check(), `Timed out waiting for ${label}`)
+  }
+
+  await tool('list_bots', {}, 'a')
+  ensureAgent('r1')
+
+  // Part 1: User group message with pending room ledger row.
+  // Flush on Writer's group session `gb` stalls past `dispatchFlushTimeoutMs` (45ms) AFTER enqueue.
+  armGbFlushHold()
+  const room = rt.roomOf('r1')
+  const book = `group-${room.id}`
+  const pendingSeq = room.seq + 1
+  room.seq = pendingSeq
+  rt.ledger.append(book, {
+    seq: pendingSeq,
+    who: 'User',
+    text: '@Writer please summarize the report',
+    time: Date.now(),
+    dispatch: 'pending',
+    rpcId: 'rpc-p1-flush-1',
+  })
+  await rt.ledger.written(book)
+  rt.roomInbox.set('r1', [{
+    text: '@Writer please summarize the report',
+    logged: pendingSeq,
+    ledgerDispatchSeq: pendingSeq,
+    rpcId: 'rpc-p1-flush-1',
+  }])
+
+  let round1Result
+  let round1Error
+  const stop1 = new AbortController()
+  cleanups.push(() => { releaseGbFlushHold(); stop1.abort(); rt.stopRoomRound?.('r1') })
+  void tool('group_relay', {}, 'r1', { callId: 'call-p1-1', signal: stop1.signal })
+    .then(async (val) => { round1Result = await afterRound(rt, 'r1', val) })
+    .catch((err) => { round1Error = err })
+
+  // Wait until `gb` has the message enqueued AND flush is actively blocked.
+  await until(() => ensureAgent('gb').calls.length === 1, 2000, 'Writer enqueue')
+  await waitWithin(gbFlushEntered.promise, 2000, 'Writer flush entered')
+  // Wait strictly past the 45ms flush timeout so `rt.deliver` has rejected with `error.delivered = true`.
+  await delay(85)
+
+  assert.equal(round1Error, undefined, 'group round must not error on post-enqueue flush timeout')
+  assert.equal(round1Result, undefined, 'group round must still be awaiting Writer answer, not prematurely ended')
+  assert.equal(rt.roomWaiters.size, 1, 'roomTurn waiter must stay alive after post-enqueue flush timeout')
+  assert.equal(
+    room.log.some(line => line.kind === 'failed'),
+    false,
+    `post-enqueue flush timeout must not emit a failed line: ${JSON.stringify(room.log)}`,
+  )
+  // Durability invariant: while disk flush has not landed, ledger row must NOT be marked dispatched yet.
+  const dispatchedBeforeFlush = rt.ledger.records(book).some(
+    rec => rec.event === 'dispatched' && rec.targetSeq === pendingSeq && (rec.all === true || rec.botId === 'b'),
+  )
+  assert.equal(dispatchedBeforeFlush, false, 'room ledger must NOT mark seq dispatched before member receipt persists on disk')
+
+  // Now Writer runs its turn and answers, AND the stalled flush completes cleanly!
+  beginMemberTurn('gb')
+  releaseGbFlushHold()
+  finishMemberTurn('gb', 'Summary is ready after slow flush.')
+
+  await until(() => round1Result !== undefined, 3000, 'group round 1 completion')
+  assert.equal(round1Error, undefined)
+  assert.equal(room.log.some(line => line.kind === 'failed'), false, 'group round must finish without any failure line')
+  assert.ok(
+    room.log.some(line => line.botId === 'b' && line.text === 'Summary is ready after slow flush.'),
+    `expected Writer answer in room.log, got: ${JSON.stringify(room.log)}`,
+  )
+  // Once flush persisted the member's receipt to disk, ledger reconciler marks seq dispatched WITHOUT re-delivering.
+  await until(
+    () => rt.ledger.records(book).some(
+      rec => rec.event === 'dispatched' && rec.targetSeq === pendingSeq && (rec.all === true || rec.botId === 'b'),
+    ),
+    3000,
+    'ledger dispatched mark after late flush persists',
+  )
+  assert.equal(ensureAgent('gb').calls.length, 1, 'reconciler must never double-deliver after late flush completes')
+  assert.ok(gbFlushCalls >= 1)
+
+  // Part 2: Bot-to-Bot group delegation (`room_work` in SQLite).
+  // Chief delegates to Writer inside the group; Writer's flush crosses `dispatchFlushTimeoutMs`, then succeeds.
+  const stop2 = new AbortController()
+  let round2Result
+  let round2Error
+  cleanups.push(() => { releaseGbFlushHold(); stop2.abort(); rt.stopRoomRound?.('r1') })
+  emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief please delegate to Writer' }], source: { kind: 'user' } })
+  void tool('group_relay', {}, 'r1', { callId: 'call-p1-2', signal: stop2.signal })
+    .then(async (val) => { round2Result = await afterRound(rt, 'r1', val) })
+    .catch((err) => { round2Error = err })
+
+  await until(() => ensureAgent('ga').calls.length === 1, 2000, 'Chief turn start')
+  beginMemberTurn('ga')
+  armGbFlushHold()
+  const delOut = await tool('delegate_work', { to: 'Writer', goal: 'Draft release checklist' }, 'ga')
+  assert.match(delOut, /Writer/)
+  finishMemberTurn('ga', 'Delegated checklist to Writer.')
+
+  await until(() => ensureAgent('gb').calls.length === 2, 2000, 'Writer delegated enqueue')
+  await waitWithin(gbFlushEntered.promise, 2000, 'Writer delegated flush entered')
+  const childWork = rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+    .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+  assert.ok(childWork, 'expected room_work created for Writer delegation')
+  // Wait strictly past the 45ms flush timeout.
+  await delay(85)
+  assert.notEqual(
+    rt.coordDb.getWork(childWork.workId)?.status,
+    'failed',
+    'room_work must NOT be prematurely settled failed when flush times out after enqueue',
+  )
+  assert.equal(rt.roomWaiters.size, 1, 'delegated Writer roomWaiter must stay alive after post-enqueue flush timeout')
+
+  // Writer answers and the slow flush completes -> child work settles `done` and Chief gets woken to wrap up!
+  beginMemberTurn('gb')
+  releaseGbFlushHold()
+  finishMemberTurn('gb', 'Release checklist drafted and verified.')
+
+  await until(() => rt.coordDb.getWork(childWork.workId)?.status === 'done', 3000, 'room_work settled done')
+  assert.equal(rt.coordDb.getWork(childWork.workId)?.status, 'done')
+  assert.equal(room.log.some(line => line.kind === 'failed'), false, 'delegation round must have zero failure notices')
+
+  // Chief wakes with Writer's completed result and closes the round cleanly.
+  await until(() => ensureAgent('ga').calls.length === 2, 3000, 'Chief synthesis wake')
+  beginMemberTurn('ga')
+  finishMemberTurn('ga', 'All set, checklist is ready.')
+  await until(() => round2Result !== undefined, 3000, 'group round 2 completion')
+  assert.equal(round2Error, undefined)
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (P1-2 silent notes after late cold activation): pending SQLite notes survive dispatchNote activation timeout, deliver once on direct chat turn via sendUser or pre-step, and honor write-lease and generation guards', async () => {
+  const unhandled = trackUnhandledRejections()
+
+  const runPreStepWaterfall = async (ctx, payload, terminalNext) => {
+    const raw = ctx.listeners.get('agent/pre-step') ?? []
+    let idx = 0
+    const next = async () => {
+      if (idx < raw.length) {
+        const fn = raw[idx++]
+        return fn(payload, next)
+      }
+      return terminalNext()
+    }
+    return next()
+  }
+
+  const makeDirectChatHost = async (tag, { capabilities = { zeroWakeNote: true, idempotency: true } } = {}) => {
+    const home = makeHome(tag)
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotIds: ['a'],
+      bots: {
+        a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'dm-a', createdAt: 1 },
+        b: { id: 'b', name: 'Writer', role: 'Write', sessionId: 'dm-b', createdAt: 2 },
+      },
+      rooms: {},
+      agents: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+      prefs: {},
+      revision: 0,
+    }))
+
+    const agentsMap = new Map()
+    const turns = new Map()
+    const turnInputs = []
+    let seq = 0
+    let msgId = 0
+
+    const makeNativeAgent = (sessionId) => {
+      const events = []
+      const notes = []
+      const inboxNotes = []
+      const recordSplice = (target, msg) => {
+        const entry = msg?.id !== undefined ? msg : { ...msg, id: `n-${sessionId}-${++msgId}` }
+        events.push({
+          seq: ++seq,
+          type: 'agent/inbox/spliced',
+          data: { target, start: 0, removedCount: 0, inserted: [entry] },
+        })
+        return entry
+      }
+      return {
+        id: sessionId,
+        status: 'idle',
+        capabilities: { ...capabilities },
+        session: {
+          id: sessionId,
+          header: {},
+          requestHeader: () => undefined,
+          snapshotEvents: () => [...events],
+        },
+        inbox: {
+          nextStep: [],
+          nextTurn: [],
+          notes: inboxNotes,
+          remove() { return false },
+        },
+        notes,
+        events,
+        followup() {},
+        steer() {},
+        appendNote(msg, opts) {
+          const entry = recordSplice('note', msg)
+          notes.push({ msg: entry, opts })
+          inboxNotes.push(entry)
+        },
+        async whenIdle() {},
+      }
+    }
+
+    const chiefAgent = makeNativeAgent('dm-a')
+    agentsMap.set('dm-a', chiefAgent)
+    const writerAgent = makeNativeAgent('dm-b')
+
+    let resolveWriterBehavior = async () => writerAgent
+    const ctx = fakeContext({
+      services: {
+        agents: {
+          get: id => agentsMap.get(id),
+          list: () => [...agentsMap.values()],
+        },
+      },
+    })
+    const emit = (id, type, data) => {
+      const ev = { type, seq: ++seq, data }
+      const ag = agentsMap.get(id)
+      if (ag?.events) ag.events.push(ev)
+      for (const listener of ctx.listeners.get('session/event') ?? []) {
+        if (listener.length >= 2) listener({ id }, ev)
+      }
+    }
+
+    Object.assign(ctx, {
+      llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+      workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
+      sessionTitle: { rename: async () => {} },
+      sessions: { flush: async () => true },
+      sessionController: {
+        capabilities: { ...capabilities },
+        create: async () => ({ sessionId: 's-new' }),
+        selectModel: async () => {},
+        page: async () => ({ events: [], hasMore: false }),
+        async resolveAgent(sessionId) {
+          if (sessionId === 'dm-b') {
+            const ag = await resolveWriterBehavior()
+            return { agent: ag }
+          }
+          const ag = agentsMap.get(sessionId)
+          if (!ag) return { error: { code: 'session/not-found', message: `missing ${sessionId}` } }
+          return { agent: ag }
+        },
+        async prompt(request) {
+          const sid = request.sessionId
+          let ag = agentsMap.get(sid)
+          if (!ag && sid === 'dm-b') {
+            ag = writerAgent
+            agentsMap.set(sid, ag)
+          }
+          const turn = (turns.get(sid) ?? 0) + 1
+          turns.set(sid, turn)
+          ag.status = 'running'
+          const claimedNotes = ag.inbox.notes.splice(0)
+          if (claimedNotes.length > 0) {
+            ag.events.push({
+              seq: ++seq,
+              type: 'agent/inbox/spliced',
+              data: { target: 'note', start: 0, removedCount: claimedNotes.length, inserted: [], outcome: 'claimed' },
+            })
+          }
+          const userMsg = createUserMessage({
+            content: request.content,
+            source: { kind: 'user', rpcId: request.requestId },
+          })
+          const claimed = [...claimedNotes, userMsg]
+          const decision = await runPreStepWaterfall(
+            ctx,
+            { agent: ag, step: 1, messages: claimed, signal: new AbortController().signal },
+            async () => ({ kind: 'enter', messages: claimed }),
+          )
+          const finalMessages = decision?.kind === 'enter' && Array.isArray(decision.messages) ? decision.messages : []
+          turnInputs.push({ sessionId: sid, turn, messages: finalMessages })
+          emit(sid, 'turn/start', { turn })
+          for (const msg of finalMessages) {
+            emit(sid, 'user/message', { content: msg.content, source: msg.source })
+          }
+          emit(sid, 'assistant/message', { message: { content: [{ type: 'text', text: 'Ack.' }] } })
+          ag.status = 'idle'
+          emit(sid, 'turn/end', { turn, reason: { kind: 'completed' } })
+          return { accepted: true, sessionId: sid }
+        },
+      },
+    })
+
+    const rt = createRuntime(ctx, { home })
+    rt.dispatchActivationTimeoutMs = 40
+    rt.dispatchFlushTimeoutMs = 40
+    rt.ensureCapabilities = async () => {}
+    cleanups.push(async () => {
+      await rt.ledger?.flush?.()
+      await ctx.dispose()
+    })
+    await rt.load()
+    const tool = (name, args, sessionId) =>
+      rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId } })
+    return {
+      home,
+      ctx,
+      rt,
+      agentsMap,
+      writerAgent,
+      turnInputs,
+      tool,
+      setResolveWriter(fn) { resolveWriterBehavior = fn },
+    }
+  }
+
+  // Case A: Cold activation crosses dispatchNote budget -> resolves LATE -> user sends direct chat prompt via sendUser.
+  // Verify Bot receives the note ONCE in Turn 1 and ZERO times in Turn 2!
+  {
+    const h = await makeDirectChatHost('p1-2-late-resolve')
+    const lateGate = Promise.withResolvers()
+    h.setResolveWriter(async () => {
+      await lateGate.promise
+      h.agentsMap.set('dm-b', h.writerAgent)
+      return h.writerAgent
+    })
+
+    const noteOut = await waitWithin(
+      h.tool('note_bot', { to: 'Writer', note: 'Migration complete; branch is ready.' }, 'dm-a'),
+      500,
+      'note_bot must return promptly when cold activation crosses dispatchNote budget',
+    )
+    assert.match(noteOut, /Left a silent note for Writer/)
+    assert.equal(h.writerAgent.notes.length, 0, 'note must not be appended yet while activation is timed out')
+    assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 1, 'note must be durably queued in SQLite')
+
+    // Cold activation finishes late -> note is replayed onto native appendNote.
+    lateGate.resolve()
+    await delay(40)
+    assert.equal(h.writerAgent.notes.length, 1, 'late cold activation must replay pending SQLite note onto native appendNote')
+
+    // User sends direct chat prompt #1 via channel.js sendUser.
+    await h.rt.sendUser({
+      sessionId: 'b',
+      requestId: 'req-direct-1',
+      content: [{ type: 'text', text: 'What is the latest status?' }],
+    })
+    assert.equal(h.turnInputs.length, 1)
+    const turn1Notes = h.turnInputs[0].messages.filter(m => m?.source?.silent === true)
+    assert.equal(turn1Notes.length, 1, 'direct chat turn 1 must receive the pending note EXACTLY ONCE')
+    assert.match(turn1Notes[0].content[0].text, /Migration complete; branch is ready\./)
+    assert.equal(h.writerAgent.notes.length, 1, 'sendUser drain must deduplicate and never double-append')
+    assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 0, 'committed note user/message must ack SQLite row')
+
+    // User sends direct chat prompt #2 -> note must NOT be replayed a second time.
+    await h.rt.sendUser({
+      sessionId: 'b',
+      requestId: 'req-direct-2',
+      content: [{ type: 'text', text: 'Any follow-up?' }],
+    })
+    assert.equal(h.turnInputs.length, 2)
+    const turn2Notes = h.turnInputs[1].messages.filter(m => m?.source?.silent === true)
+    assert.equal(turn2Notes.length, 0, 'subsequent direct chat turn must NOT receive the note again')
+
+    // Cross-restart deduplication: a brand-new Agent instance (empty WeakMap) whose persisted
+    // session log already contains the native `target: 'note'` splice must NOT get double-appended.
+    const restartRecv = h.rt.coordDb.receiveMessage({
+      workId: 'fg:b',
+      kind: 'note',
+      dedupKey: 'restart-dedup-note',
+      dshIdempotencyKey: 'restart-dedup-note',
+      bodyPreview: 'Already flushed note',
+      payload: { renderedText: '[Note from Chief · FYI only, no reply needed]\nAlready flushed note', role: 'note' },
+      wake: false,
+    })
+    const restartedNotes = []
+    const restartedAgent = {
+      id: 'dm-b',
+      status: 'idle',
+      capabilities: { zeroWakeNote: true, idempotency: true },
+      session: {
+        id: 'dm-b',
+        snapshotEvents: () => [{
+          seq: 1,
+          type: 'agent/inbox/spliced',
+          data: {
+            target: 'note',
+            start: 0,
+            removedCount: 0,
+            inserted: [{
+              id: 'persisted-n1',
+              source: { idempotencyKey: 'restart-dedup-note', coordWorkId: 'fg:b', coordNoteSeq: restartRecv.message.seq },
+            }],
+          },
+        }],
+      },
+      inbox: { nextStep: [], nextTurn: [], notes: [] },
+      appendNote(msg, opts) { restartedNotes.push({ msg, opts }) },
+    }
+    h.agentsMap.set('dm-b', restartedAgent)
+    assert.equal(await h.rt.drainPendingNotes('dm-b'), 0, 'persisted native note in snapshotEvents must not be re-appended after restart')
+    assert.equal(restartedNotes.length, 0)
+  }
+
+  // Case B: Cold activation REJECTS with session/activation-timeout (e.g. session-pool aborted it so onLateSettle never receives an agent),
+  // then recipient later activates when user sends direct chat prompt via sendUser AND separately via direct prompt bypassing sendUser.
+  {
+    const h = await makeDirectChatHost('p1-2-reject-then-direct')
+    let failFirst = true
+    h.setResolveWriter(async () => {
+      if (failFirst) {
+        failFirst = false
+        throw Object.assign(new Error('activation timed out'), { code: 'session/activation-timeout' })
+      }
+      h.agentsMap.set('dm-b', h.writerAgent)
+      return h.writerAgent
+    })
+
+    await h.tool('note_bot', { to: 'Writer', note: 'Note after activation rejection' }, 'dm-a')
+    assert.equal(h.writerAgent.notes.length, 0)
+    assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 1)
+
+    // Direct chat via sendUser drains pending SQLite note natively before prompting.
+    await h.rt.sendUser({
+      sessionId: 'b',
+      requestId: 'req-direct-b1',
+      content: [{ type: 'text', text: 'Check note' }],
+    })
+    const t1Notes = h.turnInputs[0].messages.filter(m => m?.source?.silent === true)
+    assert.equal(t1Notes.length, 1, 'sendUser direct turn must deliver pending SQLite note once even after activation rejection')
+    assert.match(t1Notes[0].content[0].text, /Note after activation rejection/)
+    assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 0)
+
+    // Now test bypassing sendUser completely (direct ctx.sessionController.prompt on native zeroWakeNote agent):
+    // agent/pre-step safety net MUST still deliver a pending SQLite note once and never twice!
+    h.agentsMap.delete('dm-b')
+    failFirst = true
+    await h.tool('note_bot', { to: 'Writer', note: 'Direct pre-step safety net note' }, 'dm-a')
+    assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 1)
+
+    await h.ctx.sessionController.prompt({
+      requestId: 'req-raw-prompt-1',
+      sessionId: 'dm-b',
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Raw prompt 1' }],
+    })
+    const t2Notes = h.turnInputs[1].messages.filter(m => m?.source?.silent === true)
+    assert.equal(t2Notes.length, 1, 'agent/pre-step must deliver un-appended SQLite note even when zeroWakeNote is true')
+    assert.match(t2Notes[0].content[0].text, /Direct pre-step safety net note/)
+    assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 0)
+
+    await h.ctx.sessionController.prompt({
+      requestId: 'req-raw-prompt-2',
+      sessionId: 'dm-b',
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Raw prompt 2' }],
+    })
+    assert.equal(h.turnInputs[2].messages.filter(m => m?.source?.silent === true).length, 0)
+  }
+
+  // Case C: Write-lease loss AND foreground generation rollover guard late activation replay.
+  {
+    // C1: state.lock swapped while cold activation is in flight -> late resolve must NOT call appendNote.
+    const home = makeHome('p1-2-lease-loss')
+    writeFileSync(join(home, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+    const lateAgent = makeFakeAgent('sess-late-lease')
+    lateAgent.capabilities = { zeroWakeNote: true }
+    const lateGate = Promise.withResolvers()
+    const ctx = {
+      get: () => undefined,
+      sessionController: { capabilities: { zeroWakeNote: true } },
+      sessions: { flush: async () => true },
+      on: () => () => {},
+      effect: (fn) => {
+        const d = fn()
+        if (typeof d === 'function') cleanups.push(d)
+        return () => {}
+      },
+    }
+    const rt = {
+      ctx,
+      home,
+      statePath: join(home, 'state.json'),
+      autoRoomName: () => 'Room',
+      retitleRoom: async () => {},
+      warn: () => {},
+      dispatchActivationTimeoutMs: 30,
+      resolveAgent: async () => {
+        await lateGate.promise
+        return lateAgent
+      },
+    }
+    installStore(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    cleanups.push(() => { rt.coordDb?.close?.() })
+    await rt.load()
+
+    const { work } = rt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-late-lease' })
+    const res = await rt.dispatchNote(work.workId, 'Must not append after lease loss', { idempotencyKey: 'lease-note-1' })
+    assert.equal(res.delivered, false)
+    assert.equal(res.queuedInDb, true)
+
+    // Swap state.lock to another live owner BEFORE late activation resolves.
+    writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-writer', since: Date.now() }))
+    lateGate.resolve()
+    await delay(40)
+    assert.equal(lateAgent.notes.length, 0, 'late cold activation must recheck write lease and refuse appendNote after lock swap')
+
+    // C2: foregroundNoteGeneration rollover while cold activation is in flight -> stale note must NOT be replayed.
+    const hGen = await makeDirectChatHost('p1-2-gen-rollover')
+    const genGate = Promise.withResolvers()
+    hGen.setResolveWriter(async () => {
+      await genGate.promise
+      hGen.agentsMap.set('dm-b', hGen.writerAgent)
+      return hGen.writerAgent
+    })
+    await hGen.tool('note_bot', { to: 'Writer', note: 'Stale generation note' }, 'dm-a')
+    assert.equal(hGen.writerAgent.notes.length, 0)
+    hGen.rt.state.bots.b.foregroundNoteGeneration = 'fresh-part-gen'
+    genGate.resolve()
+    await delay(40)
+    assert.equal(hGen.writerAgent.notes.length, 0, 'late replay must respect foregroundNoteGeneration and skip retired notes')
+  }
 
   assert.deepEqual(unhandled, [])
 })

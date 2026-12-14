@@ -20,6 +20,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { claimsFor } from './claims.js'
 import {
+  DISPATCH_FLUSH_TIMEOUT_MS,
   GROUP_LINE_READ,
   HISTORY_PAGE,
   HISTORY_TIMEOUT_MS,
@@ -33,6 +34,7 @@ import {
   TEXT_KEPT,
   isWorkTool,
 } from './constants.js'
+import { boundedDispatchStage, positiveTimeoutMs } from './dispatch-stage.js'
 import { searchGroupBook } from './group-search.js'
 import { extractClaimKeys, mergeDuplicateRevision, normalizeGoalKey, stripLeadingMentions } from './handoffs.js'
 import { parseBook } from './ledger.js'
@@ -1959,7 +1961,12 @@ export function install(rt) {
     if (typeof ctx.sessions?.flush === 'function' && session !== undefined) {
       let flushed
       try {
-        flushed = await ctx.sessions.flush(session)
+        flushed = await boundedDispatchStage(
+          () => ctx.sessions.flush(session),
+          'session flush',
+          sessionId,
+          positiveTimeoutMs(rt.dispatchFlushTimeoutMs, DISPATCH_FLUSH_TIMEOUT_MS),
+        )
       } catch (error) {
         return { persistedSeqs: [], unpersistedSeqs: seqList, error }
       }
@@ -6600,27 +6607,34 @@ export function install(rt) {
     }
     const roomMessageIdentities = [...roomMessageIdentitySet]
     try {
-      await rt.deliver({
-        fromId: undefined,
-        toId: member.id,
-        sessionId,
-        role: 'room',
-        roomId: room.id,
-        exchangeId,
-        ...(deliveryKey ? { idempotencyKey: deliveryKey } : {}),
-        note,
-        text,
-        images,
-        files,
-        steer: busy,
-        ...(by ? { askedBy: by } : {}),
-        ...(slot.resultRef ? { resultRef: slot.resultRef } : {}),
-        ...(slot.workId ? { work: slot.workId, batchKey: slot.workId } : {}),
-        ...(slot.resumedUpstream ? { resumedUpstream: true } : {}),
-        ...(slot.userOriginated ? { userOriginated: true } : {}),
-        ...(ledgerDispatchSeqs.length > 0 ? { ledgerDispatchSeqs } : {}),
-        ...(roomMessageIdentities.length > 0 ? { roomMessageIdentities } : {}),
-        shouldEnqueue: (agent) => {
+      let flushConfirmed = true
+      try {
+        await rt.deliver({
+          fromId: undefined,
+          toId: member.id,
+          sessionId,
+          role: 'room',
+          roomId: room.id,
+          exchangeId,
+          ...(deliveryKey ? { idempotencyKey: deliveryKey } : {}),
+          note,
+          text,
+          images,
+          files,
+          steer: busy,
+          ...(by ? { askedBy: by } : {}),
+          ...(slot.resultRef ? { resultRef: slot.resultRef } : {}),
+          ...(slot.workId ? { work: slot.workId, batchKey: slot.workId } : {}),
+          ...(slot.resumedUpstream ? { resumedUpstream: true } : {}),
+          ...(slot.userOriginated ? { userOriginated: true } : {}),
+          ...(ledgerDispatchSeqs.length > 0 ? { ledgerDispatchSeqs } : {}),
+          ...(roomMessageIdentities.length > 0 ? { roomMessageIdentities } : {}),
+          onFlushSettled: ({ ok }) => {
+            if (!ok || ledgerDispatchSeqs.length === 0) return
+            if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room || rt.readOnly?.() !== undefined) return
+            schedulePendingRoomLedgerRetry(room.id, { resetBackoff: true })
+          },
+          shouldEnqueue: (agent) => {
           if (
             disposed
             || rt.deletingRooms?.has(room.id)
@@ -6727,6 +6741,18 @@ export function install(rt) {
           return true
         },
       })
+      } catch (error) {
+        if (error?.delivered === true && !lostSession(error)) {
+          // Post-enqueue flush timed out or errored after the message was already
+          // enqueued into the member's session: keep the waiter alive so the Bot's
+          // live turn finishes cleanly, while deferring ledger `dispatched` marks
+          // until persisted-receipt verification succeeds.
+          flushConfirmed = false
+          rt.warn('ds-bot: group delivery to %s enqueued but post-enqueue flush did not complete: %s', member.name, error)
+        } else {
+          throw error
+        }
+      }
       if (enqueueSkipped) {
         const markBackfilledSeqs = async (seqs) => {
           if (!Array.isArray(seqs) || seqs.length === 0) return
@@ -6783,17 +6809,22 @@ export function install(rt) {
       room.seen[member.id] = Math.max(room.seen[member.id] ?? 0, seenAt)
       if (meta !== undefined) rt.contextRuntime?.setGroupMeta?.(sessionId, meta, { persist: false })
       if (ledgerDispatchSeqs.length > 0 && slot.ledgerDispatchSeqs !== undefined && slot.ledgerDispatchSeqs.size > 0) {
-        const liveMember = ctx.get?.('agents')?.get?.(sessionId)
-        const check = await confirmLiveMemberReceiptsPersisted(
-          room,
-          member.id,
-          [...slot.ledgerDispatchSeqs],
-          sessionId,
-          liveMember,
-        )
-        if (check.unpersistedSeqs.length > 0) {
-          for (const seq of check.unpersistedSeqs) slot.ledgerDispatchSeqs.delete(seq)
+        if (!flushConfirmed) {
+          slot.ledgerDispatchSeqs.clear()
           schedulePendingRoomLedgerRetry(room.id)
+        } else {
+          const liveMember = ctx.get?.('agents')?.get?.(sessionId)
+          const check = await confirmLiveMemberReceiptsPersisted(
+            room,
+            member.id,
+            [...slot.ledgerDispatchSeqs],
+            sessionId,
+            liveMember,
+          )
+          if (check.unpersistedSeqs.length > 0) {
+            for (const seq of check.unpersistedSeqs) slot.ledgerDispatchSeqs.delete(seq)
+            schedulePendingRoomLedgerRetry(room.id)
+          }
         }
       }
       onDelivered()

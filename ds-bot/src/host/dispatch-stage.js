@@ -98,7 +98,7 @@ export function boundedDispatchStage(work, stage, sessionId, timeoutMs, options 
       (value) => {
         if (settled) {
           if (timedOut) {
-            try { onLateSettle?.({ stage, sessionId, timeoutMs, elapsedMs: elapsed(), rejected: false }) } catch {}
+            try { onLateSettle?.({ stage, sessionId, timeoutMs, elapsedMs: elapsed(), rejected: false, value }) } catch {}
           }
           return
         }

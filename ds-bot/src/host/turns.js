@@ -135,6 +135,7 @@ export function answerSender(rt, id, source, text, long, options = {}) {
     ...(failureRequestId === undefined ? {} : { failureRequestId }),
   }).catch((error) => {
     rt.warn('ds-bot: reply delivery failed: %s', error)
+    if (error?.delivered === true) return
     rt.forgetDelivery?.(exchangeId)
     rt.answerMissed?.(source.exchangeId)
     const said = `${name} could not send its reply to you (${failureLine(turnFailure(error))}); what it had answered:\n`

@@ -492,6 +492,7 @@ export function install(rt) {
     ledgerDispatchSeqs,
     roomMessageIdentities,
     shouldEnqueue,
+    onFlushSettled,
   }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
@@ -867,6 +868,15 @@ export function install(rt) {
                       elapsedMs,
                       safeDispatchErrorCode(lateError),
                     )
+                  },
+                  onLateSettle: ({ rejected, value }) => {
+                    const ok = !rejected && value !== false
+                    if (ok && ledgerMeta !== undefined) {
+                      void markLedgerDelivered(ledgerMeta, targetSessionId)
+                    }
+                    if (typeof onFlushSettled === 'function') {
+                      try { onFlushSettled({ ok, rejected }) } catch {}
+                    }
                   },
                   onComplete: ({ elapsedMs }) => {
                     if (timings.flushMs === undefined) timings.flushMs = elapsedMs
