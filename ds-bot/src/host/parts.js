@@ -441,6 +441,20 @@ export function isOrphanToolUseError(error) {
   return false
 }
 
+const MAX_SET_TIMEOUT_MS = 2_147_483_647
+
+// Normalizes `config.heldBackStartupDelayMs`:
+// - `null` or `Infinity` disables the startup timer (`null`);
+// - finite numbers >= 0 are clamped to Node's max signed 32-bit timer delay;
+// - any other value (`undefined`, negative, `NaN`, non-number) falls back to `RESUME_DELAY_MS`.
+export function resolveHeldBackStartupDelayMs(raw) {
+  if (raw === null || raw === Infinity) return null
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.min(raw, MAX_SET_TIMEOUT_MS) || 0
+  }
+  return RESUME_DELAY_MS
+}
+
 export function install(rt) {
   const { ctx, config, state } = rt
 
@@ -3195,7 +3209,11 @@ export function install(rt) {
   // The plugin's own fiber is disposed (a reload, or DSH closing): every service
   // lookup fails with the same inactive-context error, and logging through rt.warn
   // would fail the same way, so an unloaded failure is noted once at info instead.
-  const unloaded = error => ctx.fiber?.uid === null || /in inactive context/.test(String(error?.message ?? error))
+  let disposed = false
+  const unloaded = error => disposed
+    || ctx.fiber?.uid === null
+    || error?.code === 'plugin/disposed'
+    || /in inactive context|Plugin context is inactive/.test(String(error?.message ?? error))
   const noteInfo = (template, ...args) => { try { ctx.logger.info(template, ...args) } catch {} }
 
   // A message's inbox boundary, the same one forward() delivers it to.
@@ -3294,20 +3312,24 @@ export function install(rt) {
   // Successor sessions whose handoff was claimed mid-preStep during heldBack() recovery:
   // re-run heldBack() as soon as that turn returns to idle instead of stalling on HELD_RETRY_MS.
   const handoffClaimedTargets = new Set()
+  const heldBackInactive = () => disposed || readOnly() || ctx.fiber?.uid === null
   let heldRetryTimer
   let heldRetryCount = 0
   function scheduleHeldBackRetry() {
-    if (heldRetryTimer !== undefined || readOnly() || ctx.fiber?.uid === null) return
+    if (heldRetryTimer !== undefined || heldBackInactive()) return
     if (Object.keys(state.switching ?? {}).length === 0) {
       heldRetryCount = 0
+      handoffClaimedTargets.clear()
       return
     }
     const delay = HELD_RETRY_MS[Math.min(heldRetryCount, HELD_RETRY_MS.length - 1)]
     heldRetryCount += 1
     heldRetryTimer = setTimeout(() => {
       heldRetryTimer = undefined
-      if (ctx.fiber?.uid === null || readOnly()) return
-      void heldBack().catch(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error))
+      if (heldBackInactive()) return
+      void heldBack().catch(error => {
+        if (!unloaded(error)) rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error)
+      })
     }, delay)
     heldRetryTimer.unref?.()
   }
@@ -3465,12 +3487,17 @@ export function install(rt) {
     const noteClaimed = () => {
       if (typeof fresh.id === 'string' && fresh.id !== '') handoffClaimedTargets.add(fresh.id)
     }
+    const clearClaimed = () => {
+      if (typeof fresh.id === 'string' && fresh.id !== '') handoffClaimedTargets.delete(fresh.id)
+    }
     if (existing.state === 'claimed') {
       noteClaimed()
       return false
     }
     if (existing.state !== 'missing') {
-      return confirmHandoffFlushed(fresh, matchesExistingHandoff, { requireDurable: sourceCorrupt, onClaimed: noteClaimed })
+      const flushed = await confirmHandoffFlushed(fresh, matchesExistingHandoff, { requireDurable: sourceCorrupt, onClaimed: noteClaimed })
+      if (flushed) clearClaimed()
+      return flushed
     }
     if (sourceCorrupt) return false
     const number = targetPart?.number ?? Math.max(2, parts.length)
@@ -3569,7 +3596,9 @@ export function install(rt) {
       content: [{ type: 'text', text }],
       source: handoffSource(recoveredJob, resume, { from: oldSessionId, omitOrigin: hasRuntimeLostUnread }),
     }))
-    return confirmHandoffFlushed(fresh, matchesExistingHandoff, { justQueued: true, onClaimed: noteClaimed })
+    const flushed = await confirmHandoffFlushed(fresh, matchesExistingHandoff, { justQueued: true, onClaimed: noteClaimed })
+    if (flushed) clearClaimed()
+    return flushed
   }
 
   // Splits stacked pending handoffs into batches with at most one distinct primary
@@ -3913,7 +3942,7 @@ export function install(rt) {
 
   async function handOnHeld(unit) {
     await rt.load()
-    if (rt.readOnly() !== undefined) return { driftedKeys: new Set(), driftedSameKey: false }
+    if (heldBackInactive()) return { driftedKeys: new Set(), driftedSameKey: false }
     let retryNeeded = false
     const driftedKeys = new Set()
     let driftedSameKey = false
@@ -3956,6 +3985,7 @@ export function install(rt) {
           delete state.switching[sessionId]
           await rt.save()
         } catch (error) {
+          if (unloaded(error)) return { driftedKeys, driftedSameKey }
           retryNeeded = true
           rt.warn('ds-bot: retired group part %s was not archived yet: %s', sessionId, error)
         } finally {
@@ -4041,6 +4071,7 @@ export function install(rt) {
           await rt.save()
         }
       } catch (error) {
+        if (unloaded(error)) return { driftedKeys, driftedSameKey }
         retryNeeded = true
         rt.warn('ds-bot: input kept in part %s was not handed on: %s', sessionId, error)
       } finally {
@@ -4156,6 +4187,7 @@ export function install(rt) {
               continue
             }
           }
+          if (unloaded(error)) return { driftedKeys, driftedSameKey }
           entry.error = error
           blockedIdx = i
           retryNeeded = true
@@ -4284,6 +4316,7 @@ export function install(rt) {
           delete owner.toolHistoryMinReleaseTurn
         }
       } catch (error) {
+        if (unloaded(error)) return { driftedKeys, driftedSameKey }
         retryNeeded = true
         rt.warn('ds-bot: input kept in parts targeting %s was not handed on: %s', target, error)
         continue
@@ -4347,6 +4380,7 @@ export function install(rt) {
           delete state.switching[sessionId]
           await rt.save()
         } catch (error) {
+          if (unloaded(error)) return { driftedKeys, driftedSameKey }
           if (error?.code === 'schedule/pending') noteInfo('ds-bot: keeping earlier part %s until schedules attach', sessionId)
           else {
             retryNeeded = true
@@ -4357,9 +4391,12 @@ export function install(rt) {
     }
     if (!retryNeeded) {
       heldRetryCount = 0
-      if (Object.keys(state.switching ?? {}).length === 0 && heldRetryTimer !== undefined) {
-        clearTimeout(heldRetryTimer)
-        heldRetryTimer = undefined
+      if (Object.keys(state.switching ?? {}).length === 0) {
+        handoffClaimedTargets.clear()
+        if (heldRetryTimer !== undefined) {
+          clearTimeout(heldRetryTimer)
+          heldRetryTimer = undefined
+        }
       }
     } else scheduleHeldBackRetry()
     return { driftedKeys, driftedSameKey }
@@ -6286,12 +6323,18 @@ export function install(rt) {
   }
 
   ctx.effect(() => {
-    const startupDelay = config.heldBackStartupDelayMs === undefined ? RESUME_DELAY_MS : config.heldBackStartupDelayMs
+    const startupDelay = resolveHeldBackStartupDelayMs(config.heldBackStartupDelayMs)
     const timer = startupDelay === null
       ? undefined
-      : setTimeout(() => void heldBack().catch(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error)), startupDelay)
+      : setTimeout(() => {
+          if (heldBackInactive()) return
+          void heldBack().catch(error => {
+            if (!unloaded(error)) rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error)
+          })
+        }, startupDelay)
     timer?.unref?.()
     return () => {
+      disposed = true
       clearTimeout(timer)
       clearTimeout(heldRetryTimer)
       heldRetryTimer = undefined
@@ -6318,9 +6361,13 @@ export function install(rt) {
     if (status === 'idle') {
       inFlightRouteEpoch.delete(agent.id)
       rt.retireSettledTasksAfterIdle?.(agent.id)
-      if (handoffClaimedTargets.delete(agent.id) && !readOnly() && ctx.fiber?.uid !== null) {
-        void Promise.resolve().then(() => heldBack())
-          .catch(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error))
+      if (handoffClaimedTargets.delete(agent.id) && !heldBackInactive()) {
+        void Promise.resolve().then(() => {
+          if (heldBackInactive()) return
+          return heldBack()
+        }).catch(error => {
+          if (!unloaded(error)) rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error)
+        })
       }
     }
     if (status === 'idle' && rt.isBotSession(agent.id)) {
@@ -7317,6 +7364,7 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     rt.forgetCacheAffinity?.(sessionId)
     inFlightRouteEpoch.delete(sessionId)
+    handoffClaimedTargets.delete(sessionId)
     hardPreStepBackoff.delete(sessionId)
     tails.delete(sessionId)
     clearTimeout(engineWakes.get(sessionId))
@@ -7340,6 +7388,7 @@ export function install(rt) {
     rt.forgetChatIndexSession?.(sessionId)
     condensedUnmeasured.delete(sessionId)
     inFlightRouteEpoch.delete(sessionId)
+    handoffClaimedTargets.delete(sessionId)
     cutOffs.delete(sessionId)
     rescued.delete(sessionId)
     toolHistoryRecovered.delete(sessionId)

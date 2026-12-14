@@ -13,9 +13,10 @@ import { releasedV4SessionFormatCodec } from '@deepseek-ai/dsh-session-format-v3
 import { apply as applyJsonlPersistence } from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { createRuntime } from '../index.js'
+import { createRuntime, inject as dsBotInject } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
-import { findMalformedToolHistory, isOrphanToolUseError } from '../src/host/parts.js'
+import { findMalformedToolHistory, isOrphanToolUseError, resolveHeldBackStartupDelayMs } from '../src/host/parts.js'
+import { RESUME_DELAY_MS } from '../src/host/resume.js'
 import {
   deriveVisibleMessages,
   diagnoseV4Log,
@@ -67,6 +68,7 @@ async function bootRealBotRuntime(t, {
   withRetryPlugin = false,
   retryPolicy,
   heldBackStartupDelayMs,
+  asPluginFiber = false,
   onTurn,
   onNote,
   onCreate,
@@ -227,12 +229,26 @@ async function bootRealBotRuntime(t, {
     questions: {},
   }))
 
-  const rt = createRuntime(root, {
+  const runtimeConfig = {
     home,
     memory: false,
     scheduleAttachWaitMs: 0,
     ...(heldBackStartupDelayMs !== undefined ? { heldBackStartupDelayMs } : {}),
-  })
+  }
+  let rt
+  let pluginFiber
+  if (asPluginFiber) {
+    pluginFiber = root.plugin({
+      name: 'ds-bot',
+      inject: dsBotInject,
+      apply(pluginCtx) {
+        rt = createRuntime(pluginCtx, runtimeConfig)
+      },
+    })
+    await pluginFiber
+  } else {
+    rt = createRuntime(root, runtimeConfig)
+  }
   const origWarn = rt.warn
   rt.warn = (...args) => {
     warnings.push(args.map(String).join(' '))
@@ -254,16 +270,18 @@ async function bootRealBotRuntime(t, {
     }))
   }
 
-  let disposed = false
-  const dispose = async () => {
-    if (disposed) return
-    disposed = true
-    await root.fiber.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  }
+  let disposePromise
+  const dispose = () => (disposePromise ??= (async () => {
+    try {
+      await pluginFiber?.dispose?.()
+      await root.fiber.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })())
   t.after(dispose)
 
-  return { root, rt, agents, dmAgent, groupAgent, calls, noteCalls, archived, warnings, home, dispose }
+  return { root, rt, pluginFiber, agents, dmAgent, groupAgent, calls, noteCalls, archived, warnings, home, dispose }
 }
 
 test('isOrphanToolUseError matches Anthropic, OpenAI, DeepSeek, Bedrock, and Gemini pairing 400s without false positives', () => {
@@ -2246,4 +2264,258 @@ test('R4 P1-2 late real tool/result after synthetic TOOL_OUTCOME_UNKNOWN or prio
     assert.equal(plan.status, 'unrepairable', 'out-of-turn replace referencing a normally closed tool/call via sourceEventSeqs must fail closed')
     assert.equal(plan.repaired, false)
   }
+})
+
+test('heldBackStartupDelayMs validates edge values without Node Timeout*Warning or 1ms collapse', async (t) => {
+  // Pure normalization contract
+  assert.equal(resolveHeldBackStartupDelayMs(null), null)
+  assert.equal(resolveHeldBackStartupDelayMs(Infinity), null)
+  assert.equal(resolveHeldBackStartupDelayMs(-Infinity), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs(undefined), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs(-1), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs(Number.NaN), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs('0'), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs(false), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs({}), RESUME_DELAY_MS)
+  assert.equal(Object.is(resolveHeldBackStartupDelayMs(0), 0), true)
+  assert.equal(Object.is(resolveHeldBackStartupDelayMs(-0), 0), true)
+  assert.equal(resolveHeldBackStartupDelayMs(250), 250)
+  assert.equal(resolveHeldBackStartupDelayMs(2_147_483_647), 2_147_483_647)
+  assert.equal(resolveHeldBackStartupDelayMs(2_147_483_648), 2_147_483_647)
+
+  const timeoutWarnings = []
+  const onWarning = (warning) => {
+    if (/Timeout.*Warning/i.test(warning?.name ?? '') || /Timeout/i.test(warning?.message ?? '')) {
+      timeoutWarnings.push(`${warning?.name}: ${warning?.message}`)
+    }
+  }
+  process.on('warning', onWarning)
+  t.after(() => process.off('warning', onWarning))
+
+  const tempHomes = []
+  const disposers = []
+  t.after(async () => {
+    for (const dispose of disposers.splice(0)) await dispose()
+    for (const dir of tempHomes.splice(0)) {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  const fired = []
+  const bootLight = (label, delay) => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-delay-')))
+    tempHomes.push(home)
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      workspaceId: 'ws-1',
+      mainBotIds: ['b1'],
+      revision: 1,
+      bots: { b1: { id: 'b1', sessionId: 'part-1', name: 'Alpha', role: 'Helper', instructions: '', createdAt: 1, model: 'mock/m' } },
+      rooms: {},
+      switching: { 'old-part': { botId: 'b1', archiveOnly: true } },
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+    }))
+    const ctx = fakeContext()
+    ctx.fiber = { uid: 1 }
+    ctx.workspaceRegistry = {
+      archiveSession: async () => { fired.push(label) },
+      unarchiveSession: async () => {},
+    }
+    const rtWarnings = []
+    const rt = createRuntime(ctx, { home, memory: false, heldBackStartupDelayMs: delay })
+    rt.warn = (...args) => { rtWarnings.push(args.map(String).join(' ')) }
+    disposers.push(() => ctx.dispose())
+    return { ctx, rt, rtWarnings }
+  }
+
+  const edgeCases = [
+    ['neg', -1],
+    ['nan', Number.NaN],
+    ['inf', Infinity],
+    ['null', null],
+    ['overflow', 2_147_483_648],
+    ['str', '1'],
+  ]
+  for (const [label, value] of edgeCases) bootLight(label, value)
+
+  // Wait long enough that a 1ms Node setTimeout collapse would have fired and flushed warnings.
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.deepEqual(timeoutWarnings, [], 'edge values must not emit Node Timeout*Warning')
+  assert.deepEqual(fired, [], 'disabled/invalid heldBackStartupDelayMs values must not collapse to 1ms')
+
+  // Positive control: a valid finite non-negative delay fires startup heldBack().
+  bootLight('valid-5ms', 5)
+  assert.equal(await waitFor(() => fired.includes('valid-5ms'), 2_000), true, 'valid finite heldBackStartupDelayMs must fire startup heldBack()')
+
+  // Startup timer must skip heldBack() if ctx.fiber became inactive before firing.
+  const inactive = bootLight('inactive-fiber', 15)
+  inactive.ctx.fiber.uid = null
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(fired.includes('inactive-fiber'), false, 'startup timer must not invoke heldBack() after ctx.fiber becomes inactive')
+  assert.deepEqual(inactive.rtWarnings, [], 'inactive startup timer must emit no warnings')
+})
+
+test('handoffClaimedTargets cleans up on settlement, session release, empty switching, and inactive disposal', async (t) => {
+  const { root, rt, agents, warnings, home, dispose } = await bootRealBotRuntime(t, {
+    heldBackStartupDelayMs: null,
+    onTurn: () => ({ text: 'ok' }),
+  })
+
+  const { agent: part1 } = await agents.create({
+    sessionId: 'part-1',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: home },
+  })
+  await agents.create({
+    sessionId: 'dm-b2',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: home },
+  })
+  const { agent: part2 } = await agents.create({
+    sessionId: 'part-2',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: home },
+  })
+
+  const handoff1 = createUserMessage({
+    content: [{ type: 'text', text: 'Part 2 starts' }],
+    source: { handoff: true, handoffFrom: 'dm-b1', exchangeId: 'ex-claimed-1' },
+  })
+  const handoff2 = createUserMessage({
+    content: [{ type: 'text', text: 'Part 2 starts' }],
+    source: { handoff: true, handoffFrom: 'dm-b2', exchangeId: 'ex-claimed-2' },
+  })
+  const seedClaimed = (agent, message) => {
+    agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 0, inserted: [message] })
+    agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
+  }
+  seedClaimed(part1, handoff1)
+  seedClaimed(part2, handoff2)
+
+  rt.state.bots.b1.sessionId = 'part-1'
+  rt.state.bots.b1.segments = [{ number: 1, sessionId: 'dm-b1' }, { number: 2, sessionId: 'part-1' }]
+  rt.state.bots.b2 = {
+    id: 'b2',
+    sessionId: 'part-2',
+    name: 'Beta',
+    role: 'Helper',
+    instructions: '',
+    createdAt: 2,
+    model: 'mock/m',
+    segments: [{ number: 1, sessionId: 'dm-b2' }, { number: 2, sessionId: 'part-2' }],
+  }
+  rt.state.switching = {
+    'dm-b1': { botId: 'b1', handoffPending: true, handoffMeta: { info: { exchangeId: 'ex-claimed-1' } } },
+    'dm-b2': { botId: 'b2', handoffPending: true, handoffMeta: { info: { exchangeId: 'ex-claimed-2' } } },
+  }
+  await rt.save()
+
+  const heldBackCalls = []
+  const origEnsureCapabilities = rt.ensureCapabilities
+  rt.ensureCapabilities = (...args) => {
+    heldBackCalls.push(`ensure:${args[0]}`)
+    return origEnsureCapabilities(...args)
+  }
+  const origResolveAgent = rt.resolveAgent
+  rt.resolveAgent = (...args) => {
+    if (args[0] === 'dm-b1' || args[0] === 'dm-b2') heldBackCalls.push(`source:${args[0]}`)
+    return origResolveAgent(...args)
+  }
+
+  // Positive control: claimed target records in handoffClaimedTargets and idle triggers heldBack().
+  await rt.heldBack()
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part1, status: 'idle' })
+  assert.equal(await waitFor(() => heldBackCalls.includes('ensure:part-1'), 2_000), true, 'positive control: claimed target idle must re-trigger heldBack()')
+  await new Promise(resolve => setTimeout(resolve, 25))
+
+  // 1) Settlement via confirmHandoffFlushed === true removes part-1 even while state.switching stays non-empty (dm-b2 still pending).
+  part1.session.append('user/message', handoff1, { surfaceOp: 'append' })
+  await rt.heldBack()
+  assert.equal(rt.state.switching['dm-b1'], undefined, 'dm-b1 must settle once handoff is logged')
+  assert.ok(rt.state.switching['dm-b2'], 'dm-b2 must stay pending so state.switching remains non-empty')
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part1, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(heldBackCalls, [], 'settled target must not retain stale handoffClaimedTargets entry')
+
+  // 2) Volatile unload (`idle-unload`) removes part-2 from handoffClaimedTargets.
+  assert.equal(rt.releaseSession('part-2', { reason: 'idle-unload', force: true }), true)
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part2, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(heldBackCalls, [], 'idle-unloaded target must not trigger stale heldBack()')
+
+  // 3) Permanent forget (`part-switched`) removes part-2 from handoffClaimedTargets.
+  await rt.heldBack()
+  assert.equal(rt.releaseSession('part-2', { reason: 'part-switched', force: true }), true)
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part2, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(heldBackCalls, [], 'permanently forgotten target must not trigger stale heldBack()')
+
+  // 4) Draining state.switching to empty in handOnHeld clears remaining handoffClaimedTargets.
+  await rt.heldBack()
+  rt.state.switching['dm-b2'] = { botId: 'b2', archiveOnly: true }
+  await rt.save()
+  await rt.heldBack()
+  assert.equal(Object.keys(rt.state.switching ?? {}).length, 0)
+  rt.state.switching['dm-b2'] = { botId: 'b2', handoffPending: true, handoffMeta: { info: { exchangeId: 'ex-claimed-2' } } }
+  await rt.save()
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part2, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(heldBackCalls, [], 'draining state.switching to empty must clear stale handoffClaimedTargets')
+
+  // 5) Root-context disposal racing a mid-flight idle->heldBack() pass must suppress "Plugin context is inactive" warnings.
+  await rt.heldBack()
+  root.emit('agent/status', { agent: part2, status: 'idle' })
+  await dispose()
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(
+    warnings.filter(w => /Plugin context is inactive|handing on input kept in earlier parts failed/i.test(w)),
+    [],
+    `root dispose race must not warn Plugin context is inactive; got ${JSON.stringify(warnings)}`,
+  )
+
+  // 6) Plugin child-fiber disposal immediately after idle sets ctx.fiber.uid = null synchronously:
+  //    the queued microtask must skip heldBack() completely and emit no warnings.
+  const child = await bootRealBotRuntime(t, {
+    heldBackStartupDelayMs: null,
+    asPluginFiber: true,
+    onTurn: () => ({ text: 'ok' }),
+  })
+  const { agent: childPart1 } = await child.agents.create({
+    sessionId: 'part-1',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: child.home },
+  })
+  seedClaimed(childPart1, handoff1)
+  child.rt.state.bots.b1.sessionId = 'part-1'
+  child.rt.state.bots.b1.segments = [{ number: 1, sessionId: 'dm-b1' }, { number: 2, sessionId: 'part-1' }]
+  child.rt.state.switching = {
+    'dm-b1': { botId: 'b1', handoffPending: true, handoffMeta: { info: { exchangeId: 'ex-claimed-1' } } },
+  }
+  await child.rt.save()
+
+  const childHeldBackCalls = []
+  const origChildEnsure = child.rt.ensureCapabilities
+  child.rt.ensureCapabilities = (...args) => {
+    childHeldBackCalls.push(`ensure:${args[0]}`)
+    return origChildEnsure(...args)
+  }
+  await child.rt.heldBack()
+  childHeldBackCalls.length = 0
+  child.root.emit('agent/status', { agent: childPart1, status: 'idle' })
+  await child.pluginFiber.dispose()
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(childHeldBackCalls, [], 'queued idle microtask must not invoke heldBack() after plugin fiber dispose()')
+  assert.deepEqual(
+    child.warnings.filter(w => /Plugin context is inactive|handing on input kept in earlier parts failed/i.test(w)),
+    [],
+    `plugin fiber dispose race must not warn Plugin context is inactive; got ${JSON.stringify(child.warnings)}`,
+  )
+  await child.dispose()
 })

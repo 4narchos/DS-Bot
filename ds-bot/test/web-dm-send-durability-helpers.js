@@ -399,14 +399,12 @@ export async function createRealDshWebHost(t, {
     return crashDir
   }
 
-  let disposed = false
-  const dispose = async () => {
-    if (disposed) return
-    disposed = true
+  let disposePromise
+  const dispose = () => (disposePromise ??= (async () => {
     holdGate.resolve()
     try { await fiber?.dispose?.() } catch {}
     try { await root.stop() } catch {}
-  }
+  })())
   t.after(dispose)
 
   return {
