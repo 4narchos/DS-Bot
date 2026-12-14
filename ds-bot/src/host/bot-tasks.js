@@ -1330,14 +1330,21 @@ export function install(rt) {
       }
     }
     const src = message?.source
-    if (src?.kind === SOURCE_KIND && src.role === 'post') {
-      if (!rt.isMovingInboxMessage?.(message.id)) {
-        rt.roomRelayDiscarded?.(src, agent?.id ?? agent?.session?.id)
+    if (src?.kind === SOURCE_KIND && !rt.isMovingInboxMessage?.(message?.id)) {
+      if (typeof src.exchangeId === 'string' && src.exchangeId !== '') {
+        rt.forgetDelivery?.(src.exchangeId)
       }
-      return
-    }
-    if (src?.kind === SOURCE_KIND && src.role === 'room' && typeof src.exchangeId === 'string' && src.exchangeId !== '' && !rt.isMovingInboxMessage?.(message.id)) {
-      rt.finishLateRoomExchange?.(src.exchangeId)
+      if (src.role === 'post') {
+        rt.roomRelayDiscarded?.(src, discardSid)
+        return
+      }
+      if (src.role === 'room' && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
+        rt.finishLateRoomExchange?.(src.exchangeId)
+      }
+      const groupOwner = discardSid !== undefined ? rt.groupOwners?.get(discardSid) : undefined
+      if (groupOwner !== undefined) {
+        void rt.settleRoomReports?.(groupOwner.roomId).catch(error => rt.warn('ds-bot: settling reports after discarded delivery failed: %s', error))
+      }
     }
   })
 

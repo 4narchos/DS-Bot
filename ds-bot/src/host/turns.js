@@ -1746,8 +1746,13 @@ export function install(rt) {
   rt.settleEffortReplay = (id, turn, sources, error) => {
     const failure = error === undefined ? undefined : turnFailure(error)
     const settled = new Set()
+    let forgot = false
     for (const source of sources) {
       if (source?.kind !== SOURCE_KIND) continue
+      if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
+        rt.forgetDelivery?.(source.exchangeId)
+        forgot = true
+      }
       const key = source.coordWorkId ?? source.exchangeId
       if (key === undefined || settled.has(key)) continue
       settled.add(key)
@@ -1767,11 +1772,13 @@ export function install(rt) {
       if (source.coordWorkId !== undefined) {
         rt.settleUnadmittedDelivery?.(id, turn, source, failure)
       } else if (expectsReply(source) && !answersUser(source) && rt.closedWorkOf?.(source.exchangeId) === undefined) {
-        rt.forgetDelivery?.(source.exchangeId)
         const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
         if (failure === undefined) tellSender(id, source, `${name} was stopped before it could answer your message.`, undefined, { aborted: true })
         else tellSender(id, source, `${name} could not answer your message: its model call failed (${failureLine(failure)}).`, undefined, { failure })
       }
+    }
+    if ((forgot || settled.size > 0) && rt.groupOwners.has(id)) {
+      void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(err => rt.warn('ds-bot: group report settle in %s failed: %s', id, err))
     }
   }
 
@@ -1791,6 +1798,11 @@ export function install(rt) {
       for (const source of held) {
         if (source?.kind === SOURCE_KIND && source.coordWorkId === undefined && expectsReply(source) && !answersUser(source)) {
           waiting.set(source.exchangeId, [id, source])
+        }
+      }
+      for (const pending of rt.unreadOf?.(id) ?? []) {
+        if (typeof pending?.exchangeId === 'string' && pending.exchangeId !== '') {
+          rt.forgetDelivery?.(pending.exchangeId)
         }
       }
       live.delete(id)
@@ -2452,13 +2464,12 @@ export function install(rt) {
     void rt.settleRoomReports?.(owner.roomId).catch(error => rt.warn('ds-bot: group report settle failed: %s', error))
   })
 
-  // Track non-coordDb legacy Bot messages claimed out of an Agent's inbox during preStep
-  // before `user/message` is appended so preStep failures still settle cleanly.
   ctx.on('agent/inbox/claimed', ({ agent, message } = {}) => {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined || !rt.isBotSession(id)) return
     const source = message?.source
-    if (source?.kind !== SOURCE_KIND || source.coordWorkId !== undefined) return
+    if (source?.kind !== SOURCE_KIND) return
+    if (source.coordWorkId !== undefined && (typeof source.exchangeId !== 'string' || source.exchangeId === '')) return
     const entry = liveOf(id)
     const list = entry.claimed ??= []
     if (source.exchangeId !== undefined && list.some(item => item.exchangeId === source.exchangeId)) return
@@ -2795,9 +2806,12 @@ export function install(rt) {
           rt.clearToolHistoryRecovery?.(id, { source, messageId: event.data?.id ?? event.data?.message?.id })
         }
         if (source?.kind === SOURCE_KIND && Array.isArray(entry.claimed) && entry.claimed.length > 0) {
-          entry.claimed = source.exchangeId !== undefined
-            ? entry.claimed.filter(item => item.exchangeId !== source.exchangeId)
-            : entry.claimed.slice(1)
+          if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
+            entry.claimed = entry.claimed.filter(item => item.exchangeId !== source.exchangeId)
+          } else {
+            const idx = entry.claimed.findIndex(item => typeof item.exchangeId !== 'string' || item.exchangeId === '')
+            if (idx !== -1) entry.claimed.splice(idx, 1)
+          }
         }
         if (source?.kind === SOURCE_KIND && source.role === 'answer' && source.work !== undefined && source.work === entry.askedBackWork) {
           entry.askedBackWork = undefined
@@ -3180,6 +3194,13 @@ export function install(rt) {
           rt.clearGroupPresented?.(id)
           break
         }
+        if (!switched) {
+          for (const source of claimed) {
+            if (typeof source?.exchangeId === 'string' && source.exchangeId !== '') {
+              rt.forgetDelivery?.(source.exchangeId)
+            }
+          }
+        }
         const suppressed = suppressedSubagent || suppressedToolJobs
         if (suppressed) {
           rt.dropRoomStepEcho?.(id)
@@ -3450,6 +3471,21 @@ export function install(rt) {
         }
 
         const duration = since === undefined ? undefined : Date.now() - since
+        const claimedRoomSources = claimed.filter(source => source?.role === 'room' && source.exchangeId !== info?.exchangeId)
+        const settleUncommittedClaimedRoom = (sources, { fail = false } = {}) => {
+          for (const source of sources) {
+            if (source.exchangeId === undefined) continue
+            stoppedRoomTurns.delete(source.exchangeId)
+            const waiter = roomWaiters.get(source.exchangeId)
+            if (waiter?.sessionId === id) {
+              roomWaiters.delete(source.exchangeId)
+              if (fail) waiter.fail(failure)
+              else waiter.resolve(null)
+            } else if (waiter === undefined) {
+              rt.finishLateRoomExchange?.(source.exchangeId)
+            }
+          }
+        }
         // Route live room waiters / non-coordDb legacy exchanges (never double-deliver coordWorkId turns).
         if (!retry && !suppressed && info?.role === 'room') {
           const waiter = roomWaiters.get(info.exchangeId)
@@ -3483,16 +3519,38 @@ export function install(rt) {
             rt.finishLateRoomExchange?.(info.exchangeId)
             rt.clearGroupPresented?.(id)
           }
+          if (claimedRoomSources.length > 0 && (failure !== undefined || reason?.kind === 'aborted')) {
+            settleUncommittedClaimedRoom(claimedRoomSources, { fail: failure !== undefined })
+          }
         } else if (!retry && !suppressed && speaksInGroup(id, info)) {
-          const inRound = failure !== undefined && info === undefined && rt.failRoomTurn?.(id, failure) === true
-          if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
-          else if (reason?.kind !== 'aborted') {
+          if (failure !== undefined) {
+            const waiterExchanges = new Set(
+              claimedRoomSources
+                .map(source => source.exchangeId)
+                .filter(exchangeId => exchangeId !== undefined && roomWaiters.get(exchangeId)?.sessionId === id),
+            )
+            const inRound = info === undefined && rt.failRoomTurn?.(id, failure) === true
+            if (!inRound) {
+              const claimedRoom = info === undefined ? claimedRoomSources.at(-1) : undefined
+              settleUncommittedClaimedRoom(
+                claimedRoom === undefined ? claimedRoomSources : claimedRoomSources.filter(source => source !== claimedRoom),
+                { fail: true },
+              )
+              if (claimedRoom?.exchangeId !== undefined) stoppedRoomTurns.delete(claimedRoom.exchangeId)
+              void rt.lateRoomFailure?.(id, info ?? claimedRoom ?? {}, failure)
+            } else {
+              settleUncommittedClaimedRoom(
+                claimedRoomSources.filter(source => source.exchangeId !== undefined && !waiterExchanges.has(source.exchangeId)),
+                { fail: true },
+              )
+            }
+          } else if (reason?.kind !== 'aborted') {
             const split = groupReply()
             void Promise.resolve(rt.lateRoomReply?.(id, info ?? {}, split.reply, { shown, toolCount: workToolCount, turn, duration, steps: split.steps }))
               .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
-          }
-          else {
+          } else {
             rt.clearGroupPresented?.(id)
+            settleUncommittedClaimedRoom(claimedRoomSources)
             if (reason?.reason?.kind !== 'disposed' && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
               void rt.abortRoomClarification?.(id, info).catch(error => rt.warn('ds-bot: settling aborted group clarification failed: %s', error))
             }
@@ -3510,10 +3568,7 @@ export function install(rt) {
             if (source.exchangeId !== undefined && settledExchanges.has(source.exchangeId)) continue
             const sourceWork = rt.workOf?.(source)
             if (infoWork !== undefined && sourceWork !== undefined && sourceWork === infoWork) continue
-            if (source.exchangeId !== undefined) {
-              settledExchanges.add(source.exchangeId)
-              rt.forgetDelivery?.(source.exchangeId)
-            }
+            if (source.exchangeId !== undefined) settledExchanges.add(source.exchangeId)
             finish(source, '')
           }
         }
