@@ -432,12 +432,6 @@ export function install(rt) {
     for (const bundleId of inFlightBundles) ids.add(bundleId)
     return ids
   }
-  // Resolved per candidate by the startup sweep so an import that commits mid-sweep keeps its bundle.
-  const liveReferencedBundleIds = () => {
-    const ids = allReferencedBundleIds()
-    for (const bundleId of inFlightBundles) ids.add(bundleId)
-    return ids
-  }
   const isBundleInUse = bundleId => isSavedUsingBundle(bundleId) || isSessionMountUsingBundle(bundleId)
   const retireBundle = async (bundleId) => {
     if (typeof bundleId !== 'string' || bundleId === '') return
@@ -1041,7 +1035,8 @@ export function install(rt) {
     await loadInputs()
     if (stopped) return
     if (startupSweepPromise === null && rt.readOnly?.() === undefined) {
-      startupSweepPromise = sweepSkillBundles(rt, liveReferencedBundleIds)
+      // Resolved per candidate so an import that commits mid-sweep keeps its bundle.
+      startupSweepPromise = sweepSkillBundles(rt, allReferencedBundleIds)
         .catch((error) => {
           startupSweepPromise = null
           rt.warn('ds-bot: skill bundle sweep failed: %s', error)
