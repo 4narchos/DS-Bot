@@ -24,6 +24,15 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { canonicalExecPath } from './canonical-path.mjs'
+import {
+  acquireSingleInstanceLock,
+  clearUpdateHandoffMarker,
+  detectUpdateHandoff,
+  formatLockFailureDiagnostic,
+  formatLockRecoveryLog,
+  resolveLockTiming,
+  writeUpdateHandoffMarker,
+} from './single-instance.mjs'
 import { attachContextMenu } from './context-menu.mjs'
 import { disk } from './copy-tree.mjs'
 import { configureIdentity } from './legacy.mjs'
@@ -382,21 +391,26 @@ app.on('login', (event, _webContents, details, authInfo, callback) => {
   else callback()
 })
 // The tray icon goes away with the app, and a late answer to the close notice hides nothing.
-app.once('will-quit', () => { clearPendingMenuActions(); chatgptGates.get(host)?.cancel(); shell.dispose(); botViews?.dispose(); updates?.stop(); webFetch?.close(); void chatgpt?.close(); void proxyBridge?.close() })
+app.once('will-quit', () => {
+  clearPendingMenuActions()
+  chatgptGates.get(host)?.cancel()
+  shell.dispose()
+  botViews?.dispose()
+  updates?.stop()
+  webFetch?.close()
+  void chatgpt?.close()
+  void proxyBridge?.close()
+  // Release Electron's ProcessSingleton lock early in final shutdown so an updating
+  // replacement process does not race with trailing Chromium teardown.
+  app.releaseSingleInstanceLock?.()
+})
 
-// A packaged app started through an 8.3 short path or a junction restarts once on the
-// canonical path: the lock below and every path the Host sees then agree with the long
-// form, and the profile patch layer stops mixing the two.
-const canonical = app.isPackaged ? canonicalExecPath(process.execPath) : undefined
-if (canonical !== undefined) {
-  app.relaunch({ execPath: canonical, args: process.argv.slice(1) })
-  app.exit(0)
-} else if (!app.requestSingleInstanceLock()) {
-  app.exit(0)
-} else {
+function bootPrimaryInstance({ readyAlready = false, lockRecovery } = {}) {
+  clearUpdateHandoffMarker(app.getPath('userData'))
   logs = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
   rawOutput = captureStdio(logs)
   console.log(`DS Bot ${app.getVersion()} (${process.platform} ${process.arch}), Electron ${process.versions.electron}`)
+  if (lockRecovery !== undefined) console.log(lockRecovery)
   crashDumps = startCrashDumps({ crashReporter, app })
   const bannerAt = Date.now()
   startWindow = new StartWindow({
@@ -432,7 +446,12 @@ if (canonical !== undefined) {
   })
   // A second launch shows the window that is showing: the start window until the hand-off
   // (also after a failed start), then the team window, built anew when it is gone.
-  app.on('second-instance', () => { if (!startWindow.focus()) shell.open() })
+  // Ignore probes once quitting (so an updating replacement does not focus a closing window)
+  // and ignore subsequent retry probes from an updating handoff.
+  app.on('second-instance', (_event, _argv, _cwd, additionalData) => {
+    if (shell.isQuitting() || additionalData?.handoffRetry === true) return
+    if (!startWindow.focus()) shell.open()
+  })
   // An error that nothing caught would get Electron's own message box (start-window §7: nothing
   // native). Until the team window shows, the failure page says it; after that it is logged, and
   // the team goes on.
@@ -484,13 +503,83 @@ if (canonical !== undefined) {
       })
   })
   quitLogs = flushBeforeQuit(app, logs)
-  app.whenReady().then(async () => {
+  const finishReady = async () => {
     startupStep('whenReady', bannerAt)
     const trayAt = Date.now()
     shell.install()
     startupStep('shell.install', trayAt)
     await start()
-  }).catch(fail)
+  }
+  ;(readyAlready ? finishReady() : app.whenReady().then(finishReady)).catch(fail)
+}
+
+// A packaged app started through an 8.3 short path or a junction restarts once on the
+// canonical path: the lock below and every path the Host sees then agree with the long
+// form, and the profile patch layer stops mixing the two.
+const canonical = app.isPackaged ? canonicalExecPath(process.execPath) : undefined
+if (canonical !== undefined) {
+  app.relaunch({ execPath: canonical, args: process.argv.slice(1) })
+  app.exit(0)
+} else {
+  const handoff = detectUpdateHandoff({ argv: process.argv, userData: app.getPath('userData') })
+  if (handoff === null) {
+    if (!app.requestSingleInstanceLock()) {
+      app.exit(0)
+    } else {
+      bootPrimaryInstance()
+    }
+  } else {
+    // In Electron, a failed requestSingleInstanceLock() before ready prevents app.whenReady()
+    // from resolving even if a later retry succeeds. Waiting for whenReady() on update/relaunch
+    // handoffs keeps normal second instances zero-delay while letting a replacement launch wait
+    // cleanly for the exiting predecessor to release its lock (#3581).
+    const lockAbort = new AbortController()
+    const abortLockWait = () => { lockAbort.abort() }
+    app.once('before-quit', abortLockWait)
+    app.whenReady().then(async () => {
+      const { maxWaitMs, retryIntervalMs } = resolveLockTiming(process.env)
+      const lockResult = await acquireSingleInstanceLock({
+        requestLock: attempt => app.requestSingleInstanceLock({
+          handoff: handoff.reason,
+          attempt,
+          ...(attempt > 1 ? { handoffRetry: true } : {}),
+        }),
+        retry: true,
+        maxWaitMs,
+        retryIntervalMs,
+        signal: lockAbort.signal,
+      })
+      app.off?.('before-quit', abortLockWait)
+      if (!lockResult.acquired) {
+        clearUpdateHandoffMarker(app.getPath('userData'))
+        if (!lockResult.aborted) {
+          const message = formatLockFailureDiagnostic({
+            version: app.getVersion(),
+            attempts: lockResult.attempts,
+            elapsedMs: lockResult.elapsedMs,
+            handoff,
+          })
+          const diagLog = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
+          diagLog.write(`${message}\n`)
+          diagLog.flush()
+          console.error(message)
+        }
+        app.exit(0)
+        return
+      }
+      const lockRecovery = lockResult.attempts > 1
+        ? formatLockRecoveryLog({ attempts: lockResult.attempts, elapsedMs: lockResult.elapsedMs, handoff })
+        : undefined
+      bootPrimaryInstance({ readyAlready: true, lockRecovery })
+    }).catch((error) => {
+      app.off?.('before-quit', abortLockWait)
+      const diagLog = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
+      diagLog.write(`DS Bot: update handoff startup failed: ${error instanceof Error ? error.stack || error.message : String(error)}\n`)
+      diagLog.flush()
+      console.error(error)
+      app.exit(1)
+    })
+  }
 }
 
 const startupStep = (step, since) => {
@@ -1972,11 +2061,16 @@ async function runMove(to, workspace) {
     await stopHost()
     const from = places.dataDir
     const stay = { kind: 'moveFailed', dataDir: from }
+    const relaunchSelf = () => {
+      relaunching = true
+      writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'relaunch' })
+      app.relaunch()
+    }
     // The app may have heard of a team workspace change while the Host stopped.
     const reason = moveReason(to, workspace)
     if (reason !== undefined) {
       await askCard({ ...stay, why: 'place', place: reason, path: to }, { signal })
-      if (!signal.aborted) { relaunching = true; app.relaunch() }
+      if (!signal.aborted) relaunchSelf()
       return
     }
     // Another DSH on the same data would go on writing while the copy is made.
@@ -1985,7 +2079,7 @@ async function runMove(to, workspace) {
       const answer = await askCard({ ...stay, why: 'inUse' }, { signal, settle: until(() => !teamInUse(from), free.signal) })
       free.abort()
       if (answer !== 'settled') {
-        if (!signal.aborted) { relaunching = true; app.relaunch() }
+        if (!signal.aborted) relaunchSelf()
         return
       }
       startWindow.card(undefined)
@@ -2015,8 +2109,7 @@ async function runMove(to, workspace) {
         setProgress(-1)
       }
     }
-    relaunching = true
-    app.relaunch()
+    relaunchSelf()
   })()
   await copying
   copying = undefined
@@ -2051,7 +2144,11 @@ function startUpdates() {
       })
       return watchUpdates({
         updater: macUpdater, current: currentVersion, channel, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
-        beforeInstall: () => { shell.beginQuit(); return stopHost() },
+        beforeInstall: () => {
+          shell.beginQuit()
+          writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'update' })
+          return stopHost()
+        },
       })
     }
     console.log(`DS Bot: macOS in-place update unavailable (${bundle.reason}); falling back to release page`)
@@ -2086,7 +2183,11 @@ function startUpdates() {
     return watchUpdates({
       updater: electronUpdater.autoUpdater, current: currentVersion, channel, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
       createCancellationToken: typeof electronUpdater?.CancellationToken === 'function' ? () => new electronUpdater.CancellationToken() : undefined,
-      beforeInstall: () => { shell.beginQuit(); return stopHost() },
+      beforeInstall: () => {
+        shell.beginQuit()
+        writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'update' })
+        return stopHost()
+      },
     })
   }
   return undefined
