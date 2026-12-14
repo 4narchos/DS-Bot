@@ -311,7 +311,9 @@ let stopReloadWatch
 let reloadFromTray
 // The tray's reload waits while the page asks before dropping unsent attachments.
 let trayReloadAsk
-// Where Crashpad keeps the minidumps of crashed processes; set before the app is ready.
+// Where Crashpad keeps the minidumps of crashed processes. On normal launches this starts
+// before app.whenReady(); on update/relaunch handoffs it starts inside bootPrimaryInstance()
+// after lock acquisition so a waiting replacement does not race a live predecessor's Crashpad DB.
 let crashDumps = { dir: undefined, waitFor: async () => undefined }
 // The Host's launch URL: the first window trades it for the Host's cookie.
 let launchUrl
@@ -400,8 +402,11 @@ app.once('will-quit', () => {
   webFetch?.close()
   void chatgpt?.close()
   void proxyBridge?.close()
-  // Release Electron's ProcessSingleton lock early in final shutdown so an updating
-  // replacement process does not race with trailing Chromium teardown.
+})
+// Release Electron's ProcessSingleton lock only after will-quit finishes un-prevented
+// (and after flushBeforeQuit has flushed main.log) so a replacement launch does not race
+// with trailing Chromium teardown or log rotation, and a prevented quit never drops the lock.
+app.once('quit', () => {
   app.releaseSingleInstanceLock?.()
 })
 
@@ -529,10 +534,11 @@ if (canonical !== undefined) {
       bootPrimaryInstance()
     }
   } else {
-    // In Electron, a failed requestSingleInstanceLock() before ready prevents app.whenReady()
-    // from resolving even if a later retry succeeds. Waiting for whenReady() on update/relaunch
-    // handoffs keeps normal second instances zero-delay while letting a replacement launch wait
-    // cleanly for the exiting predecessor to release its lock (#3581).
+    // Verified on Electron 44.7.0: calling requestSingleInstanceLock() before ready when
+    // the lock is held prevents app.whenReady() from resolving even if a later retry succeeds.
+    // Waiting for whenReady() on update/relaunch handoffs keeps normal second instances
+    // zero-delay while letting a replacement launch wait cleanly for the exiting predecessor
+    // to release its lock (#3581).
     const lockAbort = new AbortController()
     const abortLockWait = () => { lockAbort.abort() }
     app.once('before-quit', abortLockWait)
@@ -545,6 +551,7 @@ if (canonical !== undefined) {
           ...(attempt > 1 ? { handoffRetry: true } : {}),
         }),
         retry: true,
+        backoff: true,
         maxWaitMs,
         retryIntervalMs,
         signal: lockAbort.signal,
@@ -560,8 +567,9 @@ if (canonical !== undefined) {
             handoff,
           })
           const diagLog = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
-          diagLog.write(`${message}\n`)
+          diagLog.write('main', `${message}\n`)
           diagLog.flush()
+          diagLog.close()
           console.error(message)
         }
         app.exit(0)
@@ -573,10 +581,13 @@ if (canonical !== undefined) {
       bootPrimaryInstance({ readyAlready: true, lockRecovery })
     }).catch((error) => {
       app.off?.('before-quit', abortLockWait)
-      const diagLog = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
-      diagLog.write(`DS Bot: update handoff startup failed: ${error instanceof Error ? error.stack || error.message : String(error)}\n`)
-      diagLog.flush()
+      const body = `DS Bot: update handoff startup failed: ${error instanceof Error ? error.stack || error.message : String(error)}\n`
+      const targetLog = logs ?? new LogFile({ dir: join(app.getPath('userData'), 'logs') })
+      targetLog.write('main', body)
+      targetLog.flush()
+      targetLog.close()
       console.error(error)
+      app.releaseSingleInstanceLock?.()
       app.exit(1)
     })
   }

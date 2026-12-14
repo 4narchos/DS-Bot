@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
@@ -54,6 +54,10 @@ describe('update handoff detection', () => {
       // Corrupt JSON fails closed to null.
       writeFileSync(handoffMarkerPath(dir), '{not-json')
       assert.equal(readUpdateHandoffMarker(dir, { now: () => t0 + 1_000, currentPid: 9999 }), null)
+      // Atomic marker write leaves no leftover .tmp files and strips control characters from reason.
+      assert.equal(writeUpdateHandoffMarker(dir, { reason: 'update\n[injected]', pid: 4242, now: () => t0 }), true)
+      assert.deepEqual(readdirSync(dir), ['update-handoff.json'])
+      assert.deepEqual(JSON.parse(readFileSync(handoffMarkerPath(dir), 'utf8')), { pid: 4242, at: t0, reason: 'update' })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -71,6 +75,10 @@ describe('update handoff detection', () => {
       writeUpdateHandoffMarker(dir, { reason: 'relaunch', pid: 1111, now: () => t0 })
       const viaMarker = detectUpdateHandoff({ argv: ['DS Bot.exe'], userData: dir, now: () => t0 + 250, currentPid: 2222 })
       assert.deepEqual(viaMarker, { source: 'marker', reason: 'relaunch', pid: 1111, ageMs: 250 })
+      // Atomic marker write leaves no leftover .tmp files and strips control characters from reason.
+      assert.equal(writeUpdateHandoffMarker(dir, { reason: 'update\n[injected]', pid: 4242, now: () => t0 }), true)
+      assert.deepEqual(readdirSync(dir), ['update-handoff.json'])
+      assert.deepEqual(JSON.parse(readFileSync(handoffMarkerPath(dir), 'utf8')), { pid: 4242, at: t0, reason: 'update' })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -179,6 +187,27 @@ describe('acquireSingleInstanceLock', () => {
     assert.equal(result.acquired, false)
     assert.ok(result.attempts <= 5, `expected bounded attempts, got ${String(result.attempts)}`)
     assert.ok(sleeps <= 4)
+  })
+
+  test('backoff mode bounds probe count over the 10s wait window while staying responsive early', async () => {
+    let clock = 0
+    const sleeps = []
+    const result = await acquireSingleInstanceLock({
+      requestLock: () => false,
+      retry: true,
+      backoff: true,
+      maxWaitMs: 10_000,
+      retryIntervalMs: 100,
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        clock += ms
+      },
+      now: () => clock,
+    })
+    assert.equal(result.acquired, false)
+    assert.equal(result.elapsedMs, 10_000)
+    assert.deepEqual(sleeps, [100, 200, 400, 800, 1600, 1600, 1600, 1600, 1600, 500])
+    assert.equal(result.attempts, 11, 'backoff should reduce 10s probes from ~101 down to ~11')
   })
 
   test('resolveLockTiming parses optional overrides and falls back to defaults', () => {

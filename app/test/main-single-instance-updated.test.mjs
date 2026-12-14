@@ -50,11 +50,28 @@ test('--updated launch retries single-instance lock until released, boots cleanl
   app.emit('second-instance', {}, ['DS Bot.exe'], process.cwd(), undefined)
   assert.equal(win.focused, focusBefore + 1)
 
-  // Quitting releases the single-instance lock early in will-quit.
+  // A prevented will-quit must NOT release the single-instance lock prematurely.
+  let blockOnce = true
+  const preventWillQuit = (event) => {
+    if (!blockOnce) return
+    blockOnce = false
+    event.preventDefault()
+  }
+  app.on('will-quit', preventWillQuit)
+  app.quit()
+  assert.equal(state.lockReleased ?? 0, 0, 'prevented will-quit must not drop the single-instance lock')
+  app.off('will-quit', preventWillQuit)
+
+  // While quitting, even a non-handoffRetry first probe must not focus a closing window.
+  const focusWhileQuitting = win.focused
   trayMenu().at(-1).click()
-  await waitFor(() => state.quits > 0, 'end the app')
+  app.emit('second-instance', {}, ['DS Bot.exe', '--updated'], process.cwd(), { handoff: 'update', attempt: 1 })
+  assert.equal(win.focused, focusWhileQuitting, 'quitting instance must ignore non-handoffRetry probes')
+
+  // Un-prevented quit releases the single-instance lock on the final quit event.
+  await waitFor(() => state.quits > 1, 'end the app')
   await waitFor(() => state.tray.destroyed === true, 'dispose the tray')
-  assert.ok((state.lockReleased ?? 0) >= 1, 'will-quit must release the single-instance lock')
+  assert.ok((state.lockReleased ?? 0) >= 1, 'quit must release the single-instance lock')
 
   const mainLog = readFileSync(join(paths.userData, 'logs', 'main.log'), 'utf8')
   assert.match(mainLog, /acquired single-instance lock after 4 attempts/u)

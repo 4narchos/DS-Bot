@@ -396,12 +396,14 @@
             ${EndIf}
           !endif
           !ifndef DO_NOT_CREATE_DESKTOP_SHORTCUT
-            ${If} $newDesktopLink != ""
-            ${AndIf} ${FileExists} "$newDesktopLink"
-              CreateShortCut "$newDesktopLink" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 "" "" "${APP_DESCRIPTION}"
-              ClearErrors
-              WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
-              ClearErrors
+            ${IfNot} ${isNoDesktopShortcut}
+              ${If} $newDesktopLink != ""
+              ${AndIf} ${FileExists} "$newDesktopLink"
+                CreateShortCut "$newDesktopLink" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 "" "" "${APP_DESCRIPTION}"
+                ClearErrors
+                WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
+                ClearErrors
+              ${EndIf}
             ${EndIf}
           !endif
         ${EndIf}

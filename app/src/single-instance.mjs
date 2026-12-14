@@ -2,7 +2,7 @@
 // Normal second-instance launches probe the lock once and exit immediately so the
 // running window comes to the front with zero delay. Update and relaunch handoffs
 // retry within a bounded window while the exiting predecessor finishes shutting down.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 export const UPDATED_ARG = '--updated'
@@ -12,8 +12,15 @@ export const HANDOFF_MAX_AGE_MS = 180_000
 const HANDOFF_CLOCK_SKEW_MS = 5_000
 export const DEFAULT_LOCK_WAIT_MS = 10_000
 export const DEFAULT_LOCK_RETRY_MS = 100
+export const MAX_LOCK_BACKOFF_MS = 1_600
 
 const defaultNow = () => performance.now()
+
+const sanitizeReason = (raw) => {
+  if (typeof raw !== 'string') return 'update'
+  const cleaned = raw.replace(/[\r\n\t\x00-\x1f\x7f]/gu, '').trim().slice(0, 32)
+  return /^[A-Za-z0-9._-]+$/u.test(cleaned) ? cleaned : 'update'
+}
 
 function defaultSleep(ms, signal) {
   if (signal?.aborted) return Promise.resolve()
@@ -27,7 +34,6 @@ function defaultSleep(ms, signal) {
       resolve()
     }
     const timer = setTimeout(done, ms)
-    timer.unref?.()
     signal?.addEventListener?.('abort', done, { once: true })
   })
 }
@@ -45,20 +51,27 @@ export function hasUpdatedArg(argv = process.argv) {
 
 export const handoffMarkerPath = userData => join(userData, UPDATE_HANDOFF_FILE)
 
-/** Best-effort marker recording that this process is handing off to a replacement launch. */
+/** Best-effort atomic marker recording that this process is handing off to a replacement launch. */
 export function writeUpdateHandoffMarker(userData, {
   reason = 'update',
   pid = process.pid,
   now = Date.now,
   mkdir = mkdirSync,
   writeFile = writeFileSync,
+  rename = renameSync,
+  rm = rmSync,
 } = {}) {
   if (typeof userData !== 'string' || userData === '') return false
+  const target = handoffMarkerPath(userData)
+  const tmpPath = `${target}.${String(pid)}.${String(now())}.tmp`
   try {
     mkdir(userData, { recursive: true })
-    writeFile(handoffMarkerPath(userData), `${JSON.stringify({ pid, at: now(), reason })}\n`)
+    const payload = `${JSON.stringify({ pid, at: now(), reason: sanitizeReason(reason) })}\n`
+    writeFile(tmpPath, payload)
+    rename(tmpPath, target)
     return true
   } catch {
+    try { rm(tmpPath, { force: true }) } catch { /* ignore cleanup errors */ }
     return false
   }
 }
@@ -92,7 +105,7 @@ export function readUpdateHandoffMarker(userData, {
     return {
       pid: Number.isInteger(pid) && pid > 0 ? pid : undefined,
       at,
-      reason: reason.trim(),
+      reason: sanitizeReason(reason),
       ageMs: Math.max(0, Math.round(ageMs)),
     }
   } catch {
@@ -139,8 +152,10 @@ export function resolveLockTiming(env = process.env) {
 export async function acquireSingleInstanceLock({
   requestLock,
   retry = false,
+  backoff = false,
   maxWaitMs = DEFAULT_LOCK_WAIT_MS,
   retryIntervalMs = DEFAULT_LOCK_RETRY_MS,
+  maxRetryIntervalMs = MAX_LOCK_BACKOFF_MS,
   sleep = defaultSleep,
   now = defaultNow,
   signal,
@@ -148,8 +163,10 @@ export async function acquireSingleInstanceLock({
   const startedAt = now()
   const boundedWaitMs = Math.max(0, Number.isFinite(maxWaitMs) ? maxWaitMs : DEFAULT_LOCK_WAIT_MS)
   const intervalMs = Math.max(1, Number.isFinite(retryIntervalMs) ? retryIntervalMs : DEFAULT_LOCK_RETRY_MS)
+  const maxIntervalMs = Math.max(intervalMs, Number.isFinite(maxRetryIntervalMs) ? maxRetryIntervalMs : MAX_LOCK_BACKOFF_MS)
   const maxAttempts = retry ? Math.ceil(boundedWaitMs / intervalMs) + 2 : 1
   let attempts = 0
+  let nextDelayMs = intervalMs
 
   for (;;) {
     if (signal?.aborted) {
@@ -170,7 +187,10 @@ export async function acquireSingleInstanceLock({
     if (remainingMs <= 0 || attempts >= maxAttempts) {
       return { acquired: false, aborted: false, attempts, elapsedMs }
     }
-    await sleep(Math.min(intervalMs, remainingMs), signal)
+    await sleep(Math.min(nextDelayMs, remainingMs), signal)
+    if (backoff) {
+      nextDelayMs = Math.min(maxIntervalMs, nextDelayMs * 2)
+    }
     if (signal?.aborted) {
       return { acquired: false, aborted: true, attempts, elapsedMs: Math.round(Math.max(0, now() - startedAt)) }
     }

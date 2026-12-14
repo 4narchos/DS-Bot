@@ -63,18 +63,18 @@ describe('Windows post-update shortcut icon refresh in installer.nsh (#3581)', (
     const rollbackIdx = body.indexOf('rollbackCleanupDone:')
     const afterRollback = stripComments(body.slice(rollbackIdx))
 
-    // Must gate re-binding behind ${isUpdated} and ${FileExists} on each shortcut.
+    // Must gate re-binding behind ${isUpdated}, ${isNoDesktopShortcut} (for desktop), and ${FileExists} on each shortcut.
     assert.match(afterRollback, /\$\{If\} \$\{isUpdated\}/)
     assert.match(afterRollback, /SetOutPath "\$INSTDIR"/)
     assert.match(afterRollback, /\$\{If\} \$newStartMenuLink != ""\s+\$\{AndIf\} \$\{FileExists\} "\$newStartMenuLink"\s+CreateShortCut "\$newStartMenuLink" "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}" "" "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}" 0 "" "" "\$\{APP_DESCRIPTION\}"\s+ClearErrors\s+WinShell::SetLnkAUMI "\$newStartMenuLink" "\$\{APP_ID\}"/)
-    assert.match(afterRollback, /\$\{If\} \$newDesktopLink != ""\s+\$\{AndIf\} \$\{FileExists\} "\$newDesktopLink"\s+CreateShortCut "\$newDesktopLink" "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}" "" "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}" 0 "" "" "\$\{APP_DESCRIPTION\}"\s+ClearErrors\s+WinShell::SetLnkAUMI "\$newDesktopLink" "\$\{APP_ID\}"/)
+    assert.match(afterRollback, /\$\{IfNot\} \$\{isNoDesktopShortcut\}\s+\$\{If\} \$newDesktopLink != ""\s+\$\{AndIf\} \$\{FileExists\} "\$newDesktopLink"\s+CreateShortCut "\$newDesktopLink" "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}" "" "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}" 0 "" "" "\$\{APP_DESCRIPTION\}"\s+ClearErrors\s+WinShell::SetLnkAUMI "\$newDesktopLink" "\$\{APP_ID\}"/)
 
     // Must also emit SHCNE_UPDATEITEM for existing Start Menu and Desktop .lnk files.
     assert.match(afterRollback, /StrCpy \$0 "\$newStartMenuLink"\s+System::Call\s+'shell32::SHChangeNotify\(i 0x00002000, i 0x3005, w r0, p 0\)'/)
     assert.match(afterRollback, /StrCpy \$0 "\$newDesktopLink"\s+System::Call\s+'shell32::SHChangeNotify\(i 0x00002000, i 0x3005, w r0, p 0\)'/)
   })
 
-  test('makensis -WX compiles customInstall in Unicode mode with zero warnings when makensis is installed', (t) => {
+  test('makensis -WX compiles customInstall (including APP_ID/APP_DESCRIPTION shortcut branches) in Unicode mode with zero warnings when makensis is installed', (t) => {
     try {
       execFileSync('makensis', ['-VERSION'], { stdio: 'ignore' })
     } catch {
@@ -84,16 +84,18 @@ describe('Windows post-update shortcut icon refresh in installer.nsh (#3581)', (
     const workDir = mkdtempSync(join(tmpdir(), 'dsb-nsis-icon-check-'))
     const includePath = fileURLToPath(new URL('../build/installer.nsh', import.meta.url))
     try {
-      const nsi = join(workDir, 'icon-check.nsi')
-      writeFileSync(nsi, [
+      // 1) Minimal build (without APP_ID/APP_DESCRIPTION) compiles cleanly.
+      const minimalNsi = join(workDir, 'icon-check-minimal.nsi')
+      writeFileSync(minimalNsi, [
         'Unicode true',
-        'Name "DS Bot Icon Check"',
-        `OutFile "${join(workDir, 'inst-icon-check.exe')}"`,
+        'Name "DS Bot Icon Check Minimal"',
+        `OutFile "${join(workDir, 'inst-icon-check-minimal.exe')}"`,
         '!include "LogicLib.nsh"',
         '!define APP_EXECUTABLE_FILENAME "DS Bot.exe"',
         '!define UNINSTALL_FILENAME "Uninstall DS Bot.exe"',
         '!define INSTALL_REGISTRY_KEY "Software\\test-dsbot"',
         '!define isUpdated `"" == ""`',
+        '!define isNoDesktopShortcut `"" == "1"`',
         'LangString uninstallFailed 0 "Uninstall failed"',
         `!include "${includePath}"`,
         '!insertmacro customHeader',
@@ -109,7 +111,56 @@ describe('Windows post-update shortcut icon refresh in installer.nsh (#3581)', (
         '  !insertmacro customInstall',
         'SectionEnd',
       ].join('\n'))
-      execFileSync('makensis', ['-WX', '-INPUTCHARSET', 'UTF8', nsi], { stdio: 'pipe' })
+      execFileSync('makensis', ['-WX', '-INPUTCHARSET', 'UTF8', minimalNsi], { stdio: 'pipe' })
+
+      // 2) Full production-symbol build (APP_ID, APP_DESCRIPTION, $newStartMenuLink, $newDesktopLink,
+      //    ${isNoDesktopShortcut}) compiles every shortcut re-bind and SHChangeNotify branch with zero warnings.
+      //    Replace WinShell::SetLnkAUMI (bundled inside electron-builder's nsis-resources) with a 2-arg stub
+      //    macro in a temporary copy so makensis validates all syntax, registers, and stack balance.
+      const stubbedNsh = join(workDir, 'installer-stubbed.nsh')
+      const replaced = installerNsh.replace(/WinShell::SetLnkAUMI/g, '!insertmacro dsbStubSetLnkAUMI')
+      assert.notEqual(replaced, installerNsh, 'expected WinShell::SetLnkAUMI calls in installer.nsh')
+      writeFileSync(stubbedNsh, replaced)
+
+      const fullNsi = join(workDir, 'icon-check-full.nsi')
+      writeFileSync(fullNsi, [
+        'Unicode true',
+        'Name "DS Bot Icon Check Full"',
+        `OutFile "${join(workDir, 'inst-icon-check-full.exe')}"`,
+        '!include "LogicLib.nsh"',
+        '!define APP_EXECUTABLE_FILENAME "DS Bot.exe"',
+        '!define UNINSTALL_FILENAME "Uninstall DS Bot.exe"',
+        '!define INSTALL_REGISTRY_KEY "Software\\test-dsbot"',
+        '!define APP_ID "io.github.fei2411.dsbot"',
+        '!define APP_DESCRIPTION "DS Bot desktop app"',
+        '!define isUpdated `"" == ""`',
+        '!define isNoDesktopShortcut `"" == "1"`',
+        'Var newStartMenuLink',
+        'Var newDesktopLink',
+        '!macro dsbStubSetLnkAUMI lnk aumi',
+        '  Push "${lnk}"',
+        '  Push "${aumi}"',
+        '  Pop $R0',
+        '  Pop $R0',
+        '!macroend',
+        'LangString uninstallFailed 0 "Uninstall failed"',
+        `!include "${stubbedNsh}"`,
+        '!insertmacro customHeader',
+        'Function .onInit',
+        '  !insertmacro customInit',
+        'FunctionEnd',
+        'Function handleUninstallCheck',
+        '  !insertmacro customUnInstallCheck',
+        '  !insertmacro customUnInstallCheckCurrentUser',
+        'FunctionEnd',
+        'Section',
+        '  StrCpy $newStartMenuLink "$SMPROGRAMS\\DS Bot.lnk"',
+        '  StrCpy $newDesktopLink "$DESKTOP\\DS Bot.lnk"',
+        '  Call handleUninstallCheck',
+        '  !insertmacro customInstall',
+        'SectionEnd',
+      ].join('\n'))
+      execFileSync('makensis', ['-WX', '-INPUTCHARSET', 'UTF8', fullNsi], { stdio: 'pipe' })
     } finally {
       rmSync(workDir, { recursive: true, force: true })
     }

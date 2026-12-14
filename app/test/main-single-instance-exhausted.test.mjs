@@ -36,6 +36,7 @@ test('--updated launch that exhausts lock retries exits cleanly with diagnostic 
   const logPath = join(paths.userData, 'logs', 'main.log')
   assert.equal(existsSync(logPath), true, 'must write a diagnostic log entry before exiting')
   const logText = readFileSync(logPath, 'utf8')
-  assert.match(logText, /single-instance lock remained busy/u)
+  assert.match(logText, /^\d{4}-\d{2}-\d{2}T[^\n]+ \[main\] DS Bot [^\n]*single-instance lock remained busy/mu)
   assert.match(logText, /argv:update/u)
+  assert.doesNotMatch(logText, /\] undefined\b/u, 'LogFile.write must pass source="main" and message body separately')
 })
