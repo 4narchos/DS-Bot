@@ -2731,6 +2731,13 @@ function decodePowerShellBracedName(raw) {
   return /^(?:[A-Za-z_]\w*:)?[A-Za-z_]\w*$/.test(out) ? out : null
 }
 
+// Whether the unescaped `=` of an assignment operator comes right before `text[i]`, past blanks.
+function followsPowerShellAssignOp(text, i) {
+  let k = i - 1
+  while (k >= 0 && (text[k] === ' ' || text[k] === '\t')) k -= 1
+  return text[k] === '=' && text[k - 1] !== '`'
+}
+
 function parseShellFlow(text, { powerShell = false } = {}) {
   const events = []
   let current = []
@@ -3023,8 +3030,10 @@ function parseShellFlow(text, { powerShell = false } = {}) {
       flushToken()
       continue
     }
-    // A statement-leading `&` is PowerShell's call operator, part of the command.
-    if (powerShell && ch === '&' && !hasToken && current.length === 0) {
+    // A statement-leading `&`, or one right after an assignment's `=` (`$u = & $a`), is
+    // PowerShell's call operator, part of the command.
+    if (powerShell && ch === '&' && ((!hasToken && current.length === 0) || followsPowerShellAssignOp(text, i))) {
+      flushToken()
       startToken()
       tokenBare = true
       buf += '&'
@@ -3253,7 +3262,7 @@ const PS_RUN_ONCE_KEYWORDS = new Set(['if', 'elseif', 'else', 'try', 'catch', 'f
 
 function stripPowerShellKeyword(tokens) {
   const first = tokens[0]
-  if (first && !first.quoted && !first.redir && PS_STATEMENT_KEYWORDS.has(first.value.toLowerCase())) return tokens.slice(1)
+  if (first && isCleanToken(first) && !first.quoted && PS_STATEMENT_KEYWORDS.has(first.value.toLowerCase())) return tokens.slice(1)
   return tokens
 }
 
@@ -3276,14 +3285,15 @@ function powerShellBlockRunsOnce(events, openIdx) {
     if (depth > 0) continue
     if (ev.kind !== 'cmd') return false
     const first = ev.tokens[0]
-    return !first.quoted && !first.redir && PS_RUN_ONCE_KEYWORDS.has(first.value.toLowerCase())
+    return isCleanToken(first) && !first.quoted && PS_RUN_ONCE_KEYWORDS.has(first.value.toLowerCase())
   }
   return false
 }
 
 const PS_VAR_SRC = `\\$(?:\\{(?:${PS_SCOPE_PREFIX})?([A-Za-z_][A-Za-z0-9_]*)\\}|(?:${PS_SCOPE_PREFIX})?([A-Za-z_][A-Za-z0-9_]*))`
 const PS_VAR_NAME_RE = new RegExp(`^${PS_VAR_SRC}$`, 'i')
-const PS_FOREACH_ITEM_RE = new RegExp(`^(?:${PS_VAR_SRC}|-?\\d+(?:\\.\\.-?\\d+)?)$`, 'i')
+const PS_INT_SRC = '(?:0|-?[1-9]\\d*)'
+const PS_FOREACH_ITEM_RE = new RegExp(`^(?:${PS_VAR_SRC}|${PS_INT_SRC}(?:\\.\\.${PS_INT_SRC})?)$`, 'i')
 const PS_RANGE_RE = /^(-?\d+)\.\.(-?\d+)$/
 
 // `$name`, `$env:name`, `$script:name`, `${name}` or `${global:name}` -> `name`; else null.
@@ -3429,7 +3439,7 @@ function powerShellAssignment(tokens) {
 
 // What follows an assignment's `=` when it is a command (`$u = python3 -c ...`), past a chain
 // of assignments and `&` / `.` call operators; the tokens unchanged otherwise.
-const isPowerShellCommandWord = tok => isCleanToken(tok) && !tok.quoted && /^[A-Za-z_.\\/]/.test(tok.value)
+const isPowerShellCommandWord = tok => isCleanToken(tok) && !tok.quoted && /^[A-Za-z_.\\/&]/.test(tok.value)
 function powerShellCommandTokens(tokens) {
   let out = tokens
   for (;;) {
@@ -3470,8 +3480,66 @@ function powerShellNameTraits(src) {
     }
     for (const v of src.slice(m.index + m[0].length, k).matchAll(/\$(\{[^}]*\}|[A-Za-z_][\w:]*)/g)) unknown.add(nameOf(v[1]))
   }
+  // The lexed statements catch what the raw scan misses: quoted `)` in a default value,
+  // comments before the list, escaped `${...}` names and casts on chained assignments.
+  const events = parseShellFlow(src, { powerShell: true })
+  const paramLists = []
+  for (let j = 0; j < events.length; j += 1) {
+    const ev = events[j]
+    if (ev.kind === 'push') paramLists.push(opensPowerShellParamList(events[j - 1]))
+    else if (ev.kind === 'pop') paramLists.pop()
+    if (ev.kind !== 'cmd') continue
+    if (paramLists.at(-1) === true) {
+      for (const tok of ev.tokens) {
+        if (tok.src !== undefined) for (const name of powerShellSpanVarNames(tok.src.slice(tok.start, tok.end))) unknown.add(name)
+      }
+    }
+    for (let rest = stripPowerShellKeyword(ev.tokens); rest.length > 0;) {
+      const assign = powerShellAssignment(rest)
+      if (assign === null) break
+      assign.targets.forEach((name, k) => {
+        const key = name.toLowerCase()
+        if (!types.has(key)) types.set(key, new Set())
+        for (const cast of assign.casts[k] ?? []) types.get(key).add(cast)
+      })
+      rest = assign.restTokens ?? []
+    }
+  }
   psNameTraitsMemo = { src, unknown, types }
   return psNameTraitsMemo
+}
+
+// Names of the `$name` / `${name}` variables in a PowerShell source span, outside single quotes.
+function powerShellSpanVarNames(span) {
+  const names = []
+  let quote = null
+  for (let k = 0; k < span.length; k += 1) {
+    const ch = span[k]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      continue
+    }
+    if (ch === '`') {
+      k += 1
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      if (quote === null) quote = ch
+      else if (quote === ch) quote = null
+      continue
+    }
+    if (ch !== '$') continue
+    if (span[k + 1] === '{') {
+      const end = powerShellBracedEnd(span, k)
+      const name = end === -1 ? null : decodePowerShellBracedName(span.slice(k + 2, end))
+      if (name !== null) names.push(name.replace(PS_SCOPE_PREFIX_RE, '').toLowerCase())
+      if (end !== -1) k = end
+      continue
+    }
+    const m = /^[A-Za-z_][\w:]*/.exec(span.slice(k + 1))
+    if (m !== null) names.push(m[0].replace(PS_SCOPE_PREFIX_RE, '').toLowerCase())
+  }
+  return names
 }
 
 // Whether `piece` assigned to `name` (with `casts` on this assignment) keeps its literal value.
@@ -3547,7 +3615,7 @@ function splitPowerShellRhs(rhs) {
   return pieces
 }
 
-const PS_DQ_PIECE_RE = new RegExp(`^"((?:[^"\`$]|""|\\$(?:${PS_SCOPE_PREFIX}[A-Za-z_]\\w*|[A-Za-z_]\\w*(?![\\w:])|\\{[^}\`]*\\}))*)"$`, 'is')
+const PS_DQ_PIECE_RE = new RegExp(`^"((?:[^"\`$]|""|\\$(?:${PS_SCOPE_PREFIX}[A-Za-z_]\\w*|[A-Za-z_]\\w*(?![\\w:])|\\{(?:${PS_SCOPE_PREFIX})?[A-Za-z_]\\w*\\}))*)"$`, 'is')
 
 // The values of one RHS list item that is a plain literal: a quoted string, a number or a
 // lone variable. Null for an expression, call, concatenation or anything else.
@@ -3556,7 +3624,7 @@ function powerShellLiteralValues(piece, expand) {
   if (single !== null) return [single[1].replace(/''/g, "'")]
   const double = PS_DQ_PIECE_RE.exec(piece)
   if (double !== null) return expand(double[1].replace(/""/g, '"'))
-  if (/^-?\d+(?:\.\d+)?$/.test(piece)) return [piece]
+  if (/^(?:0|-?[1-9]\d*)$/.test(piece)) return [piece]
   if (PS_VAR_NAME_RE.test(piece)) return expand(piece)
   return null
 }
@@ -5412,6 +5480,9 @@ export function install(rt) {
       const events = parseShellFlow(rawText, { powerShell })
       const psMode = events.powerShell === true
       const psUntrusted = events.psUntrusted === true
+      if (psMode) {
+        for (const name of powerShellNameTraits(rawText).unknown) recordLocalVar(localVars, name, [SHELL_VAR_INDETERMINATE])
+      }
       for (let evIdx = 0; evIdx < events.length; evIdx += 1) {
         const event = events[evIdx]
         if (event.kind === 'open') {
