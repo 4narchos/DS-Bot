@@ -10,6 +10,9 @@ const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 const NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 const SECRET_REFERENCE = /\$\{DSH_SECRET_([A-Z][A-Z0-9_]*)\}|\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g
 const ENSURE_TIMEOUT_MS = 15_000
+const STARTUP_BOT_CONCURRENCY = 4
+const PREPARE_CONCURRENCY = 4
+const MOUNT_CONCURRENCY = 4
 
 const replaceSecretReferences = (raw, resolveName) =>
   String(raw).replace(SECRET_REFERENCE, (_match, braced, bare) => resolveName(braced ?? bare))
@@ -145,7 +148,145 @@ export function install(rt) {
   let pluginPromise
   let scheduled = null
   let loadingSecrets = 0
+  let secretRevision = 0
   let stopped = false
+  const stopWaiters = new Set()
+  const preparations = new WeakMap()
+  const startupSessions = new Map()
+  const inflightResolutions = new Map()
+
+  const redact = value => (typeof rt.redactSecrets === 'function' ? rt.redactSecrets(String(value)) : String(value))
+  const positiveInt = (value, fallback) => {
+    if (value == null || value === '') return fallback
+    const num = Number(value)
+    return Number.isFinite(num) && num >= 1 ? Math.floor(num) : fallback
+  }
+  const ensureTimeoutMs = () => {
+    const raw = rt.capabilityEnsureTimeoutMs
+    if (raw == null || raw === '') return ENSURE_TIMEOUT_MS
+    const num = Number(raw)
+    return Number.isFinite(num) && num >= 0 ? num : ENSURE_TIMEOUT_MS
+  }
+  const startupConcurrency = () => positiveInt(rt.capabilityStartupConcurrency ?? rt.capabilityConcurrency, STARTUP_BOT_CONCURRENCY)
+  const prepareConcurrency = () => positiveInt(rt.capabilityPrepareConcurrency ?? rt.capabilityConcurrency, PREPARE_CONCURRENCY)
+  const mountConcurrency = () => positiveInt(rt.capabilityMountConcurrency ?? rt.capabilityConcurrency, MOUNT_CONCURRENCY)
+  const runBounded = async (items, limit, worker) => {
+    const list = [...items]
+    if (list.length === 0) return
+    const width = Math.max(1, Math.min(list.length, limit))
+    let index = 0
+    const next = async () => {
+      while (!stopped && index < list.length) {
+        const item = list[index++]
+        await worker(item)
+      }
+    }
+    await Promise.all(Array.from({ length: width }, next))
+  }
+  const createLimiter = (getLimit) => {
+    let active = 0
+    const waiters = []
+    const drain = () => {
+      const limit = getLimit()
+      while (!stopped && active < limit && waiters.length > 0) {
+        const waiter = waiters.shift()
+        if (waiter.done) continue
+        waiter.done = true
+        active += 1
+        waiter.grant()
+      }
+    }
+    const makeRelease = () => {
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        active = Math.max(0, active - 1)
+        drain()
+      }
+    }
+    const acquire = () => {
+      if (stopped) return Promise.resolve(null)
+      if (active < getLimit()) {
+        active += 1
+        return Promise.resolve(makeRelease())
+      }
+      return new Promise(resolve => {
+        const waiter = { done: false, grant: null }
+        const onStop = () => {
+          if (waiter.done) return
+          waiter.done = true
+          stopWaiters.delete(onStop)
+          resolve(null)
+        }
+        waiter.grant = () => {
+          stopWaiters.delete(onStop)
+          resolve(makeRelease())
+        }
+        stopWaiters.add(onStop)
+        waiters.push(waiter)
+      })
+    }
+    const cancelAll = () => {
+      while (waiters.length > 0) {
+        const waiter = waiters.shift()
+        waiter.done = true
+      }
+      active = 0
+    }
+    return { acquire, cancelAll }
+  }
+  const foregroundLimiter = createLimiter(prepareConcurrency)
+  const raceWithTimeout = (promise, timeoutMs, { signal } = {}) => {
+    if (stopped) return Promise.resolve('stopped')
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'))
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let timer
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        stopWaiters.delete(onStop)
+        signal?.removeEventListener?.('abort', onAbort)
+      }
+      const finish = (fn, value) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        fn(value)
+      }
+      const onStop = () => finish(resolve, 'stopped')
+      const onAbort = () => finish(reject, signal.reason ?? new Error('Aborted'))
+      stopWaiters.add(onStop)
+      signal?.addEventListener?.('abort', onAbort, { once: true })
+      timer = setTimeout(() => finish(resolve, 'timeout'), timeoutMs)
+      promise.then(
+        () => finish(resolve, 'completed'),
+        error => finish(reject, error),
+      )
+    })
+  }
+  const raceWithStop = promise => {
+    if (stopped) return Promise.resolve(undefined)
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const finish = (fn, value) => {
+        if (settled) return
+        settled = true
+        stopWaiters.delete(onStop)
+        fn(value)
+      }
+      const onStop = () => finish(resolve, undefined)
+      stopWaiters.add(onStop)
+      promise.then(
+        value => finish(resolve, value),
+        error => finish(reject, error),
+      )
+    })
+  }
+  const awaitUntilStop = promise => raceWithStop(promise).catch(() => {})
 
   const library = () => mergeCapabilityLibrary(state.capabilities?.items)
   const builtinOnly = name => Object.hasOwn(BUILTIN_CAPABILITIES, name) && !Object.hasOwn(state.capabilities?.items ?? {}, name)
@@ -707,12 +848,16 @@ export function install(rt) {
     const sessionId = agent.session.id
     const item = own(library(), name)
     if (!item) return
-    const drop = async () => {
-      await disposeMount(agentMounts.get(name))
+    const isStale = () => stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts
+    const drop = async expected => {
+      const mount = agentMounts.get(name)
+      if (expected !== undefined && mount !== expected) return
       agentMounts.delete(name)
+      await disposeMount(mount)
     }
     if (item.kind === 'mcp' && item.transport === 'stdio' && item.approved !== true) {
       await drop()
+      if (isStale()) return
       statusSet(bot.id, name, sessionId, { state: 'needs-approval' })
       return
     }
@@ -720,6 +865,7 @@ export function install(rt) {
       const secretNames = referencedSecretNames(item)
       if (secretNames.size > 0) {
         await rt.resolveExternalForBot(bot.id, { names: secretNames }).catch(() => {})
+        if (isStale()) return
       }
     }
     let config
@@ -727,13 +873,14 @@ export function install(rt) {
       config = configFor(item, bot.id)
     } catch (error) {
       await drop()
-      statusSet(bot.id, name, sessionId, { state: 'error', error: rt.redactSecrets(error.message).slice(0, 300) })
+      if (isStale()) return
+      statusSet(bot.id, name, sessionId, { state: 'error', error: redact(error.message).slice(0, 300) })
       return
     }
     const key = `${name}:${createHash('sha256').update(JSON.stringify(config)).digest('hex')}`
     if (agentMounts.get(name)?.key === key) return
     await drop()
-    if (stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts || !desiredFor(agent, botOfSession(sessionId)).has(name)) return
+    if (isStale() || !desiredFor(agent, botOfSession(sessionId)).has(name)) return
     statusSet(bot.id, name, sessionId, { state: 'connecting' })
     const mounted = { key, active: true, registrations: new Set(), name, sessionId }
     agentMounts.set(name, mounted)
@@ -757,9 +904,12 @@ export function install(rt) {
           },
         }
         : await loadMcpPlugin()
-      if (stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts || agentMounts.get(name) !== mounted) return
+      if (isStale() || agentMounts.get(name) !== mounted) {
+        mounted.active = false
+        return
+      }
       if (!desiredFor(agent, botOfSession(sessionId)).has(name)) {
-        await drop()
+        await drop(mounted)
         return
       }
       let mountContext = agent.ctx
@@ -772,13 +922,21 @@ export function install(rt) {
       const fiber = item.kind === 'skill' ? mountContext.plugin(plugin) : mountContext.plugin(plugin, config)
       mounted.fiber = fiber
       await fiber.await()
-      if (stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts || agentMounts.get(name) !== mounted) return
+      if (isStale() || agentMounts.get(name) !== mounted) {
+        if (mounted.active) await disposeMount(mounted)
+        return
+      }
       statusSet(bot.id, name, sessionId, { state: 'ready' })
     } catch (error) {
-      if (agentMounts.get(name) !== mounted) return
-      await drop()
-      const message = rt.redactSecrets([error, error?.cause].filter(Boolean).map(part => String(part?.message ?? part)).join(': ') || 'Connection failed').slice(0, 300)
+      if (isStale() || agentMounts.get(name) !== mounted) {
+        if (mounted.active) await disposeMount(mounted)
+        return
+      }
+      await drop(mounted)
+      if (isStale()) return
+      const message = redact([error, error?.cause].filter(Boolean).map(part => String(part?.message ?? part)).join(': ') || 'Connection failed').slice(0, 300)
       statusSet(bot.id, name, sessionId, { state: 'error', error: message })
+      rt.warn('ds-bot: capability %s mount for %s failed: %s', name, sessionId, message)
     }
   }
   const desiredFor = (agent, bot) => {
@@ -821,17 +979,36 @@ export function install(rt) {
     }
   }
   const reconcileAgent = async (agent, bot) => {
-    await pruneAgent(agent)
+    pruneAgent(agent)
+    const sessionId = agent.session.id
+    if (stopped || agents.get(sessionId)?.deref() !== agent) return
     const desired = desiredFor(agent, bot)
     const agentMounts = mounts.get(agent) ?? new Map()
     if (desired.size > 0) mounts.set(agent, agentMounts)
-    await Promise.all([...desired].map(name => mountOne(agent, bot, agentMounts, name)))
+    const lib = library()
+    const skills = []
+    const mcps = []
+    for (const name of desired) {
+      if (own(lib, name)?.kind === 'skill') skills.push(name)
+      else mcps.push(name)
+    }
+    const runMount = async name => {
+      if (stopped) return
+      try {
+        await mountOne(agent, bot, agentMounts, name)
+      } catch (error) {
+        if (!stopped) rt.warn('ds-bot: capability %s mount for %s failed: %s', name, sessionId, redact(error))
+      }
+    }
+    // Mount in-memory skills before bounded MCP handshakes so slow servers never delay skills.
+    await Promise.all(skills.map(runMount))
+    await runBounded(mcps, mountConcurrency(), runMount)
     if (agentMounts.size === 0 && mounts.get(agent) === agentMounts) mounts.delete(agent)
   }
   const botOfSession = sessionId => (rt.isBotSession(sessionId) ? rt.botOf(rt.selfOf(sessionId)) : undefined)
   // At most one run waits behind the running one; it reads the latest state when it starts.
   const reconcileOne = async agent => {
-    await pruneAgent(agent)
+    pruneAgent(agent)
     if (queued.has(agent)) return chains.get(agent)
     queued.add(agent)
     const run = (chains.get(agent) ?? Promise.resolve()).then(async () => {
@@ -839,12 +1016,16 @@ export function install(rt) {
       const sessionId = agent.session.id
       if (stopped || agents.get(sessionId)?.deref() !== agent) return
       await reconcileAgent(agent, botOfSession(sessionId))
-    }).catch(error => rt.warn('ds-bot: capability reconcile for %s failed: %s', agent.session?.id, error))
+    }).catch(error => {
+      if (!stopped) rt.warn('ds-bot: capability reconcile for %s failed: %s', agent.session?.id, redact(error))
+    })
     chains.set(agent, run)
     return run
   }
   const loadInputs = async () => {
+    if (stopped) return
     await rt.load()
+    if (stopped) return
     loadingSecrets += 1
     try {
       await rt.loadSecrets()
@@ -857,11 +1038,13 @@ export function install(rt) {
     await loadInputs()
     if (stopped) return
     lastReconcileFingerprint = capabilityFingerprint()
-    const runs = []
+    const readyAgents = []
+    const stalledAgents = []
     for (const [sessionId, reference] of agents) {
       const agent = reference.deref()
       if (agent) {
-        runs.push(reconcileOne(agent))
+        if (preparations.get(agent)?.timedOut) stalledAgents.push(agent)
+        else readyAgents.push(agent)
         continue
       }
       agents.delete(sessionId)
@@ -872,50 +1055,148 @@ export function install(rt) {
         frozenCatalogs.delete(sessionId)
       }
     }
-    await Promise.all(runs)
+    await runBounded([...readyAgents, ...stalledAgents], prepareConcurrency(), async agent => {
+      if (stopped) return
+      const sessionId = agent.session?.id
+      if (typeof sessionId !== 'string' || agents.get(sessionId)?.deref() !== agent) return
+      await awaitUntilStop(reconcileOne(agent))
+    })
   }
   const scheduleReconcile = () => {
     if (!scheduled) {
       scheduled = new Promise(resolve => queueMicrotask(() => {
         scheduled = null
-        resolve(reconcile().catch(error => rt.warn('ds-bot: capability reconcile failed: %s', error)))
+        resolve(reconcile().catch(error => {
+          if (!stopped) rt.warn('ds-bot: capability reconcile failed: %s', redact(error))
+        }))
       }))
     }
     return scheduled
   }
+  const enterStartupSession = sessionId => startupSessions.set(sessionId, (startupSessions.get(sessionId) ?? 0) + 1)
+  const leaveStartupSession = sessionId => {
+    const count = (startupSessions.get(sessionId) ?? 0) - 1
+    if (count > 0) startupSessions.set(sessionId, count)
+    else startupSessions.delete(sessionId)
+  }
+  const releasePreparationSlot = preparation => {
+    const release = preparation?.releaseSlot
+    if (!release) return
+    preparation.releaseSlot = null
+    release()
+  }
+  const preparationKeyFor = (agent, sessionId) => {
+    const bot = botOfSession(sessionId)
+    let desired
+    try {
+      desired = [...desiredFor(agent, bot)].sort()
+    } catch {
+      return null
+    }
+    const lib = library()
+    return JSON.stringify([
+      secretRevision,
+      bot?.id ?? null,
+      desired.map(name => [name, own(lib, name)]),
+    ])
+  }
+  const startPreparation = (agent, sessionId, key, { background }) => {
+    const preparation = { key, timedOut: false, waiters: 0, run: null, releaseSlot: null }
+    const releaseOnStop = () => releasePreparationSlot(preparation)
+    const execute = async () => {
+      try {
+        if (!background) {
+          const release = await foregroundLimiter.acquire()
+          if (!release || stopped || agents.get(sessionId)?.deref() !== agent) {
+            release?.()
+            return true
+          }
+          preparation.releaseSlot = release
+          stopWaiters.add(releaseOnStop)
+        }
+        await loadInputs()
+        if (stopped || agents.get(sessionId)?.deref() !== agent) return true
+        await reconcileOne(agent)
+        return true
+      } catch (error) {
+        if (!stopped) rt.warn('ds-bot: capability mount for %s failed: %s', sessionId, redact(error))
+        return true
+      } finally {
+        stopWaiters.delete(releaseOnStop)
+        releasePreparationSlot(preparation)
+        if (preparations.get(agent) === preparation) preparations.delete(agent)
+      }
+    }
+    preparation.run = execute()
+    preparations.set(agent, preparation)
+    return preparation
+  }
   // A run that outlasts the limit goes on in the background, and later requests for the
-  // same Agent do not wait for it again.
-  const stalled = new WeakSet()
-  const prepare = async (agent, sessionId) => {
-    await pruneAgent(agent)
-    const run = loadInputs().then(() => reconcileOne(agent)).then(() => true, error => {
-      rt.warn('ds-bot: capability mount for %s failed: %s', sessionId, error)
-      return true
-    })
-    if (stalled.has(agent)) return
-    const timeoutMs = rt.capabilityEnsureTimeoutMs ?? ENSURE_TIMEOUT_MS
-    let timer
-    const completed = await Promise.race([run, new Promise(resolve => { timer = setTimeout(resolve, timeoutMs, false) })])
-    clearTimeout(timer)
-    if (completed) return
-    stalled.add(agent)
-    void run.then(() => stalled.delete(agent))
+  // same Agent and settings do not wait for it again. Concurrent callers for the same
+  // Agent coalesce single-flight; startup work stays off the foreground concurrency pool.
+  const prepare = async (agent, sessionId, { signal, background = false } = {}) => {
+    if (stopped || agents.get(sessionId)?.deref() !== agent) return
+    signal?.throwIfAborted?.()
+    pruneAgent(agent)
+    if (stopped || agents.get(sessionId)?.deref() !== agent) return
+    const key = preparationKeyFor(agent, sessionId)
+    let preparation = preparations.get(agent)
+    const isStartup = background || startupSessions.has(sessionId)
+    // A request after a settings, secret, or pack change must wait for the updated preparation.
+    if (!preparation || key === null || preparation.key !== key) {
+      preparation = startPreparation(agent, sessionId, key, { background: isStartup })
+    }
+    if (preparation.timedOut) return
+    const timeoutMs = ensureTimeoutMs()
+    preparation.waiters += 1
+    let outcome
+    try {
+      outcome = await raceWithTimeout(preparation.run, timeoutMs, { signal })
+    } finally {
+      preparation.waiters -= 1
+      if (preparation.waiters === 0) releasePreparationSlot(preparation)
+    }
+    if (outcome === 'completed' || outcome === 'stopped' || stopped) return
+    releasePreparationSlot(preparation)
+    if (preparation.timedOut) return
+    preparation.timedOut = true
     rt.warn('ds-bot: capability mount for %s did not finish within %dms; continuing', sessionId, timeoutMs)
   }
+  const resolveCapabilityAgent = async (sessionId, { options, rethrowTimeouts = false, quietMissing = false } = {}) => {
+    if (stopped) return undefined
+    const hasOptions = options !== undefined && Object.keys(options).length > 0
+    const run = async () => {
+      const agent = hasOptions ? await rt.resolveAgent(sessionId, options) : await rt.resolveAgent(sessionId)
+      if (stopped) return undefined
+      trackAgent(agent)
+      return agent
+    }
+    try {
+      if (hasOptions) return await raceWithStop(run())
+      let pending = inflightResolutions.get(sessionId)
+      if (!pending) {
+        pending = run().finally(() => {
+          if (inflightResolutions.get(sessionId) === pending) inflightResolutions.delete(sessionId)
+        })
+        inflightResolutions.set(sessionId, pending)
+      }
+      return await raceWithStop(pending)
+    } catch (error) {
+      if (rethrowTimeouts && (error?.code === 'session/activation-timeout' || error?.code === 'coordination/dispatch-timeout')) throw error
+      if (quietMissing && isMissingSessionError(error)) return undefined
+      if (!stopped) rt.warn('ds-bot: capability Agent for %s could not be resolved: %s', sessionId, redact(error))
+      return undefined
+    }
+  }
   async function ensureCapabilities(sessionId, options = {}) {
+    if (stopped) return
     await rt.load()
+    if (stopped) return
     const bot = botOfSession(sessionId)
     if (!bot) return
     if ((bot.capabilities ?? []).length === 0 && !loaded.get(sessionId)?.size && !mounts.get(agents.get(sessionId)?.deref())?.size) return
-    let agent
-    try {
-      agent = await rt.resolveAgent(sessionId, options)
-    } catch (error) {
-      if (error?.code === 'session/activation-timeout' || error?.code === 'coordination/dispatch-timeout') throw error
-      rt.warn('ds-bot: capability Agent for %s could not be resolved: %s', sessionId, rt.redactSecrets(String(error)))
-      return
-    }
-    trackAgent(agent)
+    const agent = await resolveCapabilityAgent(sessionId, { options, rethrowTimeouts: true })
+    if (stopped || !agent) return
     await prepare(agent, sessionId)
   }
   const effectRegistered = new WeakSet()
@@ -932,6 +1213,11 @@ export function install(rt) {
       }
     }
     if (target === undefined) return undefined
+    const preparation = preparations.get(target)
+    if (preparation) {
+      preparations.delete(target)
+      releasePreparationSlot(preparation)
+    }
     const agentMounts = mounts.get(target)
     const pending = [...(agentMounts?.values() ?? [])].map(mount => disposeMount(mount))
     agentMounts?.clear()
@@ -942,7 +1228,7 @@ export function install(rt) {
   }
   const trackAgent = agent => {
     const sessionId = agent?.session?.id
-    if (typeof sessionId !== 'string' || !agent.ctx) return
+    if (stopped || typeof sessionId !== 'string' || !agent.ctx) return
     if (agents.get(sessionId)?.deref() === agent) return
     agents.set(sessionId, new WeakRef(agent))
     if (!effectRegistered.has(agent)) {
@@ -963,38 +1249,69 @@ export function install(rt) {
     const svc = serviceOf(ctx, 'agents')
     return typeof svc?.get === 'function' ? svc : undefined
   }
-  const trackBotAgents = async (bot, { liveOnly = false } = {}) => {
+  const botSessionIds = bot => {
     const sessionIds = new Set()
     const missing = typeof bot.sessionMissing === 'string' ? bot.sessionMissing : undefined
     try {
       const sessionId = rt.chatOf(bot.id)
       if (typeof sessionId === 'string' && sessionId !== missing) sessionIds.add(sessionId)
     } catch (error) {
-      rt.warn('ds-bot: capability chat session for %s could not be read: %s', bot.id, error)
+      if (!stopped) rt.warn('ds-bot: capability chat session for %s could not be read: %s', bot.id, redact(error))
     }
     try {
       for (const sessionId of rt.groupSessionsOf(bot.id) ?? []) {
         if (typeof sessionId === 'string' && sessionId !== missing) sessionIds.add(sessionId)
       }
     } catch (error) {
-      rt.warn('ds-bot: capability group sessions for %s could not be read: %s', bot.id, error)
+      if (!stopped) rt.warn('ds-bot: capability group sessions for %s could not be read: %s', bot.id, redact(error))
     }
+    return sessionIds
+  }
+  const resolveStartupAgent = async (sessionId, { liveOnly = false } = {}) => {
+    if (stopped) return undefined
     const agentsSvc = liveAgentsService()
-    for (const sessionId of sessionIds) {
-      const live = agentsSvc?.get(sessionId)
-      if (live !== undefined) {
-        trackAgent(live)
-        continue
+    const live = agentsSvc?.get(sessionId)
+    if (live !== undefined) {
+      trackAgent(live)
+      return live
+    }
+    // Startup only tracks already-live Agents when ctx.agents is available; cold
+    // Sessions mount capabilities via agent/created when activated instead of
+    // force-resuming every Bot at boot.
+    if (liveOnly && agentsSvc !== undefined) return undefined
+    return resolveCapabilityAgent(sessionId, { quietMissing: true })
+  }
+  const trackBotAgents = async (bot, { liveOnly = false } = {}) => {
+    await runBounded(botSessionIds(bot), startupConcurrency(), async sessionId => {
+      await resolveStartupAgent(sessionId, { liveOnly })
+    })
+  }
+  const prewarmCapabilities = async () => {
+    await rt.load()
+    if (stopped) return
+    const bots = Object.values(state.bots ?? {}).filter(bot => (bot.capabilities ?? []).length > 0)
+    if (bots.length === 0) return
+    const startVersion = `${state.revision}:${secretRevision}`
+    // Bound startup prewarming by Bot so a slow or hung MCP server occupies at
+    // most one background worker while other Bots and foreground requests proceed.
+    await runBounded(bots, startupConcurrency(), async bot => {
+      for (const sessionId of botSessionIds(bot)) {
+        if (stopped) return
+        if ((botOfSession(sessionId)?.capabilities ?? []).length === 0) continue
+        enterStartupSession(sessionId)
+        try {
+          const agent = await resolveStartupAgent(sessionId, { liveOnly: true })
+          if (stopped || !agent) continue
+          await prepare(agent, sessionId, { background: true })
+        } catch (error) {
+          if (!stopped) rt.warn('ds-bot: capability startup for %s failed: %s', sessionId, redact(error))
+        } finally {
+          leaveStartupSession(sessionId)
+        }
       }
-      // Startup only tracks already-live Agents; cold Sessions mount capabilities via
-      // agent/created when activated instead of force-resuming every Bot at boot.
-      if (liveOnly && agentsSvc !== undefined) continue
-      try {
-        trackAgent(await rt.resolveAgent(sessionId))
-      } catch (error) {
-        if (isMissingSessionError(error)) continue
-        rt.warn('ds-bot: capability Agent for %s could not be resolved: %s', sessionId, error)
-      }
+    })
+    if (!stopped && `${state.revision}:${secretRevision}` === startVersion) {
+      lastReconcileFingerprint = capabilityFingerprint()
     }
   }
 
@@ -1053,7 +1370,10 @@ export function install(rt) {
   rt.secretsChanged = () => {
     secretsRev += 1
     secretsChanged?.()
-    if (loadingSecrets === 0) void scheduleReconcile()
+    if (loadingSecrets === 0) {
+      secretRevision += 1
+      void scheduleReconcile()
+    }
   }
   rt.capabilitiesStateSaved = () => {
     const fingerprint = capabilityFingerprint()
@@ -1097,11 +1417,9 @@ export function install(rt) {
     for (const child of entries.get(name) ?? []) leaves.add(child)
     entries.set(name, leaves)
     pendingDrops.get(sessionId)?.delete(name)
-    let timer
-    const completed = await Promise.race([
-      reconcileOne(agent).then(() => true),
-      new Promise(resolve => { timer = setTimeout(resolve, rt.capabilityEnsureTimeoutMs ?? ENSURE_TIMEOUT_MS, false) }),
-    ]).finally(() => clearTimeout(timer))
+    const outcome = await raceWithTimeout(reconcileOne(agent), ensureTimeoutMs())
+    if (stopped || outcome === 'stopped') return ''
+    const completed = outcome === 'completed'
     const summary = [...leaves].map(child => {
       const status = sessionStatuses.get(bot.id)?.get(child)?.get(sessionId)
       if (!status || status.state === 'connecting') return `${child}: error (${completed ? 'mount did not publish a status' : 'mount did not finish within the time limit'})`
@@ -1145,36 +1463,45 @@ export function install(rt) {
     }
     const agent = agents.get(sessionId)?.deref()
     if (agent) {
-      await pruneAgent(agent)
-      void reconcileOne(agent).catch(error => rt.warn('ds-bot: capability reconcile for %s failed: %s', sessionId, error))
+      pruneAgent(agent)
+      void reconcileOne(agent).catch(error => {
+        if (!stopped) rt.warn('ds-bot: capability reconcile for %s failed: %s', sessionId, redact(error))
+      })
     }
   })
   // Creation waits for these listeners, so a new Agent's first request already has its
   // tools and skill catalog. agent/pre-step is too late: a step assembles its tools first.
   ctx.on('agent/created', async function prepareCapabilities({ agent, signal }) {
+    if (stopped) return
     trackAgent(agent)
     try {
       signal?.throwIfAborted?.()
       await rt.load()
+      if (stopped) return
       signal?.throwIfAborted?.()
       const bot = botOfSession(agent.session.id)
       const sessionId = agent.session.id
-      if ((bot?.capabilities ?? []).length > 0 || (loaded.get(sessionId)?.size ?? 0) > 0) await prepare(agent, sessionId)
+      if ((bot?.capabilities ?? []).length > 0 || (loaded.get(sessionId)?.size ?? 0) > 0) {
+        await prepare(agent, sessionId, { signal })
+      }
     } catch (error) {
-      rt.warn('ds-bot: capability load failed: %s', error)
+      if (!stopped && !signal?.aborted) rt.warn('ds-bot: capability load failed: %s', redact(error))
     }
   })
   ctx.effect(() => {
-    void rt.load().then(async () => {
-      for (const bot of Object.values(state.bots)) {
-        if ((bot.capabilities ?? []).length > 0) await trackBotAgents(bot, { liveOnly: true })
-      }
-      await scheduleReconcile()
-    }).catch(error => rt.warn('ds-bot: capability startup failed: %s', error))
+    void prewarmCapabilities().catch(error => {
+      if (!stopped) rt.warn('ds-bot: capability startup failed: %s', redact(error))
+    })
     return async () => {
       stopped = true
       offReleased?.()
       offArchived?.()
+      const waiters = [...stopWaiters]
+      stopWaiters.clear()
+      for (const wake of waiters) wake()
+      foregroundLimiter.cancelAll()
+      inflightResolutions.clear()
+      startupSessions.clear()
       const live = [...mounts.values()]
       mounts.clear()
       agents.clear()
