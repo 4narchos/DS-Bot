@@ -19,6 +19,48 @@ const PKG = JSON.parse(readFileSync(new URL('../../package.json', import.meta.ur
 const APP_BOOT = '@deepseek-ai/dsh-app-boot'
 const DSH_PACKAGE = '@deepseek-ai/dsh'
 
+// The Windows command interpreter, spelled whatever case the environment uses.
+function comspecOf(env) {
+  if (env && typeof env === 'object') {
+    const key = Object.keys(env).find(name => name.toUpperCase() === 'COMSPEC')
+    if (key && typeof env[key] === 'string' && env[key].trim() !== '') return env[key].trim()
+  }
+  return 'cmd.exe'
+}
+
+// The spawn invocation for `npm install -g @deepseek-ai/dsh@<version>`, or null
+// when the version is not a plain semver: `target` only ever carries a
+// `cleanVersion` output, but anything else must never reach a command line.
+// On Windows npm is a `.cmd` batch shim Node cannot start without a shell
+// (spawn EINVAL since CVE-2024-27980), so it goes through ComSpec exactly the
+// way `local-agents/discover.js` launches batch files: `/d /s /c` with the
+// whole line double-quoted and `windowsVerbatimArguments` keeping Node's own
+// quoting out of it. The semver-only guard above keeps the line free of shell
+// metacharacters, so no further escaping exists to get wrong.
+export function npmInstallLaunch(version, { platform = process.platform, env = process.env } = {}) {
+  const cleaned = cleanVersion(version)
+  if (cleaned === null) return null
+  const spec = `${DSH_PACKAGE}@${cleaned}`
+  if (platform !== 'win32') {
+    return {
+      command: 'npm',
+      args: ['install', '-g', spec],
+      options: { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    }
+  }
+  const line = ['npm.cmd', 'install', '-g', spec].join(' ')
+  return {
+    command: comspecOf(env),
+    args: ['/d', '/s', '/c', `"${line}"`],
+    options: { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: true },
+  }
+}
+
+/** Clip an install failure the way the status report carries it. */
+function failureText(error, output = '') {
+  return `${error?.message ?? error}${output ? ` — ${output.trim().slice(-400)}` : ''}`.slice(0, 600)
+}
+
 export function install(rt) {
   const { ctx, config } = rt
   const enabled = config.updateCheck !== false
@@ -131,10 +173,13 @@ export function install(rt) {
   /** Read current and verified DSH versions; a fresh check ignores the last answer. */
   async function check({ fresh = false } = {}) {
     if (!enabled) return view()
-    if (checking) return checking
-    if (!fresh && Date.now() - status.checkedAt < CHECK_TTL_MS) return view()
-    checking = runCheck().finally(() => { checking = null })
-    await checking
+    if (!checking && (fresh || Date.now() - status.checkedAt >= CHECK_TTL_MS)) {
+      checking = runCheck().finally(() => { checking = null })
+    }
+    // A concurrent caller rides the check already in flight and still answers
+    // the finished view; returning the bare `checking` promise would resolve
+    // `undefined` because runCheck() reports through `status` instead.
+    if (checking) await checking
     return view()
   }
 
@@ -144,24 +189,47 @@ export function install(rt) {
     if (target === null || blocked()) throw new Error('No DSH update is available')
     if (status.kind !== 'npm') throw new Error('This DSH updates with its app')
     const chosen = target
+    const launch = npmInstallLaunch(chosen.version)
+    if (launch === null) {
+      // A version that is no plain semver never reaches a command line; the
+      // install is refused the same way a failed one is, so it can be retried.
+      Object.assign(status, { phase: 'failed', error: `Refusing to install a DSH version that is no plain semver: ${String(chosen.version).slice(0, 120)}` })
+      return view()
+    }
     Object.assign(status, { phase: 'installing', error: null })
-    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-    const args = ['install', '-g', `${DSH_PACKAGE}@${chosen.version}`]
     const runner = rt.dshSpawn ?? ((command, argv, options) => spawn(command, argv, options))
-    running = runner(npm, args, { windowsHide: true })
+    let child = null
+    try {
+      child = runner(launch.command, launch.args, launch.options)
+    } catch (error) {
+      // spawn() throws synchronously for a launch it cannot even start (on
+      // Windows a shell-less `.cmd` EINVALs this way); the error belongs in
+      // the report — never a silent wedge in 'installing' only a restart undid.
+      rt.warn('ds-bot: dsh update to %s failed to start: %s', chosen.version, error?.message ?? error)
+      Object.assign(status, { phase: 'failed', error: failureText(error) })
+      return view()
+    }
+    if (!child || typeof child.once !== 'function') {
+      Object.assign(status, { phase: 'failed', error: 'npm did not start: the child process has no events to wait on' })
+      return view()
+    }
+    running = child
     let output = ''
-    running.stdout?.on?.('data', chunk => { output = `${output}${chunk}`.slice(-4000) })
-    running.stderr?.on?.('data', chunk => { output = `${output}${chunk}`.slice(-4000) })
+    child.stdout?.on?.('data', chunk => { output = `${output}${chunk}`.slice(-4000) })
+    child.stderr?.on?.('data', chunk => { output = `${output}${chunk}`.slice(-4000) })
     const done = new Promise((resolve, reject) => {
-      running.once?.('error', reject)
-      running.once?.('close', code => (code === 0 ? resolve() : reject(new Error(`npm exited ${code}`))))
+      // The promise settles exactly once, so a `close` after `error` (or the
+      // reverse) can never overwrite the first verdict.
+      child.once('error', reject)
+      child.once('close', code => (code === 0 ? resolve() : reject(new Error(`npm exited ${code}`))))
     })
     void done
       .then(() => Object.assign(status, { phase: 'installed', installed: chosen.version }))
       .catch((error) => {
         rt.warn('ds-bot: dsh update to %s failed: %s', chosen.version, error?.message ?? error)
-        Object.assign(status, { phase: 'failed', error: `${error?.message ?? error}${output ? ` — ${output.trim().slice(-400)}` : ''}`.slice(0, 600) })
+        Object.assign(status, { phase: 'failed', error: failureText(error, output) })
       })
+      .finally(() => { if (running === child) running = null })
     return view()
   }
 
