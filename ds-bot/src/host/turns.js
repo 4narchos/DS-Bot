@@ -2,7 +2,7 @@
 // diagnostics, and normalized turn lifecycle forwarding to `dsh-adapter.js` (`coordDb`).
 import { createHash, randomUUID } from 'node:crypto'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { CONSECUTIVE_TOOL_ERROR_PAUSE, HANDOFF_ACK, isSilentTurnText, isWorkTool, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPEAT_TOOL_CALL_PAUSE, REPEAT_TOOL_CYCLE_PAUSE, REPLY_KIND, SOURCE_KIND, STEER_CUT, USER_UI_TOOLS, VAULT_SHELL_TOOL } from './constants.js'
 import { cleanText } from './diagnostics.js'
@@ -620,6 +620,25 @@ export function install(rt) {
   const clearToolJobSuppression = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     stoppedToolJobSessions.delete(sessionId)
+  }
+
+  const MAX_LOST_USER_PROMPTS = 64
+  const lostUserPrompts = new Map() // sessionId -> Array<{ rpcId?: string, content: any[] }>
+  const rememberLostUserPrompt = (sessionId, items) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || !Array.isArray(items) || items.length === 0) return
+    lostUserPrompts.delete(sessionId)
+    lostUserPrompts.set(sessionId, items)
+    while (lostUserPrompts.size > MAX_LOST_USER_PROMPTS) {
+      lostUserPrompts.delete(lostUserPrompts.keys().next().value)
+    }
+  }
+  const clearLostUserPrompt = (sessionId, { unlessRpcId } = {}) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (unlessRpcId !== undefined) {
+      const existing = lostUserPrompts.get(sessionId)
+      if (existing?.some(item => item.rpcId === unlessRpcId)) return
+    }
+    lostUserPrompts.delete(sessionId)
   }
 
   const isToolJobSuppressed = (sessionId, source, content, { consume = false } = {}) => {
@@ -1794,6 +1813,7 @@ export function install(rt) {
         }
       }
       live.delete(id)
+      lostUserPrompts.delete(id)
       stoppedSubagentParents.delete(id)
       stoppedToolJobSessions.delete(id)
       stoppedJobIdsBySession.delete(id)
@@ -2415,6 +2435,24 @@ export function install(rt) {
     if (await rt.releaseKickoff(bot)) return
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
     const code = (blocked?.roomId === undefined ? blocked?.code : undefined) ?? bot.failures?.[currentId]?.code
+    if (!PAUSED_CODES.has(code)) {
+      const lost = lostUserPrompts.get(currentId)
+      if (Array.isArray(lost) && lost.length > 0) {
+        lostUserPrompts.delete(currentId)
+        try {
+          await rt.ensureCapabilities?.(currentId)
+          const agent = await rt.resolveAgent(currentId)
+          for (const item of lost) {
+            agent.followup(createUserMessage({ content: item.content, source: { kind: 'user', rpcId: randomUUID() } }))
+          }
+          await ctx.sessions?.flush?.(agent.session)
+          return
+        } catch (error) {
+          if (!lostUserPrompts.has(currentId)) rememberLostUserPrompt(currentId, lost)
+          throw error
+        }
+      }
+    }
     const text = PAUSED_CODES.has(code)
       ? (pauseNote === undefined || code !== 'TURN_PAUSED_LOOP'
           ? 'Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. Re-evaluate your approach before repeating the same tool calls, then carry on.'
@@ -2458,6 +2496,18 @@ export function install(rt) {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined || !rt.isBotSession(id)) return
     const source = message?.source
+    if (source?.kind === 'user' && rt.chatOwners.has(id) && Array.isArray(message?.content) && message.content.length > 0) {
+      const entry = liveOf(id)
+      const list = entry.claimedUser ??= []
+      const rpcId = typeof source.rpcId === 'string' && source.rpcId !== '' ? source.rpcId : undefined
+      if (rpcId === undefined || !list.some(item => item.rpcId === rpcId)) {
+        list.push({
+          rpcId,
+          content: message.content.map(block => (block !== null && typeof block === 'object' ? { ...block } : block)),
+        })
+      }
+      return
+    }
     if (source?.kind !== SOURCE_KIND || source.coordWorkId !== undefined) return
     const entry = liveOf(id)
     const list = entry.claimed ??= []
@@ -2718,6 +2768,7 @@ export function install(rt) {
         entry.askedBackWork = undefined
         entry.lastAskedBackWork = undefined
         entry.claimed = []
+        entry.claimedUser = []
         entry.joined = []
         entry.later = []
         entry.retrying = false
@@ -2793,6 +2844,14 @@ export function install(rt) {
         }
         if (source !== undefined) {
           rt.clearToolHistoryRecovery?.(id, { source, messageId: event.data?.id ?? event.data?.message?.id })
+        }
+        if (source?.kind === 'user') {
+          if (Array.isArray(entry.claimedUser) && entry.claimedUser.length > 0) {
+            entry.claimedUser = source.rpcId !== undefined
+              ? entry.claimedUser.filter(item => item.rpcId !== source.rpcId)
+              : entry.claimedUser.slice(1)
+          }
+          lostUserPrompts.delete(id)
         }
         if (source?.kind === SOURCE_KIND && Array.isArray(entry.claimed) && entry.claimed.length > 0) {
           entry.claimed = source.exchangeId !== undefined
@@ -3120,6 +3179,7 @@ export function install(rt) {
         const joined = entry.joined ?? []
         const later = entry.later ?? []
         const claimed = entry.claimed ?? []
+        const claimedUser = entry.claimedUser ?? []
         const askedBackWork = entry.askedBackWork
         const texts = entry.texts.slice(entry.shown)
         const wroteText = entry.texts.length > 0
@@ -3163,6 +3223,7 @@ export function install(rt) {
         entry.askedBackWork = undefined
         entry.lastAskedBackWork = askedBackWork
         entry.claimed = []
+        entry.claimedUser = []
         entry.joined = []
         entry.later = []
         entry.since = undefined
@@ -3233,6 +3294,7 @@ export function install(rt) {
         rt.noteCutOffTurn?.(id, { withoutText: wroteNothing, premature })
         if (cutOff) noteCutOffTurn(id, { session, wroteNothing, ...(premature ? { outputTokens } : {}) })
         if (!suppressed && failure !== undefined) {
+          if (claimedUser.length > 0) rememberLostUserPrompt(id, claimedUser)
           const endedGuard = runawayGuards.get(id)
           endedGuard?.pendingArgs.clear()
           endedGuard?.ptcChildren.clear()
@@ -3240,6 +3302,7 @@ export function install(rt) {
           if (blockBot(id, session, failure) && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
         } else if (!suppressed && (reason?.kind === 'completed' || reason?.kind === 'yielded')) {
+          lostUserPrompts.delete(id)
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id, { turn, respectHandoffTurn: true })
           rt.clearToolHistoryRecovery?.(id, { turn, respectHandoffTurn: true })
@@ -3817,6 +3880,7 @@ export function install(rt) {
     const entry = live.get(sessionId)
     if (entry !== undefined && entry.turn === undefined && entry.carry === undefined && entry.pending === undefined) live.delete(sessionId)
     latestTurns.delete(sessionId)
+    lostUserPrompts.delete(sessionId)
     lastRoomStreamTouch.delete(sessionId)
     stoppedSubagentParents.delete(sessionId)
     stoppedToolJobSessions.delete(sessionId)
@@ -3832,5 +3896,5 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, stopSubagent, releaseBot, forgetSessionTurn, unblockBots, dismissBlocked, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, stopSubagent, releaseBot, forgetSessionTurn, unblockBots, dismissBlocked, resumeBot, clearLostUserPrompt, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }
