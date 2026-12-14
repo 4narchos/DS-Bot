@@ -62,20 +62,27 @@ function DrawerContent() {
   const canNewChat = canCallEndpoint('new-part', Platform.OS) && pickable.length > 0
   const [picking, setPicking] = useState(false)
   const [starting, setStarting] = useState<string | null>(null)
-  const closeNew = () => { setNewOpen(false); setPicking(false); setAddError(null) }
+  const startingRef = useRef(false)
+  // Closing the sheet drops a request still in flight: a late reply neither navigates nor shows an error.
+  const sheetRun = useRef(0)
+  const closeNew = () => { sheetRun.current += 1; setNewOpen(false); setPicking(false); setAddError(null) }
   const newChat = async (bot: Bot) => {
-    if (starting !== null) return
+    if (startingRef.current) return
+    startingRef.current = true
+    const run = sheetRun.current
     setStarting(bot.id)
     setAddError(null)
     try {
       await call('new-part', { botId: bot.id, ...(bot.sessionId ? { sessionId: bot.sessionId } : {}), manual: true, clean: true })
+      refresh?.()
+      if (run !== sheetRun.current) return
       closeNew()
       drawer.close()
-      refresh?.()
       openChat(navigation, { kind: 'bot', id: bot.id })
     } catch (failure) {
-      if ((failure as { code?: string })?.code !== 'unlock/canceled') setAddError(t(failure instanceof Error ? failure.message : String(failure)))
+      if (run === sheetRun.current && (failure as { code?: string })?.code !== 'unlock/canceled') setAddError(t(failure instanceof Error ? failure.message : String(failure)))
     } finally {
+      startingRef.current = false
       setStarting(null)
     }
   }
@@ -136,7 +143,7 @@ function DrawerContent() {
             </View>
           ) : null}
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel={t('New')} onPress={() => setNewOpen(true)} hitSlop={4} style={[styles.round, { borderColor: p.line, backgroundColor: p.card }]}>
+        <Pressable accessibilityRole="button" accessibilityLabel={t('New')} onPress={() => { setAddError(null); setNewOpen(true) }} hitSlop={4} style={[styles.round, { borderColor: p.line, backgroundColor: p.card }]}>
           <PlusIcon size={16} color={p.ink2} />
         </Pressable>
       </View>
@@ -151,7 +158,8 @@ function DrawerContent() {
         <TeamList onOpen={open} query={searching ? query : ''} current={current} />
       </View>
       <Modal visible={newOpen} transparent animationType="fade" onRequestClose={() => { if (picking) { setPicking(false); setAddError(null) } else closeNew() }}>
-        <Pressable style={styles.sheetScrim} onPress={closeNew} accessibilityLabel={t('Close')}>
+        <View style={styles.sheetScrim}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={closeNew} accessibilityLabel={t('Close')} />
           <View style={[styles.newSheet, { backgroundColor: p.card, borderColor: p.line, marginBottom: insets.bottom + 12 }, shadow(3)]}>
             {picking ? <>
               <Pressable accessibilityRole="button" accessibilityLabel={t('Back')} onPress={() => { setPicking(false); setAddError(null) }} style={styles.pickHead}>
@@ -196,7 +204,7 @@ function DrawerContent() {
             </>}
             {addError !== null ? <Text style={[typeScale.small, { color: p.danger, paddingHorizontal: 16, paddingBottom: 12 }]} accessibilityRole="alert">{addError}</Text> : null}
           </View>
-        </Pressable>
+        </View>
       </Modal>
       <View style={[styles.foot, { paddingBottom: insets.bottom + 8 }]}>
         <Pressable accessibilityRole="button" accessibilityLabel={t('Settings')} onPress={() => open({ kind: 'settings' })} hitSlop={4} style={[styles.round, { borderColor: p.line, backgroundColor: p.card }]}>

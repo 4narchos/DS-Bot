@@ -545,9 +545,10 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   useEffect(() => { refreshTeam?.() }, [refreshTeam, chatKey])
   // A new part started elsewhere (Bot details, the drawer, the computer) shows here at once.
   const botSessionId = bot?.sessionId
+  const archived = pageArchived(page?.sessionId, botSessionId, bot?.parts)
   useEffect(() => {
-    if (pageArchived(page?.sessionId, botSessionId, bot?.parts)) void latest.current(generation.current)
-  }, [botSessionId])
+    if (archived) void latest.current(generation.current)
+  }, [archived, botSessionId])
   const wasOnline = useRef(online)
   useEffect(() => {
     if (online && !wasOnline.current) { void refresh(generation.current); refreshTeam?.() }

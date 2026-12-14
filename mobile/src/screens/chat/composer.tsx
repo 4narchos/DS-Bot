@@ -67,7 +67,7 @@ export function Composer({
   maxFileBytes?: number
   sends: boolean
   onSend: (text: string, attachments: DraftAttachment[]) => Promise<void>
-  // A command the chat runs itself: 'taken' clears the draft, 'kept' leaves it as typed.
+  // A command the chat runs itself: 'kept' leaves the draft as typed; a promise clears it once it resolves true.
   onCommand?: (text: string, attachments: number) => 'none' | 'kept' | Promise<boolean>
   onStop: () => void
   p: Palette
@@ -322,7 +322,11 @@ export function Composer({
       // The draft stays until the host accepts the command, and only if it was not edited meanwhile.
       setMenuOpen(false)
       const typed = textRef.current
-      void command.then(done => { if (done && mountedRef.current && textRef.current === typed) changeText('') })
+      void command.then(done => {
+        if (!done) return
+        if (mountedRef.current) { if (textRef.current === typed) changeText('') }
+        else if (draftTextOf(chatKey) === typed) keepDraftText(chatKey, '')
+      })
       return
     }
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
