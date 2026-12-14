@@ -1047,10 +1047,20 @@ const raceSignal = (promise, signal) => {
 
 function networkErrorMessage(error) {
   // DOMException can have a numeric code of 0 even when its message is useful.
-  const { code, message } = error?.cause ?? {}
-  if (typeof code === 'string' && code.trim() !== '') return code
+  const text = value => typeof value === 'string' ? value.trim() : ''
+  let reason = text(error?.code) || text(error?.message) || text(error) || 'network error'
+  // Fetch and the body stream can each wrap the socket error. Prefer the
+  // first cause code, then the innermost message. Bound cyclic cause chains.
+  for (let cause = error?.cause, depth = 1; cause && depth < 4; cause = cause.cause, depth += 1) {
+    const code = text(cause.code)
+    if (code) {
+      reason = code
+      break
+    }
+    reason = text(cause.message) || text(cause) || reason
+  }
   // A failed media request can include its signed download URL in the message.
-  return String(message || error?.message || error).replace(/https?:\/\/\S+/gi, '[hidden]')
+  return reason.replace(/https?:\/\/\S+/gi, '[hidden]')
 }
 
 const isAbortOrTimeout = (error, deadlineSignal, callerSignal) => {
@@ -1257,7 +1267,7 @@ async function downloadMedia(media, fallbackHex, limit, env, signal, trustBases)
           return result
         } catch (error) {
           if (signal?.aborted) throw error
-          throw Object.assign(new Error(`weixin media download broke off: ${error?.message ?? error}`), { cause: error, transientMedia: true })
+          throw Object.assign(new Error(`weixin media download broke off: ${networkErrorMessage(error)}`), { cause: error, transientMedia: true })
         }
       },
       fetchTimeoutOf(env, MEDIA_TIMEOUT_MS),

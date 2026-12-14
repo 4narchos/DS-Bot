@@ -479,6 +479,10 @@ test('WeChat preserves network messages and wrapped timeouts before and after he
     [new DOMException('connection interrupted'), 'connection interrupted', false],
     [{ code: '', message: 'socket closed' }, 'socket closed', false],
     [{ code: 0 }, 'fetch failed', false],
+    [{ code: ' ', message: '   ' }, 'fetch failed', false],
+    [{ code: ' EPIPE ', message: 'closed' }, 'EPIPE', false],
+    [{ message: 'terminated', cause: { code: ' ECONNRESET ' } }, 'ECONNRESET', false],
+    [{ message: 'terminated', cause: { code: 0, message: ' socket closed ' } }, 'socket closed', false],
     [{ code: 'ECONNRESET', message: 'reset' }, 'ECONNRESET', false],
     [new DOMException('cancelled', 'AbortError'), 'timeout', true],
     [new DOMException('deadline', 'TimeoutError'), 'timeout', true],
@@ -498,29 +502,39 @@ test('WeChat preserves network messages and wrapped timeouts before and after he
   }
 })
 
-for (const media of [false, true]) {
-  test(`WeChat logs the real ${media ? 'media' : 'poll'} failure for a numeric zero code (#3810)`, async t => {
+for (const [stage, prefix, expected, streamError] of [
+  ['poll', 'weixin poll failed:', 'connection interrupted'],
+  ['media', 'weixin media download failed:', 'connection interrupted at [hidden]'],
+  ['media stream', 'weixin media download broke off:', 'connection interrupted at [hidden]', detail => detail],
+  ['wrapped media stream', 'weixin media download broke off:', 'connection interrupted at [hidden]', detail => new TypeError('terminated', { cause: detail })],
+  ['media stream with code', 'weixin media download broke off:', 'ECONNRESET', detail => Object.assign(new Error(detail.message), { code: ' ECONNRESET ' })],
+]) {
+  test(`WeChat logs the real ${stage} failure without exposing signed URLs (#3810)`, async t => {
     const fake = await fakeIlink()
     const runtime = { cursor: 'before' }
     const { env: watched, warns } = tracked(fake, runtime)
-    const image = `${fake.base}image`
+    const image = `${fake.base}image?encrypted_query_param=example`
     fake.replies.updates = {
       ret: 0, get_updates_buf: 'after',
       msgs: [{ from_user_id: 'u1', client_id: 'm1', item_list: [{ type: 2, image_item: { media: { full_url: image } } }] }],
     }
     watched.fetch = async (url, options) => {
-      if (media ? String(url) === image : String(url).endsWith('/getupdates')) {
-        const detail = media ? 'connection interrupted at https://cdn.invalid/image?encrypted_query_param=example' : 'connection interrupted'
-        throw new TypeError('fetch failed', { cause: new DOMException(detail) })
+      if (stage === 'poll' && String(url).endsWith('/getupdates')) {
+        throw new TypeError('fetch failed', { cause: new DOMException('connection interrupted') })
       }
-      return fetch(url, options)
+      if (String(url) !== image) return fetch(url, options)
+      const detail = new DOMException(`connection interrupted at ${image}`)
+      if (!streamError) throw new TypeError('fetch failed', { cause: detail })
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(Uint8Array.of(1)) },
+        pull(controller) { controller.error(streamError(detail)) },
+      }))
     }
     const handle = weixin.connect(FIELDS, watched, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
     t.after(() => { handle.stop(); fake.close() })
-    const prefix = media ? 'weixin media download failed:' : 'weixin poll failed:'
     const warning = await until(() => warns.find(line => line.includes(prefix)))
-    assert.ok(warning?.includes(`${prefix} connection interrupted`), warning)
-    assert.doesNotMatch(warning, /cdn\.invalid|encrypted_query_param|example/)
+    assert.ok(warning?.endsWith(`${prefix} ${expected}`), warning)
+    assert.doesNotMatch(warning, /https?:|encrypted_query_param|example/)
     assert.equal(runtime.cursor, 'before')
   })
 }
