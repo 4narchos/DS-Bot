@@ -14,25 +14,39 @@ import * as task from './browser/task.js'
 
 export const browserPlugins = { refs, script, task }
 
-export function appBrowserEndpoint(botId, downloadRoots) {
-  if (typeof process.send !== 'function') throw new Error('The app browser relay is unavailable.')
+export function appBrowserEndpoint(botId, downloadRoots, ipc = process) {
+  if (typeof ipc?.send !== 'function') throw new Error('The app browser relay is unavailable.')
   const id = randomUUID()
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
-      process.off('message', receive)
+      ipc.off('message', receive)
       reject(new Error('The app browser relay did not respond.'))
     }, 10_000)
     const receive = message => {
       if (message?.type !== 'ds-bot:browser-endpoint-response' || message.id !== id) return
       clearTimeout(timeout)
-      process.off('message', receive)
+      ipc.off('message', receive)
       if (typeof message.url === 'string') resolve(message.url)
       else reject(new Error(message.error || 'The app browser relay is unavailable.'))
     }
-    process.on('message', receive)
-    process.send({ type: 'ds-bot:browser-endpoint', id, botId, downloadRoots }, error => {
+    ipc.on('message', receive)
+    ipc.send({ type: 'ds-bot:browser-endpoint', id, botId, downloadRoots }, error => {
       if (error) receive({ type: 'ds-bot:browser-endpoint-response', id, error: error.message })
     })
+  })
+}
+
+// Standalone DS Bot injects `DS_BOT_APP=1` and a parent-child Node IPC channel that
+// serves sidebar CDP endpoints (`ds-bot:browser-endpoint`). DSH Desktop plugin mode
+// lacks that relay, so interactive Playwright backends launch an independent Chromium.
+export function canControlAppPane({ env = process.env, ipc = process } = {}) {
+  return env?.DS_BOT_APP === '1' && typeof ipc?.send === 'function'
+}
+
+export function hostCanControlAppPane(rt) {
+  return canControlAppPane({
+    env: rt?.config?.browserPaneEnv ?? process.env,
+    ipc: rt?.config?.browserPaneIpc ?? process,
   })
 }
 
@@ -192,6 +206,11 @@ export function install(rt) {
 
   let activeMounted = null
   rt.browserFrame = undefined
+  const paneIpc = rt.config.browserPaneIpc ?? process
+  const controlsAppPane = hostCanControlAppPane(rt)
+  const cdpConnect = controlsAppPane
+    ? (paneIpc === process ? appBrowserEndpoint : (botId, roots) => appBrowserEndpoint(botId, roots, paneIpc))
+    : undefined
 
   function mountToolsWithHost(host, { toolDefs, openSession }) {
     const mounted = {}
@@ -208,7 +227,7 @@ export function install(rt) {
       playwrightUrl,
       executablePath,
       downloadGraceMs,
-      connect: process.env.DS_BOT_APP === '1' && typeof process.send === 'function' ? appBrowserEndpoint : undefined,
+      connect: cdpConnect,
       getHold: botId => rt.browserChannel?.holdOf(botId) ?? null,
       onHold: (botId, hold) => rt.browserChannel?.setHold(botId, hold && handoffHold(rt, botId, hold)),
       subscribeHolds: listener => rt.browserChannel?.subscribeHolds?.(listener),
@@ -247,7 +266,7 @@ export function install(rt) {
     executablePath,
     downloadGraceMs,
     resolveBotId: keyOf,
-    connectCdp: process.env.DS_BOT_APP === '1' && typeof process.send === 'function' ? appBrowserEndpoint : undefined,
+    connectCdp: cdpConnect,
     getHold: botId => rt.browserChannel?.holdOf(botId) ?? null,
     onHold: (botId, hold) => rt.browserChannel?.setHold(botId, hold && handoffHold(rt, botId, hold)),
     subscribeHolds: listener => rt.browserChannel?.subscribeHolds?.(listener),
@@ -291,7 +310,7 @@ export function install(rt) {
       category: 'browser',
       slot: 'browser',
       supportsGrants: true,
-      controlsPane: true,
+      controlsPane: controlsAppPane,
       toolPrefixes: defs.map(t => t.name),
       locales: meta.locales,
       mount(host) {
@@ -311,7 +330,7 @@ export function install(rt) {
       category: 'browser',
       slot: 'browser',
       supportsGrants: true,
-      controlsPane: true,
+      controlsPane: controlsAppPane,
       toolPrefixes: defs.map(t => t.name),
       mount(host) {
         return mountToolsWithHost(host, { toolDefs: defs })
