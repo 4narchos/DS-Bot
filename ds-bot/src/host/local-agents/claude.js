@@ -29,6 +29,35 @@ const DEFAULT_CANCEL_ACK_TIMEOUT_MS = 3_000
 // On Windows, CreateProcessW caps total command-line length at 32K chars (and .cmd shims at 8K);
 // pass long appended system prompts via `--append-system-prompt-file` to stay well below OS limits.
 const DEFAULT_SYSTEM_FILE_THRESHOLD = process.platform === 'win32' ? 4_000 : 64_000
+const DEFAULT_FORCE_KILL_AFTER_MS = 5_000
+const POST_KILL_CLOSE_MS = 250
+
+function closeClaudeChild(child) {
+  if (child === undefined || child === null) return undefined
+  if (child.exitCode != null || child.signalCode != null) return undefined
+  terminateChild(child)
+  if (child.exitCode != null || child.signalCode != null) return undefined
+  if (typeof child.once !== 'function' || !Number.isSafeInteger(child.pid) || child.pid <= 0) return undefined
+  return new Promise((resolve) => {
+    let settled = false
+    let timer
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      child.off?.('exit', finish)
+      child.off?.('close', finish)
+      child.off?.('error', finish)
+      resolve()
+    }
+    child.once('exit', finish)
+    child.once('close', finish)
+    child.once('error', finish)
+    timer = setTimeout(finish, DEFAULT_FORCE_KILL_AFTER_MS + POST_KILL_CLOSE_MS)
+    timer.unref?.()
+    if (child.exitCode != null || child.signalCode != null) finish()
+  })
+}
 
 export class ClaudeEngine {
   constructor(route, engine, {
@@ -56,6 +85,15 @@ export class ClaudeEngine {
     this.noDisallowedTools = false
     this.forkSupported = undefined
     this.sessions = new Map()
+    this.closingChildren = new Set()
+  }
+
+  trackClosing(promise) {
+    if (promise === undefined || promise === null) return undefined
+    const tracked = Promise.resolve(promise).catch(() => {})
+    this.closingChildren.add(tracked)
+    tracked.finally(() => { this.closingChildren.delete(tracked) })
+    return tracked
   }
 
   // A live process holds its own event queue; the adapter drains it.
@@ -118,11 +156,10 @@ export class ClaudeEngine {
   forget(dshSessionId, { expectedSession } = {}) {
     const current = this.sessions.get(dshSessionId)
     if (expectedSession !== undefined && current !== expectedSession) {
-      expectedSession.kill?.()
-      return
+      return expectedSession.kill?.()
     }
-    current?.kill()
     this.sessions.delete(dshSessionId)
+    return current?.kill()
   }
 
   async listModels() {
@@ -132,6 +169,11 @@ export class ClaudeEngine {
   async close() {
     for (const session of this.sessions.values()) session.kill()
     this.sessions.clear()
+    while (this.closingChildren.size > 0) {
+      const batch = [...this.closingChildren]
+      await Promise.allSettled(batch)
+      if (batch.every(entry => this.closingChildren.has(entry))) break
+    }
   }
 }
 
@@ -1016,7 +1058,7 @@ class ClaudeSession {
     this.cleanupSystemFile()
     const child = this.child
     this.child = undefined
-    terminateChild(child)
+    return this.engine.trackClosing(closeClaudeChild(child))
   }
 }
 

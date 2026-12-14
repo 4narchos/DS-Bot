@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
-import { ENGINES, supportsSecretEnv } from '../src/host/local-agents/engines.js'
+import { ENGINES, engineOf, supportsSecretEnv, validateCustom } from '../src/host/local-agents/engines.js'
+import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -36,10 +38,12 @@ const options = (sessionId, messages, extra = {}) => ({
 })
 
 async function collect(stream) {
-  const out = { text: '', thinking: '', calls: [], finish: undefined }
+  const out = { text: '', thinking: '', calls: [], textBlocks: [], blockStartIndices: [], finish: undefined }
   for await (const chunk of stream) {
-    if (chunk.type === 'text-delta') out.text += chunk.text
+    if (chunk.type === 'block-start') out.blockStartIndices.push(chunk.index)
+    else if (chunk.type === 'text-delta') out.text += chunk.text
     else if (chunk.type === 'reasoning-delta') out.thinking += chunk.text
+    else if (chunk.type === 'block-end' && chunk.block?.type === 'text') out.textBlocks.push(chunk.block.text)
     else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') out.calls.push(chunk.block)
     else if (chunk.type === 'finish') out.finish = chunk.reason
   }
@@ -93,20 +97,24 @@ function makeAdapter({
   customAgents = [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
   secretEnvForSession,
   prepareSecretEnvForSession,
+  isGroupSession,
+  rt,
   specPatch,
+  acpOptions,
 } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'dsb-3755-cwd-'))
   const probeDir = mkdtempSync(join(tmpdir(), 'dsb-3755-probe-'))
   const adapter = new LocalAgentAdapter({
-    rt: { warn: () => {} },
+    rt: rt ?? { warn: () => {} },
     customAgents: () => customAgents,
     findExecutable: path => path,
     prepareSecretEnvForSession,
     secretEnvForSession,
+    isGroupSession,
     spawnEngine: (kind, route, spec) => {
       const merged = specPatch ? { ...spec, ...specPatch(spec, route) } : spec
       if (kind === 'acp') {
-        return new AcpEngine(route, { ...merged, command: process.execPath, args: [FIXTURES.acp, ...acpArgs] }, { findExecutable: path => path })
+        return new AcpEngine(route, { ...merged, command: process.execPath, args: [FIXTURES.acp, ...acpArgs] }, { findExecutable: path => path, ...acpOptions })
       }
       if (kind === 'codex') {
         return new CodexEngine(route, { ...merged, command: process.execPath, args: [FIXTURES.codex, ...codexArgs] }, { findExecutable: path => path })
@@ -131,14 +139,24 @@ function makeAdapter({
   return adapter
 }
 
-test('supportsSecretEnv declares explicit per-engine capability and honors opt-out', () => {
+test('supportsSecretEnv declares explicit per-engine capability, disables shared external daemons, and preserves custom opt-out', () => {
   assert.equal(supportsSecretEnv(ENGINES['local-codex-cli']), true)
   assert.equal(supportsSecretEnv(ENGINES['local-claude-code']), true)
   assert.equal(supportsSecretEnv(ENGINES['local-antigravity']), true)
   assert.equal(supportsSecretEnv(ENGINES['local-devin-cli']), true)
   assert.equal(supportsSecretEnv(ENGINES['local-cursor-cli']), true)
+  // Engines delegating to external shared daemons fail closed.
+  assert.equal(supportsSecretEnv(ENGINES['local-grok-cli']), false)
+  assert.equal(supportsSecretEnv(ENGINES['local-factory-droid']), false)
+  const grokProfile = engineOf('local-grok-cli@work', [], [{ id: 'work', baseRoute: 'local-grok-cli', name: 'Work' }], { home: '/tmp/dsb-home' })
+  assert.equal(supportsSecretEnv(grokProfile), false)
+  // Custom agents preserve explicit supportsSecretEnv: false through validateCustom and engineOf.
+  const customClean = validateCustom({ name: 'Daemon ACP', command: 'foo', args: ['acp'], supportsSecretEnv: false })
+  assert.equal(customClean.supportsSecretEnv, false)
+  const customSpec = engineOf('local-acp-daemon', [{ id: 'daemon', ...customClean }])
+  assert.equal(customSpec.supportsSecretEnv, false)
+  assert.equal(supportsSecretEnv(customSpec), false)
   assert.equal(supportsSecretEnv({ kind: 'acp', name: 'Custom ACP' }), true)
-  assert.equal(supportsSecretEnv({ kind: 'acp', name: 'Shared Daemon ACP', supportsSecretEnv: false }), false)
   assert.equal(supportsSecretEnv(undefined), false)
 })
 
@@ -665,4 +683,687 @@ test('idle-closed shared-process ACP session with retained MCP cleanly evicts re
   assert.notEqual(after.pid, keeper.pid)
   assert.equal(sharedEngine.retainedMcps.has('s1'), false, 'old retained MCP entry was evicted')
   assert.equal(oldRetainedMcp.closed, true, 'old retained MCP server was closed')
+})
+
+test('P1-1a: secretsChanged() immediately terminates suspended secret sessions without waiting for a future stream()', async (t) => {
+  withHostProbeEnv(t)
+  for (const { provider, promptText, acpArgs = [] } of [
+    { provider: 'local-antigravity', promptText: 'ask-permission', acpArgs: ['--agy-modes'] },
+    { provider: 'local-acp-fake', promptText: 'ask-permission' },
+    { provider: 'local-claude-code', promptText: 'ask-claude-perm' },
+  ]) {
+    let granted = true
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      acpArgs,
+      secretEnvForSession: sessionId => (granted && sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    t.after(() => adapter.dispose())
+
+    const messages = [user('m1', promptText)]
+    const first = await collect(adapter.stream(options('s1', messages, { provider })))
+    const call = first.calls.find(entry => entry.name === 'approve_agent_action')
+    assert.ok(call, `${provider}: approval came as a card`)
+    const suspendedLive = adapter.live.get('s1')
+    assert.equal(suspendedLive.state, 'suspended', `${provider}: live is suspended`)
+    const child = provider === 'local-claude-code'
+      ? suspendedLive.engineSession.child
+      : suspendedLive.engine.workerOf(suspendedLive.engineSession).child
+    assert.ok(child, `${provider}: suspended child exists`)
+    assert.equal(child.exitCode, null)
+    assert.equal(child.signalCode, null)
+
+    // Revoke secret and notify adapter WITHOUT calling stream().
+    granted = false
+    await adapter.secretsChanged()
+
+    assert.equal(adapter.live.has('s1'), false, `${provider}: suspended live removed immediately on secretsChanged()`)
+    assert.ok(child.exitCode !== null || child.signalCode !== null, `${provider}: suspended secret child exited immediately on secretsChanged()`)
+
+    // Later settling the approval card still works on a fresh process with revoked secrets.
+    const settled = await collect(adapter.stream(options(
+      's1',
+      [...messages, toolResult('t1', call.id, '{"decision":"allow"}', false)],
+      { provider },
+    )))
+    assert.equal(settled.finish?.kind, 'stop', `${provider}: settled approval completed on fresh process`)
+
+    const envCheck = await collect(adapter.stream(options(
+      's1',
+      [...messages, toolResult('t1', call.id, '{"decision":"allow"}', false), user('m2', 'show-shell-env')],
+      { provider },
+    )))
+    const parsed = JSON.parse(envCheck.text)
+    assert.equal(parsed.granted, false, `${provider}: fresh process has no revoked secret`)
+    assert.equal(parsed.inherited, false, `${provider}: host env never leaked`)
+  }
+})
+
+test('P1-1b: secretsChanged() during a running turn recycles before queued Turn 2 and closes immediately when queue is empty', async (t) => {
+  withHostProbeEnv(t)
+  const gateDir = mkdtempSync(join(tmpdir(), 'dsb-3755-gate-'))
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }))
+
+  // Sub-case 1: running turn WITH queued follow-up message -> Turn 2 MUST run on a fresh process with updated secrets.
+  for (const { provider, extraArgs } of [
+    { provider: 'local-antigravity', extraArgs: ['--agy-modes'] },
+    { provider: 'local-acp-fake', extraArgs: [] },
+  ]) {
+    const gateFile = join(gateDir, `perm-gate-${provider}`)
+    let granted = true
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      acpArgs: [...extraArgs, `--wait-file-after-permission=${gateFile}`],
+      secretEnvForSession: sessionId => (granted && sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    t.after(() => adapter.dispose())
+
+    const first = user('m1', 'ask-permission')
+    const ask = await collect(adapter.stream(options('s1', [first], { provider })))
+    const call = ask.calls.find(entry => entry.name === 'approve_agent_action')
+    assert.ok(call, `${provider}: permission card emitted`)
+
+    const live1 = adapter.live.get('s1')
+    const turn1Worker = live1.engine.workerOf(live1.engineSession)
+    const turn1Child = turn1Worker.child
+    const turn1Pid = turn1Child.pid
+    assert.ok(turn1Pid > 0)
+
+    const approval = toolResult('m2', call.id, JSON.stringify({ decision: 'allow' }), false)
+    const followup = user('m3', 'show-shell-env')
+    const runningStream = collect(adapter.stream(options('s1', [first, approval, followup], { provider })))
+
+    for (let i = 0; (live1.state !== 'running' || live1.queue.length !== 1) && i < 200; i += 1) await delay(10)
+    assert.equal(live1.state, 'running', `${provider}: Turn 1 is running`)
+    assert.equal(live1.queue.length, 1, `${provider}: Turn 2 is queued`)
+
+    // Revoke secret while Turn 1 is running.
+    granted = false
+    await adapter.secretsChanged()
+    assert.equal(live1.secretsStale, true, `${provider}: running live marked secretsStale`)
+    assert.equal(live1.dead, false, `${provider}: running Turn 1 allowed to complete`)
+    assert.equal(turn1Child.exitCode, null)
+
+    // Release Turn 1; drain must close stale live1 and execute queued Turn 2 on a fresh process.
+    writeFileSync(gateFile, 'go')
+    const combined = await runningStream
+    assert.equal(combined.finish?.kind, 'stop')
+    assert.ok(turn1Child.exitCode !== null || turn1Child.signalCode !== null, `${provider}: stale Turn 1 child exited`)
+
+    // Verify monotonic block indices (no duplicate index 0) and both Turn 1 + Turn 2 outputs present.
+    for (let i = 1; i < combined.blockStartIndices.length; i += 1) {
+      assert.ok(combined.blockStartIndices[i] > combined.blockStartIndices[i - 1], `${provider}: block indices strictly increase`)
+    }
+    const turn2Block = combined.textBlocks.find(block => block.trim().startsWith('{'))
+    assert.ok(turn2Block, `${provider}: queued Turn 2 executed and produced output`)
+    assert.match(combined.text, /allowed via allow-once/, `${provider}: Turn 1 output preserved`)
+    const turn2Probe = JSON.parse(turn2Block)
+    assert.notEqual(turn2Probe.pid, turn1Pid, `${provider}: queued Turn 2 ran on a NEW process, not stale Turn 1 process`)
+    assert.equal(turn2Probe.granted, false, `${provider}: queued Turn 2 did NOT receive revoked secret`)
+    assert.equal(turn2Probe.inherited, false, `${provider}: host env never leaked`)
+    assert.equal(records.s1.handedId, 'm3', `${provider}: handed cursor advanced cleanly to queued message`)
+  }
+
+  // Sub-case 2: running turn with EMPTY queue -> old secret process exits immediately upon Turn 1 completion.
+  {
+    const gateFile = join(gateDir, 'empty-queue-gate')
+    let granted = true
+    const adapter = makeAdapter({
+      acpArgs: ['--agy-modes'],
+      secretEnvForSession: sessionId => (granted && sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    t.after(() => adapter.dispose())
+
+    const pending = collect(adapter.stream(options('s1', [user('m1', `wait-file:${gateFile}`)], { provider: 'local-antigravity' })))
+    for (let i = 0; adapter.live.get('s1')?.state !== 'running' && i < 200; i += 1) await delay(10)
+    const live = adapter.live.get('s1')
+    assert.equal(live.state, 'running')
+    const child = live.engine.workerOf(live.engineSession).child
+    assert.ok(child)
+
+    granted = false
+    await adapter.secretsChanged()
+    assert.equal(live.secretsStale, true)
+    assert.equal(live.dead, false)
+
+    writeFileSync(gateFile, 'go')
+    const out = await pending
+    assert.equal(out.finish?.kind, 'stop')
+    assert.match(out.text, /waited-ok/)
+    assert.equal(adapter.live.has('s1'), false, 'stale live closed immediately on Turn 1 completion instead of lingering idle')
+    assert.ok(child.exitCode !== null || child.signalCode !== null, 'revoked-secret child exited immediately after Turn 1')
+  }
+
+  // Sub-case 3: running turn aborted while secretsStale -> stale child closes immediately upon abort.
+  {
+    const gateFile = join(gateDir, 'abort-gate')
+    let granted = true
+    const adapter = makeAdapter({
+      acpArgs: ['--agy-modes'],
+      secretEnvForSession: sessionId => (granted && sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    t.after(() => adapter.dispose())
+
+    const controller = new AbortController()
+    const pending = collect(adapter.stream(options('s1', [user('m1', `wait-file:${gateFile}`)], { provider: 'local-antigravity', signal: controller.signal })))
+    for (let i = 0; adapter.live.get('s1')?.state !== 'running' && i < 200; i += 1) await delay(10)
+    const live = adapter.live.get('s1')
+    const child = live.engine.workerOf(live.engineSession).child
+    assert.ok(child)
+
+    granted = false
+    await adapter.secretsChanged()
+    assert.equal(live.secretsStale, true)
+
+    controller.abort(new Error('user stopped'))
+    const out = await pending
+    assert.equal(out.finish?.kind, 'aborted')
+    assert.equal(adapter.live.has('s1'), false, 'stale live closed immediately on abort')
+    assert.ok(child.exitCode !== null || child.signalCode !== null, 'revoked-secret child exited immediately on abort')
+  }
+})
+
+test('P1-2: closeRetainedSession honors forceRelease during concurrent closing, stale generation, and fires onUnloaded once', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-3755-p12-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+
+  // Case 1: concurrent non-force + forceRelease while session/close is slow (times out, then later succeeds).
+  {
+    const engine = new AcpEngine(
+      'local-acp-fake',
+      { name: 'Fake ACP', kind: 'acp', command: process.execPath, args: [FIXTURES.acp, '--delay-session-close=250'] },
+      { findExecutable: path => path, closeTimeoutMs: 60 },
+    )
+    t.after(() => engine.close())
+
+    const mcp = new LoopbackMcp(() => [], async () => ({ text: 'ok' }))
+    await mcp.listen()
+    t.after(() => mcp.close())
+
+    const session = await engine.open('s1', { cwd, mcp, preset: 'workspace-write', model: 'default' })
+    assert.equal(engine.retainMcp('s1', session, mcp, { cliSessionId: session.acpSessionId }), true)
+
+    let cb1 = 0
+    let cb2 = 0
+    const p1 = engine.closeRetainedSession('s1', { forceRelease: false, onUnloaded: () => { cb1 += 1 } })
+    // Second call arrives while entry.closing is in flight.
+    assert.notEqual(engine.retainedMcps.get('s1')?.closing, undefined)
+    const p2 = engine.closeRetainedSession('s1', { forceRelease: true, onUnloaded: () => { cb2 += 1 } })
+
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1, false, 'non-force timed out as expected')
+    assert.equal(r2, true, 'concurrent forceRelease evicted retained entry')
+    assert.equal(engine.retainedMcps.has('s1'), false, 'retained entry removed')
+    assert.equal(mcp.closed, true, 'retained MCP server closed')
+    assert.equal(engine.isUnloadWedged(engine.peer, session.acpSessionId), true, 'current generation marked wedged')
+    assert.equal(cb1, 1, 'cb1 fired once on eviction')
+    assert.equal(cb2, 1, 'cb2 fired once on eviction')
+
+    // Wait past delayed session/close completion -> onUnloaded MUST NOT double-fire and wedged clears.
+    await delay(320)
+    assert.equal(cb1, 1, 'cb1 did not double-fire on late session/close')
+    assert.equal(cb2, 1, 'cb2 did not double-fire on late session/close')
+    assert.equal(engine.isUnloadWedged(engine.peer, session.acpSessionId), false, 'late session/close cleared wedged marker')
+  }
+
+  // Case 2: stale generation with forceRelease: true evicts cleanly without poisoning newer generation.
+  {
+    const engine = new AcpEngine(
+      'local-acp-fake',
+      { name: 'Fake ACP', kind: 'acp', command: process.execPath, args: [FIXTURES.acp] },
+      { findExecutable: path => path },
+    )
+    t.after(() => engine.close())
+
+    const mcp = new LoopbackMcp(() => [], async () => ({ text: 'ok' }))
+    await mcp.listen()
+    t.after(() => mcp.close())
+
+    const session = await engine.open('s1', { cwd, mcp, preset: 'workspace-write', model: 'default' })
+    assert.equal(engine.retainMcp('s1', session, mcp, { cliSessionId: session.acpSessionId }), true)
+
+    // Advance generation to make the retained entry stale.
+    engine.bumpSessionGeneration(engine.peer, session.acpSessionId)
+
+    let cbNonForce = 0
+    assert.equal(await engine.closeRetainedSession('s1', { forceRelease: false, onUnloaded: () => { cbNonForce += 1 } }), false)
+    assert.equal(cbNonForce, 0)
+    assert.equal(engine.retainedMcps.has('s1'), true)
+
+    let cbForce = 0
+    assert.equal(await engine.closeRetainedSession('s1', { forceRelease: true, onUnloaded: () => { cbForce += 1 } }), true)
+    assert.equal(cbForce, 1, 'onUnloaded fired once on stale-generation forceRelease')
+    assert.equal(engine.retainedMcps.has('s1'), false, 'stale retained entry evicted')
+    assert.equal(mcp.closed, true, 'stale retained MCP closed')
+    assert.equal(engine.isUnloadWedged(engine.peer, session.acpSessionId), false, 'stale generation did NOT poison newer session with wedged flag')
+  }
+})
+
+test('P1-3: late forget(id, { expectedSession }) never poisons a concurrent in-flight secret open', async (t) => {
+  withHostProbeEnv(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-3755-p13-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+
+  for (const { label, spec } of [
+    {
+      label: 'shared-process ACP (openInSecretWorker)',
+      spec: { name: 'Fake ACP', kind: 'acp', command: process.execPath, args: [FIXTURES.acp, '--delay-new=180'] },
+    },
+    {
+      label: 'sessionPerProcess ACP (openInWorker)',
+      spec: { name: 'Fake Agy', kind: 'acp', sessionPerProcess: true, cwdPerProcess: true, command: process.execPath, args: [FIXTURES.acp, '--delay-new=180'] },
+    },
+  ]) {
+    const engine = new AcpEngine('local-acp-fake', spec, { findExecutable: path => path })
+    t.after(() => engine.close())
+
+    // Simulate an earlier slow open that already completed with lateSession.
+    const lateSession = await engine.open('s1', { cwd, preset: 'workspace-write', model: 'default' })
+
+    // Immediately start a second secret-bearing open on the same sessionId.
+    const secondOpen = engine.open('s1', {
+      cwd,
+      preset: 'workspace-write',
+      model: 'default',
+      env: { DSH_SECRET_ENV_PROBE: 'scoped-test-value' },
+    })
+    for (let i = 0; !engine.pendingOpens.has('s1') && i < 100; i += 1) await delay(5)
+    assert.equal(engine.pendingOpens.has('s1'), true, `${label}: second open registered in pendingOpens`)
+
+    // Late abort cleanup for the first open calls forget with expectedSession: lateSession.
+    await engine.forget('s1', { expectedSession: lateSession })
+
+    // Second open MUST succeed unaffected and hold its scoped secret env.
+    const freshSession = await secondOpen
+    assert.ok(freshSession, `${label}: concurrent second secret open completed cleanly`)
+    assert.notEqual(freshSession, lateSession)
+    await engine.prompt(freshSession, [{ type: 'text', text: 'show-shell-env' }])
+    let text = ''
+    for (;;) {
+      const event = await freshSession.next()
+      if (event.type === 'text') text += event.text
+      if (event.type === 'done') break
+      if (event.type === 'error') throw event.error
+    }
+    const probe = JSON.parse(text)
+    assert.equal(probe.granted, true, `${label}: second secret open retained scoped secret env`)
+    assert.equal(probe.inherited, false)
+  }
+})
+
+test('P1-4: revoking secrets mid-open immediately kills hanging dedicated secret child and dispose() awaits closingWorkers', async (t) => {
+  withHostProbeEnv(t)
+
+  for (const { provider, hangArg, extraArgs = [] } of [
+    { provider: 'local-acp-fake', hangArg: '--hang-init' },
+    { provider: 'local-acp-fake', hangArg: '--hang-new' },
+    { provider: 'local-antigravity', hangArg: '--hang-new', extraArgs: ['--agy-modes'] },
+  ]) {
+    let granted = true
+    const adapter = makeAdapter({
+      acpArgs: [...extraArgs, hangArg],
+      secretEnvForSession: sessionId => (granted && sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    t.after(() => adapter.dispose())
+
+    const streamAttempt = collect(adapter.stream(options('s1', [user('m1', 'hello')], { provider }))).catch(error => ({ error }))
+
+    let secretChild
+    for (let i = 0; i < 300; i += 1) {
+      const engine = adapter.engines.get(provider)
+      const workers = engine === undefined ? [] : [...engine.secretWorkers, ...engine.workers.values()]
+      secretChild = workers.find(w => w.child !== undefined)?.child
+      if (secretChild !== undefined) break
+      await delay(10)
+    }
+    assert.ok(secretChild, `${provider} (${hangArg}): dedicated secret child spawned`)
+    assert.equal(secretChild.exitCode, null)
+
+    const startedAt = Date.now()
+    granted = false
+    await adapter.secretsChanged()
+    const elapsedMs = Date.now() - startedAt
+
+    assert.ok(elapsedMs < 5_000, `${provider} (${hangArg}): mid-open revocation completed quickly (${elapsedMs}ms), not waiting for 30s/60s RPC timeout`)
+    assert.ok(secretChild.exitCode !== null || secretChild.signalCode !== null, `${provider} (${hangArg}): hanging secret child exited before secretsChanged() resolved`)
+
+    const outcome = await streamAttempt
+    assert.ok(outcome.error, `${provider} (${hangArg}): aborted mid-open stream rejected cleanly`)
+  }
+
+  // Verify AcpEngine.close() / adapter.dispose() waits for previously retired closingWorkers.
+  {
+    const adapter = makeAdapter({
+      secretEnvForSession: sessionId => (sessionId === 's1' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    const out = await collect(adapter.stream(options('s1', [user('m1', 'show-shell-env')], { provider: 'local-acp-fake' })))
+    assert.equal(JSON.parse(out.text).granted, true)
+
+    const engine = adapter.engines.get('local-acp-fake')
+    let slowCloseFinished = false
+    let releaseSlowClose
+    const slowPromise = new Promise((resolve) => {
+      releaseSlowClose = () => {
+        slowCloseFinished = true
+        resolve()
+      }
+    })
+    engine.trackClosing(slowPromise)
+
+    const disposing = adapter.dispose()
+    await delay(30)
+    assert.equal(slowCloseFinished, false)
+    releaseSlowClose()
+    await disposing
+    assert.equal(slowCloseFinished, true, 'dispose() waited for tracked closingWorkers before resolving')
+  }
+})
+
+test('P2-2: openInSecretWorker drains and retires a superseded non-idle recovery worker', async (t) => {
+  withHostProbeEnv(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-3755-p22-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+
+  const engine = new AcpEngine(
+    'local-acp-fake',
+    { name: 'Fake ACP', kind: 'acp', command: process.execPath, args: [FIXTURES.acp] },
+    { findExecutable: path => path },
+  )
+  t.after(() => engine.close())
+
+  // Open on shared peer and wedge unload so s1 moves to a recovery worker.
+  const s1Shared = await engine.open('s1', { cwd, preset: 'workspace-write', model: 'default' })
+  engine.markUnloadWedged(engine.peer, s1Shared.acpSessionId)
+
+  const mcp = new LoopbackMcp(() => [], async () => ({ text: 'ok' }))
+  await mcp.listen()
+  t.after(() => mcp.close())
+
+  const s1Recovery = await engine.open('s1', { cwd, mcp, resumeId: s1Shared.acpSessionId, preset: 'workspace-write', model: 'default' })
+  const recoveryWorker = engine.sessionWorkers.get('s1')
+  assert.ok(recoveryWorker && engine.recoveryWorkers.has(recoveryWorker), 's1 opened in recoveryWorker')
+  assert.equal(recoveryWorker.keepWarm, true)
+  assert.equal(engine.retainMcp('s1', s1Recovery, mcp, { cliSessionId: s1Recovery.acpSessionId }), true)
+  assert.equal(recoveryWorker.retainedMcps.size, 1)
+
+  // Simulate non-idle recoveryWorker (inFlight > 0) while openInSecretWorker replaces it.
+  recoveryWorker.sessions.clear()
+  recoveryWorker.inFlight = 1
+
+  const s1Secret = await engine.open('s1', {
+    cwd,
+    preset: 'workspace-write',
+    model: 'default',
+    env: { DSH_SECRET_ENV_PROBE: 'scoped-test-value' },
+  })
+  assert.ok(s1Secret)
+  assert.equal(recoveryWorker.keepWarm, false, 'superseded recoveryWorker had keepWarm cleared')
+  assert.equal(recoveryWorker.retainedMcps.size, 0, 'superseded recoveryWorker closed retained MCPs')
+  assert.equal(mcp.closed, true, 'retained MCP on superseded recoveryWorker was closed')
+
+  // Once inFlight hits zero, recoveryWorker retires immediately instead of staying orphaned.
+  recoveryWorker.inFlight = 0
+  const retired = engine.maybeRetireRecoveryWorker(recoveryWorker, 's1')
+  assert.equal(retired, recoveryWorker, 'superseded recoveryWorker auto-retires once inFlight hits zero')
+  await retired.close()
+  assert.equal(engine.recoveryWorkers.has(recoveryWorker), false)
+})
+
+test('createRuntime end-to-end secret-set, file-mode 0600 creation, onSecretPrefsChanged, and secret-delete cleanup', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-3755-e2e-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['m1'],
+    revision: 1,
+    bots: {
+      m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', lab: 'deepseek', instructions: '', createdAt: 1 },
+      b1: { id: 'b1', sessionId: 'b1', name: 'Worker', role: 'Dev', lab: 'deepseek', model: 'local-antigravity/default', instructions: '', createdAt: 2 },
+    },
+    rooms: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+  }))
+  const ctx = fakeContext()
+  t.after(() => ctx.dispose())
+  const rt = createRuntime(ctx, { home })
+  await rt.load()
+
+  let secretChangeNotifications = 0
+  const origSecretsChanged = rt.secretsChanged
+  rt.secretsChanged = () => {
+    secretChangeNotifications += 1
+    return origSecretsChanged?.()
+  }
+
+  // Env mode: secret-set exposes $DSH_SECRET_ENV_PROBE to b1 and triggers secretsChanged.
+  await rt.secretEndpoint('secret-set', { name: 'ENV_PROBE', value: 'scoped-test-value', scope: ['b1'], purpose: 'API key' })
+  assert.ok(secretChangeNotifications >= 1)
+  assert.deepEqual(rt.secretEnvForSession('b1'), { DSH_SECRET_ENV_PROBE: 'scoped-test-value' })
+  assert.deepEqual(rt.secretEnvForSession('m1'), {})
+
+  // Switch to file mode via onSecretPrefsChanged({ shellModeChanged: true }).
+  const beforeSwitch = secretChangeNotifications
+  rt.state.prefs = { ...rt.state.prefs, secretShellMode: 'file' }
+  rt.onSecretPrefsChanged({ shellModeChanged: true })
+  assert.ok(secretChangeNotifications > beforeSwitch, 'shellModeChanged notified secretsChanged')
+
+  const fileEnv = rt.secretEnvForSession('b1')
+  const filePath = fileEnv.DSH_SECRET_FILE_ENV_PROBE
+  assert.equal(typeof filePath, 'string')
+  assert.ok(filePath.startsWith(join(home, 'secret-files')), 'secret file lives under <home>/secret-files/')
+  assert.equal(existsSync(filePath), true)
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(filePath).mode & 0o777, 0o600, 'secret file permissions are 0600')
+  }
+  assert.equal(readFileSync(filePath, 'utf8'), 'scoped-test-value')
+
+  // Revoking via secret-delete removes the 0600 file and clears secretEnvForSession.
+  const beforeDelete = secretChangeNotifications
+  await rt.secretEndpoint('secret-delete', { name: 'ENV_PROBE' })
+  assert.ok(secretChangeNotifications > beforeDelete, 'secret-delete notified secretsChanged')
+  assert.equal(existsSync(filePath), false, 'revoked 0600 secret file was cleaned up from disk')
+  assert.deepEqual(rt.secretEnvForSession('b1'), {})
+})
+
+test('probeModels() / listModels() never borrow secret-isolated workers or receive secret env', async (t) => {
+  withHostProbeEnv(t)
+  const logDir = mkdtempSync(join(tmpdir(), 'dsb-3755-probe-env-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+
+  for (const { provider, isCwdShared } of [
+    { provider: 'local-acp-fake', isCwdShared: false },
+    { provider: 'local-acp-cwdshared', isCwdShared: true },
+  ]) {
+    const envLog = join(logDir, `env-${provider}.jsonl`)
+    const adapter = makeAdapter({
+      acpArgs: [`--record-env=${envLog}`],
+      customAgents: [
+        { id: 'fake', name: 'Fake ACP', command: 'x', args: [] },
+        { id: 'cwdshared', name: 'Cwd Shared ACP', command: 'x', args: [] },
+      ],
+      specPatch: (spec, route) => (route === 'local-acp-cwdshared' ? { ...spec, cwdPerProcess: true, sessionPerProcess: false } : spec),
+      secretEnvForSession: sessionId => (sessionId === 'authorized' ? { DSH_SECRET_ENV_PROBE: 'scoped-test-value' } : {}),
+    })
+    t.after(() => adapter.dispose())
+
+    if (isCwdShared) {
+      const origSpecOf = adapter.specOf.bind(adapter)
+      adapter.specOf = (route) => {
+        const spec = origSpecOf(route)
+        return spec !== undefined && route === 'local-acp-cwdshared' ? { ...spec, cwdPerProcess: true, sessionPerProcess: false } : spec
+      }
+    }
+
+    // Activate ONLY a secret-isolated session on this route.
+    const out = await collect(adapter.stream(options('authorized', [user('m1', 'show-shell-env')], { provider })))
+    const liveProbe = JSON.parse(out.text)
+    assert.equal(liveProbe.granted, true)
+
+    // Probe models while ONLY the secret-isolated worker is active.
+    adapter.dropModelCache(provider)
+    const probed = await adapter.probeModels(provider)
+    assert.ok(probed.some(model => model.id === 'fake-large'), `${provider}: probeModels discovered models`)
+    const listed = await adapter.listModels(provider)
+    assert.ok(listed.some(model => model.id === 'fake-large'))
+
+    const entries = readFileSync(envLog, 'utf8').trim().split('\n').map(JSON.parse)
+    const probeEntries = entries.filter(entry => entry.pid !== liveProbe.pid)
+    assert.ok(probeEntries.length >= 1, `${provider}: probe spawned its own isolated process instead of borrowing secret worker`)
+    for (const entry of probeEntries) {
+      assert.equal(entry.granted, false, `${provider}: probe process must never receive session secret`)
+      assert.equal(entry.inherited, false, `${provider}: probe process must never inherit host secret`)
+      assert.equal(entry.otherBot, false)
+    }
+  }
+})
+
+test('P2-1: list_secrets, request_secret, savedNote, and adapter instructions stay truthful for supportsSecretEnv: false and group local-agent sessions', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-3755-p21-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['m1'],
+    revision: 1,
+    bots: {
+      m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', lab: 'deepseek', instructions: '', createdAt: 1 },
+      b1: { id: 'b1', sessionId: 'b1', name: 'Worker', role: 'Dev', lab: 'deepseek', instructions: '', createdAt: 2 },
+    },
+    rooms: {
+      r1: { id: 'r1', name: 'Room', customName: true, members: ['m1', 'b1'], sessions: { m1: 'g-m1', b1: 'g-b1' } },
+    },
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+  }))
+  const ctx = fakeContext()
+  t.after(() => ctx.dispose())
+  const rt = createRuntime(ctx, { home })
+  await rt.load()
+  rt.chatOwners.set('b1', 'b1')
+  rt.groupOwners.set('g-b1', { botId: 'b1', roomId: 'r1' })
+  rt.groupOwners.set('g-m1', { botId: 'm1', roomId: 'r1' })
+
+  const deliveredNotes = []
+  rt.deliver = async (payload) => { deliveredNotes.push(payload) }
+
+  await rt.secretEndpoint('secret-set', { name: 'ALREADY_TOKEN', value: 'secret-value-already', scope: ['b1', 'm1'], purpose: 'API' })
+  await rt.secretEndpoint('secret-set', { name: 'ALLOW_TOKEN', value: 'secret-value-allow', scope: ['m1'], purpose: 'Allow me' })
+
+  const listTool = rt.teamTools.find(tool => tool.name === 'list_secrets')
+  const reqTool = rt.teamTools.find(tool => tool.name === 'request_secret')
+
+  // 1) Engine with supportsSecretEnv: false -> list_secrets, request_secret (already-granted), and savedNote all stay honest.
+  rt.localAgentCapability = (botId) => (botId === 'b1'
+    ? { isLocalAgent: true, engineKind: 'acp', supportsSecretEnv: false }
+    : { isLocalAgent: false, engineKind: null, supportsSecretEnv: true })
+
+  const listedNoEnv = await listTool.execute({}, { agent: { id: 'b1', session: { id: 'b1' } } })
+  assert.match(listedNoEnv, /unavailable on this local agent/i)
+  assert.doesNotMatch(listedNoEnv, /you may use it as \$DSH_SECRET_ALREADY_TOKEN/)
+
+  const alreadyNoEnv = await reqTool.execute({ name: 'ALREADY_TOKEN', purpose: 'use it' }, { agent: { id: 'b1', session: { id: 'b1' } } })
+  assert.match(alreadyNoEnv, /unavailable on this local agent/i)
+  assert.doesNotMatch(alreadyNoEnv, /may use it: \$DSH_SECRET_ALREADY_TOKEN/)
+
+  // Pending fill card -> secret-set -> savedNote must NOT promise $DSH_SECRET_NEW_TOKEN.
+  await reqTool.execute({ name: 'NEW_TOKEN', purpose: 'need new token' }, { agent: { id: 'b1', session: { id: 'b1' } } })
+  const fillReq = rt.state.secretRequests.b1.find(req => req.name === 'NEW_TOKEN' && req.status === 'pending')
+  assert.ok(fillReq)
+  await rt.secretEndpoint('secret-set', { requestId: fillReq.id, value: 'brand-new-secret-val', scope: 'bot' })
+  const fillNote = deliveredNotes.at(-1)?.text ?? ''
+  assert.match(fillNote, /unavailable on this local agent/i)
+  assert.doesNotMatch(fillNote, /Use it as \$DSH_SECRET_NEW_TOKEN/)
+
+  // Pending allow card -> secret-allow -> savedNote must NOT promise $DSH_SECRET_ALLOW_TOKEN.
+  await reqTool.execute({ name: 'ALLOW_TOKEN', purpose: 'need allow token' }, { agent: { id: 'b1', session: { id: 'b1' } } })
+  const allowReq = rt.state.secretRequests.b1.find(req => req.name === 'ALLOW_TOKEN' && req.status === 'pending')
+  assert.ok(allowReq)
+  await rt.secretEndpoint('secret-allow', { requestId: allowReq.id })
+  const allowNote = deliveredNotes.at(-1)?.text ?? ''
+  assert.match(allowNote, /unavailable on this local agent/i)
+  assert.doesNotMatch(allowNote, /Use it as \$DSH_SECRET_ALLOW_TOKEN/)
+
+  // 2) Group local-agent session (even when engine supportsSecretEnv: true) must NOT promise $DSH_SECRET_*.
+  rt.localAgentCapability = (botId) => (botId === 'b1'
+    ? { isLocalAgent: true, engineKind: 'acp', supportsSecretEnv: true }
+    : { isLocalAgent: false, engineKind: null, supportsSecretEnv: true })
+
+  const groupLocalListed = await listTool.execute({}, { agent: { id: 'g-b1', session: { id: 'g-b1' } } })
+  assert.match(groupLocalListed, /unavailable for local agents in group sessions/i)
+  assert.doesNotMatch(groupLocalListed, /you may use it as \$DSH_SECRET_ALREADY_TOKEN/)
+
+  // Model-backed Bot in the same group still uses $DSH_SECRET_* (via run_vault_command).
+  const groupModelListed = await listTool.execute({}, { agent: { id: 'g-m1', session: { id: 'g-m1' } } })
+  assert.match(groupModelListed, /you may use it as \$DSH_SECRET_ALREADY_TOKEN/)
+
+  // 3) Adapter instructions for a group local-agent session explicitly append group no-secret-env rule.
+  const recDir = mkdtempSync(join(tmpdir(), 'dsb-3755-grp-rec-'))
+  t.after(() => rmSync(recDir, { recursive: true, force: true }))
+  const recordPath = join(recDir, 'acp.jsonl')
+  const adapter = makeAdapter({
+    acpArgs: ['--record', recordPath],
+    isGroupSession: sid => sid === 'g-b1',
+    secretEnvForSession: () => ({}),
+  })
+  t.after(() => adapter.dispose())
+
+  await collect(adapter.stream(options(
+    'g-b1',
+    [system('sys', 'Base team instructions'), user('m1', 'hello')],
+    { provider: 'local-acp-fake' },
+  )))
+  const rpcLog = readFileSync(recordPath, 'utf8')
+  assert.match(rpcLog, /Shell environment injection for DS Bot Secrets.*unavailable for local agents in group sessions/i)
+})
+
+test('secretsChangedPending re-entrancy processes mutations arriving during an in-flight secretsChanged() pass', async (t) => {
+  withHostProbeEnv(t)
+  const envBySession = {
+    s1: { DSH_SECRET_ENV_PROBE: 'scoped-test-value' },
+    s2: { DSH_SECRET_OTHER_PROBE: 'other-bot-value' },
+  }
+  const adapter = makeAdapter({
+    acpArgs: ['--agy-modes'],
+    secretEnvForSession: sessionId => ({ ...envBySession[sessionId] }),
+  })
+  t.after(() => adapter.dispose())
+
+  await collect(adapter.stream(options('s1', [user('m1', 'show-shell-env')], { provider: 'local-antigravity' })))
+  await collect(adapter.stream(options('s2', [user('m1', 'show-shell-env')], { provider: 'local-antigravity' })))
+  const s1Child = adapter.live.get('s1').engine.workerOf(adapter.live.get('s1').engineSession).child
+  const s2Child = adapter.live.get('s2').engine.workerOf(adapter.live.get('s2').engineSession).child
+
+  // Hold the first closeLive briefly so a second secretsChanged() call lands re-entrantly.
+  let releaseFirstClose
+  const origCloseLive = adapter.closeLive.bind(adapter)
+  let heldOnce = false
+  adapter.closeLive = async (live, opts) => {
+    if (!heldOnce && live.sessionId === 's1') {
+      heldOnce = true
+      await new Promise((resolve) => { releaseFirstClose = resolve })
+    }
+    return origCloseLive(live, opts)
+  }
+
+  envBySession.s1 = {}
+  const p1 = adapter.secretsChanged()
+  for (let i = 0; releaseFirstClose === undefined && i < 100; i += 1) await delay(5)
+  assert.equal(adapter.syncingSecrets, true)
+
+  // While pass 1 is awaiting s1 close, revoke s2 and call secretsChanged() re-entrantly.
+  envBySession.s2 = {}
+  const p2 = adapter.secretsChanged()
+  assert.equal(adapter.secretsChangedPending, true, 're-entrant secretsChanged() armed secretsChangedPending')
+
+  releaseFirstClose()
+  await Promise.all([p1, p2])
+
+  assert.equal(adapter.live.has('s1'), false, 's1 closed in pass 1')
+  assert.equal(adapter.live.has('s2'), false, 's2 closed in re-entrant pass 2 before p2 resolved')
+  assert.ok(s1Child.exitCode !== null || s1Child.signalCode !== null)
+  assert.ok(s2Child.exitCode !== null || s2Child.signalCode !== null)
 })

@@ -83,6 +83,11 @@ const noSessionClose = process.argv.includes('--no-session-close')
 const failSessionClose = process.argv.includes('--fail-session-close')
 const delaySessionCloseMs = Number(process.argv.find(arg => arg.startsWith('--delay-session-close='))?.split('=')[1] ?? 0)
 const delayLoadMs = Number(process.argv.find(arg => arg.startsWith('--delay-load='))?.split('=')[1] ?? 0)
+const delayNewMs = Number(process.argv.find(arg => arg.startsWith('--delay-new='))?.split('=')[1] ?? 0)
+const hangInit = process.argv.includes('--hang-init')
+const hangNew = process.argv.includes('--hang-new')
+const waitFileAfterPermission = process.argv.find(arg => arg.startsWith('--wait-file-after-permission='))?.slice('--wait-file-after-permission='.length)
+const recordEnvPath = process.argv.find(arg => arg.startsWith('--record-env='))?.slice('--record-env='.length)
 const loadCommandsArg = process.argv.find(arg => arg.startsWith('--load-commands='))?.slice('--load-commands='.length)
 const loadCommands = loadCommandsArg === undefined ? undefined : loadCommandsArg.split(',').map(name => name.trim()).filter(Boolean)
 const recordAt = process.argv.indexOf('--record')
@@ -336,6 +341,19 @@ async function runPrompt(session, prompt, requestId) {
     return
   }
   if (text.includes('count-sessions')) { finish(`sessions: ${sessions.size}`); return }
+  const waitFileMatch = text.match(/wait-file:(\S+)/)
+  if (waitFileMatch) {
+    const gateFile = waitFileMatch[1]
+    await new Promise((resolve) => {
+      const check = () => {
+        if (existsSync(gateFile)) resolve()
+        else setTimeout(check, 15)
+      }
+      check()
+    })
+    finish(`waited-ok: pid=${process.pid}`)
+    return
+  }
   if (/\bhang\b/.test(text)) { session.pendingPrompt = requestId; return }
   if (text.includes('show-shell-env')) {
     const probe = spawnSync(process.execPath, ['-e', `
@@ -412,6 +430,15 @@ async function runPrompt(session, prompt, requestId) {
     if (process.argv.includes('--stall-after-permission')) {
       session.pendingPrompt = requestId
       return
+    }
+    if (waitFileAfterPermission !== undefined) {
+      await new Promise((resolve) => {
+        const check = () => {
+          if (existsSync(waitFileAfterPermission)) resolve()
+          else setTimeout(check, 15)
+        }
+        check()
+      })
     }
     if (process.argv.includes('--compact-after-permission')) {
       send({ jsonrpc: '2.0', method: '_cognition.ai/compaction', params: { status: 'completed', sessionId } })
@@ -575,6 +602,18 @@ process.stdin.on('data', (chunk) => {
     switch (method) {
       case 'initialize': {
         initCount += 1
+        if (recordEnvPath !== undefined) {
+          appendFileSync(recordEnvPath, `${JSON.stringify({
+            method: 'initialize',
+            pid: process.pid,
+            granted: process.env.DSH_SECRET_ENV_PROBE === 'scoped-test-value',
+            rotated: process.env.DSH_SECRET_ENV_PROBE === 'rotated-test-value',
+            inherited: process.env.DSH_SECRET_ENV_PROBE === 'unscoped-test-value',
+            internal: process.env.DSH_INTERNAL_PROBE !== undefined,
+            otherBot: process.env.DSH_SECRET_OTHER_PROBE === 'other-bot-value',
+          })}\n`)
+        }
+        if (hangInit) break
         if (failFirstInit && initCount === 1) { fail(id, 'init boom'); break }
         const mcpCapabilities = noHttpMcp ? { http: false, sse: false } : omitMcpCaps ? undefined : { http: true, sse: false }
         const agentCapabilities = {
@@ -588,6 +627,7 @@ process.stdin.on('data', (chunk) => {
       }
       case 'session/new': {
         record('session/new', params)
+        if (hangNew) break
         if (authRequired) { send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } }); break }
         const servers = params.mcpServers ?? []
         if (rejectMcp && servers.length > 0) { fail(id, 'Invalid params: mcpServers unsupported'); break }
@@ -638,7 +678,9 @@ process.stdin.on('data', (chunk) => {
             { modelId: 'fake-small', name: 'Fake Small' },
           ],
         } : undefined
-        reply(id, { sessionId: session.id, ...(models ? { models } : {}), configOptions: opencodeThoughts ? opencodeConfigOptions(session) : configOptions })
+        const newResult = { sessionId: session.id, ...(models ? { models } : {}), configOptions: opencodeThoughts ? opencodeConfigOptions(session) : configOptions }
+        if (delayNewMs > 0) setTimeout(() => reply(id, newResult), delayNewMs)
+        else reply(id, newResult)
         break
       }
       case 'session/load': {
