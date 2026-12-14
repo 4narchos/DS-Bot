@@ -165,8 +165,8 @@ function formatBundleError(error) {
 }
 
 function isBundleAvailable(bundle) {
-  return Boolean(bundle && (bundle.availability === 'installation' || bundle.availability === 'profile')
-    && (bundle.installed || bundle.enabled))
+  return bundle?.availability === 'installation'
+    || (bundle?.availability === 'profile' && Boolean(bundle.installed || bundle.enabled))
 }
 
 function isSystemBundle(bundle, catalogEntries) {
@@ -1873,8 +1873,7 @@ function oversizedConsentMessage(hashError) {
   // the honest boundary documented in SECURITY_MODEL.md: within the CURRENT process,
   // activation-time DSH loading has already happened once at startup for bundles that
   // were enabled then; enforcement guarantees no FURTHER activation and no execution
-  // after the next restart. Disable failures are logged once per package per session
-  // and retried on the next reconcile — never silently dropped.
+  // after the next restart when the disable succeeds.
   async function enforceBundleGateAlignment() {
     if (stopped || isReadOnly()) return
     const pm = pluginManager()
@@ -1945,32 +1944,6 @@ function oversizedConsentMessage(hashError) {
       const invalid = unverifiable || Boolean(killHit) || oversizedUnconsented || (!consented && states.some(s => s.state === 'required'))
 
       if (invalid) {
-        if (bundle.enabled) {
-          enforcementDisabled.add(bundle.name)
-          if (!enforcementWarned.has(bundle.name)) {
-            enforcementWarned.add(bundle.name)
-            const why = unverifiable
-              ? `its files cannot be verified (${unverifiableError?.message ?? unverifiableError})`
-              : killHit
-                ? `the kill list disabled it${killHit.reason ? `: ${killHit.reason}` : ''}`
-                : oversizedUnconsented
-                  ? `its files exceed the content hash limit (${oversizedError?.message ?? oversizedError})`
-                  : 'its content changed since it was approved'
-            rt.warn?.('ds-bot: disabling plugin bundle %s in the profile: %s. It will not run at the next startup; approve it again in Settings → Plugins to re-enable.', bundle.name, why)
-          }
-          try {
-            const res = await pm.setBundleEnabled(bundle.name, false)
-            if (res?.application === 'failed' || res?.application === 'cancelled') {
-              rt.warn?.('ds-bot: could not disable plugin bundle %s: %s', bundle.name, res.error?.diagnostic ?? res.error?.code ?? 'unknown error')
-            }
-            await refreshBundles()
-          } catch (error) {
-            rt.warn?.('ds-bot: could not disable plugin bundle %s: %s', bundle.name, error?.message ?? error)
-          }
-        }
-        // Surface the blocked state on the item the user will look at: the first
-        // consent key that actually resolves to this bundle.
-        const displayKey = matchedKeys[0] ?? `dsh:${bundle.name}`
         const status = unverifiable ? 'unverifiable' : killHit ? 'killed' : 'consent-required'
         const error = unverifiable
           ? unverifiableMessage(unverifiableError)
@@ -1979,7 +1952,32 @@ function oversizedConsentMessage(hashError) {
             : oversizedUnconsented
               ? oversizedConsentMessage(oversizedError)
               : 'This plugin changed since it was approved (capabilities, execution tier, executable entry, content, or placement). It needs explicit approval before it can run again.'
-        runtimeStatus.set(`plugin:${displayKey}`, { status, error })
+        if (bundle.enabled) {
+          enforcementDisabled.add(bundle.name)
+          try {
+            const res = await pm.setBundleEnabled(bundle.name, false)
+            const current = (await refreshBundles()).get(bundle.name)
+            if (res?.application === 'failed' || res?.application === 'cancelled' || res?.application === 'overridden' || current?.enabled) {
+              rt.warn?.('ds-bot: could not disable plugin bundle %s: %s', bundle.name, res?.error?.diagnostic ?? res?.error?.code
+                ?? (current?.enabled ? 'still enabled in the profile' : res.application))
+            } else if (!enforcementWarned.has(bundle.name)) {
+              enforcementWarned.add(bundle.name)
+              const why = status === 'consent-required' && oversizedUnconsented
+                ? `Plugin files exceed the content hash limit (${oversizedError?.message ?? oversizedError}).`
+                : error
+              const recovery = status === 'consent-required' && isBundleAvailable(current) && !current.error && !current.readOnlyReason
+                ? (oversizedUnconsented ? ' Approve it in Settings → Plugins to re-enable.' : ' Approve it again in Settings → Plugins to re-enable.')
+                : ''
+              const restart = res?.application === 'restart-required' ? ' Restart the host to apply the disable.' : ''
+              rt.warn?.('ds-bot: disabled plugin bundle %s in the profile: %s%s%s', bundle.name, why, restart, recovery)
+            }
+          } catch (error) {
+            rt.warn?.('ds-bot: could not disable plugin bundle %s: %s', bundle.name, error?.message ?? error)
+          }
+        }
+        for (const { key, spec } of resolvedSpecs) {
+          runtimeStatus.set(`plugin:${key}`, { status, error, ...(spec.slot ? { slot: spec.slot } : {}) })
+        }
         continue
       }
 
@@ -2450,7 +2448,7 @@ function oversizedConsentMessage(hashError) {
   // Build the unified list of all plugins (built-ins + catalog + custom + installed DSH bundles + standalone native providers).
   async function buildPluginsView({ refreshCatalog = false, signal } = {}) {
     const store = pluginStore()
-    const [bundles, catalogSnapshot] = await Promise.all([
+    const [, catalogSnapshot] = await Promise.all([
       refreshBundles(),
       catalogManager.load({ sources: store.sources, force: refreshCatalog, signal }),
     ])
@@ -2463,11 +2461,16 @@ function oversizedConsentMessage(hashError) {
     const nextCatalogInputsSig = installedCatalogInputsSignature(catalogSnapshot.entries)
     const catalogInputsChanged = lastReconciledCatalogInputsSig !== null
       && nextCatalogInputsSig !== lastReconciledCatalogInputsSig
-    if ((killChanged || killListGeneration > lastReconciledKillGen || catalogInputsChanged) && !stopped && !isReadOnly()) {
+    const needsInitialConsentCheck = lastReconciledCatalogInputsSig === null
+      && [...cachedBundles.values()].some(bundle => bundle.availability === 'installation' && !bundle.enabled
+        && !isSystemBundle(bundle, catalogSnapshot.entries)
+        && consentKeysForBundle(bundle.name, catalogSnapshot.entries).some(key => own(store.consent, key)))
+    if ((killChanged || killListGeneration > lastReconciledKillGen || catalogInputsChanged || needsInitialConsentCheck) && !stopped && !isReadOnly()) {
       await reconcileAll()
     } else if (lastReconciledCatalogInputsSig === null) {
       lastReconciledCatalogInputsSig = nextCatalogInputsSig
     }
+    const bundles = cachedBundles
     const items = []
     const seenIds = new Set()
     const matchedBundles = new Set()

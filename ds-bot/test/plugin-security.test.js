@@ -1105,6 +1105,142 @@ test('content hashing binds the installed bundle directory and byte drift invali
 
 // --- 9. Bundle-level enforcement ---
 
+test('deselected installation-owned bundles remain approvable after consent drift and restart', async (t) => {
+  const bundle = {
+    name: 'shipped-optional', version: '1.0.0', official: true, optional: true,
+    availability: 'installation', installed: false, enabled: true, removable: false,
+  }
+  const toggles = []
+  const services = {
+    pluginManager: {
+      async listBundles() { return [{ ...bundle }] },
+      async setBundleEnabled(name, enabled) {
+        toggles.push([name, enabled])
+        bundle.enabled = enabled
+        return { changed: true, application: 'applied' }
+      },
+    },
+  }
+  const id = 'dsh:shipped-optional'
+  const first = startRuntime({ services })
+  t.after(first.stop)
+  const warnings = []
+  first.rt.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
+  await first.call('plugins-retry', {})
+  assert.ok(first.rt.state.plugins.consent[id])
+
+  bundle.version = '2.0.0'
+  await first.call('plugins-retry', {})
+  assert.deepEqual(toggles, [[bundle.name, false]])
+  assert.match(warnings.join('\n'), /changed since it was approved.*Approve it again in Settings → Plugins/)
+  const assertBlocked = async (call) => {
+    const listed = await call('plugins-list', {})
+    assert.equal(listed.ok, true)
+    const item = listed.value.plugins.find(plugin => plugin.id === id)
+    assert.ok(item)
+    assert.equal(item.installed, true)
+    assert.equal(item.enabled, false)
+    assert.equal(item.status, 'consent-required')
+    assert.equal(item.consentRequired, true)
+  }
+  await assertBlocked(first.call)
+
+  const state = structuredClone(first.rt.state)
+  await first.stop()
+  const restarted = startRuntime({ services, state })
+  t.after(restarted.stop)
+  await assertBlocked(restarted.call)
+  assert.deepEqual(toggles, [[bundle.name, false]])
+
+  const consent = await restarted.call('plugins-consent', { id })
+  assert.equal(consent.ok, true)
+  assert.equal(consent.value.granted, true)
+  const item = consent.value.view.plugins.find(plugin => plugin.id === id)
+  assert.equal(item.enabled, true)
+  assert.equal(item.status, 'ready')
+  assert.equal(item.consentRequired, false)
+  assert.deepEqual(toggles, [[bundle.name, false], [bundle.name, true]])
+})
+
+test('bundle enforcement surfaces drift on each matching catalog row', async (t) => {
+  const bundle = { name: 'shared-package', version: '1.0.0', availability: 'profile', installed: true, enabled: true }
+  const ids = ['dsh:shared-first', 'dsh:shared-second']
+  const { call, stop, rt } = startRuntime({
+    services: {
+      pluginManager: {
+        async listBundles() { return [{ ...bundle }] },
+        async setBundleEnabled(name, enabled) {
+          assert.equal(name, bundle.name)
+          bundle.enabled = enabled
+          return { changed: true, application: 'applied' }
+        },
+      },
+    },
+    config: {
+      pluginFetch: async () => Response.json({
+        schemaVersion: 1,
+        plugins: ids.map(id => ({ id, name: id, kind: 'dsh', install: { packageName: bundle.name } })),
+      }),
+    },
+  })
+  t.after(stop)
+  await call('plugins-list', { refresh: true })
+  await call('plugins-retry', {})
+  assert.ok(rt.state.plugins.consent['dsh:shared-package'])
+  bundle.version = '2.0.0'
+  await call('plugins-retry', {})
+
+  const listed = await call('plugins-list', {})
+  assert.equal(bundle.enabled, false)
+  for (const id of ids) {
+    const item = listed.value.plugins.find(plugin => plugin.id === id)
+    assert.equal(item.status, 'consent-required', id)
+    assert.equal(item.consentRequired, true, id)
+  }
+})
+
+test('bundle enforcement warns about non-approvable blocks and disable failures without advising approval', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-enforcement-warnings-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const bundles = ['killed-package', 'missing-files', 'failed-disable'].map(name => ({
+    name, version: '1.0.0', availability: 'profile', installed: true, enabled: true,
+    ...(name === 'missing-files' ? { source: `link:${join(dir, 'missing')}` } : {}),
+  }))
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: {
+        async listBundles() { return bundles.map(bundle => ({ ...bundle })) },
+        async setBundleEnabled(name, enabled) {
+          if (name === 'failed-disable') return { application: 'failed', error: { diagnostic: 'profile write failed' } }
+          bundles.find(bundle => bundle.name === name).enabled = enabled
+          return { changed: true, application: 'applied' }
+        },
+      },
+    },
+    config: {
+      pluginFetch: async () => Response.json({
+        schemaVersion: 1, plugins: [],
+        killList: {
+          schemaVersion: 1, issuedAt: new Date().toISOString(),
+          entries: ['killed-package', 'failed-disable'].map(name => ({ id: `dsh:${name}`, reason: 'revoked for test' })),
+        },
+      }),
+    },
+  })
+  t.after(stop)
+  const warnings = []
+  rt.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
+  await call('plugins-list', { refresh: true })
+  await call('plugins-retry', {})
+
+  const logged = warnings.join('\n')
+  assert.match(logged, /disabled plugin bundle .*killed-package.*kill list.*revoked for test/)
+  assert.match(logged, /disabled plugin bundle .*missing-files.*cannot be read/)
+  assert.match(logged, /could not disable plugin bundle .*failed-disable.*profile write failed/)
+  assert.doesNotMatch(logged, /disabled plugin bundle .*failed-disable|approve.*Settings/i)
+  assert.deepEqual(bundles.map(bundle => bundle.enabled), [false, false, true])
+})
+
 test('enforcement disables consent-invalid bundles in the profile and re-enables them on approval', async (t) => {
   const bundle = {
     name: 'enforced-browser',
