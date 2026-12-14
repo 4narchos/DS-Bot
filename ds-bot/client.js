@@ -112286,7 +112286,7 @@ function presentedFileTarget(actionUrl) {
 // src/client/file-save.js
 var import_react121 = require("react");
 init_i18n();
-function SaveFileAction({ actionUrl, available = true, pending = false }) {
+function SaveFileAction({ actionUrl, pending = false }) {
   const [busy, setBusy] = (0, import_react121.useState)(false);
   const [error, setError] = (0, import_react121.useState)(null);
   const target = presentedFileTarget(actionUrl);
@@ -112314,7 +112314,7 @@ function SaveFileAction({ actionUrl, available = true, pending = false }) {
     { className: "bt-file-save" },
     (0, import_react121.createElement)(
       "button",
-      { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || pending || available !== true, onClick: save },
+      { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || pending, onClick: save },
       busy ? t("Saving…") : t("Save")
     ),
     error === null ? null : (0, import_react121.createElement)("span", { className: "bt-set-hint", role: "alert" }, error)
