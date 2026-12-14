@@ -235,7 +235,10 @@ export function CapabilitiesPage({ roster, actions, run }) {
     h('div', { className: 'bt-la-sec-head' },
       h('h3', null, t('Shared capabilities')),
       draft ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'cap-add', disabled: readOnly || busy, onClick: startNew }, h(PlusIcon), t('Add capability'))),
-    draft && !readOnly ? h(CapabilityForm, { draft, setDraft, items, actions, busy, setBusy, onClose: () => setDraft(null) }) : null,
+    // The form holds the preview it ran and the error it hit, so the key follows the target:
+    // switching from the add form or one row to another starts a fresh form that previews its
+    // own folder, instead of reusing the previous target's preview state.
+    draft && !readOnly ? h(CapabilityForm, { key: draft.originalName === undefined ? 'add' : `edit:${draft.originalName}`, draft, setDraft, items, actions, busy, setBusy, onClose: () => setDraft(null) }) : null,
     h('div', { className: 'bt-set-card bt-connectors-card' },
       items.length === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No capabilities saved')))
         : items.map(item => h(CapabilityRow, {

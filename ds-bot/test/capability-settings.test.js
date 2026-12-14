@@ -468,3 +468,158 @@ test('CapabilitiesPage supports adding and re-importing Skill folder capabilitie
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual([...deletedNames], ['folder-guide'])
 })
+
+// React keeps one component instance where the element type and key match, so an effect only
+// runs again when its dependencies change. This runtime models that: instances are keyed by
+// type, position and key, state survives a re-render, and effects run on mount and whenever a
+// dependency is not Object.is-equal to the previous one.
+// Only the page and the components under test are invoked; widgets such as SelectMenu keep
+// their element so tests can read their props without a DOM.
+const EXPANDED = new Set(['CapabilitiesPage', 'CapabilityForm', 'CapabilityRow', 'Field'])
+const liveRuntime = () => {
+  const instances = new Map()
+  let current = null
+  const useState = (initial) => {
+    const instance = current
+    const index = instance.slot++
+    if (!(index in instance.states)) instance.states[index] = typeof initial === 'function' ? initial() : initial
+    return [instance.states[index], next => { instance.states[index] = typeof next === 'function' ? next(instance.states[index]) : next }]
+  }
+  const useEffect = (effect, deps) => {
+    const instance = current
+    const index = instance.effectSlot++
+    const previous = instance.effects[index]
+    const unchanged = previous !== undefined && Array.isArray(deps) && Array.isArray(previous.deps)
+      && deps.length === previous.deps.length && deps.every((dep, at) => Object.is(dep, previous.deps[at]))
+    if (unchanged) return
+    if (previous?.cleanup) previous.cleanup()
+    const cleanup = effect()
+    instance.effects[index] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+  }
+  const renderNode = (node, path) => {
+    if (node === null || node === undefined || typeof node !== 'object') return node
+    if (Array.isArray(node)) return node.map((child, at) => renderNode(child, `${path}/${at}`))
+    if (typeof node.type !== 'function' || !EXPANDED.has(node.type.name)) {
+      return node.props?.children === undefined ? node : { ...node, props: { ...node.props, children: renderNode(node.props.children, `${path}/${node.type.name ?? String(node.type)}`) } }
+    }
+    const id = `${node.type.name}|${path}|${node.props?.key ?? ''}`
+    const instance = instances.get(id) ?? { states: [], slot: 0, effects: [], effectSlot: 0 }
+    instances.set(id, instance)
+    instance.slot = 0
+    instance.effectSlot = 0
+    const parent = current
+    current = instance
+    let rendered
+    try {
+      rendered = node.type(node.props ?? {})
+    } finally {
+      current = parent
+    }
+    instance.effects.length = instance.effectSlot
+    return renderNode(rendered, path)
+  }
+  return element => {
+    const origUseState = react.useState
+    const origUseEffect = react.useEffect
+    react.useState = useState
+    react.useEffect = useEffect
+    try {
+      return renderNode(element, '')
+    } finally {
+      react.useState = origUseState
+      react.useEffect = origUseEffect
+    }
+  }
+}
+
+const directoryActions = previews => ({
+  previewSkillDirectory: async directory => {
+    previews.push(directory)
+    if (directory === '/tmp/moved') throw new Error('The selected skill folder does not exist.')
+    return { name: directory.split('/').at(-1), description: `Preview of ${directory}`, directory }
+  },
+  saveCapability: async payload => payload,
+  deleteCapability: async () => {},
+})
+const directoryCapability = name => ({ name, kind: 'skill', source: 'directory', description: `${name} desc`, directory: `/tmp/skills/${name}` })
+const clickButton = (tree, label) => {
+  const button = walk(tree).find(node => node.type === 'button' && textOf(node) === label)
+  assert.ok(button, `expected a ${label} button`)
+  button.props.onClick()
+}
+const rowOf = (tree, name) => walk(tree).find(node => node.props?.className === 'bt-connector' && textOf(node).includes(name))
+const rowButton = (tree, name, label) => {
+  const row = rowOf(tree, name)
+  assert.ok(row, `expected a ${name} row`)
+  return walk(row).find(node => node.type === 'button' && textOf(node) === label)
+}
+const submitOf = tree => walk(tree).find(node => node.type === 'button' && node.props.type === 'submit')
+const selectOf = (tree, label) => walk(tree).find(node => node.type?.name === 'SelectMenu' && node.props?.['aria-label'] === label)
+const folderMenuOf = tree => walk(tree).find(node => node.type?.name === 'FolderMenu')
+const settle = () => new Promise(resolve => setImmediate(resolve))
+
+test('a new capability form that turns into a re-import previews the picked folder', async () => {
+  const previews = []
+  const render = liveRuntime()
+  const caps = [directoryCapability('alpha'), { name: 'echo', kind: 'mcp', transport: 'stdio' }]
+  const page = () => render({ type: CapabilitiesPage, props: { roster: { capabilities: caps }, actions: directoryActions(previews), run: promise => promise } })
+  let tree = page()
+  clickButton(tree, 'Add capability')
+  tree = page()
+  // An unfinished new Skill folder form has no preview, so it cannot be saved yet.
+  selectOf(tree, 'Type').props.onChange('skill')
+  tree = page()
+  selectOf(tree, 'Skill source').props.onChange('directory')
+  tree = page()
+  assert.equal(submitOf(tree).props.disabled, true, 'a new Skill folder form waits for a folder')
+  // The row stays clickable while the add form is open, which switches the same form to a target.
+  rowButton(tree, 'alpha', 'Re-import from folder').props.onClick()
+  tree = page()
+  await settle()
+  tree = page()
+  assert.equal(textOf(submitOf(tree)), 'Re-import from folder')
+  assert.equal(submitOf(tree).props.disabled, false, 'the re-import previews the saved folder')
+  assert.equal(folderMenuOf(tree).props.value, '/tmp/skills/alpha')
+  assert.deepEqual(previews, ['/tmp/skills/alpha'])
+})
+
+test('switching between two directory skills previews the second one', async () => {
+  const previews = []
+  const render = liveRuntime()
+  const caps = [directoryCapability('alpha'), directoryCapability('beta')]
+  const page = () => render({ type: CapabilitiesPage, props: { roster: { capabilities: caps }, actions: directoryActions(previews), run: promise => promise } })
+  let tree = page()
+  rowButton(tree, 'alpha', 'Re-import from folder').props.onClick()
+  tree = page()
+  await settle()
+  tree = page()
+  assert.equal(submitOf(tree).props.disabled, false)
+  rowButton(tree, 'beta', 'Re-import from folder').props.onClick()
+  tree = page()
+  await settle()
+  tree = page()
+  assert.equal(folderMenuOf(tree).props.value, '/tmp/skills/beta', 'the second target replaces the first')
+  assert.equal(submitOf(tree).props.disabled, false, 'the second target is previewed too')
+  assert.deepEqual(previews, ['/tmp/skills/alpha', '/tmp/skills/beta'])
+})
+
+test('a preview error from one directory skill does not follow the next target', async () => {
+  const previews = []
+  const render = liveRuntime()
+  const caps = [{ ...directoryCapability('alpha'), directory: '/tmp/moved' }, directoryCapability('beta')]
+  const page = () => render({ type: CapabilitiesPage, props: { roster: { capabilities: caps }, actions: directoryActions(previews), run: promise => promise } })
+  let tree = page()
+  rowButton(tree, 'alpha', 'Re-import from folder').props.onClick()
+  tree = page()
+  await settle()
+  tree = page()
+  assert.ok(textOf(tree).includes('The selected skill folder does not exist.'), 'the moved folder reports why')
+  assert.equal(submitOf(tree).props.disabled, true)
+  rowButton(tree, 'beta', 'Re-import from folder').props.onClick()
+  tree = page()
+  await settle()
+  tree = page()
+  assert.ok(!textOf(tree).includes('The selected skill folder does not exist.'), 'the old error goes with the old target')
+  assert.equal(submitOf(tree).props.disabled, false)
+  assert.equal(folderMenuOf(tree).props.value, '/tmp/skills/beta')
+})

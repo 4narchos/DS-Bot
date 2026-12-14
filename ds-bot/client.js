@@ -71398,7 +71398,10 @@ function CapabilitiesPage({ roster, actions, run: run2 }) {
       (0, import_react48.createElement)("h3", null, t("Shared capabilities")),
       draft ? null : (0, import_react48.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "data-tour": "cap-add", disabled: readOnly || busy, onClick: startNew }, (0, import_react48.createElement)(PlusIcon), t("Add capability"))
     ),
-    draft && !readOnly ? (0, import_react48.createElement)(CapabilityForm, { draft, setDraft, items, actions, busy, setBusy, onClose: () => setDraft(null) }) : null,
+    // The form holds the preview it ran and the error it hit, so the key follows the target:
+    // switching from the add form or one row to another starts a fresh form that previews its
+    // own folder, instead of reusing the previous target's preview state.
+    draft && !readOnly ? (0, import_react48.createElement)(CapabilityForm, { key: draft.originalName === void 0 ? "add" : `edit:${draft.originalName}`, draft, setDraft, items, actions, busy, setBusy, onClose: () => setDraft(null) }) : null,
     (0, import_react48.createElement)(
       "div",
       { className: "bt-set-card bt-connectors-card" },
