@@ -55,13 +55,13 @@ const clientModules = await (async () => {
 })()
 const { createClientModuleSystem, parseBootManifest } = clientModules
 
-test('Windows details drawer keeps its caption band without a divider', () => {
+test('Windows caption divider is hidden only on the details drawer without panel tabs', () => {
   const { window, module } = bench([])
   const { document } = window
   document.documentElement.setAttribute('data-windows-titlebar', '')
   document.body.dataset.btOs = 'windows'
-  document.body.innerHTML = '<aside class="bt-panel" data-view="details"></aside><aside class="bt-panel" data-view="browser"></aside>'
-  const [details, browser] = document.body.children
+  document.body.innerHTML = '<aside class="bt-panel" data-view="details"></aside><aside class="bt-panel" data-view="details"><div class="bt-ptabs"></div></aside><aside class="bt-panel" data-view="browser"></aside>'
+  const [details, tabbedDetails, browser] = document.body.children
   const style = document.createElement('style')
   style.textContent = module.exports.SHELL_CSS
   document.head.appendChild(style)
@@ -71,6 +71,7 @@ test('Windows details drawer keeps its caption band without a divider', () => {
 
   assert.equal(applies(details, 'height'), true)
   assert.equal(applies(details, 'border-bottom'), false)
+  assert.equal(applies(tabbedDetails, 'border-bottom'), true)
   assert.equal(applies(browser, 'border-bottom'), true)
 })
 
