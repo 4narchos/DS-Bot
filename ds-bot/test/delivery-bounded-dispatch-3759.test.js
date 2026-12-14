@@ -3567,6 +3567,33 @@ test('Issue #3759 (R4 P2-1): onFlushSettled({ ok: true }) after late turn abort/
       0,
       'onFlushSettled({ ok: true }) after late turn abort MUST NOT call markWorkDeliveredPairs',
     )
+
+    // R5 P1-1: `dropLateTurnDelivery` invoked by `finishLateRoomExchange` MUST also release
+    // `synthesisWakeSeq` so a subsequent `settleRoomBatches()` re-wakes `writerParentWork`
+    // instead of permanently deadlocking it in `running`!
+    const roomCallsBeforeRecover = h.ensureAgent('r1').calls.length
+    await h.rt.settleRoomBatches()
+    assert.ok(
+      h.ensureAgent('r1').calls.length > roomCallsBeforeRecover,
+      'settleRoomBatches MUST wake the room session to re-dispatch writerParentWork once late turn abort releases synthesisWakeSeq',
+    )
+    const recoverRelay = h.ensureAgent('r1').calls.at(-1)
+    assert.equal(recoverRelay?.source?.role, 'post')
+    assert.equal(recoverRelay?.source?.resumeWorkId, writerParentWork.workId)
+    h.beginMemberTurn('r1')
+    const stop2 = new AbortController()
+    let round2Done = false
+    cleanups.push(() => { stop2.abort(); h.rt.stopRoomRound?.('r1') })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-r4-p2-1a-recover', signal: stop2.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round2Done = true })
+    await h.until(() => h.ensureAgent('gb').calls.length === 3, 3000, 'Writer re-woken synthesis turn in Round 2')
+    h.beginMemberTurn('gb')
+    h.finishMemberTurn('gb', 'Recovered synthesis report after late abort.')
+    await h.until(() => h.rt.coordDb.getWork(writerParentWork.workId)?.status === 'done', 3000, 'writerParentWork settles done after recovery')
+    await h.until(() => h.ensureAgent('ga').calls.length === 2, 3000, 'Chief wakes after recovered synthesis')
+    h.beginMemberTurn('ga')
+    h.finishMemberTurn('ga', 'Confirmed recovered report.')
+    await h.until(() => round2Done, 3000, 'Round 2 finishes cleanly after recovery')
     await h.ctx.dispose()
   }
 
@@ -3744,6 +3771,496 @@ test('Issue #3759 (R4 P2-1): onFlushSettled({ ok: true }) after late turn abort/
       0,
       'onFlushSettled({ ok: true }) during await rt.turnChanges after failure MUST NOT call markWorkDeliveredPairs',
     )
+    // R5 P1-2: in-round synthesis failure MUST settle `writerParentWork` as `failed` directly
+    // (NOT wedge in `running` and NOT trigger a failure retry loop via `resumeParentWithUnreadResults`).
+    assert.equal(
+      h.rt.coordDb.getWork(writerParentWork.workId)?.status,
+      'failed',
+      'in-round synthesis failure after flush timeout MUST settle writerParentWork as failed',
+    )
+    assert.equal(
+      h.ensureAgent('gb').calls.length,
+      2,
+      'in-round synthesis failure MUST NOT re-wake Writer in a retry loop',
+    )
+    assert.equal(
+      (h.rt.roomInbox.get('r1') ?? []).length,
+      0,
+      'in-round synthesis failure MUST NOT enqueue a retry synthesis wake',
+    )
+    await h.ctx.dispose()
+  }
+
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (R5 P1-2): fast in-round synthesis failure before non-timeout flush settles and aborted round cancellation settle cleanly without retry loops or aborted-round posts', async () => {
+  const unhandled = trackUnhandledRejections()
+
+  // Subcase A: Non-timeout slow flush (`5000ms` budget) where Writer's synthesis turn fails quickly
+  // in-round BEFORE `flush()` resolves -> `finish({ failure })` drops `pendingLateTurnDeliveries`
+  // before `onDelivered({ persisted: true })` runs, leaving `unreadResults` non-empty ->
+  // `memberTurn` MUST settle `writerParentWork` directly as `failed` (NOT retry loop, NOT wedge)
+  // while preserving SQLite unread results & `apiMeta.results`.
+  {
+    const h = await makeGroupFlushHost('r5-p1-2-fast-fail-non-timeout', { flushTimeoutMs: 5000 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate fast-fail non-timeout check' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-r5-p1-2a', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate fast-fail check' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Collect fast-fail metrics' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    const markedPairs = []
+    const origMarkPairs = h.rt.markWorkDeliveredPairs
+    h.rt.markWorkDeliveredPairs = (...args) => {
+      markedPairs.push(args)
+      return origMarkPairs?.(...args)
+    }
+
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Fast-fail metrics collected.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer synthesis wake enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer non-timeout flush entered')
+
+    // Writer begins and FAILS quickly BEFORE the non-timeout `flush()` resolves!
+    h.beginMemberTurn('gb')
+    h.failMemberTurn('gb', { code: 'LLM', message: 'fast in-round 500 before flush resolves' })
+    await delay(20)
+
+    // Now the normal (non-timeout) flush completes cleanly (`true`).
+    gbSynthHold.resolve()
+    await h.until(() => round1Done, 3000, 'Round 1 settles after fast in-round failure')
+
+    assert.equal(
+      h.rt.coordDb.getWork(writerParentWork.workId)?.status,
+      'failed',
+      'fast in-round failure before non-timeout flush settles MUST settle writerParentWork as failed',
+    )
+    assert.equal(
+      h.ensureAgent('gb').calls.length,
+      2,
+      'fast in-round failure MUST NOT enter a resumeParentWithUnreadResults retry loop',
+    )
+    assert.equal(
+      (h.rt.roomInbox.get('r1') ?? []).length,
+      0,
+      'fast in-round failure MUST NOT post a retry synthesis wake to roomInbox',
+    )
+    const unreadAfterFastFail = h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false })
+      .filter(m => m.kind === 'result')
+    assert.ok(unreadAfterFastFail.length >= 1, 'fast in-round failure MUST preserve SQLite unread parent results')
+    assert.ok(
+      (h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta?.results?.length ?? 0) >= 1,
+      'fast in-round failure MUST preserve apiMeta.results',
+    )
+    assert.equal(
+      markedPairs.filter(([wid]) => wid === writerParentWork.workId).length,
+      0,
+      'fast in-round failure MUST NOT call markWorkDeliveredPairs',
+    )
+    await h.ctx.dispose()
+  }
+
+  // Subcase B: Flush-timeout synthesis wake delivered (`slot.deliveredResultWake === true`),
+  // then round aborts (`signal.aborted`, `slot.status === 'cancelled'`) -> MUST NOT call
+  // `resumeParentWithUnreadResults` / `postToRoom` into the aborted round, and MUST settle
+  // `writerParentWork` as `stopped` while preserving SQLite unread results & `apiMeta.results`.
+  {
+    const h = await makeGroupFlushHost('r5-p1-2-aborted-cancel-delivered', { flushTimeoutMs: 40 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate aborted cancel delivered check' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-r5-p1-2b', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate abort cancel check' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Collect abort cancel metrics' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Abort cancel metrics ready.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer synthesis wake enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer synthesis flush entered')
+    await delay(85)
+
+    const roomCallsBeforeAbort = h.ensureAgent('r1').calls.length
+    stop.abort()
+    h.rt.stopRoomRound?.('r1')
+    await h.until(() => round1Done, 3000, 'Round 1 aborts cleanly')
+
+    assert.equal(
+      h.rt.coordDb.getWork(writerParentWork.workId)?.status,
+      'stopped',
+      'aborted synthesis wake after delivery MUST settle writerParentWork as stopped',
+    )
+    assert.equal(
+      (h.rt.roomInbox.get('r1') ?? []).length,
+      0,
+      'aborted round MUST NOT post a synthesis wake into roomInbox',
+    )
+    assert.equal(
+      h.ensureAgent('r1').calls.length,
+      roomCallsBeforeAbort,
+      'aborted round MUST NOT call postToRoom to wake the room session',
+    )
+    assert.ok(
+      h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).some(m => m.kind === 'result'),
+      'aborted flush-timeout synthesis wake MUST preserve unread results',
+    )
+    gbSynthHold.resolve()
+    await delay(30)
+    await h.ctx.dispose()
+  }
+
+  // Subcase C: Round aborts BEFORE synthesis delivery completes (`slot.deliveredResultWake !== true`)
+  // -> MUST NOT call `postToRoom` into aborted round, MUST NOT mark `writerParentWork` terminal,
+  // and MUST release `synthesisWakeSeq` so `settleRoomBatches()` recovers it cleanly!
+  {
+    const h = await makeGroupFlushHost('r5-p1-2-aborted-cancel-undelivered', { flushTimeoutMs: 40 })
+    const resolveHold = Promise.withResolvers()
+    const resolveEntered = Promise.withResolvers()
+    let holdNextGbResolve = false
+    const origResolve = h.ctx.sessionController.resolveAgent
+    h.ctx.sessionController.resolveAgent = async (sid) => {
+      if (sid === 'gb' && holdNextGbResolve) {
+        holdNextGbResolve = false
+        resolveEntered.resolve()
+        await resolveHold.promise
+      }
+      return origResolve(sid)
+    }
+    cleanups.push(() => { resolveHold.resolve() })
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate aborted cancel undelivered check' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-r5-p1-2c', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate undelivered abort check' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Collect undelivered abort metrics' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    holdNextGbResolve = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Undelivered abort metrics ready.')
+
+    await waitWithin(resolveEntered.promise, 3000, 'Writer synthesis resolveAgent entered')
+    const roomCallsBeforeAbort = h.ensureAgent('r1').calls.length
+    stop.abort()
+    h.rt.stopRoomRound?.('r1')
+    resolveHold.resolve()
+    await h.until(() => round1Done, 3000, 'Round 1 aborts before synthesis delivery')
+
+    assert.equal(h.ensureAgent('gb').calls.length, 1, 'shouldEnqueue guard must skip enqueueing after abort')
+    assert.equal(
+      (h.rt.roomInbox.get('r1') ?? []).length,
+      0,
+      'undelivered aborted cancel MUST NOT post into the aborted round',
+    )
+    assert.equal(h.ensureAgent('r1').calls.length, roomCallsBeforeAbort)
+    assert.notEqual(
+      h.rt.coordDb.getWork(writerParentWork.workId)?.status,
+      'stopped',
+      'undelivered aborted synthesis wake MUST remain non-terminal for recovery',
+    )
+
+    // Subsequent recovery via `settleRoomBatches()` MUST re-wake `writerParentWork`!
+    await h.rt.settleRoomBatches()
+    assert.ok(
+      h.ensureAgent('r1').calls.length > roomCallsBeforeAbort,
+      'settleRoomBatches MUST recover undelivered aborted synthesis wake',
+    )
+    assert.equal(h.ensureAgent('r1').calls.at(-1)?.source?.resumeWorkId, writerParentWork.workId)
+    await h.ctx.dispose()
+  }
+
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (R5 P2-1): stopRoomTurn removing queued late turn from agent.inbox calls finishLateRoomExchange and releases synthesisWakeSeq; round abort loop drops yielded late-turn deliveries', async () => {
+  const unhandled = trackUnhandledRejections()
+
+  // Subcase A: Queued late synthesis turn (`{ working: true }` on busy member + flush timeout)
+  // removed from `agent.inbox` by `stopRoomTurn` -> MUST call `finishLateRoomExchange(exchangeId)`,
+  // clean up `pendingLateTurnDeliveries` (so late `onFlushSettled({ ok: true })` is a no-op),
+  // and release `synthesisWakeSeq` so `settleRoomBatches()` re-wakes `writerParentWork`!
+  {
+    const h = await makeGroupFlushHost('r5-p2-1-stop-room-turn-inbox', { flushTimeoutMs: 40 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate queued stopRoomTurn check' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-r5-p2-1a', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate queued stop check' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Collect queued stop data' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    const markedPairs = []
+    const origMarkPairs = h.rt.markWorkDeliveredPairs
+    h.rt.markWorkDeliveredPairs = (...args) => {
+      markedPairs.push(args)
+      return origMarkPairs?.(...args)
+    }
+
+    const finishedLateExchanges = []
+    const origFinishLate = h.rt.finishLateRoomExchange
+    h.rt.finishLateRoomExchange = (exchangeId, opts) => {
+      finishedLateExchanges.push(exchangeId)
+      return origFinishLate?.(exchangeId, opts)
+    }
+
+    // Writer is currently busy on an unrelated earlier turn -> synthesis wake is steered into
+    // `gb.inbox.nextStep` and Round 1 closes naturally with `{ working: true }` after flush timeout.
+    h.rt.live.set('gb', { turn: 99, since: Date.now(), info: { exchangeId: 'earlier-unrelated-turn' } })
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Queued stop data ready.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer busy synthesis wake enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer busy synthesis flush entered')
+    await h.until(() => round1Done, 3000, 'Round 1 closes with { working: true }')
+
+    const gbAgent = h.ensureAgent('gb')
+    const queuedSynthMsg = gbAgent.inbox.nextStep.find(m => m.source?.work === writerParentWork.workId)
+    assert.ok(queuedSynthMsg?.source?.exchangeId, 'expected synthesis wake parked in gb.inbox.nextStep')
+    const synthExchangeId = queuedSynthMsg.source.exchangeId
+
+    // Stop the queued synthesis turn directly via `stopRoomTurn` (`agent.inbox.remove`).
+    await h.rt.stopRoomTurn('gb', synthExchangeId)
+
+    assert.equal(
+      gbAgent.inbox.nextStep.some(m => m.source?.exchangeId === synthExchangeId),
+      false,
+      'stopRoomTurn must remove queued synthesis message from agent.inbox',
+    )
+    assert.ok(
+      finishedLateExchanges.includes(synthExchangeId),
+      `stopRoomTurn removing queued message MUST invoke finishLateRoomExchange(${synthExchangeId})`,
+    )
+
+    // Late flush now resolves `{ ok: true }` -> MUST NOT finalize/ack unread results because
+    // `pendingLateTurnDeliveries` was cleaned up by `finishLateRoomExchange`!
+    gbSynthHold.resolve()
+    await delay(60)
+    assert.ok(
+      h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).some(m => m.kind === 'result'),
+      'onFlushSettled({ ok: true }) after stopRoomTurn inbox removal MUST NOT ack unread parent results',
+    )
+    assert.ok((h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta?.results?.length ?? 0) >= 1)
+    assert.equal(markedPairs.filter(([wid]) => wid === writerParentWork.workId).length, 0)
+
+    // Earlier unrelated turn ends -> `settleRoomBatches()` MUST re-wake `writerParentWork`
+    // because `synthesisWakeSeq` was released when `stopRoomTurn` dropped the queued delivery!
+    h.rt.live.delete('gb')
+    const roomCallsBeforeRecover = h.ensureAgent('r1').calls.length
+    await h.rt.settleRoomBatches()
+    assert.ok(
+      h.ensureAgent('r1').calls.length > roomCallsBeforeRecover,
+      'settleRoomBatches MUST re-wake writerParentWork after stopRoomTurn removes queued synthesis wake',
+    )
+    assert.equal(h.ensureAgent('r1').calls.at(-1)?.source?.resumeWorkId, writerParentWork.workId)
+
+    h.beginMemberTurn('r1')
+    const stop2 = new AbortController()
+    let round2Done = false
+    cleanups.push(() => { stop2.abort(); h.rt.stopRoomRound?.('r1') })
+    void h.tool('group_relay', {}, 'r1', { callId: 'call-r5-p2-1a-recover', signal: stop2.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round2Done = true })
+    await h.until(() => h.ensureAgent('gb').calls.length === 3, 3000, 'Writer receives recovered synthesis wake')
+    h.beginMemberTurn('gb')
+    h.finishMemberTurn('gb', 'Recovered synthesis after stopRoomTurn inbox removal.')
+    await h.until(() => h.rt.coordDb.getWork(writerParentWork.workId)?.status === 'done', 3000, 'writerParentWork settles done after recovery')
+    await h.until(() => h.ensureAgent('ga').calls.length === 2, 3000, 'Chief wakes after recovered synthesis')
+    h.beginMemberTurn('ga')
+    h.finishMemberTurn('ga', 'All confirmed.')
+    await h.until(() => round2Done, 3000, 'Round 2 finishes cleanly')
+    await h.ctx.dispose()
+  }
+
+  // Subcase B: Round abort loop drops `pendingLateTurnDeliveries` for an already-yielded
+  // (`{ approval: true }`) synthesis turn even when `stopRoomTurn` finds no running turn or
+  // queued inbox entry -> prevents late `onFlushSettled({ ok: true })` from acking unread results
+  // AND releases `synthesisWakeSeq` so `settleRoomBatches()` can recover `writerParentWork`.
+  {
+    const h = await makeGroupFlushHost('r5-p2-1-round-abort-yielded', { flushTimeoutMs: 40 })
+    const gbSynthHold = Promise.withResolvers()
+    const gbSynthEntered = Promise.withResolvers()
+    let holdNextGbFlush = false
+    h.flushHandlers.set('gb', async () => {
+      if (holdNextGbFlush) {
+        holdNextGbFlush = false
+        gbSynthEntered.resolve()
+        await gbSynthHold.promise
+      }
+      return true
+    })
+    cleanups.push(() => { gbSynthHold.resolve() })
+
+    const stop = new AbortController()
+    let round1Done = false
+    cleanups.push(() => { stop.abort(); h.rt.stopRoomRound?.('r1') })
+    h.emit('r1', 'user/message', { content: [{ type: 'text', text: 'Chief delegate round abort yielded check' }], source: { kind: 'user' } })
+    void h.tool('group_relay', {}, 'r1', { agent: h.ensureAgent('r1'), callId: 'call-r5-p2-1b', signal: stop.signal })
+      .then(async (val) => { await afterRound(h.rt, 'r1', val); round1Done = true })
+
+    await h.until(() => h.ensureAgent('ga').calls.length === 1, 2000, 'Chief initial turn')
+    h.beginMemberTurn('ga')
+    await h.tool('delegate_work', { to: 'Writer', goal: 'Coordinate round abort yielded check' }, 'ga')
+    h.finishMemberTurn('ga', 'Delegating to Writer.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 1, 2000, 'Writer initial turn')
+    h.beginMemberTurn('gb')
+    await h.tool('delegate_work', { to: 'Reviewer', goal: 'Collect round abort yielded data' }, 'gb')
+    h.finishMemberTurn('gb', 'Delegating to Reviewer.')
+
+    await h.until(() => h.ensureAgent('gc').calls.length === 1, 2000, 'Reviewer child turn')
+    const writerParentWork = h.rt.coordDb.listWorks({ botId: 'b', limit: 20 })
+      .find(w => w.kind === 'room_work' && w.roomId === 'r1')
+    assert.ok(writerParentWork)
+
+    holdNextGbFlush = true
+    h.beginMemberTurn('gc')
+    h.finishMemberTurn('gc', 'Round abort yielded data ready.')
+
+    await h.until(() => h.ensureAgent('gb').calls.length === 2, 3000, 'Writer synthesis wake enqueue')
+    await waitWithin(gbSynthEntered.promise, 2000, 'Writer synthesis flush entered')
+    await delay(85)
+
+    // Keep Round 1 open by posting an in-round Bot request to Reviewer BEFORE Writer yields `{ approval: true }`.
+    await h.tool('post_to_group', { group: 'Ops', message: '@Reviewer keep round open while Writer yields', intent: 'request', report_back: false }, 'a')
+    await h.until(() => h.ensureAgent('gc').calls.length === 2, 3000, 'Reviewer second slot holds Round 1 open')
+
+    // Writer yields `{ approval: true }` while Round 1 stays open (Writer's `done` is already
+    // settled, so round abort will NOT trigger Writer's `finish(null)`). Also clear `gb.inbox`
+    // and keep `gb` absent from `rt.live` so `stopRoomTurn` is a no-op; ONLY the round abort
+    // loop's `dropLateTurnDelivery(turn.exchangeId)` can drop `pendingLateTurnDeliveries`!
+    const gbAgent = h.ensureAgent('gb')
+    gbAgent.inbox.nextTurn.length = 0
+    gbAgent.inbox.nextStep.length = 0
+    h.rt.yieldRoomTurn('gb')
+    await delay(20)
+    assert.equal(round1Done, false, 'Round 1 must still be open because Reviewer slot is speaking')
+
+    // Now abort Round 1!
+    stop.abort()
+    h.rt.stopRoomRound?.('r1')
+    await h.until(() => round1Done, 3000, 'Round 1 aborts cleanly')
+
+    // Resolve slow flush `{ ok: true }` -> MUST NOT ack unread results because round abort loop
+    // called `dropLateTurnDelivery(turn.exchangeId)`!
+    gbSynthHold.resolve()
+    await delay(60)
+    assert.ok(
+      h.rt.coordDb.listInbox(writerParentWork.workId, { unreadOnly: true, includeNotes: false }).some(m => m.kind === 'result'),
+      'onFlushSettled({ ok: true }) after round abort MUST NOT ack unread results of yielded synthesis turn',
+    )
+    assert.ok((h.rt.coordDb.getWork(writerParentWork.workId)?.apiMeta?.results?.length ?? 0) >= 1)
+
+    // `synthesisWakeSeq` MUST have been released by the round abort loop's `dropLateTurnDelivery`!
+    const roomCallsBeforeRecover = h.ensureAgent('r1').calls.length
+    await h.rt.settleRoomBatches()
+    assert.ok(
+      h.ensureAgent('r1').calls.length > roomCallsBeforeRecover,
+      `settleRoomBatches MUST re-wake writerParentWork after round abort drops yielded synthesis delivery (status=${h.rt.coordDb.getWork(writerParentWork.workId)?.status}, roomActive=${h.rt.roomActive('r1')}, gbCalls=${h.ensureAgent('gb').calls.length}, r1Calls=${h.ensureAgent('r1').calls.length})`,
+    )
+    assert.equal(h.ensureAgent('r1').calls.at(-1)?.source?.resumeWorkId, writerParentWork.workId)
     await h.ctx.dispose()
   }
 

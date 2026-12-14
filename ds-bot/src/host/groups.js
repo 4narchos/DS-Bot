@@ -4592,26 +4592,33 @@ export function install(rt) {
   // instead of stranding a zombie invite.
   /** @type {Map<string, Set<object>>} exchangeId -> invites pending true turn end */
   const pendingLateTurnInvites = new Map()
-  /** @type {Map<string, Function>} exchangeId -> pending durable delivery finalizer (registered before deliver, popped once on confirm/reply or dropped on abort/failure) */
+  /** @type {Map<string, { finalize: Function, onDrop?: Function }>} exchangeId -> pending durable delivery finalizer (registered before deliver, popped once on confirm/reply or dropped on abort/failure) */
   const pendingLateTurnDeliveries = new Map()
   /** @type {Set<string>} bounded set of room exchanges already terminated before deferral */
   const endedLateRoomExchanges = new Set()
-  const deferDeliveryFinalizationForLateTurn = (exchangeId, finalize) => {
+  const deferDeliveryFinalizationForLateTurn = (exchangeId, finalize, onDrop) => {
     if (typeof exchangeId !== 'string' || exchangeId === '' || typeof finalize !== 'function') return
-    pendingLateTurnDeliveries.set(exchangeId, finalize)
+    pendingLateTurnDeliveries.set(exchangeId, {
+      finalize,
+      ...(typeof onDrop === 'function' ? { onDrop } : {}),
+    })
     if (pendingLateTurnDeliveries.size > 500) {
       pendingLateTurnDeliveries.delete(pendingLateTurnDeliveries.keys().next().value)
     }
   }
   const finalizeLateTurnDelivery = (exchangeId) => {
     if (typeof exchangeId !== 'string' || exchangeId === '') return
-    const finalize = pendingLateTurnDeliveries.get(exchangeId)
-    if (finalize === undefined) return
+    const entry = pendingLateTurnDeliveries.get(exchangeId)
+    if (entry === undefined) return
     pendingLateTurnDeliveries.delete(exchangeId)
-    finalize()
+    entry.finalize()
   }
   const dropLateTurnDelivery = (exchangeId) => {
-    if (typeof exchangeId === 'string' && exchangeId !== '') pendingLateTurnDeliveries.delete(exchangeId)
+    if (typeof exchangeId !== 'string' || exchangeId === '') return
+    const entry = pendingLateTurnDeliveries.get(exchangeId)
+    if (entry === undefined) return
+    pendingLateTurnDeliveries.delete(exchangeId)
+    entry.onDrop?.()
   }
   const rememberEndedLateRoomExchange = (exchangeId) => {
     endedLateRoomExchanges.add(exchangeId)
@@ -7601,7 +7608,7 @@ export function install(rt) {
         if (durableDeliveryFinalized) return
         if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room || rt.readOnly?.() !== undefined) return
         durableDeliveryFinalized = true
-        dropLateTurnDelivery(slot.exchangeId)
+        pendingLateTurnDeliveries.delete(slot.exchangeId)
         slot.deliveredResultWake = true
         consumeParentResults(slot.workId, consumedResultSeq, consumedFinished)
         if (slot.workId !== undefined && consumedResultSeq > 0) {
@@ -7632,7 +7639,16 @@ export function install(rt) {
           if (persisted) finalizeLateTurnDelivery(slot.exchangeId)
         },
         (exchangeId) => {
-          deferDeliveryFinalizationForLateTurn(exchangeId, finalizeDurableDelivery)
+          deferDeliveryFinalizationForLateTurn(
+            exchangeId,
+            finalizeDurableDelivery,
+            () => {
+              const wakeSeq = (Number.isInteger(slot.throughSeq) && slot.throughSeq > 0) ? slot.throughSeq : consumedResultSeq
+              if (slot.resumedUpstream === true && slot.workId !== undefined && Number.isInteger(wakeSeq) && wakeSeq > 0) {
+                releaseSynthesisWake(slot.workId, wakeSeq)
+              }
+            },
+          )
         },
       )
       if (!durableDeliveryFinalized) {
@@ -7752,7 +7768,10 @@ export function install(rt) {
         const persisted = handle?.getWork(slot.workId)
         if (persisted && !isHeldRoomStatus(persisted.status) && !TERMINAL_STATUSES.has(persisted.status)) {
           const pendingChildren = hasPendingChildWork(slot.workId) || handle.listWaits({ workId: slot.workId, status: 'open' }).length > 0
-          const answer = pendingChildren ? undefined : resumeRoomClarificationAnswer(slot.workId)
+          const roundAborted = signal.aborted || round.abort?.signal?.aborted === true
+          const failedTurn = slot.status === 'failed'
+          const abortedCancel = slot.status === 'cancelled' && roundAborted
+          const answer = (pendingChildren || failedTurn || abortedCancel) ? undefined : resumeRoomClarificationAnswer(slot.workId)
           const alreadyQueuedResume = round.slots.some(s => s !== slot && s.id === member.id && s.status === 'waiting' && s.workId === slot.workId && s.resumedUpstream === true)
           const unreadResults = (pendingChildren || alreadyQueuedResume) ? [] : unreadChildResultsOf(slot.workId)
           if (answer !== undefined) {
@@ -7769,9 +7788,9 @@ export function install(rt) {
               ...(reply?.failure ? { error: reply.failure } : {}),
             })
             handle.parkWaiting?.(slot.workId)
-          } else if (unreadResults.length > 0) {
+          } else if (unreadResults.length > 0 && !failedTurn && !abortedCancel) {
             await resumeParentWithUnreadResults(room, member, persisted, { round, signal, unreadResults })
-          } else {
+          } else if (!(abortedCancel && unreadResults.length > 0 && slot.deliveredResultWake !== true)) {
             const outcome = slot.status === 'posted' ? 'done' : slot.status === 'failed' ? 'failed' : 'stopped'
             await settleRoomCallWork(room, slot.workId, outcome, {
               round,
@@ -8953,6 +8972,7 @@ export function install(rt) {
     try {
       if (signal.aborted) {
         for (const turn of round.started) {
+          dropLateTurnDelivery(turn.exchangeId)
           void rt.stopRoomTurn?.(room.sessions?.[turn.botId] ?? turn.sessionId, turn.exchangeId)
             ?.catch(error => rt.warn('ds-bot: stopping a turn of the round in %s failed: %s', room.name, error))
         }

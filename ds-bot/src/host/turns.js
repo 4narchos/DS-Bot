@@ -1367,7 +1367,10 @@ export function install(rt) {
         removedAny = true
       }
     }
-    if (removedAny) markSessionInboxDirty(agent.session)
+    if (removedAny) {
+      markSessionInboxDirty(agent.session)
+      rt.finishLateRoomExchange?.(exchangeId)
+    }
   }
 
   // Per DSH Agent, the turn one of its Sessions is running, for the phone.
