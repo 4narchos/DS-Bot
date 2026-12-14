@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { own } from '../store.js'
 import { encodeUrlComponent } from '../secrets.js'
+import { serviceOf } from '../services.js'
 import {
   analyzePackageSpecPin,
   createCatalogManager,
@@ -512,7 +513,7 @@ export function install(rt) {
   // `{{...}}` never break prompt rendering, and scoped strictly to Bot sessions).
   function registerSlotPrompt(slot, text) {
     if (!text) return null
-    const sp = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
+    const sp = serviceOf(ctx, 'systemPrompt')
     if (typeof sp?.section !== 'function') return null
     try {
       const dispose = sp.section({
