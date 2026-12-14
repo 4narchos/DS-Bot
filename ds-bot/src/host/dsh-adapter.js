@@ -5,7 +5,7 @@ import { readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, DISPATCH_FLUSH_TIMEOUT_MS, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
-import { boundedDispatchStage, dispatchStageTimeout, positiveTimeoutMs } from './dispatch-stage.js'
+import { boundedDispatchStage, dispatchStageTimeout, positiveTimeoutMs, safeDispatchErrorCode } from './dispatch-stage.js'
 import { isTransientTurnFailure, TERMINAL_WORK_STATUSES } from './coordination-db.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
@@ -1036,13 +1036,53 @@ export function install(rt) {
 
     if (sessionId) {
       const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
+      const actBudgetMs = activationTimeoutMs()
+      let actTimedOut = false
+      const actStartedAt = performance.now()
       const agent = liveAgent ?? (dshCapabilities().zeroWakeNote && typeof rt.resolveAgent === 'function'
         ? await boundedDispatchStage(
-            () => rt.resolveAgent(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() }),
+            () => rt.resolveAgent(sessionId, { activationTimeoutMs: actBudgetMs, activationCancelTimeoutMs: activationCancelTimeoutMs() }),
             'session activation',
             sessionId,
-            activationTimeoutMs(),
-          ).catch(() => undefined)
+            actBudgetMs,
+            {
+              onTimeout: ({ elapsedMs, timeoutMs }) => {
+                actTimedOut = true
+                rt.warn?.(
+                  'ds-bot: dispatchNote stage timed out stage=%s sessionId=%s idempotencyKey=%s queuedInDb=%s elapsedMs=%d budgetMs=%d',
+                  'session activation',
+                  sessionId,
+                  idempotencyKey,
+                  queuedInDb,
+                  elapsedMs,
+                  Math.round(timeoutMs),
+                )
+              },
+              onLateRejection: (lateError, { elapsedMs }) => {
+                rt.warn?.(
+                  'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
+                  'session activation',
+                  sessionId,
+                  idempotencyKey,
+                  elapsedMs,
+                  safeDispatchErrorCode(lateError),
+                )
+              },
+            },
+          ).catch((error) => {
+            if (!actTimedOut && error?.code === 'session/activation-timeout') {
+              rt.warn?.(
+                'ds-bot: dispatchNote stage timed out stage=%s sessionId=%s idempotencyKey=%s queuedInDb=%s elapsedMs=%d budgetMs=%d',
+                'session activation',
+                sessionId,
+                idempotencyKey,
+                queuedInDb,
+                Math.max(0, Math.round(performance.now() - actStartedAt)),
+                Math.round(actBudgetMs),
+              )
+            }
+            return undefined
+          })
         : undefined)
       if (!hasNoteWriteLease(coordDb, dispatchLease)) {
         return { delivered: false, queuedInDb, idempotencyKey }
@@ -1070,11 +1110,35 @@ export function install(rt) {
         }
         agent.appendNote(userMessage, { idempotencyKey })
         if (typeof ctx.sessions?.flush === 'function') {
+          const flBudgetMs = flushTimeoutMs()
           await boundedDispatchStage(
             () => ctx.sessions.flush(agent.session),
             'session flush',
             sessionId,
-            flushTimeoutMs(),
+            flBudgetMs,
+            {
+              onTimeout: ({ elapsedMs, timeoutMs }) => {
+                rt.warn?.(
+                  'ds-bot: dispatchNote stage timed out stage=%s sessionId=%s idempotencyKey=%s queuedInDb=%s elapsedMs=%d budgetMs=%d',
+                  'session flush',
+                  sessionId,
+                  idempotencyKey,
+                  queuedInDb,
+                  elapsedMs,
+                  Math.round(timeoutMs),
+                )
+              },
+              onLateRejection: (lateError, { elapsedMs }) => {
+                rt.warn?.(
+                  'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
+                  'session flush',
+                  sessionId,
+                  idempotencyKey,
+                  elapsedMs,
+                  safeDispatchErrorCode(lateError),
+                )
+              },
+            },
           ).catch(() => {})
         }
         return { delivered: true, queuedInDb, idempotencyKey }

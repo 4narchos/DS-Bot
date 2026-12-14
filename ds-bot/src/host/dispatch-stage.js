@@ -3,10 +3,19 @@
 // containment, and monotonic elapsed-time reporting in a single leaf module.
 
 const STAGE_TIMING_KEYS = ['leaseMs', 'capabilitiesMs', 'resolveAgentMs', 'injectMs', 'flushMs']
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9_.:/-]{1,80}$/
 
 export function positiveTimeoutMs(value, fallback) {
   const n = Number(value)
   return Number.isFinite(n) && n > 0 ? Math.max(1, n) : fallback
+}
+
+export function safeDispatchErrorCode(error) {
+  const rawCode = typeof error?.code === 'string' ? error.code.trim() : ''
+  if (rawCode !== '' && SAFE_ERROR_CODE_RE.test(rawCode)) return rawCode
+  const rawName = typeof error?.name === 'string' ? error.name.trim() : ''
+  if (rawName !== '' && SAFE_ERROR_CODE_RE.test(rawName)) return rawName
+  return 'Error'
 }
 
 export function dispatchStageTimeout(stage, sessionId, timeoutMs) {
