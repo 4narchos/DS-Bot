@@ -3124,6 +3124,8 @@ export function plainPowerShellAsPosix(text) {
           // pwsh ends an argument at a closing quote, so a quote never joins its neighbour.
           const prev = words.at(-1).at(-1)
           if (a.t === 'sq' || a.t === 'dq' || prev.t === 'sq' || prev.t === 'dq') reject()
+          // An argument starting with `$a.` reads a member of $a, not the text after it.
+          if (words.at(-1)[0].t === 'var' && a.t === 'bare' && a.v.startsWith('.')) reject()
           words.at(-1).push(a)
         }
         split = false
@@ -3193,7 +3195,7 @@ export function plainPowerShellAsPosix(text) {
           expect('(')
           const cond = condition()
           expect(')')
-          out += `${keyword === 'if' ? 'if' : 'elif'} ${cond}; then `
+          out += `${keyword === 'if' ? 'if' : 'elif'} Write-Output ${cond}; then `
         }
         expect('{')
         const body = statements(true)
@@ -3256,7 +3258,8 @@ export function plainPowerShellAsPosix(text) {
         reject()
       }
       checkParams(words)
-      return emitWords(words)
+      // A statement starting with a string is an expression in pwsh, never a command name.
+      return head.t === 'bare' ? emitWords(words) : `Write-Output ${emitWords(words)}`
     }
     const statement = () => {
       const a = at()

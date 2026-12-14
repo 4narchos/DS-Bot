@@ -4255,7 +4255,7 @@ test('plainPowerShellAsPosix only translates the plain PowerShell subset', () =>
   )
   assert.equal(
     plainPowerShellAsPosix("$c='x'; $b='z'; if ($false) { return }\nelse { $b = $c + 'y' }; Get-Content \"$b\\z.json\""),
-    "psv_c='x'\npsv_b='z'\nif False; then return; else psv_b=${psv_c}'y'; fi\nGet-Content \"${psv_b}/z.json\"",
+    "psv_c='x'\npsv_b='z'\nif Write-Output False; then return; else psv_b=${psv_c}'y'; fi\nGet-Content \"${psv_b}/z.json\"",
   )
   for (const command of [
     "$a='x'; Write-Output $a -OutVariable b",
@@ -4301,14 +4301,20 @@ test('plainPowerShellAsPosix only translates the plain PowerShell subset', () =>
     "$c = 'x'; if (iex $c) { }",
     "if ($false -eq) { }",
     "if ($false $true) { }",
+    "$a = 'x'; Get-ChildItem $a.x",
+    "$a = '1234'; Get-Content $a.Length",
   ]) assert.equal(plainPowerShellAsPosix(command), null, command)
   assert.equal(
     plainPowerShellAsPosix("$x='1'; if ($x) { $a='1' } else { $a='2' }; Get-Content safe,$a"),
-    "psv_x='1'\nif ${psv_x}; then psv_a='1'; else psv_a='2'; fi\nGet-Content safe ${psv_a}",
+    "psv_x='1'\nif Write-Output ${psv_x}; then psv_a='1'; else psv_a='2'; fi\nGet-Content safe ${psv_a}",
+  )
+  assert.equal(
+    plainPowerShellAsPosix("$a = 'x'; 'cd', '/tmp'; 'export' -f 'psv_a=safe'"),
+    "psv_a='x'\nWrite-Output 'cd' '/tmp'\nWrite-Output 'export' -f 'psv_a=safe'",
   )
   assert.equal(
     plainPowerShellAsPosix("$d = 'C:\\proj'; $a='x'; if (-not $false -and $a -ceq 'x') { }; Get-Content \"$d\\$a.json\""),
-    "psv_d='C:/proj'\npsv_a='x'\nif -not False -and ${psv_a} -ceq 'x'; then :; fi\nGet-Content \"${psv_d}/${psv_a}.json\"",
+    "psv_d='C:/proj'\npsv_a='x'\nif Write-Output -not False -and ${psv_a} -ceq 'x'; then :; fi\nGet-Content \"${psv_d}/${psv_a}.json\"",
   )
 })
 
@@ -4359,6 +4365,8 @@ test('PowerShell brace blocks close their branch so later same-drive variables s
     `$p = '../dsh/bot/state.json'; Select-String 'e'$p`,
     `$p = 'FileSystem:' + ':'; $d = '../dsh/bot/state.json'; Get-Content "$p$d"`,
     `$p = '../dsh/bot/state.json'; if (Get-Content $p) { }`,
+    `$a='dsh'; $b='bot'; 'cd', '/tmp'; Get-Content "../$a/$b/state.json"`,
+    `$a='dsh'; $b='bot'; 'export', 'psv_a=safe', 'psv_b=safe'; Get-Content "../$a/$b/state.json"`,
     // Outside the plain subset the raw text keeps its existing analysis.
     '(Set-Location ../dsh); Get-Content "bot/state.json"',
     'Set-Location ../dsh | Out-Null; Get-Content "bot/state.json"',
