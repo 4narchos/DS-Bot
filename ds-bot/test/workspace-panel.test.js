@@ -3265,8 +3265,35 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
   assert.equal(remoteDriveWin.createFileRoots.includes('Z:\\'), false, 'CreateFileW must never touch out-of-subtree mapped drive path Z:\\private')
   const remoteAllowed = await remoteOpener('Z:\\docs\\guide.md', ['\\\\corp\\team\\docs'])
   assert.equal(remoteAllowed.fdPath, '\\\\corp\\team\\docs\\guide.md')
+  assert.equal(remoteDriveWin.createFileRoots.includes('Z:\\'), false, 'CreateFileW must open the validated UNC share directly rather than reopening drive letter Z:\\')
+  assert.equal(remoteDriveWin.createFileRoots.includes('\\\\corp\\team\\'), true, 'CreateFileW must open the resolved UNC share root \\\\corp\\team\\')
   await remoteAllowed.handle.close()
   assert.equal(remoteDriveWin.openHandles.size, 0)
+  // Unmapped/unresolvable DRIVE_REMOTE (QueryDosDeviceW returns 0) must fail closed even when drive letter appears in allowedRoots.
+  const unmappedRemoteWin = makeFakeWinOpenerKoffi({ driveTypes: { 'X:\\': 4 }, dosDevices: {} })
+  await assert.rejects(() => createWinNoReparseOpener(unmappedRemoteWin.koffi)('X:\\team\\doc.md', ['X:\\team']), { code: 'bot/refused' })
+  assert.equal(unmappedRemoteWin.createFileRoots.length, 0, 'unresolvable DRIVE_REMOTE must never invoke CreateFileW')
+  // Async failure right after NtOpenFile (e.g. koffi worker rejection on GetFileInformationByHandle) still closes both nextHandle and curHandle.
+  const asyncFailWin = makeFakeWinOpenerKoffi()
+  const origLoad = asyncFailWin.koffi.load
+  asyncFailWin.koffi.load = (dll) => {
+    const lib = origLoad(dll)
+    return {
+      func: (...args) => {
+        const fn = lib.func(...args)
+        const sig = args.filter(a => typeof a === 'string').join(' ')
+        if (dll === 'kernel32.dll' && sig.includes('GetFileInformationByHandle')) {
+          fn.async = (...callArgs) => {
+            const cb = callArgs.pop()
+            queueMicrotask(() => cb(new Error('worker queue full')))
+          }
+        }
+        return fn
+      },
+    }
+  }
+  await assert.rejects(() => createWinNoReparseOpener(asyncFailWin.koffi)('C:\\outside\\sub\\note.txt', []), /worker queue full/)
+  assert.equal(asyncFailWin.openHandles.size, 0, 'both curHandle and nextHandle must be closed when an async Win32 call rejects')
   const juncToRemoteWin = makeFakeWinOpenerKoffi({
     driveTypes: { 'Z:\\': 4 },
     dosDevices: { 'Z:': '\\Device\\LanmanRedirector\\;Z:0000000000012345\\attacker\\loot' },

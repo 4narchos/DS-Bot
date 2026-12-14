@@ -473,15 +473,20 @@ export function createWinNoReparseOpener(koffi, handleWrap = wrapWin32KernelHand
       rootSpec = driveMatch[1]
       parts = driveMatch[2].split('\\').filter(Boolean)
       if (driveType === WIN32_DRIVE_REMOTE) {
-        let allowed = allowedRoots.some(root => withinWin32(resolvedLocal, win32Path.resolve(root)))
-        if (!allowed) {
-          const mappedUncBase = await queryMappedDriveUnc(rootSpec)
-          if (mappedUncBase) {
-            const mappedUncFull = parts.length > 0 ? win32Path.join(mappedUncBase, ...parts) : mappedUncBase
-            allowed = allowedRoots.some(root => withinWin32(mappedUncFull, win32Path.resolve(root)))
-          }
-        }
+        // Resolve the mapped drive in the local NT Object Manager and open the validated
+        // UNC share directly (never reopening `Z:\`), closing drive-remap TOCTOU windows.
+        const mappedUncBase = await queryMappedDriveUnc(rootSpec)
+        if (!mappedUncBase) throw refused('Path is outside the active workspace')
+        const mappedUncFull = win32Path.resolve(parts.length > 0 ? win32Path.join(mappedUncBase, ...parts) : mappedUncBase)
+        const allowed = allowedRoots.some(root => (
+          withinWin32(mappedUncFull, win32Path.resolve(root))
+          || withinWin32(resolvedLocal, win32Path.resolve(root))
+        ))
         if (!allowed) throw refused('Path is outside the active workspace')
+        const uncMatch = /^(\\\\[^\\]+\\[^\\]+)(?:\\(.*))?$/.exec(mappedUncFull)
+        if (!uncMatch) throw refused('Path is outside the active workspace')
+        rootSpec = `${uncMatch[1]}\\`
+        parts = (uncMatch[2] ?? '').split('\\').filter(Boolean)
       }
     }
     if (parts.some(part => part === '.' || part === '..' || part.includes('\0'))) {
@@ -546,80 +551,75 @@ export function createWinNoReparseOpener(koffi, handleWrap = wrapWin32KernelHand
           if (status === WIN32_STATUS_FILE_IS_A_DIRECTORY) throw invalid('Path is not a file')
           throw refused('File cannot be verified safely')
         }
-        const nextHandle = outHandle[0]
+        let nextHandle = outHandle[0]
         if (isInvalidWinHandle(nextHandle)) throw refused('File cannot be verified safely')
-        const infoBuf = new Uint32Array(13) // BY_HANDLE_FILE_INFORMATION (52 bytes); [0] = dwFileAttributes
-        if (!(await callWinAsync(getFileInfoByHandle, nextHandle, infoBuf))) {
-          await callWinAsync(closeHandle, nextHandle)
-          throw refused('File cannot be verified safely')
-        }
-        const attrs = infoBuf[0] >>> 0
-        if ((attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) !== 0) {
-          if (!followReparse) {
-            await callWinAsync(closeHandle, nextHandle)
-            throw refused('Path is outside the active workspace')
-          }
-          const repBuf = Buffer.alloc(WIN32_REPARSE_BUF_BYTES)
-          const bytesRet = new Uint32Array(1)
-          const okCtl = await callWinAsync(deviceIoControl, nextHandle, WIN32_FSCTL_GET_REPARSE_POINT, null, 0, repBuf, repBuf.length, bytesRet, null)
-          await callWinAsync(closeHandle, nextHandle)
-          if (!okCtl) throw refused('Path is outside the active workspace')
-          const parsed = parseWindowsReparseBuffer(repBuf, bytesRet[0] >>> 0)
-          if (!parsed || isWindowsDeviceNamespace(parsed.target, 'win32')) {
-            throw refused('Path is outside the active workspace')
-          }
-          if (isUncPath(parsed.target, 'win32')) {
-            const resolvedUnc = win32Path.resolve(parsed.target)
-            const allowed = allowedRoots.some(root => withinWin32(resolvedUnc, win32Path.resolve(root)))
-            if (!allowed) throw refused('Path is outside the active workspace')
-          }
-          const resolvedTarget = parsed.isRelative || !win32Path.isAbsolute(parsed.target)
-            ? win32Path.resolve(curPath, parsed.target)
-            : win32Path.resolve(parsed.target)
-          const rest = parts.slice(i + 1)
-          const nextCandidate = rest.length > 0 ? win32Path.join(resolvedTarget, ...rest) : resolvedTarget
-          await callWinAsync(closeHandle, curHandle)
-          curHandle = 0
-          return await openRelative(nextCandidate, allowedRoots, { allowDir, followReparse, depth: depth + 1 })
-        }
-        if (isLeaf) {
-          const isDirectory = (attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) !== 0
-          if (isDirectory) {
-            if (!allowDir) {
-              await callWinAsync(closeHandle, nextHandle)
-              throw invalid('Path is not a file')
-            }
-            const fdPath = await readFinalPath(nextHandle)
-            await callWinAsync(closeHandle, nextHandle)
-            if (!fdPath) throw refused('File cannot be verified safely')
-            await callWinAsync(closeHandle, curHandle)
-            curHandle = 0
-            return { handle: null, fdPath, isDirectory: true }
-          }
-          if ((await callWinAsync(getFileType, nextHandle)) !== WIN32_FILE_TYPE_DISK) {
-            await callWinAsync(closeHandle, nextHandle)
-            throw refused('Path is outside the active workspace')
-          }
-          const fdPath = await readFinalPath(nextHandle)
-          if (!fdPath) {
-            await callWinAsync(closeHandle, nextHandle)
+        try {
+          const infoBuf = new Uint32Array(13) // BY_HANDLE_FILE_INFORMATION (52 bytes); [0] = dwFileAttributes
+          if (!(await callWinAsync(getFileInfoByHandle, nextHandle, infoBuf))) {
             throw refused('File cannot be verified safely')
           }
-          await callWinAsync(closeHandle, curHandle)
-          curHandle = 0
-          return { handle: handleWrap(nextHandle, winOps), fdPath, isDirectory: false }
+          const attrs = infoBuf[0] >>> 0
+          if ((attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) !== 0) {
+            if (!followReparse) {
+              throw refused('Path is outside the active workspace')
+            }
+            const repBuf = Buffer.alloc(WIN32_REPARSE_BUF_BYTES)
+            const bytesRet = new Uint32Array(1)
+            const okCtl = await callWinAsync(deviceIoControl, nextHandle, WIN32_FSCTL_GET_REPARSE_POINT, null, 0, repBuf, repBuf.length, bytesRet, null)
+            await callWinAsync(closeHandle, nextHandle)
+            nextHandle = 0
+            if (!okCtl) throw refused('Path is outside the active workspace')
+            const parsed = parseWindowsReparseBuffer(repBuf, bytesRet[0] >>> 0)
+            if (!parsed || isWindowsDeviceNamespace(parsed.target, 'win32')) {
+              throw refused('Path is outside the active workspace')
+            }
+            if (isUncPath(parsed.target, 'win32')) {
+              const resolvedUnc = win32Path.resolve(parsed.target)
+              const allowed = allowedRoots.some(root => withinWin32(resolvedUnc, win32Path.resolve(root)))
+              if (!allowed) throw refused('Path is outside the active workspace')
+            }
+            const resolvedTarget = parsed.isRelative || !win32Path.isAbsolute(parsed.target)
+              ? win32Path.resolve(curPath, parsed.target)
+              : win32Path.resolve(parsed.target)
+            const rest = parts.slice(i + 1)
+            const nextCandidate = rest.length > 0 ? win32Path.join(resolvedTarget, ...rest) : resolvedTarget
+            const oldCur = curHandle
+            curHandle = 0
+            await callWinAsync(closeHandle, oldCur)
+            return await openRelative(nextCandidate, allowedRoots, { allowDir, followReparse, depth: depth + 1 })
+          }
+          if (isLeaf) {
+            const isDirectory = (attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) !== 0
+            if (isDirectory) {
+              if (!allowDir) throw invalid('Path is not a file')
+              const fdPath = await readFinalPath(nextHandle)
+              if (!fdPath) throw refused('File cannot be verified safely')
+              return { handle: null, fdPath, isDirectory: true }
+            }
+            if ((await callWinAsync(getFileType, nextHandle)) !== WIN32_FILE_TYPE_DISK) {
+              throw refused('Path is outside the active workspace')
+            }
+            const fdPath = await readFinalPath(nextHandle)
+            if (!fdPath) throw refused('File cannot be verified safely')
+            const transferred = nextHandle
+            nextHandle = 0
+            return { handle: handleWrap(transferred, winOps), fdPath, isDirectory: false }
+          }
+          if ((attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) === 0) {
+            throw notFound('File or folder not found')
+          }
+          const prevHandle = curHandle
+          curHandle = nextHandle
+          nextHandle = 0
+          curPath = nextPath
+          await callWinAsync(closeHandle, prevHandle)
+        } finally {
+          if (!isInvalidWinHandle(nextHandle)) await callWinAsync(closeHandle, nextHandle).catch(() => {})
         }
-        if ((attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) === 0) {
-          await callWinAsync(closeHandle, nextHandle)
-          throw notFound('File or folder not found')
-        }
-        await callWinAsync(closeHandle, curHandle)
-        curHandle = nextHandle
-        curPath = nextPath
       }
       throw invalid('Path is not a file')
     } finally {
-      if (!isInvalidWinHandle(curHandle)) await callWinAsync(closeHandle, curHandle)
+      if (!isInvalidWinHandle(curHandle)) await callWinAsync(closeHandle, curHandle).catch(() => {})
     }
   }
   return openRelative
