@@ -2686,28 +2686,47 @@ function detectInlineInterpreterHostAccess(code, vars, { homeRoot, dshRoots = []
 // gets PowerShell events but sets `events.psUntrusted`, so callers treat it as all-conditional.
 const PS_ESCAPES = { 0: '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }
 
+// The PowerShell backtick escape at `text[i]` (`` `n ``, `` `u{63} ``, `` `$ ``...): the text it
+// stands for and the index of its last character; null for a malformed `` `u{...} ``.
+function decodePowerShellEscape(text, i) {
+  const next = text[i + 1]
+  if (next === 'u' && text[i + 2] === '{') {
+    const close = text.indexOf('}', i + 3)
+    const hex = close === -1 ? '' : text.slice(i + 3, close)
+    if (!/^[0-9A-Fa-f]{1,6}$/.test(hex) || Number.parseInt(hex, 16) > 0x10FFFF) return null
+    return { str: String.fromCodePoint(Number.parseInt(hex, 16)), end: close }
+  }
+  return { str: PS_ESCAPES[next] ?? next, end: i + 1 }
+}
+
+// Index of the `}` closing the PowerShell `${...}` name that starts at `text[i]`, or -1.
+// The name runs to the first unescaped `}`, across quotes, `;` and newlines.
+function powerShellBracedEnd(text, i) {
+  let end = i + 2
+  while (end < text.length && text[end] !== '}') {
+    if (text[end] === '`' && text[end + 1] === 'u' && text[end + 2] === '{') {
+      const close = text.indexOf('}', end + 3)
+      end = close === -1 ? text.length : close + 1
+    } else end += text[end] === '`' ? 2 : 1
+  }
+  return end < text.length ? end : -1
+}
+
 // The name inside a PowerShell `${...}` with its backtick escapes applied (`${`c}` is `$c`);
-// null when an escape is malformed or the name is not a plain (scoped) identifier.
+// null when an escape is malformed or the name is not a plain (scoped) identifier, such as
+// `${a-x}` or a provider path `${C:\x}`.
 function decodePowerShellBracedName(raw) {
-  if (!raw.includes('`')) return raw
   let out = ''
   for (let k = 0; k < raw.length; k += 1) {
     if (raw[k] !== '`') {
       out += raw[k]
       continue
     }
-    const next = raw[k + 1]
-    if (next === 'u' && raw[k + 2] === '{') {
-      const close = raw.indexOf('}', k + 3)
-      const hex = close === -1 ? '' : raw.slice(k + 3, close)
-      if (!/^[0-9A-Fa-f]{1,6}$/.test(hex) || Number.parseInt(hex, 16) > 0x10FFFF) return null
-      out += String.fromCodePoint(Number.parseInt(hex, 16))
-      k = close
-      continue
-    }
-    if (next === undefined) return null
-    out += PS_ESCAPES[next] ?? next
-    k += 1
+    if (k + 1 >= raw.length) return null
+    const esc = decodePowerShellEscape(raw, k)
+    if (esc === null) return null
+    out += esc.str
+    k = esc.end
   }
   return /^(?:[A-Za-z_]\w*:)?[A-Za-z_]\w*$/.test(out) ? out : null
 }
@@ -2817,9 +2836,20 @@ function parseShellFlow(text, { powerShell = false } = {}) {
         if (i + 1 < text.length) {
           startToken()
           markEscaped()
-          buf += text[i + 1]
-          i += 1
+          const esc = decodePowerShellEscape(text, i)
+          if (esc === null) psOk = false
+          buf += esc === null ? text[i + 1] : esc.str
+          i = esc === null ? i + 1 : esc.end
         }
+      } else if (powerShell && ch === '$' && text[i + 1] === '{') {
+        // A name PowerShell cannot pin down reads as `*`, never a POSIX `${a-x}` expansion.
+        startToken()
+        markEscaped()
+        const end = powerShellBracedEnd(text, i)
+        const name = end === -1 ? null : decodePowerShellBracedName(text.slice(i + 2, end))
+        if (name === null) psOk = false
+        buf += name === null ? '*' : `\${${name}}`
+        i = end === -1 ? text.length : end
       } else if (!powerShell && ch === '\\' && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === '\\' || text[i + 1] === '$' || text[i + 1] === '`')) {
         startToken()
         markEscaped()
@@ -2871,8 +2901,10 @@ function parseShellFlow(text, { powerShell = false } = {}) {
           startToken()
           markEscaped()
           tokenBare = true
-          buf += text[i + 1]
-          i += 1
+          const esc = decodePowerShellEscape(text, i)
+          if (esc === null) psOk = false
+          buf += esc === null ? text[i + 1] : esc.str
+          i = esc === null ? i + 1 : esc.end
         }
         continue
       }
@@ -2889,19 +2921,13 @@ function parseShellFlow(text, { powerShell = false } = {}) {
         psOk = false
       }
       if (ch === '$' && text[i + 1] === '{') {
-        let end = i + 2
-        while (end < text.length && text[end] !== '}') {
-          if (text[end] === '`' && text[end + 1] === 'u' && text[end + 2] === '{') {
-            const close = text.indexOf('}', end + 3)
-            end = close === -1 ? text.length : close + 1
-          } else end += text[end] === '`' ? 2 : 1
-        }
-        if (end < text.length) {
+        const end = powerShellBracedEnd(text, i)
+        if (end !== -1) {
           const name = decodePowerShellBracedName(text.slice(i + 2, end))
           if (name === null) psOk = false
           startToken()
           tokenBare = true
-          buf += name === null ? text.slice(i, end + 1) : `\${${name}}`
+          buf += name === null ? '*' : `\${${name}}`
           i = end
           continue
         }
@@ -2994,6 +3020,15 @@ function parseShellFlow(text, { powerShell = false } = {}) {
     }
     // A newline inside a PowerShell `(...)` continues its expression (`foreach ($d` + newline + `in $list)`).
     if (powerShell && (ch === '\n' || ch === '\r') && psNest[psNest.length - 1] === '(') {
+      flushToken()
+      continue
+    }
+    // A statement-leading `&` is PowerShell's call operator, part of the command.
+    if (powerShell && ch === '&' && !hasToken && current.length === 0) {
+      startToken()
+      tokenBare = true
+      buf += '&'
+      pos = i + 1
       flushToken()
       continue
     }
@@ -3295,9 +3330,11 @@ const PS_ASSIGN_OP_RE = /\+\+|--|\?\?=|[+\-*/%]?=/
 // into a `(...)`, `$(...)`, `{...}` or pipeline.
 const PS_PLAIN_ASSIGN_ENDS = new Set(['', ';', '\n', '\r', '&&', '||', ')', '}'])
 
-// One assignment target with its leading `[Type]` casts removed, or null.
+// One assignment target split into its leading `[Type]` casts (lower-cased type names) and
+// the rest, or null.
 function stripPowerShellCastText(text) {
   let rest = text.trim()
+  const casts = []
   while (rest.startsWith('[')) {
     let depth = 0
     let end = -1
@@ -3312,22 +3349,18 @@ function stripPowerShellCastText(text) {
       }
     }
     if (end <= 2 || !/^\[[A-Za-z_]/.test(rest)) return null
+    casts.push(rest.slice(1, end - 1).replace(/\s+/g, '').toLowerCase())
     rest = rest.slice(end).trim()
   }
-  return rest
+  return { rest, casts }
 }
 
 // Where `op` starts in the source from `from`, skipping `${...}` names.
 function rawPowerShellOpIndex(src, from, op) {
   for (let j = from; j < src.length; j += 1) {
     if (src[j] === '$' && src[j + 1] === '{') {
-      j += 2
-      while (j < src.length && src[j] !== '}') {
-        if (src[j] === '`' && src[j + 1] === 'u' && src[j + 2] === '{') {
-          const close = src.indexOf('}', j + 3)
-          j = close === -1 ? src.length : close + 1
-        } else j += src[j] === '`' ? 2 : 1
-      }
+      const close = powerShellBracedEnd(src, j)
+      j = close === -1 ? src.length : close
       continue
     }
     if (src.startsWith(op, j)) return j
@@ -3336,8 +3369,9 @@ function rawPowerShellOpIndex(src, from, op) {
 }
 
 // A PowerShell assignment statement (`$a = ...`, `[int] $a += ...`, `$a, [string]$b = ...`,
-// `$a<#c#>=...`, `$a++`, `++$a`): the target names, the operator, the index of the token
-// holding it, and the RHS source text. Targets and operator must be unquoted and
+// `$a<#c#>=...`, `$a++`, `++$a`, `$u = $c = ...`): the target names (every name of a chain)
+// with their casts, the operator, the index of the token holding it, the RHS source text
+// and the RHS tokens. Targets and operator must be unquoted and
 // unescaped, so `'$a=x'` and `` `$a = 'x' `` assign nothing. Null for anything else.
 function powerShellAssignment(tokens) {
   const first = tokens[0]
@@ -3345,7 +3379,7 @@ function powerShellAssignment(tokens) {
   const prefix = /^(\+\+|--)(.*)$/s.exec(first.value)
   if (prefix !== null && tokens.length === 1 && isCleanToken(first)) {
     const name = powerShellVarName(prefix[2])
-    return name === null ? null : { targets: [name], op: prefix[1], opTokenIdx: 0, rhs: '' }
+    return name === null ? null : { targets: [name], casts: [[]], op: prefix[1], opTokenIdx: 0, rhs: '', restTokens: [] }
   }
   let lhs = ''
   for (let k = 0; k < tokens.length; k += 1) {
@@ -3360,21 +3394,105 @@ function powerShellAssignment(tokens) {
     }
     lhs += ` ${clean.slice(0, match.index)}`
     const targets = []
+    const casts = []
     for (const part of lhs.split(',')) {
       const stripped = stripPowerShellCastText(part)
-      const name = stripped === null ? null : powerShellVarName(stripped)
+      const name = stripped === null ? null : powerShellVarName(stripped.rest)
       if (name === null) return null
       targets.push(name)
+      casts.push(stripped.casts)
     }
     const opAt = rawPowerShellOpIndex(tok.src, tok.start, match[0])
     if (opAt === -1) return null
     const rest = tokens.slice(k + 1)
     const rhsAt = opAt + match[0].length
+    const opEnd = match.index + match[0].length
+    const after = tok.value.slice(opEnd)
+    const restTokens = after === ''
+      ? rest
+      : [{ ...tok, value: after, cleanLen: cleanLength(tok) - opEnd, start: rhsAt }, ...rest]
     const rhs = rest.some(t => t.redir) ? null : tok.src.slice(rhsAt, tokens[tokens.length - 1].end)
-    return { targets, op: match[0], opTokenIdx: k, rhs, hashtable: rest.length === 0 && isPlainPowerShellHashtable(tok.src, rhsAt) }
+    const inner = match[0] === '=' ? powerShellAssignment(restTokens) : null
+    return {
+      targets: inner === null ? targets : [...targets, ...inner.targets],
+      casts: inner === null ? casts : [...casts, ...inner.casts],
+      op: match[0],
+      opTokenIdx: k,
+      rhs,
+      restTokens,
+      chained: inner !== null,
+      hashtable: rest.length === 0 && isPlainPowerShellHashtable(tok.src, rhsAt),
+    }
   }
   return null
 }
+
+// What follows an assignment's `=` when it is a command (`$u = python3 -c ...`), past a chain
+// of assignments and `&` / `.` call operators; the tokens unchanged otherwise.
+const isPowerShellCommandWord = tok => isCleanToken(tok) && !tok.quoted && /^[A-Za-z_.\\/]/.test(tok.value)
+function powerShellCommandTokens(tokens) {
+  let out = tokens
+  for (;;) {
+    const assign = powerShellAssignment(out)
+    if (assign !== null && assign.op === '=' && assign.restTokens.length > 0
+      && (isPowerShellCommandWord(assign.restTokens[0]) || powerShellAssignment(assign.restTokens) !== null)) {
+      out = assign.restTokens
+    } else if (out.length > 1 && isCleanToken(out[0]) && (out[0].value === '&' || out[0].value === '.')) {
+      out = out.slice(1)
+    } else return out
+  }
+}
+
+// Variables whose value no assignment pins down: automatic variables and the parameters of
+// `param(...)` / `function f(...)` (`unknown`), and the `[Type]` casts written on each
+// variable anywhere in the script (`types`), since a cast converts every later assignment.
+const PS_AUTOMATIC_VARS = ['_', 'psitem', 'args', 'input', 'matches', 'this', 'foreach', 'switch', 'sender', 'event', 'eventargs']
+const PS_STRING_TYPES = new Set(['string', 'system.string'])
+const PS_INT_TYPES = new Set(['int', 'int32', 'long', 'int64', 'system.int32', 'system.int64'])
+const PS_SCOPE_PREFIX_RE = new RegExp(`^${PS_SCOPE_PREFIX}`, 'i')
+let psNameTraitsMemo = null
+function powerShellNameTraits(src) {
+  if (psNameTraitsMemo?.src === src) return psNameTraitsMemo
+  const nameOf = raw => raw.replace(/^\{|\}$/g, '').replace(PS_SCOPE_PREFIX_RE, '').toLowerCase()
+  const unknown = new Set(PS_AUTOMATIC_VARS)
+  const types = new Map()
+  for (const m of src.matchAll(/((?:\[[^\]$]*\]+\s*)+)\$(\{[^}]*\}|[A-Za-z_][\w:]*)/g)) {
+    const name = nameOf(m[2])
+    if (!types.has(name)) types.set(name, new Set())
+    for (const cast of m[1].matchAll(/\[([^\]$]*)\]+/g)) types.get(name).add(cast[1].replace(/\s+/g, '').toLowerCase())
+  }
+  for (const m of src.matchAll(/\b(?:param|(?:function|filter)\s+[^\s({]+)\s*\(/gi)) {
+    let depth = 0
+    let k = m.index + m[0].length - 1
+    for (; k < src.length; k += 1) {
+      if (src[k] === '(') depth += 1
+      else if (src[k] === ')' && --depth === 0) break
+    }
+    for (const v of src.slice(m.index + m[0].length, k).matchAll(/\$(\{[^}]*\}|[A-Za-z_][\w:]*)/g)) unknown.add(nameOf(v[1]))
+  }
+  psNameTraitsMemo = { src, unknown, types }
+  return psNameTraitsMemo
+}
+
+// Whether `piece` assigned to `name` (with `casts` on this assignment) keeps its literal value.
+function powerShellKeepsLiteral(traits, name, casts, piece) {
+  const key = name.toLowerCase()
+  if (traits.unknown.has(key)) return false
+  const types = [...(traits.types.get(key) ?? []), ...casts]
+  const isInt = /^-?(?:0|[1-9]\d*)$/.test(piece)
+  if (types.length === 0) return true
+  if (types.every(t => PS_INT_TYPES.has(t))) return isInt
+  if (types.every(t => PS_STRING_TYPES.has(t))) return isInt || /^['"]/.test(piece)
+  return false
+}
+
+// Whether `ev` opens the parameter list of `param(...)`, `function f(...)` or `filter f(...)`.
+function opensPowerShellParamList(ev) {
+  if (ev?.kind !== 'cmd' || ev.nextSep !== '(') return false
+  const words = ev.tokens.filter(isCleanToken).map(t => t.value.toLowerCase())
+  return words.at(-1) === 'param' || words.at(-2) === 'function' || words.at(-2) === 'filter'
+}
+const PS_PARAM_DECL_RE = /^(?:\[[^\]$]*\]+)*\$(?:\{[^}]*\}|[A-Za-z_][\w:]*),?$/
 
 // Whether `src` from `at` is a lone `@{...}` literal ending its statement.
 function isPlainPowerShellHashtable(src, at) {
@@ -3504,27 +3622,30 @@ function applyShellAssignments(tokens, vars, bases, localVars, { conditional = f
 
   if (tokens.length === 0) return { persistent: false, cmdVars: localVars }
 
-  // PowerShell assignments. A list of one plain literal per target, ending the statement,
-  // is assigned exactly; an expression, call, concatenation, a value continued into
-  // `(...)` / `$(...)` / `{...}` or a pipeline, and `++` / `--` / `-=`-style operators
-  // make every target indeterminate.
+  // PowerShell assignments. A plain `=` of one plain literal per target, ending the
+  // statement, is assigned exactly unless a cast converts it or the variable is automatic or
+  // a parameter. An expression, call, concatenation, a value continued into `(...)` /
+  // `$(...)` / `{...}` or a pipeline, a chain (`$u = $c = ...`), `+=` (which may add numbers)
+  // and the other compound operators make every target indeterminate.
   const psAssign = powerShellAssignment(tokens)
   if (psAssign !== null) {
-    const { targets, op } = psAssign
-    const record = (name, values, append = false) => recordLocalVar(localVars, name, values, {
-      append,
+    const { targets, casts, op } = psAssign
+    const traits = powerShellNameTraits(tokens[0].src)
+    const record = (name, values) => recordLocalVar(localVars, name, values, {
       conditional,
-      defaultValues: (conditional || append) ? defaultsFor(name) : undefined,
+      defaultValues: conditional ? defaultsFor(name) : undefined,
     })
-    const pieces = (op === '=' || op === '+=') && psAssign.rhs !== null && PS_PLAIN_ASSIGN_ENDS.has(nextSep)
+    const plain = op === '=' && !psAssign.chained
+    const pieces = plain && psAssign.rhs !== null && PS_PLAIN_ASSIGN_ENDS.has(nextSep)
       ? splitPowerShellRhs(psAssign.rhs)
       : null
     const values = pieces?.map(piece => powerShellLiteralValues(piece, expandRhs)) ?? null
-    if (op === '=' && targets.length === 1 && psAssign.hashtable && nextSep === '{') {
+    if (plain && targets.length === 1 && psAssign.hashtable && nextSep === '{'
+      && powerShellKeepsLiteral(traits, targets[0], casts[0], "''")) {
       record(targets[0], ['System.Collections.Hashtable'])
     } else if (values !== null && values.every(v => v !== null) && values.length === targets.length
-      && (targets.length === 1 || op === '=')) {
-      targets.forEach((name, k) => record(name, values[k], op === '+='))
+      && targets.every((name, k) => powerShellKeepsLiteral(traits, name, casts[k], pieces[k]))) {
+      targets.forEach((name, k) => record(name, values[k]))
     } else {
       const known = values?.filter(v => v !== null).flat() ?? []
       for (const name of targets) record(name, [SHELL_VAR_INDETERMINATE, ...known])
@@ -4298,7 +4419,7 @@ function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdSta
         recordLocalVar(curVars, loopVar, expandedWords, { conditional: true })
       }
       const { cmdVars } = applyShellAssignments(tokens, vars, bases, curVars, { conditional: true, nextSep: ev.nextSep })
-      const cdInfo = extractCdTarget(tokens)
+      const cdInfo = extractCdTarget(powerShell ? powerShellCommandTokens(tokens) : tokens)
       if (cdInfo !== null && !cdInfo.isDash && ev.nextSep !== '|') {
         for (const baseDir of bases) {
           const targetRaw = cdInfo.target === undefined ? '$HOME' : cdInfo.target
@@ -4516,6 +4637,7 @@ function analyzeShellFlow(rawText, initialBase, vars, {
   let branchDepth = 0
   let loopDepth = 0
   let psBlocks = []
+  const psParamLists = []
   const branchStack = []
   let prevSep = ''
   let cwdUncertain = initialUncertain
@@ -4551,6 +4673,9 @@ function analyzeShellFlow(rawText, initialBase, vars, {
   const events = parseShellFlow(rawText, { powerShell })
   const psMode = events.powerShell === true
   const psUntrusted = events.psUntrusted === true
+  if (psMode) {
+    for (const name of powerShellNameTraits(rawText).unknown) recordLocalVar(localVars, name, [SHELL_VAR_INDETERMINATE])
+  }
   for (let evIdx = 0; evIdx < events.length; evIdx += 1) {
     const event = events[evIdx]
     if (event.kind === 'open') {
@@ -4574,6 +4699,7 @@ function analyzeShellFlow(rawText, initialBase, vars, {
       varStack.push(localVars)
       if (!psMode) localVars = createLocalVarOverlay(localVars)
       branchStack.push({ branchDepth, loopDepth, psBlocks })
+      psParamLists.push(psMode && opensPowerShellParamList(events[evIdx - 1]))
       andFallback = null
       prevSep = ''
       continue
@@ -4591,6 +4717,7 @@ function analyzeShellFlow(rawText, initialBase, vars, {
         const outer = varStack.pop()
         if (!psMode) localVars = outer
       }
+      psParamLists.pop()
       if (branchStack.length > 0) {
         const savedBranch = branchStack.pop()
         branchDepth = savedBranch.branchDepth
@@ -4651,19 +4778,23 @@ function analyzeShellFlow(rawText, initialBase, vars, {
     }
 
     const { cmdVars } = applyShellAssignments(tokens, vars, bases, localVars, { conditional, nextSep })
-    const exempt = searchPatternTokenIndices(tokens)
-    const recursiveInfo = analyzeRecursiveCommand(tokens, exempt)
-    const cdInfo = extractCdTarget(tokens)
+    // PowerShell runs the command after `$u = ` and the `&` / `.` call operators; `cmdOff`
+    // maps `cmdTokens` indices back to `tokens`.
+    const cmdTokens = psMode ? powerShellCommandTokens(tokens) : tokens
+    const cmdOff = tokens.length - cmdTokens.length
+    const exempt = searchPatternTokenIndices(cmdTokens)
+    const recursiveInfo = analyzeRecursiveCommand(cmdTokens, exempt)
+    const cdInfo = extractCdTarget(cmdTokens)
 
     if (checkUncertainCwd && cwdUncertain && !isForHeader) {
-      if (!isCommandSafeUnderUncertainCwd(tokens, exempt, recursiveInfo, cdInfo, vars, cmdVars)) {
+      if (!isCommandSafeUnderUncertainCwd(cmdTokens, exempt, recursiveInfo, cdInfo, vars, cmdVars)) {
         uncertainCwdBlocked = true
       }
     }
 
     // Detect commands that can mutate the persistent shell's cwd opaquely.
-    const cmdIdx = skipCommandWrappers(tokens)
-    const cmdName = cmdIdx !== -1 ? normalizeCommandName(tokens[cmdIdx].value) : ''
+    const cmdIdx = skipCommandWrappers(cmdTokens)
+    const cmdName = cmdIdx !== -1 ? normalizeCommandName(cmdTokens[cmdIdx].value) : ''
     const isNonFileCmd = cmdName !== '' && NON_FILE_SHELL_COMMANDS.has(cmdName)
     if (cmdIdx !== -1 && cwdStack.length === 0 && !inPipeline) {
       if (OPAQUE_CWD_COMMANDS.has(cmdName)) cwdUncertain = true
@@ -4747,7 +4878,7 @@ function analyzeShellFlow(rawText, initialBase, vars, {
     }
 
     if (depth < 3) {
-      for (const nestedScript of extractInlineShellScripts(tokens)) {
+      for (const nestedScript of extractInlineShellScripts(cmdTokens)) {
         for (const baseDir of bases) {
           for (const nested of collectShellPathCandidates(nestedScript, baseDir, vars, {
             initialLocalVars: cmdVars,
@@ -4761,21 +4892,26 @@ function analyzeShellFlow(rawText, initialBase, vars, {
     }
 
     const psAssign = psMode ? powerShellAssignment(tokens) : null
+    const inParamList = psParamLists.at(-1) === true
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i]
       if (cdInfo !== null && !tok.redir) continue
+      // A parameter declaration (`param([string]$p, $q)`) names variables; defaults are still checked.
+      if (inParamList && isCleanToken(tok) && PS_PARAM_DECL_RE.test(tok.value)) continue
       const val = tok.value
       if (!val || val.length > 4096) continue
-      const isCmdVerb = i === 0 && !tok.redir
+      const ci = i - cmdOff
+      const isCmdVerb = ci === 0 && !tok.redir
+      if (ci < 0 && isCleanToken(tok) && (val === '&' || val === '.')) continue
       if (isCmdVerb && !/[/\\~%$=]|\.\./.test(val)) continue
-      if (exempt.has(i) && !tok.redir && !/[/\\~%$]|\.\./.test(val)) continue
-      const isRecursiveTarget = recursiveInfo.recursive && recursiveInfo.targetIndices.has(i)
+      if (exempt.has(ci) && !tok.redir && !/[/\\~%$]|\.\./.test(val)) continue
+      const isRecursiveTarget = recursiveInfo.recursive && recursiveInfo.targetIndices.has(ci)
       const skipIndeterminateGlob = isNonFileCmd && !tok.redir
 
       // PowerShell `$name = ...` / `$name=...` names a variable, not a path; its RHS is still checked.
       const isPsAssignTarget = psAssign !== null && i <= psAssign.opTokenIdx
       const isLeadingAssign = isPsAssignTarget
-        || (!tok.redir && (cmdIdx === -1 || i < cmdIdx) && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(val))
+        || (!tok.redir && (cmdIdx === -1 || ci < cmdIdx) && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(val))
       const pieces = isLeadingAssign ? [] : [val]
       const eqAt = val.indexOf('=')
       if (eqAt !== -1 && eqAt + 1 < val.length) pieces.push(val.slice(eqAt + 1))
@@ -5457,9 +5593,8 @@ export function install(rt) {
     if (depth > 3 || typeof rawText !== 'string' || rawText === '') return []
     const scripts = []
     for (const rawSeg of splitShellCommands(rawText, { powerShell })) {
-      // PowerShell's `&` / `.` call operators run the command that follows.
-      let seg = rawSeg
-      while (powerShell && seg.length > 1 && isCleanToken(seg[0]) && (seg[0].value === '&' || seg[0].value === '.')) seg = seg.slice(1)
+      // PowerShell runs the command after `$u = ` and the `&` / `.` call operators.
+      const seg = powerShell ? powerShellCommandTokens(rawSeg) : rawSeg
       scripts.push(...extractInlineInterpreterScripts(seg))
       if (depth < 3) {
         const cmdIdx = skipCommandWrappers(seg)

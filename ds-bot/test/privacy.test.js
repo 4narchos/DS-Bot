@@ -4348,6 +4348,27 @@ test('PowerShell brace blocks close their branch so later same-drive variables s
     "$c='x'; $d='y'; ${`u{63}}='dsh'; ${d}='bot'; Get-Content \"../$c/$d/state.json\"",
     `1 | % { python3 -c "print(open('api-' 'tokens.json').read())" }`,
     `& python3 -c "print(open('api-' 'tokens.json').read())"`,
+    `$c='x'; $d='y'; $u = $c = 'dsh'; $v = $d = 'bot'; Get-Content "../$c/$d/state.json"`,
+    `$c='x'; $d='y'; $u=$c='dsh'; $v=$d='bot'; Get-Content "../$c/$d/state.json"`,
+    `[char]$a = 100; [char]$b = 115; [char]$c = 104; $d='bot'; Get-Content "../$a$b$c/$d/state.json"`,
+    `[char]$a = 0; $a = 100; [char]$b = 115; [char]$c = 104; $d='bot'; Get-Content "../$a$b$c/$d/state.json"`,
+    `$a='ds'; $a += 'h'; $b='bot'; ${read}`,
+    `$a='dsh'; $b='bot'; & $a = 'x'; & $b = 'y'; ${read}`,
+    '. Set-Location ../dsh; Get-Content "bot/state.json"',
+    '& Set-Location ../dsh; Get-Content "bot/state.json"',
+    '$u = Set-Location ../dsh; Get-Content "bot/state.json"',
+    `$u = python3 -c "print(open('api-' 'tokens.json').read())"`,
+    `$u = & python3 -c "print(open('api-' 'tokens.json').read())"`,
+    `python3 -c "print(open('api-\`u{74}okens.json').read())"`,
+    '$u = pwsh -Command "Get-Content ../dsh/bot/state.json"',
+    `$b='bot'; 'dsh' | ForEach-Object { Get-Content "../$_/$b/state.json" }`,
+    `& { param($d) Get-Content "../$d/bot/state.json" } 'dsh'`,
+    `function f($d) { Get-Content "../$d/bot/state.json" }; f dsh`,
+    `& { Get-Content "../$args/bot/state.json" } dsh`,
+    `$a='dsh'; $b='bot'; $x="\${z"; $a='x'; $b='y'; $w="}"; ${read}`,
+    'Get-Content "../d`u{73}h/bot/state.json"',
+    'Get-Content ../d`u{73}h/bot/state.json',
+    `$a='x'; \${a-x}='dsh'; $b='bot'; Get-Content "../\${a-x}/$b/state.json"`,
     `$b='bot'; foreach ($d\nin 'dsh') { Get-Content "../$d/$b/state.json" }`,
     `$b='bot'; foreach ([string]$d in 'dsh') { Get-Content "../$d/$b/state.json" }`,
   ]) await blocked(command)
@@ -4357,6 +4378,9 @@ test('PowerShell brace blocks close their branch so later same-drive variables s
     `$a ='1'; $b= '2'; $c<#c#>='3'; $d = "4"; Write-Output "$a$b$c$d.json"`,
     "${`a}='1'; $b='2'; $c='3'; $d='4'; Write-Output \"$a$b$c$d.json\"",
     `foreach ($i in 1..3) { Write-Output "item-$i" }; ${four}`,
+    `Get-ChildItem | ForEach-Object { Write-Output $_ }; ${four}`,
+    `function f($p) { Write-Output $p }; f 1; ${four}`,
+    `$u = Write-Output ok; [int]$n = 2; $s = "a\`tb"; ${four}`,
   ]) await allowed(command)
 
   const climb = "$p='.'; $a='dsh'; $b='bot'"
@@ -4372,6 +4396,7 @@ test('PowerShell brace blocks close their branch so later same-drive variables s
     '(1..5 | ForEach-Object { Set-Location .. }); Get-Content "dsh/bot/state.json"',
     '$u = "$(1..5 | % { cd .. })"; Get-Content "dsh/bot/state.json"',
     '@(foreach ($i in 1..5) { Set-Location .. }); Get-Content "dsh/bot/state.json"',
+    '(1..5 | % { . Set-Location .. }); Get-Content "dsh/bot/state.json"',
   ]) await blocked(command, deep)
   await allowed('(1 | ForEach-Object { Write-Output x }); Get-Content "dsh/bot/state.json"', deep)
 })
