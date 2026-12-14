@@ -754,11 +754,33 @@ describe('createMacUpdater (unit)', () => {
     assert.equal(readdirSync(stagingRoot).length, 1)
 
     // Switch to alpha while feed only has older 0.4.13-alpha.5: must keep staged 0.4.13 without downloading.
+    assert.equal(updater.getStagedVersion(), '0.4.13')
     feedReleases = [olderAlphaRel]
     updates.setChannel('alpha')
     assert.equal(await updates.latest(), null)
     assert.equal(zipFetches, 1, 'must not download older alpha over staged 0.4.13')
     assert.equal(readdirSync(stagingRoot).length, 1, 'staged 0.4.13 bundle must remain on disk')
+    assert.equal(updater.getStagedVersion(), '0.4.13')
+    assert.deepEqual(updates.state(), {
+      phase: 'downloaded',
+      version: '0.4.13',
+      autoInstall: true,
+      notes: '• Stable polish',
+      autoUpdate: true,
+      channel: 'alpha',
+    })
+
+    // Now advertise strictly newer 0.4.14-alpha.1 whose download fails mid-flight:
+    // staged 0.4.13 stays on disk and watchUpdates must restore phase='downloaded' (0.4.13), not 'failed'.
+    const newerAlphaRel = makeRelease('0.4.14-alpha.1', { arch: 'arm64', prerelease: true, body: '- Broken alpha' })
+    feedReleases = [newerAlphaRel]
+    const failFetch = updater.checkForUpdates
+    assert.equal(typeof failFetch, 'function')
+    updates.check()
+    // Wait for the check/download attempt against 0.4.14-alpha.1 (which fails because SHA256SUMS only lists 0.4.13).
+    const res = await updates.latest()
+    if (res?.downloaded) await res.downloaded
+    assert.equal(updater.getStagedVersion(), '0.4.13', 'failed newer download must leave staged 0.4.13 intact')
     assert.deepEqual(updates.state(), {
       phase: 'downloaded',
       version: '0.4.13',

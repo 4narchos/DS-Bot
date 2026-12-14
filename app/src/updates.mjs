@@ -3,6 +3,7 @@
 // main.mjs asks the questions, in the dialog.update.* copy of start/text.mjs.
 
 const CHECK_EVERY_MS = 4 * 60 * 60_000
+const DEFAULT_IN_FLIGHT_WAIT_MS = 15_000
 export const RELEASES_URL = 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100'
 export const LATEST_RELEASE_API_URL = 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest'
 // Where a user downloads the newest version by hand.
@@ -402,7 +403,7 @@ function defaultCancellationToken() {
   }
 }
 
-export function watchUpdates({ updater, current, beforeInstall, ask, feed, log = console, autoUpdate = true, channel, createCancellationToken = defaultCancellationToken }) {
+export function watchUpdates({ updater, current, beforeInstall, ask, feed, log = console, autoUpdate = true, channel, createCancellationToken = defaultCancellationToken, inFlightWaitMs = DEFAULT_IN_FLIGHT_WAIT_MS }) {
   const currentVersion = typeof current === 'string' && current !== ''
     ? current
     : typeof updater?.currentVersion === 'string'
@@ -424,8 +425,22 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   let downloadedVersion = null
   let downloadedNotes = ''
   let disarmedDownload = false
+  let upgradingFromDownloaded = false
   let stopped = false
   let checkSeq = 0
+  const waitBounded = (promise, ms) => {
+    if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve(promise).then(() => true, () => true)
+    let timerId = null
+    return Promise.race([
+      Promise.resolve(promise).then(() => true, () => true),
+      new Promise((resolve) => {
+        timerId = setTimeout(() => resolve(false), ms)
+        timerId.unref?.()
+      }),
+    ]).finally(() => {
+      if (timerId !== null) clearTimeout(timerId)
+    })
+  }
   const syncQuitInstall = () => {
     updater.autoInstallOnAppQuit = auto && !disarmedDownload
   }
@@ -454,11 +469,18 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   const holder = stateHolder(log, { phase: auto ? 'checking' : 'idle', autoUpdate: auto, channel: activeChannel })
   const set = (next) => { holder.set({ ...next, autoUpdate: auto, channel: activeChannel }) }
   const isStaleInFlightEvent = () => inFlightCheck !== null && !inFlightCheck.eventSettled && inFlightCheck.seq !== checkSeq
+  const hasPreservedStagedDownloaded = () => {
+    if (disarmedDownload || typeof downloadedVersion !== 'string' || downloadedVersion === '') return false
+    if (!isCandidateEligible(downloadedVersion, activeChannel)) return false
+    return typeof updater.getStagedVersion === 'function' && updater.getStagedVersion() === downloadedVersion
+  }
   const hasEligibleDownloadedState = (state = holder.state()) => {
     if (state.phase !== 'downloaded' || disarmedDownload) return false
     const readyVersion = downloadedVersion ?? (typeof state.version === 'string' ? state.version : null)
     return typeof readyVersion === 'string' && readyVersion !== '' && isCandidateEligible(readyVersion, activeChannel)
   }
+  const hasEligibleReadyUpdate = (state = holder.state()) =>
+    hasEligibleDownloadedState(state) || hasPreservedStagedDownloaded()
   const isStrictlyNewerThanDownloaded = (version, floor = downloadedVersion) => {
     if (typeof floor !== 'string' || floor === '') return true
     return typeof version === 'string' && isNewer(version, floor)
@@ -474,6 +496,38 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       ...(notes ? { notes } : {}),
     })
   }
+  const recoverFailedDownload = (currentState) => {
+    if (hasPreservedStagedDownloaded()) {
+      upgradingFromDownloaded = false
+      setDownloadedState()
+      return
+    }
+    if (hasEligibleDownloadedState(currentState)) {
+      upgradingFromDownloaded = false
+      return
+    }
+    if (upgradingFromDownloaded && currentState.phase === 'downloading'
+      && typeof currentState.version === 'string' && currentState.version !== '') {
+      // On non-staging updaters (e.g. electron-updater), starting the newer download
+      // cleared the previous pending installer on disk. Clear stale ready-version
+      // tracking, disarm quit-install until a new download completes, and return to
+      // `available` with the version so the user can retry cleanly.
+      upgradingFromDownloaded = false
+      downloadedVersion = null
+      downloadedNotes = ''
+      disarmedDownload = true
+      syncQuitInstall()
+      set({
+        phase: 'available',
+        version: currentState.version,
+        canDownload: true,
+        ...(typeof currentState.notes === 'string' && currentState.notes ? { notes: currentState.notes } : {}),
+      })
+      return
+    }
+    upgradingFromDownloaded = false
+    set({ phase: 'failed' })
+  }
   let restoredIsUpdateAvailable = null
   if (typeof updater.isUpdateAvailable === 'function' && !updater.__dsbEligibilityWrapped) {
     const rawIsUpdateAvailable = updater.isUpdateAvailable
@@ -482,7 +536,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       if (stopped || isStaleInFlightEvent()) return false
       const version = updateInfo?.version
       if (!isCandidateEligible(version, activeChannel)) return false
-      if (hasEligibleDownloadedState() && !isStrictlyNewerThanDownloaded(version)) return false
+      if (hasEligibleReadyUpdate() && !isStrictlyNewerThanDownloaded(version)) return false
       return boundIsUpdateAvailable(updateInfo)
     }
     updater.__dsbEligibilityWrapped = true
@@ -536,15 +590,20 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     if (!isCandidateEligible(version, activeChannel)) return
     if (inFlightCheck !== null && inFlightCheck.seq === checkSeq) inFlightCheck.eventSettled = true
     const currentState = holder.state()
-    if (hasEligibleDownloadedState(currentState) && !isStrictlyNewerThanDownloaded(version)) return
+    const hadReadyUpdate = hasEligibleReadyUpdate(currentState)
+    if (hadReadyUpdate && !isStrictlyNewerThanDownloaded(version)) return
     const notes = summarizeReleaseNotes(info?.releaseNotes)
     pendingNotes = notes
-    if (auto && updater.autoDownload) set({ phase: 'downloading', version, ...(notes ? { notes } : {}) })
-    else set({ phase: 'available', version, canDownload: true, ...(notes ? { notes } : {}) })
+    if (auto && updater.autoDownload) {
+      if (hadReadyUpdate) upgradingFromDownloaded = true
+      set({ phase: 'downloading', version, ...(notes ? { notes } : {}) })
+    } else {
+      set({ phase: 'available', version, canDownload: true, ...(notes ? { notes } : {}) })
+    }
   }
   // The download's progress, for the failure page's update banner: once per whole per cent.
   const onDownloadProgress = (progress) => {
-    if (stopped || cancelling !== null) return
+    if (stopped || cancelling !== null || isStaleInFlightEvent()) return
     const currentState = holder.state()
     const percent = Math.floor(Number(progress?.percent))
     if (currentState.phase !== 'downloading' || !Number.isFinite(percent) || percent === currentState.percent) return
@@ -556,11 +615,15 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     const notes = summarizeReleaseNotes(info?.releaseNotes) || pendingNotes
     const nextVersion = typeof version === 'string' ? version : null
     if (nextVersion !== null && !isCandidateEligible(nextVersion, activeChannel)) {
+      // If a valid, eligible downloaded update is already ready on the active channel,
+      // discard the stale ineligible event rather than erasing ready state or disarming quit-install.
+      if (hasEligibleReadyUpdate()) return
       // A download started before a channel switch raced to completion: disarm quit-install
       // synchronously before electron-updater's BaseUpdater.addQuitHandler() runs.
       activeCancel = null
       activeDownload = null
       manualDownload = false
+      upgradingFromDownloaded = false
       downloadedVersion = nextVersion
       downloadedNotes = ''
       disarmedDownload = true
@@ -568,13 +631,14 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       if (holder.state().phase === 'downloaded') set({ phase: 'idle' })
       return
     }
-    if (hasEligibleDownloadedState() && nextVersion !== null && downloadedVersion !== null
+    if (hasEligibleReadyUpdate() && nextVersion !== null && downloadedVersion !== null
       && nextVersion !== downloadedVersion && !isNewer(nextVersion, downloadedVersion)) {
       return
     }
     activeCancel = null
     activeDownload = null
     manualDownload = false
+    upgradingFromDownloaded = false
     downloadedVersion = nextVersion
     downloadedNotes = notes
     disarmedDownload = false
@@ -598,7 +662,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     activeDownload = null
     manualDownload = false
     log.error(`DS Bot: update failed: ${error instanceof Error ? error.message : String(error)}`)
-    if (holder.state().phase !== 'downloaded') set({ phase: 'failed' })
+    recoverFailedDownload(holder.state())
   }
   const updaterListeners = [
     ['checking-for-update', onCheckingForUpdate],
@@ -627,19 +691,31 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     const startCheck = async () => {
       while (!stopped && seq === checkSeq) {
         if (cancelling !== null) {
-          await cancelling
+          const pendingCancel = cancelling
+          const settledCancel = await waitBounded(pendingCancel, inFlightWaitMs)
+          if (!settledCancel && cancelling === pendingCancel) {
+            log.warn?.('DS Bot: timed out waiting for cancelled update download; proceeding with update check')
+            cancelling = null
+          }
           continue
         }
         // electron-updater reuses its internal checkForUpdatesPromise while a previous check is
-        // still unsettled; wait for that promise to settle before issuing a new channel's check.
+        // still unsettled; wait for that promise to settle before issuing a new channel's check,
+        // bounded so a hung network request on the old channel never wedges channel switching.
         if (inFlightCheck !== null && (waitInFlight || !inFlightCheck.eventSettled || inFlightCheck.channel !== activeChannel)) {
-          await inFlightCheck.promise
+          const pendingCheck = inFlightCheck
+          const settledCheck = await waitBounded(pendingCheck.promise, inFlightWaitMs)
+          if (!settledCheck && inFlightCheck === pendingCheck) {
+            log.warn?.('DS Bot: timed out waiting for previous update check; proceeding with new channel check')
+            inFlightCheck = null
+            break
+          }
           continue
         }
         break
       }
       if (stopped || seq !== checkSeq) return null
-      const downloadFloor = hasEligibleDownloadedState() ? downloadedVersion : null
+      const downloadFloor = hasEligibleReadyUpdate() ? downloadedVersion : null
       const entry = { promise: null, seq, channel: checkChannel, eventSettled: false }
       inFlightCheck = entry
       let rawCheck
@@ -691,12 +767,27 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
           activeCancel = null
           activeDownload = null
           cancelBackgroundDownload(cancel, dl)
-          if (currentState.phase !== 'downloaded' || downloadedVersion === downloadFloor) {
-            set(version ? { phase: 'available', version, canDownload: true } : { phase: 'idle' })
+          if (hasPreservedStagedDownloaded()) {
+            upgradingFromDownloaded = false
+            setDownloadedState()
+          } else {
+            if (upgradingFromDownloaded || (downloadedVersion !== null && downloadedVersion === downloadFloor)) {
+              upgradingFromDownloaded = false
+              downloadedVersion = null
+              downloadedNotes = ''
+              disarmedDownload = true
+              syncQuitInstall()
+            }
+            if (currentState.phase !== 'downloaded' || downloadedVersion === null) {
+              set(version ? { phase: 'available', version, canDownload: true } : { phase: 'idle' })
+            }
           }
           return null
         }
-        if (canTransitionFound) set({ phase: 'downloading', version })
+        if (canTransitionFound) {
+          if (hasEligibleReadyUpdate(currentState)) upgradingFromDownloaded = true
+          set({ phase: 'downloading', version })
+        }
         return { version, downloaded: result.downloadPromise.then(() => true, () => false) }
       }
       activeDownload = null
@@ -730,6 +821,14 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       delete updater.__dsbEligibilityWrapped
       restoredIsUpdateAvailable = null
     }
+    if (activeCancel) {
+      const cancel = activeCancel
+      activeCancel = null
+      activeDownload = null
+      try { cancel.cancel?.() } catch { /* ignore */ }
+    }
+    // electron-updater has no stop() method; cancelling activeCancel above signals any
+    // in-flight download while mac-updater's stop() aborts both checks and downloads.
     if (typeof updater.stop === 'function') {
       try { updater.stop() } catch { /* ignore */ }
     }
@@ -745,6 +844,10 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     const current = holder.state()
     if (current.phase !== 'available' || typeof updater.downloadUpdate !== 'function') return
     manualDownload = true
+    if (hasPreservedStagedDownloaded()
+      || (!disarmedDownload && typeof downloadedVersion === 'string' && downloadedVersion !== '' && isCandidateEligible(downloadedVersion, activeChannel))) {
+      upgradingFromDownloaded = true
+    }
     const seq = checkSeq
     const token = createCancellationToken()
     activeCancel = token
@@ -753,13 +856,17 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       try {
         // Wait for any cancelled background download's cleanup so electron-updater clears its
         // internal downloadPromise slot before starting the manual download.
-        if (cancelling !== null) await cancelling
+        if (cancelling !== null) {
+          const pendingCancel = cancelling
+          const settledCancel = await waitBounded(pendingCancel, inFlightWaitMs)
+          if (!settledCancel && cancelling === pendingCancel) cancelling = null
+        }
         if (stopped || seq !== checkSeq || token.cancelled || holder.state().phase !== 'downloading') return
         await updater.downloadUpdate(token)
       } catch (error) {
         if (!stopped && seq === checkSeq && !token.cancelled && holder.state().phase === 'downloading') {
           log.error(`DS Bot: update failed: ${error instanceof Error ? error.message : String(error)}`)
-          set({ phase: 'failed' })
+          recoverFailedDownload(holder.state())
         }
       } finally {
         if (activeCancel === token) activeCancel = null
@@ -788,7 +895,19 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
         activeCancel = null
         activeDownload = null
         cancelBackgroundDownload(cancel, dl)
-        set(current.version ? { phase: 'available', version: current.version, canDownload: true } : { phase: 'idle' })
+        if (hasPreservedStagedDownloaded()) {
+          upgradingFromDownloaded = false
+          setDownloadedState()
+        } else {
+          if (upgradingFromDownloaded) {
+            upgradingFromDownloaded = false
+            downloadedVersion = null
+            downloadedNotes = ''
+            disarmedDownload = true
+            syncQuitInstall()
+          }
+          set(current.version ? { phase: 'available', version: current.version, canDownload: true } : { phase: 'idle' })
+        }
       } else if (current.phase === 'downloaded') {
         setDownloadedState()
       } else {
@@ -817,23 +936,35 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       manualDownload = false
       cancelBackgroundDownload(cancel, dl)
     }
+    applyChannel(activeChannel)
     const currentState = holder.state()
     const heldVersion = downloadedVersion ?? (currentState.phase === 'downloaded' ? currentState.version : null)
     if (typeof heldVersion === 'string' && !isCandidateEligible(heldVersion, activeChannel)) {
+      upgradingFromDownloaded = false
       disarmedDownload = true
       downloadedVersion = null
       downloadedNotes = ''
       asked = undefined
       syncQuitInstall()
       if (currentState.phase === 'downloaded') set({ phase: 'idle' })
-    } else if (hasEligibleDownloadedState(currentState)) {
+    } else if (upgradingFromDownloaded && !hasPreservedStagedDownloaded()) {
+      // On non-staging updaters, starting the newer download already replaced the prior
+      // pending cache on disk; do not pretend the earlier version is still downloaded.
+      upgradingFromDownloaded = false
+      disarmedDownload = true
+      downloadedVersion = null
+      downloadedNotes = ''
+      asked = undefined
+      syncQuitInstall()
+    } else if (hasEligibleReadyUpdate(currentState)) {
       // Keep an already-downloaded eligible update visible while checking the new channel
-      // in the background for a strictly newer release.
+      // in the background for a strictly newer release (including restoring a staged macOS
+      // bundle if an in-flight upgrade download was just cancelled by switching back).
+      upgradingFromDownloaded = false
       setDownloadedState()
     } else {
       asked = undefined
     }
-    applyChannel(activeChannel)
     run({ waitInFlight: true })
     return holder.state()
   }

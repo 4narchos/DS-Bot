@@ -1311,4 +1311,184 @@ describe('update channels and anti-rollback', () => {
       assert.equal(updates.state().phase, autoUpdate ? 'downloading' : 'available')
     }
   })
+
+  test('failed upgrade download restores staged downloaded state on macOS and falls back to available (disarmed) on electron-updater', async (t) => {
+    // 1. Staging-preserving updater (macOS): 0.4.13 stays staged on disk when 0.4.14-alpha.1 fails mid-download.
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      let stagedVersion = null
+      updater.getStagedVersion = () => stagedVersion
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: true,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      t.after(updates.stop)
+      await updates.latest()
+
+      stagedVersion = '0.4.13'
+      updater.emit('update-downloaded', { version: '0.4.13', releaseNotes: '- Stable bugfix' })
+      assert.equal(updates.state().phase, 'downloaded')
+
+      updater.found = () => ({
+        isUpdateAvailable: true,
+        updateInfo: { version: '0.4.14-alpha.1', releaseNotes: '- Alpha upgrade' },
+        downloadPromise: new Promise(() => {}),
+      })
+      updates.setChannel('alpha')
+      await updates.latest()
+      assert.equal(updates.state().phase, 'downloading')
+      assert.equal(updates.state().version, '0.4.14-alpha.1')
+
+      // Alpha upgrade fails mid-download: macOS still has 0.4.13 staged on disk, so restore downloaded 0.4.13.
+      updater.emit('error', new Error('network reset'))
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: true,
+        notes: '• Stable bugfix',
+        autoUpdate: true,
+        channel: 'alpha',
+      })
+      assert.equal(updater.autoInstallOnAppQuit, true)
+    }
+
+    // 2. Non-staging updater (Windows/Linux electron-updater): starting 0.4.14-alpha.1 wiped 0.4.13 on disk,
+    // so a mid-download error disarms quit-install and falls back to `available` for 0.4.14-alpha.1 (not bare `failed`).
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: true,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      t.after(updates.stop)
+      await updates.latest()
+
+      updater.emit('update-downloaded', { version: '0.4.13', releaseNotes: '- Stable bugfix' })
+      assert.equal(updater.autoInstallOnAppQuit, true)
+
+      updater.found = () => ({
+        isUpdateAvailable: true,
+        updateInfo: { version: '0.4.14-alpha.1', releaseNotes: '- Alpha upgrade' },
+        downloadPromise: new Promise(() => {}),
+      })
+      updates.setChannel('alpha')
+      await updates.latest()
+      assert.equal(updates.state().phase, 'downloading')
+
+      updater.emit('error', new Error('network reset'))
+      assert.deepEqual(updates.state(), {
+        phase: 'available',
+        version: '0.4.14-alpha.1',
+        canDownload: true,
+        notes: '• Alpha upgrade',
+        autoUpdate: true,
+        channel: 'alpha',
+      })
+      assert.equal(updater.autoInstallOnAppQuit, false, 'quit-install must be disarmed after prior installer was wiped')
+
+      // Manual retry download succeeds and re-arms quit-install cleanly.
+      updates.download()
+      assert.equal(updates.state().phase, 'downloading')
+      updater.emit('update-downloaded', { version: '0.4.14-alpha.1', releaseNotes: '- Alpha upgrade' })
+      assert.equal(updates.state().phase, 'downloaded')
+      assert.equal(updates.state().version, '0.4.14-alpha.1')
+      assert.equal(updater.autoInstallOnAppQuit, true)
+    }
+  })
+
+  test('late ineligible update-downloaded event never erases a newer eligible downloaded update or disarms quit-install', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.12'
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'alpha',
+      autoUpdate: true,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+    await updates.latest()
+
+    // Download alpha first, then switch back to stable (disarming alpha), then finish downloading stable 0.4.13.
+    updater.emit('update-downloaded', { version: '0.4.14-alpha.1', releaseNotes: '- Alpha' })
+    updates.setChannel('stable')
+    await updates.latest()
+    assert.equal(updater.autoInstallOnAppQuit, false)
+
+    updater.emit('update-downloaded', { version: '0.4.13', releaseNotes: '- Stable release' })
+    assert.deepEqual(updates.state(), {
+      phase: 'downloaded',
+      version: '0.4.13',
+      autoInstall: true,
+      notes: '• Stable release',
+      autoUpdate: true,
+      channel: 'stable',
+    })
+    assert.equal(updater.autoInstallOnAppQuit, true)
+
+    // A late cancelled/raced alpha update-downloaded arrives after 0.4.13 is ready: must be discarded.
+    updater.emit('update-downloaded', { version: '0.4.14-alpha.1', releaseNotes: '- Stale alpha' })
+    assert.deepEqual(updates.state(), {
+      phase: 'downloaded',
+      version: '0.4.13',
+      autoInstall: true,
+      notes: '• Stable release',
+      autoUpdate: true,
+      channel: 'stable',
+    })
+    assert.equal(updater.autoInstallOnAppQuit, true)
+  })
+
+  test('channel switch times out a hung previous check instead of wedging forever, and stop() cancels active downloads', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.12'
+    let calls = 0
+    const cancelCalls = []
+    updater.checkForUpdates = () => {
+      calls += 1
+      if (calls === 1) return new Promise(() => {}) // Hung old-channel request
+      const token = { cancelled: false, cancel() { this.cancelled = true; cancelCalls.push('cancelled') } }
+      const info = { version: '0.4.14-alpha.1', releaseNotes: '- Recovered alpha' }
+      updater.emit('update-available', info)
+      return Promise.resolve({
+        isUpdateAvailable: true,
+        updateInfo: info,
+        cancellationToken: token,
+        downloadPromise: new Promise(() => {}),
+      })
+    }
+    const log = quietLog()
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'stable',
+      autoUpdate: true,
+      inFlightWaitMs: 25,
+      beforeInstall: async () => {},
+      log,
+    })
+    t.after(updates.stop)
+
+    updates.setChannel('alpha')
+    const latest = await updates.latest()
+    assert.equal(calls, 2, 'must proceed with alpha check after bounded wait on hung stable check')
+    assert.equal(latest?.version, '0.4.14-alpha.1')
+    assert.equal(updates.state().phase, 'downloading')
+    assert.equal(updates.state().version, '0.4.14-alpha.1')
+
+    // stop() cancels the active download token symmetrically with mac-updater.
+    updates.stop()
+    assert.deepEqual(cancelCalls, ['cancelled'])
+  })
 })

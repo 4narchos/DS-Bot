@@ -660,10 +660,13 @@ export function createMacUpdater({
     autoInstallOnAppQuit: true,
     allowPrerelease: activeChannel === 'alpha',
     allowDowngrade: false,
+    getStagedVersion() {
+      return staged !== null && isEligibleUpdate(staged.version, current, activeChannel) ? staged.version : null
+    },
     async isUpdateAvailable(updateInfo) {
       const version = updateInfo?.version
       if (!isEligibleUpdate(version, current, activeChannel)) return false
-      if (staged !== null && isEligibleUpdate(staged.version, current, activeChannel) && isNewer(staged.version, version)) {
+      if (staged !== null && isEligibleUpdate(staged.version, current, activeChannel) && !isNewer(version, staged.version)) {
         return false
       }
       return true
