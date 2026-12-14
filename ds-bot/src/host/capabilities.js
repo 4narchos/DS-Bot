@@ -139,6 +139,8 @@ export function install(rt) {
   // One reconcile chain per Agent: a slow MCP server holds up only its own Agent.
   const chains = new WeakMap()
   const queued = new WeakSet()
+  const activeReconciles = new WeakSet()
+  const reconcileStalled = new WeakSet()
   const sessionStatuses = new Map()
   const loaded = new Map()
   const pendingDrops = new Map()
@@ -147,7 +149,7 @@ export function install(rt) {
   let statusesKey
   let pluginPromise
   let scheduled = null
-  let loadingSecrets = 0
+  let syncLoadingSecrets = 0
   let secretRevision = 0
   let stopped = false
   const stopWaiters = new Set()
@@ -206,31 +208,60 @@ export function install(rt) {
       }
     }
     const acquire = () => {
-      if (stopped) return Promise.resolve(null)
+      if (stopped) return { promise: Promise.resolve(null), cancel: () => {}, isCancelled: () => true }
       if (active < getLimit()) {
         active += 1
-        return Promise.resolve(makeRelease())
+        const release = makeRelease()
+        let cancelled = false
+        return {
+          promise: Promise.resolve(release),
+          cancel: () => {
+            if (cancelled) return
+            cancelled = true
+            release()
+          },
+          isCancelled: () => cancelled,
+        }
       }
-      return new Promise(resolve => {
-        const waiter = { done: false, grant: null }
-        const onStop = () => {
-          if (waiter.done) return
+      let cancel = () => {}
+      let cancelled = false
+      const promise = new Promise(resolve => {
+        let grantedRelease = null
+        const waiter = { done: false, grant: null, resolveNull: null }
+        const finishNull = () => {
+          cancelled = true
+          if (waiter.done) {
+            grantedRelease?.()
+            return
+          }
           waiter.done = true
+          stopWaiters.delete(onStop)
+          const idx = waiters.indexOf(waiter)
+          if (idx !== -1) waiters.splice(idx, 1)
+          resolve(null)
+        }
+        const onStop = () => finishNull()
+        cancel = () => finishNull()
+        waiter.resolveNull = () => {
           stopWaiters.delete(onStop)
           resolve(null)
         }
         waiter.grant = () => {
           stopWaiters.delete(onStop)
-          resolve(makeRelease())
+          grantedRelease = makeRelease()
+          resolve(grantedRelease)
         }
         stopWaiters.add(onStop)
         waiters.push(waiter)
       })
+      return { promise, cancel, isCancelled: () => cancelled }
     }
     const cancelAll = () => {
       while (waiters.length > 0) {
         const waiter = waiters.shift()
+        if (waiter.done) continue
         waiter.done = true
+        waiter.resolveNull?.()
       }
       active = 0
     }
@@ -263,7 +294,7 @@ export function install(rt) {
       signal?.addEventListener?.('abort', onAbort, { once: true })
       timer = setTimeout(() => finish(resolve, 'timeout'), timeoutMs)
       promise.then(
-        () => finish(resolve, 'completed'),
+        value => finish(resolve, value === 'timeout' ? 'timeout' : 'completed'),
         error => finish(reject, error),
       )
     })
@@ -286,7 +317,6 @@ export function install(rt) {
       )
     })
   }
-  const awaitUntilStop = promise => raceWithStop(promise).catch(() => {})
 
   const library = () => mergeCapabilityLibrary(state.capabilities?.items)
   const builtinOnly = name => Object.hasOwn(BUILTIN_CAPABILITIES, name) && !Object.hasOwn(state.capabilities?.items ?? {}, name)
@@ -978,10 +1008,17 @@ export function install(rt) {
       void disposeMount(mount)
     }
   }
+  const safePruneAgent = agent => {
+    try {
+      pruneAgent(agent)
+    } catch {
+      // Invalid or dangling capability references are logged once inside reconcileOne.
+    }
+  }
   const reconcileAgent = async (agent, bot) => {
     pruneAgent(agent)
     const sessionId = agent.session.id
-    if (stopped || agents.get(sessionId)?.deref() !== agent) return
+    if (stopped || agents.get(sessionId)?.deref() !== agent) return 'completed'
     const desired = desiredFor(agent, bot)
     const agentMounts = mounts.get(agent) ?? new Map()
     if (desired.size > 0) mounts.set(agent, agentMounts)
@@ -992,6 +1029,7 @@ export function install(rt) {
       if (own(lib, name)?.kind === 'skill') skills.push(name)
       else mcps.push(name)
     }
+    let anyTimedOut = false
     const runMount = async name => {
       if (stopped) return
       try {
@@ -1002,22 +1040,40 @@ export function install(rt) {
     }
     // Mount in-memory skills before bounded MCP handshakes so slow servers never delay skills.
     await Promise.all(skills.map(runMount))
-    await runBounded(mcps, mountConcurrency(), runMount)
+    await runBounded(mcps, mountConcurrency(), async name => {
+      if (stopped) return
+      const mountPromise = runMount(name).catch(() => {})
+      const outcome = await raceWithTimeout(mountPromise, ensureTimeoutMs())
+      if (outcome === 'timeout') anyTimedOut = true
+    })
     if (agentMounts.size === 0 && mounts.get(agent) === agentMounts) mounts.delete(agent)
+    return anyTimedOut ? 'timeout' : 'completed'
   }
   const botOfSession = sessionId => (rt.isBotSession(sessionId) ? rt.botOf(rt.selfOf(sessionId)) : undefined)
   // At most one run waits behind the running one; it reads the latest state when it starts.
-  const reconcileOne = async agent => {
-    pruneAgent(agent)
+  const reconcileOne = agent => {
+    safePruneAgent(agent)
     if (queued.has(agent)) return chains.get(agent)
     queued.add(agent)
-    const run = (chains.get(agent) ?? Promise.resolve()).then(async () => {
+    activeReconciles.add(agent)
+    let runTimedOut = false
+    let run
+    run = (chains.get(agent) ?? Promise.resolve()).then(async () => {
       queued.delete(agent)
       const sessionId = agent.session.id
-      if (stopped || agents.get(sessionId)?.deref() !== agent) return
-      await reconcileAgent(agent, botOfSession(sessionId))
+      if (stopped || agents.get(sessionId)?.deref() !== agent) return 'completed'
+      const outcome = await reconcileAgent(agent, botOfSession(sessionId))
+      runTimedOut = outcome === 'timeout'
+      if (runTimedOut) reconcileStalled.add(agent)
+      return outcome
     }).catch(error => {
       if (!stopped) rt.warn('ds-bot: capability reconcile for %s failed: %s', agent.session?.id, redact(error))
+      return 'completed'
+    }).finally(() => {
+      if (chains.get(agent) === run) {
+        activeReconciles.delete(agent)
+        if (!runTimedOut) reconcileStalled.delete(agent)
+      }
     })
     chains.set(agent, run)
     return run
@@ -1026,12 +1082,14 @@ export function install(rt) {
     if (stopped) return
     await rt.load()
     if (stopped) return
-    loadingSecrets += 1
+    let pending
+    syncLoadingSecrets += 1
     try {
-      await rt.loadSecrets()
+      pending = rt.loadSecrets()
     } finally {
-      loadingSecrets -= 1
+      syncLoadingSecrets -= 1
     }
+    await pending
   }
   async function reconcile() {
     if (stopped) return
@@ -1039,12 +1097,22 @@ export function install(rt) {
     if (stopped) return
     lastReconcileFingerprint = capabilityFingerprint()
     const readyAgents = []
-    const stalledAgents = []
+    const busyAgents = []
+    const idleStalledAgents = []
+    const activeStalledAgents = []
     for (const [sessionId, reference] of agents) {
       const agent = reference.deref()
       if (agent) {
-        if (preparations.get(agent)?.timedOut) stalledAgents.push(agent)
-        else readyAgents.push(agent)
+        safePruneAgent(agent)
+        const isStalled = preparations.get(agent)?.timedOut === true || reconcileStalled.has(agent)
+        if (isStalled) {
+          if (activeReconciles.has(agent) || queued.has(agent)) activeStalledAgents.push(agent)
+          else idleStalledAgents.push(agent)
+        } else if (activeReconciles.has(agent)) {
+          busyAgents.push(agent)
+        } else {
+          readyAgents.push(agent)
+        }
         continue
       }
       agents.delete(sessionId)
@@ -1055,11 +1123,18 @@ export function install(rt) {
         frozenCatalogs.delete(sessionId)
       }
     }
-    await runBounded([...readyAgents, ...stalledAgents], prepareConcurrency(), async agent => {
+    for (const agent of activeStalledAgents) {
+      if (stopped) return
+      const sessionId = agent.session?.id
+      if (typeof sessionId !== 'string' || agents.get(sessionId)?.deref() !== agent) continue
+      void reconcileOne(agent)
+    }
+    await runBounded([...readyAgents, ...busyAgents, ...idleStalledAgents], prepareConcurrency(), async agent => {
       if (stopped) return
       const sessionId = agent.session?.id
       if (typeof sessionId !== 'string' || agents.get(sessionId)?.deref() !== agent) return
-      await awaitUntilStop(reconcileOne(agent))
+      const outcome = await raceWithTimeout(reconcileOne(agent), ensureTimeoutMs())
+      if (outcome === 'timeout') reconcileStalled.add(agent)
     })
   }
   const scheduleReconcile = () => {
@@ -1080,10 +1155,28 @@ export function install(rt) {
     else startupSessions.delete(sessionId)
   }
   const releasePreparationSlot = preparation => {
-    const release = preparation?.releaseSlot
-    if (!release) return
-    preparation.releaseSlot = null
-    release()
+    if (!preparation) return
+    const cancelAcquire = preparation.cancelAcquire
+    if (cancelAcquire) {
+      preparation.cancelAcquire = null
+      cancelAcquire()
+    }
+    const release = preparation.releaseSlot
+    if (release) {
+      preparation.releaseSlot = null
+      release()
+    }
+  }
+  const secretSnapshotFor = (item, botId) => {
+    const names = [...referencedSecretNames(item)].sort()
+    if (names.length === 0) return null
+    return names.map(name => {
+      const owned = Array.isArray(item?.ownedSecrets) && item.ownedSecrets.includes(name)
+      const allowed = Boolean(botId && (rt.canUseSecret?.(name, botId) || owned))
+      const value = allowed ? rt.secretValue?.(name) : undefined
+      if (value === undefined) return [name, false, null]
+      return [name, true, createHash('sha256').update(String(value)).digest('hex')]
+    })
   }
   const preparationKeyFor = (agent, sessionId) => {
     const bot = botOfSession(sessionId)
@@ -1091,36 +1184,91 @@ export function install(rt) {
     try {
       desired = [...desiredFor(agent, bot)].sort()
     } catch {
-      return null
+      return JSON.stringify([
+        'invalid',
+        secretRevision,
+        bot?.id ?? null,
+        bot?.capabilities ?? null,
+        bot?.packs ?? null,
+      ])
     }
     const lib = library()
     return JSON.stringify([
+      'valid',
       secretRevision,
       bot?.id ?? null,
-      desired.map(name => [name, own(lib, name)]),
+      desired.map(name => {
+        const item = own(lib, name)
+        return [name, item, secretSnapshotFor(item, bot?.id)]
+      }),
     ])
   }
   const startPreparation = (agent, sessionId, key, { background }) => {
-    const preparation = { key, timedOut: false, waiters: 0, run: null, releaseSlot: null }
+    const previous = preparations.get(agent)
+    const preparation = {
+      key,
+      timedOut: false,
+      started: false,
+      abandoned: false,
+      waiters: 0,
+      run: null,
+      releaseSlot: null,
+      cancelAcquire: null,
+    }
+    preparations.set(agent, preparation)
+    if (previous) {
+      previous.abandoned = true
+      releasePreparationSlot(previous)
+    }
     const releaseOnStop = () => releasePreparationSlot(preparation)
     const execute = async () => {
       try {
         if (!background) {
-          const release = await foregroundLimiter.acquire()
-          if (!release || stopped || agents.get(sessionId)?.deref() !== agent) {
+          const ticket = foregroundLimiter.acquire()
+          preparation.cancelAcquire = ticket.cancel
+          const release = await ticket.promise
+          if (preparation.cancelAcquire === ticket.cancel) preparation.cancelAcquire = null
+          const stillTracked = !stopped && agents.get(sessionId)?.deref() === agent
+          const current = preparations.get(agent)
+          if (!stillTracked) {
             release?.()
-            return true
+            return 'completed'
           }
-          preparation.releaseSlot = release
-          stopWaiters.add(releaseOnStop)
+          if (current !== preparation) {
+            release?.()
+            if (current && preparation.waiters > 0) return current.run
+            return 'completed'
+          }
+          if (preparation.abandoned) {
+            release?.()
+            return 'completed'
+          }
+          if (preparation.timedOut) {
+            release?.()
+          } else if (!release || ticket.isCancelled() || preparation.waiters === 0) {
+            release?.()
+            if (preparations.get(agent) === preparation) preparations.delete(agent)
+            return 'completed'
+          } else {
+            preparation.releaseSlot = release
+            stopWaiters.add(releaseOnStop)
+          }
         }
+        preparation.started = true
         await loadInputs()
-        if (stopped || agents.get(sessionId)?.deref() !== agent) return true
-        await reconcileOne(agent)
-        return true
+        if (stopped || agents.get(sessionId)?.deref() !== agent) return 'completed'
+        const current = preparations.get(agent)
+        if (current !== preparation) {
+          stopWaiters.delete(releaseOnStop)
+          releasePreparationSlot(preparation)
+          if (current && preparation.waiters > 0) return current.run
+          return 'completed'
+        }
+        preparation.key = preparationKeyFor(agent, sessionId)
+        return await reconcileOne(agent)
       } catch (error) {
         if (!stopped) rt.warn('ds-bot: capability mount for %s failed: %s', sessionId, redact(error))
-        return true
+        return 'completed'
       } finally {
         stopWaiters.delete(releaseOnStop)
         releasePreparationSlot(preparation)
@@ -1128,7 +1276,6 @@ export function install(rt) {
       }
     }
     preparation.run = execute()
-    preparations.set(agent, preparation)
     return preparation
   }
   // A run that outlasts the limit goes on in the background, and later requests for the
@@ -1137,30 +1284,44 @@ export function install(rt) {
   const prepare = async (agent, sessionId, { signal, background = false } = {}) => {
     if (stopped || agents.get(sessionId)?.deref() !== agent) return
     signal?.throwIfAborted?.()
-    pruneAgent(agent)
+    safePruneAgent(agent)
     if (stopped || agents.get(sessionId)?.deref() !== agent) return
     const key = preparationKeyFor(agent, sessionId)
     let preparation = preparations.get(agent)
     const isStartup = background || startupSessions.has(sessionId)
     // A request after a settings, secret, or pack change must wait for the updated preparation.
-    if (!preparation || key === null || preparation.key !== key) {
+    if (!preparation || preparation.key !== key) {
       preparation = startPreparation(agent, sessionId, key, { background: isStartup })
     }
     if (preparation.timedOut) return
     const timeoutMs = ensureTimeoutMs()
     preparation.waiters += 1
     let outcome
+    let failed = false
+    let firstTimeout = false
     try {
       outcome = await raceWithTimeout(preparation.run, timeoutMs, { signal })
+    } catch (error) {
+      failed = true
+      throw error
     } finally {
       preparation.waiters -= 1
-      if (preparation.waiters === 0) releasePreparationSlot(preparation)
+      if (outcome === 'timeout' && !preparation.timedOut) {
+        preparation.timedOut = true
+        firstTimeout = true
+      }
+      if (preparation.waiters === 0 || outcome === 'timeout') {
+        if (failed && preparation.waiters === 0 && !preparation.timedOut && !preparation.started) {
+          preparation.abandoned = true
+          if (preparations.get(agent) === preparation) preparations.delete(agent)
+        }
+        releasePreparationSlot(preparation)
+      }
     }
     if (outcome === 'completed' || outcome === 'stopped' || stopped) return
-    releasePreparationSlot(preparation)
-    if (preparation.timedOut) return
-    preparation.timedOut = true
-    rt.warn('ds-bot: capability mount for %s did not finish within %dms; continuing', sessionId, timeoutMs)
+    if (firstTimeout) {
+      rt.warn('ds-bot: capability mount for %s did not finish within %dms; continuing', sessionId, timeoutMs)
+    }
   }
   const resolveCapabilityAgent = async (sessionId, { options, rethrowTimeouts = false, quietMissing = false } = {}) => {
     if (stopped) return undefined
@@ -1215,6 +1376,7 @@ export function install(rt) {
     if (target === undefined) return undefined
     const preparation = preparations.get(target)
     if (preparation) {
+      preparation.abandoned = true
       preparations.delete(target)
       releasePreparationSlot(preparation)
     }
@@ -1224,6 +1386,8 @@ export function install(rt) {
     mounts.delete(target)
     chains.delete(target)
     queued.delete(target)
+    activeReconciles.delete(target)
+    reconcileStalled.delete(target)
     return pending.length > 0 ? Promise.allSettled(pending).then(() => {}) : undefined
   }
   const trackAgent = agent => {
@@ -1239,11 +1403,22 @@ export function install(rt) {
   const offReleased = rt.onSessionReleased?.((sessionId, { agent } = {}) => releaseTrackedSession(sessionId, agent))
   const offArchived = ctx.on?.('workspace/session-archived', ({ sessionId } = {}) => {
     if (typeof sessionId !== 'string') return
+    const tracked = agents.get(sessionId)?.deref()
     agents.delete(sessionId)
     clearSession(sessionId)
     loaded.delete(sessionId)
     pendingDrops.delete(sessionId)
     frozenCatalogs.delete(sessionId)
+    if (tracked) {
+      const preparation = preparations.get(tracked)
+      if (preparation) {
+        preparation.abandoned = true
+        preparations.delete(tracked)
+        releasePreparationSlot(preparation)
+      }
+      activeReconciles.delete(tracked)
+      reconcileStalled.delete(tracked)
+    }
   })
   const liveAgentsService = () => {
     const svc = serviceOf(ctx, 'agents')
@@ -1370,7 +1545,7 @@ export function install(rt) {
   rt.secretsChanged = () => {
     secretsRev += 1
     secretsChanged?.()
-    if (loadingSecrets === 0) {
+    if (syncLoadingSecrets === 0) {
       secretRevision += 1
       void scheduleReconcile()
     }
@@ -1403,14 +1578,17 @@ export function install(rt) {
     return catalogFor(agent?.id)
   } })
   const usePack = async (sessionId, name) => {
+    if (stopped) return ''
     await rt.load()
+    if (stopped) return ''
     const bot = botOfSession(sessionId)
     if (!bot) throw new Error('Only Bots on the team can use feature packs.')
     writeCheck()
     if (bot.capabilities?.includes(name)) return `${name} is already always on.`
     if (!bot.packs?.includes(name)) throw new Error(`${name} is not in your feature pack catalog.`)
     const leaves = expandCapabilityNames([name], library())
-    const agent = await rt.resolveAgent(sessionId)
+    const agent = await raceWithStop(rt.resolveAgent(sessionId))
+    if (stopped || !agent) return ''
     trackAgent(agent)
     let entries = loaded.get(sessionId)
     if (!entries) loaded.set(sessionId, entries = new Map())
@@ -1435,7 +1613,9 @@ export function install(rt) {
     return summary
   }
   const dropPack = async (sessionId, name) => {
+    if (stopped) return ''
     await rt.load()
+    if (stopped) return ''
     if (!botOfSession(sessionId)) throw new Error('Only Bots on the team can use feature packs.')
     writeCheck()
     if (!loaded.get(sessionId)?.has(name)) return `${name} is not loaded in this session.`
@@ -1445,6 +1625,7 @@ export function install(rt) {
     return `${name} will be dropped at the end of this turn.`
   }
   ctx.on('session/event', async function finishFeaturePacks(session, event) {
+    if (stopped) return
     if (event.type !== 'turn/start' && event.type !== 'turn/end') return
     const sessionId = session?.id
     if (frozenCatalogs.has(sessionId) && frozenCatalogs.get(sessionId) !== renderCatalog(sessionId)) frozenCatalogs.delete(sessionId)
@@ -1463,7 +1644,7 @@ export function install(rt) {
     }
     const agent = agents.get(sessionId)?.deref()
     if (agent) {
-      pruneAgent(agent)
+      safePruneAgent(agent)
       void reconcileOne(agent).catch(error => {
         if (!stopped) rt.warn('ds-bot: capability reconcile for %s failed: %s', sessionId, redact(error))
       })

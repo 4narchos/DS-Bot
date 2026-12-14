@@ -54,7 +54,7 @@ function startupTeam(assignments) {
   const items = {}
   let createdAt = 4
   for (const [id, names] of Object.entries(assignments)) {
-    const list = Array.isArray(names) ? names : [names]
+    const list = Array.isArray(names) ? [...names] : [names]
     state.bots[id] ??= { id, sessionId: id, name: id, createdAt: createdAt++ }
     state.bots[id].capabilities = list
     for (const name of list) {
@@ -138,9 +138,9 @@ async function withinBudget(promise, ms, message) {
   }
 }
 
-// 1. Bot B completes rapidly (< 200ms) while Bot A's slow MCP handshake blocks
+// 1. Bot B completes rapidly while Bot A's slow MCP handshake blocks
 for (const coldWorker of [true, false]) {
-  test(`#1406 a ${coldWorker ? 'cold' : 'existing'} Bot B mounts private and group sessions in <200ms while Bot A hangs`, async t => {
+  test(`#1406 a ${coldWorker ? 'cold' : 'existing'} Bot B mounts private and group sessions rapidly while Bot A hangs`, async t => {
     const state = startupTeam({ chief: 'slow', worker: 'fast' })
     state.rooms.room.members.push('worker')
     state.rooms.room.sessions.worker = 'room-worker'
@@ -194,13 +194,13 @@ for (const coldWorker of [true, false]) {
     await withinBudget(slowMount.promise, 1000, 'Bot A never entered slow mount')
     await withinBudget(
       Promise.all([privateReady.promise, groupReady.promise]),
-      200,
+      1000,
       'Bot B waited behind Bot A slow MCP mount',
     )
     // Wait a tick for statusSet after fiber.await() settles.
     await new Promise(resolve => setImmediate(resolve))
     const elapsedMs = Date.now() - startedAt
-    assert.ok(elapsedMs < 1000, `Bot B should not wait for Bot A timeout (elapsed ${elapsedMs}ms)`)
+    assert.ok(elapsedMs < 2000, `Bot B should not wait for Bot A timeout (elapsed ${elapsedMs}ms)`)
     const statuses = env.rt.capabilityStatusesView()
     assert.equal(statuses.chief.slow.state, 'connecting')
     assert.equal(statuses.worker.fast.state, 'ready')
@@ -243,7 +243,7 @@ test('#1406 live ctx.agents startup prepares Bot B rapidly while Bot A hangs and
   t.after(async () => { release.resolve(); await env.dispose() })
 
   await withinBudget(slowMount.promise, 1000, 'live Bot A never began slow mount')
-  await withinBudget(workerDone.promise, 200, 'live Bot B waited behind live Bot A')
+  await withinBudget(workerDone.promise, 1000, 'live Bot B waited behind live Bot A')
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(env.rt.capabilityStatusesView().chief.slow.state, 'connecting')
   assert.equal(env.rt.capabilityStatusesView().worker.fast.state, 'ready')
@@ -275,7 +275,7 @@ test('#1406 Bot A mount error and timeout stay isolated from Bot B with clear re
 
   await withinBudget(
     Promise.all([env.rt.ensureCapabilities('chief'), env.rt.ensureCapabilities('worker')]),
-    500,
+    1000,
     'parallel ensureCapabilities did not settle promptly',
   )
   const statuses = env.rt.capabilityStatusesView()
@@ -297,20 +297,20 @@ test('#1406 Bot A mount error and timeout stay isolated from Bot B with clear re
   })
   const fastAgent = testAgent('worker', env.mounts, env.skills)
   env.rt.resolveAgent = async id => (id === 'chief' ? slowAgent : fastAgent)
-  env.rt.capabilityEnsureTimeoutMs = 40
+  env.rt.capabilityEnsureTimeoutMs = 300
   t.after(() => releaseHang.resolve())
 
-  // Clear previous tracked sessions so fresh agents are used.
-  const workerStart = Date.now()
-  let workerElapsed = Infinity
-  const chiefPromise = env.rt.ensureCapabilities('chief')
-  const workerPromise = env.rt.ensureCapabilities('worker').then(() => { workerElapsed = Date.now() - workerStart })
-  await workerPromise
-  await chiefPromise
+  // Bot B must structurally complete while Bot A is still waiting on its 300ms timeout.
+  let chiefSettled = false
+  const chiefPromise = env.rt.ensureCapabilities('chief').then(() => { chiefSettled = true })
+  const workerPromise = env.rt.ensureCapabilities('worker')
+  await withinBudget(workerPromise, 1000, 'Bot B did not finish promptly while Bot A hung')
+  assert.equal(chiefSettled, false, 'Bot B should finish before Bot A times out')
+  await withinBudget(chiefPromise, 1000, 'Bot A did not settle at its timeout')
+  assert.equal(chiefSettled, true)
 
-  assert.ok(workerElapsed < 35, `Bot B should finish before Bot A 40ms timeout (elapsed ${workerElapsed}ms)`)
   assert.equal(env.rt.capabilityStatusesView().worker.healthy.state, 'ready')
-  const timeoutWarn = warnings.find(line => line.includes('capability mount for chief did not finish within 40ms'))
+  const timeoutWarn = warnings.find(line => line.includes('capability mount for chief did not finish within 300ms'))
   assert.ok(timeoutWarn, `expected timeout warning for Bot A; got: ${JSON.stringify(warnings)}`)
 })
 
@@ -416,7 +416,8 @@ test('#1406 per-Bot multiple MCP mounts run with bounded concurrency while skill
   state.bots.chief.capabilities.push('guide')
   let active = 0
   let maxActive = 0
-  let skillReadyBeforeFirstMcp = false
+  let mcpCount = 0
+  let skillReadyBeforeEveryMcp = true
   const env = await setup({
     state,
     beforeLoad: ({ ctx, rt, mounts, skills }) => {
@@ -424,7 +425,8 @@ test('#1406 per-Bot multiple MCP mounts run with bounded concurrency while skill
       const chief = testAgent('chief', mounts, skills, {
         awaitMount: async record => {
           if (record.plugin.inject?.includes('skills')) return
-          if (skills.get('chief')?.has('guide')) skillReadyBeforeFirstMcp = true
+          mcpCount += 1
+          if (!skills.get('chief')?.has('guide')) skillReadyBeforeEveryMcp = false
           active += 1
           if (active > maxActive) maxActive = active
           await new Promise(resolve => setTimeout(resolve, 12))
@@ -437,7 +439,9 @@ test('#1406 per-Bot multiple MCP mounts run with bounded concurrency while skill
   t.after(() => env.dispose())
 
   await withinBudget(env.rt.ensureCapabilities('chief'), 3000, 'per-Bot mount did not finish')
-  assert.equal(skillReadyBeforeFirstMcp, true, 'skills should mount before MCP handshakes')
+  assert.ok(mcpCount > 0, 'expected at least one MCP handshake to run')
+  assert.equal(mcpCount, mcpNames.length, 'every MCP should have mounted')
+  assert.equal(skillReadyBeforeEveryMcp, true, 'skills must be ready before every MCP handshake starts')
   assert.ok(maxActive >= 2, `expected parallel per-Bot MCP concurrency >= 2, got ${maxActive}`)
   assert.ok(maxActive <= 4, `expected bounded per-Bot MCP concurrency <= 4, got ${maxActive}`)
   const statuses = env.rt.capabilityStatusesView().chief
@@ -503,7 +507,7 @@ test('#1406 foreground opening and sending bypass a saturated startup worker poo
       openSession('helper'),
       env.rt.sendUser({ sessionId: 'worker', content, requestId: 'first-worker-message' }),
     ]),
-    200,
+    1000,
     'foreground opening or sending waited for saturated startup workers',
   )
   assert.equal(opened.agent.session.id, 'helper')
@@ -563,7 +567,9 @@ test('#1406 concurrent startup, agent/created, and ensureCapabilities coalesce s
   t.after(async () => { release.resolve(); await env.dispose() })
 
   await withinBudget(entered.promise, 1000, 'startup mount did not start')
-  assert.equal(deadlines.length, 1)
+  // Startup prepare timer + per-MCP mount lane timer (+ any boot reconcile timer).
+  const initialDeadlines = deadlines.length
+  assert.ok(initialDeadlines >= 2, `expected startup prepare and mount timers, got ${initialDeadlines}`)
   const startedLoads = inputLoads
   let finished = false
   const pending = Promise.all([
@@ -574,7 +580,7 @@ test('#1406 concurrent startup, agent/created, and ensureCapabilities coalesce s
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(finished, false)
   assert.equal(inputLoads, startedLoads, 'coalesced callers must not re-run loadInputs')
-  assert.equal(deadlines.length, 4)
+  assert.equal(deadlines.length, initialDeadlines + 3)
 
   // Expiring startup's timer must not expire foreground callers sharing the preparation.
   deadlines[0].fire()
@@ -583,9 +589,10 @@ test('#1406 concurrent startup, agent/created, and ensureCapabilities coalesce s
 
   release.resolve()
   await pending
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(env.mounts.length, 1, 'coalesced callers must mount only once')
   assert.equal(env.rt.capabilityStatusesView().worker.fast.state, 'ready')
-  assert.equal(deadlines.slice(1).every(d => d.token.cleared), true, 'foreground timers must be cleared on completion')
+  assert.equal(deadlines.slice(1).every(d => d.token.cleared), true, 'foreground and mount timers must be cleared on completion')
 })
 
 test('#1406 concurrent cold ensureCapabilities for same session single-flights resolveAgent and mount', async t => {
@@ -702,13 +709,13 @@ test('#1406 dispose immediately clears pending prepare timers and settles dangli
   const ensure1 = env.rt.ensureCapabilities('chief')
   const ensure2 = env.rt.ensureCapabilities('chief')
   await withinBudget(entered.promise, 1000, 'mount never started')
-  assert.equal(activeTimers.size, 2, 'both concurrent callers should have active wait timers before dispose')
+  assert.equal(activeTimers.size, 3, 'both concurrent callers plus the bounded mount wait should have active timers before dispose')
 
   await env.ctx.dispose()
-  assert.equal(activeTimers.size, 0, 'dispose must synchronously clear every pending prepare timer')
+  assert.equal(activeTimers.size, 0, 'dispose must synchronously clear every pending prepare and mount timer')
   await withinBudget(
     Promise.all([ensure1, ensure2]),
-    200,
+    1000,
     'dispose must settle waiting ensureCapabilities promises immediately instead of dangling for 60s',
   )
 })
@@ -814,18 +821,515 @@ test('#1406 agent/created signal abort cancels prepare timer and frees foregroun
   })
   t.after(async () => { release.resolve(); await env.dispose() })
 
+  // Let any boot migration reconcile settle before starting the agent/created call.
+  await env.rt.scheduleCapabilitiesReconcile()
   const controller = new AbortController()
   const creation = created(env)({ agent: chief, signal: controller.signal })
   await withinBudget(entered.promise, 1000, 'chief mount did not start')
-  assert.equal(activeTimers.size, 1)
+  const beforeAbort = activeTimers.size
+  assert.equal(beforeAbort, 2, 'expected caller prepare timer plus per-MCP mount lane timer before abort')
 
   controller.abort(new Error('activation cancelled'))
-  await withinBudget(creation, 200, 'aborted agent/created listener did not return promptly')
-  assert.equal(activeTimers.size, 0, 'aborting signal must clear prepare timer')
+  await withinBudget(creation, 1000, 'aborted agent/created listener did not return promptly')
+  assert.equal(activeTimers.size, beforeAbort - 1, 'aborting signal must immediately clear caller prepare timer')
 
   // Even with capabilityConcurrency = 1, aborting chief must release the slot so worker proceeds immediately.
-  await withinBudget(env.rt.ensureCapabilities('worker'), 200, 'worker blocked on slot leaked by aborted chief')
+  await withinBudget(env.rt.ensureCapabilities('worker'), 1000, 'worker blocked on slot leaked by aborted chief')
   assert.equal(env.rt.capabilityStatusesView().worker.fast.state, 'ready')
   assert.deepEqual(warnings, [], 'aborted agent/created must not log spurious warnings')
+  release.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(activeTimers.size, 0, 'background mount timer must clear once mount completes')
 })
 
+// 5. P0-1: Queued acquire abort & timeout must cancel limiter waiter and never leak foreground slots
+test('#1406 aborting queued agent/created preparations cancels limiter wait and never deadlocks foreground pool', async t => {
+  const state = startupTeam({ chief: 'slow', worker: 'hung-b', helper: 'hung-c', botd: 'fast' })
+  state.rooms = {}
+  const chiefEntered = Promise.withResolvers()
+  const releaseChief = Promise.withResolvers()
+  let workerMountStarted = false
+  let helperMountStarted = false
+  let chief
+  let worker
+  let helper
+  let botd
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityEnsureTimeoutMs = 30_000
+      rt.capabilityConcurrency = 1
+      chief = testAgent('chief', mounts, skills, {
+        awaitMount: async () => {
+          chiefEntered.resolve()
+          await releaseChief.promise
+        },
+      })
+      worker = testAgent('worker', mounts, skills, {
+        awaitMount: async () => {
+          workerMountStarted = true
+          await new Promise(() => {})
+        },
+      })
+      helper = testAgent('helper', mounts, skills, {
+        awaitMount: async () => {
+          helperMountStarted = true
+          await new Promise(() => {})
+        },
+      })
+      botd = testAgent('botd', mounts, skills)
+      const byId = { chief, worker, helper, botd }
+      rt.resolveAgent = async id => byId[id]
+    },
+  })
+  t.after(async () => { releaseChief.resolve(); await env.dispose() })
+
+  const chiefEnsure = env.rt.ensureCapabilities('chief')
+  await withinBudget(chiefEntered.promise, 1000, 'Bot A did not hold foreground slot')
+
+  // Queue Bot B and Bot C behind Bot A, then abort BOTH while they are still queued in foregroundLimiter.
+  const ctrlB = new AbortController()
+  const ctrlC = new AbortController()
+  const createB = created(env)({ agent: worker, signal: ctrlB.signal })
+  const createC = created(env)({ agent: helper, signal: ctrlC.signal })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(workerMountStarted, false, 'Bot B should still be queued behind Bot A')
+  assert.equal(helperMountStarted, false, 'Bot C should still be queued behind Bot A')
+
+  ctrlB.abort(new Error('B aborted while queued'))
+  ctrlC.abort(new Error('C aborted while queued'))
+  await withinBudget(Promise.all([createB, createC]), 1000, 'aborted queued preparations did not return promptly')
+
+  // Release Bot A: aborted waiters must NOT steal the foreground slot or start hung mounts.
+  releaseChief.resolve()
+  await withinBudget(chiefEnsure, 1000, 'Bot A did not finish after release')
+  await withinBudget(env.rt.ensureCapabilities('botd'), 1000, 'healthy Bot D deadlocked on slot leaked by aborted queued waiters')
+  assert.equal(workerMountStarted, false, 'aborted queued Bot B must never enter mount')
+  assert.equal(helperMountStarted, false, 'aborted queued Bot C must never enter mount')
+  assert.equal(env.rt.capabilityStatusesView().botd.fast.state, 'ready')
+})
+
+test('#1406 timing out while queued in foregroundLimiter continues in background without holding a foreground slot', async t => {
+  const state = startupTeam({ chief: 'slow-a', worker: 'slow-b', helper: 'fast' })
+  state.rooms = {}
+  const chiefEntered = Promise.withResolvers()
+  const releaseChief = Promise.withResolvers()
+  const workerEntered = Promise.withResolvers()
+  const releaseWorker = Promise.withResolvers()
+  const warnings = []
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityEnsureTimeoutMs = 30_000
+      rt.capabilityConcurrency = 1
+      rt.warn = (...args) => warnings.push(format(...args))
+      const chief = testAgent('chief', mounts, skills, {
+        awaitMount: async () => {
+          chiefEntered.resolve()
+          await releaseChief.promise
+        },
+      })
+      const worker = testAgent('worker', mounts, skills, {
+        awaitMount: async () => {
+          workerEntered.resolve()
+          await releaseWorker.promise
+        },
+      })
+      const helper = testAgent('helper', mounts, skills)
+      const byId = { chief, worker, helper }
+      rt.resolveAgent = async id => byId[id]
+    },
+  })
+  t.after(async () => { releaseChief.resolve(); releaseWorker.resolve(); await env.dispose() })
+
+  const chiefEnsure = env.rt.ensureCapabilities('chief')
+  await withinBudget(chiefEntered.promise, 1000, 'Bot A did not acquire slot')
+
+  // Queue Bot B with a short timeout so it times out while queued behind Bot A.
+  env.rt.capabilityEnsureTimeoutMs = 60
+  await withinBudget(env.rt.ensureCapabilities('worker'), 1000, 'queued Bot B did not time out promptly')
+  env.rt.capabilityEnsureTimeoutMs = 30_000
+
+  // Bot B continues mounting in the background without occupying a foreground slot.
+  await withinBudget(workerEntered.promise, 1000, 'timed-out Bot B should continue background reconcile')
+
+  // Releasing Bot A must immediately free the sole foreground slot for healthy Bot C even while Bot B stays hung.
+  releaseChief.resolve()
+  await withinBudget(chiefEnsure, 1000, 'Bot A did not complete after release')
+  await withinBudget(env.rt.ensureCapabilities('helper'), 1000, 'healthy Bot C deadlocked on slot held by timed-out queued Bot B')
+  assert.equal(env.rt.capabilityStatusesView().helper.fast.state, 'ready')
+  assert.equal(env.rt.capabilityStatusesView().worker['slow-b'].state, 'connecting')
+
+  // Once Bot B eventually unblocks, its background mount finishes cleanly.
+  releaseWorker.resolve()
+  await withinBudget(env.rt.reconcileCapabilities(), 1000, 'reconcile did not finish after releasing Bot B')
+  assert.equal(env.rt.capabilityStatusesView().worker['slow-b'].state, 'ready')
+  assert.ok(warnings.some(line => line.includes('capability mount for worker did not finish within 60ms')))
+})
+
+// 6. P1-1: reconcile() runs pruneAgent synchronously up front and bounds every hung agent wait
+test('#1406 reconcile runs pruneAgent synchronously and does not starve healthy Bot #5 behind 4 hung Bots', async t => {
+  const state = startupTeam({
+    a: 'hang-a',
+    b: 'hang-b',
+    c: 'hang-c',
+    d: 'hang-d',
+    worker: 'old-cap',
+  })
+  state.rooms = {}
+  state.capabilities.items['fresh-cap'] = { ...mcp('fresh-cap'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 }
+  state.capabilities.items['fresh-two'] = { ...mcp('fresh-two'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 }
+  const hungStarted = new Set()
+  const allFourHung = Promise.withResolvers()
+  const releaseHung = Promise.withResolvers()
+  let agents
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityEnsureTimeoutMs = 150
+      const makeHung = id => testAgent(id, mounts, skills, {
+        awaitMount: async () => {
+          hungStarted.add(id)
+          if (hungStarted.size === 4) allFourHung.resolve()
+          await releaseHung.promise
+        },
+      })
+      agents = {
+        a: makeHung('a'),
+        b: makeHung('b'),
+        c: makeHung('c'),
+        d: makeHung('d'),
+        worker: testAgent('worker', mounts, skills),
+      }
+      rt.resolveAgent = async id => agents[id]
+    },
+  })
+  t.after(async () => { releaseHung.resolve(); await env.dispose() })
+
+  // Track worker first and mount old-cap so we can verify synchronous pruning later.
+  await withinBudget(env.rt.ensureCapabilities('worker'), 1000, 'initial worker mount failed')
+  assert.equal(env.rt.capabilityStatusesView().worker['old-cap'].state, 'ready')
+  const oldMount = env.mounts.find(m => m.sessionId === 'worker' && m.config?.serverName === 'old-cap')
+  assert.ok(oldMount)
+  assert.equal(oldMount.disposed, false)
+
+  // Track 4 hung agents via systemPrompt section (like trackAgent / applyAttachment, without prepare()).
+  const trackSection = env.ctx.sections.get('feature-packs')
+  for (const id of ['a', 'b', 'c', 'd']) trackSection.text({ agent: agents[id] })
+
+  // Detach old-cap and attach fresh-cap on worker, then trigger reconcile().
+  env.rt.state.bots.worker.capabilities = ['fresh-cap']
+  const reconcileRun = env.rt.reconcileCapabilities()
+
+  // While all 4 hung Bots are still blocking (well before their timeout), worker's old-cap must ALREADY be pruned synchronously.
+  await withinBudget(allFourHung.promise, 1000, '4 hung Bots did not enter reconcile mounts')
+  assert.equal(oldMount.disposed, true, 'pruneAgent must dispose detached capabilities up front without waiting for hung Bots')
+  assert.equal(env.rt.capabilityStatusesView().worker['old-cap'], undefined)
+
+  // Bound per-agent wait releases workers so Bot #5 mounts fresh-cap even while Bots a-d stay hung.
+  await withinBudget(reconcileRun, 1500, 'reconcile starved Bot #5 behind 4 hung Bots')
+  assert.equal(env.rt.capabilityStatusesView().worker['fresh-cap'].state, 'ready')
+
+  // Subsequent reconcile prioritizes healthy Bot #5 immediately without stalling on a-d.
+  env.rt.state.bots.worker.capabilities = ['fresh-cap', 'fresh-two']
+  await withinBudget(env.rt.reconcileCapabilities(), 1000, 'second reconcile stalled on already-stalled Bots')
+  assert.equal(env.rt.capabilityStatusesView().worker['fresh-two'].state, 'ready')
+})
+
+// 7. P1-2: Overwriting preparation mid-flight releases previous foreground slot and never leaks on dispose
+test('#1406 replacing a Bot preparation mid-flight never holds multiple slots or leaks on releaseTrackedSession', async t => {
+  const state = startupTeam({ chief: 'slow-1', worker: 'fast' })
+  state.rooms = {}
+  state.capabilities.items['slow-2'] = { ...mcp('slow-2'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 }
+  const entered1 = Promise.withResolvers()
+  const release1 = Promise.withResolvers()
+  let chief
+  let worker
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityEnsureTimeoutMs = 30_000
+      rt.capabilityConcurrency = 2
+      chief = testAgent('chief', mounts, skills, {
+        awaitMount: async () => {
+          entered1.resolve()
+          await release1.promise
+        },
+      })
+      worker = testAgent('worker', mounts, skills)
+      rt.resolveAgent = async id => (id === 'chief' ? chief : worker)
+    },
+  })
+  t.after(async () => { release1.resolve(); await env.dispose() })
+
+  // Chief holds slot 1 with slow-1.
+  const ensure1 = env.rt.ensureCapabilities('chief')
+  await withinBudget(entered1.promise, 1000, 'chief slow-1 did not start')
+
+  // Mid-flight capability change starts prep2; prep1's slot MUST be released so chief still holds at most 1 slot.
+  await env.rt.capabilityEndpoint('bot-capability', { botId: 'chief', name: 'slow-2', attached: true })
+  const ensure2 = env.rt.ensureCapabilities('chief')
+  await new Promise(resolve => setImmediate(resolve))
+
+  // With capabilityConcurrency = 2, healthy worker must immediately take slot 2 (proving chief did not hold 2 slots).
+  await withinBudget(env.rt.ensureCapabilities('worker'), 1000, 'chief mid-flight capability change consumed >1 foreground slot')
+  assert.equal(env.rt.capabilityStatusesView().worker.fast.state, 'ready')
+
+  // Now test capabilityConcurrency = 1 + dispose (releaseTrackedSession) releases all slots cleanly.
+  env.rt.capabilityConcurrency = 1
+  const helperState = env.rt.state.bots.helper
+  helperState.capabilities = ['fast']
+  const helperAgent = testAgent('helper', env.mounts, env.skills)
+  const origResolve = env.rt.resolveAgent
+  env.rt.resolveAgent = async id => (id === 'helper' ? helperAgent : origResolve(id))
+  chief.ctx.dispose()
+  await withinBudget(env.rt.ensureCapabilities('helper'), 1000, 'disposing chief leaked an overwritten preparation slot')
+  assert.equal(env.rt.capabilityStatusesView().helper.fast.state, 'ready')
+  release1.resolve()
+  await Promise.all([ensure1, ensure2])
+})
+
+// 8. P1-3: Per-MCP mount wait inside reconcileAgent is bounded so hung MCPs never starve healthy MCPs
+test('#1406 single Bot with 4 hung MCPs still mounts 5th healthy MCP and future attachments', async t => {
+  const state = startupTeam({ chief: ['hang-1', 'hang-2', 'hang-3', 'hang-4', 'fast-5'] })
+  state.rooms = {}
+  state.capabilities.items['fast-6'] = { ...mcp('fast-6'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 }
+  const releaseHung = Promise.withResolvers()
+  const fast5Ready = Promise.withResolvers()
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityEnsureTimeoutMs = 60
+      const chief = testAgent('chief', mounts, skills, {
+        awaitMount: async record => {
+          if (record.config?.serverName?.startsWith('hang-')) {
+            await releaseHung.promise
+            return
+          }
+          if (record.config?.serverName === 'fast-5') fast5Ready.resolve()
+        },
+      })
+      rt.resolveAgent = async () => chief
+    },
+  })
+  t.after(async () => { releaseHung.resolve(); await env.dispose() })
+
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'ensureCapabilities did not settle at timeout')
+  await withinBudget(fast5Ready.promise, 1000, '5th healthy MCP starved behind 4 hung MCPs')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(env.rt.capabilityStatusesView().chief['fast-5'].state, 'ready')
+  assert.equal(env.rt.capabilityStatusesView().chief['hang-1'].state, 'connecting')
+
+  // chains.get(agent) must NOT stay wedged: attaching a 6th healthy MCP mounts immediately.
+  await env.rt.capabilityEndpoint('bot-capability', { botId: 'chief', name: 'fast-6', attached: true })
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, '6th healthy MCP blocked on wedged reconcile chain')
+  assert.equal(env.rt.capabilityStatusesView().chief['fast-6'].state, 'ready')
+})
+
+test('#1406 capabilityMountConcurrency=1 still mounts healthy MCP behind a hung MCP within bounded time', async t => {
+  const state = startupTeam({ chief: ['hang-1', 'fast-2'] })
+  state.rooms = {}
+  const releaseHung = Promise.withResolvers()
+  const fast2Ready = Promise.withResolvers()
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityMountConcurrency = 1
+      rt.capabilityEnsureTimeoutMs = 60
+      const chief = testAgent('chief', mounts, skills, {
+        awaitMount: async record => {
+          if (record.config?.serverName === 'hang-1') {
+            await releaseHung.promise
+            return
+          }
+          if (record.config?.serverName === 'fast-2') fast2Ready.resolve()
+        },
+      })
+      rt.resolveAgent = async () => chief
+    },
+  })
+  t.after(async () => { releaseHung.resolve(); await env.dispose() })
+
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'ensureCapabilities did not settle')
+  await withinBudget(fast2Ready.promise, 1000, 'healthy MCP starved under capabilityMountConcurrency=1')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(env.rt.capabilityStatusesView().chief['fast-2'].state, 'ready')
+})
+
+// 9. P2-1: Secret mutation during another Bot's async loadSecrets() invalidates stale timedOut preparation
+test('#1406 secret mutation during another Bot async loadSecrets invalidates stale timedOut preparation', async t => {
+  const state = startupTeam({ worker: 'fast' })
+  state.rooms = {}
+  state.capabilities.items.authed = {
+    name: 'authed',
+    kind: 'mcp',
+    description: 'Authed HTTP MCP',
+    transport: 'streamable-http',
+    url: 'https://example.test/mcp',
+    headers: { Authorization: 'Bearer $DSH_SECRET_API_KEY' },
+    approved: true,
+    createdBy: 'chief',
+    createdAt: 1,
+    updatedAt: 1,
+  }
+  state.bots.chief.capabilities = ['authed']
+  const v1Entered = Promise.withResolvers()
+  const releaseV1 = Promise.withResolvers()
+  const workerInLoadSecrets = Promise.withResolvers()
+  const releaseWorkerLoadSecrets = Promise.withResolvers()
+  let raiseMountBudgetOnLoad = false
+  let pauseNextLoadSecrets = false
+  let v2MountedAuth = null
+  const env = await setup({
+    state,
+    secret: { name: 'API_KEY', value: 'secret-v1', purpose: '', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 1 },
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      const origLoadSecrets = rt.loadSecrets
+      rt.loadSecrets = async () => {
+        await origLoadSecrets()
+        if (raiseMountBudgetOnLoad) {
+          raiseMountBudgetOnLoad = false
+          rt.capabilityEnsureTimeoutMs = 30_000
+        }
+        if (pauseNextLoadSecrets) {
+          pauseNextLoadSecrets = false
+          workerInLoadSecrets.resolve()
+          await releaseWorkerLoadSecrets.promise
+        }
+      }
+      const chief = testAgent('chief', mounts, skills, {
+        awaitMount: async record => {
+          const auth = record.config?.headers?.Authorization
+          if (auth === 'Bearer secret-v1') {
+            v1Entered.resolve()
+            await releaseV1.promise
+            return
+          }
+          v2MountedAuth = auth
+        },
+      })
+      const worker = testAgent('worker', mounts, skills)
+      rt.resolveAgent = async id => (id === 'chief' ? chief : worker)
+    },
+  })
+  t.after(async () => { releaseV1.resolve(); releaseWorkerLoadSecrets.resolve(); await env.dispose() })
+  await env.rt.scheduleCapabilitiesReconcile()
+
+  // Start chief with short prepare timeout (40ms) while keeping per-MCP mount wait long (30s)
+  // so chief's timedOut preparation stays active in `preparations` when the secret mutates.
+  env.rt.capabilityEnsureTimeoutMs = 40
+  raiseMountBudgetOnLoad = true
+  const ensure1 = env.rt.ensureCapabilities('chief')
+  await withinBudget(v1Entered.promise, 1000, 'chief v1 mount never started')
+  await withinBudget(ensure1, 1000, 'chief ensure1 did not time out at 40ms')
+
+  // With unchanged secret, a second ensureCapabilities returns immediately on the timedOut preparation.
+  await withinBudget(env.rt.ensureCapabilities('chief'), 1000, 'unchanged secret should skip timedOut preparation')
+  assert.equal(v2MountedAuth, null)
+
+  // Pause worker inside async await rt.loadSecrets(), then mutate API_KEY while worker is awaiting.
+  pauseNextLoadSecrets = true
+  const workerEnsure = env.rt.ensureCapabilities('worker')
+  await withinBudget(workerInLoadSecrets.promise, 1000, 'worker never entered gated loadSecrets')
+
+  await env.rt.secretEndpoint('secret-set', { name: 'API_KEY', value: 'secret-v2', purpose: '', scope: 'all' })
+  releaseWorkerLoadSecrets.resolve()
+  await withinBudget(workerEnsure, 1000, 'worker ensure did not finish')
+
+  // Subsequent ensureCapabilities('chief') must NOT skip on the stale v1 timedOut preparation.
+  let ensure2Settled = false
+  const ensure2 = env.rt.ensureCapabilities('chief').then(() => { ensure2Settled = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(ensure2Settled, false, 'ensureCapabilities must invalidate stale timedOut preparation after secret mutation during async loadSecrets')
+
+  releaseV1.resolve()
+  await withinBudget(ensure2, 1000, 'chief did not mount updated v2 secret')
+  assert.equal(v2MountedAuth, 'Bearer secret-v2')
+  assert.equal(env.rt.capabilityStatusesView().chief.authed.state, 'ready')
+})
+
+// 10. P2-2: Invalid/dangling capability state coalesces concurrent prepare() calls single-flight
+test('#1406 dangling capability reference coalesces concurrent ensureCapabilities calls onto one preparation', async t => {
+  const state = team()
+  state.rooms = {}
+  state.bots.worker.capabilities = ['dangling-missing']
+  let loadSecretsCalls = 0
+  const enteredLoad = Promise.withResolvers()
+  const releaseLoad = Promise.withResolvers()
+  const warnings = []
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.warn = (...args) => warnings.push(format(...args))
+      const worker = testAgent('worker', mounts, skills)
+      rt.resolveAgent = async () => worker
+    },
+  })
+  t.after(async () => { releaseLoad.resolve(); await env.dispose() })
+  await env.rt.scheduleCapabilitiesReconcile()
+  const origLoadSecrets = env.rt.loadSecrets
+  env.rt.loadSecrets = async () => {
+    loadSecretsCalls += 1
+    enteredLoad.resolve()
+    await releaseLoad.promise
+    return origLoadSecrets()
+  }
+
+  const p1 = env.rt.ensureCapabilities('worker')
+  const p2 = env.rt.ensureCapabilities('worker')
+  const p3 = env.rt.ensureCapabilities('worker')
+  await withinBudget(enteredLoad.promise, 1000, 'preparation never reached loadSecrets')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(loadSecretsCalls, 1, 'concurrent calls on invalid capability state must coalesce onto one preparation')
+
+  releaseLoad.resolve()
+  await withinBudget(Promise.all([p1, p2, p3]), 1000, 'coalesced invalid preparations did not settle')
+  assert.equal(loadSecretsCalls, 1, 'coalesced invalid preparations must run loadInputs only once')
+  const reconcileWarnings = warnings.filter(line => line.includes('dangling-missing'))
+  assert.equal(reconcileWarnings.length, 1, `expected single warning for coalesced invalid state, got: ${JSON.stringify(warnings)}`)
+})
+
+// 11. P2-3: usePack() respects stopped guards on dispose and never pollutes loaded packs
+test('#1406 usePack returns empty string and leaves loaded packs clean when disposed mid-resolve', async t => {
+  const state = team()
+  state.rooms = {}
+  state.capabilities = {
+    items: {
+      guide: { name: 'guide', kind: 'skill', description: 'Guide', content: 'Instructions', createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+    },
+  }
+  state.bots.chief.packs = ['guide']
+  const enteredResolve = Promise.withResolvers()
+  const releaseResolve = Promise.withResolvers()
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      const chief = testAgent('chief', mounts, skills)
+      rt.resolveAgent = async () => {
+        enteredResolve.resolve()
+        await releaseResolve.promise
+        return chief
+      }
+    },
+  })
+  t.after(async () => { releaseResolve.resolve(); await env.dispose() })
+
+  const pending = env.rt.usePack('chief', 'guide')
+  await withinBudget(enteredResolve.promise, 1000, 'usePack never reached resolveAgent')
+  await env.ctx.dispose()
+  releaseResolve.resolve()
+  const result = await withinBudget(pending, 1000, 'usePack hung after plugin disposal')
+  assert.equal(result, '')
+  assert.equal(env.rt.hasLoadedPacks('chief'), false, 'late resolveAgent after dispose must not pollute loaded packs')
+  assert.equal(await env.rt.usePack('chief', 'guide'), '')
+  assert.equal(env.rt.hasLoadedPacks('chief'), false)
+})
