@@ -53,24 +53,45 @@ const MAX_MODELS = 500
 // address) decode images with stb_image, which has no WebP decoder: any WebP data
 // URL is refused with "Failed to load image or audio file" (#3964). Upstream, an
 // alpha-bearing screenshot is re-encoded to WebP at the request layer whenever it
-// exceeds the route's 1 MiB / 2048^2px inline budget, so even a PNG tool screenshot
-// reached llama.cpp as WebP. Raising those two budgets past the attachment
-// normalization caps (4 MiB, 2048x2048) makes the request layer pass the already
-// normalized PNG/JPEG bytes through untouched. Remote endpoints keep pi-ai's
-// defaults: their payloads get no larger, and hosted vision APIs accept WebP.
+// exceeds the route's 1 MiB inline budget, so even a PNG tool screenshot reached
+// llama.cpp as WebP. Raising the byte budget to the attachment normalization
+// target (4 MiB — a ladder target, not a hard cap: the smallest ladder output is
+// kept when nothing fits) makes the request layer pass already-normalized
+// PNG/JPEG bytes through untouched. The pixel budget needs no pin: normalized
+// images are already bounded to pi-ai's 2048^2 default by that same policy.
+// Scope is deliberately partial: uploads already stored as .webp pass through as
+// WebP, and alpha images whose smallest normalized form still exceeds 4 MiB
+// re-encode to WebP upstream. Closing those needs route-level format negotiation
+// in DSH (dsh-attachment-local / dsh-llm-pi-ai), not a budget here.
+// Remote endpoints keep pi-ai's defaults: their payloads get no larger, and
+// hosted vision APIs accept WebP.
 const LOCAL_IMAGE_REQUEST_BUDGET = {
-  requestImagePixelBudget: 2048 * 2048,
   requestImageMaxBytes: 4 * 1024 * 1024,
 }
 
 const PRIVATE_IPV4 = /^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/
-const LOOPBACK_HOSTS = new Set(['localhost', '::1'])
+const LOOPBACK_HOSTS = new Set(['localhost', '::1', '0.0.0.0'])
+
+// IPv6 loopback-adjacent locals: ULA fc00::/7, link-local fe80::/10, and
+// IPv4-mapped ::ffff:a.b.c.d (WHATWG URL normalizes the dotted form to hex
+// groups, e.g. [::ffff:127.0.0.1] -> ::ffff:7f00:1).
+function isLocalIpv6(host) {
+  const mapped = host.match(/^::ffff:(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/)
+  if (mapped !== null) {
+    const ipv4 = mapped[1] ?? `${parseInt(mapped[2], 16) >> 8}.${parseInt(mapped[2], 16) & 0xff}.${parseInt(mapped[3], 16) >> 8}.${parseInt(mapped[3], 16) & 0xff}`
+    return PRIVATE_IPV4.test(ipv4)
+  }
+  const first = parseInt(host.split(':')[0] || '0', 16)
+  if (Number.isNaN(first)) return false
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80
+}
+
 const isLocalEndpoint = (baseURL) => {
   if (typeof baseURL !== 'string') return false
   let url
   try { url = new URL(baseURL) } catch { return false }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  return LOOPBACK_HOSTS.has(host) || PRIVATE_IPV4.test(host)
+  return LOOPBACK_HOSTS.has(host) || PRIVATE_IPV4.test(host) || isLocalIpv6(host)
 }
 const CUSTOM_COMPAT = {
   'openai-completions': {
@@ -233,21 +254,37 @@ function compatForRoute(id, profile) {
   return { ...defaults, ...current }
 }
 
-// The route's inline image budgets: a local vision server keeps the normalized
+// The route's inline image budget: a local vision server keeps the normalized
 // PNG/JPEG bytes (see LOCAL_IMAGE_REQUEST_BUDGET); anything else inherits pi-ai's
-// defaults by leaving the fields unset. Explicit user settings win per field.
+// defaults by leaving the field unset. Explicit user settings win per field.
+// A route with no recorded protocol is an OpenAI-completions custom route by the
+// same fallback CUSTOM_COMPAT uses, so a local custom profile saved without
+// `api` (DSH Models page legacy) still gets the budget.
 function imageBudgetForRoute(id, profile) {
   if (typeof profile !== 'object' || profile === null) return undefined
   const api = typeof profile.api === 'string'
     ? profile.api
     : (typeof profile.baseURL === 'string' || Array.isArray(profile.models)) ? catalogProtocol(id) : undefined
-  if (api !== 'openai-completions' || !isLocalEndpoint(profile.baseURL)) return undefined
+  if (api !== undefined && api !== 'openai-completions') return undefined
+  if (!isLocalEndpoint(profile.baseURL)) return undefined
   const budget = {}
   for (const field of Object.keys(LOCAL_IMAGE_REQUEST_BUDGET)) {
     const value = whole(profile[field]) ?? LOCAL_IMAGE_REQUEST_BUDGET[field]
     if (!sameValue(profile[field], value)) budget[field] = value
   }
   return Object.keys(budget).length > 0 ? budget : undefined
+}
+
+// Budget fields this host left behind on a route that is no longer local: only
+// exact copies of the auto-filled default are removed; a hand-set value stays.
+function staleImageBudgetForRoute(id, profile) {
+  if (typeof profile !== 'object' || profile === null) return undefined
+  if (isLocalEndpoint(profile.baseURL)) return undefined
+  const fields = []
+  for (const field of Object.keys(LOCAL_IMAGE_REQUEST_BUDGET)) {
+    if (sameValue(profile[field], LOCAL_IMAGE_REQUEST_BUDGET[field])) fields.push(field)
+  }
+  return fields.length > 0 ? fields : undefined
 }
 
 const stale = () => Object.assign(new Error('The provider settings changed in another window; open the provider again and retry'), { code: 'bot/stale' })
@@ -473,6 +510,12 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       if (budget !== undefined) {
         for (const [field, value] of Object.entries(budget)) {
           ops.push({ op: 'set', path: ['providers', id, field], value })
+        }
+      }
+      const staleBudget = staleImageBudgetForRoute(id, profile)
+      if (staleBudget !== undefined) {
+        for (const field of staleBudget) {
+          ops.push({ op: 'unset', path: ['providers', id, field] })
         }
       }
     }

@@ -258,9 +258,7 @@ test('local OpenAI-compatible routes keep images inline in PNG/JPEG instead of W
   const { rt, writes } = dsh({ user, catalog: { anthropic: ['claude-a'] } })
   await rt.providersView()
   assert.deepEqual(writes, [['llm-pi-ai', [
-    { op: 'set', path: ['providers', 'mini-local', 'requestImagePixelBudget'], value: 2048 * 2048 },
     { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
-    { op: 'set', path: ['providers', 'lan-box', 'requestImagePixelBudget'], value: 2048 * 2048 },
   ]]])
   // A second read sees every budget in place and writes nothing again.
   writes.length = 0
@@ -269,10 +267,105 @@ test('local OpenAI-compatible routes keep images inline in PNG/JPEG instead of W
   // The written budgets satisfy the real dsh-llm-pi-ai schema.
   const section = rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai')
   const validated = PiAiConfig(section.value).providers.get()
-  assert.equal(validated['mini-local'].requestImagePixelBudget, 2048 * 2048)
   assert.equal(validated['mini-local'].requestImageMaxBytes, 4 * 1024 * 1024)
   assert.equal(validated['lan-box'].requestImageMaxBytes, 2 * 1024 * 1024)
   assert.equal(validated['relay'].requestImageMaxBytes, 1024 * 1024)
+})
+
+test('a local custom route saved without a protocol still keeps images inline (#3964)', async () => {
+  const user = {
+    providers: {
+      // DSH Models page legacy shape: no `api`, no catalog protocol for the id.
+      'mini-local': {
+        baseURL: 'http://localhost:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        models: [{ id: 'qwen-vl' }],
+      },
+      // Same legacy shape pointed at a remote gateway: no budget is written.
+      'remote-legacy': {
+        baseURL: 'https://gateway.example/v1',
+        compat: { supportsDeveloperRole: false },
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user })
+  await rt.providersView()
+  assert.deepEqual(writes, [['llm-pi-ai', [
+    { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+  ]]])
+})
+
+test('a route moved from local to remote drops the auto-filled image budget and keeps hand-set ones (#3964)', async () => {
+  const user = {
+    providers: {
+      // Was local, now remote: the auto-filled 4 MiB default must not linger.
+      'moved-auto': {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 4 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+      // Hand-set values are the user's choice and stay.
+      'moved-manual': {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 2 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user })
+  await rt.providersView()
+  assert.deepEqual(writes, [['llm-pi-ai', [
+    { op: 'unset', path: ['providers', 'moved-auto', 'requestImageMaxBytes'] },
+  ]]])
+  // A second read writes nothing again.
+  writes.length = 0
+  await rt.providersView()
+  assert.deepEqual(writes, [])
+})
+
+test('loopback-adjacent hosts count as local for the image budget (#3964)', async () => {
+  const localURLs = [
+    'http://0.0.0.0:8686/v1',
+    'http://[::ffff:127.0.0.1]:8686/v1',
+    'http://[fd00::1]:8686/v1',
+    'http://[fe80::1]:8686/v1',
+  ]
+  for (const baseURL of localURLs) {
+    const user = {
+      providers: {
+        'mini-local': {
+          api: 'openai-completions',
+          baseURL,
+          compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+          models: [{ id: 'qwen-vl' }],
+        },
+      },
+    }
+    const { rt, writes } = dsh({ user })
+    await rt.providersView()
+    assert.deepEqual(writes, [['llm-pi-ai', [
+      { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+    ]]], baseURL)
+  }
+  // A public IPv6 literal is not local.
+  const remote = {
+    providers: {
+      'mini-local': {
+        api: 'openai-completions',
+        baseURL: 'http://[2606:4700::1]:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user: remote })
+  await rt.providersView()
+  assert.deepEqual(writes, [])
 })
 
 test('a newly added local custom route carries the inline image budgets (#3964)', async () => {
@@ -286,7 +379,6 @@ test('a newly added local custom route carries the inline image budgets (#3964)'
     models: [{ id: 'qwen-vl', inputModalities: ['text', 'image'] }],
   })
   const profile = writes.at(-1)[1].find(op => op.op === 'set' && op.path[0] === 'providers').value
-  assert.equal(profile.requestImagePixelBudget, 2048 * 2048)
   assert.equal(profile.requestImageMaxBytes, 4 * 1024 * 1024)
   // And the profile validates against the real dsh-llm-pi-ai schema.
   const validated = PiAiConfig({ providers: { 'mini-local': profile } }).providers.get()['mini-local']
