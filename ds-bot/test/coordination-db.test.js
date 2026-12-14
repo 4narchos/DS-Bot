@@ -2531,6 +2531,7 @@ for (const terminalOutcome of ['stopped', 'done', 'failed']) {
       force: true,
       summary: 'Group replies arrived',
       resultMeta: { role: 'report', renderedText: '[Group chat "Ops" · replies to your post]\nWriter: 文档没问题。' },
+      reparentReportToForeground: true,
     })
     assert.equal(settled.settled, true)
 
@@ -2569,6 +2570,7 @@ test('#3965: a live report-back parent keeps the original delivery untouched (no
     force: true,
     summary: 'Group replies arrived',
     resultMeta: { role: 'report', renderedText: '[Group chat "Ops" · replies to your post]\nWriter: 文档没问题。' },
+    reparentReportToForeground: true,
   })
   assert.equal(settled.settled, true)
 
@@ -2588,7 +2590,7 @@ test('#3965: delegate_work results stay archived on a terminal parent with no fo
   const { fg, parent, child } = setupReportCall(db, { reportBacked: false })
   db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
 
-  const settled = db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'worker finished' })
+  const settled = db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'worker finished', reparentReportToForeground: true })
   assert.equal(settled.settled, true)
   assert.equal(db.listInbox(parent.workId).length, 1)
   assert.equal(db.listInbox(parent.workId)[0].archived, true)
@@ -2600,7 +2602,7 @@ test('#3965: a report-back result never re-anchors twice and a terminal caller b
   const { fg, parent, child } = setupReportCall(db)
   db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
 
-  db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Group replies arrived' })
+  db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Group replies arrived', reparentReportToForeground: true })
   // A replayed settlement attempt is alreadyTerminal, so nothing re-inserts.
   const replay = db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Group replies arrived' })
   assert.equal(replay.alreadyTerminal, true)
@@ -2634,9 +2636,153 @@ test('#3965: a report-back result re-anchors even when the terminal parent holds
     force: true,
     summary: 'Group replies arrived',
     resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
   })
   assert.equal(settled.settled, true)
   assert.equal(db.listInbox(fg.workId).length, 1)
   assert.equal(db.listInbox(fg.workId)[0].archived, false)
   assert.equal(db.getWork(fg.workId).status, 'queued')
+})
+
+// #3975-R1 (Reviewer-Sec P1): reparenting must never mutate state before it is provably safe.
+// `ensureForegroundWork` resurrects terminal `fg:<botId>` rows as a side effect, so the guard
+// order is: read-only checks first, writes only for a proven-safe target. These three tests pin
+// each forbidden mutation path.
+test('#3975-R1: a report-back whose parent IS the terminal foreground work leaves that row stopped, unqueued, and unmodified', (t) => {
+  const { db } = makeDb(t)
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-a' }).work
+  const child = db.createWork({
+    botId: 'botA',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-fg',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-fg',
+    parentWorkId: fg.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botA',
+    calleeBotId: 'botA',
+    meta: { kind: 'room_report', reportId: 'rep-fg', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({ workId: fg.workId, outcome: 'stopped', force: true, summary: 'user stopped the foreground work' })
+  assert.equal(db.getWork(fg.workId).status, 'stopped')
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(settled.settled, true)
+
+  const after = db.getWork(fg.workId)
+  assert.equal(after.status, 'stopped', 'the terminal foreground row is NEVER resurrected')
+  assert.ok(after.finishedAt !== null, 'the terminal row keeps its finished marker')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false, 'nothing enters the scheduler queue')
+  assert.equal(db.listInbox(fg.workId).filter(row => row.kind === 'result').length, 1, 'only the archived copy exists on the row itself')
+  assert.equal(db.listInbox(fg.workId)[0].archived, true)
+})
+
+test('#3975-R1: a report-back never resurrects a DIFFERENT terminal foreground row for the same bot', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+  // The delegated parent ends terminal, AND the bot's own foreground row is already terminal
+  // too (e.g. the user stopped the chat's work earlier).
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+  db.settleWork({ workId: fg.workId, outcome: 'stopped', force: true, summary: 'foreground stopped' })
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(settled.settled, true)
+
+  const after = db.getWork(fg.workId)
+  assert.equal(after.status, 'stopped', 'the pre-existing terminal foreground row is NEVER resurrected')
+  assert.ok(after.finishedAt !== null, 'the terminal row keeps its finished marker')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false, 'nothing enters the scheduler queue')
+  assert.equal(db.listInbox(fg.workId).filter(row => row.kind === 'result' && row.payload?.reparentedFrom !== undefined).length, 0, 'no reparented copy is written onto a terminal row')
+  // The result is still preserved: archived on the terminal parent as honest history.
+  assert.equal(db.listInbox(parent.workId).length, 1)
+  assert.equal(db.listInbox(parent.workId)[0].archived, true)
+})
+
+test('#3975-R1: a report-back never creates an orphan foreground row for an unverified caller (deleted/stopped bot path)', (t) => {
+  const { db } = makeDb(t)
+  // The caller bot never had a foreground row (deleted bots never reach deliverRoomReport,
+  // and cascade stops carry no roster validity). The delegated parent is terminal.
+  const parent = db.createWork({ botId: 'botGone', kind: 'task', logicalAddress: 'bot:botGone:delegated', title: 'delegated turn' }).work
+  const child = db.createWork({
+    botId: 'botGone',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-gone',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-gone',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botGone',
+    calleeBotId: 'botGone',
+    meta: { kind: 'room_report', reportId: 'rep-gone', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'bot deleted' })
+
+  // Cascade-stop settlement carries NO reparentReportToForeground evidence (as stopWork does).
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'stopped',
+    force: true,
+    summary: 'Report caller deleted',
+  })
+  assert.equal(settled.settled, true)
+
+  assert.equal(db.getWork(`fg:botGone`), undefined, 'no orphan foreground row is ever created for an unverified caller')
+  assert.equal(db.getForegroundWork('botGone'), undefined)
+  assert.equal(db.peekReady({}).length, 0, 'nothing enters the scheduler queue')
+  assert.equal(db.listInbox(parent.workId).length, 1, 'the archived copy on the terminal parent is preserved')
+  assert.equal(db.listInbox(parent.workId)[0].archived, true)
+})
+
+test('#3975-R1: even WITH roster validity, a terminal deterministic foreground row blocks row creation but live rows still receive', (t) => {
+  const { db } = makeDb(t)
+  // Half of the guard: when the deterministic row exists terminal, even the validated path must skip.
+  const { fg, parent, child } = setupReportCall(db)
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+  db.settleWork({ workId: fg.workId, outcome: 'stopped', force: true, summary: 'foreground stopped' })
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.getWork(fg.workId).status, 'stopped')
+
+  // And the other half: a VALIDATED delivery with a live foreground row must still re-anchor.
+  const db2 = makeDb(t).db
+  const { fg: fg2, parent: parent2, child: child2 } = setupReportCall(db2)
+  db2.settleWork({ workId: parent2.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+  db2.settleWork({
+    workId: child2.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    reparentReportToForeground: true,
+  })
+  assert.equal(db2.listInbox(fg2.workId).length, 1, 'live foreground rows still receive the reparented copy')
+  assert.equal(db2.getWork(fg2.workId).status, 'queued')
 })

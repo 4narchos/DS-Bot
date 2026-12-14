@@ -764,6 +764,11 @@ export function createRoomReports(rt, deps) {
         summary: body,
         resultRef: long?.files?.[0]?.attachmentId,
         resultMeta,
+        // #3965/#3975-R1: deliverRoomReport already verified the caller Bot is still on the
+        // roster (it early-returns for deleted callers above), so this carries that validity
+        // into the settlement: only now may a terminally-orphaned report result re-anchor
+        // onto the caller's live foreground chat instead of rotting in the archived inbox.
+        reparentReportToForeground: true,
       })
       if (settled.alreadyTerminal) return
       const kickIds = new Set(settled.wokenParents ?? [])

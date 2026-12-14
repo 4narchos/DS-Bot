@@ -3354,6 +3354,13 @@ export function openCoordinationDb({
     archiveLate = true,
     notifyParents = true,
     suppressParentBotId,
+    // #3965/#3975-R1: opt-in evidence that the caller BOT of a report-back still exists on the
+    // roster. The DB layer has no roster reference, so validity must arrive as data from the
+    // one settlement path that already verified it: `deliverRoomReport` early-returns for
+    // deleted callers, making this flag a proof-carrying signal. Any other settlement (cascade
+    // stops of deleted bots, abandon-work, crashes) leaves it off and keeps pure archival
+    // semantics — terminal rows are never resurrected and no orphan foreground rows appear.
+    reparentReportToForeground = false,
   }) {
     nonEmptyString(workId, 'workId')
     oneOf(outcome, ['done', 'failed', 'stopped'], 'outcome')
@@ -3664,43 +3671,68 @@ export function openCoordinationDb({
           // foreground work INSIDE this same transaction: the terminal work row stays
           // immutable (never re-queued, never re-run), the copy dedups against redelivery, and
           // the foreground chat consumes it in one normal turn.
-          if (!parentLive && fromJson(call.meta_json)?.kind === 'room_report' && typeof parent.bot_id === 'string') {
-            const foreground = ensureForegroundWork({ botId: parent.bot_id }).work
-            if (foreground.workId !== parent.work_id && !TERMINAL_WORK_STATUSES.has(foreground.status)) {
-              const fallbackRow = stmt.getWork.get(foreground.workId)
-              if (fallbackRow !== undefined) {
-                if (!stmt.getInboxByDedup.get(foreground.workId, dedupKey)) {
-                  const fgSeq = stmt.nextInboxSeq.get(foreground.workId).next_seq
-                  stmt.insertInbox.run(
-                    foreground.workId,
-                    fgSeq,
-                    dedupKey,
-                    'result',
-                    work.logical_address,
-                    work.bot_id,
-                    call.call_id,
-                    null,
-                    work.revision,
-                    toSql(effectiveResultRef),
-                    toSql(summary),
-                    toJson({
-                      ...resultPayload,
-                      reparentedFrom: parent.work_id,
-                      reparentedParentStatus: parent.status,
-                    }),
-                    null,
-                    0,
-                    null,
+          //
+          // R1 guards (every check is read-only and runs BEFORE any write; writes only happen
+          // once reparenting is provably safe):
+          // - `reparentReportToForeground` must carry roster validity from `deliverRoomReport`,
+          //   so cascade stops of deleted bots never reparent and no orphan `fg` row is created
+          //   for a bot nobody can verify;
+          // - a foreground-kind parent never reparents at all (it IS the re-anchor target);
+          // - the deterministic `fg:<botId>` row must never be resurrected from a terminal
+          //   status: if that row exists while no live foreground work is found, reparenting
+          //   is skipped entirely.
+          if (
+            reparentReportToForeground
+            && !parentLive
+            && parent.kind !== 'foreground'
+            && fromJson(call.meta_json)?.kind === 'room_report'
+            && typeof parent.bot_id === 'string'
+          ) {
+            const fgTargetId = `fg:${parent.bot_id}`
+            const liveForeground = stmt.getForegroundWork.get(parent.bot_id)
+            const deterministicRow = stmt.getWork.get(fgTargetId)
+            if (liveForeground === undefined && deterministicRow !== undefined) {
+              // The deterministic foreground row exists but no LIVE foreground work does, so
+              // that row is terminal (or otherwise not receivable). Resurrecting it would
+              // break terminal-work immutability, so the result stays archived on the parent.
+            } else {
+              const foreground = ensureForegroundWork({ botId: parent.bot_id }).work
+              if (foreground.workId !== parent.work_id && !TERMINAL_WORK_STATUSES.has(foreground.status)) {
+                const fallbackRow = stmt.getWork.get(foreground.workId)
+                if (fallbackRow !== undefined) {
+                  if (!stmt.getInboxByDedup.get(foreground.workId, dedupKey)) {
+                    const fgSeq = stmt.nextInboxSeq.get(foreground.workId).next_seq
+                    stmt.insertInbox.run(
+                      foreground.workId,
+                      fgSeq,
+                      dedupKey,
+                      'result',
+                      work.logical_address,
+                      work.bot_id,
+                      call.call_id,
+                      null,
+                      work.revision,
+                      toSql(effectiveResultRef),
+                      toSql(summary),
+                      toJson({
+                        ...resultPayload,
+                        reparentedFrom: parent.work_id,
+                        reparentedParentStatus: parent.status,
+                      }),
+                      null,
+                      0,
+                      null,
+                      ts,
+                    )
+                  }
+                  const latestForeground = stmt.getWork.get(foreground.workId)
+                  if (latestForeground && wakeWorkIfSchedulable(latestForeground, {
+                    priority: 'foreground',
+                    reason: 'reparented_report_result',
                     ts,
-                  )
-                }
-                const latestForeground = stmt.getWork.get(foreground.workId)
-                if (latestForeground && wakeWorkIfSchedulable(latestForeground, {
-                  priority: 'foreground',
-                  reason: 'reparented_report_result',
-                  ts,
-                }) === 'woken' && !wokenParents.includes(foreground.workId)) {
-                  wokenParents.push(foreground.workId)
+                  }) === 'woken' && !wokenParents.includes(foreground.workId)) {
+                    wokenParents.push(foreground.workId)
+                  }
                 }
               }
             }
