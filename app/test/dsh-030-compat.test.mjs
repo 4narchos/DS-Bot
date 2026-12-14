@@ -196,10 +196,21 @@ test('SlotComponent and SlotOutlet supply DSH 0.3.0 GlobalStandardProps', () => 
   assert.equal(settingsTheme, 'light', 'plain settings section receives useTheme via SlotComponent')
 
   let paneMobile = null
-  const PlainRightTab = ({ useMobile }) => { paneMobile = useMobile?.(); return null }
-  registry.register({ name: 'sidebar.right.pane.tab', id: 'plain-tab', pluginId: 'pkg-plain' }, PlainRightTab)
+  let paneTheme = null
+  const PlainRightTab = ({ useMobile, useTheme }) => {
+    paneMobile = useMobile?.()
+    paneTheme = useTheme?.(s => s.active.colorScheme)
+    return null
+  }
+  registry.register({
+    name: 'sidebar.right.pane.tab',
+    id: 'plain-tab',
+    pluginId: 'pkg-plain',
+    inject: { useTheme: sel => sel({ active: { colorScheme: 'dark' } }) },
+  }, PlainRightTab)
   renderToStaticMarkup(h(SlotComponent, { entry: registry.list('sidebar.right.pane.tab').find(e => e.id === 'plain-tab'), owner: { visible: true }, registry }))
-  assert.equal(paneMobile, false, 'right-pane plugin tab receives useMobile via SlotComponent')
+  assert.equal(paneMobile, false, 'right-pane plugin tab receives default useMobile via SlotComponent')
+  assert.equal(paneTheme, 'dark', 'right-pane plugin tab keeps entry.inject hook overrides via SlotComponent')
 })
 
 test('dsh-session-services and dsh-client-bridge expose pendingInteractions, dotted uiSession.*, and uiResponsive', async () => {

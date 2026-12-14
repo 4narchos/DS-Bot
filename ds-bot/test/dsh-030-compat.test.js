@@ -111,13 +111,18 @@ test('computer host intercepts DSH 0.3.0 cua-system-input and 0.2.2 cua-mouse-co
   const rt = createRuntime(ctx, { home })
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
 
+  const expectedPkg = process.platform === 'darwin'
+    ? '@deepseek-ai/dsh-cua-macos'
+    : (process.platform === 'win32' ? '@deepseek-ai/dsh-cua-windows' : undefined)
+  if (!expectedPkg) {
+    // Linux has no self-mounted native CUA package; simulate an upstream DSH 0.3.0 provider
+    // so consent interception and cua_run_code governance are verified across all platforms.
+    services.computerUse.providerName = 'dsh-cua'
+  }
   await rt.load()
   await rt.computerEndpoint('set-enabled', { enabled: true })
   await rt.computerEndpoint('provider-retry', {})
   assert.equal(rt.computerStatus().state, 'ready')
-  const expectedPkg = process.platform === 'darwin'
-    ? '@deepseek-ai/dsh-cua-macos'
-    : (process.platform === 'win32' ? '@deepseek-ai/dsh-cua-windows' : undefined)
   if (expectedPkg) {
     assert.equal(mountedConfigs[0]?.name, expectedPkg)
     assert.deepEqual(mountedConfigs[0]?.config, { agentPreset: false, blockSystemInput: false })
