@@ -9,6 +9,7 @@ import { open as openFile } from 'node:fs/promises'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { PRESETS, presetOf, mailSecretName } from './presets.js'
 import { connectImap, connectGmail } from './transport.js'
+import { connectMicrosoft } from './microsoft.js'
 import { output } from '../../tools.js'
 import { preferredCallbackLang, sendOAuthCallbackPage } from '../../oauth-callback-page.js'
 import { matchSecretRefs } from '../../secret-refs.js'
@@ -18,6 +19,11 @@ const GOOGLE_ISSUER = 'https://accounts.google.com'
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 const GOOGLE_TOKEN_ORIGIN = new URL(GOOGLE_TOKEN_ENDPOINT).origin
 const GOOGLE_SCOPES = 'openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.modify'
+const MICROSOFT_ISSUER = 'https://login.microsoftonline.com/common/v2.0'
+const MICROSOFT_TOKEN_ENDPOINT = 'https://login.microsoftonline.com/common/oauth2/v2.0/token'
+const MICROSOFT_TOKEN_ORIGIN = new URL(MICROSOFT_TOKEN_ENDPOINT).origin
+const MICROSOFT_SCOPES = 'offline_access openid email profile User.Read Mail.ReadWrite Mail.Send'
+const MICROSOFT_GRAPH_ME = 'https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName'
 const GMAIL_VERIFY_TIMEOUT_MS = 20_000
 const MAX_REQUESTS = 20
 const MAX_KNOWN_SEND_OUTCOMES = 64
@@ -59,7 +65,7 @@ export function install(rt, host) {
   const knownSendOutcomes = new Map()
   const disposeController = new AbortController()
   let disposed = false
-  let googleDiscovery
+  const oauthDiscoveries = new Map()
   let stateGeneration = 0
   let ruleRevokeSeq = 0
   const recipientRevokeEpoch = new Map()
@@ -210,7 +216,74 @@ export function install(rt, host) {
     id: process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_ID,
     secret: process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET,
   })
-  const googleReady = () => Boolean(googleClient().id && googleClient().secret)
+  const microsoftClient = () => ({
+    id: process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID,
+    secret: process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET,
+  })
+  const oauthReady = client => Boolean(client.id && client.secret)
+  const googleReady = () => oauthReady(googleClient())
+  const microsoftReady = () => oauthReady(microsoftClient())
+  const oauthProviders = {
+    google: {
+      label: 'Google',
+      issuer: GOOGLE_ISSUER,
+      tokenOrigin: GOOGLE_TOKEN_ORIGIN,
+      scopes: GOOGLE_SCOPES,
+      callbackHost: '127.0.0.1',
+      client: googleClient,
+      originFallback: true,
+      issuerPin: true,
+      idPrefix: 'g',
+      accountProvider: 'gmail',
+      auth: 'google',
+      authParams: (url, address) => {
+        url.searchParams.set('access_type', 'offline')
+        url.searchParams.set('prompt', 'consent')
+        if (address) url.searchParams.set('login_hint', address)
+      },
+      identify: googleEmail,
+      fallbackMetadata: {
+        issuer: GOOGLE_ISSUER,
+        token_endpoint: GOOGLE_TOKEN_ENDPOINT,
+        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+      },
+    },
+    microsoft: {
+      label: 'Microsoft',
+      issuer: MICROSOFT_ISSUER,
+      tokenOrigin: MICROSOFT_TOKEN_ORIGIN,
+      scopes: MICROSOFT_SCOPES,
+      callbackHost: 'localhost',
+      client: microsoftClient,
+      originFallback: false,
+      issuerPin: false,
+      idPrefix: 'm',
+      accountProvider: 'outlook',
+      auth: 'microsoft',
+      authParams: (url, address) => {
+        url.searchParams.set('prompt', 'select_account')
+        if (address) url.searchParams.set('login_hint', address)
+      },
+      identify: microsoftEmail,
+      normalizeMetadata: metadata => ({
+        ...metadata,
+        code_challenge_methods_supported: Array.isArray(metadata.code_challenge_methods_supported) && metadata.code_challenge_methods_supported.length > 0
+          ? metadata.code_challenge_methods_supported
+          : ['S256'],
+      }),
+      fallbackMetadata: {
+        issuer: MICROSOFT_ISSUER,
+        token_endpoint: MICROSOFT_TOKEN_ENDPOINT,
+        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+        code_challenge_methods_supported: ['S256'],
+      },
+    },
+  }
+  const oauthProvider = (providerId) => {
+    const provider = oauthProviders[providerId]
+    if (provider === undefined) throw new Error(`Unknown mail sign-in provider: ${providerId}`)
+    return provider
+  }
 
   async function openImap(account, password, expectedGen, signal) {
     if (disposed) throw new Error('Mail connector is closed')
@@ -257,7 +330,7 @@ export function install(rt, host) {
   async function connect(account) {
     if (disposed) throw new Error('Mail connector is closed')
     const key = account.id
-    const wantKind = account.auth === 'google' ? 'gmail' : 'imap'
+    const wantKind = account.auth === 'google' ? 'gmail' : account.auth === 'microsoft' ? 'microsoft' : 'imap'
     const live = sessions.get(key)
     if (live !== undefined && live.usable !== false && (live.kind === undefined || live.kind === wantKind)) return live
     if (live !== undefined) {
@@ -269,7 +342,7 @@ export function install(rt, host) {
     const inflight = connecting.get(key)
     if (inflight !== undefined && inflight.gen === gen) return inflight.promise
     const make = async () => {
-      if (account.auth === 'google') {
+      if (account.auth === 'google' || account.auth === 'microsoft') {
         const tokenName = mailSecretName(account.address, 'TOKEN')
         if (typeof rt.resolveExternalForBot === 'function') {
           await rt.resolveExternalForBot(undefined, { names: [tokenName] }).catch(() => {})
@@ -281,13 +354,20 @@ export function install(rt, host) {
           throw new Error('The mail account is gone')
         }
         const token = () => rt.secretValue(tokenName)
-        const session = connectGmail(account, {
-          token,
-          fetch: rt.config.mail?.fetch,
-          modules: rt.config.mail?.modules,
-          signal: disposeController.signal,
-          refresh: () => refreshGoogle(accounts()[key] ?? account),
-        })
+        const session = account.auth === 'microsoft'
+          ? connectMicrosoft(account, {
+            token,
+            fetch: rt.config.mail?.fetch,
+            signal: disposeController.signal,
+            refresh: () => refreshOAuth(accounts()[key] ?? account, 'microsoft'),
+          })
+          : connectGmail(account, {
+            token,
+            fetch: rt.config.mail?.fetch,
+            modules: rt.config.mail?.modules,
+            signal: disposeController.signal,
+            refresh: () => refreshGoogle(accounts()[key] ?? account),
+          })
         if (disposed) {
           await session.close?.().catch(() => {})
           throw new Error('Mail connector is closed')
@@ -329,44 +409,46 @@ export function install(rt, host) {
     }
   }
 
-  async function resolveGoogleDiscovery() {
-    if (googleDiscovery !== undefined) return googleDiscovery
+  async function resolveOAuthDiscovery(providerId) {
+    const cached = oauthDiscoveries.get(providerId)
+    if (cached !== undefined) return cached
+    const provider = oauthProvider(providerId)
     try {
       const found = await rediscover(
         {
-          authorizationServerUrl: GOOGLE_ISSUER,
-          issuer: GOOGLE_ISSUER,
-          tokenEndpointOrigin: GOOGLE_TOKEN_ORIGIN,
+          authorizationServerUrl: provider.issuer,
+          ...(provider.issuerPin ? { issuer: provider.issuer } : {}),
+          tokenEndpointOrigin: provider.tokenOrigin,
           resource: undefined,
-          scope: GOOGLE_SCOPES,
+          scope: provider.scopes,
         },
         { fetch: rt.config.mail?.fetch },
       )
       if (found.metadata?.token_endpoint) {
-        googleDiscovery = found
-        return found
+        const resolved = provider.normalizeMetadata !== undefined
+          ? { ...found, metadata: provider.normalizeMetadata(found.metadata) }
+          : found
+        oauthDiscoveries.set(providerId, resolved)
+        return resolved
       }
     } catch (error) {
       if (error?.code !== 'oauth-discovery') throw error
     }
-    // Without metadata the OAuth SDK falls back to accounts.google.com/token, which returns 400.
+    // Without metadata the OAuth SDK falls back to the issuer's bare /token path, which returns 400.
     return {
-      authorizationServerUrl: GOOGLE_ISSUER,
-      metadata: {
-        issuer: GOOGLE_ISSUER,
-        token_endpoint: GOOGLE_TOKEN_ENDPOINT,
-        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
-      },
-      tokenEndpointOrigin: GOOGLE_TOKEN_ORIGIN,
+      authorizationServerUrl: provider.issuer,
+      metadata: provider.fallbackMetadata,
+      tokenEndpointOrigin: provider.tokenOrigin,
       resource: undefined,
-      scope: GOOGLE_SCOPES,
+      scope: provider.scopes,
     }
   }
 
-  // Gmail tokens refresh through the same OAuth rules as connectors.
-  async function refreshGoogle(account) {
+  // OAuth mailbox tokens refresh through the same rules as connectors.
+  async function refreshOAuth(account, providerId = 'google') {
     if (disposed) return false
     if (rt.readOnly?.() !== undefined) { await rt.loadSecrets?.(); return false }
+    const provider = oauthProvider(providerId)
     // The generation fence is keyed by the mailbox address, which is also what the
     // secrets are named from; legacy duplicate rows sharing one address must share it.
     const key = credentialKeyOf(account.address)
@@ -411,7 +493,7 @@ export function install(rt, host) {
             await rt.save?.().catch(() => {})
           })
         }
-        rt.warn('ds-bot: connector mail token refresh failed (client: manual/Google; missing refresh token)')
+        rt.warn(`ds-bot: connector mail token refresh failed (client: manual/${provider.label}; missing refresh token)`)
         return false
       }
       const rotated = () => rt.secretValue(refreshName) !== refresh || rt.secretValue(tokenName) !== tokenBefore
@@ -437,14 +519,14 @@ export function install(rt, host) {
         return true
       }
       try {
-        const client = googleClient()
-        const discovery = await resolveGoogleDiscovery()
+        const client = provider.client()
+        const discovery = await resolveOAuthDiscovery(providerId)
         if (gone() || epochChanged()) return false
         const tokens = await refreshTokens(
           discovery,
           { client_id: client.id, client_secret: client.secret },
           refresh,
-          { scope: GOOGLE_SCOPES, expectedTokenEndpointOrigin: GOOGLE_TOKEN_ORIGIN, fetch: rt.config.mail?.fetch },
+          { scope: provider.scopes, expectedTokenEndpointOrigin: provider.tokenOrigin, fetch: rt.config.mail?.fetch },
         )
         if (gone() || epochChanged()) return false
         return await mutateCredentials(key, async () => {
@@ -459,7 +541,7 @@ export function install(rt, host) {
             if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '' && tokens.refresh_token !== refresh) {
               // Rotation: the old refresh token stays if this write fails.
               await writeRotated(refreshName, tokens.refresh_token).catch(() => {
-                rt.warn('ds-bot: connector mail refresh token rotation save failed (client: manual/Google)')
+                rt.warn(`ds-bot: connector mail refresh token rotation save failed (client: manual/${provider.label})`)
               })
               if (rt.secretValue(refreshName) === tokens.refresh_token) written.push([refreshName, tokens.refresh_token])
             }
@@ -470,7 +552,7 @@ export function install(rt, host) {
               await rt.save?.().catch(() => {})
             }
             if (await stale()) return false
-            rt.warn('ds-bot: connector mail token refresh succeeded (client: manual/Google)')
+            rt.warn(`ds-bot: connector mail token refresh succeeded (client: manual/${provider.label})`)
             return true
           } catch (error) {
             if (gone() || epochChanged()) {
@@ -494,7 +576,7 @@ export function install(rt, host) {
             await rt.save?.().catch(() => {})
           })
         }
-        rt.warn('ds-bot: connector mail token refresh failed (client: manual/Google; %s)', invalidGrant(error) ? 'invalid_grant' : 'refresh error')
+        rt.warn(`ds-bot: connector mail token refresh failed (client: manual/${provider.label}; ${invalidGrant(error) ? 'invalid_grant' : 'refresh error'})`)
         return false
       }
     })()
@@ -502,6 +584,8 @@ export function install(rt, host) {
     refreshing.set(key, entry)
     try { return await run } finally { if (refreshing.get(key) === entry) refreshing.delete(key) }
   }
+  const refreshGoogle = account => refreshOAuth(account, 'google')
+  const refreshMicrosoft = account => refreshOAuth(account, 'microsoft')
 
   const workDir = (exec) => {
     try { return rt.sessionFolder?.(exec.agent?.session ?? exec.agent) } catch { return undefined }
@@ -1034,10 +1118,12 @@ export function install(rt, host) {
   const endpoints = {
     async 'mail-account-add'(body) {
       const address = String(body.address ?? '').trim().toLowerCase()
-      if (body.google === true) {
-        if (!googleReady()) throw new Error('Google sign-in is not available in this build')
+      if (body.google === true || body.microsoft === true) {
+        const providerId = body.microsoft === true ? 'microsoft' : 'google'
+        const provider = oauthProvider(providerId)
+        if (!oauthReady(provider.client())) throw new Error(`${provider.label} sign-in is not available in this build`)
         if (address !== '' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) throw new Error('Enter an email address')
-        return beginGoogle(address)
+        return beginOAuth(address, providerId)
       }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) throw new Error('Enter an email address')
       if (adding.has(address)) return adding.get(address)
@@ -1113,7 +1199,7 @@ export function install(rt, host) {
         await invalidateSession(account.id)
         await rt.save()
       })
-      dropGooglePending(account.address)
+      dropPendingForAddress(account.address)
       syncTools()
       return mailView()
     },
@@ -1568,16 +1654,17 @@ export function install(rt, host) {
       }
     },
     async 'mail-sign-in-code'(body) {
-      return googleCode(body)
+      return finishOAuth(body, body?.provider === 'microsoft' ? 'microsoft' : 'google')
     },
   }
 
-  // --- Google sign-in ------------------------------------------------------
+  // --- OAuth sign-in (Google, Microsoft) ----------------------------------
 
   const SIGN_IN_TIMEOUT_MS = 10 * 60_000
-  const googlePendings = new Map()
-  const activeGoogleListeners = new Set()
-  const closeGoogleListener = (listener, { immediate = false, response } = {}) => {
+  const oauthPendings = new Map()
+  const activeOAuthListeners = new Set()
+  const pendingKeyOf = (providerId, address) => `${providerId}\0${address}`
+  const closeOAuthListener = (listener, { immediate = false, response } = {}) => {
     if (!listener) return
     listener.close()
     if (immediate) {
@@ -1600,113 +1687,125 @@ export function install(rt, host) {
       scheduleForceClose()
     }
   }
-  const dropGooglePending = key => {
-    const pending = googlePendings.get(key)
+  const dropOAuthPending = key => {
+    const pending = oauthPendings.get(key)
     if (pending === undefined) return
-    googlePendings.delete(key)
+    oauthPendings.delete(key)
     if (pending.timer !== undefined) clearTimeout(pending.timer)
-    closeGoogleListener(pending.listener, { immediate: true })
+    closeOAuthListener(pending.listener, { immediate: true })
   }
-  async function beginGoogle(address) {
+  function dropPendingForAddress(address) {
+    const lowered = String(address ?? '').toLowerCase()
+    for (const [key, pending] of [...oauthPendings]) {
+      if (String(pending.address ?? '').toLowerCase() === lowered) dropOAuthPending(key)
+    }
+  }
+  async function beginOAuth(address, providerId) {
     if (disposed) throw new Error('Mail connector is closed')
     if (rt.readOnly?.() !== undefined) throw new Error(rt.readOnly())
-    const client = googleClient()
-    const discovery = await discover(GOOGLE_ISSUER, { originFallback: true, fetch: rt.config.mail?.fetch ?? fetch })
+    const provider = oauthProvider(providerId)
+    const client = provider.client()
+    const discovery = await discover(provider.issuer, { originFallback: provider.originFallback, fetch: rt.config.mail?.fetch ?? fetch })
     if (disposed) throw new Error('Mail connector is closed')
-    if (discovery.metadata?.token_endpoint) {
-      googleDiscovery = { authorizationServerUrl: discovery.authorizationServerUrl, metadata: discovery.metadata, resource: undefined, scope: GOOGLE_SCOPES }
+    const attemptDiscovery = {
+      authorizationServerUrl: discovery.authorizationServerUrl,
+      metadata: provider.normalizeMetadata !== undefined && discovery.metadata !== undefined ? provider.normalizeMetadata(discovery.metadata) : discovery.metadata,
+      resource: providerId === 'google' ? discovery.resource : undefined,
+      scope: provider.scopes,
     }
-    dropGooglePending(address)
-    const pending = { discovery, address: address || undefined, key: address }
-    googlePendings.set(address, pending)
+    if (discovery.metadata?.token_endpoint) oauthDiscoveries.set(providerId, attemptDiscovery)
+    const key = pendingKeyOf(providerId, address)
+    dropOAuthPending(key)
+    const pending = { provider: providerId, discovery: attemptDiscovery, address: address || undefined, key }
+    oauthPendings.set(key, pending)
     let listener
     try {
       const { createServer } = await import('node:http')
       if (disposed) throw new Error('Mail connector is closed')
+      const label = provider.label
       listener = createServer((req, res) => {
         req.on('error', () => res.destroy())
         res.on('error', () => req.destroy())
         let url
-        try { url = new URL(req.url ?? '/', 'http://127.0.0.1') } catch { res.writeHead(400); res.end(); return }
+        try { url = new URL(req.url ?? '/', `http://${provider.callbackHost}`) } catch { res.writeHead(400); res.end(); return }
         if (url.pathname !== '/callback') { res.writeHead(404); res.end(); return }
         const lang = preferredCallbackLang(req.headers['accept-language'])
         if (!url.searchParams.get('code')) {
           sendOAuthCallbackPage(res, {
             status: 200,
             ok: false,
-            title: lang === 'zh' ? 'Google 登录未完成' : 'Google sign-in not completed',
+            title: lang === 'zh' ? `${label} 登录未完成` : `${label} sign-in not completed`,
             body: lang === 'zh' ? '请返回 DS Bot 重试。' : 'Go back to DS Bot and try again.',
             lang,
             closeConnection: true,
           })
-          rt.warn('ds-bot: mail Google sign-in failed: %s', url.searchParams.get('error') ?? 'no code')
+          rt.warn('ds-bot: mail %s sign-in failed: %s', label, url.searchParams.get('error') ?? 'no code')
           return
         }
         sendOAuthCallbackPage(res, {
           status: 200,
           ok: true,
-          title: lang === 'zh' ? '已登录 Google' : 'Signed in',
+          title: lang === 'zh' ? `已登录 ${label}` : 'Signed in',
           body: lang === 'zh' ? '你可以关闭此标签页并返回 DS Bot。' : 'You can close this tab and return to DS Bot.',
           lang,
           closeConnection: true,
         })
-        void googleCode({ address, input: url.toString() }, { response: res }).catch(error => rt.warn('ds-bot: mail Google sign-in failed: %s', host.reason(error)))
+        void finishOAuth({ address, input: url.toString() }, providerId, { response: res }).catch(error => rt.warn('ds-bot: mail %s sign-in failed: %s', label, host.reason(error)))
       })
-      activeGoogleListeners.add(listener)
-      listener.once('close', () => activeGoogleListeners.delete(listener))
+      activeOAuthListeners.add(listener)
+      listener.once('close', () => activeOAuthListeners.delete(listener))
       listener.on('error', error => {
-        if (listener.listening) rt.warn('ds-bot: mail Google sign-in listener failed: %s', error?.code ?? 'error')
+        if (listener.listening) rt.warn('ds-bot: mail %s sign-in listener failed: %s', label, error?.code ?? 'error')
       })
-      await new Promise((resolve, reject) => { listener.once('error', reject); listener.listen(0, '127.0.0.1', resolve) })
-      if (disposed || googlePendings.get(address) !== pending) {
-        closeGoogleListener(listener, { immediate: true })
+      await new Promise((resolve, reject) => { listener.once('error', reject); listener.listen(0, provider.callbackHost, resolve) })
+      if (disposed || oauthPendings.get(key) !== pending) {
+        closeOAuthListener(listener, { immediate: true })
         if (disposed) throw new Error('Mail connector is closed')
         return mailView()
       }
       pending.listener = listener
-      pending.redirectUri = `http://127.0.0.1:${listener.address().port}/callback`
+      pending.redirectUri = `http://${provider.callbackHost}:${listener.address().port}/callback`
       const state = randomUUID()
-      const { url, codeVerifier } = await beginBrowser(discovery, { client_id: client.id, client_secret: client.secret }, pending.redirectUri, { state, scope: GOOGLE_SCOPES })
-      if (disposed || googlePendings.get(address) !== pending) {
-        closeGoogleListener(listener, { immediate: true })
+      const { url, codeVerifier } = await beginBrowser(attemptDiscovery, { client_id: client.id, client_secret: client.secret }, pending.redirectUri, { state, scope: provider.scopes })
+      if (disposed || oauthPendings.get(key) !== pending) {
+        closeOAuthListener(listener, { immediate: true })
         if (disposed) throw new Error('Mail connector is closed')
         return mailView()
       }
       const authUrl = new URL(url)
-      authUrl.searchParams.set('access_type', 'offline')
-      authUrl.searchParams.set('prompt', 'consent')
-      if (address) authUrl.searchParams.set('login_hint', address)
+      provider.authParams(authUrl, address)
       pending.codeVerifier = codeVerifier
       pending.state = state
       pending.url = authUrl.toString()
-      pending.timer = setTimeout(() => dropGooglePending(address), SIGN_IN_TIMEOUT_MS)
+      pending.timer = setTimeout(() => dropOAuthPending(key), SIGN_IN_TIMEOUT_MS)
       pending.timer.unref?.()
     } catch (error) {
-      closeGoogleListener(listener, { immediate: true })
-      if (googlePendings.get(address) === pending) dropGooglePending(address)
+      closeOAuthListener(listener, { immediate: true })
+      if (oauthPendings.get(key) === pending) dropOAuthPending(key)
       throw error
     }
     return mailView()
   }
-  async function googleCode(body, { response } = {}) {
+  async function finishOAuth(body, providerId = 'google', { response } = {}) {
     if (rt.readOnly?.() !== undefined) throw new Error(rt.readOnly())
+    const provider = oauthProvider(providerId)
     const address = String(body.address ?? '').toLowerCase()
-    const pending = googlePendings.get(address) ?? [...googlePendings.values()][0]
-    if (pending === undefined) throw new Error('No Google sign-in is waiting')
+    const pending = oauthPendings.get(pendingKeyOf(providerId, address)) ?? [...oauthPendings.values()].find(p => p.provider === providerId)
+    if (pending === undefined) throw new Error(`No ${provider.label} sign-in is waiting`)
     const input = String(body.input ?? '').trim()
     const url = /^https?:/i.test(input) ? new URL(input) : undefined
     const code = url ? url.searchParams.get('code') : input
     if (!code) throw new Error('The address has no code')
     const given = url?.searchParams.get('state')
     if (given !== null && pending.state !== undefined && given !== pending.state) throw new Error('The sign-in answer is not for this attempt')
-    googlePendings.delete(pending.key ?? pending.address)
+    oauthPendings.delete(pending.key)
     if (pending.timer !== undefined) clearTimeout(pending.timer)
-    closeGoogleListener(pending.listener, { response })
-    const client = googleClient()
+    closeOAuthListener(pending.listener, { response })
+    const client = provider.client()
     const tokens = await exchange(pending.discovery, { client_id: client.id, client_secret: client.secret }, { code, codeVerifier: pending.codeVerifier, redirectUri: pending.redirectUri, iss: url?.searchParams.get('iss') ?? undefined }, { fetch: rt.config.mail?.fetch })
     if (disposed) throw new Error('Mail connector is closed')
-    // Prefer the email Google actually authorized; fall back to the form address only if userinfo is unavailable.
-    const email = await googleEmail(tokens.access_token).catch((error) => {
+    // Prefer the address the provider actually authorized; fall back to the form address only if the lookup is unavailable.
+    const email = await provider.identify(tokens.access_token).catch((error) => {
       if (pending.address) return pending.address
       throw error
     })
@@ -1716,8 +1815,8 @@ export function install(rt, host) {
       // removal must commit first, otherwise the re-login could reuse its id and the
       // removal's session invalidation would kill the freshly signed-in session.
       const existing = accountOf(email)
-      const id = existing?.id ?? `g${randomUUID().slice(0, 8)}`
-      const account = { id, address: email, provider: 'gmail', auth: 'google', createdAt: existing?.createdAt ?? Date.now() }
+      const id = existing?.id ?? `${provider.idPrefix}${randomUUID().slice(0, 8)}`
+      const account = { id, address: email, provider: provider.accountProvider, auth: provider.auth, createdAt: existing?.createdAt ?? Date.now() }
       await host.secrets.writeSecret(mailSecretName(email, 'TOKEN'), tokens.access_token, `Mailbox ${email}`)
       if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
         await host.secrets.writeSecret(mailSecretName(email, 'REFRESH'), tokens.refresh_token, `Mailbox ${email}`)
@@ -1747,6 +1846,20 @@ export function install(rt, host) {
     if (typeof body.email !== 'string' || body.email.trim() === '') throw new Error('Google did not say which account this is')
     return body.email.trim().toLowerCase()
   }
+  async function microsoftEmail(token) {
+    const response = await (rt.config.mail?.fetch ?? fetch)(MICROSOFT_GRAPH_ME, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20_000),
+    })
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new Error(`Microsoft Graph answered ${response.status}`)
+    }
+    const body = await response.json().catch(() => ({}))
+    const email = typeof body.mail === 'string' && body.mail.trim() !== '' ? body.mail : body.userPrincipalName
+    if (typeof email !== 'string' || email.trim() === '') throw new Error('Microsoft did not say which account this is')
+    return email.trim().toLowerCase()
+  }
 
   const mailView = () => ({
     accounts: accountList().map(account => ({
@@ -1755,10 +1868,11 @@ export function install(rt, host) {
       ...(account.error ? { error: account.error } : {}),
     })),
     google: googleReady(),
+    microsoft: microsoftReady(),
     allowedRecipients: state.connectors?.mail?.allowedRecipients ?? [],
     noDraftFor: state.connectors?.mail?.noDraftFor ?? [],
     offFor: state.connectors?.mail?.offFor ?? [],
-    ...(googlePendings.size > 0 ? { pending: [...googlePendings.values()].map(p => ({ kind: 'browser', url: p.url, address: p.address })) } : {}),
+    ...(oauthPendings.size > 0 ? { pending: [...oauthPendings.values()].map(p => ({ kind: 'browser', provider: p.provider, url: p.url, address: p.address })) } : {}),
   })
 
   syncTools()
@@ -1782,19 +1896,19 @@ export function install(rt, host) {
       connecting.clear()
       const live = [...sessions.values()]
       sessions.clear()
-      for (const pending of googlePendings.values()) {
+      for (const pending of oauthPendings.values()) {
         if (pending.timer !== undefined) clearTimeout(pending.timer)
-        closeGoogleListener(pending.listener, { immediate: true })
+        closeOAuthListener(pending.listener, { immediate: true })
       }
-      googlePendings.clear()
-      const listeners = Array.from(activeGoogleListeners)
-      activeGoogleListeners.clear()
+      oauthPendings.clear()
+      const listeners = Array.from(activeOAuthListeners)
+      activeOAuthListeners.clear()
       for (const listener of listeners) {
-        closeGoogleListener(listener, { immediate: true })
+        closeOAuthListener(listener, { immediate: true })
       }
       await Promise.all(live.map(session => session.close?.().catch(() => {})))
     },
-    _internals: { sessions, refreshGoogle, mailSecretName, inFlightSendRequests, knownSendOutcomes, reconcileStrandedMailSends, credentialEpochs, credentialMutations },
+    _internals: { sessions, refreshGoogle, refreshMicrosoft, refreshOAuth, mailSecretName, inFlightSendRequests, knownSendOutcomes, reconcileStrandedMailSends, credentialEpochs, credentialMutations },
   }
 }
 
