@@ -2027,6 +2027,7 @@ export const ZH = {
   'Unknown group member': '未找到该群成员',
   'This group has no members': '这个群聊里没有成员',
   'Wait for the current turn to finish before starting a new part': '请等当前回复完成后再换到新的一段',
+  'Wait for the delegated work to finish before starting a new part': '请等已委派的任务完成后再换到新的一段',
   'Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.': '已连续失败 {count} 次。换到全新的一段可清除卡住的上下文或上游拦截。',
   'Starting a new part…': '正在换到新的一段…',
   'The model service refused the request': '模型服务拒绝了请求',

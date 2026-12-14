@@ -203,6 +203,7 @@ test('the group task board heading has its own key, apart from the drawer Tasks 
 })
 
 test('copy follows the DSH language across all locales and stays English without a locale service', () => {
+  const delegationWait = 'Wait for the delegated work to finish before starting a new part'
   assert.equal(t('Message {name}', { name: 'Chief' }), 'Message Chief')
   assert.equal(language(), 'en')
   assert.equal(dateLocale(), 'en-US')
@@ -217,6 +218,7 @@ test('copy follows the DSH language across all locales and stays English without
     assert.equal(t('Model'), '模型')
     assert.equal(hostText('A Bot named Writer already exists'), '已经有叫 Writer 的 Bot 了')
     assert.equal(hostText('The team needs at least one Main Bot'), '团队至少要有一个主 Bot')
+    assert.equal(hostText(delegationWait), '请等已委派的任务完成后再换到新的一段')
     assert.equal(hostText('Something new'), 'Something new')
     // Whole memory messages, not only their first words, become Chinese.
     assert.equal(hostText('An entry holds at most 300 characters; this one has 301. Keep one fact per entry, or save the details as several entries in a topic.'), '一条记忆最多 300 个字符，这条有 301 个')
@@ -227,6 +229,7 @@ test('copy follows the DSH language across all locales and stays English without
     assert.equal(dateLocale(), 'zh-TW')
     assert.equal(t('Settings'), '設定')
     assert.equal(hostText('There is no entry 9.'), '沒有第 9 條')
+    assert.equal(hostText(delegationWait), '請等已委派的任務完成後再換到新的一段')
 
     for (const [loc, expectedDate] of [['ja', 'ja-JP'], ['ko', 'ko-KR'], ['es', 'es-ES'], ['fr', 'fr-FR'], ['de', 'de-DE']]) {
       mock.setActive(loc)
@@ -234,6 +237,7 @@ test('copy follows the DSH language across all locales and stays English without
       assert.notEqual(t('Settings'), 'Settings')
       assert.notEqual(hostText('A Bot named Writer already exists'), 'A Bot named Writer already exists')
       assert.notEqual(hostText('The team needs at least one Main Bot'), 'The team needs at least one Main Bot')
+      assert.notEqual(hostText(delegationWait), delegationWait)
     }
 
     // Async DSH plugins registering their own namespaces after installLocale must not collide,

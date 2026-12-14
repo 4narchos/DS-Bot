@@ -1959,6 +1959,7 @@ export const DE = {
   'Unknown group member': 'Unbekanntes Gruppenmitglied',
   'This group has no members': 'Diese Gruppe hat keine Mitglieder',
   'Wait for the current turn to finish before starting a new part': 'Warte, bis der aktuelle Durchgang fertig ist, bevor du einen neuen Abschnitt startest',
+  'Wait for the delegated work to finish before starting a new part': 'Warte, bis die delegierte Aufgabe abgeschlossen ist, bevor du einen neuen Abschnitt startest',
   'Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.': '{count} Mal hintereinander fehlgeschlagen. Ein leerer Abschnitt kann feststeckenden Kontext oder vorgelagerte Blockierungen lösen.',
   'Starting a new part…': 'Neuer Abschnitt wird gestartet…',
   'The model service refused the request': 'Der Modelldienst hat die Anfrage abgelehnt',

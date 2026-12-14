@@ -1931,6 +1931,7 @@ export const FR = {
   "Unknown group member": "Membre du groupe introuvable",
   "This group has no members": "Ce groupe n’a aucun membre",
   "Wait for the current turn to finish before starting a new part": "Attendez la fin du tour en cours avant de démarrer une nouvelle partie",
+  "Wait for the delegated work to finish before starting a new part": "Attendez la fin de la tâche déléguée avant de démarrer une nouvelle partie",
   "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "Échec {count} fois de suite. Démarrer une partie vierge peut débloquer un contexte figé ou un blocage en amont.",
   "Starting a new part…": "Passage à une nouvelle partie…",
   "The model service refused the request": "Le service de modèles a refusé la requête",
