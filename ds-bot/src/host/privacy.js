@@ -2890,6 +2890,14 @@ function parseShellFlow(text, { powerShell = false } = {}) {
       continue
     }
     if (powerShell) {
+      if (ch === '#' && hasToken) {
+        if (tokenQuoted && !tokenBare) {
+          flushToken()
+        } else {
+          const eol = text.slice(i).search(/[\n\r]/)
+          if (/[;|&{}()=]/.test(text.slice(i + 1, eol === -1 ? text.length : i + eol))) psOk = false
+        }
+      }
       if (ch === '#' && !hasToken) {
         while (i + 1 < text.length && text[i + 1] !== '\n' && text[i + 1] !== '\r') i += 1
         continue
@@ -2950,14 +2958,15 @@ function parseShellFlow(text, { powerShell = false } = {}) {
       }
       if (ch === '{') {
         // Outside quotes and `${...}`, `{` always delimits; a trailing `@` makes it a hashtable.
-        if (hasToken && !tokenQuoted && buf.endsWith('@')) {
+        const hashtable = hasToken && !tokenQuoted && buf.endsWith('@')
+        if (hashtable) {
           buf = buf.slice(0, -1)
           if (buf === '') hasToken = false
         }
         flushSegment('{')
         psNest.push('{')
         psOpen.push({ idx: events.length, groupDepth })
-        events.push({ kind: 'open', closeIdx: -1 })
+        events.push({ kind: 'open', closeIdx: -1, hashtable })
         continue
       }
       if (ch === '}') {
@@ -3567,8 +3576,21 @@ function powerShellKeepsLiteral(traits, name, casts, piece) {
 
 // Whether the `push` at `events[j]` opens the parameter list of `function f(...)` /
 // `filter f(...)` or `param(...)`. `strict` also requires the slot: the keyword leads its
-// statement and `param` starts the script or a block, past `[Attribute(...)]` groups.
-const isPowerShellAttributePart = t => isCleanToken(t) && !t.quoted && !t.value.includes('$') && /^[[\]]|\]$/.test(t.value)
+// statement, and `param` starts the script or a script block (`function f {`, `& {`, `. {`,
+// `$sb = {`) with only `[Attribute(...)]` groups before it.
+const PS_ATTRIBUTES_RE = /^(?:\s*\[\s*[A-Za-z_][\w.]*\s*\((?:[^;|&{}$#()]|\$(?:true|false)\b|\((?:[^;|&{}$#()]|\$(?:true|false)\b)*\))*\)\s*\]\s*)+$/i
+function isPowerShellScriptBlockOpen(events, k) {
+  const open = events[k]
+  const prev = events[k - 1]
+  if (open.hashtable || prev?.kind !== 'cmd' || prev.nextSep !== '{') return false
+  const [first, ...rest] = prev.tokens
+  const last = prev.tokens.at(-1)
+  if (!isCleanToken(first) || first.quoted) return false
+  const word = first.value.toLowerCase()
+  if ((word === 'function' || word === 'filter') && rest.length === 1) return true
+  if ((word === '&' || word === '.') && rest.length === 0) return true
+  return rest.length > 0 && isCleanToken(last) && !last.quoted && last.value === '='
+}
 function opensPowerShellParamList(events, j, { strict = true } = {}) {
   const ev = events[j - 1]
   if (ev?.kind !== 'cmd' || ev.tokens.some(t => t.redir)) return false
@@ -3579,18 +3601,33 @@ function opensPowerShellParamList(events, j, { strict = true } = {}) {
   }
   if (words.at(-1) !== 'param' || !['(', '\n', '\r'].includes(ev.nextSep)) return false
   if (!strict) return true
-  if (!ev.tokens.slice(0, -1).every(isPowerShellAttributePart)) return false
+  const paramTok = ev.tokens.at(-1)
+  let first = ev.tokens[0]
+  let leadsWithCmd = true
   let depth = 0
-  for (let k = j - 2; k >= 0; k -= 1) {
+  let k = j - 2
+  for (; k >= 0; k -= 1) {
     const before = events[k]
-    if (before.kind === 'pop') depth += 1
-    else if (before.kind === 'push') depth -= 1
-    else if (depth > 0) continue
-    else if (before.kind === 'open') return true
-    else if (before.kind !== 'cmd' || !before.tokens.every(isPowerShellAttributePart)) return false
-    if (depth < 0) return false
+    if (before.kind === 'pop') {
+      depth += 1
+    } else if (before.kind === 'push') {
+      depth -= 1
+      if (depth < 0) return false
+      if (depth === 0) leadsWithCmd = false
+    } else if (before.kind === 'cmd') {
+      if (depth === 0) {
+        first = before.tokens[0]
+        leadsWithCmd = true
+      }
+    } else if (depth > 0) {
+      return false
+    } else break
   }
-  return depth === 0
+  if (depth !== 0 || !leadsWithCmd) return false
+  if (k >= 0 && !(events[k].kind === 'open' && isPowerShellScriptBlockOpen(events, k))) return false
+  if (first === paramTok) return true
+  return paramTok.src !== undefined && first.src === paramTok.src
+    && PS_ATTRIBUTES_RE.test(paramTok.src.slice(first.start, paramTok.start))
 }
 const PS_PARAM_DECL_RE = /^(?:\[[^\]$]*\]+)*\$(?:\{[^}]*\}|[A-Za-z_][\w:]*),?$/
 
@@ -4809,12 +4846,14 @@ function analyzeShellFlow(rawText, initialBase, vars, {
         if (cwdWidened) cwdUncertain = true
       }
       psBlocks = [...psBlocks, { runsOnce }]
+      psParamLists.push(false)
       prevSep = ''
       continue
     }
     if (event.kind === 'close') {
       psBlocks = psBlocks.slice(0, -1)
-      prevSep = ''
+      psParamLists.pop()
+      prevSep = event.afterSep ?? ''
       continue
     }
     if (event.kind === 'push') {
@@ -4848,7 +4887,7 @@ function analyzeShellFlow(rawText, initialBase, vars, {
         loopDepth = savedBranch.loopDepth
         psBlocks = savedBranch.psBlocks
       }
-      prevSep = ''
+      prevSep = event.afterSep ?? ''
       continue
     }
     const { tokens: rawTokens, nextSep } = event
@@ -5554,7 +5593,7 @@ export function install(rt) {
         }
         if (event.kind === 'close') {
           psBlocks = psBlocks.slice(0, -1)
-          prevSep = ''
+          prevSep = event.afterSep ?? ''
           continue
         }
         if (event.kind === 'push') {
@@ -5575,7 +5614,7 @@ export function install(rt) {
             loopDepth = saved.loopDepth
             psBlocks = saved.psBlocks
           }
-          prevSep = ''
+          prevSep = event.afterSep ?? ''
           continue
         }
         const { tokens: rawTokens, nextSep } = event
