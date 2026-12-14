@@ -3552,8 +3552,8 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
       openWinNoReparse: async (target, _roots, opts = {}) => {
         winOpenerCalls.push({ target, allowDir: Boolean(opts.allowDir), followReparse: Boolean(opts.followReparse) })
         if (winReparseSwapped) throw Object.assign(new Error('Path is outside the active workspace'), { code: 'bot/refused' })
-        if (opts.allowDir && (target === workDir || target === realpathSync.native(workDir))) {
-          return { handle: null, fdPath: realpathSync.native(workDir), isDirectory: true }
+        if (opts.allowDir && (target === workDir || target === realpathSync.native(workDir) || target === sharedDir || target === realpathSync.native(sharedDir))) {
+          return { handle: null, fdPath: realpathSync.native(target), isDirectory: true }
         }
         let fh
         try {

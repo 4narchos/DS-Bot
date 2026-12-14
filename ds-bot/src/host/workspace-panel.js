@@ -1302,7 +1302,10 @@ export function buildOpenOsCommand(target, action, isDirectory, platform = proce
   // D-Bus interface (ShowItems / ShowFolders) and never fall back to generic `xdg-open`,
   // which re-resolves the path and can execute file MIME handlers.
   if (action === 'reveal' && strictReveal) {
-    const uri = pathToFileURL(target).href.replaceAll("'", '%27')
+    const uri = (process.platform === 'win32'
+      ? `file://${target.split('/').map(seg => encodeURIComponent(seg)).join('/')}`
+      : pathToFileURL(target).href
+    ).replaceAll("'", '%27')
     return {
       command: 'gdbus',
       args: [
@@ -2144,24 +2147,30 @@ export function install(rt, hooks = {}) {
       try {
         preOpened = await winOpener(candidate, allowedRoots, { allowDir: true, followReparse: true })
       } catch (error) {
-        if (error?.code === 'bot/not-found' && mustBeInWorkspace && !withinAllowedRoots(candidate, allowedRoots)) {
+        if (error?.code === 'bot/not-found') {
           // Verify whether the nearest existing ancestor (e.g. a Windows 8.3 short alias
-          // like `RUNNER~1`) resolves inside an allowed root before reporting not-found.
-          let insideAllowed = false
+          // like `RUNNER~1`) resolves inside protected/private data or outside allowed roots.
+          let insideAllowed = withinAllowedRoots(candidate, allowedRoots)
           let cur = dirname(candidate)
           for (let hops = 0; hops < 64 && cur && cur !== dirname(cur); hops += 1) {
             try {
               const probe = await winOpener(cur, allowedRoots, { allowDir: true, followReparse: true })
               const probePath = probe?.fdPath
               await probe?.handle?.close?.().catch(() => {})
-              if (probePath && withinAllowedRoots(probePath, allowedRoots)) insideAllowed = true
+              if (probePath) {
+                if (await isProtectedData(probePath) || await isPrivateOwned([probePath], { self, base, lexical: true })) {
+                  throw refused('Path is inside protected data')
+                }
+                if (withinAllowedRoots(probePath, allowedRoots)) insideAllowed = true
+              }
               break
             } catch (probeErr) {
+              if (probeErr?.code === 'bot/refused') throw probeErr
               if (probeErr?.code !== 'bot/not-found') break
               cur = dirname(cur)
             }
           }
-          if (!insideAllowed) throw refused('Path is outside the active workspace')
+          if (mustBeInWorkspace && !insideAllowed) throw refused('Path is outside the active workspace')
         }
         throw error
       }
