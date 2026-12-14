@@ -1359,6 +1359,7 @@ test('a paired remote client cannot import a Skill folder and never sees its hos
   const seen = remote.value.capabilities.find(item => item.name === 'folder-guide')
   assert.equal('directory' in seen, false, 'a remote client must not learn the host folder')
   assert.equal(seen.source, 'directory', 'the remote client still knows it is a Skill folder')
+  assert.equal('bundleId' in seen, false, 'the remote snapshot keeps hiding the internal bundle id')
 
   // Importing re-reads the host folder, so it stays a computer-only action.
   const body = { name: 'folder-guide', kind: 'skill', source: 'directory', directory: dir, originalName: 'folder-guide' }

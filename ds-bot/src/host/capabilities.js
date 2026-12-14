@@ -23,7 +23,10 @@ const ENSURE_TIMEOUT_MS = 15_000
 const directorySkill = item => item?.kind === 'skill' && item.source === 'directory'
 const viewItem = ({ bundleId: _bundleId, ...item }) => item
 // A remote client cannot read host paths, so a directory skill shows as managed elsewhere.
-const remoteViewItem = ({ directory: _directory, ...item }) => item
+const remoteViewItem = item => {
+  const { directory: _directory, ...rest } = viewItem(item)
+  return rest
+}
 
 export function capabilityRoutes(rt) {
   return {
