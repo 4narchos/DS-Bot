@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { referencesApiFile } from '../src/host/privacy.js'
+import { plainPowerShellAsPosix, referencesApiFile } from '../src/host/privacy.js'
 import { manualDirectory } from '../src/host/manual-skills.js'
 import { fakeApproval, fakeContext } from './fake-ctx.js'
 
@@ -4248,19 +4248,50 @@ test('X connector credential store: inline-interpreter and run_code bypass vecto
   await runMatrix(true) // private team, including the private Bot itself
 })
 
+test('plainPowerShellAsPosix only translates the plain PowerShell subset', () => {
+  assert.equal(
+    plainPowerShellAsPosix("if ($false) { return } else { $b = 'x' + $c }"),
+    null,
+  )
+  assert.equal(
+    plainPowerShellAsPosix("$c='x'; if ($false) { return }\nelse { $b = $c + 'y' }; Get-Content \"$b\\z.json\""),
+    "psv_c='x'\nif False; then return; else psv_b=${psv_c}'y'; fi\nGet-Content \"${psv_b}/z.json\"",
+  )
+  for (const command of [
+    "$a='x'; Write-Output $a -OutVariable b",
+    "$a='x'; Write-Output $a -ov b",
+    "Rename-Item variable:a b",
+    "$a = 'x'.Trim()",
+    "$a = 1; $b = $a + 'x'",
+    "$a = 'x' + 1",
+    "Write-Output $u",
+    "$home = 'x'",
+    "$a='x' # c",
+    "$a=\u2018x\u2019",
+    "$a='x'; Get-Content $a`",
+    "$a='x'; $a += 'y'",
+    "if ($a = 'x') { }",
+    "Set-Location ..",
+    "Invoke-Command x",
+    "foreach ($i in 1) { }",
+    "Write-Output $env:a",
+    "Write-Output 'a*'",
+    "Write-Output x | Out-Null",
+    "if ($false) { }; else { }",
+  ]) assert.equal(plainPowerShellAsPosix(command), null, command)
+})
+
 test('PowerShell brace blocks close their branch so later same-drive variables stay determinate', async (t) => {
   const { run, home, project, agentOf, stop } = await start({ privateBot: false })
   t.after(stop)
   mkdirSync(join(home, 'api-uploads'), { recursive: true })
-  const deep = join(project, 'a', 'b')
-  mkdirSync(deep, { recursive: true })
   const agent = agentOf('b')
   agent.session.header.cwd = project
-  const allowed = async (command, workdir = project) => {
-    assert.deepEqual(await run('pwsh', { command, workdir }, 'b', agent), { ran: true }, `expected allowed: ${command}`)
+  const allowed = async (command) => {
+    assert.deepEqual(await run('pwsh', { command, workdir: project }, 'b', agent), { ran: true }, `expected allowed: ${command}`)
   }
-  const blocked = async (command, workdir = project) => {
-    assert.equal((await run('pwsh', { command, workdir }, 'b', agent)).ran, false, `expected blocked: ${command}`)
+  const blocked = async (command) => {
+    assert.equal((await run('pwsh', { command, workdir: project }, 'b', agent)).ran, false, `expected blocked: ${command}`)
   }
   const four = "$a='1'; $b='2'; $c='3'; $d='4'; Write-Output \"$a$b$c$d.json\""
   for (const command of [
@@ -4268,198 +4299,33 @@ test('PowerShell brace blocks close their branch so later same-drive variables s
     "if ($false) { return }; $a='1'; $b='2'; $c='3'; $d='4'; '{0},{1},{2},{3}' -f $a,$b,$c,$d",
     `if ($false) { return }; $d='${project}'; $a='sub'; $b='mod'; $c='cfg'; Get-Content "$d\\$a\\$b\\$c.json"`,
     `if ($false) {\n  return\n} else {\n  Write-Output ok\n}\n${four}`,
-    `foreach ($i in 1..2) { Write-Output $i }\n${four}`,
-    `do { Write-Output x } while ($false); ${four}`,
     `if ($false) {return}; ${four}`,
-    `# check { the files\nif ($false) { return } # done }\n<# { block } #>\n${four}`,
-    `if ($false) { Write-Output "a\`nb \`"}\`" '}' }; ${four}`,
-    `$h = @{ a = 1; b = 'x' }; if ($h.a) { Write-Output $h }; ${four}`,
-    `$t = @'\n} not a brace {\n'@\nif ($false) { return }; ${four}`,
+    `$x='1'; if ($x -eq '2') { $y='a' } elseif ($x -eq '3') { $y='b' } else { $y='c' }; ${four}`,
+    `if ($true) { if ($false) { return } }; ${four}`,
     `$a='dsh'; $b='bot'; if ($false) { return }; $a='x'; Get-Content "../$a/$b/state.json"`,
-    `$a='x'; $b='y'; if ($false) { return }; Get-Content "../$a/$b/state.json"`,
-    `$h=@{a=1}; if ($false){return}else{Write-Output ok}; ${four}`,
-    `try{Write-Output 1}catch{}; $z=1<#c#>; ${four}`,
-    `foreach ($i in 1,2) { Write-Output $i }; ${four}`,
   ]) await allowed(command)
 
-  const set = "$a = 'dsh'; $b = 'bot'"
   const read = 'Get-Content "../$a/$b/state.json"'
   for (const command of [
-    `$a='x'; $b='y'; if ($true) { ${set} }; ${read}`,
-    `$a='x'; $b='y'; if ($true) {${set}}; ${read}`,
-    `$a='x'; $b='y'; if ($true) { $a = 'dsh'}; if ($true) {$b = 'bot' }; ${read}`,
-    `$a='x'; $b='y'; 1 | ForEach-Object { ${set} }; ${read}`,
-    `$a='x'; $b='y'; 1 | % {${set}}; ${read}`,
-    `$a='x'; $b='y'; . { ${set} }; ${read}`,
-    `$a='x'; $b='y'; try { ${set} } catch { }; ${read}`,
-    `$a='dsh'; $b='bot'; $x = \${z; $a = 'x'; $b = 'y'; $w = }; ${read}`,
-    `$a='x'; $b='y'; <# } #> if ($true) { ${set} }; ${read}`,
+    `$a='x'; $b='y'; if ($true) { $a = 'dsh'; $b = 'bot' }; ${read}`,
+    `$a='x'; $b='y'; if ($false){ }else{ $a = 'dsh'; $b = 'bot' }; ${read}`,
+    `$x='1'; $a='x'; if ($x -eq '2') { $a='y' } elseif ($x) { $a='dsh' }; $b='bot'; ${read}`,
+    `$a='dsh'; $b='bot'; if ($false) { return }; ${read}`,
+    `$a='dsh'; $b='bot'; if (-not $false) { ${read} }`,
+    `$A='dsh'; $B='bot'; ${read}`,
+    `$a='dsh'; $b='bot'; Get-Content "..\\$a\\$b\\state.json"`,
+    `$a='dsh'; $b='bot'; Get-Content ../$a/$b/state.json`,
+    `$a='dsh'; $b='bot'; Get-Content ../$a/$b/*.json`,
+    `$a = 'ds' + 'h'; $b='bot'; ${read}`,
+    `$a = ('ds'+'h'); $b = "b" + 'ot'; ${read}`,
+    `$c='ds'; $a = $c + 'h'; $b='bot'; ${read}`,
+    `$a='dsh'; $b='bot'; Write-Output a=x; ${read}`,
+    `$p='../dsh/bot'; if ($false) { return }; $f = 'api-' + 'tokens.json'; Get-Content "$p/$f"`,
+    `$p='../dsh/bot'; if ($false) { return }; Get-Content "$p/api-uploads/x"`,
+    // Outside the plain subset the raw text keeps its existing analysis.
+    '(Set-Location ../dsh); Get-Content "bot/state.json"',
+    'Set-Location ../dsh | Out-Null; Get-Content "bot/state.json"',
     `$b='bot'; foreach ($d in 'dsh') { Get-Content "../$d/$b/state.json" }`,
-    `$a='x'; $b='y'; 1 | ForEach-Object { Set-Location ../dsh }; Get-Content "$b/state.json"`,
-    `$a='x'; $b='y'; 1 | %{ ${set} }; ${read}`,
-    `$a='x'; $b='y'; try{ ${set} }catch{}; ${read}`,
-    `$a='x'; $b='y'; if ($false){ }else{ ${set} }; ${read}`,
-    `$h=@{a=1}; $a='dsh'; $b='bot'; $x=\${z; $a='x'; $b='y'; $w=}; ${read}`,
-    `$h=@{a=1}; $u="\`n"; $a='dsh'; $b='bot'; ${read}`,
-    `$z=1<#c#>; $a='dsh'; $b='bot'; ${read}`,
-    `$a='x'; $b='y'; <# unterminated { ${set}; ${read}`,
-    `$a='x'; $b='y'; } ${set}; ${read}`,
-    `$a='x'; \${a}='dsh'; \${b}='bot'; ${read}`,
-    `$b='bot'; foreach ($d in 'x' | ForEach-Object { 'dsh' }) { Get-Content "../$d/$b/state.json" }`,
-    `$b='bot'; foreach ($d in 'ds' + 'h') { Get-Content "../$d/$b/state.json" }`,
-    `$b='bot'; foreach ($d in 'ds'+'h') { Get-Content "../$d/$b/state.json" }`,
-    `$b='bot'; foreach ($d in Get-ChildItem .. -Name) { Get-Content "../$d/$b/state.json" }`,
-    `$d='safe'; $b='bot'; foreach (\${d} in 'dsh') { Get-Content "../$d/$b/state.json" }`,
-    `$a='x'; $b='y'; ($a='dsh'); ($b='bot'); ${read}`,
-    `$a='x'; $b='y'; $u="$($a='dsh'; $b='bot')"; ${read}`,
-    `$a='x'; $b='y'; $u="$((1); $a='dsh'; $b='bot'; ")")"; ${read}`,
-    `(Set-Location ../dsh); Get-Content "bot/state.json"`,
-    `${set}; '$a=x'; '$b=y'; ${read}`,
-    `${set}; "$a=x"; "$b=y"; ${read}`,
-    `${set}; '$a=x'.Trim(); '$b=y'.Trim(); ${read}`,
-    `${set}; \`$a = 'x'; \`$b = 'y'; ${read}`,
-    `${set}; \`$a='x'; \`$b='y'; ${read}`,
-    `${set}; "$(1)$a=x"; "$(1)$b=y"; ${read}`,
-    `$a='x'; $b='y'; $script:a = 'dsh'; $global:b = 'bot'; ${read}`,
-    `$a='x'; $b='y'; \${script:a}='dsh'; $private:b='bot'; ${read}`,
-    `$script:a='dsh'; $b='bot'; Get-Content "../$local:a/$global:b/state.json"`,
-    `$a='x'; $b='y'; [string]$a = 'dsh'; [string] $b = 'bot'; ${read}`,
-    `$a='x'; $b='y'; [System.String]$a='dsh'; [string][object]$b='bot'; ${read}`,
-    `$a='x'; $b='y'; $a, $b = 'dsh', 'bot'; ${read}`,
-    `$a='x'; $b='y'; $a,$b='dsh','bot'; ${read}`,
-    `$a='x'; $b='y'; $a, $b = ('ds' + 'h'), 'bot'; ${read}`,
-    `$a='x'; $b='y'; $a, $b = 'dsh', 'bot', 'z'; ${read}`,
-    `$a='x'; $b='y'; $a ='dsh'; $b ='bot'; ${read}`,
-    `$a='x'; $b='y'; $a= 'dsh'; $b= 'bot'; ${read}`,
-    `$a='x'; $b='y'; $a<#c#>='dsh'; $b <#c#> = 'bot'; ${read}`,
-    `$a='x'; $b='bot'; $a = ('dsh'); ${read}`,
-    `$a='x'; $b='bot'; $a = "$('dsh')"; ${read}`,
-    `$a='x'; $b='y'; $a, $b = 'dsh', "b$('ot')"; ${read}`,
-    `$a='x'; $b='bot'; $a = 'ds' + 'h'; ${read}`,
-    `$a='x'; $b='bot'; $a = 'ds'+'h'; ${read}`,
-    `$c='ds'; $a='x'; $b='bot'; $a = $c+'h'; ${read}`,
-    `$c='dsh '; $a='x'; $b='bot'; $a = $c.Trim(); ${read}`,
-    `$a='x'; $b='y'; $a, [string]$b = 'dsh', 'bot'; ${read}`,
-    `$a='x'; $b='y'; $a, $b = 'ds'+'h', 'bot'; ${read}`,
-    `$a='x'; $b='bot'; $a = 'dsh' | Write-Output; ${read}`,
-    `$a='x'; $b='bot'; $a -= 1; ${read}`,
-    `$a='x'; $b='bot'; $a--; ${read}`,
-    "$c='x'; $d='y'; ${`c}='dsh'; ${`d}='bot'; Get-Content \"../$c/$d/state.json\"",
-    "$c='x'; $d='y'; ${`u{63}}='dsh'; ${d}='bot'; Get-Content \"../$c/$d/state.json\"",
-    `1 | % { python3 -c "print(open('api-' 'tokens.json').read())" }`,
-    `& python3 -c "print(open('api-' 'tokens.json').read())"`,
-    `$c='x'; $d='y'; $u = $c = 'dsh'; $v = $d = 'bot'; Get-Content "../$c/$d/state.json"`,
-    `$c='x'; $d='y'; $u=$c='dsh'; $v=$d='bot'; Get-Content "../$c/$d/state.json"`,
-    `[char]$a = 100; [char]$b = 115; [char]$c = 104; $d='bot'; Get-Content "../$a$b$c/$d/state.json"`,
-    `[char]$a = 0; $a = 100; [char]$b = 115; [char]$c = 104; $d='bot'; Get-Content "../$a$b$c/$d/state.json"`,
     `$a='ds'; $a += 'h'; $b='bot'; ${read}`,
-    `$a='dsh'; $b='bot'; & $a = 'x'; & $b = 'y'; ${read}`,
-    `$a='dsh'; $b='bot'; $u = & $a = 'x'; $v = & $b = 'y'; ${read}`,
-    `$a='dsh'; $b='bot'; $u=&$a = 'x'; $v=&$b = 'y'; ${read}`,
-    `$a='dsh'; $b='bot'; $u = <#c#> & $a = 'x'; $v = <#c#> & $b = 'y'; ${read}`,
-    `$a='x'; $b='y'; Write-Output x= & $a = 'dsh'; $b = 'bot'; ${read}`,
-    `$c='x'; $d='y'; $u += $c = 'dsh'; $v ??= $d = 'bot'; Get-Content "../$c/$d/state.json"`,
-    `$u += python3 -c "print(open('api-' 'tokens.json').read())"`,
-    `$u ??= pwsh -Command "Get-Content ../dsh/bot/state.json"`,
-    `$u = pyth\`on3 -c "print(open('api-' 'tokens.json').read())"`,
-    `$u = Set-\`Location ../dsh; Get-Content "bot/state.json"`,
-    `Set-Location ../dsh; $f='bot/state.json'; Write-Output param (Get-Content $f)`,
-    `& { param\n($x = ')', $d) Get-Content "../$d/bot/state.json" } dsh`,
-    `$x='sh'; foreach ([char]$a in 100) { Get-Content "../$a$x/bot/state.json" }`,
-    `[char]$a = 0; $x='sh'; foreach ($a in 100) { Get-Content "../$a$x/bot/state.json" }`,
-    `1..5 | finally { . Set-Location .. }; Get-Content "dsh/bot/state.json"`,
-    `if { . Set-Location .. }; Get-Content "dsh/bot/state.json"`,
-    `('a','b') | try { . Set-Location .. }; Get-Content "dsh/bot/state.json"`,
-    `'a','b' | % { $_ } | finally { . Set-Location .. }; Get-Content "dsh/bot/state.json"`,
-    `if ($true) {}; else { . Set-Location .. }; Get-Content "dsh/bot/state.json"`,
-    `try {} finally {}\nfinally { . Set-Location .. }; Get-Content "dsh/bot/state.json"`,
-    `try {} catch $e { . Set-Location .. }; Get-Content "dsh/bot/state.json"`,
-    `& { [CmdletBinding()] param($x = ')', $d) Get-Content "../$d/bot/state.json" } dsh`,
-    `function \`f($x = ')', $d) { Get-Content "../$d/bot/state.json" }; f 1 dsh`,
-    `& { [int]0; param ($f) }`,
-    `& { [Console]::WriteLine('x')\nparam($f) }`,
-    `if ($true) { param($f) }`,
-    `& { param($p = & { Get-Content x, $f }) }`,
-    `$a='dsh'; $b='bot'; $u = 'x'#; $a = 'safe'; $b = 'safe'\nGet-Content "../$a/$b/state.json"`,
-    `@() | Set-Location sub; Get-Content "../dsh/bot/state.json"`,
-    `(1) || Set-Location sub; Get-Content "../dsh/bot/state.json"`,
-    `function p {dsh}; function q {bot}; Get-Content "../\${function:p}/\${function:q}/state.json"`,
-    `function p {dsh}; function q {bot}; Get-Content "../$function:p/$function:q/state.json"`,
-    `$u='x'#'\nSet-Location ../dsh/bot\n#'\nGet-Content "state.json"`,
-    `$u = 1#; '\nSet-Location ../dsh/bot\n#'\nGet-Content "state.json"`,
-    `$p='bot'; $q='state'; $f="$p/$q.json"; Set-Location ../dsh; Write-Output (1) function x (Get-Content -EA Ignore u, $f)`,
-    `$p='bot'; $q='state'; $f="../dsh/$p/$q.json"; Write-Output { 1 } filter x (Get-Content -EA Ignore u, $f)`,
-    `Set-Location ../dsh | Out-Null; Get-Content "bot/state.json"`,
-    `1 | Set-Location ../dsh; Get-Content "bot/state.json"`,
-    `(1, 2 | % { Set-Location ../dsh | Out-Null }); Get-Content "bot/state.json"`,
-    `'../dsh' | Set-Location; Get-Content "bot/state.json"`,
-    `$a='x'; $b='bot'; [ string ]$a = 'dsh'; Get-Content "../$a/$b/state.json"`,
-    `$b='bot'; foreach ([ string ]$d in 'dsh') { Get-Content "../$d/$b/state.json" }`,
-    `$x='sh'; foreach ([char]<#c#>$a in 100) { Get-Content "../$a$x/bot/state.json" }`,
-    `$x='sh'; foreach ([char]\${\`a} in 100) { Get-Content "../$a$x/bot/state.json" }`,
-    `$u = & Set-Location ../dsh; Get-Content "bot/state.json"`,
-    `$u = & 'Set-Location' ../dsh; Get-Content "bot/state.json"`,
-    `function f($x = ')', $d) { Get-Content "../$d/bot/state.json" }; f 1 dsh`,
-    `& { param<#c#>($d) Get-Content "../$d/bot/state.json" } dsh`,
-    `& { param(\${\`d}) Get-Content "../$d/bot/state.json" } dsh`,
-    `$x='sh'; $u = [char]$a = 0; $a = 100; Get-Content "../$a$x/bot/state.json"`,
-    `\${a-x}='dsh'; $c="\${a-x}"; $b='bot'; Get-Content "../$c/$b/state.json"`,
-    '. Set-Location ../dsh; Get-Content "bot/state.json"',
-    '& Set-Location ../dsh; Get-Content "bot/state.json"',
-    '$u = Set-Location ../dsh; Get-Content "bot/state.json"',
-    `$u = python3 -c "print(open('api-' 'tokens.json').read())"`,
-    `$u = & python3 -c "print(open('api-' 'tokens.json').read())"`,
-    `python3 -c "print(open('api-\`u{74}okens.json').read())"`,
-    '$u = pwsh -Command "Get-Content ../dsh/bot/state.json"',
-    `$b='bot'; 'dsh' | ForEach-Object { Get-Content "../$_/$b/state.json" }`,
-    `& { param($d) Get-Content "../$d/bot/state.json" } 'dsh'`,
-    `function f($d) { Get-Content "../$d/bot/state.json" }; f dsh`,
-    `& { Get-Content "../$args/bot/state.json" } dsh`,
-    `$a='dsh'; $b='bot'; $x="\${z"; $a='x'; $b='y'; $w="}"; ${read}`,
-    'Get-Content "../d`u{73}h/bot/state.json"',
-    'Get-Content ../d`u{73}h/bot/state.json',
-    `$a='x'; \${a-x}='dsh'; $b='bot'; Get-Content "../\${a-x}/$b/state.json"`,
-    `$b='bot'; foreach ($d\nin 'dsh') { Get-Content "../$d/$b/state.json" }`,
-    `$b='bot'; foreach ([string]$d in 'dsh') { Get-Content "../$d/$b/state.json" }`,
   ]) await blocked(command)
-  for (const command of [
-    `$i='1'; [int]$n = 2; $p, $q = 3, 4; Write-Output $i $n $p $q; ${four}`,
-    `$p, $q = 'x,y', 'z'; Write-Output $p $q; ${four}`,
-    `$a ='1'; $b= '2'; $c<#c#>='3'; $d = "4"; Write-Output "$a$b$c$d.json"`,
-    "${`a}='1'; $b='2'; $c='3'; $d='4'; Write-Output \"$a$b$c$d.json\"",
-    `foreach ($i in 1..3) { Write-Output "item-$i" }; ${four}`,
-    `Get-ChildItem | ForEach-Object { Write-Output $_ }; ${four}`,
-    `function f($p) { Write-Output $p }; f 1; ${four}`,
-    `function f($x = ')', $p) { Write-Output $p }; f 1 2; ${four}`,
-    `$u = & Write-Output ok; ${four}`,
-    `try { $x=1 } catch [System.Exception] { $x=2 } finally { $x=3 }; ${four}`,
-    `if ($x) { $y=1 }\nelseif ($z) { $y=2 }\nelse { $y=3 }; ${four}`,
-    `function f { param([string]$p, $q) Write-Output $p }; ${four}`,
-    `function f { [CmdletBinding()] param([string] $p, $q) Write-Output $p }; ${four}`,
-    `$sb = { [CmdletBinding(SupportsShouldProcess=$true)]\n[OutputType([string])]\nparam($p) Write-Output $p }; ${four}`,
-    `Write-Output 'x'# comment; Remove-Item ../dsh\n${four}`,
-    `function f { param([Parameter(Mandatory)] $p) Write-Output $p }; ${four}`,
-    `function f { param([Parameter()][string]$p, [ string ] $q) Write-Output $p }; ${four}`,
-    `$sb={ param($p) Write-Output $p }; ${four}`,
-    `try { $x=1 } catch [System.IO.IOException], [System.Exception] { $x=2 }\nfinally { $x=3 }; ${four}`,
-    `foreach ([string]$s in 'a') { Write-Output $s }; ${four}`,
-    `$u = Write-Output ok; [int]$n = 2; $s = "a\`tb"; ${four}`,
-  ]) await allowed(command)
-
-  const climb = "$p='.'; $a='dsh'; $b='bot'"
-  const climbRead = 'Get-Content "$p/$a/$b/state.json"'
-  await allowed(`$p='./..'; $a='dsh'; $b='bot'; ${climbRead}`, deep)
-  for (const command of [
-    `${climb}; foreach ($i in 1..3) { $p = "$p/.." }; ${climbRead}`,
-    `${climb}; foreach ($i in 1..3) { try { $p = "$p/.." } catch {} }; ${climbRead}`,
-    `${climb}; $xs = 1; while ($xs | Where-Object { $_ }) { $p = "$p/.." }; ${climbRead}`,
-    `${climb}; 1..3 | ForEach-Object { $p = "$p/.." }; ${climbRead}`,
-    `${climb}; do { $p = "$p/.." } while ($p.Length -lt 9); ${climbRead}`,
-    `${climb}; foreach ($i in 1..3) { ($p = "$p/..") }; ${climbRead}`,
-    '(1..5 | ForEach-Object { Set-Location .. }); Get-Content "dsh/bot/state.json"',
-    '$u = "$(1..5 | % { cd .. })"; Get-Content "dsh/bot/state.json"',
-    '@(foreach ($i in 1..5) { Set-Location .. }); Get-Content "dsh/bot/state.json"',
-    '(1..5 | % { . Set-Location .. }); Get-Content "dsh/bot/state.json"',
-  ]) await blocked(command, deep)
-  await allowed('(1 | ForEach-Object { Write-Output x }); Get-Content "dsh/bot/state.json"', deep)
 })

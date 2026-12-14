@@ -493,9 +493,7 @@ const asShell = (path) => {
 const SHELL_GLOB_RE = /[*?[{`$]/
 const SHELL_VAR_UNSET = Symbol('shell-var-unset')
 const SHELL_VAR_INDETERMINATE = Symbol('shell-var-indeterminate')
-const PS_SCOPE_PREFIX = '(?:env|global|script|local|private|variable):'
-const PS_SCOPE_PREFIX_RE = new RegExp(`^${PS_SCOPE_PREFIX}`, 'i')
-const PS_ENV_VAR_STICKY_RE = new RegExp(`${PS_SCOPE_PREFIX}([A-Za-z_][A-Za-z0-9_]*)`, 'iy')
+const PS_ENV_VAR_STICKY_RE = /env:([A-Za-z_][A-Za-z0-9_]*)/iy
 const BARE_VAR_STICKY_RE = /[A-Za-z_][A-Za-z0-9_]*/y
 const WIN_VAR_STICKY_RE = /%([A-Za-z_][A-Za-z0-9_]*)%/y
 const CD_COMMANDS = new Set(['cd', 'pushd', 'chdir', 'set-location', 'sl'])
@@ -513,7 +511,7 @@ const SHELL_COMPOUND_PREFIX_KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'd
 const SHELL_BRANCH_OPEN_KEYWORDS = new Set(['if', 'case', 'for', 'while', 'until', 'select'])
 const SHELL_LOOP_OPEN_KEYWORDS = new Set(['for', 'while', 'until', 'select'])
 const SHELL_BRANCH_CLOSE_KEYWORDS = new Set(['fi', 'esac', 'done'])
-const OPAQUE_CWD_COMMANDS = new Set(['popd', 'pop-location', 'source', '.', 'eval', 'exec'])
+const OPAQUE_CWD_COMMANDS = new Set(['popd', 'source', '.', 'eval', 'exec'])
 const NON_FILE_SHELL_COMMANDS = new Set([
   'echo', 'printf', 'true', 'false', 'pwd', 'clear', 'reset',
   'whoami', 'id', 'uname', 'date', 'hostname', 'sleep', 'exit',
@@ -992,7 +990,7 @@ function stripShellSuffix(value, pat, longest) {
 function expandBracedShellParam(inner, vars, pwd, localVars, depth) {
   if (inner === '') return undefined
   if (depth >= MAX_EXPAND_DEPTH) return [SHELL_VAR_INDETERMINATE]
-  const psMatch = new RegExp(`^${PS_SCOPE_PREFIX}([A-Za-z_][A-Za-z0-9_]*)$`, 'i').exec(inner)
+  const psMatch = /^env:([A-Za-z_][A-Za-z0-9_]*)$/i.exec(inner)
   if (psMatch !== null) {
     return resolveShellVarValues(psMatch[1], vars, pwd, localVars, { caseInsensitive: true })
   }
@@ -2680,69 +2678,7 @@ function detectInlineInterpreterHostAccess(code, vars, { homeRoot, dshRoots = []
 // Parses shell command text into a flow of simple-command token arrays plus subshell
 // push/pop markers and trailing separators (`&&`, `||`, `|`, `;`, etc.) so callers can
 // track `cd` / `pushd` / `Set-Location` across chains and subshells accurately.
-// With `powerShell`, the text is lexed as PowerShell: `#` / `<# #>` comments, backtick
-// escapes, `''` / `""` doubling, here-strings and `${...}` names, and unquoted block braces
-// become `open` (with `closeIdx`) / `close` events; `events.powerShell` is then true. Text
-// it cannot follow (an unbalanced brace or paren, an unterminated string or comment) still
-// gets PowerShell events but sets `events.psUntrusted`, so callers treat it as all-conditional.
-const PS_ESCAPES = { 0: '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }
-
-// The PowerShell backtick escape at `text[i]` (`` `n ``, `` `u{63} ``, `` `$ ``...): the text it
-// stands for and the index of its last character; null for a malformed `` `u{...} ``.
-function decodePowerShellEscape(text, i) {
-  const next = text[i + 1]
-  if (next === 'u' && text[i + 2] === '{') {
-    const close = text.indexOf('}', i + 3)
-    const hex = close === -1 ? '' : text.slice(i + 3, close)
-    if (!/^[0-9A-Fa-f]{1,6}$/.test(hex) || Number.parseInt(hex, 16) > 0x10FFFF) return null
-    return { str: String.fromCodePoint(Number.parseInt(hex, 16)), end: close }
-  }
-  return { str: PS_ESCAPES[next] ?? next, end: i + 1 }
-}
-
-// Index of the `}` closing the PowerShell `${...}` name that starts at `text[i]`, or -1.
-// The name runs to the first unescaped `}`, across quotes, `;` and newlines.
-function powerShellBracedEnd(text, i) {
-  let end = i + 2
-  while (end < text.length && text[end] !== '}') {
-    if (text[end] === '`' && text[end + 1] === 'u' && text[end + 2] === '{') {
-      const close = text.indexOf('}', end + 3)
-      end = close === -1 ? text.length : close + 1
-    } else end += text[end] === '`' ? 2 : 1
-  }
-  return end < text.length ? end : -1
-}
-
-// The name inside a PowerShell `${...}` with its backtick escapes applied (`${`c}` is `$c`);
-// null when an escape is malformed or the name is not a plain (scoped) identifier, such as
-// `${a-x}` or a provider path `${C:\x}`.
-const PS_BRACED_NAME_RE = new RegExp(`^(?:${PS_SCOPE_PREFIX})?[A-Za-z_]\\w*$`, 'i')
-function decodePowerShellBracedName(raw) {
-  let out = ''
-  for (let k = 0; k < raw.length; k += 1) {
-    if (raw[k] !== '`') {
-      out += raw[k]
-      continue
-    }
-    if (k + 1 >= raw.length) return null
-    const esc = decodePowerShellEscape(raw, k)
-    if (esc === null) return null
-    out += esc.str
-    k = esc.end
-  }
-  return PS_BRACED_NAME_RE.test(out) ? out : null
-}
-
-// Length of a `$drive:name` reference that is not a variable scope (`$function:p`,
-// `$alias:x`), or 0. Such provider reads cannot be resolved statically.
-function powerShellDriveVarLength(text, i) {
-  const m = /^\$([A-Za-z_]\w*):\w+/.exec(text.slice(i, i + 256))
-  return m !== null && !PS_SCOPE_PREFIX_RE.test(`${m[1]}:`) ? m[0].length : 0
-}
-
-const PS_STATEMENT_SEPS = new Set(['|', ';', '&', '&&', '||'])
-
-function parseShellFlow(text, { powerShell = false } = {}) {
+function parseShellFlow(text) {
   const events = []
   let current = []
   let buf = ''
@@ -2750,30 +2686,13 @@ function parseShellFlow(text, { powerShell = false } = {}) {
   let tokenRedir = false
   let tokenQuoted = false
   let tokenUnquotedHash = false
-  let tokenBare = false
-  let tokenCleanLen = -1
-  let tokenStart = 0
-  let pos = 0
   let nextRedir = false
   let quote = null
-  const frames = [] // { kind: '$(' | '`', outerQuote: '"' | '@"' | null }
-  let groupDepth = 0
-  const psOpen = [] // { idx, groupDepth }
-  const psNest = [] // '(' | '$(' | '{', innermost last
-  let psOk = true
-  let psQuoteEnd = -2
+  const frames = [] // { kind: '$(' | '`', outerQuote: '"' | null }
 
   const flushToken = () => {
     if (!hasToken) return
-    current.push({
-      value: buf,
-      redir: tokenRedir,
-      quoted: tokenQuoted,
-      unquotedHash: tokenUnquotedHash,
-      bare: tokenBare,
-      cleanLen: tokenCleanLen === -1 ? buf.length : tokenCleanLen,
-      ...(powerShell ? { src: text, start: tokenStart, end: pos } : {}),
-    })
+    current.push({ value: buf, redir: tokenRedir, quoted: tokenQuoted, unquotedHash: tokenUnquotedHash })
     buf = ''
     hasToken = false
     tokenRedir = false
@@ -2785,24 +2704,8 @@ function parseShellFlow(text, { powerShell = false } = {}) {
     if (current.length > 0) {
       events.push({ kind: 'cmd', tokens: current, nextSep })
       current = []
-    } else if (powerShell && (PS_STATEMENT_SEPS.has(nextSep) || nextSep === '\n' || nextSep === '\r')) {
-      // `(...) |`, `} ;`: keep the separator that follows a closed group or block.
-      const last = events.at(-1)
-      if (last?.kind === 'pop' || last?.kind === 'close') {
-        if (nextSep === '\n' || nextSep === '\r') last.afterNewline = true
-        else if (last.afterSep === undefined) last.afterSep = nextSep
-      }
     }
     nextRedir = false
-  }
-  // Whether the statement so far is a chain of assignment prefixes (`$u = `, `$u += $c =`).
-  const endsWithPowerShellAssignOp = (at) => {
-    const toks = hasToken
-      ? [...current, { value: buf, redir: tokenRedir, quoted: tokenQuoted, cleanLen: tokenCleanLen === -1 ? buf.length : tokenCleanLen, src: text, start: tokenStart, end: at }]
-      : current
-    let assign = powerShellAssignment(toks)
-    while (assign !== null && assign.restTokens.length > 0) assign = powerShellAssignment(assign.restTokens)
-    return assign !== null && !PS_UNARY_ASSIGN_OPS.has(assign.op)
   }
   const startToken = () => {
     if (!hasToken) {
@@ -2810,260 +2713,82 @@ function parseShellFlow(text, { powerShell = false } = {}) {
       tokenRedir = nextRedir
       tokenQuoted = false
       tokenUnquotedHash = false
-      tokenBare = false
-      tokenCleanLen = -1
-      tokenStart = pos
       nextRedir = false
     }
   }
-  // Ends the token's clean prefix: what follows was quoted or escaped.
-  const markEscaped = () => {
-    if (tokenCleanLen === -1) tokenCleanLen = buf.length
-  }
-  const openGroup = () => {
-    events.push({ kind: 'push' })
-    groupDepth += 1
-  }
-  const closeGroup = () => {
-    events.push({ kind: 'pop' })
-    groupDepth -= 1
-  }
-  const atLineStart = i => i === 0 || text[i - 1] === '\n' || text[i - 1] === '\r'
 
   for (let i = 0; i < text.length; i += 1) {
-    pos = i
     const ch = text[i]
-    if (quote === "'" || quote === "@'") {
-      if (ch === "'" && quote === "'" && powerShell && text[i + 1] === "'") {
-        buf += "'"
-        i += 1
-      } else if (ch === "'" && (quote === "'" || (text[i + 1] === '@' && atLineStart(i)))) {
-        if (quote === "@'") {
-          buf = buf.replace(/\r?\n$/, '')
-          i += 1
-        }
+    if (quote === "'") {
+      if (ch === "'") {
         quote = null
-        psQuoteEnd = i
       } else {
         startToken()
-        markEscaped()
         buf += ch
       }
       continue
     }
-    if (quote === '"' || quote === '@"') {
-      if (ch === '"' && quote === '"' && powerShell && text[i + 1] === '"') {
-        buf += '"'
-        i += 1
-      } else if (ch === '"' && (quote === '"' || (text[i + 1] === '@' && atLineStart(i)))) {
-        if (quote === '@"') {
-          buf = buf.replace(/\r?\n$/, '')
-          i += 1
-        }
+    if (quote === '"') {
+      if (ch === '"') {
         quote = null
-        psQuoteEnd = i
-      } else if (powerShell && ch === '`') {
-        if (i + 1 < text.length) {
-          startToken()
-          markEscaped()
-          const esc = decodePowerShellEscape(text, i)
-          if (esc === null) psOk = false
-          buf += esc === null ? text[i + 1] : esc.str
-          i = esc === null ? i + 1 : esc.end
-        }
-      } else if (powerShell && ch === '$' && powerShellDriveVarLength(text, i) > 0) {
+      } else if (ch === '\\' && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === '\\' || text[i + 1] === '$' || text[i + 1] === '`')) {
         startToken()
-        markEscaped()
-        psOk = false
-        buf += '*'
-        i += powerShellDriveVarLength(text, i) - 1
-      } else if (powerShell && ch === '$' && text[i + 1] === '{') {
-        // A name PowerShell cannot pin down reads as `*`, never a POSIX `${a-x}` expansion.
-        startToken()
-        markEscaped()
-        const end = powerShellBracedEnd(text, i)
-        const name = end === -1 ? null : decodePowerShellBracedName(text.slice(i + 2, end))
-        if (name === null) psOk = false
-        buf += name === null ? '*' : `\${${name}}`
-        i = end === -1 ? text.length : end
-      } else if (!powerShell && ch === '\\' && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === '\\' || text[i + 1] === '$' || text[i + 1] === '`')) {
-        startToken()
-        markEscaped()
         buf += text[i + 1]
         i += 1
       } else if (ch === '$' && text[i + 1] === '(') {
-        frames.push({ kind: '$(', outerQuote: quote })
-        if (powerShell) psNest.push('$(')
+        frames.push({ kind: '$(', outerQuote: '"' })
         quote = null
         flushSegment('$(')
-        openGroup()
+        events.push({ kind: 'push' })
         i += 1
       } else if (ch === '`') {
         frames.push({ kind: '`', outerQuote: '"' })
         quote = null
         flushSegment('`')
-        openGroup()
+        events.push({ kind: 'push' })
       } else {
         startToken()
-        markEscaped()
         buf += ch
       }
       continue
     }
-    if (powerShell) {
-      if (ch === '#' && hasToken) {
-        if (psQuoteEnd === i - 1) {
-          // `'x'#...`, `$u='x'#...`: a `#` right after a closing quote starts a comment.
-          flushToken()
-        } else {
-          // `$u = 1#...` may be a comment or part of a word; if what follows could change the
-          // parse, nothing after it can be trusted.
-          const eol = text.slice(i).search(/[\n\r]/)
-          if (/[;|&{}()='"$<`]/.test(text.slice(i + 1, eol === -1 ? text.length : i + eol))) {
-            psOk = false
-            events.psDesync = true
-          }
-        }
-      }
-      if (ch === '#' && !hasToken) {
-        while (i + 1 < text.length && text[i + 1] !== '\n' && text[i + 1] !== '\r') i += 1
-        continue
-      }
-      if (ch === '<' && text[i + 1] === '#') {
-        const end = text.indexOf('#>', i + 2)
-        if (end !== -1) {
-          flushToken()
-          i = end + 1
-          continue
-        }
-        psOk = false
-        startToken()
-        tokenBare = true
-        buf += '<#'
-        i += 1
-        continue
-      }
-      if (ch === '`') {
-        if (text[i + 1] === '\n' || text[i + 1] === '\r') {
-          flushToken()
-          i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 2 : 1
-        } else if (i + 1 < text.length) {
-          startToken()
-          markEscaped()
-          tokenBare = true
-          const esc = decodePowerShellEscape(text, i)
-          if (esc === null) psOk = false
-          buf += esc === null ? text[i + 1] : esc.str
-          i = esc === null ? i + 1 : esc.end
-        }
-        continue
-      }
-      if (ch === '@' && (text[i + 1] === "'" || text[i + 1] === '"')) {
-        const opener = /^[ \t]*\r?\n/.exec(text.slice(i + 2))
-        if (opener !== null) {
-          startToken()
-          markEscaped()
-          tokenQuoted = true
-          quote = `@${text[i + 1]}`
-          i += 1 + opener[0].length
-          continue
-        }
-        psOk = false
-      }
-      if (ch === '$' && powerShellDriveVarLength(text, i) > 0) {
-        startToken()
-        tokenBare = true
-        psOk = false
-        buf += '*'
-        i += powerShellDriveVarLength(text, i) - 1
-        continue
-      }
-      if (ch === '$' && text[i + 1] === '{') {
-        const end = powerShellBracedEnd(text, i)
-        if (end !== -1) {
-          const name = decodePowerShellBracedName(text.slice(i + 2, end))
-          if (name === null) psOk = false
-          startToken()
-          tokenBare = true
-          buf += name === null ? '*' : `\${${name}}`
-          i = end
-          continue
-        }
-        psOk = false
-      }
-      if (ch === '{') {
-        // Outside quotes and `${...}`, `{` always delimits; a trailing `@` makes it a hashtable.
-        const hashtable = hasToken && !tokenQuoted && buf.endsWith('@')
-        if (hashtable) {
-          buf = buf.slice(0, -1)
-          if (buf === '') hasToken = false
-        }
-        flushSegment('{')
-        psNest.push('{')
-        psOpen.push({ idx: events.length, groupDepth })
-        events.push({ kind: 'open', closeIdx: -1, hashtable })
-        continue
-      }
-      if (ch === '}') {
-        flushSegment('}')
-        if (psNest.pop() !== '{') psOk = false
-        const open = psOpen.pop()
-        if (open === undefined) {
-          psOk = false
-          continue
-        }
-        if (open.groupDepth !== groupDepth) psOk = false
-        events[open.idx].closeIdx = events.length
-        events.push({ kind: 'close' })
-        continue
-      }
-    }
     if (ch === "'" || ch === '"') {
       startToken()
-      markEscaped()
       tokenQuoted = true
       quote = ch
       continue
     }
     if (ch === '$' && text[i + 1] === '(') {
       frames.push({ kind: '$(', outerQuote: null })
-      if (powerShell) psNest.push('$(')
       flushSegment('$(')
-      openGroup()
+      events.push({ kind: 'push' })
       i += 1
       continue
     }
     if (ch === ')' && frames.length > 0 && frames[frames.length - 1].kind === '$(') {
-      if (powerShell && psNest.pop() !== '$(') psOk = false
       flushSegment(')')
-      closeGroup()
+      events.push({ kind: 'pop' })
       quote = frames.pop().outerQuote
       continue
     }
     if (ch === '(') {
-      // Inside `$(...)`, track nested parens so their `)` does not end the substitution.
-      if (frames.length > 0 && frames[frames.length - 1].kind !== '`') frames.push({ kind: '(', outerQuote: null })
-      // `@(...)` holds statements like `$(...)`; a bare `(...)` holds one expression.
-      if (powerShell) psNest.push(hasToken && !tokenQuoted && buf.endsWith('@') ? '$(' : '(')
       flushSegment('(')
-      openGroup()
+      events.push({ kind: 'push' })
       continue
     }
     if (ch === ')') {
-      if (frames.length > 0 && frames[frames.length - 1].kind === '(') frames.pop()
-      if (powerShell && psNest.pop() === '{') psOk = false
       flushSegment(')')
-      closeGroup()
+      events.push({ kind: 'pop' })
       continue
     }
     if (ch === '`') {
       flushSegment('`')
       if (frames.length > 0 && frames[frames.length - 1].kind === '`') {
-        closeGroup()
+        events.push({ kind: 'pop' })
         quote = frames.pop().outerQuote
       } else {
         frames.push({ kind: '`', outerQuote: null })
-        openGroup()
+        events.push({ kind: 'push' })
       }
       continue
     }
@@ -3075,22 +2800,6 @@ function parseShellFlow(text, { powerShell = false } = {}) {
     if (ch === '|' && text[i + 1] === '|') {
       flushSegment('||')
       i += 1
-      continue
-    }
-    // A newline inside a PowerShell `(...)` continues its expression (`foreach ($d` + newline + `in $list)`).
-    if (powerShell && (ch === '\n' || ch === '\r') && psNest[psNest.length - 1] === '(') {
-      flushToken()
-      continue
-    }
-    // A statement-leading `&`, or one right after an assignment's `=` (`$u = & $a`), is
-    // PowerShell's call operator, part of the command.
-    if (powerShell && ch === '&' && ((!hasToken && current.length === 0) || endsWithPowerShellAssignOp(i))) {
-      flushToken()
-      startToken()
-      tokenBare = true
-      buf += '&'
-      pos = i + 1
-      flushToken()
       continue
     }
     if (ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || ch === '&') {
@@ -3115,27 +2824,16 @@ function parseShellFlow(text, { powerShell = false } = {}) {
     }
     startToken()
     if (ch === '#') tokenUnquotedHash = true
-    tokenBare = true
     buf += ch
   }
-  pos = text.length
   flushSegment('')
-  if (powerShell) {
-    for (const open of psOpen) events[open.idx].closeIdx = events.length
-    events.powerShell = true
-    if (!psOk || psOpen.length > 0 || groupDepth !== 0 || quote !== null) events.psUntrusted = true
-  }
   return events
 }
 
 // Splits shell command text into simple-command token arrays. Breaks on unquoted
 // `;`, `\n`, `|`, `&`, `(`, `)`, `` ` ``, and `$(` (even inside double quotes) so
 // subshells and command substitutions are inspected independently.
-const splitShellCommands = (text, { powerShell = false } = {}) => parseShellFlow(text, { powerShell })
-  .filter(event => event.kind === 'cmd').map(event => event.tokens)
-
-// `vault_shell` runs its command under `pwsh` on Windows.
-const isPowerShellTool = name => name === 'pwsh' || (name === VAULT_SHELL_TOOL && process.platform === 'win32')
+const splitShellCommands = text => parseShellFlow(text).filter(event => event.kind === 'cmd').map(event => event.tokens)
 
 function normalizeCommandName(raw) {
   return raw.replace(/\\/g, '/').replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase()
@@ -3274,6 +2972,261 @@ function recordLocalVar(map, name, values, { append = false, conditional = false
   setLocalVarEntry(map, name, packed)
 }
 
+// A small, fully understood PowerShell subset (straight-line assignments, commands and
+// `if`/`elseif`/`else` blocks) translated to an equivalent POSIX script, so the shell flow
+// analysis can see that a closed block ends its branch (#3564). Anything outside the subset
+// returns null and keeps the existing analysis of the raw text.
+const PS_PLAIN_MAX_LENGTH = 16384
+const PS_PLAIN_STATEMENTS = new Set(['throw', 'return', 'exit'])
+const PS_PLAIN_COMMANDS = new Set(['echo', 'cat', 'type', 'gc', 'ls', 'dir', 'gci', 'git', 'node', 'python', 'python3'])
+const PS_PLAIN_DENIED_COMMANDS = new Set([
+  'set-location', 'push-location', 'pop-location', 'foreach-object', 'where-object', 'tee-object',
+  'set-variable', 'new-variable', 'remove-variable', 'clear-variable', 'get-variable',
+  'set-item', 'new-item', 'new-psdrive', 'remove-psdrive', 'set-alias', 'new-alias', 'import-alias',
+  'import-module', 'start-job', 'start-threadjob', 'start-process', 'import-localizeddata',
+])
+const PS_PLAIN_DENIED_VERBS = new Set(['invoke', 'enter', 'register'])
+const PS_PLAIN_VARIABLE_PARAMS = [
+  'outvariable', 'errorvariable', 'warningvariable', 'informationvariable', 'pipelinevariable',
+  'sessionvariable', 'bindingvariable', 'variable',
+]
+const PS_PLAIN_RESERVED_VARS = new Set([
+  '_', 'args', 'consolefilename', 'env', 'error', 'errorview', 'event', 'eventargs', 'eventsubscriber',
+  'executioncontext', 'false', 'foreach', 'formatenumerationlimit', 'home', 'host', 'input', 'iscoreclr',
+  'islinux', 'ismacos', 'iswindows', 'lastexitcode', 'matches', 'maximumhistorycount', 'myinvocation',
+  'nestedpromptlevel', 'null', 'ofs', 'pid', 'profile', 'psboundparameters', 'pscmdlet', 'pscommandpath',
+  'psculture', 'psdebugcontext', 'psdefaultparametervalues', 'psedition', 'pshome', 'psitem',
+  'psnativecommandargumentpassing', 'psscriptroot', 'pssenderinfo', 'psstyle', 'psuiculture',
+  'psversiontable', 'pwd', 'sender', 'shellid', 'sourceargs', 'sourceeventargs', 'stacktrace',
+  'switch', 'this', 'true',
+])
+const PS_PLAIN_CONSTANTS = new Map([['true', 'True'], ['false', 'False'], ['null', "''"]])
+
+export function plainPowerShellAsPosix(text) {
+  if (typeof text !== 'string' || text.length > PS_PLAIN_MAX_LENGTH) return null
+  // Only printable ASCII: PowerShell also reads typographic quotes and dashes as syntax.
+  if (/[^\x20-\x7e\t\n\r]/.test(text)) return null
+  // Provider paths and qualified names can read or write variables, functions and aliases.
+  if (/(?:variable|function|alias|env)\s*:|::/i.test(text)) return null
+  const fail = Symbol('not plain')
+  const reject = () => { throw fail }
+  const atoms = []
+  const nameAt = (j) => /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(j, j + 128))?.[0]
+  const varAt = (j) => {
+    const name = nameAt(j + 1)
+    if (name === undefined || text[j + 1 + name.length] === ':') reject()
+    return name
+  }
+  try {
+    let spaced = true
+    for (let i = 0; i < text.length;) {
+      const ch = text[i]
+      if (ch === ' ' || ch === '\t') {
+        spaced = true
+        i += 1
+      } else if (ch === '\n' || ch === '\r' || ch === ';') {
+        atoms.push({ t: 'sep', nl: ch !== ';' })
+        spaced = true
+        i += 1
+      } else if ('(){}'.includes(ch)) {
+        atoms.push({ t: ch })
+        spaced = true
+        i += 1
+      } else if (ch === "'") {
+        const end = text.indexOf("'", i + 1)
+        if (end === -1 || text[end + 1] === "'") reject()
+        const body = text.slice(i + 1, end)
+        if (/[*?[\n\r]/.test(body)) reject()
+        atoms.push({ t: 'sq', v: body, spaced })
+        spaced = false
+        i = end + 1
+      } else if (ch === '"') {
+        const parts = []
+        let lit = ''
+        let j = i + 1
+        while (j < text.length && text[j] !== '"') {
+          const c = text[j]
+          if ('`*?[\n\r'.includes(c)) reject()
+          if (c === '$') {
+            const name = varAt(j)
+            if (lit) parts.push({ lit })
+            lit = ''
+            parts.push({ name: name.toLowerCase() })
+            j += 1 + name.length
+          } else {
+            lit += c
+            j += 1
+          }
+        }
+        if (j >= text.length || text[j + 1] === '"') reject()
+        if (lit) parts.push({ lit })
+        atoms.push({ t: 'dq', parts, spaced })
+        spaced = false
+        i = j + 1
+      } else if (ch === '$') {
+        const name = varAt(i)
+        atoms.push({ t: 'var', v: name.toLowerCase(), spaced })
+        spaced = false
+        i += 1 + name.length
+      } else {
+        const m = /^[A-Za-z0-9_\-./\\:,*?~+=]+/.exec(text.slice(i, i + 4096))
+        if (m === null) reject()
+        atoms.push({ t: 'bare', v: m[0], spaced })
+        spaced = false
+        i += m[0].length
+      }
+    }
+
+    let k = 0
+    const assigned = new Set()
+    const stringVars = new Set()
+    const at = () => atoms[k]
+    const expect = (t) => {
+      while (t === '{' && atoms[k]?.t === 'sep' && atoms[k].nl) k += 1
+      if (atoms[k]?.t !== t) reject()
+      k += 1
+    }
+    const isWordAtom = a => a !== undefined && (a.t === 'sq' || a.t === 'dq' || a.t === 'var' || a.t === 'bare')
+    const readWords = () => {
+      const words = []
+      while (isWordAtom(at())) {
+        const a = atoms[k++]
+        if (a.spaced || words.length === 0) words.push([a])
+        else words.at(-1).push(a)
+      }
+      return words
+    }
+    const ref = (name, inCondition) => {
+      if (inCondition && PS_PLAIN_CONSTANTS.has(name)) return PS_PLAIN_CONSTANTS.get(name)
+      if (!assigned.has(name)) reject()
+      return `\${psv_${name}}`
+    }
+    const slashes = v => v.replaceAll('\\', '/')
+    const emitAtom = (a, inCondition = false) => {
+      if (a.t === 'sq') return `'${slashes(a.v)}'`
+      if (a.t === 'var') return ref(a.v, inCondition)
+      if (a.t === 'bare') return slashes(a.v)
+      return `"${a.parts.map(p => p.lit === undefined ? ref(p.name, inCondition) : slashes(p.lit)).join('')}"`
+    }
+    const emitWords = (words, inCondition = false) =>
+      words.map(w => w.map(a => emitAtom(a, inCondition)).join('')).join(' ')
+    const checkParams = (words) => {
+      for (const w of words) {
+        const m = /^-([A-Za-z]+)/.exec(w[0].t === 'bare' ? w[0].v : '')
+        if (m === null) continue
+        const param = m[1].toLowerCase()
+        if (param.includes('var') || ['ov', 'ev', 'wv', 'iv', 'pv'].includes(param)
+          || PS_PLAIN_VARIABLE_PARAMS.some(p => p.startsWith(param))) reject()
+      }
+    }
+
+    const condition = () => {
+      const words = readWords()
+      if (words.length === 0 || words.some(w => w.some(a => a.t === 'bare' && /[=+]|--/.test(a.v)))) reject()
+      checkParams(words)
+      return emitWords(words, true)
+    }
+    const ifStatement = () => {
+      let out = ''
+      let keyword = 'if'
+      for (;;) {
+        k += 1
+        if (keyword === 'else') {
+          out += 'else '
+        } else {
+          expect('(')
+          const cond = condition()
+          expect(')')
+          out += `${keyword === 'if' ? 'if' : 'elif'} ${cond}; then `
+        }
+        expect('{')
+        const body = statements(true)
+        expect('}')
+        out += `${body.length > 0 ? body.join('; ') : ':'}; `
+        let j = k
+        while (atoms[j]?.t === 'sep' && atoms[j].nl) j += 1
+        const next = atoms[j]?.t === 'bare' ? atoms[j].v.toLowerCase() : ''
+        if (keyword === 'else' || (next !== 'elseif' && next !== 'else')) break
+        k = j
+        keyword = next
+      }
+      return `${out}fi`
+    }
+    const assignment = () => {
+      const target = atoms[k].v
+      if (PS_PLAIN_RESERVED_VARS.has(target) || target.endsWith('preference')) reject()
+      k += 2
+      const grouped = at()?.t === '('
+      if (grouped) k += 1
+      const terms = []
+      for (;;) {
+        const a = at()
+        if (!(a?.t === 'sq' || a?.t === 'dq' || a?.t === 'var' || (a?.t === 'bare' && /^(?:0|[1-9]\d{0,8})$/.test(a.v)))) reject()
+        terms.push(a)
+        k += 1
+        if (at()?.t !== 'bare' || at().v !== '+') break
+        k += 1
+      }
+      if (grouped) expect(')')
+      // `+` only concatenates when the left operand is always a string.
+      const [lead] = terms
+      const isString = lead.t === 'sq' || lead.t === 'dq' || (lead.t === 'var' && stringVars.has(lead.v))
+      if (terms.length > 1 && (!isString || terms.some(t => t.t === 'bare'))) reject()
+      const value = terms.map(t => emitAtom(t)).join('')
+      if (isString && !assigned.has(target)) stringVars.add(target)
+      else if (!isString) stringVars.delete(target)
+      assigned.add(target)
+      return `psv_${target}=${value}`
+    }
+    const command = () => {
+      const words = readWords()
+      if (words.length === 0) reject()
+      const head = words[0].length === 1 ? words[0][0] : undefined
+      if (head?.t === 'bare') {
+        const lower = head.v.toLowerCase()
+        const verbNoun = /^([a-z]+)-[a-z0-9]+$/.exec(lower)
+        const allowed = PS_PLAIN_STATEMENTS.has(lower) || PS_PLAIN_COMMANDS.has(lower)
+          || (verbNoun !== null && !PS_PLAIN_DENIED_VERBS.has(verbNoun[1]) && !PS_PLAIN_DENIED_COMMANDS.has(lower))
+        if (!allowed) reject()
+      } else if (head?.t === 'sq' || head?.t === 'dq') {
+        if (words.some(w => w.some(a => a.t === 'bare' && /[=+]|--/.test(a.v)))) reject()
+      } else {
+        reject()
+      }
+      checkParams(words)
+      return emitWords(words)
+    }
+    const statement = () => {
+      const a = at()
+      if (a.t === 'bare' && a.v.toLowerCase() === 'if') return ifStatement()
+      if (a.t === 'var' && atoms[k + 1]?.t === 'bare' && atoms[k + 1].v === '=') return assignment()
+      return command()
+    }
+    const statements = (inBlock) => {
+      const out = []
+      for (;;) {
+        while (at()?.t === 'sep') k += 1
+        const a = at()
+        if (a === undefined) {
+          if (inBlock) reject()
+          return out
+        }
+        if (a.t === '}') {
+          if (!inBlock) reject()
+          return out
+        }
+        out.push(statement())
+        const next = at()
+        if (next !== undefined && next.t !== 'sep' && next.t !== '}') reject()
+      }
+    }
+    return statements(false).join('\n')
+  } catch (err) {
+    if (err === fail) return null
+    throw err
+  }
+}
+
 function stripShellCompoundKeywords(tokens, branchDepth, loopDepth = 0) {
   let depth = branchDepth
   let loops = loopDepth
@@ -3307,508 +3260,7 @@ function stripShellCompoundKeywords(tokens, branchDepth, loopDepth = 0) {
   return { tokens: tokens.slice(start), branchDepth: depth, loopDepth: loops, openedLoop }
 }
 
-const PS_STATEMENT_KEYWORDS = new Set([
-  'if', 'elseif', 'else', 'foreach', 'for', 'while', 'do', 'until', 'switch', 'try', 'catch', 'finally', 'trap',
-])
-const PS_RUN_ONCE_KEYWORDS = new Set(['if', 'elseif', 'else', 'try', 'catch', 'finally'])
-
-function stripPowerShellKeyword(tokens) {
-  const first = tokens[0]
-  if (first && isCleanToken(first) && !first.quoted && PS_STATEMENT_KEYWORDS.has(first.value.toLowerCase())) return tokens.slice(1)
-  return tokens
-}
-
-// Only `if`/`elseif`/`else`/`try`/`catch`/`finally` bodies run at most once. Every other
-// block (loops, `switch`, `ForEach-Object`/`Where-Object`, `.`/`&` script blocks,
-// functions, hashtables) may run repeatedly, so its body gets loop widening.
-// Whether `events[idx]` starts a statement: first in the script, a group or a block, or
-// after a separator (not a pipe) or a newline.
-function startsPowerShellStatement(events, idx) {
-  const prev = events[idx - 1]
-  if (prev === undefined || prev.kind === 'push') return true
-  if (prev.kind === 'open') return !prev.hashtable
-  if (prev.kind === 'cmd') return prev.nextSep !== '|'
-  return prev.afterNewline === true || (prev.afterSep !== undefined && prev.afterSep !== '|')
-}
-
-function powerShellBlockRunsOnce(events, openIdx) {
-  return powerShellRunOnceKeyword(events, openIdx) !== null
-}
-
-// The keyword of a run-once block opened at `events[openIdx]`, written in its syntax slot:
-// `if (...)` / `try` not after a pipe, `elseif (...)` / `else` right after an `if` /
-// `elseif` block and `catch [Type]` / `finally` right after a `try` / `catch` block, with
-// no separator in between. Null otherwise (a function or alias named like a keyword).
-function powerShellRunOnceKeyword(events, openIdx) {
-  let depth = 0
-  for (let j = openIdx - 1; j >= 0; j -= 1) {
-    const ev = events[j]
-    if (ev.kind === 'pop') {
-      depth += 1
-      continue
-    }
-    if (ev.kind === 'push') {
-      if (depth === 0) return null
-      depth -= 1
-      continue
-    }
-    if (depth > 0) continue
-    if (ev.kind !== 'cmd') return null
-    const [first, ...extra] = ev.tokens
-    if (!isCleanToken(first) || first.quoted) return null
-    const keyword = first.value.toLowerCase()
-    if (!PS_RUN_ONCE_KEYWORDS.has(keyword)) return null
-    if (keyword === 'catch'
-      ? !extra.every(t => isCleanToken(t) && !t.quoted) || !/^(?:\s*\[[\w.\s]+\]\s*,?)*$/.test(extra.map(t => t.value).join(' '))
-      : extra.length > 0) return null
-    const prev = events[j - 1]
-    if ((prev?.kind === 'cmd' && prev.nextSep === '|') || prev?.afterSep === '|') return null
-    const hasCondition = j < openIdx - 1
-    if (keyword === 'if' || keyword === 'elseif' ? !hasCondition : hasCondition) return null
-    if (keyword === 'if' || keyword === 'try') return startsPowerShellStatement(events, j) ? keyword : null
-    if (prev?.kind !== 'close' || prev.afterSep !== undefined) return null
-    const prevOpen = events.findLastIndex((e, k) => k < j - 1 && e.kind === 'open' && e.closeIdx === j - 1)
-    const prevKeyword = prevOpen === -1 ? null : powerShellRunOnceKeyword(events, prevOpen)
-    const follows = keyword === 'elseif' || keyword === 'else' ? ['if', 'elseif'] : ['try', 'catch']
-    return follows.includes(prevKeyword) ? keyword : null
-  }
-  return null
-}
-
-const PS_VAR_SRC = `\\$(?:\\{(?:${PS_SCOPE_PREFIX})?([A-Za-z_][A-Za-z0-9_]*)\\}|(?:${PS_SCOPE_PREFIX})?([A-Za-z_][A-Za-z0-9_]*))`
-const PS_VAR_NAME_RE = new RegExp(`^${PS_VAR_SRC}$`, 'i')
-const PS_INT_SRC = '(?:0|-?[1-9]\\d*)'
-const PS_FOREACH_ITEM_RE = new RegExp(`^(?:${PS_VAR_SRC}|${PS_INT_SRC}(?:\\.\\.${PS_INT_SRC})?)$`, 'i')
-const PS_RANGE_RE = /^(-?\d+)\.\.(-?\d+)$/
-
-// `$name`, `$env:name`, `$script:name`, `${name}` or `${global:name}` -> `name`; else null.
-function powerShellVarName(value) {
-  const match = PS_VAR_NAME_RE.exec(value)
-  return match === null ? null : (match[1] ?? match[2])
-}
-
-// Length of a token's leading text that was neither quoted nor backtick-escaped.
-const cleanLength = tok => tok.cleanLen ?? tok.value.length
-const isCleanToken = tok => !tok.redir && cleanLength(tok) === tok.value.length
-
-const PS_UNARY_ASSIGN_OPS = new Set(['++', '--'])
-const PS_ASSIGN_OP_RE = /\+\+|--|\?\?=|[+\-*/%]?=/
-// Statement ends after which an assignment's value is complete: the RHS did not continue
-// into a `(...)`, `$(...)`, `{...}` or pipeline.
-const PS_PLAIN_ASSIGN_ENDS = new Set(['', ';', '\n', '\r', '&&', '||', ')', '}'])
-
-// One assignment target split into its leading `[Type]` casts (lower-cased type names) and
-// the rest, or null.
-function stripPowerShellCastText(text) {
-  let rest = text.trim()
-  const casts = []
-  while (rest.startsWith('[')) {
-    let depth = 0
-    let end = -1
-    for (let k = 0; k < rest.length; k += 1) {
-      if (rest[k] === '[') depth += 1
-      else if (rest[k] === ']') {
-        depth -= 1
-        if (depth === 0) {
-          end = k + 1
-          break
-        }
-      }
-    }
-    if (end <= 2 || !/^\[\s*[A-Za-z_]/.test(rest)) return null
-    casts.push(rest.slice(1, end - 1).replace(/\s+/g, '').toLowerCase())
-    rest = rest.slice(end).trim()
-  }
-  return { rest, casts }
-}
-
-// Where `op` starts in the source from `from`, skipping `${...}` names.
-function rawPowerShellOpIndex(src, from, op) {
-  for (let j = from; j < src.length; j += 1) {
-    if (src[j] === '$' && src[j + 1] === '{') {
-      const close = powerShellBracedEnd(src, j)
-      j = close === -1 ? src.length : close
-      continue
-    }
-    if (src.startsWith(op, j)) return j
-  }
-  return -1
-}
-
-// A PowerShell assignment statement (`$a = ...`, `[int] $a += ...`, `$a, [string]$b = ...`,
-// `$a<#c#>=...`, `$a++`, `++$a`, `$u = $c = ...`): the target names (every name of a chain)
-// with their casts, the operator, the index of the token holding it, the RHS source text
-// and the RHS tokens. Targets and operator must be unquoted and
-// unescaped, so `'$a=x'` and `` `$a = 'x' `` assign nothing. Null for anything else.
-function powerShellAssignment(tokens) {
-  const first = tokens[0]
-  if (first === undefined || first.src === undefined || first.redir) return null
-  const prefix = /^(\+\+|--)(.*)$/s.exec(first.value)
-  if (prefix !== null && tokens.length === 1 && isCleanToken(first)) {
-    const name = powerShellVarName(prefix[2])
-    return name === null ? null : { targets: [name], casts: [[]], op: prefix[1], opTokenIdx: 0, rhs: '', restTokens: [] }
-  }
-  let lhs = ''
-  for (let k = 0; k < tokens.length; k += 1) {
-    const tok = tokens[k]
-    if (tok.redir) return null
-    const clean = tok.value.slice(0, cleanLength(tok))
-    const match = PS_ASSIGN_OP_RE.exec(clean)
-    if (match === null) {
-      if (clean.length < tok.value.length) return null
-      lhs += ` ${tok.value}`
-      continue
-    }
-    lhs += ` ${clean.slice(0, match.index)}`
-    const targets = []
-    const casts = []
-    for (const part of lhs.split(',')) {
-      const stripped = stripPowerShellCastText(part)
-      const name = stripped === null ? null : powerShellVarName(stripped.rest)
-      if (name === null) return null
-      targets.push(name)
-      casts.push(stripped.casts)
-    }
-    const opAt = rawPowerShellOpIndex(tok.src, tok.start, match[0])
-    if (opAt === -1) return null
-    const rest = tokens.slice(k + 1)
-    const rhsAt = opAt + match[0].length
-    const opEnd = match.index + match[0].length
-    const after = tok.value.slice(opEnd)
-    const restTokens = after === ''
-      ? rest
-      : [{ ...tok, value: after, cleanLen: cleanLength(tok) - opEnd, start: rhsAt }, ...rest]
-    const rhs = rest.some(t => t.redir) ? null : tok.src.slice(rhsAt, tokens[tokens.length - 1].end)
-    const inner = PS_UNARY_ASSIGN_OPS.has(match[0]) ? null : powerShellAssignment(restTokens)
-    return {
-      targets: inner === null ? targets : [...targets, ...inner.targets],
-      casts: inner === null ? casts : [...casts, ...inner.casts],
-      op: match[0],
-      opTokenIdx: k,
-      rhs,
-      restTokens,
-      chained: inner !== null,
-      hashtable: rest.length === 0 && isPlainPowerShellHashtable(tok.src, rhsAt),
-    }
-  }
-  return null
-}
-
-// What follows an assignment's `=` when it is a command (`$u = python3 -c ...`), past a chain
-// of assignments and `&` / `.` call operators; the tokens unchanged otherwise.
-const isPowerShellCommandWord = tok => !tok.redir && !tok.quoted && /^[A-Za-z_.\\/~&]/.test(tok.value)
-function powerShellCommandTokens(tokens) {
-  let out = tokens
-  for (;;) {
-    const assign = powerShellAssignment(out)
-    if (assign !== null && !PS_UNARY_ASSIGN_OPS.has(assign.op) && assign.restTokens.length > 0
-      && (isPowerShellCommandWord(assign.restTokens[0]) || powerShellAssignment(assign.restTokens) !== null)) {
-      out = assign.restTokens
-    } else if (out.length > 1 && isCleanToken(out[0]) && (out[0].value === '&' || out[0].value === '.')) {
-      out = out.slice(1)
-    } else return out
-  }
-}
-
-// Variables whose value no assignment pins down: automatic variables and the parameters of
-// `param(...)` / `function f(...)` (`unknown`), and the `[Type]` casts written on each
-// variable anywhere in the script (`types`), since a cast converts every later assignment.
-const PS_AUTOMATIC_VARS = ['_', 'psitem', 'args', 'input', 'matches', 'this', 'foreach', 'switch', 'sender', 'event', 'eventargs']
-const PS_STRING_TYPES = new Set(['string', 'system.string'])
-const PS_INT_TYPES = new Set(['int', 'int32', 'long', 'int64', 'system.int32', 'system.int64'])
-let psNameTraitsMemo = null
-function powerShellNameTraits(src) {
-  if (psNameTraitsMemo?.src === src) return psNameTraitsMemo
-  const nameOf = raw => raw.replace(/^\{|\}$/g, '').replace(PS_SCOPE_PREFIX_RE, '').toLowerCase()
-  const unknown = new Set(PS_AUTOMATIC_VARS)
-  const types = new Map()
-  for (const m of src.matchAll(/((?:\[[^\]$]*\]+\s*)+)\$(\{[^}]*\}|[A-Za-z_][\w:]*)/g)) {
-    const name = nameOf(m[2])
-    if (!types.has(name)) types.set(name, new Set())
-    for (const cast of m[1].matchAll(/\[([^\]$]*)\]+/g)) types.get(name).add(cast[1].replace(/\s+/g, '').toLowerCase())
-  }
-  for (const m of src.matchAll(/\b(?:param|(?:function|filter)\s+[^\s({]+)\s*\(/gi)) {
-    let depth = 0
-    let k = m.index + m[0].length - 1
-    for (; k < src.length; k += 1) {
-      if (src[k] === '(') depth += 1
-      else if (src[k] === ')' && --depth === 0) break
-    }
-    for (const v of src.slice(m.index + m[0].length, k).matchAll(/\$(\{[^}]*\}|[A-Za-z_][\w:]*)/g)) unknown.add(nameOf(v[1]))
-  }
-  // The lexed statements catch what the raw scan misses: quoted `)` in a default value,
-  // comments before the list, escaped `${...}` names and casts on chained assignments.
-  const events = parseShellFlow(src, { powerShell: true })
-  const paramLists = []
-  for (let j = 0; j < events.length; j += 1) {
-    const ev = events[j]
-    if (ev.kind === 'push') paramLists.push(opensPowerShellParamList(events, j, { strict: false }))
-    else if (ev.kind === 'pop') paramLists.pop()
-    if (ev.kind !== 'cmd') continue
-    if (paramLists.at(-1) === true) {
-      for (const tok of ev.tokens) {
-        if (tok.src !== undefined) for (const name of powerShellSpanVarNames(tok.src.slice(tok.start, tok.end))) unknown.add(name.toLowerCase())
-      }
-    }
-    const head = powerShellForeachHeader(ev.tokens)
-    if (head !== null) {
-      for (const name of head.names) {
-        const key = name.toLowerCase()
-        if (!types.has(key)) types.set(key, new Set())
-        for (const cast of head.casts) types.get(key).add(cast)
-      }
-    }
-    for (let rest = stripPowerShellKeyword(ev.tokens); rest.length > 0;) {
-      const assign = powerShellAssignment(rest)
-      if (assign === null) break
-      assign.targets.forEach((name, k) => {
-        const key = name.toLowerCase()
-        if (!types.has(key)) types.set(key, new Set())
-        for (const cast of assign.casts[k] ?? []) types.get(key).add(cast)
-      })
-      rest = assign.restTokens ?? []
-    }
-  }
-  psNameTraitsMemo = { src, unknown, types }
-  return psNameTraitsMemo
-}
-
-// Names of the `$name` / `${name}` variables in a PowerShell source span, outside single quotes.
-function powerShellSpanVarNames(span) {
-  const names = []
-  let quote = null
-  for (let k = 0; k < span.length; k += 1) {
-    const ch = span[k]
-    if (quote === "'") {
-      if (ch === "'") quote = null
-      continue
-    }
-    if (ch === '`') {
-      k += 1
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      if (quote === null) quote = ch
-      else if (quote === ch) quote = null
-      continue
-    }
-    if (ch !== '$') continue
-    if (span[k + 1] === '{') {
-      const end = powerShellBracedEnd(span, k)
-      const name = end === -1 ? null : decodePowerShellBracedName(span.slice(k + 2, end))
-      if (name !== null) names.push(name.replace(PS_SCOPE_PREFIX_RE, ''))
-      if (end !== -1) k = end
-      continue
-    }
-    const m = /^[A-Za-z_][\w:]*/.exec(span.slice(k + 1))
-    if (m !== null) names.push(m[0].replace(PS_SCOPE_PREFIX_RE, ''))
-  }
-  return names
-}
-
-// Whether `piece` assigned to `name` (with `casts` on this assignment) keeps its literal value.
-function powerShellKeepsLiteral(traits, name, casts, piece) {
-  const key = name.toLowerCase()
-  if (traits.unknown.has(key)) return false
-  const types = [...(traits.types.get(key) ?? []), ...casts]
-  const isInt = /^-?(?:0|[1-9]\d*)$/.test(piece)
-  if (types.length === 0) return true
-  if (types.every(t => PS_INT_TYPES.has(t))) return isInt
-  if (types.every(t => PS_STRING_TYPES.has(t))) return isInt || /^['"]/.test(piece)
-  return false
-}
-
-// Whether the `push` at `events[j]` opens the parameter list of `function f(...)` /
-// `filter f(...)` or `param(...)`. `strict` also requires the slot: the keyword leads its
-// statement, and `param` starts the script or a script block (`function f {`, `& {`, `. {`,
-// `$sb = {`) with only `[Attribute(...)]` groups before it.
-const PS_ATTRIBUTES_RE = /^(?:\s*\[\s*[A-Za-z_][\w.]*\s*\((?:[^;|&{}$#()]|\$(?:true|false)\b|\((?:[^;|&{}$#()]|\$(?:true|false)\b)*\))*\)\s*\]\s*)+$/i
-function isPowerShellScriptBlockOpen(events, k) {
-  const open = events[k]
-  const prev = events[k - 1]
-  if (open.hashtable || prev?.kind !== 'cmd' || prev.nextSep !== '{') return false
-  const [first, ...rest] = prev.tokens
-  const last = prev.tokens.at(-1)
-  if (!isCleanToken(first) || first.quoted) return false
-  const word = first.value.toLowerCase()
-  if ((word === 'function' || word === 'filter') && rest.length === 1) return true
-  if ((word === '&' || word === '.') && rest.length === 0) return true
-  if (rest.length > 0 && isCleanToken(last) && !last.quoted && last.value === '=') return true
-  const assign = powerShellAssignment(prev.tokens)
-  return assign !== null && assign.restTokens.length === 0 && !PS_UNARY_ASSIGN_OPS.has(assign.op)
-}
-function opensPowerShellParamList(events, j, { strict = true } = {}) {
-  const ev = events[j - 1]
-  if (ev?.kind !== 'cmd' || ev.tokens.some(t => t.redir)) return false
-  const words = ev.tokens.map(t => (isCleanToken(t) && !t.quoted ? t.value.toLowerCase() : null))
-  const fnAt = words.length - 2
-  if (fnAt >= 0 && (words[fnAt] === 'function' || words[fnAt] === 'filter') && !ev.tokens[fnAt + 1].quoted) {
-    return ev.nextSep === '(' && (!strict || (fnAt === 0 && startsPowerShellStatement(events, j - 1)))
-  }
-  if (words.at(-1) !== 'param' || !['(', '\n', '\r'].includes(ev.nextSep)) return false
-  if (!strict) return true
-  const paramTok = ev.tokens.at(-1)
-  let first = ev.tokens[0]
-  let leadsWithCmd = true
-  let depth = 0
-  let k = j - 2
-  for (; k >= 0; k -= 1) {
-    const before = events[k]
-    if (before.kind === 'pop') {
-      depth += 1
-    } else if (before.kind === 'push') {
-      depth -= 1
-      if (depth < 0) return false
-      if (depth === 0) leadsWithCmd = false
-    } else if (before.kind === 'cmd') {
-      if (depth === 0) {
-        first = before.tokens[0]
-        leadsWithCmd = true
-      }
-    } else if (depth > 0) {
-      return false
-    } else break
-  }
-  if (depth !== 0 || !leadsWithCmd) return false
-  if (k >= 0 && !(events[k].kind === 'open' && isPowerShellScriptBlockOpen(events, k))) return false
-  if (first === paramTok) return true
-  return paramTok.src !== undefined && first.src === paramTok.src
-    && PS_ATTRIBUTES_RE.test(paramTok.src.slice(first.start, paramTok.start))
-}
-// One piece of a parameter declaration: attribute / type brackets and the declared name.
-const PS_PARAM_SLOT_RE = /^(?=.*[[\]$])[[\]\w.]*(?:\$(?:\{[^}]*\}|[A-Za-z_][\w:]*))?,?$/
-
-// Whether `src` from `at` is a lone `@{...}` literal ending its statement.
-function isPlainPowerShellHashtable(src, at) {
-  const open = /^[ \t]*@\{/.exec(src.slice(at))
-  if (open === null) return false
-  let depth = 0
-  let quote = null
-  for (let k = at + open[0].length - 1; k < src.length; k += 1) {
-    const ch = src[k]
-    if (quote !== null) {
-      if (ch === '`' && quote === '"') k += 1
-      else if (ch === quote) quote = null
-    } else if (ch === "'" || ch === '"') quote = ch
-    else if (ch === '`' || ch === '#' || ch === '@' || ch === '$' || ch === '(') return false
-    else if (ch === '{') depth += 1
-    else if (ch === '}') {
-      depth -= 1
-      if (depth === 0) return /^[ \t]*(?:$|[;\r\n})])/.test(src.slice(k + 1))
-    }
-  }
-  return false
-}
-
-// Splits an assignment RHS at its top-level commas, honouring PowerShell quotes; null when
-// a quote is left open.
-function splitPowerShellRhs(rhs) {
-  const pieces = []
-  let start = 0
-  let quote = null
-  for (let k = 0; k < rhs.length; k += 1) {
-    const ch = rhs[k]
-    if (quote === "'") {
-      if (ch === "'") {
-        if (rhs[k + 1] === "'") k += 1
-        else quote = null
-      }
-    } else if (quote === '"') {
-      if (ch === '`') k += 1
-      else if (ch === '"') {
-        if (rhs[k + 1] === '"') k += 1
-        else quote = null
-      }
-    } else if (ch === "'" || ch === '"') {
-      quote = ch
-    } else if (ch === ',') {
-      pieces.push(rhs.slice(start, k).trim())
-      start = k + 1
-    }
-  }
-  if (quote !== null) return null
-  pieces.push(rhs.slice(start).trim())
-  return pieces
-}
-
-const PS_DQ_PIECE_RE = new RegExp(`^"((?:[^"\`$]|""|\\$(?:${PS_SCOPE_PREFIX}[A-Za-z_]\\w*|[A-Za-z_]\\w*(?![\\w:])|\\{(?:${PS_SCOPE_PREFIX})?[A-Za-z_]\\w*\\}))*)"$`, 'is')
-
-// The values of one RHS list item that is a plain literal: a quoted string, a number or a
-// lone variable. Null for an expression, call, concatenation or anything else.
-function powerShellLiteralValues(piece, expand) {
-  const single = /^'((?:[^']|'')*)'$/s.exec(piece)
-  if (single !== null) return [single[1].replace(/''/g, "'")]
-  const double = PS_DQ_PIECE_RE.exec(piece)
-  if (double !== null) return expand(double[1].replace(/""/g, '"'))
-  if (/^(?:0|-?[1-9]\d*)$/.test(piece)) return [piece]
-  if (PS_VAR_NAME_RE.test(piece)) return expand(piece)
-  return null
-}
-
-// `foreach ($name in SOURCE)` binds `$name` for the loop body. Only a single quoted literal
-// or a comma list of variables and number ranges is enumerated; a pipeline, operator,
-// command or subexpression source also yields an indeterminate value.
-// The loop variable of a `foreach` header (`[Type]$name in ...`): its casts, its name (null
-// when the header cannot be read exactly) and every variable name written before `in`.
-function powerShellForeachHeader(tokens) {
-  const inIdx = tokens.findIndex((t, k) => k > 0 && isCleanToken(t) && !t.quoted && t.value.toLowerCase() === 'in')
-  if (inIdx === -1) return null
-  const head = tokens.slice(0, inIdx)
-  if (head.some(t => t.redir)) return null
-  const stripped = stripPowerShellCastText(head.map(t => t.value).join(' '))
-  const exact = stripped !== null && head.every(t => isCleanToken(t) && !t.quoted)
-  const src = head[0].src
-  return {
-    inIdx,
-    casts: stripped?.casts ?? [],
-    name: exact ? powerShellVarName(stripped.rest) : null,
-    names: src === undefined ? [] : powerShellSpanVarNames(src.slice(head[0].start, head.at(-1).end)),
-  }
-}
-
-function bindPowerShellForeachVar(rawTokens, nextSep, targetVars, vars, bases, activeVars) {
-  const header = powerShellForeachHeader(rawTokens)
-  if (header === null) return
-  const { name, casts } = header
-  if (name === null) {
-    for (const other of header.names) recordLocalVar(targetVars, other, [SHELL_VAR_INDETERMINATE], { conditional: true })
-    return
-  }
-  const traits = rawTokens[0].src === undefined ? null : powerShellNameTraits(rawTokens[0].src)
-  const words = rawTokens.slice(header.inIdx + 1).filter(t => !t.redir)
-  const listed = nextSep === ')' && words.length === 1 && (words[0].quoted
-    ? !words[0].bare
-    : words[0].value.split(',').every(piece => PS_FOREACH_ITEM_RE.test(piece)))
-  const values = listed ? [] : [SHELL_VAR_INDETERMINATE]
-  for (const word of words) {
-    const pieces = word.quoted ? [word.value] : word.value.split(',')
-    for (const piece of pieces) {
-      if (piece === '') continue
-      if (traits !== null && !powerShellKeepsLiteral(traits, name, casts, word.quoted ? `'${piece}'` : piece)) {
-        values.push(SHELL_VAR_INDETERMINATE)
-      }
-      const range = word.quoted ? null : PS_RANGE_RE.exec(piece)
-      if (range !== null) {
-        const lo = Number(range[1])
-        const hi = Number(range[2])
-        if (Math.abs(hi - lo) + 1 > MAX_EXPAND_VARIANTS) values.push(SHELL_VAR_INDETERMINATE)
-        else for (let n = lo; ; n += lo <= hi ? 1 : -1) {
-          values.push(String(n))
-          if (n === hi) break
-        }
-        continue
-      }
-      for (const baseDir of bases) {
-        const meta = expandShellTokenVariantsWithMeta(piece, vars, baseDir, activeVars)
-        values.push(...meta.values)
-        if (meta.indeterminate) values.push(SHELL_VAR_INDETERMINATE)
-      }
-    }
-  }
-  recordLocalVar(targetVars, name, values, { conditional: true })
-}
-
-function applyShellAssignments(tokens, vars, bases, localVars, { conditional = false, nextSep = '' } = {}) {
+function applyShellAssignments(tokens, vars, bases, localVars, { conditional = false } = {}) {
   const expandRhs = (raw, sourceVars = localVars) => {
     const out = []
     let indeterminate = false
@@ -3830,35 +3282,32 @@ function applyShellAssignments(tokens, vars, bases, localVars, { conditional = f
 
   if (tokens.length === 0) return { persistent: false, cmdVars: localVars }
 
-  // PowerShell assignments. A plain `=` of one plain literal per target, ending the
-  // statement, is assigned exactly unless a cast converts it or the variable is automatic or
-  // a parameter. An expression, call, concatenation, a value continued into `(...)` /
-  // `$(...)` / `{...}` or a pipeline, a chain (`$u = $c = ...`), `+=` (which may add numbers)
-  // and the other compound operators make every target indeterminate.
-  const psAssign = powerShellAssignment(tokens)
-  if (psAssign !== null) {
-    const { targets, casts, op } = psAssign
-    const traits = powerShellNameTraits(tokens[0].src)
-    const record = (name, values) => recordLocalVar(localVars, name, values, {
+  // PowerShell `$H = VALUE`, `$env:HOME = VALUE`, `$H += VALUE`
+  if (tokens.length >= 3 && !tokens[0].redir && !tokens[1].redir && !tokens[2].redir
+    && /^\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*$/i.test(tokens[0].value)
+    && (tokens[1].value === '=' || tokens[1].value === '+=')) {
+    const name = tokens[0].value.replace(/^\$(?:env:)?/i, '')
+    const rhs = tokens.slice(2).filter(t => !t.redir).map(t => t.value).join(' ')
+    const isAppend = tokens[1].value === '+='
+    recordLocalVar(localVars, name, expandRhs(rhs), {
+      append: isAppend,
       conditional,
-      defaultValues: conditional ? defaultsFor(name) : undefined,
+      defaultValues: (conditional || isAppend) ? defaultsFor(name) : undefined,
     })
-    const plain = op === '=' && !psAssign.chained
-    const pieces = plain && psAssign.rhs !== null && PS_PLAIN_ASSIGN_ENDS.has(nextSep)
-      ? splitPowerShellRhs(psAssign.rhs)
-      : null
-    const values = pieces?.map(piece => powerShellLiteralValues(piece, expandRhs)) ?? null
-    if (plain && targets.length === 1 && psAssign.hashtable && nextSep === '{'
-      && powerShellKeepsLiteral(traits, targets[0], casts[0], "''")) {
-      record(targets[0], ['System.Collections.Hashtable'])
-    } else if (values !== null && values.every(v => v !== null) && values.length === targets.length
-      && targets.every((name, k) => powerShellKeepsLiteral(traits, name, casts[k], pieces[k]))) {
-      targets.forEach((name, k) => record(name, values[k]))
-    } else {
-      const known = values?.filter(v => v !== null).flat() ?? []
-      for (const name of targets) record(name, [SHELL_VAR_INDETERMINATE, ...known])
-    }
     return { persistent: true, cmdVars: localVars }
+  }
+  // PowerShell `$H=VALUE`, `$env:HOME=VALUE`, or `$H+=VALUE`
+  if (tokens.length >= 1 && !tokens[0].redir) {
+    const psInline = /^\$(?:env:)?([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$/is.exec(tokens[0].value)
+    if (psInline !== null) {
+      const isAppend = psInline[2] === '+='
+      recordLocalVar(localVars, psInline[1], expandRhs(psInline[3]), {
+        append: isAppend,
+        conditional,
+        defaultValues: (conditional || isAppend) ? defaultsFor(psInline[1]) : undefined,
+      })
+      return { persistent: true, cmdVars: localVars }
+    }
   }
 
   // Leading POSIX assignments: `H=$HOME` (standalone) or `H=$HOME cmd ...` (prefix).
@@ -4579,9 +4028,7 @@ function findMatchingLoopEnd(events, startIdx) {
 // `P="$P/sub"`, or cyclic assignments), widen it to `SHELL_VAR_INDETERMINATE` so
 // subsequent path checks fail closed instead of keeping only single-iteration values.
 // Uses copy-on-write overlays so N overflowed vars + N sequential loops stay strictly O(N).
-// With `powerShell`, `(...)` and `$(...)` share the enclosing scope instead of a subshell's,
-// so callers pass a `cwdStackDepth` of 0 for PowerShell blocks nested in them.
-function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdStackDepth, { powerShell = false } = {}) {
+function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdStackDepth) {
   const simVars = createLocalVarOverlay(localVars)
   const simCwds = new Set(cwdSet)
   const runPass = () => {
@@ -4590,7 +4037,6 @@ function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdSta
     let curCwds = simCwds
     for (let j = startIdx; j <= endIdx; j += 1) {
       const ev = events[j]
-      if (powerShell && (ev.kind === 'push' || ev.kind === 'pop')) continue
       if (ev.kind === 'push') {
         subStack.push({ vars: curVars, cwds: curCwds })
         curVars = createLocalVarOverlay(curVars)
@@ -4605,11 +4051,10 @@ function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdSta
         }
         continue
       }
-      if (ev.kind !== 'cmd') continue
       const rawTokens = ev.tokens
-      const tokens = stripPowerShellKeyword(stripShellCompoundKeywords(rawTokens, 1, 1).tokens)
+      const stripped = stripShellCompoundKeywords(rawTokens, 1, 1)
+      const tokens = stripped.tokens
       const bases = curCwds.size > 0 ? [...curCwds] : [undefined]
-      if (powerShell) bindPowerShellForeachVar(tokens, ev.nextSep, curVars, vars, bases, curVars)
       if (rawTokens.length >= 4 && !rawTokens[0].quoted && !rawTokens[0].redir
         && rawTokens[0].value.toLowerCase() === 'for'
         && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawTokens[1].value)
@@ -4626,9 +4071,9 @@ function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdSta
         }
         recordLocalVar(curVars, loopVar, expandedWords, { conditional: true })
       }
-      const { cmdVars } = applyShellAssignments(tokens, vars, bases, curVars, { conditional: true, nextSep: ev.nextSep })
-      const cdInfo = extractCdTarget(powerShell ? powerShellCommandTokens(tokens) : tokens)
-      if (cdInfo !== null && !cdInfo.isDash && (powerShell || ev.nextSep !== '|')) {
+      const { cmdVars } = applyShellAssignments(tokens, vars, bases, curVars, { conditional: true })
+      const cdInfo = extractCdTarget(tokens)
+      if (cdInfo !== null && !cdInfo.isDash && ev.nextSep !== '|') {
         for (const baseDir of bases) {
           const targetRaw = cdInfo.target === undefined ? '$HOME' : cdInfo.target
           if (!targetRaw) continue
@@ -4823,7 +4268,6 @@ function analyzeShellFlow(rawText, initialBase, vars, {
   initialUncertain = false,
   checkUncertainCwd = false,
   depth = 0,
-  powerShell = false,
 } = {}) {
   const candidates = []
   const seen = new Set()
@@ -4844,8 +4288,6 @@ function analyzeShellFlow(rawText, initialBase, vars, {
   const varStack = []
   let branchDepth = 0
   let loopDepth = 0
-  let psBlocks = []
-  const psParamLists = []
   const branchStack = []
   let prevSep = ''
   let cwdUncertain = initialUncertain
@@ -4878,39 +4320,14 @@ function analyzeShellFlow(rawText, initialBase, vars, {
     }
   }
 
-  const events = parseShellFlow(rawText, { powerShell })
-  const psMode = events.powerShell === true
-  const psUntrusted = events.psUntrusted === true
-  if (events.psDesync === true) addCandidate('/**', [...cwdSet][0], true, false)
-  if (psMode) {
-    for (const name of powerShellNameTraits(rawText).unknown) recordLocalVar(localVars, name, [SHELL_VAR_INDETERMINATE])
-  }
+  const events = parseShellFlow(rawText)
   for (let evIdx = 0; evIdx < events.length; evIdx += 1) {
     const event = events[evIdx]
-    if (event.kind === 'open') {
-      const runsOnce = !psUntrusted && powerShellBlockRunsOnce(events, evIdx)
-      if (!runsOnce && psBlocks.every(block => block.runsOnce)) {
-        const { cwdWidened } = widenLoopBody(events, evIdx + 1, event.closeIdx - 1, vars, localVars, cwdSet, 0, { powerShell: true })
-        if (cwdWidened) cwdUncertain = true
-      }
-      psBlocks = [...psBlocks, { runsOnce }]
-      psParamLists.push(null)
-      prevSep = ''
-      continue
-    }
-    if (event.kind === 'close') {
-      psBlocks = psBlocks.slice(0, -1)
-      psParamLists.pop()
-      prevSep = event.afterSep ?? ''
-      continue
-    }
     if (event.kind === 'push') {
-      // PowerShell `(...)` / `$(...)` run in the current scope: keep their variable and cwd changes.
       cwdStack.push({ cwds: new Set(cwdSet), cwdUncertain, andFallback })
       varStack.push(localVars)
-      if (!psMode) localVars = createLocalVarOverlay(localVars)
-      branchStack.push({ branchDepth, loopDepth, psBlocks })
-      psParamLists.push(psMode && opensPowerShellParamList(events, evIdx) ? { slot: true } : null)
+      localVars = createLocalVarOverlay(localVars)
+      branchStack.push({ branchDepth, loopDepth })
       andFallback = null
       prevSep = ''
       continue
@@ -4918,56 +4335,39 @@ function analyzeShellFlow(rawText, initialBase, vars, {
     if (event.kind === 'pop') {
       if (cwdStack.length > 0) {
         const saved = cwdStack.pop()
-        if (!psMode) {
-          cwdSet = saved.cwds
-          cwdUncertain = saved.cwdUncertain
-        }
+        cwdSet = saved.cwds
+        cwdUncertain = saved.cwdUncertain
         andFallback = saved.andFallback
       }
-      if (varStack.length > 0) {
-        const outer = varStack.pop()
-        if (!psMode) localVars = outer
-      }
-      psParamLists.pop()
+      if (varStack.length > 0) localVars = varStack.pop()
       if (branchStack.length > 0) {
         const savedBranch = branchStack.pop()
         branchDepth = savedBranch.branchDepth
         loopDepth = savedBranch.loopDepth
-        psBlocks = savedBranch.psBlocks
       }
-      prevSep = event.afterSep ?? ''
+      prevSep = ''
       continue
     }
     const { tokens: rawTokens, nextSep } = event
     const prevLoopDepth = loopDepth
-    let tokens
-    let inBranch
-    let loopEndIdx = -1
-    if (psMode) {
-      tokens = stripPowerShellKeyword(rawTokens)
-      inBranch = psUntrusted || psBlocks.length > 0 || branchStack.length > 0
-      bindPowerShellForeachVar(tokens, nextSep, localVars, vars, cwdSet.size > 0 ? [...cwdSet] : [undefined], localVars)
-    } else {
-      const stripped = stripShellCompoundKeywords(rawTokens, branchDepth, loopDepth)
-      tokens = stripped.tokens
-      branchDepth = stripped.branchDepth
-      loopDepth = stripped.loopDepth
-      inBranch = branchDepth > 0
-      if (prevLoopDepth === 0 && stripped.openedLoop) loopEndIdx = findMatchingLoopEnd(events, evIdx)
-    }
+    const stripped = stripShellCompoundKeywords(rawTokens, branchDepth, loopDepth)
+    const tokens = stripped.tokens
+    branchDepth = stripped.branchDepth
+    loopDepth = stripped.loopDepth
 
     // On entering an outermost loop (`for`/`while`/`until`/`select`), run two-pass
     // widening over the loop body so variables mutated across iterations (`PART+=x`,
     // `P="$P/sub"`) are widened to `SHELL_VAR_INDETERMINATE` for both in-body and
     // post-loop checks in strictly O(N) total work.
-    if (loopEndIdx !== -1) {
+    if (prevLoopDepth === 0 && stripped.openedLoop) {
+      const loopEndIdx = findMatchingLoopEnd(events, evIdx)
       const { cwdWidened } = widenLoopBody(events, evIdx, loopEndIdx, vars, localVars, cwdSet, cwdStack.length)
       if (cwdWidened) cwdUncertain = true
     }
 
     const bases = cwdSet.size > 0 ? [...cwdSet] : [undefined]
     const inPipeline = prevSep === '|' || nextSep === '|'
-    const conditional = prevSep === '&&' || prevSep === '||' || inPipeline || inBranch
+    const conditional = prevSep === '&&' || prevSep === '||' || inPipeline || branchDepth > 0
 
     // Handle `for VAR in W1 W2 ...` iteration bindings across all candidate words.
     const isForHeader = rawTokens.length >= 4 && !rawTokens[0].quoted && !rawTokens[0].redir
@@ -4988,37 +4388,31 @@ function analyzeShellFlow(rawText, initialBase, vars, {
       recordLocalVar(localVars, loopVar, expandedWords, { conditional: true })
     }
 
-    const { cmdVars } = applyShellAssignments(tokens, vars, bases, localVars, { conditional, nextSep })
-    // PowerShell runs the command after `$u = ` and the `&` / `.` call operators; `cmdOff`
-    // maps `cmdTokens` indices back to `tokens`.
-    const cmdTokens = psMode ? powerShellCommandTokens(tokens) : tokens
-    const cmdOff = tokens.length - cmdTokens.length
-    const exempt = searchPatternTokenIndices(cmdTokens)
-    const recursiveInfo = analyzeRecursiveCommand(cmdTokens, exempt)
-    const cdInfo = extractCdTarget(cmdTokens)
+    const { cmdVars } = applyShellAssignments(tokens, vars, bases, localVars, { conditional })
+    const exempt = searchPatternTokenIndices(tokens)
+    const recursiveInfo = analyzeRecursiveCommand(tokens, exempt)
+    const cdInfo = extractCdTarget(tokens)
 
     if (checkUncertainCwd && cwdUncertain && !isForHeader) {
-      if (!isCommandSafeUnderUncertainCwd(cmdTokens, exempt, recursiveInfo, cdInfo, vars, cmdVars)) {
+      if (!isCommandSafeUnderUncertainCwd(tokens, exempt, recursiveInfo, cdInfo, vars, cmdVars)) {
         uncertainCwdBlocked = true
       }
     }
 
     // Detect commands that can mutate the persistent shell's cwd opaquely.
-    const cmdIdx = skipCommandWrappers(cmdTokens)
-    const cmdName = cmdIdx !== -1 ? normalizeCommandName(cmdTokens[cmdIdx].value) : ''
+    const cmdIdx = skipCommandWrappers(tokens)
+    const cmdName = cmdIdx !== -1 ? normalizeCommandName(tokens[cmdIdx].value) : ''
     const isNonFileCmd = cmdName !== '' && NON_FILE_SHELL_COMMANDS.has(cmdName)
-    // PowerShell pipelines and `(...)` run in-process, so their location changes stick.
-    const cwdSticks = psMode || (cwdStack.length === 0 && !inPipeline)
-    if (cmdIdx !== -1 && cwdSticks) {
+    if (cmdIdx !== -1 && cwdStack.length === 0 && !inPipeline) {
       if (OPAQUE_CWD_COMMANDS.has(cmdName)) cwdUncertain = true
     }
 
     let openedAndChainCd = false
     if (cdInfo !== null) {
       if (cdInfo.isDash) {
-        if (psMode || !inPipeline) {
+        if (!inPipeline) {
           if (prevCwdSet.size === 0) {
-            if (cwdSticks) cwdUncertain = true
+            if (cwdStack.length === 0) cwdUncertain = true
           } else {
             for (const prev of prevCwdSet) {
               if (cwdSet.size < 16) cwdSet.add(prev)
@@ -5029,11 +4423,6 @@ function analyzeShellFlow(rawText, initialBase, vars, {
         const nextCwds = new Set()
         let sawOpaqueTarget = false
         let allAbsolute = true
-        if (psMode && prevSep === '|' && cdInfo.target === undefined) {
-          // `'dir' | Set-Location` takes its target from the pipeline.
-          sawOpaqueTarget = true
-          for (const baseDir of bases) addCandidate('/**', baseDir, true, true, false)
-        }
         for (const baseDir of bases) {
           const targetRaw = cdInfo.target === undefined ? '$HOME' : cdInfo.target
           if (!targetRaw) continue
@@ -5056,10 +4445,10 @@ function analyzeShellFlow(rawText, initialBase, vars, {
             }
           }
         }
-        if (sawOpaqueTarget && cwdSticks) {
+        if (sawOpaqueTarget && cwdStack.length === 0 && !inPipeline) {
           cwdUncertain = true
         }
-        if (nextCwds.size > 0 && (psMode || !inPipeline)) {
+        if (nextCwds.size > 0 && !inPipeline) {
           prevCwdSet = new Set(cwdSet)
           const hasRedir = tokens.some(t => t.redir)
           const canCdReplace = !conditional && cwdStack.length === 0 && !sawOpaqueTarget
@@ -5096,48 +4485,27 @@ function analyzeShellFlow(rawText, initialBase, vars, {
     }
 
     if (depth < 3) {
-      for (const nestedScript of extractInlineShellScripts(cmdTokens)) {
+      for (const nestedScript of extractInlineShellScripts(tokens)) {
         for (const baseDir of bases) {
-          for (const nested of collectShellPathCandidates(nestedScript, baseDir, vars, {
-            initialLocalVars: cmdVars,
-            depth: depth + 1,
-            powerShell: cmdName === 'pwsh' || cmdName === 'powershell',
-          })) {
+          for (const nested of collectShellPathCandidates(nestedScript, baseDir, vars, { initialLocalVars: cmdVars, depth: depth + 1 })) {
             addCandidate(nested.raw, nested.baseDir, nested.isGlob, nested.isCdTarget, nested.search)
           }
         }
       }
     }
 
-    const psAssign = psMode ? powerShellAssignment(tokens) : null
-    const paramList = psParamLists.at(-1) ?? null
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i]
-      // A parameter declaration (`[Parameter()][string] $p,`) names a variable; anything from
-      // its `=` default on is still checked.
-      if (paramList !== null && !tok.redir) {
-        const plain = isCleanToken(tok) && !tok.quoted
-        const declares = paramList.slot && plain && PS_PARAM_SLOT_RE.test(tok.value)
-        if (!plain || tok.value.includes('=')) paramList.slot = false
-        const raw = tok.src === undefined ? tok.value : tok.src.slice(tok.start, tok.end)
-        if ((plain ? tok.value : raw).endsWith(',')) paramList.slot = true
-        if (declares) continue
-      }
       if (cdInfo !== null && !tok.redir) continue
       const val = tok.value
       if (!val || val.length > 4096) continue
-      const ci = i - cmdOff
-      const isCmdVerb = ci === 0 && !tok.redir
-      if (ci < 0 && isCleanToken(tok) && (val === '&' || val === '.')) continue
+      const isCmdVerb = i === 0 && !tok.redir
       if (isCmdVerb && !/[/\\~%$=]|\.\./.test(val)) continue
-      if (exempt.has(ci) && !tok.redir && !/[/\\~%$]|\.\./.test(val)) continue
-      const isRecursiveTarget = recursiveInfo.recursive && recursiveInfo.targetIndices.has(ci)
+      if (exempt.has(i) && !tok.redir && !/[/\\~%$]|\.\./.test(val)) continue
+      const isRecursiveTarget = recursiveInfo.recursive && recursiveInfo.targetIndices.has(i)
       const skipIndeterminateGlob = isNonFileCmd && !tok.redir
 
-      // PowerShell `$name = ...` / `$name=...` names a variable, not a path; its RHS is still checked.
-      const isPsAssignTarget = psAssign !== null && i <= psAssign.opTokenIdx
-      const isLeadingAssign = isPsAssignTarget
-        || (!tok.redir && (cmdIdx === -1 || ci < cmdIdx) && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(val))
+      const isLeadingAssign = !tok.redir && (cmdIdx === -1 || i < cmdIdx) && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(val)
       const pieces = isLeadingAssign ? [] : [val]
       const eqAt = val.indexOf('=')
       if (eqAt !== -1 && eqAt + 1 < val.length) pieces.push(val.slice(eqAt + 1))
@@ -5611,7 +4979,7 @@ export function install(rt) {
     }
   }
 
-  const expandedShellTexts = async (rawText, effectiveBase, vars, _memo, { initialBases, initialLocalVars, isCode = false, powerShell = false } = {}) => {
+  const expandedShellTexts = async (rawText, effectiveBase, vars, _memo, { initialBases, initialLocalVars, isCode = false } = {}) => {
     const forms = new Set()
     const add = (text) => {
       if (!text) return
@@ -5632,73 +5000,39 @@ export function install(rt) {
       const varStack = []
       let branchDepth = 0
       let loopDepth = 0
-      let psBlocks = []
       const branchStack = []
       let prevSep = ''
-      const events = parseShellFlow(rawText, { powerShell })
-      const psMode = events.powerShell === true
-      const psUntrusted = events.psUntrusted === true
-      if (psMode) {
-        for (const name of powerShellNameTraits(rawText).unknown) recordLocalVar(localVars, name, [SHELL_VAR_INDETERMINATE])
-      }
+      const events = parseShellFlow(rawText)
       for (let evIdx = 0; evIdx < events.length; evIdx += 1) {
         const event = events[evIdx]
-        if (event.kind === 'open') {
-          const runsOnce = !psUntrusted && powerShellBlockRunsOnce(events, evIdx)
-          if (!runsOnce && psBlocks.every(block => block.runsOnce)) {
-            widenLoopBody(events, evIdx + 1, event.closeIdx - 1, activeVars, localVars, new Set(baseList.filter(Boolean)), 0, { powerShell: true })
-          }
-          psBlocks = [...psBlocks, { runsOnce }]
-          prevSep = ''
-          continue
-        }
-        if (event.kind === 'close') {
-          psBlocks = psBlocks.slice(0, -1)
-          prevSep = event.afterSep ?? ''
-          continue
-        }
         if (event.kind === 'push') {
           varStack.push(localVars)
-          if (!psMode) localVars = createLocalVarOverlay(localVars)
-          branchStack.push({ branchDepth, loopDepth, psBlocks })
+          localVars = createLocalVarOverlay(localVars)
+          branchStack.push({ branchDepth, loopDepth })
           prevSep = ''
           continue
         }
         if (event.kind === 'pop') {
-          if (varStack.length > 0) {
-            const outer = varStack.pop()
-            if (!psMode) localVars = outer
-          }
+          if (varStack.length > 0) localVars = varStack.pop()
           if (branchStack.length > 0) {
             const saved = branchStack.pop()
             branchDepth = saved.branchDepth
             loopDepth = saved.loopDepth
-            psBlocks = saved.psBlocks
           }
-          prevSep = event.afterSep ?? ''
+          prevSep = ''
           continue
         }
         const { tokens: rawTokens, nextSep } = event
         const prevLoopDepth = loopDepth
-        let tokens
-        let inBranch
-        let loopEndIdx = -1
-        if (psMode) {
-          tokens = stripPowerShellKeyword(rawTokens)
-          inBranch = psUntrusted || psBlocks.length > 0 || branchStack.length > 0
-          bindPowerShellForeachVar(tokens, nextSep, localVars, activeVars, baseList, localVars)
-        } else {
-          const stripped = stripShellCompoundKeywords(rawTokens, branchDepth, loopDepth)
-          tokens = stripped.tokens
-          branchDepth = stripped.branchDepth
-          loopDepth = stripped.loopDepth
-          inBranch = branchDepth > 0
-          if (prevLoopDepth === 0 && stripped.openedLoop) loopEndIdx = findMatchingLoopEnd(events, evIdx)
-        }
-        if (loopEndIdx !== -1) {
+        const stripped = stripShellCompoundKeywords(rawTokens, branchDepth, loopDepth)
+        const tokens = stripped.tokens
+        branchDepth = stripped.branchDepth
+        loopDepth = stripped.loopDepth
+        if (prevLoopDepth === 0 && stripped.openedLoop) {
+          const loopEndIdx = findMatchingLoopEnd(events, evIdx)
           widenLoopBody(events, evIdx, loopEndIdx, activeVars, localVars, new Set(baseList.filter(Boolean)), varStack.length)
         }
-        const conditional = prevSep === '&&' || prevSep === '||' || prevSep === '|' || inBranch
+        const conditional = prevSep === '&&' || prevSep === '||' || prevSep === '|' || branchDepth > 0
         if (rawTokens.length >= 4 && !rawTokens[0].quoted && !rawTokens[0].redir
           && rawTokens[0].value.toLowerCase() === 'for'
           && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawTokens[1].value)
@@ -5715,7 +5049,7 @@ export function install(rt) {
           }
           recordLocalVar(localVars, loopVar, expandedWords, { conditional: true })
         }
-        const { cmdVars } = applyShellAssignments(tokens, activeVars, baseList, localVars, { conditional, nextSep })
+        const { cmdVars } = applyShellAssignments(tokens, activeVars, baseList, localVars, { conditional })
         for (const baseDir of baseList) {
           const expandedLine = []
           for (const tok of tokens) {
@@ -5771,7 +5105,7 @@ export function install(rt) {
       return res
     }
     const getExpandedShellTexts = (rawText, effectiveBase, opts = {}) => {
-      const key = `${opts.isCode ? 1 : 0}\0${opts.powerShell ? 1 : 0}\0${effectiveBase ?? ''}\0${keyBases(opts.initialBases)}\0${opts.initialLocalVars ? 1 : 0}\0${rawText}`
+      const key = `${opts.isCode ? 1 : 0}\0${effectiveBase ?? ''}\0${keyBases(opts.initialBases)}\0${opts.initialLocalVars ? 1 : 0}\0${rawText}`
       let pending = expandedTextsMap.get(key)
       if (pending === undefined) {
         pending = expandedShellTexts(rawText, effectiveBase, getVars(), memo, opts)
@@ -5780,7 +5114,7 @@ export function install(rt) {
       return pending
     }
     const getShellCandidates = (rawText, effectiveBase, opts = {}) => {
-      const key = `${opts.powerShell ? 1 : 0}\0${effectiveBase ?? ''}\0${keyBases(opts.initialBases)}\0${keyBases(opts.initialPrevBases)}\0${opts.initialLocalVars ? 1 : 0}\0${rawText}`
+      const key = `${effectiveBase ?? ''}\0${keyBases(opts.initialBases)}\0${keyBases(opts.initialPrevBases)}\0${opts.initialLocalVars ? 1 : 0}\0${rawText}`
       let res = shellCandidatesMap.get(key)
       if (res === undefined) {
         res = collectShellPathCandidates(rawText, effectiveBase, getVars(), opts)
@@ -5788,21 +5122,19 @@ export function install(rt) {
       }
       return res
     }
-    const getShellSegments = (rawText, { powerShell = false } = {}) => {
-      const key = `${powerShell ? 1 : 0}\0${rawText}`
-      let res = shellSegmentsMap.get(key)
+    const getShellSegments = (rawText) => {
+      let res = shellSegmentsMap.get(rawText)
       if (res === undefined) {
-        res = splitShellCommands(rawText, { powerShell })
-        shellSegmentsMap.set(key, res)
+        res = splitShellCommands(rawText)
+        shellSegmentsMap.set(rawText, res)
       }
       return res
     }
-    const getInlineScripts = (rawText, { powerShell = false } = {}) => {
-      const key = `${powerShell ? 1 : 0}\0${rawText}`
-      let res = inlineScriptsMap.get(key)
+    const getInlineScripts = (rawText) => {
+      let res = inlineScriptsMap.get(rawText)
       if (res === undefined) {
-        res = collectInlineInterpreterScripts(rawText, 0, { powerShell })
-        inlineScriptsMap.set(key, res)
+        res = collectInlineInterpreterScripts(rawText)
+        inlineScriptsMap.set(rawText, res)
       }
       return res
     }
@@ -5818,20 +5150,14 @@ export function install(rt) {
     }
   }
 
-  const collectInlineInterpreterScripts = (rawText, depth = 0, { powerShell = false } = {}) => {
+  const collectInlineInterpreterScripts = (rawText, depth = 0) => {
     if (depth > 3 || typeof rawText !== 'string' || rawText === '') return []
     const scripts = []
-    for (const rawSeg of splitShellCommands(rawText, { powerShell })) {
-      // PowerShell runs the command after `$u = ` and the `&` / `.` call operators.
-      const seg = powerShell ? powerShellCommandTokens(rawSeg) : rawSeg
+    for (const seg of splitShellCommands(rawText)) {
       scripts.push(...extractInlineInterpreterScripts(seg))
       if (depth < 3) {
-        const cmdIdx = skipCommandWrappers(seg)
-        const cmdName = cmdIdx === -1 ? '' : normalizeCommandName(seg[cmdIdx].value)
         for (const nestedShell of extractInlineShellScripts(seg)) {
-          scripts.push(...collectInlineInterpreterScripts(nestedShell, depth + 1, {
-            powerShell: cmdName === 'pwsh' || cmdName === 'powershell',
-          }))
+          scripts.push(...collectInlineInterpreterScripts(nestedShell, depth + 1))
         }
       }
     }
@@ -6673,6 +5999,7 @@ export function install(rt) {
       }
       const isTerminalSend = name === 'terminal_send' && termCtx !== undefined
       const text = isTerminalSend ? termCtx.checkText : shellExecutableText(name, args)
+      const plainText = name === 'pwsh' ? plainPowerShellAsPosix(text) : null
       const openParentOf = (dir, closedRoots) => {
         let cur = dirname(resolve(dir))
         while (closedRoots.some(root => within(cur, root))) {
@@ -6696,12 +6023,11 @@ export function install(rt) {
         ].filter(Boolean))]
         : (effectiveBase !== undefined ? [effectiveBase] : [])
       const initialLocalVars = isTerminalSend ? termCtx.localVars : undefined
-      const flats = await cache.getExpandedShellTexts(text, effectiveBase, {
-        powerShell: isPowerShellTool(name),
-        initialBases,
-        initialLocalVars,
-        isCode: name === 'run_code',
-      })
+      const flatOptions = { initialBases, initialLocalVars, isCode: name === 'run_code' }
+      const flats = [
+        ...await cache.getExpandedShellTexts(text, effectiveBase, flatOptions),
+        ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
+      ]
       const bot = await ownerInText(text, self, memo, {
         base: effectiveBase,
         bases: initialBases,
@@ -6738,8 +6064,7 @@ export function install(rt) {
         }
         return
       }
-      for (const cand of cache.getShellCandidates(text, effectiveBase, {
-        powerShell: isPowerShellTool(name),
+      for (const cand of cache.getShellCandidates(plainText ?? text, effectiveBase, {
         initialBases: initialBases.length > 0 ? initialBases : undefined,
         initialPrevBases: isTerminalSend ? termCtx.prevCwds : undefined,
         initialLocalVars,
@@ -7001,6 +6326,7 @@ export function install(rt) {
       }
       const isTerminalSend = name === 'terminal_send' && termCtx !== undefined
       const rawText = isTerminalSend ? termCtx.checkText : shellExecutableText(name, args)
+      const plainText = name === 'pwsh' ? plainPowerShellAsPosix(rawText) : null
       const initialBases = isTerminalSend
         ? [...new Set([
           ...termCtx.cwds,
@@ -7008,18 +6334,15 @@ export function install(rt) {
         ].filter(Boolean))]
         : (effectiveBase !== undefined ? [effectiveBase] : [])
       const initialLocalVars = isTerminalSend ? termCtx.localVars : undefined
-      const flats = await cache.getExpandedShellTexts(rawText, effectiveBase, {
-        powerShell: isPowerShellTool(name),
-        initialBases,
-        initialLocalVars,
-        isCode: name === 'run_code',
-      })
+      const flatOptions = { initialBases, initialLocalVars, isCode: name === 'run_code' }
+      const flats = [
+        ...await cache.getExpandedShellTexts(rawText, effectiveBase, flatOptions),
+        ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
+      ]
       const scriptTexts = name === 'run_code'
         ? [{ text: rawText, powerShell: false, comments: 'js' }]
-        : (isPowerShellTool(name)
-          ? [{ text: rawText, powerShell: true, comments: 'pwsh' }, ...cache.getInlineScripts(rawText, { powerShell: true })]
-          : cache.getInlineScripts(rawText))
-      const mentionsApiFile = flats.some(flat => referencesApiFile(flat, { powerShell: isPowerShellTool(name) }))
+        : (name === 'pwsh' ? [{ text: rawText, powerShell: true, comments: 'pwsh' }] : cache.getInlineScripts(rawText))
+      const mentionsApiFile = flats.some(flat => referencesApiFile(flat, { powerShell: name === 'pwsh' }))
         || scriptTexts.some(script => referencesApiFileInCode(script.text, { powerShell: script.powerShell, comments: script.comments }))
       if (name !== 'run_code' && (mentionsApiFile || flats.some(flat => flat.includes('mcp.json') || flat.includes('coordination.sqlite')))) throw closedApi()
       for (const file of [...protectedSet.files, ...protectedSet.filePrefixes, ...protectedSet.dirs]) {
@@ -7047,8 +6370,7 @@ export function install(rt) {
           : (await Promise.all(initialBases.map(b => spellings(b, memo)))).flat()
         if (initialBases.length === 0 || baseKeysList.some(k => homeKeys.some(h => overlap(k, h)))) throw closedApi()
       }
-      for (const cand of cache.getShellCandidates(rawText, effectiveBase, {
-        powerShell: isPowerShellTool(name),
+      for (const cand of cache.getShellCandidates(plainText ?? rawText, effectiveBase, {
         initialBases: initialBases.length > 0 ? initialBases : undefined,
         initialPrevBases: isTerminalSend ? termCtx.prevCwds : undefined,
         initialLocalVars,
@@ -7197,6 +6519,7 @@ export function install(rt) {
       }
       const isTerminalSend = name === 'terminal_send' && termCtx !== undefined
       const rawText = isTerminalSend ? termCtx.checkText : shellExecutableText(name, args)
+      const plainText = name === 'pwsh' ? plainPowerShellAsPosix(rawText) : null
       const containerRoots = [rt.home, ...dshRoots].filter(Boolean)
       const initialBases = isTerminalSend
         ? [...new Set([
@@ -7209,12 +6532,11 @@ export function install(rt) {
         ].filter(Boolean))]
         : (effectiveBase !== undefined ? [effectiveBase] : [])
       const initialLocalVars = isTerminalSend ? termCtx.localVars : undefined
-      const flats = await cache.getExpandedShellTexts(rawText, effectiveBase, {
-        powerShell: isPowerShellTool(name),
-        initialBases,
-        initialLocalVars,
-        isCode: name === 'run_code',
-      })
+      const flatOptions = { initialBases, initialLocalVars, isCode: name === 'run_code' }
+      const flats = [
+        ...await cache.getExpandedShellTexts(rawText, effectiveBase, flatOptions),
+        ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
+      ]
       const spelledFiles = protectedSet.files.flatMap(asShell)
       const spelledDirs = protectedSet.dirs.flatMap(asShell)
       for (const flat of flats) {
@@ -7250,13 +6572,12 @@ export function install(rt) {
         }
         return
       }
-      for (const script of cache.getInlineScripts(rawText, { powerShell: isPowerShellTool(name) })) {
+      for (const script of cache.getInlineScripts(rawText)) {
         if (detectInlineInterpreterHostAccess(script.text, vars, { homeRoot: rt.home, dshRoots })) {
           throw closedHost()
         }
       }
-      for (const cand of cache.getShellCandidates(rawText, effectiveBase, {
-        powerShell: isPowerShellTool(name),
+      for (const cand of cache.getShellCandidates(plainText ?? rawText, effectiveBase, {
         initialBases: initialBases.length > 0 ? initialBases : undefined,
         initialPrevBases: isTerminalSend ? termCtx.prevCwds : undefined,
         initialLocalVars,
@@ -7475,6 +6796,7 @@ export function install(rt) {
         }
       }
       const rawText = isTerminalSend ? termCtx.checkText : shellExecutableText(name, args)
+      const plainText = name === 'pwsh' ? plainPowerShellAsPosix(rawText) : null
       const effectiveBase = effectiveDir === undefined
         ? undefined
         : ((hasDotDotSegment(effectiveDir) || hasDotDotSegment(base))
@@ -7482,12 +6804,11 @@ export function install(rt) {
           : (base === undefined ? resolve(effectiveDir) : resolve(base, effectiveDir)))
       const initialBases = isTerminalSend ? termCtx.cwds : (effectiveBase !== undefined ? [effectiveBase] : [])
       const initialLocalVars = isTerminalSend ? termCtx.localVars : undefined
-      const flats = await cache.getExpandedShellTexts(rawText, effectiveBase, {
-        powerShell: isPowerShellTool(name),
-        initialBases,
-        initialLocalVars,
-        isCode: name === 'run_code',
-      })
+      const flatOptions = { initialBases, initialLocalVars, isCode: name === 'run_code' }
+      const flats = [
+        ...await cache.getExpandedShellTexts(rawText, effectiveBase, flatOptions),
+        ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
+      ]
       const flat = flats[0] ?? fold(normalizeSlashes(rawText))
       for (const spelled of refsRoot.flatMap(asShell)) {
         for (const textForm of flats) {
@@ -7575,7 +6896,7 @@ export function install(rt) {
         else if (val.startsWith('-e') && val.length > 2 && !val.startsWith('--')) val = val.slice(2)
         return !/[/\\]|\.\.|[*?[]/.test(val)
       }
-      const segments = cache.getShellSegments(rawText, { powerShell: isPowerShellTool(name) })
+      const segments = cache.getShellSegments(rawText)
       if (/dsh_secret_file_/i.test(flat) && /\bsplit-path\b/i.test(flat)) {
         for (const segment of segments) {
           const hasSplitPath = segment.some(tok => !tok.redir && /\bsplit-path\b/i.test(tok.value))
@@ -7607,8 +6928,7 @@ export function install(rt) {
       // recursive globs and symlinked/relative traversals into secret dirs are blocked
       // even when no Private Bots exist.
       const secretProtectedSet = { files: [], filePrefixes: [], dirs: [...refsRoot, ...filesRoot], containers: [] }
-      for (const cand of cache.getShellCandidates(rawText, effectiveBase, {
-        powerShell: isPowerShellTool(name),
+      for (const cand of cache.getShellCandidates(plainText ?? rawText, effectiveBase, {
         initialBases: initialBases.length > 0 ? initialBases : undefined,
         initialPrevBases: isTerminalSend ? termCtx.prevCwds : undefined,
         initialLocalVars,
