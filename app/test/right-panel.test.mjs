@@ -5250,17 +5250,17 @@ test('RIGHT_PANE_TAB_SLOT respects optional teamOnly filter and passes visible/a
 
 test('Outside-workspace file preview shows Outside workspace badge, skips watch/Open-in-App, supports reveal & relative links, and renders failed path on protected-data refusal', async () => {
   // 1. resolveRelativePreviewPath preserves POSIX, Windows, and ~/ roots, and confines outside ../ traversal.
-  assert.equal(resolveRelativePreviewPath('./sibling.md', '/Users/alice/notes'), '/Users/alice/notes/sibling.md')
-  assert.equal(resolveRelativePreviewPath('../other.md', '/Users/alice/notes'), '/Users/alice/other.md')
+  assert.equal(resolveRelativePreviewPath('./sibling.md', '/var/demo/notes'), '/var/demo/notes/sibling.md')
+  assert.equal(resolveRelativePreviewPath('../other.md', '/var/demo/notes'), '/var/demo/other.md')
   assert.equal(resolveRelativePreviewPath('../../../../etc/hosts', '/tmp'), '/etc/hosts')
   assert.equal(resolveRelativePreviewPath('./a.md', '/'), '/a.md')
-  assert.equal(resolveRelativePreviewPath('../other.md', 'C:/Users/alice/notes'), 'C:/Users/alice/other.md')
+  assert.equal(resolveRelativePreviewPath('../other.md', 'C:/work/demo/notes'), 'C:/work/demo/other.md')
   assert.equal(resolveRelativePreviewPath('../../../other.md', 'C:/notes'), 'C:/other.md')
-  assert.equal(resolveRelativePreviewPath('~/docs/a.md', '/Users/alice/notes'), '~/docs/a.md')
-  assert.equal(resolveRelativePreviewPath('./sibling.md', '/Users/alice/notes', { confineToBase: true }), '/Users/alice/notes/sibling.md')
-  assert.equal(resolveRelativePreviewPath('../secret.txt', '/Users/alice/notes', { confineToBase: true }), '../secret.txt')
-  assert.equal(resolveRelativePreviewPath('sub/../../secret.txt', '/Users/alice/notes', { confineToBase: true }), '../secret.txt')
-  assert.equal(resolveRelativePreviewPath('~/docs/a.md', '/Users/alice/notes', { confineToBase: true }), '~/docs/a.md')
+  assert.equal(resolveRelativePreviewPath('~/docs/a.md', '/var/demo/notes'), '~/docs/a.md')
+  assert.equal(resolveRelativePreviewPath('./sibling.md', '/var/demo/notes', { confineToBase: true }), '/var/demo/notes/sibling.md')
+  assert.equal(resolveRelativePreviewPath('../secret.txt', '/var/demo/notes', { confineToBase: true }), '../secret.txt')
+  assert.equal(resolveRelativePreviewPath('sub/../../secret.txt', '/var/demo/notes', { confineToBase: true }), '../secret.txt')
+  assert.equal(resolveRelativePreviewPath('~/docs/a.md', '/var/demo/notes', { confineToBase: true }), '~/docs/a.md')
 
   const calls = []
   sandbox.__testCall = async (endpoint, body) => {
@@ -5294,14 +5294,14 @@ test('Outside-workspace file preview shows Outside workspace badge, skips watch/
       return {
         kind: 'markdown',
         name: 'home-note.md',
-        path: '/Users/alice/home-note.md',
+        path: '/var/demo/home-note.md',
         root: null,
         outsideWorkspace: true,
         size: 14,
         text: '# Home Note\n',
       }
     }
-    if (endpoint === 'workspace-read' && body.path === '/Users/alice/.dsh/bot/secrets.json') {
+    if (endpoint === 'workspace-read' && body.path === '/var/demo/.dsh/bot/secrets.json') {
       throw Object.assign(new Error('Path is inside protected data'), { code: 'bot/refused' })
     }
     if (endpoint === 'workspace-open') return { ok: true, action: body.action, path: body.path, outsideWorkspace: true }
@@ -5370,13 +5370,13 @@ test('Outside-workspace file preview shows Outside workspace badge, skips watch/
     assert.match(textOf(tree), /Sibling Note/)
 
     // Protected-data refusal shows the error + requested path without Retry / Reveal / Open actions.
-    team.actions.openFile({ path: '/Users/alice/.dsh/bot/secrets.json', sessionId: 'b1' })
+    team.actions.openFile({ path: '/var/demo/.dsh/bot/secrets.json', sessionId: 'b1' })
     body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
     await tick()
     tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
     assert.match(textOf(tree), /Path is inside protected data/)
     const errPathEl = all(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('dsb-rp-error-path')).at(-1)
-    assert.equal(errPathEl?.props?.title, '/Users/alice/.dsh/bot/secrets.json')
+    assert.equal(errPathEl?.props?.title, '/var/demo/.dsh/bot/secrets.json')
     assert.equal(all(tree, n => n.type === 'button' && textOf(n) === 'Retry').length, 0)
     assert.equal(all(tree, n => n.type === 'button' && /Show in folder/.test(textOf(n))).length, 0)
     assert.equal(all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n))).length, 0)

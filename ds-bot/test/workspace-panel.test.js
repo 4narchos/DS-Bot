@@ -2946,7 +2946,7 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
   assert.equal(isPseudoFilesystemPath('/dev/zero', 'linux'), true)
   assert.equal(isPseudoFilesystemPath('/dev/null', 'darwin'), true)
   assert.equal(isPseudoFilesystemPath('/tmp/proc-notes.txt', 'linux'), false)
-  assert.equal(isPseudoFilesystemPath('/Users/alice/dev/app.js', 'darwin'), false)
+  assert.equal(isPseudoFilesystemPath('/var/demo/dev/app.js', 'darwin'), false)
   assert.equal(LINUX_PSEUDO_FS_MAGICS.has(0x9fa0), true)
   assert.equal(LINUX_PSEUDO_FS_MAGICS.has(0x62656572), true)
 
