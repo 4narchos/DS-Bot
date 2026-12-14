@@ -3269,10 +3269,17 @@ test('outside-workspace preview blocks Linux pseudo-filesystems, parent-dir swap
   assert.equal(remoteDriveWin.createFileRoots.includes('\\\\corp\\team\\'), true, 'CreateFileW must open the resolved UNC share root \\\\corp\\team\\')
   await remoteAllowed.handle.close()
   assert.equal(remoteDriveWin.openHandles.size, 0)
-  // Unmapped/unresolvable DRIVE_REMOTE (QueryDosDeviceW returns 0) must fail closed even when drive letter appears in allowedRoots.
+  // Unmapped/unresolvable DRIVE_REMOTE (QueryDosDeviceW returns 0) and remapped DRIVE_REMOTE whose resolved UNC
+  // is not authorized must fail closed BEFORE CreateFileW, even if the raw drive-letter path appears in allowedRoots.
   const unmappedRemoteWin = makeFakeWinOpenerKoffi({ driveTypes: { 'X:\\': 4 }, dosDevices: {} })
   await assert.rejects(() => createWinNoReparseOpener(unmappedRemoteWin.koffi)('X:\\team\\doc.md', ['X:\\team']), { code: 'bot/refused' })
   assert.equal(unmappedRemoteWin.createFileRoots.length, 0, 'unresolvable DRIVE_REMOTE must never invoke CreateFileW')
+  const remappedRemoteWin = makeFakeWinOpenerKoffi({
+    driveTypes: { 'X:\\': 4 },
+    dosDevices: { 'X:': '\\Device\\LanmanRedirector\\;X:0000000000012345\\attacker\\loot' },
+  })
+  await assert.rejects(() => createWinNoReparseOpener(remappedRemoteWin.koffi)('X:\\team\\doc.md', ['X:\\team']), { code: 'bot/refused' })
+  assert.equal(remappedRemoteWin.createFileRoots.length, 0, 'remapped DRIVE_REMOTE pointing to unauthorized UNC must never invoke CreateFileW')
   // Async failure right after NtOpenFile (e.g. koffi worker rejection on GetFileInformationByHandle) still closes both nextHandle and curHandle.
   const asyncFailWin = makeFakeWinOpenerKoffi()
   const origLoad = asyncFailWin.koffi.load

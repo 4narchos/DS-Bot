@@ -473,15 +473,13 @@ export function createWinNoReparseOpener(koffi, handleWrap = wrapWin32KernelHand
       rootSpec = driveMatch[1]
       parts = driveMatch[2].split('\\').filter(Boolean)
       if (driveType === WIN32_DRIVE_REMOTE) {
-        // Resolve the mapped drive in the local NT Object Manager and open the validated
-        // UNC share directly (never reopening `Z:\`), closing drive-remap TOCTOU windows.
+        // Resolve the mapped drive in the local NT Object Manager and authorize ONLY
+        // against the resolved UNC target (never the remappable drive-letter spelling),
+        // then open the validated UNC share directly.
         const mappedUncBase = await queryMappedDriveUnc(rootSpec)
         if (!mappedUncBase) throw refused('Path is outside the active workspace')
         const mappedUncFull = win32Path.resolve(parts.length > 0 ? win32Path.join(mappedUncBase, ...parts) : mappedUncBase)
-        const allowed = allowedRoots.some(root => (
-          withinWin32(mappedUncFull, win32Path.resolve(root))
-          || withinWin32(resolvedLocal, win32Path.resolve(root))
-        ))
+        const allowed = allowedRoots.some(root => withinWin32(mappedUncFull, win32Path.resolve(root)))
         if (!allowed) throw refused('Path is outside the active workspace')
         const uncMatch = /^(\\\\[^\\]+\\[^\\]+)(?:\\(.*))?$/.exec(mappedUncFull)
         if (!uncMatch) throw refused('Path is outside the active workspace')
@@ -583,9 +581,8 @@ export function createWinNoReparseOpener(koffi, handleWrap = wrapWin32KernelHand
               : win32Path.resolve(parsed.target)
             const rest = parts.slice(i + 1)
             const nextCandidate = rest.length > 0 ? win32Path.join(resolvedTarget, ...rest) : resolvedTarget
-            const oldCur = curHandle
+            await callWinAsync(closeHandle, curHandle)
             curHandle = 0
-            await callWinAsync(closeHandle, oldCur)
             return await openRelative(nextCandidate, allowedRoots, { allowDir, followReparse, depth: depth + 1 })
           }
           if (isLeaf) {
@@ -608,11 +605,10 @@ export function createWinNoReparseOpener(koffi, handleWrap = wrapWin32KernelHand
           if ((attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) === 0) {
             throw notFound('File or folder not found')
           }
-          const prevHandle = curHandle
+          await callWinAsync(closeHandle, curHandle)
           curHandle = nextHandle
           nextHandle = 0
           curPath = nextPath
-          await callWinAsync(closeHandle, prevHandle)
         } finally {
           if (!isInvalidWinHandle(nextHandle)) await callWinAsync(closeHandle, nextHandle).catch(() => {})
         }
