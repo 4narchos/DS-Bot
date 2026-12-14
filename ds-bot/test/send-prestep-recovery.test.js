@@ -1,0 +1,355 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import {
+  createRealDshWebHost,
+  readAllHistoryEvents,
+  settle,
+  textOf,
+} from './web-dm-send-durability-helpers.js'
+
+const MODEL_SWITCH_MSG = 'Cannot switch to small/mini: context compaction failed: target window too small.'
+
+const chiefOf = async (host) => {
+  const state = await host.postBot('state', {})
+  assert.equal(state.status, 200)
+  assert.equal(state.body.ok, true)
+  const chief = state.body.value.bots.find(b => b.id === state.body.value.mainBotId)
+  assert.ok(chief)
+  return chief
+}
+
+const waitAgentIdle = async (host, sessionId) => {
+  await settle(() => {
+    const agent = host.root.get('agents')?.get(sessionId)
+    return agent !== undefined && agent.status === 'idle' && host.rt.live.get(sessionId)?.turn === undefined
+  }, 5000, `agent ${sessionId} did not return to idle`)
+}
+
+test('pre-step MODEL_SWITCH_COMPACTION_FAILED returns bot/error with turn details and no poisoned requestId', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+
+  const failMode = new Map()
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    const matched = payload.messages?.find(msg => failMode.has(msg?.source?.rpcId))
+    if (matched !== undefined) {
+      const mode = failMode.get(matched.source.rpcId)
+      if (mode === 'async') await delay(40)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const reqAsync = `req-prestep-async-${randomUUID()}`
+  failMode.set(reqAsync, 'async')
+  const asyncRes = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: reqAsync,
+    text: 'Async pre-step failure check',
+  })
+  assert.equal(asyncRes.status, 200)
+  assert.equal(asyncRes.body.ok, false)
+  assert.equal(asyncRes.body.error.code, 'bot/error')
+  assert.equal(asyncRes.body.error.details.requestId, undefined)
+  assert.equal(asyncRes.body.error.details.turnErrorCode, 'MODEL_SWITCH_COMPACTION_FAILED')
+  assert.match(asyncRes.body.error.message, /Cannot switch to small\/mini/)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const reqImmediate = `req-prestep-sync-${randomUUID()}`
+  failMode.set(reqImmediate, 'immediate')
+  const syncRes = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: reqImmediate,
+    text: 'Immediate pre-step failure check',
+  })
+  assert.equal(syncRes.status, 200)
+  assert.equal(syncRes.body.ok, false)
+  assert.equal(syncRes.body.error.code, 'bot/error')
+  assert.equal(syncRes.body.error.details.requestId, undefined)
+  assert.equal(syncRes.body.error.details.turnErrorCode, 'MODEL_SWITCH_COMPACTION_FAILED')
+  assert.match(syncRes.body.error.message, /Cannot switch to small\/mini/)
+})
+
+test('retrying a burned requestId mints a fresh DSH prompt id on live and cold sessions and stays idempotent', async (t) => {
+  const host1 = await createRealDshWebHost(t)
+  const chief1 = await chiefOf(host1)
+
+  const burnedIds = new Set()
+  const off = host1.root.on('agent/pre-step', async (payload, next) => {
+    if (payload.messages?.some(msg => burnedIds.has(msg?.source?.rpcId))) {
+      await delay(30)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const reqLive = `req-burned-live-${randomUUID()}`
+  const liveBody = `LIVE-RETRY-BODY-${randomUUID()}`
+  burnedIds.add(reqLive)
+
+  const fail1 = await host1.postBot('send', {
+    sessionId: chief1.id,
+    requestId: reqLive,
+    text: liveBody,
+  })
+  assert.equal(fail1.body.ok, false)
+  await waitAgentIdle(host1, chief1.sessionId)
+
+  // Model issue fixed: retrying with the exact same burned requestId must succeed cleanly.
+  burnedIds.delete(reqLive)
+  const retryLive = await host1.postBot('send', {
+    sessionId: chief1.id,
+    requestId: reqLive,
+    text: liveBody,
+  })
+  assert.deepEqual(retryLive.body, { ok: true, value: true })
+  await waitAgentIdle(host1, chief1.sessionId)
+
+  const eventsAfterLive = await readAllHistoryEvents(host1, chief1.sessionId)
+  const liveMatches = eventsAfterLive.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === liveBody)
+  assert.equal(liveMatches.length, 1, 'retried burned prompt must land exactly once')
+  assert.notEqual(liveMatches[0].data?.source?.rpcId, reqLive, 'burned requestId must be reissued under a fresh DSH rpcId')
+
+  // A duplicate retry of the same caller requestId after the reissued prompt succeeded must deduplicate.
+  const duplicateAfterReissue = await host1.postBot('send', {
+    sessionId: chief1.id,
+    requestId: reqLive,
+    text: liveBody,
+  })
+  assert.deepEqual(duplicateAfterReissue.body, { ok: true, value: true })
+  await waitAgentIdle(host1, chief1.sessionId)
+  const eventsAfterDup = await readAllHistoryEvents(host1, chief1.sessionId)
+  assert.equal(
+    eventsAfterDup.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === liveBody).length,
+    1,
+    'repeating the original requestId after a successful reissue must not duplicate the message',
+  )
+
+  // Cold-session recovery: burn a second requestId, persist to disk, restart host, then retry same requestId.
+  const reqCold = `req-burned-cold-${randomUUID()}`
+  const coldBody = `COLD-RETRY-BODY-${randomUUID()}`
+  burnedIds.add(reqCold)
+  const coldFail = await host1.postBot('send', {
+    sessionId: chief1.id,
+    requestId: reqCold,
+    text: coldBody,
+  })
+  assert.equal(coldFail.body.ok, false)
+  await waitAgentIdle(host1, chief1.sessionId)
+  const liveSession = host1.root.sessions.get(chief1.sessionId)
+  assert.ok(liveSession)
+  await host1.root.sessions.flush(liveSession)
+
+  const crashDir = host1.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const chief2 = await chiefOf(host2)
+  assert.equal(chief2.sessionId, chief1.sessionId)
+
+  const coldRetry = await host2.postBot('send', {
+    sessionId: chief2.id,
+    requestId: reqCold,
+    text: coldBody,
+  })
+  assert.deepEqual(coldRetry.body, { ok: true, value: true })
+  await waitAgentIdle(host2, chief2.sessionId)
+
+  const eventsAfterCold = await readAllHistoryEvents(host2, chief2.sessionId)
+  const coldMatches = eventsAfterCold.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === coldBody)
+  assert.equal(coldMatches.length, 1, 'cold-session retry of a burned requestId must deliver the message once')
+})
+
+test('resumeBot re-delivers a lost pre-step user message and never double-sends after manual resend or post-write failure', async (t) => {
+  const seenStreams = []
+  let failStreamOnce = false
+  const host = await createRealDshWebHost(t, {
+    onStream: async (options) => {
+      seenStreams.push(options.messages.filter(m => m.role === 'user').map(textOf))
+      if (failStreamOnce) {
+        failStreamOnce = false
+        throw new LlmError('quota exhausted', 'QUOTA')
+      }
+    },
+  })
+  const chief = await chiefOf(host)
+
+  let failPreStep = true
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (failPreStep && payload.messages?.some(msg => msg?.source?.kind === 'user')) {
+      await delay(30)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  // 1) Pre-step failure drops claimed user message -> FailureCell Retry (`resume`) re-delivers original content.
+  const lostQuestion = `What is the exact rollback command for staging? ${randomUUID()}`
+  const fail1 = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: `req-lost-${randomUUID()}`,
+    text: lostQuestion,
+  })
+  assert.equal(fail1.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+  assert.equal(seenStreams.length, 0, 'model stream must not have run when pre-step failed')
+
+  failPreStep = false
+  const resumed = await host.postBot('resume', { botId: chief.id })
+  assert.deepEqual(resumed.body, { ok: true, value: true })
+  await settle(() => seenStreams.length >= 1, 5000, 'resumeBot did not trigger a model stream')
+  await waitAgentIdle(host, chief.sessionId)
+
+  const streamUserTexts = seenStreams[0]
+  assert.ok(
+    streamUserTexts.some(text => text.includes(lostQuestion)),
+    `expected model to receive original user question, got ${JSON.stringify(streamUserTexts)}`,
+  )
+  assert.ok(
+    streamUserTexts.every(text => !text.includes("Answer the user's last unanswered message.")),
+    `resumeBot must not send blind continue prompt when original user message was lost, got ${JSON.stringify(streamUserTexts)}`,
+  )
+  const eventsAfterResume = await readAllHistoryEvents(host, chief.sessionId)
+  const resumedUserMsgs = eventsAfterResume.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === lostQuestion)
+  assert.equal(resumedUserMsgs.length, 1)
+  assert.equal(resumedUserMsgs[0].data?.source?.kind, 'user')
+
+  // 2) Manual resend via sendUser clears stashed prompt so a later resume does not double-send it.
+  failPreStep = true
+  const manualQuestion = `Manual resend question ${randomUUID()}`
+  const fail2 = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: `req-manual-${randomUUID()}`,
+    text: manualQuestion,
+  })
+  assert.equal(fail2.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+
+  failPreStep = false
+  const manualResend = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: `req-manual-fresh-${randomUUID()}`,
+    text: manualQuestion,
+  })
+  assert.deepEqual(manualResend.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+
+  const streamsBeforeExtraResume = seenStreams.length
+  const extraResume = await host.postBot('resume', { botId: chief.id })
+  assert.deepEqual(extraResume.body, { ok: true, value: true })
+  await settle(() => seenStreams.length > streamsBeforeExtraResume, 5000)
+  await waitAgentIdle(host, chief.sessionId)
+  const eventsAfterManual = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(
+    eventsAfterManual.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === manualQuestion).length,
+    1,
+    'resume after manual resend must never duplicate the user message',
+  )
+
+  // 3) Post-user/message failure (stream error) keeps normal continue behavior without duplicating user/message.
+  failStreamOnce = true
+  const postWriteQuestion = `Post-write failure question ${randomUUID()}`
+  const postWriteSend = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: `req-postwrite-${randomUUID()}`,
+    text: postWriteQuestion,
+  })
+  assert.deepEqual(postWriteSend.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+
+  const streamsBeforePostResume = seenStreams.length
+  const postResume = await host.postBot('resume', { botId: chief.id })
+  assert.deepEqual(postResume.body, { ok: true, value: true })
+  await settle(() => seenStreams.length > streamsBeforePostResume, 5000)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const lastStreamTexts = seenStreams.at(-1)
+  assert.ok(
+    lastStreamTexts.some(text => text.includes("Answer the user's last unanswered message.")),
+    `post-user/message failure retry should still use continue prompt, got ${JSON.stringify(lastStreamTexts)}`,
+  )
+  const eventsAfterPost = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(
+    eventsAfterPost.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === postWriteQuestion).length,
+    1,
+    'post-user/message failure retry must not duplicate the persisted user message',
+  )
+})
+
+test('already-admitted prompts still deduplicate and abort-without-turnError stays bot/unavailable then recovers on retry', async (t) => {
+  const holdMarker = `HOLD-FOR-DEDUPE-${randomUUID()}`
+  const host = await createRealDshWebHost(t, { holdStreamFor: holdMarker })
+  const chief = await chiefOf(host)
+
+  const origPrompt = host.root.sessionController.prompt.bind(host.root.sessionController)
+  let promptCalls = 0
+  host.root.sessionController.prompt = async (req, sig) => {
+    promptCalls += 1
+    return origPrompt(req, sig)
+  }
+
+  // 1) Admitted user/message deduplicates on retry.
+  const admittedReqId = `req-admitted-${randomUUID()}`
+  const admittedText = `ADMITTED-ONCE-${randomUUID()}`
+  const first = await host.postBot('send', { sessionId: chief.id, requestId: admittedReqId, text: admittedText })
+  assert.deepEqual(first.body, { ok: true, value: true })
+  assert.equal(promptCalls, 1)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const dupAdmitted = await host.postBot('send', { sessionId: chief.id, requestId: admittedReqId, text: admittedText })
+  assert.deepEqual(dupAdmitted.body, { ok: true, value: true })
+  assert.equal(promptCalls, 1, 'already persisted user/message must deduplicate without re-prompting DSH')
+
+  // 2) Pending inbox message while Bot is busy deduplicates on retry.
+  const holdSend = await host.postBot('send', { sessionId: chief.id, requestId: `req-hold-${randomUUID()}`, text: holdMarker })
+  assert.deepEqual(holdSend.body, { ok: true, value: true })
+  await host.holdStarted.promise
+
+  const pendingReqId = `req-pending-${randomUUID()}`
+  const pendingText = `PENDING-ONCE-${randomUUID()}`
+  const queued1 = await host.postBot('send', { sessionId: chief.id, requestId: pendingReqId, mode: 'queue', text: pendingText })
+  assert.deepEqual(queued1.body, { ok: true, value: true })
+  const callsAfterQueue = promptCalls
+
+  const queued2 = await host.postBot('send', { sessionId: chief.id, requestId: pendingReqId, mode: 'queue', text: pendingText })
+  assert.deepEqual(queued2.body, { ok: true, value: true })
+  assert.equal(promptCalls, callsAfterQueue, 'pending inbox message must deduplicate without re-prompting DSH')
+
+  host.holdGate.resolve()
+  await waitAgentIdle(host, chief.sessionId)
+
+  // 3) Claimed message aborted in pre-step WITHOUT a turn error keeps bot/unavailable + requestId,
+  //    and retrying with that same requestId recovers cleanly instead of looping no-evidence.
+  const abortReqId = `req-abort-prestep-${randomUUID()}`
+  const abortText = `ABORTED-PRESTEP-${randomUUID()}`
+  let abortOnce = true
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (abortOnce && payload.messages?.some(msg => msg?.source?.rpcId === abortReqId)) {
+      abortOnce = false
+      await delay(30)
+      payload.agent.cancel({ kind: 'user' })
+      payload.signal.throwIfAborted()
+    }
+    return next()
+  })
+  t.after(off)
+
+  const abortedRes = await host.postBot('send', { sessionId: chief.id, requestId: abortReqId, text: abortText })
+  assert.equal(abortedRes.body.ok, false)
+  assert.equal(abortedRes.body.error.code, 'bot/unavailable')
+  assert.equal(abortedRes.body.error.details.requestId, abortReqId)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const recoveredAfterAbort = await host.postBot('send', { sessionId: chief.id, requestId: abortReqId, text: abortText })
+  assert.deepEqual(recoveredAfterAbort.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+
+  const allEvents = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(allEvents.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === admittedText).length, 1)
+  assert.equal(allEvents.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === pendingText).length, 1)
+  assert.equal(allEvents.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === abortText).length, 1)
+})
