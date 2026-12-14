@@ -181,7 +181,7 @@ test('saveAttachment fails on a missing or wrong filename and writes nothing', a
 
 test('a 401 refreshes once and retries with the new token', async () => {
   let first = true
-  const { session, calls } = sessionOf((entry) => {
+  const { session, calls } = sessionOf(() => {
     if (first) { first = false; return new Response(null, { status: 401 }) }
     return Response.json({ value: [graphMessage()] })
   })
@@ -296,7 +296,7 @@ test('send does not dispatch when the guard throws or the message is too large',
 
 test('a 401 during send refreshes once and retries; a failed refresh does not dispatch twice', async () => {
   let first = true
-  const ok = sessionOf((entry) => {
+  const ok = sessionOf(() => {
     if (first) { first = false; return new Response(null, { status: 401 }) }
     return new Response(null, { status: 202 })
   })

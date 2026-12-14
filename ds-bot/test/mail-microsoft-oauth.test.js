@@ -63,7 +63,7 @@ const hasClientCredentials = (call) => {
   return (params.get('client_id') === 'ms-client' && params.get('client_secret') === 'ms-client-secret') || headers.get('authorization') === basic
 }
 
-const microsoftFetch = ({ me = { mail: 'real@outlook.com', userPrincipalName: 'real@outlook.com' }, token, tokenStatus = 200 } = {}) => {
+const microsoftFetch = ({ me = { mail: 'real@outlook.com', userPrincipalName: 'real@outlook.com' }, tokenStatus = 200 } = {}) => {
   const calls = []
   const fetch = async (url, init = {}) => {
     const href = String(url)
