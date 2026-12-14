@@ -1074,7 +1074,6 @@ test('P1 merge regression (resume.js): SQLite restart recovery delivers pending 
 test('uncommitted coordWorkId claim, settleEffortReplay, and permanent session release retire pendingDirectBySession while idle-unload preserves it', async (t) => {
   const host = await startHost(t, { team: makeTeam() })
 
-  // 1. coordWorkId-bearing delivery claimed then failing before user/message must clear unreadOf.
   await host.rt.deliver({
     fromId: 'a',
     toId: 'b',
@@ -1096,7 +1095,6 @@ test('uncommitted coordWorkId claim, settleEffortReplay, and permanent session r
   })
   assert.deepEqual(host.rt.unreadOf('dm-b'), [], 'coordWorkId delivery failing before user/message must retire pendingDirectBySession')
 
-  // 2. settleEffortReplay must retire pendingDirectBySession for every SOURCE_KIND source (including role: room and coordWorkId).
   await host.rt.deliver({
     fromId: 'a',
     toId: 'b',
@@ -1111,7 +1109,6 @@ test('uncommitted coordWorkId claim, settleEffortReplay, and permanent session r
   host.rt.settleEffortReplay('dm-b', 2, [replayMsg.source], new Error('replay cancelled'))
   assert.deepEqual(host.rt.unreadOf('dm-b'), [], 'settleEffortReplay must retire pendingDirectBySession unconditionally')
 
-  // 3. onSessionReleased preserves pendingDirectBySession on idle-unload, and clears it on permanent release.
   await host.rt.deliver({
     fromId: 'a',
     toId: 'c',
@@ -1126,7 +1123,6 @@ test('uncommitted coordWorkId claim, settleEffortReplay, and permanent session r
   host.rt.releaseSession('dm-c', { reason: 'archived', force: true })
   assert.deepEqual(host.rt.unreadOf('dm-c'), [], 'permanent session release must drop pending deliveries')
 
-  // 4. releaseBot clears remaining pendingDirectBySession entries for released sessions.
   await host.rt.deliver({
     fromId: 'a',
     toId: 'b',
