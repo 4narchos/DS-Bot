@@ -1902,7 +1902,7 @@ export interface HostRuntime {
   yieldToolTurn: any
 
   // Documented external / host / test injection seams
-  /** @externalHook test timing override in capabilities.js */
+  /** @externalHook test timing override in capabilities.js and delivery.js */
   capabilityEnsureTimeoutMs?: any
   /** @externalHook test/host fetch override in cloud-auth.js */
   cloudAuthFetch?: any
@@ -1910,11 +1910,15 @@ export interface HostRuntime {
   convertOfficeToPdf?: any
   /** @externalHook test backoff override in dsh-adapter.js */
   coordinationTransientRetryBackoffMs?: any
-  /** @externalHook test timing override in dsh-adapter.js */
+  /** @externalHook test timing override in delivery.js */
+  deliveryCapabilityTimeoutMs?: any
+  /** @externalHook test timing override in delivery.js */
+  deliverySlowLogMs?: any
+  /** @externalHook test timing override in dsh-adapter.js and delivery.js */
   dispatchActivationCancelTimeoutMs?: any
-  /** @externalHook test timing override in dsh-adapter.js and resume.js */
+  /** @externalHook test timing override in dsh-adapter.js, delivery.js, and resume.js */
   dispatchActivationTimeoutMs?: any
-  /** @externalHook test timing override in dsh-adapter.js */
+  /** @externalHook test timing override in dsh-adapter.js and delivery.js */
   dispatchFlushTimeoutMs?: any
   /** @externalHook test spawn override in dsh-update.js */
   dshSpawn?: any

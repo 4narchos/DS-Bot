@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, DISPATCH_FLUSH_TIMEOUT_MS, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { boundedDispatchStage, dispatchStageTimeout, positiveTimeoutMs } from './dispatch-stage.js'
 import { isTransientTurnFailure, TERMINAL_WORK_STATUSES } from './coordination-db.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
@@ -946,6 +947,10 @@ export function install(rt) {
     return true
   }
 
+  const activationTimeoutMs = () => positiveTimeoutMs(rt.dispatchActivationTimeoutMs, DISPATCH_ACTIVATION_TIMEOUT_MS)
+  const flushTimeoutMs = () => positiveTimeoutMs(rt.dispatchFlushTimeoutMs, DISPATCH_FLUSH_TIMEOUT_MS)
+  const activationCancelTimeoutMs = () => positiveTimeoutMs(rt.dispatchActivationCancelTimeoutMs, DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS)
+
   async function dispatchNote(target, msgSpec, opts = {}) {
     const idempotencyKey = opts.idempotencyKey ?? opts.dedupKey ?? msgSpec?.source?.idempotencyKey ?? msgSpec?.source?.exchangeId ?? `note_${randomUUID()}`
     if (disposed || rt.readOnly?.() !== undefined) {
@@ -1031,7 +1036,14 @@ export function install(rt) {
 
     if (sessionId) {
       const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
-      const agent = liveAgent ?? (dshCapabilities().zeroWakeNote ? await rt.resolveAgent?.(sessionId).catch(() => undefined) : undefined)
+      const agent = liveAgent ?? (dshCapabilities().zeroWakeNote && typeof rt.resolveAgent === 'function'
+        ? await boundedDispatchStage(
+            () => rt.resolveAgent(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() }),
+            'session activation',
+            sessionId,
+            activationTimeoutMs(),
+          ).catch(() => undefined)
+        : undefined)
       if (!hasNoteWriteLease(coordDb, dispatchLease)) {
         return { delivered: false, queuedInDb, idempotencyKey }
       }
@@ -1057,7 +1069,14 @@ export function install(rt) {
           },
         }
         agent.appendNote(userMessage, { idempotencyKey })
-        await ctx.sessions?.flush?.(agent.session).catch(() => {})
+        if (typeof ctx.sessions?.flush === 'function') {
+          await boundedDispatchStage(
+            () => ctx.sessions.flush(agent.session),
+            'session flush',
+            sessionId,
+            flushTimeoutMs(),
+          ).catch(() => {})
+        }
         return { delivered: true, queuedInDb, idempotencyKey }
       }
     }
@@ -1230,7 +1249,6 @@ export function install(rt) {
   const SCHEDULER_RETRY_INITIAL_MS = 2_000
   const SCHEDULER_RETRY_MAX_MS = 10_000
   const SCHEDULER_RECONCILE_INTERVAL_MS = 10_000
-  const DISPATCH_FLUSH_TIMEOUT_MS = 10_000
   let disposed = false
   let pumping = null
   let pendingPumpAll = false
@@ -1264,20 +1282,6 @@ export function install(rt) {
   /** @type {ReturnType<typeof setInterval> | null} */
   let reconcileTimer = null
   const idleWatchers = new Set()
-  const dispatchStageTimeout = (stage, sessionId, timeoutMs) => Object.assign(
-    new Error(`Dispatch ${stage} for ${sessionId} did not finish within ${timeoutMs}ms`),
-    { code: 'coordination/dispatch-timeout', stage, sessionId, timeoutMs },
-  )
-  const boundedDispatchStage = (promise, stage, sessionId, timeoutMs) => {
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.resolve(promise)
-    let timer
-    return Promise.race([
-      Promise.resolve(promise),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(dispatchStageTimeout(stage, sessionId, timeoutMs)), timeoutMs)
-      }),
-    ]).finally(() => clearTimeout(timer))
-  }
   const queryDeliveryStatusCancellable = (sessionId, query, timeoutMs) => {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return queryDeliveryStatus(sessionId, query)
     const controller = new AbortController()
@@ -1293,9 +1297,6 @@ export function install(rt) {
       }),
     ]).finally(() => clearTimeout(timer))
   }
-  const activationTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationTimeoutMs) || DISPATCH_ACTIVATION_TIMEOUT_MS)
-  const flushTimeoutMs = () => Math.max(1, Number(rt.dispatchFlushTimeoutMs) || DISPATCH_FLUSH_TIMEOUT_MS)
-  const activationCancelTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationCancelTimeoutMs) || DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS)
   // Cold activation and capability mounting are separate budgets: activation may
   // consume its whole timeout without starving the independently bounded mount.
   const capabilityCheckTimeoutMs = () => {
