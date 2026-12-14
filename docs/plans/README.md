@@ -67,6 +67,7 @@
 | [Bot 插件体系与面板](2026-11-22-bot-plugins.md) | DS Bot 统一插件运行时、互斥槽位、按 Bot 开关、独立插件面板、可替换浏览器插件与插件收录仓库目录 |
 | [电脑操控](2026-11-04-computer-use.md) | 按 Bot 四档权限、应用授权与禁碰清单、应用/前台租约与顶部指示条 |
 | [连接器](2026-11-04-connectors.md) | 通用连接器引擎、OAuth 浏览器登录、自定义 MCP 服务器与邮箱集成 |
+| [Microsoft 邮件（Outlook）](2026-12-14-microsoft-mail-provider.md) | 无密钥公开客户端 PKCE 登录 Outlook/Hotmail/Live/Microsoft 365；Graph 负责搜索、读信、会话、附件与收发；入口始终可见，未配置时给设置错误；设置见 [microsoft-mail.md](../microsoft-mail.md) |
 | [密钥的静态加密](2026-11-12-encrypted-secrets.md) | `secrets.json` 可选 scrypt + AES-256-GCM 口令加密与无人值守解锁 |
 | [搜索来源摘要](2026-11-14-search-summaries.md) | `auto` 联网搜索接入同源官方 Search API 与来源 summary 透传 |
 | [DeepSeek 文档识别](2026-11-14-read-document.md) | 独立 DeepSeek API Key 驱动的只读 `read_document` OCR 与凭据隔离 |
@@ -109,7 +110,6 @@
 | 文档 | 说明 |
 |---|---|
 | [一个 Bot 同时跑两个会话](2026-11-13-parallel-sessions.md) | 已废除（#2039、#2042）：由单 Bot 单连续对话 + [Bot 异步工作](2026-11-16-async-work.md)取代 |
-| [Microsoft 邮件（Outlook）](2026-12-14-microsoft-mail-provider.md) | 用 Microsoft 登录添加 Outlook/Hotmail/Live/Microsoft 365 邮箱；Graph 负责读写发；UI 与 Google 一样只在两个环境变量配置后出现；设置见 [microsoft-mail.md](../microsoft-mail.md) |
 
 ## 新文档模板
 

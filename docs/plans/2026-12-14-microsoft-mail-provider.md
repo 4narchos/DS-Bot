@@ -1,154 +1,35 @@
-# Microsoft Graph mailbox provider
+# Microsoft 邮件（Outlook）邮箱提供方
 
-Date: 2026-12-14. Status: approved design, implementation pending.
+- 日期：2026-12-14
+- 相关：Issue #3977 / PR #3984
 
-## Goal
+## 为什么
 
-Add Outlook.com, Hotmail, Live, and Microsoft 365 work/school mailboxes as a native
-provider in the existing Mailbox connector. A user signs in with Microsoft in the
-browser and then uses the same `mail_search`, `mail_read`, `mail_draft`, `mail_send`,
-and `mail_update` tools, with the same confirmation and attachment rules, as any
-IMAP or Gmail account.
+在现有 Mailbox 连接器里原生支持 Outlook.com、Hotmail、Live 和 Microsoft 365 工作/学校邮箱。用户在浏览器里用 Microsoft 登录后，就能用与其他邮箱相同的 `mail_search`、`mail_read`、`mail_draft`、`mail_send`、`mail_update` 工具，沿用同样的确认卡与附件规则。微软现代个人邮箱要求 OAuth，因此以 Microsoft Graph 作为传输层，不新增 IMAP/SMTP 密码路径。
 
-No IMAP/SMTP password path is added. Microsoft's modern personal mailboxes require
-OAuth, so Graph is the transport.
+## 已定的行为
 
-## Scope
+- **入口始终显示**：设置 → 连接器 → 邮箱里 **Outlook** 与 Gmail 一样无条件出现（选项卡始终存在，输入 Hotmail/Outlook/Live/MSN 地址也识别为 Outlook）。选中后只显示 **Sign in with Microsoft**，不显示密码框或添加按钮；**Other** 仍是 IMAP 逃生口，Gmail 行为不变。
+- **公开客户端 PKCE**：应用注册为 Mobile and desktop applications，重定向 URI `http://localhost`；监听 `http://localhost:<临时端口>/callback`。只需要 `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`，不创建也不发送 `client_secret`（微软对公开客户端带密钥会报 `AADSTS700025`）；换码与刷新只发 `client_id`、PKCE verifier 与 refresh_token。作用域为 `offline_access openid email profile User.Read Mail.ReadWrite Mail.Send`，使用 `common` 租户。
+- **未配置**：按钮仍渲染；点击或在宿主直接发起登录会得到明确设置错误，指出缺少 `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`，不会启动不可用流程，也不会要求密码。
+- **回调与状态**：回环监听器和 `mail-sign-in-code` 粘贴回调都要求 `state` 与待处理尝试完全一致；缺失或不匹配时拒绝且不消费待处理尝试。Google 的原始 code 粘贴路径保持原有行为。
+- **发现与端点固定**：登录与刷新前校验 `authorization_endpoint` 和 `token_endpoint` 都位于微软授权源与令牌源；发现失败时回退到完整的内置元数据（含授权端点）；跨源元数据在发给浏览器或发送令牌前被拒绝；刷新仍固定令牌端点来源。
+- **身份**：地址取自 Graph `/me`（`mail`，否则 `userPrincipalName`）；`/me` 失败时不回退到表单输入地址。账户为 `provider: 'outlook'`、`auth: 'microsoft'`，令牌沿用 `MAIL_<address>_TOKEN` / `MAIL_<address>_REFRESH`，刷新失败标记 **Sign in again**，重新登录合并到同一账户。
+- **搜索**：默认或 `inbox` 走 `/mailFolders/inbox/messages`（不再落到含已删除/垃圾邮件的全邮箱列表）；文件夹名规范化后映射到 `mailFolders/<id>`，未知名称报错。KQL `$search` 整值用双引号包裹并转义内部引号/反斜杠；有 KQL 条件（发件人、收件人、主题、正文、未读、日期）时把它们全部并入 KQL，不与 `$filter` 混用；未读和日期再在客户端做精确过滤并分页取够行数。无 KQL 条件时用 OData `$filter` 过滤未读/日期。
+- **会话与重试**：按 `conversationId` 读会话时同时带 `receivedDateTime ge 1970-01-01T00:00:00Z` 与 `$orderby=receivedDateTime asc`，避免 `InefficientFilter`。Graph 返回 `401` 时刷新令牌并重试一次；仅 `GET` 请求对 `429` 按 `Retry-After`（有上限、受取消/关闭中止）有限重试，`POST`/`PATCH` 与发信绝不重试。
+- **传输操作**：支持搜索、读信（HTML 转文本）、会话、附件（有界下载）、草稿（共享 MIME，标准 base64，`POST /me/messages`）、发信（`POST /me/sendMail`，发送前运行 `assertBeforeDispatch`）、已读/旗标（`PATCH`）、移动/回收站（`POST /move`）。超过约 3 MiB 的简单发信在请求前明确拒绝。
 
-- OAuth 2.0 authorization code flow with PKCE, through one Microsoft app owned by
-  the DS Bot installation.
-- Personal Microsoft accounts and work/school accounts, through the `common` tenant.
-- Read, search, threads, attachments, drafts, send, read/flag/move/trash.
-- A provider selector entry, sign-in button, pending state, account mark, and
-  re-authentication when a refresh token stops working.
-- A setup note that names the two environment variables and the redirect URI.
+## 不做什么
 
-Not in this change: Calendar, Contacts, Teams, shared mailboxes, tenant-restricted
-apps, large-attachment upload sessions, or changes to the existing IMAP and Gmail
-paths.
+日历、联系人、Teams、共享邮箱、受限租户应用、大附件上传会话，以及修改既有 IMAP/Gmail 路径。不存客户端密钥，不新增运行时依赖。
 
-## User experience
+## 已知限制
 
-1. In Settings -> Connectors -> Mailbox, the user sees **Outlook** beside the other
-   providers unconditionally, like Gmail, whether or not the Microsoft app is configured.
-2. They choose Outlook, enter the address, and press **Sign in with Microsoft**.
-   No password field or Add button is shown for this provider.
-3. The browser opens Microsoft's sign-in. On return, DS Bot records the address
-   Microsoft actually signed in with, saves the tokens in the Secrets vault, and
-   shows the account as an Outlook mailbox.
-4. The account works in every normal mail view and tool. A failed refresh changes
-   the row to "Sign in again"; signing in again replaces that account's tokens.
-5. The provider and its sign-in button render even when the app is not configured,
-   so a typed Hotmail/Outlook/Live/MSN address still selects Outlook. Pressing
-   **Sign in with Microsoft** then fails with a setup error naming the two env vars;
-   the endpoint also refuses a direct sign-in request, so no unusable flow starts.
-   Outlook never offers a password/Add fallback; **Other** remains the IMAP path.
+- 真实 Microsoft 账号的端到端登录、刷新、搜索、读信、附件、发信尚未由实现者验证：需要用户在自己的 Microsoft Entra 注册应用并只在 DS Bot 进程设置 `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID`，然后在浏览器完成一次登录。
+- 租户若限制应用注册或同意授权则无法使用，可改用 **Other** 的 IMAP 应用密码。
+- 原始 MIME 超过约 3 MiB 的邮件不通过简单发信发送。
+- 自动测试使用伪造的 Graph/元数据响应，覆盖请求形状、状态防伪、端点固定、过滤与重试。
 
-The UI label is "Outlook". Hotmail, Outlook, Live, and MSN addresses are recognized
-as Outlook when guessing the provider, independent of host configuration.
+## 变更
 
-## Authentication
-
-- Authorization endpoint: `https://login.microsoftonline.com/common/oauth2/v2.0/authorize`
-- Token endpoint: `https://login.microsoftonline.com/common/oauth2/v2.0/token`
-- Redirect URI: `http://localhost:<ephemeral port>/callback`. The listener binds
-  `localhost`. Microsoft's loopback exception matches the port dynamically when
-  the host is `localhost`; a numeric loopback address is not used.
-- Client: a confidential web/desktop app registration with a client secret. The
-  app is configured with the "Mobile and desktop applications" platform and the
-  redirect URI `http://localhost`.
-- Scopes: `offline_access openid email profile User.Read Mail.ReadWrite Mail.Send`.
-- The two settings are `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` and
-  `DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET`. They are read from the process
-  environment, like the Google settings, and are never saved in the repository or
-  in `state.json`.
-- Sign-in uses a random `state` and the existing PKCE helper. The token request is
-  pinned to the Microsoft token origin. Refresh tokens are written only if Microsoft
-  rotates them, and all writes keep the existing per-address serialization,
-  generation fence, rollback, and `invalid_grant` -> "Sign in again" behavior.
-- The address is taken from Graph `/me` (`mail`, else `userPrincipalName`), not
-  trusted from the form. Account metadata is `provider: 'outlook'`,
-  `auth: 'microsoft'`. Tokens use the existing `MAIL_<address>_TOKEN` and
-  `MAIL_<address>_REFRESH` secret names.
-
-The sign-in and refresh code is shared with Gmail through a small provider
-descriptor. Google's URLs, scopes, consent parameters, callback host, logs, and
-account shape do not change.
-
-## Transport behavior
-
-A new transport implements the same session interface as Gmail: `search`, `read`,
-`saveAttachment`, `draft`, `send`, `update`, `close`, and `usable`.
-
-| Operation | Microsoft Graph mapping |
-| --- | --- |
-| Search | `GET /me/messages` or `/me/mailFolders/{folder}/messages`. Text fields (`from`, `to`, `subject`, free text) use KQL `$search`; unread and date limits use `$filter` on `isRead` and `receivedDateTime`. `limit` becomes `$top`. |
-| Folder names | Normalize case and spaces for `inbox`, `sentitems`/`sent items`, `drafts`, `deleteditems`/`deleted items`/`trash`, `archive`, `junkemail`/`junk email`; otherwise use the value as a folder id. Unknown names fail clearly. |
-| Read | Fetch the message, then convert HTML to text when needed. The `uid` is the Graph message id. |
-| Thread | Read the message by id, then list messages with the same `conversationId`, fetch them, and sort by received time. |
-| Attachments | List `/attachments` metadata and download the chosen file through `/attachments/{id}/$value`; write bytes directly. |
-| Draft | Build MIME with the shared builder, encode it as standard base64, and `POST /me/messages`. |
-| Send | Build MIME, encode as standard base64, and `POST /me/sendMail`. The send guard (`assertBeforeDispatch`) runs before the single network dispatch. |
-| Seen / flagged | `PATCH /me/messages/{id}` with `isRead` and/or `flag.flagStatus`. |
-| Move / trash | `POST /me/messages/{id}/move`; `trash` maps to `deleteditems`. |
-
-Search rows have the same fields as Gmail rows: `uid`, `folder`, `from`, `to`,
-`subject`, `date`, `seen`, `flagged`. Message bodies and headers use the same fields
-the mail view already consumes; `messageId` is `internetMessageId`, and references
-come from `In-Reply-To`/`References` headers when Graph returns them.
-
-The shared MIME builder returns raw bytes; Gmail continues to encode it as base64url
-and Microsoft encodes it as standard base64. Microsoft Graph's simple send request is
-limited to about 3 MiB of MIME, so a message whose raw MIME exceeds 3 MiB is rejected
-before the network call with a clear error. Larger attachments need an upload session
-and are outside this change.
-
-A `401` from Graph triggers one token refresh and one retry, as Gmail does. Other
-non-2xx responses report the Graph status without exposing tokens or message bodies.
-A body is never fetched from a URL supplied by message data.
-
-## Security and privacy
-
-- Tokens and the client secret stay in the Secrets vault/process environment and are
-  never logged, put in `state.json`, or returned by the UI.
-- The OAuth listener binds only loopback, accepts only `/callback`, checks `state`,
-  and closes on completion, timeout, cancellation, or host disposal.
-- The token endpoint origin is checked before the client secret or refresh token is
-  sent. Authorization codes are exchanged exactly once.
-- Graph URLs are built from fixed Microsoft origins; message, folder, and attachment
-  ids are path-encoded. Only the raw attachment endpoint is used for file bytes.
-- Account removal keeps the existing behavior: local secrets and the session are
-  removed. Revoking the grant in Microsoft is left to the user.
-
-## Failure behavior
-
-- App not configured: Outlook and its sign-in button still render; pressing it or sending a direct sign-in request is refused with a setup error naming `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` and `DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET`.
-- User cancels or Microsoft returns an error: the pending row goes away, the user
-  can try again.
-- Exchange or `/me` fails: no account is saved; the error is shown on the form.
-- Refresh is rejected: the account row says "Sign in again"; the next successful
-  sign-in restores it.
-- A Graph 403 caused by missing consent or policy is shown as an error; the provider
-  does not silently retry with fewer scopes.
-- A message over the simple-send limit is not sent; the user gets a clear size error.
-
-## Setup and validation
-
-The PR includes a short setup section in the docs: create an app registration that
-accepts personal and organizational accounts, add the `http://localhost` redirect
-URI under Mobile and desktop applications, create a client secret, and set the two
-environment variables in the DS Bot process. No secret is stored in the repository.
-
-Unit and integration tests use a fake Graph server/fetch. A real Hotmail sign-in is
-required for final confidence but is not available to the implementing agent unless
-the user supplies the app configuration. The implementation is complete when the
-automated suite, linter, client build check, and smoke test pass, and the PR reports
-the one manual step still needed from the user.
-
-## Project constraints
-
-- Work in `ds-bot/`; branch from latest `dev` and target `dev`.
-- Only original code and already-attributed official marks; no new runtime dependency.
-- Do not edit generated `client.js` by hand; rebuild it.
-- Keep the existing Gmail and IMAP behavior and tests intact.
-- The human requester remains the git author; no AI co-author trailer.
+- 2026-12-14：初版设计随 PR #3984 合入；随后按评审修正：Outlook 始终显示、公开客户端去密钥、回调状态校验、发现端点固定、Graph 搜索与 429/会话处理、中文设计文档与索引归位。
