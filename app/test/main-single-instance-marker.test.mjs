@@ -30,7 +30,22 @@ test('fresh update-handoff.json marker retries single-instance lock even without
   assert.equal(state.exits.length, 0)
   assert.equal(existsSync(markerPath), false, 'must clear marker once lock is acquired')
 
+  // While the start window is open, a normal second-instance probe focuses it,
+  // whereas once quitting begins (shell.isQuitting() === true) even a non-handoffRetry
+  // first probe must NOT re-focus the still-open start window.
+  const startWin = state.windows.find(w => (w.options.webPreferences?.additionalArguments ?? []).some(a => a.startsWith('--ds-bot-start=')))
+  assert.ok(startWin, 'expected an open start window before hand-off')
+  const focusBefore = startWin.focused
+  app.emit('second-instance', {}, ['DS Bot.exe'], process.cwd(), undefined)
+  assert.equal(startWin.focused, focusBefore + 1, 'normal probe focuses the open start window')
+
+  const focusWhileQuitting = startWin.focused
+  const shownWhileQuitting = startWin.shown
   app.quit()
+  assert.equal(startWin.destroyed, false, 'start window stays open while Host stops asynchronously')
+  app.emit('second-instance', {}, ['DS Bot.exe', '--updated'], process.cwd(), { handoff: 'update', attempt: 1 })
+  assert.equal(startWin.focused, focusWhileQuitting, 'shell.isQuitting() must suppress startWindow.focus()')
+  assert.equal(startWin.shown, shownWhileQuitting, 'shell.isQuitting() must not re-show start window')
   await waitFor(() => state.tray.destroyed === true, 'dispose the tray')
 
   const mainLog = readFileSync(join(paths.userData, 'logs', 'main.log'), 'utf8')

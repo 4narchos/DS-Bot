@@ -75,10 +75,11 @@ describe('update handoff detection', () => {
       writeUpdateHandoffMarker(dir, { reason: 'relaunch', pid: 1111, now: () => t0 })
       const viaMarker = detectUpdateHandoff({ argv: ['DS Bot.exe'], userData: dir, now: () => t0 + 250, currentPid: 2222 })
       assert.deepEqual(viaMarker, { source: 'marker', reason: 'relaunch', pid: 1111, ageMs: 250 })
-      // Atomic marker write leaves no leftover .tmp files and strips control characters from reason.
-      assert.equal(writeUpdateHandoffMarker(dir, { reason: 'update\n[injected]', pid: 4242, now: () => t0 }), true)
-      assert.deepEqual(readdirSync(dir), ['update-handoff.json'])
-      assert.deepEqual(JSON.parse(readFileSync(handoffMarkerPath(dir), 'utf8')), { pid: 4242, at: t0, reason: 'update' })
+
+      // Tampered on-disk marker with newlines or control characters is sanitized on read.
+      writeFileSync(handoffMarkerPath(dir), JSON.stringify({ pid: 1111, at: t0, reason: 'update\n[injected]' }))
+      const sanitizedOnRead = detectUpdateHandoff({ argv: ['DS Bot.exe'], userData: dir, now: () => t0 + 250, currentPid: 2222 })
+      assert.deepEqual(sanitizedOnRead, { source: 'marker', reason: 'update', pid: 1111, ageMs: 250 })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

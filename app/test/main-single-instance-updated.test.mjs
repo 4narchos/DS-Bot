@@ -50,28 +50,29 @@ test('--updated launch retries single-instance lock until released, boots cleanl
   app.emit('second-instance', {}, ['DS Bot.exe'], process.cwd(), undefined)
   assert.equal(win.focused, focusBefore + 1)
 
-  // A prevented will-quit must NOT release the single-instance lock prematurely.
-  let blockOnce = true
+  // Attach a one-shot will-quit blocker BEFORE starting quit so it actually runs after
+  // before-quit finishes stopping the Host: a prevented will-quit must NOT drop the lock.
+  let willQuitPreventCalls = 0
   const preventWillQuit = (event) => {
-    if (!blockOnce) return
-    blockOnce = false
+    willQuitPreventCalls += 1
     event.preventDefault()
   }
   app.on('will-quit', preventWillQuit)
-  app.quit()
-  assert.equal(state.lockReleased ?? 0, 0, 'prevented will-quit must not drop the single-instance lock')
-  app.off('will-quit', preventWillQuit)
 
-  // While quitting, even a non-handoffRetry first probe must not focus a closing window.
   const focusWhileQuitting = win.focused
   trayMenu().at(-1).click()
   app.emit('second-instance', {}, ['DS Bot.exe', '--updated'], process.cwd(), { handoff: 'update', attempt: 1 })
   assert.equal(win.focused, focusWhileQuitting, 'quitting instance must ignore non-handoffRetry probes')
 
+  await waitFor(() => willQuitPreventCalls === 1, 'reach and prevent will-quit once after Host stops')
+  assert.equal(state.lockReleased ?? 0, 0, 'prevented will-quit must not drop the single-instance lock')
+  app.off('will-quit', preventWillQuit)
+
   // Un-prevented quit releases the single-instance lock on the final quit event.
-  await waitFor(() => state.quits > 1, 'end the app')
+  app.quit()
+  await waitFor(() => (state.lockReleased ?? 0) >= 1, 'quit must release the single-instance lock')
   await waitFor(() => state.tray.destroyed === true, 'dispose the tray')
-  assert.ok((state.lockReleased ?? 0) >= 1, 'quit must release the single-instance lock')
+  assert.equal(state.lockReleased, 1)
 
   const mainLog = readFileSync(join(paths.userData, 'logs', 'main.log'), 'utf8')
   assert.match(mainLog, /acquired single-instance lock after 4 attempts/u)
