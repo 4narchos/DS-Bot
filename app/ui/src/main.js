@@ -12,7 +12,7 @@ import { registerEngineSettingsPlugin } from './engine-settings-bridge.js'
 import { ChatErrorBoundary } from './error-boundary.js'
 import { registerMathStyleLoader } from './math-render.js'
 import { paintMode } from './mode.js'
-import { pluginRuntime } from './plugin-runtime.js'
+import { pluginRuntime, setExternalServicePreparer } from './plugin-runtime.js'
 import { slots } from './slots.js'
 import { createTeam } from './team.js'
 import './app.css'
@@ -91,26 +91,8 @@ paintMode(readAppearance(readSavedPrefs()?.appearance).mode)
 const root = createRoot(document.getElementById('root'))
 const INITIAL_SYSTEM_LANG_WAIT_MS = 150
 const INITIAL_LOCALE_WAIT_MS = 800
-let activeTeam = null
-let dshServicesReady = null
-const ensureDshSessionServices = () => {
-  if (!activeTeam) return Promise.resolve()
-  dshServicesReady ??= import('./dsh-session-services.js').then(({ createDshSessionServices }) => {
-    const { uiSession, sessions, workspaces } = activeTeam.attachDshSessionServices(createDshSessionServices)
-    pluginRuntime.provide('uiSession', uiSession)
-    pluginRuntime.provide('sessions', sessions)
-    pluginRuntime.provide('workspaces', workspaces)
-  }).catch((err) => {
-    dshServicesReady = null
-    throw err
-  })
-  return dshServicesReady
-}
-const onPluginsChange = ({ action } = {}) => Promise.all([
-  ensureDshSessionServices(),
-  import('./ui-plugin-loader.js'),
-])
-  .then(async ([, mod]) => {
+const onPluginsChange = ({ action } = {}) => import('./ui-plugin-loader.js')
+  .then(async (mod) => {
     const meta = action === 'pluginsRetry'
       ? await mod.reloadExternalUiPlugins?.(pluginRuntime)
       : await mod.syncExternalUiPlugins?.(pluginRuntime)
@@ -150,7 +132,6 @@ void initialSystemLanguage.then(async () => {
   // Start the team store immediately before first render (without blocking FCP) so
   // already-prefetched state and session streams connect without waiting for post-paint useEffect.
   const team = createTeam({ onPluginsChange })
-  activeTeam = team
   let prestartedStop = team.start()
   const safetyTimer = setTimeout(() => {
     if (prestartedStop) {
@@ -174,7 +155,20 @@ void initialSystemLanguage.then(async () => {
   return null
 }).then((initialTeam) => {
   initialTeam ??= { team: createTeam({ onPluginsChange }) }
-  activeTeam = initialTeam.team
+  const targetTeam = initialTeam.team
+  let dshServicesReady = null
+  setExternalServicePreparer(pluginRuntime, () => {
+    dshServicesReady ??= import('./dsh-session-services.js').then(({ createDshSessionServices }) => {
+      const { uiSession, sessions, workspaces } = targetTeam.attachDshSessionServices(createDshSessionServices)
+      pluginRuntime.provide('uiSession', uiSession)
+      pluginRuntime.provide('sessions', sessions)
+      pluginRuntime.provide('workspaces', workspaces)
+    }).catch((err) => {
+      dshServicesReady = null
+      throw err
+    })
+    return dshServicesReady
+  })
   document.documentElement.lang = appLocale.getLocale().active
   root.render(h(ChatErrorBoundary, { name: 'app', variant: 'pane' }, h(App, { initialTeam })))
   // Defer post-paint helpers past first render so their chunks stay out of eager JS.
@@ -186,11 +180,8 @@ void initialSystemLanguage.then(async () => {
         console.error('ds-bot: failed to install motion rest', err)
         noteClientError('motion-rest', err)
       })
-    void Promise.all([
-      ensureDshSessionServices(),
-      import('./ui-plugin-loader.js'),
-    ])
-      .then(([, mod]) => mod.loadExternalUiPlugins(pluginRuntime))
+    void import('./ui-plugin-loader.js')
+      .then(mod => mod.loadExternalUiPlugins(pluginRuntime))
       .catch((err) => {
         console.error('ds-bot: failed to load external UI plugins', err)
         noteClientError('ui-plugin-loader', err)

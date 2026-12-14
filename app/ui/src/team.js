@@ -133,15 +133,14 @@ export function createTeam({ onPluginsChange } = {}) {
     followWork,
     pruneSessions,
   } = sessionStore
-  let refreshDshWorkspaces = null
+  let dshSessionServices = null
   const attachDshSessionServices = (createServices) => {
-    const services = createServices({
+    if (dshSessionServices) return dshSessionServices
+    dshSessionServices = createServices({
       shown, sessions, status, roster,
       loadTeamWorkspace: async () => (await call('folders'))?.team,
     })
-    refreshDshWorkspaces = services.refreshWorkspaces
-    void services.refreshWorkspaces()
-    return services
+    return dshSessionServices
   }
 
   // Bot browsers need a webview bridge: DSH Desktop's, or the desktop app's of the
@@ -249,7 +248,7 @@ export function createTeam({ onPluginsChange } = {}) {
   })
   const pull = async () => {
     const result = await pullTeam()
-    void refreshDshWorkspaces?.()
+    void dshSessionServices?.refreshWorkspaces()
     return result
   }
   const after = promise => promise.then(async (value) => { await pull().catch(() => {}); return value })
