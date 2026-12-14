@@ -216,3 +216,11 @@ test('only a Main Bot’s unfiltered list shows Sidebar sections; filtered and o
   assert.doesNotMatch(await list({ bot: 'Writer' }, 'a'), /Sidebar sections/)
   assert.doesNotMatch(await list({ group: 'Desk' }, 'a'), /Sidebar sections/)
 })
+
+test('empty-string bot and group filters still count as unfiltered for the Sidebar sections list', async (t) => {
+  const { list, stop } = await startFrom(teamWithSections())
+  t.after(stop)
+  for (const args of [{ bot: '' }, { group: '' }, { bot: '', group: '' }]) {
+    assert.match(await list(args, 'a'), /Sidebar sections:/, `unfiltered sections must stay visible for ${JSON.stringify(args)}`)
+  }
+})

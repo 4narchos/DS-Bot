@@ -1322,6 +1322,25 @@ test('delete_section keeps counting a group chat whose deletion is still pending
   }
 })
 
+test('deleteEmptySection treats an explicit undefined actorId as unauthorized, never as an internal host caller', async (t) => {
+  const { call, stop, rt } = start(baseTeam())
+  t.after(stop)
+  const sec = (await call('section-save', { name: 'Explicit Undefined' })).value
+  await assert.rejects(rt.deleteEmptySection(sec.id, { actorId: undefined }), err => err.code === 'SECTION_FORBIDDEN')
+  assert.ok((await call('state', {})).value.sections.find(s => s.id === sec.id), 'forbidden delete must leave the section in place')
+})
+
+test('deleteEmptySection answers forbidden before revealing whether a section exists or is occupied', async (t) => {
+  const { call, stop, rt } = start(baseTeam())
+  t.after(stop)
+  const busy = (await call('section-save', { name: 'Occupied Secrets', items: ['writer'] })).value
+  for (const actorId of ['writer', undefined]) {
+    await assert.rejects(rt.deleteEmptySection('sec-missing', { actorId }), err => err.code === 'SECTION_FORBIDDEN')
+    await assert.rejects(rt.deleteEmptySection(busy.id, { actorId }), err => err.code === 'SECTION_FORBIDDEN')
+  }
+  assert.ok((await call('state', {})).value.sections.find(s => s.id === busy.id), 'forbidden delete must leave the occupied section in place')
+})
+
 test('delete_section re-checks Main Bot rights inside the save transaction', async (t) => {
   const { call, tool, stop, rt } = start(baseTeam())
   t.after(stop)

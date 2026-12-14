@@ -338,7 +338,7 @@ export function install(rt) {
         rooms.length === 0 ? none : 'Group chats:',
         ...rooms.map(room => roomLine(room, self)),
       ]
-      if (rt.isMain(self) && args.bot === undefined && args.group === undefined && (state.sections ?? []).length > 0) {
+      if (rt.isMain(self) && !args.bot && !args.group && (state.sections ?? []).length > 0) {
         const counts = rt.sectionEntryCounts?.() ?? new Map()
         lines.push('', 'Sidebar sections:')
         for (const section of state.sections ?? []) {

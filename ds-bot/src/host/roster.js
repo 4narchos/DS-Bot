@@ -1459,7 +1459,17 @@ export function install(rt) {
     await rt.save()
   })
 
-  const deleteEmptySection = (id, { actorId } = {}) => withSidebarLock(async () => {
+  const deleteEmptySection = (id, options = {}) => withSidebarLock(async () => {
+    // An explicitly passed actorId, even undefined from an unmapped session, must be
+    // authorized. Only omitting the key marks an internal host caller.
+    const assertAuthorized = () => {
+      if (Object.hasOwn(options, 'actorId') && !rt.isMain(options.actorId)) {
+        const error = new Error('Only a Main Bot can delete sidebar sections.')
+        error.code = 'SECTION_FORBIDDEN'
+        throw error
+      }
+    }
+    assertAuthorized()
     const initial = (state.sections ?? []).find(sec => sec.id === id)
     if (initial === undefined) {
       const error = new Error('Unknown section id. Call list_bots again for the current sidebar sections.')
@@ -1477,13 +1487,10 @@ export function install(rt) {
     const targetName = initial.name
     // Authorization is re-checked at every transaction step: Main Bot status can be
     // revoked while the write waits in the save queue, and a stale grant must not
-    // carry the delete through.
+    // carry the delete through. It also stays ahead of the state checks so an
+    // unauthorized caller never learns whether an id exists or how full it is.
     const ensureStillEmpty = () => {
-      if (actorId !== undefined && !rt.isMain(actorId)) {
-        const error = new Error('Only a Main Bot can delete sidebar sections.')
-        error.code = 'SECTION_FORBIDDEN'
-        throw error
-      }
+      assertAuthorized()
       const current = (state.sections ?? []).find(sec => sec.id === id)
       if (current === undefined) {
         const error = new Error('Unknown section id. Call list_bots again for the current sidebar sections.')
