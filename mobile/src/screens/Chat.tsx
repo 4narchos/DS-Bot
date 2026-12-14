@@ -32,6 +32,8 @@ import { DraftProvider, keepDrafts, type Drafts } from './chat/draft-state.ts'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type DraftAttachment } from './chat/composer.tsx'
+import { newPartCommand, pageArchived, sendPart } from './chat/new-part.ts'
+import { canCallEndpoint } from '../../../ds-bot/src/shared/browser-endpoints.js'
 import { abortStagedAttachment, uploadAttachment } from '../team/upload.ts'
 import { queueStagedSend } from './chat/staged-send.ts'
 import { createOutboxHistory, keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
@@ -541,6 +543,11 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   }, [isFocused, hostId, id, bot !== undefined, room !== undefined, latestAt])
   // Back online after a drop or opening a chat: read what was missed and reconcile team pending state.
   useEffect(() => { refreshTeam?.() }, [refreshTeam, chatKey])
+  // A new part started elsewhere (Bot details, the drawer, the computer) shows here at once.
+  const botSessionId = bot?.sessionId
+  useEffect(() => {
+    if (pageArchived(page?.sessionId, botSessionId, bot?.parts)) void latest.current(generation.current)
+  }, [botSessionId])
   const wasOnline = useRef(online)
   useEffect(() => {
     if (online && !wasOnline.current) { void refresh(generation.current); refreshTeam?.() }
@@ -689,6 +696,9 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   }, [call, callBinary, canChunkUpload, hostId, kind, id])
   const latestKey = useRef(chatKey)
   latestKey.current = chatKey
+  const startedPart = useRef<{ key: string; sessionId: string } | null>(null)
+  if (startedPart.current !== null && (startedPart.current.key !== chatKey || page?.sessionId === startedPart.current.sessionId)) startedPart.current = null
+  const sendSessionId = () => sendPart({ started: startedPart.current?.sessionId, shown: page?.sessionId, current: bot?.sessionId, parts: bot?.parts, fallback: sessionId })
   const send = async (text: string, attachments: DraftAttachment[]) => {
     const localId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
     const localImages = attachments.filter(a => a.item.kind === 'image' && a.item.previewUri !== undefined).map(a => a.item.previewUri!)
@@ -705,7 +715,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         ...(pendingFiles.length > 0 ? { fileRefs: pendingFiles } : {}),
       },
       attachments,
-      sessionId,
+      sessionId: sendSessionId(),
       ...(agent !== undefined ? { agentId: agent.id } : {}),
     }
     setOutbox(chatKey, list => [...list, entry])
@@ -732,6 +742,35 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     setLoadError(null)
     void deliver(chatKey, entry)
   }, [call, chatKey, deliver])
+  const startingPart = useRef(false)
+  const [commandError, setCommandError] = useState<{ key: string; text: string } | null>(null)
+  const command = (text: string, attachments: number): 'none' | 'kept' | Promise<boolean> => {
+    const chat = room !== undefined ? 'group' : agent !== undefined ? 'agent' : 'bot'
+    const parsed = newPartCommand(text, { chat, attachments, allowed: canCallEndpoint('new-part', Platform.OS) })
+    if (parsed.kind === 'none') return 'none'
+    const key = chatKey
+    if (parsed.kind === 'refuse') { setCommandError({ key, text: t(parsed.message) }); return 'kept' }
+    if (bot === undefined || startingPart.current) return 'kept'
+    startingPart.current = true
+    setCommandError(null)
+    const current = sendSessionId()
+    return call('new-part', { botId: bot.id, ...(current ? { sessionId: current } : {}), manual: true, clean: true })
+      .then(result => {
+        const started = (result as { sessionId?: unknown } | undefined)?.sessionId
+        if (typeof started === 'string' && started !== '' && key === latestKey.current) startedPart.current = { key, sessionId: started }
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+        refreshTeam?.()
+        if (key === latestKey.current) void latest.current(generation.current)
+        return true
+      })
+      .catch(failure => {
+        if ((failure as { code?: string })?.code !== 'unlock/canceled' && key === latestKey.current) {
+          setCommandError({ key, text: t(failure instanceof Error ? failure.message : String(failure)) })
+        }
+        return false
+      })
+      .finally(() => { startingPart.current = false })
+  }
   const stop = () => {
     if (room !== undefined) void call('stop-room-work', { roomId: room.id }).catch(() => {})
     else if (bot !== undefined) void call('stop-chat', { botId: bot.id }).catch(() => {})
@@ -1042,6 +1081,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
               />}
         {fileError !== null ? (
           <ChatAlertToast text={fileError} p={p} onClose={() => setFileError(null)} />
+        ) : commandError !== null && commandError.key === chatKey ? (
+          <ChatAlertToast text={commandError.text} p={p} onClose={() => setCommandError(null)} />
         ) : page !== null && loadError !== null ? (
           <ChatAlertToast text={loadError} p={p} onClose={() => setLoadError(null)} onRetry={() => { setLoadError(null); void refresh(generation.current) }} />
         ) : null}
@@ -1069,6 +1110,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         maxFileBytes={team?.imageLimits?.maxFileBytes}
         sends={sends}
         onSend={send}
+        onCommand={command}
         onStop={stop}
         p={p}
       />
