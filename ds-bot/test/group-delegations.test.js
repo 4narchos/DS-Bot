@@ -239,6 +239,40 @@ test('a changes-only late reply has a public result anchor', async (t) => {
   assert.deepEqual(result.changes, changes)
 })
 
+test('an in-round or late pass completes an external invite without a result anchor', async (t) => {
+  const host = await startExternalHost(t)
+  const { rt } = host
+  await host.post('@Writer Check the release.', { report_back: false })
+  const round = host.run()
+  await waitFor(() => host.next('gb'))
+  host.begin('gb')
+  host.finish('gb', '[PASS]')
+  await round
+  assert.equal(rt.roomDelegationsView().r1[0].status, 'done')
+  assert.equal(rt.roomDelegationsView().r1[0].resultSeq, undefined)
+
+  const late = await yieldExternalInvite(t)
+  late.finish('gb', '[PASS]')
+  await waitFor(() => late.rt.roomDelegationsView().r1[0].status !== 'running')
+  assert.equal(late.rt.roomDelegationsView().r1[0].status, 'done')
+  assert.equal(late.rt.roomDelegationsView().r1[0].resultSeq, undefined)
+})
+
+test('a late reply the ledger refuses fails the external invite', async (t) => {
+  const host = await yieldExternalInvite(t)
+  const { rt } = host
+  const append = rt.ledger.append.bind(rt.ledger)
+  const reply = 'The release reply cannot be saved.'
+  t.mock.method(rt.ledger, 'append', (book, record) => {
+    if (book === 'group-r1' && record.text === reply) throw new Error('Ledger unavailable')
+    return append(book, record)
+  })
+  host.finish('gb', reply)
+  await waitFor(() => rt.roomDelegationsView().r1[0].status !== 'running')
+  assert.equal(rt.roomDelegationsView().r1[0].status, 'failed')
+  assert.equal(rt.roomDelegationsView().r1[0].resultSeq, undefined)
+})
+
 test('an external invite stops when its member leaves before the late reply', async (t) => {
   const host = await yieldExternalInvite(t)
   const { rt } = host

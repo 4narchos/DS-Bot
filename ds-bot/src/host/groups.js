@@ -7650,7 +7650,7 @@ export function install(rt) {
     }
     } finally {
       if (!inviteAwaitsTurn(slot)) {
-        const status = slot.status === 'failed' ? 'failed' : slot.status === 'posted' ? 'done' : 'stopped'
+        const status = slot.status === 'failed' ? 'failed' : ['posted', 'passed'].includes(slot.status) ? 'done' : 'stopped'
         finishExternalInvites(room.id, slot, status)
       }
       releaseActiveMember()
@@ -9945,7 +9945,12 @@ export function install(rt) {
           route: roomVisible(),
           changes,
         })
+      } else if (externalInviteReply) {
+        finishExternalInviteExchange(info.exchangeId, 'done')
       }
+    } catch (error) {
+      finishExternalInviteExchange(info?.exchangeId, 'failed')
+      throw error
     } finally {
       // The true end of a turn that outlived its round's view (work grace / busy steering):
       // the invites it snapshotted retire exactly now, never before.
