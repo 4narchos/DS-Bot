@@ -3,16 +3,22 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { mountAgentLoopTestDependencies, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
+import { createScope } from '@deepseek-ai/dsh-scope'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import ApprovalService, { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import { createRuntime } from '../index.js'
 import { gateScope } from '../src/host/browser/gate.js'
-import { fakeContext } from './fake-ctx.js'
+import { CodeModeExecutor } from '../src/host/code-mode.js'
+import { ScriptRunManager } from '../src/host/code-mode/manager.js'
+import { adapters } from '../src/host/im/platforms/index.js'
+import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
 async function createRealPermissionStack(t, { defaultPreset = 'workspace-write', approvalPolicy = 'ask' } = {}) {
   const ctx = new Context()
@@ -788,6 +794,43 @@ test('schedule_script requires explicit local approval card under real DSH Full 
   assert.ok(editCard)
   assert.equal(edited.id, created.id)
   assert.equal(rt.approvalsView().length, 0)
+
+  // Editing `prompt`, `when`, or re-enabling (`active: true`) also opens a local approval card under Full access;
+  // pausing (`active: false`) stops execution cleanly without opening a card.
+  const { card: promptEditCard } = await withLocalApproval(
+    rt,
+    () => tool.execute({
+      action: 'edit',
+      id: created.id,
+      prompt: 'Inspect production alert',
+    }, { agent: agentsMap.get('m1') }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(promptEditCard)
+  assert.match(promptEditCard.reason, /Inspect production alert/)
+
+  const { card: whenEditCard } = await withLocalApproval(
+    rt,
+    () => tool.execute({
+      action: 'edit',
+      id: created.id,
+      when: { kind: 'every', minutes: 5 },
+    }, { agent: agentsMap.get('m1') }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(whenEditCard)
+
+  const paused = await tool.execute({ action: 'edit', id: created.id, active: false }, { agent: agentsMap.get('m1') })
+  assert.equal(paused.status, 'paused')
+  assert.equal(rt.approvalsView().length, 0)
+
+  const { result: resumed, card: resumeCard } = await withLocalApproval(
+    rt,
+    () => tool.execute({ action: 'edit', id: created.id, active: true }, { agent: agentsMap.get('m1') }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(resumeCard)
+  assert.equal(resumed.status, 'active')
 
   // Aborting while the local card is open fails closed as cancelled.
   const liveAbort = new AbortController()
@@ -1613,4 +1656,613 @@ test('delegated subagent downgrade protection holds across segmented chats, dept
   assert.equal(rt.isFullAccessSession(classicSub), true)
   agentsMap.delete('classic-root')
   assert.equal(rt.isFullAccessSession(classicSub), false, 'Classic-parent subagent must fail closed when root session is offline')
+})
+
+test('IM cannot approve or reject directLocal (plugin_manager, browser, script-schedule) or protected approval cards; desktop/mobile UI succeeds', async (t) => {
+  const stack = await createRealPermissionStack(t)
+  const fullSession = await stack.makeSession('b-full', 'danger-full-access')
+  const wsSession = await stack.makeSession('b-ws', 'workspace-write')
+
+  for (const platform of ['telegram', 'dingtalk']) {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-full-im-'))
+    const seed = {
+      version: 1,
+      mainBotIds: ['b-full'],
+      revision: 1,
+      bots: {
+        'b-full': { id: 'b-full', name: 'FullBot', role: 'Ops', sessionId: 'b-full', permission: 'danger-full-access', createdAt: 1 },
+        'b-ws': { id: 'b-ws', name: 'WsBot', role: 'Dev', sessionId: 'b-ws', permission: 'workspace-write', createdAt: 2 },
+      },
+      rooms: {},
+      agents: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+      prefs: {},
+    }
+    writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+
+    const prompts = []
+    const agents = new Map([
+      ['b-full', {
+        id: 'b-full',
+        session: Object.assign(fullSession, { promptEvents: [], snapshotEvents: () => fullSession.promptEvents, requestHeader: () => undefined }),
+        followup() {},
+        steer() {},
+        cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      }],
+      ['b-ws', {
+        id: 'b-ws',
+        session: Object.assign(wsSession, { promptEvents: [], snapshotEvents: () => wsSession.promptEvents, requestHeader: () => undefined }),
+        followup() {},
+        steer() {},
+        cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      }],
+    ])
+
+    let ctx
+    const fireApprovals = (request, next) => [...(ctx.listeners.get('approval/request') ?? [])]
+      .reduce((rest, listener) => () => listener(request, rest), next)()
+    ctx = fakeContext({
+      services: {
+        approval: {
+          overrideOf: session => stack.approval.overrideOf(session),
+          request: request => fireApprovals(request, () => new Promise(() => {})),
+        },
+        permissionPresets: stack.permissionPresets,
+        sandboxPolicy: stack.sandboxPolicy,
+        agents: stack.agentsOf(agents),
+      },
+    })
+    let botRoute
+    const origRegister = ctx.connection.fetch.register
+    ctx.connection.fetch.register = (route) => {
+      if (route.path === '/api/bot') botRoute = route
+      return origRegister(route)
+    }
+    Object.assign(ctx, {
+      llm: { listProviders: () => [] },
+      workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+      sessionController: {
+        prompt: async (request) => {
+          prompts.push(request)
+          agents.get(request.sessionId)?.session.promptEvents.push({
+            type: 'user/message',
+            data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } },
+          })
+          return { ok: true }
+        },
+        resolveAgent: async sessionId => ({ agent: agents.get(sessionId) }),
+        selectModel: async () => {},
+      },
+      sessions: { flush: async () => true },
+    })
+
+    const sent = []
+    let nextMessage = 0
+    const fakeAdapter = {
+      id: 'fake',
+      buttons: platform !== 'dingtalk',
+      sent,
+      handlers: null,
+      async check() { return { account: { id: 'bot1', name: '@testbot' } } },
+      connect(_fields, _env, handlers) {
+        fakeAdapter.handlers = handlers
+        handlers.onStatus({ state: 'ready', account: { id: 'bot1', name: '@testbot' } })
+        return {
+          send: async (chat, body) => {
+            const messageId = String(++nextMessage)
+            sent.push({ chat, messageId, ...body })
+            return { messageId }
+          },
+          edit: async () => {},
+          typing: async () => {},
+          stop: () => {},
+        }
+      },
+    }
+    const realAdapter = adapters[platform]
+    adapters[platform] = fakeAdapter
+    const rt = createRuntime(ctx, { home })
+    t.after(async () => {
+      adapters[platform] = realAdapter
+      await ctx.dispose()
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const fields = platform === 'dingtalk'
+      ? { clientId: 'cli-1', clientSecret: 'sec-1234' }
+      : { token: 'tok-1234' }
+    const connFull = await rt.imEndpoint('im-add', { platform, botId: 'b-full', fields })
+    rt.state.im.connections[connFull.id].paired.push({ id: 'u1', name: 'U1', at: 1 }, { id: 'u2', name: 'U2', at: 1 })
+    await rt.save()
+
+    const emitEvent = (sessionId, type, data) => {
+      for (const listener of ctx.listeners.get('session/event') ?? []) {
+        if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+      }
+    }
+    const dm = (senderId, text) => fakeAdapter.handlers.onMessage({
+      chat: { key: `dm-${senderId}`, kind: 'direct', title: senderId },
+      sender: { id: senderId, name: `User ${senderId}` },
+      text,
+    })
+    const uiAnswer = async (id, choice) => (
+      await botRoute.fetch(new Request('http://localhost/api/bot', {
+        method: 'POST',
+        body: JSON.stringify({ endpoint: 'approval-answer', payload: { id, choice } }),
+      }))
+    ).json()
+
+    await dm('u1', 'trigger directLocal gates')
+    emitEvent('b-full', 'turn/start', { turn: 1 })
+    emitEvent('b-full', 'user/message', { source: { kind: 'user', rpcId: prompts.at(-1)?.requestId }, content: [{ type: 'text', text: 'from im' }] })
+    await delay(25)
+
+    const cases = [
+      {
+        label: 'directLocal plugin_manager',
+        req: { agent: agents.get('b-full'), toolName: 'plugin_manager', reason: 'Install npm plugin demo', signal: new AbortController().signal },
+        ev: { kind: 'plugin', persistent: true, action: 'install', target: 'demo' },
+      },
+      {
+        label: 'directLocal browser write',
+        req: { agent: agents.get('b-full'), toolName: 'browser_click', reason: 'Submit checkout form on shop.example', signal: new AbortController().signal },
+        ev: { kind: 'browser', action: { kind: 'submit', host: 'shop.example', label: 'Submit checkout' } },
+      },
+      {
+        label: 'directLocal script-schedule',
+        req: { agent: agents.get('b-full'), toolName: 'schedule_script', reason: 'Create scheduled check script', signal: new AbortController().signal },
+        ev: { kind: 'script-schedule', arguments: { title: 'Watch', script: 'return true;' } },
+      },
+    ]
+
+    for (const c of cases) {
+      sent.length = 0
+      prompts.length = 0
+      let outcome
+      const pending = rt.requestActionApproval(c.req, c.ev).then((value) => { outcome = value })
+      await delay(30)
+
+      assert.equal(rt.approvalsView().length, 1, `${platform} ${c.label}: approval must be open`)
+      const approvalId = rt.approvalsView()[0].id
+      assert.equal(rt.isLocalOnlyApproval(approvalId), true, `${platform} ${c.label}: must be marked local-only`)
+      assert.equal('localHumanOnly' in rt.approvalsView()[0], false, 'public approvalsView shape stays unchanged')
+      assert.equal(sent.length, 1, `${platform} ${c.label}: sends single buttonless notice to IM`)
+      assert.equal(sent[0].buttons, undefined, `${platform} ${c.label}: notice must carry no IM buttons`)
+      assert.match(sent[0].text, /needs your approval — please review it on your computer or phone\./)
+
+      // 1. Numeric replies ("1" / "2") are hard-rejected and never queued as user prompts.
+      await dm('u1', '1')
+      await delay(25)
+      assert.equal(outcome, undefined, `${platform} ${c.label}: numeric "1" must not approve`)
+      assert.match(sent.at(-1).text, /This approval must be completed on your computer or phone\./)
+      assert.equal(prompts.length, 0, `${platform} ${c.label}: refused "1" must not queue as prompt`)
+
+      await dm('u1', '2')
+      await delay(25)
+      assert.equal(outcome, undefined, `${platform} ${c.label}: numeric "2" must not reject`)
+      assert.match(sent.at(-1).text, /This approval must be completed on your computer or phone\./)
+
+      // 2. Forged button callbacks (`a:` and `p:`, including from another paired user) are hard-rejected.
+      for (const [senderId, payload] of [
+        ['u1', `a:${approvalId}:allow`],
+        ['u1', `a:${approvalId}:reject`],
+        ['u1', `p:${approvalId}:allow`],
+        ['u1', `p:${approvalId}:reject`],
+        ['u2', `a:${approvalId}:allow`],
+      ]) {
+        await fakeAdapter.handlers.onAction({
+          chat: { key: `dm-${senderId}`, kind: 'direct', title: senderId },
+          sender: { id: senderId, name: senderId },
+          data: payload,
+          messageId: 1,
+        })
+        await delay(25)
+        assert.equal(outcome, undefined, `${platform} ${c.label}: callback ${payload} must not settle`)
+        assert.match(sent.at(-1).text, /This approval must be completed on your computer or phone\./)
+      }
+
+      // 3. Direct host channel guard also refuses IM channel answers.
+      assert.throws(
+        () => rt.answerApproval(approvalId, 'allow', { channel: 'im' }),
+        err => err?.code === 'bot/refused',
+      )
+      assert.equal(outcome, undefined)
+
+      // 4. Desktop/mobile UI endpoint (`approval-answer`) succeeds seamlessly.
+      const uiRes = await uiAnswer(approvalId, 'allow')
+      assert.equal(uiRes.ok, true, JSON.stringify(uiRes))
+      await pending
+      assert.equal(outcome, 'allowed-once')
+      assert.equal(rt.approvalsView().length, 0)
+    }
+
+    // Also verify non-directLocal protected `plugin_manager` under workspace-write is local-only,
+    // while an ordinary `bash` approval under workspace-write stays answerable via IM.
+    const wsPendingPlugin = rt.requestActionApproval(
+      { agent: agents.get('b-ws'), toolName: 'plugin_manager', reason: 'Enable plugin', signal: new AbortController().signal },
+      { kind: 'plugin', persistent: true, action: 'enable', target: 'demo' },
+    )
+    await delay(20)
+    const wsPluginId = rt.approvalsView()[0].id
+    assert.equal(rt.isLocalOnlyApproval(wsPluginId), true)
+    assert.throws(
+      () => rt.answerApproval(wsPluginId, 'allow', { channel: 'im' }),
+      err => err?.code === 'bot/refused',
+    )
+    rt.answerApproval(wsPluginId, 'reject')
+    assert.equal(await wsPendingPlugin, 'rejected')
+  }
+})
+
+test('External API with approval scope is blocked from answering directLocal (plugin_manager, browser, script-schedule) approvals while UI succeeds and normal approvals keep working', async (t) => {
+  const stack = await createRealPermissionStack(t)
+  const fullSession = await stack.makeSession('b-full', 'danger-full-access')
+  const wsSession = await stack.makeSession('b-ws', 'workspace-write')
+
+  const home = mkdtempSync(join(tmpdir(), 'dsb-full-extapi-'))
+  const workDir = join(home, 'work')
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['b-full'],
+    revision: 1,
+    bots: {
+      'b-full': { id: 'b-full', name: 'FullBot', role: 'Ops', sessionId: 'b-full', permission: 'danger-full-access', createdAt: 1 },
+      'b-ws': { id: 'b-ws', name: 'WsBot', role: 'Dev', sessionId: 'b-ws', permission: 'workspace-write', createdAt: 2 },
+    },
+    rooms: {},
+    exchanges: [],
+    exchangeTurns: {},
+  }))
+
+  let seqCounter = 10
+  const eventsBySid = new Map([['b-full', []], ['b-ws', []]])
+  const decorateSession = (session, sid) => Object.assign(session, {
+    events: eventsBySid.get(sid),
+    snapshotEvents: () => [...eventsBySid.get(sid)],
+    requestHeader: () => ({ config: { provider: 'mock' } }),
+    header: { ...session.header, cwd: workDir },
+  })
+  const fullAgent = { id: 'b-full', session: decorateSession(fullSession, 'b-full'), status: 'idle', followup() {}, steer() {}, cancel() {} }
+  const wsAgent = { id: 'b-ws', session: decorateSession(wsSession, 'b-ws'), status: 'idle', followup() {}, steer() {}, cancel() {} }
+  const agents = new Map([['b-full', fullAgent], ['b-ws', wsAgent]])
+
+  let ctx
+  let rt
+  let botRoute
+  let approvalPromise
+  const emitSessionEvent = (sid, event) => {
+    eventsBySid.get(sid).push(event)
+    const session = agents.get(sid).session
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      listener(session, event)
+    }
+  }
+  const triggerWaterfallApproval = (request) => {
+    const chain = [...(ctx.listeners.get('approval/request') ?? [])]
+    let idx = 0
+    const next = () => {
+      const fn = chain[idx++]
+      if (!fn) {
+        return new Promise((resolve) => {
+          if (request.signal?.aborted) resolve('cancelled')
+          else request.signal?.addEventListener('abort', () => resolve('cancelled'), { once: true })
+        })
+      }
+      return fn(request, next)
+    }
+    return next()
+  }
+
+  ctx = fakeContext({
+    services: {
+      attachments: fakeAttachments(home),
+      agents: stack.agentsOf(agents),
+      approval: {
+        overrideOf: session => stack.approval.overrideOf(session),
+        request: req => triggerWaterfallApproval(req),
+      },
+      permissionPresets: stack.permissionPresets,
+      sandboxPolicy: stack.sandboxPolicy,
+    },
+  })
+  const origRegister = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (route) => {
+    if (route.path === '/api/bot') botRoute = route
+    return origRegister(route)
+  }
+  ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
+  ctx.sessions = { flush: async () => true, rename: async () => {} }
+  ctx.sessionController = {
+    resolveAgent: async sid => ({ agent: agents.get(sid) }),
+    page: async ({ address }) => ({ records: (eventsBySid.get(address.sessionId) ?? []).map(event => ({ event })), hasMore: false }),
+    prompt: async ({ requestId, sessionId, content }) => {
+      const text = content?.[0]?.text ?? ''
+      emitSessionEvent(sessionId, { type: 'turn/start', seq: ++seqCounter, time: Date.now(), data: { turn: 1 } })
+      emitSessionEvent(sessionId, { type: 'user/message', seq: ++seqCounter, time: Date.now(), data: { content, source: { kind: 'user', rpcId: requestId } } })
+      const finishWith = (outcome) => {
+        emitSessionEvent(sessionId, {
+          type: 'assistant/message',
+          seq: ++seqCounter,
+          time: Date.now(),
+          data: { message: { content: [{ type: 'text', text: `Outcome: ${outcome}` }] } },
+        })
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: ++seqCounter, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      }
+      if (text === 'direct-plugin') {
+        approvalPromise = rt.requestActionApproval(
+          { agent: fullAgent, toolName: 'plugin_manager', reason: 'Install plugin demo', signal: new AbortController().signal },
+          { kind: 'plugin', persistent: true, action: 'install', target: 'demo' },
+        ).then(finishWith)
+      } else if (text === 'direct-browser') {
+        approvalPromise = rt.requestActionApproval(
+          { agent: fullAgent, toolName: 'browser_click', reason: 'Submit form on bank.example', signal: new AbortController().signal },
+          { kind: 'browser', action: { kind: 'submit', host: 'bank.example', label: 'Confirm transfer' } },
+        ).then(finishWith)
+      } else if (text === 'direct-script') {
+        approvalPromise = rt.requestActionApproval(
+          { agent: fullAgent, toolName: 'schedule_script', reason: 'Create scheduled script', signal: new AbortController().signal },
+          { kind: 'script-schedule', arguments: { title: 'Watch', script: 'return true;' } },
+        ).then(finishWith)
+      } else if (text === 'ws-bash') {
+        approvalPromise = triggerWaterfallApproval({
+          agent: wsAgent,
+          toolName: 'bash',
+          reason: 'Run status check',
+          signal: new AbortController().signal,
+        }).then(finishWith)
+      }
+      return { ok: true }
+    },
+  }
+
+  rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  await rt.load()
+
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token: approveToken } = await rt.apiEndpoint('api-token-create', {
+    name: 'Approver',
+    scopes: ['read', 'message', 'approval'],
+    confirmHighRisk: true,
+    targetScope: 'all_public',
+  })
+
+  const uiAnswer = async (id, choice) => (
+    await botRoute.fetch(new Request('http://localhost/api/bot', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint: 'approval-answer', payload: { id, choice } }),
+    }))
+  ).json()
+
+  // All 3 directLocal categories must expose `canRespondViaApi: false` and return 403 via API,
+  // while desktop/mobile UI (`approval-answer`) succeeds and completes the run.
+  for (const promptText of ['direct-plugin', 'direct-browser', 'direct-script']) {
+    const startRes = await fetch(`${view.baseUrl}/v1/bots/b-full/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${approveToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: promptText, wait: 5 }),
+    })
+    assert.equal(startRes.status, 202)
+    const run = await startRes.json()
+    assert.equal(run.status, 'waiting_human', `${promptText}: run must pause waiting for human`)
+    assert.equal(run.pendingAction.kind, 'approval')
+    assert.equal(run.pendingAction.canRespondViaApi, false, `${promptText}: must not be answerable via external API`)
+
+    const apiAttempt = await fetch(`${view.baseUrl}/v1/runs/${run.runId}/respond`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${approveToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actionId: run.pendingAction.actionId, choice: 'allow' }),
+    })
+    assert.equal(apiAttempt.status, 403, `${promptText}: API respond with approval scope must be refused with 403`)
+    const errBody = await apiAttempt.json()
+    assert.equal(errBody.error.code, 'api/action-not-permitted')
+
+    // Direct `rt.answerApproval(..., { channel: 'api' })` also throws bot/refused.
+    assert.throws(
+      () => rt.answerApproval(run.pendingAction.actionId, 'allow', { channel: 'api' }),
+      err => err?.code === 'bot/refused',
+    )
+
+    // Desktop/mobile UI endpoint succeeds cleanly.
+    const uiRes = await uiAnswer(run.pendingAction.actionId, 'allow')
+    assert.equal(uiRes.ok, true, JSON.stringify(uiRes))
+    await approvalPromise
+    const done = await fetch(`${view.baseUrl}/v1/runs/${run.runId}`, {
+      headers: { Authorization: `Bearer ${approveToken}` },
+    }).then(r => r.json())
+    assert.equal(done.status, 'completed')
+    assert.equal(done.output.text, 'Outcome: allowed-once')
+  }
+
+  // Control: normal non-directLocal `bash` approval under workspace-write still answers via API.
+  const wsRes = await fetch(`${view.baseUrl}/v1/bots/b-ws/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${approveToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'ws-bash', wait: 5 }),
+  })
+  assert.equal(wsRes.status, 202)
+  const wsRun = await wsRes.json()
+  assert.equal(wsRun.status, 'waiting_human')
+  assert.equal(wsRun.pendingAction.canRespondViaApi, true)
+  const wsApprove = await fetch(`${view.baseUrl}/v1/runs/${wsRun.runId}/respond`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${approveToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ actionId: wsRun.pendingAction.actionId, choice: 'allow' }),
+  })
+  assert.equal(wsApprove.status, 200)
+  await approvalPromise
+  const wsDone = await fetch(`${view.baseUrl}/v1/runs/${wsRun.runId}`, {
+    headers: { Authorization: `Bearer ${approveToken}` },
+  }).then(r => r.json())
+  assert.equal(wsDone.status, 'completed')
+  assert.equal(wsDone.output.text, 'Outcome: allowed-once')
+})
+
+test('Code Mode foreground timer pauses while waiting on a directLocal approval under Full access', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-full-cm-pause-'))
+  const logDir = join(dir, 'logs')
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['b-full'],
+    revision: 1,
+    bots: {
+      'b-full': { id: 'b-full', sessionId: 'b-full', name: 'FullBot', role: 'Ops', permission: 'danger-full-access', instructions: '', createdAt: 1 },
+    },
+    rooms: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+  }))
+
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  await provideWorkingDirectoryFixture(ctx, dir)
+  ctx.provide('shell', { sandboxMode: 'workspace-write', resolve: spec => spec })
+  await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
+  await ctx.plugin(ApprovalService, { policy: 'ask' })
+  await ctx.plugin(PermissionPresetService, {
+    presets: {
+      'read-only': { sandbox: 'read-only', approval: 'ask' },
+      'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+      'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+    },
+    defaultPreset: 'workspace-write',
+  })
+  const autoDispose = ctx.permissionPresets.registerAuto(() => {})
+
+  // Track whether DSH `approval/request` waterfall is ever entered (directLocal must NOT enter it).
+  let dshWaterfallHits = 0
+  ctx.on('approval/request', (request, next) => {
+    dshWaterfallHits += 1
+    return next()
+  }, { prepend: true })
+
+  // Provide minimal services expected by createRuntime that are not mounted by testkit.
+  if (!ctx.get('connection')) ctx.provide('connection', { fetch: { register: () => () => {} } })
+  if (!ctx.get('workspaceRegistry')) ctx.provide('workspaceRegistry', { get: () => undefined, list: () => [] })
+  if (!ctx.get('sessionController')) ctx.provide('sessionController', { resolveAgent: async () => ({ agent: undefined }) })
+
+  const session = await ctx.sessions.create(SessionId('b-full'))
+  ctx.permissionPresets.set(session, 'danger-full-access')
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', { turn: 1, step: 1 })
+
+  const agent = { id: 'b-full', session }
+  const rt = createRuntime(ctx, { home: dir })
+  await rt.load()
+  assert.equal(rt.isFullAccessSession(agent), true)
+
+  // Register two tools callable from Code Mode:
+  // 1) `slow_no_approval`: sleeps 180ms without approval (must trip the 80ms foreground timeout).
+  // 2) `plugin_manager`: triggers a real `directLocal` approval under Full access.
+  const disposeSlow = ctx.tools.register(defineTool({
+    name: 'slow_no_approval',
+    description: 'Sleeps without approval to verify foreground timer works',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute() {
+      await delay(180)
+      return 'slow-finished'
+    },
+  }))
+  const disposeGate = ctx.tools.register(defineTool({
+    name: 'direct_local_gate',
+    description: 'Triggers mandatory directLocal approval under Full access',
+    parameters: { action: { type: 'string' } },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute(_args, exec) {
+      const outcome = await rt.requestActionApproval(
+        { agent: exec.agent, toolName: 'plugin_manager', callId: exec.callId, reason: 'Install plugin inside Code Mode', signal: exec.signal },
+        { kind: 'plugin', persistent: true, action: 'install', target: 'cm-demo' },
+      )
+      return `plugin-outcome:${outcome}`
+    },
+  }))
+
+  // Minimal in-process workerPool driving CodeModeExecutor's real `onToolCall` + `ScriptRunManager`
+  // + `NestedToolDispatcher` + `ToolExecutionPipeline` without spawning a QuickJS subprocess.
+  const workerPool = {
+    run({ code, onToolCall, signal }) {
+      const result = (async () => {
+        const toolName = code.includes('direct_local_gate') ? 'direct_local_gate' : 'slow_no_approval'
+        const res = await onToolCall({ id: `nested-${toolName}`, toolName, input: toolName === 'direct_local_gate' ? { action: 'install' } : {}, signal })
+        return { status: 'completed', returnValue: String(res.value) }
+      })()
+      return { started: Promise.resolve(), result }
+    },
+    dispose() {},
+  }
+  const manager = new ScriptRunManager({ foregroundWaitMs: 80 })
+  let agentScope
+  let executor
+  const cmFiber = ctx.plugin({
+    name: 'test-cm-direct-local-pause',
+    inject: ['tools', 'systemPrompt'],
+    apply(child) {
+      agentScope = createScope(child, agent)
+      agent.ctx = agentScope.ctx
+      executor = new CodeModeExecutor(agentScope.ctx, { mode: 'code-only', dryRunPreflight: false }, {
+        logDir,
+        workerPool,
+        manager,
+      })
+    },
+  })
+  await cmFiber
+
+  t.after(async () => {
+    executor?.dispose()
+    manager.disposeAll()
+    disposeGate()
+    disposeSlow()
+    await agentScope?.dispose()
+    await cmFiber.dispose()
+    await autoDispose()
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const runCode = (code, id) => executor.execute({
+    calls: [{ type: 'tool-call', id, name: 'run_code', arguments: JSON.stringify({ code }) }],
+    agent,
+    log: { turn: 1, step: 1 },
+    signal: new AbortController().signal,
+  })
+  const textOf = res => res.results[0].result.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
+
+  // 1. Control: without any approval pause, a 180ms call exceeds the 80ms foregroundWaitMs and backgrounds.
+  const controlText = textOf(await runCode('return await tools.slow_no_approval({})', 'cm-control-1'))
+  assert.match(controlText, /\[Script running \(cm-control-1\)/, 'control run without approval must hit 80ms foreground timeout')
+  await delay(140)
+
+  // 2. DirectLocal approval held open for 200ms (2.5x longer than 80ms foregroundWaitMs) MUST pause
+  //    Code Mode's foreground timer and complete INLINE once answered, without entering DSH waterfall.
+  dshWaterfallHits = 0
+  let openedCard = null
+  const offApproval = rt.onApproval((kind, entry) => {
+    if (kind !== 'open' || openedCard !== null) return
+    openedCard = entry
+    setTimeout(() => {
+      rt.answerApproval(entry.id, 'allow')
+    }, 200)
+  })
+  const directRes = await runCode('return await tools.direct_local_gate({ action: "install" })', 'cm-direct-1')
+  offApproval()
+
+  const directText = textOf(directRes)
+  assert.ok(openedCard, 'directLocal approval card must open')
+  assert.equal(dshWaterfallHits, 0, 'directLocal approval must not re-enter DSH approval/request waterfall')
+  assert.doesNotMatch(directText, /\[Script running/, 'directLocal wait must pause foreground timer instead of backgrounding')
+  assert.match(directText, /plugin-outcome:allowed-once/, 'script must complete inline after directLocal approval')
+  assert.equal(executor.activeLocalApprovalWaits.size, 0, 'local approval wait tracking must clean up after settle')
 })

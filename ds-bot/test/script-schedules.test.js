@@ -593,3 +593,151 @@ test('read-only host rejects script schedule writes', async (t) => {
   assert.equal(res.ok, false)
   assert.equal(res.error.code, 'bot/read-only')
 })
+
+test('schedule_script edit requires approval when prompt, when, or active=true changes, while active=false pauses without approval', async (t) => {
+  const ptcRuntime = await createRealPtcRuntime(t)
+  let decision = 'allowed-once'
+  const { home, rt, approvalRequests } = setupHost(t, {
+    ptcRuntime,
+    approvalDecision: () => decision,
+  })
+  const tool = rt.teamTools.find(def => def.name === 'schedule_script')
+  const exec = { agent: { id: 'm1', session: { id: 'm1', header: { delegationDepth: 0 } } } }
+
+  const created = await tool.execute({
+    action: 'create',
+    title: 'Prompted check',
+    script: 'return true;',
+    prompt: 'Initial wake prompt',
+    when: { kind: 'every', minutes: 10 },
+  }, exec)
+  assert.equal(approvalRequests.length, 1)
+
+  const readTask = () => JSON.parse(readFileSync(join(home, SCRIPT_SCHEDULES_FILE), 'utf8')).tasks.find(item => item.id === created.id)
+  assert.equal(readTask().prompt, 'Initial wake prompt')
+
+  // 1. Editing `prompt` requires approval: rejection leaves prompt unchanged; approval updates it.
+  decision = 'rejected'
+  await assert.rejects(
+    tool.execute({ action: 'edit', id: created.id, prompt: 'Injected wake prompt' }, exec),
+    /not approved/i,
+  )
+  assert.equal(approvalRequests.length, 2)
+  assert.match(approvalRequests[1].reason, /Injected wake prompt/)
+  assert.equal(readTask().prompt, 'Initial wake prompt')
+
+  decision = 'allowed-once'
+  await tool.execute({ action: 'edit', id: created.id, prompt: 'Updated wake prompt' }, exec)
+  assert.equal(approvalRequests.length, 3)
+  assert.equal(readTask().prompt, 'Updated wake prompt')
+
+  // 2. Editing `when` requires approval: rejection leaves schedule unchanged; approval updates it.
+  decision = 'rejected'
+  await assert.rejects(
+    tool.execute({ action: 'edit', id: created.id, when: { kind: 'every', minutes: 1 } }, exec),
+    /not approved/i,
+  )
+  assert.equal(approvalRequests.length, 4)
+  assert.equal(readTask().when.minutes, 10)
+
+  decision = 'allowed-once'
+  await tool.execute({ action: 'edit', id: created.id, when: { kind: 'every', minutes: 2 } }, exec)
+  assert.equal(approvalRequests.length, 5)
+  assert.equal(readTask().when.minutes, 2)
+
+  // 3. Pausing (`active: false`) stops execution safely without requesting approval.
+  decision = 'rejected'
+  const paused = await tool.execute({ action: 'edit', id: created.id, active: false }, exec)
+  assert.equal(paused.status, 'paused')
+  assert.equal(approvalRequests.length, 5, 'pausing a script task must not require approval')
+  assert.equal(readTask().status, 'paused')
+
+  // 4. Resuming (`active: true`) re-enables recurring execution and requires approval.
+  await assert.rejects(
+    tool.execute({ action: 'edit', id: created.id, active: true }, exec),
+    /not approved/i,
+  )
+  assert.equal(approvalRequests.length, 6)
+  assert.equal(readTask().status, 'paused')
+
+  decision = 'allowed-once'
+  const resumed = await tool.execute({ action: 'edit', id: created.id, active: true }, exec)
+  assert.equal(resumed.status, 'active')
+  assert.equal(approvalRequests.length, 7)
+  assert.equal(readTask().status, 'active')
+})
+
+test('schedule_script create and edit abort cleanly without writing when signal aborts while queued in writeChain', async (t) => {
+  const ptcRuntime = await createRealPtcRuntime(t)
+  const { home, rt, approvalRequests } = setupHost(t, {
+    ptcRuntime,
+    approvalDecision: () => 'allowed-once',
+  })
+  await rt.load()
+  const tool = rt.teamTools.find(def => def.name === 'schedule_script')
+  const agent = { id: 'm1', session: { id: 'm1', header: { delegationDepth: 0 } } }
+
+  // Hold `writeChain` open with real disk I/O from an earlier write while `create` passes
+  // approval and the pre-`createTask` abort check, then abort before `writeChain` runs it.
+  const firstWrite = rt.scriptSchedules.createTask({
+    target: 'm1',
+    title: 'Seed task',
+    script: 'return null;',
+    when: { kind: 'every', minutes: 10 },
+  })
+  const createAbort = new AbortController()
+  const queuedCreate = tool.execute({
+    action: 'create',
+    title: 'Aborted queued create',
+    script: 'return "should never persist";',
+    when: { kind: 'every', minutes: 5 },
+  }, { agent, signal: createAbort.signal })
+
+  // Flush microtasks so `queuedCreate` completes `rt.load()` + `requireScriptApproval()`
+  // + pre-`createTask` abort check and enters `mutateStore` queued behind `firstWrite`.
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.equal(approvalRequests.length, 1, 'queued create must have completed approval before aborting')
+  createAbort.abort()
+
+  const seeded = await firstWrite
+  await assert.rejects(queuedCreate, /cancelled/i)
+  const afterCreateAbort = JSON.parse(readFileSync(join(home, SCRIPT_SCHEDULES_FILE), 'utf8'))
+  assert.deepEqual(afterCreateAbort.tasks.map(item => item.title), ['Seed task'], 'aborted queued create must not write to disk')
+
+  // Same queued-write cancel race for `edit`: hold `writeChain` with an unrelated write while
+  // `edit` passes approval and queues behind it, then abort before `writeChain` executes it.
+  const blockerWrite = rt.scriptSchedules.createTask({
+    target: 'm1',
+    title: 'Blocker task',
+    script: 'return null;',
+    when: { kind: 'every', minutes: 15 },
+  })
+  const editAbort = new AbortController()
+  const queuedEdit = tool.execute({
+    action: 'edit',
+    id: seeded.id,
+    script: 'return "aborted edit must not persist";',
+    prompt: 'aborted prompt',
+  }, { agent, signal: editAbort.signal })
+
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.equal(approvalRequests.length, 2, 'queued edit must have completed approval before aborting')
+  editAbort.abort()
+
+  await blockerWrite
+  await assert.rejects(queuedEdit, /cancelled/i)
+  const afterEditAbort = JSON.parse(readFileSync(join(home, SCRIPT_SCHEDULES_FILE), 'utf8'))
+  const persistedSeed = afterEditAbort.tasks.find(item => item.id === seeded.id)
+  assert.equal(persistedSeed.script, 'return null;', 'aborted queued edit must not mutate persisted script')
+  assert.equal(persistedSeed.prompt, '', 'aborted queued edit must not mutate persisted prompt')
+
+  // Verify `writeChain` remains healthy after cancelled writes.
+  const followUp = await tool.execute({
+    action: 'edit',
+    id: seeded.id,
+    prompt: 'Healthy post-abort edit',
+  }, { agent })
+  assert.equal(followUp.id, seeded.id)
+  const afterFollowUp = JSON.parse(readFileSync(join(home, SCRIPT_SCHEDULES_FILE), 'utf8'))
+  assert.equal(afterFollowUp.tasks.find(item => item.id === seeded.id).prompt, 'Healthy post-abort edit')
+})

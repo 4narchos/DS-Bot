@@ -453,8 +453,9 @@ export function createScriptSchedules(rt) {
     return cache
   }
 
-  function mutateStore(mutator) {
+  function mutateStore(mutator, { signal, cancelMessage = 'The approval was cancelled.' } = {}) {
     const run = writeChain.then(async () => {
+      if (signal?.aborted) throw refused(cancelMessage)
       if (filePath === undefined) throw invalid('Bot home directory is not configured.')
       const readOnly = rt.readOnly?.()
       if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
@@ -468,10 +469,12 @@ export function createScriptSchedules(rt) {
       }
       const draft = structuredClone(current)
       const result = await mutator(draft)
+      if (signal?.aborted) throw refused(cancelMessage)
       mkdirSync(rt.home, { recursive: true })
       const temp = join(rt.home, `.${SCRIPT_SCHEDULES_FILE}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`)
       await writeFileFlushed(temp, `${JSON.stringify(draft, null, 2)}\n`, 'utf8')
       try {
+        if (signal?.aborted) throw refused(cancelMessage)
         await replaceFile(temp, filePath, fence, { sync: useLease })
       } catch (error) {
         await unlink(temp).catch(() => {})
@@ -1147,7 +1150,7 @@ export function createScriptSchedules(rt) {
     return out
   }
 
-  async function createTask({ target, title, script, prompt = '', when, timeoutMs, runnerBotId }) {
+  async function createTask({ target, title, script, prompt = '', when, timeoutMs, runnerBotId }, { signal, cancelMessage } = {}) {
     if (!isAvailable()) throw invalid('Code Mode runtime (ptcRuntime) is not available in this host.')
     const resolvedTarget = resolveTargetInput(target)
     if (resolvedTarget.kind === 'room' && rt.groupVaultUnavailable?.()) {
@@ -1192,18 +1195,18 @@ export function createScriptSchedules(rt) {
     }
     await mutateStore((draft) => {
       draft.tasks.push(record)
-    })
+    }, { signal, cancelMessage })
     armTimer()
     return record
   }
 
-  async function deleteTask(id) {
+  async function deleteTask(id, { signal, cancelMessage } = {}) {
     const removed = await mutateStore((draft) => {
       const idx = draft.tasks.findIndex(item => item.id === id)
       if (idx === -1) return false
       draft.tasks.splice(idx, 1)
       return true
-    })
+    }, { signal, cancelMessage })
     if (!removed) throw invalid('No such task')
     armTimer()
   }
@@ -1234,7 +1237,7 @@ export function createScriptSchedules(rt) {
     armTimer()
   }
 
-  async function updateTask(id, patch) {
+  async function updateTask(id, patch, { signal, cancelMessage } = {}) {
     const nowMs = Date.now()
     const updated = await mutateStore((draft) => {
       const task = draft.tasks.find(item => item.id === id)
@@ -1283,7 +1286,7 @@ export function createScriptSchedules(rt) {
       }
       task.updatedAt = new Date(nowMs).toISOString()
       return structuredClone(task)
-    })
+    }, { signal, cancelMessage })
     armTimer()
     return updated
   }
@@ -1337,7 +1340,7 @@ export function createScriptSchedules(rt) {
   // (including under Full access via DS Bot's local pending card path), fail-closed
   // when approval/session is unavailable, route via `rt.requestActionApproval`, and
   // require `'allowed-once'`.
-  async function requireScriptApproval(exec, toolName, { action, title, script, when }) {
+  async function requireScriptApproval(exec, toolName, { action, title, script, when, prompt = '', active }) {
     if (exec.signal?.aborted) throw refused('The approval was cancelled.')
     const approval = ctx.get?.('approval')
     if (approval === undefined || typeof approval.request !== 'function' || exec.agent?.session === undefined) {
@@ -1346,8 +1349,15 @@ export function createScriptSchedules(rt) {
     const maxPreview = 420
     const truncated = script.length > maxPreview
     const preview = truncated ? `${script.slice(0, maxPreview)}\n… (${script.length - maxPreview} chars truncated)` : script
-    const en = `${action} scheduled check script "${title}" (${when?.kind ?? 'schedule'})?\n${preview}`
-    const zh = `${action === 'Create' ? '创建' : '更新'}定时检查脚本「${title}」（${when?.kind ?? 'schedule'}）吗？\n${preview}`
+    const cleanPrompt = String(prompt ?? '').trim()
+    const promptPreview = cleanPrompt === ''
+      ? ''
+      : `\nPrompt: ${cleanPrompt.length > 200 ? `${cleanPrompt.slice(0, 200)}…` : cleanPrompt}`
+    const zhPromptPreview = cleanPrompt === ''
+      ? ''
+      : `\n唤醒提示词：${cleanPrompt.length > 200 ? `${cleanPrompt.slice(0, 200)}…` : cleanPrompt}`
+    const en = `${action} scheduled check script "${title}" (${when?.kind ?? 'schedule'})?\n${preview}${promptPreview}`
+    const zh = `${action === 'Create' ? '创建' : '更新'}定时检查脚本「${title}」（${when?.kind ?? 'schedule'}）吗？\n${preview}${zhPromptPreview}`
     const outcome = await (rt.requestActionApproval ?? (req => approval.request(req)))({
       agent: exec.agent,
       toolName,
@@ -1355,7 +1365,16 @@ export function createScriptSchedules(rt) {
       reason: en,
       displayReason: { en, zh },
       ...(exec.signal ? { signal: exec.signal } : {}),
-    }, { kind: 'script-schedule', arguments: { title, when, script } })
+    }, {
+      kind: 'script-schedule',
+      arguments: {
+        title,
+        when,
+        script,
+        ...(cleanPrompt !== '' ? { prompt: cleanPrompt } : {}),
+        ...(active !== undefined ? { active } : {}),
+      },
+    })
     if (outcome === 'allowed-once') return
     // DSH's `never` policy on non-full-access headless/delegated sessions also answers 'rejected'.
     throw refused(outcome === 'rejected'
@@ -1382,7 +1401,7 @@ export function createScriptSchedules(rt) {
   if (Array.isArray(rt.teamTools)) rt.teamTools.push(
     defineTool({
       name: 'schedule_script',
-      description: 'Manage zero-token Code Mode check-script scheduled tasks for this chat or group. On each tick, the TypeScript/JS script runs via await tools.<name>(args) and await state.get(key) / state.set({ key, value }) / state.delete(key) / state.keys(); returning null/false/empty finishes silently with 0 tokens, while returning a non-empty prompt string wakes this chat. User approval is requested when creating or changing a script.',
+      description: 'Manage zero-token Code Mode check-script scheduled tasks for this chat or group. On each tick, the TypeScript/JS script runs via await tools.<name>(args) and await state.get(key) / state.set({ key, value }) / state.delete(key) / state.keys(); returning null/false/empty finishes silently with 0 tokens, while returning a non-empty prompt string wakes this chat. User approval is requested when creating or changing a script, prompt, schedule, or resuming a task.',
       parameters: {
         action: { type: 'string', enum: ['create', 'list', 'edit', 'delete', 'run'], required: true, description: 'Operation to perform.' },
         id: { type: 'string', description: 'Task id (sc_...), required for edit, delete, and run.' },
@@ -1425,23 +1444,26 @@ export function createScriptSchedules(rt) {
           case 'create': {
             const cleanTitle = String(args.title ?? '').trim()
             const cleanScript = validateScriptText(args.script)
+            const cleanPrompt = String(args.prompt ?? '').trim()
+            if (cleanPrompt.length > MAX_PROMPT_CHARS) throw invalid(`Keep the prompt under ${MAX_PROMPT_CHARS} characters`)
             const normalizedWhen = normalizeWhen(args.when)
             await requireScriptApproval(exec, 'schedule_script', {
               action: 'Create',
               title: cleanTitle || 'Scheduled check',
               script: cleanScript,
               when: normalizedWhen,
+              prompt: cleanPrompt,
             })
             if (exec.signal?.aborted) throw refused('The approval was cancelled.')
             const created = await createTask({
               target: scope.targetId,
               title: cleanTitle,
               script: cleanScript,
-              prompt: args.prompt ?? '',
+              prompt: cleanPrompt,
               when: normalizedWhen,
               timeoutMs: args.timeout_ms,
               ...(scope.runnerBotId === undefined ? {} : { runnerBotId: scope.runnerBotId }),
-            })
+            }, { signal: exec.signal })
             return {
               id: created.id,
               title: created.title,
@@ -1452,24 +1474,36 @@ export function createScriptSchedules(rt) {
           case 'edit': {
             const existing = loadStore().tasks.find(item => item.id === args.id)
             if (existing === undefined || !ownsTask(scope, existing)) throw invalid('No such task')
-            if (args.script !== undefined) {
-              const cleanScript = validateScriptText(args.script)
+            const cleanScript = args.script !== undefined ? validateScriptText(args.script) : existing.script
+            const cleanPrompt = args.prompt !== undefined ? String(args.prompt).trim() : (existing.prompt ?? '')
+            if (cleanPrompt.length > MAX_PROMPT_CHARS) throw invalid(`Keep the prompt under ${MAX_PROMPT_CHARS} characters`)
+            const normalizedWhen = args.when !== undefined ? normalizeWhen(args.when) : existing.when
+            // Any edit that alters executable behavior — script body, fallback wake prompt,
+            // schedule timing (which can also reactivate an ended task), or resuming (`active: true`)
+            // — requires explicit user approval. Pausing (`active: false`) or metadata tweaks stay unblocked.
+            const needsApproval = args.script !== undefined
+              || args.prompt !== undefined
+              || args.when !== undefined
+              || args.active === true
+            if (needsApproval) {
               await requireScriptApproval(exec, 'schedule_script', {
                 action: 'Update',
-                title: String(args.title ?? existing.title).trim(),
+                title: String(args.title ?? existing.title).trim() || existing.title,
                 script: cleanScript,
-                when: args.when ?? existing.when,
+                when: normalizedWhen,
+                prompt: cleanPrompt,
+                ...(args.active !== undefined ? { active: args.active } : {}),
               })
               if (exec.signal?.aborted) throw refused('The approval was cancelled.')
             }
             const updated = await updateTask(args.id, {
               ...(args.title !== undefined ? { title: args.title } : {}),
-              ...(args.script !== undefined ? { script: args.script } : {}),
-              ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
-              ...(args.when !== undefined ? { when: args.when } : {}),
+              ...(args.script !== undefined ? { script: cleanScript } : {}),
+              ...(args.prompt !== undefined ? { prompt: cleanPrompt } : {}),
+              ...(args.when !== undefined ? { when: normalizedWhen } : {}),
               ...(args.active !== undefined ? { active: args.active } : {}),
               ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
-            })
+            }, { signal: exec.signal, cancelMessage: needsApproval ? 'The approval was cancelled.' : 'The operation was cancelled.' })
             return {
               id: updated.id,
               title: updated.title,
@@ -1480,7 +1514,7 @@ export function createScriptSchedules(rt) {
           case 'delete': {
             const existing = loadStore().tasks.find(item => item.id === args.id)
             if (existing === undefined || !ownsTask(scope, existing)) throw invalid('No such task')
-            await deleteTask(args.id)
+            await deleteTask(args.id, { signal: exec.signal, cancelMessage: 'The operation was cancelled.' })
             return { id: args.id, deleted: true }
           }
           case 'run': {

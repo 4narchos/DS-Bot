@@ -186,6 +186,7 @@ export class CodeModeExecutor {
     })
     this.ownsManager = options.manager === undefined
     this.activeApprovalHooks = new Map()
+    this.activeLocalApprovalWaits = new Map()
 
     this.runCodeTool = this.#createRunCodeTool()
     this.waitForScriptTool = this.#createWaitForScriptTool()
@@ -233,19 +234,47 @@ export class CodeModeExecutor {
       })
     }
 
-    // Pause active script foreground wait timers while a nested call waits on user approval.
+    // Pause active script foreground wait timers while a nested call waits on user approval
+    // (both DSH `approval/request` waterfall waits and DS Bot's direct-local approval waits).
     if (typeof ctx.on === 'function') {
       this._disposeApproval = ctx.on('approval/request', async (request, next) => {
         const sessionId = request?.agent?.session?.id ?? request?.agent?.id
         const hooks = sessionId === undefined ? undefined : this.activeApprovalHooks.get(sessionId)
         if (!hooks || hooks.size === 0) return next()
-        for (const hook of hooks) hook.pause()
+        const paused = [...hooks]
+        for (const hook of paused) hook.pause()
         try {
           return await next()
         } finally {
-          for (const hook of hooks) hook.resume()
+          for (const hook of paused) hook.resume()
         }
       }, { prepend: true })
+      this._disposeLocalApproval = ctx.on('ds-bot/local-approval-wait', (event) => {
+        if (!event || typeof event !== 'object') return
+        const { id, action, sessionIds } = event
+        if (typeof id !== 'string' || id === '') return
+        if (action === 'pause') {
+          if (this.activeLocalApprovalWaits.has(id)) return
+          const paused = new Set()
+          for (const sid of Array.isArray(sessionIds) ? sessionIds : []) {
+            const hooks = sid === undefined ? undefined : this.activeApprovalHooks.get(sid)
+            if (!hooks) continue
+            for (const hook of hooks) {
+              if (paused.has(hook)) continue
+              paused.add(hook)
+              hook.pause()
+            }
+          }
+          if (paused.size > 0) this.activeLocalApprovalWaits.set(id, paused)
+          return
+        }
+        if (action === 'resume') {
+          const paused = this.activeLocalApprovalWaits.get(id)
+          if (!paused) return
+          this.activeLocalApprovalWaits.delete(id)
+          for (const hook of paused) hook.resume()
+        }
+      })
     }
 
     this.sections = [{
@@ -742,6 +771,11 @@ export class CodeModeExecutor {
   dispose() {
     this._disposeToolOrder?.()
     this._disposeApproval?.()
+    this._disposeLocalApproval?.()
+    for (const paused of this.activeLocalApprovalWaits.values()) {
+      for (const hook of paused) hook.resume()
+    }
+    this.activeLocalApprovalWaits.clear()
     this.activeApprovalHooks.clear()
     if (this.ownsManager) this.manager.disposeAll()
     if (this.ownsWorkerPool) this.workerPool.dispose()

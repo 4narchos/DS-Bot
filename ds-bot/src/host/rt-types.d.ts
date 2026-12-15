@@ -836,6 +836,8 @@ export interface HostRuntime {
   isLocalAgentSession: any
   /** @owner src/host/bot-tasks.js */
   isLocalCliSession: any
+  /** @owner src/host/approvals.js */
+  isLocalOnlyApproval: any
   /** @owner src/host/store.js */
   isMain: any
   /** @owner src/host/builtin-packs.js */
