@@ -790,6 +790,8 @@ export interface HostRuntime {
   inData: any
   /** @owner src/host/agents.js */
   indexAgents: any
+  /** @owner src/host/schedules.js */
+  inScheduledCheck: any
   /** @owner src/host/session-pool.js */
   inspectSession: any
   /** @owner index.js */
@@ -824,6 +826,8 @@ export interface HostRuntime {
   isDurableProofStillValid: any
   /** @owner src/host/folders.js */
   isFolder: any
+  /** @owner src/host/permissions.js */
+  isFullAccessSession: any
   /** @owner src/host/parts.js */
   isGroupNewPartActive: any
   /** @owner src/host/secrets.js */
@@ -846,6 +850,8 @@ export interface HostRuntime {
   isLocalAgentSession: any
   /** @owner src/host/bot-tasks.js */
   isLocalCliSession: any
+  /** @owner src/host/approvals.js */
+  isLocalOnlyApproval: any
   /** @owner src/host/store.js */
   isMain: any
   /** @owner src/host/builtin-packs.js */
