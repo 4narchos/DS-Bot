@@ -3024,3 +3024,82 @@ test('restoring a previously deleted part session clears permanent hold on next 
     await ctx.dispose()
   }
 })
+
+async function ledgerHistoryRoom(t) {
+  const { ctx, rt, delivered } = makeHarness(t)
+  await rt.load()
+  const admin = { id: 'b1', name: 'Chief', role: 'Admin', sessionId: 'b1-own' }
+  rt.state.bots = { b1: admin }
+  rt.state.mainBotId = admin.id
+  const room = {
+    id: 'r1', name: 'History', sessionId: 'r1', admin: admin.id, mode: 'admin',
+    members: [admin.id], sessions: { b1: 'm-b1' }, seen: { b1: 40 }, seq: 42, log: [],
+  }
+  rt.state.rooms = { [room.id]: room }
+
+  const book = `group-${room.id}`
+  const time = 1_732_357_200_000
+  for (let seq = 1; seq <= 40; seq++) {
+    const author = seq % 2 ? { who: 'User', rpcId: `old-${seq}` } : { who: admin.name, botId: admin.id }
+    rt.ledger.append(book, { seq, ...author, text: 'history', time: time + seq })
+  }
+  rt.ledger.append(book, { seq: 41, who: 'User', rpcId: 'saved', text: 'saved', time: time + 41 })
+  rt.ledger.append(book, { seq: 42, who: 'User', messageId: 'msg-writing', text: 'writing', time: time + 42 })
+  await rt.ledger.written(book)
+
+  const events = ['saved', 'writing', 'missing'].flatMap((rpcId, i) => [
+    {
+      seq: i * 2 + 1, type: 'user/message', time: time + 100 + i,
+      data: { id: `msg-${rpcId}`, source: { kind: 'user', rpcId }, content: [{ type: 'text', text: rpcId }] },
+    },
+    { seq: i * 2 + 2, type: 'turn/end', data: { reason: { kind: 'interrupted' } } },
+  ])
+  const checks = { history: 0, total: 0, writing: true }
+  const isPersisted = rt.ledger.isPersisted.bind(rt.ledger)
+  rt.ledger.isPersisted = (key, record) => {
+    if (key === book) {
+      checks.total++
+      if (record.seq <= 40) checks.history++
+      if (record.seq === 42 && checks.writing) return false
+    }
+    return isPersisted(key, record)
+  }
+  return { ctx, rt, delivered, room, book, events, checks }
+}
+
+test('cold recovery skips persistence checks for unrelated room history (#4051)', async (t) => {
+  const { rt, room, book, events, checks } = await ledgerHistoryRoom(t)
+  rt.readSessionEvidence = async sid => ({ status: 'ok', persisted: true, events: sid === room.sessionId ? events : [] })
+
+  rt.ledger.append(book, { seq: ++room.seq, who: 'User', text: 'later', rpcId: 'later', dispatch: 'pending', time: events.at(-2).time + 1 })
+  await rt.ledger.written(book)
+  const opened = await rt.recoverPendingRoomLedgerDispatches(room.id)
+  assert.equal(opened, 0, 'the later post must wait behind the unfinished write')
+  const records = rt.ledger.records(book)
+  const superseded = records.filter(r => r.event === 'supersede').map(r => r.targetSeq)
+  assert.ok(superseded.includes(41))
+  assert.ok(!superseded.includes(42))
+  assert.deepEqual(records.filter(r => r.dispatch === 'pending').map(r => r.rpcId), ['later', 'missing'])
+  t.diagnostic(`isPersisted: history=${checks.history} total=${checks.total}`)
+  assert.equal(checks.history, 0)
+})
+
+test('live group relay skips persistence checks for unrelated room history (#4051)', async (t) => {
+  const { ctx, rt, delivered, room, events, checks } = await ledgerHistoryRoom(t)
+  const prevGet = ctx.get
+  ctx.get = name => name === 'agents' ? ctx.agents : prevGet(name)
+  const { agent } = await ctx.sessionController.resolveAgent(room.sessionId)
+  agent._events.push(...events.slice(0, 4))
+  attachDurableMemberDelivery(ctx, rt, delivered)
+  const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+  rt.roomInbox.set(room.id, [{ text: 'later', rpcId: 'later' }])
+  await relay.execute({ roundId: 'first' }, { agent })
+  assert.equal(rt.roomActive(room.id), false, 'the unfinished write blocks relay')
+  checks.writing = false
+  await relay.execute({ roundId: 'second' }, { agent })
+  assert.equal(rt.roomActive(room.id), true, 'the saved turns no longer block relay')
+  await Promise.all(rt.roomRounds(room.id))
+  assert.equal(delivered.length, 1)
+  t.diagnostic(`isPersisted: history=${checks.history} total=${checks.total}`)
+  assert.equal(checks.history, 0)
+})

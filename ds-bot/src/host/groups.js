@@ -2530,6 +2530,16 @@ export function install(rt) {
     if (room === undefined || !Array.isArray(events) || events.length === 0) return 0
     const book = bookOf(room.id)
     if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return 0
+    const nativeInboxIds = new Set()
+    const nativeRpcIds = new Set()
+    for (const ev of events) {
+      if (ev?.type !== 'user/message' || ev.data?.source?.kind !== 'user') continue
+      if (typeof ev.data?.id === 'string' && ev.data.id.trim() !== '') nativeInboxIds.add(ev.data.id.trim())
+      if (typeof ev.data?.source?.rpcId === 'string' && ev.data.source.rpcId.trim() !== '') {
+        nativeRpcIds.add(ev.data.source.rpcId.trim())
+      }
+    }
+    if (nativeInboxIds.size === 0 && nativeRpcIds.size === 0) return 0
     const records = rt.ledger?.records?.(book) ?? []
     if (records.length === 0) return 0
     const superseded = supersededSeqsOf(records)
@@ -2541,30 +2551,15 @@ export function install(rt) {
       && record.session !== true
       && record.event === undefined
       && Number.isInteger(record.seq)
-      && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, record) === true)
       && superseded?.has(record.seq) !== true
-      && ((typeof record.rpcId === 'string' && record.rpcId.trim() !== '')
-        || (typeof record.messageId === 'string' && record.messageId.trim() !== ''))
+      && ((typeof record.rpcId === 'string' && nativeRpcIds.has(record.rpcId.trim()))
+        || (typeof record.messageId === 'string' && nativeInboxIds.has(record.messageId.trim())))
+      && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, record) === true)
     ))
-    if (activeUserRecords.length === 0) return 0
-    const nativeInboxIds = new Set()
-    const nativeRpcIds = new Set()
-    for (const ev of events) {
-      if (ev?.type !== 'user/message' || ev.data?.source?.kind !== 'user') continue
-      if (typeof ev.data?.id === 'string' && ev.data.id.trim() !== '') nativeInboxIds.add(ev.data.id.trim())
-      if (typeof ev.data?.source?.rpcId === 'string' && ev.data.source.rpcId.trim() !== '') {
-        nativeRpcIds.add(ev.data.source.rpcId.trim())
-      }
-    }
-    if (nativeInboxIds.size === 0 && nativeRpcIds.size === 0) return 0
     let fixed = 0
     for (const record of activeUserRecords) {
-      const rpc = typeof record.rpcId === 'string' ? record.rpcId.trim() : ''
-      const msgId = typeof record.messageId === 'string' ? record.messageId.trim() : ''
-      if ((rpc !== '' && nativeRpcIds.has(rpc)) || (msgId !== '' && nativeInboxIds.has(msgId))) {
-        if (await supersedeRoomLedgerLine(room, record, 'session-claimed-reconcile', options)) {
-          fixed += 1
-        }
+      if (await supersedeRoomLedgerLine(room, record, 'session-claimed-reconcile', options)) {
+        fixed += 1
       }
     }
     return fixed
@@ -3331,9 +3326,9 @@ export function install(rt) {
         && typeof rec === 'object'
         && rec.event === undefined
         && rec.session !== true
-        && (!persistedOnly || typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, rec) === true)
         && ((rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === rpcId)
           || (inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === inboxId))
+        && (!persistedOnly || typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, rec) === true)
       ))
     }
     const noteBlockedOrigin = (ev) => {
@@ -8160,9 +8155,9 @@ export function install(rt) {
           && typeof rec === 'object'
           && rec.event === undefined
           && rec.session !== true
-          && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, rec) === true)
           && ((turn.rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === turn.rpcId)
             || (turn.inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === turn.inboxId))
+          && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, rec) === true)
         ))
         if (hasPersistedLedgerRow) continue
         return true
