@@ -1202,6 +1202,105 @@ test('Issue #3759: filling or rotating an MCP secret invalidates a degraded capa
   assert.deepEqual(unhandled, [])
 })
 
+test('Issue #3759: updating an external MCP secret ref, status, or provider config invalidates a degraded capability entry while secretValue stays undefined', async () => {
+  const unhandled = trackUnhandledRejections()
+  let calls = 0
+  const allowedSecrets = new Set(['EXT_TOKEN'])
+  const views = new Map([
+    ['EXT_TOKEN', {
+      name: 'EXT_TOKEN',
+      kind: 'external',
+      providerId: 'onepassword',
+      reference: 'op://vault/broken/token',
+      updatedAt: 10,
+      lastUsedAt: 1,
+      externalStatus: 'error',
+      externalError: 'item not found',
+    }],
+    ['UNAUTH_EXT', {
+      name: 'UNAUTH_EXT',
+      kind: 'external',
+      providerId: 'onepassword',
+      reference: 'op://vault/private/old',
+      updatedAt: 10,
+      externalStatus: 'error',
+    }],
+  ])
+  const { rt, state, warns } = makeHarness('inv-mcp-ext-secret', {
+    ensureCapabilities: () => {
+      calls += 1
+      return new Promise(() => {})
+    },
+    rt: {
+      deliveryCapabilityTimeoutMs: 25,
+      canUseSecret: (name, botId) => botId === 'b' && allowedSecrets.has(name),
+      secretValue: () => undefined,
+      secretsView: () => [...views.values()],
+    },
+  })
+  state.prefs = { secretProviders: { onepassword: { account: 'team-a' } } }
+  state.bots.b.capabilities = ['ext-secret-mcp']
+  state.capabilities = {
+    items: {
+      'ext-secret-mcp': {
+        name: 'ext-secret-mcp',
+        kind: 'mcp',
+        transport: 'streamable-http',
+        url: 'https://mcp.invalid/v1',
+        headers: {
+          Authorization: 'Bearer ${DSH_SECRET_EXT_TOKEN}',
+          'X-Other': '${DSH_SECRET_UNAUTH_EXT}',
+        },
+        approved: true,
+        updatedAt: 1,
+      },
+    },
+  }
+  const deliver = exchangeId => rt.deliver({
+    fromId: 'a',
+    toId: 'b',
+    sessionId: 'gb',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId,
+    text: exchangeId,
+  })
+
+  await deliver('ex-ext-1')
+  assert.equal(calls, 1)
+  await deliver('ex-ext-2')
+  assert.equal(calls, 1, 'unchanged external secret metadata keeps degraded single-flight entry')
+
+  views.set('EXT_TOKEN', { ...views.get('EXT_TOKEN'), lastUsedAt: 999 })
+  await deliver('ex-ext-3')
+  assert.equal(calls, 1, 'lastUsedAt-only change must not spuriously invalidate degraded entry')
+
+  views.set('EXT_TOKEN', { ...views.get('EXT_TOKEN'), reference: 'op://vault/fixed/token' })
+  await deliver('ex-ext-4')
+  assert.equal(calls, 2, 'fixing an external secret reference must invalidate even before value resolves')
+
+  views.set('EXT_TOKEN', { ...views.get('EXT_TOKEN'), externalStatus: 'pending', externalError: undefined })
+  await deliver('ex-ext-5')
+  assert.equal(calls, 3, 'refreshing external secret status must invalidate degraded entry')
+
+  views.set('EXT_TOKEN', { ...views.get('EXT_TOKEN'), updatedAt: 20 })
+  await deliver('ex-ext-6')
+  assert.equal(calls, 4, 'bumping external secret updatedAt must invalidate degraded entry')
+
+  state.prefs.secretProviders.onepassword = { account: 'team-b' }
+  await deliver('ex-ext-7')
+  assert.equal(calls, 5, 'changing external secret provider config must invalidate degraded entry')
+
+  views.set('UNAUTH_EXT', { ...views.get('UNAUTH_EXT'), reference: 'op://vault/private/new', updatedAt: 99 })
+  await deliver('ex-ext-8')
+  assert.equal(calls, 5, 'unauthorized non-owned external secret changes must not invalidate degraded entry')
+
+  for (const line of warns) {
+    assert.equal(line.includes('op://vault/fixed/token'), false)
+  }
+  assert.deepEqual(unhandled, [])
+})
+
 test('Issue #3759 (P2-1 outer wake: false bound): custom hanging rt.dispatchNote times out with structured observability and contains late rejection', async () => {
   const unhandled = trackUnhandledRejections()
   const noteGate = Promise.withResolvers()

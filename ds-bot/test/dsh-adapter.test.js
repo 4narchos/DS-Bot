@@ -569,15 +569,17 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
-  it('D1 explicit task-session cancellation note rebinds, appends natively, and never bleeds into foreground drain', async () => {
+  it('D1 explicit task-session cancellation note stays unread in fgWork when task is terminal, rebinds when active, and never bleeds into foreground drain', async () => {
     const home = makeHome()
     const fgSession = 'sess-fg-cancel-target'
     const taskSession = 'sess-task-cancel-target'
+    const activeTaskSession = 'sess-task-active-target'
     const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
     const taskAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const activeTaskAgent = makeFakeAgent(activeTaskSession, { zeroWakeNote: true })
     const ctx = makeFakeCtx({
       capabilities: { zeroWakeNote: true },
-      agentsMap: new Map([[fgSession, fgAgent], [taskSession, taskAgent]]),
+      agentsMap: new Map([[fgSession, fgAgent], [taskSession, taskAgent], [activeTaskSession, activeTaskAgent]]),
     })
     const rt = {
       ctx,
@@ -612,13 +614,37 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       payload: { renderedText: cancelText, role: 'cancelled' },
     })
     assert.equal(res.delivered, true)
+    assert.equal(res.queuedInDb, true)
     assert.equal(taskAgent.notes.length, 1)
     assert.equal(fgAgent.notes.length, 0)
-    assert.equal(taskAgent.notes[0].msg.source.coordWorkId, taskWork.workId)
-    const taskNotes = rt.coordDb.listInbox(taskWork.workId).filter(row => row.kind === 'note')
-    assert.equal(taskNotes.length, 1)
-    assert.equal(taskNotes[0].payload.targetSessionId, taskSession)
-    assert.equal(rt.coordDb.listInbox(fgWork.workId).filter(row => row.kind === 'note').length, 0)
+    assert.equal(taskAgent.notes[0].msg.source.coordWorkId, fgWork.workId)
+    assert.equal(rt.coordDb.listInbox(taskWork.workId).filter(row => row.kind === 'note').length, 0, 'must not archive onto terminal work')
+    const fgScopedNotes = rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).filter(row => row.kind === 'note')
+    assert.equal(fgScopedNotes.length, 1)
+    assert.equal(fgScopedNotes[0].archived, false)
+    assert.equal(fgScopedNotes[0].readAt, null)
+    assert.equal(fgScopedNotes[0].payload.targetSessionId, taskSession)
+
+    // Non-terminal task work still rebinds directly without touching fgWork.
+    const { work: activeWork } = rt.coordDb.createWork({
+      workId: 'task-active-1',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: activeTaskSession,
+    })
+    const activeRes = await rt.dispatchNote('foreground:botA', 'Active task FYI', {
+      workId: fgWork.workId,
+      sessionId: activeTaskSession,
+      dedupKey: 'active-task-note',
+      idempotencyKey: 'active-task-note',
+    })
+    assert.equal(activeRes.delivered, true)
+    assert.equal(activeRes.queuedInDb, true)
+    assert.equal(activeTaskAgent.notes.length, 1)
+    assert.equal(activeTaskAgent.notes[0].msg.source.coordWorkId, activeWork.workId)
+    assert.equal(rt.coordDb.listInbox(activeWork.workId, { unreadOnly: true }).filter(row => row.kind === 'note').length, 1)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).filter(row => row.kind === 'note').length, 1)
 
     const foreign = await rt.dispatchNote('foreground:botA', 'Must not cross session scope', {
       workId: fgWork.workId,
@@ -628,16 +654,8 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     })
     assert.equal(foreign.delivered, false)
     assert.equal(foreign.queuedInDb, false)
-    assert.equal(rt.coordDb.listInbox(fgWork.workId).filter(row => row.kind === 'note').length, 0)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).filter(row => row.kind === 'note').length, 1)
 
-    rt.coordDb.receiveMessage({
-      workId: fgWork.workId,
-      kind: 'note',
-      dedupKey: 'unconsumed-cancel-bleed-check',
-      bodyPreview: 'Stopped task cancellation',
-      payload: { renderedText: 'Stopped task cancellation', targetSessionId: taskSession },
-      wake: false,
-    })
     assert.equal(await rt.drainPendingNotes(fgSession), 0, 'a note scoped to the task session must not drain into the foreground DM')
     assert.equal(fgAgent.notes.length, 0)
 
@@ -652,6 +670,558 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(await rt.drainPendingNotes(fgSession), 1, 'ordinary foreground notes must still drain')
     assert.equal(fgAgent.notes.length, 1)
     assert.equal(fgAgent.notes[0].msg.content[0].text, 'Ordinary foreground note')
+    ctx.dispose()
+  })
+
+  it('D1 retired /new-part foreground segment with historical task work stays foreground and never appends to oldFg', async () => {
+    const home = makeHome()
+    const oldFg = 'sess-fg-old-part'
+    const freshFg = 'sess-fg-fresh-part'
+    const oldAgent = makeFakeAgent(oldFg, { zeroWakeNote: true })
+    const freshAgent = makeFakeAgent(freshFg, { zeroWakeNote: true })
+    let resolvedOld = false
+    const ctx = makeFakeCtx({
+      capabilities: { zeroWakeNote: true },
+      agentsMap: new Map([[oldFg, oldAgent], [freshFg, freshAgent]]),
+    })
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          botA: {
+            id: 'botA',
+            name: 'Alpha',
+            sessionId: freshFg,
+            foregroundNoteGeneration: freshFg,
+            segments: [{ sessionId: oldFg }],
+            tasks: [],
+          },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      selfOf: id => (id === oldFg || id === freshFg ? 'botA' : undefined),
+      resolveAgent: async (sid) => {
+        if (sid === oldFg) resolvedOld = true
+        return sid === oldFg ? oldAgent : freshAgent
+      },
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: freshFg })
+    const { work: historicalTask } = rt.coordDb.createWork({
+      workId: 'hist-task-on-old-fg',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: oldFg,
+    })
+
+    const res = await rt.dispatchNote('foreground:botA', 'Note targeting stale oldFg', {
+      workId: fgWork.workId,
+      sessionId: oldFg,
+      dedupKey: 'stale-old-fg-note',
+      idempotencyKey: 'stale-old-fg-note',
+    })
+    assert.equal(res.delivered, false)
+    assert.equal(res.queuedInDb, true)
+    assert.equal(resolvedOld, false)
+    assert.equal(oldAgent.notes.length, 0, 'must not append into retired foreground segment')
+    assert.equal(rt.coordDb.listInbox(historicalTask.workId).filter(row => row.kind === 'note').length, 0)
+    const stored = rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).filter(row => row.kind === 'note')
+    assert.equal(stored.length, 1)
+    assert.equal(stored[0].payload.targetSessionId, undefined)
+    assert.equal(stored[0].payload.foregroundGeneration, freshFg)
+
+    assert.equal(await rt.drainPendingNotes(oldFg), 0, 'retired foreground segment must not drain fgWork notes')
+    assert.equal(oldAgent.notes.length, 0)
+    assert.equal(await rt.drainPendingNotes(freshFg), 1, 'live foreground segment drains the queued note')
+    assert.equal(freshAgent.notes.length, 1)
+    assert.equal(freshAgent.notes[0].msg.content[0].text, 'Note targeting stale oldFg')
+    ctx.dispose()
+  })
+
+  it('D1 dispatchNote without workId validates opts.sessionId before creating fgWork and never pollutes fgWork.sessionId', async () => {
+    const home = makeHome()
+    const fgA = 'sess-fg-a-clean'
+    const taskA = 'sess-task-a-nowork'
+    const fgB = 'sess-fg-b-clean'
+    const taskB = 'sess-task-b-stopped'
+    const fgC = 'sess-fg-c-clean'
+    const taskC = 'sess-task-c-running'
+    const foreignSession = 'sess-foreign-unowned'
+    const agentsMap = new Map([
+      [fgA, makeFakeAgent(fgA, { zeroWakeNote: true })],
+      [taskA, makeFakeAgent(taskA, { zeroWakeNote: true })],
+      [fgB, makeFakeAgent(fgB, { zeroWakeNote: true })],
+      [taskB, makeFakeAgent(taskB, { zeroWakeNote: true })],
+      [fgC, makeFakeAgent(fgC, { zeroWakeNote: true })],
+      [taskC, makeFakeAgent(taskC, { zeroWakeNote: true })],
+      [foreignSession, makeFakeAgent(foreignSession, { zeroWakeNote: true })],
+    ])
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          botA: { id: 'botA', name: 'A', sessionId: fgA, tasks: [{ id: 'ta', sessionId: taskA, status: 'stopped' }] },
+          botB: { id: 'botB', name: 'B', sessionId: fgB, tasks: [] },
+          botC: { id: 'botC', name: 'C', sessionId: fgC, tasks: [] },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const rejected = await rt.dispatchNote('foreground:botA', 'Injected foreign note', {
+      sessionId: foreignSession,
+      dedupKey: 'foreign-init-1',
+      idempotencyKey: 'foreign-init-1',
+    })
+    assert.equal(rejected.delivered, false)
+    assert.equal(rejected.queuedInDb, false)
+    assert.equal(rt.coordDb.getForegroundWork('botA'), undefined, 'foreign session must not create fgWork')
+    assert.equal(agentsMap.get(foreignSession).notes.length, 0)
+
+    const ownedNoWork = await rt.dispatchNote('foreground:botA', 'Scoped note without task work row', {
+      sessionId: taskA,
+      dedupKey: 'owned-nowork-1',
+      idempotencyKey: 'owned-nowork-1',
+    })
+    assert.equal(ownedNoWork.delivered, true)
+    assert.equal(ownedNoWork.queuedInDb, true)
+    const createdFgA = rt.coordDb.getForegroundWork('botA')
+    assert.equal(createdFgA.sessionId, fgA, 'fgWork.sessionId must use rt.chatOf, never caller opts.sessionId')
+    assert.equal(rt.coordDb.listInbox(createdFgA.workId, { unreadOnly: true })[0]?.payload.targetSessionId, taskA)
+    assert.equal(agentsMap.get(taskA).notes.length, 1)
+    assert.equal(agentsMap.get(fgA).notes.length, 0)
+
+    const { work: stoppedB } = rt.coordDb.createWork({
+      workId: 'task-b-stopped-1',
+      botId: 'botB',
+      kind: 'task',
+      status: 'running',
+      sessionId: taskB,
+    })
+    rt.coordDb.stopWork(stoppedB.workId, { reason: 'done', by: 'user' })
+    const ownedStopped = await rt.dispatchNote('fg:botB', 'Cancel note for stopped taskB', {
+      sessionId: taskB,
+      dedupKey: 'owned-stopped-b',
+      idempotencyKey: 'owned-stopped-b',
+    })
+    assert.equal(ownedStopped.delivered, true)
+    assert.equal(ownedStopped.queuedInDb, true)
+    const createdFgB = rt.coordDb.getForegroundWork('botB')
+    assert.equal(createdFgB.sessionId, fgB)
+    assert.equal(rt.coordDb.listInbox(createdFgB.workId, { unreadOnly: true })[0]?.payload.targetSessionId, taskB)
+
+    const { work: runningC } = rt.coordDb.createWork({
+      workId: 'task-c-running-1',
+      botId: 'botC',
+      kind: 'task',
+      status: 'running',
+      sessionId: taskC,
+    })
+    const ownedRunning = await rt.dispatchNote('fg:botC', 'FYI for running taskC', {
+      sessionId: taskC,
+      dedupKey: 'owned-running-c',
+      idempotencyKey: 'owned-running-c',
+    })
+    assert.equal(ownedRunning.delivered, true)
+    assert.equal(ownedRunning.queuedInDb, true)
+    assert.equal(rt.coordDb.getForegroundWork('botC'), undefined, 'active task work rebinds without creating fgWork')
+    assert.equal(rt.coordDb.listInbox(runningC.workId, { unreadOnly: true })[0]?.payload.targetSessionId, taskC)
+    ctx.dispose()
+  })
+
+  it('D1 scheduler dispatchClaimedWork, ackInbox, yieldWork, and retireForegroundNotes never leak or consume another session scoped note', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-sched'
+    const groupSession = 'sess-group-sched'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const groupAgent = makeFakeAgent(groupSession, { zeroWakeNote: true })
+    const agentsMap = new Map([[fgSession, fgAgent], [groupSession, groupAgent]])
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: { botA: { id: 'botA', name: 'Alpha', sessionId: fgSession, tasks: [] } }, rooms: {}, exchanges: [] },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      groupOwners: new Map([[groupSession, { botId: 'botA', roomId: 'r1' }]]),
+      selfOf: id => (id === fgSession ? 'botA' : rt.groupOwners.get(id)?.botId),
+      resolveLogicalSession: addr => (addr === 'foreground:botA' ? fgSession : undefined),
+      resolveAgent: async sid => agentsMap.get(sid),
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const scoped = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'scoped-grp-1',
+      bodyPreview: 'Group cancellation notice',
+      payload: { renderedText: 'Group cancellation notice', targetSessionId: groupSession },
+      wake: false,
+    }).message
+    const fgNote = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'unscoped-fg-1',
+      bodyPreview: 'Foreground FYI',
+      payload: { renderedText: 'Foreground FYI' },
+      wake: false,
+    }).message
+    const waking = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'result',
+      dedupKey: 'fg-result-1',
+      bodyPreview: 'Foreground result',
+      payload: { renderedText: 'Foreground result' },
+      wake: true,
+    }).message
+
+    await rt.kickScheduler({ workId: fgWork.workId })
+    assert.equal(fgAgent.followups.length, 1)
+    assert.equal(fgAgent.followups[0].msg.source.coordThroughSeq, waking.seq)
+    assert.equal(fgAgent.notes.length, 1, 'scoped group note must not leak into foreground DM')
+    assert.equal(fgAgent.notes[0].msg.content[0].text, 'Foreground FYI')
+
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: fgSession,
+      turn: 2,
+      source: fgAgent.followups[0].msg.source,
+    })
+    assert.deepEqual(
+      rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).map(r => r.seq),
+      [scoped.seq],
+      'ackInbox must ack waking and unscoped foreground rows while leaving scoped note unread',
+    )
+    assert.ok(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === fgNote.seq).readAt !== null)
+
+    // Committing the scoped note on the group session must not clobber fgWork.activeTurn.
+    assert.equal(rt.coordDb.getWork(fgWork.workId).activeTurn, 2)
+    assert.equal(await rt.drainPendingNotes(groupSession), 1)
+    assert.equal(groupAgent.notes.length, 1)
+    assert.equal(groupAgent.notes[0].msg.content[0].text, 'Group cancellation notice')
+
+    // End the foreground turn first (yieldWork with ackThroughSeq) and verify scoped note stays unread until group commits.
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: fgSession, turn: 2, reasonKind: 'completed', text: 'ok' })
+    assert.equal(rt.coordDb.getWork(fgWork.workId).status, 'idle')
+    assert.deepEqual(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).map(r => r.seq), [scoped.seq])
+
+    // Rolling the foreground part must not retire unread non-foreground scoped notes.
+    rt.state.bots.botA.foregroundNoteGeneration = 'fg-gen-2'
+    rt.state.bots.botA.sessionId = 'fg-gen-2'
+    rt.retireForegroundNotes('botA', 'fg-gen-2')
+    assert.deepEqual(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).map(r => r.seq), [scoped.seq])
+
+    // Re-open activeTurn=4 on fgWork and confirm group session note commit leaves it intact.
+    rt.coordDb.recordActiveTurn(fgWork.workId, 4)
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: groupSession,
+      turn: 99,
+      source: groupAgent.notes[0].msg.source,
+    })
+    assert.equal(rt.coordDb.getWork(fgWork.workId).activeTurn, 4)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
+
+    // A non-foreground work dispatched by the scheduler on groupSession also appends parked scoped notes.
+    const parked = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'scoped-grp-2',
+      bodyPreview: 'Second group notice',
+      payload: { renderedText: 'Second group notice', targetSessionId: groupSession },
+      wake: false,
+    }).message
+    const { work: nextGroupWork } = rt.coordDb.createWork({
+      workId: 'grp-task-2',
+      botId: 'botA',
+      kind: 'task',
+      status: 'idle',
+      sessionId: groupSession,
+    })
+    rt.coordDb.receiveMessage({
+      workId: nextGroupWork.workId,
+      kind: 'request',
+      dedupKey: 'grp-req-2',
+      bodyPreview: 'Run next group task',
+      payload: { renderedText: 'Run next group task' },
+      wake: true,
+    })
+    await rt.kickScheduler({ workId: nextGroupWork.workId })
+    assert.equal(groupAgent.notes.length, 2)
+    assert.equal(groupAgent.notes[1].msg.source.coordWorkId, fgWork.workId)
+    assert.equal(groupAgent.notes[1].msg.source.coordNoteSeq, parked.seq)
+    ctx.dispose()
+  })
+
+  it('D1 cancelled group delegation note survives 0.2.2-rc.5 pre-step fallback on group session without leaking to foreground DM', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-022'
+    const groupSession = 'sess-grp-022'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: false })
+    const groupAgent = makeFakeAgent(groupSession, { zeroWakeNote: false })
+    const ctx = makeFakeCtx({
+      capabilities: { zeroWakeNote: false },
+      agentsMap: new Map([[fgSession, fgAgent], [groupSession, groupAgent]]),
+    })
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: { botA: { id: 'botA', name: 'Alpha', sessionId: fgSession, foregroundNoteGeneration: 'gen-1', tasks: [] } },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      groupOwners: new Map([[groupSession, { botId: 'botA', roomId: 'r1' }]]),
+      selfOf: id => (id === fgSession ? 'botA' : rt.groupOwners.get(id)?.botId),
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const { work: groupWork } = rt.coordDb.createWork({
+      workId: 'room-work-cancel-1',
+      botId: 'botA',
+      kind: 'room_work',
+      roomId: 'r1',
+      status: 'running',
+      sessionId: groupSession,
+    })
+    // Mirrors cancel_work: stop the assignment first, then send silent note to snapshot.toSession.
+    rt.coordDb.stopWork(groupWork.workId, { reason: 'No longer needed', by: 'lead' })
+
+    const res = await rt.dispatchNote('foreground:botA', 'Cancelled: no longer needed', {
+      workId: fgWork.workId,
+      sessionId: groupSession,
+      dedupKey: 'cancel:room-work-cancel-1',
+      idempotencyKey: 'cancel:room-work-cancel-1',
+      payload: { role: 'cancelled' },
+    })
+    assert.equal(res.delivered, false)
+    assert.equal(res.queuedInDb, true)
+    assert.equal(rt.coordDb.getWork(fgWork.workId).status, 'idle', 'silent note must never wake fgWork')
+    assert.equal(rt.coordDb.listInbox(groupWork.workId).filter(r => r.kind === 'note').length, 0)
+    const fgNotes = rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true })
+    assert.equal(fgNotes.length, 1)
+    assert.equal(fgNotes[0].archived, false)
+    assert.equal(fgNotes[0].payload.targetSessionId, groupSession)
+    assert.equal(fgNotes[0].payload.foregroundGeneration, undefined)
+
+    const fgDecision = await ctx.runHook('agent/pre-step', {
+      agent: fgAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    assert.equal(fgDecision.messages.length, 1, 'foreground DM must not receive group cancellation note')
+
+    const grpDecision = await ctx.runHook('agent/pre-step', {
+      agent: groupAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    assert.equal(grpDecision.messages.length, 2, 'group session must receive its cancellation note on next turn')
+    assert.equal(grpDecision.messages[0].content[0].text, 'Cancelled: no longer needed')
+    assert.equal(grpDecision.messages[0].source.coordWorkId, fgWork.workId)
+    assert.equal(grpDecision.messages[0].source.coordNoteSeq, fgNotes[0].seq)
+
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: groupSession,
+      turn: 1,
+      source: grpDecision.messages[0].source,
+    })
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
+
+    const grpSecond = await ctx.runHook('agent/pre-step', {
+      agent: groupAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    assert.equal(grpSecond.messages.length, 1)
+    ctx.dispose()
+  })
+
+  it('D1 task session without a work row recovers scoped note on cold-activation timeout replay and drainPendingNotes', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-cold'
+    const taskSession = 'sess-task-cold-nowork'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const taskAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const agentsMap = new Map([[fgSession, fgAgent]])
+    const gate = Promise.withResolvers()
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    const rt = {
+      ctx,
+      home,
+      dispatchActivationTimeoutMs: 25,
+      state: {
+        bots: { botA: { id: 'botA', name: 'Alpha', sessionId: fgSession, tasks: [{ id: 't-cold', sessionId: taskSession, status: 'stopped' }] } },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async (sid) => {
+        if (sid === taskSession) {
+          await gate.promise
+          agentsMap.set(taskSession, taskAgent)
+          return taskAgent
+        }
+        return fgAgent
+      },
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const res = await rt.dispatchNote('foreground:botA', 'Cold task notice', {
+      workId: fgWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'cold-task-1',
+      idempotencyKey: 'cold-task-1',
+    })
+    assert.equal(res.delivered, false)
+    assert.equal(res.queuedInDb, true)
+    assert.equal(await rt.drainPendingNotes(fgSession), 0)
+    assert.equal(fgAgent.notes.length, 0)
+
+    gate.resolve()
+    assert.equal(await eventually(() => taskAgent.notes.length === 1), true, 'onLateSettle must replay scoped note to cold task session')
+    assert.equal(taskAgent.notes[0].msg.content[0].text, 'Cold task notice')
+
+    // Drain without hintWorkId (e.g. after restart) still discovers the scoped note via bot task ownership.
+    rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'cold-task-2',
+      bodyPreview: 'Second cold task notice',
+      payload: { renderedText: 'Second cold task notice', targetSessionId: taskSession },
+      wake: false,
+    })
+    assert.equal(await rt.drainPendingNotes(taskSession), 1)
+    assert.equal(taskAgent.notes.length, 2)
+    assert.equal(taskAgent.notes[1].msg.content[0].text, 'Second cold task notice')
+    ctx.dispose()
+  })
+
+  it('D1 active scoped note consumed before activation completes is never double-delivered and archived delivery requires note.archived === true', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-dedup-race'
+    const taskSession = 'sess-task-dedup-race'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const freshTaskAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const entered = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const agentsMap = new Map([[fgSession, fgAgent]])
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: { botA: { id: 'botA', name: 'Alpha', sessionId: fgSession, tasks: [{ id: 'tr', sessionId: taskSession, status: 'stopped' }] } },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async (sid) => {
+        if (sid === taskSession) {
+          entered.resolve()
+          await release.promise
+          return freshTaskAgent
+        }
+        return fgAgent
+      },
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const pending = rt.dispatchNote('foreground:botA', 'Deliver at most once', {
+      workId: fgWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'race-scoped-1',
+      idempotencyKey: 'race-scoped-1',
+    })
+    await entered.promise
+    const row = rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true })[0]
+    assert.ok(row)
+    rt.coordDb.ackInboxSeq(fgWork.workId, row.seq)
+    release.resolve()
+
+    const res = await pending
+    assert.equal(res.delivered, false, 'already-consumed active scoped note must not double-deliver')
+    assert.equal(res.queuedInDb, true)
+    assert.equal(freshTaskAgent.notes.length, 0)
+
+    // Repeat deduplicated dispatch against the already-read row on a fresh agent also must not deliver.
+    const repeat = await rt.dispatchNote('foreground:botA', 'Deliver at most once', {
+      workId: fgWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'race-scoped-1',
+      idempotencyKey: 'race-scoped-1',
+    })
+    assert.equal(repeat.delivered, false)
+    assert.equal(freshTaskAgent.notes.length, 0)
+
+    // Archived path must reject a non-archived read row even if receiveMessage reports archived: true.
+    const realReceive = rt.coordDb.receiveMessage
+    rt.coordDb.receiveMessage = (args) => {
+      const out = realReceive(args)
+      rt.coordDb.ackInboxSeq(fgWork.workId, out.message.seq)
+      return { ...out, archived: true, message: { ...out.message, archived: false, readAt: Date.now() } }
+    }
+    const spoofed = await rt.dispatchNote('foreground:botA', 'Must require note.archived', {
+      workId: fgWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'race-scoped-spoof',
+      idempotencyKey: 'race-scoped-spoof',
+    })
+    assert.equal(spoofed.delivered, false)
+    assert.equal(spoofed.queuedInDb, false)
+    assert.equal(freshTaskAgent.notes.length, 0)
+    rt.coordDb.receiveMessage = realReceive
     ctx.dispose()
   })
 

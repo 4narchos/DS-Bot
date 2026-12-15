@@ -81,6 +81,20 @@ export function install(rt) {
     if (caps.length === 0 && packs.length === 0 && loadedPacks.length === 0) {
       return `${bot?.id ?? ''}:`
     }
+    let secretViewsByName
+    const secretViewOf = (secretName) => {
+      if (secretViewsByName === undefined) {
+        const list = rt.secretsView?.()
+        const map = new Map()
+        if (Array.isArray(list)) {
+          for (const entry of list) {
+            if (typeof entry?.name === 'string' && entry.name !== '') map.set(entry.name, entry)
+          }
+        }
+        secretViewsByName = map
+      }
+      return secretViewsByName.get(secretName)
+    }
     const mcpSecretState = (item) => {
       const names = new Set()
       const scan = (raw) => {
@@ -96,6 +110,7 @@ export function install(rt) {
         let canUse = false
         let present = false
         let valueSha256 = null
+        let externalMetaSha256 = null
         let error = false
         try {
           canUse = Boolean(rt.canUseSecret?.(secretName, bot?.id))
@@ -103,11 +118,29 @@ export function install(rt) {
             const value = rt.secretValue?.(secretName)
             present = value !== undefined
             if (typeof value === 'string') valueSha256 = createHash('sha256').update(value).digest('hex')
+            const view = secretViewOf(secretName)
+            if (view?.kind === 'external') {
+              const providerId = typeof view.providerId === 'string' ? view.providerId : null
+              const providerConfig = providerId !== null
+                && state?.prefs?.secretProviders !== null
+                && typeof state?.prefs?.secretProviders === 'object'
+                && Object.hasOwn(state.prefs.secretProviders, providerId)
+                ? state.prefs.secretProviders[providerId]
+                : null
+              externalMetaSha256 = createHash('sha256').update(JSON.stringify([
+                providerId,
+                typeof view.reference === 'string' ? view.reference : null,
+                view.updatedAt ?? null,
+                typeof view.externalStatus === 'string' ? view.externalStatus : null,
+                typeof view.externalError === 'string' ? view.externalError : null,
+                providerConfig ?? null,
+              ])).digest('hex')
+            }
           }
         } catch {
           error = true
         }
-        return { name: secretName, canUse, owned, usable: canUse || owned, present, valueSha256, error }
+        return { name: secretName, canUse, owned, usable: canUse || owned, present, valueSha256, externalMetaSha256, error }
       })
     }
     const seen = new Set()
