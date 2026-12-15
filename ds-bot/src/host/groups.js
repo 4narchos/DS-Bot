@@ -5394,10 +5394,14 @@ export function install(rt) {
     if (rt.state?.questions?.[sid] !== undefined || rt.state?.views?.[sid] !== undefined) return true
     if ((ignoreSessionSwitch !== sid && rt.isSwitchingPart?.(sid) === true) || rt.isHandingOff?.(sid) === true) return true
     const workAgent = ctx.get?.('agents')?.get?.(sid)
-    if (workAgent !== undefined && (workAgent.status === 'running'
-      || (workAgent.inbox?.nextStep?.length ?? 0) > 0
-      || (workAgent.inbox?.nextTurn?.length ?? 0) > 0)) {
-      return true
+    if (workAgent !== undefined) {
+      if (workAgent.status === 'running') return true
+      const ignoreParkedInbox = ignoreSessionSwitch === sid || rt.isSamePartStalledSwitch?.(sid) === true
+      if (!ignoreParkedInbox
+        && ((workAgent.inbox?.nextStep?.length ?? 0) > 0
+          || (workAgent.inbox?.nextTurn?.length ?? 0) > 0)) {
+        return true
+      }
     }
     return false
   }
@@ -5488,12 +5492,12 @@ export function install(rt) {
   }
   rt.isRoomMemberActive = isRoomMemberActive
 
-  async function reconcileWedgedRoomWorks(roomId, botId) {
+  async function reconcileWedgedRoomWorks(roomId, botId, options = {}) {
     const canReconcile = () => {
       const currentRoom = rt.roomOf(roomId)
       if (currentRoom === undefined || rt.deletingRooms?.has(roomId) || rt.readOnly?.() !== undefined) return undefined
       if (!currentRoom.members.includes(botId)) return undefined
-      if (hasInFlightRoomMemberFence(currentRoom, botId)) return undefined
+      if (hasInFlightRoomMemberFence(currentRoom, botId, options)) return undefined
       return currentRoom
     }
     const room = canReconcile()
@@ -5514,7 +5518,7 @@ export function install(rt) {
       const memberSid = liveRoom.sessions?.[botId]
       const work = handle.getWork(snapshot.workId)
       if (!work || TERMINAL_STATUSES.has(work.status) || !isDelegationWork(work) || isHeldRoomStatus(work.status)) continue
-      if (isLiveRoomDelegationWork(handle, liveRoom, botId, memberSid, work)) continue
+      if (isLiveRoomDelegationWork(handle, liveRoom, botId, memberSid, work, options)) continue
       if (isCallWork(work)) {
         if (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
           handle.pauseWork(work.workId, {

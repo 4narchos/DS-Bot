@@ -2486,15 +2486,19 @@ export function install(rt) {
     const partRecovery = await rt.retryStalledPartSwitches?.({ botId: bot.id, sessionId: currentId })
     if (rt.readOnly?.() !== undefined || rt.botOf(bot.id) !== bot || rt.chatOf(bot.id) !== currentId) return
     if (partRecovery?.attempted === true) {
-      if (partRecovery.recovered !== true) return
       const dmBlockedByOther = blocked?.roomId === undefined && blocked?.code !== undefined && !HOST_BLOCKING_CODES.has(blocked.code)
-      if (bot.blocked?.roomId === undefined && HOST_BLOCKING_CODES.has(bot.blocked?.code)) {
-        delete bot.blocked
-        await rt.save().catch(() => {})
-        if (rt.readOnly?.() !== undefined || rt.botOf(bot.id) !== bot || rt.chatOf(bot.id) !== currentId) return
+      const hasForegroundDmFailure = dmBlockedByOther || bot.failures?.[currentId] !== undefined || runawayGuards.has(currentId)
+      if (partRecovery.recovered !== true) {
+        if (partRecovery.backgroundOnly !== true || !hasForegroundDmFailure) return
+      } else {
+        if (bot.blocked?.roomId === undefined && HOST_BLOCKING_CODES.has(bot.blocked?.code)) {
+          delete bot.blocked
+          await rt.save().catch(() => {})
+          if (rt.readOnly?.() !== undefined || rt.botOf(bot.id) !== bot || rt.chatOf(bot.id) !== currentId) return
+        }
+        void rt.kickScheduler?.({ botId: bot.id })?.catch?.(() => {})
+        if (partRecovery.wokeSession === true || (partRecovery.backgroundOnly === true && !hasForegroundDmFailure)) return
       }
-      void rt.kickScheduler?.({ botId: bot.id })?.catch?.(() => {})
-      if (partRecovery.wokeSession === true || (partRecovery.backgroundOnly === true && !dmBlockedByOther)) return
     }
     // A runaway pause keeps a compact note of what kept failing: the Continue below must
     // carry it to the model or it repeats the same calls and pauses again in a ping-pong
@@ -2507,7 +2511,8 @@ export function install(rt) {
     if (await rt.releaseKickoff(bot)) return
     if (rt.readOnly?.() !== undefined || rt.botOf(bot.id) !== bot || rt.chatOf(bot.id) !== currentId) return
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
-    const code = (blocked?.roomId === undefined ? blocked?.code : undefined) ?? bot.failures?.[currentId]?.code
+    const blockedCode = blocked?.roomId === undefined && !HOST_BLOCKING_CODES.has(blocked?.code) ? blocked?.code : undefined
+    const code = blockedCode ?? bot.failures?.[currentId]?.code
     const text = PAUSED_CODES.has(code)
       ? (pauseNote === undefined || code !== 'TURN_PAUSED_LOOP'
           ? 'Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. Re-evaluate your approach before repeating the same tool calls, then carry on.'

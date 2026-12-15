@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import { createRuntime } from '../index.js'
-import { AUTO_SWITCH_RESUME_LIMIT, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
+import { AUTO_SWITCH_RESUME_LIMIT, CONSECUTIVE_TOOL_ERROR_PAUSE, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 import { inspectDeliveryStatusFromEvents } from '../src/host/dsh-adapter.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -6071,5 +6071,478 @@ test('R7 P2-1 + P2-2 (#3770): handOnHeld checks live stalled barrier before acti
     assert.equal(resolvedIds.includes('g-b1-0'), false, 'initial reverse stalledBarrierIdx scan must detect live stall on g-b1-1 before activating older g-b1-0')
     assert.equal(resolvedIds.includes('g-b1-1'), false, 'newly stalled g-b1-1 must not be activated')
     assert.equal(host.agentOf('g-b1-2').calls.length, 0)
+  }
+})
+
+test('R8 klarkxy #4921683571 + symmetry (#3770): isLiveSessionWorkSignal ignores parked inbox on same-part stalled / switching sessions with coexisting zombie room_work, and recoverNewPart reconciles wedged room_work', async (t) => {
+  // Subcase A: same-part stalled group session with parked inbox (both nextTurn and nextStep)
+  // AND a coexisting zombie room_work -> isRoomMemberActive must be false and reconcileWedgedRoomWorks
+  // must stop the zombie work, while running status and non-stalled queued inbox remain protected.
+  {
+    const seed = makeGroupTeam()
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 60_000,
+        attempts: 5,
+        lastError: 'createSession failed',
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const zombieB1 = db.createWork({
+      workId: 'rw-r8-zombie-b1-turn',
+      workRef: 'W801',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'group',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'running',
+    }).work
+    const zombieB2 = db.createWork({
+      workId: 'rw-r8-nonstalled-b2',
+      workRef: 'W802',
+      botId: 'b2',
+      kind: 'room_work',
+      originKind: 'group',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b2',
+      sessionId: 'g-b2-1',
+      status: 'running',
+    }).work
+
+    // Park messages in stalled g-b1-1's nextTurn and nextStep, plus queued input on non-stalled g-b2-1.
+    const b1Agent = host.agentOf('g-b1-1')
+    b1Agent.inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Parked nextTurn on stalled g-b1-1' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r8-parked-turn', userOriginated: true },
+    }))
+    b1Agent.inbox.append('next-step', createUserMessage({
+      content: [{ type: 'text', text: 'Parked nextStep on stalled g-b1-1' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r8-parked-step', userOriginated: true },
+    }))
+    host.agentOf('g-b2-1').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Normal queued message on non-stalled g-b2-1' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r8-b2-live', userOriginated: true },
+    }))
+
+    // Non-stalled g-b2-1 with queued inbox MUST remain protected.
+    assert.equal(rt.isRoomMemberActive('r1', 'b2'), true, 'non-stalled idle member with queued inbox must keep room_work active')
+    assert.equal(await rt.reconcileWedgedRoomWorks('r1', 'b2'), 0)
+    assert.equal(db.getWork(zombieB2.workId).status, 'running')
+
+    // Running stalled g-b1-1 MUST remain protected even though isSamePartStalledSwitch is true.
+    b1Agent.status = 'running'
+    assert.equal(rt.isRoomMemberActive('r1', 'b1'), true, 'running agent must remain active even when same-part stalled')
+    assert.equal(await rt.reconcileWedgedRoomWorks('r1', 'b1'), 0)
+    assert.equal(db.getWork(zombieB1.workId).status, 'running')
+
+    // Once g-b1-1 is idle + same-part stalled, parked inbox MUST NOT block isRoomMemberActive or reconcileWedgedRoomWorks.
+    b1Agent.status = 'idle'
+    assert.equal(rt.isRoomMemberActive('r1', 'b1'), false, 'parked inbox on same-part stalled session must NOT make zombie room_work active')
+    assert.equal(await rt.reconcileWedgedRoomWorks('r1', 'b1'), 1, 'reconcileWedgedRoomWorks must clear zombie room_work despite parked inbox on stalled session')
+    assert.equal(db.getWork(zombieB1.workId).status, 'stopped')
+  }
+
+  // Subcase B: full recoverGroupNewPart (/new-part) with coexisting zombie room_work + parked inbox
+  // on a same-part stalled session -> must NOT reject as busy and must NOT self-abort inside
+  // runSwitch/moveOn isGoneOrStale() (`{ ignoreSessionSwitch: agent.id }`) after runSwitch clears
+  // `state.switching[agent.id].stalled` before `agent.inbox` drains.
+  {
+    const seed = makeGroupTeam()
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 60_000,
+        attempts: 5,
+        lastError: 'createSession failed',
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const zombieWork = db.createWork({
+      workId: 'rw-r8-zombie-group-new-part',
+      workRef: 'W803',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'group',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'running',
+    }).work
+
+    const b1Agent = host.agentOf('g-b1-1')
+    b1Agent.inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Parked prompt coexisting with zombie room_work' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r8-group-newpart', userOriginated: true },
+    }))
+
+    // Observe mid-switch state inside sessionController.create (after runSwitch clears `stalled`,
+    // before publishMove / inbox drain) to prove `{ ignoreSessionSwitch: 'g-b1-1' }` exempts parked inbox.
+    let observedMidSwitch = false
+    const origCreate = host.ctx.sessionController.create
+    host.ctx.sessionController.create = async (options) => {
+      observedMidSwitch = true
+      assert.equal(rt.isSamePartStalledSwitch('g-b1-1'), false, 'runSwitch resets state.switching and clears stalled before moveOn')
+      assert.equal(b1Agent.inbox.nextTurn.length, 1, 'parked inbox is still un-drained during moveOn before publishMove')
+      assert.equal(rt.isRoomMemberActive('r1', 'b1'), true, 'without ignoreSessionSwitch, active switch keeps member active')
+      assert.equal(
+        rt.isRoomMemberActive('r1', 'b1', { ignoreSessionSwitch: 'g-b1-1' }),
+        false,
+        'with ignoreSessionSwitch === agent.id, parked inbox must NOT trigger isGoneOrStale self-abort',
+      )
+      return origCreate(options)
+    }
+
+    const res = await host.call('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(observedMidSwitch, true, 'must enter runSwitch -> moveOn -> sessionController.create')
+    assert.deepEqual(res.value.skipped, [], `expected no busy skip or self-abort, got ${JSON.stringify(res.value)}`)
+    assert.equal(res.value.switched.length, 1)
+    const freshSid = res.value.switched[0].sessionId
+    assert.ok(typeof freshSid === 'string' && freshSid !== 'g-b1-1')
+    assert.equal(rt.roomOf('r1').sessions.b1, freshSid)
+    assert.equal(host.readDiskState().switching['g-b1-1'], undefined)
+    assert.equal(b1Agent.inbox.nextTurn.length, 0, 'old g-b1-1 inbox must be drained after move')
+    assert.equal(
+      host.agentOf(freshSid).calls.some(([, m]) => String(m?.content?.[0]?.text ?? '').includes('Parked prompt coexisting with zombie room_work')),
+      true,
+      'parked prompt must be forwarded to fresh part',
+    )
+    assert.equal(db.getWork(zombieWork.workId).status, 'stopped', 'coexisting zombie room_work must be reconciled during group /new-part')
+  }
+
+  // Subcase C: single-member recoverNewPart symmetry with recoverGroupNewPart — both with empty inbox
+  // (wedged running + waiting room_works) and with same-part stalled parked inbox + zombie room_work.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const wedgedRunning = db.createWork({
+      workId: 'rw-r8-single-running',
+      workRef: 'W804',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'group',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'running',
+    }).work
+    const wedgedWaiting = db.createWork({
+      workId: 'rw-r8-single-waiting',
+      workRef: 'W805',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'group',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'waiting',
+    }).work
+
+    const out = await rt.recoverNewPart('b1', 'g-b1-1', { manual: true, clean: true })
+    assert.ok(typeof out.sessionId === 'string' && out.sessionId !== 'g-b1-1')
+    assert.equal(rt.roomOf('r1').sessions.b1, out.sessionId)
+    assert.equal(db.getWork(wedgedRunning.workId).status, 'stopped', 'single-member recoverNewPart must reconcile wedged running room_work')
+    assert.equal(db.getWork(wedgedWaiting.workId).status, 'stopped', 'single-member recoverNewPart must reconcile wedged waiting room_work')
+  }
+
+  {
+    const seed = makeGroupTeam()
+    seed.switching = {
+      'g-b1-1': {
+        botId: 'b1',
+        roomId: 'r1',
+        since: Date.now() - 60_000,
+        attempts: 5,
+        lastError: 'createSession failed',
+        stalled: true,
+        stalledAt: Date.now() - 1_000,
+      },
+    }
+    const host = await startHost({ seed })
+    t.after(async () => { await host.stop() })
+    const { rt } = host
+    const db = rt.coordDb
+
+    const zombieSingle = db.createWork({
+      workId: 'rw-r8-single-stalled-parked',
+      workRef: 'W806',
+      botId: 'b1',
+      kind: 'room_work',
+      originKind: 'group',
+      roomId: 'r1',
+      logicalAddress: 'room:r1:b1',
+      sessionId: 'g-b1-1',
+      status: 'running',
+    }).work
+    host.agentOf('g-b1-1').inbox.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'Single-member stalled parked prompt' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'ex-r8-single-parked', userOriginated: true },
+    }))
+
+    const out = await rt.recoverNewPart('b1', 'g-b1-1', { manual: true, clean: true })
+    assert.ok(typeof out.sessionId === 'string' && out.sessionId !== 'g-b1-1')
+    assert.equal(rt.roomOf('r1').sessions.b1, out.sessionId)
+    assert.equal(host.readDiskState().switching['g-b1-1'], undefined)
+    assert.equal(
+      host.agentOf(out.sessionId).calls.some(([, m]) => String(m?.content?.[0]?.text ?? '').includes('Single-member stalled parked prompt')),
+      true,
+      'single-member recoverNewPart must forward parked prompt onto fresh session',
+    )
+    assert.equal(db.getWork(zombieSingle.workId).status, 'stopped', 'single-member recoverNewPart must reconcile coexisting zombie room_work')
+  }
+})
+
+test('R8 klarkxy #4921687142 (#3770): DM resumeBot decouples background task:* part-switch recovery from foreground DM failures and runawayGuards without code shadowing', async (t) => {
+  async function triggerDmLoopPause(host, sessionId = 'dm-b1') {
+    const dmAgent = host.agentOf(sessionId)
+    host.emit(sessionId, 'turn/start', { turn: 1 })
+    let pauseError
+    for (let step = 1; step <= CONSECUTIVE_TOOL_ERROR_PAUSE; step += 1) {
+      const callId = `call-loop-${step}`
+      host.emit(sessionId, 'tool/call', { callId, name: 'read_file', arguments: '{"path":"missing.txt"}' })
+      host.emit(sessionId, 'tool/result', {
+        callId,
+        isError: true,
+        message: { toolCallId: callId, isError: true, content: [{ type: 'text', text: 'ENOENT: missing.txt' }] },
+      })
+      try {
+        for (const listener of host.ctx.listeners.get('agent/pre-step') ?? []) {
+          await listener(
+            { agent: dmAgent, turn: 1, step: step + 1, messages: [], signal: AbortSignal.timeout(5_000) },
+            async () => ({ kind: 'proceed', messages: [] }),
+          )
+        }
+      } catch (error) {
+        pauseError = error
+        break
+      }
+    }
+    assert.ok(pauseError instanceof LlmError && pauseError.code === 'TURN_PAUSED_LOOP', `expected TURN_PAUSED_LOOP, got ${pauseError}`)
+    host.emit(sessionId, 'turn/end', { turn: 1, reason: { kind: 'error', error: pauseError } })
+    return pauseError
+  }
+
+  function seedBackgroundTaskStall(host, { taskSid = 'task-b1-1', setHostBlock = true } = {}) {
+    const b1 = host.rt.botOf('b1')
+    b1.tasks = [{ id: 't1', sessionId: taskSid, status: 'running', startedAt: Date.now() - 60_000 }]
+    host.rt.taskOwners.set(taskSid, { botId: 'b1', taskId: 't1' })
+    host.agentOf(taskSid)
+    host.rt.state.switching[taskSid] = {
+      botId: 'b1',
+      since: Date.now() - 60_000,
+      attempts: 5,
+      lastError: 'task session locked',
+      stalled: true,
+      stalledAt: Date.now() - 1_000,
+    }
+    if (setHostBlock) {
+      b1.blocked = {
+        code: 'PART_SWITCH_FAILED',
+        sessionId: 'dm-b1',
+        at: Date.now() - 1_000,
+      }
+    }
+  }
+
+  // Subcase 1: background task:* stalled switch stays UNRECOVERED (recovered=false, backgroundOnly=true)
+  // while foreground DM has TURN_PAUSED_LOOP (bot.failures + runawayGuards pauseNote) and bot.blocked
+  // holds background PART_SWITCH_FAILED -> foreground DM Continue MUST proceed with pauseNote and
+  // MUST leave bot.blocked intact.
+  {
+    const fail = { resolve: new Set(['task-b1-1']), resolveError: new Error('background task still locked') }
+    const host = await startHost({ fail })
+    t.after(async () => { await host.stop() })
+
+    await triggerDmLoopPause(host, 'dm-b1')
+    assert.equal(host.rt.botOf('b1').failures?.['dm-b1']?.code, 'TURN_PAUSED_LOOP')
+    seedBackgroundTaskStall(host)
+    await host.rt.save()
+
+    const dmDeliveries = []
+    const origDeliver = host.rt.deliver
+    host.rt.deliver = async (opts) => {
+      dmDeliveries.push(opts)
+      return origDeliver(opts)
+    }
+
+    const res = await host.call('resume', { botId: 'b1', sessionId: 'dm-b1' })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(host.rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED', 'unrecovered background task block must remain intact')
+    assert.ok(host.readDiskState().switching['task-b1-1'] !== undefined, 'unrecovered background task switching entry must remain')
+    assert.equal(dmDeliveries.length, 1, 'foreground DM Continue must NOT be blocked by unrecovered background task part-switch failure')
+    assert.equal(dmDeliveries[0].role, 'continue')
+    assert.match(dmDeliveries[0].text, /automatically paused to prevent a runaway loop/, 'PART_SWITCH_FAILED must NOT shadow TURN_PAUSED_LOOP')
+    assert.match(dmDeliveries[0].text, /read_file/, 'TURN_PAUSED_LOOP pauseNote detail must be preserved')
+    assert.doesNotMatch(dmDeliveries[0].text, /PART_SWITCH_FAILED/)
+  }
+
+  // Subcase 2: background task:* stalled switch RECOVERS (recovered=true, backgroundOnly=true)
+  // while foreground DM has TURN_PAUSED_LOOP (bot.failures + runawayGuards pauseNote) and bot.blocked
+  // holds background PART_SWITCH_FAILED -> clears background block AND STILL delivers foreground DM
+  // Continue with TURN_PAUSED_LOOP pauseNote (NOT swallowed and NOT shadowed by PART_SWITCH_FAILED).
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+
+    await triggerDmLoopPause(host, 'dm-b1')
+    seedBackgroundTaskStall(host)
+    await host.rt.save()
+
+    const dmDeliveries = []
+    const origDeliver = host.rt.deliver
+    host.rt.deliver = async (opts) => {
+      dmDeliveries.push(opts)
+      return origDeliver(opts)
+    }
+
+    const res = await host.call('resume', { botId: 'b1', sessionId: 'dm-b1' })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(host.readDiskState().switching['task-b1-1'], undefined, 'recovered background task switching entry must clear')
+    assert.equal(host.rt.botOf('b1').blocked, undefined, 'recovered background PART_SWITCH_FAILED block must clear')
+    assert.equal(dmDeliveries.length, 1, 'foreground DM Continue must NOT be swallowed when background task recovers')
+    assert.equal(dmDeliveries[0].role, 'continue')
+    assert.match(dmDeliveries[0].text, /automatically paused to prevent a runaway loop/)
+    assert.match(dmDeliveries[0].text, /read_file/)
+    assert.doesNotMatch(dmDeliveries[0].text, /PART_SWITCH_FAILED/)
+  }
+
+  // Subcase 3: foreground DM has TURN_PAUSED_SWITCH_LIMIT or regular model error (SERVER) in
+  // bot.failures[currentId] (without runawayGuards) while background task:* recovers -> proceeds
+  // with the exact foreground DM failure code, never shadowed by PART_SWITCH_FAILED.
+  {
+    const host = await startHost()
+    t.after(async () => { await host.stop() })
+
+    host.emit('dm-b1', 'turn/start', { turn: 1 })
+    host.emit('dm-b1', 'turn/end', { turn: 1, reason: { kind: 'error', error: new LlmError('Paused', 'TURN_PAUSED_SWITCH_LIMIT') } })
+    assert.equal(host.rt.botOf('b1').failures?.['dm-b1']?.code, 'TURN_PAUSED_SWITCH_LIMIT')
+    seedBackgroundTaskStall(host)
+    await host.rt.save()
+
+    const dmDeliveries = []
+    const origDeliver = host.rt.deliver
+    host.rt.deliver = async (opts) => {
+      dmDeliveries.push(opts)
+      return origDeliver(opts)
+    }
+
+    const res = await host.call('resume', { botId: 'b1', sessionId: 'dm-b1' })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(host.rt.botOf('b1').blocked, undefined)
+    assert.equal(dmDeliveries.length, 1)
+    assert.match(dmDeliveries[0].text, /automatically paused to prevent a runaway loop/)
+    assert.doesNotMatch(dmDeliveries[0].text, /PART_SWITCH_FAILED/)
+
+    // Now test regular SERVER model error with unrecovered background task:* stall.
+    host.fail.resolve = new Set(['task-b1-1'])
+    host.fail.resolveError = new Error('task still unavailable')
+    host.emit('dm-b1', 'turn/start', { turn: 2 })
+    host.emit('dm-b1', 'turn/end', { turn: 2, reason: { kind: 'error', error: new LlmError('upstream 500', 'SERVER') } })
+    assert.equal(host.rt.botOf('b1').failures?.['dm-b1']?.code, 'SERVER')
+    seedBackgroundTaskStall(host)
+    await host.rt.save()
+
+    const res2 = await host.call('resume', { botId: 'b1', sessionId: 'dm-b1' })
+    assert.equal(res2.ok, true, JSON.stringify(res2))
+    assert.equal(host.rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED', 'unrecovered background block stays intact')
+    assert.equal(dmDeliveries.length, 2)
+    assert.match(dmDeliveries[1].text, /Your last turn failed \(SERVER\)/)
+  }
+
+  // Subcase 4: foreground DM has runawayGuards ONLY (no bot.failures[currentId]) while background
+  // task:* switch is unrecovered -> still proceeds via runawayGuards.has(currentId).
+  {
+    const fail = { resolve: new Set(['task-b1-1']), resolveError: new Error('task locked') }
+    const host = await startHost({ fail })
+    t.after(async () => { await host.stop() })
+
+    host.emit('dm-b1', 'turn/start', { turn: 1 })
+    host.emit('dm-b1', 'tool/call', { callId: 'c-guard-only', name: 'read_file', arguments: '{"path":"a.txt"}' })
+    host.emit('dm-b1', 'tool/result', {
+      callId: 'c-guard-only',
+      isError: true,
+      message: { toolCallId: 'c-guard-only', isError: true, content: [{ type: 'text', text: 'err' }] },
+    })
+    host.emit('dm-b1', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
+    assert.equal(host.rt.botOf('b1').failures?.['dm-b1'], undefined)
+    seedBackgroundTaskStall(host)
+    await host.rt.save()
+
+    const dmDeliveries = []
+    const origDeliver = host.rt.deliver
+    host.rt.deliver = async (opts) => {
+      dmDeliveries.push(opts)
+      return origDeliver(opts)
+    }
+
+    const res = await host.call('resume', { botId: 'b1', sessionId: 'dm-b1' })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(host.rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED')
+    assert.equal(dmDeliveries.length, 1, 'runawayGuards.has(currentId) must let foreground DM Continue proceed')
+    assert.doesNotMatch(dmDeliveries[0].text, /PART_SWITCH_FAILED/)
+  }
+
+  // Subcase 5: contrast checks —
+  // (a) background task:* unrecovered with NO foreground DM failure -> must NOT deliver to DM;
+  // (b) foreground DM's OWN stalled switch failing to recover (backgroundOnly=false) even when
+  //     bot.failures['dm-b1'] exists -> must still return early and NOT deliver into stalled DM.
+  {
+    const fail = { resolve: new Set(['task-b1-1', 'dm-b1']), resolveError: new Error('locked') }
+    const host = await startHost({ fail })
+    t.after(async () => { await host.stop() })
+
+    seedBackgroundTaskStall(host)
+    await host.rt.save()
+
+    const dmDeliveries = []
+    const origDeliver = host.rt.deliver
+    host.rt.deliver = async (opts) => {
+      dmDeliveries.push(opts)
+      return origDeliver(opts)
+    }
+
+    const resNoFg = await host.call('resume', { botId: 'b1', sessionId: 'dm-b1' })
+    assert.equal(resNoFg.ok, true, JSON.stringify(resNoFg))
+    assert.equal(host.rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED')
+    assert.equal(dmDeliveries.length, 0, 'unrecovered background task without foreground DM failure must NOT send DM prompt')
+
+    // Now add a foreground DM stalled switch + foreground DM failure -> backgroundOnly=false,
+    // recovered=false -> MUST return early and NOT send DM prompt into stalled DM part.
+    delete host.rt.state.switching['task-b1-1']
+    host.rt.state.switching['dm-b1'] = {
+      botId: 'b1',
+      since: Date.now() - 60_000,
+      attempts: 5,
+      lastError: 'dm session locked',
+      stalled: true,
+      stalledAt: Date.now() - 1_000,
+    }
+    host.rt.botOf('b1').failures = { 'dm-b1': { code: 'SERVER', message: 'upstream 500', at: Date.now() } }
+    await host.rt.save()
+
+    const resOwnStall = await host.call('resume', { botId: 'b1', sessionId: 'dm-b1' })
+    assert.equal(resOwnStall.ok, true, JSON.stringify(resOwnStall))
+    assert.equal(host.rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED')
+    assert.equal(dmDeliveries.length, 0, 'unrecovered foreground DM part switch must still block DM Continue delivery')
   }
 })

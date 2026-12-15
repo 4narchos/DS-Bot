@@ -5862,6 +5862,9 @@ export function install(rt) {
     // old inbox), then whatever waited. It moves first; only after that does the old
     // inbox give it up, so a failure keeps it.
     const held = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+    if (job.manualClean === true && room !== undefined && bot !== undefined && held.length > 0) {
+      await rt.reconcileWedgedRoomWorks?.(room.id, bot.id, { ignoreSessionSwitch: agent.id })?.catch?.(() => {})
+    }
     const carry = []
     let folder
     let budgeted = carried
@@ -8068,6 +8071,9 @@ export function install(rt) {
       delete bot.failures[targetId]
       if (Object.keys(bot.failures).length === 0) delete bot.failures
       await rt.save()
+    }
+    if (place.roomId !== undefined) {
+      await rt.reconcileWedgedRoomWorks?.(place.roomId, bot.id)?.catch?.(() => {})
     }
     if (hadStalledSwitch) rt.reconcileScheduler?.({ reason: 'part_switched' })
     const nextId = place.roomId === undefined ? (threadCurrentOfPart(bot, targetId) ?? rt.chatOf(bot.id)) : rt.roomOf(place.roomId)?.sessions?.[bot.id]
