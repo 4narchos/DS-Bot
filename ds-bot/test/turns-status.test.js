@@ -257,3 +257,62 @@ test('overlapping tool calls fall back to the remaining active call and its own 
   assert.equal(rt.doingOf(rt.live.get('gb')).tool, undefined)
   assert.equal(rt.activityView().b, 'thinking')
 })
+
+test('local CLI status description refresh keeps toolSince of the running call', async (t) => {
+  const { rt, emit, stop } = await start()
+  t.after(stop)
+
+  const turnStart = Date.now() - (60 * 60_000 + 5_000)
+  const toolStart = Date.now() - (2 * 60_000 + 5_000)
+  emit('b', 'turn/start', { turn: 1 }, { time: turnStart })
+  rt.noteLocalAgentEvent('b', { type: 'activity', text: '▸ Run `pwsh foo.js`', time: toolStart })
+  assert.equal(rt.doingOf(rt.live.get('b')).toolSince, toolStart)
+
+  rt.noteLocalAgentEvent('b', { type: 'status', text: 'Run `pwsh foo.js` extra=1' })
+  assert.equal(rt.doingOf(rt.live.get('b')).tool, 'cli')
+  assert.equal(rt.doingOf(rt.live.get('b')).note, 'Run pwsh foo.js extra=1')
+  assert.equal(rt.doingOf(rt.live.get('b')).toolSince, toolStart)
+  assert.equal(
+    rt.statusOf('b'),
+    'working in its own chat for 60 min, for the user: running cli (for 2 min)',
+  )
+})
+
+test('local CLI status with event.time does not overwrite the running call since', async (t) => {
+  const { rt, emit, stop } = await start()
+  t.after(stop)
+
+  const turnStart = Date.now() - (60 * 60_000 + 5_000)
+  const toolStart = Date.now() - (2 * 60_000 + 5_000)
+  emit('b', 'turn/start', { turn: 1 }, { time: turnStart })
+  rt.noteLocalAgentEvent('b', { type: 'activity', text: '▸ Run `pwsh foo.js`', time: toolStart })
+
+  rt.noteLocalAgentEvent('b', {
+    type: 'status',
+    text: 'Run `pwsh foo.js` extra=1',
+    time: Date.now(),
+  })
+  assert.equal(rt.doingOf(rt.live.get('b')).toolSince, toolStart)
+  assert.equal(
+    rt.statusOf('b'),
+    'working in its own chat for 60 min, for the user: running cli (for 2 min)',
+  )
+
+  const waitStart = Date.now() - (3 * 60_000 + 5_000)
+  rt.noteLocalAgentEvent('b', {
+    type: 'status',
+    text: 'Waiting on subagent · Probe',
+    waiting: true,
+    time: waitStart,
+  })
+  assert.equal(rt.doingOf(rt.live.get('b')).toolSince, waitStart)
+
+  rt.noteLocalAgentEvent('b', {
+    type: 'status',
+    text: 'Waiting on 2 subagents',
+    waiting: true,
+    time: Date.now(),
+  })
+  assert.equal(rt.doingOf(rt.live.get('b')).note, 'Waiting on 2 subagents')
+  assert.equal(rt.doingOf(rt.live.get('b')).toolSince, waitStart)
+})

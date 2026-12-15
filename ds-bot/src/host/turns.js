@@ -1687,13 +1687,17 @@ export function install(rt) {
     }
     const doing = localActivityOf(text)
     if (doing === undefined) return
-    const sameStatus = event.type === 'status'
-      && entry.localDoing?.tool === doing.tool
-      && entry.localDoing?.note === doing.note
-      && (entry.localDoing?.waiting === true) === (event.waiting === true)
-      && Number.isFinite(entry.localDoing?.since)
-    const since = Number.isFinite(event.time) ? event.time : (sameStatus ? entry.localDoing.since : Date.now())
-    entry.localDoing = event.waiting === true ? { ...doing, waiting: true, since } : { ...doing, since }
+    const waiting = event.waiting === true
+    // ACP status refreshes rewrite the description (and may carry event.time)
+    // without starting a new run. Keep since unless this is a new activity, the
+    // first local doing, or a waiting-phase switch.
+    const restart = event.type === 'activity'
+      || entry.localDoing === undefined
+      || (entry.localDoing.waiting === true) !== waiting
+    const since = !restart && Number.isFinite(entry.localDoing?.since)
+      ? entry.localDoing.since
+      : (Number.isFinite(event.time) ? event.time : Date.now())
+    entry.localDoing = waiting ? { ...doing, waiting: true, since } : { ...doing, since }
     showCall(id, entry)
     if (event.type === 'activity') {
       if (event.failed !== true) {
