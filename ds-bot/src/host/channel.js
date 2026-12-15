@@ -1753,7 +1753,7 @@ export function install(rt) {
                   notifySendConfirmed(confirmed, callerRequestId)
                   return ok(true)
                 }
-                return unconfirmedSendFailure(confirmed)
+                return unconfirmedSendFailure(confirmed, callerRequestId)
               }
             }
             return missingImage
@@ -1822,11 +1822,11 @@ export function install(rt) {
             disposeClaimed()
           }
           if (delivered?.deferred === true) {
-            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: delivered.requestId ?? requestId })
+            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: callerRequestId ?? requestId })
           }
           const confirmed = await confirmSendForHttp(delivered, requestId, body.sessionId, signal, { remote })
           if (!isConfirmedDurableNow(confirmed)) {
-            return unconfirmedSendFailure(confirmed)
+            return unconfirmedSendFailure(confirmed, callerRequestId ?? requestId)
           }
           notifySendConfirmed(confirmed, callerRequestId)
           return ok(true)
@@ -2849,7 +2849,7 @@ export function install(rt) {
     if (callerId !== '' && callerId !== reqId) emit(callerId)
   }
 
-  function unconfirmedSendFailure(confirmed) {
+  function unconfirmedSendFailure(confirmed, callerRequestId) {
     if (confirmed?.turnError !== undefined) {
       return fail(
         confirmed.turnError.message || 'Turn failed before saving message',
@@ -2857,7 +2857,10 @@ export function install(rt) {
         confirmed.turnError.code ? { turnErrorCode: confirmed.turnError.code } : {},
       )
     }
-    return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
+    const callerId = typeof callerRequestId === 'string' && callerRequestId.trim() !== ''
+      ? callerRequestId.trim()
+      : (typeof confirmed?.requestId === 'string' && confirmed.requestId.trim() !== '' ? confirmed.requestId.trim() : undefined)
+    return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: callerId })
   }
 
   // Synchronous zero-await check called right before returning HTTP `ok(true)` so a

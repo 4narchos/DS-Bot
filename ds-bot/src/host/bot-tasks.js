@@ -576,9 +576,13 @@ export function install(rt) {
       return cleaned === '' ? undefined : { message: cleaned }
     }
     if (typeof raw !== 'object') return undefined
-    const code = typeof raw.code === 'string' && raw.code.trim() !== '' ? raw.code.trim() : undefined
+    let code = typeof raw.code === 'string' && raw.code.trim() !== '' ? raw.code.trim() : undefined
     const rawMsg = typeof raw.message === 'string' ? raw.message.trim() : ''
-    const authLike = code === 'AUTH' || raw.status === 401 || raw.status === 403
+    const authLike = code === 'AUTH' || code === 'HTTP_401' || code === 'HTTP_403'
+      || raw.status === 401 || raw.status === 403
+    if (authLike && (code === undefined || code === 'UNKNOWN' || code === 'HTTP_401' || code === 'HTTP_403')) {
+      code = 'AUTH'
+    }
     const message = authLike || rawMsg === ''
       ? undefined
       : cleanText(rawMsg, { redact: rt.redactSecrets, maxLength: 500 }).trim() || undefined
@@ -610,7 +614,7 @@ export function install(rt) {
       if (ev?.type === 'turn/end') {
         if (claimedInTurn) {
           turnError = ev.data?.reason?.kind === 'error'
-            ? normalizeBurnedTurnError(ev.data.reason.error ?? ev.data.reason.failure)
+            ? (normalizeBurnedTurnError(ev.data.reason.error ?? ev.data.reason.failure) ?? {})
             : undefined
           claimedInTurn = false
         }

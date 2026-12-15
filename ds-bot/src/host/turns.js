@@ -2142,7 +2142,15 @@ export function install(rt) {
         ? entry.at
         : undefined
       if (at !== undefined && Number.isFinite(bot.blocked.at) && bot.blocked.at > at) continue
+      const blockedSessionId = typeof bot.blocked.sessionId === 'string' && bot.blocked.sessionId !== ''
+        ? bot.blocked.sessionId
+        : undefined
+      const currentId = typeof rt.chatOf === 'function' ? rt.chatOf(botId) : undefined
       delete bot.blocked
+      if (blockedSessionId !== undefined) lostUserPrompts.delete(blockedSessionId)
+      if (typeof currentId === 'string' && currentId !== '' && currentId !== blockedSessionId) {
+        lostUserPrompts.delete(currentId)
+      }
       dismissed.push(botId)
     }
     if (dismissed.length > 0) await rt.save()
@@ -2442,10 +2450,32 @@ export function install(rt) {
         try {
           await rt.ensureCapabilities?.(currentId)
           const agent = await rt.resolveAgent(currentId)
+          const reissued = []
           for (const item of lost) {
-            agent.followup(createUserMessage({ content: item.content, source: { kind: 'user', rpcId: randomUUID() } }))
+            const freshRpcId = randomUUID()
+            agent.followup(createUserMessage({ content: item.content, source: { kind: 'user', rpcId: freshRpcId } }))
+            if (typeof item.rpcId === 'string' && item.rpcId !== '') reissued.push([item.rpcId, freshRpcId])
           }
-          await ctx.sessions?.flush?.(agent.session)
+          for (const [fromRpcId, toRpcId] of reissued) {
+            rt.noteReissuedPrompt?.(currentId, fromRpcId, toRpcId)
+          }
+          const flushed = await ctx.sessions?.flush?.(agent.session)
+          if (flushed !== false) {
+            for (const [fromRpcId, toRpcId] of reissued) {
+              rt.publishFeed?.('send-confirmed', {
+                requestId: fromRpcId,
+                sessionId: currentId,
+                chatId: bot.id,
+              })
+              if (toRpcId !== fromRpcId) {
+                rt.publishFeed?.('send-confirmed', {
+                  requestId: toRpcId,
+                  sessionId: currentId,
+                  chatId: bot.id,
+                })
+              }
+            }
+          }
           return
         } catch (error) {
           if (!lostUserPrompts.has(currentId)) rememberLostUserPrompt(currentId, lost)

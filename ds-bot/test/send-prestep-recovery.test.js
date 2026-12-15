@@ -184,10 +184,16 @@ test('resumeBot re-delivers a lost pre-step user message and never double-sends 
   })
   t.after(off)
 
+  const lostReqId = `req-lost-${randomUUID()}`
   const lostQuestion = `What is the exact rollback command for staging? ${randomUUID()}`
+  const confirmedIds = []
+  const offFeed = host.rt.subscribeFeed((event, data) => {
+    if (event === 'send-confirmed' && typeof data?.requestId === 'string') confirmedIds.push(data.requestId)
+  })
+  t.after(offFeed)
   const fail1 = await host.postBot('send', {
     sessionId: chief.id,
-    requestId: `req-lost-${randomUUID()}`,
+    requestId: lostReqId,
     text: lostQuestion,
   })
   assert.equal(fail1.body.ok, false)
@@ -199,6 +205,7 @@ test('resumeBot re-delivers a lost pre-step user message and never double-sends 
   assert.deepEqual(resumed.body, { ok: true, value: true })
   await settle(() => seenStreams.length >= 1, 5000, 'resumeBot did not trigger a model stream')
   await waitAgentIdle(host, chief.sessionId)
+  assert.ok(confirmedIds.includes(lostReqId), 'resumeBot must emit send-confirmed for the original requestId')
 
   const streamUserTexts = seenStreams[0]
   assert.ok(
@@ -213,6 +220,20 @@ test('resumeBot re-delivers a lost pre-step user message and never double-sends 
   const resumedUserMsgs = eventsAfterResume.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === lostQuestion)
   assert.equal(resumedUserMsgs.length, 1)
   assert.equal(resumedUserMsgs[0].data?.source?.kind, 'user')
+
+  const retryOriginal = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: lostReqId,
+    text: lostQuestion,
+  })
+  assert.deepEqual(retryOriginal.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+  const eventsAfterOriginalRetry = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(
+    eventsAfterOriginalRetry.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === lostQuestion).length,
+    1,
+    'FailedSendBar retry of the original requestId after resumeBot must not double-send',
+  )
 
   failPreStep = true
   const manualQuestion = `Manual resend question ${randomUUID()}`
@@ -342,4 +363,120 @@ test('already-admitted prompts still deduplicate and abort-without-turnError sta
   assert.equal(allEvents.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === admittedText).length, 1)
   assert.equal(allEvents.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === pendingText).length, 1)
   assert.equal(allEvents.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === abortText).length, 1)
+})
+
+test('reissued burned send that then fails without turnError returns the caller requestId', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+  const callerId = `req-reissue-caller-${randomUUID()}`
+  const bodyText = `REISSUE-UNCONFIRMED-${randomUUID()}`
+  const promptedIds = []
+  const origPrompt = host.root.sessionController.prompt.bind(host.root.sessionController)
+  host.root.sessionController.prompt = async (req, sig) => {
+    if (typeof req?.requestId === 'string') promptedIds.push(req.requestId)
+    return origPrompt(req, sig)
+  }
+
+  let phase = 'burn'
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (!payload.messages?.some(msg => msg?.source?.kind === 'user')) return next()
+    if (phase === 'burn') {
+      await delay(20)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    if (phase === 'abort') {
+      phase = 'done'
+      await delay(20)
+      payload.agent.cancel({ kind: 'user' })
+      payload.signal.throwIfAborted()
+    }
+    return next()
+  })
+  t.after(off)
+
+  const burnRes = await host.postBot('send', { sessionId: chief.id, requestId: callerId, text: bodyText })
+  assert.equal(burnRes.body.ok, false)
+  assert.equal(burnRes.body.error.code, 'bot/error')
+  await waitAgentIdle(host, chief.sessionId)
+
+  phase = 'abort'
+  const retryRes = await host.postBot('send', { sessionId: chief.id, requestId: callerId, text: bodyText })
+  assert.equal(retryRes.body.ok, false)
+  assert.equal(retryRes.body.error.code, 'bot/unavailable')
+  assert.equal(retryRes.body.error.details.requestId, callerId, 'bot/unavailable must keep the caller idempotency key')
+  assert.ok(promptedIds.includes(callerId), 'first attempt must prompt with the caller id')
+  assert.ok(
+    promptedIds.some(id => id !== callerId),
+    'retry of a burned caller id must mint a different internal prompt id',
+  )
+  assert.equal(retryRes.body.error.details.requestId === promptedIds.at(-1), false)
+})
+
+test('pre-step 401 without a code returns bot/error AUTH instead of bot/unavailable', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+  const reqId = `req-auth-${randomUUID()}`
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (payload.messages?.some(msg => msg?.source?.rpcId === reqId)) {
+      await delay(20)
+      throw new LlmError('provider rejected the request', 'UNKNOWN', { status: 401 })
+    }
+    return next()
+  })
+  t.after(off)
+
+  const res = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: `AUTH-401-${randomUUID()}` })
+  assert.equal(res.body.ok, false)
+  assert.equal(res.body.error.code, 'bot/error')
+  assert.equal(res.body.error.details.requestId, undefined)
+  assert.equal(res.body.error.details.turnErrorCode, 'AUTH')
+  await waitAgentIdle(host, chief.sessionId)
+
+  const burned = await host.rt.inspectBurnedPrompt(chief.sessionId, reqId)
+  assert.equal(burned.burned, true)
+  assert.equal(burned.turnError?.code, 'AUTH')
+})
+
+test('dismiss-blocked drops lostUserPrompts so resume does not resend the abandoned question', async (t) => {
+  const seenStreams = []
+  const host = await createRealDshWebHost(t, {
+    onStream: async (options) => {
+      seenStreams.push(options.messages.filter(m => m.role === 'user').map(textOf))
+    },
+  })
+  const chief = await chiefOf(host)
+  const abandoned = `ABANDONED-QUESTION-${randomUUID()}`
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (payload.messages?.some(msg => msg?.source?.kind === 'user' && textOf(msg).includes(abandoned))) {
+      await delay(20)
+      throw new LlmError('quota exhausted', 'QUOTA')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const failRes = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: `req-abandon-${randomUUID()}`,
+    text: abandoned,
+  })
+  assert.equal(failRes.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+  const afterFail = (await host.postBot('state', {})).body.value.bots.find(b => b.id === chief.id)
+  assert.equal(afterFail.blocked?.code, 'QUOTA')
+
+  const dismissed = await host.postBot('dismiss-blocked', { botId: chief.id })
+  assert.deepEqual(dismissed.body, { ok: true, value: { dismissed: [chief.id] } })
+
+  const resumed = await host.postBot('resume', { botId: chief.id })
+  assert.deepEqual(resumed.body, { ok: true, value: true })
+  await settle(() => seenStreams.length >= 1, 5000, 'resume after dismiss did not start a stream')
+  await waitAgentIdle(host, chief.sessionId)
+
+  assert.ok(
+    seenStreams.every(texts => texts.every(text => !text.includes(abandoned))),
+    `dismissed lost prompt must not be re-delivered, got ${JSON.stringify(seenStreams)}`,
+  )
+  const events = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === abandoned).length, 0)
 })
