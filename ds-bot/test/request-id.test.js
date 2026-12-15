@@ -45,7 +45,7 @@ function team({ group = false } = {}) {
 
 // The plugin in a home of its own, with a stand-in DSH around it. The seed is written the
 // first time; a later boot keeps the state the first run saved.
-async function boot(home, seed) {
+async function boot(home, seed, runtimeOverrides) {
   if (seed !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const ctx = fakeContext()
   const agents = new Map()
@@ -96,6 +96,7 @@ async function boot(home, seed) {
     sessions: { flush: async () => {} },
   })
   rt = createRuntime(ctx, { home })
+  if (runtimeOverrides) Object.assign(rt, runtimeOverrides)
   let seq = 0
   const emit = (id, type, data) => {
     for (const listener of ctx.listeners.get('session/event') ?? []) {
@@ -260,7 +261,14 @@ test('separate request IDs get separate assignments; retrying one does not enque
 
 test('a request with an id that queues, or that answers the user, goes out once', async (t) => {
   const home = tempHome()
-  const { rt, agents, emit, tool, stop } = await boot(home, team())
+  // Push background retry well past the 10s wait and disable periodic reconcile
+  // so secondSent can only resolve from the turn/end immediate auto-dequeue path,
+  // never from the default 2s retry timer (#3771).
+  const { rt, agents, emit, tool, stop } = await boot(home, team(), {
+    schedulerRetryInitialMs: 60_000,
+    schedulerRetryMaxMs: 60_000,
+    schedulerReconcileIntervalMs: 0,
+  })
   t.after(async () => { await stop(); cleanup(home) })
 
   // Writer runs queued work #W1 first; a second deliver_to 'user' request queues in SQLite `fg:b` until #W1 settles.
@@ -277,12 +285,13 @@ test('a request with an id that queues, or that answers the user, goes out once'
   const firstMsg = agents.get('b').calls[0][1]
   // Wait for the second send's own signal, not a polling window: on a slow
   // runner the scheduler can pump fg:b again inside a poll window and land a
-  // third call before the count is read (#3771). The turn/end auto-dequeue
-  // must resolve secondSent on its own: a timeout here fails the test before
-  // any kickScheduler call, so the kick can never mask a broken auto path by
-  // fabricating the second call. Only after the automatic send is proven do
-  // we kick once more to drain any in-flight pump, so a real double dispatch
-  // still fails the === 2 below.
+  // third call before the count is read (#3771). With background retry pushed
+  // to 60s and periodic reconcile disabled, only the turn/end immediate
+  // auto-dequeue path can resolve secondSent within the 10s wait: a timeout
+  // fails before any kickScheduler call, so neither a timer nor the final kick
+  // can mask a broken auto path. Only after the automatic send is proven do we
+  // kick once more to drain any in-flight pump, so a real double dispatch still
+  // fails the === 2 below.
   const writer = agents.get('b')
   const realFollowup = writer.followup
   let resolveSecond
