@@ -3389,31 +3389,88 @@ export function install(rt) {
 
   const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
   const assemblyToolSets = new WeakMap()
-  // DSH reads the assembly's tool set after prompt variables and before the
-  // presentation waterfall. Keep registered names intact for toolOrder.
-  systemPrompt?.variable?.('ds_bot_connector_scope', (context) => {
-    const { agent, scope } = context
-    const previous = assemblyToolSets.get(context)
-    const toolSet = previous?.filtered === context.toolSet ? previous?.original : context.toolSet
-    if (previous !== undefined) {
-      context.toolSet = toolSet
+  const assemblyToolSteps = new WeakMap()
+  const canAssignProp = (obj, prop) => {
+    const desc = Object.getOwnPropertyDescriptor(obj, prop)
+    return desc !== undefined ? (desc.writable === true || typeof desc.set === 'function') : Object.isExtensible(obj)
+  }
+  const restoreAssemblyTools = (context) => {
+    if (context === null || typeof context !== 'object') return { toolSet: undefined, toolStep: undefined }
+    const previousSet = assemblyToolSets.get(context)
+    const toolSet = previousSet?.filtered === context.toolSet ? previousSet?.original : context.toolSet
+    if (previousSet !== undefined) {
+      if (previousSet.filtered === context.toolSet) {
+        if (previousSet.hadOwn) context.toolSet = toolSet
+        else delete context.toolSet
+      }
       assemblyToolSets.delete(context)
     }
+    const previousStep = assemblyToolSteps.get(context)
+    const toolStep = previousStep?.filtered === context.toolStep ? previousStep?.original : context.toolStep
+    if (previousStep !== undefined) {
+      if (previousStep.filtered === context.toolStep) {
+        if (previousStep.hadOwn) context.toolStep = toolStep
+        else delete context.toolStep
+      }
+      assemblyToolSteps.delete(context)
+    }
+    return { toolSet, toolStep }
+  }
+  // DSH reads the assembly's toolSet (0.2.2) or toolStep (0.3.0) after prompt
+  // variables and before the presentation waterfall, and keeps `tools`
+  // provider-owned (ignoring waterfall mutations). Keep registered names
+  // intact for toolOrder.
+  systemPrompt?.variable?.('ds_bot_connector_scope', (context) => {
+    if (context === null || typeof context !== 'object') return
+    const { agent, scope } = context
+    const { toolSet, toolStep } = restoreAssemblyTools(context)
     const id = scope?.session?.id ?? agent?.session?.id ?? agent?.id
     if (scope === undefined || !rt.isBotSession(id)) return
+    flushPendingToolMasks()
     const prefixes = connectorPrefixesFor(rt.selfOf(id))
-    if (!prefixes.some(Boolean)) return
-    if (typeof ctx.tools.definitions !== 'function') return
-    const filtered = {
-      dispose() {},
-      view(viewScope) {
-        if (viewScope !== scope) return new Map()
-        const tools = ctx.tools.definitions(scope, toolSet)
-        return new Map(tools.filter(tool => !matchesConnectorPrefix(tool.name, prefixes)).map(tool => [tool.name, tool]))
-      },
+    const hasConnectorOff = prefixes.some(Boolean)
+    if (hasConnectorOff && typeof ctx.tools?.definitions === 'function' && canAssignProp(context, 'toolSet')) {
+      const hadOwn = Object.hasOwn(context, 'toolSet')
+      const filtered = {
+        dispose() {},
+        view(viewScope) {
+          if (viewScope !== scope) return new Map()
+          const tools = ctx.tools.definitions(scope, toolSet)
+          return new Map(tools.filter(tool => !matchesConnectorPrefix(tool.name, prefixes)).map(tool => [tool.name, tool]))
+        },
+      }
+      context.toolSet = filtered
+      assemblyToolSets.set(context, { original: toolSet, filtered, hadOwn })
     }
-    context.toolSet = filtered
-    assemblyToolSets.set(context, { original: toolSet, filtered })
+    const hasStep = toolStep !== undefined && toolStep.agent === scope && Array.isArray(toolStep.declarations)
+    if (hasStep || (hasConnectorOff && typeof ctx.tools?.getAll === 'function')) {
+      let declarations
+      if (hasStep) {
+        declarations = toolStep.declarations
+      } else {
+        try {
+          declarations = ctx.tools.getAll(scope)
+        } catch {
+          declarations = undefined
+        }
+      }
+      if (Array.isArray(declarations)) {
+        const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
+        const dropName = name => hidden.has(name) || (hasConnectorOff && matchesConnectorPrefix(name, prefixes))
+        const kept = declarations.filter(tool => !dropName(tool?.name))
+        if (kept.length < declarations.length && canAssignProp(context, 'toolStep')) {
+          const hadOwn = Object.hasOwn(context, 'toolStep')
+          const keptByName = new Map(kept.map(tool => [tool.name, tool]))
+          const filtered = {
+            agent: scope,
+            declarations: kept,
+            declares: definition => definition !== undefined && keptByName.get(definition.name) === definition,
+          }
+          context.toolStep = filtered
+          assemblyToolSteps.set(context, { original: toolStep, filtered, hadOwn })
+        }
+      }
+    }
   })
 
   const filterAssembled = (agent, id, assembled) => {
@@ -3451,7 +3508,13 @@ export function install(rt) {
   ctx.on('system-prompt/assemble', async function scopeTeamTools(_assembly, context, next) {
     flushPendingToolMasks()
     const agent = context?.agent
-    if (agent === undefined) return next()
+    if (agent === undefined) {
+      try {
+        return await next()
+      } finally {
+        restoreAssemblyTools(context)
+      }
+    }
     const id = agent.session?.id ?? agent.id
     try {
       await rt.load()
@@ -3460,7 +3523,12 @@ export function install(rt) {
     } catch (error) {
       rt.warn('ds-bot: scoping the tools of %s failed: %s', id, error)
     }
-    let assembled = await next()
+    let assembled
+    try {
+      assembled = await next()
+    } finally {
+      restoreAssemblyTools(context)
+    }
     const held = scoped.get(id)
     if (held?.unlisted !== undefined && held.unlisted.size > 0) {
       if (!Array.isArray(assembled?.tools)) {

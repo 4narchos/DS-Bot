@@ -1155,3 +1155,64 @@ test('speech auto mode falls back from deepseek-asr to local ready recognizer wh
   await transcribeWave(speech, autoRemovedProvider, new Uint8Array([1, 2, 3]), new AbortController().signal, { allowDeepseekAsr: false })
   assert.equal(sent[0]?.providerId, 'sensevoice', 'auto mode pointing at removed provider sends the resolved fallback providerId')
 })
+
+test('ds_bot_connector_scope filters DSH 0.3.0 toolStep / getAll assemblies while preserving PTC ToolStep identity', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-prompt-toolstep-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEST_TEAM))
+  const vars = new Map()
+  const systemPrompt = {
+    variable: (name, fn) => { vars.set(name, fn); return () => vars.delete(name) },
+    section: () => () => {},
+    context: () => () => {},
+  }
+  const ctx = fakeContext({ services: { systemPrompt } })
+  const listBotsTool = { name: 'list_bots', description: 'List bots', parameters: { type: 'object', properties: {} } }
+  const notionTool = { name: 'mcp__notion__search', description: 'Search Notion', parameters: { type: 'object', properties: {} } }
+  const runCodeTool = { name: 'run_code', description: 'Run code', parameters: { type: 'object', properties: {} } }
+  // Simulate DSH 0.3.0 ToolsService: `getAll` exists, `definitions` is removed.
+  delete ctx.tools.definitions
+  ctx.tools.getAll = () => [listBotsTool, notionTool]
+
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const connectorVar = vars.get('ds_bot_connector_scope')
+  assert.equal(typeof connectorVar, 'function')
+
+  const botAgent = { id: 'w1', session: { id: 'w1' } }
+  const scopeTeamTools = ctx.listeners.get('system-prompt/assemble').find(fn => fn.name === 'scopeTeamTools')
+  assert.equal(typeof scopeTeamTools, 'function')
+
+  // 1. Direct assemble(context) without toolStep when connector is disabled: synthesizes filtered toolStep and restores context afterwards.
+  rt.connectorOffFor = botId => (botId === 'w1' ? ['mcp__notion__'] : [])
+  const reusable = { agent: botAgent, scope: botAgent }
+  connectorVar(reusable)
+  assert.equal(reusable.toolStep?.agent, botAgent)
+  assert.deepEqual(reusable.toolStep?.declarations.map(tool => tool.name), ['list_bots'])
+  assert.equal(reusable.toolStep?.declares(listBotsTool), true)
+  assert.equal(reusable.toolStep?.declares(notionTool), false)
+  await scopeTeamTools({ sections: [], contexts: [], variables: {} }, reusable, async () => ({ sections: [], contexts: [], variables: {} }))
+  assert.equal(Object.hasOwn(reusable, 'toolStep'), false, 'restores caller context after waterfall')
+
+  // 2. Re-enabling connector leaves context.toolStep absent so ToolsService declares all tools again.
+  rt.connectorOffFor = () => []
+  connectorVar(reusable)
+  assert.equal(reusable.toolStep, undefined)
+
+  // 3. PTC ToolStep carrying [run_code] keeps exact object identity untouched for WeakMap stepBindings.
+  rt.connectorOffFor = botId => (botId === 'w1' ? ['mcp__notion__'] : [])
+  const ptcStep = { agent: botAgent, declarations: [runCodeTool], declares: def => def === runCodeTool }
+  const ptcCtx = { agent: botAgent, scope: botAgent, toolStep: ptcStep }
+  connectorVar(ptcCtx)
+  assert.equal(ptcCtx.toolStep, ptcStep, 'preserves original ToolStep identity when no tool is filtered')
+
+  // 4. Native ToolStep carrying disabled connector tool filters declarations without mutating original ToolStep.
+  const nativeStep = { agent: botAgent, declarations: [listBotsTool, notionTool], declares: def => def === listBotsTool || def === notionTool }
+  const nativeCtx = { agent: botAgent, scope: botAgent, toolStep: nativeStep }
+  connectorVar(nativeCtx)
+  assert.notEqual(nativeCtx.toolStep, nativeStep)
+  assert.deepEqual(nativeCtx.toolStep.declarations.map(tool => tool.name), ['list_bots'])
+  assert.deepEqual(nativeStep.declarations.map(tool => tool.name), ['list_bots', 'mcp__notion__search'], 'original ToolStep stays intact')
+  await scopeTeamTools({ sections: [], contexts: [], variables: {} }, nativeCtx, async () => ({ sections: [], contexts: [], variables: {} }))
+  assert.equal(nativeCtx.toolStep, nativeStep, 'restores original caller toolStep after waterfall')
+})
