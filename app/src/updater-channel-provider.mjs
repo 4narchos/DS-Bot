@@ -418,69 +418,77 @@ async function fetchGitHubReleasesFromApi(provider, { currentVersion, channel })
   }
 }
 
-async function resolveCandidatesWithLatestFallback(provider, listing, { currentVersion, channel, log, isNativeUpdateAvailable, excludeTag = null }) {
-  const page1Candidates = excludeTag
-    ? listing.candidates.filter(candidate => candidate.tag !== excludeTag)
-    : listing.candidates
-  const page1Winner = await resolveCandidates(provider, page1Candidates, {
-    currentVersion,
-    channel,
-    log,
-    isNativeUpdateAvailable,
-  })
-  const page1Version = cleanTagVersion(page1Winner?.version)
-  const page1Parsed = parseVersion(page1Version)
-  const page1WonWithAvailableStable = page1Parsed !== null
-    && page1Parsed.pre === null
-    && isEligibleUpdate(page1Version, currentVersion, channel)
-  if (!listing.fullPage || listing.sawCurrentStable || page1WonWithAvailableStable) {
-    return page1Winner
+async function resolveSingleCandidate(provider, candidate, { currentVersion, channel, log, isNativeUpdateAvailable }) {
+  for (const ymlName of candidate.ymlNames) {
+    try {
+      const info = await fetchGitHubYml(provider, candidate.tag, ymlName)
+      const parsedVer = cleanTagVersion(info.version)
+      if (parsedVer !== candidate.version) {
+        log?.error?.(`DS Bot: skipping ${candidate.tag} (${ymlName}): manifest version ${info.version} does not match tag`)
+        continue
+      }
+      if (!isEligibleUpdate(parsedVer, currentVersion, channel)) continue
+      if (!(await isCandidateNativelyAvailable(provider, info, isNativeUpdateAvailable))) return null
+      if (info.releaseName == null && candidate.releaseName) info.releaseName = candidate.releaseName
+      if (info.releaseNotes == null && candidate.releaseNotes) info.releaseNotes = candidate.releaseNotes
+      return info
+    } catch (error) {
+      // Only skip when the manifest is genuinely absent (404). Transient 5xx, network
+      // failures, or corrupted YAML must fail the check instead of silently installing
+      // an older runner-up release.
+      if (isNotFoundError(error)) continue
+      throw error
+    }
   }
-  const latestCandidate = await listing.fetchLatestCandidate()
-  if (!latestCandidate || latestCandidate.tag === excludeTag || listing.seenTags.has(latestCandidate.tag)) {
-    return page1Winner
-  }
-  const page1HasWinner = isEligibleUpdate(page1Version, currentVersion, channel)
-  if (page1HasWinner && !isNewer(latestCandidate.version, page1Version)) {
-    return page1Winner
-  }
-  const latestWinner = await resolveCandidates(provider, [latestCandidate], {
-    currentVersion,
-    channel,
-    log,
-    isNativeUpdateAvailable,
-  })
-  const latestWinnerVersion = cleanTagVersion(latestWinner?.version)
-  if (isEligibleUpdate(latestWinnerVersion, currentVersion, channel)) {
-    return latestWinner
-  }
-  return page1Winner
+  return null
 }
 
-async function resolveCandidates(provider, candidates, { currentVersion, channel, log, isNativeUpdateAvailable }) {
-  if (candidates.length === 0) return noUpdateInfo(currentVersion)
+async function resolveCandidates(provider, candidates, options) {
   for (const candidate of candidates) {
-    for (const ymlName of candidate.ymlNames) {
-      try {
-        const info = await fetchGitHubYml(provider, candidate.tag, ymlName)
-        const parsedVer = cleanTagVersion(info.version)
-        if (parsedVer !== candidate.version) {
-          log?.error?.(`DS Bot: skipping ${candidate.tag} (${ymlName}): manifest version ${info.version} does not match tag`)
-          continue
-        }
-        if (!isEligibleUpdate(parsedVer, currentVersion, channel)) continue
-        if (!(await isCandidateNativelyAvailable(provider, info, isNativeUpdateAvailable))) break
-        if (info.releaseName == null && candidate.releaseName) info.releaseName = candidate.releaseName
-        if (info.releaseNotes == null && candidate.releaseNotes) info.releaseNotes = candidate.releaseNotes
-        return info
-      } catch (error) {
-        // Only skip when the manifest is genuinely absent (404). Transient 5xx, network
-        // failures, or corrupted YAML must fail the check instead of silently installing
-        // an older runner-up release.
-        if (isNotFoundError(error)) continue
-        throw error
-      }
-    }
+    const info = await resolveSingleCandidate(provider, candidate, options)
+    if (info !== null) return info
+  }
+  return noUpdateInfo(options.currentVersion)
+}
+
+async function resolveCandidatesWithLatestFallback(provider, listing, { currentVersion, channel, log, isNativeUpdateAvailable, excludeTag = null }) {
+  const options = { currentVersion, channel, log, isNativeUpdateAvailable }
+  const queue = excludeTag
+    ? listing.candidates.filter(candidate => candidate.tag !== excludeTag)
+    : [...listing.candidates]
+  const seen = new Set(listing.seenTags)
+  let latestFetched = !listing.fullPage || listing.sawCurrentStable
+
+  const mergeLatestIntoQueue = async () => {
+    if (latestFetched) return
+    latestFetched = true
+    const latestCandidate = await listing.fetchLatestCandidate()
+    if (!latestCandidate || latestCandidate.tag === excludeTag || seen.has(latestCandidate.tag)) return
+    seen.add(latestCandidate.tag)
+    queue.push(latestCandidate)
+    queue.sort((a, b) => compareVersionDesc(a.version, b.version))
+  }
+
+  // On a full 100-item page without an available current stable, if the top page-1 candidate
+  // is not a true stable release (e.g. 100 alphas or a prerelease-flagged tag), merge
+  // /releases/latest BEFORE resolving any lower manifest so a higher off-page stable wins
+  // even when a lower alpha has malformed YAML or returns 503.
+  if (!latestFetched && !queue[0]?.isStable) {
+    await mergeLatestIntoQueue()
+  }
+
+  while (queue.length > 0) {
+    const candidate = queue.shift()
+    const info = await resolveSingleCandidate(provider, candidate, options)
+    if (info !== null) return info
+    // Candidate was skipped (404 / version mismatch / stagingPercentage / minimumSystemVersion).
+    // Before descending to lower-version candidates, ensure /releases/latest has been merged.
+    if (!latestFetched) await mergeLatestIntoQueue()
+  }
+
+  if (!latestFetched) {
+    await mergeLatestIntoQueue()
+    if (queue.length > 0) return await resolveCandidates(provider, queue, options)
   }
   return noUpdateInfo(currentVersion)
 }

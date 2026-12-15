@@ -1533,4 +1533,88 @@ describe('updater-channel-provider', () => {
     assert.equal(watcher.state().version, '0.4.14', 'staged-out page-1 0.4.15 must not suppress off-page /releases/latest 0.4.14')
     assert.equal(requests.includes('/repos/Fei-Craft/DS-Bot/releases/latest'), true)
   })
+
+  test('full 100-alpha page with malformed/503 lower alpha or prerelease-flagged tag still picks higher off-page /releases/latest stable', async (t) => {
+    let scenario = 'broken-alpha-yaml'
+    const requests = []
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      requests.push(url.pathname)
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        if (scenario === 'prerelease-flagged-core') {
+          res.end(JSON.stringify([
+            { tag_name: 'v0.4.14', draft: false, prerelease: true, assets: [{ name: 'alpha.yml' }, { name: 'latest.yml' }] },
+            ...Array.from({ length: 99 }, (_, i) => ({
+              tag_name: `v0.4.14-alpha.${99 - i}`,
+              draft: false,
+              prerelease: true,
+              assets: [],
+            })),
+          ]))
+          return
+        }
+        res.end(JSON.stringify([
+          { tag_name: 'v0.4.14-alpha.101', draft: false, prerelease: true, assets: [{ name: 'alpha.yml' }] },
+          ...Array.from({ length: 99 }, (_, i) => ({
+            tag_name: `v0.4.14-alpha.${99 - i}`,
+            draft: false,
+            prerelease: true,
+            assets: [],
+          })),
+        ]))
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        const tag = scenario === 'prerelease-flagged-core' ? 'v0.4.15' : 'v0.4.14'
+        res.end(JSON.stringify({ tag_name: tag, draft: false, prerelease: false, assets: [{ name: 'latest.yml' }] }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14-alpha.101/alpha.yml') {
+        if (scenario === 'alpha-503') {
+          res.writeHead(503)
+          res.end('service unavailable')
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end('version: [broken: yaml')
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14', file: 'DS-Bot-0.4.14-win-x64.exe' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.15/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.15', file: 'DS-Bot-0.4.15-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    for (const [nextScenario, expectedVersion] of [
+      ['broken-alpha-yaml', '0.4.14'],
+      ['alpha-503', '0.4.14'],
+      ['prerelease-flagged-core', '0.4.15'],
+    ]) {
+      scenario = nextScenario
+      const before = requests.length
+      const updater = createGitHubConfigUpdater(t, { version: '0.4.14-alpha.1', port })
+      const watcher = watchUpdates({ updater, current: '0.4.14-alpha.1', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+      t.after(watcher.stop)
+      watcher.check()
+      await watcher.latest()
+      assert.equal(watcher.state().phase, 'available', `${nextScenario}: expected available update`)
+      assert.equal(watcher.state().version, expectedVersion, `${nextScenario}: expected off-page stable ${expectedVersion}`)
+      if (nextScenario !== 'prerelease-flagged-core') {
+        assert.equal(
+          requests.slice(before).includes('/Fei-Craft/DS-Bot/releases/download/v0.4.14-alpha.101/alpha.yml'),
+          false,
+          `${nextScenario}: must not fetch lower broken alpha before higher off-page /releases/latest`,
+        )
+      }
+    }
+  })
 })
