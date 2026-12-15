@@ -634,6 +634,58 @@ test('raw inherited image budgets set by hand are preserved exactly (#3964)', as
   }
 })
 
+test('structurally abnormal raw inherited config falls back to the expanded base without overwriting it (#3964)', async () => {
+  // configEditor is the only provenance seam. When its raw inherited config is not a
+  // readable plain-object shape (array, garbage `providers`, or a non-object provider
+  // entry), nothing can distinguish a hand-set value from a schema default. The scan
+  // must then treat the schema-expanded base conservatively — keeping a visible 2 MiB
+  // instead of overwriting it with the machine 4 MiB.
+  const rawCleanProviders = {
+    'mini-local': {
+      baseURL: 'http://127.0.0.1:8686/v1',
+      requestImageMaxBytes: 2 * 1024 * 1024,
+      models: [{ id: 'qwen-vl' }],
+    },
+  }
+  const expandedBase = PiAiConfig({ providers: structuredClone(rawCleanProviders) }).providers.get()
+  assert.equal(expandedBase['mini-local'].requestImageMaxBytes, 2 * 1024 * 1024)
+  const malformedInherited = [
+    [['providers', structuredClone(rawCleanProviders)]], // array masquerading as the config object
+    { providers: [] }, // providers is an array, not a map
+    { providers: 'bad' }, // providers is a primitive
+    { providers: { 'mini-local': 'bad' } }, // the provider entry is a primitive
+  ]
+  for (const inherited of malformedInherited) {
+    const { rt, writes } = dsh({
+      base: { providers: structuredClone(expandedBase) },
+      user: { providers: { 'mini-local': { apiKeyEnv: 'MINI_LOCAL_API_KEY' } } },
+    })
+    const originalGet = rt.ctx.get
+    rt.ctx.get = name => (name === 'configEditor'
+      ? { configuration: () => [{ entry: { options: { id: 'llm-pi-ai' } }, inherited: structuredClone(inherited), override: {} }] }
+      : originalGet(name))
+    await rt.providersView()
+    const budgetWrites = writes.flatMap(([, list]) => list).filter(op => op.path.at(-1) === 'requestImageMaxBytes')
+    assert.deepEqual(budgetWrites, [], `abnormal inherited shape ${JSON.stringify(inherited)} must fall back conservatively, never writing the machine 4 MiB over a visible hand-set budget`)
+    const validated = PiAiConfig(rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').value).providers.get()
+    assert.equal(validated['mini-local'].requestImageMaxBytes, 2 * 1024 * 1024, 'the hand-set 2 MiB survives')
+  }
+
+  // Positive control: the same clean inherited shape still counts as readable provenance
+  // and preserves the hand-set 2 MiB through the raw path, identical outcome here because
+  // both paths agree — the regression above is what separates them when they disagree.
+  const { rt, writes } = dsh({
+    base: { providers: structuredClone(expandedBase) },
+    user: { providers: { 'mini-local': { apiKeyEnv: 'MINI_LOCAL_API_KEY' } } },
+  })
+  const originalGet = rt.ctx.get
+  rt.ctx.get = name => (name === 'configEditor'
+    ? { configuration: () => [{ entry: { options: { id: 'llm-pi-ai' } }, inherited: { providers: structuredClone(rawCleanProviders) }, override: {} }] }
+    : originalGet(name))
+  await rt.providersView()
+  assert.deepEqual(writes.flatMap(([, list]) => list).filter(op => op.path.at(-1) === 'requestImageMaxBytes'), [])
+})
+
 test('moving a non-pi-ai route local never writes pi-ai-only image budget fields (#3964)', async () => {
   // DeepSeek lives in llm-deepseek, whose schema does not accept requestImageMaxBytes.
   // A remote→local move there must save the endpoint only and never write pi-ai-only fields.

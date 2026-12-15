@@ -530,7 +530,22 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     try {
       const rows = ctx.get('configEditor')?.configuration?.()
       const row = Array.isArray(rows) ? rows.find(item => item?.entry?.options?.id === PI_AI) : undefined
-      return row?.inherited && typeof row.inherited === 'object' ? row.inherited : undefined
+      const inherited = row?.inherited
+      // Anything structurally abnormal cannot prove provenance: an array
+      // `inherited`, a non-object `providers`, or a non-object provider entry
+      // all mean the raw layer is unreadable. Falling through to `undefined`
+      // is the conservative choice — the schema-expanded base then stands in,
+      // so a hand-set budget visible there is never overwritten by a machine
+      // 4 MiB merely because this seam returned garbage.
+      if (!isRecord(inherited)) return undefined
+      const providers = inherited.providers
+      if (providers !== undefined && !isRecord(providers)) return undefined
+      if (isRecord(providers)) {
+        for (const entry of Object.values(providers)) {
+          if (entry !== undefined && !isRecord(entry)) return undefined
+        }
+      }
+      return inherited
     } catch {
       return undefined
     }
