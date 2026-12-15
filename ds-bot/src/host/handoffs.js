@@ -2073,7 +2073,7 @@ export function install(rt) {
     for (const work of active) {
       if (work.originKind === 'request_dedup') continue
       if (work.kind !== 'foreground') waiting.push(askedBy(work.workId))
-      rt.coordDb.stopWork(work.workId, { reason: 'Bot was deleted', by: botId, cascadeChildren: false })
+      rt.coordDb.stopWork(work.workId, { reason: 'Bot was deleted', by: botId, cascadeChildren: false, deletingBotCascade: true })
     }
     const outgoingCalls = rt.coordDb.listCalls({ status: 'open', limit: 500 })
       .filter(call => call.callerBotId === botId && call.calleeBotId !== botId)

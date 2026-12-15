@@ -757,6 +757,14 @@ export function createRoomReports(rt, deps) {
           ...(work ? { work } : {}),
         },
       }
+      // #3975-R2: the roster check at the top of this delivery happened BEFORE the async
+      // long-report attachment (`await rt.attachLong`), so it is stale authorization. A caller
+      // deleted while the attachment upload is in flight must never be re-anchored: re-verify
+      // the roster synchronously now, after the last await and before entering settlement.
+      // When the caller is gone we still settle the tracker normally (honest archived history
+      // on the terminal parent), but without the reparenting proof — no foreground row is
+      // created, no copy is delivered, and no wake is scheduled for a deleted Bot.
+      const revalidatedBot = rt.botOf(report.botId)
       const settled = handle.settleWork({
         workId: report.workId,
         outcome,
@@ -764,11 +772,22 @@ export function createRoomReports(rt, deps) {
         summary: body,
         resultRef: long?.files?.[0]?.attachmentId,
         resultMeta,
-        // #3965/#3975-R1: deliverRoomReport already verified the caller Bot is still on the
-        // roster (it early-returns for deleted callers above), so this carries that validity
-        // into the settlement: only now may a terminally-orphaned report result re-anchor
-        // onto the caller's live foreground chat instead of rotting in the archived inbox.
-        reparentReportToForeground: true,
+        // #3965/#3975-R1: deliverRoomReport re-validated the caller Bot immediately before this
+        // settlement, so a truthy flag carries CURRENT roster validity into the transaction:
+        // only now may a terminally-orphaned report result re-anchor onto the caller's live
+        // foreground chat instead of rotting in the archived inbox.
+        reparentReportToForeground: revalidatedBot !== undefined,
+        // If reparenting must CREATE `fg:<botId>`, carry the re-validated caller's real
+        // session/workspace/privacy/execution-kind context so the new foreground row never
+        // strips them (a private bot keeps its isolation, a local CLI bot never downgrades
+        // to `execution_kind='dsh'`).
+        reparentForegroundMeta: revalidatedBot === undefined ? undefined : {
+          sessionId: rt.chatOf?.(report.botId) ?? revalidatedBot.sessionId,
+          workspaceDir: revalidatedBot.workDir,
+          executionKind: rt.localAgentCapability?.(report.botId)?.executionKind
+            ?? ((rt.localAgentBadge?.(revalidatedBot.model ?? revalidatedBot.appliedModel) !== undefined || rt.isLocalAgentRef?.(revalidatedBot.model ?? revalidatedBot.appliedModel) === true) ? 'local_cli' : 'dsh'),
+          privacyScoped: isPrivateBot(revalidatedBot),
+        },
       })
       if (settled.alreadyTerminal) return
       const kickIds = new Set(settled.wokenParents ?? [])
