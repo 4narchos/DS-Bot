@@ -3045,6 +3045,21 @@ export function install(rt) {
       && rt.chatOwners.has(sessionId)
       && !requestId.startsWith('im:')
       && !requestId.startsWith('api:')
+    const issuePrompt = async () => {
+    // resumeBot may have delivered this prompt while capabilities were loading.
+    if (canReissueBurned) {
+      const admittedAgain = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
+      if (admittedAgain?.admitted === true) {
+        await reconcileCommittedRoomRetry(admittedAgain.sessionId ?? sessionId)
+        return {
+          sessionId: admittedAgain.sessionId,
+          requestId: admittedAgain.requestId ?? requestId,
+          alreadyAdmitted: true,
+          durable: admittedAgain.durable === true,
+          userMessage: admittedAgain.userMessage === true,
+        }
+      }
+    }
     const burnedBefore = canReissueBurned
       ? await rt.inspectBurnedPrompt?.(sessionId, requestId, { checkCold: true })
       : undefined
@@ -3106,6 +3121,11 @@ export function install(rt) {
     } finally {
       if (registerOwner && !accepted) forgetOwnerPrompt(sessionId, promptRequestId)
     }
+    }
+    if (canReissueBurned && typeof rt.withLostPromptRecovery === 'function') {
+      return rt.withLostPromptRecovery(sessionId, issuePrompt)
+    }
+    return issuePrompt()
   }
 
   // The user's answer to an ask_user card, from the web or an IM chat. A Bot id or an

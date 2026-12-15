@@ -1892,6 +1892,8 @@ export interface HostRuntime {
   wasReplyDelivered: any
   /** @owner src/host/local-agents/index.js */
   withLocalAgentWorkspaceModels: any
+  /** @owner src/host/turns.js */
+  withLostPromptRecovery: any
   /** @owner src/host/groups.js */
   withoutLocalRoomRetryEchoes: any
   /** @owner src/host/im/index.js */

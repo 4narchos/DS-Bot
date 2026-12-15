@@ -629,6 +629,32 @@ export function install(rt) {
 
   const MAX_LOST_USER_PROMPTS = 64
   const lostUserPrompts = new Map()
+  // Bumped whenever a lost prompt is cleared, dismissed, or persisted by another
+  // entry. resumeBot captures the number before it waits, and will not send if it moved.
+  const lostPromptEpoch = new Map()
+  const bumpLostPromptEpoch = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    lostPromptEpoch.set(sessionId, (lostPromptEpoch.get(sessionId) ?? 0) + 1)
+  }
+  const dropLostUserPrompt = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    lostUserPrompts.delete(sessionId)
+    bumpLostPromptEpoch(sessionId)
+  }
+  // Serializes a burned-prompt reissue in sendUser with resumeBot's replay of the
+  // same session, so the two entries cannot each mint a delivery.
+  const lostPromptRecovery = new Map()
+  const withLostPromptRecovery = async (sessionId, fn) => {
+    const key = typeof sessionId === 'string' && sessionId !== '' ? sessionId : ''
+    const previous = lostPromptRecovery.get(key) ?? Promise.resolve()
+    const run = previous.catch(() => {}).then(() => fn())
+    lostPromptRecovery.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (lostPromptRecovery.get(key) === run) lostPromptRecovery.delete(key)
+    }
+  }
   const rememberLostUserPrompt = (sessionId, items) => {
     if (typeof sessionId !== 'string' || sessionId === '' || !Array.isArray(items) || items.length === 0) return
     lostUserPrompts.delete(sessionId)
@@ -643,7 +669,7 @@ export function install(rt) {
       const existing = lostUserPrompts.get(sessionId)
       if (existing?.some(item => item.rpcId === unlessRpcId)) return
     }
-    lostUserPrompts.delete(sessionId)
+    dropLostUserPrompt(sessionId)
   }
 
   const isToolJobSuppressed = (sessionId, source, content, { consume = false } = {}) => {
@@ -1821,7 +1847,7 @@ export function install(rt) {
         }
       }
       live.delete(id)
-      lostUserPrompts.delete(id)
+      dropLostUserPrompt(id)
       stoppedSubagentParents.delete(id)
       stoppedToolJobSessions.delete(id)
       stoppedJobIdsBySession.delete(id)
@@ -2164,9 +2190,9 @@ export function install(rt) {
         : undefined
       const currentId = typeof rt.chatOf === 'function' ? rt.chatOf(botId) : undefined
       delete bot.blocked
-      if (blockedSessionId !== undefined) lostUserPrompts.delete(blockedSessionId)
+      if (blockedSessionId !== undefined) dropLostUserPrompt(blockedSessionId)
       if (typeof currentId === 'string' && currentId !== '' && currentId !== blockedSessionId) {
-        lostUserPrompts.delete(currentId)
+        dropLostUserPrompt(currentId)
       }
       dismissed.push(botId)
     }
@@ -2548,42 +2574,61 @@ export function install(rt) {
     if (!PAUSED_CODES.has(code)) {
       const lost = lostUserPrompts.get(currentId)
       if (Array.isArray(lost) && lost.length > 0) {
+        const epoch = lostPromptEpoch.get(currentId) ?? 0
+        // Own take does not bump the epoch. dismissBlocked, a real user/message,
+        // or sendUser's clear does, and this replay must then stop.
         lostUserPrompts.delete(currentId)
+        const stillHeld = () => (lostPromptEpoch.get(currentId) ?? 0) === epoch
+          && rt.readOnly?.() === undefined
+          && rt.botOf(bot.id) === bot
+          && rt.chatOf(bot.id) === currentId
         try {
           await rt.ensureCapabilities?.(currentId)
+          if (!stillHeld()) return
           const agent = await rt.resolveAgent(currentId)
-          const reissued = []
-          for (const item of lost) {
-            const freshRpcId = randomUUID()
-            await Promise.resolve(agent.followup(createUserMessage({
-              content: item.content,
-              source: { kind: 'user', rpcId: freshRpcId },
-            })))
-            if (typeof item.rpcId === 'string' && item.rpcId !== '') reissued.push([item.rpcId, freshRpcId])
-          }
-          for (const [fromRpcId, toRpcId] of reissued) {
-            rt.noteReissuedPrompt?.(currentId, fromRpcId, toRpcId)
-            rt.noteSendPrompted?.(currentId, toRpcId)
-          }
-          const confirmedIds = new Set()
-          for (const [fromRpcId, toRpcId] of reissued) {
-            const persisted = await rt.waitForUserMessagePersisted?.(currentId, toRpcId)
-            if (persisted !== true) continue
-            const chain = rt.collectReissuedSourceIds?.(currentId, toRpcId) ?? [toRpcId]
-            if (!chain.includes(fromRpcId)) chain.push(fromRpcId)
-            for (const requestId of chain) {
-              if (typeof requestId !== 'string' || requestId === '' || confirmedIds.has(requestId)) continue
-              confirmedIds.add(requestId)
-              rt.publishFeed?.('send-confirmed', {
-                requestId,
-                sessionId: currentId,
-                chatId: bot.id,
-              })
+          const replay = async () => {
+            if (!stillHeld()) return
+            const reissued = []
+            for (const item of lost) {
+              // A user/message from a followup we just queued also bumps the epoch.
+              // Stop further sends, but still record the ones already handed off.
+              if (!stillHeld()) break
+              if (typeof item.rpcId === 'string' && item.rpcId !== '') {
+                const admitted = await rt.isAdmittedForSend?.({ ref: bot, sessionId: currentId, requestId: item.rpcId, callerSupplied: true })
+                if (admitted === true) continue
+              }
+              const freshRpcId = randomUUID()
+              await Promise.resolve(agent.followup(createUserMessage({
+                content: item.content,
+                source: { kind: 'user', rpcId: freshRpcId },
+              })))
+              if (typeof item.rpcId === 'string' && item.rpcId !== '') reissued.push([item.rpcId, freshRpcId])
+            }
+            for (const [fromRpcId, toRpcId] of reissued) {
+              rt.noteReissuedPrompt?.(currentId, fromRpcId, toRpcId)
+              rt.noteSendPrompted?.(currentId, toRpcId)
+            }
+            const confirmedIds = new Set()
+            for (const [fromRpcId, toRpcId] of reissued) {
+              const persisted = await rt.waitForUserMessagePersisted?.(currentId, toRpcId)
+              if (persisted !== true) continue
+              const chain = rt.collectReissuedSourceIds?.(currentId, toRpcId) ?? [toRpcId]
+              if (!chain.includes(fromRpcId)) chain.push(fromRpcId)
+              for (const requestId of chain) {
+                if (typeof requestId !== 'string' || requestId === '' || confirmedIds.has(requestId)) continue
+                confirmedIds.add(requestId)
+                rt.publishFeed?.('send-confirmed', {
+                  requestId,
+                  sessionId: currentId,
+                  chatId: bot.id,
+                })
+              }
             }
           }
+          await withLostPromptRecovery(currentId, replay)
           return
         } catch (error) {
-          if (!lostUserPrompts.has(currentId)) rememberLostUserPrompt(currentId, lost)
+          if (!lostUserPrompts.has(currentId) && stillHeld()) rememberLostUserPrompt(currentId, lost)
           throw error
         }
       }
@@ -2984,7 +3029,7 @@ export function install(rt) {
               ? entry.claimedUser.filter(item => item.rpcId !== source.rpcId)
               : entry.claimedUser.slice(1)
           }
-          lostUserPrompts.delete(id)
+          dropLostUserPrompt(id)
         }
         if (source?.kind === SOURCE_KIND && Array.isArray(entry.claimed) && entry.claimed.length > 0) {
           entry.claimed = source.exchangeId !== undefined
@@ -3435,7 +3480,7 @@ export function install(rt) {
           if (blockBot(id, session, failure) && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
         } else if (!suppressed && (reason?.kind === 'completed' || reason?.kind === 'yielded')) {
-          lostUserPrompts.delete(id)
+          dropLostUserPrompt(id)
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id, { turn, respectHandoffTurn: true })
           rt.clearToolHistoryRecovery?.(id, { turn, respectHandoffTurn: true })
@@ -4013,7 +4058,7 @@ export function install(rt) {
     const entry = live.get(sessionId)
     if (entry !== undefined && entry.turn === undefined && entry.carry === undefined && entry.pending === undefined) live.delete(sessionId)
     latestTurns.delete(sessionId)
-    lostUserPrompts.delete(sessionId)
+    dropLostUserPrompt(sessionId)
     lastRoomStreamTouch.delete(sessionId)
     stoppedSubagentParents.delete(sessionId)
     stoppedToolJobSessions.delete(sessionId)
@@ -4029,5 +4074,5 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, stopSubagent, releaseBot, forgetSessionTurn, unblockBots, dismissBlocked, resumeBot, clearLostUserPrompt, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, stopSubagent, releaseBot, forgetSessionTurn, unblockBots, dismissBlocked, resumeBot, clearLostUserPrompt, withLostPromptRecovery, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }
