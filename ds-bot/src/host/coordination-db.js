@@ -3476,11 +3476,14 @@ export function openCoordinationDb({
     // isolation. The host passes the freshly re-validated bot metadata here; the DB only uses
     // it for row creation under the same read-only terminal guards as above.
     reparentForegroundMeta,
-    // #3975-R2: proof-of-deletion for the zombie scan. `forgetBot` (bot deletion) marks every
-    // cascade stop with this flag so unread report-back zombies are NOT re-anchored onto the
-    // deleted caller's foreground — unlike a user-initiated stop of their own delegation,
-    // which must still re-anchor (the caller Bot is alive and expects the report).
-    deletingBotCascade = false,
+    // #3975-R2: proof-of-deletion for the zombie scan, scoped PER BOT. Bot deletion paths
+    // (`roster:deleteBot`, `forgetBot`, `abandonWork('gone')`) pass the id of the Bot being
+    // deleted down the whole cascade. Only a settling work OWNED by that Bot skips the
+    // zombie re-anchor — its foreground would belong to a dead roster entry. Cascade-stopped
+    // children owned by other, living bots still re-anchor normally: their callers expect
+    // their reports back. A user-initiated stop passes no id at all, so the #3965 main path
+    // (cancel your own delegation, still get the report) is unaffected.
+    deletingBotId,
   }) {
     nonEmptyString(workId, 'workId')
     oneOf(outcome, ['done', 'failed', 'stopped'], 'outcome')
@@ -3729,10 +3732,18 @@ export function openCoordinationDb({
       for (const call of openCalls) {
         const parent = stmt.getWork.get(call.parent_work_id)
         const parentLive = parent !== undefined && !TERMINAL_WORK_STATUSES.has(parent.status)
+        // #3975-R3/P1-3: a parent in `stopping` is technically non-terminal, but it cannot
+        // consume anything — `wakeWorkIfSchedulable` returns undefined for it and the work
+        // falls into a terminal status moments later. Treating it as receivable would write
+        // a live unread row AND a re-anchored foreground copy at once, leaving the parent
+        // row to rot as a zombie the terminal scan then has to clean up after the fact.
+        // One rule controls every receivability decision in this loop: delivery status,
+        // inbox write flags, wait closure, wake eligibility, and the direct re-anchor.
+        const parentReceivable = parentLive && parent.status !== 'stopping'
         const effectiveScope = (work.privacy_scoped === 1 || work.visibility === 'private') && call.visible_scope === 'room' && !explicitPublish
           ? 'private'
           : call.visible_scope
-        const deliveryStatus = !parent ? 'undeliverable' : parentLive ? 'delivered' : 'archived'
+        const deliveryStatus = !parent ? 'undeliverable' : parentReceivable ? 'delivered' : 'archived'
 
         stmt.settleCall.run(
           outcome,
@@ -3748,7 +3759,7 @@ export function openCoordinationDb({
         )
 
         if (parent) {
-          const shouldNotifyParent = parentLive && notifyParents && (suppressParentBotId === undefined || parent.bot_id !== suppressParentBotId)
+          const shouldNotifyParent = parentReceivable && notifyParents && (suppressParentBotId === undefined || parent.bot_id !== suppressParentBotId)
           const dedupKey = `call:${call.call_id}:result`
           const resultPayload = {
             ...(resultMeta && typeof resultMeta === 'object' ? resultMeta : {}),
@@ -3810,7 +3821,7 @@ export function openCoordinationDb({
           // re-anchors immediately instead of parking a zombie unread row on a dying parent.
           if (
             reparentReportToForeground
-            && (!parentLive || parent.status === 'stopping')
+            && !parentReceivable
             && parent.kind !== 'foreground'
             && fromJson(call.meta_json)?.kind === 'room_report'
             && typeof parent.bot_id === 'string' && parent.bot_id !== ''
@@ -3890,7 +3901,7 @@ export function openCoordinationDb({
           if (waitRow) {
             const wasRequired = waitRow.required === 1
             stmt.closeWait.run(
-              parentLive ? 'resolved' : 'cancelled',
+              parentReceivable ? 'resolved' : 'cancelled',
               toJson({ callId: call.call_id, outcome, targetRevision: work.revision }),
               ts,
               ts,
@@ -3953,38 +3964,34 @@ export function openCoordinationDb({
       // - the original row is archived as honest history on the terminal parent;
       // - the foreground copy shares the SAME dedup key (`call:<id>:result`), so a redelivery
       //   or a repeated settlement can never insert it twice;
-      // - creation of the deterministic `fg` row reuses this parent's own persisted caller
-      //   context (session/workspace/privacy/execution kind) as its proof-of-existence — no
-      //   roster re-verification exists at this layer, but the read-only guards below make a
-      //   deleted caller impossible to harm: `ensureForegroundWork` never resurrects the
-      //   terminal deterministic row, and a bot that never had a foreground row creates
-      //   nothing when nothing exists to verify;
-      // - cascade stops of deleted bots (`suppressParentBotId` set to the caller) skip
-      //   reparenting entirely, so no copy can be written for an unverifiable caller.
+      // - #3975-R3/P1-2: this scan NEVER creates the deterministic `fg:<botId>` row. Only
+      //   `deliverRoomReport` carries roster-verified creation context; this layer has none,
+      //   and copying this settling work's own `session_id`/`workspace_dir`/`privacy_scoped`
+      //   would fabricate a foreground row bound to the wrong session — a room work's
+      //   `session_id` is the member's group session and its workspace the group folder,
+      //   which would make `getWorkBySession` resolve the group session as `foreground` and
+      //   mis-bind approvals. A bot whose foreground row already lives receives its copies;
+      //   a bot without one keeps the archived rows as honest history, and any still-valid
+      //   direct delivery re-anchors with verified metadata instead;
+      // - #3975-R3/P1-1: stops cascading from the deletion of THIS work's owner bot
+      //   (`deletingBotId === work.bot_id`) skip re-anchoring entirely — the foreground would
+      //   belong to a dead roster entry. Cascade-stopped children owned by other, living
+      //   bots are unaffected and still re-anchor;
+      // - #3975-R3/P1-3: the foreground is woken ONLY when this scan actually inserted at
+      //   least one copy. A dedup-hit copy means the original insert already woke the
+      //   foreground earlier; re-waking an idle foreground with nothing new to read would
+      //   be a phantom `queued` flip.
       if (
         work.kind !== 'foreground'
         && typeof work.bot_id === 'string' && work.bot_id !== ''
-        && deletingBotCascade !== true
+        && work.bot_id !== deletingBotId
       ) {
         const zombieRows = stmt.unreadReportResults.all(workId)
         if (zombieRows.length > 0) {
-          const fgTargetId = `fg:${work.bot_id}`
           const liveForeground = stmt.getForegroundWork.get(work.bot_id)
-          const deterministicRow = stmt.getWork.get(fgTargetId)
-          const deterministicExistsButDead = liveForeground === undefined && deterministicRow !== undefined
-          if (!deterministicExistsButDead) {
-            let foreground
-            for (const zombie of zombieRows) {
-              if (foreground === undefined) {
-                foreground = ensureForegroundWork({
-                  botId: work.bot_id,
-                  ...(typeof work.session_id === 'string' && work.session_id !== '' ? { sessionId: work.session_id } : {}),
-                  ...(typeof work.workspace_dir === 'string' && work.workspace_dir !== '' ? { workspaceDir: work.workspace_dir } : {}),
-                  ...(typeof work.execution_kind === 'string' && work.execution_kind !== '' ? { executionKind: work.execution_kind } : {}),
-                  privacyScoped: work.privacy_scoped === 1,
-                }).work
-              }
-              if (TERMINAL_WORK_STATUSES.has(foreground.status)) break
+          let insertedAny = false
+          for (const zombie of zombieRows) {
+            if (liveForeground !== undefined) {
               const zombiePayload = fromJson(zombie.payload_json) ?? {}
               const reparentedPayload = { ...zombiePayload }
               delete reparentedPayload.sessionId
@@ -3993,10 +4000,10 @@ export function openCoordinationDb({
               }
               reparentedPayload.reparentedFrom = workId
               reparentedPayload.reparentedParentStatus = outcome
-              if (!stmt.getInboxByDedup.get(foreground.workId, zombie.dedup_key)) {
-                const fgSeq = stmt.nextInboxSeq.get(foreground.workId).next_seq
+              if (!stmt.getInboxByDedup.get(liveForeground.work_id, zombie.dedup_key)) {
+                const fgSeq = stmt.nextInboxSeq.get(liveForeground.work_id).next_seq
                 stmt.insertInbox.run(
-                  foreground.workId,
+                  liveForeground.work_id,
                   fgSeq,
                   zombie.dedup_key,
                   zombie.kind,
@@ -4013,18 +4020,22 @@ export function openCoordinationDb({
                   null,
                   ts,
                 )
+                insertedAny = true
               }
-              stmt.archiveInboxRow.run(ts, workId, zombie.seq)
             }
-            if (foreground !== undefined && !TERMINAL_WORK_STATUSES.has(foreground.status)) {
-              const latestForeground = stmt.getWork.get(foreground.workId)
-              if (latestForeground && wakeWorkIfSchedulable(latestForeground, {
-                priority: 'foreground',
-                reason: 'reparented_report_result',
-                ts,
-              }) === 'woken' && !wokenParents.includes(foreground.workId)) {
-                wokenParents.push(foreground.workId)
-              }
+            // The zombie row itself is archived in every case — including when no live
+            // foreground exists to receive a copy. The row keeps its full content as
+            // honest terminal-parent history; only the unread zombie state is resolved.
+            stmt.archiveInboxRow.run(ts, workId, zombie.seq)
+          }
+          if (insertedAny && liveForeground !== undefined) {
+            const latestForeground = stmt.getWork.get(liveForeground.work_id)
+            if (latestForeground && wakeWorkIfSchedulable(latestForeground, {
+              priority: 'foreground',
+              reason: 'reparented_report_result',
+              ts,
+            }) === 'woken' && !wokenParents.includes(liveForeground.work_id)) {
+              wokenParents.push(liveForeground.work_id)
             }
           }
         }
@@ -4053,7 +4064,7 @@ export function openCoordinationDb({
     })
   }
 
-  function stopWork(workId, { reason = 'Stopped', by, cascadeChildren = false, summary, resultMeta, notifyParents = true, suppressParentBotId, captureExecution = false, deletingBotCascade = false } = {}) {
+  function stopWork(workId, { reason = 'Stopped', by, cascadeChildren = false, summary, resultMeta, notifyParents = true, suppressParentBotId, captureExecution = false, deletingBotId } = {}) {
     nonEmptyString(workId, 'workId')
     return transaction(() => {
       const work = stmt.getWork.get(workId)
@@ -4065,7 +4076,10 @@ export function openCoordinationDb({
         for (const call of outgoing) {
           const child = stmt.getWork.get(call.child_work_id)
           if (child && !TERMINAL_WORK_STATUSES.has(child.status)) {
-            const childRes = stopWork(child.work_id, { reason, by, cascadeChildren: true, notifyParents: false, captureExecution })
+            // The deletion marker propagates down the whole cascade tree unchanged: it names
+            // the DELETED bot, not the stopped one, so children owned by other living bots
+            // keep their zombie re-anchor while the deleted bot's own works skip it.
+            const childRes = stopWork(child.work_id, { reason, by, cascadeChildren: true, notifyParents: false, captureExecution, ...(deletingBotId !== undefined ? { deletingBotId } : {}) })
             if (childRes.settled) stoppedChildren.push(child.work_id, ...childRes.stoppedChildren)
             if (captureExecution) {
               executionSnapshots.push(...childRes.executionSnapshots)
@@ -4081,7 +4095,7 @@ export function openCoordinationDb({
         ...(resultMeta !== undefined ? { resultMeta } : {}),
         notifyParents,
         ...(suppressParentBotId !== undefined ? { suppressParentBotId } : {}),
-        ...(deletingBotCascade ? { deletingBotCascade } : {}),
+        ...(deletingBotId !== undefined ? { deletingBotId } : {}),
         error: { code: 'work/stopped', message: reason, ...(by ? { by } : {}) },
       })
       if (captureExecution && res.settled) executionSnapshots.unshift(mapWork(work))

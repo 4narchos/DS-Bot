@@ -3013,7 +3013,7 @@ test('#3975-R2: the zombie scan never re-anchors plain delegate_work results or 
   assert.equal(db.listInbox(parent.workId)[0].archived, false, 'the plain result keeps its live-delivery shape untouched by the report-only scan')
 })
 
-test('#3975-R2: a zombie scan skips reparenting when the stop is a cascade of a deleted caller bot', (t) => {
+test('#3975-R3: a zombie scan skips exactly the DELETED bot\'s works while cascade-stopped children of living bots still re-anchor', (t) => {
   const { db } = makeDb(t)
   const { fg, parent, child } = setupReportCall(db)
 
@@ -3027,12 +3027,50 @@ test('#3975-R2: a zombie scan skips reparenting when the stop is a cascade of a 
   })
   assert.equal(db.listInbox(parent.workId).length, 1)
 
-  // Simulate the deletion cascade: `forgetBot` marks every cascade stop with
-  // `deletingBotCascade`, so the zombie scan must NOT re-anchor for an unverifiable caller —
-  // unlike a user-initiated stop of a delegation, where the live caller still expects it.
-  db.stopWork(parent.workId, { reason: 'Bot was deleted', by: 'botA', deletingBotCascade: true })
-  assert.equal(db.listInbox(fg.workId).length, 0, 'no reparenting for a deleted-caller cascade')
-  assert.equal(db.listInbox(parent.workId)[0].archived, false, 'the zombie row stays put (nobody can consume it, but no false wake is scheduled)')
+  // Simulate the deletion cascade: `roster:deleteBot`/`forgetBot` pass the DELETED bot's id
+  // down every cascade stop, so the zombie scan must skip exactly this work's owner —
+  // no copy is written and no wake is scheduled for a dead roster entry.
+  db.stopWork(parent.workId, { reason: 'Bot was deleted', by: 'botA', deletingBotId: 'botA' })
+  assert.equal(db.listInbox(fg.workId).length, 0, 'no reparenting onto a deleted bot\'s foreground')
+  assert.equal(db.listInbox(parent.workId)[0].archived, false, 'the row is untouched: the scan never runs for the deleted bot at all')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false, 'no wake is scheduled for the deleted bot')
+
+  // Per-bot granularity: a cascade-stopped work owned by a DIFFERENT, living bot still
+  // re-anchors its zombie reports — its caller is alive and expects the report back.
+  const { db: db2 } = makeDb(t)
+  const fgB = db2.ensureForegroundWork({ botId: 'botB', sessionId: 'sess-b' }).work
+  const parentB = db2.createWork({ botId: 'botB', kind: 'task', logicalAddress: 'bot:botB:delegated', title: 'botB delegated turn' }).work
+  const childB = db2.createWork({
+    botId: 'botB',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-b',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db2.createCall({
+    callId: 'call-rep-b',
+    parentWorkId: parentB.workId,
+    childWorkId: childB.workId,
+    callerBotId: 'botB',
+    calleeBotId: 'botB',
+    meta: { kind: 'room_report', reportId: 'rep-b', roomId: 'r1', role: 'report' },
+  })
+  db2.settleWork({
+    workId: childB.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies for botB' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db2.listInbox(fgB.workId).length, 0, 'delivered live, no copy yet')
+  // botA's deletion cascades through a child call and stops botB's work: botB is alive,
+  // so its zombie report still re-anchors even though the cascade carries deletingBotId.
+  db2.stopWork(parentB.workId, { reason: 'Bot was deleted', by: 'botA', cascadeChildren: true, deletingBotId: 'botA' })
+  assert.equal(db2.listInbox(fgB.workId).length, 1, 'a living bot\'s report still re-anchors through a foreign deletion cascade')
+  assert.equal(db2.listInbox(fgB.workId)[0].payload.renderedText, 'replies for botB')
 })
 
 test('#3975-R2: a report settling onto a stopping parent re-anchors immediately instead of parking a zombie', (t) => {
@@ -3082,6 +3120,135 @@ test('#3975-R2: a report settling onto a stopping parent re-anchors immediately 
   assert.equal(fgRows[0].payload.reparentedFrom, parent.workId)
   assert.equal(fgRows[0].payload.reparentedParentStatus, 'stopping')
   assert.equal(db.getWork(fg.workId).status, 'queued')
+
+  // #3975-R3: `parentReceivable` uniformly downgrades the parent copy to archived history —
+  // no live unread row is parked on the dying parent for the terminal scan to clean up.
+  const parentRows = db.listInbox(parent.workId)
+  assert.equal(parentRows.length, 1)
+  assert.equal(parentRows[0].archived, true, 'the stopping parent copy is archived at insert time')
+  assert.equal(parentRows[0].readAt !== null, true, 'the stopping parent copy is never unread')
+  const callRow = db.listCalls({ childWorkId: child.workId })[0]
+  assert.equal(callRow.deliveryStatus, 'archived', 'delivery is recorded as archived, not delivered')
+
+  // When the parent lands terminal moments later, the terminal scan must NOT flip the idle
+  // foreground back to queued: the copy was already consumed (dedup-hit inserts nothing).
+  const claim = db.claimReady({ botId: 'botA' })
+  const yielded = db.yieldWork({
+    workId: fg.workId,
+    claimToken: claim.claimToken,
+    nextStatus: 'idle',
+    expectedRevision: claim.claimedRevision,
+    expectedInboxSeq: claim.claimedInboxSeq,
+    ackThroughSeq: fgRows[0].seq,
+  })
+  assert.equal(yielded.yielded, true)
+  assert.equal(db.getWork(fg.workId).status, 'idle')
+  db.stopWork(parent.workId, { reason: 'the stop completes' })
+  assert.equal(db.getWork(fg.workId).status, 'idle', 'no phantom second wake on a dedup-hit scan')
+  assert.equal(db.listInbox(fg.workId).length, 1, 'still exactly one foreground copy')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false)
+})
+
+test('#3975-R3: the zombie scan archives orphaned rows even with no foreground row, and never fabricates one from parent work fields', (t) => {
+  const { db } = makeDb(t)
+  // NO foreground row is ever created for botA: the bot's chat simply never opened. The scan
+  // must not copy the delegated work's session/workspace/privacy fields into a fabricated
+  // `fg:<botId>` row — a room work's session_id would bind the group session as `foreground`.
+  const parent = db.createWork({
+    botId: 'botA',
+    kind: 'task',
+    logicalAddress: 'bot:botA:delegated',
+    title: 'delegated turn',
+    sessionId: 'sess-room-member-a',
+    workspaceDir: '/tmp/group-folder',
+    privacyScoped: true,
+  }).work
+  const child = db.createWork({
+    botId: 'botA',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-nofg',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-nofg',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botA',
+    calleeBotId: 'botA',
+    meta: { kind: 'room_report', reportId: 'rep-nofg', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies', sessionId: 'sess-room-member-a' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.listInbox(parent.workId).length, 1)
+  assert.equal(db.listInbox(parent.workId)[0].archived, false, 'live delivery is unarchived while the parent is alive')
+
+  db.stopWork(parent.workId, { reason: 'user stopped the delegation' })
+
+  // Nothing is fabricated: no `fg` row appears, nothing is queued, no session is polluted.
+  assert.equal(db.getWork('fg:botA'), undefined, 'the scan never creates the deterministic foreground row')
+  assert.equal(db.getForegroundWork('botA'), undefined)
+  assert.equal(db.peekReady({}).some(row => row.botId === 'botA'), false)
+  // The zombie row is still archived as honest terminal-parent history.
+  const parentRows = db.listInbox(parent.workId)
+  assert.equal(parentRows[0].archived, true, 'the zombie row is archived even without a re-anchor target')
+})
+
+test('#3975-R3: a dedup-hit zombie scan never phantom-wakes an idle foreground it inserted nothing into', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+
+  // Deliver live onto the waiting parent: an unread zombie row now exists.
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.listInbox(parent.workId)[0].archived, false)
+
+  // Edge interleaving: the foreground ALREADY holds a copy under the same dedup key (e.g. an
+  // earlier direct delivery). Its wake is then fully consumed, returning the row to idle.
+  db.receiveMessage({
+    workId: fg.workId,
+    kind: 'result',
+    dedupKey: 'call:call-rep-1:result',
+    senderAddress: 'room-report:r1:rep-1',
+    senderBotId: 'botA',
+    bodyPreview: 'replies',
+    payload: { role: 'report', renderedText: 'replies' },
+    wake: true,
+  })
+  const claim = db.claimReady({ botId: 'botA' })
+  assert.equal(claim?.work?.workId, fg.workId, 'the foreground work is claimed for its consumption turn')
+  const consumed = db.yieldWork({
+    workId: fg.workId,
+    claimToken: claim.claimToken,
+    nextStatus: 'idle',
+    expectedRevision: claim.claimedRevision,
+    expectedInboxSeq: claim.claimedInboxSeq,
+    ackThroughSeq: claim.claimedInboxSeq,
+  })
+  assert.equal(consumed.yielded, true, `the consumption turn yields cleanly (got ${JSON.stringify({ reason: consumed.reason, conflict: consumed.conflict })})`)
+  assert.equal(db.getWork(fg.workId).status, 'idle')
+
+  // The parent now settles terminal. The scan archives the zombie but inserts NOTHING
+  // (dedup hit) — so it must not flip the idle foreground back to queued.
+  db.stopWork(parent.workId, { reason: 'user stopped the delegation' })
+  assert.equal(db.listInbox(parent.workId)[0].archived, true, 'the zombie row is archived regardless')
+  assert.equal(db.listInbox(fg.workId).length, 1, 'no duplicate copy is inserted on a dedup hit')
+  assert.equal(db.getWork(fg.workId).status, 'idle', 'no phantom wake: nothing new was inserted')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false)
 })
 
 test('#3975-R2: zombie reparenting dedups against a copy already re-anchored at delivery time', (t) => {

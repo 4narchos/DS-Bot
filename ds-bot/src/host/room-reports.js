@@ -781,11 +781,16 @@ export function createRoomReports(rt, deps) {
         // session/workspace/privacy/execution-kind context so the new foreground row never
         // strips them (a private bot keeps its isolation, a local CLI bot never downgrades
         // to `execution_kind='dsh'`).
+        // #3975-R3/P2: creation metadata mirrors `handoffs.js`'s `ensureForegroundWorkForBot`
+        // fallback chain exactly — the chat session falls back to the bot id (never a stale
+        // roster field), the workspace falls back to the team folder, and the execution-kind
+        // probe consults the cached default model too, so a default local-CLI bot never
+        // downgrades to `execution_kind='dsh'`.
         reparentForegroundMeta: revalidatedBot === undefined ? undefined : {
-          sessionId: rt.chatOf?.(report.botId) ?? revalidatedBot.sessionId,
-          workspaceDir: revalidatedBot.workDir,
+          sessionId: rt.chatOf?.(report.botId) ?? report.botId,
+          workspaceDir: revalidatedBot.workDir ?? rt.teamFolder?.(),
           executionKind: rt.localAgentCapability?.(report.botId)?.executionKind
-            ?? ((rt.localAgentBadge?.(revalidatedBot.model ?? revalidatedBot.appliedModel) !== undefined || rt.isLocalAgentRef?.(revalidatedBot.model ?? revalidatedBot.appliedModel) === true) ? 'local_cli' : 'dsh'),
+            ?? ((rt.localAgentBadge?.(revalidatedBot.model ?? revalidatedBot.appliedModel ?? rt.cachedDefault?.()) !== undefined || rt.isLocalAgentRef?.(revalidatedBot.model ?? revalidatedBot.appliedModel ?? rt.cachedDefault?.()) === true) ? 'local_cli' : 'dsh'),
           privacyScoped: isPrivateBot(revalidatedBot),
         },
       })
