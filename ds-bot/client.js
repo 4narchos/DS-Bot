@@ -49,6 +49,11 @@ var ZH, HOST_ERRORS, HOST_ZH;
 var init_zh = __esm({
   "src/client/locales/zh.js"() {
     ZH = {
+      "Image too large for {provider}. Send a smaller image or switch models.": "图片超出 {provider} 限制。请发送更小的图片或切换模型。",
+      "Sign in to DeepSeek to use cloud speech recognition": "请登录 DeepSeek 账号以使用云端语音识别",
+      "Session is busy. Try again shortly.": "当前会话正在运行中，请稍后再试。",
+      "Session is open in another window": "该会话已在其他窗口打开",
+      "Could not load session feedback": "无法加载会话反馈",
       "Install Grok CLI": "安装 Grok CLI",
       "Downloading Grok CLI…": "正在下载 Grok CLI…",
       "Downloading Grok CLI… {percent}%": "正在下载 Grok CLI… {percent}%",
@@ -4191,6 +4196,11 @@ var JA, HOST_ERRORS_JA, DSH_JA;
 var init_ja = __esm({
   "src/client/locales/ja.js"() {
     JA = {
+      "Image too large for {provider}. Send a smaller image or switch models.": "画像が {provider} の上限を超えています。小さい画像を送信するかモデルを切り替えてください。",
+      "Sign in to DeepSeek to use cloud speech recognition": "クラウド音声認識を使うには DeepSeek にサインインしてください",
+      "Session is busy. Try again shortly.": "セッションが処理中です。しばらくしてから再試行してください。",
+      "Session is open in another window": "セッションは別のウィンドウで開かれています",
+      "Could not load session feedback": "セッションのフィードバックを読み込めませんでした",
       "Install Grok CLI": "Grok CLI をインストール",
       "Downloading Grok CLI…": "Grok CLI をダウンロード中…",
       "Downloading Grok CLI… {percent}%": "Grok CLI をダウンロード中… {percent}%",
@@ -8770,6 +8780,11 @@ var KO, HOST_ERRORS_KO, DSH_KO;
 var init_ko = __esm({
   "src/client/locales/ko.js"() {
     KO = {
+      "Image too large for {provider}. Send a smaller image or switch models.": "이미지가 {provider} 제한을 초과했습니다. 더 작은 이미지를 보내거나 모델을 변경하세요.",
+      "Sign in to DeepSeek to use cloud speech recognition": "클라우드 음성 인식을 사용하려면 DeepSeek에 로그인하세요",
+      "Session is busy. Try again shortly.": "세션이 사용 중입니다. 잠시 후 다시 시도하세요.",
+      "Session is open in another window": "세션이 다른 창에서 열려 있습니다",
+      "Could not load session feedback": "세션 피드백을 불러올 수 없습니다",
       "Install Grok CLI": "Grok CLI 설치",
       "Downloading Grok CLI…": "Grok CLI 다운로드 중…",
       "Downloading Grok CLI… {percent}%": "Grok CLI 다운로드 중… {percent}%",
@@ -13394,6 +13409,11 @@ var ES, HOST_ERRORS_ES, DSH_ES;
 var init_es = __esm({
   "src/client/locales/es.js"() {
     ES = {
+      "Image too large for {provider}. Send a smaller image or switch models.": "La imagen es demasiado grande para {provider}. Envía una más pequeña o cambia de modelo.",
+      "Sign in to DeepSeek to use cloud speech recognition": "Inicia sesión en DeepSeek para usar el reconocimiento de voz en la nube",
+      "Session is busy. Try again shortly.": "La sesión está ocupada. Inténtalo de nuevo en un momento.",
+      "Session is open in another window": "La sesión está abierta en otra ventana",
+      "Could not load session feedback": "No se pudieron cargar los comentarios de la sesión",
       "Install Grok CLI": "Instalar Grok CLI",
       "Downloading Grok CLI…": "Descargando Grok CLI…",
       "Downloading Grok CLI… {percent}%": "Descargando Grok CLI… {percent}%",
@@ -18018,6 +18038,11 @@ var FR, HOST_ERRORS_FR, DSH_FR;
 var init_fr = __esm({
   "src/client/locales/fr.js"() {
     FR = {
+      "Image too large for {provider}. Send a smaller image or switch models.": "Image trop volumineuse pour {provider}. Envoyez une image plus petite ou changez de modèle.",
+      "Sign in to DeepSeek to use cloud speech recognition": "Connectez-vous à DeepSeek pour utiliser la reconnaissance vocale cloud",
+      "Session is busy. Try again shortly.": "La session est occupée. Réessayez dans un instant.",
+      "Session is open in another window": "La session est ouverte dans une autre fenêtre",
+      "Could not load session feedback": "Impossible de charger les retours de la session",
       "Install Grok CLI": "Installer Grok CLI",
       "Downloading Grok CLI…": "Téléchargement de Grok CLI…",
       "Downloading Grok CLI… {percent}%": "Téléchargement de Grok CLI… {percent}%",
@@ -22597,6 +22622,11 @@ var DE, HOST_ERRORS_DE, DSH_DE;
 var init_de = __esm({
   "src/client/locales/de.js"() {
     DE = {
+      "Image too large for {provider}. Send a smaller image or switch models.": "Bild ist zu groß für {provider}. Sende ein kleineres Bild oder wechsle das Modell.",
+      "Sign in to DeepSeek to use cloud speech recognition": "Melde dich bei DeepSeek an, um die Cloud-Spracherkennung zu nutzen",
+      "Session is busy. Try again shortly.": "Die Sitzung ist beschäftigt. Versuche es gleich noch einmal.",
+      "Session is open in another window": "Die Sitzung ist in einem anderen Fenster geöffnet",
+      "Could not load session feedback": "Sitzungsfeedback konnte nicht geladen werden",
       "Install Grok CLI": "Grok CLI installieren",
       "Downloading Grok CLI…": "Grok CLI wird heruntergeladen…",
       "Downloading Grok CLI… {percent}%": "Grok CLI wird heruntergeladen… {percent}%",
@@ -99485,11 +99515,12 @@ var ENDPOINT_HINTS = {
 };
 var ROUTE_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 var GEMINI = "google-generative-ai";
-var GEMINI_LEVELS = ["minimal", "low", "medium", "high", "xhigh"];
-var toGemini = (models2) => Array.isArray(models2) ? models2.map((model) => {
+var GEMINI_LEVELS = ["minimal", "low", "medium", "high"];
+var geminiLevelsOf = (detail) => Array.isArray(detail?.models?.geminiLevels) && detail.models.geminiLevels.length > 0 ? detail.models.geminiLevels : GEMINI_LEVELS;
+var toGemini = (models2, levels = GEMINI_LEVELS) => Array.isArray(models2) ? models2.map((model) => {
   const efforts = model?.reasoningEfforts;
   if (!efforts || typeof efforts !== "object") return model;
-  const kept = GEMINI_LEVELS.filter((level) => Object.hasOwn(efforts, level));
+  const kept = levels.filter((level) => Object.hasOwn(efforts, level));
   const { reasoningEfforts: _old, ...rest } = model;
   return kept.length > 0 ? { ...rest, reasoningEfforts: Object.fromEntries(kept.map((level) => [level, level])) } : rest;
 }) : models2;
@@ -99949,7 +99980,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
           next.baseURL = detail.baseURL.byApi[patch2.api];
         }
       }
-      if (patch2.api === GEMINI && current2.api !== GEMINI) next.models = toGemini(next.models);
+      if (patch2.api === GEMINI && current2.api !== GEMINI) next.models = toGemini(next.models, geminiLevelsOf(detail));
       if (detail) {
         const { key: _key, ...kept } = next;
         lruSet(drafts, memoryKey, { base: JSON.stringify(base), draft: kept }, MAX_PROVIDER_DRAFTS);
@@ -100314,7 +100345,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
             ...detail.models,
             listable: effectiveListable,
             levelsOnly: isGemini,
-            reasoningLevels: isGemini ? (detail.models?.reasoningLevels ?? []).filter((level) => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels
+            reasoningLevels: isGemini ? (detail.models?.reasoningLevels ?? []).filter((level) => geminiLevelsOf(detail).includes(level)) : detail.models?.reasoningLevels
           }
         },
         draft,
@@ -115370,7 +115401,8 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
       clearTimeout(timer3);
     };
   }, [phase, speech, allowDeepseekAsr]);
-  const openSetup = phase === "setup" ? actions.voiceSetup(catalog?.selection?.providerId) : null;
+  const setupProviderId = selectedSpeechProvider(catalog, { allowDeepseekAsr })?.id;
+  const openSetup = phase === "setup" ? actions.voiceSetup(setupProviderId) : null;
   const startSetup = () => {
     if (openSetup?.navigate) {
       close();
@@ -123844,7 +123876,7 @@ ${rules.join("\n")}` : rules.join("\n");
         const navigation = ctx.get("pluginNavigation");
         if (navigation !== void 0) return { navigate: () => navigation.openBundle(VOICE_BUNDLE) };
         const speech = ctx.get("remote.speech");
-        return speech === void 0 || providerId === void 0 ? null : { prepare: () => requestPreparation(speech, providerId) };
+        return speech === void 0 || typeof providerId !== "string" || providerId.trim() === "" ? null : { prepare: () => requestPreparation(speech, providerId) };
       },
       closingReply: (sessionId, turn) => {
         try {

@@ -19,7 +19,7 @@ import {
   providerMeta,
   reconcileStarterCompat,
 } from './provider-presets.js'
-import { PROTOCOLS, protocolsOf, reasoningLevelsOf, retryShapeOf, schemaDefault, schemaOf } from './provider-schema.js'
+import { PROTOCOLS, geminiLevelsOf, protocolsOf, reasoningLevelsOf, retryShapeOf, schemaDefault, schemaOf } from './provider-schema.js'
 import {
   PROBE_TIMEOUT_MS,
   codeFromStatus,
@@ -1383,8 +1383,9 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     const isBuiltInGemini = !declared && entry.provider === 'google'
     const isGemini = api === 'google-generative-ai' || isBuiltInGemini
     const rawLevels = family === 'pi-ai' ? reasoningLevelsOf(section) : []
+    const geminiLevels = family === 'pi-ai' ? geminiLevelsOf(section) : []
     const reasoningLevels = isBuiltInGemini
-      ? rawLevels.filter(level => ['minimal', 'low', 'medium', 'high', 'xhigh'].includes(level))
+      ? rawLevels.filter(level => geminiLevels.includes(level))
       : rawLevels
     // Surface each built-in pi-ai model's native supported reasoning level ids (without
     // guessing wire spellings) so the editor can show inherited reasoning state and write
@@ -1485,6 +1486,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
         })),
         defaults,
         reasoningLevels,
+        ...(family === 'pi-ai' && geminiLevels.includes('xhigh') ? { geminiLevels } : {}),
         levelsOnly: isGemini,
         listable,
         hasCatalog: family === 'pi-ai' && !declared && installed.length > 0,

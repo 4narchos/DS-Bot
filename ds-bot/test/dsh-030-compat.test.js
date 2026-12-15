@@ -19,6 +19,8 @@ import { hasSingleSkillDshOffice, officeProvider } from '../src/host/office-skil
 import { resolveExecutionDefinition, sameToolDefinition } from '../src/host/dsh-tools-compat.js'
 import { isOverloadFailure, normalizeFailureCode } from '../src/host/overload.js'
 import { isCorruptSessionError } from '../src/host/session-log-repair.js'
+import { install as installResume } from '../src/host/resume.js'
+import { geminiLevelsOf } from '../src/host/provider-schema.js'
 import { DEFAULT_PROGRAM_TOOLS, isProgramTool } from '../src/host/code-mode/sdk-gen.js'
 import { preparationStep, selectedSpeechProvider, speechCatalog, transcribeWave } from '../src/client/speech.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS } from '../src/client/styles-dsh.js'
@@ -763,7 +765,155 @@ test('overload & session-log-repair handle DSH 0.3.0 HTTP 413 CONTEXT_WINDOW_EXC
   )
   assert.equal(isOverloadFailure({ code: 'IMAGE_REQUEST_TOO_LARGE', message: 'image exceeds target bytes' }), false)
   assert.equal(isCorruptSessionError({ code: 'SESSION_DATA_CORRUPT' }), true)
-  assert.equal(isCorruptSessionError({ code: 'SESSION_QUERY_CORRUPT_SESSION' }), true)
+  // Query-layer SESSION_QUERY_CORRUPT_SESSION stays distinct so IM admission scans fail closed.
+  assert.equal(isCorruptSessionError({ code: 'SESSION_QUERY_CORRUPT_SESSION' }), false)
+})
+
+test('resume dismisses awaiting-decision/settled team sessions from sessionAutoResume without spinning on queued items', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-resume-auto-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const decisions = []
+  let resolveWatch
+  const views = [
+    {
+      items: [
+        { sessionId: 'bot-queued', status: 'queued' },
+        { sessionId: 'bot-ask', status: 'awaiting-decision' },
+        { sessionId: 'plain-ask', status: 'awaiting-decision' },
+      ],
+    },
+    {
+      items: [
+        { sessionId: 'bot-queued', status: 'queued' },
+        { sessionId: 'bot-done', status: 'resumed' },
+      ],
+    },
+  ]
+  const ctx = fakeContext()
+  ctx.inject = (deps, cb) => {
+    if (deps.includes('sessionAutoResume')) {
+      cb({
+        sessionAutoResume: {
+          async *watch(signal) {
+            for (const view of views) {
+              if (signal.aborted) return
+              yield view
+            }
+            await new Promise((resolve) => {
+              resolveWatch = resolve
+              signal.addEventListener('abort', resolve, { once: true })
+            })
+          },
+          decide(decision) {
+            decisions.push(decision)
+          },
+        },
+        effect: fn => ctx.effect(fn),
+      })
+    }
+  }
+  const rt = {
+    ctx,
+    home,
+    isBotSession: id => id.startsWith('bot-'),
+    isTeamSession: id => id.startsWith('bot-'),
+  }
+  installResume(rt)
+  await new Promise(resolve => setTimeout(resolve, 25))
+  resolveWatch?.()
+  await ctx.dispose()
+
+  assert.deepEqual(decisions, [
+    { resume: [], dismiss: ['bot-ask'] },
+    { resume: [], dismiss: ['bot-done'] },
+  ], 'never passes queued items to decide() and never dismisses plain sessions')
+})
+
+test('computer use releases held sendKeyEvent/toggleMouse downs in LIFO order when cuaPrograms is absent (self-mounted agentPreset:false)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-cua-raw-held-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEST_TEAM))
+  const ctx = fakeContext()
+  const rawCalls = []
+  const cuaTool = {
+    name: 'cua',
+    async execute(args) {
+      rawCalls.push(args)
+      if (args.method === 'getApp') {
+        return { isError: false, value: { appHandle: 'h1', id: 'com.apple.Notes', name: 'Notes' }, content: [{ type: 'text', text: '{"appHandle":"h1"}' }] }
+      }
+      return { isError: false, value: { ok: true }, content: [{ type: 'text', text: '{"ok":true}' }] }
+    },
+  }
+  const botAgent = { id: 'w1', session: { id: 'w1' }, ctx: { tools: { register: () => () => {} } } }
+  const services = {
+    computerUse: { providerName: 'dsh-cua' },
+    tools: { get: name => (name === 'cua' ? cuaTool : undefined), registered: () => [cuaTool] },
+    agents: { list: () => [botAgent], get: id => (id === botAgent.id ? botAgent : undefined) },
+  }
+  ctx.get = name => services[name]
+
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' })
+
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const dispatch = async (args) => {
+    const exec = { name: 'cua', arguments: args, agent: botAgent, callId: `c-${rawCalls.length}`, token: Symbol('t') }
+    const decision = await gate(exec, async () => ({ kind: 'allow' }))
+    assert.equal(decision?.kind, 'allow', `unexpected gate decision: ${JSON.stringify(decision)}`)
+    return track(exec, () => cuaTool.execute(args, exec))
+  }
+
+  assert.equal((await dispatch({ method: 'getApp', params: { selector: 'Notes' } })).isError, false)
+  assert.equal((await dispatch({ method: 'sendKeyEvent', params: { appHandle: 'h1', windowId: 'win1', key: 'shift', direction: 'down' } })).isError, false)
+  assert.equal((await dispatch({ method: 'toggleMouse', params: { appHandle: 'h1', windowId: 'win1', mouseButton: 'left', direction: 'down' } })).isError, false)
+  rawCalls.length = 0
+
+  await rt.computerEndpoint('takeover', { botId: 'w1' })
+  assert.deepEqual(rawCalls, [
+    { method: 'toggleMouse', params: { appHandle: 'h1', windowId: 'win1', mouseButton: 'left', direction: 'up' } },
+    { method: 'sendKeyEvent', params: { appHandle: 'h1', windowId: 'win1', key: 'shift', direction: 'up' } },
+  ], 'releases held mouse and key downs in LIFO order via cua tool fallback')
+})
+
+test('geminiLevelsOf unlocks xhigh on DSH 0.3.0 pi-ai schema while keeping 0.2.2 minimal..high', () => {
+  const schema022 = {
+    schema: {
+      type: 'object',
+      dict: {
+        providers: {
+          type: 'dict',
+          inner: {
+            type: 'object',
+            dict: {
+              models: { type: 'array', inner: { type: 'object', dict: { compat: { type: 'object', dict: { supportsStrictMode: { type: 'boolean' } } } } } },
+            },
+          },
+        },
+      },
+    },
+  }
+  const schema030 = {
+    schema: {
+      type: 'object',
+      dict: {
+        providers: {
+          type: 'dict',
+          inner: {
+            type: 'object',
+            dict: {
+              models: { type: 'array', inner: { type: 'object', dict: { compat: { type: 'object', dict: { promptCacheKeyMode: { type: 'string' }, supportsMessageThreads: { type: 'boolean' } } } } } },
+            },
+          },
+        },
+      },
+    },
+  }
+  assert.deepEqual(geminiLevelsOf(schema022), ['minimal', 'low', 'medium', 'high'])
+  assert.deepEqual(geminiLevelsOf(schema030), ['minimal', 'low', 'medium', 'high', 'xhigh'])
 })
 
 test('message-feedback handles all four DSH 0.3.0 rejection codes uniformly', async () => {

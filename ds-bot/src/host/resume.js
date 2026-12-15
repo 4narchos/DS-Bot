@@ -199,24 +199,36 @@ export function install(rt) {
 
   // DSH 0.3.0 ships an optional `@deepseek-ai/dsh-session-auto-resume` bundle that
   // watches every non-subagent session. DS Bot owns startup resumption for all Bot
-  // and group sessions, so dismiss any team session IDs surfaced by `sessionAutoResume`
-  // to prevent duplicate continuations and recovery cards when users enable that bundle.
+  // and group sessions, so dismiss any undecided or settled team session IDs surfaced
+  // by `sessionAutoResume` to prevent duplicate recovery cards when users enable that
+  // bundle. Never pass `queued` items to `decide()`: upstream ignores `queued` in
+  // `dismiss` while republishing a fresh view, which would spin the watcher forever.
   rt.ctx?.inject?.(['sessionAutoResume'], (scope) => {
     const autoResume = scope.sessionAutoResume
     if (typeof autoResume?.watch !== 'function' || typeof autoResume?.decide !== 'function') return
     scope.effect(() => {
       const ac = new AbortController()
+      const attempted = new Map()
       void (async () => {
         try {
           for await (const view of autoResume.watch(ac.signal)) {
             if (disposed || ac.signal.aborted) break
             const items = Array.isArray(view?.items) ? view.items : []
+            const present = new Set()
             const teamIds = []
             for (const item of items) {
-              if (item?.status !== 'awaiting-decision' && item?.status !== 'queued') continue
+              const status = item?.status
+              if (status !== 'awaiting-decision' && status !== 'resumed' && status !== 'failed') continue
               const sid = item.sessionId
               if (typeof sid !== 'string' || sid === '') continue
-              if (rt.isBotSession?.(sid) === true || rt.isTeamSession?.(sid) === true) teamIds.push(sid)
+              if (rt.isBotSession?.(sid) !== true && rt.isTeamSession?.(sid) !== true) continue
+              present.add(sid)
+              if (attempted.get(sid) === status) continue
+              attempted.set(sid, status)
+              teamIds.push(sid)
+            }
+            for (const sid of attempted.keys()) {
+              if (!present.has(sid)) attempted.delete(sid)
             }
             if (teamIds.length > 0) {
               try { autoResume.decide({ resume: [], dismiss: teamIds }) } catch {}

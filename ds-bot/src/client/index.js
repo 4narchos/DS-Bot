@@ -872,7 +872,7 @@ export function apply(ctx) {
         const navigation = ctx.get('pluginNavigation')
         if (navigation !== undefined) return { navigate: () => navigation.openBundle(VOICE_BUNDLE) }
         const speech = ctx.get('remote.speech')
-        return speech === undefined || providerId === undefined ? null : { prepare: () => requestPreparation(speech, providerId) }
+        return speech === undefined || typeof providerId !== 'string' || providerId.trim() === '' ? null : { prepare: () => requestPreparation(speech, providerId) }
       },
       closingReply: (sessionId, turn) => {
         try {

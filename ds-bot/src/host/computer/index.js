@@ -735,11 +735,71 @@ export function install(rt) {
   // DSH 0.3.0 held inputs (`sendKeyEvent('down')` / `toggleMouse('down')`) persist across
   // programs and turns until released. Always release tracked inputs on handoff, takeover,
   // turn end, downgrade, revoke, stop, or global disable so keys/buttons never stay stuck down.
+  // When DS Bot self-mounts a DSH 0.3.0 provider with `agentPreset: false`, upstream does not
+  // publish `cuaPrograms`; track successful down events per agent and dispatch matching `up`
+  // calls in reverse dispatch order as a direct fallback on the registered `cua` tool.
+  const trackedHeldInputs = new Map()
+  const heldInputKeyOf = (method, params) => {
+    if (!params || typeof params !== 'object') return undefined
+    const handle = typeof params.appHandle === 'string' ? params.appHandle : ''
+    const win = typeof params.windowId === 'string' ? params.windowId : ''
+    const sys = params.useSystemInput === true ? '1' : '0'
+    if (method === 'sendKeyEvent' && typeof params.key === 'string' && params.key !== '') {
+      return `key:${handle}:${win}:${params.key}:${sys}`
+    }
+    if (method === 'toggleMouse') {
+      const btn = typeof params.mouseButton === 'string' && params.mouseButton !== '' ? params.mouseButton : 'left'
+      return `mouse:${handle}:${win}:${btn}:${sys}`
+    }
+    return undefined
+  }
+  const noteHeldInputResult = (agent, call, args) => {
+    if (agent === undefined || agent === null || call?.provider !== 'cua') return
+    if (call.method !== 'sendKeyEvent' && call.method !== 'toggleMouse') return
+    const params = args?.params
+    const dir = params?.direction
+    if (dir !== 'down' && dir !== 'up') return
+    const key = heldInputKeyOf(call.method, params)
+    if (key === undefined) return
+    const list = trackedHeldInputs.get(agent) ?? []
+    const next = list.filter(entry => entry.key !== key)
+    if (dir === 'down') {
+      next.push({ key, method: call.method, params: { ...params, direction: 'up' } })
+    }
+    if (next.length > 0) trackedHeldInputs.set(agent, next)
+    else trackedHeldInputs.delete(agent)
+  }
+  const resolveRawCuaTool = () => {
+    const tools = service('tools')
+    if (typeof tools?.get === 'function') {
+      const direct = tools.get('cua')
+      if (direct !== undefined) return direct
+    }
+    if (typeof tools?.registered === 'function') {
+      return tools.registered().find(tool => tool?.name === 'cua')
+    }
+    return undefined
+  }
   const releaseHeldInputsForAgent = async (agent) => {
     if (agent === undefined || agent === null) return
+    const fallback = trackedHeldInputs.get(agent)
+    trackedHeldInputs.delete(agent)
     const programs = service('cuaPrograms')
-    if (typeof programs?.releaseInputs !== 'function') return
-    try { await programs.releaseInputs(agent) } catch {}
+    if (typeof programs?.releaseInputs === 'function') {
+      try { await programs.releaseInputs(agent) } catch {}
+      return
+    }
+    if (!Array.isArray(fallback) || fallback.length === 0) return
+    const cuaTool = resolveRawCuaTool()
+    if (typeof cuaTool?.execute !== 'function') return
+    for (const entry of [...fallback].reverse()) {
+      try {
+        await cuaTool.execute(
+          { method: entry.method, params: entry.params },
+          { agent, callId: `cua-release-${randomUUID()}`, signal: AbortSignal.timeout(5000) },
+        )
+      } catch {}
+    }
   }
   const liveAgentsForBot = (botId) => {
     const found = new Set()
@@ -753,6 +813,10 @@ export function install(rt) {
     for (const [sid, held] of applied) {
       if (held?.agent !== undefined && rt.selfOf(sid) === botId) found.add(held.agent)
     }
+    for (const agent of trackedHeldInputs.keys()) {
+      const sid = agent?.session?.id ?? agent?.id
+      if (sid !== undefined && rt.selfOf(sid) === botId) found.add(agent)
+    }
     return [...found]
   }
   const releaseHeldInputsForBot = async (botId) => {
@@ -761,17 +825,19 @@ export function install(rt) {
     await Promise.allSettled(agents.map(agent => releaseHeldInputsForAgent(agent)))
   }
   const releaseHeldInputsForAll = async () => {
-    const programs = service('cuaPrograms')
-    if (typeof programs?.releaseInputs !== 'function') return
     const found = new Set()
-    const list = service('agents')?.list?.()
-    if (Array.isArray(list)) {
-      for (const agent of list) {
-        const sid = agent?.session?.id ?? agent?.id
-        if (sid !== undefined && rt.isBotSession?.(sid)) found.add(agent)
+    const programs = service('cuaPrograms')
+    if (typeof programs?.releaseInputs === 'function') {
+      const list = service('agents')?.list?.()
+      if (Array.isArray(list)) {
+        for (const agent of list) {
+          const sid = agent?.session?.id ?? agent?.id
+          if (sid !== undefined && rt.isBotSession?.(sid)) found.add(agent)
+        }
       }
+      for (const held of applied.values()) if (held?.agent !== undefined) found.add(held.agent)
     }
-    for (const held of applied.values()) if (held?.agent !== undefined) found.add(held.agent)
+    for (const agent of trackedHeldInputs.keys()) found.add(agent)
     if (found.size === 0) return
     await Promise.allSettled([...found].map(agent => releaseHeldInputsForAgent(agent)))
   }
@@ -1014,6 +1080,7 @@ export function install(rt) {
     if (agent !== undefined && agent !== null) {
       disposedAgents.add(agent)
       releasedAgents.delete(agent)
+      trackedHeldInputs.delete(agent)
     }
     const id = agent?.session?.id ?? agent?.id
     forgetMountedComputer(id, agent)
@@ -2500,7 +2567,10 @@ export function install(rt) {
       }
       recordGeo(sessionId, payload)
       // A refused or failed call pointed nowhere.
-      if (payload !== null) emitCursor(exec, call, payload)
+      if (payload !== null) {
+        noteHeldInputResult(exec.agent, call, exec.arguments)
+        emitCursor(exec, call, payload)
+      }
       // The screenshot's image rides in the content parts, not the value: the
       // real envelope is { value: {...}, content: [text, {type:'image',attachment}] }.
       const shot = payload !== null && typeof payload === 'object'

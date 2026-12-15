@@ -7,7 +7,7 @@ import { Shimmer } from './cells.js'
 import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { Dialog } from './ui/dialog.js'
 import { hostText, t } from './i18n.js'
-import { openCapture, preparationStep, speechCatalog, transcribeWave, turnDetector } from './speech.js'
+import { openCapture, preparationStep, selectedSpeechProvider, speechCatalog, transcribeWave, turnDetector } from './speech.js'
 import { createSpeechPlayer, replyVoice, settleSpeech } from './speech-playback.js'
 
 // Voice chat: listen, send what the user said, read the Bot's answer aloud, listen
@@ -375,7 +375,8 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     timer = setTimeout(tick, 800)
     return () => { stopped = true; clearTimeout(timer) }
   }, [phase, speech, allowDeepseekAsr])
-  const openSetup = phase === 'setup' ? actions.voiceSetup(catalog?.selection?.providerId) : null
+  const setupProviderId = selectedSpeechProvider(catalog, { allowDeepseekAsr })?.id
+  const openSetup = phase === 'setup' ? actions.voiceSetup(setupProviderId) : null
   const startSetup = () => {
     if (openSetup?.navigate) { close(); openSetup.navigate(); return }
     turn.current += 1
