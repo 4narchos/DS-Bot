@@ -1032,17 +1032,16 @@ export function install(rt) {
     if (!agent || typeof agent !== 'object') return
     let entry = appendedNativeNotes.get(agent)
     if (entry === undefined) {
-      entry = { keys: new Set(), weakExchangeIds: new Set(), allExchangeIds: new Set(), seqKeys: new Set() }
+      entry = { keys: new Set(), weakExchangeIds: new Set(), seqKeys: new Set() }
       appendedNativeNotes.set(agent, entry)
     }
     const sk = noteSeqKey(workId, seq)
-    const hasStrongKey = typeof key === 'string' && key !== '' && !key.startsWith('coord-note:')
-    if (typeof key === 'string' && key !== '') entry.keys.add(key)
-    if (typeof exchangeId === 'string' && exchangeId !== '') {
-      entry.allExchangeIds.add(exchangeId)
-      if (!hasStrongKey) entry.weakExchangeIds.add(exchangeId)
-    }
+    const hasKey = typeof key === 'string' && key !== ''
+    if (hasKey) entry.keys.add(key)
     if (sk !== undefined) entry.seqKeys.add(sk)
+    if (!hasKey && sk === undefined && typeof exchangeId === 'string' && exchangeId !== '') {
+      entry.weakExchangeIds.add(exchangeId)
+    }
   }
 
   const storedNoteIdempotencyKey = (workId, note) => (
@@ -1214,66 +1213,58 @@ export function install(rt) {
     return candidates
   }
 
-  const noteStrongKey = (note, fallbackKey) => {
+  const noteStrongKey = (note) => {
     if (typeof note?.dshIdempotencyKey === 'string' && note.dshIdempotencyKey !== '') return note.dshIdempotencyKey
     if (typeof note?.dedupKey === 'string' && note.dedupKey !== '') return note.dedupKey
-    if (typeof fallbackKey === 'string' && fallbackKey !== '' && !fallbackKey.startsWith('coord-note:')) return fallbackKey
     return undefined
   }
 
   const sourceMatchesStoredNote = (src, workId, note, key, exchangeId) => {
     if (!src || typeof src !== 'object') return false
-    const sk = noteSeqKey(workId, note?.seq)
+    const noteSk = noteSeqKey(workId, note?.seq)
     const srcSk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
-    if (sk !== undefined && srcSk !== undefined && sk === srcSk) return true
+    if (noteSk !== undefined && srcSk !== undefined && noteSk === srcSk) return true
     const srcKey = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '' ? src.idempotencyKey : undefined
-    const strongNoteKey = noteStrongKey(note, key)
+    const strongNoteKey = noteStrongKey(note) ?? (note === undefined && typeof key === 'string' && key !== '' ? key : undefined)
     if (srcKey !== undefined && strongNoteKey !== undefined) {
       return srcKey === strongNoteKey
     }
-    // Only fall back to `exchangeId` when at least one side lacks a strong idempotency key.
+    // If the event carries an exact row coordinate `(coordWorkId, coordNoteSeq)` for a
+    // different row and did not match by strong `idempotencyKey`, never fall back to `exchangeId`.
+    if (srcSk !== undefined) return false
     const srcEx = typeof src.exchangeId === 'string' && src.exchangeId !== '' ? src.exchangeId : undefined
     const noteEx = typeof exchangeId === 'string' && exchangeId !== ''
       ? exchangeId
       : (typeof note?.payload?.exchangeId === 'string' && note.payload.exchangeId !== '' ? note.payload.exchangeId : undefined)
     if (srcKey === undefined) {
-      if (srcEx !== undefined && (srcEx === noteEx || srcEx === strongNoteKey || srcEx === key)) return true
+      return srcEx !== undefined && (srcEx === noteEx || srcEx === strongNoteKey)
     }
-    if (strongNoteKey === undefined) {
-      if (noteEx !== undefined && (noteEx === srcEx || noteEx === srcKey)) return true
-      if (typeof key === 'string' && key !== '' && key === srcKey) return true
-    }
-    return false
+    return (noteEx !== undefined && srcKey === noteEx)
+      || (typeof key === 'string' && key !== '' && srcKey === key)
   }
 
   const collectAlreadyPresentNoteIdentities = (agent, extraMessages = [], { sessionId, includePendingPreStep = false } = {}) => {
     const keys = new Set()
     const weakExchangeIds = new Set()
-    const allExchangeIds = new Set()
     const seqKeys = new Set()
     const committedKeys = new Set()
     const committedWeakExchangeIds = new Set()
-    const committedAllExchangeIds = new Set()
     const committedSeqKeys = new Set()
     const addSource = (src, { committed = false } = {}) => {
       if (!src || typeof src !== 'object') return
       const sk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
-      const hasStrongIdem = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '' && !src.idempotencyKey.startsWith('coord-note:')
-      if (typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '') {
+      const hasIdem = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== ''
+      if (hasIdem) {
         keys.add(src.idempotencyKey)
         if (committed) committedKeys.add(src.idempotencyKey)
-      }
-      if (typeof src.exchangeId === 'string' && src.exchangeId !== '') {
-        allExchangeIds.add(src.exchangeId)
-        if (committed) committedAllExchangeIds.add(src.exchangeId)
-        if (!hasStrongIdem) {
-          weakExchangeIds.add(src.exchangeId)
-          if (committed) committedWeakExchangeIds.add(src.exchangeId)
-        }
       }
       if (sk !== undefined) {
         seqKeys.add(sk)
         if (committed) committedSeqKeys.add(sk)
+      }
+      if (!hasIdem && sk === undefined && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
+        weakExchangeIds.add(src.exchangeId)
+        if (committed) committedWeakExchangeIds.add(src.exchangeId)
       }
     }
 
@@ -1285,7 +1276,6 @@ export function install(rt) {
     if (tracked !== undefined) {
       for (const k of tracked.keys) keys.add(k)
       for (const ex of tracked.weakExchangeIds) weakExchangeIds.add(ex)
-      for (const ex of tracked.allExchangeIds) allExchangeIds.add(ex)
       for (const sk of tracked.seqKeys) seqKeys.add(sk)
     }
 
@@ -1367,39 +1357,36 @@ export function install(rt) {
     return {
       keys,
       weakExchangeIds,
-      allExchangeIds,
       seqKeys,
       committedKeys,
       committedWeakExchangeIds,
-      committedAllExchangeIds,
       committedSeqKeys,
     }
   }
 
-  const matchesNoteIdentitySets = (keySet, weakExSet, allExSet, seqKeySet, workId, note, key, exchangeId) => {
+  const matchesNoteIdentitySets = (keySet, weakExSet, seqKeySet, workId, note, key, exchangeId) => {
     const sk = noteSeqKey(workId, note?.seq)
     if (sk !== undefined && seqKeySet.has(sk)) return true
-    const strongKey = noteStrongKey(note, key)
-    if (typeof key === 'string' && key !== '' && keySet.has(key)) return true
+    const strongKey = noteStrongKey(note) ?? (note === undefined && typeof key === 'string' && key !== '' ? key : undefined)
     if (strongKey !== undefined && keySet.has(strongKey)) return true
+    if (typeof key === 'string' && key !== '' && keySet.has(key)) return true
     const noteEx = typeof exchangeId === 'string' && exchangeId !== ''
       ? exchangeId
       : (typeof note?.payload?.exchangeId === 'string' && note.payload.exchangeId !== '' ? note.payload.exchangeId : undefined)
     if (noteEx !== undefined && weakExSet.has(noteEx)) return true
     if (strongKey !== undefined && weakExSet.has(strongKey)) return true
-    if (strongKey === undefined && noteEx !== undefined && (allExSet.has(noteEx) || keySet.has(noteEx))) return true
+    if (strongKey === undefined && noteEx !== undefined && keySet.has(noteEx)) return true
     return false
   }
 
   const isNoteAlreadyPresent = (already, workId, note, key, exchangeId) => (
-    matchesNoteIdentitySets(already.keys, already.weakExchangeIds, already.allExchangeIds, already.seqKeys, workId, note, key, exchangeId)
+    matchesNoteIdentitySets(already.keys, already.weakExchangeIds, already.seqKeys, workId, note, key, exchangeId)
   )
 
   const isNoteCommitted = (already, workId, note, key, exchangeId) => (
     matchesNoteIdentitySets(
       already.committedKeys,
       already.committedWeakExchangeIds,
-      already.committedAllExchangeIds,
       already.committedSeqKeys,
       workId,
       note,
@@ -1424,17 +1411,39 @@ export function install(rt) {
   //    when a live session exists (unlike `observeSession`, which prefers live snapshots).
   // 2. Falls back to `sessionQuery.observeSession` ONLY when `obs.source === 'prepared'`.
   // 3. Never invokes non-persisted readers (`inspectSession`, `readSession`, etc.).
-  // 4. Always enforces a hard wall-clock deadline via `boundedDispatchStage` so hung readers
-  //    can never block scheduler dispatch or `agent/pre-step`.
+  // 4. Always enforces a hard wall-clock deadline via `boundedDispatchStage`, actively closing
+  //    any open handle or observation immediately on timeout (and again if `open` resolves late).
   const readPersistedNoteEvidenceBounded = async (sessionId, { signal, timeoutMs = flushTimeoutMs() } = {}) => {
     if (typeof sessionId !== 'string' || sessionId === '' || disposed || signal?.aborted) return undefined
     const ac = new AbortController()
-    const onAbort = () => { ac.abort() }
+    let activeHandle
+    let activeObs
+    const closeHandleOnce = (handle) => {
+      const target = handle ?? activeHandle
+      if (!target) return
+      if (target === activeHandle) activeHandle = undefined
+      if (target.__dsbClosed) return
+      target.__dsbClosed = true
+      try { void Promise.resolve(target.close?.()).catch(() => {}) } catch {}
+    }
+    const disposeObsOnce = (obs) => {
+      const target = obs ?? activeObs
+      if (!target) return
+      if (target === activeObs) activeObs = undefined
+      if (target.__dsbDisposed) return
+      target.__dsbDisposed = true
+      try { target?.[Symbol.dispose]?.() } catch {}
+    }
+    const abortAndRelease = () => {
+      if (!ac.signal.aborted) ac.abort()
+      closeHandleOnce()
+      disposeObsOnce()
+    }
     if (signal) {
       if (signal.aborted) return undefined
-      signal.addEventListener('abort', onAbort, { once: true })
+      signal.addEventListener('abort', abortAndRelease, { once: true })
     }
-    const timer = setTimeout(() => { ac.abort() }, timeoutMs)
+    const timer = setTimeout(abortAndRelease, timeoutMs)
     if (typeof timer.unref === 'function') timer.unref()
     const readPersistedOnly = async () => {
       const persistence = serviceOf(ctx, 'sessionPersistence')
@@ -1442,7 +1451,11 @@ export function install(rt) {
         let handle
         try {
           handle = await persistence.open(sessionId, 'read', { signal: ac.signal })
-          if (ac.signal.aborted) return { status: 'error', error: ac.signal.reason }
+          if (ac.signal.aborted) {
+            closeHandleOnce(handle)
+            return { status: 'error', error: ac.signal.reason }
+          }
+          activeHandle = handle
           const read = await handle.read(0, undefined, { signal: ac.signal })
           return { status: 'ok', events: Array.isArray(read?.events) ? [...read.events] : [], persisted: true, source: 'persisted' }
         } catch (error) {
@@ -1451,7 +1464,7 @@ export function install(rt) {
           }
           return { status: 'error', error }
         } finally {
-          try { await handle?.close?.() } catch {}
+          closeHandleOnce(handle)
         }
       }
       const query = serviceOf(ctx, 'sessionQuery')
@@ -1459,6 +1472,11 @@ export function install(rt) {
         let obs
         try {
           obs = await query.observeSession(sessionId, { projectionMode: 'none', signal: ac.signal })
+          if (ac.signal.aborted) {
+            disposeObsOnce(obs)
+            return { status: 'error', error: ac.signal.reason }
+          }
+          activeObs = obs
           const isPrepared = obs?.source === 'prepared'
           return {
             status: 'ok',
@@ -1472,7 +1490,7 @@ export function install(rt) {
           }
           return { status: 'error', error }
         } finally {
-          try { obs?.[Symbol.dispose]?.() } catch {}
+          disposeObsOnce(obs)
         }
       }
       return { status: 'unavailable' }
@@ -1489,11 +1507,11 @@ export function install(rt) {
       }
       return undefined
     } catch {
-      ac.abort()
+      abortAndRelease()
       return undefined
     } finally {
       clearTimeout(timer)
-      if (signal) signal.removeEventListener('abort', onAbort)
+      if (signal) signal.removeEventListener('abort', abortAndRelease)
     }
   }
 
@@ -1548,7 +1566,7 @@ export function install(rt) {
     return acked
   }
 
-  const retireCommittedNoteCopiesAfterFlush = (coordDb, sessionId, source, eventTurn) => {
+  const retireCommittedNoteCopiesAfterFlush = (coordDb, sessionId, source) => {
     if (!isNoteMessageSource(source)) return
     const directWorkId = typeof source.coordWorkId === 'string' && source.coordWorkId !== '' ? source.coordWorkId : undefined
     const directSeq = Number.isInteger(source.coordNoteSeq) ? source.coordNoteSeq : undefined
@@ -1556,7 +1574,9 @@ export function install(rt) {
     const idempotencyKey = typeof source.idempotencyKey === 'string' && source.idempotencyKey !== ''
       ? source.idempotencyKey
       : undefined
-    const exchangeId = typeof source.exchangeId === 'string' && source.exchangeId !== ''
+    // When the event carries an exact row coordinate `(coordWorkId, coordNoteSeq)` without a
+    // strong `idempotencyKey`, never query or cross-ack other rows via `exchangeId`.
+    const exchangeId = !hasDirectNote && typeof source.exchangeId === 'string' && source.exchangeId !== ''
       ? source.exchangeId
       : undefined
     if (!hasDirectNote && idempotencyKey === undefined && exchangeId === undefined) return
@@ -1606,19 +1626,12 @@ export function install(rt) {
           const directRow = latestDb.listInbox(directWorkId, { afterSeq: directSeq - 1, unreadOnly: true, kind: 'note', limit: 1 })[0]
           const directNote = directRow?.seq === directSeq ? directRow : { seq: directSeq }
           const directKey = directRow?.seq === directSeq ? storedNoteIdempotencyKey(directWorkId, directRow) : idempotencyKey
-          const directEx = directRow?.seq === directSeq ? directRow.payload?.exchangeId : exchangeId
+          const directEx = directRow?.seq === directSeq ? directRow.payload?.exchangeId : source.exchangeId
           if (flushConfirmed || eventsContainCommittedNote(persistedEvents, directWorkId, directNote, directKey, directEx)) {
             // Single-row note ack: NEVER marks earlier unread waking messages read, and never
-            // stamps another session's turn onto a shared `fg:<botId>` container or settled work.
-            const noteWork = latestDb.getWork(directWorkId)
-            const stampTurn = noteWork?.sessionId === sessionId && !TERMINAL_WORK_STATUSES.has(noteWork.status)
-            ackStoredNoteIfWritable(
-              latestDb,
-              directWorkId,
-              directNote,
-              dispatchLease,
-              stampTurn && Number.isInteger(eventTurn) ? { turn: eventTurn } : {},
-            )
+            // stamps `works.active_turn` (delayed flush completion could otherwise restore an
+            // ended turn or clobber a newer turn's `activeTurn`).
+            ackStoredNoteIfWritable(latestDb, directWorkId, directNote, dispatchLease)
           }
         }
         if (idempotencyKey !== undefined || exchangeId !== undefined) {
@@ -1647,14 +1660,13 @@ export function install(rt) {
   }
 
   const markNoteSeenInSet = (already, workId, note, key, exchangeId) => {
-    const hasStrongKey = typeof key === 'string' && key !== '' && !key.startsWith('coord-note:')
-    if (typeof key === 'string' && key !== '') already.keys.add(key)
-    if (typeof exchangeId === 'string' && exchangeId !== '') {
-      already.allExchangeIds.add(exchangeId)
-      if (!hasStrongKey) already.weakExchangeIds.add(exchangeId)
-    }
+    const hasKey = typeof key === 'string' && key !== ''
     const sk = noteSeqKey(workId, note.seq)
+    if (hasKey) already.keys.add(key)
     if (sk !== undefined) already.seqKeys.add(sk)
+    if (!hasKey && sk === undefined && typeof exchangeId === 'string' && exchangeId !== '') {
+      already.weakExchangeIds.add(exchangeId)
+    }
   }
 
   const appendStoredNotesToAgent = (agent, unreadNotes, { sessionId, committedCandidates } = {}) => {
@@ -5381,7 +5393,7 @@ export function install(rt) {
       if (src?.coordDirectContinuation === true && typeof src.coordWorkId === 'string' && typeof src.idempotencyKey === 'string') {
         retirePendingContinuationAfterFlush(coordDb, sessionId, src)
       }
-      retireCommittedNoteCopiesAfterFlush(coordDb, sessionId, src, event.turn)
+      retireCommittedNoteCopiesAfterFlush(coordDb, sessionId, src)
       if (src?.coordWorkId && Number.isInteger(src.coordExactSeq)) {
         // Single-row exact direct-message ack (e.g. `deliverToTask` follow-up):
         // NEVER marks earlier unread `result`/`answer`/`note` messages read.

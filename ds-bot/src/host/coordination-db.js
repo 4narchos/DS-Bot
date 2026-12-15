@@ -3016,7 +3016,9 @@ export function openCoordinationDb({
         if (!carriesInboxInput) return work.last_consumed_seq
         const bound = Math.max(work.last_consumed_seq, work.last_delivered_seq)
         if (bound > work.last_consumed_seq) {
-          stmt.ackInbox.run(ts, workId, bound)
+          // Waking batch deliveries never carry `note` rows; leave unread notes for
+          // their own durable commit checkpoint.
+          stmt.ackInboxWaking.run(ts, workId, bound)
         }
         return Math.max(work.last_consumed_seq, capConsumedWatermark(workId, bound))
       }
@@ -3330,7 +3332,9 @@ export function openCoordinationDb({
 
       if (ackThroughSeq !== undefined) {
         const bound = Math.max(0, Math.trunc(ackThroughSeq))
-        stmt.ackInbox.run(ts, workId, bound)
+        // Waking turn yield never carries `note` rows; notes are acked individually
+        // after their own durable persistence checkpoint.
+        stmt.ackInboxWaking.run(ts, workId, bound)
         const consumedBound = capConsumedWatermark(workId, bound)
         db.prepare(`
           UPDATE works
@@ -3595,7 +3599,9 @@ export function openCoordinationDb({
 
       if (ackThroughSeq !== undefined) {
         const bound = Math.max(0, Math.trunc(ackThroughSeq))
-        stmt.ackInbox.run(ts, workId, bound)
+        // Waking turn settlement never carries `note` rows; preserve unread notes for
+        // session-level replay until their own durable persistence checkpoint succeeds.
+        stmt.ackInboxWaking.run(ts, workId, bound)
         const consumedBound = capConsumedWatermark(workId, bound)
         db.prepare(`
           UPDATE works
@@ -5353,10 +5359,6 @@ export function openCoordinationDb({
       keyArgs.push(idempotencyKey)
       keyClauses.push("(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key IS NULL AND json_extract(inbox.payload_json, '$.exchangeId') = ?)")
       keyArgs.push(idempotencyKey)
-      if (hasEx) {
-        keyClauses.push("(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key IS NULL AND json_extract(inbox.payload_json, '$.exchangeId') = ?)")
-        keyArgs.push(exchangeId)
-      }
     } else if (hasEx) {
       keyClauses.push("json_extract(inbox.payload_json, '$.exchangeId') = ?")
       keyArgs.push(exchangeId)
