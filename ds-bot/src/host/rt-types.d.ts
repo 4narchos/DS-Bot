@@ -814,6 +814,8 @@ export interface HostRuntime {
   isFolder: any
   /** @owner src/host/parts.js */
   isGroupNewPartActive: any
+  /** @owner src/host/secrets.js */
+  isGroupSession: any
   /** @owner src/host/bot-tasks.js */
   isHandingOff: any
   /** @owner src/host/turns.js */
