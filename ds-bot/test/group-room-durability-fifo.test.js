@@ -496,6 +496,12 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
         if (isPOpeningSave) {
           pOpeningSaveArmed = false
           pOpeningSaveSettled = true
+          // Arm the transient cold-receipt read fault only after P's opening
+          // save settles with EIO, and leave its release timer unstarted until
+          // D actually observes the fault below.
+          if (pEioCount >= 1 && mode === 'd-cold-receipt-unreadable-timed') {
+            readFaultActive = true
+          }
         }
       }
     }
@@ -522,10 +528,6 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
         && data.includes(markerP)
       ) {
         pEioCount += 1
-        if (pEioCount === 1 && mode === 'd-cold-receipt-unreadable-timed') {
-          readFaultActive = true
-          readFaultTimer = setTimeout(() => { readFaultActive = false }, 350)
-        }
         throw Object.assign(new Error('R29 opening state.json EIO (P)'), { code: 'EIO' })
       }
       return realWriteFile.call(this, path, data, ...rest)
@@ -552,9 +554,19 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
       })
     } else {
       const ioErr = Object.assign(new Error('R29 transient cold writer receipt EIO'), { code: 'EIO' })
+      // Start the 350ms release window only once D actually hits the cold-receipt
+      // read fault: a delayed EIO return/retry (e.g. >350ms) must not let the
+      // fault expire before D observes it, while both readSessionEvidence and its
+      // immediate queryDeliveryStatus fallback still fail during the window.
+      const startReadFaultRelease = () => {
+        if (readFaultTimer === null) {
+          readFaultTimer = setTimeout(() => { readFaultActive = false }, 350)
+        }
+      }
       host.rt.readSessionEvidence = async (targetSid, ...rest) => {
         if (readFaultActive && targetSid === coldWriterSid) {
           readFaultHits += 1
+          startReadFaultRelease()
           return { status: 'error', error: ioErr }
         }
         return realReadEvidence(targetSid, ...rest)
@@ -562,6 +574,7 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
       host.rt.queryDeliveryStatus = async (targetSid, ...rest) => {
         if (readFaultActive && targetSid === coldWriterSid) {
           readFaultHits += 1
+          startReadFaultRelease()
           throw ioErr
         }
         return realQueryStatus(targetSid, ...rest)
