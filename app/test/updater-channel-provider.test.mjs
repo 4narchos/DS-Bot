@@ -7,7 +7,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import electronUpdater from 'electron-updater'
-import { githubApiUrl, installChannelAwareProvider, parseGitHubAtomEntries } from '../src/updater-channel-provider.mjs'
+import {
+  githubApiUrl,
+  installChannelAwareProvider,
+  parseGitHubAtomEntries,
+  parseYamlUpdateInfo,
+} from '../src/updater-channel-provider.mjs'
 import { watchUpdates } from '../src/updates.mjs'
 
 const { AppImageUpdater, NsisUpdater } = electronUpdater
@@ -16,8 +21,15 @@ function quietLog() {
   return { info() {}, warn() {}, error() {}, debug() {} }
 }
 
-function makeYml({ version, file, sha512 = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==', releaseDate = '2026-12-14T00:00:00.000Z' }) {
-  return [
+function makeYml({
+  version,
+  file,
+  sha512 = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+  releaseDate = '2026-12-14T00:00:00.000Z',
+  stagingPercentage,
+  minimumSystemVersion,
+}) {
+  const lines = [
     `version: ${version}`,
     'files:',
     `  - url: ${file}`,
@@ -26,8 +38,11 @@ function makeYml({ version, file, sha512 = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
     `path: ${file}`,
     `sha512: ${sha512}`,
     `releaseDate: '${releaseDate}'`,
-    '',
-  ].join('\n')
+  ]
+  if (stagingPercentage !== undefined) lines.push(`stagingPercentage: ${stagingPercentage}`)
+  if (minimumSystemVersion !== undefined) lines.push(`minimumSystemVersion: '${minimumSystemVersion}'`)
+  lines.push('')
+  return lines.join('\n')
 }
 
 function makeAtom(entries) {
@@ -842,5 +857,274 @@ describe('updater-channel-provider', () => {
     assert.equal(watcher.state().phase, 'available')
     assert.equal(watcher.state().version, '0.4.13-alpha.1')
     assert.ok(requests.some(r => r.path === '/Fei-Craft/DS-Bot/releases/download/v0.4.13-alpha.1/alpha-linux-arm64.yml'))
+  })
+
+  test('GitHub alpha channel fails closed on top candidate 5xx or malformed YAML without falling back to Atom or /releases/latest', async (t) => {
+    let failureMode = 'malformed-yaml'
+    const { port, requests } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          { tag_name: 'v0.4.15-alpha.1', draft: false, prerelease: true, assets: [{ name: 'alpha.yml' }] },
+          { tag_name: 'v0.4.14', draft: false, prerelease: false, assets: [{ name: 'latest.yml' }] },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.15-alpha.1/alpha.yml') {
+        if (failureMode === 'malformed-yaml') {
+          res.writeHead(200, { 'content-type': 'text/yaml' })
+          res.end('version: 0.4.15-alpha.1\nfiles: [unterminated\n')
+          return
+        }
+        res.writeHead(502, { 'content-type': 'text/plain' })
+        res.end('bad gateway')
+        return
+      }
+      // Atom and /releases/latest both point at older usable v0.4.14 (v0.4.15-alpha.1 outside Atom window).
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases.atom') {
+        res.writeHead(200, { 'content-type': 'application/atom+xml' })
+        res.end(makeAtom([{ tag: 'v0.4.14', title: 'v0.4.14', content: 'Older stable in Atom' }]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.14' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14', file: 'DS-Bot-0.4.14-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    for (const mode of ['malformed-yaml', 'http-502']) {
+      failureMode = mode
+      const before = requests.length
+      const updater = createGitHubConfigUpdater(t, { version: '0.4.13', port })
+      const watcher = watchUpdates({ updater, current: '0.4.13', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+      t.after(watcher.stop)
+      watcher.check()
+      await watcher.latest()
+      const newReqs = requests.slice(before)
+      assert.equal(watcher.state().phase, 'failed', `${mode}: must fail closed instead of offering older release`)
+      assert.equal(newReqs.some(r => r.path.endsWith('/releases.atom')), false, `${mode}: must not fall back to releases.atom`)
+      assert.equal(newReqs.some(r => r.path.endsWith('/releases/latest')), false, `${mode}: must not fall back to /releases/latest`)
+      assert.equal(newReqs.some(r => r.path.includes('/v0.4.14/')), false, `${mode}: must not fetch lower runner-up manifest`)
+    }
+  })
+
+  test('GenericProvider and GitHubProvider filter candidates through native stagingPercentage and minimumSystemVersion before selecting winner', async (t) => {
+    // 1. GenericProvider: newer latest.yml excluded by stagingPercentage: 0 (or deterministic bucket)
+    // and minimumSystemVersion must fall through to fully available alpha.yml.
+    let genericMode = 'staging-zero'
+    const { origin: genericOrigin } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        if (genericMode === 'staging-zero') {
+          res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe', stagingPercentage: 0 }))
+        } else if (genericMode === 'staging-bucket') {
+          res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe', stagingPercentage: 10 }))
+        } else {
+          res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe', minimumSystemVersion: '999.0.0' }))
+        }
+        return
+      }
+      if (url.pathname === '/alpha.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.13-alpha.2', file: 'DS-Bot-0.4.13-alpha.2-win-x64.exe', minimumSystemVersion: '1.0.0' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    for (const mode of ['staging-zero', 'staging-bucket', 'min-os']) {
+      genericMode = mode
+      const dir = mkdtempSync(join(tmpdir(), `dsb-generic-native-${mode}-`))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const updater = createUpdater({ version: '0.4.13-alpha.1', configDir: dir })
+      if (mode === 'staging-bucket') {
+        // Pin deterministic UUID with last 4 bytes = 0xf0000000 (~93.75% bucket -> excluded from 10% rollout).
+        updater.stagingUserIdPromise = { value: Promise.resolve('00000000-0000-4000-8000-0000f0000000') }
+      }
+      const watcher = watchUpdates({
+        updater,
+        current: '0.4.13-alpha.1',
+        channel: 'alpha',
+        feed: genericOrigin,
+        autoUpdate: false,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      t.after(watcher.stop)
+      watcher.check()
+      await watcher.latest()
+      assert.equal(watcher.state().phase, 'available', `${mode}: must offer runner-up alpha.yml`)
+      assert.equal(watcher.state().version, '0.4.13-alpha.2', `${mode}: must skip ineligible latest.yml`)
+    }
+
+    // 2. GitHubProvider alpha + stable: skips candidates rejected by stagingPercentage or minimumSystemVersion.
+    const { port: ghPort, requests: ghRequests } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          { tag_name: 'v0.4.14', draft: false, prerelease: false, body: '- Staged 0.4.14', assets: [{ name: 'latest.yml' }] },
+          { tag_name: 'v0.4.14-alpha.2', draft: false, prerelease: true, body: '- Future OS alpha', assets: [{ name: 'alpha.yml' }] },
+          { tag_name: 'v0.4.14-alpha.1', draft: false, prerelease: true, body: '- Eligible alpha', assets: [{ name: 'alpha.yml' }] },
+          { tag_name: 'v0.4.13', draft: false, prerelease: false, body: '- Eligible stable', assets: [{ name: 'latest.yml' }] },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.14' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14', file: 'DS-Bot-0.4.14-win-x64.exe', stagingPercentage: 0 }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14-alpha.2/alpha.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14-alpha.2', file: 'DS-Bot-0.4.14-alpha.2-win-x64.exe', minimumSystemVersion: '999.0.0' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14-alpha.1/alpha.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14-alpha.1', file: 'DS-Bot-0.4.14-alpha.1-win-x64.exe' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const alphaUpdater = createGitHubConfigUpdater(t, { version: '0.4.12', port: ghPort })
+    const alphaWatcher = watchUpdates({ updater: alphaUpdater, current: '0.4.12', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(alphaWatcher.stop)
+    alphaWatcher.check()
+    await alphaWatcher.latest()
+    assert.equal(alphaWatcher.state().phase, 'available')
+    assert.equal(alphaWatcher.state().version, '0.4.14-alpha.1')
+
+    const beforeStable = ghRequests.length
+    const stableUpdater = createGitHubConfigUpdater(t, { version: '0.4.12', port: ghPort })
+    const stableWatcher = watchUpdates({ updater: stableUpdater, current: '0.4.12', channel: 'stable', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(stableWatcher.stop)
+    stableWatcher.check()
+    await stableWatcher.latest()
+    assert.equal(stableWatcher.state().phase, 'available')
+    assert.equal(stableWatcher.state().version, '0.4.13')
+    const stableV0414Fetches = ghRequests.slice(beforeStable).filter(r => r.path === '/Fei-Craft/DS-Bot/releases/download/v0.4.14/latest.yml')
+    assert.equal(stableV0414Fetches.length, 1, 'stable API fallback must not re-fetch already-rejected /releases/latest manifest')
+  })
+
+  test('parseYamlUpdateInfo normalizes legacy compact YAML without top-level files array so resolveFiles succeeds and rejects manifests lacking files or checksums', async (t) => {
+    const sha = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=='
+    const fromPath = parseYamlUpdateInfo(`version: 0.4.13\npath: DS-Bot-0.4.13-win-x64.exe\nsha512: ${sha}\nsize: 98765\n`, 'latest.yml', 'https://mirror.test/latest.yml')
+    assert.deepEqual(fromPath.files, [{ url: 'DS-Bot-0.4.13-win-x64.exe', sha512: sha, size: 98765 }])
+
+    const fromUrl = parseYamlUpdateInfo(`version: 0.4.13\nurl: DS-Bot-0.4.13-win-x64.exe\nsha512: ${sha}\n`, 'latest.yml', 'https://mirror.test/latest.yml')
+    assert.deepEqual(fromUrl.files, [{ url: 'DS-Bot-0.4.13-win-x64.exe', sha512: sha }])
+    assert.equal(fromUrl.path, 'DS-Bot-0.4.13-win-x64.exe')
+
+    assert.throws(() => parseYamlUpdateInfo('version: 0.4.13\npath: DS-Bot-0.4.13-win-x64.exe\n', 'latest.yml', 'https://mirror.test/latest.yml'), /missing downloadable files with checksum/iu)
+    assert.throws(() => parseYamlUpdateInfo('version: 0.4.13\n', 'latest.yml', 'https://mirror.test/latest.yml'), /missing downloadable files with checksum/iu)
+
+    // Real-contract GenericProvider check + provider.resolveFiles() with compact YAML (path + sha512, no files[]).
+    let manifestBody = `version: 0.4.13\npath: DS-Bot-0.4.13-win-x64.exe\nsha512: ${sha}\nsize: 98765\n`
+    const { origin } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(manifestBody)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-legacy-yaml-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const updater = createUpdater({ version: '0.4.12', configDir: dir })
+    const watcher = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'stable',
+      feed: origin,
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(watcher.stop)
+
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.13')
+    const resolvedFiles = updater.updateInfoAndProvider.provider.resolveFiles(updater.updateInfoAndProvider.info)
+    assert.equal(resolvedFiles.length, 1)
+    assert.equal(resolvedFiles[0].url.pathname, '/DS-Bot-0.4.13-win-x64.exe')
+    assert.equal(resolvedFiles[0].info.sha512, sha)
+    assert.equal(resolvedFiles[0].info.size, 98765)
+
+    // Compact manifest missing checksum must fail during check instead of deferring a crash to download time.
+    manifestBody = 'version: 0.4.14\npath: DS-Bot-0.4.14-win-x64.exe\n'
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'failed')
+  })
+
+  test('watchUpdates stop() cleanly uninstalls channel provider, eligibility wrapper, and all updater listeners on real AppUpdater', async (t) => {
+    const { origin } = await startFixtureServer(t, (_url, _req, res) => {
+      res.writeHead(200, { 'content-type': 'text/yaml' })
+      res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe' }))
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-watch-stop-cleanup-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const updater = createUpdater({ version: '0.4.12', configDir: dir })
+    const origIsUpdateAvailable = updater.isUpdateAvailable
+    const origGetUpdateInfoAndProvider = updater.getUpdateInfoAndProvider
+    const baselineErrorListeners = updater.listenerCount('error')
+
+    const watcher = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'alpha',
+      feed: origin,
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    watcher.check()
+    await watcher.latest()
+    const client = await updater.clientPromise
+    assert.equal(client.__dsbChannelPatched, true)
+    assert.equal(updater.__dsbEligibilityWrapped, true)
+    assert.equal(updater.__dsbChannelProviderWrapped, true)
+
+    watcher.stop()
+    assert.equal(updater.isUpdateAvailable, origIsUpdateAvailable)
+    assert.equal(Object.prototype.hasOwnProperty.call(updater, 'isUpdateAvailable'), false)
+    assert.equal(updater.getUpdateInfoAndProvider, origGetUpdateInfoAndProvider)
+    assert.equal(Object.prototype.hasOwnProperty.call(updater, 'getUpdateInfoAndProvider'), false)
+    assert.equal(updater.__dsbEligibilityWrapped, undefined)
+    assert.equal(updater.__dsbRawIsUpdateAvailable, undefined)
+    assert.equal(updater.__dsbChannelProviderWrapped, undefined)
+    assert.equal(client.__dsbChannelPatched, undefined)
+    assert.equal(updater.listenerCount('checking-for-update'), 0)
+    assert.equal(updater.listenerCount('update-available'), 0)
+    assert.equal(updater.listenerCount('update-not-available'), 0)
+    assert.equal(updater.listenerCount('download-progress'), 0)
+    assert.equal(updater.listenerCount('update-downloaded'), 0)
+    assert.equal(updater.listenerCount('update-cancelled'), 0)
+    assert.equal(updater.listenerCount('error'), baselineErrorListeners)
   })
 })

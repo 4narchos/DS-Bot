@@ -418,21 +418,20 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
   for (const item of releases as GitHubRelease[]) consider(item)
 
   if (chosen === undefined && !sawCurrentOrNewerStable && !options.releasesApiUrl && releases.length >= 100) {
-    let latestResolved = false
+    // Result now depends on both page 1 and /releases/latest; never persist page 1's ETag
+    // or a later automatic check hitting 304 Not Modified on page 1 would skip /releases/latest
+    // and miss delayed APK uploads or off-page `latest` pointer updates.
+    etag = undefined
     try {
       const latestResp = await fetchSafe(fetchFn, LATEST_RELEASE_API_URL, {
         headers: { accept: 'application/vnd.github+json', 'user-agent': userAgent },
       }, urlOpts)
       if (latestResp.ok) {
         consider(await latestResp.json() as GitHubRelease)
-        latestResolved = true
       }
     } catch {
       // Fall back to up-to-date if /releases/latest lookup fails transiently
     }
-    // Do not return page-1's ETag when the secondary /releases/latest lookup failed:
-    // otherwise the next check gets 304 Not Modified on page 1 and never retries /releases/latest.
-    if (!latestResolved) etag = undefined
   }
 
   if (chosen === undefined) {

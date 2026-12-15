@@ -184,7 +184,51 @@ export function parseGitHubAtomEntries(xml) {
   return entries
 }
 
-function parseYamlUpdateInfo(rawData, channelFile, channelFileUrl) {
+function normalizeUpdateInfoFiles(parsed, channelFile, channelFileUrl) {
+  if (parsed.files != null) {
+    if (!Array.isArray(parsed.files)) {
+      throw new Error(`Update info ${channelFile} (${channelFileUrl}) has invalid files field`)
+    }
+    if (parsed.files.length > 0) {
+      for (const fileInfo of parsed.files) {
+        if (fileInfo === null || typeof fileInfo !== 'object' || Array.isArray(fileInfo)) {
+          throw new Error(`Update info ${channelFile} (${channelFileUrl}) contains invalid file entry`)
+        }
+        const fileUrl = typeof fileInfo.url === 'string' && fileInfo.url.trim() !== ''
+          ? fileInfo.url.trim()
+          : (typeof fileInfo.path === 'string' && fileInfo.path.trim() !== '' ? fileInfo.path.trim() : '')
+        const hasChecksum = (typeof fileInfo.sha512 === 'string' && fileInfo.sha512.trim() !== '')
+          || (typeof fileInfo.sha2 === 'string' && fileInfo.sha2.trim() !== '')
+        if (fileUrl === '' || !hasChecksum) {
+          throw new Error(`Update info ${channelFile} (${channelFileUrl}) has file entry missing url or checksum`)
+        }
+        if (fileInfo.url !== fileUrl) {
+          fileInfo.url = fileUrl
+        }
+      }
+      return
+    }
+  }
+
+  const legacyUrl = typeof parsed.path === 'string' && parsed.path.trim() !== ''
+    ? parsed.path.trim()
+    : (typeof parsed.url === 'string' && parsed.url.trim() !== '' ? parsed.url.trim() : '')
+  const sha512 = typeof parsed.sha512 === 'string' && parsed.sha512.trim() !== '' ? parsed.sha512.trim() : undefined
+  const sha2 = typeof parsed.sha2 === 'string' && parsed.sha2.trim() !== '' ? parsed.sha2.trim() : undefined
+  if (legacyUrl === '' || (sha512 === undefined && sha2 === undefined)) {
+    throw new Error(`Update info ${channelFile} (${channelFileUrl}) is missing downloadable files with checksum`)
+  }
+  const fileEntry = { url: legacyUrl }
+  if (sha512 !== undefined) fileEntry.sha512 = sha512
+  if (sha2 !== undefined) fileEntry.sha2 = sha2
+  if (typeof parsed.size === 'number' && Number.isFinite(parsed.size) && parsed.size >= 0) fileEntry.size = parsed.size
+  if (typeof parsed.blockMapSize === 'number' && Number.isFinite(parsed.blockMapSize) && parsed.blockMapSize >= 0) fileEntry.blockMapSize = parsed.blockMapSize
+  if (typeof parsed.isAdminRightsRequired === 'boolean') fileEntry.isAdminRightsRequired = parsed.isAdminRightsRequired
+  parsed.files = [fileEntry]
+  if (parsed.path == null) parsed.path = legacyUrl
+}
+
+export function parseYamlUpdateInfo(rawData, channelFile, channelFileUrl) {
   if (typeof rawData !== 'string' || rawData.trim() === '') {
     throw new Error(`Cannot parse empty update info from ${channelFile} (${channelFileUrl})`)
   }
@@ -195,7 +239,46 @@ function parseYamlUpdateInfo(rawData, channelFile, channelFileUrl) {
   if (typeof parsed.version !== 'string' || parseVersion(parsed.version) === null) {
     throw new Error(`Update info ${channelFile} (${channelFileUrl}) has invalid version: ${String(parsed.version)}`)
   }
+  normalizeUpdateInfoFiles(parsed, channelFile, channelFileUrl)
   return parsed
+}
+
+function resolveNativeAvailabilityCheck(updater, explicitCheck) {
+  if (typeof explicitCheck === 'function') return explicitCheck
+  if (!updater || typeof updater !== 'object') return null
+  if (typeof updater.__dsbRawIsUpdateAvailable === 'function') {
+    return updater.__dsbRawIsUpdateAvailable
+  }
+  if (!updater.__dsbEligibilityWrapped && typeof updater.isUpdateAvailable === 'function') {
+    return updater.isUpdateAvailable.bind(updater)
+  }
+  return null
+}
+
+async function isCandidateNativelyAvailable(provider, info, isNativeUpdateAvailable) {
+  const updater = provider?.updater
+  const nativeCheck = resolveNativeAvailabilityCheck(updater, isNativeUpdateAvailable)
+  if (nativeCheck !== null) {
+    return Boolean(await Promise.resolve(nativeCheck(info)))
+  }
+  if (!updater || typeof updater !== 'object') return true
+  const supportedFn = typeof updater.isUpdateSupported === 'function'
+    ? updater.isUpdateSupported.bind(updater)
+    : typeof updater.checkIfUpdateSupported === 'function'
+      ? updater.checkIfUpdateSupported.bind(updater)
+      : null
+  if (supportedFn !== null && !(await Promise.resolve(supportedFn(info)))) {
+    return false
+  }
+  const rolloutFn = typeof updater.isUserWithinRollout === 'function'
+    ? updater.isUserWithinRollout.bind(updater)
+    : typeof updater.isStagingMatch === 'function'
+      ? updater.isStagingMatch.bind(updater)
+      : null
+  if (rolloutFn !== null && !(await Promise.resolve(rolloutFn(info)))) {
+    return false
+  }
+  return true
 }
 
 function noUpdateInfo(currentVersion, fallbackTag) {
@@ -331,7 +414,7 @@ async function fetchGitHubReleasesFromApi(provider, { currentVersion, channel })
   return [...byTag.values()].sort((a, b) => compareVersionDesc(a.version, b.version))
 }
 
-async function resolveCandidates(provider, candidates, { currentVersion, channel, log }) {
+async function resolveCandidates(provider, candidates, { currentVersion, channel, log, isNativeUpdateAvailable }) {
   if (candidates.length === 0) return noUpdateInfo(currentVersion)
   for (const candidate of candidates) {
     for (const ymlName of candidate.ymlNames) {
@@ -343,6 +426,7 @@ async function resolveCandidates(provider, candidates, { currentVersion, channel
           continue
         }
         if (!isEligibleUpdate(parsedVer, currentVersion, channel)) continue
+        if (!(await isCandidateNativelyAvailable(provider, info, isNativeUpdateAvailable))) break
         if (info.releaseName == null && candidate.releaseName) info.releaseName = candidate.releaseName
         if (info.releaseNotes == null && candidate.releaseNotes) info.releaseNotes = candidate.releaseNotes
         return info
@@ -371,7 +455,7 @@ async function fetchAtomEntriesSafe(provider) {
   }
 }
 
-async function resolveGitHubAlphaFallback(provider, { currentVersion, log, apiError }) {
+async function resolveGitHubAlphaFallback(provider, { currentVersion, log, apiError, isNativeUpdateAvailable }) {
   const [atomEntries, latestTag] = await Promise.all([
     fetchAtomEntriesSafe(provider),
     fetchGitHubLatestTagJson(provider).catch(() => null),
@@ -409,7 +493,12 @@ async function resolveGitHubAlphaFallback(provider, { currentVersion, log, apiEr
   // prereleases. Only succeed if /releases/latest actually resolves to an eligible stable
   // update; otherwise surface the original API error instead of reporting up-to-date.
   if (atomEntries === null && sorted.length === 0) throw apiError
-  const resolved = await resolveCandidates(provider, sorted, { currentVersion, channel: 'alpha', log })
+  const resolved = await resolveCandidates(provider, sorted, {
+    currentVersion,
+    channel: 'alpha',
+    log,
+    isNativeUpdateAvailable,
+  })
   if (atomEntries === null && !isEligibleUpdate(resolved?.version, currentVersion, 'alpha')) {
     throw apiError
   }
@@ -444,19 +533,26 @@ async function fetchReleaseNotesForStableTag(provider, tag, currentVersion) {
   return { releaseName: tag, releaseNotes: '' }
 }
 
-async function resolveGitHubLatestVersion(provider, { currentVersion, channel, log }) {
+async function resolveGitHubLatestVersion(provider, { currentVersion, channel, log, isNativeUpdateAvailable }) {
   if (channel === 'alpha') {
+    let candidates
     try {
-      const candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'alpha' })
-      return await resolveCandidates(provider, candidates, { currentVersion, channel: 'alpha', log })
+      candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'alpha' })
     } catch (apiError) {
-      return await resolveGitHubAlphaFallback(provider, { currentVersion, log, apiError })
+      return await resolveGitHubAlphaFallback(provider, { currentVersion, log, apiError, isNativeUpdateAvailable })
     }
+    return await resolveCandidates(provider, candidates, {
+      currentVersion,
+      channel: 'alpha',
+      log,
+      isNativeUpdateAvailable,
+    })
   }
 
   // Stable channel: prefer the lightweight /releases/latest JSON redirect (no GitHub API quota).
   let tag = null
   let latestTagError = null
+  let latestTagRejectedByNativeCheck = false
   try {
     tag = await fetchGitHubLatestTagJson(provider)
   } catch (error) {
@@ -475,14 +571,18 @@ async function resolveGitHubLatestVersion(provider, { currentVersion, channel, l
         const info = await fetchGitHubYml(provider, tag, ymlName)
         const parsedVer = cleanTagVersion(info.version)
         if (parsedVer === version && isEligibleUpdate(parsedVer, currentVersion, 'stable')) {
-          if (info.releaseName == null || info.releaseNotes == null) {
-            const meta = await fetchReleaseNotesForStableTag(provider, tag, currentVersion)
-            if (info.releaseName == null && meta.releaseName) info.releaseName = meta.releaseName
-            if (info.releaseNotes == null && meta.releaseNotes) info.releaseNotes = meta.releaseNotes
+          if (await isCandidateNativelyAvailable(provider, info, isNativeUpdateAvailable)) {
+            if (info.releaseName == null || info.releaseNotes == null) {
+              const meta = await fetchReleaseNotesForStableTag(provider, tag, currentVersion)
+              if (info.releaseName == null && meta.releaseName) info.releaseName = meta.releaseName
+              if (info.releaseNotes == null && meta.releaseNotes) info.releaseNotes = meta.releaseNotes
+            }
+            return info
           }
-          return info
+          latestTagRejectedByNativeCheck = true
+        } else {
+          log?.error?.(`DS Bot: skipping ${tag} (${ymlName}): manifest version ${info.version} does not match tag`)
         }
-        log?.error?.(`DS Bot: skipping ${tag} (${ymlName}): manifest version ${info.version} does not match tag`)
       } catch (ymlError) {
         // Non-404 errors (5xx, network errors, invalid YAML) must surface immediately
         // instead of silently downgrading to an older stable release via API fallback.
@@ -491,12 +591,22 @@ async function resolveGitHubLatestVersion(provider, { currentVersion, channel, l
     }
   }
 
+  let candidates
   try {
-    const candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'stable' })
-    return await resolveCandidates(provider, candidates, { currentVersion, channel: 'stable', log })
+    candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'stable' })
   } catch (apiError) {
+    if (latestTagRejectedByNativeCheck) return noUpdateInfo(currentVersion, tag)
     throw latestTagError ?? apiError
   }
+  if (latestTagRejectedByNativeCheck && tag) {
+    candidates = candidates.filter(candidate => candidate.tag !== tag)
+  }
+  return await resolveCandidates(provider, candidates, {
+    currentVersion,
+    channel: 'stable',
+    log,
+    isNativeUpdateAvailable,
+  })
 }
 
 async function requestGenericYmlWithRetry(provider, channelUrl, retryDelayMs) {
@@ -513,7 +623,7 @@ async function requestGenericYmlWithRetry(provider, channelUrl, retryDelayMs) {
   }
 }
 
-async function resolveGenericLatestVersion(provider, { currentVersion, channel, retryDelayMs }) {
+async function resolveGenericLatestVersion(provider, { currentVersion, channel, retryDelayMs, isNativeUpdateAvailable }) {
   const defaultFile = defaultYmlName(provider)
   const files = channel === 'alpha'
     ? [...new Set([customYmlName(provider, 'alpha'), defaultFile])]
@@ -544,7 +654,11 @@ async function resolveGenericLatestVersion(provider, { currentVersion, channel, 
   const eligible = infos
     .filter(info => isEligibleUpdate(info.version, currentVersion, channel))
     .sort((a, b) => compareVersionDesc(a.version, b.version))
-  if (eligible.length > 0) return eligible[0]
+  for (const info of eligible) {
+    if (await isCandidateNativelyAvailable(provider, info, isNativeUpdateAvailable)) {
+      return info
+    }
+  }
 
   return noUpdateInfo(currentVersion)
 }
@@ -553,12 +667,19 @@ async function resolveGenericLatestVersion(provider, { currentVersion, channel, 
  * Patch an electron-updater provider instance in place so `getLatestVersion()` evaluates
  * SemVer across Alpha and Stable releases consistently with DS Bot's channel policy.
  */
-export function patchElectronUpdaterProvider(provider, { currentVersion, getChannel, log = console, retryDelayMs = DEFAULT_GENERIC_RETRY_DELAY_MS }) {
+export function patchElectronUpdaterProvider(provider, {
+  currentVersion,
+  getChannel,
+  isNativeUpdateAvailable = null,
+  log = console,
+  retryDelayMs = DEFAULT_GENERIC_RETRY_DELAY_MS,
+}) {
   if (!provider || provider.__dsbChannelPatched) return null
   if (typeof provider.getLatestVersion !== 'function') return null
 
   const hadOwn = Object.prototype.hasOwnProperty.call(provider, 'getLatestVersion')
   const origGetLatestVersion = provider.getLatestVersion
+  const nativeCheck = resolveNativeAvailabilityCheck(provider.updater, isNativeUpdateAvailable)
 
   const resolveCurrentVersion = () => {
     if (typeof currentVersion === 'string' && currentVersion.trim() !== '') return currentVersion
@@ -575,12 +696,14 @@ export function patchElectronUpdaterProvider(provider, { currentVersion, getChan
       currentVersion: resolveCurrentVersion(),
       channel: resolveChannel(),
       log,
+      isNativeUpdateAvailable: nativeCheck,
     })
   } else if (isGenericProvider(provider)) {
     provider.getLatestVersion = () => resolveGenericLatestVersion(provider, {
       currentVersion: resolveCurrentVersion(),
       channel: resolveChannel(),
       retryDelayMs,
+      isNativeUpdateAvailable: nativeCheck,
     })
   } else {
     return null
@@ -601,7 +724,13 @@ export function patchElectronUpdaterProvider(provider, { currentVersion, getChan
  *
  * Returns a cleanup callback that restores the original methods.
  */
-export function installChannelAwareProvider(updater, { currentVersion, getChannel, log = console, retryDelayMs = DEFAULT_GENERIC_RETRY_DELAY_MS }) {
+export function installChannelAwareProvider(updater, {
+  currentVersion,
+  getChannel,
+  isNativeUpdateAvailable = null,
+  log = console,
+  retryDelayMs = DEFAULT_GENERIC_RETRY_DELAY_MS,
+}) {
   if (
     !updater
     || typeof updater.getUpdateInfoAndProvider !== 'function'
@@ -614,6 +743,7 @@ export function installChannelAwareProvider(updater, { currentVersion, getChanne
   const hadOwn = Object.prototype.hasOwnProperty.call(updater, 'getUpdateInfoAndProvider')
   const origGetUpdateInfoAndProvider = updater.getUpdateInfoAndProvider
   const boundOrig = origGetUpdateInfoAndProvider.bind(updater)
+  const nativeCheck = resolveNativeAvailabilityCheck(updater, isNativeUpdateAvailable)
   const patchedClients = new Map()
   let pendingConfigInit = null
 
@@ -634,7 +764,13 @@ export function installChannelAwareProvider(updater, { currentVersion, getChanne
     if (updater.clientPromise != null) {
       const client = await updater.clientPromise
       if (client && !client.__dsbChannelPatched) {
-        const unpatch = patchElectronUpdaterProvider(client, { currentVersion, getChannel, log, retryDelayMs })
+        const unpatch = patchElectronUpdaterProvider(client, {
+          currentVersion,
+          getChannel,
+          isNativeUpdateAvailable: nativeCheck,
+          log,
+          retryDelayMs,
+        })
         if (unpatch !== null) {
           // Prune any previous client unpatcher if setFeedURL replaced the provider.
           for (const [prevClient, prevUnpatch] of patchedClients) {

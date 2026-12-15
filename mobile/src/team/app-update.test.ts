@@ -339,4 +339,66 @@ test('channel switching allows stable->alpha opt-in and same-core stable promoti
   const transientResult = await checkAndroidUpdate({ currentVersion: '0.4.7', channel: 'alpha', fetch: transientFallbackFailFetch })
   assert.equal(transientResult.status, 'up-to-date')
   assert.equal(transientResult.etag, undefined)
+
+  // Two-check regression: when the 100-entry /releases/latest fallback runs, page 1's ETag must
+  // be unconditionally cleared even when /releases/latest succeeds, so a subsequent automatic
+  // check does not get 304 Not Modified on an unchanged page 1 and miss delayed APK uploads or
+  // off-page /releases/latest pointer updates.
+  const page1Etag = 'W/"full-page1-unchanged"'
+  let latestPayload: Record<string, unknown> = {
+    tag_name: 'v0.4.8',
+    prerelease: false,
+    html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.8',
+    assets: [], // APK upload not finished yet on check 1
+  }
+  const seenIfNoneMatch: Array<string | null> = []
+  const twoCheckFetch: typeof globalThis.fetch = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith('/releases/latest')) {
+      return new Response(JSON.stringify(latestPayload), { status: 200 })
+    }
+    const headers = new Headers(init?.headers)
+    const inm = headers.get('if-none-match')
+    seenIfNoneMatch.push(inm)
+    if (inm === page1Etag) {
+      return new Response(null, { status: 304, headers: { etag: page1Etag } })
+    }
+    return new Response(JSON.stringify(page1Prereleases), { status: 200, headers: { etag: page1Etag } })
+  }
+
+  const check1 = await checkAndroidUpdate({ currentVersion: '0.4.7', channel: 'alpha', fetch: twoCheckFetch })
+  assert.equal(check1.status, 'up-to-date')
+  assert.equal(check1.etag, undefined, 'fallback check must clear page-1 ETag even when /releases/latest returns 200 without an APK')
+
+  // Delayed APK finishes uploading to v0.4.8 while page 1 stays identical.
+  latestPayload = stableLatest
+  const check2 = await checkAndroidUpdate({
+    currentVersion: '0.4.7',
+    channel: 'alpha',
+    etag: check1.etag,
+    fetch: twoCheckFetch,
+  })
+  assert.equal(check2.status, 'available')
+  assert.equal(check2.release.version, '0.4.8')
+  assert.equal(check2.etag, undefined, 'fallback check must also clear page-1 ETag when /releases/latest finds an APK')
+
+  // Later, maintainer moves off-page /releases/latest to v0.4.9 while page 1 stays identical.
+  latestPayload = {
+    tag_name: 'v0.4.9',
+    prerelease: false,
+    html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.9',
+    assets: [
+      { name: androidApkName('0.4.9'), browser_download_url: 'https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-android.apk', size: 52_000_000, digest: `sha256:${VALID_SHA}` },
+    ],
+  }
+  const check3 = await checkAndroidUpdate({
+    currentVersion: '0.4.7',
+    channel: 'alpha',
+    etag: check2.etag,
+    fetch: twoCheckFetch,
+  })
+  assert.equal(check3.status, 'available')
+  assert.equal(check3.release.version, '0.4.9')
+  assert.equal(check3.etag, undefined)
+  assert.deepEqual(seenIfNoneMatch, [null, null, null])
 })
