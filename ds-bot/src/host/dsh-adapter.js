@@ -1061,10 +1061,28 @@ export function install(rt) {
     if (src.coordSyntheticKey === true) return undefined
     if (typeof src.idempotencyKey !== 'string' || src.idempotencyKey === '') return undefined
     // Pre-upgrade (v0.4.12) session logs wrote `coord-note:<workId>:<seq>` without
-    // `coordSyntheticKey` for unkeyed stored rows. Treat self-referential row keys without
-    // `coordExplicitKey: true` as synthetic so legacy logs for unkeyed row B never collide
-    // with a different row E whose explicit key equals that string.
-    if (src.coordExplicitKey !== true && isLegacySyntheticSourceKey(src)) return undefined
+    // `coordSyntheticKey` for unkeyed stored rows, and also omitted `coordExplicitKey`
+    // when a caller's explicit request ID happened to match that coordinate string.
+    // Disambiguate using the original SQLite row when available: preserve the key as
+    // explicit only when that row stored the same strong key; otherwise keep it synthetic.
+    if (src.coordExplicitKey !== true && isLegacySyntheticSourceKey(src)) {
+      try {
+        const db = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+        if (db && !db.isClosed?.() && typeof db.listInbox === 'function' && src.coordNoteSeq >= 1) {
+          const origRow = db.listInbox(src.coordWorkId, {
+            afterSeq: src.coordNoteSeq - 1,
+            kind: 'note',
+            limit: 1,
+          })[0]
+          if (origRow?.seq === src.coordNoteSeq && noteStrongKey(origRow) === src.idempotencyKey) {
+            return src.idempotencyKey
+          }
+        }
+      } catch {
+        // Fall through to coordinate-only synthetic treatment if coordDb is unavailable.
+      }
+      return undefined
+    }
     return src.idempotencyKey
   }
 
@@ -1565,6 +1583,12 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return 0
     let flushConfirmed = false
     const session = agent?.status !== 'disposed' ? (agent?.session ?? liveSessionForFlush(sessionId)) : undefined
+    const hasEvidenceRequired = candidates.some(candidate => candidate.requireEvidence === true)
+    // Snapshot live session events BEFORE flushing so any committed event accepted under
+    // `flushConfirmed` is strictly known to have been present prior to the durability flush.
+    const liveEvents = hasEvidenceRequired && typeof session?.snapshotEvents === 'function'
+      ? session.snapshotEvents()
+      : undefined
     if (!skipFlush && session !== undefined && typeof ctx.sessions?.flush === 'function') {
       try {
         const flushed = await boundedDispatchStage(
@@ -1578,8 +1602,14 @@ export function install(rt) {
         flushConfirmed = false
       }
     }
+    const needsPersistedCheck = !flushConfirmed || (
+      hasEvidenceRequired && candidates.some(candidate => (
+        candidate.requireEvidence === true
+        && !(Array.isArray(liveEvents) && eventsContainCommittedNote(liveEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId))
+      ))
+    )
     let persistedEvents
-    if (!flushConfirmed && !disposed && !signal?.aborted) {
+    if (needsPersistedCheck && !disposed && !signal?.aborted) {
       persistedEvents = await readPersistedNoteEvidenceBounded(sessionId, { signal, timeoutMs: flushTimeoutMs() })
     }
     if ((!flushConfirmed && persistedEvents === undefined) || disposed || signal?.aborted) return 0
@@ -1587,7 +1617,13 @@ export function install(rt) {
     if (!latestDb || !hasNoteWriteLease(latestDb, dispatchLease)) return 0
     let acked = 0
     for (const candidate of candidates) {
-      if (!flushConfirmed && !eventsContainCommittedNote(persistedEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)) {
+      if (candidate.requireEvidence === true) {
+        const confirmedInLive = flushConfirmed && Array.isArray(liveEvents)
+          && eventsContainCommittedNote(liveEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)
+        const confirmedOnDisk = Array.isArray(persistedEvents)
+          && eventsContainCommittedNote(persistedEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)
+        if (!confirmedInLive && !confirmedOnDisk) continue
+      } else if (!flushConfirmed && !eventsContainCommittedNote(persistedEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)) {
         continue
       }
       if (ackStoredNoteIfWritable(latestDb, candidate.workId, candidate.note, dispatchLease)) acked += 1
@@ -1717,6 +1753,23 @@ export function install(rt) {
         continue
       }
       const appendResult = agent.appendNote(built.message, { idempotencyKey: built.transportKey })
+      if (appendResult?.alreadyDelivered === true) {
+        // Do NOT mark `appendedNativeNotes` here: a cross-upgrade DSH transport-key collision
+        // can report `alreadyDelivered` without actually storing this row, so leaving it out
+        // of `appendedNativeNotes` keeps `agent/pre-step` fallback delivery intact unless
+        // positive commit evidence confirms this exact row is durable in DSH.
+        markNoteSeenInSet(already, noteWorkId, note, built.key, built.exchangeId)
+        if (Array.isArray(committedCandidates)) {
+          committedCandidates.push({
+            workId: noteWorkId,
+            note,
+            key: built.key,
+            exchangeId: built.exchangeId,
+            requireEvidence: true,
+          })
+        }
+        continue
+      }
       recordAppendedNativeNote(agent, {
         key: built.key,
         workId: noteWorkId,
@@ -1724,12 +1777,6 @@ export function install(rt) {
         exchangeId: built.exchangeId,
       })
       markNoteSeenInSet(already, noteWorkId, note, built.key, built.exchangeId)
-      if (appendResult?.alreadyDelivered === true) {
-        if (Array.isArray(committedCandidates)) {
-          committedCandidates.push({ workId: noteWorkId, note, key: built.key, exchangeId: built.exchangeId })
-        }
-        continue
-      }
       appended += 1
     }
     return appended
@@ -2365,12 +2412,18 @@ export function install(rt) {
           return { delivered: true, queuedInDb, idempotencyKey }
         }
         const appendResult = targetAgent.appendNote(userMessage, { idempotencyKey: explicitNoteTransportKey(idempotencyKey) })
-        recordAppendedNativeNote(targetAgent, {
-          key: idempotencyKey,
-          workId,
-          seq: note?.seq,
-          exchangeId: userMessage.source?.exchangeId,
-        })
+        const reportedAlreadyDelivered = appendResult?.alreadyDelivered === true
+        if (!reportedAlreadyDelivered) {
+          recordAppendedNativeNote(targetAgent, {
+            key: idempotencyKey,
+            workId,
+            seq: note?.seq,
+            exchangeId: userMessage.source?.exchangeId,
+          })
+        }
+        const preFlushLiveEvents = reportedAlreadyDelivered && typeof targetAgent.session?.snapshotEvents === 'function'
+          ? targetAgent.session.snapshotEvents()
+          : undefined
         let flushConfirmed = false
         if (typeof ctx.sessions?.flush === 'function') {
           const flBudgetMs = flushTimeoutMs()
@@ -2409,18 +2462,35 @@ export function install(rt) {
             flushConfirmed = false
           }
         }
-        if (appendResult?.alreadyDelivered === true && note !== undefined && queuedInDb && !archivedScopedNote) {
-          if (flushConfirmed) {
+        if (reportedAlreadyDelivered) {
+          // A preserved pre-upgrade DSH dedup entry can return `alreadyDelivered: true` for a
+          // colliding transport key without writing this note. Require positive commit evidence
+          // for THIS note before acknowledging SQLite, and confirm actual presence before
+          // reporting `delivered: true`.
+          const noteExchangeId = userMessage.source?.exchangeId
+          const confirmedInLive = flushConfirmed
+            && Array.isArray(preFlushLiveEvents)
+            && eventsContainCommittedNote(preFlushLiveEvents, workId, note, idempotencyKey, noteExchangeId)
+          let confirmedOnDisk = false
+          if (!confirmedInLive && !disposed) {
+            const persistedEvents = await readPersistedNoteEvidenceBounded(sessionId, { timeoutMs: flushTimeoutMs() })
+            confirmedOnDisk = Array.isArray(persistedEvents)
+              && eventsContainCommittedNote(persistedEvents, workId, note, idempotencyKey, noteExchangeId)
+          }
+          const confirmedCommitted = confirmedInLive || confirmedOnDisk
+          if (confirmedCommitted && note !== undefined && queuedInDb && !archivedScopedNote) {
             const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : currentDb
             ackStoredNoteIfWritable(latestDb, workId, note, dispatchLease)
-          } else {
-            await ackCommittedNotesAfterPersist(
-              sessionId,
-              targetAgent,
-              [{ workId, note, key: idempotencyKey, exchangeId: userMessage.source?.exchangeId }],
-              { coordDb: currentDb, dispatchLease, skipFlush: true },
-            )
           }
+          let confirmedPresent = confirmedCommitted
+          if (!confirmedPresent) {
+            const postAlready = collectAlreadyPresentNoteIdentities(targetAgent, [], {
+              sessionId,
+              includePendingPreStep: targetAgent.status === 'running',
+            })
+            confirmedPresent = isNoteAlreadyPresent(postAlready, workId, note, idempotencyKey, noteExchangeId)
+          }
+          return { delivered: confirmedPresent, queuedInDb, idempotencyKey }
         }
         return { delivered: true, queuedInDb, idempotencyKey }
       }

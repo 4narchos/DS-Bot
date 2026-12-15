@@ -1891,10 +1891,26 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     const k2Row = rt.coordDb.listInbox(fgWork.workId).find(r => r.dshIdempotencyKey === 'idem-k2')
     assert.ok(k2Row && k2Row.readAt !== null, 'parked fg scoped copy must be acked immediately on DSH duplicate hit')
 
-    // 3. When appendNote explicitly reports alreadyDelivered, the parked fg row is also acked immediately.
+    // 3. When appendNote reports alreadyDelivered WITHOUT commit evidence for this note
+    //    (e.g. cross-upgrade transport key collision), the parked fg row must NOT be falsely acked.
     const origAppend = taskAgent.appendNote
-    taskAgent.appendNote = (msg, opts) => {
-      origAppend(msg, opts)
+    taskAgent.appendNote = () => ({ alreadyDelivered: true })
+    const retryUnbacked = await rt.dispatchNote(workA.workId, 'Unbacked alreadyDelivered collision', {
+      workId: workA.workId,
+      sessionId: taskSession,
+      dedupKey: 'idem-k3-unbacked',
+      idempotencyKey: 'idem-k3-unbacked',
+    })
+    assert.equal(retryUnbacked.delivered, false)
+    assert.equal(retryUnbacked.queuedInDb, true)
+    const unbackedRow = rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).find(r => r.dshIdempotencyKey === 'idem-k3-unbacked')
+    assert.ok(unbackedRow, 'unbacked alreadyDelivered must keep the parked fg row unread')
+    rt.coordDb.ackInboxSeq(fgWork.workId, unbackedRow.seq)
+
+    // 3b. When appendNote reports alreadyDelivered AND matching committed user/message evidence exists
+    //     in the session (with flush confirmation), the parked fg row IS acked immediately.
+    taskAgent.appendNote = (msg) => {
+      committedEvents.push({ type: 'user/message', data: { source: msg.source } })
       return { alreadyDelivered: true }
     }
     const retryExplicit = await rt.dispatchNote(workA.workId, 'Already delivered return', {
@@ -3363,6 +3379,224 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(upgradeAgent.notes[0].msg.content[0].text, 'Post-upgrade explicit key matching legacy row 3 synthetic string')
     assert.notEqual(rt.coordDb.listInbox(r18Work.workId).find(r => r.seq === legacyUnkeyed.seq)?.readAt, null)
     assert.equal(rt.coordDb.listInbox(r18Work.workId).find(r => r.seq === postUpgradeKeyed.seq)?.readAt, null, 'v0.4.12 legacy synthetic log for row 3 must never ack explicit keyed row 4')
+
+    // 5c. R19 P1 Variant 1 & 2: Pre-upgrade v0.4.12 verbatim explicit keys preserved in DSH dedup
+    //     registry can collide with post-upgrade `coord-note:row:...` or `coord-note:key:...`
+    //     transport keys. Neither drainPendingNotes nor direct dispatchNote may falsely ack SQLite
+    //     or poison appendedNativeNotes when no matching user/message commit exists; agent/pre-step
+    //     must still deliver those notes on the next waking turn.
+    const r19Session = 'sess-r19-upgrade-collision'
+    const r19Work = rt.coordDb.createWork({
+      workId: 'task-r19-upgrade',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: r19Session,
+    }).work
+    const r19Unkeyed = rt.coordDb.receiveMessage({
+      workId: r19Work.workId,
+      kind: 'note',
+      bodyPreview: 'Post-upgrade unkeyed row 1 colliding with v0.4.12 row key',
+      payload: { renderedText: 'Post-upgrade unkeyed row 1 colliding with v0.4.12 row key' },
+      wake: false,
+    }).message
+    assert.equal(r19Unkeyed.seq, 1)
+    const r19KeyedReplay = rt.coordDb.receiveMessage({
+      workId: r19Work.workId,
+      kind: 'note',
+      dedupKey: 'coord-note:r19-replay',
+      dshIdempotencyKey: 'coord-note:r19-replay',
+      bodyPreview: 'Post-upgrade keyed replay colliding with v0.4.12 escaped key',
+      payload: { renderedText: 'Post-upgrade keyed replay colliding with v0.4.12 escaped key' },
+      wake: false,
+    }).message
+    const preUpgradeRowKey = `coord-note:row:${encodeURIComponent(r19Work.workId)}:1`
+    const preUpgradeEscapedReplayKey = 'coord-note:key:coord-note:r19-replay'
+    const preUpgradeEscapedDirectKey = 'coord-note:key:coord-note:r19-direct'
+    const preservedLegacyDedupKeys = new Set([
+      preUpgradeRowKey,
+      preUpgradeEscapedReplayKey,
+      preUpgradeEscapedDirectKey,
+    ])
+    const legacyCollisionEvents = [
+      { type: 'user/message', data: { source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, coordWorkId: 'legacy-old', coordNoteSeq: 1, idempotencyKey: preUpgradeRowKey } } },
+      { type: 'user/message', data: { source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, coordWorkId: 'legacy-old', coordNoteSeq: 2, idempotencyKey: preUpgradeEscapedReplayKey } } },
+      { type: 'user/message', data: { source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, coordWorkId: 'legacy-old', coordNoteSeq: 3, idempotencyKey: preUpgradeEscapedDirectKey } } },
+    ]
+    const r19Agent = makeFakeAgent(r19Session, { zeroWakeNote: true })
+    const origR19Snap = r19Agent.session.snapshotEvents
+    r19Agent.session.snapshotEvents = () => [...origR19Snap(), ...legacyCollisionEvents]
+    const origR19Append = r19Agent.appendNote
+    r19Agent.appendNote = (msg, opts) => {
+      if (opts?.idempotencyKey && preservedLegacyDedupKeys.has(opts.idempotencyKey)) {
+        return { alreadyDelivered: true }
+      }
+      if (opts?.idempotencyKey) preservedLegacyDedupKeys.add(opts.idempotencyKey)
+      return origR19Append(msg, opts)
+    }
+    persistedDiskEvents.set(r19Session, [...legacyCollisionEvents])
+    agentsMap.set(r19Session, r19Agent)
+    flushOk = true
+
+    assert.equal(await rt.drainPendingNotes(r19Session), 0, 'colliding pre-upgrade dedup keys drop appendNote calls')
+    assert.equal(
+      rt.coordDb.listInbox(r19Work.workId).find(r => r.seq === r19Unkeyed.seq)?.readAt,
+      null,
+      'Variant 1 (coord-note:row:...) collision during drainPendingNotes must NEVER ack SQLite row even when flush succeeds',
+    )
+    assert.equal(
+      rt.coordDb.listInbox(r19Work.workId).find(r => r.seq === r19KeyedReplay.seq)?.readAt,
+      null,
+      'Variant 2 (coord-note:key:...) collision during drainPendingNotes must NEVER ack SQLite row even when flush succeeds',
+    )
+
+    const r19DirectRes = await rt.dispatchNote(r19Work.workId, 'Post-upgrade direct dispatch colliding with v0.4.12 escaped key', {
+      workId: r19Work.workId,
+      sessionId: r19Session,
+      dedupKey: 'coord-note:r19-direct',
+      idempotencyKey: 'coord-note:r19-direct',
+    })
+    assert.equal(r19DirectRes.queuedInDb, true)
+    assert.equal(r19DirectRes.delivered, false, 'direct dispatchNote collision without commit evidence must report delivered: false')
+    const r19DirectRow = rt.coordDb.listInbox(r19Work.workId).find(r => r.dshIdempotencyKey === 'coord-note:r19-direct')
+    assert.ok(r19DirectRow && r19DirectRow.readAt === null, 'Variant 2 (coord-note:key:...) collision during direct dispatchNote must NEVER ack SQLite row')
+
+    // Because appendedNativeNotes was NOT poisoned on false-positive alreadyDelivered, the next waking
+    // turn's agent/pre-step MUST prepend all 3 colliding notes so none are silently lost.
+    const r19PreStep = await ctx.runHook('agent/pre-step', {
+      agent: r19Agent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    const r19DeliveredTexts = r19PreStep.messages.map(m => m.content?.[0]?.text).filter(Boolean)
+    assert.ok(r19DeliveredTexts.includes('Post-upgrade unkeyed row 1 colliding with v0.4.12 row key'), 'agent/pre-step must recover colliding unkeyed row')
+    assert.ok(r19DeliveredTexts.includes('Post-upgrade keyed replay colliding with v0.4.12 escaped key'), 'agent/pre-step must recover colliding keyed replay row')
+    assert.ok(r19DeliveredTexts.includes('Post-upgrade direct dispatch colliding with v0.4.12 escaped key'), 'agent/pre-step must recover colliding direct dispatch row')
+
+    // Positive control: once THIS note's matching user/message IS committed + flushed, alreadyDelivered DOES ack it.
+    const realCommitForDirect = {
+      type: 'user/message',
+      data: {
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: r19Work.workId,
+          coordNoteSeq: r19DirectRow.seq,
+          idempotencyKey: 'coord-note:r19-direct',
+        },
+      },
+    }
+    legacyCollisionEvents.push(realCommitForDirect)
+    persistedDiskEvents.set(r19Session, [...legacyCollisionEvents])
+    await rt.drainPendingNotes(r19Session)
+    assert.notEqual(
+      rt.coordDb.listInbox(r19Work.workId).find(r => r.seq === r19DirectRow.seq)?.readAt,
+      null,
+      'once matching commit evidence exists and flush succeeds, row must be acked',
+    )
+    assert.equal(
+      rt.coordDb.listInbox(r19Work.workId).find(r => r.seq === r19Unkeyed.seq)?.readAt,
+      null,
+      'unrelated colliding rows without commit evidence must still remain unread',
+    )
+
+    // 5d. Devin Review 🟡: Pre-upgrade v0.4.12 explicit plugin request ID matching its own original
+    //     row coordinates (`coord-note:<workId>:<seq>`) without `coordExplicitKey` must be preserved
+    //     via the original SQLite row so post-upgrade retries routed to `fg:<botId>` on the same
+    //     session deduplicate instead of delivering twice (both native dispatchNote and agent/pre-step).
+    const devinSession = fgSession
+    const legacyExplicitWork = rt.coordDb.createWork({
+      workId: 'task-devin-legacy-42',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: devinSession,
+    }).work
+    const legacyExplicitKey = `coord-note:${legacyExplicitWork.workId}:1`
+    const legacyExplicitRow = rt.coordDb.receiveMessage({
+      workId: legacyExplicitWork.workId,
+      kind: 'note',
+      dedupKey: legacyExplicitKey,
+      dshIdempotencyKey: legacyExplicitKey,
+      bodyPreview: 'Legacy plugin note with self-referential explicit request ID',
+      payload: { renderedText: 'Legacy plugin note with self-referential explicit request ID' },
+      wake: false,
+    }).message
+    assert.equal(legacyExplicitRow.seq, 1)
+    rt.coordDb.ackInboxSeq(legacyExplicitWork.workId, legacyExplicitRow.seq)
+    rt.coordDb.settleWork({ workId: legacyExplicitWork.workId, outcome: 'done', force: true, summary: 'done' })
+
+    const legacyExplicitCommit = {
+      type: 'user/message',
+      data: {
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: legacyExplicitWork.workId,
+          coordNoteSeq: legacyExplicitRow.seq,
+          idempotencyKey: legacyExplicitKey,
+        },
+      },
+    }
+    const devinFgAgent = makeFakeAgent(devinSession, { zeroWakeNote: true })
+    const origDevinSnap = devinFgAgent.session.snapshotEvents
+    devinFgAgent.session.snapshotEvents = () => [...origDevinSnap(), legacyExplicitCommit]
+    persistedDiskEvents.set(devinSession, [legacyExplicitCommit])
+    agentsMap.set(devinSession, devinFgAgent)
+    flushOk = true
+
+    // Post-upgrade retry now lands on fg:botA (same session) with the same explicit request ID,
+    // alongside an unrelated unread foreground note to prove agent/pre-step actively scans fgWork.
+    const fgRetryRow = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: legacyExplicitKey,
+      dshIdempotencyKey: legacyExplicitKey,
+      bodyPreview: 'Retry of legacy plugin note on foreground work',
+      payload: { renderedText: 'Retry of legacy plugin note on foreground work' },
+      wake: false,
+    }).message
+    const fgControlRow = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'devin-control-fresh-fg-note',
+      dshIdempotencyKey: 'devin-control-fresh-fg-note',
+      bodyPreview: 'Fresh unrelated foreground note',
+      payload: { renderedText: 'Fresh unrelated foreground note' },
+      wake: false,
+    }).message
+    const devinPreStep = await ctx.runHook('agent/pre-step', {
+      agent: devinFgAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    const devinTexts = devinPreStep.messages.map(m => m.content?.[0]?.text).filter(Boolean)
+    assert.equal(
+      devinTexts.includes('Fresh unrelated foreground note'),
+      true,
+      'control: agent/pre-step must actively prepend unrelated unread foreground notes',
+    )
+    assert.equal(
+      devinTexts.includes('Retry of legacy plugin note on foreground work'),
+      false,
+      'agent/pre-step must deduplicate retry matching legacy explicit key stored on original SQLite row',
+    )
+    assert.notEqual(
+      rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === fgRetryRow.seq)?.readAt,
+      null,
+      'confirmed legacy explicit commit + flush must ack the duplicate foreground retry row',
+    )
+    assert.equal(
+      rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === fgControlRow.seq)?.readAt,
+      null,
+      'unrelated prepended control note must stay unread until committed',
+    )
+    assert.equal(devinFgAgent.notes.length, 0)
+    rt.coordDb.ackInboxSeq(fgWork.workId, fgControlRow.seq)
     ctx.dispose()
   })
 
