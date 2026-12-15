@@ -3454,10 +3454,10 @@ export function install(rt) {
           return new Map(tools.filter(tool => !matchesConnectorPrefix(tool.name, prefixes)).map(tool => [tool.name, tool]))
         },
       }
-      context.toolSet = filtered
       setRecord = { original: toolSet, filtered, hadOwn }
     }
-    const hasStep = toolStep !== undefined && toolStep.agent === scope && Array.isArray(toolStep.declarations)
+    const hasStep = toolStep !== null && toolStep !== undefined
+      && toolStep.agent === scope && Array.isArray(toolStep.declarations)
     if (hasStep || (hasConnectorOff && typeof ctx.tools?.getAll === 'function')) {
       let declarations
       if (hasStep) {
@@ -3481,13 +3481,14 @@ export function install(rt) {
             declarations: kept,
             declares: definition => definition !== undefined && keptByName.get(definition.name) === definition,
           }
-          context.toolStep = filtered
           stepRecord = { original: toolStep, filtered, hadOwn }
         }
       }
     }
     if (setRecord !== undefined || stepRecord !== undefined) {
       const entry = { set: setRecord, step: stepRecord }
+      if (setRecord !== undefined) context.toolSet = setRecord.filtered
+      if (stepRecord !== undefined) context.toolStep = stepRecord.filtered
       assemblyOverrides.set(context, entry)
       queueMicrotask(() => restoreAssemblyTools(context, entry))
     }

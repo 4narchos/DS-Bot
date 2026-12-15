@@ -1254,4 +1254,16 @@ test('ds_bot_connector_scope filters DSH 0.3.0 toolStep / getAll assemblies whil
   const getterCtx = Object.assign(Object.create(getterProto), { agent: botAgent, scope: botAgent })
   assert.doesNotThrow(() => connectorVar(getterCtx))
   assert.equal(getterCtx.toolStep, nativeStep)
+
+  // 7. Null toolStep with definitions present must not throw or leave synthetic toolSet behind.
+  const origToolSet = { dispose() {}, view: () => new Map([[listBotsTool.name, listBotsTool], [notionTool.name, notionTool]]) }
+  ctx.tools.definitions = () => [listBotsTool, notionTool]
+  const nullStepCtx = { agent: botAgent, scope: botAgent, toolSet: origToolSet, toolStep: null }
+  assert.doesNotThrow(() => connectorVar(nullStepCtx))
+  assert.deepEqual([...nullStepCtx.toolSet.view(botAgent).keys()], ['list_bots'])
+  assert.deepEqual(nullStepCtx.toolStep.declarations.map(tool => tool.name), ['list_bots'])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(nullStepCtx.toolSet, origToolSet, 'restores original toolSet cleanly after null toolStep assembly')
+  assert.equal(nullStepCtx.toolStep, null, 'restores original null toolStep cleanly')
+  delete ctx.tools.definitions
 })
