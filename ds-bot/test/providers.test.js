@@ -428,6 +428,9 @@ test('a saveProvider move from local to remote drops the auto-filled budget and 
   assert.deepEqual(writes, [['llm-pi-ai', [
     { op: 'set', path: ['providers', 'moved-auto', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
     { op: 'set', path: ['providers', 'moved-auto', 'autoManaged', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+    // `moved-diverged`'s stamp no longer matches its user-edited value, so
+    // the scan retires it here — long before any move could misread it.
+    { op: 'unset', path: ['providers', 'moved-diverged', 'autoManaged'] },
   ]]])
   for (const id of ['moved-auto', 'moved-manual', 'moved-exact', 'moved-diverged']) {
     const detail = await rt.providerDetail(id)
@@ -444,6 +447,82 @@ test('a saveProvider move from local to remote drops the auto-filled budget and 
     if (id === 'moved-exact') assert.equal(raw.requestImageMaxBytes, 4 * 1024 * 1024)
     if (id === 'moved-diverged') assert.equal(raw.requestImageMaxBytes, 2 * 1024 * 1024)
   }
+})
+
+test('a stamp retires at the first observed divergence on a qualifying route (#3964)', async () => {
+  // Machine-written 4 MiB, then the user took the field over with 3 MiB on
+  // a still-local route. The scan must retire the stamp there and then —
+  // keeping it would re-match if the user later re-entered exactly 4 MiB.
+  const user = {
+    providers: {
+      'mini-local': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 3 * 1024 * 1024,
+        autoManaged: { requestImageMaxBytes: 4 * 1024 * 1024 },
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user })
+  await rt.providersView()
+  assert.deepEqual(writes, [['llm-pi-ai', [
+    { op: 'unset', path: ['providers', 'mini-local', 'autoManaged'] },
+  ]]])
+  const raw = rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').user.providers['mini-local']
+  assert.equal(raw.requestImageMaxBytes, 3 * 1024 * 1024)
+  assert.equal(raw.autoManaged, undefined)
+  // Idempotent: nothing left to sweep on the next read.
+  writes.length = 0
+  await rt.providersView()
+  assert.deepEqual(writes, [])
+})
+
+test('a budget the user re-entered at the auto value after editing it survives the move (#3964)', async () => {
+  // The exact trap a lingering stamp would set: machine-filled 4 MiB,
+  // user edits it to 3 MiB (scan retires the stamp), user re-enters exactly
+  // 4 MiB, then moves the route to a remote endpoint. The value is the
+  // user's explicit setting now and must survive.
+  const user = {
+    providers: {
+      'mini-local': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user })
+  // Scan backfills 4 MiB with its stamp.
+  await rt.providersView()
+  const section = () => rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai')
+  const layer = () => section().user.providers['mini-local']
+  assert.equal(layer().autoManaged?.requestImageMaxBytes, 4 * 1024 * 1024)
+  // The user takes the field over: 3 MiB through DSH's own Models page,
+  // which knows nothing of stamps and leaves the field beside it untouched.
+  writes.length = 0
+  await rt.ctx.get('settings').mutate('llm-pi-ai', [
+    { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 3 * 1024 * 1024 },
+  ], section().revision)
+  // The next scan retires the stamp.
+  await rt.providersView()
+  assert.equal(layer().autoManaged?.requestImageMaxBytes, undefined)
+  // The user re-enters exactly the auto-filled 4 MiB.
+  await rt.ctx.get('settings').mutate('llm-pi-ai', [
+    { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+  ], section().revision)
+  // Another scan: the value already matches the budget, nothing to write —
+  // and crucially no stamp reappears.
+  writes.length = 0
+  await rt.providersView()
+  assert.deepEqual(writes, [])
+  assert.equal(layer().autoManaged, undefined)
+  // The explicit move to a remote endpoint keeps the user's 4 MiB.
+  const detail = await rt.providerDetail('mini-local')
+  await rt.saveProvider({ provider: 'mini-local', revision: detail.revision, patch: { baseURL: 'https://gateway.example/v1' } })
+  assert.equal(layer().requestImageMaxBytes, 4 * 1024 * 1024)
 })
 
 test('the startup scan drops stamped leftovers on routes that no longer qualify, never unstamped values (#3964)', async () => {

@@ -574,11 +574,21 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
           ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD] })
         }
       } else if (isRecord(profile[AUTO_MANAGED_FIELD])) {
-        // Still a qualifying route: drop only orphaned stamps whose field is
-        // gone entirely. A live value keeps its stamp whether it matches or
-        // not — a mismatch just means the user took ownership of the field.
-        for (const field of Object.keys(profile[AUTO_MANAGED_FIELD])) {
-          if (profile[field] === undefined) ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD, field] })
+        // Still a qualifying route: a stamp only ever survives while it
+        // exactly matches the live value. The first divergence observed —
+        // the user editing the field — retires it for good, and an orphaned
+        // stamp whose field is gone entirely is dropped too. Were a
+        // divergent stamp kept, a user later re-entering exactly the
+        // stamped value would re-match it and hand ownership of their own
+        // explicit setting back to the machine.
+        const retired = Object.keys(profile[AUTO_MANAGED_FIELD])
+          .filter(field => !sameValue(profile[AUTO_MANAGED_FIELD][field], profile[field]))
+        if (retired.length === Object.keys(profile[AUTO_MANAGED_FIELD]).length && retired.length > 0) {
+          ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD] })
+        } else {
+          for (const field of retired) {
+            ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD, field] })
+          }
         }
       }
     }
