@@ -2187,9 +2187,9 @@ test('#1406 timeout burst of queued waiters is bounded by backgroundLimiter with
   assert.equal(env.rt.capabilityStatusesView().healthy['healthy-mcp'].state, 'ready')
   assert.equal(bgStarted.size, 2)
 
-  // A repeat unchanged ensureCapabilities for a waiter still queued in backgroundLimiter must
+  // A repeat unchanged ensureCapabilities for a waiter already started in backgroundLimiter must
   // return immediately on its timedOut preparation without bypassing backgroundLimiter.
-  await withinBudget(env.rt.ensureCapabilities('q-6'), 1000, 'repeat call for background-queued waiter did not return immediately')
+  await withinBudget(env.rt.ensureCapabilities('q-1'), 1000, 'repeat call for started background waiter did not return immediately')
   assert.equal(bgStarted.size, 2)
 
   // Drain the remaining background waiters in waves and verify peak concurrency never exceeds 2.
@@ -2970,4 +2970,235 @@ test('29. Unbinding an MCP while resolveExternalForBot is active keeps backgroun
   releaseWorkerResolve.resolve()
   await withinBudget(helperResolveEntered.promise, 1000, 'helper did not start after worker background task finished')
   assert.equal(helperResolveCalls, 1)
+})
+
+test('30. Foreground request promotes a healthy Bot queued in backgroundLimiter instead of stranding it behind hung background mounts', async (t) => {
+  const state = team()
+  state.rooms = {}
+  state.capabilities = {
+    items: {
+      m1: { ...mcp('m1'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+      m2: { ...mcp('m2'), approved: true, createdBy: 'worker', createdAt: 1, updatedAt: 1 },
+      m3: { ...mcp('m3'), approved: true, createdBy: 'helper', createdAt: 1, updatedAt: 1 },
+    },
+  }
+  state.bots.chief.capabilities = ['m1']
+  state.bots.worker.capabilities = ['m2']
+  state.bots.helper.capabilities = ['m3']
+  const fgEntered = Promise.withResolvers()
+  const releaseFg = Promise.withResolvers()
+  const workerBgEntered = Promise.withResolvers()
+  const releaseWorkerBg = Promise.withResolvers()
+  let workerAttempts = 0
+  let helperAttempts = 0
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityPrepareConcurrency = 1
+      rt.capabilityStartupConcurrency = 1
+      rt.capabilityEnsureTimeoutMs = 35
+      rt.warn = () => {}
+      const agentsByBot = {
+        chief: testAgent('chief', mounts, skills, {
+          awaitMount: async () => {
+            fgEntered.resolve()
+            await releaseFg.promise
+          },
+        }),
+        worker: testAgent('worker', mounts, skills, {
+          awaitMount: async () => {
+            workerAttempts += 1
+            workerBgEntered.resolve()
+            await releaseWorkerBg.promise
+          },
+        }),
+        helper: testAgent('helper', mounts, skills, {
+          awaitMount: async () => {
+            helperAttempts += 1
+          },
+        }),
+      }
+      rt.resolveAgent = async id => agentsByBot[id]
+    },
+  })
+  t.after(async () => { releaseFg.resolve(); releaseWorkerBg.resolve(); await env.dispose() })
+  await env.rt.scheduleCapabilitiesReconcile()
+
+  // 1) chief occupies the sole foreground slot; worker and helper time out queued and move to backgroundLimiter.
+  env.rt.capabilityEnsureTimeoutMs = 5000
+  const pChief = env.rt.ensureCapabilities('chief')
+  await withinBudget(fgEntered.promise, 1000, 'chief never occupied foreground slot')
+
+  env.rt.capabilityEnsureTimeoutMs = 35
+  const pWorker = env.rt.ensureCapabilities('worker')
+  const pHelper = env.rt.ensureCapabilities('helper')
+  await Promise.all([withinBudget(pWorker, 1000), withinBudget(pHelper, 1000)])
+  await withinBudget(workerBgEntered.promise, 1000, 'worker did not acquire sole background slot')
+  assert.equal(helperAttempts, 0, 'helper should still be queued behind hung worker in backgroundLimiter')
+
+  // 2) Free foregroundLimiter while worker remains hung in backgroundLimiter.
+  releaseFg.resolve()
+  await withinBudget(pChief, 1000, 'chief did not finish')
+  env.rt.capabilityEnsureTimeoutMs = 1000
+
+  // 3) Repeat call for already-started hung worker must fast-return without restarting.
+  await withinBudget(env.rt.ensureCapabilities('worker'), 1000, 'repeat call for hung worker did not fast-return')
+  assert.equal(workerAttempts, 1)
+
+  // 4) New foreground call for queued healthy helper must cancel its background ticket,
+  //    promote through the free foregroundLimiter, and mount immediately.
+  await withinBudget(env.rt.ensureCapabilities('helper'), 1000, 'queued healthy helper was stranded behind hung worker')
+  assert.equal(helperAttempts, 1)
+  assert.equal(env.rt.capabilityStatusesView().helper.m3.state, 'ready')
+
+  // 5) Releasing worker's hung mount later must not cause a duplicate helper mount.
+  releaseWorkerBg.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(helperAttempts, 1)
+  assert.equal(env.rt.capabilityStatusesView().worker.m2.state, 'ready')
+})
+
+test('31. Unsettled pre-archive resolveExternalForBot does not hold a restored generation background slot', async (t) => {
+  const state = team()
+  state.rooms = {}
+  state.capabilities = {
+    items: {
+      m1: { ...mcp('m1'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+      old: { ...mcp('old'), env: { TOKEN: '$DSH_SECRET_API_KEY' }, approved: true, createdBy: 'worker', createdAt: 1, updatedAt: 1 },
+      fresh: { ...mcp('fresh'), approved: true, createdBy: 'worker', createdAt: 1, updatedAt: 1 },
+      m3: { ...mcp('m3'), approved: true, createdBy: 'helper', createdAt: 1, updatedAt: 1 },
+    },
+  }
+  state.bots.chief.capabilities = ['m1']
+  state.bots.worker.capabilities = ['old']
+  state.bots.helper.capabilities = ['m3']
+  const fgEntered = Promise.withResolvers()
+  const releaseFg = Promise.withResolvers()
+  const oldResolveEntered = Promise.withResolvers()
+  const releaseOldResolve = Promise.withResolvers()
+  const helperMounted = Promise.withResolvers()
+  const env = await setup({
+    state,
+    secret: { name: 'API_KEY', value: 'secret-v1', purpose: '', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 1 },
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityPrepareConcurrency = 1
+      rt.capabilityStartupConcurrency = 1
+      rt.capabilityEnsureTimeoutMs = 35
+      rt.warn = () => {}
+      const agentsByBot = {
+        chief: testAgent('chief', mounts, skills, {
+          awaitMount: async () => {
+            fgEntered.resolve()
+            await releaseFg.promise
+          },
+        }),
+        worker: testAgent('worker', mounts, skills),
+        helper: testAgent('helper', mounts, skills, {
+          awaitMount: async () => {
+            helperMounted.resolve()
+          },
+        }),
+      }
+      rt.resolveAgent = async id => agentsByBot[id]
+      rt.resolveExternalForBot = async botId => {
+        if (botId === 'worker') {
+          oldResolveEntered.resolve()
+          await releaseOldResolve.promise
+        }
+      }
+    },
+  })
+  t.after(async () => { releaseFg.resolve(); releaseOldResolve.resolve(); await env.dispose() })
+  await env.rt.scheduleCapabilitiesReconcile()
+
+  // 1) Start gen-1 mount on worker that hangs in resolveExternalForBot, then archive worker.
+  const pOld = env.rt.ensureCapabilities('worker')
+  await withinBudget(oldResolveEntered.promise, 1000, 'gen-1 resolveExternalForBot never started')
+  env.ctx.emit('workspace/session-archived', { sessionId: 'worker' })
+  await withinBudget(pOld, 1000, 'archived worker ensureCapabilities did not settle')
+
+  // 2) Switch worker to a fast capability and restore same Agent instance during a foreground burst
+  //    so worker (gen-2) and helper both queue into backgroundLimiter (concurrency 1).
+  env.rt.state.bots.worker.capabilities = ['fresh']
+  env.rt.capabilityEnsureTimeoutMs = 5000
+  const pChief = env.rt.ensureCapabilities('chief')
+  await withinBudget(fgEntered.promise, 1000, 'chief never occupied foreground slot')
+
+  env.rt.capabilityEnsureTimeoutMs = 35
+  const pWorker2 = env.rt.ensureCapabilities('worker')
+  const pHelper = env.rt.ensureCapabilities('helper')
+  await Promise.all([withinBudget(pWorker2, 1000), withinBudget(pHelper, 1000)])
+
+  // 3) Worker gen-2 finishes mounting 'fresh' quickly. Even though gen-1 resolveExternalForBot is
+  //    still hung on the same Agent object, worker gen-2 must release the sole background slot so
+  //    helper mounts immediately.
+  await withinBudget(helperMounted.promise, 1000, 'pre-archive hung task blocked restored worker from releasing backgroundLimiter slot')
+  releaseFg.resolve()
+  await withinBudget(pChief, 1000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(env.rt.capabilityStatusesView().worker.fresh.state, 'ready')
+  assert.equal(env.rt.capabilityStatusesView().helper.m3.state, 'ready')
+})
+
+test('32. Canonical HTTP headers reuse reordered distinct headers but remount reordered case-equivalent duplicates', async (t) => {
+  const state = team()
+  state.rooms = {}
+  state.capabilities = {
+    items: {
+      http: {
+        name: 'http',
+        kind: 'mcp',
+        description: '',
+        transport: 'streamable-http',
+        url: 'https://example.test/mcp',
+        headers: { 'X-Alpha': 'a', 'X-Example': 'one', 'x-example': 'two', 'X-Beta': 'b' },
+        approved: true,
+        createdBy: 'chief',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    },
+  }
+  state.bots.chief.capabilities = ['http']
+  let mountCount = 0
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.warn = () => {}
+      const chief = testAgent('chief', mounts, skills, {
+        awaitMount: async () => { mountCount += 1 },
+      })
+      rt.resolveAgent = async () => chief
+    },
+  })
+  t.after(() => env.dispose())
+
+  await env.rt.ensureCapabilities('chief')
+  assert.equal(mountCount, 1)
+
+  // Reordering distinct headers while preserving relative order of X-Example / x-example must reuse.
+  env.rt.state.capabilities.items.http = {
+    ...env.rt.state.capabilities.items.http,
+    headers: { 'X-Beta': 'b', 'X-Example': 'one', 'X-Alpha': 'a', 'x-example': 'two' },
+  }
+  await env.rt.ensureCapabilities('chief')
+  assert.equal(mountCount, 1, 'reordering distinct headers must reuse the active MCP mount')
+
+  // Swapping relative order of case-equivalent duplicates changes wire value ("one, two" -> "two, one") and must remount.
+  env.rt.state.capabilities.items.http = {
+    ...env.rt.state.capabilities.items.http,
+    headers: { 'X-Beta': 'b', 'x-example': 'two', 'X-Alpha': 'a', 'X-Example': 'one' },
+  }
+  await env.rt.ensureCapabilities('chief')
+  assert.equal(mountCount, 2, 'reordering case-equivalent duplicate headers must trigger remount')
+  assert.deepEqual(Object.entries(env.mounts.at(-1).config.headers), [
+    ['X-Beta', 'b'],
+    ['x-example', 'two'],
+    ['X-Alpha', 'a'],
+    ['X-Example', 'one'],
+  ])
 })

@@ -136,6 +136,20 @@ const canonicalJson = value => {
   }
   return JSON.stringify(value)
 }
+const canonicalHeaders = headers => {
+  const grouped = new Map()
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    if (value === undefined || typeof value === 'function' || typeof value === 'symbol') continue
+    const lower = key.toLowerCase()
+    let values = grouped.get(lower)
+    if (!values) grouped.set(lower, values = [])
+    values.push(value)
+  }
+  return [...grouped.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+}
+const canonicalItemForKey = item => (item?.kind === 'mcp' && item.transport !== 'stdio'
+  ? { ...item, headers: canonicalHeaders(item.headers) }
+  : item)
 const mountSpecFor = item => {
   if (!item) return null
   if (item.kind === 'skill') {
@@ -160,7 +174,7 @@ const mountSpecFor = item => {
       name: item.name,
       transport: 'streamable-http',
       url: item.url,
-      headers: item.headers ?? {},
+      headers: canonicalHeaders(item.headers),
       ownedSecrets,
     }
   }
@@ -234,8 +248,27 @@ export function install(rt) {
   }
   const addAgentReleaseWaiter = (agent, fn) => addWeakWaiter(agentReleaseWaiters, agent, fn)
   const notifyAgentReleased = agent => notifyWeakWaiters(agentReleaseWaiters, agent)
-  const addInflightDrainWaiter = (agent, fn) => addWeakWaiter(inflightDrainWaiters, agent, fn)
-  const notifyInflightDrain = agent => notifyWeakWaiters(inflightDrainWaiters, agent)
+  const addInflightDrainWaiter = (agent, generation, fn) => {
+    let byGen = inflightDrainWaiters.get(agent)
+    if (!byGen) inflightDrainWaiters.set(agent, byGen = new Map())
+    let set = byGen.get(generation)
+    if (!set) byGen.set(generation, set = new Set())
+    set.add(fn)
+    return () => {
+      set.delete(fn)
+      if (set.size === 0 && byGen.get(generation) === set) byGen.delete(generation)
+      if (byGen.size === 0 && inflightDrainWaiters.get(agent) === byGen) inflightDrainWaiters.delete(agent)
+    }
+  }
+  const notifyInflightDrain = (agent, generation) => {
+    if (!agent) return
+    const byGen = inflightDrainWaiters.get(agent)
+    const set = byGen?.get(generation)
+    if (!set) return
+    byGen.delete(generation)
+    if (byGen.size === 0 && inflightDrainWaiters.get(agent) === byGen) inflightDrainWaiters.delete(agent)
+    for (const fn of set) fn()
+  }
   const beginMountAttempt = (agent, name) => {
     let attempts = mountAttempts.get(agent)
     if (!attempts) mountAttempts.set(agent, attempts = new Map())
@@ -247,7 +280,14 @@ export function install(rt) {
   const invalidateMountAttempt = (agent, name) => {
     mountAttempts.get(agent)?.delete(name)
   }
-  const hasActiveMountTasks = agent => (activeMountTasks.get(agent)?.size ?? 0) > 0
+  const hasActiveMountTasks = (agent, generation = agentGenerations.get(agent)) => {
+    const tasks = activeMountTasks.get(agent)
+    if (!tasks) return false
+    for (const task of tasks) {
+      if (generation === undefined || task.generation === generation) return true
+    }
+    return false
+  }
   const addActiveMountTask = (agent, entry) => {
     let tasks = activeMountTasks.get(agent)
     if (!tasks) activeMountTasks.set(agent, tasks = new Set())
@@ -256,10 +296,8 @@ export function install(rt) {
   const removeActiveMountTask = (agent, entry) => {
     const tasks = activeMountTasks.get(agent)
     if (!tasks || !tasks.delete(entry)) return
-    if (tasks.size === 0) {
-      activeMountTasks.delete(agent)
-      notifyInflightDrain(agent)
-    }
+    if (tasks.size === 0) activeMountTasks.delete(agent)
+    if (!hasActiveMountTasks(agent, entry.generation)) notifyInflightDrain(agent, entry.generation)
   }
   const hasTimedOutInflightMounts = agent => {
     const byName = inflightMounts.get(agent)
@@ -1056,6 +1094,7 @@ export function install(rt) {
       connectionKey: connectionKeyFor(item, bot?.id),
       snapshotKey: mountSnapshotKeyFor(item, bot?.id),
       attempt,
+      generation,
       timedOut: false,
       promise: null,
     }
@@ -1119,7 +1158,10 @@ export function install(rt) {
           statusSet(bot.id, name, sessionId, { state: 'error', error: redact(error.message).slice(0, 300) })
           return
         }
-        const key = `${name}:${createHash('sha256').update(canonicalJson(config)).digest('hex')}`
+        const configKeyValue = config.transport === 'streamable-http'
+          ? { ...config, headers: canonicalHeaders(config.headers) }
+          : config
+        const key = `${name}:${createHash('sha256').update(canonicalJson(configKeyValue)).digest('hex')}`
         const previous = agentMounts.get(name)
         if (previous?.key === key && previous.active && (previous.settled || previous.generation === generation)) {
           if (isSuperseded()) return
@@ -1498,14 +1540,15 @@ export function install(rt) {
     const holder = agentBgSlots.get(agent)
     if (!holder || holder.owner !== preparation) return
     holder.owner = null
-    if (!isAgentTracked(agent, sessionId) || !hasActiveMountTasks(agent)) {
+    const generation = holder.generation
+    if (!isAgentTracked(agent, sessionId) || agentGenerations.get(agent) !== generation || !hasActiveMountTasks(agent, generation)) {
       releaseAgentBackgroundSlot(agent, holder)
       return
     }
     cancelAgentBgDrain(holder)
-    // Keep the background slot occupied until this agent's unsettled in-flight handshakes
-    // drain (or the session/plugin disposes) so concurrent background handshakes stay bounded.
-    holder.removeDrainWaiter = addInflightDrainWaiter(agent, () => {
+    // Keep the background slot occupied until this agent generation's unsettled in-flight
+    // handshakes drain (or the session/plugin disposes) so concurrent background handshakes stay bounded.
+    holder.removeDrainWaiter = addInflightDrainWaiter(agent, generation, () => {
       if (holder.owner === null) releaseAgentBackgroundSlot(agent, holder)
     })
   }
@@ -1542,7 +1585,7 @@ export function install(rt) {
       }
     })
   }
-  const itemSnapshotKeyFor = item => (item === undefined ? null : canonicalJson(item))
+  const itemSnapshotKeyFor = item => (item === undefined ? null : canonicalJson(canonicalItemForKey(item)))
   const mountSpecKeyFor = item => (item === undefined ? null : canonicalJson(mountSpecFor(item)))
   const connectionKeyFor = (item, botId) => {
     const secrets = secretSnapshotFor(item, botId)
@@ -1607,7 +1650,7 @@ export function install(rt) {
       bot?.id ?? null,
       desired.map(name => {
         const item = own(lib, name)
-        return [name, item, secretSnapshotFor(item, bot?.id)]
+        return [name, canonicalItemForKey(item), secretSnapshotFor(item, bot?.id)]
       }),
     ])
   }
@@ -1692,6 +1735,7 @@ export function install(rt) {
                   const holder = {
                     release: bgRelease,
                     owner: preparation,
+                    generation: agentGenerations.get(agent),
                     stopWaiter: null,
                     removeReleaseWaiter: null,
                     removeDrainWaiter: null,
@@ -1777,9 +1821,11 @@ export function install(rt) {
       firstPass = false
       const key = preparationKeyFor(agent, sessionId)
       let preparation = preparations.get(agent)
+      const shouldPromoteQueued = !isStartup && preparation?.timedOut && !preparation.started && !preparation.retained
       // A request after a settings, secret, or pack change — or when any non-timed-out sibling
-      // failed or is unmounted — must run a fresh preparation (while skipping timed-out siblings).
-      if (!preparation || preparation.key !== key || (preparation.retained && !allNonTimedOutCapabilitiesSettled(agent, sessionId))) {
+      // failed or is unmounted, or when a foreground caller arrives for a prep still queued in
+      // backgroundLimiter — must run a fresh preparation (while skipping timed-out siblings).
+      if (!preparation || preparation.key !== key || shouldPromoteQueued || (preparation.retained && !allNonTimedOutCapabilitiesSettled(agent, sessionId))) {
         preparation = startPreparation(agent, sessionId, key, { background: isStartup })
       }
       if (preparation.timedOut) return
