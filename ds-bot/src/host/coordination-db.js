@@ -4243,7 +4243,7 @@ export function openCoordinationDb({
     return hasIdleSweepCandidateStmt.get() !== undefined
   }
 
-  function sweepStarvedWaitingWorks({ reason = 'startup_invariant_sweep', includeStrandedIdleChildren = true, busySessionIds } = {}) {
+  function sweepStarvedWaitingWorks({ reason = 'startup_invariant_sweep', includeStrandedIdleChildren = true, busySessionIds, pendingSecretTargetIds } = {}) {
     if (!includeStrandedIdleChildren && !hasRuntimeReconcileCandidates()) {
       return { swept: 0, cancelledWaits: 0, archivedCalls: 0, results: [] }
     }
@@ -4280,9 +4280,27 @@ export function openCoordinationDb({
           ts,
         )
       }
-      const cancelledWaits = stmt.cancelActiveWorksStaleRequiredCallWaits.run(ts, ts).changes
+      let cancelledWaits = stmt.cancelActiveWorksStaleRequiredCallWaits.run(ts, ts).changes
         + stmt.cancelActiveWorksOrphanedCallWaits.run(ts, ts).changes
         + stmt.cancelActiveWorksStaleAskWaits.run(ts, ts).changes
+      const pendingSecrets = pendingSecretTargetIds instanceof Set || Array.isArray(pendingSecretTargetIds)
+        ? JSON.stringify([...pendingSecretTargetIds])
+        : null
+      // Runtime reconciliation has no card snapshot. A settled legacy name on one
+      // Bot must not cancel a live card with the same name on another Bot.
+      if (includeStrandedIdleChildren || pendingSecrets !== null) {
+        cancelledWaits += db.prepare(`
+          UPDATE waits
+          SET status = 'cancelled', resolution_json = json_object('reason', 'orphaned_secret_request'),
+              updated_at = ?, resolved_at = ?
+          WHERE kind = 'secret' AND status = 'open'
+            AND CASE WHEN ? IS NULL THEN EXISTS (
+              SELECT 1 FROM waits sibling
+              WHERE sibling.kind = 'secret' AND sibling.target_id = waits.target_id
+                AND sibling.status IN ('resolved', 'cancelled')
+            ) ELSE target_id NOT IN (SELECT value FROM json_each(?)) END
+        `).run(ts, ts, pendingSecrets, pendingSecrets).changes
+      }
       const archivedCalls = stmt.archiveOrphanedOpenCalls.run(ts, ts).changes
 
       const results = []

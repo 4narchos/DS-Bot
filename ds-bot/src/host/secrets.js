@@ -1017,10 +1017,12 @@ export function install(rt) {
     const db = existingWritableCoordDb()
     if (!db || !requestId) return
     try {
-      const wait = db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${requestId}`, limit: 1 })[0]
-      if (wait !== undefined) {
-        db.resolveWait({ waitId: wait.waitId, status: 'cancelled', resolution: { requestId, reason: why }, wake: false })
-      }
+      db.transaction(() => {
+        const waits = db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${requestId}`, limit: null })
+        for (const wait of waits) {
+          db.resolveWait({ waitId: wait.waitId, status: 'cancelled', resolution: { requestId, reason: why }, wake: false })
+        }
+      })
     } catch { /* best-effort */ }
   }
 
@@ -1190,7 +1192,6 @@ export function install(rt) {
     if (rt.botOf(botId) === undefined) return
     if (request?.roomId !== undefined) return deliverGroupAnswer(botId, request)
     const db = existingWritableCoordDb()
-    let wait
     let delivered = false
     try {
       await rt.deliver({
@@ -1204,12 +1205,13 @@ export function install(rt) {
       rt.warn('ds-bot: secret note to %s failed: %s', botId, error)
     }
     if (!db || !request?.id) return
-    let wokeWorkId
+    const wokeWorkIds = new Set()
     try {
-      wait = db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: 1 })[0]
-      if (wait !== undefined) {
+      db.transaction(() => {
+        const waits = db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: null })
         const renderedText = `[Secret card]\n${text}`
-        db.transaction(() => {
+        // A migrated request may block more than one work, but has only one answer.
+        for (const wait of waits) {
           const res = db.resolveWait({
             waitId: wait.waitId,
             status: status === 'canceled' ? 'cancelled' : 'resolved',
@@ -1219,7 +1221,7 @@ export function install(rt) {
               status: status ?? request.status,
               ...(request.scope !== undefined ? { scope: request.scope } : {}),
             },
-            inboxMessage: {
+            inboxMessage: wait !== waits[0] ? undefined : {
               kind: 'answer',
               senderAddress: 'user',
               dedupKey: `secret:${request.id}`,
@@ -1239,15 +1241,16 @@ export function install(rt) {
             db.ackInboxSeq(wait.workId, res.message.seq)
           }
           if (!delivered && res?.workWoken === true) {
-            wokeWorkId = wait.workId
+            wokeWorkIds.add(wait.workId)
           }
-        })
-      }
+        }
+      })
     } catch (error) {
       rt.warn?.('ds-bot: resolving secret wait %s failed: %s', request.id, error?.message ?? error)
+      return
     }
-    if (wokeWorkId !== undefined) {
-      void Promise.resolve(rt.kickScheduler?.({ botId, workId: wokeWorkId })).catch(() => {})
+    for (const workId of wokeWorkIds) {
+      void Promise.resolve(rt.kickScheduler?.({ botId, workId })).catch(() => {})
     }
   }
   const shellSecretEnvStatus = (botId, { group = false } = {}) => {

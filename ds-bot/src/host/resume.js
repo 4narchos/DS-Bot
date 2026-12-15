@@ -1228,7 +1228,16 @@ export function install(rt) {
             busySessionIds.add(sid)
           }
         }
-        coordDb.sweepStarvedWaitingWorks?.({ busySessionIds })
+        const pendingSecretTargetIds = new Set()
+        for (const requests of Object.values(rt.state.secretRequests ?? {})) {
+          if (!Array.isArray(requests)) continue
+          for (const req of requests) {
+            if (!req || (req.status !== 'pending' && req.answerPending !== true)) continue
+            const id = typeof req.id === 'string' && req.id !== '' ? req.id : req.name
+            if (typeof id === 'string' && id !== '') pendingSecretTargetIds.add(`secret:${id}`)
+          }
+        }
+        coordDb.sweepStarvedWaitingWorks?.({ busySessionIds, pendingSecretTargetIds })
       } catch (error) {
         rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
       }
