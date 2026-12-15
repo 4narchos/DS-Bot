@@ -1215,4 +1215,43 @@ test('ds_bot_connector_scope filters DSH 0.3.0 toolStep / getAll assemblies whil
   assert.deepEqual(nativeStep.declarations.map(tool => tool.name), ['list_bots', 'mcp__notion__search'], 'original ToolStep stays intact')
   await scopeTeamTools({ sections: [], contexts: [], variables: {} }, nativeCtx, async () => ({ sections: [], contexts: [], variables: {} }))
   assert.equal(nativeCtx.toolStep, nativeStep, 'restores original caller toolStep after waterfall')
+
+  // 5. Interleaved concurrent assemblies sharing one `context`: A finishing first must NOT undo B's active filter.
+  const shared = { agent: botAgent, scope: botAgent, toolStep: nativeStep }
+  let releaseA
+  connectorVar(shared)
+  assert.deepEqual(shared.toolStep.declarations.map(tool => tool.name), ['list_bots'])
+  const pA = scopeTeamTools({ sections: [], contexts: [], variables: {} }, shared, () => new Promise((resolve) => {
+    releaseA = () => resolve({ sections: [], contexts: [], variables: {} })
+  }))
+  await Promise.resolve()
+  // B starts while A is still in flight; A resolves without touching B's override, and B reads its filtered toolStep synchronously.
+  connectorVar(shared)
+  releaseA()
+  const bFiltered = shared.toolStep
+  assert.deepEqual(bFiltered.declarations.map(tool => tool.name), ['list_bots'], 'B observes filtered toolStep without disabled connector')
+  await pA
+  assert.equal(shared.toolStep, nativeStep, 'restores original toolStep once microtasks drain')
+
+  // Same-tick re-entry: A installs (queues microtaskA), observer sits between microtaskA and microtaskB,
+  // B replaces A (queues microtaskB). After microtaskA runs, B's filter must still be active until microtaskB drains.
+  connectorVar(shared)
+  let observedAfterAMicrotask
+  queueMicrotask(() => { observedAfterAMicrotask = shared.toolStep })
+  connectorVar(shared)
+  const bStep = shared.toolStep
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(observedAfterAMicrotask, bStep, 'A microtask must not clear B override installed on the same context')
+  assert.deepEqual(observedAfterAMicrotask.declarations.map(tool => tool.name), ['list_bots'])
+  assert.equal(shared.toolStep, nativeStep, 'B microtask restores original toolStep cleanly')
+
+  // 6. Extensible context inheriting read-only or getter-only toolStep from prototype must not throw TypeError.
+  const roProto = Object.defineProperty({}, 'toolStep', { value: nativeStep, writable: false, enumerable: true, configurable: true })
+  const roCtx = Object.assign(Object.create(roProto), { agent: botAgent, scope: botAgent })
+  assert.doesNotThrow(() => connectorVar(roCtx))
+  assert.equal(roCtx.toolStep, nativeStep)
+  const getterProto = { get toolStep() { return nativeStep } }
+  const getterCtx = Object.assign(Object.create(getterProto), { agent: botAgent, scope: botAgent })
+  assert.doesNotThrow(() => connectorVar(getterCtx))
+  assert.equal(getterCtx.toolStep, nativeStep)
 })
