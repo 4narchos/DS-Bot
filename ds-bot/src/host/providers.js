@@ -296,36 +296,19 @@ function imageBudgetForRoute(id, profile, explicit) {
   return Object.keys(budget).length > 0 ? budget : undefined
 }
 
-// Every budget this host fills in is stamped into `autoManaged` beside the
-// value, recording the value it wrote. That provenance — not the value
-// itself — is what marks a field as machine-written: a user who later edits
-// the value (even to another round number, and by rare coincidence back to
-// the stamped one) de-provenances it only when the value actually diverges
-// from the stamp, and a hand-set value written outside this host carries no
-// stamp at all. Cleanup anywhere in this file is for stamped fields only.
-const AUTO_MANAGED_FIELD = 'autoManaged'
-
-// Budget fields in `layer` (the user layer) that this host verifiably wrote
-// and the user has not touched since: stamped and still holding the stamped
-// value. Only these may ever be deleted.
-function machineWrittenBudgetFields(layer) {
-  const fields = []
-  for (const field of Object.keys(LOCAL_IMAGE_REQUEST_BUDGET)) {
-    if (layer?.[AUTO_MANAGED_FIELD]?.[field] === undefined) continue
-    if (!sameValue(layer[AUTO_MANAGED_FIELD][field], layer[field])) continue
-    fields.push(field)
-  }
-  return fields
-}
-
 // Ops writing a machine-filled budget into the user layer at `path` (the
-// provider's settings path): the value and its provenance stamp travel in
-// the same mutation, so they can never split.
+// provider's settings path). Machine-filled values are write-only by design:
+// once persisted, a value's provenance can never be verified again — writes
+// through DSH's own Models page cannot be intercepted, and even a provenance
+// stamp cannot survive a user editing away and back between observations.
+// So no path in this file ever deletes a budget value: a leftover 4 MiB on a
+// route that moved to a remote endpoint merely keeps larger images inline
+// (a cost the user can see and override), while deleting a value the user
+// actually set is unrecoverable. See #3964 review history.
 function imageBudgetWriteOps(path, budget) {
   const ops = []
   for (const [field, value] of Object.entries(budget)) {
     ops.push({ op: 'set', path: [...path, field], value })
-    ops.push({ op: 'set', path: [...path, AUTO_MANAGED_FIELD, field], value })
   }
   return ops
 }
@@ -560,37 +543,10 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       const budget = imageBudgetForRoute(id, effective, [base, profile])
       if (budget !== undefined) {
         ops.push(...imageBudgetWriteOps(['providers', id], budget))
-      } else if (!imageApiForRoute(id, effective)) {
-        // The route no longer qualifies for the auto budget at all (the
-        // endpoint moved somewhere remote through DSH's own Models page, or
-        // the protocol changed): machine-written leftovers are cleaned up by
-        // provenance here, since saveProvider never saw the move. Hand-set
-        // values — unstamped, or edited away from the stamp — are never
-        // touched; the value alone can never prove provenance.
-        for (const field of machineWrittenBudgetFields(profile)) {
-          ops.push({ op: 'unset', path: ['providers', id, field] })
-        }
-        if (isRecord(profile[AUTO_MANAGED_FIELD])) {
-          ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD] })
-        }
-      } else if (isRecord(profile[AUTO_MANAGED_FIELD])) {
-        // Still a qualifying route: a stamp only ever survives while it
-        // exactly matches the live value. The first divergence observed —
-        // the user editing the field — retires it for good, and an orphaned
-        // stamp whose field is gone entirely is dropped too. Were a
-        // divergent stamp kept, a user later re-entering exactly the
-        // stamped value would re-match it and hand ownership of their own
-        // explicit setting back to the machine.
-        const retired = Object.keys(profile[AUTO_MANAGED_FIELD])
-          .filter(field => !sameValue(profile[AUTO_MANAGED_FIELD][field], profile[field]))
-        if (retired.length === Object.keys(profile[AUTO_MANAGED_FIELD]).length && retired.length > 0) {
-          ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD] })
-        } else {
-          for (const field of retired) {
-            ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD, field] })
-          }
-        }
       }
+      // No cleanup of any kind here: once written, a persisted budget value
+      // can never be proven machine-made again, so it is never deleted —
+      // see `imageBudgetWriteOps`.
     }
     if (ops.length === 0) return
     await found.settings.mutate(PI_AI, ops, section.revision)
@@ -954,7 +910,6 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       baseURL,
       ...(compat ? { compat } : {}),
       ...(imageBudget ?? {}),
-      ...(imageBudget !== undefined ? { [AUTO_MANAGED_FIELD]: { ...imageBudget } } : {}),
       models,
       ...(retryPolicy !== undefined ? { retryPolicy } : {}),
     }
@@ -977,7 +932,6 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       baseURL,
       ...(compat ? { compat: { ...compat } } : {}),
       ...(imageBudget ?? {}),
-      ...(imageBudget !== undefined ? { [AUTO_MANAGED_FIELD]: { ...imageBudget } } : {}),
       models,
     }
   }
@@ -1705,13 +1659,6 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     const oldApi = profile?.api ?? 'openai-completions'
     const nextApi = Object.hasOwn(cleaned, 'api') ? (cleaned.api ?? baseProfile?.api ?? 'openai-completions') : oldApi
     const nextBaseURL = Object.hasOwn(cleaned, 'baseURL') ? (cleaned.baseURL ?? baseProfile?.baseURL) : profile?.baseURL
-    // An explicit endpoint move from local to remote drops budgets this host
-    // verifiably auto-filled into the user layer — provenance-stamped and
-    // untouched since. A hand-set value (never stamped, or edited away from
-    // its stamp, even to the same number) is the user's own and is never
-    // guessed at by value. See `machineWrittenBudgetFields`.
-    const movedToRemote = Object.hasOwn(cleaned, 'baseURL')
-      && isLocalEndpoint(profile?.baseURL) && !isLocalEndpoint(nextBaseURL)
     const knownPreset = presetOf(provider)
     const wasOfficialPreset = isOfficialPresetRoute(provider, { declared: entry.declared === true, baseURL: profile?.baseURL })
       ? knownPreset
@@ -1760,18 +1707,6 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     // beside it would be refused; the list carries them instead.
     if (patch.models !== undefined && patch.models !== null && user.modelOverrides !== undefined && patch.modelOverrides === undefined) {
       ops.push({ op: 'unset', path: sectionPath(entry, 'modelOverrides') })
-    }
-    // Local→remote move through this save: drop machine-written budgets still
-    // in the user layer, by provenance only. Stamps never survive the move
-    // regardless — on a remote route they are meaningless leftovers; a stamp
-    // whose value the user diverged from has already done its job.
-    if (movedToRemote) {
-      for (const field of machineWrittenBudgetFields(user)) {
-        ops.push({ op: 'unset', path: sectionPath(entry, field) })
-      }
-      if (isRecord(user[AUTO_MANAGED_FIELD])) {
-        ops.push({ op: 'unset', path: sectionPath(entry, AUTO_MANAGED_FIELD) })
-      }
     }
     // A remote→local move through this save fills the budget the same way
     // the startup scan does, unless either layer already set it explicitly.
