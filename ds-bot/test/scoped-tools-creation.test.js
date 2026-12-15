@@ -1429,7 +1429,10 @@ test('real DSH ToolsService + ReactLoopAgent contract: mail_* unmount/restore wi
     execute: async () => 'ok',
   })
   let schemaReads = 0
-  host.ctx.tools.schemas = (agent) => { schemaReads += 1; return root.tools.schemas(agent) }
+  host.ctx.tools.schemas = (agent) => {
+    schemaReads += 1
+    return typeof root.tools.schemas === 'function' ? root.tools.schemas(agent) : root.tools.getAll(agent)
+  }
   let localCliNotifications = 0
   rt.notifyLocalAgentToolsChanged = () => { localCliNotifications += 1 }
   root.on('tools/change', () => {

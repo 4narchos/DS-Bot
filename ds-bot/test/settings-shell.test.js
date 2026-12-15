@@ -211,23 +211,29 @@ function settingsInstall({ dsh = false, ready = true } = {}) {
       rows.get(name).push(row)
       bump(name)
       for (const [child, spec] of Object.entries(children)) declare(child, spec)
-      return () => {
+      const off = () => {
+        if (!entries.has(id)) return
         entries.delete(id)
         const list = rows.get(name)
-        if (list) list.splice(list.indexOf(row), 1)
+        if (list) {
+          const at = list.indexOf(row)
+          if (at !== -1) list.splice(at, 1)
+        }
         bump(name)
         for (const child of Object.keys(children)) {
           declared.delete(child)
           for (const wait of waits) {
             if (wait.name === child && wait.active) {
               wait.active = false
-              const off = wait.off
+              const waitOff = wait.off
               wait.off = undefined
-              off?.()
+              waitOff?.()
             }
           }
         }
       }
+      row.off = off
+      return off
     },
     spec: name => declared.get(name),
     entries: name => [...(rows.get(name) ?? [])],
@@ -986,14 +992,22 @@ test('notifications and developer-tools survive 0.2.2 Bot->Agent mode switch and
     'notifications@settings.general.group.notifications.item',
     'developer-tools@settings.general.group.display.item',
   ])
-  // Unmount DS Bot's seat (simulating switch to 0.2.2 native Agent shell which declares only `settings.general.item`).
-  const seatOff = r022.slots.entries('sidebar.settings')[0]
-  assert.ok(seatOff)
-  // Simulate native 0.2.2 shell taking over by disposing DS Bot's seat entry while keeping settings-shell fibers alive.
-  r022.declared.delete('settings.general.group.notifications.item')
-  r022.declared.delete('settings.general.group.display.item')
-  assert.ok(r022.entries.has('settings.general.item:notifications'), '0.2.2 Agent mode keeps notifications on settings.general.item')
-  assert.ok(r022.entries.has('settings.general.item:developer-tools'), '0.2.2 Agent mode keeps developer-tools on settings.general.item')
+  // Unmount DS Bot's seat (simulating switch to 0.2.2 native Agent shell): all SETTINGS_CHILDREN
+  // and previously mounted rows tear down cleanly, then 0.2.2 declares only `settings.general.item`
+  // and both notifications and developer-tools re-mount once on the legacy slot.
+  seatEntry.off()
+  assert.equal(r022.entries.has('settings.general.group.notifications.item:notifications'), false)
+  assert.equal(r022.entries.has('settings.general.item:notifications'), false)
+  assert.equal(r022.entries.has('settings.general.group.display.item:developer-tools'), false)
+  assert.equal(r022.entries.has('settings.general.item:developer-tools'), false)
+  r022.declare('settings.general.item', { kind: 'list', scope: 'root' })
+  assert.deepEqual(
+    r022.slots.entries('settings.general.item').map(entry => entry.options.id).sort(),
+    ['developer-tools', 'notifications'],
+    '0.2.2 native Agent shell re-mounts both notifications and developer-tools once on settings.general.item',
+  )
+  assert.equal(r022.entries.has('settings.general.group.notifications.item:notifications'), false)
+  assert.equal(r022.entries.has('settings.general.group.display.item:developer-tools'), false)
   r022.installed.dispose()
 
   // Case 2: DSH 0.3.0 starts in Agent mode BEFORE ui-settings-general declares group slots (slots.spec() is initially undefined).
