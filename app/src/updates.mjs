@@ -478,7 +478,10 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       beginUpgrade: () => {
         if (entry.version === null) return
         entry.upgrading = true
-        if (!hasStaging()) entry.intact = false
+        if (!hasStaging()) {
+          entry.intact = false
+          applyQuitInstall(true)
+        }
       },
       finishUpgrade: () => {
         entry.upgrading = false
@@ -493,7 +496,8 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       },
     }
   })()
-  const syncQuitInstall = () => applyQuitInstall(readyDownload.disarmed)
+  const isQuitInstallDisarmed = () => readyDownload.disarmed || (!hasStaging() && readyDownload.version !== null && !readyDownload.intact)
+  const syncQuitInstall = () => applyQuitInstall(isQuitInstallDisarmed())
   const checks = (() => {
     let current = null
     const timedOut = new WeakMap()
@@ -636,6 +640,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       if (currentState.phase === 'downloaded') set({ phase: 'idle' })
       return
     }
+    if (readyDownload.version !== null && !readyDownload.hasEligible()) return
     await beforeInstall()
     updater.quitAndInstall(true, true)
   }
@@ -734,12 +739,21 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     log.error(`DS Bot: update failed: ${error instanceof Error ? error.message : String(error)}`)
     recoverFailedDownload(holder.state())
   }
+  const onUpdateCancelled = () => {
+    if (stopped || cancelling !== null || checks.isStaleEvent()) return
+    checks.markEventSettled()
+    activeCancel = null
+    activeDownload = null
+    manualDownload = false
+    recoverFailedDownload(holder.state())
+  }
   const updaterListeners = [
     ['checking-for-update', onCheckingForUpdate],
     ['update-not-available', onUpdateNotAvailable],
     ['update-available', onUpdateAvailable],
     ['download-progress', onDownloadProgress],
     ['update-downloaded', onUpdateDownloaded],
+    ['update-cancelled', onUpdateCancelled],
     ['error', onError],
   ]
   for (const [event, handler] of updaterListeners) updater.on(event, handler)
@@ -766,8 +780,12 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
           const settledCancel = await waitBounded(pendingCancel, inFlightWaitMs)
           if (stopped || seq !== checkSeq) return null
           if (!settledCancel && cancelling === pendingCancel) {
-            log.warn?.('DS Bot: timed out waiting for cancelled update download; proceeding with update check')
-            cancelling = null
+            log.warn?.('DS Bot: timed out waiting for cancelled update download; waiting for cancellation to settle before checking')
+            settleFailure()
+            void pendingCancel.finally(() => {
+              if (!stopped && seq === checkSeq) run({ waitInFlight: true })
+            })
+            return null
           }
           continue
         }
@@ -926,11 +944,15 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       try {
         // Wait for any cancelled background download's cleanup so electron-updater clears its
         // internal downloadPromise slot before starting the manual download.
-        if (cancelling !== null) {
+        while (cancelling !== null) {
           const pendingCancel = cancelling
           const settledCancel = await waitBounded(pendingCancel, inFlightWaitMs)
           if (stopped || seq !== checkSeq || token.cancelled || holder.state().phase !== 'downloading') return
-          if (!settledCancel && cancelling === pendingCancel) cancelling = null
+          if (!settledCancel && cancelling === pendingCancel) {
+            log.warn?.('DS Bot: timed out waiting for cancelled update download; aborting manual download retry')
+            recoverFailedDownload(holder.state())
+            return
+          }
         }
         if (stopped || seq !== checkSeq || token.cancelled || holder.state().phase !== 'downloading') return
         if (readyDownload.hasEligible()) readyDownload.beginUpgrade()
