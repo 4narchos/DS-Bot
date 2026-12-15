@@ -1081,6 +1081,48 @@ describe('update channels and anti-rollback', () => {
       'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
       'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
     ])
+
+    // Alpha channel: 100 eligible prereleases on page 1 (up to 0.4.14-alpha.101) must still consult
+    // /releases/latest when no valid current-or-newer stable appeared on page 1, so off-page 0.4.14 wins.
+    const alphaFullUrls = []
+    const page1Alphas = Array.from({ length: 100 }, (_, i) => release(`0.4.14-alpha.${101 - i}`, { prerelease: true }))
+    const offPageStable0414 = release('0.4.14', { page: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.14' })
+    const alphaFullFetch = async (url) => {
+      alphaFullUrls.push(String(url))
+      if (String(url).endsWith('/releases/latest')) return releaseResponse(offPageStable0414)
+      return releaseResponse(page1Alphas)
+    }
+    const alphaFullUpdates = watchReleases({ current: '0.4.14-alpha.1', arch: 'arm64', channel: 'alpha', fetch: alphaFullFetch, ask: async () => false, log: quietLog() })
+    t.after(alphaFullUpdates.stop)
+    assert.equal((await alphaFullUpdates.latest())?.version, '0.4.14')
+    assert.deepEqual(alphaFullUrls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
+  })
+
+  test('watchReleases does not let a rejected non-HTTPS stable entry on page 1 block /releases/latest fallback', async (t) => {
+    const prereleases = Array.from({ length: 99 }, (_, i) => release(`0.4.14-alpha.${i + 1}`, { prerelease: true }))
+    const offPageStable0414 = release('0.4.14', { page: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.14' })
+
+    // Stable channel: a rejected non-HTTPS stable entry (0.4.13) on page 1 must NOT block /releases/latest fallback.
+    for (const currentVer of ['0.4.12', '0.4.13']) {
+      const insecureUrls = []
+      const badStable0413 = release('0.4.13', { page: 'http://insecure.example/releases/v0.4.13' })
+      const pageWithBadStable = [badStable0413, ...prereleases]
+      const insecureFetch = async (url) => {
+        insecureUrls.push(String(url))
+        if (String(url).endsWith('/releases/latest')) return releaseResponse(offPageStable0414)
+        return releaseResponse(pageWithBadStable)
+      }
+      const insecureUpdates = watchReleases({ current: currentVer, arch: 'arm64', channel: 'stable', fetch: insecureFetch, ask: async () => false, log: quietLog() })
+      t.after(insecureUpdates.stop)
+      assert.equal((await insecureUpdates.latest())?.version, '0.4.14', `current=${currentVer}: non-HTTPS stable entry must not block /releases/latest`)
+      assert.deepEqual(insecureUrls, [
+        'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+        'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+      ])
+    }
   })
 
   test('setChannel waits for an in-flight electron-updater check instead of reusing its stale promise', async (t) => {

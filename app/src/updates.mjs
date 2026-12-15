@@ -268,12 +268,14 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
           const parsedVer = parseVersion(version)
           if (parsedVer === null) return
           if (!Array.isArray(release.assets) || !release.assets.some(entry => entry?.name === assetName(version))) return
-          if (release.prerelease !== true && parsedVer.pre === null && !isNewer(current, version)) {
+          const validHttpsPage = isHttpsPage(release.html_url)
+          if (release.prerelease !== true && parsedVer.pre === null && validHttpsPage
+            && parseVersion(current) !== null && !isNewer(current, version)) {
             sawCurrentOrNewerStable = true
           }
           if (release.prerelease === true && !allowPrerelease) return
           if (!isEligibleUpdate(version, current, channelForCheck)) return
-          if (!isHttpsPage(release.html_url)) {
+          if (!validHttpsPage) {
             log.error('DS Bot: update check failed: release page URL is not HTTPS')
             return
           }
@@ -283,7 +285,7 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
           }
         }
         for (const release of releases) consider(release)
-        if (found === undefined && !sawCurrentOrNewerStable && feed === RELEASES_URL && releases.length >= 100) {
+        if (!sawCurrentOrNewerStable && feed === RELEASES_URL && releases.length >= 100) {
           try {
             const latestResponse = await fetch(LATEST_RELEASE_API_URL, {
               headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },

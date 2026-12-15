@@ -447,10 +447,11 @@ export function install(rt) {
       let best = null
       let sawCurrentOrNewerStable = false
       const acceptRelease = (release) => {
-        if (!release || release.draft === true) return
+        if (!release || typeof release !== 'object' || release.draft === true) return
         const version = cleanVersion(release.tag_name)
         if (!version) return
-        if (release.prerelease !== true && !version.includes('-') && !newer(status.current, version)) {
+        if (release.prerelease !== true && !version.includes('-')
+          && cleanVersion(status.current) !== null && !newer(status.current, version)) {
           sawCurrentOrNewerStable = true
         }
         if (!isEligiblePluginUpdate(version, status.current, 'alpha')) return
@@ -462,7 +463,7 @@ export function install(rt) {
         }
       }
       for (const release of releases) acceptRelease(release)
-      if (best === null && !sawCurrentOrNewerStable && releases.length >= 100) {
+      if (!sawCurrentOrNewerStable && releases.length >= 100) {
         try {
           acceptRelease(await fetchJson(`https://api.github.com/repos/${source.owner}/${source.repo}/releases/latest`, { 'user-agent': `${PKG.name}/${PKG.version}` }))
         } catch { /* non-fatal fallback */ }

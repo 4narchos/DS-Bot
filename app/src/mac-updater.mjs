@@ -572,13 +572,15 @@ export function createMacUpdater({
         const zipAsset = release.assets.find(entry => entry?.name === assetName)
         const sumsAsset = release.assets.find(entry => entry?.name === SUMS_ASSET)
         if (!zipAsset || !sumsAsset) return
-        if (release.prerelease !== true && parsedVer.pre === null && !isNewer(current, version)) {
+        const hasValidUrls = isAllowedAssetUrl(zipAsset.browser_download_url, localHttp)
+          && isAllowedAssetUrl(sumsAsset.browser_download_url, localHttp)
+        if (release.prerelease !== true && parsedVer.pre === null && hasValidUrls
+          && parseVersion(current) !== null && !isNewer(current, version)) {
           sawCurrentOrNewerStable = true
         }
         if (release.prerelease === true && !allowPrerelease) return
         if (!isEligibleUpdate(version, current, resolvedChannel)) return
-        if (!isAllowedAssetUrl(zipAsset.browser_download_url, localHttp)
-          || !isAllowedAssetUrl(sumsAsset.browser_download_url, localHttp)) {
+        if (!hasValidUrls) {
           log.error('DS Bot: update check skipped release with non-HTTPS asset URL')
           return
         }
@@ -596,7 +598,7 @@ export function createMacUpdater({
 
       for (const release of releases) consider(release)
 
-      if (found === undefined && !sawCurrentOrNewerStable && feedUrl === RELEASES_URL && releases.length >= 100) {
+      if (!sawCurrentOrNewerStable && feedUrl === RELEASES_URL && releases.length >= 100) {
         try {
           const latestResponse = await fetch(LATEST_RELEASE_API_URL, {
             headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },

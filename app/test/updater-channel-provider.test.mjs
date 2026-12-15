@@ -1127,4 +1127,341 @@ describe('updater-channel-provider', () => {
     assert.equal(updater.listenerCount('update-cancelled'), 0)
     assert.equal(updater.listenerCount('error'), baselineErrorListeners)
   })
+
+  test('stop() while real NsisUpdater is awaiting whenReady() prevents stale Alpha provider from attaching and leaves subsequent Stable watcher clean', async (t) => {
+    const { origin, requests } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/alpha.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14-alpha.1', file: 'DS-Bot-0.4.14-alpha.1-win-x64.exe' }))
+        return
+      }
+      if (url.pathname === '/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.13', file: 'DS-Bot-0.4.13-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    // Case 1: Alpha check blocks on whenReady() -> stop() -> release whenReady() -> new Stable watcher on same NsisUpdater.
+    {
+      let releaseReady
+      const readyGate = new Promise((resolve) => { releaseReady = resolve })
+      const dir = mkdtempSync(join(tmpdir(), 'dsb-stop-whenready-1-'))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const updater = createUpdater({ version: '0.4.12', configDir: dir })
+      updater.app.whenReady = () => readyGate
+
+      const alphaWatcher = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'alpha',
+        feed: origin,
+        autoUpdate: false,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      alphaWatcher.check()
+      await new Promise(resolve => setTimeout(resolve, 10))
+      alphaWatcher.stop()
+      releaseReady()
+      await updater.checkForUpdatesPromise?.catch(() => {})
+      await alphaWatcher.latest()
+
+      const client = await updater.clientPromise
+      assert.equal(client.__dsbChannelPatched, undefined, 'stopped Alpha wrapper must not patch provider after whenReady() settles')
+      assert.equal(Object.prototype.hasOwnProperty.call(client, 'getLatestVersion'), false, 'stopped Alpha wrapper must not overwrite provider.getLatestVersion')
+      assert.equal(updater.__dsbChannelProviderWrapped, undefined)
+
+      const beforeStable = requests.length
+      const stableWatcher = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: false,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      t.after(stableWatcher.stop)
+      stableWatcher.check()
+      await stableWatcher.latest()
+
+      const stableReqs = requests.slice(beforeStable)
+      assert.equal(stableWatcher.state().phase, 'available')
+      assert.equal(stableWatcher.state().version, '0.4.13')
+      assert.equal(stableReqs.some(r => r.path === '/alpha.yml'), false, 'new Stable watcher must never request alpha.yml')
+      assert.equal(stableReqs.some(r => r.path === '/latest.yml'), true)
+      assert.equal(client.__dsbChannelPatched, true)
+
+      stableWatcher.stop()
+      assert.equal(client.__dsbChannelPatched, undefined, 'Stable watcher stop() must cleanly unpatch provider')
+      assert.equal(Object.prototype.hasOwnProperty.call(client, 'getLatestVersion'), false)
+      assert.equal(updater.__dsbChannelProviderWrapped, undefined)
+    }
+
+    // Case 2: Alpha check blocks on whenReady() -> stop() -> Stable watcher created BEFORE whenReady() settles -> release whenReady().
+    {
+      let releaseReady
+      const readyGate = new Promise((resolve) => { releaseReady = resolve })
+      const dir = mkdtempSync(join(tmpdir(), 'dsb-stop-whenready-2-'))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const genericConfig = `provider: generic\nurl: ${origin}\nupdaterCacheDirName: ds-bot-updater\n`
+      const updater = createUpdater({ version: '0.4.12', configDir: dir, appUpdateYml: genericConfig })
+      updater.app.whenReady = () => readyGate
+
+      let setFeedCalls = 0
+      const origSetFeed = updater.setFeedURL.bind(updater)
+      updater.setFeedURL = (opts) => {
+        setFeedCalls += 1
+        return origSetFeed(opts)
+      }
+
+      const alphaWatcher = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'alpha',
+        autoUpdate: false,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      const beforeAll = requests.length
+      alphaWatcher.check()
+      await new Promise(resolve => setTimeout(resolve, 10))
+      alphaWatcher.stop()
+
+      // Rebuild Stable watcher on the same updater before whenReady() resolves.
+      const stableWatcher = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: false,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      t.after(stableWatcher.stop)
+
+      releaseReady()
+      await updater.checkForUpdatesPromise?.catch(() => {})
+      await alphaWatcher.latest()
+
+      stableWatcher.check()
+      await stableWatcher.latest()
+
+      const seqReqs = requests.slice(beforeAll)
+      assert.equal(setFeedCalls, 1, 'only the active Stable wrapper may initialize configOnDisk via setFeedURL')
+      assert.equal(seqReqs.some(r => r.path === '/alpha.yml'), false, 'rebuilt Stable watcher must never request alpha.yml')
+      assert.equal(stableWatcher.state().phase, 'available')
+      assert.equal(stableWatcher.state().version, '0.4.13')
+
+      const client = await updater.clientPromise
+      stableWatcher.stop()
+      assert.equal(client.__dsbChannelPatched, undefined)
+      assert.equal(Object.prototype.hasOwnProperty.call(client, 'getLatestVersion'), false)
+      assert.equal(updater.__dsbChannelProviderWrapped, undefined)
+    }
+
+    // Case 3: configOnDisk lazy init with no replacement watcher must never call setFeedURL or patch client after stop().
+    {
+      let releaseReady
+      const readyGate = new Promise((resolve) => { releaseReady = resolve })
+      const dir = mkdtempSync(join(tmpdir(), 'dsb-stop-whenready-3-'))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const genericConfig = `provider: generic\nurl: ${origin}\nupdaterCacheDirName: ds-bot-updater\n`
+      const updater = createUpdater({ version: '0.4.12', configDir: dir, appUpdateYml: genericConfig })
+      updater.app.whenReady = () => readyGate
+
+      let setFeedCalls = 0
+      const origSetFeed = updater.setFeedURL.bind(updater)
+      updater.setFeedURL = (opts) => {
+        setFeedCalls += 1
+        return origSetFeed(opts)
+      }
+
+      const alphaWatcher = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'alpha',
+        autoUpdate: false,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      alphaWatcher.check()
+      await new Promise(resolve => setTimeout(resolve, 10))
+      alphaWatcher.stop()
+      releaseReady()
+      await updater.checkForUpdatesPromise?.catch(() => {})
+      await alphaWatcher.latest()
+
+      assert.equal(setFeedCalls, 0, 'disposed wrapper must not mutate updater via setFeedURL after stop()')
+      const client = await updater.clientPromise
+      assert.equal(client.__dsbChannelPatched, undefined)
+      assert.equal(Object.prototype.hasOwnProperty.call(client, 'getLatestVersion'), false)
+    }
+  })
+
+  test('GitHub alpha channel still consults /releases/latest on a full 100-prerelease page even when page-1 alphas exist (eligible or staged out)', async (t) => {
+    let mode = 'alpha-available'
+    const page1Alphas = Array.from({ length: 100 }, (_, i) => ({
+      tag_name: `v0.4.14-alpha.${101 - i}`,
+      draft: false,
+      prerelease: true,
+      body: `- Alpha ${101 - i}`,
+      assets: [{ name: 'alpha.yml' }],
+    }))
+    const page1WithHigherStagedAlpha = [
+      { tag_name: 'v0.4.15-alpha.1', draft: false, prerelease: true, body: '- Staged out alpha', assets: [{ name: 'alpha.yml' }] },
+      ...page1Alphas.slice(0, 99),
+    ]
+    const page1WithCurrentStable = [
+      { tag_name: 'v0.4.14', draft: false, prerelease: false, body: '- Current stable', assets: [{ name: 'latest.yml' }] },
+      ...page1Alphas.slice(0, 99),
+    ]
+    const { port, requests } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        if (mode === 'higher-staged-alpha') {
+          res.end(JSON.stringify(page1WithHigherStagedAlpha))
+        } else if (mode === 'up-to-date-stable-on-page1') {
+          res.end(JSON.stringify(page1WithCurrentStable))
+        } else {
+          res.end(JSON.stringify(page1Alphas))
+        }
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          tag_name: 'v0.4.14',
+          name: 'v0.4.14',
+          draft: false,
+          prerelease: false,
+          body: '- Off-page full stable 0.4.14',
+          assets: [{ name: 'latest.yml' }],
+        }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14', file: 'DS-Bot-0.4.14-win-x64.exe' }))
+        return
+      }
+      const alphaMatch = /^\/Fei-Craft\/DS-Bot\/releases\/download\/v(0\.4\.\d+-alpha\.\d+)\/alpha\.yml$/u.exec(url.pathname)
+      if (alphaMatch) {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        const stagedOut = mode === 'alpha-staged-zero' || mode === 'higher-staged-alpha'
+        res.end(makeYml({
+          version: alphaMatch[1],
+          file: `DS-Bot-${alphaMatch[1]}-win-x64.exe`,
+          ...(stagedOut ? { stagingPercentage: 0 } : {}),
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    // 1. Page-1 alpha 0.4.14-alpha.101 is available, but off-page /releases/latest 0.4.14 is strictly higher SemVer.
+    {
+      mode = 'alpha-available'
+      const before = requests.length
+      const updater = createGitHubConfigUpdater(t, { version: '0.4.14-alpha.1', port })
+      const watcher = watchUpdates({ updater, current: '0.4.14-alpha.1', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+      t.after(watcher.stop)
+      watcher.check()
+      await watcher.latest()
+      assert.equal(watcher.state().phase, 'available')
+      assert.equal(watcher.state().version, '0.4.14')
+      assert.equal(requests.slice(before).some(r => r.path === '/repos/Fei-Craft/DS-Bot/releases/latest'), true)
+    }
+
+    // 2. Page-1 alphas all have stagingPercentage: 0 -> must still find off-page 0.4.14 instead of reporting current.
+    {
+      mode = 'alpha-staged-zero'
+      const before = requests.length
+      const updater = createGitHubConfigUpdater(t, { version: '0.4.14-alpha.1', port })
+      const watcher = watchUpdates({ updater, current: '0.4.14-alpha.1', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+      t.after(watcher.stop)
+      watcher.check()
+      await watcher.latest()
+      assert.equal(watcher.state().phase, 'available')
+      assert.equal(watcher.state().version, '0.4.14')
+      assert.equal(requests.slice(before).some(r => r.path === '/repos/Fei-Craft/DS-Bot/releases/latest'), true)
+    }
+
+    // 3. Higher page-1 alpha 0.4.15-alpha.1 is excluded by stagingPercentage: 0 -> falls through to off-page 0.4.14.
+    {
+      mode = 'higher-staged-alpha'
+      const updater = createGitHubConfigUpdater(t, { version: '0.4.14-alpha.1', port })
+      const watcher = watchUpdates({ updater, current: '0.4.14-alpha.1', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+      t.after(watcher.stop)
+      watcher.check()
+      await watcher.latest()
+      assert.equal(watcher.state().phase, 'available')
+      assert.equal(watcher.state().version, '0.4.14')
+    }
+
+    // 4. Negative control: when a valid current stable 0.4.14 is already on page 1, skip extra /releases/latest request.
+    {
+      mode = 'up-to-date-stable-on-page1'
+      const before = requests.length
+      const updater = createGitHubConfigUpdater(t, { version: '0.4.14', port })
+      const watcher = watchUpdates({ updater, current: '0.4.14', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+      t.after(watcher.stop)
+      watcher.check()
+      await watcher.latest()
+      assert.equal(watcher.state().phase, 'current')
+      assert.equal(requests.slice(before).some(r => r.path === '/repos/Fei-Craft/DS-Bot/releases/latest'), false)
+    }
+  })
+
+  test('GitHub stable fast-path candidate rejected by native rollout/OS check surfaces fallback Releases API failure instead of reporting current', async (t) => {
+    let mode = 'api-403-staging'
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'v0.4.14' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        if (mode === 'api-403-min-os') {
+          res.end(makeYml({ version: '0.4.14', file: 'DS-Bot-0.4.14-win-x64.exe', minimumSystemVersion: '999.0.0' }))
+        } else {
+          res.end(makeYml({ version: '0.4.14', file: 'DS-Bot-0.4.14-win-x64.exe', stagingPercentage: 0 }))
+        }
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        if (mode === 'runner-up-yml-500') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify([
+            { tag_name: 'v0.4.14', draft: false, prerelease: false, assets: [{ name: 'latest.yml' }] },
+            { tag_name: 'v0.4.13', draft: false, prerelease: false, assets: [{ name: 'latest.yml' }] },
+          ]))
+          return
+        }
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ message: 'API rate limit exceeded' }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13/latest.yml') {
+        res.writeHead(500)
+        res.end('upstream error')
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    for (const nextMode of ['api-403-staging', 'api-403-min-os', 'runner-up-yml-500']) {
+      mode = nextMode
+      const updater = createGitHubConfigUpdater(t, { version: '0.4.12', port })
+      const watcher = watchUpdates({ updater, current: '0.4.12', channel: 'stable', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+      t.after(watcher.stop)
+      watcher.check()
+      await watcher.latest()
+      assert.equal(watcher.state().phase, 'failed', `${nextMode}: must surface fallback failure instead of falsely reporting current`)
+    }
+  })
 })

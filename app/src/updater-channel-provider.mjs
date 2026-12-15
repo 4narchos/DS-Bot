@@ -398,16 +398,16 @@ async function fetchGitHubReleasesFromApi(provider, { currentVersion, channel })
 
   for (const release of releases) consider(release)
 
-  // Only hit /releases/latest when page 1 is full (100 items), no eligible update was
-  // found, AND no current-or-newer stable release with this platform's asset appeared on
-  // page 1 (avoids doubling GitHub API quota usage for already-up-to-date users).
-  if (byTag.size === 0 && !sawCurrentOrNewerStable && releases.length >= 100) {
+  // Whenever page 1 is full (100 items) and contains no valid current-or-newer stable
+  // release with this platform's asset, also consult /releases/latest so an off-page
+  // stable release can beat or rescue page-1 prereleases on both stable and alpha channels.
+  if (!sawCurrentOrNewerStable && releases.length >= 100) {
     try {
       const latestUrl = githubApiUrl(provider, `${apiPath}/latest`)
       const latestRaw = await provider.httpRequest(latestUrl, headers)
       consider(JSON.parse(latestRaw))
     } catch {
-      // Non-fatal: continue with empty candidate set.
+      // Non-fatal: continue with page-1 candidates.
     }
   }
 
@@ -595,7 +595,6 @@ async function resolveGitHubLatestVersion(provider, { currentVersion, channel, l
   try {
     candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'stable' })
   } catch (apiError) {
-    if (latestTagRejectedByNativeCheck) return noUpdateInfo(currentVersion, tag)
     throw latestTagError ?? apiError
   }
   if (latestTagRejectedByNativeCheck && tag) {
@@ -717,6 +716,8 @@ export function patchElectronUpdaterProvider(provider, {
   }
 }
 
+const activeProviderInstalls = new WeakMap()
+
 /**
  * Install the channel-aware provider wrapper onto a real electron-updater AppUpdater.
  * No-ops on custom updaters (e.g. mac-updater) or test doubles that do not expose
@@ -736,6 +737,7 @@ export function installChannelAwareProvider(updater, {
     || typeof updater.getUpdateInfoAndProvider !== 'function'
     || typeof updater.setFeedURL !== 'function'
     || updater.__dsbChannelProviderWrapped
+    || activeProviderInstalls.has(updater)
   ) {
     return () => {}
   }
@@ -745,24 +747,37 @@ export function installChannelAwareProvider(updater, {
   const boundOrig = origGetUpdateInfoAndProvider.bind(updater)
   const nativeCheck = resolveNativeAvailabilityCheck(updater, isNativeUpdateAvailable)
   const patchedClients = new Map()
+  const installToken = Symbol('dsbChannelProviderInstall')
   let pendingConfigInit = null
+  let disposed = false
+  const isActive = () => !disposed && activeProviderInstalls.get(updater) === installToken
 
-  updater.getUpdateInfoAndProvider = async () => {
+  const wrappedGetUpdateInfoAndProvider = async () => {
+    const callCurrentOrOrig = () => (
+      typeof updater.getUpdateInfoAndProvider === 'function'
+      && updater.getUpdateInfoAndProvider !== wrappedGetUpdateInfoAndProvider
+        ? updater.getUpdateInfoAndProvider()
+        : boundOrig()
+    )
+
     await updater.app?.whenReady?.()
+    if (!isActive()) return callCurrentOrOrig()
     if (updater.clientPromise == null && updater.configOnDisk?.value != null) {
       if (pendingConfigInit === null) {
         pendingConfigInit = Promise.resolve(updater.configOnDisk.value)
           .then((cfg) => {
-            if (updater.clientPromise == null && cfg != null) {
+            if (isActive() && updater.clientPromise == null && cfg != null) {
               updater.setFeedURL(cfg)
             }
           })
           .finally(() => { pendingConfigInit = null })
       }
       await pendingConfigInit
+      if (!isActive()) return callCurrentOrOrig()
     }
     if (updater.clientPromise != null) {
       const client = await updater.clientPromise
+      if (!isActive()) return callCurrentOrOrig()
       if (client && !client.__dsbChannelPatched) {
         const unpatch = patchElectronUpdaterProvider(client, {
           currentVersion,
@@ -783,14 +798,23 @@ export function installChannelAwareProvider(updater, {
         }
       }
     }
+    if (!isActive()) return callCurrentOrOrig()
     return boundOrig()
   }
+
+  updater.getUpdateInfoAndProvider = wrappedGetUpdateInfoAndProvider
   updater.__dsbChannelProviderWrapped = true
+  activeProviderInstalls.set(updater, installToken)
 
   return () => {
-    if (hadOwn) updater.getUpdateInfoAndProvider = origGetUpdateInfoAndProvider
-    else delete updater.getUpdateInfoAndProvider
-    delete updater.__dsbChannelProviderWrapped
+    if (disposed) return
+    disposed = true
+    if (activeProviderInstalls.get(updater) === installToken) {
+      activeProviderInstalls.delete(updater)
+      if (hadOwn) updater.getUpdateInfoAndProvider = origGetUpdateInfoAndProvider
+      else delete updater.getUpdateInfoAndProvider
+      delete updater.__dsbChannelProviderWrapped
+    }
     for (const unpatch of patchedClients.values()) {
       try { unpatch() } catch { /* ignore */ }
     }

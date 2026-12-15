@@ -405,7 +405,8 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
     const assets = Array.isArray(item.assets) ? item.assets : []
     const apk = assets.find(asset => asset?.name === apkName && isSafeUpdateUrl(asset?.browser_download_url, urlOpts))
     if (apk === undefined) return
-    if (item.prerelease !== true && parsedVer.pre === null && !isNewerVersion(currentVersion, version)) {
+    if (item.prerelease !== true && parsedVer.pre === null
+      && parseVersion(currentVersion) !== null && !isNewerVersion(currentVersion, version)) {
       sawCurrentOrNewerStable = true
     }
     if (item.prerelease === true && !allowPrerelease) return
@@ -417,7 +418,7 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
   }
   for (const item of releases as GitHubRelease[]) consider(item)
 
-  if (chosen === undefined && !sawCurrentOrNewerStable && !options.releasesApiUrl && releases.length >= 100) {
+  if (!sawCurrentOrNewerStable && !options.releasesApiUrl && releases.length >= 100) {
     // Result now depends on both page 1 and /releases/latest; never persist page 1's ETag
     // or a later automatic check hitting 304 Not Modified on page 1 would skip /releases/latest
     // and miss delayed APK uploads or off-page `latest` pointer updates.
@@ -430,7 +431,7 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
         consider(await latestResp.json() as GitHubRelease)
       }
     } catch {
-      // Fall back to up-to-date if /releases/latest lookup fails transiently
+      // Keep page-1 result if /releases/latest lookup fails transiently
     }
   }
 

@@ -401,4 +401,85 @@ test('channel switching allows stable->alpha opt-in and same-core stable promoti
   assert.equal(check3.release.version, '0.4.9')
   assert.equal(check3.etag, undefined)
   assert.deepEqual(seenIfNoneMatch, [null, null, null])
+
+  // Alpha channel: 100 eligible prereleases WITH valid APKs on page 1 (up to 0.4.14-alpha.101)
+  // must STILL consult /releases/latest and unconditionally clear page-1 ETag, so off-page 0.4.14 wins.
+  const page1ValidAlphas = Array.from({ length: 100 }, (_, i) => {
+    const v = `0.4.14-alpha.${101 - i}`
+    return {
+      tag_name: `v${v}`,
+      prerelease: true,
+      html_url: `https://github.com/Fei-Craft/DS-Bot/releases/tag/v${v}`,
+      assets: [
+        { name: androidApkName(v), browser_download_url: `https://github.com/Fei-Craft/DS-Bot/releases/download/v${v}/${androidApkName(v)}`, size: 50_000_000, digest: `sha256:${VALID_SHA}` },
+      ],
+    }
+  })
+  const offPageStable0414 = {
+    tag_name: 'v0.4.14',
+    prerelease: false,
+    html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.14',
+    assets: [
+      { name: androidApkName('0.4.14'), browser_download_url: `https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.14/${androidApkName('0.4.14')}`, size: 52_000_000, digest: `sha256:${VALID_SHA}` },
+    ],
+  }
+  const alphaFullUrls: string[] = []
+  let alphaLatestPayload: Record<string, unknown> = {
+    tag_name: 'v0.4.14',
+    prerelease: false,
+    html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.14',
+    assets: [], // APK not yet uploaded on first check
+  }
+  const alphaFullFetch: typeof globalThis.fetch = async (url, init) => {
+    const target = String(url)
+    alphaFullUrls.push(target)
+    if (target.endsWith('/releases/latest')) {
+      return new Response(JSON.stringify(alphaLatestPayload), { status: 200 })
+    }
+    const inm = new Headers(init?.headers).get('if-none-match')
+    if (inm === 'W/"alpha-100-etag"') return new Response(null, { status: 304 })
+    return new Response(JSON.stringify(page1ValidAlphas), { status: 200, headers: { etag: 'W/"alpha-100-etag"' } })
+  }
+  const alphaCheck1 = await checkAndroidUpdate({ currentVersion: '0.4.14-alpha.1', channel: 'alpha', fetch: alphaFullFetch })
+  assert.equal(alphaCheck1.status, 'available')
+  assert.equal(alphaCheck1.release.version, '0.4.14-alpha.101')
+  assert.equal(alphaCheck1.etag, undefined, 'entering /releases/latest fallback must clear page-1 ETag even when a page-1 alpha won')
+
+  alphaLatestPayload = offPageStable0414
+  const alphaCheck2 = await checkAndroidUpdate({ currentVersion: '0.4.14-alpha.1', channel: 'alpha', etag: alphaCheck1.etag, fetch: alphaFullFetch })
+  assert.equal(alphaCheck2.status, 'available')
+  assert.equal(alphaCheck2.release.version, '0.4.14')
+  assert.equal(alphaCheck2.etag, undefined)
+  assert.deepEqual(alphaFullUrls, [
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+  ])
+
+  // Stable channel: non-HTTPS APK URL on page-1 stable 0.4.13 must NOT block /releases/latest fallback to 0.4.14.
+  const badStable0413 = {
+    tag_name: 'v0.4.13',
+    prerelease: false,
+    html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.13',
+    assets: [
+      { name: androidApkName('0.4.13'), browser_download_url: `http://insecure.example/${androidApkName('0.4.13')}`, size: 50_000_000, digest: `sha256:${VALID_SHA}` },
+    ],
+  }
+  const pageWithBadStable = [badStable0413, ...page1Prereleases.slice(0, 99)]
+  const insecureUrls: string[] = []
+  const insecureStableFetch: typeof globalThis.fetch = async (url) => {
+    const target = String(url)
+    insecureUrls.push(target)
+    if (target.endsWith('/releases/latest')) return new Response(JSON.stringify(offPageStable0414), { status: 200 })
+    return new Response(JSON.stringify(pageWithBadStable), { status: 200, headers: { etag: 'W/"bad-stable"' } })
+  }
+  const rescuedStable = await checkAndroidUpdate({ currentVersion: '0.4.12', channel: 'stable', fetch: insecureStableFetch })
+  assert.equal(rescuedStable.status, 'available')
+  assert.equal(rescuedStable.release.version, '0.4.14')
+  assert.equal(rescuedStable.etag, undefined)
+  assert.deepEqual(insecureUrls, [
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+  ])
 })

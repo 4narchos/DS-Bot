@@ -1536,4 +1536,31 @@ test('plugin update channel supports alpha dist-tag and allows same-core stable 
     'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
     'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
   ])
+
+  // Alpha channel with 100 eligible prereleases on page 1 (up to 9.3.0-alpha.100) must still
+  // consult /releases/latest when no valid current-or-newer stable appeared on page 1, so off-page 9.3.0 wins.
+  const { rt: ghAlphaBeatsPrereleaseRt, fetched: ghAlphaBeatsPrereleaseFetched } = start({
+    source: 'github:Fei-Craft/DS-Bot#v0.4.0&path:/ds-bot',
+    config: { updateChannel: 'alpha' },
+    answers: {
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100': Array.from({ length: 100 }, (_, i) => ({
+        tag_name: `v9.3.0-alpha.${100 - i}`,
+        draft: false,
+        prerelease: true,
+      })),
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest': {
+        tag_name: 'v9.3.0',
+        draft: false,
+        prerelease: false,
+        html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v9.3.0',
+      },
+    },
+  })
+  const ghAlphaBeatsPrereleaseView = await ghAlphaBeatsPrereleaseRt.updateCheck({ fresh: true })
+  assert.equal(ghAlphaBeatsPrereleaseView.available, true)
+  assert.equal(ghAlphaBeatsPrereleaseView.latest, '9.3.0')
+  assert.deepEqual(ghAlphaBeatsPrereleaseFetched, [
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+  ])
 })
