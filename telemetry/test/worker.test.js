@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { handleRequest } from '../src/index.js'
-import { validatePayload } from '../src/validate.js'
+import {
+  ERROR_SOURCES,
+  FEATURES,
+  IM_PLATFORMS,
+  LOCAL_AGENTS,
+  PROVIDERS,
+  SAFE_ERROR_CODES,
+  SAFE_ERROR_NAMES,
+  SAFE_WHERE,
+  THEMES,
+  validatePayload,
+} from '../src/validate.js'
 
 const NOW = Date.parse('2026-11-25T12:00:00Z')
 const UUID = '11111111-2222-4333-8444-555555555555'
@@ -294,4 +306,36 @@ test('rejects invalid prev_day payloads: cross-month, wrong day, unknown/duplica
   assert.equal(validatePayload(makeDaily({
     prev_day: { day: '2026-11-24', turns_bucket: '1-5', model_usage: [], extra: 1 },
   }), NOW).ok, false)
+})
+
+test('worker allowlists cover every enum emitted by ds-bot host telemetry', () => {
+  const clientSrc = readFileSync(new URL('../../ds-bot/src/host/telemetry.js', import.meta.url), 'utf8')
+  const extractSet = (name) => {
+    const match = clientSrc.match(new RegExp(`const\\s+${name}\\s*=\\s*new Set\\(\\[([\\s\\S]*?)\\]\\)`))
+    assert.ok(match, `expected ${name} in ds-bot/src/host/telemetry.js`)
+    return [...match[1].matchAll(/'([^']+)'/g)].map(m => m[1])
+  }
+  const pairs = [
+    ['KNOWN_PROVIDERS', PROVIDERS],
+    ['KNOWN_LOCAL_AGENTS', LOCAL_AGENTS],
+    ['KNOWN_THEMES', THEMES],
+    ['KNOWN_IM', IM_PLATFORMS],
+    ['KNOWN_FEATURES', FEATURES],
+    ['ERROR_SOURCES', ERROR_SOURCES],
+    ['SAFE_ERROR_NAMES', SAFE_ERROR_NAMES],
+    ['SAFE_ERROR_CODES', SAFE_ERROR_CODES],
+    ['SAFE_WHERE', SAFE_WHERE],
+  ]
+  for (const [clientName, workerSet] of pairs) {
+    const missing = extractSet(clientName).filter(item => !workerSet.has(item))
+    assert.deepEqual(missing, [], `${clientName} entries missing from telemetry/src/validate.js`)
+  }
+  assert.equal(validatePayload(makeDaily({
+    providers_used: ['modelgo', 'qwen-cn', 'openai-chatgpt', 'xai-plan'],
+    prev_day: {
+      day: '2026-11-24',
+      turns_bucket: '1-5',
+      model_usage: [{ provider: 'modelgo', in_10k: 2, cr_10k: 0, cw_10k: 0, out_10k: 1, calls: 3 }],
+    },
+  }), NOW).ok, true)
 })
