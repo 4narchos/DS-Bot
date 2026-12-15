@@ -3686,6 +3686,165 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     }
     // At most 2 lookups in collectAlreadyPresentNoteIdentities + at most 2 shared across live+persisted in ackCommittedNotesAfterPersist = <= 4 total.
     assert.ok(legacyRowLookups <= 4, `expected <= 4 memoized SQLite lookups across 102 notes x 500 legacy events, got ${legacyRowLookups}`)
+
+    // 5f. R21 P2 #1: A transient SQLite read error during the live scan must NOT be cached as null
+    //     in legacyKeyCache, so the subsequent persisted scan still confirms and acks the row.
+    const r21Session = 'sess-r21-transient-read'
+    const r21OrigWork = rt.coordDb.createWork({
+      workId: 'task-r21-orig',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: r21Session,
+    }).work
+    const r21Key = `coord-note:${r21OrigWork.workId}:1`
+    const r21OrigRow = rt.coordDb.receiveMessage({
+      workId: r21OrigWork.workId,
+      kind: 'note',
+      dedupKey: r21Key,
+      dshIdempotencyKey: r21Key,
+      bodyPreview: 'Original legacy explicit row',
+      payload: { renderedText: 'Original legacy explicit row' },
+      wake: false,
+    }).message
+    rt.coordDb.ackInboxSeq(r21OrigWork.workId, r21OrigRow.seq)
+    rt.coordDb.settleWork({ workId: r21OrigWork.workId, outcome: 'done', force: true, summary: 'done' })
+    const r21RetryWork = rt.coordDb.createWork({
+      workId: 'task-r21-retry',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: r21Session,
+    }).work
+    const r21RetryRow = rt.coordDb.receiveMessage({
+      workId: r21RetryWork.workId,
+      kind: 'note',
+      dedupKey: r21Key,
+      dshIdempotencyKey: r21Key,
+      bodyPreview: 'Retry row awaiting confirmation',
+      payload: { renderedText: 'Retry row awaiting confirmation' },
+      wake: false,
+    }).message
+    const r21LegacyCommit = {
+      type: 'user/message',
+      data: {
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: r21OrigWork.workId,
+          coordNoteSeq: r21OrigRow.seq,
+          idempotencyKey: r21Key,
+        },
+      },
+    }
+    const r21Agent = makeFakeAgent(r21Session, { zeroWakeNote: true })
+    const origR21Snap = r21Agent.session.snapshotEvents
+    r21Agent.session.snapshotEvents = () => [...origR21Snap(), r21LegacyCommit]
+    r21Agent.appendNote = () => ({ alreadyDelivered: true })
+    persistedDiskEvents.set(r21Session, [r21LegacyCommit])
+    agentsMap.set(r21Session, r21Agent)
+    flushOk = true
+
+    // Fail the first 2 original-row reads (collectAlreadyPresentNoteIdentities + liveIndex),
+    // then allow the persistedIndex read to succeed.
+    let r21OrigAttempts = 0
+    rt.coordDb.listInbox = (wid, opts) => {
+      if (wid === r21OrigWork.workId) {
+        r21OrigAttempts += 1
+        if (r21OrigAttempts <= 2) throw new Error('SQLITE_BUSY transient')
+      }
+      return origListInbox(wid, opts)
+    }
+    try {
+      await rt.drainPendingNotes(r21Session)
+    } finally {
+      rt.coordDb.listInbox = origListInbox
+    }
+    assert.ok(r21OrigAttempts >= 3, `transient error must not be cached across live->persisted scans (attempts=${r21OrigAttempts})`)
+    assert.notEqual(
+      rt.coordDb.listInbox(r21RetryWork.workId).find(r => r.seq === r21RetryRow.seq)?.readAt,
+      null,
+      'persisted scan must still ack the row after transient live-scan SQLite read failure recovers',
+    )
+
+    // 5g. R21 P2 #2: retireCommittedNoteCopiesAfterFlush with hasDirectNote=true must ack the
+    //     direct row exactly once (not twice) and still ack it if sibling copy lookup throws.
+    const r21DirectRow = rt.coordDb.receiveMessage({
+      workId: r21RetryWork.workId,
+      kind: 'note',
+      dedupKey: 'r21-direct-once',
+      dshIdempotencyKey: 'r21-direct-once',
+      bodyPreview: 'Direct row acked once',
+      payload: { renderedText: 'Direct row acked once' },
+      wake: false,
+    }).message
+    let ackCountForDirect = 0
+    const origAckSeq = rt.coordDb.ackInboxSeq
+    const origFindByKey = rt.coordDb.findUnreadNotesByKey
+    rt.coordDb.ackInboxSeq = (wid, seq, opts) => {
+      if (wid === r21RetryWork.workId && seq === r21DirectRow.seq) ackCountForDirect += 1
+      return origAckSeq(wid, seq, opts)
+    }
+    try {
+      rt.notifyTurnLifecycle({
+        type: 'turn/user-message',
+        sessionId: r21Session,
+        turn: 1,
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: r21RetryWork.workId,
+          coordNoteSeq: r21DirectRow.seq,
+          idempotencyKey: 'r21-direct-once',
+        },
+      })
+      await new Promise(resolve => setTimeout(resolve, 25))
+      assert.equal(ackCountForDirect, 1, 'direct row must be acked exactly once, never duplicated by sibling copy query')
+
+      const r21DirectOnErr = rt.coordDb.receiveMessage({
+        workId: r21RetryWork.workId,
+        kind: 'note',
+        dedupKey: 'r21-direct-copy-err',
+        dshIdempotencyKey: 'r21-direct-copy-err',
+        bodyPreview: 'Direct row survives sibling copy lookup failure',
+        payload: { renderedText: 'Direct row survives sibling copy lookup failure' },
+        wake: false,
+      }).message
+      let preFlushCalls = 0
+      rt.coordDb.findUnreadNotesByKey = (q) => {
+        preFlushCalls += 1
+        // Allow initial pre-flush check, fail post-flush sibling lookup.
+        if (preFlushCalls > 2) throw new Error('post-flush copy lookup failed')
+        return origFindByKey(q)
+      }
+      rt.notifyTurnLifecycle({
+        type: 'turn/user-message',
+        sessionId: r21Session,
+        turn: 2,
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: r21RetryWork.workId,
+          coordNoteSeq: r21DirectOnErr.seq,
+          idempotencyKey: 'r21-direct-copy-err',
+        },
+      })
+      await new Promise(resolve => setTimeout(resolve, 25))
+      assert.notEqual(
+        rt.coordDb.listInbox(r21RetryWork.workId).find(r => r.seq === r21DirectOnErr.seq)?.readAt,
+        null,
+        'direct row must still be acked even when post-flush sibling copy lookup throws',
+      )
+    } finally {
+      rt.coordDb.ackInboxSeq = origAckSeq
+      rt.coordDb.findUnreadNotesByKey = origFindByKey
+    }
     ctx.dispose()
   })
 

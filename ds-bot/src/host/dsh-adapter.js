@@ -1072,6 +1072,7 @@ export function install(rt) {
         const cached = legacyKeyCache.get(rowCacheKey)
         return cached === src.idempotencyKey ? cached : undefined
       }
+      let queried = false
       let storedStrongKey
       try {
         const db = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
@@ -1081,12 +1082,13 @@ export function install(rt) {
             kind: 'note',
             limit: 1,
           })[0]
+          queried = true
           if (origRow?.seq === src.coordNoteSeq) storedStrongKey = noteStrongKey(origRow)
         }
       } catch {
         // Fall through to coordinate-only synthetic treatment if coordDb is unavailable.
       }
-      if (legacyKeyCache !== undefined) legacyKeyCache.set(rowCacheKey, storedStrongKey ?? null)
+      if (queried && legacyKeyCache !== undefined) legacyKeyCache.set(rowCacheKey, storedStrongKey ?? null)
       return storedStrongKey === src.idempotencyKey ? src.idempotencyKey : undefined
     }
     return src.idempotencyKey
@@ -1738,45 +1740,50 @@ export function install(rt) {
         if ((!flushConfirmed && persistedEvents === undefined) || disposed) return
         const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : midDb
         if (!latestDb || !hasNoteWriteLease(latestDb, dispatchLease)) return
-        const directRow = hasDirectNote
-          ? latestDb.listInbox(directWorkId, { afterSeq: directSeq - 1, unreadOnly: true, kind: 'note', limit: 1 })[0]
-          : undefined
-        const hasDirectRow = hasDirectNote && directRow?.seq === directSeq
-        const directNote = hasDirectNote ? (hasDirectRow ? directRow : { seq: directSeq }) : undefined
-        const directKey = hasDirectNote ? (hasDirectRow ? noteStrongKey(directRow) : idempotencyKey) : undefined
-        const directEx = hasDirectNote ? (hasDirectRow ? directRow.payload?.exchangeId : source.exchangeId) : undefined
-        const matching = (idempotencyKey !== undefined || exchangeId !== undefined)
-          ? collectUnreadNotesForSessionByKey(latestDb, sessionId, { idempotencyKey, exchangeId })
-          : []
         const legacyKeyCache = new Map()
         let persistedIndex
-        if (!flushConfirmed) {
-          const retireNeededKeys = collectNeededStrongKeys(matching)
-          if (typeof idempotencyKey === 'string' && idempotencyKey !== '') retireNeededKeys.add(idempotencyKey)
-          if (typeof directKey === 'string' && directKey !== '') retireNeededKeys.add(directKey)
-          persistedIndex = buildCommittedNoteIndex(persistedEvents, {
-            legacyKeyCache,
-            neededKeys: retireNeededKeys,
-          })
+        let persistedIndexKeys
+        const getPersistedIndex = (needed) => {
+          if (flushConfirmed) return undefined
+          if (persistedIndex === undefined || [...needed].some(k => !persistedIndexKeys.has(k))) {
+            persistedIndexKeys = new Set(needed)
+            if (typeof idempotencyKey === 'string' && idempotencyKey !== '') persistedIndexKeys.add(idempotencyKey)
+            persistedIndex = buildCommittedNoteIndex(persistedEvents, {
+              legacyKeyCache,
+              neededKeys: persistedIndexKeys,
+            })
+          }
+          return persistedIndex
         }
         if (hasDirectNote) {
-          if (flushConfirmed || committedIndexMatchesNote(persistedIndex, directWorkId, directNote, directKey, directEx)) {
+          const directRow = latestDb.listInbox(directWorkId, { afterSeq: directSeq - 1, unreadOnly: true, kind: 'note', limit: 1 })[0]
+          const hasDirectRow = directRow?.seq === directSeq
+          const directNote = hasDirectRow ? directRow : { seq: directSeq }
+          const directKey = hasDirectRow ? noteStrongKey(directRow) : idempotencyKey
+          const directEx = hasDirectRow ? directRow.payload?.exchangeId : source.exchangeId
+          const directNeeded = new Set()
+          if (typeof directKey === 'string' && directKey !== '') directNeeded.add(directKey)
+          if (flushConfirmed || committedIndexMatchesNote(getPersistedIndex(directNeeded), directWorkId, directNote, directKey, directEx)) {
             // Single-row note ack: NEVER marks earlier unread waking messages read, and never
             // stamps `works.active_turn` (delayed flush completion could otherwise restore an
             // ended turn or clobber a newer turn's `activeTurn`).
             ackStoredNoteIfWritable(latestDb, directWorkId, directNote, dispatchLease)
           }
         }
-        for (const { workId: noteWorkId, note } of matching) {
-          const key = noteStrongKey(note)
-          const exId = typeof note.payload?.exchangeId === 'string' && note.payload.exchangeId !== ''
-            ? note.payload.exchangeId
-            : undefined
-          if (!sourceMatchesStoredNote(source, noteWorkId, note, key, exId, { legacyKeyCache })) continue
-          if (!flushConfirmed && !committedIndexMatchesNote(persistedIndex, noteWorkId, note, key, exId)) {
-            continue
+        if (idempotencyKey !== undefined || exchangeId !== undefined) {
+          const matching = collectUnreadNotesForSessionByKey(latestDb, sessionId, { idempotencyKey, exchangeId })
+          const matchingIndex = matching.length > 0 ? getPersistedIndex(collectNeededStrongKeys(matching)) : undefined
+          for (const { workId: noteWorkId, note } of matching) {
+            const key = noteStrongKey(note)
+            const exId = typeof note.payload?.exchangeId === 'string' && note.payload.exchangeId !== ''
+              ? note.payload.exchangeId
+              : undefined
+            if (!sourceMatchesStoredNote(source, noteWorkId, note, key, exId, { legacyKeyCache })) continue
+            if (!flushConfirmed && !committedIndexMatchesNote(matchingIndex, noteWorkId, note, key, exId)) {
+              continue
+            }
+            ackStoredNoteIfWritable(latestDb, noteWorkId, note, dispatchLease)
           }
-          ackStoredNoteIfWritable(latestDb, noteWorkId, note, dispatchLease)
         }
       } catch (error) {
         if (!disposed && !isWriteLeaseLossError(error)) {
