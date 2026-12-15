@@ -2138,6 +2138,21 @@ function startUpdates() {
   if (!app.isPackaged || (throwaway && feed === undefined)) return undefined
   const currentVersion = app.getVersion()
   const { autoUpdate, channel } = readUpdatePrefs(updatePrefsFile(), currentVersion)
+  const beforeInstallUpdate = () => {
+    shell.beginQuit()
+    writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'update' })
+    return stopHost()
+  }
+  const abortInstallUpdate = () => {
+    if (shell.isSessionEnding()) {
+      app.quit()
+      return
+    }
+    relaunching = true
+    writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'relaunch' })
+    app.relaunch()
+    app.quit()
+  }
   if (process.platform === 'darwin') {
     const bundle = resolveMacAppBundle(process.execPath)
     if (bundle.eligible) {
@@ -2155,11 +2170,8 @@ function startUpdates() {
       })
       return watchUpdates({
         updater: macUpdater, current: currentVersion, channel, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
-        beforeInstall: () => {
-          shell.beginQuit()
-          writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'update' })
-          return stopHost()
-        },
+        beforeInstall: beforeInstallUpdate,
+        onInstallAborted: abortInstallUpdate,
       })
     }
     console.log(`DS Bot: macOS in-place update unavailable (${bundle.reason}); falling back to release page`)
@@ -2194,11 +2206,8 @@ function startUpdates() {
     return watchUpdates({
       updater: electronUpdater.autoUpdater, current: currentVersion, channel, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
       createCancellationToken: typeof electronUpdater?.CancellationToken === 'function' ? () => new electronUpdater.CancellationToken() : undefined,
-      beforeInstall: () => {
-        shell.beginQuit()
-        writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'update' })
-        return stopHost()
-      },
+      beforeInstall: beforeInstallUpdate,
+      onInstallAborted: abortInstallUpdate,
     })
   }
   return undefined

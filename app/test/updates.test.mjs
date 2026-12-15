@@ -2367,49 +2367,127 @@ describe('update channels and anti-rollback', () => {
     assert.equal(updates.state().version, '0.4.14-alpha.1')
   })
 
-  test('install() re-checks eligibility after beforeInstall() and aborts if a non-staging upgrade invalidated the payload', async (t) => {
-    const updater = new FakeUpdater()
-    updater.currentVersion = '0.4.12'
-    let beforeInstallEnteredResolve
-    const beforeInstallEntered = new Promise((resolve) => { beforeInstallEnteredResolve = resolve })
-    let releaseBeforeInstall
-    const beforeInstallGate = new Promise((resolve) => { releaseBeforeInstall = resolve })
+  test('install() locks out competing upgrades during beforeInstall(), invokes onInstallAborted on channel opt-out, and skips recovery on stop()', async (t) => {
+    // 1. Alpha -> Stable opt-out during beforeInstall(): disarms alpha, aborts quitAndInstall, and calls onInstallAborted once.
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      let beforeInstallEnteredResolve
+      const beforeInstallEntered = new Promise((resolve) => { beforeInstallEnteredResolve = resolve })
+      let releaseBeforeInstall
+      const beforeInstallGate = new Promise((resolve) => { releaseBeforeInstall = resolve })
+      let abortedCalls = 0
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'alpha',
+        autoUpdate: true,
+        beforeInstall: async () => {
+          beforeInstallEnteredResolve()
+          await beforeInstallGate
+        },
+        onInstallAborted: () => { abortedCalls += 1 },
+        log: quietLog(),
+      })
+      t.after(updates.stop)
+      await updates.latest()
 
-    const updates = watchUpdates({
-      updater,
-      current: '0.4.12',
-      channel: 'stable',
-      autoUpdate: true,
-      beforeInstall: async () => {
-        beforeInstallEnteredResolve()
-        await beforeInstallGate
-      },
-      log: quietLog(),
-    })
-    t.after(updates.stop)
-    await updates.latest()
+      updater.emit('update-downloaded', { version: '0.4.14-alpha.1' })
+      assert.equal(updates.state().phase, 'downloaded')
+      assert.equal(updater.autoInstallOnAppQuit, true)
 
-    updater.emit('update-downloaded', { version: '0.4.13' })
-    assert.equal(updates.state().phase, 'downloaded')
-    assert.equal(updater.autoInstallOnAppQuit, true)
+      const installPromise = updates.install()
+      await beforeInstallEntered
+      const checksBeforeSwitch = updater.checks
 
-    // User clicks install; while Host is stopping inside beforeInstall(), a channel switch begins an alpha upgrade.
-    const installPromise = updates.install()
-    await beforeInstallEntered
+      updates.setChannel('stable')
+      assert.equal(updater.checks, checksBeforeSwitch, 'must not start a network check while beforeInstall is shutting down Host')
+      assert.equal(updater.autoInstallOnAppQuit, false)
 
-    updater.found = () => ({
-      isUpdateAvailable: true,
-      updateInfo: { version: '0.4.14-alpha.1' },
-      downloadPromise: new Promise(() => {}),
-    })
-    updates.setChannel('alpha')
-    await updates.latest()
-    assert.equal(updates.state().phase, 'downloading')
-    assert.equal(updater.autoInstallOnAppQuit, false)
+      releaseBeforeInstall()
+      const installed = await installPromise
+      assert.equal(installed, false)
+      assert.deepEqual(updater.installs, [], 'must not install opted-out alpha package after beforeInstall')
+      assert.equal(abortedCalls, 1, 'must invoke onInstallAborted so desktop shell relaunches instead of stranding without Host')
+    }
 
-    releaseBeforeInstall()
-    await installPromise
-    assert.deepEqual(updater.installs, [], 'install() must not call quitAndInstall after beforeInstall if payload became non-intact')
+    // 2. Stable -> Alpha during beforeInstall(): 0.4.13 stays eligible, competing upgrade download is locked out, install proceeds.
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      let beforeInstallEnteredResolve
+      const beforeInstallEntered = new Promise((resolve) => { beforeInstallEnteredResolve = resolve })
+      let releaseBeforeInstall
+      const beforeInstallGate = new Promise((resolve) => { releaseBeforeInstall = resolve })
+      let abortedCalls = 0
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: true,
+        beforeInstall: async () => {
+          beforeInstallEnteredResolve()
+          await beforeInstallGate
+        },
+        onInstallAborted: () => { abortedCalls += 1 },
+        log: quietLog(),
+      })
+      t.after(updates.stop)
+      await updates.latest()
+
+      updater.emit('update-downloaded', { version: '0.4.13' })
+      const installPromise = updates.install()
+      await beforeInstallEntered
+
+      updater.found = () => ({
+        isUpdateAvailable: true,
+        updateInfo: { version: '0.4.14-alpha.1' },
+        downloadPromise: new Promise(() => {}),
+      })
+      updates.setChannel('alpha')
+      assert.equal(updates.state().phase, 'downloaded', 'must not start overwriting intact 0.4.13 payload during beforeInstall')
+
+      releaseBeforeInstall()
+      const installed = await installPromise
+      assert.equal(installed, true)
+      assert.deepEqual(updater.installs, [[true, true]])
+      assert.equal(abortedCalls, 0)
+    }
+
+    // 3. stop() during beforeInstall(): aborts quitAndInstall without invoking onInstallAborted.
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      let beforeInstallEnteredResolve
+      const beforeInstallEntered = new Promise((resolve) => { beforeInstallEnteredResolve = resolve })
+      let releaseBeforeInstall
+      const beforeInstallGate = new Promise((resolve) => { releaseBeforeInstall = resolve })
+      let abortedCalls = 0
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: true,
+        beforeInstall: async () => {
+          beforeInstallEnteredResolve()
+          await beforeInstallGate
+        },
+        onInstallAborted: () => { abortedCalls += 1 },
+        log: quietLog(),
+      })
+      t.after(updates.stop)
+      await updates.latest()
+
+      updater.emit('update-downloaded', { version: '0.4.13' })
+      const installPromise = updates.install()
+      await beforeInstallEntered
+      updates.stop()
+      releaseBeforeInstall()
+      const installed = await installPromise
+      assert.equal(installed, false)
+      assert.deepEqual(updater.installs, [])
+      assert.equal(abortedCalls, 0, 'must not trigger relaunch recovery when watcher was stopped during shutdown')
+    }
   })
 
   test('enabling autoUpdate during a manual non-staging upgrade keeps autoInstallOnAppQuit disarmed, and stray update-cancelled recovers', async (t) => {

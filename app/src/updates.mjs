@@ -419,7 +419,7 @@ function waitBounded(promise, ms) {
   })
 }
 
-export function watchUpdates({ updater, current, beforeInstall, ask, feed, log = console, autoUpdate = true, channel, createCancellationToken = defaultCancellationToken, inFlightWaitMs = DEFAULT_IN_FLIGHT_WAIT_MS }) {
+export function watchUpdates({ updater, current, beforeInstall, onInstallAborted, ask, feed, log = console, autoUpdate = true, channel, createCancellationToken = defaultCancellationToken, inFlightWaitMs = DEFAULT_IN_FLIGHT_WAIT_MS }) {
   const currentVersion = typeof current === 'string' && current !== ''
     ? current
     : typeof updater?.currentVersion === 'string'
@@ -437,6 +437,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   let cancelling = null
   let manualDownload = false
   let autoInstallReady = false
+  let installing = false
   let stopped = false
   let checkSeq = 0
   const hasStaging = () => typeof updater.getStagedVersion === 'function'
@@ -614,7 +615,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     const rawIsUpdateAvailable = updater.isUpdateAvailable
     const boundIsUpdateAvailable = rawIsUpdateAvailable.bind(updater)
     updater.isUpdateAvailable = async (updateInfo) => {
-      if (stopped || checks.isStaleEvent()) return false
+      if (stopped || installing || checks.isStaleEvent()) return false
       const version = updateInfo?.version
       if (!isCandidateEligible(version, activeChannel)) return false
       if (readyDownload.hasEligible() && !readyDownload.isStrictlyNewer(version)) return false
@@ -646,22 +647,41 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     return true
   }
   const install = async () => {
-    if (!canInstallNow()) return
-    await beforeInstall()
-    if (!canInstallNow()) return
+    if (installing || !canInstallNow()) return false
+    installing = true
+    stopTimer()
+    checkSeq += 1
+    if (activeCancel || activeDownload) {
+      const cancel = activeCancel
+      const dl = activeDownload
+      activeCancel = null
+      activeDownload = null
+      manualDownload = false
+      cancelBackgroundDownload(cancel, dl)
+    }
+    try {
+      await beforeInstall()
+    } finally {
+      installing = false
+    }
+    if (!canInstallNow()) {
+      if (!stopped) onInstallAborted?.()
+      return false
+    }
     updater.quitAndInstall(true, true)
+    return true
   }
   let asked
   let pendingNotes = ''
   const onCheckingForUpdate = () => {
-    if (stopped || checks.isStaleEvent()) return
+    if (stopped || installing || checks.isStaleEvent()) return
     const currentState = holder.state()
     if (currentState.phase === 'downloaded' && readyDownload.hasEligible()) return
     if (currentState.phase === 'checking' && currentState.autoUpdate === auto && currentState.channel === activeChannel) return
     set({ phase: 'checking' })
   }
   const onUpdateNotAvailable = () => {
-    if (stopped || checks.isStaleEvent()) return
+    if (stopped || installing || checks.isStaleEvent()) return
     checks.markEventSettled()
     const currentState = holder.state()
     if (currentState.phase === 'downloading') return
@@ -672,7 +692,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     set({ phase: 'current' })
   }
   const onUpdateAvailable = (info) => {
-    if (stopped || checks.isStaleEvent()) return
+    if (stopped || installing || checks.isStaleEvent()) return
     const version = info?.version
     if (!isCandidateEligible(version, activeChannel)) return
     checks.markEventSettled()
@@ -693,14 +713,14 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   }
   // The download's progress, for the failure page's update banner: once per whole per cent.
   const onDownloadProgress = (progress) => {
-    if (stopped || cancelling !== null || checks.isStaleEvent()) return
+    if (stopped || installing || cancelling !== null || checks.isStaleEvent()) return
     const currentState = holder.state()
     const percent = Math.floor(Number(progress?.percent))
     if (currentState.phase !== 'downloading' || !Number.isFinite(percent) || percent === currentState.percent) return
     set({ ...currentState, percent, received: Math.round(Number(progress.transferred) / MB) || 0, total: Math.round(Number(progress.total) / MB) || 0 })
   }
   const onUpdateDownloaded = (info) => {
-    if (stopped) return
+    if (stopped || installing) return
     const version = info?.version
     const notes = summarizeReleaseNotes(info?.releaseNotes) || pendingNotes
     const nextVersion = typeof version === 'string' && version !== '' ? version : null
@@ -738,7 +758,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   }
   // A downloaded update stays ready: a later failed check does not hide it.
   const onError = (error) => {
-    if (stopped || cancelling !== null || checks.isStaleEvent()) return
+    if (stopped || installing || cancelling !== null || checks.isStaleEvent()) return
     checks.markEventSettled()
     activeCancel = null
     activeDownload = null
@@ -747,7 +767,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     recoverFailedDownload(holder.state())
   }
   const onUpdateCancelled = () => {
-    if (stopped || cancelling !== null || checks.isStaleEvent()) return
+    if (stopped || installing || cancelling !== null || checks.isStaleEvent()) return
     checks.markEventSettled()
     activeCancel = null
     activeDownload = null
@@ -770,7 +790,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   // on `checking`, or the busy guard would also stop the timer's checks.
   const settled = (next) => { if (holder.state().phase === 'checking') set(next) }
   const run = ({ waitInFlight = false } = {}) => {
-    if (stopped) return
+    if (stopped || installing) return
     const seq = ++checkSeq
     const checkChannel = activeChannel
     const prev = holder.state()
@@ -933,13 +953,13 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     }
   }
   const startTimer = () => {
-    if (timer !== null || !auto || stopped) return
-    timer = setInterval(() => { if (auto && !stopped && !UPDATE_BUSY.has(holder.state().phase)) run() }, CHECK_EVERY_MS)
+    if (timer !== null || !auto || stopped || installing) return
+    timer = setInterval(() => { if (auto && !stopped && !installing && !UPDATE_BUSY.has(holder.state().phase)) run() }, CHECK_EVERY_MS)
     timer.unref?.()
   }
-  const check = () => { if (!stopped && !UPDATE_BUSY.has(holder.state().phase)) run() }
+  const check = () => { if (!stopped && !installing && !UPDATE_BUSY.has(holder.state().phase)) run() }
   const download = () => {
-    if (stopped) return
+    if (stopped || installing) return
     const current = holder.state()
     if (current.phase !== 'available' || typeof updater.downloadUpdate !== 'function') return
     manualDownload = true
@@ -1049,7 +1069,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     } else {
       asked = undefined
     }
-    run({ waitInFlight: true })
+    if (!installing) run({ waitInFlight: true })
     return holder.state()
   }
   if (auto) {
