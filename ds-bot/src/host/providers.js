@@ -296,20 +296,38 @@ function imageBudgetForRoute(id, profile, explicit) {
   return Object.keys(budget).length > 0 ? budget : undefined
 }
 
-// Budget fields left behind when a route explicitly moves from a local
-// endpoint to a remote one through `saveProvider`: only exact copies of the
-// auto-filled default that this host wrote into the user layer are removed.
-// A hand-set value (any other number, or a base-layer value) is never
-// touched, and the startup scan never deletes by value alone.
-function staleImageBudgetForMove(previous, next) {
-  if (!isLocalEndpoint(previous?.baseURL) || isLocalEndpoint(next?.baseURL)) return []
+// Every budget this host fills in is stamped into `autoManaged` beside the
+// value, recording the value it wrote. That provenance — not the value
+// itself — is what marks a field as machine-written: a user who later edits
+// the value (even to another round number, and by rare coincidence back to
+// the stamped one) de-provenances it only when the value actually diverges
+// from the stamp, and a hand-set value written outside this host carries no
+// stamp at all. Cleanup anywhere in this file is for stamped fields only.
+const AUTO_MANAGED_FIELD = 'autoManaged'
+
+// Budget fields in `layer` (the user layer) that this host verifiably wrote
+// and the user has not touched since: stamped and still holding the stamped
+// value. Only these may ever be deleted.
+function machineWrittenBudgetFields(layer) {
   const fields = []
   for (const field of Object.keys(LOCAL_IMAGE_REQUEST_BUDGET)) {
-    if (!sameValue(previous[field], LOCAL_IMAGE_REQUEST_BUDGET[field])) continue
-    if (previous[field] === undefined) continue
+    if (layer?.[AUTO_MANAGED_FIELD]?.[field] === undefined) continue
+    if (!sameValue(layer[AUTO_MANAGED_FIELD][field], layer[field])) continue
     fields.push(field)
   }
   return fields
+}
+
+// Ops writing a machine-filled budget into the user layer at `path` (the
+// provider's settings path): the value and its provenance stamp travel in
+// the same mutation, so they can never split.
+function imageBudgetWriteOps(path, budget) {
+  const ops = []
+  for (const [field, value] of Object.entries(budget)) {
+    ops.push({ op: 'set', path: [...path, field], value })
+    ops.push({ op: 'set', path: [...path, AUTO_MANAGED_FIELD, field], value })
+  }
+  return ops
 }
 
 const stale = () => Object.assign(new Error('The provider settings changed in another window; open the provider again and retry'), { code: 'bot/stale' })
@@ -541,14 +559,28 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       const effective = { ...base, ...profile }
       const budget = imageBudgetForRoute(id, effective, [base, profile])
       if (budget !== undefined) {
-        for (const [field, value] of Object.entries(budget)) {
-          ops.push({ op: 'set', path: ['providers', id, field], value })
+        ops.push(...imageBudgetWriteOps(['providers', id], budget))
+      } else if (!imageApiForRoute(id, effective)) {
+        // The route no longer qualifies for the auto budget at all (the
+        // endpoint moved somewhere remote through DSH's own Models page, or
+        // the protocol changed): machine-written leftovers are cleaned up by
+        // provenance here, since saveProvider never saw the move. Hand-set
+        // values — unstamped, or edited away from the stamp — are never
+        // touched; the value alone can never prove provenance.
+        for (const field of machineWrittenBudgetFields(profile)) {
+          ops.push({ op: 'unset', path: ['providers', id, field] })
+        }
+        if (isRecord(profile[AUTO_MANAGED_FIELD])) {
+          ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD] })
+        }
+      } else if (isRecord(profile[AUTO_MANAGED_FIELD])) {
+        // Still a qualifying route: drop only orphaned stamps whose field is
+        // gone entirely. A live value keeps its stamp whether it matches or
+        // not — a mismatch just means the user took ownership of the field.
+        for (const field of Object.keys(profile[AUTO_MANAGED_FIELD])) {
+          if (profile[field] === undefined) ops.push({ op: 'unset', path: ['providers', id, AUTO_MANAGED_FIELD, field] })
         }
       }
-      // No by-value stale cleanup here: a remote route whose user hand-set
-      // 4 MiB looks identical to an auto-filled leftover, and value alone
-      // cannot tell them apart. Cleanup happens only on an explicit
-      // local→remote move in `saveProvider`.
     }
     if (ops.length === 0) return
     await found.settings.mutate(PI_AI, ops, section.revision)
@@ -912,6 +944,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       baseURL,
       ...(compat ? { compat } : {}),
       ...(imageBudget ?? {}),
+      ...(imageBudget !== undefined ? { [AUTO_MANAGED_FIELD]: { ...imageBudget } } : {}),
       models,
       ...(retryPolicy !== undefined ? { retryPolicy } : {}),
     }
@@ -934,6 +967,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       baseURL,
       ...(compat ? { compat: { ...compat } } : {}),
       ...(imageBudget ?? {}),
+      ...(imageBudget !== undefined ? { [AUTO_MANAGED_FIELD]: { ...imageBudget } } : {}),
       models,
     }
   }
@@ -1662,11 +1696,12 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     const nextApi = Object.hasOwn(cleaned, 'api') ? (cleaned.api ?? baseProfile?.api ?? 'openai-completions') : oldApi
     const nextBaseURL = Object.hasOwn(cleaned, 'baseURL') ? (cleaned.baseURL ?? baseProfile?.baseURL) : profile?.baseURL
     // An explicit endpoint move from local to remote drops budgets this host
-    // auto-filled into the user layer; a hand-set value or a base-layer value
-    // is never guessed at. See `staleImageBudgetForMove`.
+    // verifiably auto-filled into the user layer — provenance-stamped and
+    // untouched since. A hand-set value (never stamped, or edited away from
+    // its stamp, even to the same number) is the user's own and is never
+    // guessed at by value. See `machineWrittenBudgetFields`.
     const movedToRemote = Object.hasOwn(cleaned, 'baseURL')
       && isLocalEndpoint(profile?.baseURL) && !isLocalEndpoint(nextBaseURL)
-    const staleBudgetFields = movedToRemote ? staleImageBudgetForMove(profile, { baseURL: nextBaseURL }) : []
     const knownPreset = presetOf(provider)
     const wasOfficialPreset = isOfficialPresetRoute(provider, { declared: entry.declared === true, baseURL: profile?.baseURL })
       ? knownPreset
@@ -1716,11 +1751,16 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     if (patch.models !== undefined && patch.models !== null && user.modelOverrides !== undefined && patch.modelOverrides === undefined) {
       ops.push({ op: 'unset', path: sectionPath(entry, 'modelOverrides') })
     }
-    // Local→remote move through this save: drop auto-filled budgets still in
-    // the user layer (never a base-layer or hand-set value).
-    for (const field of staleBudgetFields) {
-      if (user[field] !== undefined && sameValue(user[field], LOCAL_IMAGE_REQUEST_BUDGET[field])) {
+    // Local→remote move through this save: drop machine-written budgets still
+    // in the user layer, by provenance only. Stamps never survive the move
+    // regardless — on a remote route they are meaningless leftovers; a stamp
+    // whose value the user diverged from has already done its job.
+    if (movedToRemote) {
+      for (const field of machineWrittenBudgetFields(user)) {
         ops.push({ op: 'unset', path: sectionPath(entry, field) })
+      }
+      if (isRecord(user[AUTO_MANAGED_FIELD])) {
+        ops.push({ op: 'unset', path: sectionPath(entry, AUTO_MANAGED_FIELD) })
       }
     }
     // A remote→local move through this save fills the budget the same way
@@ -1732,9 +1772,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       const effectiveNext = { ...effectiveNextBase, ...user, baseURL: nextBaseURL, api: nextApi }
       const moveBudget = imageBudgetForRoute(provider, effectiveNext, [effectiveNextBase, user])
       if (moveBudget !== undefined) {
-        for (const [field, value] of Object.entries(moveBudget)) {
-          ops.push({ op: 'set', path: sectionPath(entry, field), value })
-        }
+        ops.push(...imageBudgetWriteOps(entry.settingsPath, moveBudget))
       }
     }
     // A protocol change or official↔unofficial endpoint transition reconciles route and

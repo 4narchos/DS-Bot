@@ -268,6 +268,7 @@ test('local OpenAI-compatible routes keep images inline in PNG/JPEG instead of W
   await rt.providersView()
   assert.deepEqual(writes, [['llm-pi-ai', [
     { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+    { op: 'set', path: ['providers', 'mini-local', 'autoManaged', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
   ]]])
   // A second read sees every budget in place and writes nothing again.
   writes.length = 0
@@ -302,6 +303,7 @@ test('a local custom route saved without a protocol still keeps images inline (#
   await rt.providersView()
   assert.deepEqual(writes, [['llm-pi-ai', [
     { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+    { op: 'set', path: ['providers', 'mini-local', 'autoManaged', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
   ]]])
 })
 
@@ -345,6 +347,7 @@ test('domain names that merely look like private IPs are not local for the image
   await rt.providersView()
   assert.deepEqual(writes, [['llm-pi-ai', [
     { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+    { op: 'set', path: ['providers', 'mini-local', 'autoManaged', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
   ]]])
 })
 
@@ -374,13 +377,16 @@ test('the startup scan never deletes a hand-set 4 MiB budget on a remote route b
 test('a saveProvider move from local to remote drops the auto-filled budget and keeps hand-set ones (#3964)', async () => {
   const user = {
     providers: {
-      // Auto-filled 4 MiB on a local route: an explicit move to a remote
-      // endpoint through saveProvider cleans it up.
+      // No budget at all: the startup scan backfills 4 MiB with its
+      // provenance stamp, and the explicit move to a remote endpoint through
+      // saveProvider must then clean it up. This end-to-end arrangement —
+      // not a hand-written stamp in the fixture — is what proves backfilled
+      // values are deletable again: drop the stamping from the writes and
+      // the move below has nothing to recognize.
       'moved-auto': {
         api: 'openai-completions',
         baseURL: 'http://127.0.0.1:8686/v1',
         compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
-        requestImageMaxBytes: 4 * 1024 * 1024,
         models: [{ id: 'qwen-vl' }],
       },
       // Hand-set on a local route: the move keeps it.
@@ -391,21 +397,106 @@ test('a saveProvider move from local to remote drops the auto-filled budget and 
         requestImageMaxBytes: 2 * 1024 * 1024,
         models: [{ id: 'qwen-vl' }],
       },
+      // Hand-set to exactly the auto-filled 4 MiB — no stamp, so the value is
+      // the user's own and must survive the move. Value alone never proves
+      // provenance.
+      'moved-exact': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 4 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+      // Machine-written once, then the user took over the field and edited it
+      // to 2 MiB: stamp and value diverged, so the move keeps the value and
+      // drops only the dead stamp.
+      'moved-diverged': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 2 * 1024 * 1024,
+        autoManaged: { requestImageMaxBytes: 4 * 1024 * 1024 },
+        models: [{ id: 'qwen-vl' }],
+      },
     },
   }
   const { rt, writes } = dsh({ user })
-  // The startup scan sees both routes as local with explicit budgets and
-  // writes nothing.
+  // The startup scan backfills the budget on `moved-auto` — value and
+  // provenance stamp in one mutation — while the routes with explicit
+  // budgets stay untouched.
   await rt.providersView()
-  assert.deepEqual(writes, [])
-  for (const id of ['moved-auto', 'moved-manual']) {
+  assert.deepEqual(writes, [['llm-pi-ai', [
+    { op: 'set', path: ['providers', 'moved-auto', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+    { op: 'set', path: ['providers', 'moved-auto', 'autoManaged', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+  ]]])
+  for (const id of ['moved-auto', 'moved-manual', 'moved-exact', 'moved-diverged']) {
     const detail = await rt.providerDetail(id)
     writes.length = 0
     await rt.saveProvider({ provider: id, revision: detail.revision, patch: { baseURL: 'https://gateway.example/v1' } })
-    const profile = PiAiConfig(rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').value).providers.get()[id]
+    const section = rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai')
+    const profile = PiAiConfig(section.value).providers.get()[id]
     if (id === 'moved-auto') assert.equal(profile.requestImageMaxBytes, 1024 * 1024)
+    else if (id === 'moved-exact') assert.equal(profile.requestImageMaxBytes, 4 * 1024 * 1024)
     else assert.equal(profile.requestImageMaxBytes, 2 * 1024 * 1024)
+    // No stamp ever survives the move onto a remote route.
+    const raw = section.user.providers[id]
+    assert.equal(raw.autoManaged, undefined, id)
+    if (id === 'moved-exact') assert.equal(raw.requestImageMaxBytes, 4 * 1024 * 1024)
+    if (id === 'moved-diverged') assert.equal(raw.requestImageMaxBytes, 2 * 1024 * 1024)
   }
+})
+
+test('the startup scan drops stamped leftovers on routes that no longer qualify, never unstamped values (#3964)', async () => {
+  const user = {
+    providers: {
+      // Machine-written 4 MiB whose endpoint was moved to a remote gateway
+      // through DSH's own Models page (saveProvider never saw the move): the
+      // scan cleans it up by provenance.
+      'relay-stamped': {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 4 * 1024 * 1024,
+        autoManaged: { requestImageMaxBytes: 4 * 1024 * 1024 },
+        models: [{ id: 'qwen-vl' }],
+      },
+      // The same 4 MiB written by hand on a remote route: indistinguishable
+      // by value, unstamped, and left alone.
+      'relay-plain': {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 4 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+      // Stamped once, then the user edited the value: the value is theirs and
+      // stays; only the dead stamp is swept.
+      'relay-diverged': {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 3 * 1024 * 1024,
+        autoManaged: { requestImageMaxBytes: 4 * 1024 * 1024 },
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user })
+  await rt.providersView()
+  assert.deepEqual(writes, [['llm-pi-ai', [
+    { op: 'unset', path: ['providers', 'relay-stamped', 'requestImageMaxBytes'] },
+    { op: 'unset', path: ['providers', 'relay-stamped', 'autoManaged'] },
+    { op: 'unset', path: ['providers', 'relay-diverged', 'autoManaged'] },
+  ]]])
+  const section = rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai')
+  const validated = PiAiConfig(section.value).providers.get()
+  assert.equal(validated['relay-stamped'].requestImageMaxBytes, 1024 * 1024)
+  assert.equal(validated['relay-plain'].requestImageMaxBytes, 4 * 1024 * 1024)
+  assert.equal(validated['relay-diverged'].requestImageMaxBytes, 3 * 1024 * 1024)
+  // A second scan has nothing left to sweep.
+  writes.length = 0
+  await rt.providersView()
+  assert.deepEqual(writes, [])
 })
 
 test('loopback-adjacent hosts count as local for the image budget (#3964)', async () => {
@@ -430,6 +521,7 @@ test('loopback-adjacent hosts count as local for the image budget (#3964)', asyn
     await rt.providersView()
     assert.deepEqual(writes, [['llm-pi-ai', [
       { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+      { op: 'set', path: ['providers', 'mini-local', 'autoManaged', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
     ]]], baseURL)
   }
   // A public IPv6 literal is not local.
@@ -496,6 +588,7 @@ test('a local endpoint inherited only from base still gets the image budget back
   await rt.providersView()
   assert.deepEqual(writes, [['llm-pi-ai', [
     { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+    { op: 'set', path: ['providers', 'mini-local', 'autoManaged', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
   ]]])
 })
 
