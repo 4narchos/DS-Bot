@@ -1563,4 +1563,38 @@ test('plugin update channel supports alpha dist-tag and allows same-core stable 
     'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
     'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
   ])
+
+  // Alpha channel: a page-1 stable entry at current version with non-HTTPS html_url must NOT block /releases/latest fallback.
+  const { rt: ghInsecureHtmlRt, fetched: ghInsecureHtmlFetched } = start({
+    source: 'github:Fei-Craft/DS-Bot#v0.4.0&path:/ds-bot',
+    config: { updateChannel: 'alpha' },
+    answers: {
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100': [
+        {
+          tag_name: `v${PKG.version}`,
+          draft: false,
+          prerelease: false,
+          html_url: `http://github.com/Fei-Craft/DS-Bot/releases/tag/v${PKG.version}`,
+        },
+        ...Array.from({ length: 99 }, (_, i) => ({
+          tag_name: `v9.3.0-alpha.${99 - i}`,
+          draft: false,
+          prerelease: true,
+        })),
+      ],
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest': {
+        tag_name: 'v9.3.0',
+        draft: false,
+        prerelease: false,
+        html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v9.3.0',
+      },
+    },
+  })
+  const ghInsecureHtmlView = await ghInsecureHtmlRt.updateCheck({ fresh: true })
+  assert.equal(ghInsecureHtmlView.available, true)
+  assert.equal(ghInsecureHtmlView.latest, '9.3.0')
+  assert.deepEqual(ghInsecureHtmlFetched, [
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+  ])
 })

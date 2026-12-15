@@ -482,4 +482,32 @@ test('channel switching allows stable->alpha opt-in and same-core stable promoti
     'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
     'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
   ])
+
+  // Stable channel: HTTPS APK on page-1 stable 0.4.13 lacking digest with only non-HTTPS SHA256SUMS.txt
+  // must NOT block /releases/latest fallback to off-page verified 0.4.14.
+  const noChecksumStable0413 = {
+    tag_name: 'v0.4.13',
+    prerelease: false,
+    html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.13',
+    assets: [
+      { name: androidApkName('0.4.13'), browser_download_url: `https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.13/${androidApkName('0.4.13')}`, size: 50_000_000 },
+      { name: 'SHA256SUMS.txt', browser_download_url: 'http://insecure.example/SHA256SUMS.txt', size: 128 },
+    ],
+  }
+  const pageWithUnverifiedStable = [noChecksumStable0413, ...page1Prereleases.slice(0, 99)]
+  const unverifiedUrls: string[] = []
+  const unverifiedStableFetch: typeof globalThis.fetch = async (url) => {
+    const target = String(url)
+    unverifiedUrls.push(target)
+    if (target.endsWith('/releases/latest')) return new Response(JSON.stringify(offPageStable0414), { status: 200 })
+    return new Response(JSON.stringify(pageWithUnverifiedStable), { status: 200, headers: { etag: 'W/"unverified-stable"' } })
+  }
+  const rescuedFromUnverified = await checkAndroidUpdate({ currentVersion: '0.4.12', channel: 'stable', fetch: unverifiedStableFetch })
+  assert.equal(rescuedFromUnverified.status, 'available')
+  assert.equal(rescuedFromUnverified.release.version, '0.4.14')
+  assert.equal(rescuedFromUnverified.etag, undefined)
+  assert.deepEqual(unverifiedUrls, [
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+  ])
 })

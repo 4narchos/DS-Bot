@@ -367,51 +367,94 @@ async function fetchGitHubReleasesFromApi(provider, { currentVersion, channel })
 
   const allowPrerelease = channel === 'alpha'
   const byTag = new Map()
-  let sawCurrentOrNewerStable = false
-  const consider = (release) => {
-    if (release === null || typeof release !== 'object' || release.draft === true) return
+  let sawCurrentStable = false
+  const parseReleaseCandidate = (release) => {
+    if (release === null || typeof release !== 'object' || release.draft === true) return null
     const tag = typeof release.tag_name === 'string' ? release.tag_name.trim() : ''
-    if (!isSafeTag(tag)) return
+    if (!isSafeTag(tag)) return null
     const version = cleanTagVersion(tag)
     const parsedVer = parseVersion(version)
-    if (parsedVer === null) return
+    if (parsedVer === null) return null
     const assets = Array.isArray(release.assets) ? release.assets : []
     const assetNames = new Set(assets.map(entry => entry?.name).filter(name => typeof name === 'string'))
     const ymlNames = candidateYmlNamesForVersion(provider, version).filter(name => assetNames.has(name))
-    if (ymlNames.length === 0) return
-    if (release.prerelease !== true && parsedVer.pre === null
-      && (isSameVersion(version, currentVersion) || isNewer(version, currentVersion))) {
-      sawCurrentOrNewerStable = true
-    }
-    if (release.prerelease === true && !allowPrerelease) return
-    if (!isEligibleUpdate(version, currentVersion, channel)) return
-    if (!byTag.has(tag)) {
-      byTag.set(tag, {
-        tag,
-        version,
-        ymlNames,
-        releaseName: typeof release.name === 'string' && release.name.trim() !== '' ? release.name.trim() : tag,
-        releaseNotes: typeof release.body === 'string' ? release.body : '',
-      })
+    if (ymlNames.length === 0) return null
+    const isStable = release.prerelease !== true && parsedVer.pre === null
+    if (isStable && isSameVersion(version, currentVersion)) sawCurrentStable = true
+    if (release.prerelease === true && !allowPrerelease) return null
+    if (!isEligibleUpdate(version, currentVersion, channel)) return null
+    return {
+      tag,
+      version,
+      isStable,
+      ymlNames,
+      releaseName: typeof release.name === 'string' && release.name.trim() !== '' ? release.name.trim() : tag,
+      releaseNotes: typeof release.body === 'string' ? release.body : '',
     }
   }
 
-  for (const release of releases) consider(release)
+  for (const release of releases) {
+    const candidate = parseReleaseCandidate(release)
+    if (candidate && !byTag.has(candidate.tag)) byTag.set(candidate.tag, candidate)
+  }
 
-  // Whenever page 1 is full (100 items) and contains no valid current-or-newer stable
-  // release with this platform's asset, also consult /releases/latest so an off-page
-  // stable release can beat or rescue page-1 prereleases on both stable and alpha channels.
-  if (!sawCurrentOrNewerStable && releases.length >= 100) {
+  const fetchLatestCandidate = async () => {
     try {
       const latestUrl = githubApiUrl(provider, `${apiPath}/latest`)
       const latestRaw = await provider.httpRequest(latestUrl, headers)
-      consider(JSON.parse(latestRaw))
-    } catch {
-      // Non-fatal: continue with page-1 candidates.
+      return parseReleaseCandidate(JSON.parse(latestRaw))
+    } catch (error) {
+      if (isNotFoundError(error)) return null
+      throw error
     }
   }
 
-  return [...byTag.values()].sort((a, b) => compareVersionDesc(a.version, b.version))
+  return {
+    candidates: [...byTag.values()].sort((a, b) => compareVersionDesc(a.version, b.version)),
+    fullPage: releases.length >= 100,
+    sawCurrentStable,
+    seenTags: new Set(byTag.keys()),
+    fetchLatestCandidate,
+  }
+}
+
+async function resolveCandidatesWithLatestFallback(provider, listing, { currentVersion, channel, log, isNativeUpdateAvailable, excludeTag = null }) {
+  const page1Candidates = excludeTag
+    ? listing.candidates.filter(candidate => candidate.tag !== excludeTag)
+    : listing.candidates
+  const page1Winner = await resolveCandidates(provider, page1Candidates, {
+    currentVersion,
+    channel,
+    log,
+    isNativeUpdateAvailable,
+  })
+  const page1Version = cleanTagVersion(page1Winner?.version)
+  const page1Parsed = parseVersion(page1Version)
+  const page1WonWithAvailableStable = page1Parsed !== null
+    && page1Parsed.pre === null
+    && isEligibleUpdate(page1Version, currentVersion, channel)
+  if (!listing.fullPage || listing.sawCurrentStable || page1WonWithAvailableStable) {
+    return page1Winner
+  }
+  const latestCandidate = await listing.fetchLatestCandidate()
+  if (!latestCandidate || latestCandidate.tag === excludeTag || listing.seenTags.has(latestCandidate.tag)) {
+    return page1Winner
+  }
+  const page1HasWinner = isEligibleUpdate(page1Version, currentVersion, channel)
+  if (page1HasWinner && !isNewer(latestCandidate.version, page1Version)) {
+    return page1Winner
+  }
+  const latestWinner = await resolveCandidates(provider, [latestCandidate], {
+    currentVersion,
+    channel,
+    log,
+    isNativeUpdateAvailable,
+  })
+  const latestWinnerVersion = cleanTagVersion(latestWinner?.version)
+  if (isEligibleUpdate(latestWinnerVersion, currentVersion, channel)) {
+    return latestWinner
+  }
+  return page1Winner
 }
 
 async function resolveCandidates(provider, candidates, { currentVersion, channel, log, isNativeUpdateAvailable }) {
@@ -535,13 +578,13 @@ async function fetchReleaseNotesForStableTag(provider, tag, currentVersion) {
 
 async function resolveGitHubLatestVersion(provider, { currentVersion, channel, log, isNativeUpdateAvailable }) {
   if (channel === 'alpha') {
-    let candidates
+    let listing
     try {
-      candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'alpha' })
+      listing = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'alpha' })
     } catch (apiError) {
       return await resolveGitHubAlphaFallback(provider, { currentVersion, log, apiError, isNativeUpdateAvailable })
     }
-    return await resolveCandidates(provider, candidates, {
+    return await resolveCandidatesWithLatestFallback(provider, listing, {
       currentVersion,
       channel: 'alpha',
       log,
@@ -591,20 +634,18 @@ async function resolveGitHubLatestVersion(provider, { currentVersion, channel, l
     }
   }
 
-  let candidates
+  let listing
   try {
-    candidates = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'stable' })
+    listing = await fetchGitHubReleasesFromApi(provider, { currentVersion, channel: 'stable' })
   } catch (apiError) {
     throw latestTagError ?? apiError
   }
-  if (latestTagRejectedByNativeCheck && tag) {
-    candidates = candidates.filter(candidate => candidate.tag !== tag)
-  }
-  return await resolveCandidates(provider, candidates, {
+  return await resolveCandidatesWithLatestFallback(provider, listing, {
     currentVersion,
     channel: 'stable',
     log,
     isNativeUpdateAvailable,
+    excludeTag: latestTagRejectedByNativeCheck && tag ? tag : null,
   })
 }
 

@@ -450,13 +450,20 @@ export function install(rt) {
         if (!release || typeof release !== 'object' || release.draft === true) return
         const version = cleanVersion(release.tag_name)
         if (!version) return
+        const htmlUrl = release.html_url
+        if (htmlUrl !== undefined && htmlUrl !== null
+          && (typeof htmlUrl !== 'string' || !/^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/releases\//.test(htmlUrl))) {
+          return
+        }
         if (release.prerelease !== true && !version.includes('-')
           && cleanVersion(status.current) !== null && !newer(status.current, version)) {
           sawCurrentOrNewerStable = true
         }
         if (!isEligiblePluginUpdate(version, status.current, 'alpha')) return
         if (best === null || newer(version, best.version)) {
-          const current = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/releases\//.exec(release.html_url ?? '')
+          const current = typeof htmlUrl === 'string'
+            ? /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/releases\//.exec(htmlUrl)
+            : null
           const [owner, repo] = current ? [current[1], current[2]] : [source.owner, source.repo]
           const fragment = [release.tag_name, ...source.rest].join('&')
           best = { version, spec: `github:${owner}/${repo}#${fragment}` }

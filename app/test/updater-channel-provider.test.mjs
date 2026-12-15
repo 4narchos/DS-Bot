@@ -1441,8 +1441,24 @@ describe('updater-channel-provider', () => {
           ]))
           return
         }
+        if (mode === 'full-page-latest-503') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          const page = Array.from({ length: 100 }, (_, i) => ({
+            tag_name: `v0.4.14-alpha.${100 - i}`,
+            draft: false,
+            prerelease: true,
+            assets: [],
+          }))
+          res.end(JSON.stringify(page))
+          return
+        }
         res.writeHead(403, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ message: 'API rate limit exceeded' }))
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(503)
+        res.end('service unavailable')
         return
       }
       if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.13/latest.yml') {
@@ -1454,7 +1470,7 @@ describe('updater-channel-provider', () => {
       res.end('not found')
     })
 
-    for (const nextMode of ['api-403-staging', 'api-403-min-os', 'runner-up-yml-500']) {
+    for (const nextMode of ['api-403-staging', 'api-403-min-os', 'runner-up-yml-500', 'full-page-latest-503']) {
       mode = nextMode
       const updater = createGitHubConfigUpdater(t, { version: '0.4.12', port })
       const watcher = watchUpdates({ updater, current: '0.4.12', channel: 'stable', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
@@ -1463,5 +1479,58 @@ describe('updater-channel-provider', () => {
       await watcher.latest()
       assert.equal(watcher.state().phase, 'failed', `${nextMode}: must surface fallback failure instead of falsely reporting current`)
     }
+  })
+
+  test('full 100-item page whose page-1 stable is excluded by stagingPercentage=0 still consults /releases/latest for off-page stable', async (t) => {
+    const requests = []
+    const page1 = [
+      { tag_name: 'v0.4.15', draft: false, prerelease: false, assets: [{ name: 'latest.yml' }] },
+      ...Array.from({ length: 99 }, (_, i) => ({
+        tag_name: `v0.4.15-alpha.${99 - i}`,
+        draft: false,
+        prerelease: true,
+        assets: [],
+      })),
+    ]
+    const offPageStable0414 = {
+      tag_name: 'v0.4.14',
+      draft: false,
+      prerelease: false,
+      assets: [{ name: 'latest.yml' }],
+    }
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      requests.push(url.pathname)
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(page1))
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(offPageStable0414))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.15/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.15', file: 'DS-Bot-0.4.15-win-x64.exe', stagingPercentage: 0 }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14', file: 'DS-Bot-0.4.14-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const updater = createGitHubConfigUpdater(t, { version: '0.4.12', port })
+    const watcher = watchUpdates({ updater, current: '0.4.12', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(watcher.stop)
+    watcher.check()
+    await watcher.latest()
+    assert.equal(watcher.state().phase, 'available')
+    assert.equal(watcher.state().version, '0.4.14', 'staged-out page-1 0.4.15 must not suppress off-page /releases/latest 0.4.14')
+    assert.equal(requests.includes('/repos/Fei-Craft/DS-Bot/releases/latest'), true)
   })
 })

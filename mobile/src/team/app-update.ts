@@ -394,7 +394,7 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
   const releases = await response.json()
   if (!Array.isArray(releases)) throw new Error('Invalid releases response.')
 
-  let chosen: { release: GitHubRelease; version: string; apk: GitHubAsset; sums?: GitHubAsset } | undefined
+  let chosen: { release: GitHubRelease; version: string; apk: GitHubAsset; sums?: GitHubAsset; hasChecksumSource: boolean } | undefined
   let sawCurrentOrNewerStable = false
   const consider = (item: GitHubRelease) => {
     if (item === null || typeof item !== 'object' || item.draft === true) return
@@ -405,15 +405,19 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
     const assets = Array.isArray(item.assets) ? item.assets : []
     const apk = assets.find(asset => asset?.name === apkName && isSafeUpdateUrl(asset?.browser_download_url, urlOpts))
     if (apk === undefined) return
-    if (item.prerelease !== true && parsedVer.pre === null
+    const sums = assets.find(asset => asset?.name === SUMS_NAME && isSafeUpdateUrl(asset?.browser_download_url, urlOpts))
+    const hasChecksumSource = parseGitHubDigest(apk.digest) !== null || sums !== undefined
+    if (hasChecksumSource && item.prerelease !== true && parsedVer.pre === null
       && parseVersion(currentVersion) !== null && !isNewerVersion(currentVersion, version)) {
       sawCurrentOrNewerStable = true
     }
     if (item.prerelease === true && !allowPrerelease) return
     if (!isEligibleVersion(version, currentVersion, channel)) return
-    const sums = assets.find(asset => asset?.name === SUMS_NAME && isSafeUpdateUrl(asset?.browser_download_url, urlOpts))
-    if (chosen === undefined || isNewerVersion(version, chosen.version)) {
-      chosen = { release: item, version, apk, sums }
+    const better = chosen === undefined
+      || (hasChecksumSource && !chosen.hasChecksumSource)
+      || (hasChecksumSource === chosen.hasChecksumSource && isNewerVersion(version, chosen.version))
+    if (better) {
+      chosen = { release: item, version, apk, sums, hasChecksumSource }
     }
   }
   for (const item of releases as GitHubRelease[]) consider(item)
