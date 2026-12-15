@@ -1044,14 +1044,23 @@ export function install(rt) {
     }
   }
 
-  const storedNoteIdempotencyKey = (workId, note) => (
-    note.dshIdempotencyKey ?? note.dedupKey ?? `coord-note:${workId}:${note.seq}`
+  const noteStrongKey = (note) => {
+    if (typeof note?.dshIdempotencyKey === 'string' && note.dshIdempotencyKey !== '') return note.dshIdempotencyKey
+    if (typeof note?.dedupKey === 'string' && note.dedupKey !== '') return note.dedupKey
+    return undefined
+  }
+
+  const sourceExplicitKey = src => (
+    src?.coordSyntheticKey !== true && typeof src?.idempotencyKey === 'string' && src.idempotencyKey !== ''
+      ? src.idempotencyKey
+      : undefined
   )
 
   const buildStoredNoteMessage = (workId, note) => {
     const text = note.payload?.renderedText ?? note.bodyPreview ?? ''
     if (text === '') return undefined
-    const key = storedNoteIdempotencyKey(workId, note)
+    const storedKey = noteStrongKey(note)
+    const transportKey = storedKey ?? `coord-note:${workId}:${note.seq}`
     const files = Array.isArray(note.payload?.files) ? note.payload.files : []
     const images = Array.isArray(note.payload?.images) ? note.payload.images : []
     const senderName = note.payload?.fromName ?? note.payload?.senderName
@@ -1059,7 +1068,8 @@ export function install(rt) {
       ? note.payload.exchangeId
       : undefined
     return {
-      key,
+      key: storedKey,
+      transportKey,
       exchangeId,
       message: createUserMessage({
         content: [
@@ -1072,7 +1082,8 @@ export function install(rt) {
           form: 'relay',
           role: note.payload?.role ?? 'note',
           silent: true,
-          idempotencyKey: key,
+          idempotencyKey: transportKey,
+          ...(storedKey === undefined ? { coordSyntheticKey: true } : {}),
           coordWorkId: workId,
           coordNoteSeq: note.seq,
           ...(exchangeId ? { exchangeId } : {}),
@@ -1213,25 +1224,18 @@ export function install(rt) {
     return candidates
   }
 
-  const noteStrongKey = (note) => {
-    if (typeof note?.dshIdempotencyKey === 'string' && note.dshIdempotencyKey !== '') return note.dshIdempotencyKey
-    if (typeof note?.dedupKey === 'string' && note.dedupKey !== '') return note.dedupKey
-    return undefined
-  }
-
   const sourceMatchesStoredNote = (src, workId, note, key, exchangeId) => {
     if (!src || typeof src !== 'object') return false
     const noteSk = noteSeqKey(workId, note?.seq)
     const srcSk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
     if (noteSk !== undefined && srcSk !== undefined && noteSk === srcSk) return true
-    const srcKey = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '' ? src.idempotencyKey : undefined
+    const srcKey = sourceExplicitKey(src)
     const strongNoteKey = noteStrongKey(note) ?? (note === undefined && typeof key === 'string' && key !== '' ? key : undefined)
     if (srcKey !== undefined) {
-      if (strongNoteKey !== undefined) return srcKey === strongNoteKey
-      return typeof key === 'string' && key !== '' && srcKey === key
+      return strongNoteKey !== undefined && srcKey === strongNoteKey
     }
     // If the event carries an exact row coordinate `(coordWorkId, coordNoteSeq)` for a
-    // different row without an `idempotencyKey`, never fall back to `exchangeId`.
+    // different row without an explicit `idempotencyKey`, never fall back to `exchangeId`.
     if (srcSk !== undefined) return false
     const srcEx = typeof src.exchangeId === 'string' && src.exchangeId !== '' ? src.exchangeId : undefined
     const noteEx = typeof exchangeId === 'string' && exchangeId !== ''
@@ -1250,16 +1254,16 @@ export function install(rt) {
     const addSource = (src, { committed = false } = {}) => {
       if (!src || typeof src !== 'object') return
       const sk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
-      const hasIdem = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== ''
-      if (hasIdem) {
-        keys.add(src.idempotencyKey)
-        if (committed) committedKeys.add(src.idempotencyKey)
+      const srcKey = sourceExplicitKey(src)
+      if (srcKey !== undefined) {
+        keys.add(srcKey)
+        if (committed) committedKeys.add(srcKey)
       }
       if (sk !== undefined) {
         seqKeys.add(sk)
         if (committed) committedSeqKeys.add(sk)
       }
-      if (!hasIdem && sk === undefined && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
+      if (srcKey === undefined && sk === undefined && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
         weakExchangeIds.add(src.exchangeId)
         if (committed) committedWeakExchangeIds.add(src.exchangeId)
       }
@@ -1366,7 +1370,6 @@ export function install(rt) {
     if (sk !== undefined && seqKeySet.has(sk)) return true
     const strongKey = noteStrongKey(note) ?? (note === undefined && typeof key === 'string' && key !== '' ? key : undefined)
     if (strongKey !== undefined && keySet.has(strongKey)) return true
-    if (typeof key === 'string' && key !== '' && keySet.has(key)) return true
     const noteEx = typeof exchangeId === 'string' && exchangeId !== ''
       ? exchangeId
       : (typeof note?.payload?.exchangeId === 'string' && note.payload.exchangeId !== '' ? note.payload.exchangeId : undefined)
@@ -1568,9 +1571,7 @@ export function install(rt) {
     const directWorkId = typeof source.coordWorkId === 'string' && source.coordWorkId !== '' ? source.coordWorkId : undefined
     const directSeq = Number.isInteger(source.coordNoteSeq) ? source.coordNoteSeq : undefined
     const hasDirectNote = directWorkId !== undefined && directSeq !== undefined
-    const idempotencyKey = typeof source.idempotencyKey === 'string' && source.idempotencyKey !== ''
-      ? source.idempotencyKey
-      : undefined
+    const idempotencyKey = sourceExplicitKey(source)
     // When the event carries an exact row coordinate `(coordWorkId, coordNoteSeq)` without a
     // strong `idempotencyKey`, never query or cross-ack other rows via `exchangeId`.
     const exchangeId = !hasDirectNote && typeof source.exchangeId === 'string' && source.exchangeId !== ''
@@ -1581,7 +1582,7 @@ export function install(rt) {
     if (!hasNoteWriteLease(coordDb, dispatchLease)) return
     const keyMatchesNow = (idempotencyKey !== undefined || exchangeId !== undefined)
       ? collectUnreadNotesForSessionByKey(coordDb, sessionId, { idempotencyKey, exchangeId })
-        .filter(({ workId: noteWorkId, note }) => sourceMatchesStoredNote(source, noteWorkId, note, storedNoteIdempotencyKey(noteWorkId, note), note.payload?.exchangeId))
+        .filter(({ workId: noteWorkId, note }) => sourceMatchesStoredNote(source, noteWorkId, note, noteStrongKey(note), note.payload?.exchangeId))
       : []
     if (!hasDirectNote && keyMatchesNow.length === 0) return
     const flushKey = `${sessionId}\0${hasDirectNote ? `${directWorkId}:${directSeq}` : ''}\0${idempotencyKey ?? ''}\0${exchangeId ?? ''}`
@@ -1622,7 +1623,7 @@ export function install(rt) {
         if (hasDirectNote) {
           const directRow = latestDb.listInbox(directWorkId, { afterSeq: directSeq - 1, unreadOnly: true, kind: 'note', limit: 1 })[0]
           const directNote = directRow?.seq === directSeq ? directRow : { seq: directSeq }
-          const directKey = directRow?.seq === directSeq ? storedNoteIdempotencyKey(directWorkId, directRow) : idempotencyKey
+          const directKey = directRow?.seq === directSeq ? noteStrongKey(directRow) : idempotencyKey
           const directEx = directRow?.seq === directSeq ? directRow.payload?.exchangeId : source.exchangeId
           if (flushConfirmed || eventsContainCommittedNote(persistedEvents, directWorkId, directNote, directKey, directEx)) {
             // Single-row note ack: NEVER marks earlier unread waking messages read, and never
@@ -1634,7 +1635,7 @@ export function install(rt) {
         if (idempotencyKey !== undefined || exchangeId !== undefined) {
           const matching = collectUnreadNotesForSessionByKey(latestDb, sessionId, { idempotencyKey, exchangeId })
           for (const { workId: noteWorkId, note } of matching) {
-            const key = storedNoteIdempotencyKey(noteWorkId, note)
+            const key = noteStrongKey(note)
             const exId = typeof note.payload?.exchangeId === 'string' && note.payload.exchangeId !== ''
               ? note.payload.exchangeId
               : undefined
@@ -1686,7 +1687,7 @@ export function install(rt) {
         }
         continue
       }
-      const appendResult = agent.appendNote(built.message, { idempotencyKey: built.key })
+      const appendResult = agent.appendNote(built.message, { idempotencyKey: built.transportKey })
       recordAppendedNativeNote(agent, {
         key: built.key,
         workId: noteWorkId,
@@ -1759,7 +1760,7 @@ export function install(rt) {
       }
       markNoteSeenInSet(already, noteWorkId, note, built.key, built.exchangeId)
       toPrepend.push(built.message)
-      attachedEntries.push({ workId: noteWorkId, seq: note.seq, key: built.key })
+      attachedEntries.push({ workId: noteWorkId, seq: note.seq, ...(built.key !== undefined ? { key: built.key } : {}) })
     }
     if (committedCandidates.length > 0) {
       await ackCommittedNotesAfterPersist(id, agent, committedCandidates, {

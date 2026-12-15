@@ -3146,6 +3146,132 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     await new Promise(resolve => setTimeout(resolve, 45))
     assert.equal(frozenObsDisposes, 1, 'late-resolving frozen observation must dispose cleanly without throwing TypeError')
     rt.coordDb.ackInboxSeq(fgWork.workId, frozenNote.seq)
+
+    // 4. R17 P1: Synthetic transport key `coord-note:<workId>:<seq>` is strictly isolated from explicit stored keys
+    //    in BOTH directions (keyed A === synthetic key of unkeyed B, AND unkeyed B committed vs keyed A).
+    serviceMode = 'normal'
+    const synthTestWork = rt.coordDb.createWork({
+      workId: 'task-r17-synth',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: 'sess-r17-synth',
+    }).work
+    const synthSession = 'sess-r17-synth'
+    const syntheticTargetKey = `coord-note:${synthTestWork.workId}:2`
+    // Row 1 has explicit stored key equal to row 2's synthetic transport key AND shared exchangeId.
+    const synthRowA = rt.coordDb.receiveMessage({
+      workId: synthTestWork.workId,
+      kind: 'note',
+      dedupKey: syntheticTargetKey,
+      dshIdempotencyKey: syntheticTargetKey,
+      bodyPreview: 'Explicit key matching row 2 synthetic key',
+      payload: { renderedText: 'Explicit key matching row 2 synthetic key', exchangeId: syntheticTargetKey },
+      wake: false,
+    }).message
+    // Row 2 has NO stored key (dshIdempotencyKey=null, dedupKey=null), seq=2.
+    const synthRowB = rt.coordDb.receiveMessage({
+      workId: synthTestWork.workId,
+      kind: 'note',
+      bodyPreview: 'Unkeyed row 2',
+      payload: { renderedText: 'Unkeyed row 2', exchangeId: syntheticTargetKey },
+      wake: false,
+    }).message
+    assert.equal(synthRowB.seq, 2)
+
+    // 4a. Forward direction (flush AND persisted disk paths): committing row A must ack ONLY row A and replay row B.
+    const synthEventA = {
+      type: 'user/message',
+      data: {
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: synthTestWork.workId,
+          coordNoteSeq: synthRowA.seq,
+          idempotencyKey: syntheticTargetKey,
+          exchangeId: syntheticTargetKey,
+        },
+      },
+    }
+    const synthAgentFlush = makeFakeAgent(synthSession, { zeroWakeNote: true })
+    const origSynthFlushSnap = synthAgentFlush.session.snapshotEvents
+    synthAgentFlush.session.snapshotEvents = () => [...origSynthFlushSnap(), synthEventA]
+    agentsMap.set(synthSession, synthAgentFlush)
+    flushOk = true
+    assert.equal(await rt.drainPendingNotes(synthSession), 1, 'flush path: committing row A must replay unkeyed row B')
+    assert.equal(synthAgentFlush.notes[0].msg.content[0].text, 'Unkeyed row 2')
+    assert.equal(synthAgentFlush.notes[0].msg.source.coordSyntheticKey, true)
+    assert.notEqual(rt.coordDb.listInbox(synthTestWork.workId).find(r => r.seq === synthRowA.seq)?.readAt, null)
+    assert.equal(rt.coordDb.listInbox(synthTestWork.workId).find(r => r.seq === synthRowB.seq)?.readAt, null, 'flush path: row A must never ack unkeyed row B via synthetic key collision')
+
+    // Persisted disk path (fresh row C at seq=3 with explicit key matching unkeyed row D at seq=4).
+    const syntheticTargetKey2 = `coord-note:${synthTestWork.workId}:4`
+    const synthRowC = rt.coordDb.receiveMessage({
+      workId: synthTestWork.workId,
+      kind: 'note',
+      dedupKey: syntheticTargetKey2,
+      dshIdempotencyKey: syntheticTargetKey2,
+      bodyPreview: 'Explicit key matching row 4 synthetic key',
+      payload: { renderedText: 'Explicit key matching row 4 synthetic key', exchangeId: syntheticTargetKey2 },
+      wake: false,
+    }).message
+    const synthRowD = rt.coordDb.receiveMessage({
+      workId: synthTestWork.workId,
+      kind: 'note',
+      bodyPreview: 'Unkeyed row 4',
+      payload: { renderedText: 'Unkeyed row 4', exchangeId: syntheticTargetKey2 },
+      wake: false,
+    }).message
+    assert.equal(synthRowD.seq, 4)
+    rt.coordDb.ackInboxSeq(synthTestWork.workId, synthRowB.seq)
+    const synthEventC = {
+      type: 'user/message',
+      data: {
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: synthTestWork.workId,
+          coordNoteSeq: synthRowC.seq,
+          idempotencyKey: syntheticTargetKey2,
+          exchangeId: syntheticTargetKey2,
+        },
+      },
+    }
+    const synthAgentDisk = makeFakeAgent(synthSession, { zeroWakeNote: true })
+    const origSynthDiskSnap = synthAgentDisk.session.snapshotEvents
+    synthAgentDisk.session.snapshotEvents = () => [...origSynthDiskSnap(), synthEventC]
+    persistedDiskEvents.set(synthSession, [synthEventC])
+    agentsMap.set(synthSession, synthAgentDisk)
+    flushOk = false
+    assert.equal(await rt.drainPendingNotes(synthSession), 1, 'disk path: committing row C must replay unkeyed row D')
+    assert.equal(synthAgentDisk.notes[0].msg.content[0].text, 'Unkeyed row 4')
+    assert.notEqual(rt.coordDb.listInbox(synthTestWork.workId).find(r => r.seq === synthRowC.seq)?.readAt, null)
+    assert.equal(rt.coordDb.listInbox(synthTestWork.workId).find(r => r.seq === synthRowD.seq)?.readAt, null, 'disk path: row C must never ack unkeyed row D via synthetic key collision')
+
+    // 4b. Reverse direction: committing unkeyed row D (coordSyntheticKey: true) must NOT ack or suppress a keyed row whose explicit key equals D's synthetic key.
+    const synthRowE = rt.coordDb.receiveMessage({
+      workId: synthTestWork.workId,
+      kind: 'note',
+      dedupKey: 'r17-synth-rev-E',
+      dshIdempotencyKey: syntheticTargetKey2,
+      bodyPreview: 'Later explicit key equal to row 4 synthetic key',
+      payload: { renderedText: 'Later explicit key equal to row 4 synthetic key', exchangeId: syntheticTargetKey2 },
+      wake: false,
+    }).message
+    const synthAgentRev = makeFakeAgent(synthSession, { zeroWakeNote: true })
+    const origRevSnap = synthAgentRev.session.snapshotEvents
+    const synthEventD = { type: 'user/message', data: { source: synthAgentDisk.notes[0].msg.source } }
+    synthAgentRev.session.snapshotEvents = () => [...origRevSnap(), synthEventD]
+    persistedDiskEvents.set(synthSession, [synthEventD])
+    agentsMap.set(synthSession, synthAgentRev)
+    assert.equal(await rt.drainPendingNotes(synthSession), 1, 'reverse path: unkeyed row D commit must replay keyed row E')
+    assert.equal(synthAgentRev.notes[0].msg.content[0].text, 'Later explicit key equal to row 4 synthetic key')
+    assert.notEqual(rt.coordDb.listInbox(synthTestWork.workId).find(r => r.seq === synthRowD.seq)?.readAt, null)
+    assert.equal(rt.coordDb.listInbox(synthTestWork.workId).find(r => r.seq === synthRowE.seq)?.readAt, null)
     ctx.dispose()
   })
 
