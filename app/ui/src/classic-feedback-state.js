@@ -30,6 +30,12 @@ export function feedbackErrorMessage(error, fallback) {
     case 'session-not-found':
     case 'session/not-found':
       return t('This session is no longer available')
+    case 'session/agent-busy':
+      return t('Session is busy. Try again shortly.')
+    case 'session/writer-held':
+      return t('Session is open in another window')
+    case 'gateway/internal':
+      return t('Could not load session feedback')
     case 'bot/read-only':
       return t('This window is read-only')
     case 'bot/unavailable':

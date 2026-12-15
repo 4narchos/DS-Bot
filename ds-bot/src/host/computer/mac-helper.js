@@ -62,13 +62,19 @@ const pruneOthers = async (home, bundle) => {
   }
 }
 
-export function resolveHelperDirectory({ runtimeDir, arch = process.arch }) {
-  const candidates = HELPER_PACKAGES.map(pkg => join(runtimeDir, 'app.asar.unpacked', ...pkg, 'native', 'bin', `darwin-${arch}`))
+export function resolveHelperDirectory({ runtimeDir, arch = process.arch, packageName } = {}) {
+  const ordered = typeof packageName === 'string' && packageName.startsWith('@deepseek-ai/')
+    ? [
+        ['node_modules', '@deepseek-ai', packageName.slice('@deepseek-ai/'.length)],
+        ...HELPER_PACKAGES.filter(pkg => pkg[2] !== packageName.slice('@deepseek-ai/'.length)),
+      ]
+    : HELPER_PACKAGES
+  const candidates = ordered.map(pkg => join(runtimeDir, 'app.asar.unpacked', ...pkg, 'native', 'bin', `darwin-${arch}`))
   return candidates.find(dir => existsSync(join(dir, 'current.json'))) ?? candidates[0]
 }
 
-export async function prepareComputerHelper({ runtimeDir, home, arch = process.arch, copy = copyApplication, verify = verifyApplication }) {
-  const directory = resolveHelperDirectory({ runtimeDir, arch })
+export async function prepareComputerHelper({ runtimeDir, home, arch = process.arch, packageName, copy = copyApplication, verify = verifyApplication }) {
+  const directory = resolveHelperDirectory({ runtimeDir, arch, packageName })
   const receipt = join(directory, 'current.json')
   const { bundle } = JSON.parse(await readFile(receipt, 'utf8'))
   if (typeof bundle !== 'string' || !/^[a-f0-9]{64}$/u.test(bundle)) throw new Error(`Invalid computer-use helper receipt: ${receipt}`)

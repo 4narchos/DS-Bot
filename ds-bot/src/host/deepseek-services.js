@@ -385,23 +385,37 @@ export function install(rt) {
   const mountAsr = (sub) => {
     sub.effect(() => {
       let unregister
-      try {
-        const service = serviceOf(ctx, 'speechToText')
-        if (typeof service?.register !== 'function') return
-        if (upstreamAsrEntry(service) !== undefined) {
-          asrRegistration = 'upstream'
-        } else {
-          unregister = service.register(asrProvider)
-          asrRegistration = 'registered'
-          scheduleAsrRefresh()
+      let disposed = false
+      const registerOrAdopt = () => {
+        if (disposed) return
+        try {
+          const service = serviceOf(ctx, 'speechToText')
+          if (typeof service?.register !== 'function') return
+          if (upstreamAsrEntry(service) !== undefined) {
+            asrRegistration = 'upstream'
+          } else {
+            unregister = service.register(asrProvider)
+            asrRegistration = 'registered'
+            scheduleAsrRefresh()
+          }
+        } catch (error) {
+          const service = serviceOf(ctx, 'speechToText')
+          if (upstreamAsrEntry(service) !== undefined) {
+            asrRegistration = 'upstream'
+          } else {
+            asrRegistration = `another provider already answers as ${ASR_PROVIDER_ID}: ${error?.message ?? error}`
+          }
         }
-      } catch (error) {
-        const service = serviceOf(ctx, 'speechToText')
-        if (upstreamAsrEntry(service) !== undefined) {
-          asrRegistration = 'upstream'
-        } else {
-          asrRegistration = `another provider already answers as ${ASR_PROVIDER_ID}: ${error?.message ?? error}`
-        }
+      }
+      const initialService = serviceOf(ctx, 'speechToText')
+      if (typeof initialService?.register !== 'function') return
+      // DSH 0.3.0 (`selection().mode` present) ships its own `dsh-speech-to-text-deepseek`
+      // alongside `speechToText`. Yield one microtask when no upstream entry is visible yet
+      // so sibling registration settles first instead of colliding by load order.
+      if (upstreamAsrEntry(initialService) === undefined && initialService.selection?.()?.mode !== undefined) {
+        queueMicrotask(registerOrAdopt)
+      } else {
+        registerOrAdopt()
       }
       // Readiness re-reads on key changes, on the route's settings document
       // (baseURL/apiKeyEnv may move the effective endpoint), and on the provider
@@ -412,6 +426,7 @@ export function install(rt) {
         ctx.on?.('llm/adapters-updated', scheduleAsrRefresh),
       ]
       return async () => {
+        disposed = true
         asrRegistration = 'pending'
         cancelAsrRefresh()
         for (const off of offs) off?.()

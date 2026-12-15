@@ -305,7 +305,7 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
     }
     const gen = ++hostGen.current
     setHostBusy(true)
-    void speechCatalog(speech)
+    void speechCatalog(speech, { allowDeepseekAsr })
       .then(async ({ catalog, usable }) => {
         if (!mounted.current || hostGen.current !== gen) return
         if (!usable) {

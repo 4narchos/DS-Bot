@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
-import { SystemPointerRequest as CuaSystemPointerRequest } from '@deepseek-ai/dsh-cua/protocol'
+import * as cuaProtocol from '@deepseek-ai/dsh-cua/protocol'
+const CuaSystemPointerRequest = cuaProtocol.SystemInputRequest ?? cuaProtocol.SystemPointerRequest
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'

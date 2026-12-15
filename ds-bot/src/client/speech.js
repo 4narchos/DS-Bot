@@ -5,13 +5,31 @@
 export const VOICE_BUNDLE = '@deepseek-ai/dsh-experimental-voice-input-bundle'
 const USABLE = new Set(['ready', 'standby', 'waking'])
 
-export async function speechCatalog(speech) {
+// Resolve the active provider for a catalog across both DSH 0.2.2 (explicit `providerId`)
+// and DSH 0.3.0 (`selection.mode === 'auto'` with `providerId: null`). When `allowDeepseekAsr`
+// is false, `deepseek-asr` is never selected or treated as usable.
+export function selectedSpeechProvider(catalog, options = undefined) {
+  const providers = Array.isArray(catalog?.providers) ? catalog.providers : []
+  const allowDeepseek = options?.allowDeepseekAsr !== false
+  const allowed = provider => typeof provider?.id === 'string' && provider.id.trim() !== ''
+    && (allowDeepseek || provider.id.trim() !== 'deepseek-asr')
+  const rawId = typeof catalog?.selection?.providerId === 'string' ? catalog.selection.providerId.trim() : ''
+  if (rawId !== '') {
+    const exact = providers.find(item => item?.id === rawId)
+    return exact !== undefined && allowed(exact) ? exact : undefined
+  }
+  const candidates = providers.filter(allowed)
+  return candidates.find(item => item.preparation === undefined || USABLE.has(item.preparation?.phase))
+    ?? candidates[0]
+}
+
+export async function speechCatalog(speech, options = undefined) {
   const result = await speech.catalog()
   if (!result?.ok) throw new Error(result?.error?.message ?? 'Speech catalog failed')
   const catalog = result.value
-  const provider = catalog.providers.find(item => item.id === catalog.selection.providerId)
+  const provider = selectedSpeechProvider(catalog, options)
   // A provider without preparation (a cloud recognizer) is usable right away;
-  // the selection naming a provider that is not in the catalog at all is not.
+  // a missing or disabled provider is not.
   return { catalog, usable: provider !== undefined && (provider.preparation === undefined || USABLE.has(provider.preparation.phase)) }
 }
 
@@ -32,8 +50,8 @@ export async function requestPreparation(speech, providerId) {
 // unprepared, or the provider gone — where the setup step shows again and can
 // be retried; anything else keeps waiting, 'pct' carrying download progress
 // when the provider reports byte totals.
-export function preparationStep(catalog) {
-  const provider = catalog.providers.find(item => item.id === catalog.selection.providerId)
+export function preparationStep(catalog, options = undefined) {
+  const provider = selectedSpeechProvider(catalog, options)
   if (provider === undefined) return { state: 'done', failed: false }
   const { preparation } = provider
   if (preparation === undefined) return { state: 'usable' }
@@ -156,39 +174,26 @@ export async function openCapture() {
   }
 }
 
-const DEEPSEEK_ASR_DISABLED_MESSAGE = 'DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.'
-
-function isUsableProvider(provider) {
-  return typeof provider?.id === 'string'
-    && provider.id.trim() !== ''
-    && (provider.preparation === undefined || USABLE.has(provider.preparation?.phase))
-}
+const DEEPSEEK_ASR_DISABLED_MESSAGE = 'DeepSeek speech recognition is off in DS Bot settings.'
 
 export async function transcribeWave(speech, catalog, wave, signal, options = undefined) {
   if (wave.byteLength > catalog.maxAudioBytes) throw captureError('too-long')
   // Pick only `providerId` and `language`: DSH 0.3.0 adds `mode: 'auto' | 'explicit'`
   // to `catalog.selection`, which is not part of the `transcribe` request schema.
-  const selection = catalog.selection ?? {}
-  const rawProviderId = typeof selection.providerId === 'string' ? selection.providerId.trim() : ''
-  let providerId = rawProviderId !== '' ? rawProviderId : undefined
-  const rawLanguage = typeof selection.language === 'string' ? selection.language.trim() : ''
-  const language = rawLanguage !== '' ? rawLanguage : undefined
+  const sel = catalog.selection ?? {}
+  const rawId = typeof sel.providerId === 'string' ? sel.providerId.trim() : ''
+  let providerId = rawId || undefined
+  const language = (typeof sel.language === 'string' ? sel.language.trim() : '') || undefined
   if (options?.allowDeepseekAsr === false) {
-    if (providerId === undefined) {
-      const fallback = Array.isArray(catalog.providers)
-        ? catalog.providers.find(item => isUsableProvider(item) && item.id.trim() !== 'deepseek-asr')
-        : undefined
-      providerId = fallback?.id.trim()
+    if (!providerId) {
+      const picked = selectedSpeechProvider(catalog, options)
+      providerId = picked && (picked.preparation === undefined || USABLE.has(picked.preparation?.phase)) ? picked.id.trim() : undefined
     }
     if (!providerId || providerId === 'deepseek-asr') {
       throw Object.assign(new Error(DEEPSEEK_ASR_DISABLED_MESSAGE), { kind: 'service' })
     }
   }
-  const request = {
-    audioBase64: base64Of(wave),
-    ...(providerId !== undefined ? { providerId } : {}),
-    ...(language !== undefined ? { language } : {}),
-  }
+  const request = { audioBase64: base64Of(wave), ...(providerId ? { providerId } : {}), ...(language ? { language } : {}) }
   const result = await speech.transcribe(request, signal)
   if (!result?.ok) throw Object.assign(new Error(result?.error?.message ?? 'Transcription failed'), { kind: 'service' })
   return String(result.value?.text ?? '').trim()

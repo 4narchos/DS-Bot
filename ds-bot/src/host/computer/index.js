@@ -78,9 +78,33 @@ const PROTECTED_IDS = new Set([
   'com.apple.settings',
   'com.apple.keychainaccess',
   'com.apple.passwords',
+  'windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel',
 ])
 const PROTECTED_NAMES = new Set(['ds bot', 'deepseek harness', 'dsh', 'dsh desktop', 'dsh computer use', 'dsh computer use dev', 'system settings', 'settings', 'keychain access', 'passwords', 'credential manager', 'control panel', LEGACY_NAME])
-const PROTECTED_EXES = new Set(['dsbot', 'dsh', 'dsh-desktop', 'dsh-cua-native', 'dsh computer use', 'systemsettings', 'keychain access', 'passwords', 'credentialmanager', 'credwiz', 'control', ...LEGACY_EXECUTABLES])
+const PROTECTED_EXES = new Set(['dsbot', 'dsh', 'dsh-desktop', 'dsh-cua-native', 'dsh-cua-windows', 'dsh computer use', 'systemsettings', 'keychain access', 'passwords', 'credentialmanager', 'credwiz', 'control', ...LEGACY_EXECUTABLES])
+
+const isAbsoluteSelectorPath = value => typeof value === 'string' && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(value)
+const sameAppPath = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string' || a === '' || b === '') return false
+  if (a === b) return true
+  if (process.platform === 'win32' || /^[A-Za-z]:[\\/]|^\\\\/.test(a) || /^[A-Za-z]:[\\/]|^\\\\/.test(b)) {
+    return a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase()
+  }
+  return false
+}
+const attributeValuesOf = (app) => {
+  const attrs = app?.attributes
+  if (attrs === null || typeof attrs !== 'object') return []
+  const out = []
+  for (const raw of Object.values(attrs)) {
+    if (Array.isArray(raw)) {
+      for (const item of raw) if (typeof item === 'string' && item.trim() !== '') out.push(item.trim())
+    } else if (typeof raw === 'string' && raw.trim() !== '') {
+      out.push(raw.trim())
+    }
+  }
+  return out
+}
 
 export function isProtectedApp(app) {
   if (app === undefined || app === null) return false
@@ -88,8 +112,17 @@ export function isProtectedApp(app) {
   if (PROTECTED_IDS.has(id)) return true
   const name = String(app.name ?? '').trim().toLowerCase()
   if (PROTECTED_NAMES.has(name)) return true
-  const base = (String(app.path ?? app.executablePath ?? '').split(/[\\/]/).pop() ?? '').trim().toLowerCase().replace(/\.(exe|app)$/i, '')
-  return PROTECTED_EXES.has(base)
+  const paths = [app.path, app.executablePath, app.iconPath]
+  for (const val of attributeValuesOf(app)) {
+    const low = val.toLowerCase()
+    if (PROTECTED_IDS.has(low)) return true
+    paths.push(val)
+  }
+  for (const candidate of paths) {
+    const base = (String(candidate ?? '').split(/[\\/]/).pop() ?? '').trim().toLowerCase().replace(/\.(exe|app)$/i, '')
+    if (base !== '' && PROTECTED_EXES.has(base)) return true
+  }
+  return false
 }
 
 const nonEmpty = value => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
@@ -674,7 +707,7 @@ export function install(rt) {
         const { DS_BOT_RUNTIME_DIR: runtimeDir, DS_BOT_COMPUTER_HELPER_HOME: home } = process.env
         if (process.platform === 'darwin' && runtimeDir && home) {
           try {
-            config.helperPath = await prepareComputerHelper({ runtimeDir, home })
+            config.helperPath = await prepareComputerHelper({ runtimeDir, home, packageName: loadedName })
           } catch (error) {
             throw new Error(`Could not prepare the macOS computer-use helper: ${String(error?.message ?? error)}`, { cause: error })
           }
@@ -699,7 +732,51 @@ export function install(rt) {
     })().finally(() => { ensuring = undefined })
     return ensuring
   }
+  // DSH 0.3.0 held inputs (`sendKeyEvent('down')` / `toggleMouse('down')`) persist across
+  // programs and turns until released. Always release tracked inputs on handoff, takeover,
+  // turn end, downgrade, revoke, stop, or global disable so keys/buttons never stay stuck down.
+  const releaseHeldInputsForAgent = async (agent) => {
+    if (agent === undefined || agent === null) return
+    const programs = service('cuaPrograms')
+    if (typeof programs?.releaseInputs !== 'function') return
+    try { await programs.releaseInputs(agent) } catch {}
+  }
+  const liveAgentsForBot = (botId) => {
+    const found = new Set()
+    const list = service('agents')?.list?.()
+    if (Array.isArray(list)) {
+      for (const agent of list) {
+        const sid = agent?.session?.id ?? agent?.id
+        if (sid !== undefined && rt.selfOf(sid) === botId) found.add(agent)
+      }
+    }
+    for (const [sid, held] of applied) {
+      if (held?.agent !== undefined && rt.selfOf(sid) === botId) found.add(held.agent)
+    }
+    return [...found]
+  }
+  const releaseHeldInputsForBot = async (botId) => {
+    const agents = liveAgentsForBot(botId)
+    if (agents.length === 0) return
+    await Promise.allSettled(agents.map(agent => releaseHeldInputsForAgent(agent)))
+  }
+  const releaseHeldInputsForAll = async () => {
+    const programs = service('cuaPrograms')
+    if (typeof programs?.releaseInputs !== 'function') return
+    const found = new Set()
+    const list = service('agents')?.list?.()
+    if (Array.isArray(list)) {
+      for (const agent of list) {
+        const sid = agent?.session?.id ?? agent?.id
+        if (sid !== undefined && rt.isBotSession?.(sid)) found.add(agent)
+      }
+    }
+    for (const held of applied.values()) if (held?.agent !== undefined) found.add(held.agent)
+    if (found.size === 0) return
+    await Promise.allSettled([...found].map(agent => releaseHeldInputsForAgent(agent)))
+  }
   async function unmountProvider() {
+    await releaseHeldInputsForAll()
     const fiber = providerFiber
     providerFiber = undefined
     mountedByUs = false
@@ -729,6 +806,7 @@ export function install(rt) {
     for (const { abort } of inFlight.values()) abort.abort(new Error('DSH Computer Use is no longer running.'))
     for (const { abort } of pendingGates) abort.abort(new Error('DSH Computer Use is no longer running.'))
     for (const ask of [...pendingAsks.values()]) ask.resolve('deny', { cancelled: true })
+    void releaseHeldInputsForAll()
     refreshComputer()
     return true
   }
@@ -1074,7 +1152,7 @@ export function install(rt) {
             ? nonEmpty(existing.id) === identity.id
             : (stableKey !== undefined && existing.key === stableKey)
         )
-        const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
+        const selectorPath = isAbsoluteSelectorPath(flight?.selector)
           ? flight.selector
           : undefined
         const aliasPaths = [...new Set([
@@ -1200,7 +1278,7 @@ export function install(rt) {
       ...(identity.id !== undefined ? { id: identity.id } : {}),
       ...(identity.executablePath !== undefined ? { path: identity.executablePath } : {}),
     }
-    const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
+    const selectorPath = isAbsoluteSelectorPath(flight?.selector)
       ? flight.selector
       : undefined
     const fallbackPaths = [...new Set([nonEmpty(flightConsent?.path), nonEmpty(flight?.consentPath), selectorPath].filter(p => p !== undefined))]
@@ -1773,7 +1851,7 @@ export function install(rt) {
     const selectorId = typeof flight?.selector === 'string' && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(flight.selector)
       ? flight.selector
       : undefined
-    const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
+    const selectorPath = isAbsoluteSelectorPath(flight?.selector)
       ? flight.selector
       : undefined
     // Only a distinct bundle ID selector narrows a name-only DSH consent to a stable
@@ -2363,18 +2441,22 @@ export function install(rt) {
       const message = typeof result?.error?.message === 'string'
         ? result.error.message
         : (result?.content ?? []).map(part => part?.type === 'text' ? part.text : '').join('\n').replace(/^Error:\s*/i, '')
-      if (!message.startsWith('APP_ACCESS_DENIED:') && result?.error?.code !== 'APP_ACCESS_DENIED') return undefined
+      const errorCode = result?.error?.code ?? result?.error?.info?.code
+      if (!message.startsWith('APP_ACCESS_DENIED:') && errorCode !== 'APP_ACCESS_DENIED') return undefined
       return nonEmpty(message.match(/^APP_ACCESS_DENIED: The user denied access to (.+?)\. Do not retry/)?.[1])
     }
     try {
       let result = await (getApp ? getAppScope.run(flight, next) : next())
-      // macOS getApp: dsh-cua throws a NativeError APP_ACCESS_DENIED both when the user
+      // getApp: dsh-cua throws a NativeError APP_ACCESS_DENIED both when the user
       // just denied in the consent this module answered and when its own session cache
-      // replays that Deny — no HarnessError, so no info marks the envelope. A refusal
-      // this module can prove the user decided is marked CUA_USER_DENIED so the
-      // runaway guard never counts it as a tool failure (#3003); DS Bot's own policy
+      // replays that Deny (in DSH 0.3.0 NativeError extends HarnessError, so
+      // `result.error.info` carries `{ name: 'NativeError', code: 'APP_ACCESS_DENIED' }`).
+      // A refusal this module can prove the user decided is marked CUA_USER_DENIED so
+      // the runaway guard never counts it as a tool failure (#3003); DS Bot's own policy
       // refusals (protected apps, identity-less questions) stay plain errors.
-      if (getApp && result !== null && typeof result === 'object' && result.isError === true && result.error?.info === undefined) {
+      const infoCode = result?.error?.info?.code
+      if (getApp && result !== null && typeof result === 'object' && result.isError === true
+        && (result.error?.info === undefined || infoCode === 'APP_ACCESS_DENIED')) {
         const victim = accessDeniedAppName(result)
         if (victim !== undefined) {
           const remembered = userDeniedApps.get(userDeniedKey(botId, sessionId))
@@ -2451,6 +2533,8 @@ export function install(rt) {
   ctx.on('session/event', (session, event) => {
     if (event?.type !== 'turn/end') return
     const sessionId = session?.id
+    const agent = service('agents')?.get?.(sessionId) ?? applied.get(sessionId)?.agent
+    if (agent !== undefined && rt.isBotSession?.(sessionId)) void releaseHeldInputsForAgent(agent)
     leases.endSession(sessionId)
     const botId = rt.selfOf(sessionId)
     if (botId !== undefined) settleControl(botId)
@@ -2551,6 +2635,7 @@ export function install(rt) {
   const takeOver = async (botId) => {
     markTakeoverEpoch(botId)
     abortCalls(botId)
+    await releaseHeldInputsForBot(botId)
     leases.releaseBot(botId)
     clearBotUnexecutedLeases(botId)
     const ctl = controlOf(botId)
@@ -2621,6 +2706,7 @@ export function install(rt) {
       const ctl = controlOf(bot.id)
       ctl.state = 'waiting'
       ctl.waitingFor = 'handoff'
+      await releaseHeldInputsForAgent(exec.agent)
       rt.inboxChanged?.()
       return 'Handed to the user. End your turn now; their answer arrives as a new message.'
     },
@@ -2657,6 +2743,7 @@ export function install(rt) {
     unexecutedLeases.clear()
     for (const { abort } of inFlight.values()) abort.abort(new Error('Computer use was turned off'))
     for (const { abort } of pendingGates) abort.abort(new Error('Computer use was turned off'))
+    void releaseHeldInputsForAll()
   }
   const setEnabled = (value) => {
     const next = value === true
@@ -2759,9 +2846,12 @@ export function install(rt) {
       }
       if (level === 'off') {
         abortCalls(bot.id)
+        await releaseHeldInputsForBot(bot.id)
         leases.releaseBot(bot.id)
         clearBotUnexecutedLeases(bot.id)
         settleControl(bot.id)
+      } else if (level === 'view') {
+        await releaseHeldInputsForBot(bot.id)
       }
       refreshComputer()
       return true
@@ -2800,7 +2890,7 @@ export function install(rt) {
       } else if (grantPath !== undefined) {
         aliases.add(grantPath)
         addPathOnlyAlias(grantPath)
-      } else if (typeof appKey === 'string' && appKey.startsWith('/')) {
+      } else if (isAbsoluteSelectorPath(appKey)) {
         addPathOnlyAlias(appKey)
       }
       if (wantedName !== '') {
@@ -2923,6 +3013,7 @@ export function install(rt) {
       wanted = normName(grant?.name ?? appKey)
       const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
       abortCalls(botId, aliases)
+      await releaseHeldInputsForBot(botId)
       recorded = [...sessionApps.entries()]
         .filter(([sessionId]) => rt.botOf(rt.selfOf(sessionId))?.id === botId)
         .flatMap(([, map]) => [...map.values()])
@@ -2962,9 +3053,14 @@ export function install(rt) {
           const wantedPath = grantPath ?? nonEmpty(recorded?.path)
           const wantedName = normName(grant?.name ?? recorded?.name ?? appKey)
           for (const entry of [...(state?.allowedApps ?? []), ...(state?.blockedApps ?? [])]) {
+            const entryAttrs = attributeValuesOf(entry)
             const match = wantedPath !== undefined
-              ? entry.executablePath === wantedPath
-              : (grantId !== undefined ? entry.id === grantId : wantedName !== '' && normName(entry.name) === wantedName)
+              ? (sameAppPath(entry.executablePath, wantedPath)
+                || sameAppPath(entry.iconPath, wantedPath)
+                || entryAttrs.some(val => sameAppPath(val, wantedPath)))
+              : (grantId !== undefined
+                ? (entry.id === grantId || entryAttrs.some(val => val.toLowerCase() === grantId.toLowerCase()))
+                : wantedName !== '' && normName(entry.name) === wantedName)
             if (match && typeof entry.id === 'string') await access.revoke(entry.id).catch(() => {})
           }
         } catch (error) { rt.warn('ds-bot: revoking %s in the provider failed: %s', wanted, error) }
@@ -2980,6 +3076,7 @@ export function install(rt) {
   const cancelBotComputer = (botId) => {
     markRevokeEpoch(botId)
     abortCalls(botId)
+    void releaseHeldInputsForBot(botId)
     leases.releaseBot(botId)
     clearBotUnexecutedLeases(botId)
     const ctl = controlOf(botId)
@@ -2995,6 +3092,7 @@ export function install(rt) {
   }
   const stopBot = async (botId) => {
     cancelBotComputer(botId)
+    await releaseHeldInputsForBot(botId)
     await stopBotWork(botId)
     return true
   }
@@ -3126,9 +3224,15 @@ export function install(rt) {
   }
   rt.computerView = () => {
     reconcileSharedProvider()
+    let systemInput
+    try {
+      const cfg = service('cuaAccess')?.systemInputConfiguration?.()
+      if (cfg !== null && typeof cfg === 'object') systemInput = cfg
+    } catch {}
     return {
       enabled: enabled(),
       provider: providerStatus,
+      ...(systemInput !== undefined ? { systemInput } : {}),
       macos: process.platform === 'darwin',
       bots: Object.fromEntries(Object.values(state.bots).map(bot => [bot.id, { level: levelOf(bot), apps: grantsOf(bot) }])),
     }

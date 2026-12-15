@@ -739,6 +739,7 @@ export function createDshClientLoader({
             }
       ),
     }
+    const resources = { resolve: () => undefined, read: () => undefined }
     const eventBus = new Map()
     const localServices = new Map([
       ['slots', ctx.slots],
@@ -747,6 +748,7 @@ export function createDshClientLoader({
       ['remote', remote],
       ['theme', themeBridge.service],
       ['uiResponsive', uiResponsive],
+      ['resources', resources],
     ])
 
     const fallbackLayout = {
@@ -805,6 +807,7 @@ export function createDshClientLoader({
       remote,
       theme: themeBridge.service,
       uiResponsive,
+      resources,
       get layout() { return resolveLayout() },
       get uiSession() { return resolveService('uiSession') },
       get 'uiSession.adapter'() { return resolveService('uiSession.adapter') },

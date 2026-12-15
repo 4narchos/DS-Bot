@@ -6,7 +6,7 @@ import { speechApi, useDictation } from './composer.js'
 import { Shimmer } from './cells.js'
 import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { Dialog } from './ui/dialog.js'
-import { t } from './i18n.js'
+import { hostText, t } from './i18n.js'
 import { openCapture, preparationStep, speechCatalog, transcribeWave, turnDetector } from './speech.js'
 import { createSpeechPlayer, replyVoice, settleSpeech } from './speech-playback.js'
 
@@ -184,16 +184,17 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     const timer = setTimeout(() => setNote(''), 2600)
     return () => clearTimeout(timer)
   }, [note])
+  const allowDeepseekAsr = roster?.prefs?.deepseekServices?.asr !== false
   useEffect(() => {
     if (!speech) return undefined
     let live = true
-    speechCatalog(speech).then(({ catalog: next, usable }) => {
+    speechCatalog(speech, { allowDeepseekAsr }).then(({ catalog: next, usable }) => {
       if (!live) return
       setCatalog(next)
       setPhase(usable ? 'listening' : 'setup')
     }, () => { if (live) setPhase('setup') })
     return () => { live = false }
-  }, [speech])
+  }, [speech, allowDeepseekAsr])
   const listen = phase === 'listening'
   useEffect(() => {
     if (speech || !listen || dictation.listening) return undefined
@@ -355,14 +356,16 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     let timer
     const tick = async () => {
       try {
-        const { catalog: next } = await speechCatalog(speech)
+        const { catalog: next } = await speechCatalog(speech, { allowDeepseekAsr })
         if (stopped) return
         setCatalog(next)
-        const step = preparationStep(next)
+        const step = preparationStep(next, { allowDeepseekAsr })
         if (step.state === 'usable') { setPhase('listening'); return }
         if (step.state === 'done') {
           setPhase('setup')
           if (step.failed) setNote(t("Couldn't prepare voice input"))
+          else if (step.reason === 'sign-in-required') setNote(t('Sign in to DeepSeek to use cloud speech recognition'))
+          else if (typeof step.reason === 'string' && step.reason !== '') setNote(hostText(step.reason))
           return
         }
         setNote(step.pct === undefined ? '' : t('Downloading the speech model… {pct}%', { pct: step.pct }))
@@ -371,7 +374,7 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     }
     timer = setTimeout(tick, 800)
     return () => { stopped = true; clearTimeout(timer) }
-  }, [phase, speech])
+  }, [phase, speech, allowDeepseekAsr])
   const openSetup = phase === 'setup' ? actions.voiceSetup(catalog?.selection?.providerId) : null
   const startSetup = () => {
     if (openSetup?.navigate) { close(); openSetup.navigate(); return }

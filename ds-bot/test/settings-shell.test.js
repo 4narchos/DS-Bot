@@ -86,7 +86,7 @@ function dshShellDeclarations() {
   const stub = () => new Proxy(function () {}, { get: (_, key) => (key === 'then' ? undefined : key === Symbol.toPrimitive ? () => '' : stub()), apply: () => stub(), construct: () => stub() })
   const module = factory((name) => {
     if (name === 'react' || name === 'react/jsx-runtime') return react
-    if (name === '@deepseek-ai/dsh-client-store') {
+    if (name === '@deepseek-ai/dsh-client-store' || name === '@deepseek-ai/dsh-client-store/client') {
       // defineStore is real so the shell store behaves; the rest of the package stays a stub.
       return new Proxy({ defineStore: fakeDefineStore }, { get: (target, key) => (key in target ? target[key] : stub()) })
     }
@@ -114,7 +114,16 @@ function dshShellDeclarations() {
 
 // Slots a newer DSH's shell declares than the oldest DSH DS Bot runs on. Declaring one
 // an older shell lacks is harmless: nothing registers into it there.
-const NEWER_SLOTS = new Set(['settings.section.icon'])
+const NEWER_SLOTS = new Set([
+  'settings.section.icon',
+  'settings.notice',
+  'settings.general.group',
+  'settings.general.group.display.item',
+  'settings.general.group.interaction.item',
+  'settings.general.group.notifications.item',
+  'settings.general.group.data.item',
+  'settings.general.group.updates.item',
+])
 
 // Settings in Agent mode carries DS Bot's own rules only: the DSH page around it keeps its look.
 const styles = load(await bundle("export { botOwnCss, SHELL_CSS } from './src/client/styles.js'\nexport { DSH_SHELL_CSS } from './src/client/styles-dsh.js'"))
@@ -126,6 +135,9 @@ test('the seat declares every child slot DSH\'s own settings shell declares, ali
   const dsh = plain(dshShellDeclarations().children)
   for (const [name, spec] of Object.entries(dsh)) assert.deepEqual(ours[name], spec, name)
   assert.deepEqual(Object.keys(ours).filter(name => !(name in dsh) && !NEWER_SLOTS.has(name)), [])
+  for (const slot of ['settings.notice', 'settings.general.group', ...shell.GENERAL_ITEM_SLOTS]) {
+    assert.ok(ours[slot], `SETTINGS_CHILDREN must declare ${slot}`)
+  }
 })
 
 test('the settings trigger row keeps the host anchor third-party sidebar entries look for (#1238)', () => {

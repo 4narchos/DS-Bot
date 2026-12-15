@@ -633,7 +633,7 @@ test('built-in pi-ai providers expose reasoningLevels, cache native catalog reas
   assert.equal(resolveCalls, 1)
 
   const google = await rt.providerDetail('google')
-  assert.deepEqual(google.models.reasoningLevels, ['minimal', 'low', 'medium', 'high'])
+  assert.deepEqual(google.models.reasoningLevels, ['minimal', 'low', 'medium', 'high', 'xhigh'])
   assert.equal(google.models.levelsOnly, true)
   assert.deepEqual(google.models.installed[0].reasoningLevels, ['low', 'medium', 'high'])
 

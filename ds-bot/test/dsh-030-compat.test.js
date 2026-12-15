@@ -10,11 +10,17 @@ import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { classify, isComputerTool, PROVIDERS } from '../src/host/computer/catalog.js'
 import { prepareComputerHelper, resolveHelperDirectory } from '../src/host/computer/mac-helper.js'
+import { isProtectedApp } from '../src/host/computer/index.js'
 import { install as installDeepseekServices } from '../src/host/deepseek-services.js'
+import { install as installMessageFeedback } from '../src/host/message-feedback.js'
 import { install as installModels } from '../src/host/models.js'
 import { install as installUsage } from '../src/host/usage.js'
+import { hasSingleSkillDshOffice, officeProvider } from '../src/host/office-skills.js'
+import { resolveExecutionDefinition, sameToolDefinition } from '../src/host/dsh-tools-compat.js'
+import { isOverloadFailure, normalizeFailureCode } from '../src/host/overload.js'
+import { isCorruptSessionError } from '../src/host/session-log-repair.js'
 import { DEFAULT_PROGRAM_TOOLS, isProgramTool } from '../src/host/code-mode/sdk-gen.js'
-import { preparationStep, transcribeWave } from '../src/client/speech.js'
+import { preparationStep, selectedSpeechProvider, speechCatalog, transcribeWave } from '../src/client/speech.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS } from '../src/client/styles-dsh.js'
 import { createSessionStatusSource } from '../src/client/host-service.js'
 import { makeTailContext } from '../src/client/request-registry.js'
@@ -671,4 +677,158 @@ test('code-mode includes DSH 0.3.0 document_* tools alongside 0.2.2 office_* too
   assert.equal(isProgramTool('document_convert', 'script'), true)
   assert.equal(isProgramTool('document_recalculate', 'script'), true)
   assert.equal(isProgramTool('document_custom', 'script'), true)
+})
+
+// --- 5. Pass-2 Deep Pitfalls (Office single-skill, CUA held-inputs/HarnessError/Windows,
+//        origin-wrapped tools, HTTP 413/IMAGE_REQUEST_TOO_LARGE, feedback rejections,
+//        voice auto-selection, DOM factory/footer selectors, settings group slots) ---
+
+test('office-skills demotes DS Bot office router below rank 600 on DSH 0.3.0 single-skill office layout', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-office-030-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // 0.3.0 layout: only assets/office/SKILL.md, no office-docx
+  const pkg030 = join(dir, 'v030', 'package.json')
+  mkdirSync(join(dir, 'v030', 'assets', 'office'), { recursive: true })
+  writeFileSync(pkg030, '{}')
+  writeFileSync(join(dir, 'v030', 'assets', 'office', 'SKILL.md'), '---\nname: office\ndescription: x\n---\nbody')
+  assert.equal(hasSingleSkillDshOffice(() => pkg030), true)
+
+  // 0.2.2 layout: has assets/office-docx/SKILL.md
+  const pkg022 = join(dir, 'v022', 'package.json')
+  mkdirSync(join(dir, 'v022', 'assets', 'office'), { recursive: true })
+  mkdirSync(join(dir, 'v022', 'assets', 'office-docx'), { recursive: true })
+  writeFileSync(pkg022, '{}')
+  writeFileSync(join(dir, 'v022', 'assets', 'office', 'SKILL.md'), '---\nname: office\ndescription: x\n---\nbody')
+  writeFileSync(join(dir, 'v022', 'assets', 'office-docx', 'SKILL.md'), '---\nname: office-docx\ndescription: x\n---\nbody')
+  assert.equal(hasSingleSkillDshOffice(() => pkg022), false)
+
+  const list030 = await officeProvider({ singleSkillUpstream: true }).list()
+  assert.equal(list030.find(s => s.name === 'office')?.rank, 650, 'DSH 0.3.0 rank-600 office must win over DS Bot fallback')
+  assert.equal(list030.find(s => s.name === 'office-tools')?.rank, 600)
+})
+
+test('computer use releases DSH 0.3.0 held inputs on takeover/turn-end/downgrade and protects Windows AUMIDs', async (t) => {
+  assert.equal(isProtectedApp({ id: 'Windows.ImmersiveControlPanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel', name: 'SettingsApp' }), true)
+  assert.equal(isProtectedApp({ name: 'SomeApp', attributes: { 'windows.exePath': ['C:\\Program Files\\DSH\\dsh-cua-windows.exe'] } }), true)
+  assert.equal(isProtectedApp({ name: 'Notepad', path: 'C:\\Windows\\System32\\notepad.exe' }), false)
+
+  const home = mkdtempSync(join(tmpdir(), 'dsb-cua-held-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEST_TEAM))
+  const ctx = fakeContext()
+  const releasedAgents = []
+  const botAgent = { id: 'w1', session: { id: 'w1' }, ctx: { tools: { register: () => () => {} } } }
+  const services = {
+    computerUse: { providerName: 'dsh-cua' },
+    cuaPrograms: { releaseInputs: async (agent) => { releasedAgents.push(agent) } },
+    cuaAccess: { systemInputConfiguration: () => ({ blocked: true, writable: true }) },
+    agents: { list: () => [botAgent], get: id => (id === botAgent.id ? botAgent : undefined) },
+  }
+  ctx.get = name => services[name]
+
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' })
+
+  assert.deepEqual(rt.computerView().systemInput, { blocked: true, writable: true })
+
+  await rt.computerEndpoint('takeover', { botId: 'w1' })
+  assert.equal(releasedAgents.length >= 1, true, 'takeover releases held inputs')
+
+  const beforeDowngrade = releasedAgents.length
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
+  assert.equal(releasedAgents.length > beforeDowngrade, true, 'downgrade to view releases held inputs')
+
+  const beforeTurnEnd = releasedAgents.length
+  for (const fn of ctx.listeners.get('session/event') ?? []) fn({ id: botAgent.id }, { type: 'turn/end', data: {} })
+  await Promise.resolve()
+  assert.equal(releasedAgents.length > beforeTurnEnd, true, 'turn/end releases held inputs')
+})
+
+test('dsh-tools-compat matches DSH 0.3.0 ToolDefinition.origin wrapped definitions', () => {
+  const baseDef = { name: 'bash', execute: async () => ({}) }
+  const wrappedDef = { name: 'bash', origin: baseDef, execute: async () => ({}) }
+  assert.equal(sameToolDefinition(baseDef, wrappedDef), true)
+  assert.equal(sameToolDefinition(wrappedDef, baseDef), true)
+  const tools = { get: () => baseDef, getAll: () => [baseDef] }
+  assert.equal(resolveExecutionDefinition(tools, { name: 'bash', agent: {}, definition: wrappedDef }), wrappedDef)
+})
+
+test('overload & session-log-repair handle DSH 0.3.0 HTTP 413 CONTEXT_WINDOW_EXCEEDED, IMAGE_REQUEST_TOO_LARGE, and corrupt codes', () => {
+  assert.equal(
+    normalizeFailureCode({ code: 'CONTEXT_WINDOW_EXCEEDED', status: 413, message: '413 Request Entity Too Large' }),
+    'REQUEST_TOO_LARGE',
+  )
+  assert.equal(isOverloadFailure({ code: 'IMAGE_REQUEST_TOO_LARGE', message: 'image exceeds target bytes' }), false)
+  assert.equal(isCorruptSessionError({ code: 'SESSION_DATA_CORRUPT' }), true)
+  assert.equal(isCorruptSessionError({ code: 'SESSION_QUERY_CORRUPT_SESSION' }), true)
+})
+
+test('message-feedback handles all four DSH 0.3.0 rejection codes uniformly', async () => {
+  const ctx = fakeContext()
+  const codes = ['session/not-found', 'session/agent-busy', 'session/writer-held', 'gateway/internal']
+  let currentCode = 'session/not-found'
+  ctx.messageFeedback = {
+    list: async () => { throw Object.assign(new Error('fail'), { code: currentCode }) },
+    put: async () => { throw Object.assign(new Error('fail'), { code: currentCode }) },
+    delete: async () => { throw Object.assign(new Error('fail'), { code: currentCode }) },
+  }
+  const rt = { ctx, load: async () => {}, readOnly: () => undefined, isTeamSession: () => false }
+  installMessageFeedback(rt)
+
+  // list on session/not-found stays available with empty items
+  assert.deepEqual(await rt.feedbackEndpoint('list', { sessionId: 's1' }), { available: true, items: [] })
+
+  for (const code of codes) {
+    currentCode = code
+    const putRes = await rt.feedbackEndpoint('put', { sessionId: 's1', messageId: 'm1', rating: 'positive' })
+    assert.equal(putRes.ok, false)
+    assert.equal(putRes.error.code, code === 'session/not-found' ? 'session-not-found' : code)
+    const delRes = await rt.feedbackEndpoint('delete', { sessionId: 's1', messageId: 'm1', ifVersion: 'v1' })
+    assert.equal(delRes.ok, false)
+    assert.equal(delRes.error.code, code === 'session/not-found' ? 'session-not-found' : code)
+  }
+})
+
+test('speechCatalog and selectedSpeechProvider support DSH 0.3.0 auto selection and honor allowDeepseekAsr=false', async () => {
+  const autoCatalog = {
+    selection: { mode: 'auto', providerId: null, language: null },
+    providers: [
+      { id: 'deepseek-asr', preparation: { phase: 'ready' } },
+      { id: 'sensevoice', preparation: { phase: 'ready' } },
+    ],
+  }
+  const speech = { catalog: async () => ({ ok: true, value: autoCatalog }) }
+  assert.equal(selectedSpeechProvider(autoCatalog)?.id, 'deepseek-asr')
+  assert.equal(selectedSpeechProvider(autoCatalog, { allowDeepseekAsr: false })?.id, 'sensevoice')
+  assert.equal((await speechCatalog(speech)).usable, true)
+  assert.equal((await speechCatalog(speech, { allowDeepseekAsr: false })).usable, true)
+
+  const deepseekOnly = {
+    selection: { mode: 'auto', providerId: null },
+    providers: [{ id: 'deepseek-asr', preparation: { phase: 'ready' } }],
+  }
+  const onlySpeech = { catalog: async () => ({ ok: true, value: deepseekOnly }) }
+  assert.equal((await speechCatalog(onlySpeech, { allowDeepseekAsr: false })).usable, false)
+})
+
+test('styles-dsh conversation content factory and footer action selectors match both 0.2.2 and 0.3.0 DOM', () => {
+  const dom = new JSDOM(`<body>
+    <div id="c022"><div data-slot="main.conversation"><div class="a_root"><div id="body2" class="a_body"></div></div></div></div>
+    <div id="c030"><div data-slot="main.conversation"><div data-slot-factory="conversation.content"><div class="a_root"><div id="body3" class="a_body"></div></div></div></div></div>
+    <div id="f022"><div class="x_footArea"><div class="x_footerActions"><div><div id="acc2" class="bt-foot-account"></div></div></div></div></div>
+    <div id="f030"><div class="x_footArea"><div class="x_footerActions"><div><div data-slot-item><div id="acc3" class="bt-foot-account"></div></div></div></div></div></div>
+  </body>`)
+  const doc = dom.window.document
+  const convSel = '[data-slot="main.conversation"]>[class*="_root"]>[class*="_body"],[data-slot="main.conversation"]>[data-slot-factory="conversation.content"]>[class*="_root"]>[class*="_body"],[data-slot="main.conversation"]>[data-slot-item]>[class*="_root"]>[class*="_body"]'
+  assert.ok(DSH_CONVERSATION_CSS.includes(convSel))
+  assert.equal(doc.querySelector('#c022').querySelector(convSel)?.id, 'body2')
+  assert.equal(doc.querySelector('#c030').querySelector(convSel)?.id, 'body3')
+
+  const footSel = '[class*="_footArea"]>[class*="_footerActions"]>div>.bt-foot-account,[class*="_footArea"]>[class*="_footerActions"]>div>[data-slot-item]>.bt-foot-account'
+  assert.ok(DSH_SHELL_CSS.includes(footSel))
+  assert.equal(doc.querySelector('#f022').querySelector(footSel)?.id, 'acc2')
+  assert.equal(doc.querySelector('#f030').querySelector(footSel)?.id, 'acc3')
 })

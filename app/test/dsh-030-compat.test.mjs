@@ -504,11 +504,33 @@ test('dsh-session-services and dsh-client-bridge expose pendingInteractions, dot
   for (const fn of cleanups) fn()
 })
 
-test('classic-feedback-state maps DSH 0.3.0 session/not-found identically to session-not-found', () => {
+test('classic-feedback-state maps all four DSH 0.3.0 feedback rejection codes', () => {
   assert.equal(
     feedbackErrorMessage({ code: 'session/not-found' }, 'fallback'),
     feedbackErrorMessage({ code: 'session-not-found' }, 'fallback'),
   )
+  assert.match(feedbackErrorMessage({ code: 'session/agent-busy' }, 'fallback'), /busy/i)
+  assert.match(feedbackErrorMessage({ code: 'session/writer-held' }, 'fallback'), /another window/i)
+  assert.match(feedbackErrorMessage({ code: 'gateway/internal' }, 'fallback'), /feedback/i)
+})
+
+test('slots registry declares DSH 0.3.0 general group item slots, settings.notice, useResource, and full ThemeSnapshot', () => {
+  const reg = createSlotRegistry()
+  assert.ok(reg.spec('settings.notice'))
+  assert.ok(reg.spec('settings.general.group'))
+  for (const group of ['display', 'interaction', 'notifications', 'data', 'updates']) {
+    assert.ok(reg.spec(`settings.general.group.${group}.item`), `missing group slot ${group}`)
+  }
+  let captured
+  const Probe = (props) => {
+    captured = { theme: props.useTheme(s => s), hasUseResource: typeof props.useResource === 'function' }
+    return h('div', null, 'ok')
+  }
+  renderToStaticMarkup(h(SlotComponent, { entry: { component: Probe, pluginId: 'p1' }, owner: {}, registry: reg }))
+  assert.equal(captured.hasUseResource, true)
+  assert.equal(typeof captured.theme?.active?.tokens, 'object')
+  assert.ok(Array.isArray(captured.theme?.themes))
+  assert.equal(typeof captured.theme?.revision, 'number')
 })
 
 test('PluginTail InteractionTail renders DSH 0.3.0 split usePendingInteractions even when useSessionStatus omits pendingInteraction', () => {

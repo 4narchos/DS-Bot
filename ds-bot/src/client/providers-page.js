@@ -141,7 +141,7 @@ const ROUTE_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 // pi-ai's Gemini protocol needs a key, and sends only these thinking levels, each
 // under its own name.
 const GEMINI = 'google-generative-ai'
-const GEMINI_LEVELS = ['minimal', 'low', 'medium', 'high']
+const GEMINI_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh']
 // A model list moved onto Gemini keeps only the levels Gemini sends.
 const toGemini = models => (Array.isArray(models) ? models.map((model) => {
   const efforts = model?.reasoningEfforts

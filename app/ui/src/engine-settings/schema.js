@@ -58,7 +58,6 @@ export const EXTENSION_BUNDLES = [
 ]
 
 export const MORE_BUNDLES = [
-  '@deepseek-ai/dsh-cua-bundle',
   '@deepseek-ai/dsh-experimental-session-search',
   '@deepseek-ai/dsh-experimental-session-titles-bundle',
   '@deepseek-ai/dsh-experimental-badge-skill-bundle',
@@ -67,7 +66,6 @@ export const MORE_BUNDLES = [
 export const MORE_BUNDLE_SET = new Set(MORE_BUNDLES)
 
 export const EXPERIMENTAL_BUNDLES = new Set([
-  '@deepseek-ai/dsh-cua-bundle',
   '@deepseek-ai/dsh-experimental-voice-input-bundle',
   '@deepseek-ai/dsh-experimental-auto-review',
   '@deepseek-ai/dsh-experimental-session-search',
