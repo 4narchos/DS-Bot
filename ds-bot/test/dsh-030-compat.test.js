@@ -2,7 +2,7 @@
 // preserving full backward compatibility with DSH 0.2.2-rc.5.
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -981,4 +981,168 @@ test('styles-dsh conversation content factory and footer action selectors match 
   assert.ok(DSH_SHELL_CSS.includes(footSel))
   assert.equal(doc.querySelector('#f022').querySelector(footSel)?.id, 'acc2')
   assert.equal(doc.querySelector('#f030').querySelector(footSel)?.id, 'acc3')
+})
+
+test('office-skills resolves symlinked CLI argv1 and directory argv1 for DSH 0.3.0 single-skill office layout', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-office-symlink-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const realBinDir = join(dir, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib')
+  const officePkgDir = join(dir, 'lib', 'node_modules', '@deepseek-ai', 'dsh-skill-office')
+  mkdirSync(realBinDir, { recursive: true })
+  mkdirSync(join(officePkgDir, 'assets', 'office'), { recursive: true })
+  const realBin = join(realBinDir, 'bin.js')
+  writeFileSync(realBin, '// dsh bin')
+  writeFileSync(join(officePkgDir, 'package.json'), '{}')
+  writeFileSync(join(officePkgDir, 'assets', 'office', 'SKILL.md'), '---\nname: office\ndescription: x\n---\nbody')
+
+  mkdirSync(join(dir, 'bin'), { recursive: true })
+  const linkBin = join(dir, 'bin', 'dsh')
+  symlinkSync(realBin, linkBin)
+  assert.equal(hasSingleSkillDshOffice(undefined, { argv1: linkBin, env: {} }), true, 'follows symlinked CLI argv1')
+  assert.equal(hasSingleSkillDshOffice(undefined, { argv1: join(dir, 'lib'), env: {} }), true, 'handles directory argv1')
+})
+
+test('computer use keeps plain DSH sessions untouched on disable, releases on foreground->background downgrade, retains failed fallback ups, and marks 0.3.0 APP_ACCESS_DENIED as CUA_USER_DENIED', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-cua-r2-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEST_TEAM))
+  const ctx = fakeContext()
+  const sharedReleased = []
+  const botAgent = { id: 'w1', session: { id: 'w1' }, ctx: { tools: { register: () => () => {} } } }
+  const plainAgent = { id: 'plain-dsh-session', session: { id: 'plain-dsh-session' }, ctx: { tools: { register: () => () => {} } } }
+  const services = {
+    computerUse: { providerName: 'dsh-cua' },
+    cuaPrograms: { releaseInputs: async (agent) => { sharedReleased.push(agent.id) } },
+    agents: { list: () => [botAgent, plainAgent], get: id => (id === botAgent.id ? botAgent : (id === plainAgent.id ? plainAgent : undefined)) },
+  }
+  ctx.get = name => services[name]
+
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' })
+
+  // Downgrade foreground -> background must release held inputs (e.g. held useSystemInput keys).
+  sharedReleased.length = 0
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  assert.deepEqual(sharedReleased, ['w1'], 'foreground -> background downgrade releases held inputs')
+
+  // Disabling DS Bot computer use must NOT call releaseInputs on plain DSH sessions (`want = leave`).
+  sharedReleased.length = 0
+  await rt.computerEndpoint('set-enabled', { enabled: false })
+  assert.equal(sharedReleased.includes('plain-dsh-session'), false, 'plain DSH session must not be disrupted when disabling Bot computer use')
+
+  // Re-enable without cuaPrograms (self-mounted raw mode): verify failed fallback `up` is retained for retry,
+  // `toggleMouse` up omitting `useSystemInput` clears the down entry, and DSH 0.3.0 APP_ACCESS_DENIED wording sets CUA_USER_DENIED.
+  delete services.cuaPrograms
+  let failNextUp = true
+  const rawCalls = []
+  const cuaTool = {
+    name: 'cua',
+    async execute(args) {
+      rawCalls.push(args)
+      if (args.method === 'getApp' && args.params?.selector === 'Mail') {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Error: APP_ACCESS_DENIED: User denied this and all future access to "Mail". Do not use another tool to bypass this decision.' }],
+          error: {
+            message: 'APP_ACCESS_DENIED: User denied this and all future access to "Mail". Do not use another tool to bypass this decision.',
+            info: { name: 'NativeError', code: 'APP_ACCESS_DENIED' },
+          },
+        }
+      }
+      if (args.method === 'getApp') {
+        return { isError: false, value: { appHandle: 'h1', id: 'com.apple.Notes', name: 'Notes' }, content: [{ type: 'text', text: '{"appHandle":"h1"}' }] }
+      }
+      if (args.params?.direction === 'up' && failNextUp) {
+        failNextUp = false
+        return { isError: true, error: { message: 'transient helper error' }, content: [{ type: 'text', text: 'Error: transient' }] }
+      }
+      return { isError: false, value: { ok: true }, content: [{ type: 'text', text: '{"ok":true}' }] }
+    },
+  }
+  services.tools = { get: name => (name === 'cua' ? cuaTool : undefined), registered: () => [cuaTool] }
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' })
+
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const dispatch = async (args) => {
+    const exec = { name: 'cua', arguments: args, agent: botAgent, callId: `c-${rawCalls.length}`, token: Symbol('t'), definition: cuaTool }
+    const decision = await gate(exec, async () => ({ kind: 'allow' }))
+    assert.equal(decision?.kind, 'allow')
+    return track(exec, () => cuaTool.execute(args, exec))
+  }
+
+  await dispatch({ method: 'getApp', params: { selector: 'Notes' } })
+  // Verify DSH 0.3.0 APP_ACCESS_DENIED wording maps to CUA_USER_DENIED when user denies consent inside getApp.
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' })
+  const answerer = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  assert.equal(typeof answerer, 'function')
+  const deniedExec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Mail' } }, agent: botAgent, callId: 'c-deny', token: Symbol('d'), definition: cuaTool }
+  assert.equal((await gate(deniedExec, async () => ({ kind: 'allow' })))?.kind, 'allow')
+  const mailRes = await track(deniedExec, async () => {
+    const qPromise = answerer({
+      agent: botAgent,
+      questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Mail' } }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+    }, async () => 'next')
+    await new Promise(resolve => setImmediate(resolve))
+    const ask = Object.values(rt.computerLive().asks)[0]
+    assert.ok(ask)
+    await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' })
+    await qPromise
+    return cuaTool.execute(deniedExec.arguments, deniedExec)
+  })
+  assert.equal(mailRes?.error?.info?.code, 'CUA_USER_DENIED', 'DSH 0.3.0 APP_ACCESS_DENIED wording must map to CUA_USER_DENIED')
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' })
+
+  // Hold mouse with useSystemInput:true, then release WITHOUT useSystemInput (upstream followsPress): must clear tracked entry.
+  await dispatch({ method: 'toggleMouse', params: { appHandle: 'h1', windowId: 'win1', mouseButton: 'left', direction: 'down', useSystemInput: true } })
+  failNextUp = false
+  await dispatch({ method: 'toggleMouse', params: { appHandle: 'h1', windowId: 'win1', mouseButton: 'left', direction: 'up' } })
+  // Hold shift key, fail first takeover release, verify retry succeeds on second release (`stop`).
+  await dispatch({ method: 'sendKeyEvent', params: { appHandle: 'h1', windowId: 'win1', key: 'shift', direction: 'down' } })
+  failNextUp = true
+  rawCalls.length = 0
+  await rt.computerEndpoint('takeover', { botId: 'w1' })
+  assert.deepEqual(rawCalls.map(c => `${c.method}:${c.params.direction}`), ['sendKeyEvent:up'], 'only still-held key is released; cleared mouse is not re-sent')
+  rawCalls.length = 0
+  await rt.computerEndpoint('stop', { botId: 'w1' })
+  assert.deepEqual(rawCalls.map(c => `${c.method}:${c.params.direction}`), ['sendKeyEvent:up'], 'failed fallback up was retained and retried on stop')
+})
+
+test('speech auto mode falls back from deepseek-asr to local ready recognizer when allowDeepseekAsr is false', async () => {
+  const autoPickedDeepseek = {
+    maxAudioBytes: 1024 * 1024,
+    selection: { mode: 'auto', providerId: 'deepseek-asr', language: null },
+    providers: [
+      { id: 'deepseek-asr', preparation: { phase: 'ready' } },
+      { id: 'sensevoice', preparation: { phase: 'ready' } },
+    ],
+  }
+  const explicitDeepseek = {
+    maxAudioBytes: 1024 * 1024,
+    selection: { mode: 'explicit', providerId: 'deepseek-asr', language: null },
+    providers: [
+      { id: 'deepseek-asr', preparation: { phase: 'ready' } },
+      { id: 'sensevoice', preparation: { phase: 'ready' } },
+    ],
+  }
+  assert.equal(selectedSpeechProvider(autoPickedDeepseek, { allowDeepseekAsr: false })?.id, 'sensevoice')
+  assert.equal(selectedSpeechProvider(explicitDeepseek, { allowDeepseekAsr: false }), undefined)
+
+  const sent = []
+  const speech = {
+    catalog: async () => ({ ok: true, value: autoPickedDeepseek }),
+    transcribe: async (req) => { sent.push(req); return { ok: true, value: { text: 'hello' } } },
+  }
+  assert.equal((await speechCatalog(speech, { allowDeepseekAsr: false })).usable, true)
+  const text = await transcribeWave(speech, autoPickedDeepseek, new Uint8Array([1, 2, 3]), new AbortController().signal, { allowDeepseekAsr: false })
+  assert.equal(text, 'hello')
+  assert.equal(sent[0]?.providerId, 'sensevoice')
+  await assert.rejects(
+    transcribeWave(speech, explicitDeepseek, new Uint8Array([1, 2, 3]), new AbortController().signal, { allowDeepseekAsr: false }),
+    /DeepSeek speech recognition is off/,
+  )
 })

@@ -2190,7 +2190,8 @@ export function install(rt) {
     'CUA_USER_DENIED', // ComputerUseDenied: the user did not allow the app (computer/index.js)
     'CUA_SESSION_RESTARTED', // ComputerUseSessionRestarted: host restarted the driver session (computer/index.js)
     'USER_ACTIVE', // DSH 0.3.0 CUA: user moved mouse / pressed key during system input
-    'SYSTEM_INPUT_APPROVAL_DENIED', // DSH 0.3.0 CUA: user denied explicit system input
+    'SYSTEM_INPUT_DENIED', // DSH 0.3.0 CUA: user denied explicit system input
+    'SYSTEM_INPUT_APPROVAL_DENIED', // compatibility alias
     'SYSTEM_INPUT_APPROVAL_CANCELLED', // DSH 0.3.0 CUA: system input approval card dismissed
   ])
   const isNonRunawayToolError = (info) => {

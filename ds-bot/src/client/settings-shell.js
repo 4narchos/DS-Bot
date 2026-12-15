@@ -259,7 +259,7 @@ export function SettingsShell(props) {
   // A layout effect, so the Settings dialog changes hands before the next paint.
   useLayoutEffect(() => holdSeat?.(), [])
   const open = settings !== null && settings !== undefined
-  const openSettings = () => actions?.openSettings?.('overview')
+  const openSettings = sectionId => actions?.openSettings?.(typeof sectionId === 'string' && sectionId !== '' ? sectionId : 'overview')
   return h(Fragment, null,
     h('div', { className: SETTINGS_ROW_CLASS, 'data-rail': wide ? undefined : '' },
       wide ? renderSlot('settings.notice', { openSettings }) : null,

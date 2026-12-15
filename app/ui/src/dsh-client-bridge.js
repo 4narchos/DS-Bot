@@ -371,29 +371,91 @@ function extractModuleNamespace(mod) {
   return null
 }
 
+const DEFAULT_SEED_DESCRIPTORS = new Map([
+  ['@deepseek-ai/dsh-client-ui-primitives', {
+    packageName: '@deepseek-ai/dsh-client-ui-primitives',
+    assetsBase: '/api/ui-plugins/files/%40deepseek-ai%2Fdsh-client-ui-primitives/',
+    clientDir: '',
+  }],
+  ['@deepseek-ai/dsh-client-ui-slots', {
+    packageName: '@deepseek-ai/dsh-client-ui-slots',
+    assetsBase: '/api/ui-plugins/files/%40deepseek-ai%2Fdsh-client-ui-slots/',
+    clientDir: '',
+  }],
+])
+
+const SHARED_LOADER_SYM = Symbol.for('ds-bot.dsh-client-bridge.shared-loader')
+
+function ensureSharedModuleLoader(targetGlobal) {
+  const existing = targetGlobal.__ModuleLoader__
+  if (existing && existing[SHARED_LOADER_SYM]) return existing[SHARED_LOADER_SYM]
+  const listeners = new Set()
+  const upstreamLoad = existing && typeof existing.load === 'function' ? existing.load.bind(existing) : null
+  const queued = existing && Array.isArray(existing.pendingQueue) ? existing.pendingQueue.splice(0) : []
+  const buffered = [...queued]
+  const dispatch = (registration) => {
+    if (listeners.size === 0) {
+      buffered.push(registration)
+    } else {
+      let firstError = null
+      for (const listener of Array.from(listeners)) {
+        try {
+          listener(registration)
+        } catch (error) {
+          firstError ??= error
+        }
+      }
+      if (firstError !== null) throw firstError
+    }
+    if (upstreamLoad) upstreamLoad(registration)
+  }
+  const api = {
+    add(listener) {
+      listeners.add(listener)
+      if (buffered.length > 0) {
+        const items = buffered.splice(0)
+        for (const item of items) {
+          try { listener(item) } catch { /* ignore stale queued item */ }
+        }
+      }
+      return () => { listeners.delete(listener) }
+    },
+    dispatch,
+  }
+  const loaderObj = { mode: 'live', load: dispatch }
+  Object.defineProperty(loaderObj, SHARED_LOADER_SYM, { value: api, enumerable: false })
+  targetGlobal.__ModuleLoader__ = loaderObj
+  return api
+}
+
 const defaultBundledModules = new Map()
 function loadDefaultBundledModule(pkgId, importFn, targetGlobal) {
   let cached = defaultBundledModules.get(pkgId)
   if (!cached) {
     cached = (async () => {
       const registrations = []
-      const hostLoader = targetGlobal?.__ModuleLoader__
-      const prevLoad = hostLoader && typeof hostLoader.load === 'function' ? hostLoader.load : null
-      const wrappedLoad = prevLoad
-        ? (registration) => {
+      const shared = targetGlobal ? ensureSharedModuleLoader(targetGlobal) : null
+      const unsubscribe = shared
+        ? shared.add((registration) => {
             if (registration && stripClientSuffix(registration.id) === pkgId) {
               registrations.push(registration)
             }
-            return prevLoad(registration)
-          }
+          })
         : null
-      if (hostLoader && wrappedLoad) hostLoader.load = wrappedLoad
+      const needWindowShim = targetGlobal === globalThis && typeof globalThis.window === 'undefined'
+      if (needWindowShim) {
+        try { globalThis.window = targetGlobal } catch { /* ignore non-writable global */ }
+      }
       try {
         const mod = await importFn()
+        if (extractModuleNamespace(mod) === null && registrations.length === 0) {
+          defaultBundledModules.delete(pkgId)
+        }
         return { mod, registrations }
       } finally {
-        if (hostLoader && wrappedLoad && hostLoader.load === wrappedLoad) {
-          hostLoader.load = prevLoad
+        unsubscribe?.()
+        if (needWindowShim && globalThis.window === targetGlobal) {
+          try { delete globalThis.window } catch { /* ignore */ }
         }
       }
     })().catch((error) => {
@@ -453,13 +515,21 @@ export function createDshClientLoader({
   fetchImpl = globalThis.fetch,
   seedOverrides = null,
   seedLoaders = null,
+  seedDescriptors = null,
 } = {}) {
   const factories = new Map()
   const loadCache = new Map()
-  const descriptors = new Map()
+  const materializedMeta = new Map()
+  const descriptors = new Map(DEFAULT_SEED_DESCRIPTORS)
+  if (seedDescriptors && typeof seedDescriptors === 'object') {
+    for (const [key, desc] of Object.entries(seedDescriptors)) {
+      if (desc && typeof desc === 'object') descriptors.set(stripClientSuffix(key), desc)
+    }
+  }
   const pendingScripts = new Map()
   const materializing = new Set()
   const mountedMetaSheets = new Set()
+  let detachGlobalLoader = null
 
   const clearMountedMetaSheets = (ownerId) => {
     const prefix = `${ownerId}:`
@@ -511,17 +581,9 @@ export function createDshClientLoader({
   }
 
   const installGlobalLoader = () => {
-    const existing = targetGlobal.__ModuleLoader__
-    if (existing && Array.isArray(existing.pendingQueue)) {
-      const queued = existing.pendingQueue.splice(0)
-      for (const item of queued) {
-        try { register(item) } catch { /* ignore stale queued item */ }
-      }
-    }
-    targetGlobal.__ModuleLoader__ = {
-      mode: 'live',
-      load: register,
-    }
+    if (detachGlobalLoader !== null) return
+    const shared = ensureSharedModuleLoader(targetGlobal)
+    detachGlobalLoader = shared.add(register)
   }
 
   const resolveBundledSeed = async (pkgId, customLoader, defaultImport, seeds, fallback) => {
@@ -571,9 +633,7 @@ export function createDshClientLoader({
   let seedsPromise = null
   const getSeeds = () => {
     seedsPromise ??= (async () => {
-      if (typeof targetGlobal.__ModuleLoader__?.load !== 'function') {
-        installGlobalLoader()
-      }
+      installGlobalLoader()
       const baseSeeds = new Map([
         ['react', React],
         ['react/jsx-runtime', ReactJsxRuntime],
@@ -587,15 +647,21 @@ export function createDshClientLoader({
           if (value !== undefined) baseSeeds.set(key, value)
         }
       }
+      let slotsFromFallback = false
       if (!baseSeeds.has('@deepseek-ai/dsh-client-ui-slots')) {
         const slots = await resolveBundledSeed(
           '@deepseek-ai/dsh-client-ui-slots',
           seedLoaders?.['@deepseek-ai/dsh-client-ui-slots'],
           () => import('./dsh-client-slots-entry.js'),
           baseSeeds,
-          {},
+          null,
         )
-        baseSeeds.set('@deepseek-ai/dsh-client-ui-slots', slots)
+        if (slots) {
+          baseSeeds.set('@deepseek-ai/dsh-client-ui-slots', slots)
+        } else {
+          slotsFromFallback = true
+          baseSeeds.set('@deepseek-ai/dsh-client-ui-slots', {})
+        }
       }
       if (!baseSeeds.has('@deepseek-ai/dsh-client-ui-primitives')) {
         const primitives = await resolveBundledSeed(
@@ -607,8 +673,15 @@ export function createDshClientLoader({
         )
         baseSeeds.set('@deepseek-ai/dsh-client-ui-primitives', primitives)
       }
+      if (slotsFromFallback) {
+        // Do not pin an empty slots fallback across subsequent loads after global setup changes.
+        seedsPromise = null
+      }
       return baseSeeds
-    })()
+    })().catch((error) => {
+      seedsPromise = null
+      throw error
+    })
     return seedsPromise
   }
 
@@ -625,7 +698,11 @@ export function createDshClientLoader({
 
   const materialize = (key, ownerId, seeds) => {
     const cached = loadCache.get(key)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      const savedMeta = materializedMeta.get(key)
+      if (savedMeta) mountMetaStylesheets(ownerId, savedMeta.meta, savedMeta.requireFn)
+      return cached
+    }
     const registered = factories.get(key)
     if (!registered) {
       throw new Error(`dsh-bridge: no registered factory for "${key}"`)
@@ -681,6 +758,7 @@ export function createDshClientLoader({
       mountMetaStylesheets(ownerId, registered.meta, requireFn)
       claimStyles(ownerId, before)
       loadCache.set(key, exportsObj)
+      if (registered.meta !== undefined) materializedMeta.set(key, { meta: registered.meta, requireFn })
       return exportsObj
     } catch (error) {
       claimStyles(ownerId, before)
@@ -700,6 +778,12 @@ export function createDshClientLoader({
     }
     for (const key of Array.from(loadCache.keys())) {
       if (key === normalized || key.startsWith(`${normalized}/client.`)) loadCache.delete(key)
+    }
+    for (const key of Array.from(materializedMeta.keys())) {
+      if (key === normalized || key.startsWith(`${normalized}/client.`)) materializedMeta.delete(key)
+    }
+    if (DEFAULT_SEED_DESCRIPTORS.has(normalized)) {
+      seedsPromise = null
     }
     removeOwnedPluginStyles(normalized)
     clearMountedMetaSheets(normalized)
@@ -918,6 +1002,7 @@ export function createDshClientLoader({
       const dshCtx = createDshContext(ctx, runtime, ownerId)
       ctx.effect(() => () => {
         removeOwnedPluginStyles(ownerId)
+        clearMountedMetaSheets(ownerId)
       })
       return applyFn(dshCtx, {})
     }

@@ -4184,7 +4184,7 @@ export function install(rt) {
                             try { foldSurface = (await import('@deepseek-ai/dsh-session-store')).foldSurface } catch {}
                           }
                           if (typeof foldSurface === 'function' && typeof sessionMod.deriveEventMessage === 'function') {
-                            const surface = foldSurface(observedEvents, service('sessions')?.messageProjections ?? [])
+                            const surface = foldSurface(observedEvents, ctx.get?.('sessions')?.messageProjections ?? [])
                             const derived = []
                             for (const seq of surface.nodes) {
                               const msg = sessionMod.deriveEventMessage(observedEvents[seq], surface.projectedMessages)

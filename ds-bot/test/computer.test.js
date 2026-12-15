@@ -670,7 +670,17 @@ test('Windows Bots that can operate apps are told how input really lands', async
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')
   t.after(async () => { Object.defineProperty(process, 'platform', platform); await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
-  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  // Simulate legacy Windows `cua-driver-native` (absent 0.3.0 `dsh-cua-windows`) so this test
+  // verifies the `set_value` guidance consistently on both DSH 0.2.2 and DSH 0.3.0.
+  const services = {
+    loader: {
+      import: async (name) => {
+        if (name === '@deepseek-ai/dsh-cua-windows') throw Object.assign(new Error('not installed'), { code: 'ERR_MODULE_NOT_FOUND' })
+        return { name }
+      },
+    },
+    agents: { list: () => [] },
+  }
   ctx.get = name => services[name]
   withProvider(ctx, services)
   await rt.load()

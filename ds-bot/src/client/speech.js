@@ -6,17 +6,20 @@ export const VOICE_BUNDLE = '@deepseek-ai/dsh-experimental-voice-input-bundle'
 const USABLE = new Set(['ready', 'standby', 'waking'])
 
 // Resolve the active provider for a catalog across both DSH 0.2.2 (explicit `providerId`)
-// and DSH 0.3.0 (`selection.mode === 'auto'` with `providerId: null`). When `allowDeepseekAsr`
-// is false, `deepseek-asr` is never selected or treated as usable.
+// and DSH 0.3.0 (`selection.mode === 'auto'` with `providerId: null` or auto-picked
+// `'deepseek-asr'`). When `allowDeepseekAsr` is false, explicit `'deepseek-asr'` stays
+// refused while `mode === 'auto'` falls back to an eligible non-DeepSeek recognizer.
 export function selectedSpeechProvider(catalog, options = undefined) {
   const providers = Array.isArray(catalog?.providers) ? catalog.providers : []
   const allowDeepseek = options?.allowDeepseekAsr !== false
   const allowed = provider => typeof provider?.id === 'string' && provider.id.trim() !== ''
     && (allowDeepseek || provider.id.trim() !== 'deepseek-asr')
   const rawId = typeof catalog?.selection?.providerId === 'string' ? catalog.selection.providerId.trim() : ''
+  const isAuto = catalog?.selection?.mode === 'auto'
   if (rawId !== '') {
     const exact = providers.find(item => item?.id === rawId)
-    return exact !== undefined && allowed(exact) ? exact : undefined
+    if (exact !== undefined && allowed(exact)) return exact
+    if (!isAuto) return undefined
   }
   const candidates = providers.filter(allowed)
   return candidates.find(item => item.preparation === undefined || USABLE.has(item.preparation?.phase))
@@ -182,10 +185,11 @@ export async function transcribeWave(speech, catalog, wave, signal, options = un
   // to `catalog.selection`, which is not part of the `transcribe` request schema.
   const sel = catalog.selection ?? {}
   const rawId = typeof sel.providerId === 'string' ? sel.providerId.trim() : ''
+  const isAuto = sel.mode === 'auto'
   let providerId = rawId || undefined
   const language = (typeof sel.language === 'string' ? sel.language.trim() : '') || undefined
   if (options?.allowDeepseekAsr === false) {
-    if (!providerId) {
+    if (!providerId || (isAuto && providerId === 'deepseek-asr')) {
       const picked = selectedSpeechProvider(catalog, options)
       providerId = picked && (picked.preparation === undefined || USABLE.has(picked.preparation?.phase)) ? picked.id.trim() : undefined
     }

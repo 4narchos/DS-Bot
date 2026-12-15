@@ -4,12 +4,16 @@
 // - `uiSession.pendingInteractions`, dotted `uiSession.*`, and `uiResponsive` in third-party DSH plugin bridge
 // - `session/not-found` feedback error code
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { createOwnPrimitivesPlugin, resolveDshClientEntry, tryResolveDshClientEntry, tryResolveDshClientSubpath } from '../vite.config.js'
+import { createUiPluginsResource } from '../engine/ui-plugins.js'
 
 const appDir = fileURLToPath(new URL('..', import.meta.url))
 const appRequire = createRequire(import.meta.url)
@@ -67,7 +71,7 @@ const { outputFiles } = await build({
 })
 
 const mod = { exports: {} }
-runInNewContext(outputFiles[0].text, {
+const vmGlobals = {
   module: mod,
   exports: mod.exports,
   require: (id) => {
@@ -101,7 +105,8 @@ runInNewContext(outputFiles[0].text, {
   RegExp,
   Error,
   TypeError,
-})
+}
+runInNewContext(outputFiles[0].text, vmGlobals)
 
 const {
   React,
@@ -549,4 +554,180 @@ test('PluginTail InteractionTail renders DSH 0.3.0 split usePendingInteractions 
   assert.match(html, /data-approval-card/)
   assert.match(html, /echo hi/)
   assert.match(html, /Allow Alpha to run this command/)
+})
+
+test('createUiPluginsResource serves built-in DSH 0.3.0 seed split chunks and KaTeX fonts while blocking .map and traversal', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-seed-assets-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const libDir = join(root, 'lib')
+  mkdirSync(join(libDir, 'assets', 'vendor', 'katex', 'dist', 'fonts'), { recursive: true })
+  writeFileSync(join(root, 'package.json'), '{"name":"@deepseek-ai/dsh-client-ui-primitives"}')
+  writeFileSync(join(libDir, 'client.python.js'), 'window.__ModuleLoader__.load({id:"@deepseek-ai/dsh-client-ui-primitives",chunk:"client.python.js",factory:()=>({lang:"python"})})')
+  writeFileSync(join(libDir, 'client.python.js.map'), '{"version":3}')
+  writeFileSync(join(libDir, 'assets', 'vendor', 'katex', 'dist', 'fonts', 'KaTeX_Main-Regular.woff2'), 'woff2-bytes')
+
+  const handler = createUiPluginsResource({
+    getSnapshot: async () => ({ uiPluginsDir: root, plugins: [], roots: new Map() }),
+    authorizeRequest: () => undefined,
+    resolveSeedDir: (pkg) => (pkg === '@deepseek-ai/dsh-client-ui-primitives' ? libDir : null),
+  })
+  const base = 'http://127.0.0.1/api/ui-plugins/files/%40deepseek-ai%2Fdsh-client-ui-primitives/'
+
+  const chunkRes = await handler(new Request(`${base}client.python.js`), { principal: { kind: 'owner' } })
+  assert.equal(chunkRes.status, 200)
+  assert.match(chunkRes.headers.get('content-type') ?? '', /javascript/)
+  assert.match(await chunkRes.text(), /client\.python\.js/)
+
+  const fontRes = await handler(new Request(`${base}assets/vendor/katex/dist/fonts/KaTeX_Main-Regular.woff2`), { principal: { kind: 'owner' } })
+  assert.equal(fontRes.status, 200)
+  assert.equal(fontRes.headers.get('content-type'), 'font/woff2')
+  assert.equal(await fontRes.text(), 'woff2-bytes')
+
+  const mapRes = await handler(new Request(`${base}client.python.js.map`), { principal: { kind: 'owner' } })
+  assert.equal(mapRes.status, 403, '.map source maps must stay blocked')
+
+  const traversalRes = await handler(new Request(`${base}..%2Fpackage.json`), { principal: { kind: 'owner' } })
+  assert.equal(traversalRes.status, 403, 'path traversal outside lib/ must stay blocked')
+})
+
+test('createDshClientLoader resolves primitives require.async split chunks, KaTeX asset URLs, concurrent loaders, and stylesheet remounts after invalidate', async () => {
+  const sharedTarget = {}
+  const loadedUrls = []
+  let resolvedFontUrl = ''
+  let loadedLang = null
+
+  const makeSeedLoaders = () => ({
+    '@deepseek-ai/dsh-client-ui-slots': async () => {
+      sharedTarget.__ModuleLoader__.load({
+        id: '@deepseek-ai/dsh-client-ui-slots',
+        factory: () => ({ SlotCore: class SlotCore {}, apply() {} }),
+      })
+      return {}
+    },
+    '@deepseek-ai/dsh-client-ui-primitives': async () => {
+      sharedTarget.__ModuleLoader__.load({
+        id: '@deepseek-ai/dsh-client-ui-primitives',
+        meta: () => ({
+          stylesheets: {
+            katex: {
+              text: ({ asset }) => {
+                resolvedFontUrl = asset('plugins/@deepseek-ai/dsh-client-ui-primitives/assets/vendor/katex/dist/fonts/KaTeX_Main-Regular.woff2')
+                return `@font-face{src:url(${resolvedFontUrl})}`
+              },
+            },
+          },
+        }),
+        factory: (req) => ({
+          Button: () => 'btn',
+          loadPython: () => req.async('./client.python.js'),
+          fontAsset: () => req.asset('plugins/@deepseek-ai/dsh-client-ui-primitives/assets/vendor/katex/dist/fonts/KaTeX_Main-Regular.woff2'),
+          apply() {},
+        }),
+      })
+      return {}
+    },
+  })
+
+  const loaderA = createDshClientLoader({
+    targetGlobal: sharedTarget,
+    seedLoaders: makeSeedLoaders(),
+    scriptLoader: async (url) => {
+      loadedUrls.push(url)
+      if (url.endsWith('/client.python.js')) {
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          chunk: 'client.python.js',
+          factory: () => ({ lang: 'python' }),
+        })
+        return
+      }
+      sharedTarget.__ModuleLoader__.load({
+        id: 'plugin-a',
+        factory: (req) => ({
+          apply() {
+            const prims = req('@deepseek-ai/dsh-client-ui-primitives')
+            resolvedFontUrl = prims.fontAsset()
+            loadedLang = prims.loadPython()
+          },
+        }),
+      })
+    },
+  })
+  const loaderB = createDshClientLoader({
+    targetGlobal: sharedTarget,
+    seedLoaders: makeSeedLoaders(),
+    scriptLoader: async () => {
+      sharedTarget.__ModuleLoader__.load({
+        id: 'plugin-b',
+        factory: (req) => ({
+          apply() {
+            assert.equal(typeof req('@deepseek-ai/dsh-client-ui-slots').SlotCore, 'function')
+          },
+        }),
+      })
+    },
+  })
+
+  const [mountA, mountB] = await Promise.all([
+    loaderA.loadDshClientPlugin({ packageName: 'plugin-a', url: '/plugins/a/client.js' }),
+    loaderB.loadDshClientPlugin({ packageName: 'plugin-b', url: '/plugins/b/client.js' }),
+  ])
+  mountA({ id: 'plugin-a', slots: createSlotRegistry(), effect: () => () => {} })
+  mountB({ id: 'plugin-b', slots: createSlotRegistry(), effect: () => () => {} })
+
+  assert.equal(
+    resolvedFontUrl,
+    '/api/ui-plugins/files/%40deepseek-ai%2Fdsh-client-ui-primitives/assets/vendor/katex/dist/fonts/KaTeX_Main-Regular.woff2',
+  )
+  const pyChunk = await loadedLang
+  assert.deepEqual(pyChunk, { lang: 'python' })
+  assert.ok(
+    loadedUrls.includes('/api/ui-plugins/files/%40deepseek-ai%2Fdsh-client-ui-primitives/client.python.js'),
+    `expected split chunk URL, got ${JSON.stringify(loadedUrls)}`,
+  )
+
+  // Verify stylesheet remounts after invalidate() when document.head exists.
+  const prevDoc = vmGlobals.document
+  const styles = []
+  vmGlobals.document = {
+    head: {
+      append(el) { styles.push(el) },
+      querySelector: () => null,
+      querySelectorAll(sel) {
+        const m = /data-plugin="([^"]+)"/.exec(sel)
+        if (!m) return []
+        return styles.filter(el => el.attrs['data-plugin'] === m[1])
+      },
+    },
+    querySelectorAll(sel) {
+      const m = /data-plugin="([^"]+)"/.exec(sel)
+      if (!m) return []
+      return styles.filter(el => el.attrs['data-plugin'] === m[1])
+    },
+    getElementById: () => null,
+    createElement() {
+      const el = {
+        attrs: {},
+        textContent: '',
+        setAttribute(k, v) { this.attrs[k] = v },
+        remove() {
+          const i = styles.indexOf(el)
+          if (i >= 0) styles.splice(i, 1)
+        },
+      }
+      return el
+    },
+  }
+  try {
+    loaderA.invalidate('@deepseek-ai/dsh-client-ui-primitives')
+    const mountA2 = await loaderA.loadDshClientPlugin({ packageName: 'plugin-a', url: '/plugins/a/client.js' })
+    mountA2({ id: 'plugin-a', slots: createSlotRegistry(), effect: () => () => {} })
+    assert.ok(
+      styles.some(el => el.attrs['data-plugin'] === '@deepseek-ai/dsh-client-ui-primitives' && el.textContent.includes('KaTeX_Main-Regular.woff2')),
+      'seed meta stylesheets must re-mount after invalidate()',
+    )
+  } finally {
+    if (prevDoc === undefined) delete vmGlobals.document
+    else vmGlobals.document = prevDoc
+  }
 })

@@ -3,7 +3,7 @@
 // checks and edits Office packages). Registered when a `skills` service exists;
 // the sub-fiber stays inactive where it does not, so the plugin runs the same
 // in DSH Web, DSH Desktop and the desktop app.
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, sep } from 'node:path'
 import { isSea } from 'node:sea'
@@ -36,11 +36,26 @@ export function hasSingleSkillDshOffice(resolvePkg, { ctx, env = process.env, ar
     }
   }
   const resolvers = [hostRequire]
+  const resolveAnchor = (raw) => {
+    if (typeof raw !== 'string' || raw === '') return undefined
+    let target = raw
+    try { target = realpathSync(raw) } catch {}
+    try {
+      if (statSync(target).isDirectory()) return join(target, 'package.json')
+    } catch {}
+    return target
+  }
   const basePaths = [
-    typeof argv1 === 'string' && argv1 !== '' ? argv1 : undefined,
+    resolveAnchor(argv1),
     typeof ctx?.loader?.baseDir === 'string' && ctx.loader.baseDir !== '' ? join(ctx.loader.baseDir, 'package.json') : undefined,
     typeof env?.DS_BOT_RUNTIME_DIR === 'string' && env.DS_BOT_RUNTIME_DIR !== '' ? join(env.DS_BOT_RUNTIME_DIR, 'package.json') : undefined,
   ].filter(Boolean)
+  try {
+    const llmUrl = import.meta.resolve('@deepseek-ai/dsh-llm')
+    if (typeof llmUrl === 'string' && llmUrl.startsWith('file:')) {
+      basePaths.push(fileURLToPath(llmUrl))
+    }
+  } catch {}
   for (const base of basePaths) {
     try { resolvers.push(createRequire(base)) } catch {}
   }

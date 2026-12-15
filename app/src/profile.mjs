@@ -23,6 +23,7 @@ export const RETIRED_WHEN_UNINSTALLED_BUNDLES = [
   '@deepseek-ai/dsh-cua-bundle',
   '@deepseek-ai/dsh-personalized-recommendations',
   '@deepseek-ai/dsh-deepseek-chat-import',
+  '@deepseek-ai/dsh-client-ui-rewind',
 ]
 // The app's own manifest is the installation: DSH imports plugins only from the installation's dependency
 // graph, resolves bundles there first, and keeps the bundles it names as direct dependencies from removal.

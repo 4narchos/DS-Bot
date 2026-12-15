@@ -107683,7 +107683,7 @@ function SettingsShell(props) {
   (0, import_react109.useEffect)(() => showing ? actions.holdSettingsLook?.() : void 0, [showing]);
   (0, import_react109.useLayoutEffect)(() => holdSeat?.(), []);
   const open = settings !== null && settings !== void 0;
-  const openSettings = () => actions?.openSettings?.("overview");
+  const openSettings = (sectionId) => actions?.openSettings?.(typeof sectionId === "string" && sectionId !== "" ? sectionId : "overview");
   return (0, import_react109.createElement)(
     import_react109.Fragment,
     null,
@@ -110538,9 +110538,11 @@ function selectedSpeechProvider(catalog, options = void 0) {
   const allowDeepseek = options?.allowDeepseekAsr !== false;
   const allowed2 = (provider) => typeof provider?.id === "string" && provider.id.trim() !== "" && (allowDeepseek || provider.id.trim() !== "deepseek-asr");
   const rawId = typeof catalog?.selection?.providerId === "string" ? catalog.selection.providerId.trim() : "";
+  const isAuto = catalog?.selection?.mode === "auto";
   if (rawId !== "") {
     const exact = providers.find((item) => item?.id === rawId);
-    return exact !== void 0 && allowed2(exact) ? exact : void 0;
+    if (exact !== void 0 && allowed2(exact)) return exact;
+    if (!isAuto) return void 0;
   }
   const candidates = providers.filter(allowed2);
   return candidates.find((item) => item.preparation === void 0 || USABLE.has(item.preparation?.phase)) ?? candidates[0];
@@ -110687,10 +110689,11 @@ async function transcribeWave(speech, catalog, wave2, signal, options = void 0) 
   if (wave2.byteLength > catalog.maxAudioBytes) throw captureError("too-long");
   const sel = catalog.selection ?? {};
   const rawId = typeof sel.providerId === "string" ? sel.providerId.trim() : "";
+  const isAuto = sel.mode === "auto";
   let providerId = rawId || void 0;
   const language2 = (typeof sel.language === "string" ? sel.language.trim() : "") || void 0;
   if (options?.allowDeepseekAsr === false) {
-    if (!providerId) {
+    if (!providerId || isAuto && providerId === "deepseek-asr") {
       const picked = selectedSpeechProvider(catalog, options);
       providerId = picked && (picked.preparation === void 0 || USABLE.has(picked.preparation?.phase)) ? picked.id.trim() : void 0;
     }

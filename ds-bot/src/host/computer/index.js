@@ -743,17 +743,19 @@ export function install(rt) {
     if (!params || typeof params !== 'object') return undefined
     const handle = typeof params.appHandle === 'string' ? params.appHandle : ''
     const win = typeof params.windowId === 'string' ? params.windowId : ''
-    const sys = params.useSystemInput === true ? '1' : '0'
     if (method === 'sendKeyEvent' && typeof params.key === 'string' && params.key !== '') {
+      const sys = params.useSystemInput === true ? '1' : '0'
       return `key:${handle}:${win}:${params.key}:${sys}`
     }
     if (method === 'toggleMouse') {
+      // Upstream `toggleMouse(direction: 'up')` allows omitting `useSystemInput` via
+      // `followsPress`, so match held mouse buttons regardless of `useSystemInput`.
       const btn = typeof params.mouseButton === 'string' && params.mouseButton !== '' ? params.mouseButton : 'left'
-      return `mouse:${handle}:${win}:${btn}:${sys}`
+      return `mouse:${handle}:${win}:${btn}`
     }
     return undefined
   }
-  const noteHeldInputResult = (agent, call, args) => {
+  const noteHeldInputResult = (agent, call, args, definition) => {
     if (agent === undefined || agent === null || call?.provider !== 'cua') return
     if (call.method !== 'sendKeyEvent' && call.method !== 'toggleMouse') return
     const params = args?.params
@@ -764,12 +766,18 @@ export function install(rt) {
     const list = trackedHeldInputs.get(agent) ?? []
     const next = list.filter(entry => entry.key !== key)
     if (dir === 'down') {
-      next.push({ key, method: call.method, params: { ...params, direction: 'up' } })
+      next.push({
+        key,
+        method: call.method,
+        params: { ...params, direction: 'up' },
+        ...(typeof definition?.execute === 'function' ? { tool: definition } : {}),
+      })
     }
     if (next.length > 0) trackedHeldInputs.set(agent, next)
     else trackedHeldInputs.delete(agent)
   }
-  const resolveRawCuaTool = () => {
+  const resolveRawCuaTool = (entry) => {
+    if (typeof entry?.tool?.execute === 'function') return entry.tool
     const tools = service('tools')
     if (typeof tools?.get === 'function') {
       const direct = tools.get('cua')
@@ -781,25 +789,54 @@ export function install(rt) {
     return undefined
   }
   const releaseHeldInputsForAgent = async (agent) => {
-    if (agent === undefined || agent === null) return
+    if (agent === undefined || agent === null) return true
     const fallback = trackedHeldInputs.get(agent)
     trackedHeldInputs.delete(agent)
+    const retainUnconfirmed = (entries) => {
+      if (!Array.isArray(entries) || entries.length === 0) return
+      const current = trackedHeldInputs.get(agent) ?? []
+      const currentKeys = new Set(current.map(item => item.key))
+      const merged = [...entries.filter(item => !currentKeys.has(item.key)), ...current]
+      if (merged.length > 0) trackedHeldInputs.set(agent, merged)
+    }
     const programs = service('cuaPrograms')
     if (typeof programs?.releaseInputs === 'function') {
-      try { await programs.releaseInputs(agent) } catch {}
-      return
-    }
-    if (!Array.isArray(fallback) || fallback.length === 0) return
-    const cuaTool = resolveRawCuaTool()
-    if (typeof cuaTool?.execute !== 'function') return
-    for (const entry of [...fallback].reverse()) {
       try {
-        await cuaTool.execute(
+        await programs.releaseInputs(agent)
+        return true
+      } catch (error) {
+        retainUnconfirmed(fallback)
+        rt.warn?.('ds-bot: releasing held computer-use inputs failed for %s: %s', agent?.id ?? 'agent', error)
+        return false
+      }
+    }
+    if (!Array.isArray(fallback) || fallback.length === 0) return true
+    const failed = []
+    for (const entry of [...fallback].reverse()) {
+      const cuaTool = resolveRawCuaTool(entry)
+      if (typeof cuaTool?.execute !== 'function') {
+        failed.push(entry)
+        continue
+      }
+      try {
+        const res = await cuaTool.execute(
           { method: entry.method, params: entry.params },
           { agent, callId: `cua-release-${randomUUID()}`, signal: AbortSignal.timeout(5000) },
         )
-      } catch {}
+        if (res && typeof res === 'object' && res.isError === true) {
+          failed.push(entry)
+          rt.warn?.('ds-bot: fallback release %s failed for %s: %s', entry.method, agent?.id ?? 'agent', res.error?.message ?? 'tool error')
+        }
+      } catch (error) {
+        failed.push(entry)
+        rt.warn?.('ds-bot: fallback release %s threw for %s: %s', entry.method, agent?.id ?? 'agent', error)
+      }
     }
+    if (failed.length > 0) {
+      retainUnconfirmed([...failed].reverse())
+      return false
+    }
+    return true
   }
   const liveAgentsForBot = (botId) => {
     const found = new Set()
@@ -821,8 +858,9 @@ export function install(rt) {
   }
   const releaseHeldInputsForBot = async (botId) => {
     const agents = liveAgentsForBot(botId)
-    if (agents.length === 0) return
-    await Promise.allSettled(agents.map(agent => releaseHeldInputsForAgent(agent)))
+    if (agents.length === 0) return true
+    const outcomes = await Promise.allSettled(agents.map(agent => releaseHeldInputsForAgent(agent)))
+    return outcomes.every(item => item.status === 'fulfilled' && item.value !== false)
   }
   const releaseHeldInputsForAll = async () => {
     const found = new Set()
@@ -835,11 +873,19 @@ export function install(rt) {
           if (sid !== undefined && rt.isBotSession?.(sid)) found.add(agent)
         }
       }
-      for (const held of applied.values()) if (held?.agent !== undefined) found.add(held.agent)
+      // Never touch plain DSH sessions (`want = 'leave'` in `applied`) when DS Bot
+      // stops or disables its own Bot computer-use switch.
+      for (const [sid, held] of applied) {
+        if (held?.agent !== undefined && rt.isBotSession?.(sid)) found.add(held.agent)
+      }
     }
-    for (const agent of trackedHeldInputs.keys()) found.add(agent)
-    if (found.size === 0) return
-    await Promise.allSettled([...found].map(agent => releaseHeldInputsForAgent(agent)))
+    for (const agent of trackedHeldInputs.keys()) {
+      const sid = agent?.session?.id ?? agent?.id
+      if (sid !== undefined && rt.isBotSession?.(sid)) found.add(agent)
+    }
+    if (found.size === 0) return true
+    const outcomes = await Promise.allSettled([...found].map(agent => releaseHeldInputsForAgent(agent)))
+    return outcomes.every(item => item.status === 'fulfilled' && item.value !== false)
   }
   async function unmountProvider() {
     await releaseHeldInputsForAll()
@@ -2510,7 +2556,9 @@ export function install(rt) {
         : (result?.content ?? []).map(part => part?.type === 'text' ? part.text : '').join('\n').replace(/^Error:\s*/i, '')
       const errorCode = result?.error?.code ?? result?.error?.info?.code
       if (!message.startsWith('APP_ACCESS_DENIED:') && errorCode !== 'APP_ACCESS_DENIED') return undefined
-      return nonEmpty(message.match(/^APP_ACCESS_DENIED: The user denied access to (.+?)\. Do not retry/)?.[1])
+      const v022 = message.match(/^APP_ACCESS_DENIED: The user denied access to (.+?)\. Do not retry/)?.[1]
+      const v030 = message.match(/^APP_ACCESS_DENIED: User denied (?:this and all future )?access to "(.+?)"\. Do not use another tool/)?.[1]
+      return nonEmpty(v022 ?? v030)
     }
     try {
       let result = await (getApp ? getAppScope.run(flight, next) : next())
@@ -2568,7 +2616,7 @@ export function install(rt) {
       recordGeo(sessionId, payload)
       // A refused or failed call pointed nowhere.
       if (payload !== null) {
-        noteHeldInputResult(exec.agent, call, exec.arguments)
+        noteHeldInputResult(exec.agent, call, exec.arguments, exec.definition)
         emitCursor(exec, call, payload)
       }
       // The screenshot's image rides in the content parts, not the value: the
@@ -2897,12 +2945,16 @@ export function install(rt) {
     const ticket = trackLevelMutation(botId, level)
     const superseded = Object.assign(new Error('A newer computer-use level replaced the Full-access setting'), { code: 'computer/level-superseded' })
     try {
+      let prevLevel
       const outcome = await mutateBotComputer({
         botId,
         validate: level === 'full' ? () => {
           if (hasDowngradeAfter(botId, ticket.seq)) throw superseded
         } : undefined,
-        prepare: freshBot => ({ apply: () => applyLevel(freshBot, level) }),
+        prepare: (freshBot) => {
+          prevLevel = levelOf(freshBot)
+          return { apply: () => applyLevel(freshBot, level) }
+        },
         onCommit: level === 'off' ? () => { markOffEpoch(botId) } : undefined,
       }).catch(error => {
         if (error === superseded) return { superseded: true }
@@ -2920,7 +2972,9 @@ export function install(rt) {
         leases.releaseBot(bot.id)
         clearBotUnexecutedLeases(bot.id)
         settleControl(bot.id)
-      } else if (level === 'view') {
+      } else if (level === 'view' || (prevLevel !== undefined && LEVELS.indexOf(level) < LEVELS.indexOf(prevLevel))) {
+        // Release held inputs whenever permissions decrease (including foreground/full -> background)
+        // so held `useSystemInput` keys/buttons are never stranded behind the foreground gate.
         await releaseHeldInputsForBot(bot.id)
       }
       refreshComputer()
@@ -3146,13 +3200,14 @@ export function install(rt) {
   const cancelBotComputer = (botId) => {
     markRevokeEpoch(botId)
     abortCalls(botId)
-    void releaseHeldInputsForBot(botId)
+    const released = releaseHeldInputsForBot(botId)
     leases.releaseBot(botId)
     clearBotUnexecutedLeases(botId)
     const ctl = controlOf(botId)
     if (ctl.state !== 'user') ctl.state = 'idle'
     ctl.waitingFor = undefined
     for (const ask of [...pendingAsks.values()]) if (ask.botId === botId) ask.resolve('deny', { cancelled: true })
+    return released
   }
   const stopBotWork = async (botId) => {
     await rt.stopChat?.(botId)
@@ -3161,8 +3216,7 @@ export function install(rt) {
     }
   }
   const stopBot = async (botId) => {
-    cancelBotComputer(botId)
-    await releaseHeldInputsForBot(botId)
+    await cancelBotComputer(botId)
     await stopBotWork(botId)
     return true
   }

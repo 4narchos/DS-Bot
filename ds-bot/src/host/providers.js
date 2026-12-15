@@ -1172,6 +1172,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
   // A blank route for an endpoint DSH ships nothing about: what the add page offers.
   function customTemplate(map, settings) {
     const section = map.get(PI_AI)
+    const geminiLevels = geminiLevelsOf(section)
     return {
       id: '', name: '', family: 'pi-ai', declared: true, isNew: true,
       revision: section?.revision,
@@ -1183,7 +1184,13 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       displayName: { value: '', placeholder: '' },
       baseURL: { value: '', placeholder: '', env: [] },
       api: { value: '', choices: protocolsOf(section) },
-      models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: PI_AI_DEFAULTS, reasoningLevels: reasoningLevelsOf(section), levelsOnly: false, listable: true, hasCatalog: false, maxModels: MAX_MODELS },
+      models: {
+        user: null, overrides: null, inherited: [], installed: [], served: [],
+        defaults: PI_AI_DEFAULTS,
+        reasoningLevels: reasoningLevelsOf(section),
+        ...(geminiLevels.includes('xhigh') ? { geminiLevels } : {}),
+        levelsOnly: false, listable: true, hasCatalog: false, maxModels: MAX_MODELS,
+      },
       retry: { ...retryShapeOf(section, ['providers', '_', 'retryPolicy']) ?? retryShapeOf(undefined, []), value: null, inherited: null },
     }
   }
@@ -1214,6 +1221,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
           }
         })
       : null
+    const geminiLevels = geminiLevelsOf(section)
     return {
       id: preset.id,
       name: preset.name,
@@ -1232,7 +1240,13 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       displayName: { value: preset.name, placeholder: preset.name },
       baseURL: { value: preset.baseURL, placeholder: preset.baseURL, env: [], ...(preset.baseURLs ? { byApi: preset.baseURLs } : {}) },
       api: { value: preset.api, choices: preset.baseURLs ? protocolsOf(section).filter(item => Object.hasOwn(preset.baseURLs, item)) : protocolsOf(section) },
-      models: { user: starterModels, overrides: null, inherited: [], installed: [], served: [], defaults: PI_AI_DEFAULTS, reasoningLevels: reasoningLevelsOf(section), levelsOnly: false, listable: true, maxModels: MAX_MODELS },
+      models: {
+        user: starterModels, overrides: null, inherited: [], installed: [], served: [],
+        defaults: PI_AI_DEFAULTS,
+        reasoningLevels: reasoningLevelsOf(section),
+        ...(geminiLevels.includes('xhigh') ? { geminiLevels } : {}),
+        levelsOnly: false, listable: true, maxModels: MAX_MODELS,
+      },
       retry: { ...retryShapeOf(section, ['providers', '_', 'retryPolicy']) ?? retryShapeOf(undefined, []), value: null, inherited: null },
     }
   }

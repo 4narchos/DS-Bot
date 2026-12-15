@@ -2049,24 +2049,39 @@ export function install(rt) {
                 ? await Promise.resolve().then(() => speech.catalog()).catch(() => null)
                 : null
               const catalog = rawCatalog && typeof rawCatalog === 'object'
-                ? (rawCatalog.ok === false
-                    ? null
-                    : (rawCatalog.ok === true && rawCatalog.value && typeof rawCatalog.value === 'object'
+                ? (typeof rawCatalog.ok === 'boolean'
+                    ? (rawCatalog.ok === true && rawCatalog.value && typeof rawCatalog.value === 'object'
                         ? rawCatalog.value
-                        : rawCatalog))
+                        : null)
+                    : rawCatalog)
                 : null
+              const providers = Array.isArray(catalog?.providers) ? catalog.providers : []
+              const usablePhases = new Set(['ready', 'standby', 'waking'])
+              const isUsableNonDeepseek = (item) => (
+                typeof item?.id === 'string'
+                && item.id.trim() !== ''
+                && item.id.trim() !== 'deepseek-asr'
+                && (item.preparation === undefined || usablePhases.has(item.preparation?.phase))
+              )
               const selectedId = typeof catalog?.selection?.providerId === 'string' ? catalog.selection.providerId.trim() : ''
+              const isAuto = catalog?.selection?.mode === 'auto'
               if (selectedId !== '') {
-                effectiveProvider = selectedId
-              } else if (Array.isArray(catalog?.providers)) {
-                const usablePhases = new Set(['ready', 'standby', 'waking'])
-                const fallback = catalog.providers.find(item => (
-                  typeof item?.id === 'string'
-                  && item.id.trim() !== ''
-                  && item.id.trim() !== 'deepseek-asr'
-                  && (item.preparation === undefined || usablePhases.has(item.preparation?.phase))
-                ))
-                effectiveProvider = fallback?.id.trim()
+                const matched = providers.find(item => typeof item?.id === 'string' && item.id.trim() === selectedId)
+                if (selectedId === 'deepseek-asr') {
+                  if (isAuto) {
+                    effectiveProvider = providers.find(isUsableNonDeepseek)?.id.trim()
+                  } else {
+                    effectiveProvider = 'deepseek-asr'
+                  }
+                } else if (providers.length === 0) {
+                  effectiveProvider = selectedId
+                } else if (matched !== undefined && isUsableNonDeepseek(matched)) {
+                  effectiveProvider = matched.id.trim()
+                } else if (isAuto) {
+                  effectiveProvider = providers.find(isUsableNonDeepseek)?.id.trim()
+                }
+              } else {
+                effectiveProvider = providers.find(isUsableNonDeepseek)?.id.trim()
               }
             }
             if (!effectiveProvider || effectiveProvider === 'deepseek-asr') {
