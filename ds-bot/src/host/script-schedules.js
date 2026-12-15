@@ -353,6 +353,20 @@ const MAX_APPROVAL_DISPLAY_CHARS = 500
 const WEEKDAY_EN = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 const WEEKDAY_ZH = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 
+function formatWeekdayRanges(days, names, rangeSep, listSep) {
+  const sorted = [...new Set(days.filter(d => Number.isInteger(d) && d >= 1 && d <= 7))].sort((a, b) => a - b)
+  const parts = []
+  for (let i = 0; i < sorted.length; ) {
+    let end = i
+    while (end + 1 < sorted.length && sorted[end + 1] === sorted[end] + 1) end += 1
+    if (end - i >= 2) parts.push(`${names[sorted[i] - 1]}${rangeSep}${names[sorted[end] - 1]}`)
+    else if (end === i + 1) parts.push(names[sorted[i] - 1], names[sorted[end] - 1])
+    else parts.push(names[sorted[i] - 1])
+    i = end + 1
+  }
+  return parts.join(listSep)
+}
+
 function formatWhenSummary(when) {
   if (!when || typeof when !== 'object') return { en: 'schedule', zh: '计划' }
   switch (when.kind) {
@@ -372,8 +386,8 @@ function formatWhenSummary(when) {
     }
     case 'weekly': {
       const days = Array.isArray(when.weekdays) ? when.weekdays : []
-      const enDays = days.map(day => WEEKDAY_EN[day - 1]).filter(Boolean).join(',')
-      const zhDays = days.map(day => WEEKDAY_ZH[day - 1]).filter(Boolean).join('、')
+      const enDays = formatWeekdayRanges(days, WEEKDAY_EN, '-', ',')
+      const zhDays = formatWeekdayRanges(days, WEEKDAY_ZH, '至', '、')
       const tz = when.timeZone || 'UTC'
       return {
         en: `weekly ${enDays} ${when.time} ${tz}`.trim(),
@@ -1471,22 +1485,28 @@ export function createScriptSchedules(rt) {
     if (promptChanged) changedFields.push('prompt')
     if (scriptChanged) changedFields.push('script')
 
-    const headerWhenEn = clipInline(whenSummary.en, 36)
-    const headerWhenZh = clipInline(whenSummary.zh, 28)
     const enHeader = action === 'Create'
-      ? `Create scheduled check script "${shortTitle}" (${headerWhenEn})?`
+      ? `Create scheduled check script "${shortTitle}" (${whenSummary.en})?`
       : onlyResume
-        ? `Resume scheduled check script "${shortTitle}" (${headerWhenEn})?`
+        ? `Resume scheduled check script "${shortTitle}" (${whenSummary.en})?`
         : resuming
-          ? `Update and resume scheduled check script "${shortTitle}" (${headerWhenEn})?`
-          : `Update scheduled check script "${shortTitle}" (${headerWhenEn})?`
+          ? (whenChanged
+            ? `Update and resume scheduled check script "${shortTitle}"?`
+            : `Update and resume scheduled check script "${shortTitle}" (${whenSummary.en})?`)
+          : (whenChanged
+            ? `Update scheduled check script "${shortTitle}"?`
+            : `Update scheduled check script "${shortTitle}" (${whenSummary.en})?`)
     const zhHeader = action === 'Create'
-      ? `创建定时检查脚本「${shortTitle}」（${headerWhenZh}）吗？`
+      ? `创建定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
       : onlyResume
-        ? `恢复运行定时检查脚本「${shortTitle}」（${headerWhenZh}）吗？`
+        ? `恢复运行定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
         : resuming
-          ? `更新并恢复运行定时检查脚本「${shortTitle}」（${headerWhenZh}）吗？`
-          : `更新定时检查脚本「${shortTitle}」（${headerWhenZh}）吗？`
+          ? (whenChanged
+            ? `更新并恢复运行定时检查脚本「${shortTitle}」吗？`
+            : `更新并恢复运行定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`)
+          : (whenChanged
+            ? `更新定时检查脚本「${shortTitle}」吗？`
+            : `更新定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`)
 
     const buildDisplay = (lang) => {
       const isEn = lang === 'en'
@@ -1499,14 +1519,14 @@ export function createScriptSchedules(rt) {
       }
       if (titleChanged) {
         lines.push(isEn
-          ? `Title: "${clipInline(previous.title, 20)}" → "${clipInline(title, 20)}"`
-          : `名称：「${clipInline(previous.title, 20)}」→「${clipInline(title, 20)}」`)
+          ? `Title: "${clipInline(previous.title, 24)}" → "${clipInline(title, 24)}"`
+          : `名称：「${clipInline(previous.title, 24)}」→「${clipInline(title, 24)}」`)
       }
       if (whenChanged) {
         const prevWhen = formatWhenSummary(previous.when)
         lines.push(isEn
-          ? `Schedule: ${clipInline(prevWhen.en, 34)} → ${clipInline(whenSummary.en, 34)}`
-          : `计划：${clipInline(prevWhen.zh, 26)} → ${clipInline(whenSummary.zh, 26)}`)
+          ? `Schedule: ${prevWhen.en} → ${whenSummary.en}`
+          : `计划：${prevWhen.zh} → ${whenSummary.zh}`)
       }
       if (timeoutChanged) {
         lines.push(isEn ? `Timeout: ${prevTimeoutMs}ms → ${timeoutMs}ms` : `超时：${prevTimeoutMs}ms → ${timeoutMs}ms`)

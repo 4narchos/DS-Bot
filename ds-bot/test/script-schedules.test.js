@@ -958,6 +958,24 @@ test('schedule_script approval copy keeps timing, resume action, and changed pro
   assert.match(allChangedCard.displayReason.zh, /超时：30000ms → 45000ms/)
   assert.match(allChangedCard.displayReason.zh, /唤醒提示词：Immediately wake SRE/)
   assert.match(allChangedCard.displayReason.zh, /脚本已修改：\n.*SENTINEL_SCRIPT_MARKER/s)
+
+  // 5. Weekly 7-day timezone-only edit (America/Los_Angeles -> America/New_York):
+  //    both EN and ZH must clearly preserve the full time AND both before/after timezones.
+  await captureHostCard(() => tool.execute({
+    action: 'edit',
+    id: created.id,
+    when: { kind: 'weekly', time: '09:30', timeZone: 'America/Los_Angeles', weekdays: [1, 2, 3, 4, 5, 6, 7] },
+  }, exec))
+  const { card: tzCard } = await captureHostCard(() => tool.execute({
+    action: 'edit',
+    id: created.id,
+    when: { kind: 'weekly', time: '09:30', timeZone: 'America/New_York', weekdays: [1, 2, 3, 4, 5, 6, 7] },
+  }, exec))
+  assert.ok(tzCard)
+  assert.ok(tzCard.displayReason.en.length <= 500)
+  assert.ok(tzCard.displayReason.zh.length <= 500)
+  assert.match(tzCard.displayReason.en, /Schedule: weekly Mon-Sun 09:30:00 America\/Los_Angeles → weekly Mon-Sun 09:30:00 America\/New_York/)
+  assert.match(tzCard.displayReason.zh, /计划：每周周一至周日 09:30:00 America\/Los_Angeles → 每周周一至周日 09:30:00 America\/New_York/)
 })
 
 test('schedule_script edit rejects expired one-shot task on active=true BEFORE opening approval card', async (t) => {

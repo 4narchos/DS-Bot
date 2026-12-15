@@ -2692,16 +2692,19 @@ test('Code Mode narrows directLocal approval pause to the initiating run and sub
   off2()
   await delay(140)
 
-  // 2b. Top-level normal DSH `approval/request` outside run_code in the same session must NOT pause an unrelated run_code.
+  // 2b. Top-level normal DSH `approval/request` arriving AFTER an unrelated `run_code` is already running
+  //     in the same session must NOT pause that running script's foreground timer.
   let resolveTopDsh
+  const unrelatedDshPromise = runCode('return await tools.slow_no_approval({})', 'cm-unrelated-dsh')
+  await delay(20)
   const topDshPending = ctx.waterfall('approval/request', {
     agent,
     toolName: 'bash',
     callId: 'top-dsh-1',
     reason: 'Top-level DSH bash approval',
   }, () => new Promise(resolve => { resolveTopDsh = resolve }))
-  const unrelatedDshRes = await runCode('return await tools.slow_no_approval({})', 'cm-unrelated-dsh')
-  assert.match(textOf(unrelatedDshRes), /\[Script running \(cm-unrelated-dsh\)/, 'top-level DSH approval/request outside run_code must not pause unrelated running script')
+  const unrelatedDshRes = await unrelatedDshPromise
+  assert.match(textOf(unrelatedDshRes), /\[Script running \(cm-unrelated-dsh\)/, 'top-level DSH approval/request arriving while script runs must not pause unrelated running script')
   resolveTopDsh?.('rejected')
   await topDshPending
   await delay(140)
