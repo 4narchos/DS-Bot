@@ -625,23 +625,30 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   }
   const cancelBackgroundDownload = (cancel, downloadPromise) => {
     if (downloadPromise) {
-      const wait = Promise.resolve(downloadPromise).catch(() => {})
+      const prior = cancelling
+      const next = Promise.resolve(downloadPromise).catch(() => {})
+      const wait = prior ? Promise.all([prior, next]).then(() => {}) : next
       cancelling = wait
       void wait.finally(() => { if (cancelling === wait) cancelling = null })
     }
     try { cancel?.cancel?.() } catch { /* ignore */ }
   }
-  const install = async () => {
-    if (readyDownload.disarmed) return
+  const canInstallNow = () => {
+    if (stopped || readyDownload.disarmed) return false
     const currentState = holder.state()
     const targetVersion = readyDownload.version ?? (currentState.phase === 'downloaded' ? currentState.version : null)
     if (typeof targetVersion === 'string' && !isCandidateEligible(targetVersion, activeChannel)) {
       readyDownload.disarm()
       if (currentState.phase === 'downloaded') set({ phase: 'idle' })
-      return
+      return false
     }
-    if (readyDownload.version !== null && !readyDownload.hasEligible()) return
+    if (readyDownload.version !== null && !readyDownload.hasEligible()) return false
+    return true
+  }
+  const install = async () => {
+    if (!canInstallNow()) return
     await beforeInstall()
+    if (!canInstallNow()) return
     updater.quitAndInstall(true, true)
   }
   let asked

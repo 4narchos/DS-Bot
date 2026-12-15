@@ -2270,4 +2270,185 @@ describe('update channels and anti-rollback', () => {
     assert.equal(beforeInstallCalls, 1)
     assert.deepEqual(updater.installs, [[true, true]])
   })
+
+  test('cancelling a manual download wrapper does not clobber an unsettled underlying cancellation wait', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.12'
+    let activeDownloadPromise = null
+    let rejectOldDownload
+    let checkCalls = 0
+    let reusedOld = false
+    let manualCalls = 0
+    let alphaDownloadedResolve
+    const alphaDownloaded = new Promise((resolve) => { alphaDownloadedResolve = resolve })
+
+    updater.checkForUpdates = async () => {
+      checkCalls += 1
+      if (checkCalls === 1) {
+        const info = { version: '0.4.13' }
+        activeDownloadPromise = new Promise((_res, rej) => { rejectOldDownload = rej })
+        updater.emit('update-available', info)
+        return {
+          isUpdateAvailable: true,
+          updateInfo: info,
+          cancellationToken: { cancelled: false, cancel() { this.cancelled = true } },
+          downloadPromise: activeDownloadPromise,
+        }
+      }
+      const info = { version: '0.4.14-alpha.1' }
+      updater.emit('update-available', info)
+      if (activeDownloadPromise !== null) {
+        reusedOld = true
+        return {
+          isUpdateAvailable: true,
+          updateInfo: info,
+          cancellationToken: { cancelled: false, cancel() { this.cancelled = true } },
+          downloadPromise: activeDownloadPromise,
+        }
+      }
+      const nextDownload = Promise.resolve().then(() => {
+        updater.emit('update-downloaded', info)
+        alphaDownloadedResolve()
+        return ['alpha.exe']
+      })
+      return {
+        isUpdateAvailable: true,
+        updateInfo: info,
+        cancellationToken: { cancelled: false, cancel() { this.cancelled = true } },
+        downloadPromise: nextDownload,
+      }
+    }
+    updater.downloadHandler = async () => {
+      manualCalls += 1
+      return ['manual.exe']
+    }
+
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'stable',
+      autoUpdate: true,
+      inFlightWaitMs: 25,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+    await updates.latest()
+    assert.equal(updates.state().phase, 'downloading')
+
+    // 1) Turn autoUpdate off -> cancels old download (still unsettled) and moves to 'available'.
+    updates.setAutoUpdate(false)
+    assert.equal(updates.state().phase, 'available')
+
+    // 2) User clicks manual download (enters outer wrapper awaiting old cancel), then immediately switches channel.
+    //    setChannel cancels the wrapper; cancelBackgroundDownload MUST chain the prior unsettled cancel.
+    updates.download()
+    assert.equal(updates.state().phase, 'downloading')
+    updates.setChannel('alpha')
+    updates.setAutoUpdate(true)
+
+    await updates.latest()
+    await sleep(40)
+    assert.equal(manualCalls, 0)
+    assert.equal(reusedOld, false, 'must NOT reuse unsettled old downloadPromise after wrapper cancelled')
+    assert.equal(checkCalls, 1, 'must still wait for original downloadPromise to settle before checking')
+    assert.equal(updates.state().phase, 'failed')
+
+    // 3) Once original download settles, recovery check runs cleanly and downloads 0.4.14-alpha.1.
+    activeDownloadPromise = null
+    updater.emit('update-cancelled', { version: '0.4.13' })
+    rejectOldDownload(new Error('Cancelled'))
+
+    await alphaDownloaded
+    await updates.latest()
+    assert.equal(reusedOld, false)
+    assert.equal(checkCalls, 2)
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(updates.state().version, '0.4.14-alpha.1')
+  })
+
+  test('install() re-checks eligibility after beforeInstall() and aborts if a non-staging upgrade invalidated the payload', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.12'
+    let beforeInstallEnteredResolve
+    const beforeInstallEntered = new Promise((resolve) => { beforeInstallEnteredResolve = resolve })
+    let releaseBeforeInstall
+    const beforeInstallGate = new Promise((resolve) => { releaseBeforeInstall = resolve })
+
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'stable',
+      autoUpdate: true,
+      beforeInstall: async () => {
+        beforeInstallEnteredResolve()
+        await beforeInstallGate
+      },
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+    await updates.latest()
+
+    updater.emit('update-downloaded', { version: '0.4.13' })
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(updater.autoInstallOnAppQuit, true)
+
+    // User clicks install; while Host is stopping inside beforeInstall(), a channel switch begins an alpha upgrade.
+    const installPromise = updates.install()
+    await beforeInstallEntered
+
+    updater.found = () => ({
+      isUpdateAvailable: true,
+      updateInfo: { version: '0.4.14-alpha.1' },
+      downloadPromise: new Promise(() => {}),
+    })
+    updates.setChannel('alpha')
+    await updates.latest()
+    assert.equal(updates.state().phase, 'downloading')
+    assert.equal(updater.autoInstallOnAppQuit, false)
+
+    releaseBeforeInstall()
+    await installPromise
+    assert.deepEqual(updater.installs, [], 'install() must not call quitAndInstall after beforeInstall if payload became non-intact')
+  })
+
+  test('enabling autoUpdate during a manual non-staging upgrade keeps autoInstallOnAppQuit disarmed, and stray update-cancelled recovers', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.12'
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.12',
+      channel: 'stable',
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+
+    // 1) Downloaded 0.4.13 with autoUpdate=false (disarmed is false, intact is true).
+    updater.emit('update-downloaded', { version: '0.4.13' })
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(updater.autoInstallOnAppQuit, false)
+
+    // 2) Switch to alpha (available only), then start manual upgrade download -> beginUpgrade sets intact=false (disarmed stays false).
+    updater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.14-alpha.1' }, downloadPromise: null })
+    updates.setChannel('alpha')
+    await updates.latest()
+    assert.equal(updates.state().phase, 'available')
+
+    updater.downloadHandler = () => new Promise(() => {})
+    updates.download()
+    await new Promise((resolve) => { setImmediate(resolve) })
+    assert.equal(updates.state().phase, 'downloading')
+
+    // 3) Enabling autoUpdate mid-upgrade exercises syncQuitInstall() -> isQuitInstallDisarmed() with !intact & !disarmed.
+    updates.setAutoUpdate(true)
+    assert.equal(updater.autoInstallOnAppQuit, false, 'syncQuitInstall must not re-arm autoInstallOnAppQuit while prior payload is !intact')
+
+    // 4) External/unexpected update-cancelled (cancelling === null) must recover instead of stranding downloading.
+    updater.emit('update-cancelled', { version: '0.4.14-alpha.1' })
+    assert.equal(updates.state().phase, 'available')
+    assert.equal(updates.state().version, '0.4.14-alpha.1')
+    assert.equal(updater.autoInstallOnAppQuit, false)
+  })
 })
