@@ -155,6 +155,7 @@ export function install(rt) {
   const stopWaiters = new Set()
   const preparations = new WeakMap()
   const mountAttempts = new WeakMap()
+  const inflightMounts = new WeakMap()
   let nextMountAttempt = 0
   const beginMountAttempt = (agent, name) => {
     let attempts = mountAttempts.get(agent)
@@ -166,6 +167,28 @@ export function install(rt) {
   const isMountAttemptCurrent = (agent, name, token) => mountAttempts.get(agent)?.get(name) === token
   const invalidateMountAttempt = (agent, name) => {
     mountAttempts.get(agent)?.delete(name)
+  }
+  const hasTimedOutInflightMounts = agent => {
+    const byName = inflightMounts.get(agent)
+    if (!byName) return false
+    for (const entry of byName.values()) {
+      if (entry.timedOut) return true
+    }
+    return false
+  }
+  const clearSettledTimedOutState = agent => {
+    if (hasTimedOutInflightMounts(agent)) return
+    const preparation = preparations.get(agent)
+    if (preparation?.retained) preparations.delete(agent)
+    if (!activeReconciles.has(agent) && !queued.has(agent)) reconcileStalled.delete(agent)
+  }
+  const deleteInflightMount = (agent, name, expected) => {
+    const byName = inflightMounts.get(agent)
+    if (!byName) return
+    if (expected !== undefined && byName.get(name) !== expected) return
+    if (!byName.delete(name)) return
+    if (byName.size === 0) inflightMounts.delete(agent)
+    clearSettledTimedOutState(agent)
   }
   const startupSessions = new Map()
   const inflightResolutions = new Map()
@@ -281,6 +304,9 @@ export function install(rt) {
     return { acquire, cancelAll }
   }
   const foregroundLimiter = createLimiter(prepareConcurrency)
+  // Timed-out queued foreground preparations spill into this bounded pool so a
+  // timeout burst neither blocks healthy foreground callers nor bypasses concurrency limits.
+  const backgroundLimiter = createLimiter(startupConcurrency)
   const raceWithTimeout = (promise, timeoutMs, { signal } = {}) => {
     if (stopped) return Promise.resolve('stopped')
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'))
@@ -887,123 +913,165 @@ export function install(rt) {
     }
     if (mount?.fiber) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
   }
-  const mountOne = async (agent, bot, agentMounts, name) => {
+  const reusableInflightMount = (agent, bot, name, item = own(library(), name)) => {
+    if (!item) return undefined
+    const existing = inflightMounts.get(agent)?.get(name)
+    if (!existing) return undefined
+    if (!isMountAttemptCurrent(agent, name, existing.attempt)) return undefined
+    if (existing.snapshotKey !== mountSnapshotKeyFor(item, bot?.id)) return undefined
+    return existing
+  }
+  const mountOne = (agent, bot, agentMounts, name) => {
     const sessionId = agent.session.id
     const item = own(library(), name)
     if (!item) {
       invalidateMountAttempt(agent, name)
-      return
+      deleteInflightMount(agent, name)
+      return Promise.resolve()
     }
+    const existing = reusableInflightMount(agent, bot, name, item)
+    if (existing) return existing.promise
+    const startSecretRevision = secretRevision
     const attempt = beginMountAttempt(agent, name)
-    const isAttemptCurrent = () => isMountAttemptCurrent(agent, name, attempt)
-    const isStale = () => stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts
-    const isSuperseded = () => isStale() || !isAttemptCurrent()
-    const isUnapprovedStdio = candidate => candidate?.kind === 'mcp' && candidate.transport === 'stdio' && candidate.approved !== true
-    const desiredStillIncludes = () => {
+    const entry = {
+      snapshotKey: mountSnapshotKeyFor(item, bot?.id),
+      attempt,
+      timedOut: false,
+      promise: null,
+    }
+    let byName = inflightMounts.get(agent)
+    if (!byName) inflightMounts.set(agent, byName = new Map())
+    const previousEntry = byName.get(name)
+    byName.set(name, entry)
+    if (previousEntry && preparations.get(agent)?.retained) preparations.delete(agent)
+    const run = async () => {
       try {
-        return desiredFor(agent, botOfSession(sessionId)).has(name)
-      } catch {
-        return false
-      }
-    }
-    const drop = async expected => {
-      if (expected === undefined) return
-      const mount = agentMounts.get(name)
-      if (mount !== expected) return
-      agentMounts.delete(name)
-      await disposeMount(mount)
-    }
-    if (isUnapprovedStdio(item)) {
-      const previous = agentMounts.get(name)
-      if (previous !== undefined) await drop(previous)
-      if (isSuperseded() || own(library(), name) !== item || !isUnapprovedStdio(item) || !desiredStillIncludes()) return
-      statusSet(bot.id, name, sessionId, { state: 'needs-approval' })
-      return
-    }
-    if (item.kind === 'mcp' && typeof rt.resolveExternalForBot === 'function') {
-      const secretNames = referencedSecretNames(item)
-      if (secretNames.size > 0) {
-        await rt.resolveExternalForBot(bot.id, { names: secretNames }).catch(() => {})
-        if (isSuperseded()) return
-        const currentItem = own(library(), name)
-        if (currentItem !== item || isUnapprovedStdio(currentItem) || !desiredStillIncludes()) return
-      }
-    }
-    let config
-    try {
-      config = configFor(item, bot.id)
-    } catch (error) {
-      const previous = agentMounts.get(name)
-      if (previous !== undefined) await drop(previous)
-      if (isSuperseded() || own(library(), name) !== item || isUnapprovedStdio(item) || !desiredStillIncludes()) return
-      statusSet(bot.id, name, sessionId, { state: 'error', error: redact(error.message).slice(0, 300) })
-      return
-    }
-    const key = `${name}:${createHash('sha256').update(JSON.stringify(config)).digest('hex')}`
-    const previous = agentMounts.get(name)
-    if (previous?.key === key) {
-      previous.attempt = attempt
-      return
-    }
-    if (previous !== undefined) await drop(previous)
-    if (isSuperseded() || agentMounts.has(name) || own(library(), name) !== item || isUnapprovedStdio(item) || !desiredStillIncludes()) return
-    statusSet(bot.id, name, sessionId, { state: 'connecting' })
-    const mounted = { key, active: true, registrations: new Set(), name, sessionId, attempt }
-    agentMounts.set(name, mounted)
-    try {
-      const register = create => {
-        if (!mounted.active) return () => {}
-        const unregister = create()
-        const remove = () => {
-          mounted.registrations.delete(remove)
-          return unregister()
+        const isAttemptCurrent = () => isMountAttemptCurrent(agent, name, attempt)
+        const isStale = () => stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts
+        const isSuperseded = () => isStale() || !isAttemptCurrent()
+        const isUnapprovedStdio = candidate => candidate?.kind === 'mcp' && candidate.transport === 'stdio' && candidate.approved !== true
+        const desiredStillIncludes = () => {
+          try {
+            return desiredFor(agent, botOfSession(sessionId)).has(name)
+          } catch {
+            return false
+          }
         }
-        mounted.registrations.add(remove)
-        return remove
-      }
-      const plugin = item.kind === 'skill'
-        ? {
-          name: `ds-bot-capability-skill-${name}`,
-          inject: ['skills'],
-          apply(c) {
-            c.effect(() => register(() => c.skills.register({ name: config.name, description: config.description, source: 'runtime', content: config.content })))
-          },
+        const drop = async expected => {
+          if (expected === undefined) return
+          const mount = agentMounts.get(name)
+          if (mount !== expected) return
+          agentMounts.delete(name)
+          await disposeMount(mount)
         }
-        : await loadMcpPlugin()
-      if (isStale() || agentMounts.get(name) !== mounted) {
-        mounted.active = false
-        return
+        if (isUnapprovedStdio(item)) {
+          const previous = agentMounts.get(name)
+          if (previous !== undefined) await drop(previous)
+          if (isSuperseded() || own(library(), name) !== item || !isUnapprovedStdio(item) || !desiredStillIncludes()) return
+          statusSet(bot.id, name, sessionId, { state: 'needs-approval' })
+          return
+        }
+        if (item.kind === 'mcp' && typeof rt.resolveExternalForBot === 'function') {
+          const secretNames = referencedSecretNames(item)
+          if (secretNames.size > 0) {
+            await rt.resolveExternalForBot(bot.id, { names: secretNames }).catch(() => {})
+            if (isSuperseded()) return
+            const currentItem = own(library(), name)
+            if (currentItem !== item || isUnapprovedStdio(currentItem) || !desiredStillIncludes()) return
+            if (secretRevision === startSecretRevision) {
+              entry.snapshotKey = mountSnapshotKeyFor(item, bot.id)
+            }
+          }
+        }
+        let config
+        try {
+          config = configFor(item, bot.id)
+        } catch (error) {
+          const previous = agentMounts.get(name)
+          if (previous !== undefined) await drop(previous)
+          if (isSuperseded() || own(library(), name) !== item || isUnapprovedStdio(item) || !desiredStillIncludes()) return
+          statusSet(bot.id, name, sessionId, { state: 'error', error: redact(error.message).slice(0, 300) })
+          return
+        }
+        const key = `${name}:${createHash('sha256').update(JSON.stringify(config)).digest('hex')}`
+        const previous = agentMounts.get(name)
+        if (previous?.key === key) {
+          previous.attempt = attempt
+          if (previous.settled) return
+          if (previous.entry) entry.timedOut = entry.timedOut || previous.entry.timedOut
+          previous.entry = entry
+          await previous.done
+          return
+        }
+        if (previous !== undefined) await drop(previous)
+        if (isSuperseded() || agentMounts.has(name) || own(library(), name) !== item || isUnapprovedStdio(item) || !desiredStillIncludes()) return
+        statusSet(bot.id, name, sessionId, { state: 'connecting' })
+        const mountDone = Promise.withResolvers()
+        const mounted = { key, active: true, registrations: new Set(), name, sessionId, attempt, entry, settled: false, done: mountDone.promise }
+        agentMounts.set(name, mounted)
+        try {
+          const register = create => {
+            if (!mounted.active) return () => {}
+            const unregister = create()
+            const remove = () => {
+              mounted.registrations.delete(remove)
+              return unregister()
+            }
+            mounted.registrations.add(remove)
+            return remove
+          }
+          const plugin = item.kind === 'skill'
+            ? {
+              name: `ds-bot-capability-skill-${name}`,
+              inject: ['skills'],
+              apply(c) {
+                c.effect(() => register(() => c.skills.register({ name: config.name, description: config.description, source: 'runtime', content: config.content })))
+              },
+            }
+            : await loadMcpPlugin()
+          if (isStale() || agentMounts.get(name) !== mounted) {
+            mounted.active = false
+            return
+          }
+          if (!desiredStillIncludes() || isUnapprovedStdio(own(library(), name))) {
+            await drop(mounted)
+            return
+          }
+          let mountContext = agent.ctx
+          if (item.kind === 'mcp') {
+            const tools = agent.ctx.tools
+            const scopedTools = Object.create(tools ?? null)
+            scopedTools.register = (...args) => register(() => tools.register(...args))
+            mountContext = agent.ctx.extend({ tools: scopedTools })
+          }
+          const fiber = item.kind === 'skill' ? mountContext.plugin(plugin) : mountContext.plugin(plugin, config)
+          mounted.fiber = fiber
+          await fiber.await()
+          if (isStale() || agentMounts.get(name) !== mounted) {
+            if (mounted.active) await disposeMount(mounted)
+            return
+          }
+          statusSet(bot.id, name, sessionId, { state: 'ready' })
+        } catch (error) {
+          if (isStale() || agentMounts.get(name) !== mounted) {
+            if (mounted.active) await disposeMount(mounted)
+            return
+          }
+          await drop(mounted)
+          if (isStale() || !isMountAttemptCurrent(agent, name, mounted.attempt) || agentMounts.has(name) || !desiredStillIncludes()) return
+          const message = redact([error, error?.cause].filter(Boolean).map(part => String(part?.message ?? part)).join(': ') || 'Connection failed').slice(0, 300)
+          statusSet(bot.id, name, sessionId, { state: 'error', error: message })
+          rt.warn('ds-bot: capability %s mount for %s failed: %s', name, sessionId, message)
+        } finally {
+          mounted.settled = true
+          mountDone.resolve()
+        }
+      } finally {
+        deleteInflightMount(agent, name, entry)
       }
-      if (!desiredStillIncludes() || isUnapprovedStdio(own(library(), name))) {
-        await drop(mounted)
-        return
-      }
-      let mountContext = agent.ctx
-      if (item.kind === 'mcp') {
-        const tools = agent.ctx.tools
-        const scopedTools = Object.create(tools ?? null)
-        scopedTools.register = (...args) => register(() => tools.register(...args))
-        mountContext = agent.ctx.extend({ tools: scopedTools })
-      }
-      const fiber = item.kind === 'skill' ? mountContext.plugin(plugin) : mountContext.plugin(plugin, config)
-      mounted.fiber = fiber
-      await fiber.await()
-      if (isStale() || agentMounts.get(name) !== mounted) {
-        if (mounted.active) await disposeMount(mounted)
-        return
-      }
-      statusSet(bot.id, name, sessionId, { state: 'ready' })
-    } catch (error) {
-      if (isStale() || agentMounts.get(name) !== mounted) {
-        if (mounted.active) await disposeMount(mounted)
-        return
-      }
-      await drop(mounted)
-      if (isStale() || !isMountAttemptCurrent(agent, name, mounted.attempt) || agentMounts.has(name) || !desiredStillIncludes()) return
-      const message = redact([error, error?.cause].filter(Boolean).map(part => String(part?.message ?? part)).join(': ') || 'Connection failed').slice(0, 300)
-      statusSet(bot.id, name, sessionId, { state: 'error', error: message })
-      rt.warn('ds-bot: capability %s mount for %s failed: %s', name, sessionId, message)
     }
+    entry.promise = run()
+    return entry.promise
   }
   const desiredFor = (agent, bot) => {
     const sessionId = agent.session.id
@@ -1050,6 +1118,12 @@ export function install(rt) {
         if (!desired.has(name)) attempts.delete(name)
       }
     }
+    const pending = inflightMounts.get(agent)
+    if (pending) {
+      for (const name of pending.keys()) {
+        if (!desired.has(name)) deleteInflightMount(agent, name)
+      }
+    }
   }
   const safePruneAgent = agent => {
     try {
@@ -1072,7 +1146,6 @@ export function install(rt) {
       if (own(lib, name)?.kind === 'skill') skills.push(name)
       else mcps.push(name)
     }
-    let anyTimedOut = false
     const runMount = async name => {
       if (stopped) return
       try {
@@ -1083,12 +1156,25 @@ export function install(rt) {
     }
     // Mount in-memory skills before bounded MCP handshakes so slow servers never delay skills.
     await Promise.all(skills.map(runMount))
-    await runBounded(mcps, mountConcurrency(), async name => {
+    // Skip MCPs whose unchanged in-flight mount already timed out so newly added or healthy
+    // sibling MCPs do not re-wait behind them or invalidate an almost-finished attempt.
+    const pendingMcps = []
+    for (const name of mcps) {
+      if (reusableInflightMount(agent, bot, name, own(lib, name))?.timedOut) continue
+      pendingMcps.push(name)
+    }
+    await runBounded(pendingMcps, mountConcurrency(), async name => {
       if (stopped) return
+      if (reusableInflightMount(agent, bot, name)?.timedOut) return
       const mountPromise = runMount(name).catch(() => {})
+      const activeEntry = inflightMounts.get(agent)?.get(name)
+      if (activeEntry?.timedOut) return
       const outcome = await raceWithTimeout(mountPromise, ensureTimeoutMs())
-      if (outcome === 'timeout') anyTimedOut = true
+      if (outcome === 'timeout' && activeEntry && inflightMounts.get(agent)?.get(name) === activeEntry) {
+        activeEntry.timedOut = true
+      }
     })
+    const anyTimedOut = !stopped && hasTimedOutInflightMounts(agent)
     if (!anyTimedOut && agentMounts.size === 0 && mounts.get(agent) === agentMounts) mounts.delete(agent)
     return anyTimedOut ? 'timeout' : 'completed'
   }
@@ -1099,15 +1185,13 @@ export function install(rt) {
     if (queued.has(agent)) return chains.get(agent)
     queued.add(agent)
     activeReconciles.add(agent)
-    let runTimedOut = false
     let run
     run = (chains.get(agent) ?? Promise.resolve()).then(async () => {
       queued.delete(agent)
       const sessionId = agent.session.id
       if (stopped || agents.get(sessionId)?.deref() !== agent) return 'completed'
       const outcome = await reconcileAgent(agent, botOfSession(sessionId))
-      runTimedOut = outcome === 'timeout'
-      if (runTimedOut) reconcileStalled.add(agent)
+      if (outcome === 'timeout') reconcileStalled.add(agent)
       return outcome
     }).catch(error => {
       if (!stopped) rt.warn('ds-bot: capability reconcile for %s failed: %s', agent.session?.id, redact(error))
@@ -1115,7 +1199,7 @@ export function install(rt) {
     }).finally(() => {
       if (chains.get(agent) === run) {
         activeReconciles.delete(agent)
-        if (!runTimedOut) reconcileStalled.delete(agent)
+        if (stopped || !hasTimedOutInflightMounts(agent)) reconcileStalled.delete(agent)
       }
     })
     chains.set(agent, run)
@@ -1177,7 +1261,9 @@ export function install(rt) {
       const sessionId = agent.session?.id
       if (typeof sessionId !== 'string' || agents.get(sessionId)?.deref() !== agent) return
       const outcome = await raceWithTimeout(reconcileOne(agent), ensureTimeoutMs())
-      if (outcome === 'timeout') reconcileStalled.add(agent)
+      if (outcome === 'timeout' && (activeReconciles.has(agent) || queued.has(agent) || hasTimedOutInflightMounts(agent))) {
+        reconcileStalled.add(agent)
+      }
     })
   }
   const scheduleReconcile = () => {
@@ -1196,6 +1282,27 @@ export function install(rt) {
     const count = (startupSessions.get(sessionId) ?? 0) - 1
     if (count > 0) startupSessions.set(sessionId, count)
     else startupSessions.delete(sessionId)
+  }
+  const cancelPreparationBackgroundAcquire = preparation => {
+    const cancelBgAcquire = preparation?.cancelBgAcquire
+    if (cancelBgAcquire) {
+      preparation.cancelBgAcquire = null
+      cancelBgAcquire()
+    }
+  }
+  const releasePreparationBackgroundSlot = preparation => {
+    if (!preparation) return
+    const bgStopWaiter = preparation.bgStopWaiter
+    if (bgStopWaiter) {
+      preparation.bgStopWaiter = null
+      stopWaiters.delete(bgStopWaiter)
+    }
+    cancelPreparationBackgroundAcquire(preparation)
+    const releaseBg = preparation.releaseBgSlot
+    if (releaseBg) {
+      preparation.releaseBgSlot = null
+      releaseBg()
+    }
   }
   const releasePreparationSlot = preparation => {
     if (!preparation) return
@@ -1230,6 +1337,10 @@ export function install(rt) {
       }
     })
   }
+  const mountSnapshotKeyFor = (item, botId) => {
+    const secrets = secretSnapshotFor(item, botId)
+    return JSON.stringify([botId ?? null, item, secrets ? [secretRevision, secrets] : null])
+  }
   const preparationKeyFor = (agent, sessionId) => {
     const bot = botOfSession(sessionId)
     let desired
@@ -1260,6 +1371,8 @@ export function install(rt) {
     const preparation = {
       key,
       timedOut: false,
+      timeoutLogged: false,
+      retained: false,
       started: false,
       abandoned: false,
       replaced: false,
@@ -1268,14 +1381,20 @@ export function install(rt) {
       releaseSlot: null,
       cancelAcquire: null,
       stopWaiter: null,
+      releaseBgSlot: null,
+      cancelBgAcquire: null,
+      bgStopWaiter: null,
     }
     preparations.set(agent, preparation)
     if (previous) {
       previous.abandoned = true
       previous.replaced = true
       releasePreparationSlot(previous)
+      cancelPreparationBackgroundAcquire(previous)
     }
     const releaseOnStop = () => releasePreparationSlot(preparation)
+    const releaseBgOnStop = () => releasePreparationBackgroundSlot(preparation)
+    let runOutcome
     const execute = async () => {
       try {
         if (!background) {
@@ -1298,7 +1417,29 @@ export function install(rt) {
             return 'completed'
           }
           if (preparation.timedOut) {
+            const heldForeground = Boolean(release) && !ticket.isCancelled()
             release?.()
+            if (!heldForeground) {
+              const bgTicket = backgroundLimiter.acquire()
+              preparation.cancelBgAcquire = bgTicket.cancel
+              const bgRelease = await bgTicket.promise
+              if (preparation.cancelBgAcquire === bgTicket.cancel) preparation.cancelBgAcquire = null
+              if (stopped || agents.get(sessionId)?.deref() !== agent) {
+                bgRelease?.()
+                return 'completed'
+              }
+              if (preparations.get(agent) !== preparation) {
+                bgRelease?.()
+                return preparation.replaced ? 'replaced' : 'completed'
+              }
+              if (preparation.abandoned || !bgRelease || bgTicket.isCancelled()) {
+                bgRelease?.()
+                return 'completed'
+              }
+              preparation.releaseBgSlot = bgRelease
+              preparation.bgStopWaiter = releaseBgOnStop
+              stopWaiters.add(releaseBgOnStop)
+            }
           } else if (!release || ticket.isCancelled() || preparation.waiters === 0) {
             release?.()
             if (preparations.get(agent) === preparation) preparations.delete(agent)
@@ -1321,14 +1462,31 @@ export function install(rt) {
         if (refreshedKey !== preparation.key) {
           preparation.key = refreshedKey
           preparation.timedOut = false
+          preparation.timeoutLogged = false
         }
-        return await reconcileOne(agent)
+        const outcome = await reconcileOne(agent)
+        if (preparation.replaced) return 'replaced'
+        runOutcome = outcome
+        return outcome
       } catch (error) {
         if (!stopped) rt.warn('ds-bot: capability mount for %s failed: %s', sessionId, redact(error))
         return 'completed'
       } finally {
         releasePreparationSlot(preparation)
-        if (preparations.get(agent) === preparation) preparations.delete(agent)
+        releasePreparationBackgroundSlot(preparation)
+        const retainTimedOut = runOutcome === 'timeout'
+          && preparations.get(agent) === preparation
+          && !stopped
+          && !preparation.abandoned
+          && !preparation.replaced
+          && agents.get(sessionId)?.deref() === agent
+          && hasTimedOutInflightMounts(agent)
+        if (retainTimedOut) {
+          preparation.timedOut = true
+          preparation.retained = true
+        } else if (preparations.get(agent) === preparation) {
+          preparations.delete(agent)
+        }
       }
     }
     preparation.run = execute()
@@ -1373,9 +1531,12 @@ export function install(rt) {
         throw error
       } finally {
         preparation.waiters -= 1
-        if (outcome === 'timeout' && !preparation.timedOut) {
+        if (outcome === 'timeout') {
           preparation.timedOut = true
-          firstTimeout = true
+          if (!preparation.timeoutLogged) {
+            preparation.timeoutLogged = true
+            firstTimeout = true
+          }
         }
         if (preparation.waiters === 0 || outcome === 'timeout') {
           if (failed && preparation.waiters === 0 && !preparation.timedOut && !preparation.started) {
@@ -1455,12 +1616,14 @@ export function install(rt) {
       preparation.abandoned = true
       preparations.delete(target)
       releasePreparationSlot(preparation)
+      releasePreparationBackgroundSlot(preparation)
     }
     const agentMounts = mounts.get(target)
     const pending = [...(agentMounts?.values() ?? [])].map(mount => disposeMount(mount))
     agentMounts?.clear()
     mounts.delete(target)
     mountAttempts.delete(target)
+    inflightMounts.delete(target)
     chains.delete(target)
     queued.delete(target)
     activeReconciles.delete(target)
@@ -1492,10 +1655,12 @@ export function install(rt) {
         preparation.abandoned = true
         preparations.delete(tracked)
         releasePreparationSlot(preparation)
+        releasePreparationBackgroundSlot(preparation)
       }
       activeReconciles.delete(tracked)
       reconcileStalled.delete(tracked)
       mountAttempts.delete(tracked)
+      inflightMounts.delete(tracked)
     }
   })
   const liveAgentsService = () => {
@@ -1759,9 +1924,29 @@ export function install(rt) {
       stopWaiters.clear()
       for (const wake of waiters) wake()
       foregroundLimiter.cancelAll()
+      backgroundLimiter.cancelAll()
       inflightResolutions.clear()
       startupSessions.clear()
       const live = [...mounts.values()]
+      const trackedAgents = new Set(mounts.keys())
+      for (const reference of agents.values()) {
+        const agent = reference.deref()
+        if (agent) trackedAgents.add(agent)
+      }
+      for (const agent of trackedAgents) {
+        const preparation = preparations.get(agent)
+        if (preparation) {
+          preparation.abandoned = true
+          preparations.delete(agent)
+          releasePreparationSlot(preparation)
+          releasePreparationBackgroundSlot(preparation)
+        }
+        inflightMounts.delete(agent)
+        mountAttempts.delete(agent)
+        activeReconciles.delete(agent)
+        reconcileStalled.delete(agent)
+        queued.delete(agent)
+      }
       mounts.clear()
       agents.clear()
       sessionStatuses.clear()
