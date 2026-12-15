@@ -156,18 +156,33 @@ export async function openCapture() {
   }
 }
 
+const DEEPSEEK_ASR_DISABLED_MESSAGE = 'DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.'
+
+function isUsableProvider(provider) {
+  return typeof provider?.id === 'string'
+    && provider.id.trim() !== ''
+    && (provider.preparation === undefined || USABLE.has(provider.preparation?.phase))
+}
+
 export async function transcribeWave(speech, catalog, wave, signal, options = undefined) {
   if (wave.byteLength > catalog.maxAudioBytes) throw captureError('too-long')
   // Pick only `providerId` and `language`: DSH 0.3.0 adds `mode: 'auto' | 'explicit'`
   // to `catalog.selection`, which is not part of the `transcribe` request schema.
   const selection = catalog.selection ?? {}
-  const providerId = typeof selection.providerId === 'string' && selection.providerId !== '' ? selection.providerId : undefined
-  const language = typeof selection.language === 'string' && selection.language !== '' ? selection.language : undefined
-  if (options?.allowDeepseekAsr === false && providerId === 'deepseek-asr') {
-    throw Object.assign(
-      new Error('DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.'),
-      { kind: 'service' },
-    )
+  const rawProviderId = typeof selection.providerId === 'string' ? selection.providerId.trim() : ''
+  let providerId = rawProviderId !== '' ? rawProviderId : undefined
+  const rawLanguage = typeof selection.language === 'string' ? selection.language.trim() : ''
+  const language = rawLanguage !== '' ? rawLanguage : undefined
+  if (options?.allowDeepseekAsr === false) {
+    if (providerId === undefined) {
+      const fallback = Array.isArray(catalog.providers)
+        ? catalog.providers.find(item => isUsableProvider(item) && item.id.trim() !== 'deepseek-asr')
+        : undefined
+      providerId = fallback?.id.trim()
+    }
+    if (!providerId || providerId === 'deepseek-asr') {
+      throw Object.assign(new Error(DEEPSEEK_ASR_DISABLED_MESSAGE), { kind: 'service' })
+    }
   }
   const request = {
     audioBase64: base64Of(wave),

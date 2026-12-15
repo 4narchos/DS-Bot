@@ -2031,16 +2031,46 @@ export function install(rt) {
           }
           const audioBase64 = typeof body?.audioBase64 === 'string' ? body.audioBase64 : ''
           if (!audioBase64) return fail('Audio data is required', 'bot/invalid')
+          const rawProviderId = typeof body?.providerId === 'string' ? body.providerId.trim() : ''
+          const normalizedProviderId = rawProviderId !== '' ? rawProviderId : undefined
+          const rawLanguage = typeof body?.language === 'string' ? body.language.trim() : ''
+          const normalizedLanguage = rawLanguage !== '' ? rawLanguage : undefined
           const req = {
             audioBase64,
-            ...(body?.providerId === undefined ? {} : { providerId: String(body.providerId) }),
-            ...(body?.language === undefined ? {} : { language: String(body.language) }),
+            ...(normalizedProviderId === undefined ? {} : { providerId: normalizedProviderId }),
+            ...(normalizedLanguage === undefined ? {} : { language: normalizedLanguage }),
           }
           if (rt.isDeepseekAsrDisabled?.() === true) {
-            const effectiveProvider = req.providerId ?? (await speech.catalog().catch(() => null))?.value?.selection?.providerId
-            if (effectiveProvider === 'deepseek-asr') {
+            let effectiveProvider = req.providerId
+            if (effectiveProvider === undefined) {
+              const rawCatalog = typeof speech.catalog === 'function'
+                ? await Promise.resolve().then(() => speech.catalog()).catch(() => null)
+                : null
+              const catalog = rawCatalog && typeof rawCatalog === 'object'
+                ? (rawCatalog.ok === false
+                    ? null
+                    : (rawCatalog.ok === true && rawCatalog.value && typeof rawCatalog.value === 'object'
+                        ? rawCatalog.value
+                        : rawCatalog))
+                : null
+              const selectedId = typeof catalog?.selection?.providerId === 'string' ? catalog.selection.providerId.trim() : ''
+              if (selectedId !== '') {
+                effectiveProvider = selectedId
+              } else if (Array.isArray(catalog?.providers)) {
+                const usablePhases = new Set(['ready', 'standby', 'waking'])
+                const fallback = catalog.providers.find(item => (
+                  typeof item?.id === 'string'
+                  && item.id.trim() !== ''
+                  && item.id.trim() !== 'deepseek-asr'
+                  && (item.preparation === undefined || usablePhases.has(item.preparation?.phase))
+                ))
+                effectiveProvider = fallback?.id.trim()
+              }
+            }
+            if (!effectiveProvider || effectiveProvider === 'deepseek-asr') {
               return fail('DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.', 'bot/refused')
             }
+            req.providerId = effectiveProvider
           }
           return ok(await speech.transcribe(req, signal ?? new AbortController().signal))
         }

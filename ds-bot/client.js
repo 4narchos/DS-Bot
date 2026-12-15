@@ -110584,16 +110584,25 @@ async function openCapture() {
     }
   };
 }
+var DEEPSEEK_ASR_DISABLED_MESSAGE = "DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.";
+function isUsableProvider(provider) {
+  return typeof provider?.id === "string" && provider.id.trim() !== "" && (provider.preparation === void 0 || USABLE.has(provider.preparation?.phase));
+}
 async function transcribeWave(speech, catalog, wave2, signal, options = void 0) {
   if (wave2.byteLength > catalog.maxAudioBytes) throw captureError("too-long");
   const selection = catalog.selection ?? {};
-  const providerId = typeof selection.providerId === "string" && selection.providerId !== "" ? selection.providerId : void 0;
-  const language2 = typeof selection.language === "string" && selection.language !== "" ? selection.language : void 0;
-  if (options?.allowDeepseekAsr === false && providerId === "deepseek-asr") {
-    throw Object.assign(
-      new Error("DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer."),
-      { kind: "service" }
-    );
+  const rawProviderId = typeof selection.providerId === "string" ? selection.providerId.trim() : "";
+  let providerId = rawProviderId !== "" ? rawProviderId : void 0;
+  const rawLanguage = typeof selection.language === "string" ? selection.language.trim() : "";
+  const language2 = rawLanguage !== "" ? rawLanguage : void 0;
+  if (options?.allowDeepseekAsr === false) {
+    if (providerId === void 0) {
+      const fallback = Array.isArray(catalog.providers) ? catalog.providers.find((item) => isUsableProvider(item) && item.id.trim() !== "deepseek-asr") : void 0;
+      providerId = fallback?.id.trim();
+    }
+    if (!providerId || providerId === "deepseek-asr") {
+      throw Object.assign(new Error(DEEPSEEK_ASR_DISABLED_MESSAGE), { kind: "service" });
+    }
   }
   const request2 = {
     audioBase64: base64Of(wave2),

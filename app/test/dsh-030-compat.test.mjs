@@ -9,7 +9,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
-import { resolveDshClientEntry, tryResolveDshClientSubpath } from '../vite.config.js'
+import { createOwnPrimitivesPlugin, resolveDshClientEntry, tryResolveDshClientEntry, tryResolveDshClientSubpath } from '../vite.config.js'
 
 const appDir = fileURLToPath(new URL('..', import.meta.url))
 const appRequire = createRequire(import.meta.url)
@@ -118,7 +118,7 @@ const {
 } = mod.exports
 const h = React.createElement
 
-test('vite resolveDshClientEntry prefers /client subpath on DSH 0.3.0 and falls back to package root on 0.2.2', () => {
+test('vite resolveDshClientEntry prefers /client subpath on DSH 0.3.0 and maps lazy bridge entries instead of bare slots alias', () => {
   const resolve030 = (spec) => {
     if (spec === '@deepseek-ai/dsh-client-ui-primitives/client') return 'file:///app/node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js'
     if (spec === '@deepseek-ai/dsh-client-ui-slots/client') return 'file:///app/node_modules/@deepseek-ai/dsh-client-ui-slots/lib/client.js'
@@ -127,6 +127,10 @@ test('vite resolveDshClientEntry prefers /client subpath on DSH 0.3.0 and falls 
   assert.equal(
     resolveDshClientEntry('@deepseek-ai/dsh-client-ui-primitives', resolve030, fileURLToPath, '/'),
     '/app/node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js',
+  )
+  assert.equal(
+    resolveDshClientEntry('@deepseek-ai/dsh-client-ui-slots', resolve030, fileURLToPath, '/'),
+    '/app/node_modules/@deepseek-ai/dsh-client-ui-slots/lib/client.js',
   )
   assert.equal(
     tryResolveDshClientSubpath('@deepseek-ai/dsh-client-ui-slots', resolve030, fileURLToPath, '/'),
@@ -142,9 +146,205 @@ test('vite resolveDshClientEntry prefers /client subpath on DSH 0.3.0 and falls 
     '/app/node_modules/@deepseek-ai/dsh-client-ui-primitives/dist/index.js',
   )
   assert.equal(
+    tryResolveDshClientEntry('@deepseek-ai/dsh-client-ui-slots', resolve022, fileURLToPath, '/'),
+    '/app/node_modules/@deepseek-ai/dsh-client-ui-slots/dist/index.js',
+  )
+  assert.equal(
     tryResolveDshClientSubpath('@deepseek-ai/dsh-client-ui-slots', resolve022, fileURLToPath, '/'),
     null,
   )
+  assert.equal(
+    tryResolveDshClientEntry('@deepseek-ai/nonexistent-pkg', () => { throw new Error('ERR_MODULE_NOT_FOUND') }, fileURLToPath, '/'),
+    null,
+  )
+
+  // Lazy bridge entry files redirect to the resolved /client or root target, while bare
+  // `@deepseek-ai/dsh-client-ui-slots` is NOT aliased to a zero-export `/client` script.
+  const plugin030 = createOwnPrimitivesPlugin({
+    sep: '/',
+    primitives: '/app/ui/src/primitives.js',
+    dshClientPrimitivesReal: '/app/node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js',
+    dshClientSlotsReal: '/app/node_modules/@deepseek-ai/dsh-client-ui-slots/lib/client.js',
+  })
+  assert.equal(
+    plugin030.resolveId('./dsh-client-primitives-entry.js', '/app/ui/src/dsh-client-bridge.js'),
+    '/app/node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js',
+  )
+  assert.equal(
+    plugin030.resolveId('./dsh-client-slots-entry.js', '/app/ui/src/dsh-client-bridge.js'),
+    '/app/node_modules/@deepseek-ai/dsh-client-ui-slots/lib/client.js',
+  )
+  assert.equal(
+    plugin030.resolveId('@deepseek-ai/dsh-client-ui-slots', '/app/ui/src/dsh-client-bridge.js'),
+    null,
+  )
+  assert.equal(
+    plugin030.resolveId('@deepseek-ai/dsh-client-ui-slots/client', '/app/ui/src/dsh-client-bridge.js'),
+    null,
+  )
+})
+
+test('createDshClientLoader materializes both 0.2.2 ESM and 0.3.0 __ModuleLoader__.load slots & primitives without throwing in Node/SSR', async () => {
+  // 1. DSH 0.2.2-rc.5 shape: direct ESM named exports for slots & primitives.
+  const Slots022 = { SlotCore: class SlotCore022 {}, resolveSlotLabel: label => String(label) }
+  const Prims022 = { Button: () => 'btn-022', MarkdownText: () => 'md-022' }
+  const target022 = {}
+  let seen022 = null
+  const loader022 = createDshClientLoader({
+    targetGlobal: target022,
+    seedLoaders: {
+      '@deepseek-ai/dsh-client-ui-slots': async () => Slots022,
+      '@deepseek-ai/dsh-client-ui-primitives': async () => Prims022,
+    },
+    scriptLoader: async () => {
+      target022.__ModuleLoader__.load({
+        id: 'plugin-022',
+        factory: (req) => ({
+          apply() {
+            seen022 = {
+              slots: req('@deepseek-ai/dsh-client-ui-slots'),
+              primitives: req('@deepseek-ai/dsh-client-ui-primitives'),
+            }
+          },
+        }),
+      })
+    },
+  })
+  const mount022 = await loader022.loadDshClientPlugin({ packageName: 'plugin-022', url: '/plugins/p022/client.js' })
+  mount022({ id: 'plugin-022', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.equal(seen022?.slots, Slots022)
+  assert.equal(seen022?.primitives, Prims022)
+
+  // 2. DSH 0.3.0-rc.2 shape: `/client` scripts have ZERO ESM exports (`{}`) and register via
+  // `window.__ModuleLoader__.load({ id, meta, factory })` (plus inline local chunks).
+  const SlotCore030 = class SlotCore030 {}
+  const Button030 = () => 'btn-030'
+  const target030 = {}
+  let loaderReadyBeforeSlots = false
+  let loaderReadyBeforePrims = false
+  let seen030 = null
+  const loader030 = createDshClientLoader({
+    targetGlobal: target030,
+    seedLoaders: {
+      '@deepseek-ai/dsh-client-ui-slots': async () => {
+        loaderReadyBeforeSlots = typeof target030.__ModuleLoader__?.load === 'function'
+        target030.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-slots',
+          meta: () => ({}),
+          factory: () => ({
+            SlotCore: SlotCore030,
+            resolveSlotLabel: label => (typeof label === 'function' ? label() : label),
+            apply() {},
+          }),
+        })
+        return {}
+      },
+      '@deepseek-ai/dsh-client-ui-primitives': async () => {
+        loaderReadyBeforePrims = typeof target030.__ModuleLoader__?.load === 'function'
+        target030.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          chunk: 'client.rolldown-runtime.js',
+          factory: () => ({ runtimeTag: 'rolldown-ok' }),
+        })
+        target030.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          deps: ['./client.rolldown-runtime.js'],
+          meta: () => ({
+            stylesheets: {
+              'src/client/Button.module.css': { text: () => '.btn-030{display:inline-flex}' },
+            },
+          }),
+          factory: (req) => {
+            const rt = req('./client.rolldown-runtime.js')
+            const reactMod = req('react')
+            return {
+              Button: Button030,
+              runtimeTag: rt.runtimeTag,
+              hasReact: typeof reactMod?.createElement === 'function',
+              apply() {},
+            }
+          },
+        })
+        return {}
+      },
+    },
+    scriptLoader: async () => {
+      target030.__ModuleLoader__.load({
+        id: 'plugin-030',
+        factory: (req) => ({
+          apply() {
+            seen030 = {
+              slots: req('@deepseek-ai/dsh-client-ui-slots'),
+              slotsClient: req('@deepseek-ai/dsh-client-ui-slots/client'),
+              primitives: req('@deepseek-ai/dsh-client-ui-primitives'),
+              primitivesClient: req('@deepseek-ai/dsh-client-ui-primitives/client'),
+            }
+          },
+        }),
+      })
+    },
+  })
+  const mount030 = await loader030.loadDshClientPlugin({ packageName: 'plugin-030', url: '/plugins/p030/client.js' })
+  mount030({ id: 'plugin-030', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.equal(loaderReadyBeforeSlots, true, '__ModuleLoader__ must be installed before slots /client script runs')
+  assert.equal(loaderReadyBeforePrims, true, '__ModuleLoader__ must be installed before primitives /client script runs')
+  assert.equal(seen030?.slots?.SlotCore, SlotCore030)
+  assert.equal(seen030?.slotsClient, seen030?.slots)
+  assert.equal(seen030?.primitives?.Button, Button030)
+  assert.equal(seen030?.primitives?.runtimeTag, 'rolldown-ok')
+  assert.equal(seen030?.primitives?.hasReact, true)
+  assert.equal(seen030?.primitivesClient, seen030?.primitives)
+
+  // 3. Fallback safety: empty `{}`, 0.3.0 host-stub `{ apply() {} }`, or SSR-throwing factory
+  // must NEVER seed empty `{}` for primitives — always fall back cleanly to OwnPrimitives.
+  for (const [label, primLoader] of [
+    ['empty-esm', async () => ({})],
+    ['host-stub-apply-only', async () => ({ apply() {} })],
+    ['empty-factory', async ({ targetGlobal }) => {
+      targetGlobal.__ModuleLoader__.load({ id: '@deepseek-ai/dsh-client-ui-primitives', factory: () => ({}) })
+      return {}
+    }],
+    ['ssr-throwing-factory', async ({ targetGlobal }) => {
+      targetGlobal.__ModuleLoader__.load({
+        id: '@deepseek-ai/dsh-client-ui-primitives',
+        factory: () => { throw new ReferenceError('document is not defined') },
+      })
+      return {}
+    }],
+  ]) {
+    const targetFallback = {}
+    let seenFallback = null
+    const loaderFallback = createDshClientLoader({
+      targetGlobal: targetFallback,
+      seedLoaders: {
+        '@deepseek-ai/dsh-client-ui-slots': async () => ({ apply() {} }),
+        '@deepseek-ai/dsh-client-ui-primitives': primLoader,
+      },
+      scriptLoader: async () => {
+        targetFallback.__ModuleLoader__.load({
+          id: `plugin-fallback-${label}`,
+          factory: (req) => ({
+            apply() {
+              seenFallback = req('@deepseek-ai/dsh-client-ui-primitives')
+            },
+          }),
+        })
+      },
+    })
+    const mountFallback = await loaderFallback.loadDshClientPlugin({
+      packageName: `plugin-fallback-${label}`,
+      url: `/plugins/${label}/client.js`,
+    })
+    mountFallback({ id: `plugin-fallback-${label}`, slots: createSlotRegistry(), effect: () => () => {} })
+    assert.ok(
+      seenFallback
+        && Object.keys(seenFallback).length > 0
+        && typeof seenFallback.Button === 'function'
+        && typeof seenFallback.Modal === 'function'
+        && seenFallback.MarkdownText !== undefined,
+      `${label}: primitives seed must fall back to non-empty OwnPrimitives instead of {}`,
+    )
+  }
 })
 
 test('SlotComponent and SlotOutlet supply DSH 0.3.0 GlobalStandardProps', () => {
@@ -235,8 +435,22 @@ test('dsh-session-services and dsh-client-bridge expose pendingInteractions, dot
             seen = {
               hasResponsive: dshCtx.has('uiResponsive'),
               mobile: dshCtx.get('uiResponsive')?.isMobile(),
+              hasRuntimeOnlyUiSession: dshCtx.has('uiSession'),
+              hasRemoteSpeech: dshCtx.has('remote.speech'),
+              hasRemoteProto: dshCtx.has('remote.toString'),
+              remoteProto: dshCtx.get('remote.toString'),
+              hasRemoteEmpty: dshCtx.has('remote.'),
+              hasDottedAdapter: dshCtx.has('uiSession.adapter'),
               hasDottedStatus: dshCtx.has('uiSession.sessionStatus'),
               hasDottedPending: dshCtx.has('uiSession.pendingInteractions'),
+              hasDottedProto: dshCtx.has('uiSession.toString'),
+              dottedProto: dshCtx.get('uiSession.toString'),
+              hasDottedConstructor: dshCtx.has('uiSession.constructor'),
+              dottedConstructor: dshCtx.get('uiSession.constructor'),
+              hasDottedEmpty: dshCtx.has('uiSession.'),
+              hasMissing: dshCtx.has('nonexistentService'),
+              dottedAdapter: dshCtx.get('uiSession.adapter')?.current?.getSnapshot()?.key,
+              propAdapter: dshCtx['uiSession.adapter']?.current?.getSnapshot()?.key,
               dottedPending: dshCtx.get('uiSession.pendingInteractions')?.getSnapshot()?.get('s1'),
               dottedStatus: dshCtx.get('uiSession.sessionStatus')?.getSnapshot()?.get('s1'),
               propPending: dshCtx['uiSession.pendingInteractions']?.getSnapshot()?.get('s1'),
@@ -257,17 +471,32 @@ test('dsh-session-services and dsh-client-bridge expose pendingInteractions, dot
     },
   )
   const cleanups = []
+  // Omit `uiSession` from ctx.get/ctx.has so runtime-only injection + `has()` parity is exercised.
   mount({
     id: 'test-030-plugin',
     slots: createSlotRegistry(),
-    get: name => sessionServices[name],
-    has: name => name in sessionServices,
+    get: () => undefined,
+    has: () => false,
     effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); return () => {} },
   })
   assert.equal(seen?.hasResponsive, true)
   assert.equal(seen?.mobile, false)
+  assert.equal(seen?.hasRuntimeOnlyUiSession, true)
+  assert.equal(seen?.hasRemoteSpeech, true)
+  assert.equal(seen?.hasRemoteProto, false)
+  assert.equal(seen?.remoteProto, undefined)
+  assert.equal(seen?.hasRemoteEmpty, false)
+  assert.equal(seen?.hasDottedAdapter, true)
   assert.equal(seen?.hasDottedStatus, true)
   assert.equal(seen?.hasDottedPending, true)
+  assert.equal(seen?.hasDottedProto, false)
+  assert.equal(seen?.dottedProto, undefined)
+  assert.equal(seen?.hasDottedConstructor, false)
+  assert.equal(seen?.dottedConstructor, undefined)
+  assert.equal(seen?.hasDottedEmpty, false)
+  assert.equal(seen?.hasMissing, false)
+  assert.equal(seen?.dottedAdapter, 's1')
+  assert.equal(seen?.propAdapter, 's1')
   assert.equal(seen?.dottedPending, approval)
   assert.equal(seen?.dottedStatus?.running, true)
   assert.equal(seen?.propPending, approval)

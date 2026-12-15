@@ -316,6 +316,157 @@ test('speech preparationStep terminates on unavailable and transcribeWave omits 
     () => transcribeWave(speech, readyAutoCatalog, new Uint8Array([1, 2, 3]), undefined, { allowDeepseekAsr: false }),
     /DeepSeek speech recognition is off/,
   )
+
+  // allowDeepseekAsr: false under DSH 0.3.0 `{ mode: 'auto', providerId: null }`:
+  // selects an available non-deepseek-asr provider explicitly, or refuses when none is usable.
+  let autoCalls = 0
+  let lastAutoReq = null
+  const autoSpeech = {
+    transcribe: async (req) => {
+      autoCalls += 1
+      lastAutoReq = req
+      return { ok: true, value: { text: 'local ok' } }
+    },
+  }
+  const autoWithLocal = {
+    providers: [
+      { id: 'deepseek-asr', preparation: { phase: 'unavailable', reason: 'sign-in-required' } },
+      { id: 'sensevoice', preparation: { phase: 'ready' } },
+    ],
+    selection: { mode: 'auto', providerId: null, language: 'zh' },
+    maxAudioBytes: 1000,
+    maxDurationSeconds: 30,
+  }
+  assert.equal(
+    await transcribeWave(autoSpeech, autoWithLocal, new Uint8Array([1, 2, 3]), undefined, { allowDeepseekAsr: false }),
+    'local ok',
+  )
+  assert.equal(autoCalls, 1)
+  assert.deepEqual(lastAutoReq, { audioBase64: 'AQID', providerId: 'sensevoice', language: 'zh' })
+
+  for (const [label, providers] of [
+    ['only-deepseek', [{ id: 'deepseek-asr', preparation: { phase: 'ready' } }]],
+    ['unprepared-local', [{ id: 'deepseek-asr', preparation: { phase: 'unavailable' } }, { id: 'sensevoice', preparation: { phase: 'unprepared' } }]],
+    ['empty-providers', []],
+  ]) {
+    await assert.rejects(
+      () => transcribeWave(
+        autoSpeech,
+        { providers, selection: { mode: 'auto', providerId: null, language: 'auto' }, maxAudioBytes: 1000, maxDurationSeconds: 30 },
+        new Uint8Array([1, 2, 3]),
+        undefined,
+        { allowDeepseekAsr: false },
+      ),
+      err => err?.kind === 'service' && /DeepSeek speech recognition is off/.test(err.message),
+      `${label}: must fail closed when no usable non-deepseek-asr provider exists`,
+    )
+  }
+  assert.equal(autoCalls, 1, 'refused auto transcriptions must never invoke speech.transcribe')
+})
+
+test('host channel speech-transcribe fails closed on empty/whitespace/null/auto/catalog-error when deepseek-asr is disabled', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-channel-asr-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({ ...TEST_TEAM, prefs: { deepseekServices: { asr: false } } }))
+  const ctx = fakeContext()
+  let catalogResult = () => ({
+    providers: [{ id: 'deepseek-asr', preparation: { phase: 'ready' } }],
+    selection: { mode: 'auto', providerId: 'deepseek-asr', language: 'auto' },
+    maxAudioBytes: 1000,
+    maxDurationSeconds: 30,
+  })
+  const transcribed = []
+  const speechToText = {
+    register() { throw new Error('already registered') },
+    snapshot: () => ({
+      providers: [{ id: 'deepseek-asr', name: 'DeepSeek', location: 'cloud', languages: ['auto'], preparation: { phase: 'ready' } }],
+      selection: { mode: 'auto', providerId: 'deepseek-asr', language: 'auto' },
+    }),
+  }
+  const speechController = {
+    catalog: async () => catalogResult(),
+    transcribe: async (req) => {
+      transcribed.push(req)
+      return { text: 'transcribed' }
+    },
+  }
+  const baseGet = ctx.get
+  ctx.get = key => {
+    if (key === 'speechController') return speechController
+    if (key === 'speechToText') return speechToText
+    return baseGet?.(key)
+  }
+  let route
+  const origRegister = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (options) => { route = options; return origRegister(options) }
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(rt.isDeepseekAsrDisabled(), true, 'precondition: upstream deepseek-asr is disabled by prefs.asr === false')
+
+  const postTranscribe = async (payload) => {
+    const res = await route.fetch(new Request('http://localhost/api/bot', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint: 'speech-transcribe', payload }),
+    }))
+    return res.json()
+  }
+
+  // Empty, whitespace, null, non-string, omitted, and padded deepseek-asr must all fail closed.
+  for (const providerId of ['', '   ', null, 123, undefined, 'deepseek-asr', ' deepseek-asr ']) {
+    const res = await postTranscribe({ audioBase64: 'AQID', ...(providerId === undefined ? {} : { providerId }) })
+    assert.equal(res.ok, false, `providerId=${JSON.stringify(providerId)} must be refused`)
+    assert.equal(res.error?.code, 'bot/refused')
+  }
+
+  // DSH 0.3.0 auto mode with providerId: null and no usable non-deepseek-asr alternative fails closed.
+  catalogResult = () => ({
+    providers: [
+      { id: 'deepseek-asr', preparation: { phase: 'ready' } },
+      { id: 'sensevoice', preparation: { phase: 'unprepared' } },
+    ],
+    selection: { mode: 'auto', providerId: null, language: 'auto' },
+  })
+  for (const payload of [
+    { audioBase64: 'AQID' },
+    { audioBase64: 'AQID', providerId: '' },
+    { audioBase64: 'AQID', providerId: '   ' },
+    { audioBase64: 'AQID', providerId: null },
+  ]) {
+    const res = await postTranscribe(payload)
+    assert.equal(res.ok, false, `auto/null without usable fallback must be refused for ${JSON.stringify(payload)}`)
+    assert.equal(res.error?.code, 'bot/refused')
+  }
+
+  // Catalog failure (thrown rejection or `{ ok: false }`) must also fail closed.
+  catalogResult = () => { throw new Error('catalog boom') }
+  let res = await postTranscribe({ audioBase64: 'AQID' })
+  assert.equal(res.ok, false)
+  assert.equal(res.error?.code, 'bot/refused')
+
+  catalogResult = () => ({ ok: false, error: { message: 'unavailable' } })
+  res = await postTranscribe({ audioBase64: 'AQID', providerId: '' })
+  assert.equal(res.ok, false)
+  assert.equal(res.error?.code, 'bot/refused')
+
+  assert.equal(transcribed.length, 0, 'none of the refused requests may reach speechController.transcribe')
+
+  // When auto/null has a concrete usable non-deepseek-asr provider, write it back onto req.providerId.
+  catalogResult = () => ({
+    providers: [
+      { id: 'deepseek-asr', preparation: { phase: 'unavailable' } },
+      { id: 'sensevoice', preparation: { phase: 'ready' } },
+    ],
+    selection: { mode: 'auto', providerId: null, language: 'auto' },
+  })
+  res = await postTranscribe({ audioBase64: 'AQID', providerId: '   ', language: ' zh ' })
+  assert.equal(res.ok, true)
+  assert.deepEqual(transcribed.at(-1), { audioBase64: 'AQID', providerId: 'sensevoice', language: 'zh' })
+
+  // Explicit non-deepseek-asr providerId (with surrounding spaces) passes through trimmed.
+  res = await postTranscribe({ audioBase64: 'AQID', providerId: ' sensevoice ' })
+  assert.equal(res.ok, true)
+  assert.deepEqual(transcribed.at(-1), { audioBase64: 'AQID', providerId: 'sensevoice' })
 })
 
 // --- 3. Plugin-mode CSS & pendingInteractions bridge ---
