@@ -1635,4 +1635,447 @@ describe('update channels and anti-rollback', () => {
       channel: 'stable',
     })
   })
+
+  test('double channel switch, stop(), and cancelled-download wait during hung check timeout do not clobber shared state or strand downloading', async (t) => {
+    const flush = () => new Promise((resolve) => { setImmediate(resolve) })
+    const makeWarnLog = () => {
+      const log = quietLog()
+      log.warns = []
+      log.warn = (line) => { log.warns.push(line) }
+      return log
+    }
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+
+    // 1. Double channel switch (stable -> alpha -> stable) before inFlightWaitMs expires on a hung memoized check.
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      let memoizedPromise = null
+      let resolveSlowStable
+      let freshCheckCount = 0
+      let checkCallCount = 0
+      let staleCancelCount = 0
+      let resolveRecovered
+      const recovered = new Promise((resolve) => { resolveRecovered = resolve })
+
+      updater.checkForUpdates = () => {
+        checkCallCount += 1
+        if (memoizedPromise !== null) return memoizedPromise
+        freshCheckCount += 1
+        if (freshCheckCount === 1) {
+          memoizedPromise = new Promise((resolve) => {
+            resolveSlowStable = () => {
+              memoizedPromise = null
+              const info = { version: '0.4.13', releaseNotes: '- Stale stable' }
+              let rejectDownload
+              const downloadPromise = new Promise((_res, rej) => { rejectDownload = rej })
+              const cancellationToken = {
+                cancelled: false,
+                cancel() {
+                  if (this.cancelled) return
+                  this.cancelled = true
+                  staleCancelCount += 1
+                  updater.emit('update-cancelled', info)
+                  rejectDownload(new Error('Cancelled'))
+                },
+              }
+              updater.emit('update-available', info)
+              resolve({ isUpdateAvailable: true, updateInfo: info, cancellationToken, downloadPromise })
+            }
+          })
+          return memoizedPromise
+        }
+        const info = { version: '0.4.15', releaseNotes: '- Fresh stable' }
+        memoizedPromise = Promise.resolve().then(() => {
+          memoizedPromise = null
+          updater.emit('update-available', info)
+          const downloadPromise = Promise.resolve().then(() => {
+            updater.emit('update-downloaded', info)
+            resolveRecovered()
+            return ['stable.exe']
+          })
+          return {
+            isUpdateAvailable: true,
+            updateInfo: info,
+            cancellationToken: { cancelled: false, cancel() { this.cancelled = true } },
+            downloadPromise,
+          }
+        })
+        return memoizedPromise
+      }
+
+      const log = makeWarnLog()
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: true,
+        inFlightWaitMs: 100,
+        beforeInstall: async () => {},
+        log,
+      })
+      t.after(updates.stop)
+      const transitions = []
+      updates.subscribe((state) => { transitions.push({ phase: state.phase, version: state.version, channel: state.channel }) })
+
+      updates.setChannel('alpha')
+      await flush()
+      t.mock.timers.tick(40)
+      updates.setChannel('stable')
+      await flush()
+
+      // First (superseded) switch's timer fires at t=100; it must exit without touching shared state or calling checkForUpdates.
+      t.mock.timers.tick(70)
+      await flush()
+      assert.equal(log.warns.length, 0, 'superseded switch coroutine must not log or mark timeout')
+      assert.equal(checkCallCount, 1, 'superseded switch coroutine must not issue checkForUpdates')
+      assert.equal(updates.state().phase, 'checking')
+
+      // Active switch's timer fires at t=140; it times out, sees the reused memoized promise, and restores inFlightCheck.
+      t.mock.timers.tick(40)
+      const afterTimeout = await updates.latest()
+      assert.equal(afterTimeout, null)
+      assert.equal(log.warns.length, 1)
+      assert.equal(freshCheckCount, 1)
+      assert.equal(updates.state().phase, 'failed')
+
+      // Now the hung stable check resolves with 0.4.13 (eligible on stable): its update-available must be ignored,
+      // its download cancelled once, and a fresh stable check triggered automatically.
+      resolveSlowStable()
+      await recovered
+      await updates.latest()
+      assert.equal(staleCancelCount, 1, 'obsolete download must be cancelled once')
+      assert.equal(freshCheckCount, 2, 'follow-up check must run automatically once reused promise clears')
+      assert.equal(
+        transitions.some((entry) => entry.phase === 'downloading' && entry.version === '0.4.13'),
+        false,
+        'stale update-available from timed-out check must not transition state to downloading',
+      )
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.15',
+        autoInstall: true,
+        notes: '• Fresh stable',
+        autoUpdate: true,
+        channel: 'stable',
+      })
+    }
+
+    // 2. stop() while waiting on a hung check prevents the waking coroutine from logging, mutating, or re-checking,
+    // and still cancels a late download when the hung check eventually resolves.
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      let resolveHung
+      let checkCalls = 0
+      let lateCancelled = 0
+      updater.checkForUpdates = () => {
+        checkCalls += 1
+        return new Promise((resolve) => { resolveHung = resolve })
+      }
+      const log = makeWarnLog()
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: true,
+        inFlightWaitMs: 100,
+        beforeInstall: async () => {},
+        log,
+      })
+      updates.setChannel('alpha')
+      await flush()
+      updates.stop()
+      t.mock.timers.tick(150)
+      await flush()
+      assert.equal(log.warns.length, 0)
+      assert.equal(checkCalls, 1)
+      resolveHung({
+        isUpdateAvailable: true,
+        updateInfo: { version: '0.4.13' },
+        cancellationToken: { cancel() { lateCancelled += 1 } },
+        downloadPromise: Promise.resolve(['late.exe']),
+      })
+      await flush()
+      assert.equal(lateCancelled, 1)
+    }
+
+    // 3. A subsequent coroutine observing a previously timed-out rawCheck (even after inFlightCheck cleared)
+    // recovers the original entry via WeakMap, stays guarded against stale events, and chains a follow-up check.
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      let resolveFirst
+      const firstPromise = new Promise((resolve) => { resolveFirst = resolve })
+      let call = 0
+      let firstCancelled = 0
+      let resolveFollowUp
+      const followUpDone = new Promise((resolve) => { resolveFollowUp = resolve })
+
+      updater.checkForUpdates = () => {
+        call += 1
+        if (call === 1) return firstPromise
+        if (call === 2) {
+          const error = new Error('transient')
+          updater.emit('error', error)
+          return Promise.reject(error)
+        }
+        if (call === 3) return firstPromise
+        const info = { version: '0.4.16' }
+        updater.emit('update-not-available', info)
+        resolveFollowUp()
+        return Promise.resolve({ isUpdateAvailable: false, updateInfo: info })
+      }
+
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: true,
+        inFlightWaitMs: 100,
+        beforeInstall: async () => {},
+        log: makeWarnLog(),
+      })
+      t.after(updates.stop)
+      const phases = []
+      updates.subscribe((state) => { phases.push(state.phase) })
+
+      updates.setChannel('alpha')
+      await flush()
+      t.mock.timers.tick(100)
+      await updates.latest()
+      assert.equal(call, 2)
+      assert.equal(updates.state().phase, 'failed')
+
+      // inFlightCheck is now null (call 2 settled); call 3 unexpectedly receives firstPromise again.
+      updates.setChannel('stable')
+      await updates.latest()
+      assert.equal(call, 3)
+      assert.equal(updates.state().phase, 'failed')
+
+      const staleInfo = { version: '0.4.13' }
+      let rejectStaleDownload
+      const staleDownloadPromise = new Promise((_res, rej) => { rejectStaleDownload = rej })
+      updater.emit('update-available', staleInfo)
+      resolveFirst({
+        isUpdateAvailable: true,
+        updateInfo: staleInfo,
+        cancellationToken: {
+          cancel() {
+            firstCancelled += 1
+            updater.emit('update-cancelled', staleInfo)
+            rejectStaleDownload(new Error('Cancelled'))
+          },
+        },
+        downloadPromise: staleDownloadPromise,
+      })
+      await followUpDone
+      await updates.latest()
+      assert.equal(firstCancelled, 1)
+      assert.equal(call, 4)
+      assert.equal(phases.includes('downloading'), false)
+      assert.equal(updates.state().phase, 'current')
+    }
+
+    // 4. Superseded switch coroutine waking from a hung cancellation wait must not clear `cancelling` for the active switch.
+    {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      let finishCancel
+      updater.found = () => ({
+        isUpdateAvailable: true,
+        updateInfo: { version: '0.4.13' },
+        cancellationToken: { cancel() {} },
+        downloadPromise: new Promise((_res, rej) => { finishCancel = () => rej(new Error('Cancelled')) }),
+      })
+      const log = makeWarnLog()
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: true,
+        inFlightWaitMs: 100,
+        beforeInstall: async () => {},
+        log,
+      })
+      t.after(updates.stop)
+      await updates.latest()
+      assert.equal(updater.checks, 1)
+
+      updater.found = () => ({ isUpdateAvailable: false, updateInfo: { version: '0.4.12' } })
+      updates.setChannel('alpha')
+      await flush()
+      t.mock.timers.tick(40)
+      updates.setChannel('stable')
+      await flush()
+
+      // First switch's cancel wait expires at t=100; active switch still waits until t=140.
+      t.mock.timers.tick(70)
+      await flush()
+      assert.equal(log.warns.length, 0)
+      assert.equal(updater.checks, 1)
+      updater.emit('error', new Error('late cancel noise'))
+      assert.equal(log.lines.length, 0, 'cancelling guard must remain active after superseded coroutine wakes')
+
+      finishCancel()
+      await updates.latest()
+      assert.equal(updater.checks, 2)
+      assert.equal(updates.state().phase, 'current')
+    }
+  })
+
+  test('non-staging updater with autoUpdate=false preserves intact downloaded payload across available, channel switch back, and silent rejection', async (t) => {
+    const setupManualDownloaded = (notes = '- Stable bugfix') => {
+      const updater = new FakeUpdater()
+      updater.currentVersion = '0.4.12'
+      updater.isUpdateAvailable = async (info) => info.version !== updater.currentVersion
+      const updates = watchUpdates({
+        updater,
+        current: '0.4.12',
+        channel: 'stable',
+        autoUpdate: false,
+        beforeInstall: async () => {},
+        log: quietLog(),
+      })
+      t.after(updates.stop)
+      updater.emit('update-downloaded', { version: '0.4.13', ...(notes ? { releaseNotes: notes } : {}) })
+      return { updater, updates }
+    }
+
+    // 1. stable (downloaded 0.4.13) -> alpha (available 0.4.14-alpha.1) -> stable restores downloaded 0.4.13 without re-downloading.
+    {
+      const { updater, updates } = setupManualDownloaded()
+      updater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.14-alpha.1', releaseNotes: '- Alpha preview' }, downloadPromise: null })
+      updates.setChannel('alpha')
+      await updates.latest()
+      assert.deepEqual(updates.state(), {
+        phase: 'available',
+        version: '0.4.14-alpha.1',
+        canDownload: true,
+        notes: '• Alpha preview',
+        autoUpdate: false,
+        channel: 'alpha',
+      })
+      assert.equal(await updater.isUpdateAvailable({ version: '0.4.13' }), false)
+      assert.equal(await updater.isUpdateAvailable({ version: '0.4.14-alpha.1' }), true)
+
+      updater.found = () => ({ isUpdateAvailable: false, updateInfo: { version: '0.4.12' } })
+      updates.setChannel('stable')
+      await updates.latest()
+      assert.equal(updater.downloads, 0)
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: false,
+        notes: '• Stable bugfix',
+        autoUpdate: false,
+        channel: 'stable',
+      })
+      await updates.install()
+      assert.deepEqual(updater.installs, [[true, true]])
+    }
+
+    // 2. Switching back to stable while offline still restores intact downloaded 0.4.13 instead of failed.
+    {
+      const { updater, updates } = setupManualDownloaded()
+      updater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.14-alpha.1' }, downloadPromise: null })
+      updates.setChannel('alpha')
+      await updates.latest()
+      assert.equal(updates.state().phase, 'available')
+
+      updater.failCheck = true
+      updates.setChannel('stable')
+      await updates.latest()
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: false,
+        notes: '• Stable bugfix',
+        autoUpdate: false,
+        channel: 'stable',
+      })
+    }
+
+    // 3. Re-checking from `available` when checkForUpdates rejects WITHOUT emitting `error`
+    // restores intact downloaded 0.4.13 on both non-staging and staging updaters (and restores on update-not-available).
+    for (const withStaging of [false, true]) {
+      const { updater, updates } = setupManualDownloaded()
+      if (withStaging) updater.getStagedVersion = () => '0.4.13'
+      updater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.14-alpha.1' }, downloadPromise: null })
+      updates.setChannel('alpha')
+      await updates.latest()
+      assert.equal(updates.state().phase, 'available')
+
+      updater.checkForUpdates = () => {
+        updater.checks += 1
+        updater.emit('checking-for-update')
+        return Promise.reject(new Error('silent rejection without error event'))
+      }
+      updates.check()
+      await updates.latest()
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: false,
+        notes: '• Stable bugfix',
+        autoUpdate: false,
+        channel: 'alpha',
+      })
+    }
+
+    // 4. Re-checking from `available` when the newer alpha disappears restores intact downloaded 0.4.13 instead of `current`,
+    // and restoring a download with no release notes does not inherit the alpha release's notes.
+    {
+      const { updater, updates } = setupManualDownloaded('')
+      updater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.14-alpha.1', releaseNotes: '- Alpha only' }, downloadPromise: null })
+      updates.setChannel('alpha')
+      await updates.latest()
+      assert.equal(updates.state().phase, 'available')
+
+      updater.found = () => ({ isUpdateAvailable: false, updateInfo: { version: '0.4.12' } })
+      updates.check()
+      await updates.latest()
+      assert.deepEqual(updates.state(), {
+        phase: 'downloaded',
+        version: '0.4.13',
+        autoInstall: false,
+        autoUpdate: false,
+        channel: 'alpha',
+      })
+    }
+
+    // 5. Once a non-staging updater actually starts downloading 0.4.14-alpha.1, the prior 0.4.13 payload is invalidated
+    // and must not be restored on failure or after switching back to stable.
+    {
+      const { updater, updates } = setupManualDownloaded()
+      updater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.14-alpha.1' }, downloadPromise: null })
+      updates.setChannel('alpha')
+      await updates.latest()
+
+      let rejectDownload
+      updater.downloadHandler = () => new Promise((_res, rej) => { rejectDownload = rej })
+      updates.download()
+      await new Promise((resolve) => { setImmediate(resolve) })
+      assert.equal(updates.state().phase, 'downloading')
+
+      rejectDownload(new Error('disk full'))
+      await new Promise((resolve) => { setImmediate(resolve) })
+      assert.deepEqual(updates.state(), {
+        phase: 'available',
+        version: '0.4.14-alpha.1',
+        canDownload: true,
+        autoUpdate: false,
+        channel: 'alpha',
+      })
+      assert.equal(updater.autoInstallOnAppQuit, false)
+      await updates.install()
+      assert.deepEqual(updater.installs, [])
+
+      updater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.13' }, downloadPromise: null })
+      updates.setChannel('stable')
+      await updates.latest()
+      assert.equal(updates.state().phase, 'available')
+      assert.equal(updates.state().version, '0.4.13')
+    }
+  })
 })
