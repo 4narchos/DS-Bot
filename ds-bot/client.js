@@ -108163,35 +108163,59 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
       }, HostReleasePrompt)), "ds-bot: host release prompt");
     }),
     // Notifications are this window's own switches, so the row registers without a form.
-    // Prefer DSH 0.3.0 general group item slots when declared; fall back to legacy `settings.general.item`.
+    // Register reactively on both legacy `settings.general.item` (DSH 0.2.2) and the 0.3.0
+    // group slot instead of snapshotting `slots.spec(...)` once: native 0.2.2 / 0.3.0 shells
+    // each declare only their own generation's slot, while DS Bot's shell (`items`) and
+    // desktop bridge (`useDshSettingsBridge`) deduplicate by `id` in `GENERAL_ITEM_SLOTS` order.
     ctx.effect(() => {
-      const notifSlot = typeof slots.spec === "function" && slots.spec("settings.general.group.notifications.item") !== void 0 ? "settings.general.group.notifications.item" : "settings.general.item";
-      return slots.inject(notifSlot, () => slots.register({
-        name: notifSlot,
-        id: "notifications",
-        order: 5
-      }, NotificationsRow));
+      const offs = [];
+      try {
+        for (const name of ["settings.general.item", "settings.general.group.notifications.item"]) {
+          offs.push(slots.inject(name, () => slots.register({
+            name,
+            id: "notifications",
+            order: 5
+          }, NotificationsRow)));
+        }
+      } catch (error) {
+        for (const off of offs.reverse()) off();
+        throw error;
+      }
+      return () => {
+        for (const off of offs.reverse()) off();
+      };
     }, "ds-bot: notifications row"),
     ctx.inject(["configForms"], (scope) => {
       scope.effect(() => {
-        const devSlot = typeof slots.spec === "function" && slots.spec("settings.general.group.display.item") !== void 0 ? "settings.general.group.display.item" : "settings.general.item";
-        return slots.inject(devSlot, () => slots.register({
-          name: devSlot,
-          id: "developer-tools",
-          order: 15,
-          inject: () => ({
-            hooks: { developerTools: scope.configForms.developerTools.enabled },
-            setEnabled: async (enabled) => {
-              const form = scope.configForms.get("ui-settings");
-              const previous = form.getSnapshot().value?.enabled;
-              const timestamp = Date.now();
-              await scope.configForms.developerTools.setEnabled(enabled);
-              if (previous !== void 0 && previous !== enabled && form.getSnapshot().value?.enabled === enabled) {
-                callServiceMethod(ctx, "productAnalytics", "track", "code_work_view_toggle", { is_enabled: enabled }, timestamp);
-              }
+        const injectDev = () => ({
+          hooks: { developerTools: scope.configForms.developerTools.enabled },
+          setEnabled: async (enabled) => {
+            const form = scope.configForms.get("ui-settings");
+            const previous = form.getSnapshot().value?.enabled;
+            const timestamp = Date.now();
+            await scope.configForms.developerTools.setEnabled(enabled);
+            if (previous !== void 0 && previous !== enabled && form.getSnapshot().value?.enabled === enabled) {
+              callServiceMethod(ctx, "productAnalytics", "track", "code_work_view_toggle", { is_enabled: enabled }, timestamp);
             }
-          })
-        }, DeveloperToolsRow));
+          }
+        });
+        const offs = [];
+        try {
+          for (const name of ["settings.general.item", "settings.general.group.display.item"]) {
+            offs.push(slots.inject(name, () => slots.register({
+              name,
+              id: "developer-tools",
+              order: 15,
+              inject: injectDev
+            }, DeveloperToolsRow)));
+          }
+        } catch (error) {
+          for (const off of offs.reverse()) off();
+          throw error;
+        }
+        return () => {
+          for (const off of offs.reverse()) off();
+        };
       }, "ds-bot: code work view row");
     }),
     ctx.inject(["remote", "remote.settings", "configForms"], (scope) => {

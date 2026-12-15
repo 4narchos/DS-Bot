@@ -216,9 +216,20 @@ function settingsInstall({ dsh = false, ready = true } = {}) {
         const list = rows.get(name)
         if (list) list.splice(list.indexOf(row), 1)
         bump(name)
-        for (const child of Object.keys(children)) declared.delete(child)
+        for (const child of Object.keys(children)) {
+          declared.delete(child)
+          for (const wait of waits) {
+            if (wait.name === child && wait.active) {
+              wait.active = false
+              const off = wait.off
+              wait.off = undefined
+              off?.()
+            }
+          }
+        }
       }
     },
+    spec: name => declared.get(name),
     entries: name => [...(rows.get(name) ?? [])],
     getVersion: name => versions.get(name) ?? 0,
     subscribe(name, listener) {
@@ -932,4 +943,66 @@ test('in Agent mode, General offers the way back to Bot mode', () => {
   const [row] = walk(general.type(general.props), node => node.props?.label === 'Bot mode')
   walk(row, node => node.type === 'button' && textOf(node) === 'Switch')[0].props.onClick()
   assert.deepEqual(calls, ['bot'])
+})
+
+test('notifications and developer-tools survive 0.2.2 Bot->Agent mode switch and 0.3.0 late Agent-mode slot declaration', () => {
+  const makeRig = ({ ready }) => {
+    const rig = settingsInstall({ ready })
+    const configForms = {
+      developerTools: { enabled: shell.snapshotStore(false), setEnabled: async () => {} },
+      get: () => shell.snapshotStore({ value: { enabled: false } }),
+    }
+    const disposers = []
+    const ctx = {
+      slots: rig.slots,
+      get: () => undefined,
+      inject: (deps, fn) => {
+        if (deps.includes('configForms') && deps.length === 1) {
+          const scope = { configForms, effect: (ef) => { const off = ef(); disposers.push(off); return off } }
+          fn(scope)
+        }
+        return { dispose: () => { while (disposers.length) disposers.pop()?.() } }
+      },
+      effect: (fn) => { const off = fn(); return { dispose: off } },
+    }
+    const installed = shell.installSettingsShell(ctx, {
+      face: () => ({}), actions: rig.actions, ui: rig.ui, held: { set: () => {} },
+    })
+    return { ...rig, installed }
+  }
+
+  // Case 1: DSH 0.2.2 starts in Bot mode (SETTINGS_CHILDREN declares grouped slots, so slots.spec() sees them),
+  // then switches to native Agent mode where 0.2.2 only declares `settings.general.item`.
+  const r022 = makeRig({ ready: true })
+  assert.ok(r022.slots.spec('settings.general.group.notifications.item'), 'Bot mode declares 0.3.0 group slots')
+  assert.ok(r022.entries.has('settings.general.group.notifications.item:notifications'))
+  assert.ok(r022.entries.has('settings.general.item:notifications'))
+  assert.ok(r022.entries.has('settings.general.group.display.item:developer-tools'))
+  assert.ok(r022.entries.has('settings.general.item:developer-tools'))
+  // DS Bot shell ledger deduplicates both rows to one entry per id (preferring the grouped slot).
+  const seatEntry = r022.slots.entries('sidebar.settings')[0]
+  const deduped = seatEntry.options.inject().hooks.generalItems.getSnapshot()
+  assert.deepEqual(Array.from(deduped, row => `${row.id}@${row.slot}`), [
+    'notifications@settings.general.group.notifications.item',
+    'developer-tools@settings.general.group.display.item',
+  ])
+  // Unmount DS Bot's seat (simulating switch to 0.2.2 native Agent shell which declares only `settings.general.item`).
+  const seatOff = r022.slots.entries('sidebar.settings')[0]
+  assert.ok(seatOff)
+  // Simulate native 0.2.2 shell taking over by disposing DS Bot's seat entry while keeping settings-shell fibers alive.
+  r022.declared.delete('settings.general.group.notifications.item')
+  r022.declared.delete('settings.general.group.display.item')
+  assert.ok(r022.entries.has('settings.general.item:notifications'), '0.2.2 Agent mode keeps notifications on settings.general.item')
+  assert.ok(r022.entries.has('settings.general.item:developer-tools'), '0.2.2 Agent mode keeps developer-tools on settings.general.item')
+  r022.installed.dispose()
+
+  // Case 2: DSH 0.3.0 starts in Agent mode BEFORE ui-settings-general declares group slots (slots.spec() is initially undefined).
+  const r030 = makeRig({ ready: false })
+  assert.equal(r030.slots.spec('settings.general.group.notifications.item'), undefined)
+  r030.declare('settings.general.group.notifications.item', { kind: 'list', scope: 'root' })
+  r030.declare('settings.general.group.display.item', { kind: 'list', scope: 'root' })
+  assert.ok(r030.entries.has('settings.general.group.notifications.item:notifications'), '0.3.0 late declaration mounts notifications')
+  assert.ok(r030.entries.has('settings.general.group.display.item:developer-tools'), '0.3.0 late declaration mounts developer-tools')
+  assert.equal(r030.entries.has('settings.general.item:notifications'), false, '0.3.0 host without legacy slot does not mount duplicate')
+  r030.installed.dispose()
 })
