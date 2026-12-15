@@ -148,7 +148,7 @@ const preferredSystemLanguage = () => pickPreferredLanguageTag(
 let BotBrowserGuests, partitionOf, BotViews, isBotId, probeSource, importFromBrowser, launchBrowserForDebug, listSources, SAFARI_FULL_DISK_ACCESS_URL, safariContainerLibrary, applyCookies, applyImportToTargets, seedOriginsInPartition, CookieImports, parseCookieFile
 let downloadSaver, chooseLocations, defaultPlaces, lang, pickerLabels, pickRoot, programFolder, saveLocations, teamIn, teamsAt, tx, HostProcess
 let copySessions, findTeam, importTeam, restoreSessions, teamInUse, teamSizes, userDshHome, copyData, copyReason, moveProblem, BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES, ImportFlow
-let watchReleases, watchUpdates, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, normalizeUpdateChannel, getDshRuntimeVersion, electronUpdater
+let watchReleases, watchUpdates, relaunchOptionsForApp, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, normalizeUpdateChannel, getDshRuntimeVersion, electronUpdater
 
 let mainWindow
 let mainReady = false
@@ -788,7 +788,7 @@ async function loadModules() {
   ;({ ImportFlow } = flows)
   ;({ copyData, copyReason, moveProblem } = moves)
   ;({ BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES } = profile)
-  ;({ watchReleases, watchUpdates, RELEASE_PAGE } = updatesModule)
+  ;({ watchReleases, watchUpdates, relaunchOptionsForApp, RELEASE_PAGE } = updatesModule)
   ;({ createMacUpdater, resolveMacAppBundle } = macUpdaterModule)
   ;({ readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, normalizeUpdateChannel } = updatePrefsModule)
   ;({ getDshRuntimeVersion } = boot)
@@ -2150,7 +2150,9 @@ function startUpdates() {
     }
     relaunching = true
     writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'relaunch' })
-    app.relaunch()
+    const relaunchOpts = relaunchOptionsForApp()
+    if (relaunchOpts !== undefined) app.relaunch(relaunchOpts)
+    else app.relaunch()
     app.quit()
   }
   if (process.platform === 'darwin') {

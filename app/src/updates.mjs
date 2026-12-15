@@ -419,6 +419,16 @@ function waitBounded(promise, ms) {
   })
 }
 
+export function relaunchOptionsForApp({ platform = process.platform, env = process.env, argv = process.argv } = {}) {
+  const appImage = platform === 'linux' && typeof env?.APPIMAGE === 'string' && env.APPIMAGE.trim() !== ''
+    ? env.APPIMAGE
+    : undefined
+  if (appImage !== undefined) {
+    return { execPath: appImage, args: Array.isArray(argv) ? argv.slice(1) : [] }
+  }
+  return undefined
+}
+
 export function watchUpdates({ updater, current, beforeInstall, onInstallAborted, ask, feed, log = console, autoUpdate = true, channel, createCancellationToken = defaultCancellationToken, inFlightWaitMs = DEFAULT_IN_FLIGHT_WAIT_MS }) {
   const currentVersion = typeof current === 'string' && current !== ''
     ? current

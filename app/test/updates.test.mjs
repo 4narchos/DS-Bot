@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { describe, test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { isEligibleUpdate, isNewer, watchReleases, watchUpdates } from '../src/updates.mjs'
+import { isEligibleUpdate, isNewer, relaunchOptionsForApp, watchReleases, watchUpdates } from '../src/updates.mjs'
 
 // electron-updater's AppUpdater, as far as the app uses it. `found` makes the answer of a
 // check that finds a version, with the download that autoDownload starts.
@@ -2528,5 +2528,28 @@ describe('update channels and anti-rollback', () => {
     assert.equal(updates.state().phase, 'available')
     assert.equal(updates.state().version, '0.4.14-alpha.1')
     assert.equal(updater.autoInstallOnAppQuit, false)
+  })
+
+  test('relaunchOptionsForApp uses persistent $APPIMAGE on Linux AppImage and defaults elsewhere', () => {
+    assert.deepEqual(
+      relaunchOptionsForApp({
+        platform: 'linux',
+        env: { APPIMAGE: '/home/user/Applications/DS-Bot.AppImage' },
+        argv: ['/tmp/.mount_DS-Bot123/ds-bot', '--foo', 'bar'],
+      }),
+      { execPath: '/home/user/Applications/DS-Bot.AppImage', args: ['--foo', 'bar'] },
+    )
+    assert.equal(
+      relaunchOptionsForApp({ platform: 'linux', env: { APPIMAGE: '' }, argv: ['/usr/bin/ds-bot'] }),
+      undefined,
+    )
+    assert.equal(
+      relaunchOptionsForApp({ platform: 'darwin', env: { APPIMAGE: '/ignored' }, argv: ['/Applications/DS Bot.app/Contents/MacOS/DS Bot'] }),
+      undefined,
+    )
+    assert.equal(
+      relaunchOptionsForApp({ platform: 'win32', env: {}, argv: ['C:\\DS Bot\\DS Bot.exe'] }),
+      undefined,
+    )
   })
 })
