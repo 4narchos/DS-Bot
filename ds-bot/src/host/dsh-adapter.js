@@ -1226,21 +1226,18 @@ export function install(rt) {
     if (noteSk !== undefined && srcSk !== undefined && noteSk === srcSk) return true
     const srcKey = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '' ? src.idempotencyKey : undefined
     const strongNoteKey = noteStrongKey(note) ?? (note === undefined && typeof key === 'string' && key !== '' ? key : undefined)
-    if (srcKey !== undefined && strongNoteKey !== undefined) {
-      return srcKey === strongNoteKey
+    if (srcKey !== undefined) {
+      if (strongNoteKey !== undefined) return srcKey === strongNoteKey
+      return typeof key === 'string' && key !== '' && srcKey === key
     }
     // If the event carries an exact row coordinate `(coordWorkId, coordNoteSeq)` for a
-    // different row and did not match by strong `idempotencyKey`, never fall back to `exchangeId`.
+    // different row without an `idempotencyKey`, never fall back to `exchangeId`.
     if (srcSk !== undefined) return false
     const srcEx = typeof src.exchangeId === 'string' && src.exchangeId !== '' ? src.exchangeId : undefined
     const noteEx = typeof exchangeId === 'string' && exchangeId !== ''
       ? exchangeId
       : (typeof note?.payload?.exchangeId === 'string' && note.payload.exchangeId !== '' ? note.payload.exchangeId : undefined)
-    if (srcKey === undefined) {
-      return srcEx !== undefined && (srcEx === noteEx || srcEx === strongNoteKey)
-    }
-    return (noteEx !== undefined && srcKey === noteEx)
-      || (typeof key === 'string' && key !== '' && srcKey === key)
+    return srcEx !== undefined && noteEx !== undefined && srcEx === noteEx
   }
 
   const collectAlreadyPresentNoteIdentities = (agent, extraMessages = [], { sessionId, includePendingPreStep = false } = {}) => {
@@ -1374,8 +1371,6 @@ export function install(rt) {
       ? exchangeId
       : (typeof note?.payload?.exchangeId === 'string' && note.payload.exchangeId !== '' ? note.payload.exchangeId : undefined)
     if (noteEx !== undefined && weakExSet.has(noteEx)) return true
-    if (strongKey !== undefined && weakExSet.has(strongKey)) return true
-    if (strongKey === undefined && noteEx !== undefined && keySet.has(noteEx)) return true
     return false
   }
 
@@ -1418,20 +1413,22 @@ export function install(rt) {
     const ac = new AbortController()
     let activeHandle
     let activeObs
+    const closedHandles = new Set()
+    const disposedObservations = new Set()
     const closeHandleOnce = (handle) => {
       const target = handle ?? activeHandle
       if (!target) return
       if (target === activeHandle) activeHandle = undefined
-      if (target.__dsbClosed) return
-      target.__dsbClosed = true
+      if (closedHandles.has(target)) return
+      closedHandles.add(target)
       try { void Promise.resolve(target.close?.()).catch(() => {}) } catch {}
     }
     const disposeObsOnce = (obs) => {
       const target = obs ?? activeObs
       if (!target) return
       if (target === activeObs) activeObs = undefined
-      if (target.__dsbDisposed) return
-      target.__dsbDisposed = true
+      if (disposedObservations.has(target)) return
+      disposedObservations.add(target)
       try { target?.[Symbol.dispose]?.() } catch {}
     }
     const abortAndRelease = () => {

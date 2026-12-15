@@ -1128,10 +1128,10 @@ export function openCoordinationDb({
     nextInboxSeq: db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM inbox WHERE work_id = ?'),
     maxInboxSeq: db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM inbox WHERE work_id = ?'),
     countInboxByIdempotencyKey: db.prepare(
-      `SELECT COUNT(*) AS n FROM inbox WHERE work_id = ? AND dsh_idempotency_key = ? AND ${IS_UNSCOPED_ROW_SQL}`,
+      "SELECT COUNT(*) AS n FROM inbox WHERE work_id = ? AND dsh_idempotency_key = ? AND kind <> 'note'",
     ),
     ackInboxByIdempotencyKey: db.prepare(
-      `UPDATE inbox SET read_at = COALESCE(read_at, ?) WHERE work_id = ? AND dsh_idempotency_key = ? AND ${IS_UNSCOPED_ROW_SQL}`,
+      "UPDATE inbox SET read_at = COALESCE(read_at, ?) WHERE work_id = ? AND dsh_idempotency_key = ? AND kind <> 'note'",
     ),
     countInboxByIdempotencyKeyForSession: db.prepare(
       `SELECT COUNT(*) AS n FROM inbox WHERE work_id = ? AND dsh_idempotency_key = ? AND ${IS_SCOPED_NOTE_SQL} AND json_extract(payload_json, '$.targetSessionId') = ?`,
@@ -5357,14 +5357,8 @@ export function openCoordinationDb({
       keyArgs.push(idempotencyKey)
       keyClauses.push('(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key = ?)')
       keyArgs.push(idempotencyKey)
-      keyClauses.push("(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key IS NULL AND json_extract(inbox.payload_json, '$.exchangeId') = ?)")
-      keyArgs.push(idempotencyKey)
     } else if (hasEx) {
       keyClauses.push("json_extract(inbox.payload_json, '$.exchangeId') = ?")
-      keyArgs.push(exchangeId)
-      keyClauses.push('inbox.dsh_idempotency_key = ?')
-      keyArgs.push(exchangeId)
-      keyClauses.push('(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key = ?)')
       keyArgs.push(exchangeId)
     }
     if (keyClauses.length === 0) return []

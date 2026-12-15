@@ -2950,6 +2950,205 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('D1 R16 guards: keyed reconcileDeliveryStatus excludes notes, explicit strong key never cross-matches unkeyed note exchangeId, and frozen handles/observations close cleanly on timeout', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-r16-guards'
+    const taskSession = 'sess-task-r16-guards'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const taskAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const agentsMap = new Map([[fgSession, fgAgent], [taskSession, taskAgent]])
+    const persistedDiskEvents = new Map()
+    let serviceMode = 'normal'
+    let frozenHandleCloses = 0
+    let frozenObsDisposes = 0
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    const origGet = ctx.get
+    ctx.get = (service) => {
+      if (service === 'sessionPersistence' && serviceMode !== 'frozen-obs') {
+        return {
+          async open(sid) {
+            if (serviceMode === 'frozen-handle') {
+              return Object.freeze({
+                async read() { return new Promise(() => {}) },
+                async close() { frozenHandleCloses += 1 },
+              })
+            }
+            const events = persistedDiskEvents.get(sid)
+            if (!events) throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' })
+            return {
+              async read() { return { events } },
+              async close() {},
+            }
+          },
+        }
+      }
+      if (service === 'sessionQuery' && serviceMode === 'frozen-obs') {
+        return {
+          async observeSession() {
+            const frozen = Object.freeze({
+              source: 'prepared',
+              events: [],
+              [Symbol.dispose]() { frozenObsDisposes += 1 },
+            })
+            await new Promise(resolve => setTimeout(resolve, 35))
+            return frozen
+          },
+        }
+      }
+      return origGet(service)
+    }
+    let flushOk = true
+    ctx.sessions.flush = async () => flushOk
+    const rt = {
+      ctx,
+      home,
+      dispatchFlushTimeoutMs: 12,
+      state: {
+        bots: {
+          botA: {
+            id: 'botA',
+            name: 'Alpha',
+            sessionId: fgSession,
+            tasks: [{ id: 't-r16', sessionId: taskSession, status: 'running' }],
+          },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async sid => agentsMap.get(sid),
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+
+    // 1. P1: Keyed reconcileDeliveryStatus must exclude unscoped notes even if sharing deliveryKey with a waking row.
+    const sharedKeyNote = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dshIdempotencyKey: 'r16-shared-dlv-key',
+      bodyPreview: 'Uncommitted note with shared key',
+      payload: { renderedText: 'Uncommitted note with shared key' },
+      wake: false,
+    }).message
+    const sharedKeyWake = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'result',
+      dshIdempotencyKey: 'r16-shared-dlv-key',
+      bodyPreview: 'Waking result with shared key',
+      payload: { renderedText: 'Waking result with shared key' },
+      wake: true,
+    }).message
+    rt.coordDb.reconcileDeliveryStatus({
+      workId: fgWork.workId,
+      deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: 'r16-shared-dlv-key' },
+    })
+    assert.notEqual(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === sharedKeyWake.seq)?.readAt, null, 'waking row must be acked')
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === sharedKeyNote.seq)?.readAt, null, 'keyed waking reconcile must never ack unscoped note row')
+    rt.coordDb.ackInboxSeq(fgWork.workId, sharedKeyNote.seq)
+
+    // 2. P1: Explicit strong key A equal to shared `exchangeId` must NOT ack or suppress unkeyed note B sharing that `exchangeId`.
+    const keyedA = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'r16-ex-collision',
+      dshIdempotencyKey: 'r16-ex-collision',
+      bodyPreview: 'Keyed note A',
+      payload: { renderedText: 'Keyed note A', targetSessionId: taskSession, exchangeId: 'r16-ex-collision' },
+      wake: false,
+    }).message
+    const unkeyedB = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      bodyPreview: 'Unkeyed note B sharing exchangeId',
+      payload: { renderedText: 'Unkeyed note B sharing exchangeId', targetSessionId: taskSession, exchangeId: 'r16-ex-collision' },
+      wake: false,
+    }).message
+    // 2a. Flush path via turn/user-message.
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: taskSession,
+      turn: 1,
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, idempotencyKey: 'r16-ex-collision', exchangeId: 'r16-ex-collision' },
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.notEqual(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === keyedA.seq)?.readAt, null)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === unkeyedB.seq)?.readAt, null, 'explicit strong key A equal to shared exchangeId must not ack unkeyed note B via flush')
+
+    // 2b. Persisted disk evidence + drainPendingNotes replay path.
+    flushOk = false
+    const keyedA2 = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'r16-ex-collision-2',
+      dshIdempotencyKey: 'r16-ex-collision-2',
+      bodyPreview: 'Keyed note A2',
+      payload: { renderedText: 'Keyed note A2', targetSessionId: taskSession, exchangeId: 'r16-ex-collision-2' },
+      wake: false,
+    }).message
+    const unkeyedB2 = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      bodyPreview: 'Unkeyed note B2',
+      payload: { renderedText: 'Unkeyed note B2', targetSessionId: taskSession, exchangeId: 'r16-ex-collision-2' },
+      wake: false,
+    }).message
+    const diskEventA2 = {
+      type: 'user/message',
+      data: { source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, idempotencyKey: 'r16-ex-collision-2', exchangeId: 'r16-ex-collision-2' } },
+    }
+    const origSnap = taskAgent.session.snapshotEvents
+    taskAgent.session.snapshotEvents = () => [...origSnap(), diskEventA2]
+    persistedDiskEvents.set(taskSession, [diskEventA2])
+    const replayed = await rt.drainPendingNotes(taskSession)
+    assert.equal(replayed, 2, 'both unkeyedB and unkeyedB2 must replay without suppression from explicit key A2')
+    assert.notEqual(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === keyedA2.seq)?.readAt, null)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === unkeyedB2.seq)?.readAt, null, 'persisted evidence for explicit key A2 must not ack unkeyed note B2')
+    rt.coordDb.ackInboxSeq(fgWork.workId, unkeyedB.seq)
+    rt.coordDb.ackInboxSeq(fgWork.workId, unkeyedB2.seq)
+
+    // 3. P2: Frozen handles and frozen observations must close/dispose cleanly on timeout without mutating host objects.
+    const frozenNote = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'r16-frozen-note',
+      dshIdempotencyKey: 'r16-frozen-note',
+      bodyPreview: 'Frozen handle test note',
+      payload: { renderedText: 'Frozen handle test note', targetSessionId: taskSession },
+      wake: false,
+    }).message
+    const frozenEvent = { type: 'user/message', data: { source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, idempotencyKey: 'r16-frozen-note' } } }
+    const frozenAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const origFrozenSnap = frozenAgent.session.snapshotEvents
+    frozenAgent.session.snapshotEvents = () => [...origFrozenSnap(), frozenEvent]
+    agentsMap.set(taskSession, frozenAgent)
+
+    serviceMode = 'frozen-handle'
+    await ctx.runHook('agent/pre-step', {
+      agent: frozenAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    assert.equal(frozenHandleCloses, 1, 'frozen handle must close on timeout without throwing TypeError')
+
+    serviceMode = 'frozen-obs'
+    await ctx.runHook('agent/pre-step', {
+      agent: frozenAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    await new Promise(resolve => setTimeout(resolve, 45))
+    assert.equal(frozenObsDisposes, 1, 'late-resolving frozen observation must dispose cleanly without throwing TypeError')
+    rt.coordDb.ackInboxSeq(fgWork.workId, frozenNote.seq)
+    ctx.dispose()
+  })
+
   it('D1 unreachable terminal sess-gone work archives consistently across workId, logicalAddress, raw sessionId, and fg addressing', async () => {
     const home = makeHome()
     const fgSession = 'sess-fg-gone-check'
