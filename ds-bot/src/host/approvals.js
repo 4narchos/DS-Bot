@@ -3,7 +3,20 @@ import { isAbsolute, sep } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { cleanText } from './diagnostics.js'
 import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
-import { ReviewError, copyFor, reviewApproval, reviewContext, reviewError, reviewSessionIds, reverifyInspections, REVIEW_TIMEOUT_MS } from './approval-review.js'
+import {
+  MANDATORY_EVIDENCE_KINDS,
+  ReviewError,
+  copyFor,
+  isMandatoryApproval,
+  isMandatoryApprovalTool,
+  mandatoryManualReasonCode,
+  reviewApproval,
+  reviewContext,
+  reviewError,
+  reviewSessionIds,
+  reverifyInspections,
+  REVIEW_TIMEOUT_MS,
+} from './approval-review.js'
 import { isFileTool, resolveFileTargets } from './native-targets.js'
 import { ESCALATION } from './extra-folders.js'
 import { hostShutdownSignal } from './resume.js'
@@ -11,8 +24,43 @@ import { hostShutdownSignal } from './resume.js'
 const OUTCOMES = { allow: 'allowed-once', reject: 'rejected' }
 const TERMINAL_WORK_STATUSES = new Set(['done', 'failed', 'stopped'])
 const FILE_ESCALATION_TOOLS = new Set(['write', 'edit', 'apply_patch'])
+const LEGACY_BROWSER_APPROVAL_REASON_RE = /^Let .+ (?:post|upload files|download a file|delete something) on [^:\s]+: ".+"\?$/
+const LEGACY_FOLDER_APPROVAL_REASON_RE = /^Let .+ work in .+\? Files there can then be changed\.$/
+const LEGACY_SCRIPT_SCHEDULE_REASON_RE = /^(?:Create|Update|Resume)(?: and resume)? scheduled check script /
 const sessionOf = agent => agent?.session?.id ?? agent?.id
 const keyOf = (agent, callId) => JSON.stringify([sessionOf(agent), callId])
+
+function isPrivacyCoordWaitMeta(meta) {
+  if (!meta || typeof meta !== 'object') return false
+  return meta.privacy === true
+    || meta.kind === 'privacy'
+    || meta.evidenceKind === 'privacy'
+    || meta.category === 'privacy'
+    || meta.evidence?.kind === 'privacy'
+}
+
+function isProtectedCoordWaitMeta(meta) {
+  if (!meta || typeof meta !== 'object') return false
+  if (meta.localHumanOnly === true || isPrivacyCoordWaitMeta(meta)) return true
+  if (
+    MANDATORY_EVIDENCE_KINDS.has(meta.evidenceKind)
+    || MANDATORY_EVIDENCE_KINDS.has(meta.kind)
+    || MANDATORY_EVIDENCE_KINDS.has(meta.category)
+    || MANDATORY_EVIDENCE_KINDS.has(meta.evidence?.kind)
+  ) {
+    return true
+  }
+  if (isMandatoryApprovalTool(meta.tool) || isMandatoryApprovalTool(meta.evidence?.tool)) return true
+  const reason = typeof meta.reason === 'string' ? meta.reason : ''
+  if (reason !== '' && (
+    LEGACY_BROWSER_APPROVAL_REASON_RE.test(reason)
+    || LEGACY_FOLDER_APPROVAL_REASON_RE.test(reason)
+    || LEGACY_SCRIPT_SCHEDULE_REASON_RE.test(reason)
+  )) {
+    return true
+  }
+  return false
+}
 
 function cleanDisplayReason(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
@@ -126,15 +174,15 @@ export function install(rt) {
   }
   // Notify Code Mode (and any host wait observer) when a direct-local approval pauses or
   // resumes without entering DSH's `approval/request` waterfall.
-  const notifyLocalApprovalWait = (action, id, sessionIds) => {
+  const notifyLocalApprovalWait = (action, id, context) => {
     if (typeof ctx.emit !== 'function') return
     try {
-      ctx.emit('ds-bot/local-approval-wait', { action, id, sessionIds })
+      ctx.emit('ds-bot/local-approval-wait', { action, id, ...context })
     } catch (error) {
       rt.warn?.('ds-bot: local approval wait listener failed: %s', error)
     }
   }
-  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, answering, coordWait: _coordWait, activityTurn: _activityTurn, privacy: _, localHumanOnly: _localHumanOnly, ...entry }) => {
+  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, answering, coordWait: _coordWait, activityTurn: _activityTurn, privacy: _, localHumanOnly: _localHumanOnly, evidenceKind: _evidenceKind, ...entry }) => {
     const taskSessionId = rt.taskOwners?.has(entry.sessionId) ? entry.sessionId : ownerSessionId ?? entry.sessionId
     const liveTask = entry.taskId === undefined ? rt.taskOwners?.get(taskSessionId) : undefined
     const liveEntry = liveTask === undefined ? undefined : rt.taskBySession?.(taskSessionId)?.task
@@ -201,6 +249,7 @@ export function install(rt) {
           ...(entry.taskId !== undefined ? { taskId: entry.taskId, ...(entry.taskTitle ? { taskTitle: entry.taskTitle } : {}) } : {}),
           ...(entry.privacy === true ? { privacy: true } : {}),
           ...(entry.localHumanOnly === true ? { localHumanOnly: true } : {}),
+          ...(entry.evidenceKind !== undefined ? { evidenceKind: entry.evidenceKind } : {}),
           at: entry.at,
         },
       })
@@ -297,13 +346,6 @@ export function install(rt) {
   // Mandatory human-approval boundaries — privacy cross-Bot/team sharing, plugin_manager
   // writes, ungranted browser writes, persistent folder grants, and schedule_script — can
   // NEVER auto-allow under Full access, even if a caller passes an opt-in flag.
-  const MANDATORY_EVIDENCE_KINDS = new Set(['privacy', 'plugin', 'plugin-manager', 'browser', 'script-schedule', 'folder'])
-  const MANDATORY_TOOLS = new Set(['plugin_manager', 'schedule_script'])
-  const isMandatoryApproval = (request, evidence) => (
-    request?.privacy === true
-    || MANDATORY_EVIDENCE_KINDS.has(evidence?.kind)
-    || MANDATORY_TOOLS.has(request?.toolName)
-  )
   const canAutoAllowFullAccess = (request, evidence, options) => {
     if (isMandatoryApproval(request, evidence)) return false
     if (options?.allowFullAccess === true) return true
@@ -448,6 +490,7 @@ export function install(rt) {
     const displayReason = vaultShell ? undefined : cleanDisplayReason(sanitize(request.displayReason))
     const privacy = request.privacy === true || explicit?.kind === 'privacy'
     const localHumanOnly = directLocal || privacy || isMandatoryApproval(request, evidence)
+    const evidenceKind = typeof evidence?.kind === 'string' && evidence.kind !== '' ? evidence.kind : undefined
     if (privacy) rememberPrivacyId(id)
     if (localHumanOnly) rememberLocalOnlyId(id)
     const callId = typeof request.callId === 'string' && request.callId !== '' ? request.callId : undefined
@@ -465,26 +508,38 @@ export function install(rt) {
       ...(displayReason ? { displayReason } : {}),
       ...(privacy ? { privacy: true } : {}),
       ...(localHumanOnly ? { localHumanOnly: true } : {}),
+      ...(evidenceKind !== undefined ? { evidenceKind } : {}),
       detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at: Date.now(),
     }
-    const automatic = !directLocal && enabled(owner)
+    const reviewMode = !directLocal && enabled(owner)
+    const automatic = reviewMode && !localHumanOnly
+    const forcedManualReason = reviewMode && localHumanOnly ? mandatoryManualReasonCode(request, evidence) : undefined
     if (automatic) entry.review = { status: 'reviewing' }
+    else if (forcedManualReason !== undefined) {
+      entry.review = { status: 'manual', reason: copyFor(forcedManualReason), reasonCode: forcedManualReason }
+    }
     return new Promise((resolve, reject) => {
       let manualStarted = false
       let timer
-      const localWaitSessionIds = directLocal
-        ? [...new Set([owner.sessionId, owner.ownerSessionId, ...(owner.lineageSessionIds ?? [])].filter(Boolean))]
+      const localWaitContext = directLocal
+        ? {
+            sessionId: owner.sessionId,
+            ownerSessionId: owner.ownerSessionId,
+            sessionIds: [...new Set([owner.sessionId, owner.ownerSessionId, ...(owner.lineageSessionIds ?? [])].filter(Boolean))],
+            ...(callId !== undefined ? { callId } : {}),
+            ...(original !== undefined ? { signal: original } : {}),
+          }
         : undefined
       let localWaitPaused = false
       const pauseLocalWait = () => {
         if (!directLocal || localWaitPaused) return
         localWaitPaused = true
-        notifyLocalApprovalWait('pause', id, localWaitSessionIds)
+        notifyLocalApprovalWait('pause', id, localWaitContext)
       }
       const resumeLocalWait = () => {
         if (!localWaitPaused) return
         localWaitPaused = false
-        notifyLocalApprovalWait('resume', id, localWaitSessionIds)
+        notifyLocalApprovalWait('resume', id, localWaitContext)
       }
       // The terminal audit record for the automatic path. Decided in memory
       // exactly once, then persisted; the write cannot resurrect or rewrite
@@ -612,7 +667,7 @@ export function install(rt) {
         }).catch(() => {})
       }
       if (original?.aborted) { cancelEntry(); return }
-      if (!automatic) return manual('policy-manual')
+      if (!automatic) return manual(forcedManualReason ?? 'policy-manual')
       const timeout = new Promise((_, fail) => {
         const interrupted = () => fail(reviewError('superseded', 'Automatic review was withdrawn'))
         reviewer.signal.addEventListener('abort', interrupted, { once: true })
@@ -627,7 +682,7 @@ export function install(rt) {
         }, REVIEW_TIMEOUT_MS)
       })
       void Promise.race([reviewApproval(rt, {
-        request, owner, evidence, validateEvidence, signal: reviewer.signal,
+        request, owner, evidence, validateEvidence, signal: reviewer.signal, localHumanOnly,
         onModel: model => { if (pending.has(id)) { entry.review.model = model; changed(entry) } },
       }), timeout]).then(async decision => {
         if (!pending.has(id) || entry.answering) return
@@ -797,6 +852,14 @@ export function install(rt) {
         const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${key}`, limit: 1 })[0]
         if (wait !== undefined) {
           const meta = wait.meta ?? {}
+          if (channel !== undefined && channel !== 'local' && isProtectedCoordWaitMeta(meta)) {
+            throw Object.assign(
+              new Error(isPrivacyCoordWaitMeta(meta)
+                ? 'Privacy approvals must be completed on your computer or phone'
+                : 'This approval must be completed on your computer or phone'),
+              { code: 'bot/refused' },
+            )
+          }
           const outcome = OUTCOMES[choice]
           const summary = `[Approval ${outcome}] ${meta.tool || 'tool'}${meta.reason ? `: ${meta.reason}` : ''}`
           const res = db.resolveWait({
@@ -824,7 +887,10 @@ export function install(rt) {
           emit('settled', { id: key, outcome, ...(meta.taskId ? { taskId: meta.taskId } : {}) })
           return
         }
-      } catch { /* fall through to stale */ }
+      } catch (error) {
+        if (error?.code === 'bot/refused') throw error
+        /* fall through to stale */
+      }
     }
     throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
   }
@@ -866,7 +932,7 @@ export function install(rt) {
       // Check all wait statuses (open, resolved, cancelled) so legacy IM `a:` cards
       // settled on desktop or before upgrade are still recognized and scrubbed.
       const wait = db.listWaits({ kind: 'approval', targetId: `approval:${key}`, limit: 1 })[0]
-      return wait?.meta?.privacy === true
+      return isPrivacyCoordWaitMeta(wait?.meta)
     } catch {
       return false
     }
@@ -880,9 +946,7 @@ export function install(rt) {
     if (!db) return false
     try {
       const wait = db.listWaits({ kind: 'approval', targetId: `approval:${key}`, limit: 1 })[0]
-      return wait?.meta?.localHumanOnly === true
-        || wait?.meta?.privacy === true
-        || MANDATORY_TOOLS.has(wait?.meta?.tool)
+      return isProtectedCoordWaitMeta(wait?.meta)
     } catch {
       return false
     }

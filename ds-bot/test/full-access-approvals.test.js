@@ -2266,3 +2266,447 @@ test('Code Mode foreground timer pauses while waiting on a directLocal approval 
   assert.match(directText, /plugin-outcome:allowed-once/, 'script must complete inline after directLocal approval')
   assert.equal(executor.activeLocalApprovalWaits.size, 0, 'local approval wait tracking must clean up after settle')
 })
+
+test('schedule_script under Auto review mode skips model review, stays localHumanOnly, and blocks IM/API', async (t) => {
+  const ptcRuntime = await createRealPtcRuntime(t)
+  const stack = await createRealPermissionStack(t, { defaultPreset: 'workspace-write', approvalPolicy: 'ask' })
+  const session = await stack.makeSession('b-rev', 'workspace-write')
+  const agent = { id: 'b-rev', session, options: { subagentDepth: 0 } }
+  const agentsMap = new Map([['b-rev', agent]])
+
+  let llmCalls = 0
+  const { rt } = makeRuntime(t, {
+    team: {
+      version: 1,
+      mainBotIds: ['b-rev'],
+      revision: 1,
+      bots: {
+        'b-rev': { id: 'b-rev', sessionId: 'b-rev', name: 'ReviewBot', role: 'Ops', permission: 'review', instructions: '', createdAt: 1 },
+      },
+      rooms: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+    },
+    services: {
+      agents: stack.agentsOf(agentsMap),
+      approval: stack.approval,
+      permissionPresets: stack.permissionPresets,
+      sandboxPolicy: stack.sandboxPolicy,
+      ptcRuntime,
+      llm: {
+        resolveModelInfo: async () => ({}),
+        listConfigurableProviders: () => [{ provider: 'mock', defaultBaseURL: 'http://127.0.0.1:8899/v1' }],
+        async *stream() {
+          llmCalls += 1
+          yield {
+            type: 'text-delta',
+            index: 0,
+            text: JSON.stringify({
+              risk_level: 'low',
+              user_authorization: { level: 'high', evidence: [] },
+              outcome: 'allow',
+              rationale: 'auto allow attempt',
+            }),
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      },
+    },
+  })
+  // Bridge DSH approval/request into DS Bot's installed listener (as real host does).
+  const listeners = rt.ctx.listeners.get('approval/request') ?? []
+  stack.dsh.on('approval/request', (request, next) => {
+    let idx = 0
+    const run = () => (idx < listeners.length ? listeners[idx++](request, run) : next())
+    return run()
+  }, { prepend: true })
+  rt.defaultBotModel = async () => 'mock/default'
+  await rt.load()
+
+  const tool = rt.teamTools.find(def => def.name === 'schedule_script')
+  let opened = null
+  const off = rt.onApproval((kind, entry) => {
+    if (kind !== 'open' || opened !== null) return
+    opened = entry
+    queueMicrotask(() => {
+      // IM and API channels must be refused even in review mode.
+      assert.throws(() => rt.answerApproval(entry.id, 'allow', { channel: 'im' }), err => err?.code === 'bot/refused')
+      assert.throws(() => rt.answerApproval(entry.id, 'allow', { channel: 'api' }), err => err?.code === 'bot/refused')
+      // Local human answer settles it.
+      rt.answerApproval(entry.id, 'allow', { channel: 'local' })
+    })
+  })
+  const created = await tool.execute({
+    action: 'create',
+    title: 'Review-mode check',
+    script: 'return "wake";',
+    when: { kind: 'every', minutes: 10 },
+  }, { agent })
+  off()
+
+  assert.equal(llmCalls, 0, 'schedule_script must NEVER call the automatic approval review model')
+  assert.ok(opened, 'local manual approval card must open')
+  assert.equal(opened.review?.status, 'manual')
+  assert.equal(opened.review?.reasonCode, 'policy-manual')
+  assert.equal(rt.isLocalOnlyApproval(opened.id), true)
+  assert.match(created.id, /^sc_/)
+})
+
+test('legacy pre-upgrade coordDb protected approval waits without localHumanOnly flag are refused on IM/API', async (t) => {
+  const { rt } = makeRuntime(t, {
+    team: {
+      version: 1,
+      mainBotIds: ['b1'],
+      revision: 1,
+      bots: {
+        b1: { id: 'b1', sessionId: 'b1', name: 'Chief', role: 'Ops', permission: 'workspace-write', instructions: '', createdAt: 1 },
+      },
+      rooms: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+    },
+  })
+  await rt.load()
+  const db = rt.coordDb
+  assert.ok(db, 'real SQLite coordDb must be initialized')
+  const { work } = db.ensureForegroundWork({ botId: 'b1', sessionId: 'b1' })
+
+  const legacyProtected = [
+    { id: 'leg-browser-click', tool: 'browser_click', reason: 'Click submit button' },
+    { id: 'leg-browser-exec', tool: 'browser_exec', reason: 'Run browser script' },
+    { id: 'leg-browser-ego', tool: 'ego_click', reason: 'Click page control' },
+    { id: 'leg-browser-custom-reason', tool: 'custom_web_action', reason: 'Let Chief post on x.com: "Publish announcement"?' },
+    { id: 'leg-folder-wd', tool: 'working_directory', reason: 'Switch folder' },
+    { id: 'leg-folder-update-bot', tool: 'update_bot', reason: 'Update working folder' },
+    { id: 'leg-folder-update-group', tool: 'update_group', reason: 'Update group folder' },
+    { id: 'leg-folder-create-bot', tool: 'create_bot', reason: 'Create bot with outside folder' },
+    { id: 'leg-folder-custom-reason', tool: 'custom_folder_tool', reason: 'Let Chief work in /tmp/outside? Files there can then be changed.' },
+    { id: 'leg-plugin-tool', tool: 'plugin_manager', reason: 'Install bundle' },
+    { id: 'leg-plugin-kind', tool: 'custom_plugin', kind: 'plugin-manager', reason: 'Enable plugin' },
+    { id: 'leg-privacy-flag', tool: 'message_bot', privacy: true, reason: 'Share private info' },
+    { id: 'leg-privacy-kind', tool: 'custom_share', kind: 'privacy', reason: 'Share private info' },
+    { id: 'leg-sched-tool', tool: 'schedule_script', reason: 'Create scheduled check script "Watch" (every)?' },
+    { id: 'leg-sched-kind', tool: 'custom_sched', kind: 'script-schedule', reason: 'Update scheduled check script "Watch" (every 5 min)?' },
+  ]
+
+  for (const item of legacyProtected) {
+    // Explicitly omit `localHumanOnly` to simulate pre-upgrade coordination.sqlite rows.
+    db.addWait({
+      waitId: `wt_appr_${item.id}`,
+      workId: work.workId,
+      kind: 'approval',
+      targetId: `approval:${item.id}`,
+      required: true,
+      meta: {
+        approvalId: item.id,
+        tool: item.tool,
+        reason: item.reason,
+        sessionId: 'b1',
+        ownerSessionId: 'b1',
+        botId: 'b1',
+        ...(item.privacy ? { privacy: true } : {}),
+        ...(item.kind ? { kind: item.kind } : {}),
+        at: Date.now(),
+      },
+    })
+
+    assert.equal(rt.isLocalOnlyApproval(item.id), true, `${item.id}: must be classified localHumanOnly`)
+    for (const channel of ['im', 'api']) {
+      assert.throws(
+        () => rt.answerApproval(item.id, 'allow', { channel }),
+        err => err?.code === 'bot/refused',
+        `${item.id}: channel ${channel} must be refused`,
+      )
+      const stillOpen = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${item.id}`, limit: 1 })
+      assert.equal(stillOpen.length, 1, `${item.id}: refused ${channel} answer must leave coordDb wait open`)
+    }
+    // Local desktop/mobile channel can still recover/resolve the open wait cleanly.
+    rt.answerApproval(item.id, 'reject', { channel: 'local' })
+    const afterLocal = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${item.id}`, limit: 1 })
+    assert.equal(afterLocal.length, 0, `${item.id}: local channel must resolve recovered wait`)
+  }
+
+  // Control: legacy non-protected `bash` wait without `localHumanOnly` stays answerable via IM.
+  const normalId = 'leg-normal-bash'
+  db.addWait({
+    waitId: `wt_appr_${normalId}`,
+    workId: work.workId,
+    kind: 'approval',
+    targetId: `approval:${normalId}`,
+    required: true,
+    meta: {
+      approvalId: normalId,
+      tool: 'bash',
+      reason: 'Run npm test',
+      sessionId: 'b1',
+      ownerSessionId: 'b1',
+      botId: 'b1',
+      at: Date.now(),
+    },
+  })
+  assert.equal(rt.isLocalOnlyApproval(normalId), false)
+  rt.answerApproval(normalId, 'allow', { channel: 'im' })
+  assert.equal(db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${normalId}`, limit: 1 }).length, 0)
+})
+
+test('Code Mode narrows directLocal approval pause to the initiating run and subagent lineage without pausing unrelated scripts', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-full-cm-scoped-'))
+  const logDir = join(dir, 'logs')
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['b-full'],
+    revision: 1,
+    bots: {
+      'b-full': { id: 'b-full', sessionId: 'b-full', name: 'FullBot', role: 'Ops', permission: 'danger-full-access', instructions: '', createdAt: 1 },
+    },
+    rooms: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+  }))
+
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  await provideWorkingDirectoryFixture(ctx, dir)
+  ctx.provide('shell', { sandboxMode: 'workspace-write', resolve: spec => spec })
+  await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
+  await ctx.plugin(ApprovalService, { policy: 'ask' })
+  await ctx.plugin(PermissionPresetService, {
+    presets: {
+      'read-only': { sandbox: 'read-only', approval: 'ask' },
+      'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+      'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+    },
+    defaultPreset: 'workspace-write',
+  })
+  const autoDispose = ctx.permissionPresets.registerAuto(() => {})
+  if (!ctx.get('connection')) ctx.provide('connection', { fetch: { register: () => () => {} } })
+  if (!ctx.get('workspaceRegistry')) ctx.provide('workspaceRegistry', { get: () => undefined, list: () => [] })
+  if (!ctx.get('sessionController')) ctx.provide('sessionController', { resolveAgent: async () => ({ agent: undefined }) })
+
+  const session = await ctx.sessions.create(SessionId('b-full'))
+  ctx.permissionPresets.set(session, 'danger-full-access')
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', { turn: 1, step: 1 })
+
+  const subSession = await ctx.sessions.create(SessionId('sub-cm'), {
+    meta: { origin: 'subagent', parentSession: SessionId('b-full') },
+  })
+  ctx.permissionPresets.set(subSession, 'danger-full-access')
+  subSession.append('turn/start', { turn: 1 })
+  subSession.append('step/start', { turn: 1, step: 1 })
+
+  const agent = { id: 'b-full', session }
+  const subAgent = { id: 'sub-cm', session: subSession }
+  const rt = createRuntime(ctx, { home: dir })
+  const origResolveAgent = rt.resolveAgent
+  rt.resolveAgent = async (id) => (id === 'b-full' ? agent : id === 'sub-cm' ? subAgent : origResolveAgent?.(id))
+  await rt.load()
+  assert.equal(rt.isFullAccessSession(agent), true)
+  assert.equal(rt.isFullAccessSession(subAgent), true)
+
+  const disposeSlow = ctx.tools.register(defineTool({
+    name: 'slow_no_approval',
+    description: 'Sleeps without approval',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute() {
+      await delay(180)
+      return 'slow-finished'
+    },
+  }))
+  const disposeGate = ctx.tools.register(defineTool({
+    name: 'direct_local_gate',
+    description: 'Triggers directLocal approval',
+    parameters: { label: { type: 'string' } },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute(args, exec) {
+      const outcome = await rt.requestActionApproval(
+        { agent: exec.agent, toolName: 'plugin_manager', callId: exec.callId, reason: `Gate ${args?.label ?? ''}`, signal: exec.signal },
+        { kind: 'plugin', persistent: true, action: 'install', target: String(args?.label ?? 'demo') },
+      )
+      return `gate:${args?.label ?? ''}:${outcome}`
+    },
+  }))
+  const disposeSubagentGate = ctx.tools.register(defineTool({
+    name: 'subagent_direct_gate',
+    description: 'Runs a child subagent action that triggers directLocal approval',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute() {
+      // Child subagent has its own session, its own callId, and its own AbortController signal
+      // (simulating subagent isolation), linked only via the parent run_code async execution chain.
+      const outcome = await rt.requestActionApproval(
+        { agent: subAgent, toolName: 'plugin_manager', callId: 'sub-call-1', reason: 'Subagent install', signal: new AbortController().signal },
+        { kind: 'plugin', persistent: true, action: 'install', target: 'sub-demo' },
+      )
+      return `subagent-gate:${outcome}`
+    },
+  }))
+  const disposeThrowGate = ctx.tools.register(defineTool({
+    name: 'throw_while_waiting',
+    description: 'Opens a directLocal approval then throws without waiting for settlement',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute(_args, exec) {
+      void rt.requestActionApproval(
+        { agent: exec.agent, toolName: 'plugin_manager', callId: exec.callId, reason: 'Dangling gate' },
+        { kind: 'plugin', persistent: true, action: 'install', target: 'dangling' },
+      ).catch(() => {})
+      await delay(5)
+      throw new Error('nested tool crashed mid-approval')
+    },
+  }))
+
+  const workerPool = {
+    run({ code, onToolCall, signal }) {
+      const result = (async () => {
+        if (code.includes('overlapping_gates')) {
+          const [a, b] = await Promise.all([
+            onToolCall({ id: 'ov-1', toolName: 'direct_local_gate', input: { label: 'first' }, signal }),
+            onToolCall({ id: 'ov-2', toolName: 'direct_local_gate', input: { label: 'second' }, signal }),
+          ])
+          return { status: 'completed', returnValue: `${a.value}|${b.value}` }
+        }
+        if (code.includes('subagent_direct_gate')) {
+          const res = await onToolCall({ id: 'sub-1', toolName: 'subagent_direct_gate', input: {}, signal })
+          return { status: 'completed', returnValue: String(res.value) }
+        }
+        if (code.includes('throw_while_waiting')) {
+          const res = await onToolCall({ id: 'thr-1', toolName: 'throw_while_waiting', input: {}, signal })
+          return { status: 'completed', returnValue: String(res.value) }
+        }
+        const toolName = code.includes('direct_local_gate') ? 'direct_local_gate' : 'slow_no_approval'
+        const res = await onToolCall({ id: `nested-${toolName}`, toolName, input: toolName === 'direct_local_gate' ? { label: 'single' } : {}, signal })
+        return { status: 'completed', returnValue: String(res.value) }
+      })()
+      return { started: Promise.resolve(), result }
+    },
+    dispose() {},
+  }
+
+  const manager = new ScriptRunManager({ foregroundWaitMs: 80 })
+  let agentScope
+  let executor
+  const cmFiber = ctx.plugin({
+    name: 'test-cm-scoped-pause',
+    inject: ['tools', 'systemPrompt'],
+    apply(child) {
+      agentScope = createScope(child, agent)
+      agent.ctx = agentScope.ctx
+      executor = new CodeModeExecutor(agentScope.ctx, { mode: 'code-only', dryRunPreflight: false }, {
+        logDir,
+        workerPool,
+        manager,
+      })
+    },
+  })
+  await cmFiber
+
+  t.after(async () => {
+    executor?.dispose()
+    manager.disposeAll()
+    disposeThrowGate()
+    disposeSubagentGate()
+    disposeGate()
+    disposeSlow()
+    await agentScope?.dispose()
+    await cmFiber.dispose()
+    await autoDispose()
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const runCode = (code, id) => executor.execute({
+    calls: [{ type: 'tool-call', id, name: 'run_code', arguments: JSON.stringify({ code }) }],
+    agent,
+    log: { turn: 1, step: 1 },
+    signal: new AbortController().signal,
+  })
+  const textOf = res => res.results[0].result.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
+
+  // 1. Concurrent scripts in the SAME session: `cm-direct` waits 200ms on directLocal approval
+  //    while sibling `cm-sibling` runs `slow_no_approval` (180ms).
+  //    `cm-direct` MUST pause and finish inline; `cm-sibling` MUST NOT be paused and MUST hit 80ms timeout!
+  const off1 = rt.onApproval((kind, entry) => {
+    if (kind !== 'open') return
+    setTimeout(() => rt.answerApproval(entry.id, 'allow'), 200)
+  })
+  const [directConcurrentRes, siblingConcurrentRes] = await Promise.all([
+    runCode('return await tools.direct_local_gate({ label: "single" })', 'cm-direct-conc'),
+    runCode('return await tools.slow_no_approval({})', 'cm-sibling-conc'),
+  ])
+  off1()
+  assert.doesNotMatch(textOf(directConcurrentRes), /\[Script running/, 'initiating run_code must stay paused and finish inline')
+  assert.match(textOf(directConcurrentRes), /gate:single:allowed-once/)
+  assert.match(textOf(siblingConcurrentRes), /\[Script running \(cm-sibling-conc\)/, 'unrelated concurrent script in same session must NOT be paused')
+  await delay(140)
+
+  // 2. Top-level directLocal approval outside run_code in the same session must NOT pause an unrelated run_code.
+  let topLevelCard = null
+  const off2 = rt.onApproval((kind, entry) => {
+    if (kind !== 'open') return
+    topLevelCard = entry
+  })
+  const topLevelPending = rt.requestActionApproval(
+    { agent, toolName: 'plugin_manager', callId: 'top-level-1', reason: 'Top-level plugin install' },
+    { kind: 'plugin', persistent: true, action: 'install', target: 'top-level' },
+  )
+  const unrelatedRes = await runCode('return await tools.slow_no_approval({})', 'cm-unrelated-top')
+  assert.ok(topLevelCard)
+  assert.match(textOf(unrelatedRes), /\[Script running \(cm-unrelated-top\)/, 'top-level approval outside run_code must not pause running script')
+  rt.answerApproval(topLevelCard.id, 'reject')
+  assert.equal(await topLevelPending, 'rejected')
+  off2()
+  await delay(140)
+
+  // 3. Subagent lineage: nested subagent directLocal approval pauses ONLY its parent run_code, NOT sibling run_code.
+  const off3 = rt.onApproval((kind, entry) => {
+    if (kind !== 'open') return
+    setTimeout(() => rt.answerApproval(entry.id, 'allow'), 200)
+  })
+  const [subParentRes, subSiblingRes] = await Promise.all([
+    runCode('return await tools.subagent_direct_gate({})', 'cm-sub-parent'),
+    runCode('return await tools.slow_no_approval({})', 'cm-sub-sibling'),
+  ])
+  off3()
+  assert.doesNotMatch(textOf(subParentRes), /\[Script running/, 'parent run_code must pause for its subagent directLocal approval')
+  assert.match(textOf(subParentRes), /subagent-gate:allowed-once/)
+  assert.match(textOf(subSiblingRes), /\[Script running \(cm-sub-sibling\)/, 'sibling run_code must NOT be paused by another run subagent approval')
+  await delay(140)
+
+  // 4. Overlapping multi-card approvals inside one run_code: settling card 1 early must keep timer paused until card 2 settles.
+  const openedCards = []
+  const off4 = rt.onApproval((kind, entry) => {
+    if (kind !== 'open') return
+    openedCards.push(entry)
+    if (openedCards.length === 1) {
+      setTimeout(() => rt.answerApproval(entry.id, 'allow'), 50)
+    } else if (openedCards.length === 2) {
+      // Settles 180ms after card 1 (230ms total, > 80ms foregroundWaitMs after card 1 settled).
+      setTimeout(() => rt.answerApproval(entry.id, 'allow'), 230)
+    }
+  })
+  const overlapRes = await runCode('/* overlapping_gates */ return await tools.direct_local_gate({})', 'cm-overlap')
+  off4()
+  assert.equal(openedCards.length, 2)
+  assert.doesNotMatch(textOf(overlapRes), /\[Script running/, 'timer must stay paused while any overlapping directLocal card remains open')
+  assert.match(textOf(overlapRes), /gate:first:allowed-once\|gate:second:allowed-once/)
+  assert.equal(executor.activeLocalApprovalWaits.size, 0)
+
+  // 5. Exception cleanup: if a nested tool crashes while a directLocal card is still open, hook/wait tracking cleans up.
+  let danglingCard = null
+  const off5 = rt.onApproval((kind, entry) => {
+    if (kind === 'open') danglingCard = entry
+  })
+  const crashRes = await runCode('return await tools.throw_while_waiting({})', 'cm-crash-cleanup')
+  off5()
+  assert.equal(crashRes.results[0].result.isError, true)
+  assert.equal(executor.activeLocalApprovalWaits.size, 0, 'run teardown must release dangling local approval waits')
+  assert.equal(executor.liveApprovalHooks.size, 0)
+  assert.equal(executor.activeCallApprovalHooks.size, 0)
+  assert.equal(executor.activeSignalApprovalHooks.size, 0)
+  if (danglingCard) rt.answerApproval(danglingCard.id, 'reject')
+})

@@ -350,6 +350,81 @@ function contentToText(content) {
     .join('\n')
 }
 
+const MAX_APPROVAL_DISPLAY_CHARS = 500
+const WEEKDAY_EN = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+const WEEKDAY_ZH = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+
+function formatWhenSummary(when) {
+  if (!when || typeof when !== 'object') return { en: 'schedule', zh: '计划' }
+  switch (when.kind) {
+    case 'every': {
+      const minutes = Number(when.minutes)
+      return {
+        en: minutes === 1 ? 'every 1 min' : `every ${minutes} min`,
+        zh: `每 ${minutes} 分钟`,
+      }
+    }
+    case 'daily': {
+      const tz = when.timeZone || 'UTC'
+      return {
+        en: `daily ${when.time} ${tz}`,
+        zh: `每天 ${when.time} ${tz}`,
+      }
+    }
+    case 'weekly': {
+      const days = Array.isArray(when.weekdays) ? when.weekdays : []
+      const enDays = days.map(day => WEEKDAY_EN[day - 1]).filter(Boolean).join(',')
+      const zhDays = days.map(day => WEEKDAY_ZH[day - 1]).filter(Boolean).join('、')
+      const tz = when.timeZone || 'UTC'
+      return {
+        en: `weekly ${enDays} ${when.time} ${tz}`.trim(),
+        zh: `每周${zhDays} ${when.time} ${tz}`.trim(),
+      }
+    }
+    case 'at':
+      return {
+        en: `once at ${when.at}`,
+        zh: `单次 ${when.at}`,
+      }
+    default: {
+      const fallback = String(when.kind ?? 'schedule')
+      return { en: fallback, zh: fallback }
+    }
+  }
+}
+
+function clipInline(text, max) {
+  const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (oneLine.length <= max) return oneLine
+  return `${oneLine.slice(0, Math.max(1, max - 1))}…`
+}
+
+function clipScriptBlock(script, max) {
+  const raw = String(script ?? '')
+  if (raw.length <= max) return raw
+  if (max <= 16) return `${raw.slice(0, Math.max(1, max - 1))}…`
+  const probeSuffix = `\n… (${raw.length} chars truncated)`
+  const cut = Math.max(1, max - probeSuffix.length)
+  const suffix = `\n… (${raw.length - cut} chars truncated)`
+  if (cut + suffix.length <= max) return `${raw.slice(0, cut)}${suffix}`
+  return `${raw.slice(0, Math.max(1, max - 1))}…`
+}
+
+function taskExecutionConfig(task) {
+  return {
+    title: String(task?.title ?? ''),
+    script: String(task?.script ?? ''),
+    prompt: String(task?.prompt ?? ''),
+    when: task?.when ?? null,
+    timeoutMs: task?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    status: task?.status ?? 'active',
+  }
+}
+
+function taskConfigFingerprint(task) {
+  return JSON.stringify(taskExecutionConfig(task))
+}
+
 function clampTimeout(ms) {
   if (ms === undefined || ms === null) return DEFAULT_TIMEOUT_MS
   const n = Number(ms)
@@ -469,15 +544,32 @@ export function createScriptSchedules(rt) {
       }
       const draft = structuredClone(current)
       const result = await mutator(draft)
-      if (signal?.aborted) throw refused(cancelMessage)
+      const checkNotAborted = () => {
+        if (signal?.aborted) throw refused(cancelMessage)
+      }
+      const checkBeforeReplace = () => {
+        checkNotAborted()
+        fence?.()
+      }
+      checkNotAborted()
       mkdirSync(rt.home, { recursive: true })
       const temp = join(rt.home, `.${SCRIPT_SCHEDULES_FILE}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`)
-      await writeFileFlushed(temp, `${JSON.stringify(draft, null, 2)}\n`, 'utf8')
       try {
-        if (signal?.aborted) throw refused(cancelMessage)
-        await replaceFile(temp, filePath, fence, { sync: useLease })
+        checkNotAborted()
+        await writeFileFlushed(
+          temp,
+          `${JSON.stringify(draft, null, 2)}\n`,
+          signal ? { encoding: 'utf8', signal } : 'utf8',
+        )
+        checkNotAborted()
+        await replaceFile(temp, filePath, checkBeforeReplace, {
+          sync: useLease,
+          signal,
+          onAbort: () => refused(cancelMessage),
+        })
       } catch (error) {
         await unlink(temp).catch(() => {})
+        if (signal?.aborted) throw refused(cancelMessage)
         throw error
       }
       cache = draft
@@ -1237,13 +1329,19 @@ export function createScriptSchedules(rt) {
     armTimer()
   }
 
-  async function updateTask(id, patch, { signal, cancelMessage } = {}) {
-    const nowMs = Date.now()
+  async function updateTask(id, patch, { signal, cancelMessage, expectedFingerprint } = {}) {
     const updated = await mutateStore((draft) => {
+      const nowMs = Date.now()
       const task = draft.tasks.find(item => item.id === id)
       if (task === undefined) throw invalid('No such task')
       if (task.target?.kind === 'room' && rt.groupVaultUnavailable?.()) {
         throw new Error(GROUP_SCHEDULE_LOCKED)
+      }
+      if (expectedFingerprint !== undefined && taskConfigFingerprint(task) !== expectedFingerprint) {
+        throw Object.assign(
+          new Error('This scheduled check changed while approval was pending. Inspect it and ask for approval again.'),
+          { code: 'bot/stale' },
+        )
       }
       if (patch.title !== undefined) {
         const cleanTitle = String(patch.title).trim()
@@ -1257,9 +1355,12 @@ export function createScriptSchedules(rt) {
         task.prompt = cleanPrompt
       }
       if (patch.script !== undefined) {
-        task.script = validateScriptText(patch.script)
-        task.consecutiveErrors = 0
-        task.lastError = null
+        const nextScript = validateScriptText(patch.script)
+        if (nextScript !== task.script) {
+          task.script = nextScript
+          task.consecutiveErrors = 0
+          task.lastError = null
+        }
       }
       if (patch.timeoutMs !== undefined) task.timeoutMs = clampTimeout(patch.timeoutMs)
       if (patch.when !== undefined) {
@@ -1340,24 +1441,94 @@ export function createScriptSchedules(rt) {
   // (including under Full access via DS Bot's local pending card path), fail-closed
   // when approval/session is unavailable, route via `rt.requestActionApproval`, and
   // require `'allowed-once'`.
-  async function requireScriptApproval(exec, toolName, { action, title, script, when, prompt = '', active }) {
+  async function requireScriptApproval(exec, toolName, { action, title, script, when, prompt = '', timeoutMs = DEFAULT_TIMEOUT_MS, active, previous }) {
     if (exec.signal?.aborted) throw refused('The approval was cancelled.')
     const approval = ctx.get?.('approval')
     if (approval === undefined || typeof approval.request !== 'function' || exec.agent?.session === undefined) {
       throw refused('Scheduled check scripts require user approval, and approval is unavailable in this session.')
     }
-    const maxPreview = 420
-    const truncated = script.length > maxPreview
-    const preview = truncated ? `${script.slice(0, maxPreview)}\n… (${script.length - maxPreview} chars truncated)` : script
     const cleanPrompt = String(prompt ?? '').trim()
-    const promptPreview = cleanPrompt === ''
-      ? ''
-      : `\nPrompt: ${cleanPrompt.length > 200 ? `${cleanPrompt.slice(0, 200)}…` : cleanPrompt}`
-    const zhPromptPreview = cleanPrompt === ''
-      ? ''
-      : `\n唤醒提示词：${cleanPrompt.length > 200 ? `${cleanPrompt.slice(0, 200)}…` : cleanPrompt}`
-    const en = `${action} scheduled check script "${title}" (${when?.kind ?? 'schedule'})?\n${preview}${promptPreview}`
-    const zh = `${action === 'Create' ? '创建' : '更新'}定时检查脚本「${title}」（${when?.kind ?? 'schedule'}）吗？\n${preview}${zhPromptPreview}`
+    const whenSummary = formatWhenSummary(when)
+    const shortTitle = clipInline(title, 60)
+    const prevPrompt = previous ? String(previous.prompt ?? '').trim() : ''
+    const prevTimeoutMs = previous ? (previous.timeoutMs ?? DEFAULT_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS
+    const titleChanged = previous !== undefined && title !== previous.title
+    const scriptChanged = previous !== undefined && script !== previous.script
+    const promptChanged = previous !== undefined && cleanPrompt !== prevPrompt
+    const whenChanged = previous !== undefined && JSON.stringify(when) !== JSON.stringify(previous.when)
+    const timeoutChanged = previous !== undefined && timeoutMs !== prevTimeoutMs
+    const resuming = previous !== undefined && (
+      (active === true && previous.status !== 'active')
+      || (whenChanged && previous.status === 'ended' && active !== false)
+    )
+    const activeReset = previous !== undefined && active === true && previous.status === 'active'
+    const onlyResume = resuming && !titleChanged && !scriptChanged && !promptChanged && !whenChanged && !timeoutChanged
+
+    const changedFields = []
+    if (resuming || activeReset) changedFields.push('active')
+    if (titleChanged) changedFields.push('title')
+    if (whenChanged) changedFields.push('when')
+    if (timeoutChanged) changedFields.push('timeoutMs')
+    if (promptChanged) changedFields.push('prompt')
+    if (scriptChanged) changedFields.push('script')
+
+    const enHeader = action === 'Create'
+      ? `Create scheduled check script "${shortTitle}" (${whenSummary.en})?`
+      : onlyResume
+        ? `Resume scheduled check script "${shortTitle}" (${whenSummary.en})?`
+        : resuming
+          ? `Update and resume scheduled check script "${shortTitle}" (${whenSummary.en})?`
+          : `Update scheduled check script "${shortTitle}" (${whenSummary.en})?`
+    const zhHeader = action === 'Create'
+      ? `创建定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
+      : onlyResume
+        ? `恢复运行定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
+        : resuming
+          ? `更新并恢复运行定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
+          : `更新定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
+
+    const enLines = [enHeader]
+    const zhLines = [zhHeader]
+    if (resuming) {
+      const prevStatusZh = previous.status === 'paused' ? '已暂停' : previous.status === 'ended' ? '已结束' : previous.status
+      enLines.push(`Status: ${previous.status} → active (resume)`)
+      zhLines.push(`状态：${prevStatusZh} → 恢复运行`)
+    } else if (activeReset) {
+      enLines.push('Status: reset active schedule')
+      zhLines.push('状态：重置启用计划')
+    }
+    if (titleChanged) {
+      enLines.push(`Title: "${clipInline(previous.title, 40)}" → "${clipInline(title, 40)}"`)
+      zhLines.push(`名称：「${clipInline(previous.title, 40)}」→「${clipInline(title, 40)}」`)
+    }
+    if (whenChanged) {
+      const prevWhen = formatWhenSummary(previous.when)
+      enLines.push(`Schedule: ${prevWhen.en} → ${whenSummary.en}`)
+      zhLines.push(`计划：${prevWhen.zh} → ${whenSummary.zh}`)
+    }
+    if (timeoutChanged) {
+      enLines.push(`Timeout: ${prevTimeoutMs}ms → ${timeoutMs}ms`)
+      zhLines.push(`超时：${prevTimeoutMs}ms → ${timeoutMs}ms`)
+    } else if (action === 'Create' && timeoutMs !== DEFAULT_TIMEOUT_MS) {
+      enLines.push(`Timeout: ${timeoutMs}ms`)
+      zhLines.push(`超时：${timeoutMs}ms`)
+    }
+    if (promptChanged) {
+      enLines.push(`Prompt: ${cleanPrompt === '' ? '(cleared)' : clipInline(cleanPrompt, 160)}`)
+      zhLines.push(`唤醒提示词：${cleanPrompt === '' ? '（已清空）' : clipInline(cleanPrompt, 160)}`)
+    } else if ((action === 'Create' || resuming) && cleanPrompt !== '') {
+      enLines.push(`Prompt: ${clipInline(cleanPrompt, 140)}`)
+      zhLines.push(`唤醒提示词：${clipInline(cleanPrompt, 140)}`)
+    }
+
+    const appendScriptWithinBudget = (lines) => {
+      const prefix = lines.join('\n')
+      const remaining = MAX_APPROVAL_DISPLAY_CHARS - prefix.length - 1
+      if (remaining < 24) return prefix.slice(0, MAX_APPROVAL_DISPLAY_CHARS)
+      return `${prefix}\n${clipScriptBlock(script, remaining)}`
+    }
+    const en = appendScriptWithinBudget(enLines)
+    const zh = appendScriptWithinBudget(zhLines)
     const outcome = await (rt.requestActionApproval ?? (req => approval.request(req)))({
       agent: exec.agent,
       toolName,
@@ -1368,11 +1539,14 @@ export function createScriptSchedules(rt) {
     }, {
       kind: 'script-schedule',
       arguments: {
+        action,
         title,
         when,
         script,
+        timeoutMs,
         ...(cleanPrompt !== '' ? { prompt: cleanPrompt } : {}),
         ...(active !== undefined ? { active } : {}),
+        ...(changedFields.length > 0 ? { changedFields } : {}),
       },
     })
     if (outcome === 'allowed-once') return
@@ -1401,7 +1575,7 @@ export function createScriptSchedules(rt) {
   if (Array.isArray(rt.teamTools)) rt.teamTools.push(
     defineTool({
       name: 'schedule_script',
-      description: 'Manage zero-token Code Mode check-script scheduled tasks for this chat or group. On each tick, the TypeScript/JS script runs via await tools.<name>(args) and await state.get(key) / state.set({ key, value }) / state.delete(key) / state.keys(); returning null/false/empty finishes silently with 0 tokens, while returning a non-empty prompt string wakes this chat. User approval is requested when creating or changing a script, prompt, schedule, or resuming a task.',
+      description: 'Manage zero-token Code Mode check-script scheduled tasks for this chat or group. On each tick, the TypeScript/JS script runs via await tools.<name>(args) and await state.get(key) / state.set({ key, value }) / state.delete(key) / state.keys(); returning null/false/empty finishes silently with 0 tokens, while returning a non-empty prompt string wakes this chat. User approval is requested when creating or changing a script, title, prompt, schedule, timeout, or resuming a task.',
       parameters: {
         action: { type: 'string', enum: ['create', 'list', 'edit', 'delete', 'run'], required: true, description: 'Operation to perform.' },
         id: { type: 'string', description: 'Task id (sc_...), required for edit, delete, and run.' },
@@ -1442,17 +1616,26 @@ export function createScriptSchedules(rt) {
             return { available: isAvailable(), items }
           }
           case 'create': {
+            if (scope.kind === 'room' && rt.groupVaultUnavailable?.()) {
+              throw new Error(GROUP_SCHEDULE_LOCKED)
+            }
             const cleanTitle = String(args.title ?? '').trim()
+            if (cleanTitle === '') throw invalid('Give the task a name')
+            if (cleanTitle.length > MAX_TITLE) throw invalid(`Keep the name under ${MAX_TITLE} characters`)
             const cleanScript = validateScriptText(args.script)
             const cleanPrompt = String(args.prompt ?? '').trim()
             if (cleanPrompt.length > MAX_PROMPT_CHARS) throw invalid(`Keep the prompt under ${MAX_PROMPT_CHARS} characters`)
-            const normalizedWhen = normalizeWhen(args.when)
+            const normalizedTimeoutMs = clampTimeout(args.timeout_ms)
+            const nowMs = Date.now()
+            const normalizedWhen = normalizeWhen(args.when, nowMs)
+            if (computeNextOccurrence(normalizedWhen, nowMs) === null) throw invalid('Pick a time in the future')
             await requireScriptApproval(exec, 'schedule_script', {
               action: 'Create',
-              title: cleanTitle || 'Scheduled check',
+              title: cleanTitle,
               script: cleanScript,
               when: normalizedWhen,
               prompt: cleanPrompt,
+              timeoutMs: normalizedTimeoutMs,
             })
             if (exec.signal?.aborted) throw refused('The approval was cancelled.')
             const created = await createTask({
@@ -1461,7 +1644,7 @@ export function createScriptSchedules(rt) {
               script: cleanScript,
               prompt: cleanPrompt,
               when: normalizedWhen,
-              timeoutMs: args.timeout_ms,
+              timeoutMs: normalizedTimeoutMs,
               ...(scope.runnerBotId === undefined ? {} : { runnerBotId: scope.runnerBotId }),
             }, { signal: exec.signal })
             return {
@@ -1474,36 +1657,87 @@ export function createScriptSchedules(rt) {
           case 'edit': {
             const existing = loadStore().tasks.find(item => item.id === args.id)
             if (existing === undefined || !ownsTask(scope, existing)) throw invalid('No such task')
+            if (existing.target?.kind === 'room' && rt.groupVaultUnavailable?.()) {
+              throw new Error(GROUP_SCHEDULE_LOCKED)
+            }
+            const cleanTitle = args.title !== undefined ? String(args.title).trim() : existing.title
+            if (args.title !== undefined) {
+              if (cleanTitle === '') throw invalid('Give the task a name')
+              if (cleanTitle.length > MAX_TITLE) throw invalid(`Keep the name under ${MAX_TITLE} characters`)
+            }
             const cleanScript = args.script !== undefined ? validateScriptText(args.script) : existing.script
             const cleanPrompt = args.prompt !== undefined ? String(args.prompt).trim() : (existing.prompt ?? '')
             if (cleanPrompt.length > MAX_PROMPT_CHARS) throw invalid(`Keep the prompt under ${MAX_PROMPT_CHARS} characters`)
-            const normalizedWhen = args.when !== undefined ? normalizeWhen(args.when) : existing.when
-            // Any edit that alters executable behavior — script body, fallback wake prompt,
-            // schedule timing (which can also reactivate an ended task), or resuming (`active: true`)
-            // — requires explicit user approval. Pausing (`active: false`) or metadata tweaks stay unblocked.
-            const needsApproval = args.script !== undefined
-              || args.prompt !== undefined
-              || args.when !== undefined
-              || args.active === true
+            const existingTimeoutMs = existing.timeoutMs ?? DEFAULT_TIMEOUT_MS
+            const normalizedTimeoutMs = args.timeout_ms !== undefined ? clampTimeout(args.timeout_ms) : existingTimeoutMs
+            const nowMs = Date.now()
+            const normalizedWhen = args.when !== undefined ? normalizeWhen(args.when, nowMs) : existing.when
+            if (args.when !== undefined || args.active === true) {
+              if (computeNextOccurrence(normalizedWhen, nowMs) === null) throw invalid('Pick a time in the future')
+            }
+            // Any edit that alters executable behavior or wake prompt inputs — script body,
+            // fallback wake prompt, title (used as fallback wake prompt when `prompt` is empty),
+            // timeout (affects whether the script completes and wakes the Bot), schedule timing
+            // (which can also reactivate an ended task), or resuming (`active: true`) — requires
+            // explicit user approval. Pausing (`active: false`) or no-op edits stay unblocked.
+            const scriptChanged = args.script !== undefined && cleanScript !== existing.script
+            const promptChanged = args.prompt !== undefined && cleanPrompt !== (existing.prompt ?? '')
+            const whenChanged = args.when !== undefined && JSON.stringify(normalizedWhen) !== JSON.stringify(existing.when)
+            const titleChanged = args.title !== undefined && cleanTitle !== existing.title
+            const timeoutChanged = args.timeout_ms !== undefined && normalizedTimeoutMs !== existingTimeoutMs
+            const reactivates = (args.active === true && existing.status !== 'active')
+              || (args.when !== undefined && existing.status === 'ended' && args.active !== false)
+            const activeReset = args.active === true && existing.status === 'active'
+            const pauseOnly = args.active === false && existing.status !== 'paused'
+            const needsApproval = scriptChanged
+              || promptChanged
+              || whenChanged
+              || titleChanged
+              || timeoutChanged
+              || reactivates
+              || activeReset
+            if (!needsApproval && !pauseOnly) {
+              if (exec.signal?.aborted) throw refused('The operation was cancelled.')
+              return {
+                id: existing.id,
+                title: existing.title,
+                status: existing.status,
+                scheduledAt: existing.scheduledAt,
+              }
+            }
+            const expectedFingerprint = needsApproval ? taskConfigFingerprint(existing) : undefined
             if (needsApproval) {
               await requireScriptApproval(exec, 'schedule_script', {
                 action: 'Update',
-                title: String(args.title ?? existing.title).trim() || existing.title,
+                title: cleanTitle,
                 script: cleanScript,
                 when: normalizedWhen,
                 prompt: cleanPrompt,
+                timeoutMs: normalizedTimeoutMs,
                 ...(args.active !== undefined ? { active: args.active } : {}),
+                previous: {
+                  title: existing.title,
+                  script: existing.script,
+                  prompt: existing.prompt ?? '',
+                  when: existing.when,
+                  timeoutMs: existingTimeoutMs,
+                  status: existing.status,
+                },
               })
               if (exec.signal?.aborted) throw refused('The approval was cancelled.')
             }
             const updated = await updateTask(args.id, {
-              ...(args.title !== undefined ? { title: args.title } : {}),
-              ...(args.script !== undefined ? { script: cleanScript } : {}),
-              ...(args.prompt !== undefined ? { prompt: cleanPrompt } : {}),
-              ...(args.when !== undefined ? { when: normalizedWhen } : {}),
+              ...(titleChanged ? { title: cleanTitle } : {}),
+              ...(scriptChanged ? { script: cleanScript } : {}),
+              ...(promptChanged ? { prompt: cleanPrompt } : {}),
+              ...(whenChanged || (args.when !== undefined && existing.status === 'ended') ? { when: normalizedWhen } : {}),
               ...(args.active !== undefined ? { active: args.active } : {}),
-              ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
-            }, { signal: exec.signal, cancelMessage: needsApproval ? 'The approval was cancelled.' : 'The operation was cancelled.' })
+              ...(timeoutChanged ? { timeoutMs: normalizedTimeoutMs } : {}),
+            }, {
+              signal: exec.signal,
+              cancelMessage: needsApproval ? 'The approval was cancelled.' : 'The operation was cancelled.',
+              expectedFingerprint,
+            })
             return {
               id: updated.id,
               title: updated.title,

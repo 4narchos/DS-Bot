@@ -115,3 +115,67 @@ test('a Windows file retry finishes while the application clock is frozen', asyn
     Object.defineProperty(process, 'platform', platform)
   }
 })
+
+test('replaceFile aborts immediately when signal is already aborted or aborts during Windows busy retry', async (t) => {
+  const dir = folder(t)
+  const path = join(dir, 'state.json')
+  writeFileSync(path, 'old')
+  writeFileSync(`${path}.tmp`, 'new')
+
+  // 1. Pre-aborted signal fails before any check or rename attempt.
+  const preAborted = new AbortController()
+  preAborted.abort()
+  let checkCalls = 0
+  await assert.rejects(
+    replaceFile(`${path}.tmp`, path, () => { checkCalls += 1 }, {
+      signal: preAborted.signal,
+      onAbort: () => Object.assign(new Error('cancelled before replace'), { code: 'bot/refused' }),
+    }),
+    err => err?.code === 'bot/refused' && /cancelled before replace/.test(err.message),
+  )
+  assert.equal(checkCalls, 0)
+  assert.equal(readFileSync(path, 'utf8'), 'old')
+
+  // 2. Abort during Windows EBUSY retry backoff stops immediately without a second attempt (async mode).
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  const origRename = fsp.rename
+  let attempts = 0
+  const retryAbort = new AbortController()
+  Object.defineProperty(process, 'platform', { value: 'win32' })
+  fsp.rename = async () => {
+    attempts += 1
+    setTimeout(() => retryAbort.abort(), 10)
+    throw Object.assign(new Error('file busy'), { code: 'EBUSY' })
+  }
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(
+      replaceFile(`${path}.tmp`, path, () => {}, {
+        signal: retryAbort.signal,
+        onAbort: () => Object.assign(new Error('cancelled during retry'), { code: 'bot/refused' }),
+      }),
+      err => err?.code === 'bot/refused' && /cancelled during retry/.test(err.message),
+    )
+    assert.equal(attempts, 1, 'aborting during retry delay must prevent further rename attempts')
+    assert.equal(readFileSync(path, 'utf8'), 'old')
+  } finally {
+    fsp.rename = origRename
+    syncBuiltinESMExports()
+    Object.defineProperty(process, 'platform', platform)
+  }
+
+  // 3. Same retry abort in sync:true mode (used with team write lease).
+  const syncAbort = new AbortController()
+  const syncAttempts = busyRename(t, dir, Infinity, Object.assign(new Error('file busy sync'), { code: 'EBUSY' }))
+  setTimeout(() => syncAbort.abort(), 10)
+  await assert.rejects(
+    replaceFile(`${path}.tmp`, path, () => {}, {
+      sync: true,
+      signal: syncAbort.signal,
+      onAbort: () => Object.assign(new Error('cancelled sync retry'), { code: 'bot/refused' }),
+    }),
+    err => err?.code === 'bot/refused' && /cancelled sync retry/.test(err.message),
+  )
+  assert.equal(syncAttempts(), 1, 'sync mode retry abort must stop after first busy attempt')
+  assert.equal(readFileSync(path, 'utf8'), 'old')
+})
