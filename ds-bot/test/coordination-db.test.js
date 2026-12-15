@@ -3073,6 +3073,53 @@ test('#3975-R3: a zombie scan skips exactly the DELETED bot\'s works while casca
   assert.equal(db2.listInbox(fgB.workId)[0].payload.renderedText, 'replies for botB')
 })
 
+test('#3975-R4: a true parentA -> childB cascade propagates a living bot\'s re-anchored wake to the outer caller', (t) => {
+  const { db } = makeDb(t)
+  // botA delegates to botB (parentA -> childB); botB's report-back tracker (childRB) hangs
+  // under childB. The report settles live onto childB and parks unread — childB never consumed it.
+  const fgB = db.ensureForegroundWork({ botId: 'botB', sessionId: 'sess-b' }).work
+  const parentA = db.createWork({ botId: 'botA', kind: 'task', logicalAddress: 'bot:botA:delegated', title: 'botA delegated turn' }).work
+  const childB = db.createWork({ botId: 'botB', kind: 'task', logicalAddress: 'bot:botB:delegated', title: 'botB delegated turn' }).work
+  db.createCall({ callId: 'call-a-b', parentWorkId: parentA.workId, childWorkId: childB.workId, callerBotId: 'botA', calleeBotId: 'botB' })
+  const childRB = db.createWork({
+    botId: 'botB',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-rb',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-rb',
+    parentWorkId: childB.workId,
+    childWorkId: childRB.workId,
+    callerBotId: 'botB',
+    calleeBotId: 'botB',
+    meta: { kind: 'room_report', reportId: 'rep-rb', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({
+    workId: childRB.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies for botB' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.listInbox(childB.workId).length, 1, 'the report delivered live onto the still-active childB')
+  assert.equal(db.listInbox(childB.workId)[0].readAt, null, 'childB never consumed it — the zombie row is born')
+
+  // #3975-R4/P1: botA cancels its delegation — the cascade settles childB terminal, the
+  // zombie scan re-anchors the report onto fgB and queues it. The outer stopWork MUST
+  // surface that wake so its caller kicks the scheduler; otherwise fg:botB sits unconsumed.
+  const res = db.stopWork(parentA.workId, { reason: 'user cancelled', by: 'botA', cascadeChildren: true, suppressParentBotId: 'botA' })
+  assert.equal(res.settled, true)
+  assert.deepEqual(res.stoppedChildren, [childB.workId], 'the cascade settles childB (the report tracker was already terminal)')
+  assert.equal(db.listInbox(fgB.workId).length, 1, 'the living bot\'s report re-anchored onto its foreground')
+  assert.ok(Array.isArray(res.wokenParents) && res.wokenParents.includes(fgB.workId), 'the child cascade wake reaches the outer caller so kickScheduler fires')
+  assert.equal(db.peekReady({}).some(row => row.workId === fgB.workId), true, 'fg:botB is genuinely queued to consume the report')
+})
+
 test('#3975-R2: a report settling onto a stopping parent re-anchors immediately instead of parking a zombie', (t) => {
   const { db } = makeDb(t)
   const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-a' }).work

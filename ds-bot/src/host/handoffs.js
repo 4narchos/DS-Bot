@@ -1748,10 +1748,11 @@ export function install(rt) {
       },
       error: { code: 'work/abandoned', message: reason, abandoned: true },
       // #3975-R3/P1-1: 'gone' means this work's TARGET no longer exists. When the target is
-      // the Bot itself (`work.roomId` unset — a gone room instead targets a group, whose
-      // members live on and must still receive their re-anchored reports), its zombie
-      // report rows must never be re-anchored onto a dead roster entry's foreground.
-      ...(reason === 'gone' && work.roomId === undefined && typeof work.botId === 'string' && work.botId !== '' ? { deletingBotId: work.botId } : {}),
+      // the Bot itself — either a plain bot work (SQL NULL maps to `null`, never undefined)
+      // or a room work whose owner is ALSO off the roster (a gone room alone still has live
+      // members who must receive their re-anchored reports) — its zombie report rows must
+      // never be re-anchored onto a dead roster entry's foreground.
+      ...(reason === 'gone' && (work.roomId == null || rt.botOf?.(work.botId) === undefined) && typeof work.botId === 'string' && work.botId !== '' ? { deletingBotId: work.botId } : {}),
     })
     if (res.settled) void rt.abortWorkExecution?.(work, { reason: `abandoned:${reason}`, by: reason }).catch(() => {})
     const woke = res.wokenParents?.length > 0 || res.wokenAskers?.length > 0

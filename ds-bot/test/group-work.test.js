@@ -1610,6 +1610,11 @@ test('a cross-group report-back re-anchors onto the foreground when the origin g
 // deleted Bot's id down every stop, so its own works skip re-anchoring entirely.
 test('deleting the caller Bot never creates or wakes its foreground row through the zombie scan (#3975-R3)', async (t) => {
   const host = await start(t)
+  // #3975-R4/P2: pin the guard against vacuous-pass — the caller's foreground row EXISTS
+  // (the user talked to Tester before). Without it a deletion-marker regression could hide
+  // behind P1-2's never-fabricate rule, since there would be no row to re-anchor into.
+  rt.coordDb.ensureForegroundWork({ botId: 'c', sessionId: 'c' })
+  assert.ok(rt.coordDb.getForegroundWork('c'), 'the caller foreground row exists upfront')
   await host.tool('delegate_work', { to: 'Tester', goal: '让群里看一下文档' }, 'a')
   host.begin('c')
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'c')

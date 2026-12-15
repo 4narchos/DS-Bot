@@ -3849,7 +3849,12 @@ export function openCoordinationDb({
               if (foreground.workId !== parent.work_id && !TERMINAL_WORK_STATUSES.has(foreground.status)) {
                 const fallbackRow = stmt.getWork.get(foreground.workId)
                 if (fallbackRow !== undefined) {
+                  // #3975-R4/P2: same invariant as the zombie scan — only an ACTUAL insert
+                  // justifies a wake. A dedup hit means the copy is already being handled;
+                  // waking an idle foreground here would phantom-run a turn over nothing new.
+                  let insertedCopy = false
                   if (!stmt.getInboxByDedup.get(foreground.workId, dedupKey)) {
+                    insertedCopy = true
                     // #3975-R2/P1: the copy that lands on the caller's OWN foreground chat is
                     // sanitized — `resultMeta.sessionId` names the member session of the room
                     // the report was posted FROM (or where the caller delegated from), not the
@@ -3885,7 +3890,7 @@ export function openCoordinationDb({
                     )
                   }
                   const latestForeground = stmt.getWork.get(foreground.workId)
-                  if (latestForeground && wakeWorkIfSchedulable(latestForeground, {
+                  if (insertedCopy && latestForeground && wakeWorkIfSchedulable(latestForeground, {
                     priority: 'foreground',
                     reason: 'reparented_report_result',
                     ts,
@@ -4071,6 +4076,8 @@ export function openCoordinationDb({
       if (!work) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
       const stoppedChildren = []
       const executionSnapshots = []
+      const cascadeWokenParents = []
+      const cascadeWokenAskers = []
       if (cascadeChildren) {
         const outgoing = stmt.openCallsForParent.all(workId)
         for (const call of outgoing) {
@@ -4081,6 +4088,13 @@ export function openCoordinationDb({
             // keep their zombie re-anchor while the deleted bot's own works skip it.
             const childRes = stopWork(child.work_id, { reason, by, cascadeChildren: true, notifyParents: false, captureExecution, ...(deletingBotId !== undefined ? { deletingBotId } : {}) })
             if (childRes.settled) stoppedChildren.push(child.work_id, ...childRes.stoppedChildren)
+            // #3975-R4/P1: cascade-stopped children owned by LIVING bots re-anchor their
+            // zombie reports onto their own foregrounds and queue them — those wakes must
+            // reach the outer caller or the scheduler is never kicked and the re-anchored
+            // copy sits unconsumed. Collect them into FRESH arrays (never mutating
+            // `res.wokenParents`/`res.wokenAskers`, which per-settlement events reference).
+            if (Array.isArray(childRes.wokenParents)) cascadeWokenParents.push(...childRes.wokenParents)
+            if (Array.isArray(childRes.wokenAskers)) cascadeWokenAskers.push(...childRes.wokenAskers)
             if (captureExecution) {
               executionSnapshots.push(...childRes.executionSnapshots)
             }
@@ -4099,7 +4113,13 @@ export function openCoordinationDb({
         error: { code: 'work/stopped', message: reason, ...(by ? { by } : {}) },
       })
       if (captureExecution && res.settled) executionSnapshots.unshift(mapWork(work))
-      return { ...res, stoppedChildren, ...(captureExecution ? { executionSnapshots } : {}) }
+      const mergedWokenParents = cascadeWokenParents.length > 0
+        ? [...new Set([...(res.wokenParents ?? []), ...cascadeWokenParents])]
+        : res.wokenParents
+      const mergedWokenAskers = cascadeWokenAskers.length > 0
+        ? [...new Set([...(res.wokenAskers ?? []), ...cascadeWokenAskers])]
+        : res.wokenAskers
+      return { ...res, wokenParents: mergedWokenParents, wokenAskers: mergedWokenAskers, stoppedChildren, ...(captureExecution ? { executionSnapshots } : {}) }
     })
   }
 
