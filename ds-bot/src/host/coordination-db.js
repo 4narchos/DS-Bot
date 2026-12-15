@@ -5344,15 +5344,20 @@ export function openCoordinationDb({
     ensureOpen()
     const keyClauses = []
     const keyArgs = []
-    if (typeof idempotencyKey === 'string' && idempotencyKey !== '') {
+    const hasIdem = typeof idempotencyKey === 'string' && idempotencyKey !== ''
+    const hasEx = typeof exchangeId === 'string' && exchangeId !== ''
+    if (hasIdem) {
       keyClauses.push('inbox.dsh_idempotency_key = ?')
       keyArgs.push(idempotencyKey)
       keyClauses.push('(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key = ?)')
       keyArgs.push(idempotencyKey)
-      keyClauses.push("json_extract(inbox.payload_json, '$.exchangeId') = ?")
+      keyClauses.push("(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key IS NULL AND json_extract(inbox.payload_json, '$.exchangeId') = ?)")
       keyArgs.push(idempotencyKey)
-    }
-    if (typeof exchangeId === 'string' && exchangeId !== '') {
+      if (hasEx) {
+        keyClauses.push("(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key IS NULL AND json_extract(inbox.payload_json, '$.exchangeId') = ?)")
+        keyArgs.push(exchangeId)
+      }
+    } else if (hasEx) {
       keyClauses.push("json_extract(inbox.payload_json, '$.exchangeId') = ?")
       keyArgs.push(exchangeId)
       keyClauses.push('inbox.dsh_idempotency_key = ?')

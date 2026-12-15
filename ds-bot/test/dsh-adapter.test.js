@@ -519,13 +519,14 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.deepEqual(afterRecovery.messages[0].content, [{ type: 'text', text: 'New note' }])
     assert.equal(afterRecovery.messages.length, 2)
 
-    // Acking note seq 2 via `turn/user-message` must mark ONLY seq 2 read, leaving seq 1 unread!
+    // Acking note seq 2 via `turn/user-message` must wait for persistence and mark ONLY seq 2 read, leaving seq 1 unread!
     rt.notifyTurnLifecycle({
       type: 'turn/user-message',
       sessionId: 'sess-fg-1',
       turn: 1,
       source: wakingDecision.messages[0].source,
     })
+    await new Promise(resolve => setTimeout(resolve, 10))
     const remaining = rt.coordDb.listInbox(work.workId, { unreadOnly: true })
     assert.deepEqual(remaining.map(row => [row.seq, row.kind]), [[1, 'request'], [3, 'note']])
     ctx.dispose()
@@ -565,6 +566,8 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       turn: 1,
       source: agent.notes[0].msg.source,
     })
+    assert.equal(rt.coordDb.listInbox(work.workId, { unreadOnly: true }).length, 1, 'coordNoteSeq ack must wait for flush checkpoint')
+    await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal(rt.coordDb.listInbox(work.workId, { unreadOnly: true }).length, 0)
     ctx.dispose()
   })
@@ -917,8 +920,20 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     })
     assert.deepEqual(
       rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).map(r => r.seq),
+      [scoped.seq, fgNote.seq],
+      'waking coordThroughSeq ackInbox must exclude notes until their own note commit persists',
+    )
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: fgSession,
+      turn: 2,
+      source: fgAgent.notes[0].msg.source,
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(
+      rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).map(r => r.seq),
       [scoped.seq],
-      'ackInbox must ack waking and unscoped foreground rows while leaving scoped note unread',
+      'persisted note commit must ack fgNote while leaving scoped note unread',
     )
     assert.ok(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === fgNote.seq).readAt !== null)
 
@@ -947,6 +962,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       turn: 99,
       source: groupAgent.notes[0].msg.source,
     })
+    await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal(rt.coordDb.getWork(fgWork.workId).activeTurn, 4)
     assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
 
@@ -1063,6 +1079,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       turn: 1,
       source: grpDecision.messages[0].source,
     })
+    await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
 
     const grpSecond = await ctx.runHook('agent/pre-step', {
@@ -1665,6 +1682,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       turn: 12,
       source: groupAgent.notes[0].msg.source,
     })
+    await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal(rt.coordDb.listInbox(workA.workId, { unreadOnly: true }).length, 0)
     assert.equal(rt.coordDb.getWork(workA.workId).activeTurn, null)
 
@@ -1842,6 +1860,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       turn: 1,
       source: taskAgent.notes[0].msg.source,
     })
+    await new Promise(resolve => setTimeout(resolve, 10))
     committedEvents.push({ type: 'user/message', data: { source: taskAgent.notes[0].msg.source } })
     rt.coordDb.settleWork({ workId: workA.workId, outcome: 'done', force: true, summary: 'done' })
 
@@ -2386,6 +2405,214 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     await new Promise(resolve => setTimeout(resolve, 10))
     const leaseRow = rt.coordDb.listInbox(fgWork.workId, { afterSeq: leaseNote.seq - 1, limit: 1 })[0]
     assert.equal(leaseRow?.readAt, null, 'losing write lease during flush must abort SQLite note ack')
+    ctx.dispose()
+  })
+
+  it('D1 R14 guards: coordNoteSeq waits for persist, coordThroughSeq excludes notes, shared exchangeId respects strong keys, and persisted evidence is direct and bounded', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-r14-guards'
+    const taskSession = 'sess-task-r14-guards'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const taskAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const agentsMap = new Map([[fgSession, fgAgent], [taskSession, taskAgent]])
+    let persistedDiskEvents = new Map()
+    let persistenceDelayMs = 0
+    let usePersistenceService = true
+    let readSessionCalled = false
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    const origGet = ctx.get
+    ctx.get = (service) => {
+      if (service === 'sessionPersistence' && usePersistenceService) {
+        return {
+          async open(sid) {
+            if (persistenceDelayMs > 0) {
+              // Intentionally ignore signal to verify boundedDispatchStage enforces hard deadline.
+              await new Promise(resolve => setTimeout(resolve, persistenceDelayMs))
+            }
+            const events = persistedDiskEvents.get(sid)
+            if (!events) throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' })
+            return {
+              async read() { return { events } },
+              async close() {},
+            }
+          },
+        }
+      }
+      if (service === 'sessionQuery') {
+        return {
+          async observeSession() {
+            // Live-preferred observeSession returns source:'live' even when disk has persisted events.
+            return { source: 'live', events: [], [Symbol.dispose]() {} }
+          },
+          async readSession() {
+            readSessionCalled = true
+            return new Promise(() => {})
+          },
+        }
+      }
+      return origGet(service)
+    }
+    let flushOk = false
+    ctx.sessions.flush = async () => flushOk
+    const rt = {
+      ctx,
+      home,
+      dispatchFlushTimeoutMs: 15,
+      state: {
+        bots: {
+          botA: {
+            id: 'botA',
+            name: 'Alpha',
+            sessionId: fgSession,
+            tasks: [{ id: 't-r14', sessionId: taskSession, status: 'running' }],
+          },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async sid => agentsMap.get(sid),
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+
+    // 1. coordNoteSeq single-row ack must NOT ack before persistence succeeds; crash replays it.
+    const directRes = await rt.dispatchNote(fgWork.workId, 'Direct note pending persist', { idempotencyKey: 'r14-direct-1' })
+    assert.equal(directRes.delivered, true)
+    assert.equal(fgAgent.notes.length, 1)
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: fgSession,
+      turn: 1,
+      source: fgAgent.notes[0].msg.source,
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 1, 'unflushed coordNoteSeq must remain unread')
+    const crashedFg = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    agentsMap.set(fgSession, crashedFg)
+    assert.equal(await rt.drainPendingNotes(fgSession), 1, 'fresh agent after crash must replay unflushed coordNoteSeq note')
+
+    // 2. Waking coordThroughSeq must NOT batch-ack an unscoped foreground note ahead of it.
+    const wakingReq = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'request',
+      dedupKey: 'r14-wake-req',
+      bodyPreview: 'Wake foreground',
+      wake: true,
+    }).message
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: fgSession,
+      turn: 2,
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'request', coordWorkId: fgWork.workId, coordThroughSeq: wakingReq.seq },
+    })
+    const afterWake = rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true })
+    assert.deepEqual(afterWake.map(r => r.dshIdempotencyKey), ['r14-direct-1'], 'coordThroughSeq must ack waking row only, never notes')
+    flushOk = true
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: fgSession,
+      turn: 2,
+      source: crashedFg.notes[0].msg.source,
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
+
+    // 3. Two notes sharing `exchangeId` with distinct strong `idempotencyKey`s: committing note A must NOT ack note B.
+    const noteA = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'r14-kA',
+      dshIdempotencyKey: 'r14-kA',
+      bodyPreview: 'Note A',
+      payload: { renderedText: 'Note A', targetSessionId: taskSession, exchangeId: 'r14-shared-ex' },
+      wake: false,
+    }).message
+    const noteB = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'r14-kB',
+      dshIdempotencyKey: 'r14-kB',
+      bodyPreview: 'Note B',
+      payload: { renderedText: 'Note B', targetSessionId: taskSession, exchangeId: 'r14-shared-ex' },
+      wake: false,
+    }).message
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: taskSession,
+      turn: 3,
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, idempotencyKey: 'r14-kA', exchangeId: 'r14-shared-ex' },
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    const unreadAfterA = rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).map(r => r.seq)
+    assert.deepEqual(unreadAfterA, [noteB.seq], 'committing note A must ack only note A, never distinct-key note B sharing exchangeId')
+    assert.ok(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === noteA.seq).readAt !== null)
+
+    // Persisted-evidence matching via sessionPersistence.open bypasses live observeSession and still respects strong keys.
+    flushOk = false
+    const noteC = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'r14-kC',
+      dshIdempotencyKey: 'r14-kC',
+      bodyPreview: 'Note C persisted on disk',
+      payload: { renderedText: 'Note C persisted on disk', targetSessionId: taskSession, exchangeId: 'r14-shared-ex' },
+      wake: false,
+    }).message
+    const origTaskSnap = taskAgent.session.snapshotEvents
+    const diskEventC = { type: 'user/message', data: { source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, idempotencyKey: 'r14-kC', exchangeId: 'r14-shared-ex' } } }
+    taskAgent.session.snapshotEvents = () => [...origTaskSnap(), diskEventC]
+    persistedDiskEvents.set(taskSession, [diskEventC])
+    const replayedB = await rt.drainPendingNotes(taskSession)
+    assert.equal(replayedB, 1, 'note B must still replay while note C is suppressed and acked via disk persistence')
+    assert.equal(taskAgent.notes.length, 1)
+    assert.equal(taskAgent.notes[0].msg.content[0].text, 'Note B')
+    assert.notEqual(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === noteC.seq)?.readAt, null, 'sessionPersistence.open must bypass live observeSession and ack persisted note C')
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === noteB.seq)?.readAt, null, 'persisted evidence for kC must never ack kB sharing exchangeId')
+
+    // 4. Hard deadline & no non-persisted readSession fallback:
+    // 4a. Hung sessionPersistence.open (>120ms, ignores signal) must release agent/pre-step at ~15ms budget.
+    const noteD = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'r14-kD-hung',
+      dshIdempotencyKey: 'r14-kD-hung',
+      bodyPreview: 'Note D hung disk read',
+      payload: { renderedText: 'Note D hung disk read', targetSessionId: taskSession },
+      wake: false,
+    }).message
+    const diskEventD = { type: 'user/message', data: { source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, idempotencyKey: 'r14-kD-hung' } } }
+    taskAgent.session.snapshotEvents = () => [...origTaskSnap(), diskEventC, diskEventD]
+    persistenceDelayMs = 150
+    const startedAt = performance.now()
+    const boundedDecision = await ctx.runHook('agent/pre-step', {
+      agent: taskAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    const elapsedMs = performance.now() - startedAt
+    assert.equal(boundedDecision.messages.length, 1)
+    assert.ok(elapsedMs < 80, `agent/pre-step persisted read must enforce hard deadline, took ${Math.round(elapsedMs)}ms`)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).find(r => r.seq === noteD.seq)?.readAt, null, 'timed-out persisted read must leave note D unread')
+
+    // 4b. When sessionPersistence is absent and observeSession is live, non-persisted readSession must NEVER be called.
+    usePersistenceService = false
+    persistenceDelayMs = 0
+    const startNoPersist = performance.now()
+    await ctx.runHook('agent/pre-step', {
+      agent: taskAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    assert.equal(readSessionCalled, false, 'persisted-only mode must never fall back to non-persisted readSession')
+    assert.ok(performance.now() - startNoPersist < 50)
     ctx.dispose()
   })
 
