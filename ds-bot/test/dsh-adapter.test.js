@@ -3272,6 +3272,97 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(synthAgentRev.notes[0].msg.content[0].text, 'Later explicit key equal to row 4 synthetic key')
     assert.notEqual(rt.coordDb.listInbox(synthTestWork.workId).find(r => r.seq === synthRowD.seq)?.readAt, null)
     assert.equal(rt.coordDb.listInbox(synthTestWork.workId).find(r => r.seq === synthRowE.seq)?.readAt, null)
+
+    // 5. R18 P1: Key-deduping DSH appendNote must get strictly disjoint transport keys for unkeyed rows vs explicit keys
+    //    (even when explicit key equals `coord-note:row:<workId>:<seq>`), and pre-upgrade v0.4.12 legacy synthetic logs
+    //    without `coordSyntheticKey` must never collide with explicit keys.
+    const r18Work = rt.coordDb.createWork({
+      workId: 'task-r18-disjoint',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: 'sess-r18-disjoint',
+    }).work
+    const r18Session = 'sess-r18-disjoint'
+    const unkeyedR18 = rt.coordDb.receiveMessage({
+      workId: r18Work.workId,
+      kind: 'note',
+      bodyPreview: 'Unkeyed row 1',
+      payload: { renderedText: 'Unkeyed row 1' },
+      wake: false,
+    }).message
+    assert.equal(unkeyedR18.seq, 1)
+    const collidingRowKey = `coord-note:row:${encodeURIComponent(r18Work.workId)}:1`
+    const explicitRowColliding = rt.coordDb.receiveMessage({
+      workId: r18Work.workId,
+      kind: 'note',
+      dedupKey: collidingRowKey,
+      dshIdempotencyKey: collidingRowKey,
+      bodyPreview: 'Explicit key matching synthetic transport format',
+      payload: { renderedText: 'Explicit key matching synthetic transport format' },
+      wake: false,
+    }).message
+    const dedupingAgent = makeFakeAgent(r18Session, { zeroWakeNote: true })
+    const seenTransportKeys = new Set()
+    const origDedupAppend = dedupingAgent.appendNote
+    dedupingAgent.appendNote = (msg, opts) => {
+      if (opts?.idempotencyKey && seenTransportKeys.has(opts.idempotencyKey)) {
+        return { alreadyDelivered: true }
+      }
+      if (opts?.idempotencyKey) seenTransportKeys.add(opts.idempotencyKey)
+      return origDedupAppend(msg, opts)
+    }
+    agentsMap.set(r18Session, dedupingAgent)
+    flushOk = true
+    assert.equal(await rt.drainPendingNotes(r18Session), 2, 'deduping appendNote must deliver both unkeyed row and explicit colliding-format key without alreadyDelivered collision')
+    assert.equal(seenTransportKeys.size, 2)
+    assert.equal(rt.coordDb.listInbox(r18Work.workId, { unreadOnly: true }).length, 2, 'neither row may be falsely acked as alreadyDelivered')
+    rt.coordDb.ackInboxSeq(r18Work.workId, unkeyedR18.seq)
+    rt.coordDb.ackInboxSeq(r18Work.workId, explicitRowColliding.seq)
+
+    // 5b. Pre-upgrade v0.4.12 persisted log: unflagged `coord-note:<workId>:<seq>` on row 3 must ack ONLY row 3 and replay row 4.
+    const legacyUnkeyed = rt.coordDb.receiveMessage({
+      workId: r18Work.workId,
+      kind: 'note',
+      bodyPreview: 'Legacy unkeyed row 3',
+      payload: { renderedText: 'Legacy unkeyed row 3' },
+      wake: false,
+    }).message
+    assert.equal(legacyUnkeyed.seq, 3)
+    const legacyKeyStr = `coord-note:${r18Work.workId}:3`
+    const postUpgradeKeyed = rt.coordDb.receiveMessage({
+      workId: r18Work.workId,
+      kind: 'note',
+      dedupKey: legacyKeyStr,
+      dshIdempotencyKey: legacyKeyStr,
+      bodyPreview: 'Post-upgrade explicit key matching legacy row 3 synthetic string',
+      payload: { renderedText: 'Post-upgrade explicit key matching legacy row 3 synthetic string' },
+      wake: false,
+    }).message
+    const legacyEvent = {
+      type: 'user/message',
+      data: {
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: r18Work.workId,
+          coordNoteSeq: legacyUnkeyed.seq,
+          idempotencyKey: legacyKeyStr,
+        },
+      },
+    }
+    const upgradeAgent = makeFakeAgent(r18Session, { zeroWakeNote: true })
+    const origUpgradeSnap = upgradeAgent.session.snapshotEvents
+    upgradeAgent.session.snapshotEvents = () => [...origUpgradeSnap(), legacyEvent]
+    persistedDiskEvents.set(r18Session, [legacyEvent])
+    agentsMap.set(r18Session, upgradeAgent)
+    flushOk = false
+    assert.equal(await rt.drainPendingNotes(r18Session), 1, 'v0.4.12 legacy synthetic log for row 3 must replay explicit keyed row 4')
+    assert.equal(upgradeAgent.notes[0].msg.content[0].text, 'Post-upgrade explicit key matching legacy row 3 synthetic string')
+    assert.notEqual(rt.coordDb.listInbox(r18Work.workId).find(r => r.seq === legacyUnkeyed.seq)?.readAt, null)
+    assert.equal(rt.coordDb.listInbox(r18Work.workId).find(r => r.seq === postUpgradeKeyed.seq)?.readAt, null, 'v0.4.12 legacy synthetic log for row 3 must never ack explicit keyed row 4')
     ctx.dispose()
   })
 

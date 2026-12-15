@@ -1050,17 +1050,44 @@ export function install(rt) {
     return undefined
   }
 
-  const sourceExplicitKey = src => (
-    src?.coordSyntheticKey !== true && typeof src?.idempotencyKey === 'string' && src.idempotencyKey !== ''
-      ? src.idempotencyKey
-      : undefined
+  const isLegacySyntheticSourceKey = src => (
+    typeof src?.coordWorkId === 'string' && src.coordWorkId !== ''
+    && Number.isInteger(src?.coordNoteSeq)
+    && src.idempotencyKey === `coord-note:${src.coordWorkId}:${src.coordNoteSeq}`
+  )
+
+  const sourceExplicitKey = (src) => {
+    if (!src || typeof src !== 'object') return undefined
+    if (src.coordSyntheticKey === true) return undefined
+    if (typeof src.idempotencyKey !== 'string' || src.idempotencyKey === '') return undefined
+    // Pre-upgrade (v0.4.12) session logs wrote `coord-note:<workId>:<seq>` without
+    // `coordSyntheticKey` for unkeyed stored rows. Treat self-referential row keys without
+    // `coordExplicitKey: true` as synthetic so legacy logs for unkeyed row B never collide
+    // with a different row E whose explicit key equals that string.
+    if (src.coordExplicitKey !== true && isLegacySyntheticSourceKey(src)) return undefined
+    return src.idempotencyKey
+  }
+
+  // Injective transport-key encoding for DSH `appendNote(..., { idempotencyKey })`:
+  // - Explicit keys not starting with `coord-note:` pass through unchanged.
+  // - Explicit keys starting with `coord-note:` escape under `coord-note:key:<raw>`.
+  // - Unkeyed stored rows encode under `coord-note:row:<encodeURIComponent(workId)>:<seq>`.
+  // The three images are pairwise disjoint and 1-to-1 on all strings.
+  const explicitNoteTransportKey = key => (
+    typeof key === 'string' && key.startsWith('coord-note:') ? `coord-note:key:${key}` : key
+  )
+
+  const syntheticNoteTransportKey = (workId, seq) => (
+    `coord-note:row:${encodeURIComponent(String(workId))}:${seq}`
   )
 
   const buildStoredNoteMessage = (workId, note) => {
     const text = note.payload?.renderedText ?? note.bodyPreview ?? ''
     if (text === '') return undefined
     const storedKey = noteStrongKey(note)
-    const transportKey = storedKey ?? `coord-note:${workId}:${note.seq}`
+    const transportKey = storedKey !== undefined
+      ? explicitNoteTransportKey(storedKey)
+      : syntheticNoteTransportKey(workId, note.seq)
     const files = Array.isArray(note.payload?.files) ? note.payload.files : []
     const images = Array.isArray(note.payload?.images) ? note.payload.images : []
     const senderName = note.payload?.fromName ?? note.payload?.senderName
@@ -1082,8 +1109,10 @@ export function install(rt) {
           form: 'relay',
           role: note.payload?.role ?? 'note',
           silent: true,
-          idempotencyKey: transportKey,
-          ...(storedKey === undefined ? { coordSyntheticKey: true } : {}),
+          idempotencyKey: storedKey ?? transportKey,
+          ...(storedKey === undefined
+            ? { coordSyntheticKey: true }
+            : (storedKey === `coord-note:${workId}:${note.seq}` ? { coordExplicitKey: true } : {})),
           coordWorkId: workId,
           coordNoteSeq: note.seq,
           ...(exchangeId ? { exchangeId } : {}),
@@ -2314,6 +2343,7 @@ export function install(rt) {
           source: {
             ...(baseMsg?.source ?? { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true }),
             idempotencyKey,
+            ...(workId && Number.isInteger(note?.seq) && idempotencyKey === `coord-note:${workId}:${note.seq}` ? { coordExplicitKey: true } : {}),
             ...(workId ? { coordWorkId: workId } : {}),
             ...(Number.isInteger(note?.seq) ? { coordNoteSeq: note.seq } : {}),
           },
@@ -2334,7 +2364,7 @@ export function install(rt) {
           }
           return { delivered: true, queuedInDb, idempotencyKey }
         }
-        const appendResult = targetAgent.appendNote(userMessage, { idempotencyKey })
+        const appendResult = targetAgent.appendNote(userMessage, { idempotencyKey: explicitNoteTransportKey(idempotencyKey) })
         recordAppendedNativeNote(targetAgent, {
           key: idempotencyKey,
           workId,
