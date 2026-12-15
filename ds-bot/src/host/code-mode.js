@@ -251,15 +251,10 @@ export class CodeModeExecutor {
           callId: request?.callId,
           signal: request?.signal,
         })
-        const sessionId = request?.agent?.session?.id ?? request?.agent?.id
-        const fallback = scoped.size === 0 && sessionId !== undefined
-          ? this.activeApprovalHooks.get(sessionId)
-          : undefined
-        const candidates = scoped.size > 0 ? [...scoped] : (fallback ? [...fallback] : [])
-        if (candidates.length === 0) return next()
+        if (scoped.size === 0) return next()
         const paused = []
         try {
-          for (const hook of candidates) {
+          for (const hook of scoped) {
             hook.pause()
             paused.push(hook)
           }

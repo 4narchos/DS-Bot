@@ -2428,8 +2428,37 @@ test('legacy pre-upgrade coordDb protected approval waits without localHumanOnly
     assert.equal(afterLocal.length, 0, `${item.id}: local channel must resolve recovered wait`)
   }
 
-  // Control: legacy non-protected `bash` wait without `localHumanOnly` stays answerable via IM.
-  const normalId = 'leg-normal-bash'
+  // Unclassified legacy pre-upgrade wait (missing explicit boolean localHumanOnly, e.g. 3rd-party browser tool
+  // with truncated reason) fails closed to local-only rather than risking remote IM/API approval.
+  const legacyThirdPartyId = 'leg-third-party-browser-truncated'
+  db.addWait({
+    waitId: `wt_appr_${legacyThirdPartyId}`,
+    workId: work.workId,
+    kind: 'approval',
+    targetId: `approval:${legacyThirdPartyId}`,
+    required: true,
+    meta: {
+      approvalId: legacyThirdPartyId,
+      tool: 'custom_web_poster',
+      reason: 'Let Chief post on example.com: "' + 'x'.repeat(480),
+      sessionId: 'b1',
+      ownerSessionId: 'b1',
+      botId: 'b1',
+      at: Date.now(),
+    },
+  })
+  assert.equal(rt.isLocalOnlyApproval(legacyThirdPartyId), true)
+  for (const channel of ['im', 'api']) {
+    assert.throws(
+      () => rt.answerApproval(legacyThirdPartyId, 'allow', { channel }),
+      err => err?.code === 'bot/refused',
+    )
+  }
+  rt.answerApproval(legacyThirdPartyId, 'reject', { channel: 'local' })
+  assert.equal(db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${legacyThirdPartyId}`, limit: 1 }).length, 0)
+
+  // Control: newly persisted non-protected `bash` wait with explicit `localHumanOnly: false` stays answerable via IM.
+  const normalId = 'new-normal-bash'
   db.addWait({
     waitId: `wt_appr_${normalId}`,
     workId: work.workId,
@@ -2440,6 +2469,7 @@ test('legacy pre-upgrade coordDb protected approval waits without localHumanOnly
       approvalId: normalId,
       tool: 'bash',
       reason: 'Run npm test',
+      localHumanOnly: false,
       sessionId: 'b1',
       ownerSessionId: 'b1',
       botId: 'b1',
@@ -2660,6 +2690,20 @@ test('Code Mode narrows directLocal approval pause to the initiating run and sub
   rt.answerApproval(topLevelCard.id, 'reject')
   assert.equal(await topLevelPending, 'rejected')
   off2()
+  await delay(140)
+
+  // 2b. Top-level normal DSH `approval/request` outside run_code in the same session must NOT pause an unrelated run_code.
+  let resolveTopDsh
+  const topDshPending = ctx.waterfall('approval/request', {
+    agent,
+    toolName: 'bash',
+    callId: 'top-dsh-1',
+    reason: 'Top-level DSH bash approval',
+  }, () => new Promise(resolve => { resolveTopDsh = resolve }))
+  const unrelatedDshRes = await runCode('return await tools.slow_no_approval({})', 'cm-unrelated-dsh')
+  assert.match(textOf(unrelatedDshRes), /\[Script running \(cm-unrelated-dsh\)/, 'top-level DSH approval/request outside run_code must not pause unrelated running script')
+  resolveTopDsh?.('rejected')
+  await topDshPending
   await delay(140)
 
   // 3. Subagent lineage: nested subagent directLocal approval pauses ONLY its parent run_code, NOT sibling run_code.

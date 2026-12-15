@@ -8,14 +8,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, statSync } from 'node:fs'
-import { unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { VAULT_SHELL_TOOL } from './constants.js'
-import { replaceFile, writeFileFlushed } from './files.js'
+import { removeFileWithRetry, replaceFile, writeFileFlushed } from './files.js'
 import { GROUP_SCHEDULE_LOCKED, redactDeep } from './secrets.js'
 
 export const SCRIPT_TASK_PREFIX = 'sc_'
@@ -568,7 +567,7 @@ export function createScriptSchedules(rt) {
           onAbort: () => refused(cancelMessage),
         })
       } catch (error) {
-        await unlink(temp).catch(() => {})
+        await removeFileWithRetry(temp).catch(() => {})
         if (signal?.aborted) throw refused(cancelMessage)
         throw error
       }
@@ -1449,7 +1448,7 @@ export function createScriptSchedules(rt) {
     }
     const cleanPrompt = String(prompt ?? '').trim()
     const whenSummary = formatWhenSummary(when)
-    const shortTitle = clipInline(title, 60)
+    const shortTitle = clipInline(title, 28)
     const prevPrompt = previous ? String(previous.prompt ?? '').trim() : ''
     const prevTimeoutMs = previous ? (previous.timeoutMs ?? DEFAULT_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS
     const titleChanged = previous !== undefined && title !== previous.title
@@ -1472,63 +1471,72 @@ export function createScriptSchedules(rt) {
     if (promptChanged) changedFields.push('prompt')
     if (scriptChanged) changedFields.push('script')
 
+    const headerWhenEn = clipInline(whenSummary.en, 36)
+    const headerWhenZh = clipInline(whenSummary.zh, 28)
     const enHeader = action === 'Create'
-      ? `Create scheduled check script "${shortTitle}" (${whenSummary.en})?`
+      ? `Create scheduled check script "${shortTitle}" (${headerWhenEn})?`
       : onlyResume
-        ? `Resume scheduled check script "${shortTitle}" (${whenSummary.en})?`
+        ? `Resume scheduled check script "${shortTitle}" (${headerWhenEn})?`
         : resuming
-          ? `Update and resume scheduled check script "${shortTitle}" (${whenSummary.en})?`
-          : `Update scheduled check script "${shortTitle}" (${whenSummary.en})?`
+          ? `Update and resume scheduled check script "${shortTitle}" (${headerWhenEn})?`
+          : `Update scheduled check script "${shortTitle}" (${headerWhenEn})?`
     const zhHeader = action === 'Create'
-      ? `创建定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
+      ? `创建定时检查脚本「${shortTitle}」（${headerWhenZh}）吗？`
       : onlyResume
-        ? `恢复运行定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
+        ? `恢复运行定时检查脚本「${shortTitle}」（${headerWhenZh}）吗？`
         : resuming
-          ? `更新并恢复运行定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
-          : `更新定时检查脚本「${shortTitle}」（${whenSummary.zh}）吗？`
+          ? `更新并恢复运行定时检查脚本「${shortTitle}」（${headerWhenZh}）吗？`
+          : `更新定时检查脚本「${shortTitle}」（${headerWhenZh}）吗？`
 
-    const enLines = [enHeader]
-    const zhLines = [zhHeader]
-    if (resuming) {
-      const prevStatusZh = previous.status === 'paused' ? '已暂停' : previous.status === 'ended' ? '已结束' : previous.status
-      enLines.push(`Status: ${previous.status} → active (resume)`)
-      zhLines.push(`状态：${prevStatusZh} → 恢复运行`)
-    } else if (activeReset) {
-      enLines.push('Status: reset active schedule')
-      zhLines.push('状态：重置启用计划')
-    }
-    if (titleChanged) {
-      enLines.push(`Title: "${clipInline(previous.title, 40)}" → "${clipInline(title, 40)}"`)
-      zhLines.push(`名称：「${clipInline(previous.title, 40)}」→「${clipInline(title, 40)}」`)
-    }
-    if (whenChanged) {
-      const prevWhen = formatWhenSummary(previous.when)
-      enLines.push(`Schedule: ${prevWhen.en} → ${whenSummary.en}`)
-      zhLines.push(`计划：${prevWhen.zh} → ${whenSummary.zh}`)
-    }
-    if (timeoutChanged) {
-      enLines.push(`Timeout: ${prevTimeoutMs}ms → ${timeoutMs}ms`)
-      zhLines.push(`超时：${prevTimeoutMs}ms → ${timeoutMs}ms`)
-    } else if (action === 'Create' && timeoutMs !== DEFAULT_TIMEOUT_MS) {
-      enLines.push(`Timeout: ${timeoutMs}ms`)
-      zhLines.push(`超时：${timeoutMs}ms`)
-    }
-    if (promptChanged) {
-      enLines.push(`Prompt: ${cleanPrompt === '' ? '(cleared)' : clipInline(cleanPrompt, 160)}`)
-      zhLines.push(`唤醒提示词：${cleanPrompt === '' ? '（已清空）' : clipInline(cleanPrompt, 160)}`)
-    } else if ((action === 'Create' || resuming) && cleanPrompt !== '') {
-      enLines.push(`Prompt: ${clipInline(cleanPrompt, 140)}`)
-      zhLines.push(`唤醒提示词：${clipInline(cleanPrompt, 140)}`)
-    }
-
-    const appendScriptWithinBudget = (lines) => {
+    const buildDisplay = (lang) => {
+      const isEn = lang === 'en'
+      const lines = [isEn ? enHeader : zhHeader]
+      if (resuming) {
+        const prevStatusZh = previous.status === 'paused' ? '已暂停' : previous.status === 'ended' ? '已结束' : previous.status
+        lines.push(isEn ? `Status: ${previous.status} → active (resume)` : `状态：${prevStatusZh} → 恢复运行`)
+      } else if (activeReset) {
+        lines.push(isEn ? 'Status: reset active schedule' : '状态：重置启用计划')
+      }
+      if (titleChanged) {
+        lines.push(isEn
+          ? `Title: "${clipInline(previous.title, 20)}" → "${clipInline(title, 20)}"`
+          : `名称：「${clipInline(previous.title, 20)}」→「${clipInline(title, 20)}」`)
+      }
+      if (whenChanged) {
+        const prevWhen = formatWhenSummary(previous.when)
+        lines.push(isEn
+          ? `Schedule: ${clipInline(prevWhen.en, 34)} → ${clipInline(whenSummary.en, 34)}`
+          : `计划：${clipInline(prevWhen.zh, 26)} → ${clipInline(whenSummary.zh, 26)}`)
+      }
+      if (timeoutChanged) {
+        lines.push(isEn ? `Timeout: ${prevTimeoutMs}ms → ${timeoutMs}ms` : `超时：${prevTimeoutMs}ms → ${timeoutMs}ms`)
+      } else if (action === 'Create' && timeoutMs !== DEFAULT_TIMEOUT_MS) {
+        lines.push(isEn ? `Timeout: ${timeoutMs}ms` : `超时：${timeoutMs}ms`)
+      }
+      const mustShowScript = action === 'Create' || scriptChanged
+      const reservedForScript = mustShowScript ? 100 : 0
+      const showPrompt = promptChanged || ((action === 'Create' || resuming) && cleanPrompt !== '')
+      if (showPrompt) {
+        const label = isEn ? 'Prompt: ' : '唤醒提示词：'
+        const cleared = isEn ? '(cleared)' : '（已清空）'
+        const baseLen = lines.join('\n').length
+        const availableForPrompt = MAX_APPROVAL_DISPLAY_CHARS - baseLen - 1 - reservedForScript - (reservedForScript > 0 ? 1 : 0) - label.length
+        const promptCap = Math.min(promptChanged ? 160 : 140, Math.max(40, availableForPrompt))
+        lines.push(`${label}${cleanPrompt === '' ? cleared : clipInline(cleanPrompt, promptCap)}`)
+      }
       const prefix = lines.join('\n')
       const remaining = MAX_APPROVAL_DISPLAY_CHARS - prefix.length - 1
+      if (scriptChanged) {
+        const scriptLabel = isEn ? 'Script updated:\n' : '脚本已修改：\n'
+        const codeBudget = remaining - scriptLabel.length
+        if (codeBudget >= 12) return `${prefix}\n${scriptLabel}${clipScriptBlock(script, codeBudget)}`
+        return `${prefix}\n${scriptLabel.trimEnd()}`.slice(0, MAX_APPROVAL_DISPLAY_CHARS)
+      }
       if (remaining < 24) return prefix.slice(0, MAX_APPROVAL_DISPLAY_CHARS)
       return `${prefix}\n${clipScriptBlock(script, remaining)}`
     }
-    const en = appendScriptWithinBudget(enLines)
-    const zh = appendScriptWithinBudget(zhLines)
+    const en = buildDisplay('en')
+    const zh = buildDisplay('zh')
     const outcome = await (rt.requestActionApproval ?? (req => approval.request(req)))({
       agent: exec.agent,
       toolName,

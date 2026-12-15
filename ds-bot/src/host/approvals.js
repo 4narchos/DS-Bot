@@ -24,9 +24,6 @@ import { hostShutdownSignal } from './resume.js'
 const OUTCOMES = { allow: 'allowed-once', reject: 'rejected' }
 const TERMINAL_WORK_STATUSES = new Set(['done', 'failed', 'stopped'])
 const FILE_ESCALATION_TOOLS = new Set(['write', 'edit', 'apply_patch'])
-const LEGACY_BROWSER_APPROVAL_REASON_RE = /^Let .+ (?:post|upload files|download a file|delete something) on [^:\s]+: ".+"\?$/
-const LEGACY_FOLDER_APPROVAL_REASON_RE = /^Let .+ work in .+\? Files there can then be changed\.$/
-const LEGACY_SCRIPT_SCHEDULE_REASON_RE = /^(?:Create|Update|Resume)(?: and resume)? scheduled check script /
 const sessionOf = agent => agent?.session?.id ?? agent?.id
 const keyOf = (agent, callId) => JSON.stringify([sessionOf(agent), callId])
 
@@ -40,7 +37,7 @@ function isPrivacyCoordWaitMeta(meta) {
 }
 
 function isProtectedCoordWaitMeta(meta) {
-  if (!meta || typeof meta !== 'object') return false
+  if (!meta || typeof meta !== 'object') return true
   if (meta.localHumanOnly === true || isPrivacyCoordWaitMeta(meta)) return true
   if (
     MANDATORY_EVIDENCE_KINDS.has(meta.evidenceKind)
@@ -51,14 +48,10 @@ function isProtectedCoordWaitMeta(meta) {
     return true
   }
   if (isMandatoryApprovalTool(meta.tool) || isMandatoryApprovalTool(meta.evidence?.tool)) return true
-  const reason = typeof meta.reason === 'string' ? meta.reason : ''
-  if (reason !== '' && (
-    LEGACY_BROWSER_APPROVAL_REASON_RE.test(reason)
-    || LEGACY_FOLDER_APPROVAL_REASON_RE.test(reason)
-    || LEGACY_SCRIPT_SCHEDULE_REASON_RE.test(reason)
-  )) {
-    return true
-  }
+  // Legacy pre-upgrade coordDb rows lack an explicit boolean `localHumanOnly` classification
+  // and store truncated reasons that cannot reliably distinguish third-party browser/folder
+  // tools; fail closed so unverified legacy rows are only answerable locally.
+  if (typeof meta.localHumanOnly !== 'boolean') return true
   return false
 }
 
@@ -248,7 +241,7 @@ export function install(rt) {
           ...(entry.roomId !== undefined ? { roomId: entry.roomId } : {}),
           ...(entry.taskId !== undefined ? { taskId: entry.taskId, ...(entry.taskTitle ? { taskTitle: entry.taskTitle } : {}) } : {}),
           ...(entry.privacy === true ? { privacy: true } : {}),
-          ...(entry.localHumanOnly === true ? { localHumanOnly: true } : {}),
+          localHumanOnly: entry.localHumanOnly === true,
           ...(entry.evidenceKind !== undefined ? { evidenceKind: entry.evidenceKind } : {}),
           at: entry.at,
         },
@@ -946,7 +939,7 @@ export function install(rt) {
     if (!db) return false
     try {
       const wait = db.listWaits({ kind: 'approval', targetId: `approval:${key}`, limit: 1 })[0]
-      return isProtectedCoordWaitMeta(wait?.meta)
+      return wait !== undefined && isProtectedCoordWaitMeta(wait.meta)
     } catch {
       return false
     }

@@ -928,6 +928,36 @@ test('schedule_script approval copy keeps timing, resume action, and changed pro
   assert.match(resumeCard.displayReason.zh, /^恢复运行定时检查脚本/)
   assert.match(resumeCard.displayReason.zh, /每 1 分钟/)
   assert.match(resumeCard.displayReason.zh, /状态：已暂停 → 恢复运行/)
+
+  // 4. Simultaneous edit of title + weekly schedule + timeout + long prompt + script + resume:
+  //    both EN and ZH must stay within 500 chars AND still explicitly show script update + snippet.
+  await tool.execute({ action: 'edit', id: created.id, active: false }, exec)
+  const { card: allChangedCard } = await captureHostCard(() => tool.execute({
+    action: 'edit',
+    id: created.id,
+    title: 'Critical production latency and billing monitor v2 with extra long title',
+    when: { kind: 'weekly', time: '09:30', timeZone: 'Asia/Shanghai', weekdays: [1, 2, 3, 4, 5] },
+    timeout_ms: 45_000,
+    prompt: 'Immediately wake SRE on-call and inspect every degraded cluster region with full diagnostics ' + 'A'.repeat(180),
+    script: 'const SENTINEL_SCRIPT_MARKER = 42;\nreturn SENTINEL_SCRIPT_MARKER > 0;\n' + '// '.repeat(120),
+    active: true,
+  }, exec))
+  assert.ok(allChangedCard)
+  assert.ok(allChangedCard.reason.length <= 500, `en length ${allChangedCard.reason.length} exceeded 500`)
+  assert.ok(allChangedCard.displayReason.en.length <= 500)
+  assert.ok(allChangedCard.displayReason.zh.length <= 500, `zh length ${allChangedCard.displayReason.zh.length} exceeded 500`)
+  assert.match(allChangedCard.displayReason.en, /Status: paused → active \(resume\)/)
+  assert.match(allChangedCard.displayReason.en, /Title:/)
+  assert.match(allChangedCard.displayReason.en, /Schedule:/)
+  assert.match(allChangedCard.displayReason.en, /Timeout: 30000ms → 45000ms/)
+  assert.match(allChangedCard.displayReason.en, /Prompt: Immediately wake SRE/)
+  assert.match(allChangedCard.displayReason.en, /Script updated:\n.*SENTINEL_SCRIPT_MARKER/s)
+  assert.match(allChangedCard.displayReason.zh, /状态：已暂停 → 恢复运行/)
+  assert.match(allChangedCard.displayReason.zh, /名称：/)
+  assert.match(allChangedCard.displayReason.zh, /计划：/)
+  assert.match(allChangedCard.displayReason.zh, /超时：30000ms → 45000ms/)
+  assert.match(allChangedCard.displayReason.zh, /唤醒提示词：Immediately wake SRE/)
+  assert.match(allChangedCard.displayReason.zh, /脚本已修改：\n.*SENTINEL_SCRIPT_MARKER/s)
 })
 
 test('schedule_script edit rejects expired one-shot task on active=true BEFORE opening approval card', async (t) => {

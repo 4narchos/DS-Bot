@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { clearTimeout as realClearTimeout, setTimeout as realTimeout } from 'node:timers'
-import { replaceFile, replaceFileSync } from '../src/host/files.js'
+import { removeFileWithRetry, replaceFile, replaceFileSync } from '../src/host/files.js'
 import { busyRename } from './busy-rename.js'
 
 const folder = (t) => {
@@ -178,4 +178,35 @@ test('replaceFile aborts immediately when signal is already aborted or aborts du
   )
   assert.equal(syncAttempts(), 1, 'sync mode retry abort must stop after first busy attempt')
   assert.equal(readFileSync(path, 'utf8'), 'old')
+})
+
+test('removeFileWithRetry retries transient Windows EBUSY unlink failures and ignores ENOENT', async (t) => {
+  const dir = folder(t)
+  const tempPath = join(dir, 'temp.tmp')
+  writeFileSync(tempPath, 'temp')
+
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'win32' })
+  t.after(() => { Object.defineProperty(process, 'platform', platform) })
+
+  let calls = 0
+  await removeFileWithRetry(tempPath, {
+    unlinkFn: async (target) => {
+      calls += 1
+      if (calls <= 2) throw Object.assign(new Error('EBUSY unlink'), { code: 'EBUSY' })
+      await fsp.unlink(target)
+    },
+  })
+  assert.equal(calls, 3, 'removeFileWithRetry must retry transient Windows EBUSY unlink errors until removed')
+  await assert.rejects(fsp.stat(tempPath), err => err?.code === 'ENOENT')
+
+  // Missing file succeeds cleanly without retrying.
+  let missingCalls = 0
+  await removeFileWithRetry(tempPath, {
+    unlinkFn: async (target) => {
+      missingCalls += 1
+      await fsp.unlink(target)
+    },
+  })
+  assert.equal(missingCalls, 1)
 })
