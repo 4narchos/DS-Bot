@@ -473,6 +473,15 @@ function bareHandoffStateOf(events) {
   const botTurns = new Set()
   const nonBotTurns = new Set()
   const setFlag = (a, b, t, v) => { if (v) { if (!b.has(t)) a.add(t) } else { b.add(t); a.delete(t) } }
+  // #3325/#3690 review (klarkxy): two INDEPENDENT turn sets with mutually exclusive semantics.
+  // `botTurns`/`nonBotTurns` (dev) mean «only-Bot-triggered, silent words may be stripped» —
+  // they are maintained ONLY through `setFlag`, so a turn locked by human input can never be
+  // re-marked. `seenBotTurns` (this PR) means «any `source.kind === 'bot'` input event was
+  // seen on this turn» — pure collision bookkeeping for `userOverrideTurns`, never exported,
+  // never feeding silent-word stripping. Merging them made a post-human silent `note` or
+  // `stopped` relay re-mark the turn bot-triggered and strip the human's legitimate `pass`
+  // reply, and let a `schedule`-locked mixed turn escape `recordPair` entirely.
+  const seenBotTurns = new Set()
   const humanTurns = new Set()
   const hiddenBotTurns = new Set()
   const userOverrideTurns = new Set()
@@ -480,11 +489,11 @@ function bareHandoffStateOf(events) {
   let currentTurn
   let pBare = 0
   let pBot = 0
-  let pendingBot = false
+  let pendingSeenBot = false
   let pendingHiddenBot = false
   let pendingHumanIdx
   const recordPair = (turn) => {
-    if (botTurns.has(turn) && humanTurns.has(turn)) userOverrideTurns.add(turn)
+    if (seenBotTurns.has(turn) && humanTurns.has(turn)) userOverrideTurns.add(turn)
   }
   for (const [eventIndex, event] of (Array.isArray(events) ? events : []).entries()) {
     if (event?.type === 'turn/start') {
@@ -492,7 +501,7 @@ function bareHandoffStateOf(events) {
       if (Number.isInteger(currentTurn)) {
         if (pBare) setFlag(bare, overridden, currentTurn, pBare === 1)
         if (pBot) setFlag(botTurns, nonBotTurns, currentTurn, pBot === 1)
-        if (pendingBot) botTurns.add(currentTurn)
+        if (pendingSeenBot) seenBotTurns.add(currentTurn)
         if (pendingHiddenBot) hiddenBotTurns.add(currentTurn)
         if (pendingHumanIdx !== undefined) {
           humanTurns.add(currentTurn)
@@ -501,13 +510,13 @@ function bareHandoffStateOf(events) {
         recordPair(currentTurn)
       }
       pBare = pBot = 0
-      pendingBot = false
+      pendingSeenBot = false
       pendingHiddenBot = false
       pendingHumanIdx = undefined
     } else if (event?.type === 'turn/end') {
       currentTurn = undefined
       pBare = pBot = 0
-      pendingBot = false
+      pendingSeenBot = false
       pendingHiddenBot = false
       pendingHumanIdx = undefined
     } else if (event?.type === 'user/message') {
@@ -515,14 +524,14 @@ function bareHandoffStateOf(events) {
       const source = event.data?.source
       const isBot = source?.kind === 'bot' && source.audience !== 'user' && BOT_ROLE_RE.test(source.role || '')
       if (!Number.isInteger(turn)) {
-        if (source?.kind === 'bot') pendingBot = true
+        if (source?.kind === 'bot') pendingSeenBot = true
         if (isHiddenBotInputSource(source)) pendingHiddenBot = true
         if (isHumanInputSource(source) && pendingHumanIdx === undefined) pendingHumanIdx = eventIndex
         if (isBareHandoffSource(source)) { if (!pBare) pBare = 1 }
         else if (isRealTurnOverrideSource(source)) { pBare = 2; pBot = isBot ? (pBot || 1) : 2 }
         continue
       }
-      if (source?.kind === 'bot') botTurns.add(turn)
+      if (source?.kind === 'bot') seenBotTurns.add(turn)
       if (isHiddenBotInputSource(source)) hiddenBotTurns.add(turn)
       if (isHumanInputSource(source)) {
         humanTurns.add(turn)

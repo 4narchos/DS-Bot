@@ -3924,6 +3924,36 @@ test('Bot DM transcript hides [PASS] sentinel bubbles in streaming and committed
   assert.deepEqual([...(mixedRow?.texts ?? [])], ['pass'], 'human steer overrides bot silent vocabulary while stripping [PASS]')
   assert.deepEqual(JSON.parse(JSON.stringify(mixedRow?.mentionRefsByText ?? null)), [[{ botId: 'b', name: 'Bob' }]], 'mentionRefsByText stays aligned after stripping [PASS]')
 
+  // #3690 review (klarkxy): on a mixed turn the HUMAN input locks the turn out of the
+  // Bot-only silent-vocabulary set. Any later silent Bot event in the SAME turn — a note,
+  // a stopped/cancelled notice, or a queued relay — must NEVER re-mark the turn
+  // bot-triggered and strip the human's legitimate short replies.
+  const silentAfterHumanLog = applyFrame(emptyLog(), snapshot([
+    ev('turn/start', 1, 1000, { turn: 5 }),
+    ev('user/message', 2, 1001, { turn: 5, source: { kind: 'bot', role: 'reply', senderSessionId: 'b' }, content: [{ type: 'text', text: '[Work done]' }] }),
+    ev('user/message', 3, 1002, { turn: 5, source: { kind: 'user' }, content: [{ type: 'text', text: '跑通了吗？' }] }),
+    ev('assistant/message', 4, 1003, { turn: 5, step: 1, message: { content: [{ type: 'text', text: 'pass' }] } }),
+    // Silent Bot traffic arriving AFTER the human spoke — the exact regression trigger.
+    ev('user/message', 5, 1004, { turn: 5, source: { kind: 'bot', role: 'note', silent: true, senderSessionId: 'b' }, content: [{ type: 'text', text: 'FYI' }] }),
+    ev('user/message', 6, 1005, { turn: 5, source: { kind: 'bot', role: 'stopped', senderSessionId: 'b' }, content: [{ type: 'text', text: '[Work stopped]' }] }),
+    ev('turn/end', 7, 1006, { turn: 5, reason: { kind: 'completed' } }),
+  ], 7)).log
+  const silentAfterHumanRows = buildSessionRows(silentAfterHumanLog, { roster, sessionId: 's1' })
+  assert.deepEqual([...assistantTexts(silentAfterHumanRows)], ['pass'], 'a post-human silent Bot event never re-marks the turn and strips the human reply')
+  const silentAfterHumanFacts = extractTurnFacts(silentAfterHumanLog.events, { roster, sessionId: 's1' })
+  assert.equal(silentAfterHumanFacts.closingReplies.get(5), 'pass', 'extractTurnFacts closing reply survives post-human silent Bot traffic')
+
+  // Inverse direction: Bot relay first, human input second IN THE SAME TURN — the pair is
+  // detected for visibility even though the relay was a silent internal note.
+  const noteFirstLog = applyFrame(emptyLog(), snapshot([
+    ev('turn/start', 1, 1000, { turn: 6 }),
+    ev('user/message', 2, 1001, { turn: 6, source: { kind: 'bot', role: 'note', silent: true, senderSessionId: 'b' }, content: [{ type: 'text', text: 'internal' }] }),
+    ev('user/message', 3, 1002, { turn: 6, source: { kind: 'user' }, content: [{ type: 'text', text: '在吗' }] }),
+    ev('assistant/message', 4, 1003, { turn: 6, step: 1, message: { content: [{ type: 'text', text: 'pass' }] } }),
+    ev('turn/end', 5, 1004, { turn: 6, reason: { kind: 'completed' } }),
+  ], 5)).log
+  assert.deepEqual([...assistantTexts(buildSessionRows(noteFirstLog, { roster, sessionId: 's1' }))], ['pass'], 'a silent Bot note before the human input still pairs the turn and never strips the reply')
+
   // Streaming anti-flash: `[` -> `[PA` -> `[PASS]` shows no bubble; `[1] 正常回复` shows at once.
   const streamLog = applyFrame(emptyLog(), snapshot([
     ev('turn/start', 1, 1000, { turn: 1 }),
