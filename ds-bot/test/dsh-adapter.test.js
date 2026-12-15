@@ -1925,6 +1925,239 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('D1 uncommitted raw-session retry parked on fg stays unread until commit and replays after agent restart', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-uncommitted-parked'
+    const taskSession = 'sess-task-uncommitted-parked'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const taskAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const agentsMap = new Map([[fgSession, fgAgent], [taskSession, taskAgent]])
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    ctx.sessions.flush = async () => { throw new Error('simulated flush failure') }
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          botA: {
+            id: 'botA',
+            name: 'Alpha',
+            sessionId: fgSession,
+            tasks: [{ id: 't-uncommitted', sessionId: taskSession, status: 'running' }],
+          },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async sid => agentsMap.get(sid),
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    // 1. First dispatch targets raw taskSession when no work exists yet: only enters DSH in-memory queue and flush fails.
+    const initial = await rt.dispatchNote(taskSession, 'Queued before work existed', {
+      sessionId: taskSession,
+      dedupKey: 'uncommitted-k1',
+      idempotencyKey: 'uncommitted-k1',
+    })
+    assert.equal(initial.delivered, true)
+    assert.equal(initial.queuedInDb, false)
+    assert.equal(taskAgent.notes.length, 1)
+
+    // 2. Same session later gains a terminal work; same-key retry parks the sole SQLite copy on fg:<botA>.
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const { work: terminalWork } = rt.coordDb.createWork({
+      workId: 'task-uncommitted-terminal',
+      botId: 'botA',
+      kind: 'task',
+      status: 'done',
+      sessionId: taskSession,
+    })
+    const retry = await rt.dispatchNote(terminalWork.workId, 'Queued before work existed', {
+      workId: terminalWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'uncommitted-k1',
+      idempotencyKey: 'uncommitted-k1',
+    })
+    assert.equal(retry.delivered, true)
+    assert.equal(retry.queuedInDb, true)
+    assert.equal(taskAgent.notes.length, 1, 'queue hit must still suppress duplicate appendNote')
+    assert.equal(
+      rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length,
+      1,
+      'uncommitted in-memory queue hit must NOT prematurely ack the sole SQLite copy on fg',
+    )
+
+    // 3. Simulated crash/restart: fresh agent has no persisted event -> drainPendingNotes must replay the parked copy.
+    const freshAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    agentsMap.set(taskSession, freshAgent)
+    const replayed = await rt.drainPendingNotes(taskSession)
+    assert.equal(replayed, 1, 'fresh agent after crash must replay the unacked parked SQLite copy')
+    assert.equal(freshAgent.notes.length, 1)
+    assert.equal(freshAgent.notes[0].msg.content[0].text, 'Queued before work existed')
+
+    // 4. When an originally queued DSH note (without coordWorkId/coordNoteSeq) commits in a turn,
+    //    turn/user-message must ack the matching parked fg row so fg lastConsumedSeq advances cleanly.
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: taskSession,
+      turn: 1,
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true, idempotencyKey: 'uncommitted-k1' },
+    })
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
+    const fgReq = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'request',
+      dedupKey: 'fg-after-uncommitted-commit',
+      bodyPreview: 'Follow-up DM',
+      wake: false,
+    }).message
+    rt.coordDb.ackInbox(fgWork.workId, fgReq.seq)
+    assert.equal(rt.coordDb.getWork(fgWork.workId).lastConsumedSeq, fgReq.seq)
+    ctx.dispose()
+  })
+
+  it('D1 cold-session drain and pre-step ack committed fg copies while keeping queued-only notes unread', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-cold-commit-ack'
+    const taskSession = 'sess-task-cold-commit-ack'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const agentsMap = new Map([[fgSession, fgAgent]])
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          botA: {
+            id: 'botA',
+            name: 'Alpha',
+            sessionId: fgSession,
+            tasks: [{ id: 't-cold', sessionId: taskSession, status: 'running' }],
+          },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async sid => agentsMap.get(sid),
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const { work: terminalWork } = rt.coordDb.createWork({
+      workId: 'task-cold-terminal',
+      botId: 'botA',
+      kind: 'task',
+      status: 'done',
+      sessionId: taskSession,
+    })
+
+    // Cold retry parks two notes onto fg:<botA> while taskSession has no available agent.
+    const coldDrainNote = await rt.dispatchNote(terminalWork.workId, 'Already committed before cold drain', {
+      workId: terminalWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'cold-committed-drain',
+      idempotencyKey: 'cold-committed-drain',
+    })
+    assert.equal(coldDrainNote.delivered, false)
+    assert.equal(coldDrainNote.queuedInDb, true)
+
+    const coldPreStepNote = await rt.dispatchNote(terminalWork.workId, 'Already committed before pre-step', {
+      workId: terminalWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'cold-committed-prestep',
+      idempotencyKey: 'cold-committed-prestep',
+    })
+    assert.equal(coldPreStepNote.delivered, false)
+    assert.equal(coldPreStepNote.queuedInDb, true)
+
+    const queuedOnlyNote = await rt.dispatchNote(terminalWork.workId, 'Only queued in memory', {
+      workId: terminalWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'cold-queued-only',
+      idempotencyKey: 'cold-queued-only',
+    })
+    assert.equal(queuedOnlyNote.delivered, false)
+    assert.equal(queuedOnlyNote.queuedInDb, true)
+
+    // 1. Agent comes back with `cold-committed-drain` committed in user/message and `cold-queued-only` only in inbox.note.
+    const drainAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    drainAgent.inbox.note = [{ source: { idempotencyKey: 'cold-queued-only' } }]
+    const origDrainSnap = drainAgent.session.snapshotEvents
+    drainAgent.session.snapshotEvents = () => [
+      ...origDrainSnap(),
+      { type: 'user/message', data: { source: { idempotencyKey: 'cold-committed-drain' } } },
+    ]
+    agentsMap.set(taskSession, drainAgent)
+
+    // Temporarily narrow drain check to drainAgent: `cold-committed-drain` must be acked without re-append,
+    // `cold-queued-only` must stay unread without re-append, and `cold-committed-prestep` is untouched until pre-step.
+    const prestepRow = rt.coordDb.listInbox(fgWork.workId).find(r => r.dshIdempotencyKey === 'cold-committed-prestep')
+    assert.ok(prestepRow)
+    // Mark `cold-committed-prestep` present only in inbox.note during drain so drain skips it and leaves it unread for pre-step check.
+    drainAgent.inbox.note.push({ source: { idempotencyKey: 'cold-committed-prestep' } })
+    const drained = await rt.drainPendingNotes(taskSession)
+    assert.equal(drained, 0)
+    assert.equal(drainAgent.notes.length, 0)
+
+    const afterDrain = new Map(rt.coordDb.listInbox(fgWork.workId).map(r => [r.dshIdempotencyKey, r]))
+    assert.notEqual(afterDrain.get('cold-committed-drain')?.readAt, null, 'drain must ack committed duplicate on fg')
+    assert.equal(afterDrain.get('cold-queued-only')?.readAt, null, 'drain must keep queued-only uncommitted note unread')
+    assert.equal(afterDrain.get('cold-committed-prestep')?.readAt, null, 'pre-step note still unread while only queued')
+
+    // 2. Now run agent/pre-step with `cold-committed-prestep` durably committed in user/message and `cold-queued-only` still queued-only.
+    const preStepAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    preStepAgent.inbox.note = [{ source: { idempotencyKey: 'cold-queued-only' } }]
+    const origPreStepSnap = preStepAgent.session.snapshotEvents
+    preStepAgent.session.snapshotEvents = () => [
+      ...origPreStepSnap(),
+      { type: 'user/message', data: { source: { idempotencyKey: 'cold-committed-prestep' } } },
+    ]
+    agentsMap.set(taskSession, preStepAgent)
+    const decision = await ctx.runHook('agent/pre-step', {
+      agent: preStepAgent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    assert.equal(decision.messages.length, 1, 'pre-step must not prepend committed or queued-only notes')
+
+    const afterPreStep = new Map(rt.coordDb.listInbox(fgWork.workId).map(r => [r.dshIdempotencyKey, r]))
+    assert.notEqual(afterPreStep.get('cold-committed-prestep')?.readAt, null, 'pre-step must ack committed duplicate on fg')
+    assert.equal(afterPreStep.get('cold-queued-only')?.readAt, null, 'pre-step must keep queued-only uncommitted note unread')
+
+    // 3. Once `cold-queued-only` also commits, drain acks it and fgWork.lastConsumedSeq advances past all parked notes.
+    preStepAgent.session.snapshotEvents = () => [
+      ...origPreStepSnap(),
+      { type: 'user/message', data: { source: { idempotencyKey: 'cold-committed-prestep' } } },
+      { type: 'user/message', data: { source: { idempotencyKey: 'cold-queued-only' } } },
+    ]
+    assert.equal(await rt.drainPendingNotes(taskSession), 0)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
+    const fgReq = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'request',
+      dedupKey: 'fg-after-cold-drain-prestep',
+      bodyPreview: 'Follow-up DM',
+      wake: false,
+    }).message
+    rt.coordDb.ackInbox(fgWork.workId, fgReq.seq)
+    assert.equal(rt.coordDb.getWork(fgWork.workId).lastConsumedSeq, fgReq.seq)
+    ctx.dispose()
+  })
+
   it('D1 unreachable terminal sess-gone work archives consistently across workId, logicalAddress, raw sessionId, and fg addressing', async () => {
     const home = makeHome()
     const fgSession = 'sess-fg-gone-check'
