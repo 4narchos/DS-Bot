@@ -204,6 +204,7 @@ export function install(rt) {
   const preparations = new WeakMap()
   const mountAttempts = new WeakMap()
   const inflightMounts = new WeakMap()
+  const activeMountTasks = new WeakMap()
   const agentGenerations = new WeakMap()
   const agentReleaseWaiters = new WeakMap()
   const inflightDrainWaiters = new WeakMap()
@@ -246,7 +247,20 @@ export function install(rt) {
   const invalidateMountAttempt = (agent, name) => {
     mountAttempts.get(agent)?.delete(name)
   }
-  const hasInflightMounts = agent => (inflightMounts.get(agent)?.size ?? 0) > 0
+  const hasActiveMountTasks = agent => (activeMountTasks.get(agent)?.size ?? 0) > 0
+  const addActiveMountTask = (agent, entry) => {
+    let tasks = activeMountTasks.get(agent)
+    if (!tasks) activeMountTasks.set(agent, tasks = new Set())
+    tasks.add(entry)
+  }
+  const removeActiveMountTask = (agent, entry) => {
+    const tasks = activeMountTasks.get(agent)
+    if (!tasks || !tasks.delete(entry)) return
+    if (tasks.size === 0) {
+      activeMountTasks.delete(agent)
+      notifyInflightDrain(agent)
+    }
+  }
   const hasTimedOutInflightMounts = agent => {
     const byName = inflightMounts.get(agent)
     if (!byName) return false
@@ -269,7 +283,6 @@ export function install(rt) {
     const drained = byName.size === 0
     if (drained) inflightMounts.delete(agent)
     clearSettledTimedOutState(agent)
-    if (drained) notifyInflightDrain(agent)
   }
   const startupSessions = new Map()
   const inflightResolutions = new Map()
@@ -1052,6 +1065,7 @@ export function install(rt) {
     byName.set(name, entry)
     if (previousEntry && preparations.get(agent)?.retained) preparations.delete(agent)
     const run = async () => {
+      addActiveMountTask(agent, entry)
       try {
         const isAttemptCurrent = () => isMountAttemptCurrent(agent, name, attempt)
         const isStale = () => !isAgentTracked(agent, sessionId) || mounts.get(agent) !== agentMounts || agentGenerations.get(agent) !== generation
@@ -1105,9 +1119,9 @@ export function install(rt) {
           statusSet(bot.id, name, sessionId, { state: 'error', error: redact(error.message).slice(0, 300) })
           return
         }
-        const key = `${name}:${createHash('sha256').update(JSON.stringify(config)).digest('hex')}`
+        const key = `${name}:${createHash('sha256').update(canonicalJson(config)).digest('hex')}`
         const previous = agentMounts.get(name)
-        if (previous?.key === key) {
+        if (previous?.key === key && previous.active && (previous.settled || previous.generation === generation)) {
           if (isSuperseded()) return
           previous.attempt = attempt
           previous.connectionKey = entry.connectionKey
@@ -1141,6 +1155,7 @@ export function install(rt) {
           name,
           sessionId,
           attempt,
+          generation,
           entry,
           settled: false,
           done: mountDone.promise,
@@ -1167,6 +1182,7 @@ export function install(rt) {
             }
             : await loadMcpPlugin()
           if (isStale() || agentMounts.get(name) !== mounted) {
+            if (agentMounts.get(name) === mounted) agentMounts.delete(name)
             mounted.active = false
             return
           }
@@ -1185,12 +1201,14 @@ export function install(rt) {
           mounted.fiber = fiber
           await fiber.await()
           if (isStale() || agentMounts.get(name) !== mounted) {
+            if (agentMounts.get(name) === mounted) agentMounts.delete(name)
             if (mounted.active) await disposeMount(mounted)
             return
           }
           statusSet(bot.id, name, sessionId, { state: 'ready' })
         } catch (error) {
           if (isStale() || agentMounts.get(name) !== mounted) {
+            if (agentMounts.get(name) === mounted) agentMounts.delete(name)
             if (mounted.active) await disposeMount(mounted)
             return
           }
@@ -1206,6 +1224,7 @@ export function install(rt) {
         }
       } finally {
         deleteInflightMount(agent, name, entry)
+        removeActiveMountTask(agent, entry)
       }
     }
     entry.promise = run()
@@ -1479,7 +1498,7 @@ export function install(rt) {
     const holder = agentBgSlots.get(agent)
     if (!holder || holder.owner !== preparation) return
     holder.owner = null
-    if (!isAgentTracked(agent, sessionId) || !hasInflightMounts(agent)) {
+    if (!isAgentTracked(agent, sessionId) || !hasActiveMountTasks(agent)) {
       releaseAgentBackgroundSlot(agent, holder)
       return
     }

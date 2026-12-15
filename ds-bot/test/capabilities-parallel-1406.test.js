@@ -2737,7 +2737,7 @@ test('#1406 repeated metadata-only edits on a hung connection reuse in-flight en
   state.rooms = {}
   state.capabilities = {
     items: {
-      slow: { ...mcp('slow'), env: { TOKEN: 'same-value' }, description: 'A', approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+      slow: { ...mcp('slow'), env: { ALPHA: '1', TOKEN: 'same-value' }, description: 'A', approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 },
     },
   }
   state.bots.chief.capabilities = ['slow']
@@ -2812,11 +2812,13 @@ test('#1406 repeated metadata-only edits on a hung connection reuse in-flight en
   assert.equal(resolveCalls, 0, 'metadata-only edits must not trigger resolveExternalForBot')
   assert.equal(doneThenCalls, 0, `metadata-only edits must not attach waiters to previous.done (got ${doneThenCalls})`)
 
-  // Alternate equivalent resolved config edits (literal vs secret ref) across reconciles while slow stays hung.
+  // Alternate equivalent resolved config edits (literal vs secret ref + swapped env key order) while slow stays hung.
   for (let i = 0; i < 20; i += 1) {
     env.rt.state.capabilities.items.slow = {
       ...env.rt.state.capabilities.items.slow,
-      env: { TOKEN: i % 2 === 0 ? '$DSH_SECRET_SAME_TOKEN' : 'same-value' },
+      env: i % 2 === 0
+        ? { TOKEN: '$DSH_SECRET_SAME_TOKEN', ALPHA: '1' }
+        : { ALPHA: '1', TOKEN: 'same-value' },
       updatedAt: 100 + i,
     }
     await withinBudget(env.rt.reconcileCapabilities(), 1000, `equivalent config edit ${i} stalled`)
@@ -2830,4 +2832,142 @@ test('#1406 repeated metadata-only edits on a hung connection reuse in-flight en
   await new Promise(resolve => setImmediate(resolve))
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(env.rt.capabilityStatusesView().chief.slow.state, 'ready')
+})
+
+test('28. Restoring an archived session with the same Agent remounts cleanly instead of stranding a stale mount', async (t) => {
+  const state = team()
+  state.rooms = {}
+  state.capabilities = {
+    items: {
+      flaky: { ...mcp('flaky'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+    },
+  }
+  state.bots.chief.capabilities = ['flaky']
+  const firstEntered = Promise.withResolvers()
+  const releaseFirst = Promise.withResolvers()
+  const secondReady = Promise.withResolvers()
+  let mountCalls = 0
+  let chief
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityEnsureTimeoutMs = 40
+      rt.warn = () => {}
+      chief = testAgent('chief', mounts, skills, {
+        awaitMount: async () => {
+          mountCalls += 1
+          if (mountCalls === 1) {
+            firstEntered.resolve()
+            await releaseFirst.promise
+          } else {
+            secondReady.resolve()
+          }
+        },
+      })
+      rt.resolveAgent = async () => chief
+    },
+  })
+  t.after(async () => { releaseFirst.resolve(); await env.dispose() })
+  await env.rt.scheduleCapabilitiesReconcile()
+
+  const p1 = env.rt.ensureCapabilities('chief')
+  await withinBudget(firstEntered.promise, 1000, 'first mount did not start')
+  env.ctx.emit('workspace/session-archived', { sessionId: 'chief' })
+  await withinBudget(p1, 1000, 'first ensureCapabilities should settle on archive')
+
+  // Restore session returning the same Agent instance while gen-1 mount is still pending.
+  const p2 = env.rt.ensureCapabilities('chief')
+  await withinBudget(secondReady.promise, 1000, 'restored session did not start fresh gen-2 mount')
+  await withinBudget(p2, 1000, 'second ensureCapabilities did not finish')
+  releaseFirst.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(mountCalls, 2)
+  assert.equal(env.rt.capabilityStatusesView().chief.flaky.state, 'ready')
+  const liveMounts = env.mounts.filter(m => m.config?.serverName === 'flaky' && !m.disposed)
+  assert.equal(liveMounts.length, 1, 'only the restored gen-2 mount should stay active')
+})
+
+test('29. Unbinding an MCP while resolveExternalForBot is active keeps backgroundLimiter slot until resolution finishes', async (t) => {
+  const state = team()
+  state.rooms = {}
+  state.capabilities = {
+    items: {
+      m1: { ...mcp('m1'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 },
+      m2: { ...mcp('m2'), env: { TOKEN: '$DSH_SECRET_API_KEY' }, approved: true, createdBy: 'worker', createdAt: 1, updatedAt: 1 },
+      m3: { ...mcp('m3'), env: { TOKEN: '$DSH_SECRET_API_KEY' }, approved: true, createdBy: 'helper', createdAt: 1, updatedAt: 1 },
+    },
+  }
+  state.bots.chief.capabilities = ['m1']
+  state.bots.worker.capabilities = ['m2']
+  state.bots.helper.capabilities = ['m3']
+  const fgEntered = Promise.withResolvers()
+  const releaseFg = Promise.withResolvers()
+  const workerResolveEntered = Promise.withResolvers()
+  const releaseWorkerResolve = Promise.withResolvers()
+  let helperResolveCalls = 0
+  const helperResolveEntered = Promise.withResolvers()
+  const env = await setup({
+    state,
+    secret: { name: 'API_KEY', value: 'secret-v1', purpose: '', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 1 },
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      rt.capabilityPrepareConcurrency = 1
+      rt.capabilityStartupConcurrency = 1
+      rt.capabilityEnsureTimeoutMs = 35
+      rt.warn = () => {}
+      const agentsByBot = {
+        chief: testAgent('chief', mounts, skills, {
+          awaitMount: async () => {
+            fgEntered.resolve()
+            await releaseFg.promise
+          },
+        }),
+        worker: testAgent('worker', mounts, skills),
+        helper: testAgent('helper', mounts, skills),
+      }
+      rt.resolveAgent = async id => agentsByBot[id]
+      rt.resolveExternalForBot = async botId => {
+        if (botId === 'worker') {
+          workerResolveEntered.resolve()
+          await releaseWorkerResolve.promise
+        } else if (botId === 'helper') {
+          helperResolveCalls += 1
+          helperResolveEntered.resolve()
+        }
+      }
+    },
+  })
+  t.after(async () => { releaseFg.resolve(); releaseWorkerResolve.resolve(); await env.dispose() })
+  await env.rt.scheduleCapabilitiesReconcile()
+
+  // 1) chief occupies the sole foreground slot with a long budget so worker and helper both time out queued
+  //    and enter backgroundLimiter (concurrency 1).
+  env.rt.capabilityEnsureTimeoutMs = 5000
+  const p1 = env.rt.ensureCapabilities('chief')
+  await withinBudget(fgEntered.promise, 1000, 'chief never occupied foreground slot')
+
+  env.rt.capabilityEnsureTimeoutMs = 35
+  const p2 = env.rt.ensureCapabilities('worker')
+  const p3 = env.rt.ensureCapabilities('helper')
+  await Promise.all([withinBudget(p2, 1000), withinBudget(p3, 1000)])
+  await withinBudget(workerResolveEntered.promise, 1000, 'worker background resolve never started')
+
+  // 2) Free foregroundLimiter and let worker's background reconcileOne time out into its drain waiter.
+  releaseFg.resolve()
+  await withinBudget(p1, 1000, 'chief did not finish')
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(helperResolveCalls, 0, 'helper must stay queued behind worker in backgroundLimiter')
+
+  // 3) Unbind m2 from worker and prune worker's capabilities while worker's resolveExternalForBot is STILL running.
+  env.rt.state.bots.worker.capabilities = []
+  await withinBudget(env.rt.ensureCapabilities('worker'), 1000, 'worker prune ensureCapabilities did not settle')
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(helperResolveCalls, 0, 'helper must not acquire background slot while worker resolveExternalForBot is still executing')
+
+  // 4) Once worker's resolveExternalForBot finishes, the background slot releases and helper runs.
+  releaseWorkerResolve.resolve()
+  await withinBudget(helperResolveEntered.promise, 1000, 'helper did not start after worker background task finished')
+  assert.equal(helperResolveCalls, 1)
 })
