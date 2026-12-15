@@ -1129,6 +1129,79 @@ test('Issue #3759 (P1-1 lifecycle invalidation): session release, archive, effec
   assert.deepEqual(unhandled, [])
 })
 
+test('Issue #3759: filling or rotating an MCP secret invalidates a degraded capability entry and earns a fresh mount budget', async () => {
+  const unhandled = trackUnhandledRejections()
+  let calls = 0
+  const secretValues = new Map([['URL_TOKEN', 'static-url-secret']])
+  const allowedSecrets = new Set()
+  const { rt, state, warns } = makeHarness('inv-mcp-secret', {
+    ensureCapabilities: () => {
+      calls += 1
+      return new Promise(() => {})
+    },
+    rt: {
+      deliveryCapabilityTimeoutMs: 25,
+      canUseSecret: (name, botId) => botId === 'b' && allowedSecrets.has(name),
+      secretValue: name => secretValues.get(name),
+    },
+  })
+  state.bots.b.capabilities = ['secret-mcp']
+  state.capabilities = {
+    items: {
+      'secret-mcp': {
+        name: 'secret-mcp',
+        kind: 'mcp',
+        transport: 'streamable-http',
+        url: 'https://mcp.invalid/$DSH_SECRET_URL_TOKEN',
+        headers: { Authorization: 'Bearer ${DSH_SECRET_HEADER_TOKEN}' },
+        args: ['--token', '$DSH_SECRET_ARG_TOKEN'],
+        env: { MCP_ENV_TOKEN: '${DSH_SECRET_ENV_TOKEN}' },
+        ownedSecrets: ['ARG_TOKEN'],
+        approved: true,
+        updatedAt: 1,
+      },
+    },
+  }
+  const deliver = exchangeId => rt.deliver({
+    fromId: 'a',
+    toId: 'b',
+    sessionId: 'gb',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId,
+    text: exchangeId,
+  })
+  const capabilityDegradations = () => warns.filter(line => line.includes('stage=capabilities')).length
+
+  await deliver('ex-secret-cfg-1')
+  assert.equal(calls, 1)
+  assert.equal(capabilityDegradations(), 1)
+  await deliver('ex-secret-cfg-2')
+  assert.equal(calls, 1, 'unchanged secret state must keep using the degraded single-flight entry')
+  assert.equal(capabilityDegradations(), 1)
+
+  secretValues.set('ARG_TOKEN', 'first-arg-secret')
+  await deliver('ex-secret-cfg-3')
+  assert.equal(calls, 2, 'filling a referenced secret must invalidate the degraded entry')
+  assert.equal(capabilityDegradations(), 2, 'the invalidated entry must receive a fresh bounded mount budget')
+
+  secretValues.set('ARG_TOKEN', 'rotated-arg-secret')
+  await deliver('ex-secret-cfg-4')
+  assert.equal(calls, 3, 'rotating a referenced secret must invalidate the degraded entry')
+  assert.equal(capabilityDegradations(), 3)
+
+  allowedSecrets.add('URL_TOKEN')
+  await deliver('ex-secret-cfg-5')
+  assert.equal(calls, 4, 'changing secret authorization must invalidate the degraded entry')
+  assert.equal(capabilityDegradations(), 4)
+
+  secretValues.set('HEADER_TOKEN', 'unusable-header-secret')
+  await deliver('ex-secret-cfg-6')
+  assert.equal(calls, 4, 'an unauthorized non-owned secret is invisible to MCP mounting and must not cause pointless invalidation')
+  assert.equal(capabilityDegradations(), 4)
+  assert.deepEqual(unhandled, [])
+})
+
 test('Issue #3759 (P2-1 outer wake: false bound): custom hanging rt.dispatchNote times out with structured observability and contains late rejection', async () => {
   const unhandled = trackUnhandledRejections()
   const noteGate = Promise.withResolvers()

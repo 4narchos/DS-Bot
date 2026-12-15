@@ -10,7 +10,7 @@ import { isTransientTurnFailure, TERMINAL_WORK_STATUSES } from './coordination-d
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { serviceOf } from './services.js'
-import { isMissingSessionError } from './threads.js'
+import { isMissingSessionError, threadOfPart } from './threads.js'
 import { providerRetryAfterMsOf } from './overload.js'
 import { answerSender, BLOCKING_CODES } from './turns.js'
 import { terminalWorkResultText } from './work-result.js'
@@ -852,6 +852,32 @@ export function install(rt) {
 
   const foregroundNoteGeneration = work => work?.kind === 'foreground' ? rt.botOf?.(work.botId)?.foregroundNoteGeneration : undefined
   const currentNote = (work, note) => work?.kind !== 'foreground' || note?.payload?.foregroundGeneration === foregroundNoteGeneration(work)
+  const noteTargetsSession = (note, sessionId) => {
+    const target = note?.payload?.targetSessionId
+    return target === undefined || target === sessionId
+  }
+
+  // A foreground logical target may carry an explicit non-foreground container for
+  // cancellation notices. A coordination work or Bot ownership proves that scope;
+  // retired foreground parts stay on the implicit path.
+  const explicitSessionScope = (coordDb, foregroundWork, sessionId) => {
+    if (foregroundWork?.kind !== 'foreground' || typeof sessionId !== 'string' || sessionId === '') return { kind: 'none' }
+    const botId = foregroundWork.botId
+    if (typeof rt.chatOf === 'function' && rt.chatOf(botId) === sessionId) return { kind: 'foreground' }
+    const sessionWork = coordDb && !coordDb.isClosed() && typeof coordDb.getWorkBySessionId === 'function'
+      ? coordDb.getWorkBySessionId(sessionId)
+      : undefined
+    if (sessionWork?.botId === botId) {
+      return sessionWork.kind === 'foreground'
+        ? { kind: 'foreground' }
+        : { kind: 'owned-non-foreground', work: sessionWork }
+    }
+    const thread = threadOfPart(rt.botOf?.(botId), sessionId)
+    if (thread?.thread === 'current') return { kind: 'foreground' }
+    if (thread?.thread === 'task') return { kind: 'owned-non-foreground' }
+    if (typeof rt.selfOf === 'function' && rt.selfOf(sessionId) === botId) return { kind: 'owned-non-foreground' }
+    return { kind: 'foreign' }
+  }
 
   // Tracks native `appendNote` deliveries already handed to a live `agent` instance in
   // this process so late activation replay, pre-prompt drains, scheduler drains, and
@@ -943,7 +969,7 @@ export function install(rt) {
     const unreadNotes = []
     for (const w of noteWorks) {
       for (const m of coordDb.listInbox(w.workId, { unreadOnly: true, noteGeneration: foregroundNoteGeneration(w) })) {
-        if (m.kind === 'note' && currentNote(w, m)) unreadNotes.push({ work: w, workId: w.workId, note: m })
+        if (m.kind === 'note' && currentNote(w, m) && noteTargetsSession(m, sessionId)) unreadNotes.push({ work: w, workId: w.workId, note: m })
       }
     }
     return unreadNotes
@@ -1299,6 +1325,20 @@ export function install(rt) {
         }
       }
     }
+    const explicitSessionId = typeof opts.sessionId === 'string' && opts.sessionId !== '' ? opts.sessionId : undefined
+    let noteTargetSessionId
+    if (work?.kind === 'foreground' && explicitSessionId !== undefined) {
+      const scope = explicitSessionScope(coordDb, work, explicitSessionId)
+      if (scope.kind === 'owned-non-foreground') {
+        noteTargetSessionId = explicitSessionId
+        if (scope.work !== undefined) {
+          workId = scope.work.workId
+          work = scope.work
+        }
+      } else if (scope.kind === 'foreign') {
+        return { delivered: false, queuedInDb: false, idempotencyKey }
+      }
+    }
     const generation = foregroundNoteGeneration(work)
     sessionId ??= (generation !== undefined ? rt.chatOf?.(work.botId) : undefined) ?? (opts.workId ? undefined : work?.sessionId)
     if (!sessionId && typeof target === 'string') {
@@ -1326,6 +1366,8 @@ export function install(rt) {
         ...(!Array.isArray(basePayload.images) && msgImages.length > 0 ? { images: msgImages } : {}),
         ...(generation !== undefined ? { foregroundGeneration: generation } : {}),
       }
+      if (noteTargetSessionId !== undefined) notePayload.targetSessionId = noteTargetSessionId
+      else delete notePayload.targetSessionId
       try {
         const recv = coordDb.receiveMessage({
           workId,
@@ -1428,24 +1470,32 @@ export function install(rt) {
           ? (currentDb.getWork(workId) ?? work)
           : work
         if (latestWork?.kind === 'foreground') {
-          if (typeof rt.chatOf === 'function' && rt.chatOf(latestWork.botId) !== sessionId) {
+          const explicitScope = noteTargetSessionId !== undefined && sessionId === noteTargetSessionId
+            ? explicitSessionScope(currentDb ?? coordDb, latestWork, sessionId)
+            : undefined
+          if (explicitScope !== undefined) {
+            if (explicitScope.kind !== 'owned-non-foreground') {
+              return { delivered: false, queuedInDb, idempotencyKey }
+            }
+          } else if (typeof rt.chatOf === 'function' && rt.chatOf(latestWork.botId) !== sessionId) {
             return { delivered: false, queuedInDb, idempotencyKey }
           }
         } else if (typeof latestWork?.sessionId === 'string' && latestWork.sessionId !== '' && latestWork.sessionId !== sessionId) {
           return { delivered: false, queuedInDb, idempotencyKey }
         }
         if (note !== undefined) {
-          if (!queuedInDb || !currentNote(latestWork, note)) {
+          const archivedScopedNote = noteTargetSessionId !== undefined && note.payload?.targetSessionId === sessionId
+          if ((!queuedInDb && !archivedScopedNote) || !currentNote(latestWork, note)) {
             return { delivered: false, queuedInDb, idempotencyKey }
           }
           if (workId && currentDb && !currentDb.isClosed() && Number.isInteger(note.seq) && typeof currentDb.listInbox === 'function') {
-            const unreadRow = currentDb.listInbox(workId, {
+            const storedRow = currentDb.listInbox(workId, {
               afterSeq: note.seq - 1,
-              unreadOnly: true,
+              ...(archivedScopedNote ? {} : { unreadOnly: true }),
               includeNotes: true,
               limit: 1,
             })[0]
-            if (unreadRow === undefined || unreadRow.seq !== note.seq || unreadRow.kind !== 'note' || !currentNote(latestWork, unreadRow)) {
+            if (storedRow === undefined || storedRow.seq !== note.seq || storedRow.kind !== 'note' || !currentNote(latestWork, storedRow) || !noteTargetsSession(storedRow, sessionId)) {
               return { delivered: false, queuedInDb, idempotencyKey }
             }
           }

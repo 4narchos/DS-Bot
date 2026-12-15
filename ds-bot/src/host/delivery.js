@@ -4,7 +4,7 @@
 // Zero-wake silent notices (`wake: false`) are routed exclusively through `rt.dispatchNote`
 // (DSH D1 `appendNote` or SQLite `inbox(kind='note')` on 0.2.2-rc.5 fallback) — never via
 // in-memory `pendingSilent` buffers or `agent.inject()` while busy.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   DELIVERY_CAPABILITY_TIMEOUT_MS,
@@ -24,6 +24,8 @@ import { boundedDispatchStage, formatDispatchTimings, positiveTimeoutMs, safeDis
 import { headOf, textOf } from './text.js'
 import { parseLogicalAddress, roomMemberAddress, sameConversation } from './threads.js'
 import { visibleCharCount } from '../shared/text-count.js'
+
+const MCP_SECRET_REFERENCE = /\$\{DSH_SECRET_([A-Z][A-Z0-9_]*)\}|\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -79,6 +81,35 @@ export function install(rt) {
     if (caps.length === 0 && packs.length === 0 && loadedPacks.length === 0) {
       return `${bot?.id ?? ''}:`
     }
+    const mcpSecretState = (item) => {
+      const names = new Set()
+      const scan = (raw) => {
+        if (typeof raw !== 'string') return
+        for (const match of raw.matchAll(MCP_SECRET_REFERENCE)) names.add(match[1] ?? match[2])
+      }
+      for (const arg of Array.isArray(item.args) ? item.args : []) scan(arg)
+      for (const value of Object.values(item.env !== null && typeof item.env === 'object' ? item.env : {})) scan(value)
+      scan(item.url)
+      for (const value of Object.values(item.headers !== null && typeof item.headers === 'object' ? item.headers : {})) scan(value)
+      return [...names].sort().map((secretName) => {
+        const owned = Array.isArray(item.ownedSecrets) && item.ownedSecrets.includes(secretName)
+        let canUse = false
+        let present = false
+        let valueSha256 = null
+        let error = false
+        try {
+          canUse = Boolean(rt.canUseSecret?.(secretName, bot?.id))
+          if (canUse || owned) {
+            const value = rt.secretValue?.(secretName)
+            present = value !== undefined
+            if (typeof value === 'string') valueSha256 = createHash('sha256').update(value).digest('hex')
+          }
+        } catch {
+          error = true
+        }
+        return { name: secretName, canUse, owned, usable: canUse || owned, present, valueSha256, error }
+      })
+    }
     const seen = new Set()
     const defs = []
     const visit = (name) => {
@@ -104,6 +135,7 @@ export function install(rt) {
           item.env ?? null,
           item.url ?? null,
           item.headers ?? null,
+          mcpSecretState(item),
         ])
         return
       }

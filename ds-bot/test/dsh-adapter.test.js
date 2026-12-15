@@ -569,6 +569,92 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('D1 explicit task-session cancellation note rebinds, appends natively, and never bleeds into foreground drain', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-cancel-target'
+    const taskSession = 'sess-task-cancel-target'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const taskAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const ctx = makeFakeCtx({
+      capabilities: { zeroWakeNote: true },
+      agentsMap: new Map([[fgSession, fgAgent], [taskSession, taskAgent]]),
+    })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: { botA: { id: 'botA', name: 'Alpha', sessionId: fgSession, tasks: [] } }, rooms: {}, exchanges: [] },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const { work: taskWork } = rt.coordDb.createWork({
+      workId: 'task-cancelled-1',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: taskSession,
+    })
+    rt.coordDb.stopWork(taskWork.workId, { reason: 'Cancelled by the user.', by: 'user' })
+
+    const cancelText = '[Work #W1 cancelled by The user · no reply needed]\nCancelled by the user.'
+    const res = await rt.dispatchNote('foreground:botA', cancelText, {
+      workId: fgWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'cancel:task-cancelled-1',
+      idempotencyKey: 'cancel:task-cancelled-1',
+      payload: { renderedText: cancelText, role: 'cancelled' },
+    })
+    assert.equal(res.delivered, true)
+    assert.equal(taskAgent.notes.length, 1)
+    assert.equal(fgAgent.notes.length, 0)
+    assert.equal(taskAgent.notes[0].msg.source.coordWorkId, taskWork.workId)
+    const taskNotes = rt.coordDb.listInbox(taskWork.workId).filter(row => row.kind === 'note')
+    assert.equal(taskNotes.length, 1)
+    assert.equal(taskNotes[0].payload.targetSessionId, taskSession)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).filter(row => row.kind === 'note').length, 0)
+
+    const foreign = await rt.dispatchNote('foreground:botA', 'Must not cross session scope', {
+      workId: fgWork.workId,
+      sessionId: 'sess-not-owned-by-botA',
+      dedupKey: 'foreign-session-note',
+      idempotencyKey: 'foreign-session-note',
+    })
+    assert.equal(foreign.delivered, false)
+    assert.equal(foreign.queuedInDb, false)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).filter(row => row.kind === 'note').length, 0)
+
+    rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'unconsumed-cancel-bleed-check',
+      bodyPreview: 'Stopped task cancellation',
+      payload: { renderedText: 'Stopped task cancellation', targetSessionId: taskSession },
+      wake: false,
+    })
+    assert.equal(await rt.drainPendingNotes(fgSession), 0, 'a note scoped to the task session must not drain into the foreground DM')
+    assert.equal(fgAgent.notes.length, 0)
+
+    rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'note',
+      dedupKey: 'ordinary-foreground-note',
+      bodyPreview: 'Ordinary foreground note',
+      payload: { renderedText: 'Ordinary foreground note' },
+      wake: false,
+    })
+    assert.equal(await rt.drainPendingNotes(fgSession), 1, 'ordinary foreground notes must still drain')
+    assert.equal(fgAgent.notes.length, 1)
+    assert.equal(fgAgent.notes[0].msg.content[0].text, 'Ordinary foreground note')
+    ctx.dispose()
+  })
+
   it('D3 native session/before-prompt gate supports handled, redirect, and reject, while 0.2.2-rc.5 never wraps sessionController.prompt', async () => {
     const home = makeHome()
     let admittedCalled = false
