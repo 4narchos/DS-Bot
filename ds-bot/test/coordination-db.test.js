@@ -2666,3 +2666,47 @@ test('listInbox filters by optional kind before ORDER BY and LIMIT', (t) => {
   assert.equal(notes[0].kind, 'note')
   assert.deepEqual(db.listInbox(work.workId, { unreadOnly: true, kind: 'note', includeNotes: false }), [])
 })
+
+test('recordDirectDeliveryAttempt excludes kind=note rows when stamping waking batch dsh_idempotency_key', (t) => {
+  const { db } = makeDb(t)
+  const work = db.createWork({ workId: 'w-begin-no-notes', botId: 'botA', kind: 'task', sessionId: 'sess-begin-no-notes' }).work
+  const noteA = db.receiveMessage({
+    workId: work.workId,
+    kind: 'note',
+    dedupKey: 'unscoped-note-a',
+    bodyPreview: 'Silent note A without dshIdempotencyKey',
+    payload: { renderedText: 'Silent note A without dshIdempotencyKey' },
+    wake: false,
+  }).message
+  const noteB = db.receiveMessage({
+    workId: work.workId,
+    kind: 'note',
+    dedupKey: 'unscoped-note-b',
+    bodyPreview: 'Silent note B without dshIdempotencyKey',
+    payload: { renderedText: 'Silent note B without dshIdempotencyKey' },
+    wake: false,
+  }).message
+  const wakingReq = db.receiveMessage({
+    workId: work.workId,
+    kind: 'request',
+    dedupKey: 'waking-req-1',
+    bodyPreview: 'Waking request',
+    wake: true,
+  }).message
+
+  assert.equal(noteA.dshIdempotencyKey, null)
+  assert.equal(noteB.dshIdempotencyKey, null)
+  assert.equal(wakingReq.dshIdempotencyKey, null)
+
+  db.recordDirectDeliveryAttempt({
+    workId: work.workId,
+    idempotencyKey: 'wake-batch-key-1',
+    sessionId: 'sess-begin-no-notes',
+    throughSeq: wakingReq.seq,
+  })
+
+  const rows = db.listInbox(work.workId)
+  assert.equal(rows.find(r => r.seq === noteA.seq)?.dshIdempotencyKey, null, 'unscoped note A must NOT receive waking batch dsh_idempotency_key')
+  assert.equal(rows.find(r => r.seq === noteB.seq)?.dshIdempotencyKey, null, 'unscoped note B must NOT receive waking batch dsh_idempotency_key')
+  assert.equal(rows.find(r => r.seq === wakingReq.seq)?.dshIdempotencyKey, 'wake-batch-key-1', 'waking request must still receive waking batch dsh_idempotency_key')
+})

@@ -3852,7 +3852,8 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     const home = makeHome()
     const fgSession = 'sess-fg-gone-check'
     const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
-    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap: new Map([[fgSession, fgAgent]]) })
+    const agentsMap = new Map([[fgSession, fgAgent]])
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
     const rt = {
       ctx,
       home,
@@ -3862,9 +3863,18 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       botOf: id => rt.state.bots[id],
       roomOf: () => undefined,
       chatOf: id => rt.state.bots[id]?.sessionId,
-      resolveAgent: async () => undefined,
+      resolveAgent: async () => {
+        resolveAgentCalls += 1
+        return undefined
+      },
+      withSessionLease: async (_sid, fn) => {
+        leaseCalls += 1
+        return fn()
+      },
       ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
     }
+    let resolveAgentCalls = 0
+    let leaseCalls = 0
     installCoordDb(rt)
     installAdapter(rt)
 
@@ -3904,6 +3914,91 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     const archivedRows = rt.coordDb.listInbox(goneWork.workId).filter(r => r.kind === 'note')
     assert.equal(archivedRows.length, cases.length + 1)
     assert.ok(archivedRows.every(r => r.archived === true))
+    assert.equal(leaseCalls, 0, 'archived non-scoped notes must short-circuit before withSessionLease')
+    assert.equal(resolveAgentCalls, 0, 'archived non-scoped notes must short-circuit before cold resolveAgent')
+
+    // Deduplicated already-read note on a cold active work must ALSO short-circuit before withSessionLease/resolveAgent.
+    const { work: coldActiveWork } = rt.coordDb.createWork({
+      workId: 'task-cold-read-dedup',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: 'sess-cold-read-dedup',
+    })
+    const alreadyReadRow = rt.coordDb.receiveMessage({
+      workId: coldActiveWork.workId,
+      kind: 'note',
+      dedupKey: 'cold-already-read-key',
+      bodyPreview: 'Already consumed note',
+      payload: { renderedText: 'Already consumed note' },
+      wake: false,
+    }).message
+    rt.coordDb.ackInboxSeq(coldActiveWork.workId, alreadyReadRow.seq)
+    const dedupReadRes = await rt.dispatchNote(coldActiveWork.workId, 'Retry already read note', {
+      workId: coldActiveWork.workId,
+      sessionId: 'sess-cold-read-dedup',
+      dedupKey: 'cold-already-read-key',
+      idempotencyKey: 'cold-already-read-key',
+    })
+    assert.equal(dedupReadRes.delivered, false)
+    assert.equal(dedupReadRes.queuedInDb, true)
+    assert.equal(leaseCalls, 0, 'receiveMessage dedup hit on already-read note must short-circuit before withSessionLease')
+    assert.equal(resolveAgentCalls, 0, 'receiveMessage dedup hit on already-read note must short-circuit before cold resolveAgent')
+
+    // End-to-end check for recordDirectDeliveryAttempt: waking batch key must never overwrite NULL dsh_idempotency_key
+    // on unread unscoped notes, so drainPendingNotes delivers both distinct notes and committing A never acks B.
+    const batchSession = 'sess-begin-batch-isolation'
+    const batchAgent = makeFakeAgent(batchSession, { zeroWakeNote: true })
+    agentsMap.set(batchSession, batchAgent)
+    const { work: batchWork } = rt.coordDb.createWork({
+      workId: 'task-begin-batch-isolation',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: batchSession,
+    })
+    const batchNoteA = rt.coordDb.receiveMessage({
+      workId: batchWork.workId,
+      kind: 'note',
+      dedupKey: 'batch-note-a',
+      bodyPreview: 'Unscoped note A',
+      payload: { renderedText: 'Unscoped note A' },
+      wake: false,
+    }).message
+    const batchNoteB = rt.coordDb.receiveMessage({
+      workId: batchWork.workId,
+      kind: 'note',
+      dedupKey: 'batch-note-b',
+      bodyPreview: 'Unscoped note B',
+      payload: { renderedText: 'Unscoped note B' },
+      wake: false,
+    }).message
+    const batchWake = rt.coordDb.receiveMessage({
+      workId: batchWork.workId,
+      kind: 'request',
+      dedupKey: 'batch-wake-req',
+      bodyPreview: 'Wake request',
+      wake: true,
+    }).message
+    rt.coordDb.recordDirectDeliveryAttempt({
+      workId: batchWork.workId,
+      idempotencyKey: 'shared-wake-batch-key',
+      sessionId: batchSession,
+      throughSeq: batchWake.seq,
+    })
+    assert.equal(await rt.drainPendingNotes(batchSession), 2, 'both distinct unscoped notes must replay without folding onto waking batch key')
+    assert.equal(batchAgent.notes.length, 2)
+    assert.notEqual(batchAgent.notes[0].msg.source.idempotencyKey, batchAgent.notes[1].msg.source.idempotencyKey)
+    assert.notEqual(batchAgent.notes[0].msg.source.idempotencyKey, 'shared-wake-batch-key')
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: batchSession,
+      turn: 1,
+      source: batchAgent.notes[0].msg.source,
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.notEqual(rt.coordDb.listInbox(batchWork.workId).find(r => r.seq === batchNoteA.seq)?.readAt, null)
+    assert.equal(rt.coordDb.listInbox(batchWork.workId).find(r => r.seq === batchNoteB.seq)?.readAt, null, 'committing note A must never ack distinct note B')
     ctx.dispose()
   })
 

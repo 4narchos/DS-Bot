@@ -2318,7 +2318,18 @@ export function install(rt) {
       }
     }
 
-    if (retiredForegroundTarget || (reusedExistingNote !== undefined && reusedExistingNote.readAt != null)) {
+    const archivedScopedNote = note !== undefined
+      && !queuedInDb
+      && note.archived === true
+      && noteTargetSessionId !== undefined
+      && typeof sessionId === 'string'
+      && sessionId !== ''
+      && scopedNoteTarget(note) === sessionId
+    if (
+      retiredForegroundTarget
+      || (reusedExistingNote !== undefined && reusedExistingNote.readAt != null)
+      || (note !== undefined && !archivedScopedNote && (!queuedInDb || note.readAt != null))
+    ) {
       return { delivered: false, queuedInDb, idempotencyKey }
     }
     if (sessionId) {
@@ -2425,11 +2436,6 @@ export function install(rt) {
         } else if (typeof latestWork?.sessionId === 'string' && latestWork.sessionId !== '' && latestWork.sessionId !== sessionId) {
           return { delivered: false, queuedInDb, idempotencyKey }
         }
-        const archivedScopedNote = note !== undefined
-          && !queuedInDb
-          && note.archived === true
-          && noteTargetSessionId !== undefined
-          && scopedNoteTarget(note) === sessionId
         if (note !== undefined) {
           if ((!queuedInDb && !archivedScopedNote) || !currentNote(latestWork, note)) {
             return { delivered: false, queuedInDb, idempotencyKey }
