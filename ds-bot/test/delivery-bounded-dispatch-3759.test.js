@@ -5,7 +5,7 @@
 // finish without blocking message injection), release session leases cleanly with zero
 // unhandledRejections, and emit redacted per-stage timing diagnostics on timeout or slow sends.
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
@@ -1298,6 +1298,226 @@ test('Issue #3759: updating an external MCP secret ref, status, or provider conf
   for (const line of warns) {
     assert.equal(line.includes('op://vault/fixed/token'), false)
   }
+  assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759: real delivery + capabilities + secrets invalidates inner preparation on external secret refresh without secretsChanged', async () => {
+  const unhandled = trackUnhandledRejections()
+  const runScenario = async (mode) => {
+    const home = makeHome(`ext-refresh-${mode}`)
+    const ref = 'op://Prod/API/token'
+    const freshVal = `ext-recovered-token-${mode}-9f8e7d`
+    const opStatePath = join(home, 'op-state.json')
+    const opScriptPath = join(home, 'fake-op.mjs')
+    writeFileSync(opStatePath, JSON.stringify({ fail: true, value: freshVal, calls: 0 }))
+    writeFileSync(opScriptPath, `
+import { readFileSync, writeFileSync } from 'node:fs'
+const statePath = ${JSON.stringify(opStatePath)}
+const state = JSON.parse(readFileSync(statePath, 'utf8'))
+state.calls += 1
+writeFileSync(statePath, JSON.stringify(state))
+const args = process.argv.slice(2)
+if (args.includes('inject')) {
+  if (state.fail) {
+    process.stderr.write('simulated external failure\\n')
+    process.exit(1)
+  }
+  const tpl = readFileSync(args[args.indexOf('-i') + 1], 'utf8')
+  process.stdout.write(tpl.replace(/\\{\\{\\s*(op:\\/\\/[^\\s}]+)\\s*\\}\\}/g, () => state.value))
+  process.exit(0)
+}
+if (args.includes('read')) {
+  if (state.fail) {
+    process.stderr.write('simulated external failure\\n')
+    process.exit(1)
+  }
+  process.stdout.write(state.value)
+  process.exit(0)
+}
+process.exit(2)
+`)
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotIds: ['a'],
+      revision: 1,
+      bots: {
+        a: { id: 'a', sessionId: 'dm-a', name: 'Chief', role: 'Main', instructions: '', capabilities: [], createdAt: 1 },
+        b: { id: 'b', sessionId: 'dm-b', name: 'Writer', role: '', instructions: '', capabilities: ['mcp-ext', 'mcp-hang'], createdAt: 1 },
+      },
+      rooms: {
+        r1: { id: 'r1', name: 'Ops', members: ['a', 'b'], sessions: { a: 'ga', b: 'gb' }, admin: 'a', mode: 'everyone' },
+      },
+      capabilities: {
+        items: {
+          'mcp-ext': {
+            name: 'mcp-ext',
+            kind: 'mcp',
+            transport: 'streamable-http',
+            url: 'https://mcp-ext.invalid/v1',
+            headers: { Authorization: 'Bearer ${DSH_SECRET_EXT_TOKEN}' },
+            approved: true,
+            createdBy: 'a',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          'mcp-hang': {
+            name: 'mcp-hang',
+            kind: 'mcp',
+            transport: 'streamable-http',
+            url: 'https://mcp-hang.invalid/v1',
+            headers: {},
+            approved: true,
+            createdBy: 'a',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        },
+      },
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+    }))
+    writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+      version: 1,
+      secrets: [{
+        name: 'EXT_TOKEN',
+        kind: 'external',
+        providerId: 'onepassword',
+        reference: ref,
+        purpose: 'MCP token',
+        scope: 'all',
+        createdAt: 1,
+        updatedAt: 1,
+      }],
+    }))
+
+    const hangStarted = Promise.withResolvers()
+    const releaseHang = Promise.withResolvers()
+    const extMounted = Promise.withResolvers()
+    let hangMountStarts = 0
+    const mountedExtConfigs = []
+    const mcpPlugin = { name: 'mcp-client', apply() {} }
+    const ctx = fakeContext({ services: { loader: { import: async () => mcpPlugin } } })
+    const agent = makeFakeAgent('gb')
+    agent.ctx = {
+      tools: { register: () => () => {} },
+      extend(meta) { return Object.assign(Object.create(this), meta) },
+      effect: () => () => {},
+      plugin(_plugin, config) {
+        if (config?.url === 'https://mcp-hang.invalid/v1') {
+          hangMountStarts += 1
+          hangStarted.resolve()
+          return { await: () => releaseHang.promise, dispose: () => {} }
+        }
+        mountedExtConfigs.push(config)
+        return {
+          await: async () => { extMounted.resolve(config) },
+          dispose: () => {},
+        }
+      },
+    }
+    const origGet = ctx.get?.bind(ctx)
+    ctx.agents = new Map([['gb', agent]])
+    ctx.get = name => (name === 'agents' ? ctx.agents : (name === 'loader' ? { import: async () => mcpPlugin } : origGet?.(name)))
+    ctx.sessions = { ...ctx.sessions, flush: async () => true }
+    const warns = []
+    const rt = createRuntime(ctx, {
+      home,
+      github: false,
+      diagnosticsFile: false,
+      secretProviders: { onepassword: { bin: process.execPath, binArgs: [opScriptPath], tempDir: home } },
+    })
+    cleanups.push(async () => {
+      releaseHang.resolve()
+      await ctx.dispose()
+    })
+    rt.warn = (...args) => { warns.push(format(...args)) }
+    rt.deliveryCapabilityTimeoutMs = 40
+    rt.capabilityEnsureTimeoutMs = 800
+    rt.resolveAgent = async sid => (sid === 'gb' ? agent : makeFakeAgent(sid))
+    await rt.load()
+    await rt.loadSecrets()
+
+    let resolveExternalCalls = 0
+    const origResolveExternal = rt.resolveExternalForBot
+    rt.resolveExternalForBot = async (...args) => {
+      resolveExternalCalls += 1
+      return origResolveExternal(...args)
+    }
+
+    if (mode === 'error-to-pending') {
+      const prime = await rt.resolveExternalForBot('b', { names: new Set(['EXT_TOKEN']) })
+      assert.equal(prime.failed, 1)
+      assert.equal(rt.secretsView().find(s => s.name === 'EXT_TOKEN')?.externalStatus, 'error')
+    } else {
+      assert.equal(rt.secretsView().find(s => s.name === 'EXT_TOKEN')?.externalStatus, 'pending')
+    }
+
+    let secretsChangedCount = 0
+    const origSecretsChanged = rt.secretsChanged
+    rt.secretsChanged = () => {
+      secretsChangedCount += 1
+      return origSecretsChanged?.()
+    }
+
+    // First delivery: mcp-ext fails (error) while mcp-hang remains suspended in-flight.
+    await rt.deliver({
+      fromId: 'a',
+      toId: 'b',
+      sessionId: 'gb',
+      roomId: 'r1',
+      role: 'room',
+      exchangeId: `ex-real-${mode}-1`,
+      text: 'first message',
+    })
+    await waitWithin(hangStarted.promise, 3000, `${mode}: mcp-hang mount starts`)
+    // Wait until mcp-ext finishes its failing external resolution while mcp-hang stays hung inside the prep window.
+    const waitDeadline = Date.now() + 3000
+    while (rt.secretsView().find(s => s.name === 'EXT_TOKEN')?.externalStatus !== 'error'
+      || rt.capabilityStatusesView()?.b?.['mcp-ext']?.state !== 'error') {
+      if (Date.now() >= waitDeadline) throw new Error(`${mode}: mcp-ext never settled into error`)
+      await delay(10)
+    }
+    assert.equal(rt.secretValue('EXT_TOKEN'), undefined)
+    assert.equal(hangMountStarts, 1)
+    assert.equal(mountedExtConfigs.length, 0)
+
+    // Fix upstream provider and refresh without resolve (error -> pending) — must not fire secretsChanged or eager-resolve.
+    const opBefore = JSON.parse(readFileSync(opStatePath, 'utf8')).calls
+    writeFileSync(opStatePath, JSON.stringify({ fail: false, value: freshVal, calls: opBefore }))
+    const refreshRes = await rt.secretEndpoint('secret-refresh-external', {})
+    assert.deepEqual(refreshRes, { refreshed: true })
+    assert.equal(secretsChangedCount, 0)
+    assert.equal(rt.secretsView().find(s => s.name === 'EXT_TOKEN')?.externalStatus, 'pending')
+    assert.equal(rt.secretValue('EXT_TOKEN'), undefined)
+    assert.equal(JSON.parse(readFileSync(opStatePath, 'utf8')).calls, opBefore)
+
+    const resolveBeforeSecond = resolveExternalCalls
+    // Second delivery while the first inner preparation is still holding mcp-hang must invalidate it,
+    // re-invoke resolveExternalForBot, and mount mcp-ext with the recovered secret without restarting mcp-hang.
+    await rt.deliver({
+      fromId: 'a',
+      toId: 'b',
+      sessionId: 'gb',
+      roomId: 'r1',
+      role: 'room',
+      exchangeId: `ex-real-${mode}-2`,
+      text: 'second message',
+    })
+    const extConfig = await waitWithin(extMounted.promise, 4000, `${mode}: mcp-ext mounts after refresh`)
+    assert.equal(extConfig.headers?.Authorization, `Bearer ${freshVal}`)
+    assert.ok(resolveExternalCalls > resolveBeforeSecond, `${mode}: second delivery must re-invoke resolveExternalForBot`)
+    assert.equal(hangMountStarts, 1, `${mode}: unrelated hung mcp-hang must not be restarted`)
+    for (const line of warns) {
+      assert.equal(line.includes(freshVal), false)
+      assert.equal(line.includes(ref), false)
+    }
+    releaseHang.resolve()
+    await ctx.dispose()
+  }
+
+  await runScenario('error-to-pending')
+  await runScenario('pending-to-error-to-pending')
   assert.deepEqual(unhandled, [])
 })
 

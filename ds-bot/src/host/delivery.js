@@ -21,6 +21,7 @@ import {
   TEXT_SHOW_MAX,
 } from './constants.js'
 import { boundedDispatchStage, formatDispatchTimings, positiveTimeoutMs, safeDispatchErrorCode } from './dispatch-stage.js'
+import { externalSecretMetaDigest } from './secrets.js'
 import { headOf, textOf } from './text.js'
 import { parseLogicalAddress, roomMemberAddress, sameConversation } from './threads.js'
 import { visibleCharCount } from '../shared/text-count.js'
@@ -121,20 +122,8 @@ export function install(rt) {
             const view = secretViewOf(secretName)
             if (view?.kind === 'external') {
               const providerId = typeof view.providerId === 'string' ? view.providerId : null
-              const providerConfig = providerId !== null
-                && state?.prefs?.secretProviders !== null
-                && typeof state?.prefs?.secretProviders === 'object'
-                && Object.hasOwn(state.prefs.secretProviders, providerId)
-                ? state.prefs.secretProviders[providerId]
-                : null
-              externalMetaSha256 = createHash('sha256').update(JSON.stringify([
-                providerId,
-                typeof view.reference === 'string' ? view.reference : null,
-                view.updatedAt ?? null,
-                typeof view.externalStatus === 'string' ? view.externalStatus : null,
-                typeof view.externalError === 'string' ? view.externalError : null,
-                providerConfig ?? null,
-              ])).digest('hex')
+              const refreshVersion = providerId !== null ? rt.secrets?.externalRefreshVersion?.(providerId) : null
+              externalMetaSha256 = externalSecretMetaDigest(view, state?.prefs?.secretProviders, refreshVersion)
             }
           }
         } catch {

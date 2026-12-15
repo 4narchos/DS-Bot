@@ -1075,6 +1075,32 @@ export function openCoordinationDb({
     listActiveWorksBySession: db.prepare(
       "SELECT * FROM works WHERE session_id = ? AND status NOT IN ('done', 'failed', 'stopped') ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?",
     ),
+    listWorksWithUnreadNotesBySession: db.prepare(hasInboxArchived
+      ? `
+      SELECT * FROM works
+      WHERE session_id = ?
+        AND EXISTS (
+          SELECT 1 FROM inbox
+          WHERE inbox.work_id = works.work_id
+            AND inbox.read_at IS NULL
+            AND inbox.archived = 0
+            AND inbox.kind = 'note'
+        )
+      ORDER BY created_at ASC, work_id ASC
+      LIMIT ?
+    `
+      : `
+      SELECT * FROM works
+      WHERE session_id = ?
+        AND EXISTS (
+          SELECT 1 FROM inbox
+          WHERE inbox.work_id = works.work_id
+            AND inbox.read_at IS NULL
+            AND inbox.kind = 'note'
+        )
+      ORDER BY created_at ASC, work_id ASC
+      LIMIT ?
+    `),
     getWorkByAddress: db.prepare(
       "SELECT * FROM works WHERE logical_address = ? ORDER BY CASE WHEN status NOT IN ('done', 'failed', 'stopped') THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
     ),
@@ -1102,21 +1128,30 @@ export function openCoordinationDb({
     nextInboxSeq: db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM inbox WHERE work_id = ?'),
     maxInboxSeq: db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM inbox WHERE work_id = ?'),
     countInboxByIdempotencyKey: db.prepare(
-      'SELECT COUNT(*) AS n FROM inbox WHERE work_id = ? AND dsh_idempotency_key = ?',
+      `SELECT COUNT(*) AS n FROM inbox WHERE work_id = ? AND dsh_idempotency_key = ? AND ${IS_UNSCOPED_ROW_SQL}`,
     ),
     ackInboxByIdempotencyKey: db.prepare(
-      'UPDATE inbox SET read_at = COALESCE(read_at, ?) WHERE work_id = ? AND dsh_idempotency_key = ?',
+      `UPDATE inbox SET read_at = COALESCE(read_at, ?) WHERE work_id = ? AND dsh_idempotency_key = ? AND ${IS_UNSCOPED_ROW_SQL}`,
+    ),
+    countInboxByIdempotencyKeyForSession: db.prepare(
+      `SELECT COUNT(*) AS n FROM inbox WHERE work_id = ? AND dsh_idempotency_key = ? AND ${IS_SCOPED_NOTE_SQL} AND json_extract(payload_json, '$.targetSessionId') = ?`,
+    ),
+    ackInboxByIdempotencyKeyForSession: db.prepare(
+      `UPDATE inbox SET read_at = COALESCE(read_at, ?) WHERE work_id = ? AND dsh_idempotency_key = ? AND ${IS_SCOPED_NOTE_SQL} AND json_extract(payload_json, '$.targetSessionId') = ?`,
+    ),
+    minUnreadScopedNoteSeq: db.prepare(
+      `SELECT MIN(seq) AS min_seq FROM inbox WHERE work_id = ? AND read_at IS NULL AND ${IS_SCOPED_NOTE_SQL}`,
     ),
     contiguousConsumedSeq: db.prepare(hasInboxArchived
       ? `
       SELECT COALESCE(
-        (SELECT MIN(seq) - 1 FROM inbox WHERE work_id = ? AND read_at IS NULL AND ${IS_UNSCOPED_ROW_SQL}),
+        (SELECT MIN(seq) - 1 FROM inbox WHERE work_id = ? AND read_at IS NULL),
         (SELECT COALESCE(MAX(seq), 0) FROM inbox WHERE work_id = ? AND archived = 0 AND read_at IS NOT NULL)
       ) AS contiguous_seq
     `
       : `
       SELECT COALESCE(
-        (SELECT MIN(seq) - 1 FROM inbox WHERE work_id = ? AND read_at IS NULL AND ${IS_UNSCOPED_ROW_SQL}),
+        (SELECT MIN(seq) - 1 FROM inbox WHERE work_id = ? AND read_at IS NULL),
         (SELECT COALESCE(MAX(seq), 0) FROM inbox WHERE work_id = ? AND read_at IS NOT NULL)
       ) AS contiguous_seq
     `),
@@ -2666,6 +2701,13 @@ export function openCoordinationDb({
     })
   }
 
+  // Keep `last_consumed_seq` from advancing past any unread session-scoped note skipped
+  // by range acks, while leaving watermark progression untouched when none exist.
+  const capConsumedWatermark = (workId, bound) => {
+    const minScoped = stmt.minUnreadScopedNoteSeq.get(workId)?.min_seq
+    return minScoped !== null && minScoped !== undefined ? Math.min(bound, minScoped - 1) : bound
+  }
+
   function ackInbox(workId, throughSeq, { claimToken, turn, includeNotes = true } = {}) {
     nonEmptyString(workId, 'workId')
     return transaction(() => {
@@ -2678,6 +2720,7 @@ export function openCoordinationDb({
       const bound = Math.max(0, Math.trunc(throughSeq))
       if (includeNotes === false) stmt.ackInboxWaking.run(ts, workId, bound)
       else stmt.ackInbox.run(ts, workId, bound)
+      const consumedBound = capConsumedWatermark(workId, bound)
       db.prepare(`
         UPDATE works
         SET last_consumed_seq = MAX(last_consumed_seq, ?),
@@ -2685,7 +2728,7 @@ export function openCoordinationDb({
             active_turn = COALESCE(?, active_turn),
             updated_at = ?
         WHERE work_id = ?
-      `).run(bound, bound, toSql(turn), ts, workId)
+      `).run(consumedBound, bound, toSql(turn), ts, workId)
       return mapWork(stmt.getWork.get(workId))
     })
   }
@@ -2864,6 +2907,7 @@ export function openCoordinationDb({
     resolveResultRef,
     expectedClaimToken,
     expectedDeliveryKey,
+    targetSessionId,
   }) {
     nonEmptyString(workId, 'workId')
     if (!deliveryStatus || typeof deliveryStatus !== 'object') {
@@ -2900,17 +2944,29 @@ export function openCoordinationDb({
       const consumed = deliveryStatus.consumed === true
       const interruptedTools = Array.isArray(deliveryStatus.interruptedTools) ? deliveryStatus.interruptedTools : []
       const deliveryKey = deliveryStatus.idempotencyKey ?? work.active_delivery_key
+      const rawTargetSessionId = targetSessionId ?? deliveryStatus.targetSessionId
+      const scopedTargetSessionId = typeof rawTargetSessionId === 'string' && rawTargetSessionId !== ''
+        ? rawTargetSessionId
+        : undefined
       const hasKeyedRows = typeof deliveryKey === 'string' && deliveryKey !== ''
-        && stmt.countInboxByIdempotencyKey.get(workId, deliveryKey).n > 0
+        && (scopedTargetSessionId !== undefined
+          ? stmt.countInboxByIdempotencyKeyForSession.get(workId, deliveryKey, scopedTargetSessionId).n > 0
+          : stmt.countInboxByIdempotencyKey.get(workId, deliveryKey).n > 0)
       const consumeDelivered = () => {
         if (hasKeyedRows) {
-          // Exact key-based consumption: ONLY marks inbox rows tagged with THIS deliveryKey,
-          // and advances `last_consumed_seq` only to the contiguous consumed watermark so earlier
-          // unread `result`/`answer`/`note` rows are never swallowed or skipped.
-          stmt.ackInboxByIdempotencyKey.run(ts, workId, deliveryKey)
+          // Exact key-based consumption: ONLY marks inbox rows tagged with THIS deliveryKey
+          // (skipping `targetSessionId`-scoped notes unless matched explicitly), and advances
+          // `last_consumed_seq` only to the contiguous consumed watermark so earlier unread
+          // `result`/`answer`/`note` rows (including unread scoped notes) are never crossed.
+          if (scopedTargetSessionId !== undefined) {
+            stmt.ackInboxByIdempotencyKeyForSession.run(ts, workId, deliveryKey, scopedTargetSessionId)
+          } else {
+            stmt.ackInboxByIdempotencyKey.run(ts, workId, deliveryKey)
+          }
           const contiguous = stmt.contiguousConsumedSeq.get(workId, workId).contiguous_seq
           return Math.max(work.last_consumed_seq, contiguous)
         }
+        if (scopedTargetSessionId !== undefined) return work.last_consumed_seq
         // A card continuation consumes no inbox rows at all. Never let its completed
         // delivery reuse an older batch watermark: that would ack unread input the card
         // turn never saw. Prefer the durable shape recorded when the delivery started;
@@ -2936,7 +2992,7 @@ export function openCoordinationDb({
         if (bound > work.last_consumed_seq) {
           stmt.ackInbox.run(ts, workId, bound)
         }
-        return bound
+        return Math.max(work.last_consumed_seq, capConsumedWatermark(workId, bound))
       }
 
       if (status === 'running' || status === 'queued') {
@@ -3249,12 +3305,13 @@ export function openCoordinationDb({
       if (ackThroughSeq !== undefined) {
         const bound = Math.max(0, Math.trunc(ackThroughSeq))
         stmt.ackInbox.run(ts, workId, bound)
+        const consumedBound = capConsumedWatermark(workId, bound)
         db.prepare(`
           UPDATE works
           SET last_consumed_seq = MAX(last_consumed_seq, ?),
               last_delivered_seq = MAX(last_delivered_seq, ?)
           WHERE work_id = ?
-        `).run(bound, bound, workId)
+        `).run(consumedBound, bound, workId)
       }
 
       if (!hasRequeuedClaim && (revisionChanged || unreadWaking) && nextStatus !== 'paused' && nextStatus !== 'needs_verification') {
@@ -3513,12 +3570,13 @@ export function openCoordinationDb({
       if (ackThroughSeq !== undefined) {
         const bound = Math.max(0, Math.trunc(ackThroughSeq))
         stmt.ackInbox.run(ts, workId, bound)
+        const consumedBound = capConsumedWatermark(workId, bound)
         db.prepare(`
           UPDATE works
           SET last_consumed_seq = MAX(last_consumed_seq, ?),
               last_delivered_seq = MAX(last_delivered_seq, ?)
           WHERE work_id = ?
-        `).run(bound, bound, workId)
+        `).run(consumedBound, bound, workId)
       }
 
       db.prepare(`
@@ -5089,6 +5147,13 @@ export function openCoordinationDb({
       : stmt.listWorksBySession.all(sessionId, bounded)
     return rows.map(mapWork)
   }
+  function listWorksWithUnreadNotesBySessionId(sessionId, { limit = 200 } = {}) {
+    ensureOpen()
+    const bounded = limit === null
+      ? -1
+      : (typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 200)
+    return stmt.listWorksWithUnreadNotesBySession.all(sessionId, bounded).map(mapWork)
+  }
   function getWorkByLogicalAddress(logicalAddress) {
     ensureOpen()
     return mapWork(stmt.getWorkByAddress.get(logicalAddress))
@@ -5370,6 +5435,7 @@ export function openCoordinationDb({
     noteForegroundTurn,
     getWorkBySessionId,
     listWorksBySessionId,
+    listWorksWithUnreadNotesBySessionId,
     getWorkByLogicalAddress,
     listInterruptedWorks,
     listWorks,
