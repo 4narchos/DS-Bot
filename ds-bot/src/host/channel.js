@@ -2912,7 +2912,8 @@ export function install(rt) {
       if (checkSid !== undefined
         && (trace.reason === 'claim-ended' || trace.reason === 'no-evidence')
         && !isSupersededPart(checkSid)
-        && rt.isSwitchingPart?.(checkSid) !== true) {
+        && rt.isSwitchingPart?.(checkSid) !== true
+        && rt.chatOwners?.has?.(checkSid) === true) {
         const burned = await rt.inspectBurnedPrompt?.(checkSid, confirmed.requestId)
         if (burned?.burned === true && burned.turnError !== undefined) {
           confirmed = { ...confirmed, turnError: burned.turnError }
@@ -3032,7 +3033,12 @@ export function install(rt) {
     // DSH's SessionCommandController.hasPromptRequest permanently deduplicates historical
     // inbox insertions even after a pre-user/message failure kills the claim; mint a fresh
     // internal rpcId once `findAdmittedForSend` proved the prior attempt is dead.
-    const canReissueBurned = callerSupplied && !requestId.startsWith('im:') && !requestId.startsWith('api:')
+    // Room sessions keep the caller's requestId: stop/cancel tombstones and same-ID
+    // retries must stay DSH no-ops (or bot/unavailable), never a fresh prompt.
+    const canReissueBurned = callerSupplied
+      && rt.chatOwners.has(sessionId)
+      && !requestId.startsWith('im:')
+      && !requestId.startsWith('api:')
     const burnedBefore = canReissueBurned
       ? await rt.inspectBurnedPrompt?.(sessionId, requestId, { checkCold: true })
       : undefined

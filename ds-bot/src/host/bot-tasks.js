@@ -691,6 +691,10 @@ export function install(rt) {
     if (typeof sid !== 'string' || sid === '' || typeof requestId !== 'string' || requestId === '') {
       return { burned: false }
     }
+    // Burned-prompt recovery is a DM contract. Room sessions keep DSH
+    // hasPromptRequest plus cancel tombstones so same-ID retries stay no-ops
+    // or bot/unavailable instead of minting a replacement rpcId.
+    if (isRoomSessionId(sid)) return { burned: false }
     const agent = ctx.get?.('agents')?.get?.(sid)
     if (agent !== undefined) {
       for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
