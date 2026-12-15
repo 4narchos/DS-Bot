@@ -277,15 +277,54 @@ export function install(rt) {
     }
   })
 
+  // Only single-session local execution explicitly opting in via `allowFullAccess: true`
+  // (or `approve_agent_action` external-CLI local prompts) may auto-allow under Full access.
+  // Mandatory human-approval boundaries — privacy cross-Bot/team sharing, plugin_manager
+  // writes, ungranted browser writes, persistent folder grants, and schedule_script — can
+  // NEVER auto-allow under Full access, even if a caller passes an opt-in flag.
+  const MANDATORY_EVIDENCE_KINDS = new Set(['privacy', 'plugin', 'plugin-manager', 'browser', 'script-schedule', 'folder'])
+  const MANDATORY_TOOLS = new Set(['plugin_manager', 'schedule_script'])
+  const canAutoAllowFullAccess = (request, evidence, options) => {
+    if (request?.privacy === true) return false
+    if (MANDATORY_EVIDENCE_KINDS.has(evidence?.kind)) return false
+    if (MANDATORY_TOOLS.has(request?.toolName)) return false
+    if (options?.allowFullAccess === true) return true
+    return evidence?.kind === 'external-agent' || request?.toolName === 'approve_agent_action'
+  }
+
+  // Register a DS Bot local pending approval card directly without invoking DSH's
+  // `approval.request()` waterfall (which auto-rejects under `danger-full-access`
+  // because DSH pairs the preset with `approval: 'never'`). Fails closed with
+  // `'unavailable'` when shutting down, read-only, or when DS Bot does not own the
+  // session (so no UI channel can render or answer the card).
+  const requestLocalApproval = (request, explicit) => {
+    if (request?.signal?.aborted) return Promise.resolve('cancelled')
+    if (shuttingDown || rt.readOnly?.() !== undefined || request?.agent?.session === undefined) {
+      return Promise.resolve('unavailable')
+    }
+    const owner = ownerNow(request.agent)
+    if (owner === followParent) {
+      return ownerOf(request.agent).then(resolved => (
+        resolved ? handleRequest(request, undefined, resolved, explicit, { directLocal: true }) : 'unavailable'
+      ))
+    }
+    if (!owner) return Promise.resolve('unavailable')
+    return Promise.resolve(handleRequest(request, undefined, owner, explicit, { directLocal: true }))
+  }
+
   // Async-local evidence belongs to one request, even when a script makes several
   // concurrent requests with the same outer call id. The host API stays unchanged.
   // Under Full access (`danger-full-access`), DSH pairs the preset with `approval: 'never'`
-  // (which auto-rejects every `approval.request()` before any answerer sees it); DS Bot
-  // action approvals honor Full access by proceeding without prompting, while keeping
-  // aborted signals fail-closed as `'cancelled'`.
-  const requestActionApproval = (request, evidence) => {
+  // (which auto-rejects every `approval.request()` before any answerer sees it):
+  // - Single-session local execution (explicit allowlist) proceeds without prompting.
+  // - Mandatory human-approval gates bypass DSH's auto-deny and register a direct DS Bot
+  //   local pending approval card so the user can still explicitly approve or reject.
+  const requestActionApproval = (request, evidence, options) => {
     if (request?.signal?.aborted) return Promise.resolve('cancelled')
-    if (rt.isFullAccessSession?.(request?.agent)) return Promise.resolve('allowed-once')
+    if (rt.isFullAccessSession?.(request?.agent)) {
+      if (canAutoAllowFullAccess(request, evidence, options)) return Promise.resolve('allowed-once')
+      return requestLocalApproval(request, evidence)
+    }
     return actionScope.run(evidence, () => ctx.get('approval').request(request))
   }
 
@@ -367,9 +406,10 @@ export function install(rt) {
     return handleRequest(request, next, owner, explicit)
   }, { prepend: true })
 
-  function handleRequest(request, next, owner, explicit) {
-    if (!owner) return next()
+  function handleRequest(request, next, owner, explicit, { directLocal = false } = {}) {
+    if (!owner) return directLocal ? 'unavailable' : next()
     if (request.signal?.aborted) return 'cancelled'
+    if (directLocal && (shuttingDown || rt.readOnly?.() !== undefined)) return 'unavailable'
     const captured = executions.get(keyOf(request.agent, request.callId))
     const execution = captured?.evidence.tool === request.toolName ? captured.evidence : undefined
     const nativeShell = ['bash', 'pwsh', VAULT_SHELL_TOOL].includes(request.toolName)
@@ -406,7 +446,7 @@ export function install(rt) {
       ...(privacy ? { privacy: true } : {}),
       detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at: Date.now(),
     }
-    const automatic = enabled(owner)
+    const automatic = !directLocal && enabled(owner)
     if (automatic) entry.review = { status: 'reviewing' }
     return new Promise((resolve, reject) => {
       let manualStarted = false
@@ -472,7 +512,7 @@ export function install(rt) {
           ? owner.ownerSessionId
           : rt.roomOf(owner.roomId)?.sessions?.[owner.botId] ?? owner.ownerSessionId
         rt.yieldRoomTurn?.(yieldSession)
-        if (owner.roomId !== undefined || owner.taskId !== undefined) return
+        if (directLocal || owner.roomId !== undefined || owner.taskId !== undefined) return
         request.signal = linked.signal
         Promise.resolve().then(next).then(outcome => {
           if (outcome !== 'unavailable' || owner.ownerSessionId !== owner.sessionId) complete(outcome)
@@ -503,7 +543,8 @@ export function install(rt) {
       // matching auto-allow escalation handler. Browser write prompts stay one-time (preauthorization
       // lives in Browser settings); shell commands, privacy gates, private Bots, local agents,
       // classic sessions, and subagent child sessions stay strictly one-time.
-      if (owner.botId !== undefined
+      if (!directLocal
+        && owner.botId !== undefined
         && owner.sessionId === owner.ownerSessionId
         && !privacy
         && !explicit

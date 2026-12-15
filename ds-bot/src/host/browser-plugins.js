@@ -94,7 +94,6 @@ async function authorizeBrowserAction(rt, exec, botId, action) {
   }
   if (!GRANT_KINDS.has(action.kind) || grantAllows(bot, action)) return
   if (exec.signal?.aborted) throw new Error('The approval was cancelled. Nothing was done.')
-  if (rt.isFullAccessSession?.(exec.agent)) return
 
   const approval = rt.ctx.get?.('approval')
   const agent = exec.agent

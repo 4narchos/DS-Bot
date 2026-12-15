@@ -776,7 +776,7 @@ export function install(rt, {
       const evidence = adapter.approvalEvidence(exec.agent.session.id, exec.callId)
         ?? (exec.rootCallId !== undefined ? adapter.approvalEvidence(exec.agent.session.id, exec.rootCallId) : undefined)
       const outcome = await (rt.requestActionApproval
-        ? rt.requestActionApproval(request, evidence)
+        ? rt.requestActionApproval(request, evidence, { allowFullAccess: true })
         : approval.request(request))
       // The adapter decides the CLI's option from this structured result;
       // only an explicit {"decision":"allow"} counts. Report it in-process too:

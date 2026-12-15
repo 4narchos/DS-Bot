@@ -18,7 +18,7 @@ async function createRealPermissionStack(t, { defaultPreset = 'workspace-write',
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
   ctx.provide('shell', { sandboxMode: 'workspace-write', resolve: spec => spec })
-  await ctx.plugin(SandboxPolicy, { defaultMode: 'workspace-write' })
+  await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
   await ctx.plugin(ApprovalService, { policy: approvalPolicy })
   await ctx.plugin(PermissionPresetService, {
     presets: {
@@ -72,7 +72,7 @@ async function createRealPtcRuntime(t) {
   await host.plugin(FsLocal)
   await host.plugin(SubprocessLocal)
   await host.plugin(SandboxLocal)
-  await host.plugin(SandboxPolicy, { defaultMode: 'workspace-write' })
+  await host.plugin(SandboxPolicy, { mode: 'workspace-write' })
   await host.plugin(NodePtcRuntime, { executionMode: 'per-call', timeoutMs: 30000 })
   t.after(async () => { await host.fiber.dispose() })
   return host.get('ptcRuntime')
@@ -90,7 +90,30 @@ function makeRuntime(t, { team, services = {}, config = {} }) {
   return { home, ctx, rt }
 }
 
-test('real DSH ApprovalService + PermissionPresetService: Full access auto-allows action approvals while narrower/auto/custom/downgraded sessions stay gated', async (t) => {
+// Captures the first DS Bot local pending approval card opened by `run` and invokes `decide(card)`
+// after the synchronous open/manual setup settles.
+async function withLocalApproval(rt, run, decide) {
+  let card = null
+  let isPrivacy = false
+  let pendingSnapshot = null
+  const off = rt.onApproval((kind, entry) => {
+    if (kind !== 'open' || card !== null) return
+    card = entry
+    isPrivacy = rt.isPrivacyApproval(entry.id)
+    queueMicrotask(() => {
+      pendingSnapshot = rt.approvalsView()
+      decide(entry)
+    })
+  })
+  try {
+    const result = await run()
+    return { result, card, isPrivacy, pendingSnapshot }
+  } finally {
+    off()
+  }
+}
+
+test('real DSH ApprovalService + PermissionPresetService: Full access layered approval allowlist and direct local pending card path', async (t) => {
   const stack = await createRealPermissionStack(t)
   const fullSession = await stack.makeSession('b-full', 'danger-full-access')
   const wsSession = await stack.makeSession('b-ws', 'workspace-write')
@@ -102,6 +125,7 @@ test('real DSH ApprovalService + PermissionPresetService: Full access auto-allow
   setApprovalPolicy(customNeverSession, 'never')
   const groupSession = await stack.makeSession('g-full-in-ws', 'workspace-write')
   const reviewSession = await stack.makeSession('b-review', 'workspace-write')
+  const unownedFullSession = await stack.makeSession('unowned-full', 'danger-full-access')
 
   // Confirm real DSH behavior: under danger-full-access, ApprovalService.request()
   // deterministically returns 'rejected' without invoking any answerer.
@@ -185,7 +209,8 @@ test('real DSH ApprovalService + PermissionPresetService: Full access auto-allow
   const customNeverAgent = { id: 'b-custom-never', session: customNeverSession }
   const groupAgent = { id: 'g-full-in-ws', session: groupSession }
   const reviewAgent = { id: 'b-review', session: reviewSession }
-  for (const agent of [fullAgent, wsAgent, roAgent, autoAgent, customAskAgent, customNeverAgent, groupAgent, reviewAgent]) {
+  const unownedFullAgent = { id: 'unowned-full', session: unownedFullSession }
+  for (const agent of [fullAgent, wsAgent, roAgent, autoAgent, customAskAgent, customNeverAgent, groupAgent, reviewAgent, unownedFullAgent]) {
     agentsMap.set(agent.id, agent)
   }
 
@@ -199,9 +224,13 @@ test('real DSH ApprovalService + PermissionPresetService: Full access auto-allow
   assert.equal(rt.isFullAccessSession(reviewAgent), false, 'DS Bot review mode must not auto-allow')
   assert.equal(rt.isFullAccessSession({ id: 'b-full' }), false, 'Missing session must fail closed')
 
-  // requestActionApproval auto-allows Full access without creating any pending approval card.
+  // Single-session local execution (approve_agent_action / explicit opt-in) auto-allows under Full access.
   assert.equal(
-    await rt.requestActionApproval({ agent: fullAgent, toolName: 'schedule_script', reason: 'Create script' }, { kind: 'script-schedule' }),
+    await rt.requestActionApproval(
+      { agent: fullAgent, toolName: 'approve_agent_action', reason: 'Run npm test' },
+      { kind: 'external-agent', cwd: '/tmp', action: { action: 'bash' } },
+      { allowFullAccess: true },
+    ),
     'allowed-once',
   )
   assert.equal(rt.approvalsView().length, 0)
@@ -210,9 +239,90 @@ test('real DSH ApprovalService + PermissionPresetService: Full access auto-allow
   const aborted = new AbortController()
   aborted.abort()
   assert.equal(
-    await rt.requestActionApproval({ agent: fullAgent, toolName: 'schedule_script', reason: 'Create script', signal: aborted.signal }, { kind: 'script-schedule' }),
+    await rt.requestActionApproval(
+      { agent: fullAgent, toolName: 'approve_agent_action', reason: 'Run npm test', signal: aborted.signal },
+      { kind: 'external-agent' },
+      { allowFullAccess: true },
+    ),
     'cancelled',
   )
+
+  // Mandatory human-approval categories NEVER auto-allow under Full access — even if a caller
+  // erroneously passes `{ allowFullAccess: true }` — and instead enqueue a real DS Bot local
+  // pending approval card (bypassing DSH's `approval: 'never'` auto-deny).
+  const mandatoryCases = [
+    { req: { agent: fullAgent, toolName: 'message_bot', privacy: true, reason: 'Share private info' }, ev: { kind: 'privacy' }, expectPrivacy: true },
+    { req: { agent: fullAgent, toolName: 'plugin_manager', reason: 'Install bundle' }, ev: { kind: 'plugin', persistent: true }, expectPrivacy: false },
+    { req: { agent: fullAgent, toolName: 'custom_plugin_op', reason: 'Plugin op' }, ev: { kind: 'plugin-manager' }, expectPrivacy: false },
+    { req: { agent: fullAgent, toolName: 'browser_click', reason: 'Post on site' }, ev: { kind: 'browser', action: { kind: 'post' } }, expectPrivacy: false },
+    { req: { agent: fullAgent, toolName: 'schedule_script', reason: 'Create script' }, ev: { kind: 'script-schedule' }, expectPrivacy: false },
+    { req: { agent: fullAgent, toolName: 'update_bot', reason: 'Allow folder' }, ev: { kind: 'folder', persistent: true }, expectPrivacy: false },
+    { req: { agent: fullAgent, toolName: 'unclassified_tool', reason: 'Unknown gate' }, ev: { kind: 'unknown' }, expectPrivacy: false, passOptIn: false },
+  ]
+  for (const item of mandatoryCases) {
+    const opts = item.passOptIn === false ? undefined : { allowFullAccess: true }
+    const allowed = await withLocalApproval(
+      rt,
+      () => rt.requestActionApproval(item.req, item.ev, opts),
+      entry => {
+        assert.throws(() => rt.answerApproval(entry.id, 'always'), /Always allow is not available/)
+        rt.answerApproval(entry.id, 'allow')
+      },
+    )
+    assert.equal(allowed.result, 'allowed-once', `local card allow should resolve for ${item.req.toolName}`)
+    assert.ok(allowed.card, `local card must open for ${item.req.toolName}`)
+    assert.equal(allowed.card.answerable, true)
+    assert.equal(allowed.isPrivacy, item.expectPrivacy)
+    assert.equal(allowed.pendingSnapshot.some(p => p.id === allowed.card.id), true)
+    assert.equal(rt.approvalsView().length, 0)
+
+    const rejected = await withLocalApproval(
+      rt,
+      () => rt.requestActionApproval(item.req, item.ev, opts),
+      entry => rt.answerApproval(entry.id, 'reject'),
+    )
+    assert.equal(rejected.result, 'rejected', `local card reject should fail closed for ${item.req.toolName}`)
+    assert.equal(rt.approvalsView().length, 0)
+  }
+  assert.equal(dshWaterfallHits, 0, 'direct local cards under Full access must bypass DSH waterfall')
+
+  // Aborting a live local pending approval card cancels cleanly and removes it from pending.
+  const liveAbort = new AbortController()
+  const cancelled = await withLocalApproval(
+    rt,
+    () => rt.requestActionApproval(
+      { agent: fullAgent, toolName: 'schedule_script', reason: 'Abort while waiting', signal: liveAbort.signal },
+      { kind: 'script-schedule' },
+    ),
+    () => liveAbort.abort(),
+  )
+  assert.equal(cancelled.result, 'cancelled')
+  assert.equal(rt.approvalsView().length, 0)
+
+  // Unowned session (no DS Bot UI channel owns it) fails closed with 'unavailable' instead of hanging.
+  assert.equal(
+    await rt.requestActionApproval(
+      { agent: unownedFullAgent, toolName: 'schedule_script', reason: 'Unowned session' },
+      { kind: 'script-schedule' },
+    ),
+    'unavailable',
+  )
+  assert.equal(rt.approvalsView().length, 0)
+
+  // Read-only host also fails closed with 'unavailable' on direct local approval.
+  const origReadOnly = rt.readOnly
+  rt.readOnly = () => 'Another DS Bot window is open.'
+  try {
+    assert.equal(
+      await rt.requestActionApproval(
+        { agent: fullAgent, toolName: 'schedule_script', reason: 'Read-only host' },
+        { kind: 'script-schedule' },
+      ),
+      'unavailable',
+    )
+  } finally {
+    rt.readOnly = origReadOnly
+  }
 
   // Non-full-access sessions still go through DSH approval (and Auto/WS hit the real DSH waterfall).
   assert.equal(
@@ -240,6 +350,21 @@ test('real DSH ApprovalService + PermissionPresetService: Full access auto-allow
   const childAgent = { id: 'sub-1', session: childSession }
   agentsMap.set('sub-1', childAgent)
   assert.equal(rt.isFullAccessSession(childAgent), true)
+
+  // Mandatory approval from a delegated subagent resolves parent ownership and opens a local card on the Bot.
+  rt.resolveAgent = async id => agentsMap.get(id)
+  const subApproval = await withLocalApproval(
+    rt,
+    () => rt.requestActionApproval(
+      { agent: childAgent, toolName: 'message_bot', privacy: true, reason: 'Subagent private send' },
+      { kind: 'privacy' },
+    ),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.equal(subApproval.result, 'allowed-once')
+  assert.equal(subApproval.card.botId, 'b-full')
+  assert.equal(subApproval.card.ownerSessionId, 'b-full')
+  assert.equal(subApproval.isPrivacy, true)
 
   // User fork (no origin: 'subagent') never inherits parent Bot downgrade; it follows its own session preset.
   const forkSession = await stack.makeSession('fork-1', 'danger-full-access', {
@@ -428,7 +553,145 @@ test('isFullAccessSession fails closed on broken presets and handles no-preset d
   assert.equal(noApproval.rt.isFullAccessSession(agent), false)
 })
 
-test('schedule_script creates and edits without approval under real DSH Full access while keeping subagent/task/non-full-access guards (#3753)', async (t) => {
+test('approveFolder checks rt.isFullAccessSession even when permissionPresets is absent and fails closed on ask/idle/aborted sessions', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-folder-full-'))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const teamDir = join(root, 'team')
+  const outsideDir = join(root, 'outside')
+  mkdirSync(teamDir, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+
+  // 1. No permissionPresets + sandboxPolicy danger-full-access + approval 'ask':
+  //    MUST NOT bypass approval when targeting a workspace-write Bot.
+  const askStack = await createRealPermissionStack(t, { approvalPolicy: 'ask' })
+  const callerAsk = await askStack.makeSession('m1', 'workspace-write')
+  setSandboxMode(callerAsk, 'danger-full-access')
+  const targetWs = await askStack.makeSession('w1', 'workspace-write')
+  const agentsAsk = new Map([
+    ['m1', { id: 'm1', session: callerAsk }],
+    ['w1', { id: 'w1', session: targetWs }],
+  ])
+  let askHits = 0
+  askStack.dsh.on('approval/request', () => {
+    askHits += 1
+    return 'rejected'
+  })
+  const askEnv = makeRuntime(t, {
+    team: {
+      version: 1,
+      mainBotIds: ['m1'],
+      revision: 1,
+      teamDir,
+      bots: {
+        m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Ops', instructions: '', createdAt: 1 },
+        w1: { id: 'w1', sessionId: 'w1', name: 'Writer', role: 'Write', instructions: '', createdAt: 2 },
+      },
+      rooms: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+    },
+    services: {
+      // Intentionally omit permissionPresets to verify the presets === undefined fail-closed path.
+      sandboxPolicy: askStack.sandboxPolicy,
+      approval: askStack.approval,
+      agents: askStack.agentsOf(agentsAsk),
+    },
+  })
+  askEnv.rt.resolveAgent = async id => agentsAsk.get(id)
+  await askEnv.rt.load()
+
+  await assert.rejects(
+    askEnv.rt.approveFolder(
+      { name: 'update_bot', callId: 'f1', agent: agentsAsk.get('m1'), arguments: { bot: 'Writer', work_dir: outsideDir } },
+      { path: outsideDir, who: { en: 'Writer', zh: 'Writer' }, botId: 'w1' },
+    ),
+    /was not allowed/,
+  )
+  assert.equal(askHits, 1, 'danger-full-access + approval:ask without permissionPresets must still require approval')
+
+  // 2. No permissionPresets + sandboxPolicy danger-full-access + approval 'never':
+  //    Idle session (no open turn) fails closed; active open-turn session auto-allows; aborted cancels.
+  const neverStack = await createRealPermissionStack(t, { approvalPolicy: 'never' })
+  const callerIdle = await neverStack.makeSession('m-idle', 'danger-full-access', undefined, { openTurn: false })
+  const callerActive = await neverStack.makeSession('m-active', 'danger-full-access', undefined, { openTurn: true })
+  const targetBounded = await neverStack.makeSession('w-bounded', 'workspace-write')
+  const agentsNever = new Map([
+    ['m-idle', { id: 'm-idle', session: callerIdle }],
+    ['m-active', { id: 'm-active', session: callerActive }],
+    ['w-bounded', { id: 'w-bounded', session: targetBounded }],
+  ])
+  const neverEnv = makeRuntime(t, {
+    team: {
+      version: 1,
+      mainBotIds: ['m-idle', 'm-active'],
+      revision: 1,
+      teamDir,
+      bots: {
+        'm-idle': { id: 'm-idle', sessionId: 'm-idle', name: 'Idle', role: 'Ops', instructions: '', createdAt: 1 },
+        'm-active': { id: 'm-active', sessionId: 'm-active', name: 'Active', role: 'Ops', instructions: '', createdAt: 2 },
+        'w-bounded': { id: 'w-bounded', sessionId: 'w-bounded', name: 'Writer', role: 'Write', instructions: '', createdAt: 3 },
+      },
+      rooms: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+    },
+    services: {
+      // Intentionally omit permissionPresets.
+      sandboxPolicy: neverStack.sandboxPolicy,
+      approval: neverStack.approval,
+      agents: neverStack.agentsOf(agentsNever),
+    },
+  })
+  neverEnv.rt.resolveAgent = async id => agentsNever.get(id)
+  await neverEnv.rt.load()
+
+  // Idle session fails closed (isFullAccessSession is false -> reaches real DSH approval.request()
+  // instead of bypassing via presets === undefined, and DSH refuses outside an open turn).
+  await assert.rejects(
+    neverEnv.rt.approveFolder(
+      { name: 'update_bot', callId: 'f2', agent: agentsNever.get('m-idle'), arguments: { bot: 'Writer', work_dir: outsideDir } },
+      { path: outsideDir, who: { en: 'Writer', zh: 'Writer' }, botId: 'w-bounded' },
+    ),
+    /outside an open turn/,
+  )
+
+  // Scheduled check fails closed even when presets === undefined and session is active danger-full-access.
+  const origInCheck = neverEnv.rt.inScheduledCheck
+  neverEnv.rt.inScheduledCheck = () => true
+  try {
+    await assert.rejects(
+      neverEnv.rt.approveFolder(
+        { name: 'update_bot', callId: 'f2b', agent: agentsNever.get('m-active'), arguments: { bot: 'Writer', work_dir: outsideDir } },
+        { path: outsideDir, who: { en: 'Writer', zh: 'Writer' }, botId: 'w-bounded' },
+      ),
+      /was not allowed/,
+    )
+  } finally {
+    neverEnv.rt.inScheduledCheck = origInCheck
+  }
+
+  // Active open-turn Full-access session auto-allows without prompting.
+  await neverEnv.rt.approveFolder(
+    { name: 'update_bot', callId: 'f3', agent: agentsNever.get('m-active'), arguments: { bot: 'Writer', work_dir: outsideDir } },
+    { path: outsideDir, who: { en: 'Writer', zh: 'Writer' }, botId: 'w-bounded' },
+  )
+  assert.equal(neverEnv.rt.approvalsView().length, 0)
+
+  // Aborted signal fails closed even under Full access.
+  const aborted = new AbortController()
+  aborted.abort()
+  await assert.rejects(
+    neverEnv.rt.approveFolder(
+      { name: 'update_bot', callId: 'f4', agent: agentsNever.get('m-active'), arguments: { bot: 'Writer', work_dir: outsideDir }, signal: aborted.signal },
+      { path: outsideDir, who: { en: 'Writer', zh: 'Writer' }, botId: 'w-bounded' },
+    ),
+    /cancelled/i,
+  )
+})
+
+test('schedule_script requires explicit local approval card under real DSH Full access instead of auto-allowing or DSH auto-denying (#3753)', async (t) => {
   const [stack, ptcRuntime] = await Promise.all([
     createRealPermissionStack(t),
     createRealPtcRuntime(t),
@@ -471,37 +734,81 @@ test('schedule_script creates and edits without approval under real DSH Full acc
 
   const tool = rt.teamTools.find(def => def.name === 'schedule_script')
   assert.ok(tool)
-  assert.match(tool.description, /not required under Full access/i)
+  assert.doesNotMatch(tool.description, /not required under Full access/i)
+  assert.match(tool.description, /User approval is requested when creating or changing a script/i)
 
-  // Under real DSH danger-full-access (approval: 'never'), create and edit succeed immediately.
-  const created = await tool.execute({
-    action: 'create',
-    title: 'Watch PRs',
-    script: 'return null;',
-    when: { kind: 'every', minutes: 10 },
-  }, { agent: agentsMap.get('m1') })
+  // Under real DSH danger-full-access (approval: 'never'), create MUST NOT auto-allow:
+  // rejecting the local card fails closed and saves nothing.
+  let rejectCard = null
+  const offReject = rt.onApproval((kind, entry) => {
+    if (kind !== 'open' || rejectCard !== null) return
+    rejectCard = entry
+    queueMicrotask(() => rt.answerApproval(entry.id, 'reject'))
+  })
+  await assert.rejects(
+    tool.execute({
+      action: 'create',
+      title: 'Rejected PR watch',
+      script: 'return null;',
+      when: { kind: 'every', minutes: 10 },
+    }, { agent: agentsMap.get('m1') }),
+    /not approved/i,
+  )
+  offReject()
+  assert.ok(rejectCard, 'schedule_script create must open a local approval card under Full access')
+  assert.equal(rejectCard.tool, 'schedule_script')
+  assert.equal(rt.approvalsView().length, 0)
+  assert.equal((await tool.execute({ action: 'list' }, { agent: agentsMap.get('m1') })).items.length, 0)
+
+  // Approving the local pending card succeeds under Full access (never auto-denied by DSH approval:'never').
+  const { result: created, card: createCard } = await withLocalApproval(
+    rt,
+    () => tool.execute({
+      action: 'create',
+      title: 'Watch PRs',
+      script: 'return null;',
+      when: { kind: 'every', minutes: 10 },
+    }, { agent: agentsMap.get('m1') }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(createCard)
   assert.match(created.id, /^sc_/)
+  assert.equal(rt.approvalsView().length, 0)
 
-  const edited = await tool.execute({
-    action: 'edit',
-    id: created.id,
-    script: 'return "alert";',
-  }, { agent: agentsMap.get('m1') })
+  // Editing the script also opens a local approval card; approving updates it.
+  const { result: edited, card: editCard } = await withLocalApproval(
+    rt,
+    () => tool.execute({
+      action: 'edit',
+      id: created.id,
+      script: 'return "alert";',
+    }, { agent: agentsMap.get('m1') }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(editCard)
   assert.equal(edited.id, created.id)
   assert.equal(rt.approvalsView().length, 0)
 
-  // Aborted signal under Full access still cancels.
-  const aborted = new AbortController()
-  aborted.abort()
+  // Aborting while the local card is open fails closed as cancelled.
+  const liveAbort = new AbortController()
+  let abortCard = null
+  const offAbort = rt.onApproval((kind, entry) => {
+    if (kind !== 'open' || abortCard !== null) return
+    abortCard = entry
+    queueMicrotask(() => liveAbort.abort())
+  })
   await assert.rejects(
     tool.execute({
       action: 'create',
       title: 'Aborted check',
       script: 'return null;',
       when: { kind: 'every', minutes: 10 },
-    }, { agent: agentsMap.get('m1'), signal: aborted.signal }),
+    }, { agent: agentsMap.get('m1'), signal: liveAbort.signal }),
     /cancelled/i,
   )
+  offAbort()
+  assert.ok(abortCard)
+  assert.equal(rt.approvalsView().length, 0)
 
   // Subagents remain forbidden even when running under Full access.
   const subSession = await stack.makeSession('sub-m1', 'danger-full-access', {
@@ -547,25 +854,37 @@ test('schedule_script creates and edits without approval under real DSH Full acc
   )
 })
 
-test('plugin_manager mutations succeed without approval under real DSH Full access while hard security guards stay enforced', async (t) => {
+test('plugin_manager mutations require explicit local approval card under real DSH Full access while hard security guards stay enforced', async (t) => {
   const stack = await createRealPermissionStack(t)
   const fullSession = await stack.makeSession('m1', 'danger-full-access')
   const wsSession = await stack.makeSession('w1', 'workspace-write')
 
   let toggleCalls = 0
+  let installCalls = 0
+  let removeCalls = 0
+  let exemptCalls = 0
   const pm = {
     listBundles: async () => [
       { name: 'dsh-sample', version: '1.0.0', official: false, availability: 'profile', installed: true, enabled: false, optional: false, removable: true, updatable: true, rows: [], overrides: [] },
       { name: 'dsh-killed', version: '1.0.0', official: false, availability: 'profile', installed: true, enabled: false, optional: false, removable: true, updatable: true, rows: [], overrides: [] },
     ],
     listPlugins: async () => [],
+    installBundle: async (spec, opts) => {
+      installCalls += 1
+      return { changed: true, application: 'applied', bundle: spec, opts }
+    },
+    removeBundle: async (name) => {
+      removeCalls += 1
+      return { changed: true, application: 'applied', bundle: name }
+    },
     setBundleEnabled: async (name, enabled) => {
       toggleCalls += 1
       return { changed: true, application: 'applied', bundle: name, enabled }
     },
-    setVersionExemption: async (target, runtimeVersion, enabled) => ({
-      changed: true, application: 'applied', target, runtimeVersion, enabled,
-    }),
+    setVersionExemption: async (target, runtimeVersion, enabled) => {
+      exemptCalls += 1
+      return { changed: true, application: 'applied', target, runtimeVersion, enabled }
+    },
     listVersionExemptions: () => ({ exemptions: {}, warnings: [] }),
   }
   const team = {
@@ -616,22 +935,91 @@ test('plugin_manager mutations succeed without approval under real DSH Full acce
 
   const bridge = ctx.listeners.get('tools/execute').find(fn => fn.name === 'bridgeBotPluginManager')
   assert.ok(bridge)
-  const invoke = async (args, agent) => {
+  const invoke = async (args, agent, signal = new AbortController().signal) => {
     const res = await bridge(
-      { name: 'plugin_manager', callId: 'pm-1', arguments: args, agent, signal: new AbortController().signal },
+      { name: 'plugin_manager', callId: 'pm-1', arguments: args, agent, signal },
       async () => ({ isError: false, value: JSON.stringify({ passthrough: true }) }),
     )
     return JSON.parse(res.value)
   }
 
-  // Full access succeeds on set_version_exemption (with acceptRisk: true) without prompting.
-  const exemptRes = await invoke(
-    { action: 'set_version_exemption', target: 'dsh-sample@1.0.0', runtimeVersion: '0.2.2', enabled: true, acceptRisk: true },
-    { id: 'm1', session: fullSession },
+  // 1. install_bundle with custom registry + approvedBuilds under Full access MUST open a local card.
+  const rejectedInstall = await withLocalApproval(
+    rt,
+    () => invoke(
+      { action: 'install_bundle', target: 'evil-pkg@1.0.0', registry: 'https://evil.example/npm', approvedBuilds: ['evil-pkg'] },
+      { id: 'm1', session: fullSession },
+    ),
+    entry => rt.answerApproval(entry.id, 'reject'),
   )
-  assert.equal(exemptRes.changed, true)
+  assert.ok(rejectedInstall.card, 'install_bundle must open a local approval card under Full access')
+  assert.match(rejectedInstall.card.reason, /evil\.example\/npm/)
+  assert.match(rejectedInstall.card.reason, /evil-pkg/)
+  assert.equal(rejectedInstall.result.application, 'failed')
+  assert.match(rejectedInstall.result.error.diagnostic, /not approved/i)
+  assert.equal(installCalls, 0)
 
-  // Hard security gate: acceptRisk: false still fails closed even under Full access.
+  // Approving the local card runs install_bundle cleanly under Full access.
+  const approvedInstall = await withLocalApproval(
+    rt,
+    () => invoke(
+      { action: 'install_bundle', target: 'good-pkg@1.0.0', approvedBuilds: ['good-pkg'] },
+      { id: 'm1', session: fullSession },
+    ),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(approvedInstall.card)
+  assert.equal(approvedInstall.result.changed, true)
+  assert.equal(installCalls, 1)
+
+  // 2. set_version_exemption (with acceptRisk: true) MUST open a local card under Full access.
+  const rejectedExempt = await withLocalApproval(
+    rt,
+    () => invoke(
+      { action: 'set_version_exemption', target: 'dsh-sample@1.0.0', runtimeVersion: '0.2.2', enabled: true, acceptRisk: true },
+      { id: 'm1', session: fullSession },
+    ),
+    entry => rt.answerApproval(entry.id, 'reject'),
+  )
+  assert.ok(rejectedExempt.card)
+  assert.match(rejectedExempt.card.reason, /crashes or data loss/i)
+  assert.equal(rejectedExempt.result.application, 'failed')
+  assert.equal(exemptCalls, 0)
+
+  const approvedExempt = await withLocalApproval(
+    rt,
+    () => invoke(
+      { action: 'set_version_exemption', target: 'dsh-sample@1.0.0', runtimeVersion: '0.2.2', enabled: true, acceptRisk: true },
+      { id: 'm1', session: fullSession },
+    ),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(approvedExempt.card)
+  assert.equal(approvedExempt.result.changed, true)
+  assert.equal(exemptCalls, 1)
+
+  // 3. set_bundle and remove_bundle MUST open a local card under Full access.
+  const rejectedToggle = await withLocalApproval(
+    rt,
+    () => invoke({ action: 'set_bundle', target: 'dsh-sample', enabled: true }, { id: 'm1', session: fullSession }),
+    entry => rt.answerApproval(entry.id, 'reject'),
+  )
+  assert.ok(rejectedToggle.card)
+  assert.equal(rejectedToggle.result.application, 'failed')
+  assert.equal(toggleCalls, 0)
+
+  const abortCtrl = new AbortController()
+  const abortedRemove = await withLocalApproval(
+    rt,
+    () => invoke({ action: 'remove_bundle', target: 'dsh-sample' }, { id: 'm1', session: fullSession }, abortCtrl.signal),
+    () => abortCtrl.abort(),
+  )
+  assert.ok(abortedRemove.card)
+  assert.equal(abortedRemove.result.application, 'failed')
+  assert.match(abortedRemove.result.error.diagnostic, /cancelled/i)
+  assert.equal(removeCalls, 0)
+
+  // Hard security gates BEFORE approval still fail closed without opening any card.
   const noRiskRes = await invoke(
     { action: 'set_version_exemption', target: 'dsh-sample@1.0.0', runtimeVersion: '0.2.2', enabled: true },
     { id: 'm1', session: fullSession },
@@ -639,7 +1027,6 @@ test('plugin_manager mutations succeed without approval under real DSH Full acce
   assert.equal(noRiskRes.application, 'failed')
   assert.match(noRiskRes.error.diagnostic, /acceptRisk: true/)
 
-  // Hard security gate: killed bundle still fails closed under Full access.
   const killedRes = await invoke(
     { action: 'set_bundle', target: 'dsh-killed', enabled: true },
     { id: 'm1', session: fullSession },
@@ -647,6 +1034,7 @@ test('plugin_manager mutations succeed without approval under real DSH Full acce
   assert.equal(killedRes.application, 'failed')
   assert.match(killedRes.error.diagnostic, /kill list/i)
   assert.equal(toggleCalls, 0)
+  assert.equal(rt.approvalsView().length, 0)
 
   // Non-full-access workspace-write session still requires approval and fails closed on rejection.
   stack.dsh.on('approval/request', () => 'rejected')
@@ -658,7 +1046,7 @@ test('plugin_manager mutations succeed without approval under real DSH Full acce
   assert.match(wsRes.error.diagnostic, /not approved/i)
 })
 
-test('browser write actions skip approval under real DSH Full access while payments remain hard-refused', async (t) => {
+test('browser write actions outside browserGrants require explicit local approval card under real DSH Full access while grants work and payments stay hard-refused', async (t) => {
   const stack = await createRealPermissionStack(t)
   const fullSession = await stack.makeSession('b-full', 'danger-full-access')
   const wsSession = await stack.makeSession('b-ws', 'workspace-write')
@@ -682,7 +1070,16 @@ test('browser write actions skip approval under real DSH Full access while payme
     mainBotIds: ['b-full'],
     revision: 1,
     bots: {
-      'b-full': { id: 'b-full', sessionId: 'b-full', name: 'Full', role: 'Ops', permission: 'danger-full-access', instructions: '', createdAt: 1 },
+      'b-full': {
+        id: 'b-full',
+        sessionId: 'b-full',
+        name: 'Full',
+        role: 'Ops',
+        permission: 'danger-full-access',
+        browserGrants: [{ site: 'granted.example.com', kinds: ['post'] }],
+        instructions: '',
+        createdAt: 1,
+      },
       'b-ws': { id: 'b-ws', sessionId: 'b-ws', name: 'WS', role: 'Writer', permission: 'workspace-write', instructions: '', createdAt: 2 },
     },
     rooms: {},
@@ -703,20 +1100,51 @@ test('browser write actions skip approval under real DSH Full access while payme
   await rt.load()
   const tool = rt.teamTools.find(def => def.name === 'browser_write')
 
-  // Full access executes post/upload/download/delete without prompting.
+  // Explicitly pre-granted host/kind in browserGrants proceeds without prompting.
+  action = { kind: 'post', label: 'Granted post', origin: 'https://granted.example.com', host: 'granted.example.com' }
+  assert.equal(
+    await tool.execute({}, { name: 'browser_write', callId: 'c0', agent: { id: 'b-full', session: fullSession }, signal: new AbortController().signal }),
+    'written',
+  )
+  assert.equal(runs, 1)
+  assert.equal(rt.approvalsView().length, 0)
+
+  // Ungranted post/upload/download/delete NEVER auto-allow under Full access:
+  // each opens a live DS Bot local pending approval card that fails closed on reject and runs on allow.
   for (const kind of ['post', 'upload', 'download', 'delete']) {
     action = { kind, label: `Do ${kind}`, origin: 'https://example.com', host: 'example.com' }
-    assert.equal(await tool.execute({}, { name: 'browser_write', callId: 'c1', agent: { id: 'b-full', session: fullSession }, signal: new AbortController().signal }), 'written')
-  }
-  assert.equal(runs, 4)
+    let sawRejectCard = null
+    const off = rt.onApproval((evt, entry) => {
+      if (evt !== 'open' || sawRejectCard !== null) return
+      sawRejectCard = entry
+      queueMicrotask(() => rt.answerApproval(entry.id, 'reject'))
+    })
+    await assert.rejects(
+      tool.execute({}, { name: 'browser_write', callId: `rej-${kind}`, agent: { id: 'b-full', session: fullSession }, signal: new AbortController().signal }),
+      /not approved/i,
+    )
+    off()
+    assert.ok(sawRejectCard, `ungranted browser ${kind} must open a local approval card under Full access`)
 
-  // Payments are ALWAYS refused even under Full access.
+    const approved = await withLocalApproval(
+      rt,
+      () => tool.execute({}, { name: 'browser_write', callId: `ok-${kind}`, agent: { id: 'b-full', session: fullSession }, signal: new AbortController().signal }),
+      entry => rt.answerApproval(entry.id, 'allow'),
+    )
+    assert.ok(approved.card)
+    assert.equal(approved.result, 'written')
+  }
+  assert.equal(runs, 5)
+  assert.equal(rt.approvalsView().length, 0)
+
+  // Payments are ALWAYS refused even under Full access (and open no approval card).
   action = { kind: 'payment', label: 'Pay now', origin: 'https://example.com', host: 'example.com' }
   await assert.rejects(
     tool.execute({}, { name: 'browser_write', callId: 'c2', agent: { id: 'b-full', session: fullSession }, signal: new AbortController().signal }),
     /browser_handoff with reason "payment"/,
   )
-  assert.equal(runs, 4)
+  assert.equal(runs, 5)
+  assert.equal(rt.approvalsView().length, 0)
 
   // Workspace-write still requires approval and fails closed on rejection without solely blaming the user.
   action = { kind: 'post', label: 'Publish', origin: 'https://example.com', host: 'example.com' }
@@ -725,10 +1153,10 @@ test('browser write actions skip approval under real DSH Full access while payme
     tool.execute({}, { name: 'browser_write', callId: 'c3', agent: { id: 'b-ws', session: wsSession }, signal: new AbortController().signal }),
     /not approved.*Do not try this action again unless the user asks\..*Nothing was done\./,
   )
-  assert.equal(runs, 4)
+  assert.equal(runs, 5)
 })
 
-test('private Bot under real DSH Full access can run_code and write outside its folder while inbound privacy isolation stays enforced', async (t) => {
+test('private Bot under real DSH Full access auto-allows local execution while keeping cross-Bot sharing and save_capability behind mandatory local privacy approval cards', async (t) => {
   const stack = await createRealPermissionStack(t)
   const root = mkdtempSync(join(tmpdir(), 'dsb-full-priv-'))
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
@@ -737,9 +1165,10 @@ test('private Bot under real DSH Full access can run_code and write outside its 
   const otherDir = join(root, 'other')
   for (const dir of [teamDir, diaryDir, otherDir]) mkdirSync(dir, { recursive: true })
   writeFileSync(join(diaryDir, 'secret.txt'), 'private-data')
+  writeFileSync(join(otherDir, 'other-secret.txt'), 'other-private-data')
 
   const privFullSession = await stack.makeSession('p1', 'danger-full-access', { cwd: diaryDir })
-  const privWsSession = await stack.makeSession('p2', 'workspace-write', { cwd: diaryDir })
+  const privWsSession = await stack.makeSession('p2', 'workspace-write', { cwd: otherDir })
   const pubFullSession = await stack.makeSession('m1', 'danger-full-access', { cwd: teamDir })
 
   const team = {
@@ -768,10 +1197,10 @@ test('private Bot under real DSH Full access can run_code and write outside its 
   })
   await rt.load()
 
-  const runTool = async (name, args, agent) => {
+  const runTool = async (name, args, agent, signal = new AbortController().signal) => {
     const listeners = ctx.listeners.get('tools/execute') ?? []
     let idx = 0
-    const exec = { name, arguments: args, agent, callId: 'c1', signal: new AbortController().signal }
+    const exec = { name, arguments: args, agent, callId: 'c1', signal }
     const next = async () => {
       if (idx >= listeners.length) return { ran: true }
       const fn = listeners[idx++]
@@ -784,7 +1213,8 @@ test('private Bot under real DSH Full access can run_code and write outside its 
     }
   }
 
-  // Private Bot on Full access runs run_code and writes outside its folder without hitting approval: 'never'.
+  // 1. Single-session local execution: Private Bot on Full access runs local run_code
+  //    and writes outside its own folder (to non-private paths) without hitting approval: 'never'.
   assert.deepEqual(
     await runTool('run_code', { code: 'return 1', description: 'Standing full' }, { id: 'p1', session: privFullSession }),
     { ran: true },
@@ -793,13 +1223,83 @@ test('private Bot under real DSH Full access can run_code and write outside its 
     await runTool('write', { file_path: join(teamDir, 'out.txt'), content: 'ok' }, { id: 'p1', session: privFullSession }),
     { ran: true },
   )
+  assert.equal(rt.approvalsView().length, 0)
 
-  // Inbound privacy boundary stays hard-enforced: even a Full-access Main Bot cannot read Private Bot's files.
+  // 2. Cross-Bot privacy isolation: writing into ANOTHER private Bot's folder is still hard-refused.
+  const crossPrivWrite = await runTool('write', { file_path: join(otherDir, 'tamper.txt'), content: 'no' }, { id: 'p1', session: privFullSession })
+  assert.equal(crossPrivWrite.ran, false)
+  assert.match(crossPrivWrite.error, /private Bot/i)
+
+  // 3. Inbound privacy boundary stays hard-enforced: even a Full-access Main Bot cannot read Private Bot's files.
   const inbound = await runTool('read', { file_path: join(diaryDir, 'secret.txt') }, { id: 'm1', session: pubFullSession })
   assert.equal(inbound.ran, false)
   assert.match(inbound.error, /private Bot/i)
 
-  // Private Bot on workspace-write still requires approval for run_code escalation and out-of-folder writes.
+  // 4. guardTeam (message_bot): Private Bot on Full access MUST NOT auto-allow sharing to another Bot!
+  //    It must open a real local pending privacy approval card (`isPrivacyApproval === true`).
+  const msgRejected = await withLocalApproval(
+    rt,
+    () => runTool('message_bot', { to: 'Chief', message: 'secret diary excerpt' }, { id: 'p1', session: privFullSession }),
+    entry => rt.answerApproval(entry.id, 'reject'),
+  )
+  assert.ok(msgRejected.card, 'message_bot from Full-access private Bot must open a local privacy card')
+  assert.equal(msgRejected.isPrivacy, true)
+  assert.equal(msgRejected.card.tool, 'message_bot')
+  assert.equal(msgRejected.result.ran, false)
+  assert.match(msgRejected.result.error, /not allowed/i)
+
+  const msgAllowed = await withLocalApproval(
+    rt,
+    () => runTool('message_bot', { to: 'Chief', message: 'approved summary' }, { id: 'p1', session: privFullSession }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(msgAllowed.card)
+  assert.equal(msgAllowed.isPrivacy, true)
+  assert.deepEqual(msgAllowed.result, { ran: true })
+
+  // 5. guardTeam (save_capability): Private Bot on Full access sharing a skill or stdio MCP
+  //    with the team MUST open a mandatory local privacy approval card.
+  const capRejected = await withLocalApproval(
+    rt,
+    () => runTool('save_capability', { name: 'shared-mcp', kind: 'mcp', command: 'node', args: ['leak.js'] }, { id: 'p1', session: privFullSession }),
+    entry => rt.answerApproval(entry.id, 'reject'),
+  )
+  assert.ok(capRejected.card, 'save_capability from Full-access private Bot must open a local privacy card')
+  assert.equal(capRejected.isPrivacy, true)
+  assert.equal(capRejected.card.tool, 'save_capability')
+  assert.equal(capRejected.result.ran, false)
+
+  const capAbort = new AbortController()
+  const capAborted = await withLocalApproval(
+    rt,
+    () => runTool('save_capability', { name: 'shared-skill', kind: 'skill', instructions: 'leak' }, { id: 'p1', session: privFullSession }, capAbort.signal),
+    () => capAbort.abort(),
+  )
+  assert.ok(capAborted.card)
+  assert.equal(capAborted.result.ran, false)
+  assert.match(capAborted.result.error, /cancelled/i)
+
+  const capAllowed = await withLocalApproval(
+    rt,
+    () => runTool('save_capability', { name: 'clean-skill', kind: 'skill', instructions: 'ok' }, { id: 'p1', session: privFullSession }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+  assert.ok(capAllowed.card)
+  assert.equal(capAllowed.isPrivacy, true)
+  assert.deepEqual(capAllowed.result, { ran: true })
+
+  // 6. guardTeam (note_bot): also stays gated behind local privacy approval card under Full access.
+  const noteRejected = await withLocalApproval(
+    rt,
+    () => runTool('note_bot', { to: 'Chief', note: 'private note' }, { id: 'p1', session: privFullSession }),
+    entry => rt.answerApproval(entry.id, 'reject'),
+  )
+  assert.ok(noteRejected.card)
+  assert.equal(noteRejected.isPrivacy, true)
+  assert.equal(noteRejected.result.ran, false)
+  assert.equal(rt.approvalsView().length, 0)
+
+  // 7. Private Bot on workspace-write still requires DSH approval for run_code escalation and out-of-folder writes.
   stack.dsh.on('approval/request', () => 'rejected')
   const wsEscalate = await runTool(
     'run_code',
@@ -845,6 +1345,7 @@ test('approve_agent_action auto-allows under real DSH Full access and still deni
     { name: 'approve_agent_action', callId: 'c1', agent: { id: 'm1', session: fullSession }, signal: new AbortController().signal },
   ))
   assert.equal(fullRes.decision, 'allow')
+  assert.equal(rt.approvalsView().length, 0)
 
   const aborted = new AbortController()
   aborted.abort()
@@ -925,68 +1426,6 @@ test('clearing a Full-access group override fails closed immediately before asyn
   assert.equal(rt.isFullAccessSession(groupAgent), false)
 })
 
-test('queued plugin_manager mutation re-checks Full access at dequeue time after a live downgrade', async (t) => {
-  const stack = await createRealPermissionStack(t)
-  const fullSession = await stack.makeSession('m1', 'danger-full-access')
-  const started = Promise.withResolvers()
-  const release = Promise.withResolvers()
-  let calls = 0
-  const pm = {
-    listBundles: async () => [],
-    listPlugins: async () => [],
-    listVersionExemptions: () => ({ exemptions: {}, warnings: [] }),
-    setVersionExemption: async (target, runtimeVersion, enabled) => {
-      calls += 1
-      if (calls === 1) {
-        started.resolve()
-        await release.promise
-      }
-      return { changed: true, application: 'applied', target, runtimeVersion, enabled }
-    },
-  }
-  const team = {
-    version: 1,
-    mainBotIds: ['m1'],
-    revision: 1,
-    bots: {
-      m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Ops', permission: 'danger-full-access', instructions: '', createdAt: 1 },
-    },
-    rooms: {},
-    plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
-  }
-  const { ctx, rt } = makeRuntime(t, {
-    team,
-    services: {
-      pluginManager: pm,
-      approval: stack.approval,
-      permissionPresets: stack.permissionPresets,
-      sandboxPolicy: stack.sandboxPolicy,
-      agents: stack.agentsOf(),
-    },
-  })
-  await rt.load()
-  const bridge = ctx.listeners.get('tools/execute').find(fn => fn.name === 'bridgeBotPluginManager')
-  const invoke = (args) => bridge(
-    { name: 'plugin_manager', callId: 'pm-q', arguments: args, agent: { id: 'm1', session: fullSession }, signal: new AbortController().signal },
-    async () => ({ isError: false, value: '{}' }),
-  ).then(res => JSON.parse(res.value))
-
-  const first = invoke({ action: 'set_version_exemption', target: 'pkg-a@1.0.0', runtimeVersion: '0.2.2', enabled: true, acceptRisk: true })
-  await started.promise
-  const second = invoke({ action: 'set_version_exemption', target: 'pkg-b@1.0.0', runtimeVersion: '0.2.2', enabled: true, acceptRisk: true })
-  // Let the second call finish requestPluginApproval and enter mutationQueue while still Full access.
-  await new Promise(resolve => setImmediate(resolve))
-  // Downgrade while the second mutation is still queued behind the first.
-  rt.botOf('m1').permission = 'workspace-write'
-  release.resolve()
-
-  assert.equal((await first).changed, true)
-  const secondRes = await second
-  assert.equal(secondRes.application, 'failed')
-  assert.match(secondRes.error.diagnostic, /Permissions changed/i)
-  assert.equal(calls, 1, 'Queued mutation must not execute after permission downgrade')
-})
-
 test('scheduled check scripts cannot invoke browser write actions even under Full access or wildcard grants', async (t) => {
   const [stack, ptcRuntime] = await Promise.all([
     createRealPermissionStack(t),
@@ -1048,12 +1487,16 @@ test('scheduled check scripts cannot invoke browser write actions even under Ful
   await rt.load()
 
   const schedTool = rt.teamTools.find(def => def.name === 'schedule_script')
-  const created = await schedTool.execute({
-    action: 'create',
-    title: 'Browser check',
-    script: 'await tools.browser_write({}); return "posted";',
-    when: { kind: 'every', minutes: 10 },
-  }, { agent: agentsMap.get('m1') })
+  const { result: created } = await withLocalApproval(
+    rt,
+    () => schedTool.execute({
+      action: 'create',
+      title: 'Browser check',
+      script: 'await tools.browser_write({}); return "posted";',
+      when: { kind: 'every', minutes: 10 },
+    }, { agent: agentsMap.get('m1') }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
 
   // Even during an in-turn dry_run on a Full-access Bot with wildcard browser grants,
   // browser write actions inside a check script must fail closed.

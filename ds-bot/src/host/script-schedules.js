@@ -1147,7 +1147,7 @@ export function createScriptSchedules(rt) {
     return out
   }
 
-  async function createTask({ target, title, script, prompt = '', when, timeoutMs, runnerBotId, beforeCommit }) {
+  async function createTask({ target, title, script, prompt = '', when, timeoutMs, runnerBotId }) {
     if (!isAvailable()) throw invalid('Code Mode runtime (ptcRuntime) is not available in this host.')
     const resolvedTarget = resolveTargetInput(target)
     if (resolvedTarget.kind === 'room' && rt.groupVaultUnavailable?.()) {
@@ -1191,7 +1191,6 @@ export function createScriptSchedules(rt) {
       state: {},
     }
     await mutateStore((draft) => {
-      beforeCommit?.()
       draft.tasks.push(record)
     })
     armTimer()
@@ -1235,10 +1234,9 @@ export function createScriptSchedules(rt) {
     armTimer()
   }
 
-  async function updateTask(id, patch, { beforeCommit } = {}) {
+  async function updateTask(id, patch) {
     const nowMs = Date.now()
     const updated = await mutateStore((draft) => {
-      beforeCommit?.()
       const task = draft.tasks.find(item => item.id === id)
       if (task === undefined) throw invalid('No such task')
       if (task.target?.kind === 'room' && rt.groupVaultUnavailable?.()) {
@@ -1335,12 +1333,12 @@ export function createScriptSchedules(rt) {
     return task.target?.kind === 'bot' && task.target.botId === scope.owner.botId
   }
 
-  // Mirrors `privacy.js` approval contract: Full access skips approval prompts,
-  // otherwise fail-closed when approval/session is unavailable, route via
-  // `rt.requestActionApproval`, and require `'allowed-once'`.
+  // Mirrors `privacy.js` approval contract: always requires explicit user approval
+  // (including under Full access via DS Bot's local pending card path), fail-closed
+  // when approval/session is unavailable, route via `rt.requestActionApproval`, and
+  // require `'allowed-once'`.
   async function requireScriptApproval(exec, toolName, { action, title, script, when }) {
     if (exec.signal?.aborted) throw refused('The approval was cancelled.')
-    if (rt.isFullAccessSession?.(exec.agent)) return { autoAllowed: true }
     const approval = ctx.get?.('approval')
     if (approval === undefined || typeof approval.request !== 'function' || exec.agent?.session === undefined) {
       throw refused('Scheduled check scripts require user approval, and approval is unavailable in this session.')
@@ -1358,7 +1356,7 @@ export function createScriptSchedules(rt) {
       displayReason: { en, zh },
       ...(exec.signal ? { signal: exec.signal } : {}),
     }, { kind: 'script-schedule', arguments: { title, when, script } })
-    if (outcome === 'allowed-once') return { autoAllowed: false }
+    if (outcome === 'allowed-once') return
     // DSH's `never` policy on non-full-access headless/delegated sessions also answers 'rejected'.
     throw refused(outcome === 'rejected'
       ? 'The scheduled check script was not approved (declined by the user or approval prompts are disabled in this session).'
@@ -1384,7 +1382,7 @@ export function createScriptSchedules(rt) {
   if (Array.isArray(rt.teamTools)) rt.teamTools.push(
     defineTool({
       name: 'schedule_script',
-      description: 'Manage zero-token Code Mode check-script scheduled tasks for this chat or group. On each tick, the TypeScript/JS script runs via await tools.<name>(args) and await state.get(key) / state.set({ key, value }) / state.delete(key) / state.keys(); returning null/false/empty finishes silently with 0 tokens, while returning a non-empty prompt string wakes this chat. User approval is requested when creating or changing a script (not required under Full access).',
+      description: 'Manage zero-token Code Mode check-script scheduled tasks for this chat or group. On each tick, the TypeScript/JS script runs via await tools.<name>(args) and await state.get(key) / state.set({ key, value }) / state.delete(key) / state.keys(); returning null/false/empty finishes silently with 0 tokens, while returning a non-empty prompt string wakes this chat. User approval is requested when creating or changing a script.',
       parameters: {
         action: { type: 'string', enum: ['create', 'list', 'edit', 'delete', 'run'], required: true, description: 'Operation to perform.' },
         id: { type: 'string', description: 'Task id (sc_...), required for edit, delete, and run.' },
@@ -1428,18 +1426,13 @@ export function createScriptSchedules(rt) {
             const cleanTitle = String(args.title ?? '').trim()
             const cleanScript = validateScriptText(args.script)
             const normalizedWhen = normalizeWhen(args.when)
-            const approval = await requireScriptApproval(exec, 'schedule_script', {
+            await requireScriptApproval(exec, 'schedule_script', {
               action: 'Create',
               title: cleanTitle || 'Scheduled check',
               script: cleanScript,
               when: normalizedWhen,
             })
-            const beforeCommit = () => {
-              if (exec.signal?.aborted) throw refused('The approval was cancelled.')
-              if (approval.autoAllowed && !rt.isFullAccessSession?.(exec.agent)) {
-                throw refused('Permissions changed before the scheduled check script could be saved. Retry under the current permission mode.')
-              }
-            }
+            if (exec.signal?.aborted) throw refused('The approval was cancelled.')
             const created = await createTask({
               target: scope.targetId,
               title: cleanTitle,
@@ -1448,7 +1441,6 @@ export function createScriptSchedules(rt) {
               when: normalizedWhen,
               timeoutMs: args.timeout_ms,
               ...(scope.runnerBotId === undefined ? {} : { runnerBotId: scope.runnerBotId }),
-              beforeCommit,
             })
             return {
               id: created.id,
@@ -1460,21 +1452,15 @@ export function createScriptSchedules(rt) {
           case 'edit': {
             const existing = loadStore().tasks.find(item => item.id === args.id)
             if (existing === undefined || !ownsTask(scope, existing)) throw invalid('No such task')
-            let approval = null
             if (args.script !== undefined) {
               const cleanScript = validateScriptText(args.script)
-              approval = await requireScriptApproval(exec, 'schedule_script', {
+              await requireScriptApproval(exec, 'schedule_script', {
                 action: 'Update',
                 title: String(args.title ?? existing.title).trim(),
                 script: cleanScript,
                 when: args.when ?? existing.when,
               })
-            }
-            const beforeCommit = approval === null ? undefined : () => {
               if (exec.signal?.aborted) throw refused('The approval was cancelled.')
-              if (approval.autoAllowed && !rt.isFullAccessSession?.(exec.agent)) {
-                throw refused('Permissions changed before the scheduled check script could be saved. Retry under the current permission mode.')
-              }
             }
             const updated = await updateTask(args.id, {
               ...(args.title !== undefined ? { title: args.title } : {}),
@@ -1483,7 +1469,7 @@ export function createScriptSchedules(rt) {
               ...(args.when !== undefined ? { when: args.when } : {}),
               ...(args.active !== undefined ? { active: args.active } : {}),
               ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
-            }, { beforeCommit })
+            })
             return {
               id: updated.id,
               title: updated.title,

@@ -237,9 +237,13 @@ export function install(rt) {
     if (policy !== undefined) {
       const presets = ctx.get?.('permissionPresets')
       if (agent?.session !== undefined && policy.resolve({ session: agent.session }).mode === 'danger-full-access') {
-        if (presets === undefined) return
         if (typeof rt.isFullAccessSession === 'function') {
-          if (rt.isFullAccessSession(agent)) return
+          if (rt.isFullAccessSession(agent)) {
+            if (exec.signal?.aborted) throw new Error('The approval was cancelled, so nothing changed.')
+            return
+          }
+        } else if (presets === undefined) {
+          return
         } else {
           try {
             if (presets.current?.(agent.session) === 'danger-full-access') return

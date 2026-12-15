@@ -199,18 +199,16 @@ function attachNextStep(result, fallbackTarget) {
 export function installPluginManagerBridge(rt, api) {
   const { ctx } = rt
   let mutationQueue = Promise.resolve()
-  const enqueueMutation = (signal, fn, beforeRun) => {
+  const enqueueMutation = (signal, fn) => {
     const run = mutationQueue.then(async () => {
       if (signal?.aborted) {
         throw Object.assign(new Error('The plugin operation was cancelled, so nothing changed.'), { code: 'bot/cancelled' })
       }
-      beforeRun?.()
       return fn()
     }, async () => {
       if (signal?.aborted) {
         throw Object.assign(new Error('The plugin operation was cancelled, so nothing changed.'), { code: 'bot/cancelled' })
       }
-      beforeRun?.()
       return fn()
     })
     mutationQueue = run.then(() => {}, () => {})
@@ -221,7 +219,6 @@ export function installPluginManagerBridge(rt, api) {
     if (exec.signal?.aborted) {
       throw new Error('The approval was cancelled, so nothing changed.')
     }
-    if (rt.isFullAccessSession?.(exec.agent)) return { autoAllowed: true }
     const approval = ctx.get?.('approval')
     if (approval === undefined || typeof rt.requestActionApproval !== 'function' || exec.agent?.session === undefined) {
       throw new Error('This plugin change needs the user\'s approval, and there is no way to ask here, so nothing changed. The user can make this change in Settings → Plugins.')
@@ -252,7 +249,7 @@ export function installPluginManagerBridge(rt, api) {
       const detail = typeof error?.message === 'string' && error.message.trim() ? ` (${error.message.trim()})` : ''
       throw new Error(`Could not request user approval${detail}, so nothing changed. The user can make this change in Settings → Plugins.`)
     }
-    if (outcome === 'allowed-once') return { autoAllowed: false }
+    if (outcome === 'allowed-once') return
     if (outcome === 'rejected') {
       throw new Error('This plugin change was not approved (either rejected or approval prompts are disabled in this session), so nothing changed. The user can make this change in Settings → Plugins.')
     }
@@ -261,12 +258,6 @@ export function installPluginManagerBridge(rt, api) {
     }
     throw new Error('The plugin change needed the user\'s approval, and no one could answer, so nothing changed. The user can make this change in Settings → Plugins.')
   }
-
-  const recheckFullAccess = (approval, exec) => (approval?.autoAllowed ? () => {
-    if (!rt.isFullAccessSession?.(exec.agent)) {
-      throw new Error('Permissions changed before this plugin operation started, so nothing changed. Retry under the current permission mode.')
-    }
-  } : undefined)
 
   ctx.on('tools/execute', async function bridgeBotPluginManager(exec, next) {
     if (exec.name !== 'plugin_manager') return next()
@@ -381,9 +372,8 @@ export function installPluginManagerBridge(rt, api) {
       if (typeof pluginManager?.setVersionExemption !== 'function') {
         return failResult('operation-error', 'Version exemption management is unavailable in this environment.')
       }
-      let approval
       try {
-        approval = await requestPluginApproval(exec, bot, {
+        await requestPluginApproval(exec, bot, {
           action,
           target: rawTarget,
           runtimeVersion,
@@ -396,7 +386,6 @@ export function installPluginManagerBridge(rt, api) {
         const result = await enqueueMutation(
           exec.signal,
           () => pluginManager.setVersionExemption(rawTarget, runtimeVersion, args.enabled, args.acceptRisk),
-          recheckFullAccess(approval, exec),
         )
         return okResult(attachNextStep(result, rawTarget))
       } catch (error) {
@@ -451,9 +440,8 @@ export function installPluginManagerBridge(rt, api) {
       if (args.enabled && ownerItem?.status === 'unverifiable') {
         return failResult('operation-error', `${ownerItem.name} (${ownerItem.packageName || ownerItem.id}) could not be verified safely${ownerItem.error ? ` (${ownerItem.error})` : ''}. Remove and reinstall it instead.`)
       }
-      let approval
       try {
-        approval = await requestPluginApproval(exec, bot, {
+        await requestPluginApproval(exec, bot, {
           action,
           target: rawTarget,
           moduleName: entry.moduleName,
@@ -463,11 +451,7 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('operation-error', error.message)
       }
       try {
-        const result = await enqueueMutation(
-          exec.signal,
-          () => pluginManager.setPluginEnabled(rawTarget, args.enabled),
-          recheckFullAccess(approval, exec),
-        )
+        const result = await enqueueMutation(exec.signal, () => pluginManager.setPluginEnabled(rawTarget, args.enabled))
         return okResult(attachNextStep(result, rawTarget))
       } catch (error) {
         return failResult('operation-error', error?.message || 'Could not update plugin entry state.')
@@ -522,9 +506,8 @@ export function installPluginManagerBridge(rt, api) {
       const effectiveSlot = enableAfterInstall
         ? (item?.slot ?? api.inferredSlotForSpec?.(installSpec) ?? null)
         : null
-      let approval
       try {
-        approval = await requestPluginApproval(exec, bot, {
+        await requestPluginApproval(exec, bot, {
           action,
           item,
           spec: installSpec,
@@ -544,7 +527,7 @@ export function installPluginManagerBridge(rt, api) {
           ...(approvedBuilds.length > 0 ? { approvedBuilds } : {}),
           ...(registry ? { registry } : {}),
           enableAfterInstall,
-        }), recheckFullAccess(approval, exec))
+        }))
         const result = out?.result
         const nextPlugins = out?.view?.plugins ?? []
         const after = (item ? resolveDshItem(nextPlugins, item.id).item : null)
@@ -600,9 +583,8 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('operation-error', 'Plugin removal is unavailable in this environment.')
       }
       const slotFallback = item.slot ? (api.slotDefaultFor?.(item.slot) ?? null) : null
-      let approval
       try {
-        approval = await requestPluginApproval(exec, bot, {
+        await requestPluginApproval(exec, bot, {
           action,
           item,
           ...(slotFallback ? { slotFallback } : {}),
@@ -611,7 +593,7 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('operation-error', error.message)
       }
       try {
-        const out = await enqueueMutation(exec.signal, () => api.removePlugin(item.id), recheckFullAccess(approval, exec))
+        const out = await enqueueMutation(exec.signal, () => api.removePlugin(item.id))
         const nextView = out?.view ?? out
         const pmResult = out?.result
         const pending = item.packageName ? api.pendingRestartFor?.(item.packageName) : null
@@ -683,9 +665,8 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('operation-error', 'Plugin toggling is unavailable in this environment.')
       }
       const slotFallback = !enabling && item.slot ? (api.slotDefaultFor?.(item.slot) ?? null) : null
-      let approval
       try {
-        approval = await requestPluginApproval(exec, bot, {
+        await requestPluginApproval(exec, bot, {
           action,
           item,
           enabled: enabling,
@@ -695,7 +676,7 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('operation-error', error.message)
       }
       try {
-        const out = await enqueueMutation(exec.signal, () => api.togglePlugin(item.id, enabling), recheckFullAccess(approval, exec))
+        const out = await enqueueMutation(exec.signal, () => api.togglePlugin(item.id, enabling))
         const nextView = out?.view ?? out
         const pmResult = out?.result
         const after = nextView?.plugins ? resolveDshItem(nextView.plugins, item.id).item : null
