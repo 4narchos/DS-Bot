@@ -480,3 +480,149 @@ test('dismiss-blocked drops lostUserPrompts so resume does not resend the abando
   const events = await readAllHistoryEvents(host, chief.sessionId)
   assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === abandoned).length, 0)
 })
+
+test('concurrent retries of the same burned private-chat requestId reissue once', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+  const reqId = `req-concurrent-${randomUUID()}`
+  const bodyText = `CONCURRENT-REISSUE-${randomUUID()}`
+
+  let failUserPreStep = true
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (failUserPreStep && payload.messages?.some(msg => msg?.source?.kind === 'user')) {
+      await delay(20)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const burned = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: bodyText })
+  assert.equal(burned.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+
+  failUserPreStep = false
+  const origCap = host.rt.ensureCapabilities.bind(host.rt)
+  let capCalls = 0
+  let resolveCap
+  const capGate = new Promise(resolve => { resolveCap = resolve })
+  host.rt.ensureCapabilities = async (...args) => {
+    capCalls += 1
+    if (capCalls === 1) await capGate
+    return origCap(...args)
+  }
+  t.after(() => { host.rt.ensureCapabilities = origCap })
+
+  const origPrompt = host.root.sessionController.prompt.bind(host.root.sessionController)
+  let promptCalls = 0
+  host.root.sessionController.prompt = async (req, sig) => {
+    promptCalls += 1
+    return origPrompt(req, sig)
+  }
+
+  const first = host.postBot('send', { sessionId: chief.id, requestId: reqId, text: bodyText })
+  await settle(() => capCalls >= 1, 5000, 'first retry did not reach ensureCapabilities')
+  const second = host.postBot('send', { sessionId: chief.id, requestId: reqId, text: bodyText })
+  await delay(80)
+  assert.equal(capCalls, 1, 'overlapping retry of the same requestId must wait for the in-flight sendUser')
+  resolveCap()
+  const [firstRes, secondRes] = await Promise.all([first, second])
+  assert.deepEqual(firstRes.body, { ok: true, value: true })
+  assert.deepEqual(secondRes.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+  assert.equal(promptCalls, 1, 'the waiting retry must reuse the first reissue instead of prompting again')
+
+  const events = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(
+    events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === bodyText).length,
+    1,
+    'concurrent burned retries must write the user message once',
+  )
+})
+
+test('resumeBot send-confirmed walks reissuedRpcIds back to the original requestId after user/message', async (t) => {
+  const seenStreams = []
+  const host = await createRealDshWebHost(t, {
+    onStream: async (options) => {
+      seenStreams.push(options.messages.filter(m => m.role === 'user').map(textOf))
+    },
+  })
+  const chief = await chiefOf(host)
+  const originalId = `req-alias-r0-${randomUUID()}`
+  const question = `ALIAS-CHAIN-${randomUUID()}`
+
+  let failUserPreStep = true
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (failUserPreStep && payload.messages?.some(msg => msg?.source?.kind === 'user')) {
+      await delay(20)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const burn = await host.postBot('send', { sessionId: chief.id, requestId: originalId, text: question })
+  assert.equal(burn.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const retried = await host.postBot('send', { sessionId: chief.id, requestId: originalId, text: question })
+  assert.equal(retried.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const confirmedIds = []
+  const offFeed = host.rt.subscribeFeed((event, data) => {
+    if (event === 'send-confirmed' && typeof data?.requestId === 'string') confirmedIds.push(data.requestId)
+  })
+  t.after(offFeed)
+
+  failUserPreStep = false
+  const resumed = await host.postBot('resume', { botId: chief.id })
+  assert.deepEqual(resumed.body, { ok: true, value: true })
+  await settle(() => seenStreams.length >= 1, 5000, 'resumeBot did not trigger a model stream')
+  await waitAgentIdle(host, chief.sessionId)
+
+  assert.ok(
+    confirmedIds.includes(originalId),
+    `send-confirmed must include original requestId ${originalId}, got ${JSON.stringify(confirmedIds)}`,
+  )
+  const events = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === question).length, 1)
+})
+
+test('resumeBot does not broadcast send-confirmed when the retried prompt fails before user/message', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+  const originalId = `req-noconfirm-${randomUUID()}`
+  const question = `NO-CONFIRM-${randomUUID()}`
+
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (payload.messages?.some(msg => msg?.source?.kind === 'user')) {
+      await delay(20)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const burn = await host.postBot('send', { sessionId: chief.id, requestId: originalId, text: question })
+  assert.equal(burn.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const confirmedIds = []
+  const offFeed = host.rt.subscribeFeed((event, data) => {
+    if (event === 'send-confirmed' && typeof data?.requestId === 'string') confirmedIds.push(data.requestId)
+  })
+  t.after(offFeed)
+
+  const resumed = await host.postBot('resume', { botId: chief.id })
+  assert.deepEqual(resumed.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+
+  assert.equal(
+    confirmedIds.includes(originalId),
+    false,
+    `send-confirmed must not fire for a resume that dies before user/message, got ${JSON.stringify(confirmedIds)}`,
+  )
+  const events = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === question).length, 0)
+})

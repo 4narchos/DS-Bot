@@ -373,6 +373,8 @@ export interface HostRuntime {
   /** @owner index.js */
   config: any
   /** @owner src/host/bot-tasks.js */
+  collectReissuedSourceIds: any
+  /** @owner src/host/bot-tasks.js */
   confirmSessionFlushed: any
   /** @owner src/host/connectors/index.js */
   connectorEndpoint: any
@@ -1832,6 +1834,8 @@ export interface HostRuntime {
   waitForRestore: any
   /** @owner src/host/handoffs.js */
   waitForResultPrunes: any
+  /** @owner src/host/bot-tasks.js */
+  waitForUserMessagePersisted: any
   /** @owner src/host/handoffs.js */
   waitingView: any
   /** @owner src/host/approvals.js, src/host/computer/index.js (legacy overwrite) */

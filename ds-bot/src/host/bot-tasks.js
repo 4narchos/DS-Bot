@@ -763,6 +763,28 @@ export function install(rt) {
     return current
   }
 
+  const collectReissuedSourceIds = (sid, rpcId) => {
+    const ids = []
+    if (typeof rpcId !== 'string' || rpcId === '') return ids
+    const ownerKey = reissueScopeKey(sid)
+    const map = (ownerKey !== undefined ? reissuedRpcIds.get(ownerKey) : undefined)
+      ?? (typeof sid === 'string' && sid !== '' ? reissuedRpcIds.get(sid) : undefined)
+    const reverse = new Map()
+    if (map !== undefined) {
+      for (const [from, to] of map) {
+        if (typeof from === 'string' && from !== '' && typeof to === 'string' && to !== '') reverse.set(to, from)
+      }
+    }
+    const seen = new Set()
+    let current = rpcId
+    while (typeof current === 'string' && current !== '' && !seen.has(current)) {
+      seen.add(current)
+      ids.push(current)
+      current = reverse.get(current)
+    }
+    return ids
+  }
+
   // The fiber may be disposing before this module's own disposer ran.
   const hostStopped = () => disposed || ctx.fiber?.uid === null
 
@@ -813,6 +835,107 @@ export function install(rt) {
       timer = setTimeout(() => finish(holdsRequest()), clampedTimeoutMs)
       check()
     })
+  }
+
+  const userMessageHoldsRpc = (sessionId, requestId) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || requestId === undefined) return false
+    const agent = ctx.get?.('agents')?.get?.(sessionId)
+    const events = agent?.session?.snapshotEvents?.()
+    if (!Array.isArray(events)) return false
+    return classifyAdmittedEvidence(events, {
+      includeCompletedRoomClaims: canTrustCompletedRoomClaims(sessionId),
+      isRoomClaimCancelled: roomClaimCancelChecker(sessionId),
+    }).userMessages.has(requestId)
+  }
+
+  const inboxHoldsRpc = (agent, requestId) => {
+    if (requestId === undefined || agent === undefined) return false
+    for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
+      if (list.some(msg => msg?.id === requestId || msg?.source?.rpcId === requestId)) return true
+    }
+    return false
+  }
+
+  // Inbox enqueue and agent/inbox flush are not a user/message receipt. Resume
+  // must wait for the append-only transcript write (or a failed turn) before
+  // broadcasting send-confirmed, otherwise FailedSendBar clears on a lost retry.
+  const waitForUserMessagePersisted = async (sessionId, requestId, timeoutMs = SEND_CONFIRM_CLAIM_WAIT_MS, signal) => {
+    const holds = () => userMessageHoldsRpc(sessionId, requestId)
+    const agentOf = () => ctx.get?.('agents')?.get?.(sessionId)
+    const inFlight = () => {
+      const agent = agentOf()
+      return inboxHoldsRpc(agent, requestId) || isClaimedInTurn(agent, requestId)
+    }
+    const flushThenHolds = async () => {
+      if (!holds()) return false
+      const session = agentOf()?.session ?? ctx.sessions?.get?.(sessionId)
+      if (session === undefined || typeof ctx.sessions?.flush !== 'function') return holds()
+      try {
+        const flushed = await ctx.sessions.flush(session)
+        if (flushed === false) return false
+      } catch {
+        return false
+      }
+      return holds()
+    }
+    if (holds()) return flushThenHolds()
+    if (hostStopped() || signal?.aborted === true) return false
+    if (typeof ctx.on !== 'function') return flushThenHolds()
+    const landed = await new Promise((resolve) => {
+      let settled = false
+      let timer
+      let sawInFlight = inFlight()
+      const offs = []
+      const finish = (ok) => {
+        if (settled) return
+        settled = true
+        activeAdmissionWaiters.delete(onHostDispose)
+        clearTimeout(timer)
+        signal?.removeEventListener?.('abort', onAbort)
+        for (const off of offs.splice(0)) {
+          try { off?.() } catch {}
+        }
+        resolve(ok)
+      }
+      const onHostDispose = () => finish(holds())
+      const onAbort = () => finish(holds())
+      const check = () => {
+        if (holds()) return finish(true)
+        if (hostStopped()) return finish(false)
+        if (inFlight()) sawInFlight = true
+      }
+      try {
+        offs.push(ctx.on('session/event', (evSession, ev) => {
+          if (evSession?.id !== sessionId) return
+          if (ev?.type === 'user/message') {
+            check()
+            return
+          }
+          if (ev?.type === 'agent/inbox/spliced') {
+            check()
+            return
+          }
+          if (ev?.type === 'turn/end') {
+            if (holds()) return finish(true)
+            if (sawInFlight && !inFlight()) return finish(false)
+          }
+        }))
+        offs.push(ctx.on('agent/disposed', (ev) => {
+          const disposedAgent = ev?.agent ?? ev
+          if ((disposedAgent?.id ?? disposedAgent?.session?.id) === sessionId) finish(holds())
+        }))
+      } catch {
+        finish(holds())
+        return
+      }
+      activeAdmissionWaiters.add(onHostDispose)
+      signal?.addEventListener?.('abort', onAbort, { once: true })
+      const clampedTimeoutMs = Number.isFinite(timeoutMs) ? Math.min(Math.max(0, timeoutMs), MAX_TIMER_MS) : 0
+      timer = setTimeout(() => finish(holds()), clampedTimeoutMs)
+      check()
+    })
+    if (landed !== true) return false
+    return flushThenHolds()
   }
 
   // Waits for `ctx.sessions.flush(session)` without outliving `deadline`, `signal`
@@ -2007,7 +2130,9 @@ export function install(rt) {
     isAdmittedForSend,
     inspectBurnedPrompt,
     noteReissuedPrompt,
+    collectReissuedSourceIds,
     confirmSessionFlushed,
+    waitForUserMessagePersisted,
     noteAdmittedRpc,
     noteSendPrompted,
     noteRoomLedgerRpcDurable,

@@ -2453,27 +2453,30 @@ export function install(rt) {
           const reissued = []
           for (const item of lost) {
             const freshRpcId = randomUUID()
-            agent.followup(createUserMessage({ content: item.content, source: { kind: 'user', rpcId: freshRpcId } }))
+            await Promise.resolve(agent.followup(createUserMessage({
+              content: item.content,
+              source: { kind: 'user', rpcId: freshRpcId },
+            })))
             if (typeof item.rpcId === 'string' && item.rpcId !== '') reissued.push([item.rpcId, freshRpcId])
           }
           for (const [fromRpcId, toRpcId] of reissued) {
             rt.noteReissuedPrompt?.(currentId, fromRpcId, toRpcId)
+            rt.noteSendPrompted?.(currentId, toRpcId)
           }
-          const flushed = await ctx.sessions?.flush?.(agent.session)
-          if (flushed !== false) {
-            for (const [fromRpcId, toRpcId] of reissued) {
+          const confirmedIds = new Set()
+          for (const [fromRpcId, toRpcId] of reissued) {
+            const persisted = await rt.waitForUserMessagePersisted?.(currentId, toRpcId)
+            if (persisted !== true) continue
+            const chain = rt.collectReissuedSourceIds?.(currentId, toRpcId) ?? [toRpcId]
+            if (!chain.includes(fromRpcId)) chain.push(fromRpcId)
+            for (const requestId of chain) {
+              if (typeof requestId !== 'string' || requestId === '' || confirmedIds.has(requestId)) continue
+              confirmedIds.add(requestId)
               rt.publishFeed?.('send-confirmed', {
-                requestId: fromRpcId,
+                requestId,
                 sessionId: currentId,
                 chatId: bot.id,
               })
-              if (toRpcId !== fromRpcId) {
-                rt.publishFeed?.('send-confirmed', {
-                  requestId: toRpcId,
-                  sessionId: currentId,
-                  chatId: bot.id,
-                })
-              }
             }
           }
           return

@@ -3203,7 +3203,29 @@ export function install(rt) {
     return issueReportResult === undefined ? true : { issueReportResult }
   }
 
-  Object.assign(rt, { sendUser, answerQuestion, answerView, resolveUserQuestionWait })
+  // Caller-supplied requestIds must not overlap: two retries of a burned DM
+  // key can both observe admitted:false before either records the reissue alias.
+  const inFlightCallerSends = new Map()
+  async function sendUserSerialized(args) {
+    const requestId = args?.requestId
+    const callerSupplied = args?.callerSupplied ?? requestId !== undefined
+    if (callerSupplied !== true || typeof requestId !== 'string' || requestId === '') {
+      return sendUser(args)
+    }
+    const sessionId = resolveSendTarget(args.sessionId)
+    const owner = rt.chatOwners?.get?.(sessionId) ?? rt.roomOwners?.get?.(sessionId) ?? sessionId
+    const key = `${owner}\0${requestId}`
+    const previous = inFlightCallerSends.get(key) ?? Promise.resolve()
+    const run = previous.catch(() => {}).then(() => sendUser(args))
+    inFlightCallerSends.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (inFlightCallerSends.get(key) === run) inFlightCallerSends.delete(key)
+    }
+  }
+
+  Object.assign(rt, { sendUser: sendUserSerialized, answerQuestion, answerView, resolveUserQuestionWait })
 
   async function handleBinaryUpload(request) {
     const jsonRes = (payload, status = 200) => new Response(JSON.stringify(payload), {
