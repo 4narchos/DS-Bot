@@ -551,6 +551,147 @@ test('a local endpoint inherited only from base still gets the image budget back
   ]]])
 })
 
+test('schema-expanded inherited defaults never masquerade as explicit image budgets (#3964)', async () => {
+  // Real DSH SettingsForms.describe() validates `base` through PiAiConfig, which injects
+  // requestImageMaxBytes: 1 MiB even when the raw inherited config never set it. Both the
+  // startup scan and saveProvider must read configEditor's raw inherited config for explicit
+  // provenance; otherwise the schema default is mistaken for a user choice and 4 MiB is skipped.
+  const rawInheritedProviders = {
+    'mini-local': {
+      baseURL: 'http://127.0.0.1:8686/v1',
+      models: [{ id: 'qwen-vl' }],
+    },
+  }
+  const expandedBase = PiAiConfig({ providers: structuredClone(rawInheritedProviders) }).providers.get()
+  assert.equal(expandedBase['mini-local'].requestImageMaxBytes, 1024 * 1024)
+  const build = () => {
+    const stack = dsh({
+      base: { providers: structuredClone(expandedBase) },
+      user: { providers: { 'mini-local': { apiKeyEnv: 'MINI_LOCAL_API_KEY' } } },
+    })
+    const originalGet = stack.rt.ctx.get
+    stack.rt.ctx.get = name => (name === 'configEditor'
+      ? { configuration: () => [{ entry: { options: { id: 'llm-pi-ai' } }, inherited: { providers: structuredClone(rawInheritedProviders) }, override: {} }] }
+      : originalGet(name))
+    return stack
+  }
+
+  // Startup scan backfills the real local 4 MiB because neither raw inherited nor user set it.
+  const scanned = build()
+  await scanned.rt.providersView()
+  assert.deepEqual(scanned.writes, [['llm-pi-ai', [
+    { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+  ]]])
+
+  // A remote→local save performs the same backfill instead of trusting the schema-expanded 1 MiB.
+  const moved = dsh({
+    base: { providers: structuredClone(expandedBase) },
+    user: { providers: { 'mini-local': { apiKeyEnv: 'MINI_LOCAL_API_KEY', baseURL: 'https://gateway.example/v1' } } },
+  })
+  const originalMoveGet = moved.rt.ctx.get
+  moved.rt.ctx.get = name => (name === 'configEditor'
+    ? { configuration: () => [{ entry: { options: { id: 'llm-pi-ai' } }, inherited: { providers: structuredClone(rawInheritedProviders) }, override: {} }] }
+    : originalMoveGet(name))
+  const detail = await moved.rt.providerDetail('mini-local')
+  moved.writes.length = 0
+  await moved.rt.saveProvider({ provider: 'mini-local', revision: detail.revision, patch: { baseURL: 'http://127.0.0.1:8686/v1' } })
+  const budgetOps = moved.writes.flatMap(([, list]) => list).filter(op => op.path.at(-1) === 'requestImageMaxBytes')
+  assert.deepEqual(budgetOps, [
+    { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+  ])
+})
+
+test('raw inherited image budgets set by hand are preserved exactly (#3964)', async () => {
+  for (const mib of [1, 2]) {
+    const bytes = mib * 1024 * 1024
+    const rawInheritedProviders = {
+      'mini-local': {
+        baseURL: 'http://127.0.0.1:8686/v1',
+        requestImageMaxBytes: bytes,
+        models: [{ id: 'qwen-vl' }],
+      },
+    }
+    const expandedBase = PiAiConfig({ providers: structuredClone(rawInheritedProviders) }).providers.get()
+    const { rt, writes } = dsh({
+      base: { providers: structuredClone(expandedBase) },
+      user: { providers: { 'mini-local': { apiKeyEnv: 'MINI_LOCAL_API_KEY' } } },
+    })
+    const originalGet = rt.ctx.get
+    rt.ctx.get = name => (name === 'configEditor'
+      ? { configuration: () => [{ entry: { options: { id: 'llm-pi-ai' } }, inherited: { providers: structuredClone(rawInheritedProviders) }, override: {} }] }
+      : originalGet(name))
+    await rt.providersView()
+    assert.deepEqual(writes, [], `${mib} MiB must not be overwritten by the scan`)
+    const validated = PiAiConfig(rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').value).providers.get()
+    assert.equal(validated['mini-local'].requestImageMaxBytes, bytes)
+
+    const detail = await rt.providerDetail('mini-local')
+    writes.length = 0
+    await rt.saveProvider({ provider: 'mini-local', revision: detail.revision, patch: { baseURL: 'https://gateway.example/v1' } })
+    assert.equal(writes.flatMap(([, list]) => list).some(op => op.path.at(-1) === 'requestImageMaxBytes'), false, `${mib} MiB must not be rewritten by the move`)
+    const raw = rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').user.providers['mini-local']
+    assert.equal(raw.requestImageMaxBytes, undefined, 'the user layer stays silent because inheritance already supplies the hand-set value')
+  }
+})
+
+test('moving a non-pi-ai route local never writes pi-ai-only image budget fields (#3964)', async () => {
+  // DeepSeek lives in llm-deepseek, whose schema does not accept requestImageMaxBytes.
+  // A remote→local move there must save the endpoint only and never write pi-ai-only fields.
+  const { rt, writes } = dsh()
+  const detail = await rt.providerDetail('deepseek-official')
+  writes.length = 0
+  await rt.saveProvider({ provider: 'deepseek-official', revision: detail.revision, patch: { baseURL: 'http://127.0.0.1:8686/v1' } })
+  const ops = writes.flatMap(([, list]) => list)
+  assert.deepEqual(ops, [{ op: 'set', path: ['baseURL'], value: 'http://127.0.0.1:8686/v1' }])
+  assert.equal(ops.some(op => op.path.at(-1) === 'requestImageMaxBytes'), false)
+})
+
+test('a catalog route without a stored protocol does not inherit the openai fallback for image backfill (#3964)', async () => {
+  // Anthropic's catalog protocol is anthropic-messages, but the route often stores no `api`.
+  // saveProvider must judge that stored absence, not its write-time openai-completions fallback:
+  // moving its endpoint to a local host must not write the OpenAI-only 4 MiB budget.
+  const user = {
+    providers: {
+      anthropic: {
+        baseURL: 'https://proxy.example/anthropic',
+        models: [{ id: 'claude-a' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user, catalog: { anthropic: ['claude-a'] } })
+  await rt.providersView()
+  writes.length = 0
+  const detail = await rt.providerDetail('anthropic')
+  await rt.saveProvider({ provider: 'anthropic', revision: detail.revision, patch: { baseURL: 'http://127.0.0.1:8686/v1' } })
+  const ops = writes.flatMap(([, list]) => list)
+  assert.equal(ops.some(op => op.path.at(-1) === 'requestImageMaxBytes'), false)
+  const raw = rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').user.providers.anthropic
+  assert.equal(raw.requestImageMaxBytes, undefined)
+})
+
+test('moving an explicit openai-completions route from remote to local backfills the image budget (#3964)', async () => {
+  // Positive control for the same path: a route that really is OpenAI-compatible and local
+  // gets exactly one 4 MiB write.
+  const user = {
+    providers: {
+      relay: {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user })
+  await rt.providersView()
+  writes.length = 0
+  const detail = await rt.providerDetail('relay')
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { baseURL: 'http://127.0.0.1:8686/v1' } })
+  const ops = writes.flatMap(([, list]) => list)
+  assert.deepEqual(ops.filter(op => op.path.at(-1) === 'requestImageMaxBytes'), [
+    { op: 'set', path: ['providers', 'relay', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+  ])
+})
+
 test('a newly added local custom route carries the inline image budgets (#3964)', async () => {
   const { rt, writes } = dsh()
   await rt.addProvider({

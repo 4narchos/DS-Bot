@@ -518,6 +518,42 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     return map
   }
 
+  // DSH's llm-pi-ai schema fills `requestImageMaxBytes: 1 MiB` into every provider when
+  // `settings.describe()` runs `base` through PiAiConfig, so `section.base` is already
+  // default-expanded. Feeding that expanded object into `imageBudgetForRoute`'s explicit
+  // layers would mistake the schema default for a hand-set 1 MiB and skip the local 4 MiB
+  // backfill. `configEditor` is the one seam that exposes the raw inherited configuration
+  // before expansion; when it is unavailable there is no way to distinguish provenance, so
+  // the schema-expanded base must stand as the conservative fallback.
+  const rawPiAiInherited = () => {
+    if (typeof ctx?.get !== 'function') return undefined
+    try {
+      const rows = ctx.get('configEditor')?.configuration?.()
+      const row = Array.isArray(rows) ? rows.find(item => item?.entry?.options?.id === PI_AI) : undefined
+      return row?.inherited && typeof row.inherited === 'object' ? row.inherited : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  // Effective route data and explicit provenance layers for pi-ai image-budget decisions.
+  // `baseForEffective`/`userForEffective` may carry schema-expanded endpoint/protocol values;
+  // `baseExplicit`/`userExplicit` are the raw layers used solely to decide whether a human
+  // already chose `requestImageMaxBytes`.
+  const piAiRouteLayers = (id, { userProfile = {}, baseProfile } = {}) => {
+    const user = isRecord(userProfile) ? userProfile : {}
+    const expandedBase = isRecord(baseProfile) ? baseProfile : {}
+    const rawInherited = rawPiAiInherited()
+    const rawBase = rawInherited?.providers?.[id]
+    const explicitBase = rawInherited !== undefined ? (isRecord(rawBase) ? rawBase : {}) : expandedBase
+    return {
+      baseForEffective: expandedBase,
+      userForEffective: user,
+      explicitBase,
+      explicitUser: user,
+    }
+  }
+
   // Backfill compatibility defaults onto custom routes (and catalog routes pointed at a
   // custom gateway) that were saved before DS Bot wrote `compat`, or added through DSH's
   // own Models page. Explicit user settings win per field.
@@ -537,10 +573,12 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       // Judge locality and existing budgets on the effective (base + user)
       // route, not the raw user layer: a preset in `base` may already carry
       // the endpoint or an explicit budget, and a user-layer endpoint change
-      // must never silently overwrite it.
-      const base = isRecord(baseProviders[id]) ? baseProviders[id] : {}
-      const effective = { ...base, ...profile }
-      const budget = imageBudgetForRoute(id, effective, [base, profile])
+      // must never silently overwrite it. The explicit side reads the raw
+      // inherited config before PiAiConfig expands schema defaults, so the
+      // schema's own 1 MiB is never mistaken for a hand-set value.
+      const layers = piAiRouteLayers(id, { userProfile: profile, baseProfile: baseProviders[id] })
+      const effective = { ...layers.baseForEffective, ...layers.userForEffective }
+      const budget = imageBudgetForRoute(id, effective, [layers.explicitBase, layers.explicitUser])
       if (budget !== undefined) {
         ops.push(...imageBudgetWriteOps(['providers', id], budget))
       }
@@ -1710,12 +1748,28 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     }
     // A remote→local move through this save fills the budget the same way
     // the startup scan does, unless either layer already set it explicitly.
-    const movedToLocal = Object.hasOwn(cleaned, 'baseURL')
+    // Only pi-ai routes know `requestImageMaxBytes`: writing it onto a non-pi-ai
+    // namespace (for example `llm-deepseek`) violates that adapter's schema, so
+    // the backfill is namespaced as strictly as the schema itself.
+    const movedToLocal = entry.settingsNs === PI_AI
+      && Object.hasOwn(cleaned, 'baseURL')
       && !isLocalEndpoint(profile?.baseURL) && isLocalEndpoint(nextBaseURL)
     if (movedToLocal) {
-      const effectiveNextBase = baseProfile && typeof baseProfile === 'object' ? baseProfile : {}
-      const effectiveNext = { ...effectiveNextBase, ...user, baseURL: nextBaseURL, api: nextApi }
-      const moveBudget = imageBudgetForRoute(provider, effectiveNext, [effectiveNextBase, user])
+      // `effectiveNext.api` must carry only the protocol actually stored on the
+      // route. `nextApi` is a write-time fallback that defaults to
+      // 'openai-completions'; using it here would misclassify catalog routes
+      // that never persisted `api` (anthropic/google/minimax) as OpenAI routes
+      // and wrongly backfill 4 MiB on them.
+      const storedNextApi = Object.hasOwn(cleaned, 'api')
+        ? (cleaned.api ?? baseProfile?.api)
+        : (user.api ?? baseProfile?.api)
+      // `section.base` is schema-expanded, so it may contain PiAiConfig's default
+      // `requestImageMaxBytes: 1 MiB`. Explicit provenance therefore comes from
+      // the raw inherited configuration (or, when unavailable, the conservative
+      // expanded base), while locality/protocol still judge the effective route.
+      const layers = piAiRouteLayers(provider, { userProfile: user, baseProfile })
+      const effectiveNext = { ...layers.baseForEffective, ...layers.userForEffective, baseURL: nextBaseURL, api: storedNextApi }
+      const moveBudget = imageBudgetForRoute(provider, effectiveNext, [layers.explicitBase, layers.explicitUser])
       if (moveBudget !== undefined) {
         ops.push(...imageBudgetWriteOps(entry.settingsPath, moveBudget))
       }
