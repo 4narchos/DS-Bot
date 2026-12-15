@@ -5,6 +5,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Clipboard from 'expo-clipboard'
 import Svg, { Defs, LinearGradient, Rect, Stop, SvgXml } from 'react-native-svg'
 import { lexer, type Token, type Tokens } from 'marked'
+import { checkShownView, compileDeepUiLang } from '../../../../ds-bot/src/deep-view/core-lite.js'
+import { isDeepViewFenceLanguage, isDeepViewHtmlFenceLanguage } from '../../../../ds-bot/src/deep-view/fence-languages.js'
 import { useTeam } from '../../team/context.tsx'
 import { fetchMarkdownImage, markdownImageCache, photoFromCachedImage, retainImageEntry, type CachedImage } from '../../team/image-cache.ts'
 import { t } from '../../ui/i18n.ts'
@@ -18,6 +20,31 @@ import {
   splitParagraphImages,
   tableToTsv,
 } from './markdown-model.ts'
+
+// Registered by `view.tsx` at load time so Markdown fences render through the canonical
+// `ViewCard` (`DeepViewCard`) without a circular import between `markdown.tsx` and `view.tsx`.
+type DeepViewFenceRenderProps = { title?: string; root: unknown; p: Palette; sessionId?: string }
+let renderDeepViewFenceCard: ((props: DeepViewFenceRenderProps) => React.ReactNode) | null = null
+export function registerDeepViewFenceRenderer(renderer: ((props: DeepViewFenceRenderProps) => React.ReactNode) | null) {
+  renderDeepViewFenceCard = renderer
+}
+
+function compileMobileDeepViewFence(raw: string): { title: string; view: unknown } | null {
+  const trimmed = raw.trim()
+  if (trimmed === '') return null
+  if (trimmed.startsWith('{')) {
+    try {
+      const payload = JSON.parse(trimmed) as Record<string, unknown> | null
+      const hasView = payload !== null && typeof payload === 'object' && !Array.isArray(payload) && Object.hasOwn(payload, 'view')
+      const checked = checkShownView(hasView ? payload.title : undefined, hasView ? payload.view : payload)
+      return 'error' in checked ? null : { title: checked.title, view: checked.view }
+    } catch {
+      return null
+    }
+  }
+  const compiled = compileDeepUiLang(raw, true)
+  return compiled.state === 'complete' ? compiled.shown : null
+}
 
 // Markdown in Bot text: the marked lexer walks the block tokens; each block maps
 // to RN views. Tables and fenced code scroll horizontally via RNGH so pan gestures
@@ -115,6 +142,24 @@ function Block({ token, p, ink, textColor, fs, lh, sessionId, botId, listDepth =
     }
     case 'code': {
       const code = (token as Tokens.Code)
+      const lang = typeof code.lang === 'string' ? code.lang.trim() : ''
+      if (isDeepViewHtmlFenceLanguage(lang)) {
+        return (
+          <View style={{ marginTop: top(6), marginBottom: bottom(6) }}>
+            <Text style={[typeScale.caption, { color: p.ink3 }]}>{t('Open it on the computer')}</Text>
+          </View>
+        )
+      }
+      if (isDeepViewFenceLanguage(lang) && renderDeepViewFenceCard !== null) {
+        const shown = compileMobileDeepViewFence(code.text)
+        if (shown !== null) {
+          return (
+            <View style={{ marginTop: top(6), marginBottom: bottom(6) }}>
+              {renderDeepViewFenceCard({ title: shown.title || undefined, root: shown.view, p, sessionId })}
+            </View>
+          )
+        }
+      }
       return (
         <View style={{ backgroundColor: ink.fill, borderRadius: radius.input, marginTop: top(6), marginBottom: bottom(6), borderWidth: 1, borderColor: ink.line, overflow: 'hidden' }}>
           <HScroll fade={ink.bg}>

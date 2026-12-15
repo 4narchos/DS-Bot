@@ -1,6 +1,6 @@
 // Shared team action orchestration, update polling, Bot browser bridge actions,
 // navigation helpers, and computer-use desktop bridge shared by both hosts.
-import { createBotBrowsers, serveBrowserReads } from '../bot-browsers.js'
+import { blockedAddress, browserAddress, createBotBrowsers, serveBrowserReads } from '../bot-browsers.js'
 import { noteClientError } from '../diagnostics.js'
 import { chatOfSession } from '../draft-keep.js'
 import { sameVersion } from '../dsh-offer.js'
@@ -217,18 +217,6 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     setPanelView: (view) => {
       if (!isSideApp(view) && view !== 'workspace') return
       ui.set(state => (state.details && state.view !== view ? { ...state, view, ...(view === 'details' ? { tab: null } : {}), panelYield: yieldTo(state, view) } : state))
-    },
-    toggleThreadMap: (id, force = false) => {
-      if (!id) return
-      ui.set((state) => {
-        const snap = roster.getSnapshot()
-        const sameSubject = state.details !== null && subjectOf(snap, state.details) === subjectOf(snap, id)
-        const closing = !force && sameSubject && state.view === 'chat-map' && panelFolded?.('chat-map') !== true
-        if (closing) {
-          return { ...state, details: null, view: 'details', renaming: false, tab: null, panelYield: false, ...(state.rightPanel !== undefined ? { rightPanel: null } : {}) }
-        }
-        return { ...state, inbox: false, details: id, view: 'chat-map', renaming: false, tab: null, panelYield: yieldTo(state, 'chat-map') }
-      })
     },
     // The Canvas and Reader tabs of a subject. A descriptor from a card,
     // a tool result or an unconsumed open names the file; the host proves it again on
@@ -472,14 +460,6 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     roomTodoCheck: (roomId, id, done) => after(call('room-todo', { roomId, id, done })),
     roomTodoRemove: (roomId, id) => after(call('room-todo', { roomId, id, action: 'remove' })),
     roomTodoClear: roomId => after(call('room-todo', { roomId, action: 'clear' })),
-    chatMapTodo: (payload) => {
-      const req = call('chat-map-todo', payload)
-      const touchesRoom = payload?.action === 'sync-room'
-        || payload?.action === 'clear-done'
-        || Boolean(payload?.syncedRoomTodoId)
-        || payload?.source === 'room'
-      return touchesRoom ? after(req) : req
-    },
     send: (sessionId, text, options = {}) => {
       const explicitRequestId = typeof options.requestId === 'string' && options.requestId.trim() !== ''
         ? options.requestId.trim()
@@ -1116,6 +1096,9 @@ export function createBrowserController({
       browserActivate: (botId, tabId) => ensureBrowsers()?.activate(botId, tabId),
       browserShow: (tabId, box) => ensureBrowsers()?.show(tabId, box),
       browserNavigate: (tabId, input) => ensureBrowsers()?.navigate(tabId, input),
+      // `open_browser` (host) and a clicked local-preview link both land here: a fresh
+      // tab for that Bot, in its own strip, and the right panel switches to the browser.
+      browserOpenUrl: (botId, url) => openBrowserUrlResult(botId, url).then(result => result.ok),
       browserCommand: (tabId, name) => ensureBrowsers()?.command(tabId, name),
       browserFocus: tabId => ensureBrowsers()?.focus(tabId),
       browserExecute: (tabId, script, options) => ensureBrowsers()?.execute(tabId, script, options),
@@ -1158,6 +1141,47 @@ export function createBrowserController({
     })
   }
 
+  async function openBrowserUrlResult(botId, url) {
+    const inst = ensureBrowsers()
+    if (!inst || typeof botId !== 'string' || botId === '') return { ok: false, error: 'This Bot has no browser panel here.' }
+    // Callers may hold a Session id (a chat row) rather than the Bot id.
+    const target = ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id)
+    if (!target) return { ok: false, error: 'This Bot has no browser panel here.' }
+    const resolved = browserAddress(url)
+    if (resolved === null || blockedAddress(resolved)) {
+      return { ok: false, error: resolved === null ? 'Only http and https addresses open here.' : 'Cloud metadata addresses do not open here.' }
+    }
+    inst.ensureTabs(target.ownerId)
+    const prevActive = inst.tabs.getSnapshot()[target.ownerId]?.active ?? null
+    const tabId = inst.openTab(target.ownerId)
+    if (!tabId) return { ok: false, error: 'Could not open a browser tab.' }
+    let opened = false
+    let navError
+    try {
+      opened = (await inst.navigate(tabId, resolved)) === true
+      if (!opened) navError = inst.pages.getSnapshot()[tabId]?.error
+    } catch (error) {
+      navError = error instanceof Error ? error.message : String(error)
+    }
+    if (!opened) {
+      await inst.closeTab(target.ownerId, tabId).catch(() => {})
+      if (prevActive && inst.tabs.getSnapshot()[target.ownerId]?.ids.includes(prevActive)) {
+        inst.activate(target.ownerId, prevActive)
+      }
+      return { ok: false, error: navError || 'Could not open that page.' }
+    }
+    ui.set(state => ({
+      ...state,
+      inbox: false,
+      details: target.detailsId,
+      view: 'browser',
+      renaming: false,
+      tab: null,
+      panelYield: yieldBrowser(state),
+    }))
+    return { ok: true }
+  }
+
   const start = () => {
     if (!hasBrowser) return () => {}
     activeStop?.()
@@ -1170,7 +1194,7 @@ export function createBrowserController({
       const snapshot = roster.getSnapshot()
       if (!snapshot.ready) return
       const on = snapshot.browser === true
-      if (on && !stopReads) stopReads = serveBrowserReads({ browsers: inst, post: call })
+      if (on && !stopReads) stopReads = serveBrowserReads({ browsers: { ...inst, openUrl: openBrowserUrlResult }, post: call })
       if (!on && stopReads) { stopReads(); stopReads = null }
       const retainIds = [...snapshot.bots.map(bot => bot.id), ...extraRetainIds()]
       void Promise.resolve(inst.retain(retainIds)).catch(() => {})
@@ -1432,6 +1456,16 @@ export function assembleTeamActions({
       baseActions.toggleDetails(id, force)
       host.afterToggleDetails?.()
     },
+    ...(typeof host.afterPluginsChange === 'function'
+      ? Object.fromEntries(
+        ['pluginsInstall', 'pluginsToggle', 'pluginsRemove', 'pluginsUpdate', 'pluginsConsent', 'pluginsRetry']
+          .map(key => [key, async (...args) => {
+            const res = await baseActions[key](...args)
+            try { await host.afterPluginsChange({ action: key }) } catch { /* host reports UI plugin sync errors */ }
+            return res
+          }]),
+      )
+      : {}),
 
     openChanges: async (changes) => {
       if (changes === null || typeof changes !== 'object'

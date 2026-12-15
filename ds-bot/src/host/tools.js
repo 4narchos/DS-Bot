@@ -29,7 +29,8 @@ import { foregroundAddress, ownChatSessions } from './threads.js'
 import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
 import { inlineToolSchemaRefs, plainToolSchema } from './tool-schema.js'
-import { checkShownView, showViewDescription, showViewParameters, viewCardText } from 'deep-view/core'
+import { resolveViewInput, showViewDescription, showViewParameters, viewCardText } from '../deep-view/core.js'
+import { viewCardImText } from '../deep-view/im-format.js'
 import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
@@ -2068,6 +2069,19 @@ export function install(rt) {
     },
   }))
 
+  const latestViews = new Map()
+  const MAX_LATEST_VIEWS = 256
+  const rememberViewSnapshot = (sessionId, viewId, snapshot) => {
+    const key = `${sessionId}\0${viewId}`
+    latestViews.delete(key)
+    latestViews.set(key, snapshot)
+    while (latestViews.size > MAX_LATEST_VIEWS) {
+      const oldest = latestViews.keys().next().value
+      if (oldest === undefined) break
+      latestViews.delete(oldest)
+    }
+  }
+
   rt.teamTools.push(defineTool({
     name: 'show_view',
     description: `${showViewDescription({ where: 'your own chat or an IM-origin group' })} IM forms and multi-select views show instructions for replying with !card <code> and typed values. Group replies must mention the Bot. Bare codes never answer cards.`,
@@ -2084,8 +2098,19 @@ export function install(rt) {
       if (owner !== undefined && !rt.roomHasImOrigin?.(owner.roomId)) return 'View cards only work in your own chat. In a group, ask in your message instead.'
       if (owner === undefined && !rt.chatOwners.has(id)) return `Only Bots on the team can use show_view. Use ${BLOCKING_QUESTION_TOOL} if it is available in this session, or ask the user in your reply.`
       args = rt.redactGroupVault?.(id, args) ?? args
-      const checked = checkShownView(args.title, args.view)
-      if (checked.error !== undefined) return checked.error
+      const viewId = typeof args.view_id === 'string' && args.view_id.trim() !== '' ? args.view_id.trim() : undefined
+      const baseRevision = args.base_revision
+      if (baseRevision !== undefined && viewId === undefined) {
+        return 'base_revision requires view_id.'
+      }
+      const existing = viewId === undefined ? undefined : latestViews.get(`${id}\0${viewId}`)
+      if (baseRevision !== undefined) {
+        if (existing === undefined) return `Unknown view_id "${viewId}" for base_revision ${baseRevision}.`
+        if (baseRevision !== existing.revision) return `View "${viewId}" is at revision ${existing.revision}, not ${baseRevision}.`
+      }
+      const resolved = resolveViewInput(args.title, args.view, baseRevision !== undefined ? existing : undefined)
+      if (resolved.error !== undefined) return resolved.error
+      const checked = resolved.shown
       const title = checked.title
       const view = checked.view
       if (owner !== undefined && args.report_issue !== undefined) return 'Issue reports only work in your own chat.'
@@ -2093,13 +2118,39 @@ export function install(rt) {
       if (checked.interactive && args.await_reply === false) return 'This view has controls to submit, so it waits for the user\'s answer; call show_view without await_reply: false.'
       const issueDraft = args.report_issue === undefined ? undefined : rt.claimIssueDraft?.(id, args.report_issue, checked)
       if (args.report_issue !== undefined && issueDraft === undefined) return 'This draft changed or expired. Call prepare_ds_bot_issue again and use its exact arguments.'
+      const revision = viewId === undefined ? undefined : (existing?.revision ?? 0) + 1
+      if (viewId !== undefined) {
+        rememberViewSnapshot(id, viewId, {
+          id: viewId,
+          title,
+          view,
+          interactive: checked.interactive,
+          revision,
+          ...(resolved.source !== undefined ? { source: resolved.source } : {}),
+        })
+      }
+      let recordedPatch = false
+      if (baseRevision !== undefined && exec.callId) {
+        if (state.resolvedViews === undefined) state.resolvedViews = {}
+        const nextBucket = { ...rt.own(state.resolvedViews, id), [exec.callId]: { title, view, interactive: checked.interactive } }
+        const keys = Object.keys(nextBucket)
+        while (keys.length > 64) delete nextBucket[keys.shift()]
+        state.resolvedViews[id] = nextBucket
+        recordedPatch = true
+      }
+      const revisionNote = viewId !== undefined ? ` (view_id: ${viewId}, revision: ${revision})` : ''
       const awaitReply = args.await_reply ?? checked.interactive
       if (!awaitReply) {
         if (owner !== undefined) {
-          rt.logRoom(rt.roomOf(owner.roomId), { who: rt.botOf(owner.botId).name, botId: owner.botId, text: viewCardText({ title, view }) || title })
+          const imText = viewCardImText({ title, view }) || title
+          const log = () => rt.logRoom(rt.roomOf(owner.roomId), { who: rt.botOf(owner.botId).name, botId: owner.botId, text: viewCardText({ title, view }) || title })
+          if (typeof rt.withRoomImText === 'function') rt.withRoomImText(owner.roomId, owner.botId, imText, log)
+          else log()
+          await rt.save()
+        } else if (recordedPatch) {
           await rt.save()
         }
-        return 'The view is on screen.'
+        return `The view is on screen.${revisionNote}`
       }
       const imOrigin = rt.captureImOrigin?.(owner === undefined ? id : rt.roomOf(owner.roomId)?.sessionId ?? owner.roomId)
       const prevView = rt.own(state.views, id)

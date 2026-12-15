@@ -4,6 +4,7 @@ import { runInNewContext } from 'node:vm'
 import { build as esbuild } from 'esbuild'
 import { defineConfig } from 'vite'
 import { scaleCss } from '../ds-bot/src/client/css-scale.js'
+import { DEEP_VIEW_CSS } from '../ds-bot/src/deep-view/styles.js'
 
 // Rolldown/Vite normalize module IDs to POSIX forward slashes on Windows (`C:/...`);
 // returning raw `fileURLToPath`/`path.resolve` backslash paths makes Rolldown treat the
@@ -78,8 +79,13 @@ const appResolved = new Map([
   ['@deepseek-ai/dsh-llm/assistant-stream', toVitePath(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream')))],
   ['@deepseek-ai/dsh-util-values', toVitePath(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values')))],
   ['qrcode-generator', toVitePath(fileURLToPath(import.meta.resolve('qrcode-generator')))],
-  ['deep-view/react', toVitePath(fileURLToPath(import.meta.resolve('deep-view/react')))],
-  ['deep-view/core', toVitePath(fileURLToPath(import.meta.resolve('deep-view/core')))],
+  ['@dagrejs/dagre', toVitePath(fileURLToPath(import.meta.resolve('@dagrejs/dagre')))],
+  ['jsonrepair', toVitePath(fileURLToPath(import.meta.resolve('jsonrepair')))],
+  ['@xyflow/react', toVitePath(fileURLToPath(import.meta.resolve('@xyflow/react')))],
+  ['mafs', toVitePath(fileURLToPath(import.meta.resolve('mafs')))],
+  ['maplibre-gl', toVitePath(fileURLToPath(import.meta.resolve('maplibre-gl')))],
+  ['ds-bot/deep-view/fence-languages', toVitePath(resolve(here, '../ds-bot/src/deep-view/fence-languages.js'))],
+  ['ds-bot/deep-view/react', toVitePath(resolve(here, '../ds-bot/src/deep-view/react.js'))],
 ])
 const DSH_PRIMITIVES_SHIMMED_IMPORTS = new Set([
   'clsx',
@@ -235,7 +241,6 @@ const VIRTUAL_EAGER_CSS_ID = 'virtual:ds-bot-eager.css'
 const RESOLVED_EAGER_CSS_ID = '\0virtual:ds-bot-eager.css'
 
 async function extractEagerCss() {
-  const { DEEP_VIEW_CSS = '' } = await import('deep-view/react')
   const entry = EAGER_CSS_SPECS
     .map(([file, names], i) => `import { ${names.join(', ')} } from ${JSON.stringify(toVitePath(resolve(clientDir, file)))}; export const _${i} = [${names.join(', ')}];`)
     .join('\n')
@@ -248,7 +253,13 @@ async function extractEagerCss() {
     write: false,
     treeShaking: true,
     logLevel: 'silent',
-    external: ['react', 'react-dom', 'deep-view/*', '@deepseek-ai/*', 'qrcode-generator'],
+    external: ['react', 'react-dom', '@deepseek-ai/*', 'qrcode-generator', '@dagrejs/dagre', 'jsonrepair', '@xyflow/react', 'mafs', 'maplibre-gl'],
+    plugins: [{
+      name: 'stub-deep-view-react',
+      setup(bundler) {
+        bundler.onResolve({ filter: /deep-view\/react\.js$/ }, args => ({ path: args.path, external: true }))
+      },
+    }],
   })
   const inputs = Object.keys(result.metafile?.inputs ?? {}).filter(p => !p.startsWith('<'))
   const stub = new Proxy(() => null, {
@@ -310,7 +321,6 @@ const dsBotEagerCss = {
 // while staying static in the plugin bundle. Bare packages imported by ../ds-bot/src/client/
 // resolve from app/node_modules so CI packaging works without a separate ds-bot install.
 const dshClientPrimitivesReal = toVitePath(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-client-ui-primitives')))
-
 const normalizeTargetMap = (entries, sep = nativeSep) => new Map(
   Array.from(entries, ([key, target]) => [key, toVitePath(target, sep)]),
 )
@@ -403,7 +413,10 @@ export default defineConfig({
             { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 30 },
             { name: 'vendor-markdown', test: /node_modules[\\/](react-markdown|remark-|rehype-|micromark|mdast-|hast-|unist-|unified|vfile|property-information|comma-separated-tokens|space-separated-tokens)/, priority: 25 },
             { name: 'vendor-xterm', test: /node_modules[\\/]@xterm[\\/]/, priority: 24 },
-            { name: 'vendor-deep-view', test: /node_modules[\\/]deep-view[\\/]/, priority: 23 },
+            { name: 'vendor-xyflow', test: /node_modules[\\/]@xyflow[\\/]/, priority: 24 },
+            { name: 'vendor-mafs', test: /node_modules[\\/]mafs[\\/]/, priority: 24 },
+            { name: 'vendor-maplibre', test: /node_modules[\\/]maplibre-gl[\\/]/, priority: 24 },
+            { name: 'vendor-deep-view', test: /node_modules[\\/](@dagrejs[\\/]dagre|jsonrepair)[\\/]/, priority: 23 },
             {
               name: 'ds-bot-core',
               test: /ds-bot[\\/]src[\\/](?:client[\\/](?:api|rpc-error|sources|storage|enter-key|draft-keep|open-window|diagnostics|i18n|text|icons|inks|motion|effects|overlay-hooks|popup-ownership|shortcuts-model|sidebar-order|style-install|css-scale|frame-layout|chat-room|cell-empty|memo|lru|reaction-key|message-jump|fold|turn-reasoning|session-mentions|characters|mark-states|mark|reload-action|image-cache|card-hold|request-registry|transcript-tail|approval-match|ui[\\/](?:deep-view|dialog|layers|hover|scroll-fade|index)|avatar[\\/]stage)|shared[\\/](?:mentions|assistant-text|conversation-order|appearance|secret-mask|group-replies|meta-tools|inks|lru|characters|mark-states))\.js$/,

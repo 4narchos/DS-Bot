@@ -16,14 +16,13 @@ import { Favicon, GlobeIcon, PanelMenu, PlusTabIcon, menuItemFor, sideAppMenuIte
 export { Favicon, GlobeIcon, PanelMenu, PlusTabIcon, menuItemFor, sideAppMenuItems }
 import { SideChatView } from './side-chat.js'
 import { panelHasStrip, sideChatsOf, stripMenuKeys } from './side-model.js'
-import { FileIcon, SideIcon, ThreadMapIcon } from './icons.js'
+import { FileIcon, SideIcon } from './icons.js'
 import { CanvasIcon, ReaderIcon } from './side-app-icons.js'
 import { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost, useCookieImportFlow } from './cookie-import-ui.js'
 import { attachSideAppView, defaultWidthOf, getSideApp, isFileApp, isSideAppAvailable, sideAppsVersion, subscribeSideApps, tabLabels, widthRangeOf } from './side-apps.js'
 import { focusTargetOnClose, openerBeforeOpen } from './panel-focus.js'
 import { CanvasView } from './canvas-app.js'
 import { ReaderView } from './reader-app.js'
-import { ChatMapView } from './chat-map-app.js'
 import { t } from './i18n.js'
 import { rectsOverlap } from './browser-overlap.js'
 import { browserPaneMode } from './browser-plugin-mode.js'
@@ -54,19 +53,6 @@ attachSideAppView('reader', {
   icon: ReaderIcon,
   label: ({ tab }) => t('Reader: {path}', { path: tab.displayPath }),
   render: ({ tab, mode, onMode, visible, actions, openFile }) => h(ReaderView, { key: `reader:${tab.key}`, tab, mode, onMode, visible, actions, openFile }),
-})
-attachSideAppView('chat-map', {
-  icon: ThreadMapIcon,
-  label: () => t('Thread map'),
-  render: ({ subject, roster, actions, visible, useSessions, useSessionStatus }) => h(ChatMapView, {
-    key: `chat-map:${roster?.byId?.[subject]?.id ?? roster?.roomsById?.[subject]?.id ?? subject}`,
-    subject,
-    roster,
-    actions,
-    visible,
-    useSessions,
-    useSessionStatus,
-  }),
 })
 
 export { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost }
@@ -1336,7 +1322,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   beginSwitchRef.current = beginSwitch
   const panelActions = useMemo(() => {
     const next = { ...actions }
-    for (const name of ['openBrowser', 'browserNewTab', 'browserPick']) {
+    for (const name of ['openBrowser', 'browserNewTab', 'browserPick', 'browserOpenUrl']) {
       if (actions[name]) next[name] = (...args) => { if (viewRef.current !== 'browser') beginSwitchRef.current('browser'); return actions[name](...args) }
     }
     for (const name of ['openSideChat', 'newSideChat']) {

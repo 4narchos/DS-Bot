@@ -26,7 +26,7 @@ async function loadViteConfigUnderWin32() {
     platform: 'node',
     write: false,
     logLevel: 'silent',
-    external: ['node:path', 'node:url', 'node:vm', 'esbuild', 'vite', '../ds-bot/src/client/css-scale.js'],
+    external: ['node:path', 'node:url', 'node:vm', 'esbuild', 'vite', '../ds-bot/src/client/css-scale.js', '../ds-bot/src/deep-view/styles.js'],
     define: {
       'import.meta.url': '__WIN_IMPORT_META_URL__',
       'import.meta.resolve': '__WIN_IMPORT_META_RESOLVE__',
@@ -37,8 +37,11 @@ async function loadViteConfigUnderWin32() {
     ['@deepseek-ai/dsh-llm/assistant-stream', 'file:///C:/repo/app/node_modules/@deepseek-ai/dsh-llm/dist/assistant-stream.js'],
     ['@deepseek-ai/dsh-util-values', 'file:///C:/repo/app/node_modules/@deepseek-ai/dsh-util-values/dist/index.js'],
     ['qrcode-generator', 'file:///C:/repo/app/node_modules/qrcode-generator/qrcode.js'],
-    ['deep-view/react', 'file:///C:/repo/app/node_modules/deep-view/dist/react/index.js'],
-    ['deep-view/core', 'file:///C:/repo/app/node_modules/deep-view/dist/core/index.js'],
+    ['@dagrejs/dagre', 'file:///C:/repo/app/node_modules/@dagrejs/dagre/dist/dagre.esm.js'],
+    ['jsonrepair', 'file:///C:/repo/app/node_modules/jsonrepair/lib/esm/index.js'],
+    ['@xyflow/react', 'file:///C:/repo/app/node_modules/@xyflow/react/dist/esm/index.mjs'],
+    ['mafs', 'file:///C:/repo/app/node_modules/mafs/build/index.js'],
+    ['maplibre-gl', 'file:///C:/repo/app/node_modules/maplibre-gl/dist/maplibre-gl.js'],
     ['@deepseek-ai/dsh-client-ui-primitives', 'file:///C:/repo/app/node_modules/@deepseek-ai/dsh-client-ui-primitives/dist/index.js'],
   ])
   const esbuildCalls = []
@@ -72,6 +75,7 @@ async function loadViteConfigUnderWin32() {
       }
       if (id === 'vite') return { defineConfig: cfg => cfg }
       if (id.endsWith('css-scale.js')) return { scaleCss: css => `/*scaled*/${css}` }
+      if (id.endsWith('deep-view/styles.js')) return { DEEP_VIEW_CSS: '' }
       throw new Error(`unexpected require(${id})`)
     },
   })
@@ -129,8 +133,8 @@ test('vite.config.js emits POSIX forward-slash IDs under Windows path.win32 + fi
     { source: '@deepseek-ai/dsh-llm/assistant-stream', importers: clientImporters, expected: 'C:/repo/app/node_modules/@deepseek-ai/dsh-llm/dist/assistant-stream.js' },
     { source: '@deepseek-ai/dsh-util-values', importers: clientImporters, expected: 'C:/repo/app/node_modules/@deepseek-ai/dsh-util-values/dist/index.js' },
     { source: 'qrcode-generator', importers: clientImporters, expected: 'C:/repo/app/node_modules/qrcode-generator/qrcode.js' },
-    { source: 'deep-view/react', importers: clientImporters, expected: 'C:/repo/app/node_modules/deep-view/dist/react/index.js' },
-    { source: 'deep-view/core', importers: clientImporters, expected: 'C:/repo/app/node_modules/deep-view/dist/core/index.js' },
+    { source: '@dagrejs/dagre', importers: clientImporters, expected: 'C:/repo/app/node_modules/@dagrejs/dagre/dist/dagre.esm.js' },
+    { source: 'ds-bot/deep-view/react', importers: clientImporters, expected: 'C:/repo/ds-bot/src/deep-view/react.js' },
   ]
 
   for (const { source, importers, expected } of cases) {
