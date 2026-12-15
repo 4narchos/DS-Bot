@@ -3954,6 +3954,20 @@ test('Bot DM transcript hides [PASS] sentinel bubbles in streaming and committed
   ], 5)).log
   assert.deepEqual([...assistantTexts(buildSessionRows(noteFirstLog, { roster, sessionId: 's1' }))], ['pass'], 'a silent Bot note before the human input still pairs the turn and never strips the reply')
 
+  // #3690 review (klarkxy P2): pre-turn/start race batch — a Bot request AND the human input
+  // both land BEFORE turn/start. The collision is still detected (pendingSeenBot), the
+  // silent-vocabulary set is locked by the human (pBot === 2), and `pass` is never stripped.
+  const preTurnRaceLog = applyFrame(emptyLog(), snapshot([
+    { type: 'event', event: { type: 'user/message', seq: 8, time: 1007, data: { source: { kind: 'bot', role: 'request', senderSessionId: 'b', exchangeId: 'x-race' }, content: [{ type: 'text', text: '[Work #W1 from Worker]\ninternal' }] } } },
+    { type: 'event', event: { type: 'user/message', seq: 9, time: 1008, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '结果呢？' }] } } },
+    ev('turn/start', 10, 1009, { turn: 7 }),
+    ev('assistant/message', 11, 1010, { turn: 7, step: 1, message: { content: [{ type: 'text', text: 'pass' }] } }),
+    ev('turn/end', 12, 1011, { turn: 7, reason: { kind: 'completed' } }),
+  ], 12)).log
+  const preTurnRaceRows = buildSessionRows(preTurnRaceLog, { roster, sessionId: 's1' })
+  assert.deepEqual([...assistantTexts(preTurnRaceRows)], ['pass'], 'pre-turn/start mixed batch: human input locks silent vocabulary, pass survives')
+  assert.equal(extractTurnFacts(preTurnRaceLog.events, { roster, sessionId: 's1' }).closingReplies.get(7), 'pass', 'extractTurnFacts keeps the pre-turn race reply too')
+
   // Streaming anti-flash: `[` -> `[PA` -> `[PASS]` shows no bubble; `[1] 正常回复` shows at once.
   const streamLog = applyFrame(emptyLog(), snapshot([
     ev('turn/start', 1, 1000, { turn: 1 }),

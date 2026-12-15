@@ -425,3 +425,117 @@ test('#3325 review: in-turn human input AFTER internal Bot work hides only the p
   const stepsRow = stepsItems.find(item => item.kind === 'steps' && item.turn === 12)
   assert.equal(stepsRow, undefined, 'the only tool call ran before the human input, so no steps row folds into the visible transcript')
 })
+
+test('#3690 review (Devin #2): a foreground reply turn the user steers mid-turn keeps every earlier public row visible', async (t) => {
+  const { home, ctx } = mockCtx()
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    try { await ctx.dispose() } finally { rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
+  })
+  await rt.load?.()
+
+  const dm = 'dm-chief'
+  // Path A: a delegated child finishes and its `role: 'reply'` result wakes the foreground
+  // chat — the turn is PUBLIC end to end (never in exchangeTurns). The user steers mid-turn.
+  // Nothing the turn already rendered may be wiped by the mixed-turn boundary logic.
+  const pageEvents = [
+    { type: 'turn/start', seq: 50, time: 4000, data: { turn: 13 } },
+    {
+      type: 'user/message', seq: 51, time: 4001,
+      data: {
+        turn: 13,
+        content: [{ type: 'text', text: '[Work #W13 done]\nfinished the migration' }],
+        source: { kind: SOURCE_KIND, role: 'reply', senderSessionId: 'worker', exchangeId: 'x13', coordWorkId: 'fg:chief', senderName: 'Worker' },
+      },
+    },
+    { type: 'assistant/message', seq: 52, time: 4002, data: { turn: 13, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '迁移结果核实中…' }] } } },
+    { type: 'tool/call', seq: 53, time: 4003, data: { turn: 13, step: 1, name: 'bash', callId: 'call-public', arguments: { command: 'git log' } } },
+    { type: 'tool/result', seq: 54, time: 4004, data: { turn: 13, step: 1, message: { toolCallId: 'call-public', content: [{ type: 'text', text: 'log output' }], ok: true } } },
+    // The user steers mid-turn — the exact trigger that used to wipe everything above.
+    { type: 'user/message', seq: 55, time: 4005, data: { turn: 13, content: [{ type: 'text', text: '顺便看下 CI' }], source: { kind: 'user' } } },
+    { type: 'assistant/message', seq: 56, time: 4006, data: { turn: 13, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'CI 也全绿。' }] } } },
+    { type: 'turn/end', seq: 57, time: 4007, data: { turn: 13, reason: { kind: 'completed' } } },
+  ]
+  rt.state.exchangeTurns[dm] = []
+
+  const items = rt.displayItems(dm, pageEvents)
+  const botTexts = items.filter(item => item.kind === 'bot').map(item => item.text)
+  assert.deepEqual(botTexts, ['迁移结果核实中…', 'CI 也全绿。'],
+    'a foreground reply turn is never internal: the pre-steer public reply survives the human steer')
+
+  const stepsItems = await rt.applySteps([], pageEvents, dm, {})
+  const stepsRow = stepsItems.find(item => item.kind === 'steps' && item.turn === 13)
+  const toolNames = (stepsRow?.tools ?? []).map(tool => tool.name)
+  assert.deepEqual(toolNames, ['bash'], 'the pre-steer tool call folds into steps — nothing is wiped')
+})
+
+test('#3690 review (Devin #2): a silent note landing mid-turn never wipes the public schedule output before it', async (t) => {
+  const { home, ctx } = mockCtx()
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    try { await ctx.dispose() } finally { rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
+  })
+  await rt.load?.()
+
+  const dm = 'dm-chief'
+  // Path B: a `schedule` opens a visible turn, public output renders, a silent `note` relay
+  // arrives mid-turn, then the user steers. Silent notices render no user bubble and must
+  // NEVER classify the turn internal.
+  const pageEvents = [
+    { type: 'turn/start', seq: 60, time: 5000, data: { turn: 14 } },
+    { type: 'user/message', seq: 61, time: 5001, data: { turn: 14, content: [{ type: 'text', text: '[Scheduled] daily sweep' }], source: { kind: 'schedule' } } },
+    { type: 'assistant/message', seq: 62, time: 5002, data: { turn: 14, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '扫描完成，3 项待办。' }] } } },
+    { type: 'tool/call', seq: 63, time: 5003, data: { turn: 14, step: 1, name: 'bash', callId: 'call-sched', arguments: { command: 'sweep' } } },
+    { type: 'tool/result', seq: 64, time: 5004, data: { turn: 14, step: 1, message: { toolCallId: 'call-sched', content: [{ type: 'text', text: 'done' }], ok: true } } },
+    // Silent notice mid-turn — the regression trigger.
+    { type: 'user/message', seq: 65, time: 5005, data: { turn: 14, content: [{ type: 'text', text: 'FYI sibling update' }], source: { kind: SOURCE_KIND, role: 'note', silent: true, senderSessionId: 'worker' } } },
+    { type: 'user/message', seq: 66, time: 5006, data: { turn: 14, content: [{ type: 'text', text: '第 2 项细说' }], source: { kind: 'user' } } },
+    { type: 'assistant/message', seq: 67, time: 5007, data: { turn: 14, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: '第 2 项是依赖升级。' }] } } },
+    { type: 'turn/end', seq: 68, time: 5008, data: { turn: 14, reason: { kind: 'completed' } } },
+  ]
+  rt.state.exchangeTurns[dm] = []
+
+  const items = rt.displayItems(dm, pageEvents)
+  const botTexts = items.filter(item => item.kind === 'bot').map(item => item.text)
+  assert.deepEqual(botTexts, ['扫描完成，3 项待办。', '第 2 项是依赖升级。'],
+    'a silent note never marks the turn internal: the pre-note public output survives the human steer')
+
+  const stepsItems = await rt.applySteps([], pageEvents, dm, {})
+  const stepsRow = stepsItems.find(item => item.kind === 'steps' && item.turn === 14)
+  const toolNames = (stepsRow?.tools ?? []).map(tool => tool.name)
+  assert.deepEqual(toolNames, ['bash'], 'the pre-note tool call folds into steps — nothing is wiped')
+})
+
+test('#3690 review (Devin #2): an internal-work reply (non-foreground work identity) still classifies the turn hidden before human input', async (t) => {
+  const { home, ctx } = mockCtx()
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    try { await ctx.dispose() } finally { rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
+  })
+  await rt.load?.()
+
+  const dm = 'dm-chief'
+  // Guard against over-correction: a reply/ask_back relay INSIDE an internal work turn
+  // (carrying a real non-foreground work identity) must keep the pre-human rows hidden.
+  const pageEvents = [
+    { type: 'turn/start', seq: 70, time: 6000, data: { turn: 15 } },
+    {
+      type: 'user/message', seq: 71, time: 6001,
+      data: {
+        turn: 15,
+        content: [{ type: 'text', text: '[Work #W15 done]\ninternal sweep finished' }],
+        source: { kind: SOURCE_KIND, role: 'reply', senderSessionId: 'worker', exchangeId: 'x15', coordWorkId: 'w_0150aaaa-real-work-id', senderName: 'Worker' },
+      },
+    },
+    { type: 'assistant/message', seq: 72, time: 6002, data: { turn: 15, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '内部核对结果' }] } } },
+    { type: 'user/message', seq: 73, time: 6003, data: { turn: 15, content: [{ type: 'text', text: '怎么样了' }], source: { kind: 'user' } } },
+    { type: 'assistant/message', seq: 74, time: 6004, data: { turn: 15, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: '核对完了。' }] } } },
+    { type: 'turn/end', seq: 75, time: 6005, data: { turn: 15, reason: { kind: 'completed' } } },
+  ]
+  rt.state.exchangeTurns[dm] = []
+
+  const items = rt.displayItems(dm, pageEvents)
+  const botTexts = items.filter(item => item.kind === 'bot').map(item => item.text)
+  assert.deepEqual(botTexts, ['核对完了。'],
+    'an internal-work reply still hides pre-human rows — only the post-human reply renders')
+})

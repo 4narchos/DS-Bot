@@ -7082,15 +7082,27 @@ export function install(rt) {
     .replace(/\n\nDo this work here\. The user does not chat directly in this task session;[\s\S]*$/, '')
     .trim()
 
-  // A Bot-relay input the user never sees: hidden internal triggers (`request`/`room`/non-user
-  // `reply`…) and silent context notices. A relay addressed to the user (`audience: 'user'`) is
-  // visible content, never an internal trigger. Bare handoffs open a part-start row instead.
+  // #3690 review (Devin #2): a hidden INTERNAL trigger is ONLY a non-user relay that opens an
+  // internal work turn — aligned with `turns.js:claimTrigger`/`isHiddenBotWorkTurn`:
+  //   · `role === 'request'` / `role === 'room'` / bare `handoff` (resume !== true);
+  //   · `reply`/`report`/`task-report`/`ask_back`/`answer` carrying a NON-foreground work
+  //     identity — a foreground (`fg:`) result wakes the user's own visible chat and must
+  //     never classify the turn as internal, or a mid-turn human steer would wipe every
+  //     public reply, tool and deliverable the turn already rendered.
+  // Silent notices (`silent`/`note`/`cancelled`/`stopped`/`task-handoff`) render no user
+  // bubble at all; they must NEVER mark a turn internal either — doing so hides the public
+  // output a `schedule` or visible turn produced before the notice arrived.
+  const NON_FOREGROUND_RE = /^fg:/
   const isHiddenBotInputSource = (src) => {
     if (src?.kind !== SOURCE_KIND) return false
     if (src.audience === 'user') return false
     if (src.handoff === true && src.resume !== true) return false
-    if (src.silent === true || src.role === 'task-handoff' || src.role === 'note' || src.role === 'cancelled' || src.role === 'stopped') return true
-    return ['request', 'reply', 'report', 'task-report', 'room', 'ask_back', 'answer', 'handoff'].includes(src.role)
+    if (src.role === 'request' || src.role === 'room') return true
+    if (!['reply', 'report', 'task-report', 'ask_back', 'answer'].includes(src.role)) return false
+    const coordWorkId = typeof src.coordWorkId === 'string' ? src.coordWorkId : ''
+    const workId = typeof src.work === 'string' ? src.work : ''
+    return (coordWorkId !== '' && !NON_FOREGROUND_RE.test(coordWorkId))
+      || (workId !== '' && !NON_FOREGROUND_RE.test(workId))
   }
 
   // Scans a page of events once for mixed Bot+human turns: per turn, the event index of the

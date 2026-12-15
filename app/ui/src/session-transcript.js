@@ -448,15 +448,27 @@ const isRealTurnOverrideSource = (source) => {
 
 const isHumanInputSource = source => source?.kind === 'user' || source?.kind === 'user-question-reply'
 
-// A Bot-relay input the user never sees: hidden internal triggers (`request`/`room`/non-user
-// `reply`…) and silent context notices. A relay addressed to the user (`audience: 'user'`) is
-// visible content, never an internal trigger. Bare handoffs open a part-start row instead.
+// #3690 review (Devin #2): a hidden INTERNAL trigger is ONLY a non-user relay that opens an
+// internal work turn — aligned with `turns.js:claimTrigger`/`isHiddenBotWorkTurn`:
+//   · `role === 'request'` / `role === 'room'` / bare `handoff` (resume !== true);
+//   · `reply`/`report`/`task-report`/`ask_back`/`answer` carrying a NON-foreground work
+//     identity — a foreground (`fg:`) result wakes the user's own visible chat and must
+//     never classify the turn as internal, or a mid-turn human steer would wipe every
+//     public reply, tool and deliverable the turn already rendered.
+// Silent notices (`silent`/`note`/`cancelled`/`stopped`/`task-handoff`) render no user
+// bubble at all; they must NEVER mark a turn internal either — doing so hides the public
+// output a `schedule` or visible turn produced before the notice arrived.
+const NON_FOREGROUND_RE = /^fg:/
 const isHiddenBotInputSource = (source) => {
   if (source?.kind !== 'bot') return false
   if (source.audience === 'user') return false
   if (source.handoff === true && source.resume !== true) return false
-  if (source.silent === true || source.role === 'task-handoff' || source.role === 'note' || source.role === 'cancelled' || source.role === 'stopped') return true
-  return ['request', 'reply', 'report', 'task-report', 'room', 'ask_back', 'answer', 'handoff'].includes(source.role)
+  if (source.role === 'request' || source.role === 'room') return true
+  if (!['reply', 'report', 'task-report', 'ask_back', 'answer'].includes(source.role)) return false
+  const coordWorkId = typeof source.coordWorkId === 'string' ? source.coordWorkId : ''
+  const workId = typeof source.work === 'string' ? source.work : ''
+  return (coordWorkId !== '' && !NON_FOREGROUND_RE.test(coordWorkId))
+    || (workId !== '' && !NON_FOREGROUND_RE.test(workId))
 }
 
 // Identifies idle bare-handoff turns, Bot-triggered turns and mixed Bot+human collision
