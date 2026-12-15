@@ -18,7 +18,15 @@ function dsh({ keys = {}, readOnly = [], user = {}, base = {}, catalog = { anthr
   const listeners = new Map()
   let revision = 0
   let pi = { user: structuredClone(user), base: structuredClone(base) }
-  const piValue = () => ({ providers: { ...pi.base.providers, ...pi.user.providers } })
+  // DSH settings merge at the leaf level: a base-layer field the user layer
+  // does not restate stays effective, and a user-layer field overrides it.
+  const piValue = () => {
+    const providers = {}
+    for (const id of new Set([...Object.keys(pi.base.providers ?? {}), ...Object.keys(pi.user.providers ?? {})])) {
+      providers[id] = { ...pi.base.providers?.[id], ...pi.user.providers?.[id] }
+    }
+    return { providers }
+  }
   const routes = () => Object.keys(piValue().providers)
   const services = {
     settings: {
@@ -36,7 +44,8 @@ function dsh({ keys = {}, readOnly = [], user = {}, base = {}, catalog = { anthr
           else delete parent[op.path.at(-1)]
         }
         for (const [id, profile] of Object.entries(next.providers ?? {})) {
-          if (!(id in catalog) && !(profile.models?.length > 0)) throw new Error(`llm-pi-ai: provider "${id}" resolves no models`)
+          const effectiveModels = profile.models ?? pi.base.providers?.[id]?.models
+          if (!(id in catalog) && !(effectiveModels?.length > 0)) throw new Error(`llm-pi-ai: provider "${id}" resolves no models`)
         }
         writes.push([ns, ops])
         pi = { ...pi, user: next }
@@ -296,23 +305,38 @@ test('a local custom route saved without a protocol still keeps images inline (#
   ]]])
 })
 
-test('a route moved from local to remote drops the auto-filled image budget and keeps hand-set ones (#3964)', async () => {
+test('domain names that merely look like private IPs are not local for the image budget (#3964)', async () => {
+  // Public DNS names starting with a private-range prefix must not be
+  // mistaken for loopback/private literals: only real IP literals (plus
+  // `localhost` / `*.localhost`) count.
+  const remoteURLs = [
+    'http://10.gateway.example:8686/v1',
+    'http://192.168.corp.example:8686/v1',
+    'http://fc00.example:8686/v1',
+    'http://fe80.gateway.example:8686/v1',
+  ]
+  for (const baseURL of remoteURLs) {
+    const user = {
+      providers: {
+        'mini-local': {
+          api: 'openai-completions',
+          baseURL,
+          compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+          models: [{ id: 'qwen-vl' }],
+        },
+      },
+    }
+    const { rt, writes } = dsh({ user })
+    await rt.providersView()
+    assert.deepEqual(writes, [], baseURL)
+  }
+  // `*.localhost` is loopback by definition and does count.
   const user = {
     providers: {
-      // Was local, now remote: the auto-filled 4 MiB default must not linger.
-      'moved-auto': {
+      'mini-local': {
         api: 'openai-completions',
-        baseURL: 'https://gateway.example/v1',
+        baseURL: 'http://mini.localhost:8686/v1',
         compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
-        requestImageMaxBytes: 4 * 1024 * 1024,
-        models: [{ id: 'qwen-vl' }],
-      },
-      // Hand-set values are the user's choice and stay.
-      'moved-manual': {
-        api: 'openai-completions',
-        baseURL: 'https://gateway.example/v1',
-        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
-        requestImageMaxBytes: 2 * 1024 * 1024,
         models: [{ id: 'qwen-vl' }],
       },
     },
@@ -320,12 +344,68 @@ test('a route moved from local to remote drops the auto-filled image budget and 
   const { rt, writes } = dsh({ user })
   await rt.providersView()
   assert.deepEqual(writes, [['llm-pi-ai', [
-    { op: 'unset', path: ['providers', 'moved-auto', 'requestImageMaxBytes'] },
+    { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
   ]]])
-  // A second read writes nothing again.
-  writes.length = 0
+})
+
+test('the startup scan never deletes a hand-set 4 MiB budget on a remote route by value alone (#3964)', async () => {
+  // A remote route whose user hand-set requestImageMaxBytes to exactly
+  // 4 MiB is indistinguishable by value from an auto-filled leftover.
+  // The startup scan must leave it alone; only an explicit local→remote
+  // move through saveProvider may clean up auto-filled values.
+  const user = {
+    providers: {
+      relay: {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 4 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user })
   await rt.providersView()
   assert.deepEqual(writes, [])
+  const validated = PiAiConfig(rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').value).providers.get()
+  assert.equal(validated.relay.requestImageMaxBytes, 4 * 1024 * 1024)
+})
+
+test('a saveProvider move from local to remote drops the auto-filled budget and keeps hand-set ones (#3964)', async () => {
+  const user = {
+    providers: {
+      // Auto-filled 4 MiB on a local route: an explicit move to a remote
+      // endpoint through saveProvider cleans it up.
+      'moved-auto': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 4 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+      // Hand-set on a local route: the move keeps it.
+      'moved-manual': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:8686/v1',
+        compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
+        requestImageMaxBytes: 2 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const { rt, writes } = dsh({ user })
+  // The startup scan sees both routes as local with explicit budgets and
+  // writes nothing.
+  await rt.providersView()
+  assert.deepEqual(writes, [])
+  for (const id of ['moved-auto', 'moved-manual']) {
+    const detail = await rt.providerDetail(id)
+    writes.length = 0
+    await rt.saveProvider({ provider: id, revision: detail.revision, patch: { baseURL: 'https://gateway.example/v1' } })
+    const profile = PiAiConfig(rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').value).providers.get()[id]
+    if (id === 'moved-auto') assert.equal(profile.requestImageMaxBytes, 1024 * 1024)
+    else assert.equal(profile.requestImageMaxBytes, 2 * 1024 * 1024)
+  }
 })
 
 test('loopback-adjacent hosts count as local for the image budget (#3964)', async () => {
@@ -366,6 +446,57 @@ test('loopback-adjacent hosts count as local for the image budget (#3964)', asyn
   const { rt, writes } = dsh({ user: remote })
   await rt.providersView()
   assert.deepEqual(writes, [])
+})
+
+test('a base-layer explicit image budget is never overwritten by a user-layer local endpoint (#3964)', async () => {
+  // The preset in `base` hand-set 2 MiB; the user layer only points the
+  // endpoint at loopback. The scan judges the merged route and must not
+  // overwrite the base-layer value with the auto-filled 4 MiB.
+  const base = {
+    providers: {
+      'mini-local': {
+        api: 'openai-completions',
+        baseURL: 'https://gateway.example/v1',
+        requestImageMaxBytes: 2 * 1024 * 1024,
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const user = {
+    providers: {
+      'mini-local': { baseURL: 'http://127.0.0.1:8686/v1' },
+    },
+  }
+  const { rt, writes } = dsh({ user, base })
+  await rt.providersView()
+  assert.deepEqual(writes, [])
+  const validated = PiAiConfig(rt.ctx.get('settings').describe().find(item => item.ns === 'llm-pi-ai').value).providers.get()
+  assert.equal(validated['mini-local'].requestImageMaxBytes, 2 * 1024 * 1024)
+})
+
+test('a local endpoint inherited only from base still gets the image budget backfilled (#3964)', async () => {
+  // The route's local baseURL lives only in `base` (preset/catalog), the
+  // user layer carries just a key reference. The merged route is local
+  // and neither layer set a budget, so the user layer gets the backfill.
+  const base = {
+    providers: {
+      'mini-local': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:8686/v1',
+        models: [{ id: 'qwen-vl' }],
+      },
+    },
+  }
+  const user = {
+    providers: {
+      'mini-local': { apiKeyEnv: 'MINI_LOCAL_API_KEY' },
+    },
+  }
+  const { rt, writes } = dsh({ user, base })
+  await rt.providersView()
+  assert.deepEqual(writes, [['llm-pi-ai', [
+    { op: 'set', path: ['providers', 'mini-local', 'requestImageMaxBytes'], value: 4 * 1024 * 1024 },
+  ]]])
 })
 
 test('a newly added local custom route carries the inline image budgets (#3964)', async () => {

@@ -3,6 +3,7 @@
 // it, the route's key in DSH's credential store under the reference the route names.
 // The providers to add are the ones DSH's directory of configurable providers offers.
 
+import { isIP } from 'node:net'
 import { serviceOf } from './services.js'
 import { CHATGPT_PROVIDER } from './chatgpt.js'
 import { XAI_PLAN_PROVIDER, fallbackXaiReasoningEfforts } from './xai-plan.js'
@@ -72,14 +73,22 @@ const LOCAL_IMAGE_REQUEST_BUDGET = {
 const PRIVATE_IPV4 = /^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/
 const LOOPBACK_HOSTS = new Set(['localhost', '::1', '0.0.0.0'])
 
+// A host is "local" only when it is a real IP literal in a private/loopback
+// range, or a loopback hostname. Domain names that merely start like a
+// private address (10.gateway.example, 192.168.corp.example, fc00.example)
+// are public DNS names and must not match: gate on `node:net`'s
+// `isIP` first, then check the range. `*.localhost` is loopback by
+// definition (RFC 6761) and always resolves to 127.0.0.0/8.
+
 // IPv6 loopback-adjacent locals: ULA fc00::/7, link-local fe80::/10, and
 // IPv4-mapped ::ffff:a.b.c.d (WHATWG URL normalizes the dotted form to hex
-// groups, e.g. [::ffff:127.0.0.1] -> ::ffff:7f00:1).
+// groups, e.g. [::ffff:127.0.0.1] -> ::ffff:7f00:1). Callers must already
+// have verified the host is an IPv6 literal via `isIP`.
 function isLocalIpv6(host) {
   const mapped = host.match(/^::ffff:(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/)
   if (mapped !== null) {
     const ipv4 = mapped[1] ?? `${parseInt(mapped[2], 16) >> 8}.${parseInt(mapped[2], 16) & 0xff}.${parseInt(mapped[3], 16) >> 8}.${parseInt(mapped[3], 16) & 0xff}`
-    return PRIVATE_IPV4.test(ipv4)
+    return isIP(ipv4) === 4 && PRIVATE_IPV4.test(ipv4)
   }
   const first = parseInt(host.split(':')[0] || '0', 16)
   if (Number.isNaN(first)) return false
@@ -91,7 +100,11 @@ const isLocalEndpoint = (baseURL) => {
   let url
   try { url = new URL(baseURL) } catch { return false }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  return LOOPBACK_HOSTS.has(host) || PRIVATE_IPV4.test(host) || isLocalIpv6(host)
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  const kind = isIP(host)
+  if (kind === 4) return LOOPBACK_HOSTS.has(host) || PRIVATE_IPV4.test(host)
+  if (kind === 6) return host === '::1' || isLocalIpv6(host)
+  return false
 }
 const CUSTOM_COMPAT = {
   'openai-completions': {
@@ -260,31 +273,43 @@ function compatForRoute(id, profile) {
 // A route with no recorded protocol is an OpenAI-completions custom route by the
 // same fallback CUSTOM_COMPAT uses, so a local custom profile saved without
 // `api` (DSH Models page legacy) still gets the budget.
-function imageBudgetForRoute(id, profile) {
-  if (typeof profile !== 'object' || profile === null) return undefined
-  const api = typeof profile.api === 'string'
+// `profile` here is the effective (base + user merged) route; `explicit` names
+// the layers that carry a hand-set field, so a base-layer preset value is
+// never overwritten by a user-layer endpoint change.
+function imageApiForRoute(id, profile) {
+  const api = typeof profile?.api === 'string'
     ? profile.api
-    : (typeof profile.baseURL === 'string' || Array.isArray(profile.models)) ? catalogProtocol(id) : undefined
-  if (api !== undefined && api !== 'openai-completions') return undefined
-  if (!isLocalEndpoint(profile.baseURL)) return undefined
+    : (typeof profile?.baseURL === 'string' || Array.isArray(profile?.models)) ? catalogProtocol(id) : undefined
+  if (api !== undefined && api !== 'openai-completions') return false
+  if (!isLocalEndpoint(profile?.baseURL)) return false
+  return true
+}
+
+function imageBudgetForRoute(id, profile, explicit) {
+  if (!imageApiForRoute(id, profile)) return undefined
   const budget = {}
   for (const field of Object.keys(LOCAL_IMAGE_REQUEST_BUDGET)) {
-    const value = whole(profile[field]) ?? LOCAL_IMAGE_REQUEST_BUDGET[field]
+    if (explicit?.some(layer => layer[field] !== undefined)) continue
+    const value = LOCAL_IMAGE_REQUEST_BUDGET[field]
     if (!sameValue(profile[field], value)) budget[field] = value
   }
   return Object.keys(budget).length > 0 ? budget : undefined
 }
 
-// Budget fields this host left behind on a route that is no longer local: only
-// exact copies of the auto-filled default are removed; a hand-set value stays.
-function staleImageBudgetForRoute(id, profile) {
-  if (typeof profile !== 'object' || profile === null) return undefined
-  if (isLocalEndpoint(profile.baseURL)) return undefined
+// Budget fields left behind when a route explicitly moves from a local
+// endpoint to a remote one through `saveProvider`: only exact copies of the
+// auto-filled default that this host wrote into the user layer are removed.
+// A hand-set value (any other number, or a base-layer value) is never
+// touched, and the startup scan never deletes by value alone.
+function staleImageBudgetForMove(previous, next) {
+  if (!isLocalEndpoint(previous?.baseURL) || isLocalEndpoint(next?.baseURL)) return []
   const fields = []
   for (const field of Object.keys(LOCAL_IMAGE_REQUEST_BUDGET)) {
-    if (sameValue(profile[field], LOCAL_IMAGE_REQUEST_BUDGET[field])) fields.push(field)
+    if (!sameValue(previous[field], LOCAL_IMAGE_REQUEST_BUDGET[field])) continue
+    if (previous[field] === undefined) continue
+    fields.push(field)
   }
-  return fields.length > 0 ? fields : undefined
+  return fields
 }
 
 const stale = () => Object.assign(new Error('The provider settings changed in another window; open the provider again and retry'), { code: 'bot/stale' })
@@ -502,22 +527,28 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     const section = sections(found.settings).get(PI_AI)
     const userProviders = section?.user?.providers
     if (!userProviders || typeof userProviders !== 'object') return
+    const baseProviders = section?.base?.providers && typeof section.base.providers === 'object' ? section.base.providers : {}
     const ops = []
     for (const [id, profile] of Object.entries(userProviders)) {
+      if (!isRecord(profile)) continue
       const nextCompat = compatForRoute(id, profile)
       if (nextCompat !== undefined) ops.push({ op: 'set', path: ['providers', id, 'compat'], value: nextCompat })
-      const budget = imageBudgetForRoute(id, profile)
+      // Judge locality and existing budgets on the effective (base + user)
+      // route, not the raw user layer: a preset in `base` may already carry
+      // the endpoint or an explicit budget, and a user-layer endpoint change
+      // must never silently overwrite it.
+      const base = isRecord(baseProviders[id]) ? baseProviders[id] : {}
+      const effective = { ...base, ...profile }
+      const budget = imageBudgetForRoute(id, effective, [base, profile])
       if (budget !== undefined) {
         for (const [field, value] of Object.entries(budget)) {
           ops.push({ op: 'set', path: ['providers', id, field], value })
         }
       }
-      const staleBudget = staleImageBudgetForRoute(id, profile)
-      if (staleBudget !== undefined) {
-        for (const field of staleBudget) {
-          ops.push({ op: 'unset', path: ['providers', id, field] })
-        }
-      }
+      // No by-value stale cleanup here: a remote route whose user hand-set
+      // 4 MiB looks identical to an auto-filled leftover, and value alone
+      // cannot tell them apart. Cleanup happens only on an explicit
+      // local→remote move in `saveProvider`.
     }
     if (ops.length === 0) return
     await found.settings.mutate(PI_AI, ops, section.revision)
@@ -1630,6 +1661,12 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     const oldApi = profile?.api ?? 'openai-completions'
     const nextApi = Object.hasOwn(cleaned, 'api') ? (cleaned.api ?? baseProfile?.api ?? 'openai-completions') : oldApi
     const nextBaseURL = Object.hasOwn(cleaned, 'baseURL') ? (cleaned.baseURL ?? baseProfile?.baseURL) : profile?.baseURL
+    // An explicit endpoint move from local to remote drops budgets this host
+    // auto-filled into the user layer; a hand-set value or a base-layer value
+    // is never guessed at. See `staleImageBudgetForMove`.
+    const movedToRemote = Object.hasOwn(cleaned, 'baseURL')
+      && isLocalEndpoint(profile?.baseURL) && !isLocalEndpoint(nextBaseURL)
+    const staleBudgetFields = movedToRemote ? staleImageBudgetForMove(profile, { baseURL: nextBaseURL }) : []
     const knownPreset = presetOf(provider)
     const wasOfficialPreset = isOfficialPresetRoute(provider, { declared: entry.declared === true, baseURL: profile?.baseURL })
       ? knownPreset
@@ -1678,6 +1715,27 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     // beside it would be refused; the list carries them instead.
     if (patch.models !== undefined && patch.models !== null && user.modelOverrides !== undefined && patch.modelOverrides === undefined) {
       ops.push({ op: 'unset', path: sectionPath(entry, 'modelOverrides') })
+    }
+    // Local→remote move through this save: drop auto-filled budgets still in
+    // the user layer (never a base-layer or hand-set value).
+    for (const field of staleBudgetFields) {
+      if (user[field] !== undefined && sameValue(user[field], LOCAL_IMAGE_REQUEST_BUDGET[field])) {
+        ops.push({ op: 'unset', path: sectionPath(entry, field) })
+      }
+    }
+    // A remote→local move through this save fills the budget the same way
+    // the startup scan does, unless either layer already set it explicitly.
+    const movedToLocal = Object.hasOwn(cleaned, 'baseURL')
+      && !isLocalEndpoint(profile?.baseURL) && isLocalEndpoint(nextBaseURL)
+    if (movedToLocal) {
+      const effectiveNextBase = baseProfile && typeof baseProfile === 'object' ? baseProfile : {}
+      const effectiveNext = { ...effectiveNextBase, ...user, baseURL: nextBaseURL, api: nextApi }
+      const moveBudget = imageBudgetForRoute(provider, effectiveNext, [effectiveNextBase, user])
+      if (moveBudget !== undefined) {
+        for (const [field, value] of Object.entries(moveBudget)) {
+          ops.push({ op: 'set', path: sectionPath(entry, field), value })
+        }
+      }
     }
     // A protocol change or official↔unofficial endpoint transition reconciles route and
     // starter model compatibility switches so vendor-only switches neither stick to a proxy
