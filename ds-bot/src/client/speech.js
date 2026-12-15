@@ -186,10 +186,10 @@ export async function transcribeWave(speech, catalog, wave, signal, options = un
   const sel = catalog.selection ?? {}
   const rawId = typeof sel.providerId === 'string' ? sel.providerId.trim() : ''
   const isAuto = sel.mode === 'auto'
-  let providerId = rawId || undefined
   const language = (typeof sel.language === 'string' ? sel.language.trim() : '') || undefined
+  let providerId = rawId || undefined
   if (options?.allowDeepseekAsr === false) {
-    if (!providerId || (isAuto && providerId === 'deepseek-asr')) {
+    if (isAuto || !providerId) {
       const picked = selectedSpeechProvider(catalog, options)
       providerId = picked && (picked.preparation === undefined || USABLE.has(picked.preparation?.phase)) ? picked.id.trim() : undefined
     }

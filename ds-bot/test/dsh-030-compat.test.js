@@ -1145,4 +1145,13 @@ test('speech auto mode falls back from deepseek-asr to local ready recognizer wh
     transcribeWave(speech, explicitDeepseek, new Uint8Array([1, 2, 3]), new AbortController().signal, { allowDeepseekAsr: false }),
     /DeepSeek speech recognition is off/,
   )
+
+  const autoRemovedProvider = {
+    maxAudioBytes: 1024 * 1024,
+    selection: { mode: 'auto', providerId: 'removed-asr', language: null },
+    providers: [{ id: 'sensevoice', preparation: { phase: 'ready' } }],
+  }
+  sent.length = 0
+  await transcribeWave(speech, autoRemovedProvider, new Uint8Array([1, 2, 3]), new AbortController().signal, { allowDeepseekAsr: false })
+  assert.equal(sent[0]?.providerId, 'sensevoice', 'auto mode pointing at removed provider sends the resolved fallback providerId')
 })

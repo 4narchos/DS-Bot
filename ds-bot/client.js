@@ -110690,10 +110690,10 @@ async function transcribeWave(speech, catalog, wave2, signal, options = void 0) 
   const sel = catalog.selection ?? {};
   const rawId = typeof sel.providerId === "string" ? sel.providerId.trim() : "";
   const isAuto = sel.mode === "auto";
-  let providerId = rawId || void 0;
   const language2 = (typeof sel.language === "string" ? sel.language.trim() : "") || void 0;
+  let providerId = rawId || void 0;
   if (options?.allowDeepseekAsr === false) {
-    if (!providerId || isAuto && providerId === "deepseek-asr") {
+    if (isAuto || !providerId) {
       const picked = selectedSpeechProvider(catalog, options);
       providerId = picked && (picked.preparation === void 0 || USABLE.has(picked.preparation?.phase)) ? picked.id.trim() : void 0;
     }

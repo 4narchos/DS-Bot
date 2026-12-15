@@ -776,15 +776,25 @@ export function install(rt) {
     if (next.length > 0) trackedHeldInputs.set(agent, next)
     else trackedHeldInputs.delete(agent)
   }
-  const resolveRawCuaTool = (entry) => {
+  const resolveRawCuaTool = (entry, agent) => {
     if (typeof entry?.tool?.execute === 'function') return entry.tool
     const tools = service('tools')
     if (typeof tools?.get === 'function') {
-      const direct = tools.get('cua')
+      const direct = tools.get('cua', agent)
       if (direct !== undefined) return direct
     }
+    if (typeof tools?.registrations?.get === 'function') {
+      const reg = tools.registrations.get('cua', agent)
+      if (reg !== undefined) return reg
+    }
     if (typeof tools?.registered === 'function') {
-      return tools.registered().find(tool => tool?.name === 'cua')
+      if (tools.registered.length >= 1) {
+        const one = tools.registered('cua', agent)
+        if (one && typeof one.execute === 'function') return one
+      } else {
+        const list = tools.registered()
+        if (Array.isArray(list)) return list.find(tool => tool?.name === 'cua')
+      }
     }
     return undefined
   }
@@ -813,9 +823,10 @@ export function install(rt) {
     if (!Array.isArray(fallback) || fallback.length === 0) return true
     const failed = []
     for (const entry of [...fallback].reverse()) {
-      const cuaTool = resolveRawCuaTool(entry)
+      const cuaTool = resolveRawCuaTool(entry, agent)
       if (typeof cuaTool?.execute !== 'function') {
         failed.push(entry)
+        rt.warn?.('ds-bot: fallback release %s skipped for %s: cua tool unavailable', entry.method, agent?.id ?? 'agent')
         continue
       }
       try {

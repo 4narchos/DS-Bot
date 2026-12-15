@@ -590,19 +590,20 @@ export function createScriptSchedules(rt) {
       : (typeof toolsSvc.get === 'function' ? (name, scope) => toolsSvc.get(name, scope) : undefined)
     const hidden = sessionId === undefined ? undefined : rt.hiddenToolsFor?.(sessionId)
     const rawDefs = listTools()
-    const hasNonContainer = Array.isArray(rawDefs) && rawDefs.some(def => def && typeof def.name === 'string' && !DISALLOWED_SCRIPT_TOOLS.has(def.name))
-    // On DSH 0.3.0 with a PTC root active on the agent/global scope, `tools.getAll(agent)`
-    // returns only container tools (`run_code`). Fall back to registered non-container tools
-    // while still honoring `hiddenToolsFor`, `DISALLOWED_SCRIPT_TOOLS`, and `tools/pre-execute`.
-    const defs = hasNonContainer
-      ? rawDefs
-      : (typeof toolsSvc.registered === 'function' ? toolsSvc.registered() : rawDefs)
-    const fallbackByName = hasNonContainer
-      ? null
-      : new Map(defs.filter(def => def && typeof def.name === 'string').map(def => [def.name, def]))
-    const effectiveResolve = resolveTool === undefined
-      ? undefined
-      : (name, scope, step) => resolveTool(name, scope, step) ?? fallbackByName?.get(name)
+    const hasPtcContainer = Array.isArray(rawDefs) && rawDefs.some(def => def?.name === 'run_code' || def?.name === 'cua_run_code')
+    // On DSH 0.3.0 when an agent's active root is PTC (`run_code` / `cua_run_code`),
+    // `tools.getAll(agent)` exposes only the container tool. Read the agent's own
+    // scope-restricted `tools.registrations` source so scheduled check scripts still
+    // see the agent's permitted non-container tools without ever bypassing per-agent
+    // `restrict()` boundaries or expanding when no PTC root is active.
+    const useScopedRegistrations = typeof toolsSvc.definitions !== 'function'
+      && hasPtcContainer
+      && typeof toolsSvc.registrations?.getAll === 'function'
+      && typeof toolsSvc.registrations?.get === 'function'
+    const defs = useScopedRegistrations ? toolsSvc.registrations.getAll(agent) : rawDefs
+    const effectiveResolve = useScopedRegistrations
+      ? (name, scope) => toolsSvc.registrations.get(name, scope)
+      : resolveTool
     const hasPipeline = effectiveResolve !== undefined && typeof ctx.waterfall === 'function'
     const pipeline = hasPipeline ? new ToolExecutionPipeline(ctx, { get: effectiveResolve }) : null
     const rootCallId = `sc-run:${randomUUID()}`
