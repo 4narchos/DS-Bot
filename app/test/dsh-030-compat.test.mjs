@@ -620,6 +620,7 @@ test('createDshClientLoader resolves primitives require.async split chunks, KaTe
         factory: (req) => ({
           Button: () => 'btn',
           loadPython: () => req.async('./client.python.js'),
+          loadRuby: () => req.async('./client.ruby.js', { deps: ['./client.c.js'] }),
           fontAsset: () => req.asset('plugins/@deepseek-ai/dsh-client-ui-primitives/assets/vendor/katex/dist/fonts/KaTeX_Main-Regular.woff2'),
           apply() {},
         }),
@@ -641,13 +642,30 @@ test('createDshClientLoader resolves primitives require.async split chunks, KaTe
         })
         return
       }
+      if (url.endsWith('/client.ruby.js')) {
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          chunk: 'client.ruby.js',
+          deps: ['./client.c.js'],
+          factory: (req) => ({ lang: 'ruby', dep: req('./client.c.js').lang }),
+        })
+        return
+      }
+      if (url.endsWith('/client.c.js')) {
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          chunk: 'client.c.js',
+          factory: () => ({ lang: 'c' }),
+        })
+        return
+      }
       sharedTarget.__ModuleLoader__.load({
         id: 'plugin-a',
         factory: (req) => ({
           apply() {
             const prims = req('@deepseek-ai/dsh-client-ui-primitives')
             resolvedFontUrl = prims.fontAsset()
-            loadedLang = prims.loadPython()
+            loadedLang = Promise.all([prims.loadPython(), prims.loadRuby()])
           },
         }),
       })
@@ -679,11 +697,16 @@ test('createDshClientLoader resolves primitives require.async split chunks, KaTe
     resolvedFontUrl,
     '/api/ui-plugins/files/%40deepseek-ai%2Fdsh-client-ui-primitives/assets/vendor/katex/dist/fonts/KaTeX_Main-Regular.woff2',
   )
-  const pyChunk = await loadedLang
+  const [pyChunk, rbChunk] = await loadedLang
   assert.deepEqual(pyChunk, { lang: 'python' })
+  assert.deepEqual(rbChunk, { lang: 'ruby', dep: 'c' })
   assert.ok(
     loadedUrls.includes('/api/ui-plugins/files/%40deepseek-ai%2Fdsh-client-ui-primitives/client.python.js'),
     `expected split chunk URL, got ${JSON.stringify(loadedUrls)}`,
+  )
+  assert.ok(
+    loadedUrls.includes('/api/ui-plugins/files/%40deepseek-ai%2Fdsh-client-ui-primitives/client.c.js'),
+    `expected transitive dep chunk URL, got ${JSON.stringify(loadedUrls)}`,
   )
 
   // Verify stylesheet remounts after invalidate() when document.head exists.

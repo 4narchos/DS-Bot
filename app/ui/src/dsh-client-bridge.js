@@ -577,7 +577,10 @@ export function createDshClientLoader({
       throw new Error(`dsh-bridge: invalid package-local chunk ${JSON.stringify(registration.chunk)}`)
     }
     const key = registration.chunk === undefined ? ownerId : `${ownerId}/${registration.chunk}`
-    factories.set(key, { factory: registration.factory, meta: registration.meta })
+    const deps = Array.isArray(registration.deps)
+      ? registration.deps.filter(item => typeof item === 'string' && item !== '')
+      : []
+    factories.set(key, { factory: registration.factory, meta: registration.meta, deps })
   }
 
   const installGlobalLoader = () => {
@@ -734,22 +737,47 @@ export function createDshClientLoader({
         throw new Error(`dsh-bridge: require("${spec}") is not available in DS Bot desktop`)
       }
       requireFn.asset = (ref) => resolvePluginAssetUrl(descriptors.get(ownerId), ref)
-      requireFn.async = async (spec) => {
+      const ensureChunkWithDeps = async (chunkFile, extraDeps = [], seen = new Set()) => {
+        if (!CLIENT_CHUNK_RE.test(chunkFile)) {
+          throw new Error(`dsh-bridge: invalid chunk request ${JSON.stringify(`./${chunkFile}`)}`)
+        }
+        const chunkKey = `${ownerId}/${chunkFile}`
+        if (seen.has(chunkKey)) return chunkKey
+        seen.add(chunkKey)
+        const desc = descriptors.get(ownerId)
+        if (!factories.has(chunkKey) && !loadCache.has(chunkKey)) {
+          const chunkUrl = resolveChunkUrl(desc, chunkFile)
+          await loadScriptOnce(chunkUrl)
+          if (!factories.has(chunkKey)) {
+            throw new Error(`dsh-bridge: chunk ${chunkUrl} loaded without registering "${chunkKey}"`)
+          }
+        }
+        const depSpecs = [
+          ...(Array.isArray(extraDeps) ? extraDeps : []),
+          ...(factories.get(chunkKey)?.deps ?? []),
+        ]
+        const localDeps = []
+        for (const dep of depSpecs) {
+          if (typeof dep !== 'string' || !dep.startsWith('./')) continue
+          const depFile = dep.slice(2)
+          if (!CLIENT_CHUNK_RE.test(depFile)) {
+            throw new Error(`dsh-bridge: invalid chunk dependency ${JSON.stringify(dep)}`)
+          }
+          localDeps.push(depFile)
+        }
+        if (localDeps.length > 0) {
+          await Promise.all(localDeps.map(depFile => ensureChunkWithDeps(depFile, [], seen)))
+        }
+        return chunkKey
+      }
+      requireFn.async = async (spec, options) => {
         if (typeof spec === 'string' && spec.startsWith('./')) {
           const fileName = spec.slice(2)
-          if (!CLIENT_CHUNK_RE.test(fileName)) {
-            throw new Error(`dsh-bridge: invalid chunk request ${JSON.stringify(spec)}`)
-          }
-          const chunkKey = `${ownerId}/${fileName}`
+          const extraDeps = Array.isArray(options)
+            ? options
+            : (Array.isArray(options?.deps) ? options.deps : [])
+          const chunkKey = await ensureChunkWithDeps(fileName, extraDeps)
           if (loadCache.has(chunkKey)) return loadCache.get(chunkKey)
-          if (!factories.has(chunkKey)) {
-            const desc = descriptors.get(ownerId)
-            const chunkUrl = resolveChunkUrl(desc, fileName)
-            await loadScriptOnce(chunkUrl)
-            if (!factories.has(chunkKey)) {
-              throw new Error(`dsh-bridge: chunk ${chunkUrl} loaded without registering "${chunkKey}"`)
-            }
-          }
           return materialize(chunkKey, ownerId, seeds)
         }
         return requireFn(spec)
