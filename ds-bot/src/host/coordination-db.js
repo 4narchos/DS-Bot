@@ -5340,6 +5340,76 @@ export function openCoordinationDb({
     }
     return undefined
   }
+  function findUnreadNotesByKey({ workId, sessionId, idempotencyKey, exchangeId } = {}) {
+    ensureOpen()
+    const keyClauses = []
+    const keyArgs = []
+    if (typeof idempotencyKey === 'string' && idempotencyKey !== '') {
+      keyClauses.push('inbox.dsh_idempotency_key = ?')
+      keyArgs.push(idempotencyKey)
+      keyClauses.push('(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key = ?)')
+      keyArgs.push(idempotencyKey)
+      keyClauses.push("json_extract(inbox.payload_json, '$.exchangeId') = ?")
+      keyArgs.push(idempotencyKey)
+    }
+    if (typeof exchangeId === 'string' && exchangeId !== '') {
+      keyClauses.push("json_extract(inbox.payload_json, '$.exchangeId') = ?")
+      keyArgs.push(exchangeId)
+      keyClauses.push('inbox.dsh_idempotency_key = ?')
+      keyArgs.push(exchangeId)
+      keyClauses.push('(inbox.dsh_idempotency_key IS NULL AND inbox.dedup_key = ?)')
+      keyArgs.push(exchangeId)
+    }
+    if (keyClauses.length === 0) return []
+    const keySql = `(${keyClauses.join(' OR ')})`
+    const archivedSql = hasInboxArchived ? ' AND inbox.archived = 0' : ''
+    const results = []
+    const seen = new Set()
+    const pushRow = (row) => {
+      const mapped = mapInbox(row)
+      const rowKey = `${mapped.workId}:${mapped.seq}`
+      if (seen.has(rowKey)) return
+      seen.add(rowKey)
+      results.push(mapped)
+    }
+    if (typeof workId === 'string' && workId !== '') {
+      const rows = prepareCached(`
+        SELECT inbox.* FROM inbox
+        WHERE inbox.work_id = ?
+          AND inbox.kind = 'note'
+          AND inbox.read_at IS NULL${archivedSql}
+          AND ${keySql}
+        ORDER BY inbox.seq ASC
+      `).all(workId, ...keyArgs)
+      for (const row of rows) pushRow(row)
+    }
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      const nonFgRows = prepareCached(`
+        SELECT inbox.* FROM inbox
+        JOIN works ON works.work_id = inbox.work_id
+        WHERE works.session_id = ?
+          AND works.kind <> 'foreground'
+          AND inbox.kind = 'note'
+          AND inbox.read_at IS NULL${archivedSql}
+          AND ${keySql}
+        ORDER BY inbox.created_at ASC, inbox.seq ASC
+      `).all(sessionId, ...keyArgs)
+      for (const row of nonFgRows) pushRow(row)
+      const scopedFgRows = prepareCached(`
+        SELECT inbox.* FROM inbox
+        JOIN works ON works.work_id = inbox.work_id
+        WHERE works.kind = 'foreground'
+          AND inbox.kind = 'note'
+          AND inbox.read_at IS NULL${archivedSql}
+          AND json_type(inbox.payload_json, '$.targetSessionId') IS 'text'
+          AND json_extract(inbox.payload_json, '$.targetSessionId') = ?
+          AND ${keySql}
+        ORDER BY inbox.seq ASC
+      `).all(sessionId, ...keyArgs)
+      for (const row of scopedFgRows) pushRow(row)
+    }
+    return results
+  }
   function listWaits({ workId, kind, status, targetId, targetWorkId, limit = 200 } = {}) {
     ensureOpen()
     const where = []
@@ -5512,6 +5582,7 @@ export function openCoordinationDb({
     listCalls,
     listInbox,
     findNoteByKey,
+    findUnreadNotesByKey,
     replaceInboxDeliveryKey,
     listWaits,
     findUserQuestionWaitsByCard,

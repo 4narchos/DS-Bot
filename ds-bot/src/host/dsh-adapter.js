@@ -472,6 +472,7 @@ export function install(rt) {
   // pre-step copy from entering the model during that short uncommitted window.
   const preStepAcceptedContinuations = new Set()
   const pendingContinuationFlushes = new Map()
+  const pendingCommittedNoteFlushes = new Map()
 
   const deliveryEvidenceKeys = (source) => [
     source?.idempotencyKey,
@@ -1171,6 +1172,44 @@ export function install(rt) {
     return unreadNotes
   }
 
+  const isNoteMessageSource = src => Boolean(
+    src && typeof src === 'object'
+    && (src.silent === true || src.role === 'note' || Number.isInteger(src.coordNoteSeq)),
+  )
+
+  const collectUnreadNotesForSessionByKey = (coordDb, sessionId, { idempotencyKey, exchangeId } = {}) => {
+    if (!coordDb || coordDb.isClosed() || typeof sessionId !== 'string' || sessionId === '') return []
+    if (findRetiredForegroundBot(sessionId) !== undefined) return []
+    const hasIdem = typeof idempotencyKey === 'string' && idempotencyKey !== ''
+    const hasEx = typeof exchangeId === 'string' && exchangeId !== ''
+    if (!hasIdem && !hasEx) return []
+    const fgWorkIds = new Set()
+    const sessionWork = coordDb.getWorkBySessionId(sessionId)
+    for (const botId of ownerBotIdsForSession(coordDb, sessionId, { sessionWork })) {
+      const fgWork = coordDb.getForegroundWork(botId)
+      if (fgWork !== undefined) fgWorkIds.add(fgWork.workId)
+    }
+    const candidates = []
+    const seen = new Set()
+    const addRow = (note) => {
+      if (!note || note.kind !== 'note' || note.readAt !== null || note.archived === true) return
+      const rowKey = `${note.workId}:${note.seq}`
+      if (seen.has(rowKey)) return
+      seen.add(rowKey)
+      const work = coordDb.getWork(note.workId)
+      if (work === undefined || !currentNote(work, note) || !noteBelongsToSession(work, note, sessionId)) return
+      if (work.kind !== 'foreground' && typeof work.sessionId === 'string' && work.sessionId !== '' && work.sessionId !== sessionId) return
+      candidates.push({ work, workId: work.workId, note })
+    }
+    if (typeof coordDb.findUnreadNotesByKey === 'function') {
+      for (const note of coordDb.findUnreadNotesByKey({ sessionId, idempotencyKey, exchangeId })) addRow(note)
+      for (const fgWorkId of fgWorkIds) {
+        for (const note of coordDb.findUnreadNotesByKey({ workId: fgWorkId, idempotencyKey, exchangeId })) addRow(note)
+      }
+    }
+    return candidates
+  }
+
   const collectAlreadyPresentNoteIdentities = (agent, extraMessages = [], { sessionId, includePendingPreStep = false } = {}) => {
     const keys = new Set()
     const seqKeys = new Set()
@@ -1194,7 +1233,7 @@ export function install(rt) {
     }
 
     for (const msg of Array.isArray(extraMessages) ? extraMessages : []) {
-      addSource(msg?.source)
+      if (isNoteMessageSource(msg?.source)) addSource(msg.source)
     }
 
     const tracked = agent && typeof agent === 'object' ? appendedNativeNotes.get(agent) : undefined
@@ -1214,8 +1253,13 @@ export function install(rt) {
 
     const inbox = agent?.inbox
     if (inbox && typeof inbox === 'object') {
-      for (const bucket of [inbox.notes, inbox.note, inbox.nextStep, inbox.nextTurn]) {
+      for (const bucket of [inbox.notes, inbox.note]) {
         for (const msg of Array.isArray(bucket) ? bucket : []) addSource(msg?.source)
+      }
+      for (const bucket of [inbox.nextStep, inbox.nextTurn]) {
+        for (const msg of Array.isArray(bucket) ? bucket : []) {
+          if (isNoteMessageSource(msg?.source)) addSource(msg.source)
+        }
       }
     }
 
@@ -1242,7 +1286,7 @@ export function install(rt) {
           continue
         }
         if (ev.type === 'user/message') {
-          addSource(ev.data?.source, { committed: true })
+          if (isNoteMessageSource(ev.data?.source)) addSource(ev.data.source, { committed: true })
           continue
         }
         if (ev.type === 'agent/inbox/spliced' || ev.type === 'agent/inbox/note-spliced') {
@@ -1256,12 +1300,17 @@ export function install(rt) {
             removed = queue.splice(start, removedCount, ...inserted)
           }
           if (currentTurn !== undefined && ev.data?.outcome !== 'canceled' && ev.data?.outcome !== 'cancelled') {
-            for (const msg of removed) claimedInCurrentTurn.push(msg)
+            for (const msg of removed) {
+              if (targetName === 'note' || isNoteMessageSource(msg?.source)) claimedInCurrentTurn.push(msg)
+            }
           }
         }
       }
-      for (const queue of Object.values(queues)) {
-        for (const msg of queue) addSource(msg?.source)
+      for (const msg of queues.note) addSource(msg?.source)
+      for (const queue of [queues['next-step'], queues['next-turn']]) {
+        for (const msg of queue) {
+          if (isNoteMessageSource(msg?.source)) addSource(msg.source)
+        }
       }
       if (agent?.status === 'running') {
         for (const msg of claimedInCurrentTurn) addSource(msg?.source)
@@ -1287,6 +1336,24 @@ export function install(rt) {
     return false
   }
 
+  const eventsContainCommittedNote = (events, workId, note, key, exchangeId) => {
+    if (!Array.isArray(events) || events.length === 0) return false
+    const sk = noteSeqKey(workId, note?.seq)
+    const hasKey = typeof key === 'string' && key !== ''
+    const hasEx = typeof exchangeId === 'string' && exchangeId !== ''
+    for (const ev of events) {
+      if (ev?.type !== 'user/message') continue
+      const src = ev.data?.source
+      if (!isNoteMessageSource(src)) continue
+      const srcIdem = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '' ? src.idempotencyKey : undefined
+      const srcEx = typeof src.exchangeId === 'string' && src.exchangeId !== '' ? src.exchangeId : undefined
+      if (hasKey && (srcIdem === key || srcEx === key)) return true
+      if (hasEx && (srcEx === exchangeId || srcIdem === exchangeId)) return true
+      if (sk !== undefined && noteSeqKey(src.coordWorkId, src.coordNoteSeq) === sk) return true
+    }
+    return false
+  }
+
   const ackStoredNoteIfWritable = (coordDb, workId, note, dispatchLease = rt.teamWriteLease?.()) => {
     if (!coordDb || !hasNoteWriteLease(coordDb, dispatchLease) || typeof coordDb.ackInboxSeq !== 'function') return false
     if (typeof workId !== 'string' || workId === '' || !Number.isInteger(note?.seq) || note?.archived === true) return false
@@ -1298,6 +1365,133 @@ export function install(rt) {
     }
   }
 
+  const ackCommittedNotesAfterPersist = async (sessionId, agent, candidates, {
+    coordDb,
+    dispatchLease = rt.teamWriteLease?.(),
+    signal,
+    skipFlush = false,
+  } = {}) => {
+    if (!Array.isArray(candidates) || candidates.length === 0 || disposed || signal?.aborted) return 0
+    if (typeof sessionId !== 'string' || sessionId === '') return 0
+    let flushConfirmed = false
+    const session = agent?.status !== 'disposed' ? (agent?.session ?? liveSessionForFlush(sessionId)) : undefined
+    if (!skipFlush && session !== undefined && typeof ctx.sessions?.flush === 'function') {
+      try {
+        const flushed = await boundedDispatchStage(
+          () => ctx.sessions.flush(session),
+          'session flush',
+          sessionId,
+          flushTimeoutMs(),
+        )
+        flushConfirmed = flushed !== false
+      } catch {
+        flushConfirmed = false
+      }
+    }
+    let persistedEvents
+    if (!flushConfirmed && !disposed && !signal?.aborted) {
+      try {
+        const timeoutSignal = AbortSignal.timeout(flushTimeoutMs())
+        const readSignal = signal && typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([signal, timeoutSignal])
+          : timeoutSignal
+        const evidence = await readSessionEvidence(sessionId, readSignal, { preferPersisted: true })
+        if (evidence?.status === 'ok' && evidence.persisted === true && Array.isArray(evidence.events)) {
+          persistedEvents = evidence.events
+        }
+      } catch {}
+    }
+    if ((!flushConfirmed && persistedEvents === undefined) || disposed || signal?.aborted) return 0
+    const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : coordDb
+    if (!latestDb || !hasNoteWriteLease(latestDb, dispatchLease)) return 0
+    let acked = 0
+    for (const candidate of candidates) {
+      if (!flushConfirmed && !eventsContainCommittedNote(persistedEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)) {
+        continue
+      }
+      if (ackStoredNoteIfWritable(latestDb, candidate.workId, candidate.note, dispatchLease)) acked += 1
+    }
+    return acked
+  }
+
+  const retireCommittedNoteCopiesAfterFlush = (coordDb, sessionId, source) => {
+    if (!isNoteMessageSource(source)) return
+    const idempotencyKey = typeof source.idempotencyKey === 'string' && source.idempotencyKey !== ''
+      ? source.idempotencyKey
+      : undefined
+    const exchangeId = typeof source.exchangeId === 'string' && source.exchangeId !== ''
+      ? source.exchangeId
+      : undefined
+    if (idempotencyKey === undefined && exchangeId === undefined) return
+    const dispatchLease = rt.teamWriteLease?.()
+    if (!hasNoteWriteLease(coordDb, dispatchLease)) return
+    if (collectUnreadNotesForSessionByKey(coordDb, sessionId, { idempotencyKey, exchangeId }).length === 0) return
+    const flushKey = `${sessionId}\0${idempotencyKey ?? ''}\0${exchangeId ?? ''}`
+    if (pendingCommittedNoteFlushes.has(flushKey)) return
+    const initialSession = liveSessionForFlush(sessionId)
+    const run = (async () => {
+      // Yield one microtask before flushing so any DSH persistence listener registered
+      // after this callback has enqueued the `user/message` event into the checkpoint batch.
+      await Promise.resolve()
+      try {
+        const midDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : coordDb
+        if (disposed || !hasNoteWriteLease(midDb, dispatchLease)) return
+        let flushConfirmed = false
+        const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
+        if (initialSession !== undefined
+          && liveAgent?.status !== 'disposed'
+          && liveSessionForFlush(sessionId) === initialSession
+          && typeof ctx.sessions?.flush === 'function') {
+          try {
+            const flushed = await boundedDispatchStage(
+              () => ctx.sessions.flush(initialSession),
+              'session flush',
+              sessionId,
+              flushTimeoutMs(),
+            )
+            flushConfirmed = flushed !== false
+          } catch {
+            flushConfirmed = false
+          }
+        }
+        let persistedEvents
+        if (!flushConfirmed && !disposed) {
+          try {
+            const evidence = await readSessionEvidence(
+              sessionId,
+              AbortSignal.timeout(flushTimeoutMs()),
+              { preferPersisted: true },
+            )
+            if (evidence?.status === 'ok' && evidence.persisted === true && Array.isArray(evidence.events)) {
+              persistedEvents = evidence.events
+            }
+          } catch {}
+        }
+        if ((!flushConfirmed && persistedEvents === undefined) || disposed) return
+        const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : midDb
+        if (!latestDb || !hasNoteWriteLease(latestDb, dispatchLease)) return
+        const matching = collectUnreadNotesForSessionByKey(latestDb, sessionId, { idempotencyKey, exchangeId })
+        for (const { workId: noteWorkId, note } of matching) {
+          const key = storedNoteIdempotencyKey(noteWorkId, note)
+          const exId = typeof note.payload?.exchangeId === 'string' && note.payload.exchangeId !== ''
+            ? note.payload.exchangeId
+            : undefined
+          if (!flushConfirmed && !eventsContainCommittedNote(persistedEvents, noteWorkId, note, key, exId)) {
+            continue
+          }
+          ackStoredNoteIfWritable(latestDb, noteWorkId, note, dispatchLease)
+        }
+      } catch (error) {
+        if (!disposed && !isWriteLeaseLossError(error)) {
+          rt.warn?.('ds-bot: durable flush for committed note %s on %s failed: %s', idempotencyKey ?? exchangeId, sessionId, error?.message ?? error)
+        }
+      } finally {
+        if (pendingCommittedNoteFlushes.get(flushKey) === run) pendingCommittedNoteFlushes.delete(flushKey)
+      }
+    })()
+    pendingCommittedNoteFlushes.set(flushKey, run)
+  }
+
   const markNoteSeenInSet = (already, workId, note, key, exchangeId) => {
     already.keys.add(key)
     if (exchangeId !== undefined) already.keys.add(exchangeId)
@@ -1305,7 +1499,7 @@ export function install(rt) {
     if (sk !== undefined) already.seqKeys.add(sk)
   }
 
-  const appendStoredNotesToAgent = (agent, unreadNotes, { sessionId, coordDb, dispatchLease } = {}) => {
+  const appendStoredNotesToAgent = (agent, unreadNotes, { sessionId, committedCandidates } = {}) => {
     if (!agent || agent.status === 'disposed' || typeof agent.appendNote !== 'function') return 0
     if (!Array.isArray(unreadNotes) || unreadNotes.length === 0) return 0
     const targetSid = sessionId ?? agent.id ?? agent.session?.id
@@ -1320,8 +1514,8 @@ export function install(rt) {
       const built = buildStoredNoteMessage(noteWorkId, note)
       if (built === undefined) continue
       if (isNoteAlreadyPresent(already, noteWorkId, note, built.key, built.exchangeId)) {
-        if (isNoteCommitted(already, noteWorkId, note, built.key, built.exchangeId)) {
-          ackStoredNoteIfWritable(coordDb, noteWorkId, note, dispatchLease)
+        if (Array.isArray(committedCandidates) && isNoteCommitted(already, noteWorkId, note, built.key, built.exchangeId)) {
+          committedCandidates.push({ workId: noteWorkId, note, key: built.key, exchangeId: built.exchangeId })
         }
         continue
       }
@@ -1334,7 +1528,9 @@ export function install(rt) {
       })
       markNoteSeenInSet(already, noteWorkId, note, built.key, built.exchangeId)
       if (appendResult?.alreadyDelivered === true) {
-        ackStoredNoteIfWritable(coordDb, noteWorkId, note, dispatchLease)
+        if (Array.isArray(committedCandidates)) {
+          committedCandidates.push({ workId: noteWorkId, note, key: built.key, exchangeId: built.exchangeId })
+        }
         continue
       }
       appended += 1
@@ -1344,7 +1540,7 @@ export function install(rt) {
 
   // D1 fallback + native safety net + D4 fallback pre-step hook (never marks newly prepended
   // SQLite notes read in pre-step; waits for durable `user/message` commit, while acknowledging
-  // unread copies whose durable `user/message` commit is already recorded in `snapshotEvents()`).
+  // unread copies only after a bounded durability flush or persisted session log confirms them).
   // Even when native `zeroWakeNote` is supported, any unread SQLite note that missed immediate
   // `appendNote` (e.g. cold activation timeout or restart before flush) and is not yet present
   // on `agent` or in `decision.messages` is prepended here so direct chat turns never drop queued notes.
@@ -1384,12 +1580,13 @@ export function install(rt) {
     )
     const toPrepend = []
     const attachedEntries = []
+    const committedCandidates = []
     for (const { workId: noteWorkId, note } of unreadNotes) {
       const built = buildStoredNoteMessage(noteWorkId, note)
       if (built === undefined) continue
       if (isNoteAlreadyPresent(already, noteWorkId, note, built.key, built.exchangeId)) {
         if (isNoteCommitted(already, noteWorkId, note, built.key, built.exchangeId)) {
-          ackStoredNoteIfWritable(coordDb, noteWorkId, note)
+          committedCandidates.push({ workId: noteWorkId, note, key: built.key, exchangeId: built.exchangeId })
         }
         continue
       }
@@ -1397,7 +1594,14 @@ export function install(rt) {
       toPrepend.push(built.message)
       attachedEntries.push({ workId: noteWorkId, seq: note.seq, key: built.key })
     }
-    if (toPrepend.length === 0) return decision
+    if (committedCandidates.length > 0) {
+      await ackCommittedNotesAfterPersist(id, agent, committedCandidates, {
+        coordDb,
+        dispatchLease: rt.teamWriteLease?.(),
+        signal,
+      })
+    }
+    if (signal?.aborted || toPrepend.length === 0) return decision
     pendingFallbackNoteAcks.set(id, { entries: attachedEntries })
     return {
       ...decision,
@@ -1470,7 +1674,14 @@ export function install(rt) {
       if (disposed || !postDb || postDb.isClosed() || !hasNoteWriteLease(postDb, lease)) return 0
       const unreadNotes = collectUnreadNotesForSession(postDb, sessionId, { hintWorkId })
       if (unreadNotes.length === 0) return 0
-      const appended = appendStoredNotesToAgent(agent, unreadNotes, { sessionId, coordDb: postDb, dispatchLease: lease })
+      const committedCandidates = []
+      const appended = appendStoredNotesToAgent(agent, unreadNotes, { sessionId, committedCandidates })
+      if (committedCandidates.length > 0) {
+        await ackCommittedNotesAfterPersist(sessionId, agent, committedCandidates, {
+          coordDb: postDb,
+          dispatchLease: lease,
+        })
+      }
       if (appended > 0 && flush && typeof ctx.sessions?.flush === 'function') {
         const flBudgetMs = flushTimeoutMs()
         await boundedDispatchStage(
@@ -1939,18 +2150,19 @@ export function install(rt) {
             ...(Number.isInteger(note?.seq) ? { coordNoteSeq: note.seq } : {}),
           },
         }
-        const ackWrittenNoteIfWritable = () => {
-          if (note !== undefined && queuedInDb && !archivedScopedNote) {
-            ackStoredNoteIfWritable(currentDb, workId, note, dispatchLease)
-          }
-        }
         const already = collectAlreadyPresentNoteIdentities(targetAgent, [], {
           sessionId,
           includePendingPreStep: targetAgent.status === 'running',
         })
         if (isNoteAlreadyPresent(already, workId, note, idempotencyKey, userMessage.source?.exchangeId)) {
-          if (isNoteCommitted(already, workId, note, idempotencyKey, userMessage.source?.exchangeId)) {
-            ackWrittenNoteIfWritable()
+          if (note !== undefined && queuedInDb && !archivedScopedNote
+            && isNoteCommitted(already, workId, note, idempotencyKey, userMessage.source?.exchangeId)) {
+            await ackCommittedNotesAfterPersist(
+              sessionId,
+              targetAgent,
+              [{ workId, note, key: idempotencyKey, exchangeId: userMessage.source?.exchangeId }],
+              { coordDb: currentDb, dispatchLease },
+            )
           }
           return { delivered: true, queuedInDb, idempotencyKey }
         }
@@ -1961,40 +2173,56 @@ export function install(rt) {
           seq: note?.seq,
           exchangeId: userMessage.source?.exchangeId,
         })
-        if (appendResult?.alreadyDelivered === true) {
-          ackWrittenNoteIfWritable()
-        }
+        let flushConfirmed = false
         if (typeof ctx.sessions?.flush === 'function') {
           const flBudgetMs = flushTimeoutMs()
-          await boundedDispatchStage(
-            () => ctx.sessions.flush(targetAgent.session),
-            'session flush',
-            sessionId,
-            flBudgetMs,
-            {
-              onTimeout: ({ elapsedMs, timeoutMs }) => {
-                rt.warn?.(
-                  'ds-bot: dispatchNote stage timed out stage=%s sessionId=%s idempotencyKey=%s queuedInDb=%s elapsedMs=%d budgetMs=%d',
-                  'session flush',
-                  sessionId,
-                  idempotencyKey,
-                  queuedInDb,
-                  elapsedMs,
-                  Math.round(timeoutMs),
-                )
+          try {
+            const flushed = await boundedDispatchStage(
+              () => ctx.sessions.flush(targetAgent.session),
+              'session flush',
+              sessionId,
+              flBudgetMs,
+              {
+                onTimeout: ({ elapsedMs, timeoutMs }) => {
+                  rt.warn?.(
+                    'ds-bot: dispatchNote stage timed out stage=%s sessionId=%s idempotencyKey=%s queuedInDb=%s elapsedMs=%d budgetMs=%d',
+                    'session flush',
+                    sessionId,
+                    idempotencyKey,
+                    queuedInDb,
+                    elapsedMs,
+                    Math.round(timeoutMs),
+                  )
+                },
+                onLateRejection: (lateError, { elapsedMs }) => {
+                  rt.warn?.(
+                    'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
+                    'session flush',
+                    sessionId,
+                    idempotencyKey,
+                    elapsedMs,
+                    safeDispatchErrorCode(lateError),
+                  )
+                },
               },
-              onLateRejection: (lateError, { elapsedMs }) => {
-                rt.warn?.(
-                  'ds-bot: dispatchNote late stage failure stage=%s sessionId=%s idempotencyKey=%s elapsedMs=%d errorCode=%s',
-                  'session flush',
-                  sessionId,
-                  idempotencyKey,
-                  elapsedMs,
-                  safeDispatchErrorCode(lateError),
-                )
-              },
-            },
-          ).catch(() => {})
+            )
+            flushConfirmed = flushed !== false
+          } catch {
+            flushConfirmed = false
+          }
+        }
+        if (appendResult?.alreadyDelivered === true && note !== undefined && queuedInDb && !archivedScopedNote) {
+          if (flushConfirmed) {
+            const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : currentDb
+            ackStoredNoteIfWritable(latestDb, workId, note, dispatchLease)
+          } else {
+            await ackCommittedNotesAfterPersist(
+              sessionId,
+              targetAgent,
+              [{ workId, note, key: idempotencyKey, exchangeId: userMessage.source?.exchangeId }],
+              { coordDb: currentDb, dispatchLease, skipFlush: true },
+            )
+          }
         }
         return { delivered: true, queuedInDb, idempotencyKey }
       }
@@ -4614,11 +4842,15 @@ export function install(rt) {
           ? collectUnreadNotesForSession(coordDb, sessionId, { hintWorkId: work.workId })
           : []
         if (sessionNotes.length > 0 || claimedNotes.length > 0) {
+          const committedCandidates = []
           appendStoredNotesToAgent(
             agent,
             sessionNotes.length > 0 ? [...sessionNotes, ...claimedNotes] : claimedNotes,
-            { sessionId, coordDb, dispatchLease },
+            { sessionId, committedCandidates },
           )
+          if (committedCandidates.length > 0) {
+            await ackCommittedNotesAfterPersist(sessionId, agent, committedCandidates, { coordDb, dispatchLease })
+          }
         }
       }
 
@@ -5000,21 +5232,7 @@ export function install(rt) {
           coordDb.ackInboxSeq(src.coordWorkId, src.coordNoteSeq, stampTurn ? { turn: event.turn } : {})
         } catch {}
       }
-      const committedNoteKeys = new Set()
-      if (typeof src?.idempotencyKey === 'string' && src.idempotencyKey !== '') committedNoteKeys.add(src.idempotencyKey)
-      if (typeof src?.exchangeId === 'string' && src.exchangeId !== '') committedNoteKeys.add(src.exchangeId)
-      if (committedNoteKeys.size > 0
-        && (src?.silent === true || src?.role === 'note' || (!Number.isInteger(src?.coordThroughSeq) && !Number.isInteger(src?.coordExactSeq)))) {
-        for (const { workId: noteWorkId, note } of collectUnreadNotesForSession(coordDb, sessionId)) {
-          const key = storedNoteIdempotencyKey(noteWorkId, note)
-          const exId = typeof note.payload?.exchangeId === 'string' && note.payload.exchangeId !== ''
-            ? note.payload.exchangeId
-            : undefined
-          if (committedNoteKeys.has(key) || (exId !== undefined && committedNoteKeys.has(exId))) {
-            ackStoredNoteIfWritable(coordDb, noteWorkId, note)
-          }
-        }
-      }
+      retireCommittedNoteCopiesAfterFlush(coordDb, sessionId, src)
       if (src?.coordWorkId && Number.isInteger(src.coordExactSeq)) {
         // Single-row exact direct-message ack (e.g. `deliverToTask` follow-up):
         // NEVER marks earlier unread `result`/`answer`/`note` messages read.
@@ -6195,6 +6413,7 @@ export function install(rt) {
     turnObservedUserMessages.clear()
     preStepAcceptedContinuations.clear()
     pendingContinuationFlushes.clear()
+    pendingCommittedNoteFlushes.clear()
     latestObservedTurn.clear()
     pendingBotIds.clear()
     pendingWorkIds.clear()
