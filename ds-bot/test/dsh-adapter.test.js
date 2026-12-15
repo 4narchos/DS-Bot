@@ -1740,6 +1740,247 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(oldAgent.notes.length, 0)
     assert.equal(await rt.drainPendingNotes(freshFg), 1)
     assert.equal(freshAgent.notes[0].msg.content[0].text, 'FG only')
+
+    // 5. Settled work containing >200 unread waking requests still drains an unread note at seq 201+.
+    const backlogSession = 'sess-grp-note-backlog'
+    const backlogAgent = makeFakeAgent(backlogSession, { zeroWakeNote: true })
+    agentsMap.set(backlogSession, backlogAgent)
+    rt.groupOwners.set(backlogSession, { botId: 'botA', roomId: 'r-backlog' })
+    const { work: backlogWork } = rt.coordDb.createWork({
+      workId: 'rw-note-backlog',
+      botId: 'botA',
+      kind: 'room_work',
+      roomId: 'r-backlog',
+      status: 'running',
+      sessionId: backlogSession,
+    })
+    rt.coordDb.transaction(() => {
+      for (let i = 0; i < 205; i += 1) {
+        rt.coordDb.receiveMessage({
+          workId: backlogWork.workId,
+          kind: 'request',
+          dedupKey: `backlog-req-${i}`,
+          bodyPreview: `Unconsumed waking request ${i}`,
+          wake: false,
+        })
+      }
+      rt.coordDb.receiveMessage({
+        workId: backlogWork.workId,
+        kind: 'note',
+        dedupKey: 'backlog-note-206',
+        bodyPreview: 'Note past 200 unread requests',
+        payload: { renderedText: 'Note past 200 unread requests' },
+        wake: false,
+      })
+    })
+    rt.coordDb.stopWork(backlogWork.workId, { reason: 'stopped', by: 'user' })
+    assert.equal(await rt.drainPendingNotes(backlogSession), 1, 'kind=note SQL filter must run before LIMIT 200')
+    assert.equal(backlogAgent.notes.length, 1)
+    assert.equal(backlogAgent.notes[0].msg.content[0].text, 'Note past 200 unread requests')
+    ctx.dispose()
+  })
+
+  it('D1 same-key retry after consumption on terminal work leaves no unread scoped note on fg and advances watermark', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-idem-retry'
+    const taskSession = 'sess-task-idem-retry'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const taskAgent = makeFakeAgent(taskSession, { zeroWakeNote: true })
+    const committedEvents = []
+    const origSnapshot = taskAgent.session.snapshotEvents
+    taskAgent.session.snapshotEvents = () => [...origSnapshot(), ...committedEvents]
+    const agentsMap = new Map([[fgSession, fgAgent], [taskSession, taskAgent]])
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap })
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          botA: {
+            id: 'botA',
+            name: 'Alpha',
+            sessionId: fgSession,
+            tasks: [{ id: 't-idem', sessionId: taskSession, status: 'running' }],
+          },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async sid => agentsMap.get(sid),
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const { work: workA } = rt.coordDb.createWork({
+      workId: 'task-idem-a',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: taskSession,
+    })
+
+    // 1. Dispatch note k1 while workA is active, commit it on taskSession, then settle workA.
+    const first = await rt.dispatchNote(workA.workId, 'Consumed on workA', {
+      workId: workA.workId,
+      sessionId: taskSession,
+      dedupKey: 'idem-k1',
+      idempotencyKey: 'idem-k1',
+    })
+    assert.equal(first.delivered, true)
+    assert.equal(first.queuedInDb, true)
+    assert.equal(taskAgent.notes.length, 1)
+    rt.notifyTurnLifecycle({
+      type: 'turn/user-message',
+      sessionId: taskSession,
+      turn: 1,
+      source: taskAgent.notes[0].msg.source,
+    })
+    committedEvents.push({ type: 'user/message', data: { source: taskAgent.notes[0].msg.source } })
+    rt.coordDb.settleWork({ workId: workA.workId, outcome: 'done', force: true, summary: 'done' })
+
+    // Retry k1 against terminal workA: must not park an unread scoped copy on fgWork or re-append.
+    const retryA = await rt.dispatchNote(workA.workId, 'Consumed on workA', {
+      workId: workA.workId,
+      sessionId: taskSession,
+      dedupKey: 'idem-k1',
+      idempotencyKey: 'idem-k1',
+    })
+    assert.equal(retryA.queuedInDb, true)
+    assert.equal(taskAgent.notes.length, 1)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId).length, 0)
+
+    // 2. When DSH already committed k2 without a matching SQLite row on workA, runNative's
+    //    idempotency hit must immediately ack the newly parked fg scoped row.
+    committedEvents.push({ type: 'user/message', data: { source: { idempotencyKey: 'idem-k2', coordWorkId: 'task-older', coordNoteSeq: 9 } } })
+    const retryDsh = await rt.dispatchNote(workA.workId, 'Already committed in DSH', {
+      workId: workA.workId,
+      sessionId: taskSession,
+      dedupKey: 'idem-k2',
+      idempotencyKey: 'idem-k2',
+    })
+    assert.equal(retryDsh.delivered, true)
+    assert.equal(taskAgent.notes.length, 1)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
+    const k2Row = rt.coordDb.listInbox(fgWork.workId).find(r => r.dshIdempotencyKey === 'idem-k2')
+    assert.ok(k2Row && k2Row.readAt !== null, 'parked fg scoped copy must be acked immediately on DSH duplicate hit')
+
+    // 3. When appendNote explicitly reports alreadyDelivered, the parked fg row is also acked immediately.
+    const origAppend = taskAgent.appendNote
+    taskAgent.appendNote = (msg, opts) => {
+      origAppend(msg, opts)
+      return { alreadyDelivered: true }
+    }
+    const retryExplicit = await rt.dispatchNote(workA.workId, 'Already delivered return', {
+      workId: workA.workId,
+      sessionId: taskSession,
+      dedupKey: 'idem-k3',
+      idempotencyKey: 'idem-k3',
+    })
+    assert.equal(retryExplicit.delivered, true)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true }).length, 0)
+    taskAgent.appendNote = origAppend
+
+    // A subsequent foreground request acks and advances lastConsumedSeq cleanly (not pinned).
+    const fgReq = rt.coordDb.receiveMessage({
+      workId: fgWork.workId,
+      kind: 'request',
+      dedupKey: 'fg-after-idem',
+      bodyPreview: 'Follow-up DM',
+      wake: false,
+    }).message
+    rt.coordDb.ackInbox(fgWork.workId, fgReq.seq)
+    assert.equal(rt.coordDb.getWork(fgWork.workId).lastConsumedSeq, fgReq.seq)
+
+    // 4. Negative guard: retrying an uncommitted note on the same active row must NOT prematurely ack it.
+    const { work: activeWork } = rt.coordDb.createWork({
+      workId: 'task-idem-active',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: taskSession,
+    })
+    const activeFirst = await rt.dispatchNote(activeWork.workId, 'Not yet committed', {
+      workId: activeWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'idem-uncommitted',
+      idempotencyKey: 'idem-uncommitted',
+    })
+    assert.equal(activeFirst.delivered, true)
+    const activeRetry = await rt.dispatchNote(activeWork.workId, 'Not yet committed', {
+      workId: activeWork.workId,
+      sessionId: taskSession,
+      dedupKey: 'idem-uncommitted',
+      idempotencyKey: 'idem-uncommitted',
+    })
+    assert.equal(activeRetry.delivered, true)
+    assert.equal(rt.coordDb.listInbox(activeWork.workId, { unreadOnly: true }).length, 1, 'same-row uncommitted retry must preserve unread durability')
+    ctx.dispose()
+  })
+
+  it('D1 unreachable terminal sess-gone work archives consistently across workId, logicalAddress, raw sessionId, and fg addressing', async () => {
+    const home = makeHome()
+    const fgSession = 'sess-fg-gone-check'
+    const fgAgent = makeFakeAgent(fgSession, { zeroWakeNote: true })
+    const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap: new Map([[fgSession, fgAgent]]) })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: { botA: { id: 'botA', name: 'Alpha', sessionId: fgSession, tasks: [] } }, rooms: {}, exchanges: [] },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      roomOf: () => undefined,
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async () => undefined,
+      ledger: { importer() {}, records: () => [], append() {}, written: async () => {}, drop() {} },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: goneWork } = rt.coordDb.createWork({
+      workId: 'task-sess-gone',
+      botId: 'botA',
+      kind: 'task',
+      logicalAddress: 'task:sess-gone',
+      status: 'done',
+      sessionId: 'sess-gone',
+    })
+
+    const cases = [
+      ['logicalAddress', goneWork.logicalAddress, { sessionId: 'sess-gone', dedupKey: 'gone-addr', idempotencyKey: 'gone-addr' }],
+      ['workId', goneWork.workId, { workId: goneWork.workId, sessionId: 'sess-gone', dedupKey: 'gone-wid', idempotencyKey: 'gone-wid' }],
+      ['rawSessionWithOpt', 'sess-gone', { sessionId: 'sess-gone', dedupKey: 'gone-raw-1', idempotencyKey: 'gone-raw-1' }],
+      ['rawSessionOnly', 'sess-gone', { dedupKey: 'gone-raw-2', idempotencyKey: 'gone-raw-2' }],
+      ['fgBeforeCreate', 'fg:botA', { sessionId: 'sess-gone', dedupKey: 'gone-fg-1', idempotencyKey: 'gone-fg-1' }],
+    ]
+    for (const [label, target, opts] of cases) {
+      const res = await rt.dispatchNote(target, `Late note ${label}`, opts)
+      assert.equal(res.delivered, false, `${label}: delivered`)
+      assert.equal(res.queuedInDb, false, `${label}: queuedInDb must be false when archived`)
+    }
+    assert.equal(rt.coordDb.getForegroundWork('botA'), undefined, 'unreachable sess-gone must not lazily create fgWork')
+
+    const { work: fgWork } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: fgSession })
+    const fgAfter = await rt.dispatchNote('foreground:botA', 'Late note fgAfter', {
+      workId: fgWork.workId,
+      sessionId: 'sess-gone',
+      dedupKey: 'gone-fg-2',
+      idempotencyKey: 'gone-fg-2',
+    })
+    assert.equal(fgAfter.delivered, false)
+    assert.equal(fgAfter.queuedInDb, false)
+    assert.equal(rt.coordDb.listInbox(fgWork.workId, { unreadOnly: true, targetSessionId: 'sess-gone' }).length, 0)
+    const archivedRows = rt.coordDb.listInbox(goneWork.workId).filter(r => r.kind === 'note')
+    assert.equal(archivedRows.length, cases.length + 1)
+    assert.ok(archivedRows.every(r => r.archived === true))
     ctx.dispose()
   })
 

@@ -1027,16 +1027,32 @@ export function install(rt) {
       : undefined
   )
 
+  const linkNoteKeySeq = (map, key, sk) => {
+    if (typeof key !== 'string' || key === '' || sk === undefined) return
+    let set = map.get(key)
+    if (set === undefined) {
+      set = new Set()
+      map.set(key, set)
+    }
+    set.add(sk)
+  }
+
   const recordAppendedNativeNote = (agent, { key, workId, seq, exchangeId } = {}) => {
     if (!agent || typeof agent !== 'object') return
     let entry = appendedNativeNotes.get(agent)
     if (entry === undefined) {
-      entry = { keys: new Set(), seqKeys: new Set() }
+      entry = { keys: new Set(), seqKeys: new Set(), keySeqKeys: new Map() }
       appendedNativeNotes.set(agent, entry)
     }
-    if (typeof key === 'string' && key !== '') entry.keys.add(key)
-    if (typeof exchangeId === 'string' && exchangeId !== '') entry.keys.add(exchangeId)
     const sk = noteSeqKey(workId, seq)
+    if (typeof key === 'string' && key !== '') {
+      entry.keys.add(key)
+      linkNoteKeySeq(entry.keySeqKeys, key, sk)
+    }
+    if (typeof exchangeId === 'string' && exchangeId !== '') {
+      entry.keys.add(exchangeId)
+      linkNoteKeySeq(entry.keySeqKeys, exchangeId, sk)
+    }
     if (sk !== undefined) entry.seqKeys.add(sk)
   }
 
@@ -1157,8 +1173,8 @@ export function install(rt) {
     const unreadNotes = []
     for (const { work: w, scopedOnly } of noteWorks) {
       const listOpts = scopedOnly
-        ? { unreadOnly: true, targetSessionId: sessionId }
-        : { unreadOnly: true, noteGeneration: foregroundNoteGeneration(w), forSessionId: sessionId }
+        ? { unreadOnly: true, kind: 'note', targetSessionId: sessionId }
+        : { unreadOnly: true, kind: 'note', noteGeneration: foregroundNoteGeneration(w), forSessionId: sessionId }
       for (const m of coordDb.listInbox(w.workId, listOpts)) {
         if (m.kind !== 'note' || m.archived === true) continue
         if (scopedOnly) {
@@ -1174,12 +1190,26 @@ export function install(rt) {
   const collectAlreadyPresentNoteIdentities = (agent, extraMessages = [], { sessionId, includePendingPreStep = false } = {}) => {
     const keys = new Set()
     const seqKeys = new Set()
-    const addSource = (src) => {
+    const committedKeys = new Set()
+    const committedSeqKeys = new Set()
+    const keySeqKeys = new Map()
+    const addSource = (src, { committed = false } = {}) => {
       if (!src || typeof src !== 'object') return
-      if (typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '') keys.add(src.idempotencyKey)
-      if (typeof src.exchangeId === 'string' && src.exchangeId !== '') keys.add(src.exchangeId)
       const sk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
-      if (sk !== undefined) seqKeys.add(sk)
+      if (typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '') {
+        keys.add(src.idempotencyKey)
+        if (committed) committedKeys.add(src.idempotencyKey)
+        linkNoteKeySeq(keySeqKeys, src.idempotencyKey, sk)
+      }
+      if (typeof src.exchangeId === 'string' && src.exchangeId !== '') {
+        keys.add(src.exchangeId)
+        if (committed) committedKeys.add(src.exchangeId)
+        linkNoteKeySeq(keySeqKeys, src.exchangeId, sk)
+      }
+      if (sk !== undefined) {
+        seqKeys.add(sk)
+        if (committed) committedSeqKeys.add(sk)
+      }
     }
 
     for (const msg of Array.isArray(extraMessages) ? extraMessages : []) {
@@ -1190,13 +1220,19 @@ export function install(rt) {
     if (tracked !== undefined) {
       for (const k of tracked.keys) keys.add(k)
       for (const sk of tracked.seqKeys) seqKeys.add(sk)
+      for (const [k, owners] of tracked.keySeqKeys) {
+        for (const sk of owners) linkNoteKeySeq(keySeqKeys, k, sk)
+      }
     }
 
     if (includePendingPreStep && typeof sessionId === 'string' && sessionId !== '') {
       const pendingAck = pendingFallbackNoteAcks.get(sessionId)
       for (const entry of Array.isArray(pendingAck?.entries) ? pendingAck.entries : []) {
-        if (typeof entry?.key === 'string' && entry.key !== '') keys.add(entry.key)
         const sk = noteSeqKey(entry?.workId, entry?.seq)
+        if (typeof entry?.key === 'string' && entry.key !== '') {
+          keys.add(entry.key)
+          linkNoteKeySeq(keySeqKeys, entry.key, sk)
+        }
         if (sk !== undefined) seqKeys.add(sk)
       }
     }
@@ -1231,7 +1267,7 @@ export function install(rt) {
           continue
         }
         if (ev.type === 'user/message') {
-          addSource(ev.data?.source)
+          addSource(ev.data?.source, { committed: true })
           continue
         }
         if (ev.type === 'agent/inbox/spliced' || ev.type === 'agent/inbox/note-spliced') {
@@ -1257,7 +1293,7 @@ export function install(rt) {
       }
     }
 
-    return { keys, seqKeys }
+    return { keys, seqKeys, committedKeys, committedSeqKeys, keySeqKeys }
   }
 
   const isNoteAlreadyPresent = (already, workId, note, key, exchangeId) => {
@@ -1519,6 +1555,13 @@ export function install(rt) {
       }
       return false
     }
+    const shouldParkTerminalWork = (candidate, sid) => (
+      candidate === undefined
+      || candidate.status === 'stopping'
+      || hasLiveOrOwnedSessionRecord(candidate.botId, sid)
+    )
+    const effectiveDedupKey = opts.dedupKey ?? idempotencyKey
+    let reusedExistingNote
     const ensureFgWorkFor = (botId) => {
       if (!dbOpen || typeof botId !== 'string' || botId === '') return { work: undefined, leaseLost: false }
       const existing = coordDb.getForegroundWork(botId)
@@ -1569,6 +1612,26 @@ export function install(rt) {
         return { delivered: false, queuedInDb: false, idempotencyKey }
       }
     }
+    const tryReuseExistingNote = (sourceWorkId, botId, sid) => {
+      if (!dbOpen || coordDb.readonly || typeof coordDb.findNoteByKey !== 'function') return false
+      const existing = coordDb.findNoteByKey({
+        workId: sourceWorkId,
+        botId,
+        sessionId: sid,
+        dedupKey: effectiveDedupKey,
+        idempotencyKey,
+      })
+      if (existing === undefined) return false
+      const existingWork = existing.workId === work?.workId ? work : coordDb.getWork(existing.workId)
+      const sameSession = existingWork?.sessionId === sid || scopedNoteTarget(existing) === sid
+      if (!sameSession || !noteBelongsToSession(existingWork, existing, sid)) return false
+      work = existingWork ?? work
+      workId = existing.workId
+      noteTargetSessionId = scopedNoteTarget(existing)
+      sessionId ??= sid
+      reusedExistingNote = existing
+      return true
+    }
     const candidateSessionId = explicitSessionId ?? rawTargetSessionId ?? work?.sessionId
     const retiredBotId = candidateSessionId !== undefined
       ? findRetiredForegroundBot(candidateSessionId, initialBotId)
@@ -1593,16 +1656,13 @@ export function install(rt) {
           return { delivered: false, queuedInDb: false, idempotencyKey }
         }
         if (parkScope.kind === 'owned-non-foreground') {
-          // Never archive non-foreground notes onto a terminal or stopping work while its
-          // session is addressed directly or still reachable; park them unread on `fg:<botId>`
-          // with `targetSessionId` (and no foregroundGeneration). Explicitly addressed terminal
-          // works targeting a gone session with no live agent, active work, or Bot/room record
-          // keep archiving so unreachable notes cannot mark the ledger delivered or stall
+          // Never archive non-foreground notes onto a reachable terminal or stopping work;
+          // park them unread on `fg:<botId>` with `targetSessionId` (and no foregroundGeneration).
+          // Terminal works targeting an unreachable session with no live agent, active work, or
+          // Bot/room record keep archiving regardless of addressing form (logicalAddress, workId,
+          // or raw sessionId) so unreachable notes cannot mark the ledger delivered or stall
           // `fg:<botId>`'s consumed watermark; finished own-chat works also keep archiving (#3204).
-          const shouldPark = !addressedByWork
-            || work.status === 'stopping'
-            || hasLiveOrOwnedSessionRecord(work.botId, parkSessionId)
-          if (shouldPark) {
+          if (shouldParkTerminalWork(work, parkSessionId) && !tryReuseExistingNote(work.workId, work.botId, parkSessionId)) {
             const ensured = ensureFgWorkFor(work.botId)
             if (ensured.leaseLost) return { delivered: false, queuedInDb: false, idempotencyKey }
             if (ensured.work !== undefined) {
@@ -1628,6 +1688,11 @@ export function install(rt) {
           work = explicitScope.work
           workId = work.workId
           noteTargetSessionId = explicitSessionId
+        } else if (explicitScope?.kind === 'owned-non-foreground' && explicitScope.work !== undefined && !shouldParkTerminalWork(explicitScope.work, explicitSessionId)) {
+          work = explicitScope.work
+          workId = work.workId
+        } else if (explicitScope?.kind === 'owned-non-foreground' && tryReuseExistingNote(explicitScope.work?.workId, fgBot.id, explicitSessionId)) {
+          // Reused existing non-archived session note without parking a duplicate copy on `fg:<botId>`.
         } else if (dbOpen && !coordDb.readonly) {
           const ensured = ensureFgWorkFor(fgBot.id)
           if (ensured.leaseLost) return { delivered: false, queuedInDb: false, idempotencyKey }
@@ -1638,15 +1703,21 @@ export function install(rt) {
         }
       }
     }
-    if (!retiredForegroundTarget && !parkedTerminalNote && work?.kind === 'foreground' && explicitSessionId !== undefined) {
+    if (!retiredForegroundTarget && !parkedTerminalNote && reusedExistingNote === undefined && work?.kind === 'foreground' && explicitSessionId !== undefined) {
       const scope = explicitSessionScope(coordDb, work, explicitSessionId)
       if (scope.kind === 'owned-non-foreground') {
-        noteTargetSessionId = explicitSessionId
-        // Never re-bind onto a terminal or stopping work: `receiveMessage` auto-archives
-        // notes on terminal works, which hides them from SQLite fallback drains.
+        // Never re-bind onto a reachable terminal or stopping work: `receiveMessage` auto-archives
+        // notes on terminal works, which hides them from SQLite fallback drains. Unreachable
+        // terminal works archive directly instead of stranding a scoped note on `fg:<botId>`.
         if (isActiveNoteContainer(scope.work)) {
+          noteTargetSessionId = explicitSessionId
           workId = scope.work.workId
           work = scope.work
+        } else if (scope.work !== undefined && !shouldParkTerminalWork(scope.work, explicitSessionId)) {
+          workId = scope.work.workId
+          work = scope.work
+        } else if (!tryReuseExistingNote(scope.work?.workId, work.botId, explicitSessionId)) {
+          noteTargetSessionId = explicitSessionId
         }
       } else if (scope.kind === 'foreign') {
         return { delivered: false, queuedInDb: false, idempotencyKey }
@@ -1660,7 +1731,10 @@ export function install(rt) {
 
     let queuedInDb = false
     let note
-    if (workId && coordDb && !coordDb.readonly && !coordDb.isClosed()) {
+    if (reusedExistingNote !== undefined) {
+      note = reusedExistingNote
+      queuedInDb = reusedExistingNote.archived !== true
+    } else if (workId && coordDb && !coordDb.readonly && !coordDb.isClosed()) {
       const renderedText = typeof msgSpec === 'string'
         ? msgSpec
         : (typeof msgSpec?.text === 'string' ? msgSpec.text : textOf(msgSpec?.content))
@@ -1689,7 +1763,7 @@ export function install(rt) {
         const recv = coordDb.receiveMessage({
           workId,
           kind: 'note',
-          dedupKey: opts.dedupKey ?? idempotencyKey,
+          dedupKey: effectiveDedupKey,
           senderAddress: opts.senderAddress,
           senderBotId: opts.senderBotId,
           bodyPreview: opts.bodyPreview ?? renderedText.slice(0, 400),
@@ -1705,7 +1779,7 @@ export function install(rt) {
       }
     }
 
-    if (retiredForegroundTarget) {
+    if (retiredForegroundTarget || (reusedExistingNote !== undefined && reusedExistingNote.readAt != null)) {
       return { delivered: false, queuedInDb, idempotencyKey }
     }
     if (sessionId) {
@@ -1812,11 +1886,12 @@ export function install(rt) {
         } else if (typeof latestWork?.sessionId === 'string' && latestWork.sessionId !== '' && latestWork.sessionId !== sessionId) {
           return { delivered: false, queuedInDb, idempotencyKey }
         }
+        const archivedScopedNote = note !== undefined
+          && !queuedInDb
+          && note.archived === true
+          && noteTargetSessionId !== undefined
+          && scopedNoteTarget(note) === sessionId
         if (note !== undefined) {
-          const archivedScopedNote = !queuedInDb
-            && note.archived === true
-            && noteTargetSessionId !== undefined
-            && scopedNoteTarget(note) === sessionId
           if ((!queuedInDb && !archivedScopedNote) || !currentNote(latestWork, note)) {
             return { delivered: false, queuedInDb, idempotencyKey }
           }
@@ -1855,20 +1930,49 @@ export function install(rt) {
             ...(Number.isInteger(note?.seq) ? { coordNoteSeq: note.seq } : {}),
           },
         }
+        const ackWrittenNoteIfWritable = () => {
+          if (note !== undefined && queuedInDb && !archivedScopedNote && note.archived !== true
+            && workId && Number.isInteger(note.seq)
+            && currentDb && !currentDb.readonly && !currentDb.isClosed()
+            && typeof currentDb.ackInboxSeq === 'function') {
+            try {
+              currentDb.ackInboxSeq(workId, note.seq)
+            } catch {}
+          }
+        }
         const already = collectAlreadyPresentNoteIdentities(targetAgent, [], {
           sessionId,
           includePendingPreStep: targetAgent.status === 'running',
         })
         if (isNoteAlreadyPresent(already, workId, note, idempotencyKey, userMessage.source?.exchangeId)) {
+          const selfSeqKey = noteSeqKey(workId, note?.seq)
+          const matchesSelfSeq = selfSeqKey !== undefined && already.seqKeys.has(selfSeqKey)
+          const isCommitted = already.committedKeys.has(idempotencyKey)
+            || (userMessage.source?.exchangeId !== undefined && already.committedKeys.has(userMessage.source.exchangeId))
+            || (selfSeqKey !== undefined && already.committedSeqKeys.has(selfSeqKey))
+          const matchesOtherRow = [idempotencyKey, userMessage.source?.exchangeId].some((key) => {
+            const owners = typeof key === 'string' ? already.keySeqKeys.get(key) : undefined
+            if (owners === undefined) return false
+            for (const ownerSk of owners) {
+              if (ownerSk !== selfSeqKey) return true
+            }
+            return false
+          })
+          if (isCommitted || (!matchesSelfSeq && (parkedTerminalNote || matchesOtherRow))) {
+            ackWrittenNoteIfWritable()
+          }
           return { delivered: true, queuedInDb, idempotencyKey }
         }
-        targetAgent.appendNote(userMessage, { idempotencyKey })
+        const appendResult = targetAgent.appendNote(userMessage, { idempotencyKey })
         recordAppendedNativeNote(targetAgent, {
           key: idempotencyKey,
           workId,
           seq: note?.seq,
           exchangeId: userMessage.source?.exchangeId,
         })
+        if (appendResult?.alreadyDelivered === true) {
+          ackWrittenNoteIfWritable()
+        }
         if (typeof ctx.sessions?.flush === 'function') {
           const flBudgetMs = flushTimeoutMs()
           await boundedDispatchStage(
@@ -6255,7 +6359,7 @@ export function install(rt) {
     const work = coordDb.getForegroundWork(botId)
     if (work === undefined) return
     coordDb.transaction(() => {
-      for (const note of coordDb.listInbox(work.workId, { unreadOnly: true, limit: Infinity })) {
+      for (const note of coordDb.listInbox(work.workId, { unreadOnly: true, kind: 'note', limit: Infinity })) {
         if (note.kind === 'note' && !currentNote(work, note)) coordDb.ackInboxSeq(work.workId, note.seq)
       }
       coordDb.rebindSession(work.workId, freshId)

@@ -2637,3 +2637,32 @@ test('reconcileDeliveryStatus skips scoped notes on plain key ack and watermarks
   db.ackInboxSeq(plainWork.workId, r1.seq)
   assert.equal(db.getWork(plainWork.workId).lastConsumedSeq, r2.seq)
 })
+
+test('listInbox filters by optional kind before ORDER BY and LIMIT', (t) => {
+  const { db } = makeDb(t)
+  const work = db.createWork({ workId: 'w-kind-filter', botId: 'botA', kind: 'task', sessionId: 'sess-kind-filter' }).work
+  db.transaction(() => {
+    for (let i = 0; i < 205; i += 1) {
+      db.receiveMessage({
+        workId: work.workId,
+        kind: 'request',
+        dedupKey: `req-${i}`,
+        bodyPreview: `req ${i}`,
+        wake: false,
+      })
+    }
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'note',
+      dedupKey: 'note-206',
+      bodyPreview: 'Note behind 205 requests',
+      payload: { renderedText: 'Note behind 205 requests' },
+      wake: false,
+    })
+  })
+  const notes = db.listInbox(work.workId, { unreadOnly: true, kind: 'note' })
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].seq, 206)
+  assert.equal(notes[0].kind, 'note')
+  assert.deepEqual(db.listInbox(work.workId, { unreadOnly: true, kind: 'note', includeNotes: false }), [])
+})
