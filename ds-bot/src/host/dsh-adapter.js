@@ -1056,7 +1056,7 @@ export function install(rt) {
     && src.idempotencyKey === `coord-note:${src.coordWorkId}:${src.coordNoteSeq}`
   )
 
-  const sourceExplicitKey = (src) => {
+  const sourceExplicitKey = (src, { legacyKeyCache, neededKeys } = {}) => {
     if (!src || typeof src !== 'object') return undefined
     if (src.coordSyntheticKey === true) return undefined
     if (typeof src.idempotencyKey !== 'string' || src.idempotencyKey === '') return undefined
@@ -1066,6 +1066,13 @@ export function install(rt) {
     // Disambiguate using the original SQLite row when available: preserve the key as
     // explicit only when that row stored the same strong key; otherwise keep it synthetic.
     if (src.coordExplicitKey !== true && isLegacySyntheticSourceKey(src)) {
+      if (neededKeys !== undefined && !neededKeys.has(src.idempotencyKey)) return undefined
+      const rowCacheKey = `${src.coordWorkId}\0${src.coordNoteSeq}`
+      if (legacyKeyCache !== undefined && legacyKeyCache.has(rowCacheKey)) {
+        const cached = legacyKeyCache.get(rowCacheKey)
+        return cached === src.idempotencyKey ? cached : undefined
+      }
+      let storedStrongKey
       try {
         const db = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
         if (db && !db.isClosed?.() && typeof db.listInbox === 'function' && src.coordNoteSeq >= 1) {
@@ -1074,16 +1081,24 @@ export function install(rt) {
             kind: 'note',
             limit: 1,
           })[0]
-          if (origRow?.seq === src.coordNoteSeq && noteStrongKey(origRow) === src.idempotencyKey) {
-            return src.idempotencyKey
-          }
+          if (origRow?.seq === src.coordNoteSeq) storedStrongKey = noteStrongKey(origRow)
         }
       } catch {
         // Fall through to coordinate-only synthetic treatment if coordDb is unavailable.
       }
-      return undefined
+      if (legacyKeyCache !== undefined) legacyKeyCache.set(rowCacheKey, storedStrongKey ?? null)
+      return storedStrongKey === src.idempotencyKey ? src.idempotencyKey : undefined
     }
     return src.idempotencyKey
+  }
+
+  const collectNeededStrongKeys = (entries) => {
+    const needed = new Set()
+    for (const entry of entries) {
+      const k = noteStrongKey(entry?.note) ?? (entry?.note === undefined && typeof entry?.key === 'string' && entry.key !== '' ? entry.key : undefined)
+      if (k !== undefined) needed.add(k)
+    }
+    return needed
   }
 
   // Injective transport-key encoding for DSH `appendNote(..., { idempotencyKey })`:
@@ -1271,12 +1286,12 @@ export function install(rt) {
     return candidates
   }
 
-  const sourceMatchesStoredNote = (src, workId, note, key, exchangeId) => {
+  const sourceMatchesStoredNote = (src, workId, note, key, exchangeId, keyOpts) => {
     if (!src || typeof src !== 'object') return false
     const noteSk = noteSeqKey(workId, note?.seq)
     const srcSk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
     if (noteSk !== undefined && srcSk !== undefined && noteSk === srcSk) return true
-    const srcKey = sourceExplicitKey(src)
+    const srcKey = sourceExplicitKey(src, keyOpts)
     const strongNoteKey = noteStrongKey(note) ?? (note === undefined && typeof key === 'string' && key !== '' ? key : undefined)
     if (srcKey !== undefined) {
       return strongNoteKey !== undefined && srcKey === strongNoteKey
@@ -1291,17 +1306,19 @@ export function install(rt) {
     return srcEx !== undefined && noteEx !== undefined && srcEx === noteEx
   }
 
-  const collectAlreadyPresentNoteIdentities = (agent, extraMessages = [], { sessionId, includePendingPreStep = false } = {}) => {
+  const collectAlreadyPresentNoteIdentities = (agent, extraMessages = [], { sessionId, includePendingPreStep = false, neededKeys } = {}) => {
     const keys = new Set()
     const weakExchangeIds = new Set()
     const seqKeys = new Set()
     const committedKeys = new Set()
     const committedWeakExchangeIds = new Set()
     const committedSeqKeys = new Set()
+    const legacyKeyCache = new Map()
+    const keyOpts = { legacyKeyCache, neededKeys }
     const addSource = (src, { committed = false } = {}) => {
       if (!src || typeof src !== 'object') return
       const sk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
-      const srcKey = sourceExplicitKey(src)
+      const srcKey = sourceExplicitKey(src, keyOpts)
       if (srcKey !== undefined) {
         keys.add(srcKey)
         if (committed) committedKeys.add(srcKey)
@@ -1440,13 +1457,44 @@ export function install(rt) {
     )
   )
 
-  const eventsContainCommittedNote = (events, workId, note, key, exchangeId) => {
-    if (!Array.isArray(events) || events.length === 0) return false
+  const buildCommittedNoteIndex = (events, { legacyKeyCache, neededKeys } = {}) => {
+    if (!Array.isArray(events) || events.length === 0) return undefined
+    const keys = new Set()
+    const weakExchangeIds = new Set()
+    const seqKeys = new Set()
+    const keyOpts = { legacyKeyCache, neededKeys }
     for (const ev of events) {
       if (ev?.type !== 'user/message') continue
       const src = ev.data?.source
       if (!isNoteMessageSource(src)) continue
-      if (sourceMatchesStoredNote(src, workId, note, key, exchangeId)) return true
+      const sk = noteSeqKey(src.coordWorkId, src.coordNoteSeq)
+      const srcKey = sourceExplicitKey(src, keyOpts)
+      if (srcKey !== undefined) keys.add(srcKey)
+      if (sk !== undefined) seqKeys.add(sk)
+      if (srcKey === undefined && sk === undefined && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
+        weakExchangeIds.add(src.exchangeId)
+      }
+    }
+    return { keys, weakExchangeIds, seqKeys }
+  }
+
+  const committedIndexMatchesNote = (index, workId, note, key, exchangeId) => (
+    index !== undefined
+    && matchesNoteIdentitySets(index.keys, index.weakExchangeIds, index.seqKeys, workId, note, key, exchangeId)
+  )
+
+  const eventsContainCommittedNote = (events, workId, note, key, exchangeId, { legacyKeyCache } = {}) => {
+    if (!Array.isArray(events) || events.length === 0) return false
+    const strongNoteKey = noteStrongKey(note) ?? (note === undefined && typeof key === 'string' && key !== '' ? key : undefined)
+    const keyOpts = {
+      legacyKeyCache,
+      neededKeys: strongNoteKey !== undefined ? new Set([strongNoteKey]) : new Set(),
+    }
+    for (const ev of events) {
+      if (ev?.type !== 'user/message') continue
+      const src = ev.data?.source
+      if (!isNoteMessageSource(src)) continue
+      if (sourceMatchesStoredNote(src, workId, note, key, exchangeId, keyOpts)) return true
     }
     return false
   }
@@ -1602,10 +1650,15 @@ export function install(rt) {
         flushConfirmed = false
       }
     }
+    const legacyKeyCache = new Map()
+    const neededKeys = collectNeededStrongKeys(candidates)
+    const liveIndex = flushConfirmed
+      ? buildCommittedNoteIndex(liveEvents, { legacyKeyCache, neededKeys })
+      : undefined
     const needsPersistedCheck = !flushConfirmed || (
       hasEvidenceRequired && candidates.some(candidate => (
         candidate.requireEvidence === true
-        && !(Array.isArray(liveEvents) && eventsContainCommittedNote(liveEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId))
+        && !committedIndexMatchesNote(liveIndex, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)
       ))
     )
     let persistedEvents
@@ -1615,15 +1668,15 @@ export function install(rt) {
     if ((!flushConfirmed && persistedEvents === undefined) || disposed || signal?.aborted) return 0
     const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : coordDb
     if (!latestDb || !hasNoteWriteLease(latestDb, dispatchLease)) return 0
+    const persistedIndex = buildCommittedNoteIndex(persistedEvents, { legacyKeyCache, neededKeys })
     let acked = 0
     for (const candidate of candidates) {
       if (candidate.requireEvidence === true) {
-        const confirmedInLive = flushConfirmed && Array.isArray(liveEvents)
-          && eventsContainCommittedNote(liveEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)
-        const confirmedOnDisk = Array.isArray(persistedEvents)
-          && eventsContainCommittedNote(persistedEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)
+        const confirmedInLive = flushConfirmed
+          && committedIndexMatchesNote(liveIndex, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)
+        const confirmedOnDisk = committedIndexMatchesNote(persistedIndex, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)
         if (!confirmedInLive && !confirmedOnDisk) continue
-      } else if (!flushConfirmed && !eventsContainCommittedNote(persistedEvents, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)) {
+      } else if (!flushConfirmed && !committedIndexMatchesNote(persistedIndex, candidate.workId, candidate.note, candidate.key, candidate.exchangeId)) {
         continue
       }
       if (ackStoredNoteIfWritable(latestDb, candidate.workId, candidate.note, dispatchLease)) acked += 1
@@ -1685,31 +1738,45 @@ export function install(rt) {
         if ((!flushConfirmed && persistedEvents === undefined) || disposed) return
         const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : midDb
         if (!latestDb || !hasNoteWriteLease(latestDb, dispatchLease)) return
+        const directRow = hasDirectNote
+          ? latestDb.listInbox(directWorkId, { afterSeq: directSeq - 1, unreadOnly: true, kind: 'note', limit: 1 })[0]
+          : undefined
+        const hasDirectRow = hasDirectNote && directRow?.seq === directSeq
+        const directNote = hasDirectNote ? (hasDirectRow ? directRow : { seq: directSeq }) : undefined
+        const directKey = hasDirectNote ? (hasDirectRow ? noteStrongKey(directRow) : idempotencyKey) : undefined
+        const directEx = hasDirectNote ? (hasDirectRow ? directRow.payload?.exchangeId : source.exchangeId) : undefined
+        const matching = (idempotencyKey !== undefined || exchangeId !== undefined)
+          ? collectUnreadNotesForSessionByKey(latestDb, sessionId, { idempotencyKey, exchangeId })
+          : []
+        const legacyKeyCache = new Map()
+        let persistedIndex
+        if (!flushConfirmed) {
+          const retireNeededKeys = collectNeededStrongKeys(matching)
+          if (typeof idempotencyKey === 'string' && idempotencyKey !== '') retireNeededKeys.add(idempotencyKey)
+          if (typeof directKey === 'string' && directKey !== '') retireNeededKeys.add(directKey)
+          persistedIndex = buildCommittedNoteIndex(persistedEvents, {
+            legacyKeyCache,
+            neededKeys: retireNeededKeys,
+          })
+        }
         if (hasDirectNote) {
-          const directRow = latestDb.listInbox(directWorkId, { afterSeq: directSeq - 1, unreadOnly: true, kind: 'note', limit: 1 })[0]
-          const directNote = directRow?.seq === directSeq ? directRow : { seq: directSeq }
-          const directKey = directRow?.seq === directSeq ? noteStrongKey(directRow) : idempotencyKey
-          const directEx = directRow?.seq === directSeq ? directRow.payload?.exchangeId : source.exchangeId
-          if (flushConfirmed || eventsContainCommittedNote(persistedEvents, directWorkId, directNote, directKey, directEx)) {
+          if (flushConfirmed || committedIndexMatchesNote(persistedIndex, directWorkId, directNote, directKey, directEx)) {
             // Single-row note ack: NEVER marks earlier unread waking messages read, and never
             // stamps `works.active_turn` (delayed flush completion could otherwise restore an
             // ended turn or clobber a newer turn's `activeTurn`).
             ackStoredNoteIfWritable(latestDb, directWorkId, directNote, dispatchLease)
           }
         }
-        if (idempotencyKey !== undefined || exchangeId !== undefined) {
-          const matching = collectUnreadNotesForSessionByKey(latestDb, sessionId, { idempotencyKey, exchangeId })
-          for (const { workId: noteWorkId, note } of matching) {
-            const key = noteStrongKey(note)
-            const exId = typeof note.payload?.exchangeId === 'string' && note.payload.exchangeId !== ''
-              ? note.payload.exchangeId
-              : undefined
-            if (!sourceMatchesStoredNote(source, noteWorkId, note, key, exId)) continue
-            if (!flushConfirmed && !eventsContainCommittedNote(persistedEvents, noteWorkId, note, key, exId)) {
-              continue
-            }
-            ackStoredNoteIfWritable(latestDb, noteWorkId, note, dispatchLease)
+        for (const { workId: noteWorkId, note } of matching) {
+          const key = noteStrongKey(note)
+          const exId = typeof note.payload?.exchangeId === 'string' && note.payload.exchangeId !== ''
+            ? note.payload.exchangeId
+            : undefined
+          if (!sourceMatchesStoredNote(source, noteWorkId, note, key, exId, { legacyKeyCache })) continue
+          if (!flushConfirmed && !committedIndexMatchesNote(persistedIndex, noteWorkId, note, key, exId)) {
+            continue
           }
+          ackStoredNoteIfWritable(latestDb, noteWorkId, note, dispatchLease)
         }
       } catch (error) {
         if (!disposed && !isWriteLeaseLossError(error)) {
@@ -1739,6 +1806,7 @@ export function install(rt) {
     const already = collectAlreadyPresentNoteIdentities(agent, [], {
       sessionId: targetSid,
       includePendingPreStep: agent.status === 'running',
+      neededKeys: collectNeededStrongKeys(unreadNotes),
     })
     let appended = 0
     for (const { work, workId: noteWorkId, note } of unreadNotes) {
@@ -1820,7 +1888,7 @@ export function install(rt) {
     const already = collectAlreadyPresentNoteIdentities(
       agent,
       [...(Array.isArray(messages) ? messages : []), ...decision.messages],
-      { sessionId: id, includePendingPreStep: false },
+      { sessionId: id, includePendingPreStep: false, neededKeys: collectNeededStrongKeys(unreadNotes) },
     )
     const toPrepend = []
     const attachedEntries = []
@@ -2395,9 +2463,11 @@ export function install(rt) {
             ...(Number.isInteger(note?.seq) ? { coordNoteSeq: note.seq } : {}),
           },
         }
+        const singleNeededKeys = collectNeededStrongKeys([{ note, key: idempotencyKey }])
         const already = collectAlreadyPresentNoteIdentities(targetAgent, [], {
           sessionId,
           includePendingPreStep: targetAgent.status === 'running',
+          neededKeys: singleNeededKeys,
         })
         if (isNoteAlreadyPresent(already, workId, note, idempotencyKey, userMessage.source?.exchangeId)) {
           if (note !== undefined && queuedInDb && !archivedScopedNote
@@ -2468,14 +2538,15 @@ export function install(rt) {
           // for THIS note before acknowledging SQLite, and confirm actual presence before
           // reporting `delivered: true`.
           const noteExchangeId = userMessage.source?.exchangeId
+          const legacyKeyCache = new Map()
           const confirmedInLive = flushConfirmed
             && Array.isArray(preFlushLiveEvents)
-            && eventsContainCommittedNote(preFlushLiveEvents, workId, note, idempotencyKey, noteExchangeId)
+            && eventsContainCommittedNote(preFlushLiveEvents, workId, note, idempotencyKey, noteExchangeId, { legacyKeyCache })
           let confirmedOnDisk = false
           if (!confirmedInLive && !disposed) {
             const persistedEvents = await readPersistedNoteEvidenceBounded(sessionId, { timeoutMs: flushTimeoutMs() })
             confirmedOnDisk = Array.isArray(persistedEvents)
-              && eventsContainCommittedNote(persistedEvents, workId, note, idempotencyKey, noteExchangeId)
+              && eventsContainCommittedNote(persistedEvents, workId, note, idempotencyKey, noteExchangeId, { legacyKeyCache })
           }
           const confirmedCommitted = confirmedInLive || confirmedOnDisk
           if (confirmedCommitted && note !== undefined && queuedInDb && !archivedScopedNote) {
@@ -2487,6 +2558,7 @@ export function install(rt) {
             const postAlready = collectAlreadyPresentNoteIdentities(targetAgent, [], {
               sessionId,
               includePendingPreStep: targetAgent.status === 'running',
+              neededKeys: singleNeededKeys,
             })
             confirmedPresent = isNoteAlreadyPresent(postAlready, workId, note, idempotencyKey, noteExchangeId)
           }

@@ -3597,6 +3597,95 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     )
     assert.equal(devinFgAgent.notes.length, 0)
     rt.coordDb.ackInboxSeq(fgWork.workId, fgControlRow.seq)
+
+    // 5e. R20 P2: Batch replay of 100 pending notes against 500 legacy self-referential events
+    //     must scan snapshots once and bound original-row SQLite lookups to O(|matching needed keys|)
+    //     instead of O(candidates * events) synchronous queries.
+    const r20Session = 'sess-r20-batch-index'
+    const r20Work = rt.coordDb.createWork({
+      workId: 'task-r20-batch',
+      botId: 'botA',
+      kind: 'task',
+      status: 'running',
+      sessionId: r20Session,
+    }).work
+    for (let i = 1; i <= 100; i += 1) {
+      rt.coordDb.receiveMessage({
+        workId: r20Work.workId,
+        kind: 'note',
+        bodyPreview: `R20 pending note ${i}`,
+        payload: { renderedText: `R20 pending note ${i}` },
+        wake: false,
+      })
+    }
+    const r20LegacyEvents = Array.from({ length: 500 }, (_, idx) => ({
+      type: 'user/message',
+      data: {
+        source: {
+          kind: SOURCE_KIND,
+          form: 'relay',
+          role: 'note',
+          silent: true,
+          coordWorkId: 'legacy-noise',
+          coordNoteSeq: idx + 1,
+          idempotencyKey: `coord-note:legacy-noise:${idx + 1}`,
+        },
+      },
+    }))
+    const r20Agent = makeFakeAgent(r20Session, { zeroWakeNote: true })
+    const origR20Snap = r20Agent.session.snapshotEvents
+    r20Agent.session.snapshotEvents = () => [...origR20Snap(), ...r20LegacyEvents]
+    r20Agent.appendNote = () => ({ alreadyDelivered: true })
+    persistedDiskEvents.set(r20Session, r20LegacyEvents)
+    agentsMap.set(r20Session, r20Agent)
+    flushOk = true
+
+    let legacyRowLookups = 0
+    const origListInbox = rt.coordDb.listInbox
+    rt.coordDb.listInbox = (wid, opts) => {
+      if (wid === 'legacy-noise') legacyRowLookups += 1
+      return origListInbox(wid, opts)
+    }
+    try {
+      await rt.drainPendingNotes(r20Session)
+    } finally {
+      rt.coordDb.listInbox = origListInbox
+    }
+    assert.equal(legacyRowLookups, 0, 'unrelated legacy self-referential events must incur 0 SQLite original-row lookups during batch replay')
+    assert.equal(rt.coordDb.listInbox(r20Work.workId, { unreadOnly: true }).length, 100, 'none of the 100 colliding rows may be falsely acked')
+
+    // Also verify when 2 pending notes actually carry explicit keys matching legacy self-referential events,
+    // each distinct coordinate is queried at most once across both live and persisted scans (cache reuse).
+    rt.coordDb.receiveMessage({
+      workId: r20Work.workId,
+      kind: 'note',
+      dedupKey: 'coord-note:legacy-noise:1',
+      dshIdempotencyKey: 'coord-note:legacy-noise:1',
+      bodyPreview: 'Matches legacy-noise:1',
+      payload: { renderedText: 'Matches legacy-noise:1' },
+      wake: false,
+    })
+    rt.coordDb.receiveMessage({
+      workId: r20Work.workId,
+      kind: 'note',
+      dedupKey: 'coord-note:legacy-noise:2',
+      dshIdempotencyKey: 'coord-note:legacy-noise:2',
+      bodyPreview: 'Matches legacy-noise:2',
+      payload: { renderedText: 'Matches legacy-noise:2' },
+      wake: false,
+    })
+    legacyRowLookups = 0
+    rt.coordDb.listInbox = (wid, opts) => {
+      if (wid === 'legacy-noise') legacyRowLookups += 1
+      return origListInbox(wid, opts)
+    }
+    try {
+      await rt.drainPendingNotes(r20Session)
+    } finally {
+      rt.coordDb.listInbox = origListInbox
+    }
+    // At most 2 lookups in collectAlreadyPresentNoteIdentities + at most 2 shared across live+persisted in ackCommittedNotesAfterPersist = <= 4 total.
+    assert.ok(legacyRowLookups <= 4, `expected <= 4 memoized SQLite lookups across 102 notes x 500 legacy events, got ${legacyRowLookups}`)
     ctx.dispose()
   })
 
