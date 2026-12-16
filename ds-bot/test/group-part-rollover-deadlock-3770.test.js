@@ -293,7 +293,12 @@ async function startHost({
 
   const stop = async ({ keep = false } = {}) => {
     await ctx.dispose()
-    if (!keep) rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+    // Windows holds directory entries briefly behind SQLite's journal close, the state
+    // store's last awaited rename, and the OS's own handle release — `maxRetries` alone
+    // retries at the fs default spacing, which a loaded CI runner can outlast. Retry with
+    // an explicit delay so the teardown genuinely waits out transient handle release
+    // instead of failing the test on teardown of work that already passed.
+    if (!keep) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 
   return {
@@ -3120,7 +3125,15 @@ test('R3 P2-1 (#3770): runSwitch constructs state.switching selectively without 
 
     releaseCreate.resolve()
     await waitFor(() => !rt.isSwitchingPart('g-b1-1'), 3000, 'auto switch single failure settled')
-    await settle(30)
+    // The state.save() carrying `attempts` is queued behind the rollover settle; a fixed
+    // sleep only races the write queue (a slow Windows runner snapshots the entry before
+    // the attempts write lands). Poll the disk image itself until the failure count is
+    // durably recorded — the same condition the assertion below requires.
+    await waitFor(
+      () => host.readDiskState().switching['g-b1-1']?.attempts === 1,
+      3000,
+      'attempts=1 persisted to disk after first failure',
+    )
 
     const afterSw = host.readDiskState().switching['g-b1-1']
     assert.ok(afterSw !== undefined)
@@ -4988,15 +5001,12 @@ test('R6 P1-2 + P2-2 (#3770): rebindPendingContinuation fails closed without del
     rt.dispatchActivationTimeoutMs = 40
     rt.schedulerRetryInitialMs = 25
     let pageAttempts = 0
-    let secondPageEntered
     let releaseSecondPage
-    const secondPageStarted = new Promise((resolve) => { secondPageEntered = resolve })
     const secondPageGate = new Promise((resolve) => { releaseSecondPage = resolve })
     host.ctx.sessionController.page = async ({ address }) => {
       if (address.sessionId === 'g-b1-1') {
         pageAttempts += 1
         if (pageAttempts === 1) return new Promise(() => {})
-        secondPageEntered()
         await secondPageGate
       }
       return { records: [], hasMore: false }
@@ -5004,8 +5014,13 @@ test('R6 P1-2 + P2-2 (#3770): rebindPendingContinuation fails closed without del
 
     await rt.scanPendingDirectContinuations()
     // Scheduled retry must fire attempt #2 after attempt #1 times out, proving attempt #1 held
-    // unverified (did NOT prematurely rebind to B) AND scheduled retry.
-    await secondPageStarted
+    // unverified (did NOT prematurely rebind to B) AND scheduled retry. The retry timer is
+    // deliberately unref'd in the host: in production the event loop never drains, but in a
+    // test a bare `await` of a promise only that timer can resolve leaves zero ref'd handles —
+    // Node 22 then declares the loop resolved while the await still pends (Node 24 happens to
+    // survive by re-entering beforeExit). Poll instead: the ref'd poll timers keep the loop
+    // alive exactly like production does, so the unref'd retry genuinely fires.
+    await waitFor(() => pageAttempts >= 2, 3000, 'scheduled retry firing queryDeliveryStatus attempt #2')
     assert.equal(host.agentOf('g-b1-2').calls.length, 0, 'transient queryDeliveryStatus timeout must hold unverified even when wasPreviouslyClaimedOnOld is false')
     assert.equal(db.getWork(work.workId).meta?.pendingDirectContinuations?.[0]?.sessionId, 'g-b1-1')
 
