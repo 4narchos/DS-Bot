@@ -2241,3 +2241,150 @@ test('bundle-backed native slot provider disables its DSH bundle on switch-away 
   assert.equal(restarted.rt.plugins.getSlotActiveId('browser'), 'dsh:native-idle-pkg')
   assert.equal(restarted.rt.plugins.getActiveMount('slot:browser')?.kind, 'provider')
 })
+
+test('plugin teardown does not deadlock on a lock-blocked pm.setBundleEnabled and stops further profile writes (#4026)', async (t) => {
+  const bundles = [
+    {
+      name: 'drifted-a',
+      official: false,
+      availability: 'profile',
+      version: '2.0.0',
+      enabled: true,
+      installed: true,
+      optional: false,
+      removable: true,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    },
+    {
+      name: 'drifted-b',
+      official: false,
+      availability: 'profile',
+      version: '2.0.0',
+      enabled: true,
+      installed: true,
+      optional: false,
+      removable: true,
+      updatable: false,
+      rows: [],
+      overrides: [],
+    },
+  ]
+  const writeCalls = []
+  let firstWriteEntered
+  const firstWriteEnteredPromise = new Promise((resolve) => { firstWriteEntered = resolve })
+  let releaseHostLock
+  const hostLockReleased = new Promise((resolve) => { releaseHostLock = resolve })
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      writeCalls.push([name, enabled])
+      if (writeCalls.length === 1) {
+        firstWriteEntered()
+        // Simulate DSH holding the profile writer lock until ds-bot disposal returns.
+        await hostLockReleased
+      }
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: {},
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {
+          'dsh:drifted-a': { fingerprint: 'stale-fp-a', grantedAt: 1 },
+          'dsh:drifted-b': { fingerprint: 'stale-fp-b', grantedAt: 1 },
+        },
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(() => { releaseHostLock?.() })
+
+  let mountedDisposed = 0
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:local-disposable',
+    name: 'Local Disposable',
+    category: 'tools',
+    mount: () => ({ dispose() { mountedDisposed += 1 } }),
+  }))
+  await rt.load()
+
+  const reconcilePromise = rt.reconcilePlugins()
+  await firstWriteEnteredPromise
+
+  // Dispose ds-bot while pm.setBundleEnabled('drifted-a', false) is blocked on DSH's writer lock.
+  const stopResult = await Promise.race([
+    stop().then(() => 'stopped'),
+    new Promise(resolve => setTimeout(() => resolve('deadlocked'), 500)),
+  ])
+  releaseHostLock()
+  await reconcilePromise
+  assert.equal(stopResult, 'stopped', 'teardown must not deadlock waiting for a lock-blocked pm.setBundleEnabled')
+  assert.equal(mountedDisposed, 1, 'teardown must still unmount local plugin mounts')
+  assert.deepEqual(writeCalls, [['drifted-a', false]], 'teardown must stop the loop before writing drifted-b')
+
+  // Part 2: if teardown starts while reconcileAll is awaiting listBundles(), no pm writes may start afterward.
+  let releaseList
+  let listEntered
+  const listEnteredPromise = new Promise((resolve) => { listEntered = resolve })
+  const listGate = new Promise((resolve) => { releaseList = resolve })
+  const lateWriteCalls = []
+  let listCount = 0
+  const delayedPm = {
+    async listBundles() {
+      listCount += 1
+      if (listCount === 1) {
+        listEntered()
+        await listGate
+      }
+      return bundles.map(b => ({ ...b, enabled: true }))
+    },
+    async setBundleEnabled(name, enabled) {
+      lateWriteCalls.push([name, enabled])
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const second = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: {},
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {
+          'dsh:drifted-a': { fingerprint: 'stale-fp-a', grantedAt: 1 },
+        },
+      },
+    },
+    services: { pluginManager: delayedPm },
+  })
+  t.after(() => { releaseList?.() })
+  await second.rt.load()
+  const secondReconcile = second.rt.reconcilePlugins()
+  await listEnteredPromise
+  const secondStopPromise = second.stop()
+  releaseList()
+  await Promise.all([secondStopPromise, secondReconcile])
+  assert.deepEqual(lateWriteCalls, [], 'no new pm.setBundleEnabled writes may start after stopped = true')
+})
