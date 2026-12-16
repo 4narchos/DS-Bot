@@ -1837,7 +1837,7 @@ export function install(rt, hooks = {}) {
     try {
       primaryRoot = await resolveWorkspaceRoot(sessionId, botIdHint)
     } catch (error) {
-      if (error?.code !== 'bot/not-found') throw error
+      if (error?.code !== 'bot/not-found' && error?.code !== 'bot/refused') throw error
       primaryError = error
     }
     const seen = new Set(primaryRoot !== null ? [rootKeyOf(primaryRoot)] : [])
@@ -2884,7 +2884,7 @@ export function install(rt, hooks = {}) {
         const extraRoots = Array.isArray(error.extraRoots) ? error.extraRoots : []
         return { root: fallback, rootName: fallbackName, roots: [{ path: fallback, name: fallbackName, primary: true }, ...extraRoots], path: '', entries: [], truncated: false, missing: true }
       }
-      if (allowMissingPrimaryOutside && error?.code === 'bot/not-found') {
+      if (allowMissingPrimaryOutside && (error?.code === 'bot/not-found' || error?.code === 'bot/refused')) {
         realRoot = null
         roots = Array.isArray(error.extraRoots) ? error.extraRoots : []
         primaryError = error
