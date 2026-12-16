@@ -946,8 +946,14 @@ function decodeTomlEscape(text, index) {
     case 'n': return { value: '\n', end: index + 2 }
     case 'f': return { value: '\f', end: index + 2 }
     case 'r': return { value: '\r', end: index + 2 }
+    case 'e': return { value: '\x1b', end: index + 2 }
     case '"': return { value: '"', end: index + 2 }
     case '\\': return { value: '\\', end: index + 2 }
+    case 'x': {
+      const hex = text.slice(index + 2, index + 4)
+      if (hex.length !== 2 || !/^[0-9A-Fa-f]{2}$/u.test(hex)) return undefined
+      return { value: String.fromCodePoint(Number.parseInt(hex, 16)), end: index + 4 }
+    }
     case 'u':
     case 'U': {
       const length = next === 'u' ? 4 : 8
@@ -983,11 +989,24 @@ function parseTomlStringAt(text, start) {
         continue
       }
       if (text[i] === '\\') {
-        const next = text[i + 1]
-        if (next === undefined) return undefined
-        if (next === '\r' || next === '\n') {
-          i += next === '\r' && text[i + 2] === '\n' ? 3 : 2
-          while (i < len && /\s/u.test(text[i])) i += 1
+        if (text[i + 1] === undefined) return undefined
+        let look = i + 1
+        while (look < len && (text[look] === ' ' || text[look] === '\t')) look += 1
+        if (look < len && (text[look] === '\n' || (text[look] === '\r' && text[look + 1] === '\n'))) {
+          i = text[look] === '\r' ? look + 2 : look + 1
+          while (i < len) {
+            const ch = text[i]
+            if (ch === ' ' || ch === '\t' || ch === '\n') {
+              i += 1
+              continue
+            }
+            if (ch === '\r') {
+              if (text[i + 1] !== '\n') return undefined
+              i += 2
+              continue
+            }
+            break
+          }
           continue
         }
         const decoded = decodeTomlEscape(text, i)
@@ -996,7 +1015,8 @@ function parseTomlStringAt(text, start) {
         i = decoded.end
         continue
       }
-      if (text[i] === '\r' && text[i + 1] === '\n') {
+      if (text[i] === '\r') {
+        if (text[i + 1] !== '\n') return undefined
         out += '\n'
         i += 2
         continue
@@ -1021,6 +1041,12 @@ function parseTomlStringAt(text, start) {
         }
         out += "'".repeat(run)
         i += run
+        continue
+      }
+      if (text[i] === '\r') {
+        if (text[i + 1] !== '\n') return undefined
+        out += '\n'
+        i += 2
         continue
       }
       out += text[i]
@@ -1085,11 +1111,136 @@ function parseTomlKeyPath(text, start) {
   }
 }
 
+function skipTomlInlineTrivia(text, start) {
+  const len = text.length
+  let i = start
+  while (i < len) {
+    const ch = text[i]
+    if (ch === ' ' || ch === '\t' || ch === '\n') {
+      i += 1
+      continue
+    }
+    if (ch === '\r') {
+      if (text[i + 1] !== '\n') return undefined
+      i += 2
+      continue
+    }
+    if (ch === '#') {
+      while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
+      continue
+    }
+    break
+  }
+  return i
+}
+
+const TOML_INLINE_NUMBER = /^(?:[+-]?(?:\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?|inf|nan)|0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+)$/u
+
+function parseTomlInlineScalarAt(text, start) {
+  const len = text.length
+  let i = start
+  if (text[i] === '"' || text[i] === "'") {
+    const parsed = parseTomlStringAt(text, i)
+    if (parsed === undefined) return undefined
+    return { value: parsed.value, end: parsed.end }
+  }
+  if (text[i] === '[') {
+    let depth = 0
+    while (i < len) {
+      const ch = text[i]
+      if (ch === '#') {
+        while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
+        continue
+      }
+      if (ch === '"' || ch === "'") {
+        const parsed = parseTomlStringAt(text, i)
+        if (parsed === undefined) return undefined
+        i = parsed.end
+        continue
+      }
+      if (ch === '[') {
+        depth += 1
+        i += 1
+        continue
+      }
+      if (ch === ']') {
+        if (depth <= 0) return undefined
+        depth -= 1
+        i += 1
+        if (depth === 0) return { value: undefined, end: i }
+        continue
+      }
+      if (ch === '\r') {
+        if (text[i + 1] !== '\n') return undefined
+        i += 2
+        continue
+      }
+      i += 1
+    }
+    return undefined
+  }
+  for (const word of ['true', 'false']) {
+    if (text.startsWith(word, i) && !isTomlBareKeyChar(text[i + word.length])) {
+      return { value: word === 'true', end: i + word.length }
+    }
+  }
+  let end = i
+  while (end < len) {
+    const ch = text[end]
+    if (ch === ',' || ch === '}' || ch === '#' || ch === '\n' || ch === '\r') break
+    end += 1
+  }
+  const raw = text.slice(i, end).trimEnd()
+  if (raw === '' || !TOML_INLINE_NUMBER.test(raw)) return undefined
+  return { value: undefined, end: i + raw.length }
+}
+
+function parseTomlInlineTableAt(text, start) {
+  const len = text.length
+  let i = skipTomlInlineTrivia(text, start + 1)
+  if (i === undefined || i >= len) return undefined
+  const entries = []
+  if (text[i] === '}') return { entries, end: i + 1 }
+  while (true) {
+    if (i >= len) return undefined
+    const key = parseTomlKeyPath(text, i)
+    if (key === undefined) return undefined
+    i = skipTomlInlineTrivia(text, key.end)
+    if (i === undefined || i >= len || text[i] !== '=') return undefined
+    i = skipTomlInlineTrivia(text, i + 1)
+    if (i === undefined || i >= len) return undefined
+    if (text[i] === '{') {
+      const nested = parseTomlInlineTableAt(text, i)
+      if (nested === undefined) return undefined
+      entries.push({ path: [...key.path] })
+      for (const entry of nested.entries) entries.push({ path: [...key.path, ...entry.path], value: entry.value })
+      i = nested.end
+    } else {
+      const parsed = parseTomlInlineScalarAt(text, i)
+      if (parsed === undefined) return undefined
+      entries.push({ path: [...key.path], value: parsed.value })
+      i = parsed.end
+    }
+    i = skipTomlInlineTrivia(text, i)
+    if (i === undefined || i >= len) return undefined
+    if (text[i] === '}') return { entries, end: i + 1 }
+    if (text[i] !== ',') return undefined
+    i = skipTomlInlineTrivia(text, i + 1)
+    if (i === undefined || i >= len) return undefined
+    if (text[i] === '}') return { entries, end: i + 1 }
+  }
+}
+
 function parseTomlValue(text, start) {
   const len = text.length
   let i = start
   while (i < len && (text[i] === ' ' || text[i] === '\t')) i += 1
   if (i >= len) return undefined
+  if (text[i] === '{') {
+    const inline = parseTomlInlineTableAt(text, i)
+    if (inline === undefined) return undefined
+    return { value: undefined, end: inline.end, inlineEntries: inline.entries }
+  }
   if (text[i] === '"' || text[i] === "'") {
     const parsed = parseTomlStringAt(text, i)
     if (parsed === undefined) return undefined
@@ -1204,7 +1355,15 @@ function parseTomlDocument(text) {
     const next = skipTomlLineTail(text, parsed.end)
     if (next === undefined) return undefined
     i = next
-    entries.push({ path: [...currentTable, ...key.path], value: parsed.value })
+    const basePath = [...currentTable, ...key.path]
+    if (parsed.inlineEntries !== undefined) {
+      entries.push({ path: basePath })
+      for (const entry of parsed.inlineEntries) {
+        entries.push({ path: [...basePath, ...entry.path], value: entry.value })
+      }
+    } else {
+      entries.push({ path: basePath, value: parsed.value })
+    }
   }
   return entries
 }
