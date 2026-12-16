@@ -1,19 +1,23 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
+
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 
 const SCAN_METHODS = new Set([
   'some', 'every', 'filter', 'forEach', 'map', 'find', 'findIndex', 'findLast', 'findLastIndex',
   'reduce', 'reduceRight', 'flatMap', 'indexOf', 'includes', 'join',
 ])
 
-async function startHost(t) {
+async function startHost(t, services = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-4083-'))
-  const ctx = fakeContext()
+  const ctx = fakeContext({ services })
   const rt = createRuntime(ctx, { home })
   await rt.load()
   t.after(async () => {
@@ -21,7 +25,7 @@ async function startHost(t) {
     rt.coordDb?.close?.()
     rmSync(home, { recursive: true, force: true })
   })
-  return { ctx, rt, home }
+  return { ctx, rt, home, services }
 }
 
 function installRoom(rt, id, { sessionId }) {
@@ -43,8 +47,46 @@ function installRoom(rt, id, { sessionId }) {
     log: [],
   }
   rt.state.rooms = { [id]: room }
+  rt.roomOwners?.set?.(sessionId, id)
   rt.indexSessions?.()
   return { room, admin }
+}
+
+function stoppedClaimSession(sessionId = 'room-s1') {
+  const message = {
+    id: 'msg-owed',
+    source: { kind: 'user', rpcId: 'rpc-owed' },
+    content: [{ type: 'text', text: 'Still owed' }],
+  }
+  const events = [
+    { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [message] } },
+    { seq: 2, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    { seq: 3, type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'ds-bot/stopped' } } } },
+  ]
+  const prepends = []
+  const inbox = {
+    nextStep: [],
+    nextTurn: [],
+    prepend(lane, msg) {
+      prepends.push({ lane, message: msg })
+      const target = lane === 'next-step' ? 'next-step' : 'next-turn'
+      const list = target === 'next-step' ? inbox.nextStep : inbox.nextTurn
+      list.unshift(msg)
+      events.push({
+        seq: events.length + 1,
+        type: 'agent/inbox/spliced',
+        data: { target, start: 0, removedCount: 0, inserted: [msg] },
+      })
+    },
+  }
+  const session = {
+    id: sessionId,
+    snapshotEvents() {
+      return [...events]
+    },
+  }
+  const agent = { id: sessionId, status: 'idle', session, inbox }
+  return { events, prepends, inbox, session, agent, message }
 }
 
 // Wraps rt.ledger.records(book) while preserving the real records array identity
@@ -422,4 +464,284 @@ test('an active room never records a clean recovery cache that would mask a late
   assert.ok(record, 'once the room is idle, the async relay turn must reconstruct instead of being masked by an active-room cache')
   assert.equal(record.dispatch, 'pending')
   await rt.ledger.written(book)
+})
+
+test('a live-session scan without an idleAgent never records a clean cache that hides later stopped-claim restoration (#4083)', async (t) => {
+  const services = {}
+  const { rt, services: liveServices } = await startHost(t, services)
+  const { room } = installRoom(rt, 'r-stopped-noidle', { sessionId: 'room-s1' })
+  const { prepends, inbox, session, agent } = stoppedClaimSession()
+  liveServices.sessions = { get: id => (id === 'room-s1' ? session : undefined) }
+
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id), 0)
+  assert.equal(prepends.length, 0, 'a scan without an idleAgent cannot restore a stopped-aborted claim')
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, agent), 0)
+  assert.equal(prepends.length, 1, 'the later recovery with the real idleAgent must restore the stopped claim')
+  assert.equal(inbox.nextTurn.length, 1)
+})
+
+test('a failed stopped-claim restore never records a clean cache for the next idleAgent (#4083)', async (t) => {
+  const { rt } = await startHost(t)
+  const { room } = installRoom(rt, 'r-stopped-broken', { sessionId: 'room-s1' })
+  const { prepends, agent, session } = stoppedClaimSession()
+  const brokenAgent = { id: 'room-s1', status: 'idle', session }
+
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, brokenAgent), 0)
+  assert.equal(prepends.length, 0, 'without inbox.prepend the claim stays unrestored')
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, agent), 0)
+  assert.equal(prepends.length, 1, 'a later recovery must not be masked by a scan whose restore failed')
+})
+
+test('agent/disposed clears the clean recovery cache for that room (#4083)', async (t) => {
+  const { ctx, rt } = await startHost(t)
+  const { room } = installRoom(rt, 'r-disposed', { sessionId: 'room-s1' })
+  const book = `group-${room.id}`
+  const base = 1_733_300_000_000
+  rt.ledger.append(book, {
+    seq: 1, who: 'User', text: 'Covered prompt', rpcId: 'rpc-covered', messageId: 'msg-covered', time: base,
+  })
+  room.seq = 1
+  await rt.ledger.written(book)
+  const events = [
+    { seq: 1, type: 'user/message', time: base, data: { id: 'msg-covered', content: [{ type: 'text', text: 'Covered prompt' }], source: { kind: 'user', rpcId: 'rpc-covered' } } },
+    { seq: 2, type: 'turn/end', time: base + 1, data: { reason: { kind: 'completed' } } },
+  ]
+  let snapshotCalls = 0
+  const session = {
+    id: 'room-s1',
+    snapshotEvents() {
+      snapshotCalls += 1
+      return [...events]
+    },
+  }
+  const idleAgent = { id: 'room-s1', status: 'idle', session }
+  const counter = instrumentLedgerScans(rt, book)
+
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
+  assert.ok(counter.scans() >= 7, 'the first clean scan warms the cache')
+  counter.reset()
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
+  assert.ok(counter.scans() <= 1, 'an unchanged live session should use the clean cache')
+  ctx.emit('agent/disposed', { agent: idleAgent })
+  counter.reset()
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
+  assert.ok(counter.scans() >= 7, 'a disposed room session must not keep a clean-scan cache hit')
+})
+
+test('ledger-derived caches release replaced records arrays and unloaded room sessions (#4083)', () => {
+  const script = String.raw`
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createRuntime } from './index.js'
+import { fakeContext } from './test/fake-ctx.js'
+
+const home = mkdtempSync(join(tmpdir(), 'dsb-4083-gc-'))
+const ctx = fakeContext()
+const rt = createRuntime(ctx, { home })
+try {
+  await rt.load()
+  const admin = { id: 'b1', name: 'Chief', role: 'Admin', sessionId: 'b1-own' }
+  const writer = { id: 'b2', name: 'Writer', role: 'Writer', sessionId: 'b2-own' }
+  rt.state.bots = { [admin.id]: admin, [writer.id]: writer }
+  rt.state.mainBotId = admin.id
+  rt.state.mainBotIds = [admin.id]
+  const addRoom = (id, sessionId) => {
+    const room = {
+      id, name: 'GC ' + id, sessionId, admin: admin.id, mode: 'admin', members: [admin.id, writer.id],
+      sessions: { [admin.id]: 'm-b1', [writer.id]: 'm-b2' }, seen: {}, seq: 0, log: [],
+    }
+    rt.state.rooms[id] = room
+    return room
+  }
+  rt.state.rooms = {}
+  const recordsRoom = addRoom('r-gc-records', 'room-s1')
+  const sessionRoom = addRoom('r-gc-session', 'room-s2')
+  rt.indexSessions?.()
+
+  const book = 'group-r-gc-records'
+  const base = 1_733_000_000_000
+  rt.ledger.append(book, { event: 'anchor', id: 'anc-0', from: 1, time: base })
+  rt.ledger.append(book, { seq: 1, who: 'User', text: 'Covered', rpcId: 'rpc-covered', messageId: 'msg-covered', time: base + 10 })
+  rt.ledger.append(book, { seq: 2, who: 'Chief', botId: admin.id, text: 'Answer', time: base + 20 })
+  recordsRoom.seq = 2
+  await rt.ledger.written(book)
+  const events = [
+    { seq: 1, type: 'user/message', time: base + 10, data: { id: 'msg-covered', content: [{ type: 'text', text: 'Covered' }], source: { kind: 'user', rpcId: 'rpc-covered' } } },
+    { seq: 2, type: 'turn/end', time: base + 11, data: { reason: { kind: 'completed' } } },
+  ]
+  let oldRecordsRef
+  await (async () => {
+    const records = rt.ledger.records(book)
+    oldRecordsRef = new WeakRef(records)
+    rt.groupRows(recordsRoom.id, 1, 2)
+    rt.findRoomLedgerRpc(recordsRoom.id, 'rpc-covered')
+    const agent = { id: 'room-s1', status: 'idle', session: { id: 'room-s1', snapshotEvents() { return [...events] } } }
+    await rt.recoverPendingRoomLedgerDispatches(recordsRoom.id, agent)
+  })()
+  rt.ledger.prepend(book, [{ seq: 0, who: 'Chief', botId: admin.id, text: 'Earlier', time: base - 10 }])
+  await rt.ledger.written(book)
+
+  const sessionBook = 'group-r-gc-session'
+  rt.ledger.append(sessionBook, {
+    seq: 1, who: 'User', text: 'Covered', rpcId: 'rpc-session', messageId: 'msg-session', time: base,
+  })
+  sessionRoom.seq = 1
+  await rt.ledger.written(sessionBook)
+  const sessionEvents = [
+    { seq: 1, type: 'user/message', time: base, data: { id: 'msg-session', content: [{ type: 'text', text: 'Covered' }], source: { kind: 'user', rpcId: 'rpc-session' } } },
+    { seq: 2, type: 'turn/end', time: base + 1, data: { reason: { kind: 'completed' } } },
+  ]
+  let sessionRef
+  await (async () => {
+    const session = { id: 'room-s2', snapshotEvents() { return [...sessionEvents] } }
+    const agent = { id: 'room-s2', status: 'idle', session }
+    sessionRef = new WeakRef(session)
+    await rt.recoverPendingRoomLedgerDispatches(sessionRoom.id, agent)
+  })()
+
+  for (let i = 0; i < 10; i += 1) {
+    global.gc()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  console.log('GC_RESULT ' + JSON.stringify({
+    oldRecordsCollected: oldRecordsRef.deref() === undefined,
+    sessionCollected: sessionRef.deref() === undefined,
+  }))
+} finally {
+  await ctx.dispose?.()
+  rt.coordDb?.close?.()
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+}
+`
+  const result = spawnSync(
+    process.execPath,
+    ['--expose-gc', '--import', './test/harness-resolve.mjs', '--input-type=module', '-e', script],
+    { cwd: pluginRoot, encoding: 'utf8', timeout: 120_000 },
+  )
+  assert.equal(result.status, 0, `GC child failed: ${result.stderr}\n${result.stdout}`)
+  const line = result.stdout.split(/\r?\n/).find(item => item.startsWith('GC_RESULT '))
+  assert.ok(line, `GC child printed no result: ${result.stdout}`)
+  const outcome = JSON.parse(line.slice('GC_RESULT '.length))
+  assert.equal(outcome.oldRecordsCollected, true, 'replaced ledger records array must be collectible')
+  assert.equal(outcome.sessionCollected, true, 'unloaded room session must be collectible')
+})
+
+test('room-chat durability checks do not rescan the long ledger for every native user message (#4083)', async (t) => {
+  const { rt } = await startHost(t)
+  const { room, admin } = installRoom(rt, 'r-rpc', { sessionId: 'room-s1' })
+  const book = `group-${room.id}`
+  const base = 1_733_400_000_000
+  const turns = 120
+  const rpcIds = []
+  let seq = 0
+  for (let turn = 0; turn < turns; turn += 1) {
+    const rpcId = `rpc-chat-${turn}`
+    rpcIds.push(rpcId)
+    const at = base + turn * 1000
+    seq += 1
+    rt.ledger.append(book, {
+      seq, who: 'User', text: `User ${turn}`, rpcId, messageId: `msg-chat-${turn}`, time: at,
+    })
+    seq += 1
+    rt.ledger.append(book, { seq, who: 'Chief', botId: admin.id, text: `Answer ${turn}`, time: at + 20 })
+    for (let filler = 0; filler < 20; filler += 1) {
+      seq += 1
+      rt.ledger.append(book, { event: 'note', id: `note-${turn}-${filler}`, time: at + 30 + filler })
+    }
+  }
+  room.seq = seq
+  rt.roomOwners.set('room-s1', room.id)
+  await rt.ledger.written(book)
+  assert.equal(rt.roomOf('room-s1')?.id, room.id, 'the room session maps to this room for durability checks')
+
+  rt.groupRows(room.id, 1, seq)
+  const counter = instrumentLedgerScans(rt, book)
+  const rows = rt.groupRows(room.id, 1, seq)
+  assert.equal(rows.length, turns * 2)
+  const beforeChecks = counter.scans()
+  for (const rpcId of rpcIds) {
+    assert.equal(rt.findRoomLedgerRpc(room.id, rpcId).persisted, true)
+    assert.equal(rt.isUserMessageDurable('room-s1', rpcId), true)
+  }
+  const extraScans = counter.scans() - beforeChecks
+  assert.ok(extraScans <= 3, `a room-chat open must not rescan the ledger per native user message, got ${extraScans} extra scans for ${turns} messages`)
+})
+
+test('handover lookup preserves persisted, pending, superseded, and messageId query semantics (#4083)', async (t) => {
+  const { rt } = await startHost(t)
+  const { room } = installRoom(rt, 'r-rpc-boundary', { sessionId: 'room-s1' })
+  const book = `group-${room.id}`
+  const base = 1_733_500_000_000
+
+  rt.ledger.append(book, { seq: 1, who: 'User', text: 'Pending', rpcId: 'rpc-pending', messageId: 'msg-pending', time: base })
+  const pending = rt.findRoomLedgerRpc(room.id, 'rpc-pending')
+  assert.equal(pending.found, true, 'an unpersisted row is still found')
+  assert.equal(pending.persisted, false)
+  assert.equal(pending.record.seq, 1)
+  await rt.ledger.written(book)
+  const persisted = rt.findRoomLedgerRpc(room.id, 'rpc-pending')
+  assert.equal(persisted.found, true)
+  assert.equal(persisted.persisted, true, 'persistence is read from the live ledger, not cached in the index')
+  assert.equal(persisted.record.seq, 1)
+
+  rt.ledger.append(book, { event: 'supersede', targetSeq: 1, reason: 'test', time: base + 10 })
+  await rt.ledger.written(book)
+  assert.deepEqual(rt.findRoomLedgerRpc(room.id, 'rpc-pending'), { found: false, persisted: false }, 'a superseded row stops matching')
+
+  rt.ledger.append(book, { seq: 2, who: 'User', text: 'Older duplicate', rpcId: 'rpc-dup', time: base + 20 })
+  await rt.ledger.written(book)
+  rt.ledger.append(book, { seq: 3, who: 'User', text: 'Newer pending duplicate', rpcId: 'rpc-dup', time: base + 30 })
+  const olderPersisted = rt.findRoomLedgerRpc(room.id, 'rpc-dup')
+  assert.equal(olderPersisted.found, true)
+  assert.equal(olderPersisted.persisted, true, 'a persisted match wins over a newer pending match')
+  assert.equal(olderPersisted.record.seq, 2)
+  await rt.ledger.written(book)
+  const newestPersisted = rt.findRoomLedgerRpc(room.id, 'rpc-dup')
+  assert.equal(newestPersisted.persisted, true)
+  assert.equal(newestPersisted.record.seq, 3, 'the newest persisted match wins')
+
+  rt.ledger.append(book, { seq: 4, who: 'User', text: 'Message id only', messageId: 'msg-only', time: base + 40 })
+  await rt.ledger.written(book)
+  const removed = []
+  const inbox = {
+    nextStep: [],
+    nextTurn: [{ id: 'msg-only', source: { kind: 'user' } }],
+    remove(id) {
+      removed.push(id)
+      return true
+    },
+  }
+  assert.equal(rt.pruneCommittedRoomInbox(room, { inbox }), 1, 'a messageId-only ledger row is found and pruned')
+  assert.deepEqual(removed, ['msg-only'])
+})
+
+test('a session-claimed ledger row is not treated as an active handover (#4083)', async (t) => {
+  const { rt } = await startHost(t)
+  const { room } = installRoom(rt, 'r-rpc-claimed', { sessionId: 'room-s1' })
+  room.members = []
+  const book = `group-${room.id}`
+  const base = 1_733_600_000_000
+  const rpcId = 'rpc-claimed'
+  const events = [
+    { seq: 1, type: 'user/message', time: base, data: { id: 'msg-claimed', content: [{ type: 'text', text: 'Claimed' }], source: { kind: 'user', rpcId } } },
+    { seq: 2, type: 'turn/end', time: base + 1, data: { reason: { kind: 'completed' } } },
+  ]
+  let confirmations = 0
+  rt.readSessionEvidence = async () => {
+    confirmations += 1
+    return { status: 'ok', persisted: confirmations === 1, events: [...events] }
+  }
+  const idleAgent = {
+    id: 'room-s1',
+    status: 'idle',
+    session: { id: 'room-s1', snapshotEvents() { return [...events] } },
+  }
+
+  await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent)
+  const records = rt.ledger.records(book)
+  const row = records.find(record => record.rpcId === rpcId)
+  assert.ok(row, 'recovery should create the missing ledger row')
+  assert.equal(records.some(record => record.event === 'supersede' && record.targetSeq === row.seq), false, 'the supersede did not persist')
+  assert.equal(rt.findRoomLedgerRpc(room.id, rpcId).found, false, 'a session-claimed row must not be returned as an active handover')
 })

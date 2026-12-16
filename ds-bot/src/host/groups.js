@@ -494,7 +494,8 @@ export function install(rt) {
 
   const reconciled = new WeakSet()
   const reconciledReadOnlyLen = new WeakMap()
-  const rowsDerivedCache = new Map()
+  const rowsDerivedCache = new WeakMap()
+  const handoverIndexCache = new WeakMap()
   const ensureRoomLog = (room) => {
     room.log ??= []
     if (typeof room.seq !== 'number') {
@@ -589,9 +590,7 @@ export function install(rt) {
   function dropGroupLines(roomId) {
     clearPresented(roomId)
     backfilled.delete(roomId)
-    rowsDerivedCache.delete(roomId)
     cleanLiveRoomScans.delete(roomId)
-    pendingLedgerStateCache.delete(roomId)
     // Deleting the key being visited is safe: Map iteration only skips entries removed before
     // it reaches them.
     for (const key of atHintAt.keys()) {
@@ -903,7 +902,11 @@ export function install(rt) {
   const sessionClaimedSeqs = new Map()
   const sessionClaimedGen = new Map()
   const cleanLiveRoomScans = new Map()
-  const pendingLedgerStateCache = new Map()
+  const pendingLedgerStateCache = new WeakMap()
+  const asWeakRef = value => (
+    value !== null && (typeof value === 'object' || typeof value === 'function') ? new WeakRef(value) : value
+  )
+  const derefWeakRef = value => (value instanceof WeakRef ? value.deref() : value)
   const unpersistedRoomSupersedes = new Map()
   const sessionTurnWaiters = new Map()
   const inFlightRecoveredDispatches = new Map()
@@ -2409,10 +2412,9 @@ export function install(rt) {
 
   const rowsDerivedFor = (roomId, book, ledgerRecords, readOnly) => {
     const persistedGen = rt.ledger?.persistedGen?.(book) ?? 0
-    const cached = rowsDerivedCache.get(roomId)
+    const cached = rowsDerivedCache.get(ledgerRecords)
     if (
       cached !== undefined
-      && cached.recordsRef === ledgerRecords
       && cached.recordsLen === ledgerRecords.length
       && cached.persistedGen === persistedGen
       && cached.readOnly === readOnly
@@ -2444,7 +2446,6 @@ export function install(rt) {
       }
     }
     const derived = {
-      recordsRef: ledgerRecords,
       recordsLen: ledgerRecords.length,
       persistedGen,
       readOnly,
@@ -2452,7 +2453,7 @@ export function install(rt) {
       legacySkippedAll,
       legacyUserEvents,
     }
-    rowsDerivedCache.set(roomId, derived)
+    rowsDerivedCache.set(ledgerRecords, derived)
     return derived
   }
 
@@ -2517,6 +2518,42 @@ export function install(rt) {
     if (inboxId !== '' && typeof record.messageId === 'string' && record.messageId.trim() === inboxId) return true
     return false
   }
+  const handoverIndexFor = (records) => {
+    const cached = handoverIndexCache.get(records)
+    if (cached !== undefined && cached.recordsLen === records.length) return cached
+    const superseded = new Set()
+    const candidates = []
+    let pos = -1
+    for (const record of records) {
+      pos += 1
+      if (record?.event === 'supersede' && Number.isInteger(record.targetSeq)) superseded.add(record.targetSeq)
+      if (record === null || typeof record !== 'object') continue
+      if (record.kind !== undefined || record.botId !== undefined || record.session === true || record.event !== undefined) continue
+      const rpc = typeof record.rpcId === 'string' ? record.rpcId.trim() : ''
+      const message = typeof record.messageId === 'string' ? record.messageId.trim() : ''
+      if (rpc === '' && message === '') continue
+      candidates.push({ record, pos, rpc, message })
+    }
+    const byRpcId = new Map()
+    const byMessageId = new Map()
+    const add = (map, key, entry) => {
+      let list = map.get(key)
+      if (list === undefined) {
+        list = []
+        map.set(key, list)
+      }
+      list.push(entry)
+    }
+    for (const candidate of candidates) {
+      if (Number.isInteger(candidate.record.seq) && superseded.has(candidate.record.seq)) continue
+      const entry = { record: candidate.record, pos: candidate.pos }
+      if (candidate.rpc !== '') add(byRpcId, candidate.rpc, entry)
+      if (candidate.message !== '') add(byMessageId, candidate.message, entry)
+    }
+    const index = { recordsLen: records.length, byRpcId, byMessageId }
+    handoverIndexCache.set(records, index)
+    return index
+  }
   const findRoomLedgerHandover = (roomId, { inboxId, rpcId } = {}) => {
     if (typeof roomId !== 'string' || roomId === '') {
       return { found: false, persisted: false }
@@ -2531,12 +2568,29 @@ export function install(rt) {
       return { found: false, persisted: false }
     }
     const records = rt.ledger?.records?.(book) ?? []
-    const superseded = supersededSeqsOf(records)
+    if (records.length === 0) return { found: false, persisted: false }
+    const index = handoverIndexFor(records)
+    const rpcList = trimmedRpcId !== '' ? index.byRpcId.get(trimmedRpcId) : undefined
+    const messageList = trimmedInboxId !== '' ? index.byMessageId.get(trimmedInboxId) : undefined
+    if (rpcList === undefined && messageList === undefined) return { found: false, persisted: false }
     let pendingMatch
-    for (let i = records.length - 1; i >= 0; i -= 1) {
-      const record = records[i]
-      if (!isRoomLedgerUserHandoverRecord(record, trimmedInboxId, trimmedRpcId)) continue
-      if (isSeqSuperseded(roomId, record.seq, superseded)) continue
+    let rpcAt = rpcList?.length ?? 0
+    let messageAt = messageList?.length ?? 0
+    let lastPos = -1
+    while (rpcAt > 0 || messageAt > 0) {
+      let entry
+      if (messageAt === 0 || (rpcAt > 0 && rpcList[rpcAt - 1].pos > messageList[messageAt - 1].pos)) {
+        rpcAt -= 1
+        entry = rpcList[rpcAt]
+      } else {
+        messageAt -= 1
+        entry = messageList[messageAt]
+      }
+      if (entry.pos === lastPos) continue
+      lastPos = entry.pos
+      const record = entry.record
+      // Session-claimed seqs change without touching the records array, so read them live.
+      if (isSeqSuperseded(roomId, record.seq, undefined)) continue
       const persisted = typeof rt.ledger.isPersisted === 'function'
         ? rt.ledger.isPersisted(book, record) === true
         : true
@@ -4379,9 +4433,7 @@ export function install(rt) {
 
   const warnInvite = (error) => rt.warn('ds-bot: external group delegation projection failed: %s', error?.message ?? error)
   rt.onRoomDelete?.(roomId => {
-    rowsDerivedCache.delete(roomId)
     cleanLiveRoomScans.delete(roomId)
-    pendingLedgerStateCache.delete(roomId)
     try {
       existingWritableDb()?.deleteExternalGroupInvites?.(roomId)
     } catch (error) {
@@ -8647,9 +8699,7 @@ export function install(rt) {
     pendingSessionHandovers.clear()
     sessionClaimedSeqs.clear()
     sessionClaimedGen.clear()
-    rowsDerivedCache.clear()
     cleanLiveRoomScans.clear()
-    pendingLedgerStateCache.clear()
     unpersistedRoomSupersedes.clear()
     inFlightRecoveredDispatches.clear()
     failedRoomLedgerHandovers.clear()
@@ -12047,13 +12097,13 @@ export function install(rt) {
     if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return []
     const records = rt.ledger?.records?.(book) ?? []
     if (records.length === 0) return []
-    const cachedState = pendingLedgerStateCache.get(room.id)
+    const cachedState = pendingLedgerStateCache.get(records)
     let derivedState
-    if (cachedState !== undefined && cachedState.recordsRef === records && cachedState.recordsLen === records.length) {
+    if (cachedState !== undefined && cachedState.recordsLen === records.length) {
       derivedState = cachedState
     } else {
-      derivedState = { recordsRef: records, recordsLen: records.length, ...buildPendingLedgerState(records) }
-      pendingLedgerStateCache.set(room.id, derivedState)
+      derivedState = { recordsLen: records.length, ...buildPendingLedgerState(records) }
+      pendingLedgerStateCache.set(records, derivedState)
     }
     const { dispatchedAll, dispatchedBots, cancelledIndex, pendingRecords } = derivedState
     const recovering = inFlightRecoveredDispatches.get(room.id)
@@ -12230,31 +12280,42 @@ export function install(rt) {
           && !isStoppingRoom(room.id)
           && !failedRoomLedgerHandovers.has(room.id)
           && !pendingColdRoomReconstructions.has(room.id)
-        const cleanCacheHit = cleanEligible
+        if (idleAgent === undefined) cleanLiveRoomScans.delete(room.id)
+        const cleanCacheHit = idleAgent !== undefined
+          && cleanEligible
           && cachedCleanScan !== undefined
-          && cachedCleanScan.session === idleRoomSession
+          && derefWeakRef(cachedCleanScan.session) === idleRoomSession
           && cachedCleanScan.eventsLen === eventsLenBefore
-          && cachedCleanScan.lastEvent === lastEventBefore
-          && cachedCleanScan.ledgerRef === ledgerBefore.ledgerRef
+          && derefWeakRef(cachedCleanScan.lastEvent) === lastEventBefore
+          && derefWeakRef(cachedCleanScan.ledgerRef) === ledgerBefore.ledgerRef
           && cachedCleanScan.ledgerLen === ledgerBefore.ledgerLen
           && cachedCleanScan.persistedGen === ledgerBefore.persistedGen
           && cachedCleanScan.claimedGen === ledgerBefore.claimedGen
         if (!cleanCacheHit) {
-          if (cachedCleanScan !== undefined && cachedCleanScan.session !== idleRoomSession) cleanLiveRoomScans.delete(room.id)
+          if (cachedCleanScan !== undefined && derefWeakRef(cachedCleanScan.session) !== idleRoomSession) cleanLiveRoomScans.delete(room.id)
+          const pendingStoppedClaims = isStoppingRoom(room.id) ? [] : unrestoredAbortedStoppedClaimsIn(room, liveEvents)
           let restoredCount = 0
-          if (!isStoppingRoom(room.id) && idleAgent !== undefined && unrestoredAbortedStoppedClaimsIn(room, liveEvents).length > 0) {
+          if (!isStoppingRoom(room.id) && idleAgent !== undefined && pendingStoppedClaims.length > 0) {
             restoredCount = await restoreAbortedStoppedRoomClaims(room, idleAgent)
             if (restoredCount > 0 && idleAgent.status === 'idle' && !isStoppingRoom(room.id)) {
               wakePendingRoomAgentInbox(room, idleAgent)
             }
           }
           const scanEvents = restoredCount > 0 ? idleRoomSession.snapshotEvents() : liveEvents
+          const pendingAfterRestore = idleAgent === undefined
+            ? pendingStoppedClaims
+            : (isStoppingRoom(room.id)
+              ? []
+              : (pendingStoppedClaims.length === 0 && restoredCount === 0
+                ? []
+                : unrestoredAbortedStoppedClaimsIn(room, scanEvents)))
           const reconstructedCount = await reconstructOrphanedNativeRoomTurnsFromEvents(room, scanEvents, {
             session: idleRoomSession,
             onBlockedOriginTime: noteBlockedNativeOrigin,
           })
-          if (
-            restoredCount === 0
+          const cleanVerified = idleAgent !== undefined
+            && pendingAfterRestore.length === 0
+            && restoredCount === 0
             && reconstructedCount === 0
             && minBlockedNativeOriginTime === undefined
             && !rt.roomActive(room.id)
@@ -12265,7 +12326,7 @@ export function install(rt) {
             && rt.sessionOfRoom(room) === roomSidBefore
             && liveEvents.length === eventsLenBefore
             && liveEvents.at(-1) === lastEventBefore
-          ) {
+          if (cleanVerified) {
             const ledgerAfter = ledgerSignature()
             if (
               ledgerAfter.ledgerRef === ledgerBefore.ledgerRef
@@ -12274,15 +12335,19 @@ export function install(rt) {
               && ledgerAfter.claimedGen === ledgerBefore.claimedGen
             ) {
               cleanLiveRoomScans.set(room.id, {
-                session: idleRoomSession,
+                session: asWeakRef(idleRoomSession),
                 eventsLen: eventsLenBefore,
-                lastEvent: lastEventBefore,
-                ledgerRef: ledgerBefore.ledgerRef,
+                lastEvent: asWeakRef(lastEventBefore),
+                ledgerRef: asWeakRef(ledgerBefore.ledgerRef),
                 ledgerLen: ledgerBefore.ledgerLen,
                 persistedGen: ledgerBefore.persistedGen,
                 claimedGen: ledgerBefore.claimedGen,
               })
+            } else {
+              cleanLiveRoomScans.delete(room.id)
             }
+          } else {
+            cleanLiveRoomScans.delete(room.id)
           }
         }
       } else if (typeof rt.readSessionEvidence === 'function') {
@@ -13126,6 +13191,15 @@ export function install(rt) {
     if (past !== undefined && past.botId === undefined && typeof past.roomId === 'string') return past.roomId
     return undefined
   }
+  ctx.effect(() => {
+    const off = ctx.on('agent/disposed', ({ agent } = {}) => {
+      const roomId = roomIdForAgent(agent)
+      if (roomId !== undefined) cleanLiveRoomScans.delete(roomId)
+    })
+    return () => {
+      try { off?.() } catch { /* already disposed */ }
+    }
+  }, 'ds-bot: clean room scan cache on agent dispose')
 
   const reconstructOrphanedLedgerDispatch = (room, post, agent) => {
     if (room === undefined || post === undefined || disposed || rt.deletingRooms?.has(room.id) || rt.readOnly?.() !== undefined) return undefined
