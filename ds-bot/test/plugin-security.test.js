@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime, defineBotPlugin } from '../index.js'
 import { parsePluginRegistry } from '../src/host/plugins/catalog.js'
-import { hashPluginTree, localPluginDirOf, ContentHashError, CONTENT_HASH_LIMITS, formatByteLimit } from '../src/host/plugins/content-hash.js'
+import { hashPluginTree, hashPluginTreeWithRetry, isAsarPath, isTransientHashReadError, localPluginDirOf, ContentHashError, CONTENT_HASH_LIMITS, formatByteLimit } from '../src/host/plugins/content-hash.js'
 import { consentFingerprint, evaluateConsent } from '../src/host/plugins/consent.js'
 import { sanitizePluginEnv, isSafePluginEnvName } from '../src/host/plugins/env.js'
 import { createKillListStore, evaluateKillEntry, validateKillListDocument } from '../src/host/plugins/kill-list.js'
@@ -1052,6 +1052,161 @@ test('unverifiable plugin trees (symlink escape) fail closed instead of binding 
   assert.match(consent.error.message, /cannot be verified/)
   const view = await call('plugins-list', {})
   assert.equal(view.value.slots.browser.status, 'unverifiable')
+})
+
+test('an app.asar tree gets exactly one retry for a transient read error; everything else keeps one attempt', async () => {
+  const transient = (code) => Object.assign(new Error(`${code}: injected read failure`), { code })
+  const digest = { hash: 'a'.repeat(64), files: 1, bytes: 1 }
+
+  // The asar marker is a path segment, not a substring: `my.asarx` is a plain directory.
+  assert.equal(isAsarPath('/opt/App/resources/app.asar/node_modules/x'), true)
+  assert.equal(isAsarPath('/opt/App/resources/app.asar.unpacked/node_modules/x'), true)
+  assert.equal(isAsarPath('App\\resources\\app.asar\\node_modules\\x'), true)
+  assert.equal(isAsarPath('/opt/App/resources/APP.ASAR/node_modules/x'), true)
+  assert.equal(isAsarPath('/opt/App/resources/my.asarx/node_modules/x'), false)
+  assert.equal(isAsarPath('/tmp/plain-plugin'), false)
+  assert.equal(isAsarPath(''), false)
+
+  // Only raw fs read errors are transient; a ContentHashError is a verdict.
+  assert.equal(isTransientHashReadError(transient('ENOENT')), true)
+  assert.equal(isTransientHashReadError(transient('EBUSY')), true)
+  assert.equal(isTransientHashReadError(transient('EACCES')), true)
+  assert.equal(isTransientHashReadError(transient('EPERM')), true)
+  assert.equal(isTransientHashReadError(transient('EISDIR')), false)
+  assert.equal(isTransientHashReadError(new ContentHashError('symlink-escape', 'escape')), false)
+
+  const asarDir = '/opt/App/resources/app.asar/node_modules/x'
+  let reads = 0
+  const failOnce = async () => {
+    reads += 1
+    if (reads === 1) throw transient('ENOENT')
+    return digest
+  }
+  assert.deepEqual(await hashPluginTreeWithRetry(asarDir, CONTENT_HASH_LIMITS, { hash: failOnce, delayMs: 0 }), digest)
+  assert.equal(reads, 2, 'one transient read failure inside app.asar is retried exactly once')
+
+  reads = 0
+  const alwaysFails = async () => { reads += 1; throw transient('ENOENT') }
+  await assert.rejects(hashPluginTreeWithRetry(asarDir, CONTENT_HASH_LIMITS, { hash: alwaysFails, delayMs: 0 }), /ENOENT/)
+  assert.equal(reads, 2, 'a persistent read failure stops after the single retry')
+
+  reads = 0
+  await assert.rejects(hashPluginTreeWithRetry('/tmp/plain-plugin', CONTENT_HASH_LIMITS, { hash: failOnce, delayMs: 0 }), /ENOENT/)
+  assert.equal(reads, 1, 'a plain directory is never retried')
+
+  reads = 0
+  const verdict = async () => { reads += 1; throw new ContentHashError('symlink-escape', 'escape') }
+  await assert.rejects(hashPluginTreeWithRetry(asarDir, CONTENT_HASH_LIMITS, { hash: verdict, delayMs: 0 }), /escape/)
+  assert.equal(reads, 1, 'a security verdict is never retried')
+})
+
+function shippedBundleFixture(t, name, availability) {
+  const pluginDir = mkdtempSync(join(tmpdir(), `ds-bot-${availability}-plugin-`))
+  writeFileSync(join(pluginDir, 'index.js'), 'export {}\n')
+  writeFileSync(join(pluginDir, 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
+  t.after(() => rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 }))
+  const state = {
+    name,
+    official: availability === 'installation',
+    availability,
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: availability === 'installation',
+    removable: availability !== 'installation',
+    updatable: false,
+    rows: [],
+    overrides: [],
+    source: `link:${pluginDir}`,
+  }
+  const fakePm = {
+    async listBundles() { return [{ ...state }] },
+    async setBundleEnabled(_name, enabled) {
+      state.enabled = enabled
+      return { application: 'applied' }
+    },
+  }
+  return { pluginDir, fakePm }
+}
+
+test('an unverifiable bundle that ships with the app points at restarting or updating the app, not at reinstalling the plugin', async (t) => {
+  const { pluginDir, fakePm } = shippedBundleFixture(t, 'shipped-plugin', 'installation')
+  const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+  t.after(stop)
+  const warns = []
+  try {
+    const originalWarn = rt.warn
+    rt.warn = (...args) => {
+      warns.push(args.map(arg => String(arg)).join(' '))
+      return originalWarn?.apply(rt, args)
+    }
+  } catch { /* rt.warn is not writable in this build */ }
+  await rt.load()
+
+  // The transient condition the issue reports: the shipped tree is unreadable right now.
+  rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 })
+
+  const res = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:shipped-plugin' })
+  const slot = res.value.slots.browser
+  assert.equal(slot.status, 'unverifiable')
+  assert.match(slot.error, /Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/)
+  assert.doesNotMatch(slot.error, /Remove and reinstall the plugin/)
+
+  const consent = await call('plugins-consent', { id: 'dsh:shipped-plugin' })
+  assert.equal(consent.ok, false)
+  assert.match(consent.error.message, /Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/)
+  assert.doesNotMatch(consent.error.message, /Remove and reinstall the plugin/)
+
+  // The enforcement disable log is the third surface of the same copy.
+  assert.ok(warns.some(line => line.includes('Restart DS Bot and try again')),
+    `no disable log line carried the shipped-bundle copy: ${warns.join(' | ')}`)
+})
+
+test('a shipped bundle that activates through a native provider also points at restarting or updating the app', async (t) => {
+  const shippedCopy = /Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/
+  const profileCopy = /Remove and reinstall the plugin/
+
+  // Both spellings reach the native-provider shortcut, whose security spec carries no
+  // `bundle`; each one gets its own runtime so switching slots cannot mask the gate.
+  for (const id of ['native-shipped', 'dsh:shipped-native-plugin']) {
+    const { pluginDir, fakePm } = shippedBundleFixture(t, 'shipped-native-plugin', 'installation')
+    const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+    t.after(stop)
+    await rt.load()
+    rt.plugins.registerNative(defineBotPlugin({
+      id: 'native-shipped',
+      name: 'Shipped Native',
+      category: 'tools',
+      packageName: 'shipped-native-plugin',
+      mount() { return { dispose() {} } },
+    }))
+    rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 })
+
+    const res = await call('plugins-slot-set', { slot: 'browser', id })
+    const slot = res.value?.slots?.browser
+    assert.equal(slot?.status, 'unverifiable', `${id}: ${JSON.stringify(res).slice(0, 400)}`)
+    assert.match(slot.error, shippedCopy, id)
+    assert.doesNotMatch(slot.error, profileCopy, id)
+
+    const consent = await call('plugins-consent', { id })
+    assert.equal(consent.ok, false, id)
+    assert.match(consent.error.message, shippedCopy, id)
+    assert.doesNotMatch(consent.error.message, profileCopy, id)
+  }
+})
+
+test('a profile-installed bundle keeps the remove-and-reinstall copy', async (t) => {
+  const { pluginDir, fakePm } = shippedBundleFixture(t, 'profile-plugin', 'profile')
+  const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+  t.after(stop)
+  await rt.load()
+  rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 })
+
+  const res = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:profile-plugin' })
+  const slot = res.value.slots.browser
+  assert.equal(slot.status, 'unverifiable')
+  assert.match(slot.error, /Remove and reinstall the plugin if the problem persists\.$/)
+  assert.doesNotMatch(slot.error, /desktop app/)
 })
 
 test('content hashing binds the installed bundle directory and byte drift invalidates consent without a version move', async (t) => {

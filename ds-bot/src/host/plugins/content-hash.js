@@ -56,6 +56,22 @@ export function isOversizedHashError(error) {
   return error?.code === 'too-large' || error?.code === 'too-many-files'
 }
 
+// Electron's `app.asar` is a virtual filesystem: while the archive is being
+// unpacked or replaced, a tree inside it can be unreadable for a moment and then
+// readable again. Those raw fs errors are the only ones worth one bounded retry —
+// a security verdict (ContentHashError) is deterministic, and a plain plugin
+// directory has no such window.
+const TRANSIENT_HASH_READ_CODES = new Set(['ENOENT', 'EBUSY', 'EACCES', 'EPERM'])
+
+export function isAsarPath(dir) {
+  if (typeof dir !== 'string' || !dir) return false
+  return dir.split(/[\\/]+/).some((part) => /\.asar(?:\.unpacked)?$/i.test(part))
+}
+
+export function isTransientHashReadError(error) {
+  return Boolean(error) && !(error instanceof ContentHashError) && TRANSIENT_HASH_READ_CODES.has(error.code)
+}
+
 function updateField(hash, value) {
   const buf = typeof value === 'string' ? Buffer.from(value, 'utf8') : value
   const len = Buffer.allocUnsafe(4)
@@ -196,6 +212,22 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
 
   await walk(rootReal)
   return { hash: hash.digest('hex'), files, bytes: totalBytes }
+}
+
+/**
+ * `hashPluginTree` with at most one extra attempt, and only for a transient raw fs
+ * read error on a path inside an `app.asar` archive. Every other tree keeps a single
+ * attempt, and the second failure is rethrown unchanged so the caller still fails
+ * closed with the real error.
+ */
+export async function hashPluginTreeWithRetry(dir, limits, { hash = hashPluginTree, delayMs = 50 } = {}) {
+  try {
+    return await hash(dir, limits)
+  } catch (error) {
+    if (!isAsarPath(dir) || !isTransientHashReadError(error)) throw error
+    await new Promise((resolvePromise) => { setTimeout(resolvePromise, delayMs) })
+    return hash(dir, limits)
+  }
 }
 
 /**
