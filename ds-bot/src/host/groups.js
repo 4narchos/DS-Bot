@@ -13462,7 +13462,7 @@ export function install(rt) {
       }
       const id = `toolu_relay_${randomUUID().replace(/-/g, '')}`
       const roundId = `${Date.now()}-${randomUUID()}`
-      const ptcFormat = (ctx.get?.('ptcRuntime') ?? ctx.ptcRuntime)?.programFormat ?? 'function-body'
+      const ptcFormat = ctx.get?.('ptcRuntime')?.programFormat ?? 'function-body'
       const relayCode = ptcFormat === 'function-body'
         ? `return await tools.group_relay({ roundId: ${JSON.stringify(roundId)} })`
         : `await (async () => { const r = await tools.group_relay({ roundId: ${JSON.stringify(roundId)} }); if (typeof inspect === 'function') { inspect(r); return } return r })()`

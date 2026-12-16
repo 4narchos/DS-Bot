@@ -37,6 +37,10 @@ function start({ presets, ptcRuntime } = {}) {
     ...(ptcRuntime === undefined ? {} : { ptcRuntime }),
   }
   const ctx = fakeContext({ services })
+  // Match real Cordis: reading an un-injected service property throws unless accessed via ctx.get().
+  Object.defineProperty(ctx, 'ptcRuntime', {
+    get() { throw new Error('cannot get property "ptcRuntime" without inject') },
+  })
   const created = []
   Object.assign(ctx, {
     workspaceRegistry: {
