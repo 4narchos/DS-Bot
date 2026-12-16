@@ -3194,6 +3194,27 @@ export function install(rt) {
           rt.clearGroupPresented?.(id)
           break
         }
+        const reason = event.data?.reason
+        const rawFailure = reason?.kind === 'error' && !switched ? turnFailure(reason.error ?? reason.failure) : undefined
+        const failure = rawFailure !== undefined && overflowFailure
+          ? { ...rawFailure, code: rawFailure.code === REQUEST_TOO_LARGE ? REQUEST_TOO_LARGE : 'CONTEXT_WINDOW_EXCEEDED' }
+          : rawFailure
+        const claimedRoomSources = claimed.filter(source => source?.role === 'room' && source.exchangeId !== info?.exchangeId)
+        const settleUncommittedClaimedRoom = (sources, { fail = false } = {}) => {
+          for (const source of sources) {
+            if (source.exchangeId === undefined) continue
+            stoppedRoomTurns.delete(source.exchangeId)
+            const waiter = roomWaiters.get(source.exchangeId)
+            if (waiter?.sessionId === id) {
+              roomWaiters.delete(source.exchangeId)
+              if (fail) waiter.fail(failure)
+              else waiter.resolve(null)
+            } else if (waiter === undefined) {
+              rt.finishLateRoomExchange?.(source.exchangeId)
+              rt.settleUnadmittedRoomCall?.(id, source, fail ? failure : undefined)
+            }
+          }
+        }
         if (!switched) {
           for (const source of claimed) {
             if (typeof source?.exchangeId === 'string' && source.exchangeId !== '') {
@@ -3206,17 +3227,22 @@ export function install(rt) {
           rt.dropRoomStepEcho?.(id)
           rt.clearGroupPresented?.(id)
           if (joined.length === 0 && later.length === 0) {
+            if (!switched) {
+              settleUncommittedClaimedRoom(
+                info?.role === 'room' && info.exchangeId !== undefined
+                  ? [info, ...claimedRoomSources]
+                  : claimedRoomSources,
+                { fail: failure !== undefined },
+              )
+            }
             if (rt.groupOwners.has(id)) {
-              void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(error => rt.warn('ds-bot: group report settle in %s failed: %s', id, error))
+              const roomId = rt.groupOwners.get(id).roomId
+              void rt.goalSettled?.(rt.roomOf(roomId)).catch(error => rt.warn('ds-bot: goal settle in %s failed: %s', id, error))
+              void rt.settleRoomReports?.(roomId).catch(error => rt.warn('ds-bot: group report settle in %s failed: %s', id, error))
             }
             break
           }
         }
-        const reason = event.data?.reason
-        const rawFailure = reason?.kind === 'error' && !switched ? turnFailure(reason.error ?? reason.failure) : undefined
-        const failure = rawFailure !== undefined && overflowFailure
-          ? { ...rawFailure, code: rawFailure.code === REQUEST_TOO_LARGE ? REQUEST_TOO_LARGE : 'CONTEXT_WINDOW_EXCEEDED' }
-          : rawFailure
         if (failure !== undefined) noteTurnFailure(id, failure)
         if (failure?.code === 'HOSTED_ENGINE_ROUTE') {
           const config = session.requestHeader?.()?.config
@@ -3471,21 +3497,6 @@ export function install(rt) {
         }
 
         const duration = since === undefined ? undefined : Date.now() - since
-        const claimedRoomSources = claimed.filter(source => source?.role === 'room' && source.exchangeId !== info?.exchangeId)
-        const settleUncommittedClaimedRoom = (sources, { fail = false } = {}) => {
-          for (const source of sources) {
-            if (source.exchangeId === undefined) continue
-            stoppedRoomTurns.delete(source.exchangeId)
-            const waiter = roomWaiters.get(source.exchangeId)
-            if (waiter?.sessionId === id) {
-              roomWaiters.delete(source.exchangeId)
-              if (fail) waiter.fail(failure)
-              else waiter.resolve(null)
-            } else if (waiter === undefined) {
-              rt.finishLateRoomExchange?.(source.exchangeId)
-            }
-          }
-        }
         // Route live room waiters / non-coordDb legacy exchanges (never double-deliver coordWorkId turns).
         if (!retry && !suppressed && info?.role === 'room') {
           const waiter = roomWaiters.get(info.exchangeId)
@@ -3536,7 +3547,10 @@ export function install(rt) {
                 claimedRoom === undefined ? claimedRoomSources : claimedRoomSources.filter(source => source !== claimedRoom),
                 { fail: true },
               )
-              if (claimedRoom?.exchangeId !== undefined) stoppedRoomTurns.delete(claimedRoom.exchangeId)
+              if (claimedRoom?.exchangeId !== undefined) {
+                stoppedRoomTurns.delete(claimedRoom.exchangeId)
+                rt.finishLateRoomExchange?.(claimedRoom.exchangeId, { publishing: true })
+              }
               void rt.lateRoomFailure?.(id, info ?? claimedRoom ?? {}, failure)
             } else {
               settleUncommittedClaimedRoom(

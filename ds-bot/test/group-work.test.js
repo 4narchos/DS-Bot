@@ -9716,6 +9716,174 @@ test('late pre-user/message room failure without a live waiter passes the claime
   await rt.ledger.flush()
 })
 
+test('suppressed group-member turn/end settles uncommitted claimed room_call and calls goalSettled', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const call = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const exchangeId = 'ex-suppressed-claimed'
+  const deliveryKey = `room-call:${call.workId}:${exchangeId}`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId: call.workId, idempotencyKey: deliveryKey, sessionId: 'gb' })
+  await rt.deliver({
+    toId: 'b',
+    sessionId: 'gb',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId,
+    work: call.workId,
+    idempotencyKey: deliveryKey,
+    text: 'finish recovered room call',
+  })
+  const delivered = host.agentOf('gb').calls.at(-1)
+  assert.deepEqual(rt.unreadOf('gb').map(item => item.exchangeId), [exchangeId])
+
+  const goalRooms = []
+  const origGoalSettled = rt.goalSettled
+  rt.goalSettled = (goalRoom) => {
+    goalRooms.push(goalRoom?.id)
+    return origGoalSettled?.(goalRoom)
+  }
+  t.after(() => { rt.goalSettled = origGoalSettled })
+
+  rt.suppressToolJobs('gb')
+  host.agentOf('gb').inbox.nextTurn.length = 0
+  host.emit('gb', 'turn/start', { turn: 1 })
+  for (const listener of host.ctx.listeners.get('agent/inbox/claimed') ?? []) {
+    listener({ agent: { id: 'gb', session: { id: 'gb' } }, message: delivered, turn: 1 })
+  }
+  host.emit('gb', 'user/message', {
+    source: { kind: 'tool-jobs', form: 'notice' },
+    content: [{ type: 'text', text: 'background job bg-suppressed (bash: sleep) finished [status: killed]' }],
+  })
+  host.emit('gb', 'turn/end', {
+    turn: 1,
+    reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'ds-bot/stopped' } },
+  })
+
+  assert.deepEqual(rt.unreadOf('gb'), [], 'suppressed exit must retire pendingDirectBySession')
+  assert.ok(goalRooms.includes('r1'), 'suppressed group-member turn/end must call goalSettled')
+  await settle(() => rt.coordDb.getWork(call.workId)?.status === 'stopped', 2000, 'waiterless claimed room_call must settle through settleUnadmittedRoomCall')
+  assert.equal(rt.isRoomMemberActive('r1', 'b'), false, 'settled member must no longer appear active in the room')
+})
+
+test('late pre-user/message room failure finishes the claimed exchange as publishing before lateRoomFailure', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const call = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const finished = []
+  const origFinish = rt.finishLateRoomExchange
+  rt.finishLateRoomExchange = (exchangeId, opts) => {
+    finished.push({ exchangeId, opts })
+    return origFinish?.(exchangeId, opts)
+  }
+  t.after(() => { rt.finishLateRoomExchange = origFinish })
+
+  await rt.deliver({
+    toId: 'b',
+    sessionId: 'gb',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId: 'ex-late-publish',
+    work: call.workId,
+    text: 'finish late work',
+  })
+  const delivered = host.agentOf('gb').calls.at(-1)
+  host.agentOf('gb').inbox.nextTurn.length = 0
+  host.emit('gb', 'turn/start', { turn: 1 })
+  for (const listener of host.ctx.listeners.get('agent/inbox/claimed') ?? []) {
+    listener({ agent: { id: 'gb', session: { id: 'gb' } }, message: delivered, turn: 1 })
+  }
+  host.emit('gb', 'turn/end', {
+    turn: 1,
+    reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED', message: 'Compaction failed' } },
+  })
+
+  assert.equal(
+    finished.some(entry => entry.exchangeId === 'ex-late-publish' && entry.opts?.publishing === true),
+    true,
+    '!inRound claimedRoom must call finishLateRoomExchange with { publishing: true } before lateRoomFailure',
+  )
+  await settle(() => rt.coordDb.getWork(call.workId)?.status === 'failed', 2000, 'lateRoomFailure still fails the claimed room_work')
+  await rt.ledger.flush()
+})
+
+test('pre-step abort of a waiterless claimed room_call settles it through settleUnadmittedRoomCall', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const call = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const exchangeId = 'ex-abort-unadmitted'
+  const deliveryKey = `room-call:${call.workId}:${exchangeId}`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId: call.workId, idempotencyKey: deliveryKey, sessionId: 'gb' })
+  await rt.deliver({
+    toId: 'b',
+    sessionId: 'gb',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId,
+    work: call.workId,
+    idempotencyKey: deliveryKey,
+    text: 'finish recovered room call',
+  })
+  const delivered = host.agentOf('gb').calls.at(-1)
+  assert.equal(rt.unreadOf('gb').length, 1)
+  assert.equal(rt.roomWaiters.has(exchangeId), false, 'recovered room_call has no live waiter')
+
+  host.agentOf('gb').inbox.nextTurn.length = 0
+  host.emit('gb', 'turn/start', { turn: 1 })
+  for (const listener of host.ctx.listeners.get('agent/inbox/claimed') ?? []) {
+    listener({ agent: { id: 'gb', session: { id: 'gb' } }, message: delivered, turn: 1 })
+  }
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+
+  assert.deepEqual(rt.unreadOf('gb'), [], 'pre-step abort must retire pendingDirectBySession')
+  await settle(() => rt.coordDb.getWork(call.workId)?.status === 'stopped', 2000, 'waiterless abort must settleUnadmittedRoomCall the claimed room_call')
+  assert.equal(rt.isRoomMemberActive('r1', 'b'), false, 'settled member must no longer appear active in the room')
+})
+
+test('uncommitted sibling claimed room_call fails through settleUnadmittedRoomCall when the primary goes to lateRoomFailure', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const sibling = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const primary = rt.openRoomCall(room, 'c', [rt.botOf('b')]).children[0].work
+  const siblingKey = `room-call:${sibling.workId}:ex-sibling-unadmitted`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId: sibling.workId, idempotencyKey: siblingKey, sessionId: 'gb' })
+  await rt.deliver({
+    toId: 'b',
+    sessionId: 'gb',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId: 'ex-sibling-unadmitted',
+    work: sibling.workId,
+    idempotencyKey: siblingKey,
+    text: 'sibling recovered call',
+  })
+  const siblingMsg = host.agentOf('gb').calls.at(-1)
+  await rt.deliver({
+    toId: 'b',
+    sessionId: 'gb',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId: 'ex-primary-late',
+    work: primary.workId,
+    text: 'primary late call',
+  })
+  const primaryMsg = host.agentOf('gb').calls.at(-1)
+
+  host.agentOf('gb').inbox.nextTurn.length = 0
+  host.emit('gb', 'turn/start', { turn: 1 })
+  for (const listener of host.ctx.listeners.get('agent/inbox/claimed') ?? []) {
+    listener({ agent: { id: 'gb', session: { id: 'gb' } }, message: siblingMsg, turn: 1 })
+    listener({ agent: { id: 'gb', session: { id: 'gb' } }, message: primaryMsg, turn: 1 })
+  }
+  host.emit('gb', 'turn/end', {
+    turn: 1,
+    reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED', message: 'Compaction failed' } },
+  })
+
+  await settle(() => rt.coordDb.getWork(primary.workId)?.status === 'failed', 2000, 'primary claimed room goes to lateRoomFailure')
+  await settle(() => rt.coordDb.getWork(sibling.workId)?.status === 'failed', 2000, 'sibling waiterless claimed room must fail through settleUnadmittedRoomCall')
+  await rt.ledger.flush()
+})
+
 test('stopMemberWork with wake: true settles open room-report when member only held a pending approval', async (t) => {
   const host = await start(t)
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer run checks', report_back: true }, 'a')
