@@ -24,7 +24,7 @@ export const PROVIDERS = new Set([
   'siliconflow', 'siliconflow-cn', 'opencode', 'opencode-go', 'ant-ling',
   'azure', 'bedrock', 'vertex', 'local-agent', 'custom',
 ])
-export const MAX_MODEL_USAGE_UNITS = 100_000
+export const MAX_MODEL_USAGE_UNITS = 1_000_000
 export const MAX_MODEL_USAGE_CALLS = 100_000
 export const LOCAL_AGENTS = new Set([
   'claude-code', 'codex', 'gemini', 'antigravity', 'opencode', 'cursor', 'devin', 'qoder', 'custom',
