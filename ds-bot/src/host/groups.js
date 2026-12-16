@@ -12293,9 +12293,10 @@ export function install(rt) {
           && cachedCleanScan.claimedGen === ledgerBefore.claimedGen
         if (!cleanCacheHit) {
           if (cachedCleanScan !== undefined && derefWeakRef(cachedCleanScan.session) !== idleRoomSession) cleanLiveRoomScans.delete(room.id)
-          const pendingStoppedClaims = isStoppingRoom(room.id) ? [] : unrestoredAbortedStoppedClaimsIn(room, liveEvents)
+          const wasStopping = isStoppingRoom(room.id)
+          const pendingStoppedClaims = unrestoredAbortedStoppedClaimsIn(room, liveEvents)
           let restoredCount = 0
-          if (!isStoppingRoom(room.id) && idleAgent !== undefined && pendingStoppedClaims.length > 0) {
+          if (!wasStopping && !isStoppingRoom(room.id) && idleAgent !== undefined && pendingStoppedClaims.length > 0) {
             restoredCount = await restoreAbortedStoppedRoomClaims(room, idleAgent)
             if (restoredCount > 0 && idleAgent.status === 'idle' && !isStoppingRoom(room.id)) {
               wakePendingRoomAgentInbox(room, idleAgent)
@@ -12304,8 +12305,8 @@ export function install(rt) {
           const scanEvents = restoredCount > 0 ? idleRoomSession.snapshotEvents() : liveEvents
           const pendingAfterRestore = idleAgent === undefined
             ? pendingStoppedClaims
-            : (isStoppingRoom(room.id)
-              ? []
+            : (wasStopping || isStoppingRoom(room.id)
+              ? pendingStoppedClaims
               : (pendingStoppedClaims.length === 0 && restoredCount === 0
                 ? []
                 : unrestoredAbortedStoppedClaimsIn(room, scanEvents)))
@@ -12314,6 +12315,7 @@ export function install(rt) {
             onBlockedOriginTime: noteBlockedNativeOrigin,
           })
           const cleanVerified = idleAgent !== undefined
+            && !wasStopping
             && pendingAfterRestore.length === 0
             && restoredCount === 0
             && reconstructedCount === 0

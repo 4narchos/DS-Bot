@@ -745,3 +745,86 @@ test('a session-claimed ledger row is not treated as an active handover (#4083)'
   assert.equal(records.some(record => record.event === 'supersede' && record.targetSeq === row.seq), false, 'the supersede did not persist')
   assert.equal(rt.findRoomLedgerRpc(room.id, rpcId).found, false, 'a session-claimed row must not be returned as an active handover')
 })
+
+test('a recovery that enters while the room is stopping never records a clean cache once the stop finishes (#4083)', async (t) => {
+  const { rt } = await startHost(t)
+  const { room } = installRoom(rt, 'r-stopped-stopping', { sessionId: 'room-s1' })
+  const book = `group-${room.id}`
+  room.members = []
+  const base = 1_733_700_000_000
+  const claimMessage = {
+    id: 'msg-stopping',
+    source: { kind: 'user', rpcId: 'rpc-stopping' },
+    content: [{ type: 'text', text: 'Stopping claim' }],
+  }
+  const events = [
+    { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [claimMessage] } },
+    { seq: 2, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    { seq: 3, type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'ds-bot/stopped' } } } },
+    { seq: 4, type: 'user/message', time: base, data: { id: 'msg-orphan', content: [{ type: 'text', text: 'Orphan' }], source: { kind: 'user', rpcId: 'rpc-orphan' } } },
+    { seq: 5, type: 'turn/end', time: base + 1, data: { reason: { kind: 'completed' } } },
+  ]
+  const prepends = []
+  const inbox = {
+    nextStep: [],
+    nextTurn: [],
+    prepend(lane, message) {
+      prepends.push({ lane, message })
+      const target = lane === 'next-step' ? 'next-step' : 'next-turn'
+      const list = target === 'next-step' ? inbox.nextStep : inbox.nextTurn
+      list.unshift(message)
+      events.push({
+        seq: events.length + 1,
+        type: 'agent/inbox/spliced',
+        data: { target, start: 0, removedCount: 0, inserted: [message] },
+      })
+    },
+  }
+  const session = {
+    id: 'room-s1',
+    snapshotEvents() {
+      return [...events]
+    },
+  }
+  const idleAgent = { id: 'room-s1', status: 'idle', session, inbox }
+
+  let markGoalAwait
+  const goalAwaitEntered = new Promise(resolve => { markGoalAwait = resolve })
+  let releaseGoal
+  const goalGate = new Promise(resolve => { releaseGoal = resolve })
+  const goalThenable = {}
+  const thenProperty = ['th', 'en'].join('')
+  Object.defineProperty(goalThenable, thenProperty, {
+    value(onFulfilled, onRejected) {
+      markGoalAwait()
+      return goalGate.then(onFulfilled, onRejected)
+    },
+  })
+  rt.goalUserStopped = () => goalThenable
+  let markConfirmAwait
+  const confirmAwaitEntered = new Promise(resolve => { markConfirmAwait = resolve })
+  let releaseConfirm
+  const confirmGate = new Promise(resolve => { releaseConfirm = resolve })
+  let evidenceCalls = 0
+  rt.readSessionEvidence = async () => {
+    evidenceCalls += 1
+    if (evidenceCalls === 1) return { status: 'ok', persisted: true, events: [] }
+    markConfirmAwait()
+    return confirmGate
+  }
+
+  const stopping = rt.stopRoomWork(room.id)
+  await goalAwaitEntered
+  releaseGoal()
+  const recovery = rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent)
+  await confirmAwaitEntered
+  await stopping
+  rt.deletingRooms.add(room.id)
+  releaseConfirm({ status: 'ok', persisted: true, events: [...events] })
+  assert.equal(await recovery, 0)
+  rt.deletingRooms.delete(room.id)
+  assert.equal(prepends.length, 0, 'a scan that entered while stopping must not restore claims')
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
+  assert.equal(prepends.length, 1, 'the later idle recovery must restore the stopped claim instead of hitting a cache written during the stop')
+  await rt.ledger.written(book)
+})
