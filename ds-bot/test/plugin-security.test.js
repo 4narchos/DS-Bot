@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime, defineBotPlugin } from '../index.js'
 import { parsePluginRegistry } from '../src/host/plugins/catalog.js'
-import { hashPluginTree, hashPluginTreeWithRetry, isAsarPath, isTransientHashReadError, localPluginDirOf, ContentHashError, CONTENT_HASH_LIMITS, formatByteLimit } from '../src/host/plugins/content-hash.js'
+import { hashPluginTree, hashPluginTreeWithRetry, isAsarPath, isTransientHashReadError, localPluginDirOf, resolvePluginRoot, ContentHashError, CONTENT_HASH_LIMITS, formatByteLimit } from '../src/host/plugins/content-hash.js'
 import { consentFingerprint, evaluateConsent } from '../src/host/plugins/consent.js'
 import { sanitizePluginEnv, isSafePluginEnvName } from '../src/host/plugins/env.js'
 import { createKillListStore, evaluateKillEntry, validateKillListDocument } from '../src/host/plugins/kill-list.js'
@@ -1100,11 +1100,83 @@ test('an app.asar tree gets exactly one retry for a transient read error; everyt
   assert.equal(reads, 1, 'a security verdict is never retried')
 })
 
-function shippedBundleFixture(t, name, availability) {
-  const pluginDir = mkdtempSync(join(tmpdir(), `ds-bot-${availability}-plugin-`))
+test('a transient fs error at the plugin root is retried once inside app.asar, and the second failure is rethrown unchanged', async (t) => {
+  const transient = (code) => Object.assign(new Error(`${code}: injected root read failure`), { code })
+  const asarDir = '/opt/App/resources/app.asar/node_modules/x'
+
+  // Both root reads happen before any member file, so during an archive replacement
+  // they are the FIRST ones to fail. Each keeps the raw fs error as `cause`, which is
+  // what lets the retry classification see a transient code instead of a verdict.
+  for (const read of ['realpath', 'lstat']) {
+    for (const code of ['ENOENT', 'EBUSY']) {
+      const ops = read === 'realpath'
+        ? { realpath: async () => { throw transient(code) } }
+        : { realpath: async () => asarDir, lstat: async () => { throw transient(code) } }
+      const error = await resolvePluginRoot(asarDir, ops).then(() => null, (e) => e)
+      const label = `root ${read} ${code}`
+      assert.ok(error instanceof ContentHashError, `${label}: root failure is a ContentHashError`)
+      assert.equal(error.code, 'unreadable', label)
+      assert.equal(error.cause?.code, code, `${label}: the raw fs code survives as the cause`)
+      assert.equal(isTransientHashReadError(error), true, `${label}: a transient root read is retryable`)
+    }
+  }
+
+  // Deterministic root failures and security verdicts stay non-retryable.
+  const loop = await resolvePluginRoot(asarDir, { realpath: async () => { throw transient('ELOOP') } }).then(() => null, (e) => e)
+  assert.equal(isTransientHashReadError(loop), false, 'a non-transient root failure is a verdict')
+  assert.equal(isTransientHashReadError(new ContentHashError('symlink-escape', 'escape')), false)
+  assert.equal(isTransientHashReadError(new ContentHashError('not-directory', 'not a directory')), false)
+  assert.equal(isTransientHashReadError(new ContentHashError('too-large', 'big', { cause: transient('ENOENT') })), false,
+    'a size cap is never retried, even when it carries a cause')
+
+  const pluginDir = mkdtempSync(join(tmpdir(), 'ds-bot-root-retry-'))
+  t.after(() => rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 }))
+  const rootAsarDir = join(pluginDir, 'resources', 'app.asar', 'node_modules', 'pkg')
+  mkdirSync(rootAsarDir, { recursive: true })
+  writeFileSync(join(rootAsarDir, 'index.js'), 'export {}\n')
+  const expected = await hashPluginTree(rootAsarDir)
+
+  // End to end through the retry wrapper: a root lstat EBUSY on the first attempt is
+  // retried, and the second attempt hashes the real tree.
+  let attempts = 0
+  const hash = async (dir, limits) => {
+    attempts += 1
+    if (attempts === 1) await resolvePluginRoot(dir, { lstat: async () => { throw transient('EBUSY') } })
+    return hashPluginTree(dir, limits)
+  }
+  assert.deepEqual(await hashPluginTreeWithRetry(rootAsarDir, CONTENT_HASH_LIMITS, { hash, delayMs: 0 }), expected)
+  assert.equal(attempts, 2, 'a root lstat failure inside app.asar is retried exactly once')
+
+  // A missing root on an asar path: real fs ENOENT at realpath, retried once, then the
+  // same ContentHashError is rethrown — not swallowed and not wrapped a second time.
+  const goneAsarDir = join(pluginDir, 'resources', 'app.asar', 'node_modules', 'gone')
+  attempts = 0
+  const realHash = async (dir, limits) => { attempts += 1; return hashPluginTree(dir, limits) }
+  const missing = await hashPluginTreeWithRetry(goneAsarDir, CONTENT_HASH_LIMITS, { hash: realHash, delayMs: 0 }).then(() => null, (e) => e)
+  assert.ok(missing instanceof ContentHashError, 'the second failure is the same ContentHashError')
+  assert.equal(missing.code, 'unreadable')
+  assert.equal(missing.cause?.code, 'ENOENT', 'the second failure keeps the raw fs cause')
+  assert.equal(attempts, 2, 'a persistent root read failure stops after the single retry')
+
+  // The same root failure on a plain directory is never retried.
+  attempts = 0
+  const plainGone = join(pluginDir, 'plain-gone')
+  await assert.rejects(
+    hashPluginTreeWithRetry(plainGone, CONTENT_HASH_LIMITS, { hash: realHash, delayMs: 0 }),
+    (error) => error.code === 'unreadable',
+  )
+  assert.equal(attempts, 1, 'a plain directory root failure is never retried')
+})
+
+function shippedBundleFixture(t, name, availability, { asar = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), `ds-bot-${availability}-plugin-`))
+  // A bundle whose install directory lives inside an `app.asar` segment is shipped
+  // with the app even when its availability does not say so.
+  const pluginDir = asar ? join(root, 'resources', 'app.asar', 'node_modules', name) : root
+  if (asar) mkdirSync(pluginDir, { recursive: true })
   writeFileSync(join(pluginDir, 'index.js'), 'export {}\n')
   writeFileSync(join(pluginDir, 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
-  t.after(() => rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 }))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   const state = {
     name,
     official: availability === 'installation',
@@ -1207,6 +1279,50 @@ test('a profile-installed bundle keeps the remove-and-reinstall copy', async (t)
   assert.equal(slot.status, 'unverifiable')
   assert.match(slot.error, /Remove and reinstall the plugin if the problem persists\.$/)
   assert.doesNotMatch(slot.error, /desktop app/)
+})
+
+test('the enforcement disable log picks the shipped copy for a bundle inside app.asar, and the reinstall copy for a profile install', async (t) => {
+  const shippedCopy = /Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/
+  const profileCopy = /Remove and reinstall the plugin if the problem persists\.$/
+
+  // Same availability ('profile'), same transient failure: only the install location
+  // differs, so only the app.asar one ships with the app. The slot and consent gates
+  // already read that signal; the disable log must read the same one instead of
+  // re-deriving it from `bundle.availability`.
+  for (const { name, asar, expectShipped } of [
+    { name: 'enforce-asar-plugin', asar: true, expectShipped: true },
+    { name: 'enforce-plain-plugin', asar: false, expectShipped: false },
+  ]) {
+    const { pluginDir, fakePm } = shippedBundleFixture(t, name, 'profile', { asar })
+    const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+    t.after(stop)
+    const warns = []
+    try {
+      const originalWarn = rt.warn
+      rt.warn = (...args) => {
+        // rt.warn is printf-style; render it so the assertion sees the log line the
+        // operator would actually read, not the format string and its arguments.
+        const [format, ...rest] = args
+        let next = 0
+        warns.push(String(format).replace(/%s/g, () => String(rest[next++] ?? '')))
+        return originalWarn?.apply(rt, args)
+      }
+    } catch { /* rt.warn is not writable in this build */ }
+    await rt.load()
+    rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 })
+
+    const res = await call('plugins-slot-set', { slot: 'browser', id: `dsh:${name}` })
+    assert.equal(res.value.slots.browser.status, 'unverifiable', name)
+    const disabled = warns.filter(line => line.includes(`disabled plugin bundle ${name} in the profile:`))
+    assert.equal(disabled.length, 1, `${name}: enforcement disabled the bundle once: ${warns.join(' | ')}`)
+    if (expectShipped) {
+      assert.match(disabled[0], shippedCopy, name)
+      assert.doesNotMatch(disabled[0], profileCopy, name)
+    } else {
+      assert.match(disabled[0], profileCopy, name)
+      assert.doesNotMatch(disabled[0], /desktop app/, name)
+    }
+  }
 })
 
 test('content hashing binds the installed bundle directory and byte drift invalidates consent without a version move', async (t) => {

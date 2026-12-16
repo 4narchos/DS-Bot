@@ -1951,6 +1951,13 @@ function oversizedConsentMessage(hashError) {
       }
       if (evaluations.length === 0) continue
       const unverifiableError = evaluations.map(e => e.inputs.hashError).find(err => err && !isOversizedHashError(err)) ?? null
+      // The copy that explains an unverifiable bundle must read the SAME signal the
+      // slot and consent gates read (`inputs.shippedWithApp`), not re-derive it from
+      // the bundle here: a bundle that lives inside `app.asar` is shipped with the app
+      // even when its availability is not 'installation'.
+      const unverifiableInputs = unverifiableError
+        ? (evaluations.find(e => e.inputs.hashError === unverifiableError)?.inputs ?? null)
+        : null
       const oversizedError = unverifiableError
         ? null
         : (evaluations.map(e => e.inputs.hashError).find(err => isOversizedHashError(err)) ?? null)
@@ -1974,7 +1981,7 @@ function oversizedConsentMessage(hashError) {
       if (invalid) {
         const status = unverifiable ? 'unverifiable' : killHit ? 'killed' : 'consent-required'
         const error = unverifiable
-          ? unverifiableMessage(unverifiableError, { shippedWithApp: bundle.availability === 'installation' })
+          ? unverifiableMessage(unverifiableError, { shippedWithApp: unverifiableInputs?.shippedWithApp === true })
           : killHit
             ? (killHit.reason ? `Plugin disabled by the kill list: ${killHit.reason}` : 'Plugin disabled by the kill list.')
             : oversizedUnconsented
