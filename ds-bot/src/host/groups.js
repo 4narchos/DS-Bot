@@ -13462,8 +13462,12 @@ export function install(rt) {
       }
       const id = `toolu_relay_${randomUUID().replace(/-/g, '')}`
       const roundId = `${Date.now()}-${randomUUID()}`
+      const ptcFormat = (ctx.get?.('ptcRuntime') ?? ctx.ptcRuntime)?.programFormat ?? 'function-body'
+      const relayCode = ptcFormat === 'function-body'
+        ? `return await tools.group_relay({ roundId: ${JSON.stringify(roundId)} })`
+        : `await (async () => { const r = await tools.group_relay({ roundId: ${JSON.stringify(roundId)} }); if (typeof inspect === 'function') { inspect(r); return } return r })()`
       const [name, args] = declared.has('run_code') && !declared.has('group_relay')
-        ? ['run_code', JSON.stringify({ description: `Relay the group chat to its Bots (${roundId})`, code: `return await tools.group_relay({ roundId: ${JSON.stringify(roundId)} })`, timeoutMs: 600_000 })]
+        ? ['run_code', JSON.stringify({ description: `Relay the group chat to its Bots (${roundId})`, code: relayCode, timeoutMs: 600_000 })]
         : ['group_relay', JSON.stringify({ roundId })]
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
       yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }

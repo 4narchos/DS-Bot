@@ -1499,9 +1499,11 @@ export function install(rt) {
     if (event.data?.name !== 'run_code') return false
     let args
     try { args = JSON.parse(event.data.arguments) } catch { return false }
-    // Only the code that returns the relay itself can vouch for its result.
-    return typeof args?.code === 'string'
-      && /^return await tools\.group_relay\(\{(?: roundId: "[\da-f-]+" )?\}\)$/.test(args.code)
+    // Only the code that returns or inspects the relay itself can vouch for its result.
+    return typeof args?.code === 'string' && (
+      /^(?:return )?await tools\.group_relay\(\{(?: roundId: "[\da-f-]+" )?\}\)$/.test(args.code)
+      || /^await \(async \(\) => \{ const r = await tools\.group_relay\(\{(?: roundId: "[\da-f-]+" )?\}\); if \(typeof inspect === 'function'\) \{ inspect\(r\); return \} return r \}\)\(\)$/.test(args.code)
+    )
   }
 
   async function roomHasImageReply(roomId, sessionId, botId, path, memberSession) {

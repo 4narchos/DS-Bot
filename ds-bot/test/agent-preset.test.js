@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import repl from 'node:repl'
 import { test } from 'node:test'
 import { format } from 'node:util'
 import * as repeatReminder from '@deepseek-ai/dsh-repeat-tool-reminder'
@@ -28,10 +29,13 @@ const TEAM = {
   questions: {},
 }
 
-function start({ presets } = {}) {
+function start({ presets, ptcRuntime } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-agent-preset-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
-  const services = presets === undefined ? {} : { agentPresets: { list: async () => presets } }
+  const services = {
+    ...(presets === undefined ? {} : { agentPresets: { list: async () => presets } }),
+    ...(ptcRuntime === undefined ? {} : { ptcRuntime }),
+  }
   const ctx = fakeContext({ services })
   const created = []
   Object.assign(ctx, {
@@ -134,6 +138,50 @@ test('a group made under the PTC preset changes the run_code and inner relay arg
     assert.deepEqual(inner, { roundId })
   }
   assert.notEqual(blocks[0].arguments, blocks[1].arguments)
+})
+
+test('a group under a REPL PTC runtime (DSH 0.3.0) omits top-level return, works across stateful rounds, and emits inspect output (#4078)', async (t) => {
+  const { relay, stop } = start({ ptcRuntime: { programFormat: 'repl' } })
+  t.after(stop)
+  const blocks = [await relayCall(relay, declared('run_code')), await relayCall(relay, declared('run_code'))]
+  const replServer = repl.start({ prompt: '', terminal: false, useGlobal: false })
+  t.after(() => replServer.close())
+  const inspected = []
+  const seen = []
+  replServer.context.tools = {
+    group_relay: async (input) => {
+      seen.push(input)
+      return JSON.stringify({ from: seen.length, anchor: input.roundId })
+    },
+  }
+  replServer.context.inspect = (value) => { inspected.push(value) }
+  for (const [index, block] of blocks.entries()) {
+    assert.equal(block.name, 'run_code')
+    const args = JSON.parse(block.arguments)
+    const roundId = args.description.match(/^Relay the group chat to its Bots \((\d+-[0-9a-f-]{36})\)$/)?.[1]
+    assert.ok(roundId)
+    const outcome = await new Promise((resolve) => {
+      replServer.eval(`${args.code}\n`, replServer.context, 'ptc-repl', (error, result) => {
+        resolve(error ? { error } : { result })
+      })
+    })
+    assert.equal(outcome.error, undefined, outcome.error?.message)
+    assert.equal(outcome.result, undefined, 'inspect branch should not duplicate the completion value')
+    assert.deepEqual({ ...seen[index] }, { roundId })
+    assert.deepEqual(JSON.parse(inspected[index]), { from: index + 1, anchor: roundId })
+  }
+  // Without an inspect global (completion-value REPL), the expression evaluates to the relay result.
+  delete replServer.context.inspect
+  const third = await relayCall(relay, declared('run_code'))
+  const thirdArgs = JSON.parse(third.arguments)
+  const thirdRoundId = thirdArgs.description.match(/^Relay the group chat to its Bots \((\d+-[0-9a-f-]{36})\)$/)?.[1]
+  const thirdOutcome = await new Promise((resolve) => {
+    replServer.eval(`${thirdArgs.code}\n`, replServer.context, 'ptc-repl', (error, result) => {
+      resolve(error ? { error } : { result })
+    })
+  })
+  assert.equal(thirdOutcome.error, undefined, thirdOutcome.error?.message)
+  assert.deepEqual(JSON.parse(thirdOutcome.result), { from: 3, anchor: thirdRoundId })
 })
 
 test('a legacy round without roundId returns the same result as a new one', async (t) => {
