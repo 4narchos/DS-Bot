@@ -187,6 +187,16 @@ async function waitWithin(promise, maxMs, label) {
   }
 }
 
+// Windows CI runners amplify filesystem durability costs far beyond Linux/macOS: every
+// `fsync`/`rename`/`unlink` a ledger append or SQLite transaction performs is scanned by
+// Defender, so a cold ledger book plus SQLite first-open costs hundreds of milliseconds
+// on a loaded shard. `waitWithin` budgets must stay falsifiable upper bounds on the
+// DISPATCH contract (a broken bound hangs forever), never tight fits around platform I/O
+// noise, so Windows budgets carry explicit slack on top of the logic-cost headroom.
+const IS_WINDOWS_CI = process.platform === 'win32'
+const WINDOWS_IO_SLACK_MS = IS_WINDOWS_CI ? 1000 : 0
+const withIoSlack = (budgetMs) => budgetMs + WINDOWS_IO_SLACK_MS
+
 test('Issue #3759 (wake: true): hanging ensureCapabilities degrades within budget, injects message, releases lease, and logs redacted stage timings', async () => {
   const unhandled = trackUnhandledRejections()
   let ensureCalls = 0
@@ -349,7 +359,7 @@ test('Issue #3759 (wake: true): late rejection from timed-out ensureCapabilities
       exchangeId: 'ex-late-err',
       text: 'Deliver before late MCP failure',
     }),
-    500,
+    withIoSlack(500),
     'delivery must proceed on capability timeout before late rejection',
   )
   assert.equal(agents.get('dm-b').followups.length, 1)
@@ -391,7 +401,7 @@ test('Issue #3759 (wake: false): leased fallback path degrades identically on ha
       exchangeId: 'ex-hang-silent',
       text: 'SILENT_BODY_DO_NOT_LOG',
     }),
-    500,
+    withIoSlack(500),
     'wake:false fallback delivery must degrade out of hanging ensureCapabilities',
   )
 
@@ -418,6 +428,9 @@ test('Issue #3759 (wake: false): leased fallback path degrades identically on ha
 
 test('Issue #3759 (fast path): healthy ensureCapabilities adds zero regression delay and emits zero warnings for both wake: true and wake: false', async () => {
   const unhandled = trackUnhandledRejections()
+
+  // Phase 1 — correctness contract on REAL exchange roles (ledgered): both delivery modes
+  // inject exactly once, leases release cleanly, and a healthy fast path emits ZERO warnings.
   let calls = 0
   const { rt, agents, warns, leaseState } = makeHarness('fast-path', {
     ensureCapabilities: async () => { calls += 1 },
@@ -427,7 +440,6 @@ test('Issue #3759 (fast path): healthy ensureCapabilities adds zero regression d
     },
   })
 
-  const t0 = performance.now()
   await rt.deliver({
     fromId: 'a',
     toId: 'b',
@@ -445,16 +457,82 @@ test('Issue #3759 (fast path): healthy ensureCapabilities adds zero regression d
     exchangeId: 'ex-fast-silent',
     text: 'Fast silent delivery',
   })
-  const elapsedMs = performance.now() - t0
 
   assert.equal(calls, 2)
-  assert.ok(elapsedMs < 200, `fast path should have zero regression delay, got ${Math.round(elapsedMs)}ms`)
   assert.equal(agents.get('dm-b').followups.length, 1)
   assert.equal(agents.get('dm-b').notes.length, 1)
   assert.equal(leaseState.acquired, 2)
   assert.equal(leaseState.released, 2)
   assert.equal(leaseState.active.size, 0)
   assert.deepEqual(warns, [], `fast path must emit zero warnings, got:\n${warns.join('\n')}`)
+
+  // Phase 2 — deterministic regression signal: production per-stage timings. Ledger fsync
+  // noise lives OUTSIDE the measured dispatch window, so `capabilitiesMs`/`resolveAgentMs`/
+  // `injectMs`/`flushMs` only reflect the bounded-stage machinery itself: a regression that
+  // re-couples the fast path to the capability timeout budget (500ms here) inflates
+  // `capabilitiesMs` no matter how slow the platform's disk is. A 3ms workload inside
+  // `ensureCapabilities` keeps `totalMs` above the 1ms slow-log threshold so the timing
+  // lines always emit (sub-millisecond healthy fast paths round to totalMs=0 and never
+  // log); the WORKLOAD time is irrelevant — what must stay small is the time the dispatch
+  // machinery itself adds.
+  const timing = makeHarness('fast-path-timing', {
+    ensureCapabilities: async () => { await delay(3) },
+    rt: {
+      deliveryCapabilityTimeoutMs: 500,
+      deliverySlowLogMs: 1,
+    },
+  })
+  await timing.rt.deliver({
+    fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'request', exchangeId: 'ex-fast-t1', text: 'timing wake',
+  })
+  await timing.rt.deliver({
+    fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'note', wake: false, exchangeId: 'ex-fast-t2', text: 'timing silent',
+  })
+  const stageLines = timing.warns.filter(line => line.includes('delivery dispatch stages'))
+  assert.equal(stageLines.length, 2, `deliverySlowLogMs=1 must surface per-stage timing lines, got:\n${timing.warns.join('\n')}`)
+  const stageMsOf = (line, key) => {
+    const match = line.match(new RegExp(`${key}=(\\d+)`))
+    return match === null ? undefined : Number(match[1])
+  }
+  for (const line of stageLines) {
+    for (const key of ['capabilitiesMs', 'resolveAgentMs', 'injectMs', 'flushMs']) {
+      const ms = stageMsOf(line, key)
+      assert.ok(ms !== undefined, `timing line must carry ${key}, got: ${line}`)
+      assert.ok(
+        ms < 100,
+        `fast-path ${key} must stay a handful of milliseconds (zero coupling to the 500ms capability timeout budget), got ${ms}ms in: ${line}`,
+      )
+    }
+    assert.ok(line.includes('timedOut=') === false, `healthy fast path must never degrade a stage, got: ${line}`)
+  }
+
+  // Phase 3 — wall-clock regression proof WITHOUT filesystem noise: the `update` role is not
+  // an exchange role, so these deliveries skip the ledger entirely and measure pure in-memory
+  // dispatch. A healthy delivery is a few microtask hops; the median over 25 iterations is
+  // immune to one-off scheduling outliers yet still falsifiable, because a regression coupling
+  // the wait to the 500ms capability timeout pushes every iteration to ~500ms.
+  const perf = makeHarness('fast-path-perf', {
+    ensureCapabilities: async () => {},
+    rt: {
+      deliveryCapabilityTimeoutMs: 500,
+      deliverySlowLogMs: 500,
+    },
+  })
+  const samples = []
+  for (let i = 0; i < 25; i += 1) {
+    const started = performance.now()
+    await perf.rt.deliver({
+      fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'update', exchangeId: `ex-fast-p${i}`, text: 'perf probe',
+    })
+    samples.push(performance.now() - started)
+  }
+  samples.sort((a, b) => a - b)
+  const medianMs = samples[Math.floor(samples.length / 2)]
+  assert.ok(
+    medianMs < 20,
+    `fast-path median delivery must be pure microtask work (zero regression delay), got median ${medianMs.toFixed(1)}ms over [${samples.map(ms => Math.round(ms)).join(',')}]`,
+  )
+  assert.deepEqual(perf.warns, [], `perf-probe fast path must emit zero warnings, got:\n${perf.warns.join('\n')}`)
   assert.deepEqual(unhandled, [])
 })
 
@@ -521,7 +599,7 @@ test('Issue #3759 (strict stage timeouts): resolveAgent and flush timeouts relea
         exchangeId: 'ex-resolve-to',
         text: 'Resolve hang',
       }),
-      500,
+      withIoSlack(500),
       'hung resolveAgent must time out',
     ),
     (err) => {
@@ -565,7 +643,7 @@ test('Issue #3759 (strict stage timeouts): resolveAgent and flush timeouts relea
         exchangeId: 'ex-flush-to',
         text: 'Flush hang',
       }),
-      500,
+      withIoSlack(500),
       'hung flush must time out',
     ),
     (err) => {
@@ -680,7 +758,7 @@ test('Issue #3759 (real session-pool lease): real withSessionLease releases acti
   // 1. Degraded capability wait still injects and releases the real session-pool lease.
   await waitWithin(
     rt.deliver({ fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'request', exchangeId: 'ex-pool-1', text: 'hello' }),
-    500,
+    withIoSlack(500),
     'delivery with real session-pool must degrade within budget',
   )
   assert.equal(dmAgent.followups.length, 1)
@@ -692,7 +770,7 @@ test('Issue #3759 (real session-pool lease): real withSessionLease releases acti
   await assert.rejects(
     () => waitWithin(
       rt.deliver({ fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'request', exchangeId: 'ex-pool-2', text: 'flush hang' }),
-      500,
+      withIoSlack(500),
       'flush timeout with real session-pool must reject promptly',
     ),
     err => err?.code === 'coordination/dispatch-timeout' && err?.stage === 'session flush' && err?.delivered === true,
@@ -782,7 +860,7 @@ test('Issue #3759 (wake: false with real dsh-adapter dispatchNote): falsifiably 
       exchangeId: 'ex-note-act-hang',
       text: 'Silent note during cold activation hang',
     }),
-    500,
+    withIoSlack(500),
     'wake:false dispatchNote must bound hanging resolveAgent',
   )
   assert.equal(id1, 'ex-note-act-hang')
@@ -820,7 +898,7 @@ test('Issue #3759 (wake: false with real dsh-adapter dispatchNote): falsifiably 
       exchangeId: 'ex-note-flush-hang',
       text: 'Silent note during flush hang',
     }),
-    500,
+    withIoSlack(500),
     'wake:false dispatchNote must bound hanging flush',
   )
   assert.equal(id2, 'ex-note-flush-hang')
@@ -1038,18 +1116,29 @@ test('Issue #3759 (P1-1 lifecycle invalidation): session release, archive, effec
       },
       rt: {
         deliveryCapabilityTimeoutMs: 20,
-        dispatchActivationCancelTimeoutMs: 55,
-        capabilityEnsureTimeoutMs: 55,
+        // The in-flight TTL is max(activationCancelTimeoutMs, capabilityEnsureTimeoutMs,
+        // capTimeoutMs). The replacement entry created by ex-ttl-2 must still be inside its
+        // TTL when ex-ttl-3 looks it up — with only tens of milliseconds of headroom the
+        // ~15.6ms Windows timer granularity plus a loaded CI event loop lets the lookup slip
+        // PAST the TTL, recreating an entry and falsely "proving" eviction. A few hundred
+        // milliseconds of TTL keeps the exact same expiry/late-settlement semantics while
+        // staying far inside every shard's scheduling noise floor.
+        dispatchActivationCancelTimeoutMs: 350,
+        capabilityEnsureTimeoutMs: 350,
       },
     })
     await rt.deliver({ fromId: 'a', toId: 'b', sessionId: 'gb', roomId: 'r1', role: 'room', exchangeId: 'ex-ttl-1', text: '1' })
     assert.equal(calls, 1)
-    await delay(65)
+    // Wait past the first entry's TTL (350ms) before replacing it: expiry itself must be
+    // what invalidates the hung entry, not release/archive/config machinery.
+    await delay(390)
     await rt.deliver({ fromId: 'a', toId: 'b', sessionId: 'gb', roomId: 'r1', role: 'room', exchangeId: 'ex-ttl-2', text: '2' })
     assert.equal(calls, 2, 'TTL expiry must invalidate hung capability entry')
     // Settle the OLD expired promise with a rejection; the new (2nd) entry must remain tracked and zero unhandledRejection may fire.
+    // The rejection handler runs in a microtask once `firstGate` resolves — a short settle
+    // wait is deterministic; what must NOT race is the replacement entry's 350ms TTL.
     firstGate.resolve()
-    await delay(25)
+    await delay(50)
     await rt.deliver({ fromId: 'a', toId: 'b', sessionId: 'gb', roomId: 'r1', role: 'room', exchangeId: 'ex-ttl-3', text: '3' })
     assert.equal(calls, 2, 'late settlement of expired entry must not evict replacement entry')
   }
