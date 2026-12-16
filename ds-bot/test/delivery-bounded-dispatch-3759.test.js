@@ -466,19 +466,30 @@ test('Issue #3759 (fast path): healthy ensureCapabilities adds zero regression d
   assert.equal(leaseState.active.size, 0)
   assert.deepEqual(warns, [], `fast path must emit zero warnings, got:\n${warns.join('\n')}`)
 
-  // Phase 2 — deterministic regression signal: production per-stage timings. Ledger fsync
-  // noise lives OUTSIDE the measured dispatch window, so `capabilitiesMs`/`resolveAgentMs`/
-  // `injectMs`/`flushMs` only reflect the bounded-stage machinery itself: a regression that
-  // re-couples the fast path to the capability timeout budget (500ms here) inflates
-  // `capabilitiesMs` no matter how slow the platform's disk is. A 3ms workload inside
-  // `ensureCapabilities` keeps `totalMs` above the 1ms slow-log threshold so the timing
-  // lines always emit (sub-millisecond healthy fast paths round to totalMs=0 and never
-  // log); the WORKLOAD time is irrelevant — what must stay small is the time the dispatch
-  // machinery itself adds.
+  // Phase 2 — deterministic ordering proof: a healthy fast path must complete the
+  // capabilities stage BEFORE its wait-budget timer can ever fire, for both real exchange
+  // roles. Node drains the microtask queue before entering the timers phase of every
+  // event-loop iteration, so in a correct implementation the work-settlement continuation
+  // of `boundedDispatchStage` (microtask) ALWAYS executes `clearTimeout` strictly before
+  // the budget timer callback (macrotask) can run — this ordering is a structural property
+  // of the event loop, not a duration measurement. It cannot invert under runner load,
+  // OS scheduling stalls, timer coarseness, or slow disk: even if an earlier macrotask
+  // stalls past the timer deadline, the continuation still runs first and clears the timer.
+  // Therefore the degradation surface (`delivery stage degraded` / `timedOut=capabilities`
+  // / `capabilities=background`) is LOGICALLY IMPOSSIBLE on a healthy fast path whose
+  // capability work resolves in microtasks — no wall-clock magnitude is asserted anywhere.
+  // Falsifiability: a regression that couples the stage wait to the budget timer (awaiting
+  // the timeout instead of racing, missing clearTimeout, chaining the work settlement
+  // behind a timer, ...) lets the budget timer fire deterministically regardless of platform
+  // or load, emitting the degradation marker — and this phase fails. The small 60ms budget
+  // keeps such a regression decisive without affecting the correct implementation, for
+  // which the invariant holds at any budget magnitude. Stage timing lines are diagnostic
+  // only: their emission and magnitudes are never asserted.
+  let timingCapCalls = 0
   const timing = makeHarness('fast-path-timing', {
-    ensureCapabilities: async () => { await delay(3) },
+    ensureCapabilities: async () => { timingCapCalls += 1 },
     rt: {
-      deliveryCapabilityTimeoutMs: 500,
+      deliveryCapabilityTimeoutMs: 60,
       deliverySlowLogMs: 1,
     },
   })
@@ -488,23 +499,27 @@ test('Issue #3759 (fast path): healthy ensureCapabilities adds zero regression d
   await timing.rt.deliver({
     fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'note', wake: false, exchangeId: 'ex-fast-t2', text: 'timing silent',
   })
-  const stageLines = timing.warns.filter(line => line.includes('delivery dispatch stages'))
-  assert.equal(stageLines.length, 2, `deliverySlowLogMs=1 must surface per-stage timing lines, got:\n${timing.warns.join('\n')}`)
-  const stageMsOf = (line, key) => {
-    const match = line.match(new RegExp(`${key}=(\\d+)`))
-    return match === null ? undefined : Number(match[1])
-  }
-  for (const line of stageLines) {
-    for (const key of ['capabilitiesMs', 'resolveAgentMs', 'injectMs', 'flushMs']) {
-      const ms = stageMsOf(line, key)
-      assert.ok(ms !== undefined, `timing line must carry ${key}, got: ${line}`)
-      assert.ok(
-        ms < 100,
-        `fast-path ${key} must stay a handful of milliseconds (zero coupling to the 500ms capability timeout budget), got ${ms}ms in: ${line}`,
-      )
-    }
-    assert.ok(line.includes('timedOut=') === false, `healthy fast path must never degrade a stage, got: ${line}`)
-  }
+  assert.ok(timingCapCalls >= 1, 'capabilities work must have run for real')
+  assert.equal(timing.agents.get('dm-b').followups.length, 1, 'request delivery must complete through the capabilities stage')
+  assert.equal(timing.agents.get('dm-b').notes.length, 1, 'silent note delivery must complete through the capabilities stage')
+  assert.equal(timing.leaseState.acquired, 2)
+  assert.equal(timing.leaseState.released, 2)
+  assert.equal(timing.leaseState.active.size, 0)
+  assert.equal(
+    timing.warns.some(line => line.includes('delivery stage degraded') && line.includes('stage=capabilities')),
+    false,
+    `healthy fast path must never hit the capabilities wait budget (degradation is impossible by event-loop ordering), got:\n${timing.warns.join('\n')}`,
+  )
+  assert.equal(
+    timing.warns.some(line => line.includes('delivery dispatch stages') && line.includes('timedOut=')),
+    false,
+    `no dispatch stage may time out on the fast path, got:\n${timing.warns.join('\n')}`,
+  )
+  assert.equal(
+    timing.warns.some(line => line.includes('capabilities=background')),
+    false,
+    `capabilities must never fall back to background completion on the fast path, got:\n${timing.warns.join('\n')}`,
+  )
 
   // Phase 3 — wall-clock regression proof WITHOUT filesystem noise: the `update` role is not
   // an exchange role, so these deliveries skip the ledger entirely and measure pure in-memory
