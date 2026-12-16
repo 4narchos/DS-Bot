@@ -644,6 +644,9 @@ export function install(rt) {
   // Serializes a burned-prompt reissue in sendUser with resumeBot's replay of the
   // same session, so the two entries cannot each mint a delivery.
   const lostPromptRecovery = new Map()
+  // rpcIds minted by the in-flight lost-prompt replay. Their user/message must not
+  // bump lostPromptEpoch, or the rest of the same batch would look cancelled.
+  const replayingLostRpcIds = new Set()
   const withLostPromptRecovery = async (sessionId, fn) => {
     const key = typeof sessionId === 'string' && sessionId !== '' ? sessionId : ''
     const previous = lostPromptRecovery.get(key) ?? Promise.resolve()
@@ -2571,9 +2574,10 @@ export function install(rt) {
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
     const blockedCode = blocked?.roomId === undefined && !HOST_BLOCKING_CODES.has(blocked?.code) ? blocked?.code : undefined
     const code = blockedCode ?? bot.failures?.[currentId]?.code
-    if (!PAUSED_CODES.has(code)) {
-      const lost = lostUserPrompts.get(currentId)
-      if (Array.isArray(lost) && lost.length > 0) {
+    if (!PAUSED_CODES.has(code) && (lostUserPrompts.has(currentId) || lostPromptRecovery.has(currentId))) {
+      await withLostPromptRecovery(currentId, async () => {
+        const lost = lostUserPrompts.get(currentId)
+        if (!Array.isArray(lost) || lost.length === 0) return
         const epoch = lostPromptEpoch.get(currentId) ?? 0
         // Own take does not bump the epoch. dismissBlocked, a real user/message,
         // or sendUser's clear does, and this replay must then stop.
@@ -2582,56 +2586,57 @@ export function install(rt) {
           && rt.readOnly?.() === undefined
           && rt.botOf(bot.id) === bot
           && rt.chatOf(bot.id) === currentId
+        const replayRpcIds = new Set()
         try {
           await rt.ensureCapabilities?.(currentId)
           if (!stillHeld()) return
           const agent = await rt.resolveAgent(currentId)
-          const replay = async () => {
-            if (!stillHeld()) return
-            const reissued = []
-            for (const item of lost) {
-              // A user/message from a followup we just queued also bumps the epoch.
-              // Stop further sends, but still record the ones already handed off.
+          if (!stillHeld()) return
+          const reissued = []
+          for (const item of lost) {
+            if (!stillHeld()) break
+            if (typeof item.rpcId === 'string' && item.rpcId !== '') {
+              const admitted = await rt.isAdmittedForSend?.({ ref: bot, sessionId: currentId, requestId: item.rpcId, callerSupplied: true })
               if (!stillHeld()) break
-              if (typeof item.rpcId === 'string' && item.rpcId !== '') {
-                const admitted = await rt.isAdmittedForSend?.({ ref: bot, sessionId: currentId, requestId: item.rpcId, callerSupplied: true })
-                if (admitted === true) continue
-              }
-              const freshRpcId = randomUUID()
-              await Promise.resolve(agent.followup(createUserMessage({
-                content: item.content,
-                source: { kind: 'user', rpcId: freshRpcId },
-              })))
-              if (typeof item.rpcId === 'string' && item.rpcId !== '') reissued.push([item.rpcId, freshRpcId])
+              if (admitted === true) continue
             }
-            for (const [fromRpcId, toRpcId] of reissued) {
-              rt.noteReissuedPrompt?.(currentId, fromRpcId, toRpcId)
-              rt.noteSendPrompted?.(currentId, toRpcId)
-            }
-            const confirmedIds = new Set()
-            for (const [fromRpcId, toRpcId] of reissued) {
-              const persisted = await rt.waitForUserMessagePersisted?.(currentId, toRpcId)
-              if (persisted !== true) continue
-              const chain = rt.collectReissuedSourceIds?.(currentId, toRpcId) ?? [toRpcId]
-              if (!chain.includes(fromRpcId)) chain.push(fromRpcId)
-              for (const requestId of chain) {
-                if (typeof requestId !== 'string' || requestId === '' || confirmedIds.has(requestId)) continue
-                confirmedIds.add(requestId)
-                rt.publishFeed?.('send-confirmed', {
-                  requestId,
-                  sessionId: currentId,
-                  chatId: bot.id,
-                })
-              }
+            const freshRpcId = randomUUID()
+            replayRpcIds.add(freshRpcId)
+            replayingLostRpcIds.add(freshRpcId)
+            await Promise.resolve(agent.followup(createUserMessage({
+              content: item.content,
+              source: { kind: 'user', rpcId: freshRpcId },
+            })))
+            if (typeof item.rpcId === 'string' && item.rpcId !== '') reissued.push([item.rpcId, freshRpcId])
+          }
+          for (const [fromRpcId, toRpcId] of reissued) {
+            rt.noteReissuedPrompt?.(currentId, fromRpcId, toRpcId)
+            rt.noteSendPrompted?.(currentId, toRpcId)
+          }
+          const confirmedIds = new Set()
+          for (const [fromRpcId, toRpcId] of reissued) {
+            const persisted = await rt.waitForUserMessagePersisted?.(currentId, toRpcId)
+            if (persisted !== true) continue
+            const chain = rt.collectReissuedSourceIds?.(currentId, toRpcId) ?? [toRpcId]
+            if (!chain.includes(fromRpcId)) chain.push(fromRpcId)
+            for (const requestId of chain) {
+              if (typeof requestId !== 'string' || requestId === '' || confirmedIds.has(requestId)) continue
+              confirmedIds.add(requestId)
+              rt.publishFeed?.('send-confirmed', {
+                requestId,
+                sessionId: currentId,
+                chatId: bot.id,
+              })
             }
           }
-          await withLostPromptRecovery(currentId, replay)
-          return
         } catch (error) {
           if (!lostUserPrompts.has(currentId) && stillHeld()) rememberLostUserPrompt(currentId, lost)
           throw error
+        } finally {
+          for (const rpcId of replayRpcIds) replayingLostRpcIds.delete(rpcId)
         }
-      }
+      })
+      return
     }
     const text = PAUSED_CODES.has(code)
       ? (pauseNote === undefined || code !== 'TURN_PAUSED_LOOP'
@@ -3029,7 +3034,9 @@ export function install(rt) {
               ? entry.claimedUser.filter(item => item.rpcId !== source.rpcId)
               : entry.claimedUser.slice(1)
           }
-          dropLostUserPrompt(id)
+          if (typeof source.rpcId !== 'string' || source.rpcId === '' || !replayingLostRpcIds.has(source.rpcId)) {
+            dropLostUserPrompt(id)
+          }
         }
         if (source?.kind === SOURCE_KIND && Array.isArray(entry.claimed) && entry.claimed.length > 0) {
           entry.claimed = source.exchangeId !== undefined

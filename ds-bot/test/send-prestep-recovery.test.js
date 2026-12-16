@@ -719,3 +719,151 @@ test('resumeBot does not broadcast send-confirmed when the retried prompt fails 
   const events = await readAllHistoryEvents(host, chief.sessionId)
   assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === question).length, 0)
 })
+
+test('overlapping resumeBot keeps a lost prompt on the recovery lock and does not send a continue', async (t) => {
+  const seenStreams = []
+  const host = await createRealDshWebHost(t, {
+    onStream: async (options) => {
+      seenStreams.push(options.messages.filter(m => m.role === 'user').map(textOf))
+    },
+  })
+  const chief = await chiefOf(host)
+  const reqId = `req-double-resume-${randomUUID()}`
+  const bodyText = `DOUBLE-RESUME-${randomUUID()}`
+  let failUserPreStep = true
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (failUserPreStep && payload.messages?.some(msg => msg?.source?.kind === 'user')) {
+      await delay(20)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const burned = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: bodyText })
+  assert.equal(burned.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+  failUserPreStep = false
+
+  const origCap = host.rt.ensureCapabilities.bind(host.rt)
+  let capCalls = 0
+  let resolveCap
+  const capGate = new Promise(resolve => { resolveCap = resolve })
+  host.rt.ensureCapabilities = async (...args) => {
+    capCalls += 1
+    if (capCalls === 1) await capGate
+    return origCap(...args)
+  }
+  t.after(() => { host.rt.ensureCapabilities = origCap })
+
+  const first = host.postBot('resume', { botId: chief.id })
+  await settle(() => capCalls >= 1, 5000, 'first resume did not reach ensureCapabilities')
+  const second = host.postBot('resume', { botId: chief.id })
+  await delay(80)
+  assert.equal(capCalls, 1, 'second resume must wait on the recovery lock instead of loading capabilities on its own')
+  resolveCap()
+  const [firstRes, secondRes] = await Promise.all([first, second])
+  assert.equal(firstRes.body.ok, true)
+  assert.equal(secondRes.body.ok, true)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const events = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(
+    events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === bodyText).length,
+    1,
+    'overlapping resumeBot must write the lost user message once',
+  )
+  assert.ok(
+    seenStreams.every(texts => texts.every(text => !text.includes("Answer the user's last unanswered message."))),
+    `second resume must not inject a continue prompt, got ${JSON.stringify(seenStreams)}`,
+  )
+})
+
+test('resumeBot replays every claimed lost user message and ignores its own user/message epoch bump', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+  const firstId = `req-batch-1-${randomUUID()}`
+  const firstText = `BATCH-FIRST-${randomUUID()}`
+  const secondId = `req-batch-2-${randomUUID()}`
+  const secondText = `BATCH-SECOND-${randomUUID()}`
+
+  let failUserPreStep = true
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (failUserPreStep && payload.messages?.some(msg => msg?.source?.kind === 'user' && textOf(msg).includes(firstText))) {
+      const entry = host.rt.liveOf(chief.sessionId)
+      const list = entry.claimedUser ??= []
+      if (!list.some(item => item.rpcId === secondId)) {
+        list.push({ rpcId: secondId, content: [{ type: 'text', text: secondText }] })
+      }
+      await delay(20)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const burned = await host.postBot('send', { sessionId: chief.id, requestId: firstId, text: firstText })
+  assert.equal(burned.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+  failUserPreStep = false
+
+  const resumed = await host.postBot('resume', { botId: chief.id })
+  assert.deepEqual(resumed.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+
+  const events = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(
+    events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === firstText).length,
+    1,
+    'first queued lost prompt must be replayed',
+  )
+  assert.equal(
+    events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === secondText).length,
+    1,
+    'later queued lost prompts must not be dropped after the first user/message',
+  )
+})
+
+test('resumeBot does not send a lost prompt dismissed while isAdmittedForSend is in flight', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+  const abandoned = `DISMISS-DURING-ADMIT-${randomUUID()}`
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (payload.messages?.some(msg => msg?.source?.kind === 'user' && textOf(msg).includes(abandoned))) {
+      await delay(20)
+      throw new LlmError('quota exhausted', 'QUOTA')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const failRes = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: `req-dismiss-admit-${randomUUID()}`,
+    text: abandoned,
+  })
+  assert.equal(failRes.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const origAdmit = host.rt.isAdmittedForSend.bind(host.rt)
+  let admitCalls = 0
+  let resolveAdmit
+  const admitGate = new Promise(resolve => { resolveAdmit = resolve })
+  host.rt.isAdmittedForSend = async (...args) => {
+    admitCalls += 1
+    if (admitCalls === 1) await admitGate
+    return origAdmit(...args)
+  }
+  t.after(() => { host.rt.isAdmittedForSend = origAdmit })
+
+  const resumed = host.postBot('resume', { botId: chief.id })
+  await settle(() => admitCalls >= 1, 5000, 'resume did not reach isAdmittedForSend')
+  const dismissed = await host.postBot('dismiss-blocked', { botId: chief.id })
+  assert.deepEqual(dismissed.body, { ok: true, value: { dismissed: [chief.id] } })
+  resolveAdmit()
+  assert.deepEqual((await resumed).body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+
+  const events = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === abandoned).length, 0)
+})
