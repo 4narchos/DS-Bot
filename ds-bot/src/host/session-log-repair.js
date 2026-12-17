@@ -14,6 +14,9 @@ const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50
 const DICT_ID_BYTES = [0, 1, 2, 4]
 const EVENT_FRAME_MAX_BYTES = 64 * 1024
 const EVENT_FRAME_MAX_LINES = 256
+const ZSTD_TAIL_CORRUPT = 'zstd-tail-corrupt'
+const JSONL_TAIL_TRUNCATED = 'jsonl-tail-truncated'
+const TAIL_TRUNCATION_CODES = new Set([ZSTD_TAIL_CORRUPT, JSONL_TAIL_TRUNCATED])
 const DELIVERY_ACCEPTED = 'session-log-deepseek/delivery-accepted'
 
 const HEADER_REQUIRED_KEYS = ['type', 'version', 'id', 'createdAt', 'isSeeded', 'delegationDepth']
@@ -184,6 +187,14 @@ export function isZstdBuffer(bytes) {
 }
 
 /**
+ * Whether a diagnostic marks an unreadable tail that was dropped while the
+ * complete prefix was preserved (as opposed to a corrupt header or record).
+ */
+export function isTailTruncationIssue(issue) {
+  return TAIL_TRUNCATION_CODES.has(issue?.code)
+}
+
+/**
  * Decode physical `sourceEventSeqs` (expanding `[start, end]` runs) into a flat array.
  * Returns `{ values, error }` so callers can collect fail-all diagnostics without stopping.
  */
@@ -287,15 +298,38 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
   let headerLineBuffer
   const eventBuffers = []
   let frameCount = 0
+  let tailIssue
 
   if (isCompressed) {
     if (typeof zlib.zstdDecompressSync !== 'function') {
       throw new Error('Session repair requires Node.js with Zstandard support (Node 24 or later recommended).')
     }
-    const frames = splitZstdFrames(view)
-    frameCount = frames.length
-    if (frames.length === 0) throw new Error('Session log contains no data frames.')
-    headerLineBuffer = zlib.zstdDecompressSync(frames[0])
+    // Frame 0 stays strict: a stream without a readable header has nothing to
+    // anchor a recovery. After it, scan complete frames in order and stop at the
+    // first unreadable tail frame instead of discarding the whole prefix.
+    let offset = 0
+    let headerFrame
+    const frames = []
+    while (offset < view.length) {
+      let next
+      try {
+        next = nextZstdFrame(view, offset)
+      } catch (error) {
+        if (headerFrame === undefined) throw error
+        tailIssue = { offset, droppedBytes: view.length - offset, reason: error?.message ?? String(error) }
+        break
+      }
+      if (next.skippable) {
+        offset = next.end
+        continue
+      }
+      const frame = view.subarray(offset, next.end)
+      if (headerFrame === undefined) headerFrame = frame
+      else frames.push({ start: offset, bytes: frame })
+      offset = next.end
+    }
+    if (headerFrame === undefined) throw new Error('Session log contains no data frames.')
+    headerLineBuffer = zlib.zstdDecompressSync(headerFrame)
     const firstNewline = headerLineBuffer.indexOf(0x0a)
     if (firstNewline === -1) {
       throw new Error('Corrupt Zstandard session log: first frame is not newline-terminated.')
@@ -310,9 +344,26 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
       eventBuffers.push(headerLineBuffer.subarray(firstNewline + 1))
       headerLineBuffer = headerLineBuffer.subarray(0, firstNewline + 1)
     }
-    for (let i = 1; i < frames.length; i += 1) {
-      const plain = zlib.zstdDecompressSync(frames[i])
+    let keptFrames = 0
+    for (const frame of frames) {
+      let plain
+      try {
+        plain = zlib.zstdDecompressSync(frame.bytes)
+      } catch (error) {
+        tailIssue = { offset: frame.start, droppedBytes: view.length - frame.start, reason: error?.message ?? String(error) }
+        break
+      }
+      keptFrames += 1
       if (plain.length > 0) eventBuffers.push(plain)
+    }
+    frameCount = 1 + keptFrames
+    if (tailIssue !== undefined) {
+      frameIssues.push({
+        code: ZSTD_TAIL_CORRUPT,
+        seq: -1,
+        type: 'session',
+        message: `Discarded corrupt Zstandard tail at byte ${tailIssue.offset} (${tailIssue.droppedBytes} byte(s)): ${tailIssue.reason}`,
+      })
     }
   } else {
     const firstNewline = view.indexOf(0x0a)
@@ -334,25 +385,47 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
   }
 
   const events = []
-  let carry = ''
-  for (const chunk of eventBuffers) {
-    const text = carry + decoder.decode(chunk, { stream: true })
-    const parts = text.split('\n')
-    carry = parts.pop() ?? ''
-    for (const line of parts) {
-      if (line.length === 0) continue
-      let parsed
-      try {
-        parsed = JSON.parse(line)
-      } catch {
-        throw new Error(`Corrupt session log: unparsable JSON at event row ${events.length}.`)
-      }
-      events.push(decodePhysicalEventRow(parsed, events.length, frameIssues))
+  let carry = Buffer.alloc(0)
+  const pushLine = lineBytes => {
+    if (lineBytes.length === 0) return
+    let line
+    try {
+      line = decoder.decode(lineBytes)
+    } catch {
+      throw new Error(`Corrupt session log: invalid UTF-8 at event row ${events.length}.`)
     }
+    let parsed
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      throw new Error(`Corrupt session log: unparsable JSON at event row ${events.length}.`)
+    }
+    events.push(decodePhysicalEventRow(parsed, events.length, frameIssues))
   }
-  carry += decoder.decode()
+  for (const chunk of eventBuffers) {
+    const data = carry.length === 0 ? chunk : Buffer.concat([carry, chunk])
+    let start = 0
+    for (;;) {
+      const newline = data.indexOf(0x0a, start)
+      if (newline === -1) break
+      pushLine(data.subarray(start, newline))
+      start = newline + 1
+    }
+    carry = start === 0 ? data : data.subarray(start)
+  }
+  // An unterminated trailing record is the same crash artifact as a partially
+  // written frame: keep every complete record before it and report the dropped
+  // bytes instead of failing the whole prefix.
   if (carry.length > 0) {
-    throw new Error('Session log ends with an incomplete record.')
+    frameIssues.push({
+      code: JSONL_TAIL_TRUNCATED,
+      seq: -1,
+      type: 'session',
+      message: `Discarded ${carry.length} trailing byte(s) of an incomplete session log record.`,
+    })
+  }
+  if (events.length === 0 && frameIssues.some(isTailTruncationIssue)) {
+    throw new Error('Corrupt session log: no complete event records remain before the corrupt tail.')
   }
 
   return { header, rawHeader, events, compressed: isCompressed, frameCount, frameIssues }
@@ -2206,10 +2279,11 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
 
   const afterGapCheck = diagnoseV4Log(header, working)
   if (afterGapCheck.valid) {
+    const tailTruncated = initial.violations.some(isTailTruncationIssue)
     return {
       status: 'repairable',
       repaired: true,
-      strategy: seqGapFixed ? 'renumber-seq-gap' : 'reframe-zstd',
+      strategy: seqGapFixed ? 'renumber-seq-gap' : tailTruncated ? 'truncate-corrupt-tail' : 'reframe-zstd',
       violations: initial.violations,
       events: working,
       movedBlocks: 0,

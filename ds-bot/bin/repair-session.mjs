@@ -5,6 +5,7 @@ import { sessionFormatCatalog as format } from '@deepseek-ai/dsh-session-format-
 import {
   decompressZstdFrames,
   diagnoseV4Log,
+  isTailTruncationIssue,
   parseSessionLogBuffer,
   planSessionLogRepair,
   serializeSessionLogRows,
@@ -115,11 +116,13 @@ export function checkSessionLog(input) {
 
   const diag = diagnoseV4Log(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
   let dshError
-  try {
-    const rawRows = parseRawRows(originalBytes, { compressed: parsed.compressed })
-    restore(parsed.header, rawRows, 'current')
-  } catch (error) {
-    dshError = error
+  if (!parsed.frameIssues.some(isTailTruncationIssue)) {
+    try {
+      const rawRows = parseRawRows(originalBytes, { compressed: parsed.compressed })
+      restore(parsed.header, rawRows, 'current')
+    } catch (error) {
+      dshError = error
+    }
   }
 
   const violations = [...diag.violations]
@@ -203,14 +206,16 @@ export function repairSessionDetailed(input, output, { inPlace = false } = {}) {
     throw new Error('Session repair only supports v4 logs.')
   }
 
-  const rawRows = parseRawRows(originalBytes, { compressed: parsed.compressed })
   let dshValid = false
   let dshError
-  try {
-    restore(parsed.header, rawRows, 'current')
-    dshValid = true
-  } catch (error) {
-    dshError = error
+  if (!parsed.frameIssues.some(isTailTruncationIssue)) {
+    try {
+      const rawRows = parseRawRows(originalBytes, { compressed: parsed.compressed })
+      restore(parsed.header, rawRows, 'current')
+      dshValid = true
+    } catch (error) {
+      dshError = error
+    }
   }
 
   if (dshValid && parsed.frameIssues.length === 0) {
