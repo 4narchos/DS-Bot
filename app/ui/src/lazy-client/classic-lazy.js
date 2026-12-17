@@ -164,7 +164,7 @@ const LazySubagentLineageBar = createRetryableLazy(loadSubagentViewer, m => m.Su
 const LazySubagentReadOnlyBar = createRetryableLazy(loadSubagentViewer, m => m.SubagentReadOnlyBar)
 const LazyComputerToolView = createRetryableLazy(loadComputerToolView, m => m.ComputerToolView)
 
-export const isComputerToolName = name => name === 'cua' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
+export const isComputerToolName = name => name === 'cua' || name === 'cua_run_code' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
 
 export function resolveSubagentCatalog(log) {
   const byId = new Map()

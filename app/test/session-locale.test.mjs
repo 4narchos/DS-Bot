@@ -410,6 +410,9 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
     // Both persisted (session `image` endpoint) and live (`actions.computerShot` fallback) cua screenshots render.
     const shotImgs = [...container.querySelectorAll('.bt-cstep-shot')].map(btn => btn.querySelector('img')).filter(Boolean)
     assert.equal(shotImgs.length, 2, 'both persisted and live cua screenshots rendered in ComputerCallRow')
+    const cstepLabels = [...container.querySelectorAll('.bt-cstep-text')].map(el => el.textContent)
+    assert.deepEqual(cstepLabels, ['Screenshot', 'Screenshot'], 'real PartialArguments cua calls display their parsed action instead of raw "Cua"')
+    assert.doesNotMatch(container.textContent, /\bCua\b/, 'never leaks raw tool name "Cua" in Bot DM transcript')
     assert.ok(shotImgs.some(img => img.getAttribute('src') === 'data:image/png;base64,iVBORw0KGgo='), 'persisted cua screenshot loaded via session image endpoint after restart')
     assert.ok(shotImgs.some(img => img.getAttribute('src') === 'data:image/png;base64,LIVE'), 'live cua screenshot fell back to actions.computerShot')
     assert.ok(imageRequests.some(req => req.attachmentId === 'shot-persisted-1'), 'session image endpoint called for persisted cua screenshot')

@@ -228,29 +228,107 @@ test('ComputerIslandPod lists entries inside the island panel with localized Sto
 })
 
 
-// A computer step row reads "app · action": the app from the step record or the
-// getApp selector, the action from the method; with no app just the action.
+// A computer step row reads "app · action [· detail]": the app from the step record or the
+// call params, the action from the method; with no app just the action. Never leaks raw "Cua".
 test('a computer call row names the app and the action', () => {
   const live = { bots: { w1: { steps: [{ callId: 'c1', app: 'Notes' }] } } }
-  const props = (call, botsLive = live) => ({
+  const props = (call, botsLive = live, actions = {}) => ({
     sessionId: 's-w1',
     call,
     roster: { byId: { 's-w1': { id: 'w1', name: 'Chief' } } },
-    actions: {},
+    actions,
     hooks: { useComputer: map => map(botsLive) },
   })
   // arguments may arrive as a JSON string; the app comes from the step record
-  const row = render('ComputerCallRow', props({ name: 'cua', callId: 'c1', argsRaw: '{"method":"click","params":{"appHandle":"h1"}}', content: [] }))
-  assert.deepEqual(texts(row), ['Notes · Click'])
+  const row = render('ComputerCallRow', props({ name: 'cua', callId: 'c1', argsRaw: '{"method":"click","params":{"appHandle":"h1","x":120,"y":88}}', content: [] }))
+  assert.equal(texts(row)[0], 'Notes · Click · (120, 88)')
   // getApp names its target by the selector, before any step record exists
   const getApp = render('ComputerCallRow', props({ name: 'cua', callId: 'c2', argsRaw: '{"method":"getApp","params":{"selector":"TextEdit"}}', content: [] }, { bots: {} }))
-  assert.deepEqual(texts(getApp), ['TextEdit · Get App'])
+  assert.equal(texts(getApp)[0], 'TextEdit · Select app')
   // no app yet: just the action
   const caps = render('ComputerCallRow', props({ name: 'cua', callId: 'c3', argsRaw: '{"method":"getCapabilities","params":{}}', content: [] }, { bots: {} }))
-  assert.deepEqual(texts(caps), ['Capabilities'])
-  // cua-driver: the tool suffix is the action
-  const driver = render('ComputerCallRow', props({ name: 'cua_driver_native__screenshot', callId: 'c1', argsRaw: '{}', content: [] }))
-  assert.deepEqual(texts(driver), ['Notes · Screenshot'])
+  assert.equal(texts(caps)[0], 'Capabilities')
+  // cua-driver: the tool suffix is the action, and top-level params carry app + detail when no live step exists
+  const driver = render('ComputerCallRow', props({ name: '', callId: 'c1', call: { name: 'cua_driver_native__screenshot', argsRaw: '{}' }, content: [] }))
+  assert.equal(texts(driver)[0], 'Notes · Screenshot')
+  const driverTop = render('ComputerCallRow', props({ name: 'cua_driver_native__type_text', callId: 'c1b', argsRaw: '{"app":"Notepad","text":"hello"}', content: [] }, { bots: {} }))
+  assert.equal(texts(driverTop)[0], 'Notepad · Type text · “hello”')
+
+  // Prototype property names (e.g. "toString") never resolve to Object.prototype functions.
+  const protoMethod = render('ComputerCallRow', props({ name: 'cua', callId: 'c3b', argsRaw: '{"method":"toString","params":{}}', content: [] }, { bots: {} }))
+  assert.equal(texts(protoMethod)[0], 'To String')
+
+  // DSH PartialArguments contract: value('method') returns undefined for strings, text('method') returns the method.
+  const partialReader = {
+    text: key => (key === 'method' ? 'typeText' : key === 'params' ? '{"app":"Safari","text":"hello world"}' : undefined),
+    value: () => undefined,
+  }
+  const fromPartial = render('ComputerCallRow', props({ name: 'cua', callId: 'c4', args: partialReader, argsRaw: '', content: [] }, { bots: {} }))
+  assert.equal(texts(fromPartial)[0], 'Safari · Type text · “hello world”')
+  assert.ok(!texts(fromPartial).join(' ').includes('Cua'))
+
+  // Streaming / missing method on `cua` falls back to a readable label instead of raw "Cua".
+  const preparing = render('ComputerCallRow', props({ name: 'cua', callId: 'c5', argsRaw: '', content: [] }, { bots: {} }))
+  assert.equal(texts(preparing)[0], 'Computer action')
+
+  // Malformed non-string entries in keys/menuPath never throw during render.
+  const malformedKeys = render('ComputerCallRow', props({
+    name: 'cua',
+    callId: 'c5b',
+    args: { text: key => (key === 'method' ? 'hotkey' : undefined), value: key => (key === 'params' ? { keys: [Object.create(null), 'Cmd', 'K'] } : undefined) },
+    content: [],
+  }, { bots: {} }))
+  assert.equal(texts(malformedKeys)[0], 'Hotkey · Cmd+K')
+
+  // Button only renders when computer use is enabled on the roster; otherwise static span.
+  let opened = null
+  const disabledClick = render('ComputerCallRow', props(
+    { name: 'cua', callId: 'c5c', argsRaw: '{"method":"click","params":{"app":"Chrome"}}', content: [] },
+    { bots: {} },
+    { showDetails: (sid, tab) => { opened = [sid, tab] } },
+  ))
+  assert.equal(disabledClick.props.children[0].type, 'span')
+
+  // Failed result renders an error marker + inline reason (including structured code/reason), and clicking opens computer panel when enabled.
+  const enabledRoster = { byId: { 's-w1': { id: 'w1', name: 'Chief' } }, computer: { enabled: true } }
+  const failed = render('ComputerCallRow', {
+    sessionId: 's-w1',
+    call: { kind: 'tool-result', name: 'cua', callId: 'c6', isError: true, error: { code: 'CUA_DENIED', reason: 'permission denied' }, argsRaw: '{"method":"activate","params":{"app":"Chrome"}}', content: [] },
+    roster: enabledRoster,
+    actions: { showDetails: (sid, tab) => { opened = [sid, tab] } },
+    hooks: { useComputer: map => map({ bots: {} }) },
+  })
+  assert.equal(failed.props['data-error'], 'true')
+  assert.deepEqual(texts(failed), ['Chrome · Focus app', 'failed', 'CUA_DENIED · permission denied', 'CUA_DENIED · permission denied'])
+  const labelBtn = failed.props.children[0]
+  assert.equal(labelBtn.type, 'button')
+  assert.equal(labelBtn.props.title, 'CUA_DENIED · permission denied')
+  labelBtn.props.onClick()
+  assert.deepEqual(opened, ['s-w1', 'computer'])
+})
+
+test('ComputerView formats recent step actions into human labels', () => {
+  const view = render('ComputerView', {
+    bot: { id: 'w1', name: 'Chief' },
+    actions: { computerStop() {}, computerTakeover() {}, computerHandback() {}, computerAllowForeground() {} },
+    hooks: {
+      useComputer: map => map({
+        bots: {
+          w1: {
+            state: 'bot',
+            app: 'Chrome',
+            steps: [
+              { callId: 's1', app: 'Chrome', action: 'getCapabilities', ok: true },
+              { callId: 's2', app: 'Chrome', action: 'getApp', ok: false, error: 'denied' },
+            ],
+          },
+        },
+      }),
+    },
+  })
+  const all = texts(view)
+  assert.ok(all.includes('Chrome · Capabilities'))
+  assert.ok(all.includes('Chrome · Select app'))
 })
 
 // The settings scroll container wraps the computer page like every other page.

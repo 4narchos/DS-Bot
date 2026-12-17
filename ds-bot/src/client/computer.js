@@ -10,8 +10,9 @@ import { AppAccessCard } from './approval-card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
 import { t } from './i18n.js'
+import { MonitorIcon } from './icons.js'
 import { SelectMenu } from './select-menu.js'
-import { toolArgs } from './text.js'
+import { contentText, toolArgs, toolName } from './text.js'
 
 // -------------------------------------------------------------------------
 // Computer use: the switch page, a Bot's Control card, its Computer drawer page,
@@ -144,7 +145,7 @@ export function ComputerView({ bot, actions, hooks }) {
     entry.steps.length > 0 ? h('div', { className: 'bt-cview-steps' },
       h('div', { className: 'bt-section-title' }, t('Recent steps')),
       [...entry.steps].reverse().map((step, index) => h('div', { key: index, className: 'bt-cview-step', 'data-ok': step.ok === false ? 'no' : undefined },
-        h('span', { className: 'bt-cview-step-what' }, [step.app, step.action].filter(Boolean).join(' · ')),
+        h('span', { className: 'bt-cview-step-what' }, [step.app, step.action ? actionName(step.action) : ''].filter(Boolean).join(' · ')),
         step.ok === false ? h('span', { className: 'bt-cview-step-err', title: step.error }, t('failed')) : null))) : null)
 }
 
@@ -173,36 +174,189 @@ export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   })
 }
 
-// One line per computer call: the app and the action. A screenshot result adds a
-// thumbnail that opens larger on click.
-const ACTION_NAMES = { click: 'Click', doubleClick: 'Double click', rightClick: 'Right click', drag: 'Drag', mouseMove: 'Move mouse', toggleMouse: 'Mouse button', typeText: 'Type', pressKey: 'Key', sendKeyEvent: 'Key event', hotkey: 'Hotkey', scroll: 'Scroll', screenshot: 'Screenshot', getScreenSize: 'Screen size', getCapabilities: 'Capabilities', getActionSchema: 'Action schema', listApps: 'List apps', listWindows: 'List windows', getState: 'State', getAccessibilityTree: 'Accessibility tree', launchApp: 'Launch', killApp: 'Kill', bringToFront: 'Bring to front', invokeMenu: 'Menu', setValue: 'Set value', getWindowState: 'Window state', verifyState: 'Verify state', cua_run_code: 'Run computer script' }
+// One line per computer call: the app, the action, and a short target detail.
+// A screenshot result adds a thumbnail that opens larger on click.
+const ACTION_NAMES = {
+  click: 'Click',
+  doubleClick: 'Double click',
+  double_click: 'Double click',
+  rightClick: 'Right click',
+  right_click: 'Right click',
+  drag: 'Drag',
+  mouseMove: 'Move pointer',
+  toggleMouse: 'Mouse button',
+  typeText: 'Type text',
+  type_text: 'Type text',
+  paste: 'Paste',
+  pressKey: 'Press key',
+  press_key: 'Press key',
+  sendKeyEvent: 'Press key',
+  hotkey: 'Hotkey',
+  scroll: 'Scroll',
+  screenshot: 'Screenshot',
+  getScreenSize: 'Screen size',
+  get_screen_size: 'Screen size',
+  getCapabilities: 'Capabilities',
+  getActionSchema: 'Action schema',
+  listApps: 'List apps',
+  list_apps: 'List apps',
+  findApps: 'Find apps',
+  getApp: 'Select app',
+  listWindows: 'List windows',
+  list_windows: 'List windows',
+  getState: 'Read state',
+  listActions: 'List actions',
+  permissionStatus: 'Permission status',
+  applicationIcons: 'App icons',
+  requestPermission: 'Request permission',
+  openPermissionSettings: 'Open permission settings',
+  getAccessibilityTree: 'Accessibility tree',
+  get_accessibility_tree: 'Accessibility tree',
+  launchApp: 'Launch app',
+  launch_app: 'Launch app',
+  killApp: 'Close app',
+  kill_app: 'Close app',
+  bringToFront: 'Focus app',
+  activate: 'Focus app',
+  hover: 'Hover',
+  invokeMenu: 'Invoke menu',
+  invoke_menu: 'Invoke menu',
+  invoke: 'Invoke',
+  performAction: 'Action',
+  performSecondaryAction: 'Secondary action',
+  setValue: 'Set value',
+  set_value: 'Set value',
+  selectText: 'Select text',
+  show: 'Show window',
+  getWindowState: 'Window state',
+  get_window_state: 'Window state',
+  verifyState: 'Verify state',
+  verify_state: 'Verify state',
+  clipboard_read: 'Read clipboard',
+  clipboard_write: 'Write clipboard',
+  get_desktop_state: 'Desktop state',
+  get_cursor_position: 'Cursor position',
+  zoom: 'Zoom',
+  cua_run_code: 'Run computer script',
+  runCode: 'Run computer script',
+}
 const actionName = (method) => {
-  const known = ACTION_NAMES[method]
-  if (known !== undefined) return known
-  const words = String(method ?? '').replace(/^cua_driver_native__/, '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').trim()
-  return words === '' ? 'Computer' : words[0].toUpperCase() + words.slice(1)
+  const raw = String(method ?? '').replace(/^cua_driver_native__/, '').trim()
+  if (raw === '' || raw === 'cua') return t('Computer action')
+  if (Object.hasOwn(ACTION_NAMES, raw)) return t(ACTION_NAMES[raw])
+  const words = raw.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').trim()
+  return words === '' ? t('Computer action') : words[0].toUpperCase() + words.slice(1)
+}
+const compactStepText = (text, max = 36) => {
+  const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine
+}
+const readCuaParams = (arg, argValue) => {
+  const raw = argValue('params')
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw
+  const text = typeof raw === 'string' ? raw : arg('params')
+  if (typeof text === 'string' && text.trim() !== '') {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    } catch {}
+  }
+  // Native driver calls (`cua_driver_native__*`) carry their arguments at top level.
+  const top = {}
+  let found = false
+  for (const key of ['app', 'appName', 'app_name', 'selector', 'name', 'text', 'value', 'keys', 'key', 'element', 'menuPath', 'x', 'y', 'direction', 'query']) {
+    const val = argValue(key)
+    if (val !== undefined) {
+      top[key] = val
+      found = true
+    }
+  }
+  return found ? top : null
+}
+const joinStringItems = (list, sep) => {
+  if (!Array.isArray(list)) return ''
+  const parts = list.filter(item => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+  return parts.length > 0 ? compactStepText(parts.join(sep)) : ''
+}
+const stepDetail = (method, params, app) => {
+  if (!params) return ''
+  if (typeof params.text === 'string' && params.text.trim() !== '') return `“${compactStepText(params.text)}”`
+  if (typeof params.value === 'string' && params.value.trim() !== '') return `“${compactStepText(params.value)}”`
+  const keysText = joinStringItems(params.keys, '+')
+  if (keysText) return keysText
+  if (typeof params.key === 'string' && params.key.trim() !== '') return compactStepText(params.key)
+  if (typeof params.element === 'string' && params.element.trim() !== '') return compactStepText(params.element)
+  if (typeof params.menuPath === 'string' && params.menuPath.trim() !== '') return compactStepText(params.menuPath)
+  const menuText = joinStringItems(params.menuPath, ' › ')
+  if (menuText) return menuText
+  if (Number.isFinite(params.x) && Number.isFinite(params.y)) return `(${Math.round(params.x)}, ${Math.round(params.y)})`
+  if (typeof params.direction === 'string' && params.direction.trim() !== '') return compactStepText(params.direction)
+  if (method === 'findApps') {
+    const query = params.query ?? params.selector ?? params.name
+    if (typeof query === 'string' && query.trim() !== '' && query.trim() !== app) return compactStepText(query)
+  }
+  return ''
+}
+const stepErrorSummary = (call) => {
+  const err = call?.error
+  const structured = [
+    typeof err?.code === 'string' && err.code.trim() !== '' ? err.code.trim() : '',
+    typeof err?.reason === 'string' && err.reason.trim() !== '' ? err.reason.trim() : '',
+  ].filter(Boolean).join(' · ')
+  const msg = typeof err?.message === 'string' && err.message.trim() !== ''
+    ? err.message
+    : (structured || contentText(call?.content))
+  const first = (String(msg ?? '').split(/\r?\n/).find(line => line.trim() !== '') ?? '').replace(/^Error:\s*/i, '').trim()
+  return first ? compactStepText(first, 140) : ''
 }
 export function ComputerCallRow({ sessionId, call, roster, actions, hooks }) {
-  const { value: argValue } = toolArgs(call)
-  const method = argValue('method') ?? String(call?.name ?? '').replace(/^cua_driver_native__/, '')
-  const stepApp = hooks?.useComputer?.(map => (map.bots?.[roster.byId[sessionId]?.id]?.steps ?? []).find(step => step.callId === call?.callId)?.app)
-  const selector = argValue('params')?.selector
-  // getApp names its target in the selector; a step record names the app later calls act on.
-  const app = stepApp ?? (method === 'getApp' && typeof selector === 'string' && selector !== '' ? selector : undefined)
+  const { text: arg, value: argValue } = toolArgs(call)
+  const rawName = String(toolName(call ?? {}) ?? '')
+  const method = arg('method') ?? (rawName === 'cua' ? '' : rawName.replace(/^cua_driver_native__/, ''))
+  const params = readCuaParams(arg, argValue)
+  const bot = roster?.byId?.[sessionId]
+  const stepApp = hooks?.useComputer?.(map => (call?.callId ? (map.bots?.[bot?.id]?.steps ?? []).find(step => step.callId === call.callId)?.app : undefined))
+  const paramApp = (typeof params?.app === 'string' && params.app.trim() !== '' ? params.app.trim() : undefined)
+    ?? (typeof params?.appName === 'string' && params.appName.trim() !== '' ? params.appName.trim() : undefined)
+    ?? (typeof params?.app_name === 'string' && params.app_name.trim() !== '' ? params.app_name.trim() : undefined)
+    ?? ((method === 'getApp' || method === 'launchApp' || method === 'launch_app' || method === 'killApp' || method === 'kill_app')
+      && typeof (params?.selector ?? params?.name) === 'string'
+      && String(params.selector ?? params.name).trim() !== ''
+      ? String(params.selector ?? params.name).trim()
+      : undefined)
+  // Step records name the resolved app; call parameters provide a durable fallback after reload.
+  const app = stepApp ?? paramApp
+  const action = actionName(method)
+  const detail = stepDetail(method, params, app)
+  const summary = [app, action, detail].filter(Boolean).join(' · ')
+  const failed = (call?.kind === 'tool-result' || call?.phase === 'result') && call?.isError === true
+  const errorHint = failed ? stepErrorSummary(call) : ''
   const shot = (call?.content ?? []).find(block => (block?.type === 'image' || block?.type === 'file') && block.attachment !== undefined)?.attachment
   const [url, setUrl] = useState(null)
   const [open, setOpen] = useState(false)
   useEffect(() => {
     const id = shot?.attachmentId
-    if (id === undefined || !actions.computerShot) { setUrl(null); return undefined }
+    if (id === undefined || !actions?.computerShot) { setUrl(null); return undefined }
     let current = true
     void Promise.resolve(actions.computerShot(id)).then(value => { if (current) setUrl(value?.dataUrl ?? null) }, () => {})
     return () => { current = false }
   }, [shot?.attachmentId])
-  return h('div', { className: 'bt-cstep' },
-    h('span', { className: 'bt-cstep-label' }, app !== undefined ? `${app} · ${actionName(method)}` : actionName(method)),
+  const canOpenComputer = Boolean(bot) && roster?.computer?.enabled === true && typeof actions?.showDetails === 'function'
+  const openDetails = canOpenComputer ? () => actions.showDetails(sessionId, 'computer') : null
+  const label = h(openDetails ? 'button' : 'span', {
+    type: openDetails ? 'button' : undefined,
+    className: openDetails ? 'bt-cstep-label bt-cstep-btn' : 'bt-cstep-label',
+    onClick: openDetails ?? undefined,
+    title: errorHint || summary || undefined,
+  },
+    h('span', { className: 'bt-cstep-ico', 'aria-hidden': true }, h(MonitorIcon)),
+    h('span', { className: 'bt-cstep-text' }, summary),
+    failed ? h('span', { className: 'bt-cstep-err' }, t('failed')) : null,
+    failed && errorHint ? h('span', { className: 'bt-cstep-err-detail' }, compactStepText(errorHint, 64)) : null)
+  return h('div', { className: 'bt-cstep', 'data-error': failed ? 'true' : undefined },
+    label,
     url !== null ? h('button', { type: 'button', className: open ? 'bt-cstep-shot bt-cstep-shot-open' : 'bt-cstep-shot', onClick: () => setOpen(value => !value) },
-      h('img', { src: url, alt: actionName(method) })) : null)
+      h('img', { src: url, alt: action })) : null)
 }
 
 // The call the ask waits on: drawn at it in the chat, like the handoff card.
@@ -412,7 +566,17 @@ export const COMPUTER_CSS = `
 .bt-cuse-go{background:var(--bt-accent-soft);color:var(--bt-accent);border-color:var(--bt-accent-soft)}
 .bt-cuse-stop{background:var(--bt-danger-soft);color:var(--bt-danger);border-color:var(--bt-danger-soft)}
 .bt-cuse-all{margin-left:auto;height:28px;font-size:12px}
-.bt-cstep{display:flex;align-items:center;gap:10px;padding:3px 0;color:var(--bt-ink-2);font-size:12.5px}
+.bt-cstep{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:2px 0;color:var(--bt-ink-2);font-size:12px;line-height:16px}
+.bt-cstep[data-error=true]{color:var(--bt-danger)}
+.bt-cstep-label{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%}
+.bt-cstep-btn{border:0;background:none;color:inherit;font:inherit;cursor:pointer;min-height:24px;padding:3px 8px 3px 6px;margin-left:-6px;border-radius:999px;transition:background-color .12s ease}
+.bt-cstep-btn:hover{background:var(--bt-hover)}
+.bt-cstep-btn:active{background:var(--bt-active)}
+.bt-cstep-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;opacity:.78}
+.bt-cstep-ico svg{width:14px;height:14px}
+.bt-cstep-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-cstep-err{flex:none;font-size:11px;font-weight:500;padding:0 5px;border-radius:999px;background:var(--bt-danger-soft);color:var(--bt-danger)}
+.bt-cstep-err-detail{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.82}
 .bt-cstep-shot{flex:none;border:1px solid var(--bt-line);border-radius:8px;padding:0;background:none;cursor:zoom-in;overflow:hidden;max-height:40px}
 .bt-cstep-shot img{display:block;max-height:40px;max-width:72px;object-fit:cover}
 .bt-cstep-shot-open{max-height:none;cursor:zoom-out}
