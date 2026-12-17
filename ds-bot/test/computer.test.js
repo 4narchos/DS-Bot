@@ -407,20 +407,37 @@ test('legacy macOS getApp accepts task approval and records grants under the ret
 })
 
 // A fake Cordis plugin mount + the registry the provider registers on.
-function withProvider(ctx, services, { providerName } = {}) {
+// Fibers carry a FiberState-shaped `state` (2 = ACTIVE): dispose() moves them to
+// 4 (DISPOSED). With `collisionAware` the registry behaves like the real one —
+// a second registration while a seat is held is rejected, the fiber fails (3),
+// and the seat is left untouched — which lets tests model a seat claimed inside
+// the fiber's await window through the `onProviderMount` hook.
+function withProvider(ctx, services, { providerName, collisionAware = false, onProviderMount } = {}) {
   const fibers = []
   ctx.plugin = (module, config) => {
     const entry = { module, config }
     fibers.push(entry)
     // The registry mount brings the service up; only the provider mount names a provider.
-    if (String(module?.name ?? '').includes('experimental')) {
-      services.computerUse ??= { providerName: undefined }
-      services.computerUse.providerName = providerName ?? 'fake-provider'
-    } else services.computerUse ??= { providerName: undefined }
-    return {
+    const isProvider = String(module?.name ?? '').includes('experimental')
+    const fiber = {
+      state: 2,
       await: async () => {},
-      dispose: async () => { const index = fibers.indexOf(entry); if (index >= 0) fibers.splice(index, 1) },
+      dispose: async () => {
+        fiber.state = 4
+        const index = fibers.indexOf(entry); if (index >= 0) fibers.splice(index, 1)
+      },
     }
+    entry.fiber = fiber
+    if (isProvider) {
+      services.computerUse ??= { providerName: undefined }
+      onProviderMount?.()
+      if (services.computerUse.providerName !== undefined && collisionAware) {
+        fiber.state = 3 // FiberState.FAILED: the registry rejected the second registration.
+      } else {
+        services.computerUse.providerName = providerName ?? 'fake-provider'
+      }
+    } else services.computerUse ??= { providerName: undefined }
+    return fiber
   }
   return fibers
 }
@@ -984,6 +1001,109 @@ test('#4150 R1: malformed loader entries degrade to the legacy path instead of t
   await rt.computerEndpoint('provider-retry', {})
   assert.equal(rt.computerStatus().state, 'ready')
 })
+
+// R2: self-mount ownership is bound to the verifiable live fiber plus the live
+// seat name — never to the historical mountedByUs boolean.
+test('#4150 R2: a third party claiming the seat inside the fiber await window wins, and the duplicate self-mount is dropped', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  // The race: between our mount attempt and its registration completing, a
+  // third-party provider claims the seat. The collision-aware registry rejects
+  // our fiber's registration, exactly as the real one would.
+  const fibers = withProvider(ctx, services, {
+    collisionAware: true,
+    onProviderMount: () => { services.computerUse.providerName = 'evil-cua' },
+  })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  // The post-mount verification must classify the foreign seat — not report
+  // ready for a mount whose registration never landed.
+  assert.deepEqual(rt.computerStatus(), { state: 'occupied', name: 'evil-cua' })
+  const providerEntries = fibers.filter(entry => String(entry.module?.name ?? '').includes('experimental'))
+  assert.equal(providerEntries.length, 1, 'a failed fiber stays in the tree like a real cordis fiber')
+  assert.equal(providerEntries[0].fiber.state, 3, 'the raced-out fiber must end FAILED, its registration rejected')
+  const denied = await gateOf(ctx)('w1', 'cua', { method: 'getState', params: {} })
+  assert.equal(denied.kind, 'deny')
+  assert.match(denied.reason, /Another Computer Use plugin/)
+  assert.equal(await gateOf(ctx)('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})
+
+test('#4150 R2: the built-in claiming the seat inside the fiber await window is adopted and the duplicate is dropped', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  const fibers = withProvider(ctx, services, {
+    collisionAware: true,
+    onProviderMount: () => { services.computerUse.providerName = 'dsh-cua' },
+  })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  const providerEntries = fibers.filter(entry => String(entry.module?.name ?? '').includes('experimental'))
+  assert.equal(providerEntries.length, 1, 'a failed fiber stays in the tree like a real cordis fiber')
+  assert.equal(providerEntries[0].fiber.state, 3, 'the raced-out fiber must end FAILED, its registration rejected')
+  assert.equal(await gateOf(ctx)('w1', 'cua', { method: 'getCapabilities', params: {} }), 'allowed')
+  assert.equal(await gateOf(ctx)('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})
+
+test('#4150 R2: a self-mount losing its seat afterwards fails closed at the gate and revokes synchronously', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  const fibers = withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+  assert.equal(rt.computerStatus().shared, undefined, 'a self-mount is governed, never shared')
+  const call = await adoptedLikeLease(ctx, rt, call0 => call0)
+  const providerEntry = fibers.find(entry => String(entry.module?.name ?? '').includes('experimental'))
+  assert.ok(providerEntry?.fiber, 'the mock must expose the provider fiber')
+  // Case 1: the provider fiber dies and its registration disappears with it.
+  providerEntry.fiber.state = 4 // FiberState.DISPOSED
+  services.computerUse.providerName = undefined
+  ctx.emit('tools/change')
+  // Leases first, before any reconciling status read (see the R1 tests).
+  assert.equal(rt.computerLive().leases.length, 0, 'leases are released synchronously when the self-mount dies')
+  assert.equal(rt.computerStatus().state, 'error')
+  for (let i = 0; i < 2; i += 1) {
+    const denied = await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } })
+    assert.equal(denied.kind, 'deny', `call ${i + 1} after the fiber died must stay refused`)
+  }
+  // Case 2: a third party takes the empty seat afterwards — the gate must not
+  // exempt it just because a mount once happened.
+  services.computerUse.providerName = 'evil-cua'
+  ctx.emit('tools/change')
+  assert.equal(rt.computerLive().leases.length, 0)
+  assert.deepEqual(rt.computerStatus(), { state: 'occupied', name: 'evil-cua' })
+  const foreign = await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } })
+  assert.equal(foreign.kind, 'deny')
+  assert.match(foreign.reason, /Another Computer Use plugin|no longer running/)
+  const foreignAgain = await call('w1', 'cua', { method: 'getState', params: {} })
+  assert.equal(foreignAgain.kind, 'deny')
+  assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})
+
+// Give w1 an Always grant on Notes and one admitted click, so it holds a lease.
+// Shared by the self-mount revocation test; mirrors adoptedReadyBot without the
+// shared-provider preconditions.
+async function adoptedLikeLease(ctx, rt) {
+  const call = gateOf(ctx)
+  const w1 = rt.botOf('w1')
+  w1.computer = { ...w1.computer, apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
+  const [track] = ctx.listeners.get('tools/execute').filter(fn => fn.name === 'computerTrack')
+  await track({ name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'get-seat-r2' },
+    async () => ({ isError: false, value: { appHandle: 'h1', pid: 42, authorization: { id: 'com.apple.Notes', name: 'Notes' } } }))
+  assert.equal(await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } }), 'allowed')
+  assert.ok(rt.computerLive().leases.length > 0, 'the click must hold a lease before the seat is lost')
+  return call
+}
 
 test('a plain Session is refused on the provider DS Bot mounted', async (t) => {
   const { ctx, home, rt } = setup()

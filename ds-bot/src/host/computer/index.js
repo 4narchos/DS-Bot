@@ -333,11 +333,61 @@ export function install(rt) {
   //   or remount it; plain DSH Sessions stay untouched (#4150, #3890).
   let mountedByUs = false
   let adoptedBuiltin = false
+  // The seat name captured at the moment our own provider fiber verifiably
+  // registered. Ownership of the seat is only ever claimed while the fiber is
+  // still alive AND the live seat still equals this name — never from the
+  // historical `mountedByUs` boolean alone, which cannot know the fiber died or
+  // the seat was displaced after the fact.
+  let mountedSeatName
   let mountedPackage
   let registryFiber
   let providerFiber
   let ensuring
   let stopped = false
+  // FiberState FAILED 3, DISPOSED 4, UNLOADING 5. A fiber in any of these states
+  // can no longer hold its registration; 0–2 (pending/loading/active) can, and
+  // a state-less mock fiber is treated as alive for backward compatibility.
+  const fiberIsDead = fiber => fiber?.state !== undefined && [3, 4, 5].includes(fiber.state)
+  // The only ownership proof accepted anywhere: a live self-mounted fiber whose
+  // registered seat name still matches the registry's current provider.
+  function selfMountOwnsSeat() {
+    if (!mountedByUs) return false
+    const fiber = providerFiber
+    if (fiber === undefined || fiberIsDead(fiber)) return false
+    const seat = service('computerUse')?.providerName
+    return seat !== undefined && seat === mountedSeatName
+  }
+  // A self-mount that no longer verifiably owns its seat degrades synchronously:
+  // the status tells the truth (occupied when a replacement is visible, error
+  // when the provider simply died), Bot leases and in-flight work are revoked
+  // now rather than at the next retry, and any fiber remnant is disposed. The
+  // era facts (`mountedByUs`/`mountedSeatName`) survive on purpose, exactly like
+  // the adopted era marker, so the gate keeps refusing while ownership stays
+  // unverifiable instead of falling open once the status was consumed.
+  function degradeSelfMount() {
+    const seat = service('computerUse')?.providerName
+    const fiber = providerFiber
+    providerFiber = undefined
+    if (fiber && !fiberIsDead(fiber)) void Promise.resolve().then(() => fiber.dispose()).catch(() => {})
+    setProviderStatus(seat !== undefined && seat !== mountedSeatName
+      ? { state: 'occupied', name: String(seat) }
+      : { state: 'error', message: 'Computer Use is no longer running.' })
+    globalOffEpoch += 1
+    leases.releaseAll()
+    unexecutedLeases.clear()
+    for (const { abort } of inFlight.values()) abort.abort(new Error('Computer Use is no longer running.'))
+    for (const { abort } of pendingGates) abort.abort(new Error('Computer Use is no longer running.'))
+    for (const ask of [...pendingAsks.values()]) ask.resolve('deny', { cancelled: true })
+    void releaseHeldInputsForAll()
+    refreshComputer()
+  }
+  // The tools/change-time counterpart of reconcileSharedProvider for self-mounts.
+  function reconcileSelfMount() {
+    if (!mountedByUs || adoptedBuiltin) return false
+    if (selfMountOwnsSeat()) return false
+    degradeSelfMount()
+    return true
+  }
 
   const enabled = () => state.computer?.enabled === true
   const levelOf = bot => (LEVELS.includes(bot?.computer?.level) ? bot.computer.level : 'background')
@@ -690,6 +740,14 @@ export function install(rt) {
       const primary = candidates[0]
       setProviderStatus({ state: 'loading' })
       try {
+        // A retry while our self-mount verifiably owns the seat has nothing to
+        // do: re-importing and re-mounting would only collide with our own live
+        // registration. The boolean is not enough — the fiber and seat decide.
+        if (selfMountOwnsSeat()) {
+          setProviderStatus({ state: 'ready', name: String(mountedSeatName) })
+          refreshComputer()
+          return
+        }
         // DSH 0.3.0+ ships native computer use inside the platform composition: the
         // `cua-runtime` group row (cua.patch.yml) carries a child row for this
         // platform's provider package. Composition ownership decides the whole
@@ -708,7 +766,11 @@ export function install(rt) {
         const seatOf = () => service('computerUse')?.providerName
         const adoptOrOccupyExisting = () => {
           const existing = seatOf()
-          if (existing === undefined || mountedByUs) return false
+          if (existing === undefined) return false
+          // The short-circuit must be ownership-verified, not boolean-historical:
+          // a stale `mountedByUs` (fiber since failed, seat displaced) must not
+          // blind the classification of the current seat.
+          if (selfMountOwnsSeat()) return false
           // DSH 0.3.0+ mounts its own `dsh-cua` provider (macOS/Windows) directly in the
           // profile (#3890). Adopt it for Bot sessions without taking ownership of its
           // lifecycle: plain DSH sessions stay untouched (`want = 'leave'`), Bot sessions
@@ -717,6 +779,13 @@ export function install(rt) {
           // DS Bot computer use masks Bots without disposing DSH's provider. Unknown
           // third-party providers still fail closed as `occupied`.
           if (String(existing) === BUILTIN_PROVIDER_NAME) {
+            // Drop any self-mount remnant first (a fiber that lost its registration
+            // race must not linger next to the adopted built-in).
+            const remnant = providerFiber
+            providerFiber = undefined
+            mountedByUs = false
+            mountedSeatName = undefined
+            if (remnant) void Promise.resolve().then(() => remnant.dispose()).catch(() => {})
             adoptedBuiltin = true
             mountedPackage = undefined
             setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
@@ -777,17 +846,49 @@ export function install(rt) {
         providerFiber = ctx.plugin(provider, config)
         await providerFiber.await?.()
         if (stopped || !enabled()) return
-        mountedByUs = true
-        adoptedBuiltin = false
-        if (adoptOrOccupyExisting()) {
-          // The built-in claimed the seat while our fiber started: drop the duplicate
-          // copy we just mounted so it never competes with the composition's provider.
-          await unmountProvider().catch(() => {})
+        // Post-mount ownership verification, bound to the live fiber and the live
+        // seat — never to the fact that a mount was attempted. `await` is exactly
+        // the window in which the built-in or a third party can claim the seat
+        // first; when that happens the registration of this fiber is rejected,
+        // the fiber fails, and the seat shows someone else's name.
+        {
+          const fiber = providerFiber
+          const seatNow = seatOf()
+          const registrationLanded = !fiberIsDead(fiber) && seatNow !== undefined
+          if (!registrationLanded) {
+            // Our own registration never landed: the fiber failed (lost race or
+            // mount error) or it is alive without a visible seat. Either way the
+            // seat — if any — belongs to someone else, so classify it honestly.
+            providerFiber = undefined
+            if (fiber && !fiberIsDead(fiber)) await Promise.resolve().then(() => fiber.dispose()).catch(() => {})
+            if (seatNow !== undefined) {
+              if (String(seatNow) === BUILTIN_PROVIDER_NAME) {
+                adoptedBuiltin = true
+                mountedByUs = false
+                mountedSeatName = undefined
+                mountedPackage = undefined
+                setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
+                refreshComputer()
+                return
+              }
+              setProviderStatus({ state: 'occupied', name: String(seatNow) })
+              return
+            }
+            throw new Error(`The computer-use provider ${loadedName} did not register itself.`)
+          }
+          // A live fiber proves the registration on the seat is ours: the
+          // registry rejects every second registration (same name included),
+          // so whatever name the seat shows while our fiber lives is the one
+          // we put there. This also covers a self-mounted 0.3.x native package,
+          // whose seat legitimately reads `dsh-cua` without being DSH's own.
+          mountedByUs = true
+          adoptedBuiltin = false
+          mountedSeatName = seatNow
+          mountedPackage = loadedName
+          setProviderStatus({ state: 'ready', name: String(seatNow) })
+          refreshComputer()
           return
         }
-        mountedPackage = loadedName
-        setProviderStatus({ state: 'ready', name: service('computerUse').providerName ?? 'dsh-cua' })
-        refreshComputer()
       } catch (error) {
         // A registration collision means someone else claimed the seat first — which is
         // exactly what adoption exists for: re-classify instead of reporting a failure.
@@ -1039,6 +1140,7 @@ export function install(rt) {
     providerFiber = undefined
     mountedByUs = false
     adoptedBuiltin = false
+    mountedSeatName = undefined
     mountedPackage = undefined
     if (fiber) await Promise.resolve().then(() => fiber.dispose()).catch(() => {})
     if (service('computerUse')?.providerName === undefined && registryFiber === undefined) {
@@ -1142,7 +1244,7 @@ export function install(rt) {
     if (stopped || disposedAgents.has(agent) || typeof id !== 'string' || isReleasedArchived(agent, id, options) || agent?.ctx === undefined) return
     // DS Bot governs Bots, and any Session on the provider it mounted itself. A plain DSH
     // Session on DSH's own Computer Use plugin is not DS Bot's to touch (#1101).
-    const want = maskable(agent) ? 'allow' : isBotAt(id) || mountedByUs ? 'deny' : 'leave'
+    const want = maskable(agent) ? 'allow' : isBotAt(id) || selfMountOwnsSeat() ? 'deny' : 'leave'
     let held = applied.get(id)
     if (held !== undefined && held.agent === agent && held.mode === want) {
       if (want === 'deny') restrictComputerTools(agent, held)
@@ -1316,8 +1418,9 @@ export function install(rt) {
     // A seat loss must never ride the 50 ms masking debounce: a removed or
     // third-party-replaced built-in revokes synchronously, before any running
     // agent is re-admitted below — switching to occupied/error, releasing leases,
-    // and aborting in-flight calls right now.
-    const seatReconciled = reconcileSharedProvider()
+    // and aborting in-flight calls right now. The same immediacy applies to a
+    // self-mounted provider whose fiber died or whose seat was displaced.
+    const seatReconciled = reconcileSharedProvider() || reconcileSelfMount()
     if (!seatReconciled && refreshTimer === undefined) {
       refreshTimer = setTimeout(() => {
         refreshTimer = undefined
@@ -2343,7 +2446,7 @@ export function install(rt) {
     if (!isComputerTool(exec.name)) return next()
     await rt.load()
     const sessionId = exec.agent?.id
-    if (!isBotAt(sessionId) && !mountedByUs) return next()
+    if (!isBotAt(sessionId) && !selfMountOwnsSeat()) return next()
     if (!enabled() || pendingGlobalDisableCount > 0) return { kind: 'deny', reason: 'Computer use is off. The user can turn it on in Settings → Computer use.' }
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (!isBotAt(sessionId)) {
@@ -2376,6 +2479,18 @@ export function install(rt) {
     }
     if (adoptedBuiltin && liveSeat !== BUILTIN_PROVIDER_NAME) {
       return { kind: 'deny', reason: 'DSH Computer Use is no longer running. The user can check Settings → Computer use.' }
+    }
+    // Self-mounted providers get no blind exemption either: the boolean only
+    // records that a mount once happened. When the fiber died, or the seat no
+    // longer matches what the mount verifiably registered (displaced by a third
+    // party, or emptied), the call must not reach whatever now owns the seat.
+    if (mountedByUs && !adoptedBuiltin && !selfMountOwnsSeat()) {
+      return {
+        kind: 'deny',
+        reason: liveSeat !== undefined && liveSeat !== mountedSeatName
+          ? 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.'
+          : 'Computer Use is no longer running. The user can check Settings → Computer use.',
+      }
     }
     const level = effectiveLevelOf(bot)
     normalizeCuaExecutionArguments(exec)
