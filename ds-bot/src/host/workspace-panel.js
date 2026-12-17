@@ -1808,14 +1808,14 @@ export function install(rt, hooks = {}) {
 
   // All valid workspace roots for a session: primary working folder first, followed by
   // each existing, non-protected extra folder configured on the Bot or group.
-  // When `allowMissingPrimary` is true, a moved/deleted primary folder does not hide
-  // surviving extra folders.
+  // When `allowMissingPrimary` is true, a missing or protected primary folder does not
+  // hide surviving extra folders (while remaining excluded from the returned roots).
   const resolveWorkspaceRoots = async (sessionId, { allowMissingPrimary = false, botId = '' } = {}) => {
     let primaryRoot = null
     try {
       primaryRoot = await resolveWorkspaceRoot(sessionId, botId)
     } catch (error) {
-      if (!allowMissingPrimary || error?.code !== 'bot/not-found') throw error
+      if (!allowMissingPrimary || (error?.code !== 'bot/not-found' && error?.code !== 'bot/refused')) throw error
     }
     const roots = primaryRoot !== null
       ? [{ path: primaryRoot, name: basename(primaryRoot) || primaryRoot, primary: true }]

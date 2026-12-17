@@ -2898,6 +2898,58 @@ test('outside-workspace read, media streaming, and reveal work while fencing pro
     () => protectedPluginRt.workspaceEndpoint('read', { sessionId: 'bProt', path: mdFile }),
     err => err?.code === 'bot/refused' && /Workspace folder is inside protected data/i.test(err.message),
   )
+
+  // 9b. Refused primary workspace + valid extraDirs: streaming media and resolveWorkspaceTarget
+  // with expectedRoot pointing at the authorized extraDir must work via resolveWorkspaceRoots
+  // while keeping the protected primary workspace excluded from authorized roots.
+  const extraDir = join(base, 'protected-primary-extra')
+  mkdirSync(extraDir, { recursive: true })
+  const extraClip = join(extraDir, 'clip.mp4')
+  writeFileSync(extraClip, mp4Bytes)
+  const realExtraDir = realpathSync(extraDir)
+  const realExtraClip = realpathSync(extraClip)
+  const { rt: protectedWithExtraRt } = createRuntime(join(base, 'separate-team'), {
+    dshHome,
+    config: { ownWindow: true },
+    bots: {
+      bProtExtra: {
+        id: 'bProtExtra',
+        name: 'ProtectedWithExtra',
+        sessionId: 'bProtExtra',
+        workDir: protectedBotWs,
+        extraDirs: [extraDir],
+      },
+    },
+    extraRt: {
+      extraDirsOf: () => [extraDir],
+    },
+  })
+  t.after(() => protectedWithExtraRt.terminalDispose())
+  const extraClipRead = await protectedWithExtraRt.workspaceEndpoint('read', { sessionId: 'bProtExtra', path: extraClip })
+  assert.equal(extraClipRead.outsideWorkspace, undefined)
+  assert.equal(extraClipRead.root, realExtraDir)
+  assert.ok(typeof extraClipRead.mediaUrl === 'string' && extraClipRead.mediaUrl.length > 0)
+  const extraMediaRes = await protectedWithExtraRt.workspaceMediaRequest(
+    new Request(`http://127.0.0.1:4321/${extraClipRead.mediaUrl}`, { method: 'GET' }),
+  )
+  assert.equal(extraMediaRes.status, 200, 'media streaming from authorized extraDir must succeed when primary root is protected')
+  assert.deepEqual(Buffer.from(await extraMediaRes.arrayBuffer()), mp4Bytes)
+  const resolvedExtraTarget = await protectedWithExtraRt.resolveWorkspaceTarget({
+    sessionId: 'bProtExtra',
+    path: 'clip.mp4',
+    expectedRoot: extraDir,
+  })
+  assert.equal(resolvedExtraTarget.root, realExtraDir)
+  assert.equal(resolvedExtraTarget.target, realExtraClip)
+  await assert.rejects(
+    () => protectedWithExtraRt.resolveWorkspaceTarget({
+      sessionId: 'bProtExtra',
+      path: 'internal.md',
+      expectedRoot: protectedBotWs,
+    }),
+    { code: 'bot/stale' },
+    'protected primary root must stay excluded from resolveWorkspaceRoots',
+  )
 })
 
 test('outside-workspace preview enforces Private Bot isolation (active, deleted archive, and media re-check)', async (t) => {
