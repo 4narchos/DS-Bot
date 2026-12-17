@@ -430,10 +430,17 @@ export function install(rt) {
     const fallback = nonEmptyId(past?.botId) !== undefined || nonEmptyId(past?.roomId) !== undefined ? past : switching
     const fallbackBotId = nonEmptyId(fallback?.botId)
     if (fallbackBotId !== undefined && (typeof rt.botOf !== 'function' || rt.botOf(fallbackBotId) !== undefined)) {
-      const roomId = nonEmptyId(fallback?.roomId)
+      const taskRecord = rt.taskBySession?.(id)
+      const matchedTask = taskRecord?.bot?.id === fallbackBotId
+        ? taskRecord.task
+        : (rt.botOf?.(fallbackBotId)?.tasks ?? []).find(item => item?.sessionId === id || (item?.segments ?? []).some(seg => seg?.sessionId === id))
+      const taskId = nonEmptyId(fallback?.taskId) ?? nonEmptyId(matchedTask?.id)
+      const taskTitle = matchedTask?.title
+      const roomId = nonEmptyId(fallback?.roomId) ?? nonEmptyId(matchedTask?.roomId)
       return {
         sessionId, ownerSessionId: id, lineageSessionIds: [...seen], botId: fallbackBotId, archived: true,
         ...(roomId !== undefined ? { roomId } : {}),
+        ...(taskId !== undefined ? { taskId, ...(taskTitle ? { taskTitle } : {}) } : {}),
       }
     }
     const agentOwner = rt.agentOf?.(id)
@@ -664,7 +671,7 @@ export function install(rt) {
         // with `unavailable` when a subagent has no downstream host answerer.
         // Live own-chat children still need the host path, since their Bot may have no
         // group approval controls.
-        const yieldSession = owner.taskId === undefined || owner.roomId === undefined
+        const yieldSession = owner.archived === true || owner.taskId === undefined || owner.roomId === undefined
           ? owner.ownerSessionId
           : rt.roomOf(owner.roomId)?.sessions?.[owner.botId] ?? owner.ownerSessionId
         rt.yieldRoomTurn?.(yieldSession)
@@ -719,6 +726,7 @@ export function install(rt) {
           args: execution.arguments,
         }).then((dirs) => {
           if (!pending.has(id) || entry.answering || !Array.isArray(dirs) || dirs.length === 0) return
+          if (ownerAt(owner.sessionId, owner.ownerSessionId, new Set([owner.ownerSessionId]))?.archived === true) return
           const scopeRoom = owner.roomId ? rt.roomOf(owner.roomId) : undefined
           const groupScoped = scopeRoom?.workDir !== undefined
           const scope = groupScoped ? 'group' : 'bot'

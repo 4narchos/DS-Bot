@@ -987,6 +987,17 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  function matchesGroupApproval(tracker, entry) {
+    if (entry?.roomId !== tracker.run.target.id) return false
+    if (entry.taskId !== undefined) return false
+    const ownerSid = entry.ownerSessionId ?? entry.sessionId
+    if (ownerSid === undefined) return true
+    if (tracker.sessions.has(ownerSid) || tracker.sessions.has(entry.sessionId)) return true
+    if (rt.groupOwners?.get(ownerSid)?.roomId === tracker.run.target.id) return true
+    if (rt.pastOwners?.has(ownerSid)) return false
+    return true
+  }
+
   // Inspects whether a Bot/session/room currently has any open human-interaction card
   // by reading `rt.coordDb` `waits` alongside live host card state.
   function detectPendingAction(tracker) {
@@ -1001,7 +1012,7 @@ export function createRunCoordinator(rt, auth) {
     const approvals = rt.approvalsView?.() ?? []
     for (const entry of approvals) {
       const match = roomId !== undefined
-        ? entry.roomId === roomId
+        ? matchesGroupApproval(tracker, entry)
         : (sessionIds.includes(entry.sessionId) || (run.taskId && entry.taskId === run.taskId))
       if (!match) continue
       return approvalActionOf(entry)
@@ -1770,7 +1781,7 @@ export function createRunCoordinator(rt, auth) {
     for (const tracker of active.values()) {
       if (isTerminal(tracker.run.status)) continue
       const match = tracker.run.target.kind === 'group'
-        ? tracksGroupWork(tracker) && data?.roomId === tracker.run.target.id
+        ? tracksGroupWork(tracker) && matchesGroupApproval(tracker, data)
         : tracker.run.mode === 'chat'
           ? tracker.chatTurn !== undefined && data?.sessionId === tracker.run.sessionId
           : (tracker.sessions.has(data?.sessionId) || (tracker.run.taskId && data?.taskId === tracker.run.taskId))

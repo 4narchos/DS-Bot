@@ -77,7 +77,7 @@ function makeHarness(t, { team, withBotTasks = false, extraRt = {}, services = {
     autoRoomName: () => 'Group',
     retitleRoom: async () => {},
     callDetail: () => ({}),
-    redactGroupVault: value => value,
+    redactGroupVault: (_sid, value) => value,
     keepGroupLine: (_roomId, line) => line,
     sessionOfRoom: room => room?.sessionId ?? room?.id,
     resolveAgent: async () => undefined,
@@ -166,8 +166,12 @@ test('claims delegate_work approvals from pastOwners segments and retired tasks 
     assert.equal(inbox.items[0].ref, list[0].id)
     assert.equal(inbox.items[0].botId, 'b1')
 
+    const expectedTaskId = sid === 'b1-task-retired-on-boot' ? 'task-active' : (sid === 'b1-task-settled' ? 'task-done' : undefined)
+    assert.equal(list[0].taskId, expectedTaskId)
+    assert.equal(inbox.items[0].taskId, expectedTaskId)
+
     const tail = foregroundApprovalsOf(list, 'b1', 'b1-current')
-    assert.deepEqual(tail.map(entry => entry.id), [list[0].id])
+    assert.deepEqual(tail.map(entry => entry.id), expectedTaskId === undefined ? [list[0].id] : [])
 
     rt.answerApproval(list[0].id, 'allow')
     assert.equal(await pending, 'allowed-once')
@@ -629,4 +633,134 @@ test('blocks alwaysAllow, skips stale auto-review, and isolates coordDb foregrou
   noFg.rt.answerApproval(noFg.rt.approvalsView()[0].id, 'allow')
   assert.equal(await pBound, 'allowed-once')
   assert.equal(noFg.rt.coordDb.listWaits({ workId: boundWork.workId, kind: 'approval', status: 'open' }).length, 0)
+})
+
+test('preserves retired group taskId without yielding live group turns and isolates archived alwaysAllow async TOCTOU', async (t) => {
+  const yielded = []
+  let resolveDirs
+  const { rt, ask, preExecute } = makeHarness(t, {
+    withBotTasks: true,
+    team: {
+      bots: {
+        b1: {
+          id: 'b1',
+          sessionId: 'b1-cur',
+          name: 'Chief',
+          role: 'Ops',
+          instructions: '',
+          createdAt: 1,
+          tasks: [
+            { id: 'task-grp', title: 'Group task', sessionId: 'b1-task-grp', roomId: 'r1', status: 'stopped', finishedAt: 50, updatedAt: 50 },
+          ],
+        },
+      },
+      rooms: {
+        r1: { id: 'r1', sessionId: 'r1-relay', name: 'Eng', members: ['b1'], sessions: { b1: 'g-b1-live' } },
+      },
+    },
+    extraRt: {
+      yieldRoomTurn: (sid) => { yielded.push(sid) },
+      resolvableExtraDirs: () => new Promise((resolve) => { resolveDirs = resolve }),
+    },
+  })
+  await rt.load()
+
+  const pendingTask = ask({ agent: agentOf('b1-task-grp'), toolName: 'delegate_work', callId: 'c-grp-task', reason: 'Retired group task' })
+  await ticks()
+  const [taskEntry] = rt.approvalsView()
+  assert.equal(taskEntry.taskId, 'task-grp')
+  assert.equal(taskEntry.taskTitle, 'Group task')
+  assert.equal(taskEntry.roomId, 'r1')
+  assert.deepEqual(yielded, ['b1-task-grp'])
+  assert.equal(foregroundApprovalsOf(rt.approvalsView(), 'b1', 'b1-cur').length, 0)
+  rt.answerApproval(taskEntry.id, 'allow')
+  assert.equal(await pendingTask, 'allowed-once')
+
+  // Async TOCTOU: session rolls over while resolvableExtraDirs is still in flight.
+  const liveAgent = agentOf('b1-cur')
+  await preExecute({ agent: liveAgent, name: 'write', callId: 'c-async-toctou', arguments: { path: '/tmp/a', sandbox_permissions: 'require_escalated' } })
+  const pendingAsync = ask({ agent: liveAgent, toolName: 'write', callId: 'c-async-toctou', reason: `${ESCALATION} async rollover` })
+  await ticks()
+  assert.equal(typeof resolveDirs, 'function')
+  rt.chatOwners.delete('b1-cur')
+  rt.pastOwners.set('b1-cur', { botId: 'b1' })
+  resolveDirs(['/tmp'])
+  await ticks()
+  const [asyncEntry] = rt.approvalsView()
+  assert.equal(asyncEntry.alwaysAllow, undefined)
+  rt.answerApproval(asyncEntry.id, 'reject')
+  assert.equal(await pendingAsync, 'rejected')
+})
+
+test('live group API run ignores archived group segment approvals while still waiting on live group approvals', async (t) => {
+  const { createRunCoordinator } = await import('../src/host/api/runs.js')
+  let sentRequestId
+  const { rt, ask, listeners } = makeHarness(t, {
+    team: {
+      bots: {
+        b1: { id: 'b1', sessionId: 'b1-cur', name: 'Chief', role: 'Ops', instructions: '', createdAt: 1 },
+      },
+      rooms: {
+        r1: {
+          id: 'r1',
+          sessionId: 'r1-relay',
+          name: 'Eng',
+          members: ['b1'],
+          sessions: { b1: 'g-b1-live' },
+          segments: { b1: [{ sessionId: 'g-b1-old', endedAt: 50 }] },
+        },
+      },
+    },
+    extraRt: {
+      sendUser: async ({ requestId }) => {
+        sentRequestId = requestId
+        rt.prepareApiGroupPrompt?.(requestId)?.('r1-relay')
+        return { ok: true, seq: 1 }
+      },
+      stopRoom: async () => {},
+      stopBot: async () => {},
+      roomWorkSnapshot: () => ({ state: 'idle', members: [] }),
+    },
+  })
+  await rt.load()
+  const auth = {
+    canAccessGroup: () => true,
+    hasScope: () => true,
+    audit: () => {},
+    acquireRunSlot: () => ({ ok: true, release: () => {} }),
+  }
+  const runs = createRunCoordinator(rt, auth)
+  runs.attachListeners()
+  t.after(() => runs.dispose())
+
+  const principal = { keyId: 'k1', name: 'test', scopes: ['run', 'read', 'approval'], assertRoomAccess: () => ({ ok: true }), assertBotAccess: () => ({ ok: true }) }
+  const started = await runs.startGroupRun({ principal, room: rt.roomOf('r1'), text: 'ping' })
+  assert.ok(started?.run?.runId)
+  const runId = started.run.runId
+  for (const fn of listeners.get('session/event') ?? []) {
+    fn({ id: 'r1-relay' }, { type: 'turn/start', data: { turn: 1 } })
+    fn({ id: 'r1-relay' }, { type: 'user/message', data: { source: { rpcId: sentRequestId } } })
+  }
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+
+  // Open an approval from an archived group member segment — must NOT put the live run into waiting_human.
+  const pendingArchived = ask({ agent: agentOf('g-b1-old'), toolName: 'delegate_work', callId: 'c-old-grp', reason: 'Old segment approval' })
+  await ticks()
+  const [archivedEntry] = rt.approvalsView()
+  assert.equal(archivedEntry.roomId, 'r1')
+  assert.equal(archivedEntry.sessionId, 'g-b1-old')
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+
+  // Open an approval from the live group member session — MUST put the live run into waiting_human.
+  const pendingLive = ask({ agent: agentOf('g-b1-live'), toolName: 'delegate_work', callId: 'c-live-grp', reason: 'Live group approval' })
+  await ticks()
+  const liveEntry = rt.approvalsView().find(e => e.sessionId === 'g-b1-live')
+  assert.ok(liveEntry)
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'waiting_human')
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.pendingAction?.actionId, liveEntry.id)
+
+  rt.answerApproval(liveEntry.id, 'allow')
+  assert.equal(await pendingLive, 'allowed-once')
+  rt.answerApproval(archivedEntry.id, 'reject')
+  assert.equal(await pendingArchived, 'rejected')
 })
