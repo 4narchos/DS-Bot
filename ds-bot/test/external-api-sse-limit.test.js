@@ -1018,11 +1018,13 @@ test('a token that expires naturally while its terminal frame is queued behind a
     const port = await h.port()
     // Head uses the non-expiring token; ONLY the queued tail uses the short-lived
     // token so teardown can only come from the tail's OWN expiryTimer surviving cleanup().
+    // Windows CI TCP setup + pipelined OpenAI request can exceed 350ms under load.
+    const expiryWindowMs = process.platform === 'win32' ? 1_200 : 350
     const expiring = h.auth.createToken({
       name: `Expiring-${label}`,
       scopes: ['read', 'message'],
       targetScope: 'all_public',
-      expiresAt: Date.now() + 350,
+      expiresAt: Date.now() + expiryWindowMs,
     })
 
     const client = connectRawTcp(port)
@@ -1043,7 +1045,7 @@ test('a token that expires naturally while its terminal frame is queued behind a
 
     // Wait for natural expiry (no explicit revokeToken call!).
     assert.equal(
-      await waitUntil(() => client.socket.destroyed === true, { timeoutMs: 2_000 }),
+      await waitUntil(() => client.socket.destroyed === true, { timeoutMs: process.platform === 'win32' ? 4_000 : 2_000 }),
       true,
       `${label}: natural expiry destroyed the shared connection before flushing queued bytes`,
     )
