@@ -3226,15 +3226,17 @@ export function install(rt) {
         if (suppressed) {
           rt.dropRoomStepEcho?.(id)
           rt.clearGroupPresented?.(id)
+          // Joined and later items are redelivered on their own and do not close this
+          // turn's room info or pre-step claimed room sources.
+          if (!switched) {
+            settleUncommittedClaimedRoom(
+              info?.role === 'room' && info.exchangeId !== undefined
+                ? [info, ...claimedRoomSources]
+                : claimedRoomSources,
+              { fail: failure !== undefined },
+            )
+          }
           if (joined.length === 0 && later.length === 0) {
-            if (!switched) {
-              settleUncommittedClaimedRoom(
-                info?.role === 'room' && info.exchangeId !== undefined
-                  ? [info, ...claimedRoomSources]
-                  : claimedRoomSources,
-                { fail: failure !== undefined },
-              )
-            }
             if (rt.groupOwners.has(id)) {
               const roomId = rt.groupOwners.get(id).roomId
               void rt.goalSettled?.(rt.roomOf(roomId)).catch(error => rt.warn('ds-bot: goal settle in %s failed: %s', id, error))

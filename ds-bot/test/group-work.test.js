@@ -9765,6 +9765,103 @@ test('suppressed group-member turn/end settles uncommitted claimed room_call and
   assert.equal(rt.isRoomMemberActive('r1', 'b'), false, 'settled member must no longer appear active in the room')
 })
 
+test('suppressed turn/end with joined and later items still settles the room info waiter and uncommitted claimed room_call', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const call = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const claimedExchangeId = 'ex-suppressed-claimed-beside-joined'
+  const deliveryKey = `room-call:${call.workId}:${claimedExchangeId}`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId: call.workId, idempotencyKey: deliveryKey, sessionId: 'gb' })
+  await rt.deliver({
+    toId: 'b',
+    sessionId: 'gb',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId: claimedExchangeId,
+    work: call.workId,
+    idempotencyKey: deliveryKey,
+    text: 'finish recovered room call',
+  })
+  const delivered = host.agentOf('gb').calls.at(-1)
+  assert.equal(rt.coordDb.getWork(call.workId)?.status, 'running')
+  assert.equal(rt.roomWaiters.has(claimedExchangeId), false, 'recovered room_call has no live waiter')
+
+  const finished = []
+  const origFinish = rt.finishLateRoomExchange
+  rt.finishLateRoomExchange = (exchangeId, opts) => {
+    finished.push({ exchangeId, opts })
+    return origFinish?.(exchangeId, opts)
+  }
+  const goalRooms = []
+  const origGoalSettled = rt.goalSettled
+  rt.goalSettled = (goalRoom) => {
+    goalRooms.push(goalRoom?.id)
+    return origGoalSettled?.(goalRoom)
+  }
+  t.after(() => {
+    rt.finishLateRoomExchange = origFinish
+    rt.goalSettled = origGoalSettled
+  })
+
+  host.agentOf('gb').inbox.nextTurn.length = 0
+  host.emit('gb', 'turn/start', { turn: 1 })
+  for (const listener of host.ctx.listeners.get('agent/inbox/claimed') ?? []) {
+    listener({ agent: { id: 'gb', session: { id: 'gb' } }, message: delivered, turn: 1 })
+  }
+  host.emit('gb', 'user/message', {
+    content: [{ type: 'text', text: 'primary room turn' }],
+    source: { kind: 'bot', role: 'room', roomId: 'r1', exchangeId: 'ex-primary-suppressed' },
+  })
+  let primarySettles = 0
+  let primaryResult = 'pending'
+  rt.roomWaiters.set('ex-primary-suppressed', {
+    sessionId: 'gb', botId: 'b', roomId: 'r1',
+    resolve: value => { primarySettles += 1; primaryResult = value },
+    fail: failure => { primarySettles += 1; primaryResult = { failure } },
+    touch() {}, work() {}, say() {}, approval() {},
+  })
+  host.emit('gb', 'user/message', {
+    content: [{ type: 'text', text: 'joined room call' }],
+    source: { kind: 'bot', role: 'room', roomId: 'r1', exchangeId: 'ex-joined-kept', senderSessionId: 'r1', askedBy: 'a' },
+  })
+  host.emit('gb', 'user/message', {
+    content: [{ type: 'text', text: 'later reply' }],
+    source: { kind: 'bot', role: 'reply', exchangeId: 'ex-later-kept', work: 'later-work-id', senderSessionId: 'a', senderName: 'Chief' },
+  })
+  rt.suppressToolJobs('gb')
+  host.emit('gb', 'user/message', {
+    source: { kind: 'tool-jobs', form: 'notice' },
+    content: [{ type: 'text', text: 'background job bg-suppressed-joined (bash: sleep) finished [status: killed]' }],
+  })
+  const callsBefore = host.agentOf('gb').calls.length
+  host.emit('gb', 'turn/end', {
+    turn: 1,
+    reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'ds-bot/stopped' } },
+  })
+
+  assert.equal(primarySettles, 1, 'suppressed turn must wake the primary room waiter once')
+  assert.equal(primaryResult, null, 'aborted suppressed turn resolves the primary room waiter with null')
+  assert.equal(rt.roomWaiters.has('ex-primary-suppressed'), false)
+  assert.equal(
+    finished.some(entry => entry.exchangeId === claimedExchangeId),
+    true,
+    'waiterless claimed room_call must finishLateRoomExchange when joined and later are non-empty',
+  )
+  assert.equal(
+    rt.unreadOf('gb').some(item => item.exchangeId === claimedExchangeId),
+    false,
+    'uncommitted claimed room must leave pendingDirectBySession',
+  )
+  assert.ok(goalRooms.includes('r1'), 'non-empty suppressed turn must still reach goalSettled')
+  await settle(() => rt.coordDb.getWork(call.workId)?.status === 'stopped', 2000, 'waiterless claimed room_call must settleUnadmittedRoomCall even when joined and later are non-empty')
+  await settle(() => {
+    const handed = host.agentOf('gb').calls.slice(callsBefore).map(message => message.source?.exchangeId)
+    return handed.includes('ex-joined-kept') && handed.includes('ex-later-kept')
+  }, 2000, 'joined and later items must still be redelivered')
+  assert.equal(primarySettles, 1, 'redelivery must not settle the primary room waiter again')
+  await rt.ledger.flush()
+})
+
 test('late pre-user/message room failure finishes the claimed exchange as publishing before lateRoomFailure', async (t) => {
   const host = await start(t)
   const room = rt.roomOf('r1')
