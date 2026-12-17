@@ -43,9 +43,13 @@ export function shellForPlatform(platform) {
   return platform === 'win32' ? 'powershell' : 'posix'
 }
 
+// PowerShell treats ASCII apostrophe and Unicode curly/low single quotes as
+// interchangeable single-quote delimiters inside single-quoted literals.
+const POWERSHELL_SINGLE_QUOTE_RE = /['\u2018\u2019\u201a\u201b]/g
+
 export function quoteShellArg(value, shell = 'posix') {
   const text = String(value)
-  if (shell === 'powershell') return `'${text.replaceAll("'", "''")}'`
+  if (shell === 'powershell') return `'${text.replace(POWERSHELL_SINGLE_QUOTE_RE, '$&$&')}'`
   return `'${text.replaceAll("'", "'\\''")}'`
 }
 

@@ -16,7 +16,10 @@ export function reloadWindowSafely(options) {
 
 function toChunkRegExp(chunkPattern) {
   if (!chunkPattern) return null
-  if (typeof chunkPattern === 'string') return new RegExp(`/${chunkPattern}(?:-[^/?#]+)?\\.js(?:$|[?#])`, 'i')
+  if (typeof chunkPattern === 'string') {
+    const escaped = chunkPattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`/${escaped}(?:-[^/?#]+)?\\.js(?:$|[?#])`, 'i')
+  }
   return chunkPattern
 }
 

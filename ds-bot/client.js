@@ -112562,9 +112562,10 @@ function hasUnsafeControlChars(value) {
 function shellForPlatform(platform) {
   return platform === "win32" ? "powershell" : "posix";
 }
+var POWERSHELL_SINGLE_QUOTE_RE = /['\u2018\u2019\u201a\u201b]/g;
 function quoteShellArg(value, shell = "posix") {
   const text = String(value);
-  if (shell === "powershell") return `'${text.replaceAll("'", "''")}'`;
+  if (shell === "powershell") return `'${text.replace(POWERSHELL_SINGLE_QUOTE_RE, "$&$&")}'`;
   return `'${text.replaceAll("'", "'\\''")}'`;
 }
 function buildOfflineRepairCommand({ args = [], paths = [], platform = "posix" } = {}) {
@@ -112774,42 +112775,32 @@ function SessionRecoveryTail({ ctx }) {
   const rosterRecord = ctx.use.roster((r) => sessionId ? r?.corruptSessions?.[sessionId] ?? null : null);
   const openError = ctx.use.session?.((s) => s?.openState === "error" ? s.openError ?? null : null) ?? null;
   const openCorrupt = isCorruptSessionError(openError);
-  const [probed, setProbed] = (0, import_react119.useState)(null);
-  const [loading, setLoading] = (0, import_react119.useState)(false);
-  const requestedRef = (0, import_react119.useRef)(null);
+  const openErrorKey = openCorrupt ? `${openError?.code ?? ""}\0${openError?.message ?? String(openError ?? "")}` : "";
+  const probeKey = sessionId && openCorrupt ? `${sessionId}\0${openErrorKey}` : null;
+  const [probe, setProbe] = (0, import_react119.useState)({ key: null, status: "idle", record: null });
   (0, import_react119.useEffect)(() => {
-    setProbed(null);
-    setLoading(false);
-    requestedRef.current = null;
-  }, [sessionId]);
-  (0, import_react119.useEffect)(() => {
-    if (!openCorrupt) {
-      requestedRef.current = null;
-      setProbed(null);
-      setLoading(false);
-      return void 0;
-    }
-    if (!sessionId || rosterRecord !== null) return void 0;
+    if (probeKey === null || rosterRecord !== null) return void 0;
     if (typeof ctx.actions?.inspectSessionRecovery !== "function") return void 0;
-    if (requestedRef.current === sessionId) return void 0;
-    requestedRef.current = sessionId;
     let cancelled = false;
-    setLoading(true);
+    setProbe({ key: probeKey, status: "loading", record: null });
     void Promise.resolve(ctx.actions.inspectSessionRecovery(sessionId)).then((res) => {
       if (cancelled) return;
-      setProbed(res?.record ?? null);
+      setProbe({ key: probeKey, status: "done", record: res?.record ?? null });
     }).catch(() => {
-      if (!cancelled) setProbed(null);
-    }).finally(() => {
-      if (!cancelled) setLoading(false);
+      if (!cancelled) setProbe({ key: probeKey, status: "done", record: null });
     });
     return () => {
       cancelled = true;
+      setProbe((prev) => prev.key === probeKey && prev.status === "loading" ? { key: null, status: "idle", record: null } : prev);
     };
-  }, [sessionId, rosterRecord, openCorrupt, ctx.actions]);
-  const record = rosterRecord ?? (openCorrupt ? probed ?? fallbackRecordFor(sessionId, openError) : null);
+  }, [probeKey, sessionId, rosterRecord, ctx.actions]);
+  const activeProbe = probeKey !== null && probe.key === probeKey ? probe : null;
+  const record = rosterRecord ?? (openCorrupt ? activeProbe?.record ?? fallbackRecordFor(sessionId, openError) : null);
   if (record === null) return null;
-  return (0, import_react119.createElement)(SessionRecoveryCard, { record, loading: loading && rosterRecord === null && probed === null });
+  return (0, import_react119.createElement)(SessionRecoveryCard, {
+    record,
+    loading: rosterRecord === null && activeProbe?.status === "loading"
+  });
 }
 
 // src/client/transcript-tail.js

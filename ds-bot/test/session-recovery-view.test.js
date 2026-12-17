@@ -107,11 +107,11 @@ test('offline repair command builder safely quotes POSIX and PowerShell paths an
   assert.ok(posix.repairCommand.endsWith("'/tmp/my $HOME `id` '\\''session'\\''/session.v4.jsonl.zstd'"))
   assert.ok(posix.checkCommand.includes('-- ds-bot repair-session --check '))
 
-  const winPath = "C:\\Users\\O'Neil\\%TEMP%\\$env\\session.v4.jsonl.zstd"
+  const winPath = "C:\\Users\\O'Neil\\O\u2019Brien\u2018test\u201a\u201b\\%TEMP%\\$env\\session.v4.jsonl.zstd"
   const win = buildSessionRecoveryCommands(winPath, { platform: 'win32' })
   assert.equal(win.shell, 'powershell')
   assert.equal(win.hasPath, true)
-  assert.ok(win.repairCommand.endsWith("'C:\\Users\\O''Neil\\%TEMP%\\$env\\session.v4.jsonl.zstd'"))
+  assert.ok(win.repairCommand.endsWith("'C:\\Users\\O''Neil\\O\u2019\u2019Brien\u2018\u2018test\u201a\u201a\u201b\u201b\\%TEMP%\\$env\\session.v4.jsonl.zstd'"))
 
   assert.equal(buildOfflineRepairCommand({ args: ['--check'], paths: ['/tmp/bad\npath'], platform: 'linux' }), null)
   const unsafe = buildSessionRecoveryCommands('/tmp/bad\u202epath', { platform: 'linux' })
@@ -144,13 +144,21 @@ test('host session-recovery endpoint ignores client paths, marks structurally cl
   const headerA = { version: 4, id: 's-main', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
   writeV4ZstdLog(repairablePath, headerA, makeRepairableOutOfTurnRows())
 
-  // Log B: structurally clean v4 log (simulating a DSH-only format rejection where structural
-  // inspection sees 0 violations -> must report `unverified`, never healthy/cleared).
+  // Log B: structurally clean v4 log (simulating both a genuinely healthy session AND a
+  // DSH-only format rejection where DSH fails with SessionFormatError while structural
+  // inspection sees 0 violations -> must stay healthy for healthy sessions, `unverified` when DSH rejects).
   const unverifiedPath = join(home, 's-unverified.v4.jsonl.zstd')
   const headerB = { version: 4, id: 's-unverified', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
   writeV4ZstdLog(unverifiedPath, headerB, [
     { seq: 0, type: 'turn/start', time: 1, data: { turn: 1 } },
     { seq: 1, type: 'user/message', time: 2, surfaceOp: 'append', data: { turn: 1, source: { kind: 'user' }, message: createUserMessage('hello') } },
+    { seq: 2, type: 'turn/end', time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+  ])
+  const healthyPath = join(home, 's-healthy.v4.jsonl.zstd')
+  const headerC = { version: 4, id: 's-healthy', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
+  writeV4ZstdLog(healthyPath, headerC, [
+    { seq: 0, type: 'turn/start', time: 1, data: { turn: 1 } },
+    { seq: 1, type: 'user/message', time: 2, surfaceOp: 'append', data: { turn: 1, source: { kind: 'user' }, message: createUserMessage('ok') } },
     { seq: 2, type: 'turn/end', time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
   ])
 
@@ -165,6 +173,7 @@ test('host session-recovery endpoint ignores client paths, marks structurally cl
     stat: async (id) => {
       if (id === 's-main') return { header: headerA, location: { kind: 'jsonl', path: repairablePath } }
       if (id === 's-unverified') return { header: headerB, location: { kind: 'jsonl', path: unverifiedPath } }
+      if (id === 's-healthy') return { header: headerC, location: { kind: 'jsonl', path: healthyPath } }
       if (id === 's-race') {
         slowStatEntered()
         await slowStatGate
@@ -174,6 +183,25 @@ test('host session-recovery endpoint ignores client paths, marks structurally cl
     },
   }
   ctx.sessionController = {
+    events: async ({ address }) => {
+      const id = address?.sessionId
+      if (id === 's-main' || id === 's-race') {
+        throw Object.assign(
+          new Error(`stored log is corrupt: SessionFormatError: tool/result is outside an open turn (raw log: ${repairablePath})`),
+          { name: 'SessionFormatError' },
+        )
+      }
+      if (id === 's-unverified') {
+        throw Object.assign(
+          new Error(`stored log is corrupt: SessionFormatError: unrecognized turn/end reason (raw log: ${unverifiedPath})`),
+          { name: 'SessionFormatError' },
+        )
+      }
+      if (id === 's-healthy') {
+        return { cursor: 2, records: [], hasMore: false }
+      }
+      throw Object.assign(new Error(`session "${id}" not found`), { code: 'session/not-found' })
+    },
     prompt: async ({ sessionId }) => {
       if (sessionId === 's-main') {
         throw Object.assign(
@@ -215,15 +243,20 @@ test('host session-recovery endpoint ignores client paths, marks structurally cl
   assert.match(localRes.value.record.repairCommand, /npm exec --legacy-peer-deps .*-- ds-bot repair-session --in-place /)
   assert.ok(localFeedEvents.some(e => e.event === 'live'))
 
-  // 2) Unknown session with client-crafted `(raw log: ...)` never reads that arbitrary path.
+  // 2) Healthy and unknown sessions probed via `session-recovery` are NEVER quarantined,
+  //    and client-crafted `(raw log: ...)` error text is ignored.
+  const healthyRes = await rt.channelCall('session-recovery', { sessionId: 's-healthy' })
+  assert.equal(healthyRes.ok, true)
+  assert.equal(healthyRes.value.record, null)
+  assert.equal(rt.corruptSessionOf('s-healthy'), undefined, 'healthy session must never be quarantined')
+
   const spoofRes = await rt.channelCall('session-recovery', {
     sessionId: 's-unknown',
     error: `stored log is corrupt (raw log: ${repairablePath})`,
   })
   assert.equal(spoofRes.ok, true)
-  assert.equal(spoofRes.value.record.logPath, undefined)
-  assert.equal(spoofRes.value.record.status, 'unknown')
-  assert.equal(spoofRes.value.record.repairable, false)
+  assert.equal(spoofRes.value.record, null)
+  assert.equal(rt.corruptSessionOf('s-unknown'), undefined, 'unknown session must never be quarantined')
 
   // 3) Structurally clean log that DSH rejected stays quarantined as `unverified` (never cleared).
   const unverifiedRes = await rt.channelCall('session-recovery', { sessionId: 's-unverified' })
@@ -362,6 +395,48 @@ test('SessionRecoveryTail triggers host inspection on DSH plugin openError and r
   assert.equal(pluginCard.getAttribute('data-status'), 'repairable')
   assert.match(pluginCard.textContent, /4x tool-result-outside-turn/)
   assert.ok(TAIL_ORDER.SESSION_RECOVERY < TAIL_ORDER.MODEL_CHOICE)
+
+  // 4) Probe cancellation recovery (P2-1): if rosterRecord arrives while an initial probe is
+  //    in flight and later clears while DSH still reports openError, SessionRecoveryTail must
+  //    not stay stuck in loading=true and must retry inspection cleanly.
+  let resolveFirstProbe
+  let probeCalls = 0
+  const openCorruptErr = { code: 'gateway/internal', message: 'stored log is corrupt: SessionFormatError: tool/result is outside an open turn' }
+  const makeRetryCtx = (rosterMap) => makeTailContext({
+    sessionId: 's-retry',
+    botId: 'm1',
+    actions: {
+      inspectSessionRecovery: async () => {
+        probeCalls += 1
+        if (probeCalls === 1) {
+          return await new Promise((resolve) => { resolveFirstProbe = resolve })
+        }
+        return { sessionId: 's-retry', record: { ...repairableRecord, sessionId: 's-retry' } }
+      },
+    },
+    hooks: {
+      useRoster: sel => sel({ corruptSessions: rosterMap }),
+      useSession: sel => sel({ openState: 'error', openError: openCorruptErr }),
+    },
+  })
+  await act(async () => {
+    root.render(React.createElement(SessionRecoveryTail, { ctx: makeRetryCtx({}) }))
+  })
+  assert.equal(probeCalls, 1)
+  assert.equal(container.querySelector('[data-session-recovery]')?.getAttribute('aria-busy'), 'true')
+  // Roster record arrives before first probe resolves -> cancels effect cleanly
+  await act(async () => {
+    root.render(React.createElement(SessionRecoveryTail, { ctx: makeRetryCtx({ 's-retry': { ...repairableRecord, sessionId: 's-retry' } }) }))
+  })
+  assert.equal(container.querySelector('[data-session-recovery]')?.getAttribute('aria-busy'), null)
+  // Roster record clears while DSH openError persists -> must re-probe and settle (not stuck loading)
+  await act(async () => {
+    root.render(React.createElement(SessionRecoveryTail, { ctx: makeRetryCtx({}) }))
+  })
+  assert.equal(probeCalls, 2)
+  assert.equal(container.querySelector('[data-session-recovery]')?.getAttribute('aria-busy'), null)
+  assert.equal(container.querySelector('[data-session-recovery]')?.getAttribute('data-status'), 'repairable')
+  resolveFirstProbe?.({ sessionId: 's-retry', record: null })
 })
 
 test('session-follow quarantines corrupt logs with bot/session-corrupt and clears quarantine once a clean snapshot loads', async (t) => {

@@ -201,44 +201,36 @@ export function SessionRecoveryTail({ ctx }) {
   const rosterRecord = ctx.use.roster(r => (sessionId ? (r?.corruptSessions?.[sessionId] ?? null) : null))
   const openError = ctx.use.session?.(s => (s?.openState === 'error' ? (s.openError ?? null) : null)) ?? null
   const openCorrupt = isCorruptSessionError(openError)
-  const [probed, setProbed] = useState(null)
-  const [loading, setLoading] = useState(false)
-  const requestedRef = useRef(null)
+  const openErrorKey = openCorrupt ? `${openError?.code ?? ''}\0${openError?.message ?? String(openError ?? '')}` : ''
+  const probeKey = sessionId && openCorrupt ? `${sessionId}\0${openErrorKey}` : null
+  const [probe, setProbe] = useState({ key: null, status: 'idle', record: null })
 
   useEffect(() => {
-    setProbed(null)
-    setLoading(false)
-    requestedRef.current = null
-  }, [sessionId])
-
-  useEffect(() => {
-    if (!openCorrupt) {
-      requestedRef.current = null
-      setProbed(null)
-      setLoading(false)
-      return undefined
-    }
-    if (!sessionId || rosterRecord !== null) return undefined
+    if (probeKey === null || rosterRecord !== null) return undefined
     if (typeof ctx.actions?.inspectSessionRecovery !== 'function') return undefined
-    if (requestedRef.current === sessionId) return undefined
-    requestedRef.current = sessionId
     let cancelled = false
-    setLoading(true)
+    setProbe({ key: probeKey, status: 'loading', record: null })
     void Promise.resolve(ctx.actions.inspectSessionRecovery(sessionId))
       .then((res) => {
         if (cancelled) return
-        setProbed(res?.record ?? null)
+        setProbe({ key: probeKey, status: 'done', record: res?.record ?? null })
       })
       .catch(() => {
-        if (!cancelled) setProbed(null)
+        if (!cancelled) setProbe({ key: probeKey, status: 'done', record: null })
       })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => { cancelled = true }
-  }, [sessionId, rosterRecord, openCorrupt, ctx.actions])
+    return () => {
+      cancelled = true
+      setProbe(prev => (prev.key === probeKey && prev.status === 'loading'
+        ? { key: null, status: 'idle', record: null }
+        : prev))
+    }
+  }, [probeKey, sessionId, rosterRecord, ctx.actions])
 
-  const record = rosterRecord ?? (openCorrupt ? (probed ?? fallbackRecordFor(sessionId, openError)) : null)
+  const activeProbe = probeKey !== null && probe.key === probeKey ? probe : null
+  const record = rosterRecord ?? (openCorrupt ? (activeProbe?.record ?? fallbackRecordFor(sessionId, openError)) : null)
   if (record === null) return null
-  return h(SessionRecoveryCard, { record, loading: loading && rosterRecord === null && probed === null })
+  return h(SessionRecoveryCard, {
+    record,
+    loading: rosterRecord === null && activeProbe?.status === 'loading',
+  })
 }

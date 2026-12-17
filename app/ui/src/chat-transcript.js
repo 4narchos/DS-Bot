@@ -1439,6 +1439,8 @@ export const Transcript = memo(function Transcript({
           : null)
 
   const hasRecoveryCard = !isRoom
+    && !viewingSubagent
+    && viewedSessionId === activeSessionId
     && dmChat.terminalError?.code === 'bot/session-corrupt'
     && hasCorruptRecord
   const sessionNotice = !isRoom && !hasRecoveryCard && (dmChat.terminalError || dmChat.failed)

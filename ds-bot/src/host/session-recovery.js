@@ -218,12 +218,41 @@ export function install(rt) {
 
   // On-demand host inspection requested by a local window (e.g. DSH Desktop plugin mode)
   // when DSH's client session store reports a corrupt open error. Never accepts a file path
-  // or error text from the client — relies solely on host quarantine state and DSH's
-  // documented `sessionPersistence.stat(sessionId)`.
+  // or error text from the client, and never quarantines a healthy or missing session:
+  // without an existing quarantine record, first verifies host-side DSH corruption via a
+  // passive cold-safe `sessionController.events` read (falling back to structural violations
+  // only when `sessionController.events` is absent).
   async function inspectCorruptSession(sessionId) {
     if (disposed || typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return undefined
     const existing = quarantined.get(sessionId)
     if (existing !== undefined) return existing
+
+    const gen = generationOf(sessionId)
+    const controller = serviceOf(ctx, 'sessionController')
+    if (typeof controller?.events === 'function') {
+      try {
+        await controller.events({ address: { kind: 'session', sessionId }, maxMessages: 1 })
+        if (!disposed && generationOf(sessionId) === gen) clearCorruptSession(sessionId)
+        return undefined
+      } catch (probeError) {
+        if (disposed || generationOf(sessionId) !== gen) return undefined
+        if (!isCorruptSessionError(probeError)) return undefined
+        return inspectAndRecord(sessionId, probeError, { publish: true })
+      }
+    }
+
+    const logPath = await resolveLogPath(sessionId)
+    if (disposed || generationOf(sessionId) !== gen || typeof logPath !== 'string' || logPath.length === 0) {
+      return undefined
+    }
+    let inspection
+    try {
+      inspection = await inspectSessionLogFile(logPath)
+    } catch {
+      return undefined
+    }
+    if (disposed || generationOf(sessionId) !== gen) return undefined
+    if (inspection?.status === 'ok') return undefined
     return inspectAndRecord(sessionId, undefined, { publish: true })
   }
 
