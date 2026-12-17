@@ -208,7 +208,20 @@ export function supportsSecretEnv(spec) {
   return spec.kind === 'codex' || spec.kind === 'claude' || spec.kind === 'acp'
 }
 
-const executableCommand = path => typeof path === 'string' ? win32.basename(path).replace(/\.(cmd|exe|bat|com)$/i, '') : undefined
+// A Windows-style executable is either a path with win32 separators or drive
+// letters, or a bare name carrying a Windows executable extension (.cmd/.exe/
+// .bat; .com needs an explicit path indicator so POSIX domain-looking binary
+// names like `foo.com` keep POSIX case). Those run on case-insensitive
+// filesystems, so lookup keys (`signedInBy`, `signInBy`) must compare their
+// command lowercased — otherwise a mixed-case shim such as `QODERCLICN.CMD`
+// misses the CN entries and wrongly falls back to the international probe.
+const WIN_EXECUTABLE_RE = /(?:\\|\.(?:cmd|exe|bat)$|^[a-z]:|\.com$)/i
+
+const executableCommand = path => {
+  if (typeof path !== 'string') return undefined
+  const name = win32.basename(path).replace(/\.(cmd|exe|bat|com)$/i, '')
+  return WIN_EXECUTABLE_RE.test(path) ? name.toLowerCase() : name
+}
 
 function hasControlChars(value) {
   for (let i = 0; i < value.length; i += 1) {

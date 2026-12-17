@@ -12,7 +12,7 @@ import { build } from 'esbuild'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { ENGINES } from '../src/host/local-agents/engines.js'
-import { cmdkeyHasTarget, probeSignIn, refreshSearchDirs } from '../src/host/local-agents/discover.js'
+import { cmdkeyHasTarget, findExecutable, probeSignIn, refreshSearchDirs } from '../src/host/local-agents/discover.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -524,9 +524,17 @@ test('Local Agents detects Qoder CN sign-in without using its credential for glo
   }
   selectCli('qoderclicn')
   const rt = { ctx, state: { bots: {} } }
+  // Most probes resolve the real CLI file on disk; the backslash Windows path
+  // regression below overrides the lookup for one iteration because such a path
+  // cannot exist on POSIX.
+  let pathOverride
   installLocalAgents(rt, {
     probeSignIn: (path, check, opts) => probeSignIn(path, check, { ...opts, home, platform: 'win32' }),
     probeVersion: async () => ({ version: '1.0.0' }),
+    findExecutable: (name) => {
+      if (pathOverride !== undefined) return name === pathOverride ? pathOverride : undefined
+      return findExecutable(name)
+    },
   })
   const refresh = async () => (await rt.localAgentsEndpoint('local-agent-refresh', {})).detected.find(entry => entry.route === route)
   const unknown = await refresh()
@@ -592,6 +600,52 @@ test('Local Agents detects Qoder CN sign-in without using its credential for glo
   const bare = await refresh()
   assert.equal(bare.signedIn, null, 'no international credential anywhere says nothing, never signed in')
   assert.equal(bare.signInCheckable, true, 'still checkable, never back to Sign-in unknown')
+
+  // Mixed-case Windows CN executable names must still resolve through signedInBy:
+  // the Windows filesystem is case-insensitive, so `QODERCLICN.CMD` is the CN
+  // command and must never fall back to the international probe. Regression for
+  // the case-folding hole Reviewer-Sec caught in R1.
+  writeCn()
+  for (const mixed of ['QODERCLICN.CMD', 'QoderCn.EXE', 'Qoder-Cn.Cmd']) {
+    writeFileSync(join(home, mixed), '')
+    ENGINES[route] = { ...qoder, commands: [join(home, mixed)] }
+    assert.equal((await refresh()).signedIn, true, `${mixed} reads the CN credential through signedInBy`)
+    rmSync(join(home, mixed))
+  }
+
+  // With only the international credential present, the same mixed-case variants
+  // probe null through their own CN store instead of misreading ~/.qoder.
+  rmSync(join(cnAuth, 'user'))
+  writeIntl()
+  for (const mixed of ['QODERCLICN.CMD', 'QoderCn.EXE', 'Qoder-Cn.Cmd']) {
+    writeFileSync(join(home, mixed), '')
+    ENGINES[route] = { ...qoder, commands: [join(home, mixed)] }
+    const entry = await refresh()
+    assert.equal(entry.signInCheckable, true, `${mixed} keeps checkability`)
+    assert.equal(entry.signedIn, null, `${mixed} must not fall back to the international credential`)
+    assert.equal(entry.signIn, 'qoderclicn', `${mixed} still signs in through the CN command`)
+    rmSync(join(home, mixed))
+  }
+
+  // Backslash Windows paths normalize the same way, whatever the host platform.
+  // Such a path cannot exist on POSIX, so the scan lookup is stubbed for this
+  // one iteration to feed the discovered path into the end-to-end pipeline.
+  const backslashPath = 'C:\\Users\\tester\\bin\\Qoder-Cn.Cmd'
+  pathOverride = backslashPath
+  ENGINES[route] = { ...qoder, commands: [backslashPath] }
+  const backslashed = await refresh()
+  assert.equal(backslashed.signInCheckable, true, 'backslashed CN path keeps checkability')
+  assert.equal(backslashed.signedIn, null, 'backslashed CN path must not read the international credential')
+  assert.equal(backslashed.signIn, 'qoderclicn', 'backslashed CN path signs in through the CN command')
+  pathOverride = undefined
+
+  // POSIX paths stay case-sensitive: an uppercase extensionless POSIX name is not
+  // the CN command, so it falls back to the international probe like qodercli.
+  writeFileSync(join(home, 'QODERCLICN'), '')
+  ENGINES[route] = { ...qoder, commands: [join(home, 'QODERCLICN')] }
+  const posixMixed = await refresh()
+  assert.equal(posixMixed.signedIn, true, 'POSIX uppercase names keep case-sensitive semantics')
+  assert.equal(posixMixed.signIn, 'qodercli', 'POSIX uppercase names fall back to the international sign-in')
 })
 
 test('AgentBadge adapts dark monochrome SVG logos to theme ink and preserves brand colors', () => {
