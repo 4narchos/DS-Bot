@@ -30,6 +30,42 @@ const DEEP_VIEW_HTML_FRAME_PATH = '/api/bot/deep-view-html-frame.html'
 const DOC_SEGMENT = 'doc'
 const TICKET_ID = /^[A-Za-z0-9_-]{16,64}$/
 
+// Loopback hosts exactly as the renderer CSP's `frame-src` tokens spell them
+// (`http://127.0.0.1:* http://localhost:* http://[::1]:*`, #4011): a WHATWG URL parser
+// already normalizes `127.1`, `2130706433` and `[0::1]` onto these spellings, so an
+// exact comparison after parsing is what Chromium's CSP matcher sees too. Broader
+// loopback spellings that neither CSP token covers (`127.0.0.2`, `foo.localhost`,
+// IPv4-mapped IPv6) are deliberately refused here as well — fail-closed over-deny,
+// never an escape the CSP would have stopped anyway.
+function loopbackHostOf(parsed) {
+  if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]') {
+    return parsed.hostname
+  }
+  return undefined
+}
+
+// An http(s) URL on a loopback host that is NOT the privileged app origin itself.
+// The app origin is matched by port too: `http://localhost:<appPort>` and
+// `http://127.0.0.1:<appPort>` are the same server however the host is spelled,
+// so comparing origins string-wise would let a subframe re-enter the privileged
+// application through a loopback spelling variant.
+function loopbackPreviewOf(rawUrl, origin) {
+  if (typeof rawUrl !== 'string' || rawUrl === '' || typeof origin !== 'string' || origin === '') return undefined
+  let parsed
+  let originParsed
+  try {
+    parsed = new URL(rawUrl)
+    originParsed = new URL(origin)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'http:') return undefined
+  const host = loopbackHostOf(parsed)
+  if (host === undefined) return undefined
+  if (loopbackHostOf(originParsed) !== undefined && parsed.port === originParsed.port) return undefined
+  return { host, port: parsed.port }
+}
+
 // Walking a destroyed frame's getters throws; the guard reads every one of them inside a
 // single fail-closed boundary instead of mistaking a throwing getter for a null frame.
 const MAX_ANCESTOR_DEPTH = 32
@@ -170,6 +206,18 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
       return target !== undefined && target.layer === 'doc' && target.ticket === ancestorRoute.ticket
     }
 
+    // Loopback preview confinement (#4011): once any ancestor — or the navigating frame
+    // itself — sits on a non-app loopback URL, the whole subtree is bound to loopback
+    // exactly the way a Canvas subtree is bound to its ticket. The preview document is
+    // a live dev server (HMR, user links, redirects), so reloads and in-document
+    // navigation must work, but they may only ever reach another loopback address and
+    // never the privileged app origin nor anything external.
+    if (loopbackPreviewOf(frameUrl, origin) !== undefined
+      || chain.some(entry => loopbackPreviewOf(entry.url, origin) !== undefined)) {
+      if (inertAboutUrl(url)) return true
+      return loopbackPreviewOf(url, origin) !== undefined
+    }
+
     // The outer wrapper frame: first mount and ticket switches are initiated by the trusted
     // app page itself (the wrapper document carries `script-src 'none'` and cannot navigate
     // itself). The frame must prove exactly one ancestor — the top-level app frame on the
@@ -194,6 +242,21 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     // Initial mount of the static Deep View HTML sandbox frame directly beneath the
     // trusted top-level app frame, initiated by the app origin itself.
     if (isDeepViewHtmlFrameUrl(url, origin)) {
+      return (frameUrl === '' || frameUrl === 'about:blank')
+        && chain.length === 1
+        && typeof origin === 'string' && origin !== ''
+        && chain[0].origin === origin
+        && initiatorOrigin === origin
+    }
+
+    // Initial mount of a plugin loopback preview iframe (#4011), proven exactly like a
+    // Canvas wrapper mount: a direct child of the top-level app frame, initiated by the
+    // trusted app origin itself. Untrusted nested content — srcdoc previews, Canvas
+    // documents — never reaches this rule because its own confinement answered first,
+    // so only the application document can decide which local service gets framed.
+    // The loopback target is only ever plain `http:` (dev servers); `https` is refused
+    // because the CSP token list spells no secure loopback either.
+    if (loopbackPreviewOf(url, origin) !== undefined) {
       return (frameUrl === '' || frameUrl === 'about:blank')
         && chain.length === 1
         && typeof origin === 'string' && origin !== ''

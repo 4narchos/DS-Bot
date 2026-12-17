@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { subframeNavigationAllowed } from '../src/frame-navigation.mjs'
 
 const ORIGIN = 'http://127.0.0.1:4321'
@@ -422,4 +424,115 @@ test('deep-view static HTML sandbox frame allows initial trusted mount only and 
     assert.equal(subframeNavigationAllowed(target, ORIGIN, dvHtmlLoaded), false, `loaded (no details) -> ${target}`)
     assert.equal(subframeNavigationAllowed(target, ORIGIN, dvHtmlNested, trustedDetails), false, `nested -> ${target}`)
   }
+})
+
+test('plugin loopback preview iframes mount as trusted direct children, stay loopback-confined, and never reach external or the app origin (#4011)', () => {
+  const preview = 'http://127.0.0.1:8734/preview/index.html'
+  const mountFrame = () => mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])
+
+  // The CSP in app/ui/index.html must mirror this allowance exactly: only the three
+  // loopback spellings on wildcard ports, never a wildcard host or scheme.
+  const indexHtml = readFileSync(fileURLToPath(new URL('../ui/index.html', import.meta.url)), 'utf8')
+  assert.match(indexHtml, /frame-src 'self' blob: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\* http:\/\/\[::1\]:\*/)
+  // Never a bare wildcard source, a wildcard host, or https: in frame-src.
+  assert.doesNotMatch(indexHtml, /frame-src[^;"]*\s\*/)
+  assert.doesNotMatch(indexHtml, /frame-src[^;"]*https?:\/\/\*/)
+  assert.doesNotMatch(indexHtml, /frame-src[^;"]*https:/)
+
+  // First mount of a plugin loopback preview directly beneath the trusted app frame,
+  // initiated by the app origin itself — every loopback spelling works.
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, mountFrame(), trustedDetails), true)
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/preview/', ORIGIN, mountFrame(), trustedDetails), true)
+  assert.equal(subframeNavigationAllowed('http://[::1]:8734/preview/', ORIGIN, mountFrame(), trustedDetails), true)
+  // WHATWG normalization lands exotic spellings on the canonical hosts.
+  assert.equal(subframeNavigationAllowed('http://127.1:8734/preview/', ORIGIN, mountFrame(), trustedDetails), true)
+
+  // The privileged app origin stays forbidden however the loopback host is spelled —
+  // matching by port, not by origin string, closes the localhost/127.0.0.1 swap.
+  assert.equal(subframeNavigationAllowed(`${ORIGIN}/`, ORIGIN, mountFrame(), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:4321/', ORIGIN, mountFrame(), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('http://[::1]:4321/api/bot', ORIGIN, mountFrame(), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('http://127.1:4321/', ORIGIN, mountFrame(), trustedDetails), false)
+
+  // Everything outside plain-http loopback stays refused: external hosts, external
+  // ports of non-loopback hosts, https (even loopback), and every other scheme.
+  for (const bad of [
+    'http://evil.com/',
+    'http://evil.com:8734/',
+    'https://127.0.0.1:8734/preview/',
+    'https://localhost:8734/',
+    'http://127.0.0.2:8734/',
+    'http://foo.localhost:8734/',
+    'http://localhost.evil.test:8734/',
+    'http://[::ffff:127.0.0.1]:8734/',
+    'file:///etc/passwd',
+    'data:text/html,hi',
+    'javascript:alert(1)',
+  ]) {
+    assert.equal(subframeNavigationAllowed(bad, ORIGIN, mountFrame(), trustedDetails), false, bad)
+  }
+
+  // No trusted mount proof, no mount: untrusted or missing initiator, missing details,
+  // deeper nesting, or no app-frame parent all fail closed.
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, mountFrame()), false)
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, mountFrame(), { initiator: null }), false)
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, mountFrame(), {}), false)
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, mountFrame(), { initiator: { url: 'about:srcdoc', origin: 'null' } }), false)
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, mountFrame(), { initiator: { url: 'http://127.0.0.1:9999/', origin: 'http://127.0.0.1:9999' } }), false)
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, mockFrame({ url: '', origin: 'null' }, []), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN), false)
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, mockFrame({ url: '', origin: 'null' }, [
+    { url: 'about:blank', origin: 'null' }, MAIN_FRAME,
+  ]), trustedDetails), false)
+
+  // Once mounted, the preview is a live dev server: reloads, HMR client navigations
+  // and in-document links must keep working across loopback hosts and ports…
+  const loaded = mockFrame({ url: preview, origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, loaded), true)
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:8734/preview/other.html', ORIGIN, loaded), true)
+  assert.equal(subframeNavigationAllowed('http://localhost:9090/hmr', ORIGIN, loaded), true)
+  assert.equal(subframeNavigationAllowed('http://[::1]:8734/', ORIGIN, loaded), true)
+  assert.equal(subframeNavigationAllowed('about:blank', ORIGIN, loaded), true)
+  assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, loaded), true)
+  // …but the confinement never leaves loopback, and never re-enters the app origin
+  // in any spelling.
+  for (const bad of [
+    'http://evil.com/',
+    'https://attacker.example/',
+    `${ORIGIN}/`,
+    `${ORIGIN}/settings`,
+    'http://localhost:4321/',
+    'http://[::1]:4321/api/bot',
+    'https://127.0.0.1:8734/upgrade-insecure',
+    'file:///etc/passwd',
+    `blob:${ORIGIN}/escape`,
+    'data:text/html,hi',
+  ]) {
+    assert.equal(subframeNavigationAllowed(bad, ORIGIN, loaded), false, `loaded -> ${bad}`)
+  }
+
+  // The confinement reaches descendants: a frame the preview nests stays loopback-bound.
+  const nested = mockFrame({ url: '', origin: 'null' }, [
+    { url: preview, origin: 'http://127.0.0.1:8734' }, MAIN_FRAME,
+  ])
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/inner/frame.html', ORIGIN, nested), true)
+  assert.equal(subframeNavigationAllowed('http://evil.com/', ORIGIN, nested), false)
+  assert.equal(subframeNavigationAllowed(`${ORIGIN}/`, ORIGIN, nested), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:4321/', ORIGIN, nested), false)
+
+  // Untrusted confinement zones still win over the loopback allowance: srcdoc previews
+  // and Canvas documents never frame loopback services — the renderer CSP of the
+  // sandboxed Deep View HTML frame keeps frame-src 'none' for the same reason.
+  const srcdocFrame = { url: 'about:srcdoc', origin: 'null', parent: MAIN_FRAME }
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, srcdocFrame, trustedDetails), false)
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, innerDocFrame(T1), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/', ORIGIN, innerDocFrame(T1)), false)
+  const dvHtmlUrl = `${ORIGIN}/api/bot/deep-view-html-frame.html#nonce=a1&hostNonce=b2`
+  const dvNested = mockFrame({ url: '', origin: 'null' }, [
+    { url: dvHtmlUrl, origin: 'null' }, MAIN_FRAME,
+  ])
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, dvNested, trustedDetails), false)
+
+  // The outer Canvas wrapper frame itself may never navigate to loopback either.
+  assert.equal(subframeNavigationAllowed(preview, ORIGIN, outerLoadedFrame(T1), trustedDetails), false)
 })
