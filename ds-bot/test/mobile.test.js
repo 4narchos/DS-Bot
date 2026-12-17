@@ -1627,8 +1627,8 @@ test('markdown-image verifies group replies returned by the PTC relay wrapper', 
   t.after(() => rmSync(root, { recursive: true, force: true }))
   rt.state.bots[writer.id].extraDirs = [root]
   const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
-  const [legacy, current, replExpr, replIife, spoofed] = ['legacy.png', 'current.png', 'repl-expr.png', 'repl-iife.png', 'spoofed.png'].map(name => join(root, name))
-  for (const path of [legacy, current, replExpr, replIife, spoofed]) writeFileSync(path, path)
+  const [legacy, current, replExpr, replIife, fnDual, spoofed] = ['legacy.png', 'current.png', 'repl-expr.png', 'repl-iife.png', 'fn-dual.png', 'spoofed.png'].map(name => join(root, name))
+  for (const path of [legacy, current, replExpr, replIife, fnDual, spoofed]) writeFileSync(path, path)
   const ptc = (seq, callId, code) => ({
     seq, type: 'tool/call', data: { callId, name: 'run_code', arguments: JSON.stringify({ code }) },
   })
@@ -1644,14 +1644,17 @@ test('markdown-image verifies group replies returned by the PTC relay wrapper', 
     relayResult(6, 'repl-expr', [reply(replExpr)]),
     ptc(7, 'repl-iife', 'await (async () => { const r = await tools.group_relay({ roundId: "3-abcdef" }); if (typeof inspect === \'function\') { inspect(r); return } return r })()'),
     relayResult(8, 'repl-iife', [reply(replIife)]),
-    ptc(9, 'spoofed', 'return []; // group_relay'),
-    relayResult(10, 'spoofed', [reply(spoofed)]),
+    ptc(9, 'fn-dual', 'const r = await tools.group_relay({ roundId: "4-abcdef" }); if (typeof inspect === \'function\') { inspect(r); return } return r'),
+    relayResult(10, 'fn-dual', [reply(fnDual)]),
+    ptc(11, 'spoofed', 'return []; // group_relay'),
+    relayResult(12, 'spoofed', [reply(spoofed)]),
   ]
   const read = path => call('markdown-image', { sessionId, path, botId: writer.id })
   assert.equal((await read(legacy)).ok, true)
   assert.equal((await read(current)).ok, true)
   assert.equal((await read(replExpr)).ok, true)
   assert.equal((await read(replIife)).ok, true)
+  assert.equal((await read(fnDual)).ok, true)
   assert.equal((await read(spoofed)).error?.code, 'bot/forbidden')
 })
 

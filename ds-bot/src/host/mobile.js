@@ -15,6 +15,7 @@ import { cleanLocalTarget } from './local-targets.js'
 import { approvedRealDirectory, readFileWithinRoot, rootedAccessPath } from './safe-file.js'
 import { extractLocalMarkdownImages } from './im/outbound-images.js'
 import { PREVIEW_EDGE, previewImage } from './preview.js'
+import { isRelayRunCode } from './room-message.js'
 import { addressOf } from './session-follow.js'
 import { serviceOf } from './services.js'
 import { presentedFileName, presentedFiles, relayRange, stripRelayPrefix } from '../shared/group-replies.js'
@@ -1500,10 +1501,7 @@ export function install(rt) {
     let args
     try { args = JSON.parse(event.data.arguments) } catch { return false }
     // Only the code that returns or inspects the relay itself can vouch for its result.
-    return typeof args?.code === 'string' && (
-      /^(?:return )?await tools\.group_relay\(\{(?: roundId: "[\da-f-]+" )?\}\)$/.test(args.code)
-      || /^await \(async \(\) => \{ const r = await tools\.group_relay\(\{(?: roundId: "[\da-f-]+" )?\}\); if \(typeof inspect === 'function'\) \{ inspect\(r\); return \} return r \}\)\(\)$/.test(args.code)
-    )
+    return isRelayRunCode(args?.code)
   }
 
   async function roomHasImageReply(roomId, sessionId, botId, path, memberSession) {
