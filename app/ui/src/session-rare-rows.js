@@ -7,9 +7,9 @@ import { ChangesCard } from '../../../ds-bot/src/client/changes-card.js'
 import { isAuthLikeFailure } from '../../../ds-bot/src/client/diagnostics.js'
 import { SaveFileAction } from '../../../ds-bot/src/client/file-save.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { ChevronRightIcon, FolderIcon, LayersIcon } from '../../../ds-bot/src/client/icons.js'
+import { ChevronDownIcon, ChevronRightIcon, FolderIcon, LayersIcon } from '../../../ds-bot/src/client/icons.js'
 import { BotMark, RoomAvatar } from '../../../ds-bot/src/client/mark.js'
-import { clockLabel, messageClock } from '../../../ds-bot/src/client/text.js'
+import { clockLabel, contentText, elapsedLabel, messageClock, toolArgs, toolName } from '../../../ds-bot/src/client/text.js'
 import { FailureCell, failureText } from '../../../ds-bot/src/client/turn-error.js'
 import { DeepView, DeepViewFileRows } from '../../../ds-bot/src/client/ui/deep-view.js'
 import { DeliveredImage } from './delivered-image.js'
@@ -83,6 +83,175 @@ export const SessionEventRow = memo(function SessionEventRow({ row, selfId, rost
     }
     default: return null
   }
+})
+
+const joinEventPreview = (prefix, name) => (!name ? prefix : /[:：]$/.test(prefix) ? `${prefix}${name}` : `${prefix} ${name}`)
+const GROUP_ACTION_LABEL_RE = /^(Created group|Updated|Nothing changed in|Deleted|Posted in) "([^"]+)"/
+const MEMORY_ALREADY_RE = /^Already in /
+const MEMORY_TEAM_RE = /^(team|团队|共享)$/i
+const MEMORY_OWN_RE = /^(own|me|mine|self|yours?|自己|我)$/i
+const MEMORY_GROUP_RE = /^(group|this group|群|本群|群聊)$/i
+
+function findGroupBot(roster, ref) {
+  if (!ref || !roster) return undefined
+  if (roster.byId?.[ref]) return roster.byId[ref]
+  const low = String(ref).toLowerCase()
+  return Array.isArray(roster.bots) ? roster.bots.find(b => typeof b?.name === 'string' && b.name.toLowerCase() === low) : undefined
+}
+
+function summarizeDmEventItems(items, roster, sessionId) {
+  const bots = []
+  const seen = new Set()
+  const addBot = (bot) => {
+    const key = bot?.id || bot?.name
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    bots.push(bot)
+  }
+  let preview = ''
+  const self = roster?.byId?.[sessionId]
+  for (const row of Array.isArray(items) ? items : []) {
+    if (row?.kind === 'event') {
+      switch (row.eventKind) {
+        case 'update': preview = t('Profile updated'); break
+        case 'resume': preview = t('Picked up its work after a restart'); break
+        case 'retry': preview = t('Asked to make the tool call it wrote as text'); break
+        case 'continue': preview = t('Went on after the failed turn'); break
+        case 'schedule': preview = row.text ? t('Scheduled task: {text}', { text: row.text }) : t('Routine started'); break
+        case 'report': {
+          const room = roster?.roomsById?.[row.roomId]
+          preview = joinEventPreview(t('Replies from'), room?.name ?? t('a group chat'))
+          break
+        }
+        default: {
+          const sender = roster?.byId?.[row.botId] ?? { id: row.botId, name: row.name ?? t('a Bot'), color: 'gray' }
+          const prefix = {
+            stopped: 'Stopped by', cancelled: 'Cancelled by', note: 'Note from',
+            ask_back: 'Question from', answer: 'Answer from', reply: 'Reply from',
+          }[row.eventKind] ?? 'Message from'
+          addBot(sender)
+          preview = joinEventPreview(t(prefix), sender.name)
+          break
+        }
+      }
+      continue
+    }
+    if (row?.kind === 'tool' && row.block) {
+      const stack = [row.block]
+      const visited = new Set()
+      while (stack.length > 0) {
+        const call = stack.pop()
+        if (!call || typeof call !== 'object') continue
+        const id = call.callId ?? call
+        if (visited.has(id)) continue
+        visited.add(id)
+        if (Array.isArray(call.subCalls)) {
+          for (let i = call.subCalls.length - 1; i >= 0; i -= 1) stack.push(call.subCalls[i])
+        }
+        const tool = toolName(call)
+        const { text: arg } = toolArgs(call)
+        const res = contentText(call.content)
+        switch (tool) {
+          case 'wait_for_script':
+            preview = arg('action') === 'kill' ? t('Stopped script') : arg('action') === 'status' ? t('Checked script status') : t('Script finished')
+            break
+          case 'message_bot': {
+            const target = findGroupBot(roster, arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }
+            addBot(target); preview = joinEventPreview(t('Messaged'), target.name); break
+          }
+          case 'delegate_work': {
+            const target = findGroupBot(roster, arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }
+            addBot(target); preview = joinEventPreview(/^Paused work\b/.test(res) ? t('Paused delegation to') : t('Delegated to'), target.name); break
+          }
+          case 'note_bot': {
+            const target = findGroupBot(roster, arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }
+            addBot(target); preview = joinEventPreview(t('Left a note for'), target.name); break
+          }
+          case 'cancel_work': {
+            const raw = arg('target')
+            const target = findGroupBot(roster, raw)
+            if (target) { addBot(target); preview = joinEventPreview(t('Cancelled work for'), target.name) }
+            else preview = raw ? t('Cancelled work {ref}', { ref: raw }) : t('Cancelled work')
+            break
+          }
+          case 'ask_back': preview = t('Asked caller for input'); break
+          case 'answer_work': preview = t('Answered teammate'); break
+          case 'stop_bot': {
+            const target = findGroupBot(roster, arg('bot')) ?? { name: arg('bot') ?? '…', color: 'gray' }
+            addBot(target); preview = joinEventPreview(t('Stopped'), target.name); break
+          }
+          case 'create_bot': {
+            const created = findGroupBot(roster, arg('name'))
+            if (created) { addBot(created); preview = joinEventPreview(t('Created'), created.name) }
+            break
+          }
+          case 'update_bot': {
+            const target = findGroupBot(roster, arg('name')) ?? findGroupBot(roster, arg('bot')) ?? (!arg('bot') ? self : undefined)
+            if (target) { addBot(target); preview = joinEventPreview(t('Updated'), target.name) }
+            break
+          }
+          case 'create_group':
+          case 'update_group':
+          case 'delete_group':
+          case 'post_to_group': {
+            const m = GROUP_ACTION_LABEL_RE.exec(res)
+            const verb = { create_group: 'Created group', update_group: 'Updated group', delete_group: 'Deleted group', post_to_group: 'Posted in' }[tool]
+            if (m) preview = joinEventPreview(t(verb), m[2])
+            break
+          }
+          case 'read_group_chat': {
+            const room = (roster?.rooms ?? []).find(r => r?.name === arg('group'))
+            if (room) preview = joinEventPreview(t('Read'), room.name)
+            break
+          }
+          case 'bot_remember':
+          case 'remember':
+          case 'bot_forget':
+          case 'forget': {
+            if (MEMORY_ALREADY_RE.test(res)) { preview = t('Already saved'); break }
+            const named = String(arg('scope') ?? '').trim()
+            const team = MEMORY_TEAM_RE.test(named)
+            const other = team || named === '' ? undefined : findGroupBot(roster, named)
+            const target = other && other.id !== self?.id ? other : self
+            if (target) {
+              if (target !== self && !MEMORY_OWN_RE.test(named) && !MEMORY_GROUP_RE.test(named)) addBot(target)
+              preview = team ? t('Team memory updated') : target === self ? t('Memory updated') : t("Updated {name}'s memory", { name: target.name })
+            }
+            break
+          }
+          default: break
+        }
+      }
+    }
+  }
+  return { bots: bots.slice(0, 3), preview }
+}
+
+export const SessionEventGroupRow = memo(function SessionEventGroupRow({ items, roster, sessionId, children }) {
+  const [open, setOpen] = useState(false)
+  const list = Array.isArray(items) ? items : []
+  const { bots, preview } = summarizeDmEventItems(list, roster, sessionId)
+  return h('div', {
+    className: 'bt-event-group',
+    'data-open': open ? '' : undefined,
+    'data-event-count': String(list.length),
+  },
+  h('button', {
+    type: 'button',
+    className: 'bt-event-group-toggle',
+    'aria-expanded': open,
+    onClick: () => setOpen(v => !v),
+  },
+  bots.length > 0
+    ? h('span', { className: 'bt-event-group-marks', 'aria-hidden': true },
+        bots.map((bot, idx) => h('span', { key: bot.id ?? bot.name ?? idx, className: 'bt-event-group-mark' },
+          h(BotMark, { bot, size: 15 }))))
+    : null,
+  h('span', { className: 'bt-event-group-label' }, t('{count} activity updates', { count: list.length })),
+  preview ? h('span', { className: 'bt-event-group-sep', 'aria-hidden': true }, '·') : null,
+  preview ? h('span', { className: 'bt-event-group-preview' }, preview) : null,
+  h('span', { className: 'bt-event-group-chev', 'aria-hidden': true }, h(ChevronDownIcon))),
+  open ? h('div', { className: 'bt-event-group-list' }, children) : null)
 })
 
 function triggerTitle(row) {
@@ -219,9 +388,10 @@ export const ModelRetryRow = memo(function ModelRetryRow({ row }) {
 })
 
 export const TurnErrorRow = memo(function TurnErrorRow({ row, bot, sessionId, useRoster, useTurnClock, actions }) {
+  const repeatCount = Number.isInteger(row.repeatCount) && row.repeatCount > 1 ? row.repeatCount : 1
   if (typeof useRoster === 'function' && typeof useTurnClock === 'function') {
     return h(FailureCell, {
-      node: { data: { ...row.error, turn: row.turn } },
+      node: { data: { ...row.error, turn: row.turn, ...(repeatCount > 1 ? { repeatCount } : {}) } },
       sessionId,
       useRoster,
       useTurnClock,
@@ -232,7 +402,12 @@ export const TurnErrorRow = memo(function TurnErrorRow({ row, bot, sessionId, us
   const text = failureText(code, { name: bot?.name ?? t('This Bot'), provider: t('The model service'), status: row.error?.status })
   const title = isAuthLikeFailure(code, row.error?.status) ? code : (row.error?.message || code || undefined)
   return h('div', { className: 'bt-fail', 'data-settled': '', role: 'status', title },
-    h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)))
+    h('div', { className: 'bt-fail-head' },
+      h('span', { className: 'bt-fail-dot', 'aria-hidden': true }),
+      h('span', { className: 'bt-fail-text' }, text),
+      repeatCount > 1
+        ? h('span', { className: 'bt-fail-count', 'aria-label': t('Repeated {count} times', { count: repeatCount }) }, `×${repeatCount}`)
+        : null))
 })
 
 const COLLAPSED_DELIVERABLES = 4
@@ -350,7 +525,7 @@ function writeCachedSessionChanges(key, value) {
   }
 }
 
-export const SessionChangesRow = memo(function SessionChangesRow({ row, sessionId, actions }) {
+export const SessionChangesRow = memo(function SessionChangesRow({ row, sessionId, actions, showGroupTime = false }) {
   const cacheKey = sessionId && Number.isInteger(row.seq) ? `${sessionId}:${row.seq}` : ''
   const [changes, setChanges] = useState(() => (cacheKey ? (readCachedSessionChanges(cacheKey) ?? null) : null))
   useEffect(() => {
@@ -394,5 +569,42 @@ export const SessionChangesRow = memo(function SessionChangesRow({ row, sessionI
     })
     return () => { alive = false }
   }, [cacheKey, sessionId, row.seq])
-  return changes ? h(ChangesCard, { changes, actions }) : null
+  const hasGroupTime = showGroupTime && Number.isFinite(row.groupTime)
+  if (!changes && !hasGroupTime) return null
+  if (!hasGroupTime) return h(ChangesCard, { changes, actions })
+  return h('div', { className: 'dsb-changes-group', 'data-attached': row.attachedToAssistant ? '' : undefined },
+    changes ? h(ChangesCard, { changes, actions }) : null,
+    h('div', { className: 'bt-utime', title: clockLabel(row.groupTime) }, messageClock(row.groupTime)))
+})
+
+export const TurnProcessBar = memo(function TurnProcessBar({ group, children }) {
+  const autoOpen = Boolean(group.running || group.errored)
+  const [override, setOverride] = useState(null)
+  const open = override !== null ? override : autoOpen
+  const toggle = () => setOverride(prev => !(prev !== null ? prev : autoOpen))
+  const duration = !group.running && !group.errored && Number.isFinite(group.durationMs) && group.durationMs > 0
+    ? elapsedLabel(Math.max(1000, group.durationMs))
+    : ''
+  const primaryLabel = group.running
+    ? t('Working…')
+    : (group.stopped ? t('Stopped') : (group.failed || group.errored ? t('Failed') : t('Completed')))
+
+  return h('div', {
+    className: 'dsb-turn-proc',
+    'data-turn-process': String(group.turn),
+    'data-open': open ? '' : undefined,
+    'data-running': group.running ? '' : undefined,
+    'data-errored': group.errored ? '' : undefined,
+  },
+  h('button', {
+    type: 'button',
+    className: 'dsb-turn-proc-head',
+    'aria-expanded': open,
+    onClick: toggle,
+  },
+  group.running ? h('span', { className: 'dsb-turn-proc-dot', 'aria-hidden': true }) : null,
+  h('span', { className: 'dsb-turn-proc-label' }, primaryLabel),
+  duration ? h('span', { className: 'dsb-turn-proc-time' }, duration) : null,
+  h('span', { className: 'dsb-turn-proc-chev', 'aria-hidden': true }, h(ChevronDownIcon))),
+  open ? h('div', { className: 'dsb-turn-proc-body' }, children) : null)
 })
