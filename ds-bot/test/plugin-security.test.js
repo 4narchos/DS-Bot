@@ -1125,7 +1125,7 @@ test('never-enabled bundles do not gain consent baselines or count as installed 
   assert.equal(rt.pluginsSummary().installedCount, listed.value.plugins.filter(p => p.builtin).length + 1)
 })
 
-test('a failed enforcement disable does not let reconciliation undo a subsequent user disable', async (t) => {
+test('consent drift never attempts a profile disable, and a later user disable is left alone', async (t) => {
   const bundle = { name: 'failed-drift', version: '1.0.0', availability: 'profile', installed: true, enabled: true }
   const toggles = []
   const { call, stop, rt } = startRuntime({
@@ -1141,8 +1141,9 @@ test('a failed enforcement disable does not let reconciliation undo a subsequent
   await call('plugins-retry', {})
   assert.ok(rt.state.plugins.consent['dsh:failed-drift'])
   bundle.version = '2.0.0'
-  await call('plugins-retry', {})
-  assert.deepEqual(toggles, [[bundle.name, false]])
+  const drifted = await call('plugins-retry', {})
+  assert.equal(drifted.value.plugins.find(p => p.packageName === bundle.name).consentRequired, true)
+  assert.deepEqual(toggles, [], 'consent drift must not attempt to rewrite the profile switch')
   assert.equal(bundle.enabled, true)
 
   bundle.enabled = false
@@ -1150,10 +1151,10 @@ test('a failed enforcement disable does not let reconciliation undo a subsequent
   const reconciled = await call('plugins-retry', {})
   assert.equal(reconciled.ok, true)
   assert.equal(reconciled.value.plugins.find(p => p.packageName === bundle.name).consentRequired, false)
-  assert.deepEqual(toggles, [[bundle.name, false]])
+  assert.deepEqual(toggles, [])
 })
 
-test('a blocked engine bundle warns about consent drift without pointing to Settings', async (t) => {
+test('a blocked engine bundle stays enabled on consent drift without warning about Settings', async (t) => {
   const bundle = {
     name: '@deepseek-ai/dsh-subagent-codex', version: '1.0.0',
     availability: 'installation', installed: false, enabled: true,
@@ -1173,9 +1174,12 @@ test('a blocked engine bundle warns about consent drift without pointing to Sett
   rt.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
   await call('plugins-retry', {})
   bundle.version = '2.0.0'
-  await call('plugins-retry', {})
-  assert.equal(bundle.enabled, false)
-  assert.match(warnings.join('\n'), /disabled plugin bundle .*dsh-subagent-codex.*changed since it was approved/)
+  const retried = await call('plugins-retry', {})
+  const item = retried.value.plugins.find(p => p.id === 'dsh:@deepseek-ai/dsh-subagent-codex')
+  assert.equal(item.status, 'consent-required')
+  assert.equal(item.consentRequired, true)
+  assert.equal(bundle.enabled, true, 'consent drift must leave the profile switch alone')
+  assert.doesNotMatch(warnings.join('\n'), /disabled plugin bundle/)
   assert.doesNotMatch(warnings.join('\n'), /Settings → Plugins/)
 })
 
@@ -1239,7 +1243,7 @@ test('first plugins-list applies cached kill rules and finds oversized disabled 
   assert.deepEqual(Object.keys(rt.state.plugins.consent), [])
 })
 
-test('deselected installation-owned bundles remain approvable after consent drift and restart', async (t) => {
+test('deselected installation-owned bundles stay enabled across consent drift, restart and approval', async (t) => {
   const bundle = {
     name: 'shipped-optional', version: '1.0.0', official: true, optional: true,
     availability: 'installation', installed: false, enabled: true, removable: false,
@@ -1265,15 +1269,15 @@ test('deselected installation-owned bundles remain approvable after consent drif
 
   bundle.version = '2.0.0'
   await first.call('plugins-retry', {})
-  assert.deepEqual(toggles, [[bundle.name, false]])
-  assert.match(warnings.join('\n'), /changed since it was approved.*Approve it again in Settings → Plugins/)
+  assert.deepEqual(toggles, [], 'consent drift must not rewrite the profile switch')
+  assert.doesNotMatch(warnings.join('\n'), /disabled plugin bundle/)
   const assertBlocked = async (call) => {
     const listed = await call('plugins-list', {})
     assert.equal(listed.ok, true)
     const item = listed.value.plugins.find(plugin => plugin.id === id)
     assert.ok(item)
     assert.equal(item.installed, true)
-    assert.equal(item.enabled, false)
+    assert.equal(item.enabled, true, 'the profile switch stays as the user left it')
     assert.equal(item.status, 'consent-required')
     assert.equal(item.consentRequired, true)
   }
@@ -1284,7 +1288,7 @@ test('deselected installation-owned bundles remain approvable after consent drif
   const restarted = startRuntime({ services, state })
   t.after(restarted.stop)
   await assertBlocked(restarted.call)
-  assert.deepEqual(toggles, [[bundle.name, false]])
+  assert.deepEqual(toggles, [])
 
   const consent = await restarted.call('plugins-consent', { id })
   assert.equal(consent.ok, true)
@@ -1293,7 +1297,7 @@ test('deselected installation-owned bundles remain approvable after consent drif
   assert.equal(item.enabled, true)
   assert.equal(item.status, 'ready')
   assert.equal(item.consentRequired, false)
-  assert.deepEqual(toggles, [[bundle.name, false], [bundle.name, true]])
+  assert.deepEqual(toggles, [], 'approving an already-enabled profile bundle must not toggle it')
 })
 
 test('bundle enforcement surfaces drift on each matching catalog row', async (t) => {
@@ -1325,7 +1329,7 @@ test('bundle enforcement surfaces drift on each matching catalog row', async (t)
   await call('plugins-retry', {})
 
   const listed = await call('plugins-list', {})
-  assert.equal(bundle.enabled, false)
+  assert.equal(bundle.enabled, true, 'consent drift leaves the profile switch alone')
   for (const id of ids) {
     const item = listed.value.plugins.find(plugin => plugin.id === id)
     assert.equal(item.status, 'consent-required', id)
@@ -1333,7 +1337,7 @@ test('bundle enforcement surfaces drift on each matching catalog row', async (t)
   }
 })
 
-test('bundle enforcement warns about non-approvable blocks and disable failures without advising approval', async (t) => {
+test('bundle enforcement only disables kill-list hits and reports disable failures without advising approval', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ds-bot-enforcement-warnings-'))
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
   const bundles = ['killed-package', 'missing-files', 'failed-disable'].map(name => ({
@@ -1369,13 +1373,13 @@ test('bundle enforcement warns about non-approvable blocks and disable failures 
 
   const logged = warnings.join('\n')
   assert.match(logged, /disabled plugin bundle .*killed-package.*kill list.*revoked for test/)
-  assert.match(logged, /disabled plugin bundle .*missing-files.*cannot be read/)
+  assert.doesNotMatch(logged, /disabled plugin bundle .*missing-files/, 'unreadable trees must not be auto-disabled')
   assert.match(logged, /could not disable plugin bundle .*failed-disable.*profile write failed/)
   assert.doesNotMatch(logged, /disabled plugin bundle .*failed-disable|approve.*Settings/i)
-  assert.deepEqual(bundles.map(bundle => bundle.enabled), [false, false, true])
+  assert.deepEqual(bundles.map(bundle => bundle.enabled), [false, true, true])
 })
 
-test('enforcement disables consent-invalid bundles in the profile and re-enables them on approval', async (t) => {
+test('enforcement keeps a consent-invalid bundle enabled in the profile while blocking its slot, and approval clears the block without toggling', async (t) => {
   const bundle = {
     name: 'enforced-browser',
     official: false,
@@ -1406,19 +1410,21 @@ test('enforcement disables consent-invalid bundles in the profile and re-enables
   const act = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:enforced-browser' })
   assert.equal(act.value.slots.browser.status, 'ready')
 
-  // The bundle updates underneath: consent invalidates, and enforcement disables the
-  // bundle in the DSH profile itself — the startup precondition for not executing it.
+  // The bundle updates underneath: consent invalidates and the slot stops running it,
+  // but the user's profile switch is left alone (#4126).
   bundle.version = '2.0.0'
-  await call('plugins-retry', {})
-  assert.ok(pmCalls.some(c => c[0] === 'setBundleEnabled' && c[1] === 'enforced-browser' && c[2] === false),
-    'enforcement disables the consent-invalid bundle in the profile')
-  assert.equal(bundle.enabled, false)
+  const retried = await call('plugins-retry', {})
+  assert.equal(retried.value.slots.browser.status, 'consent-required')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
+  assert.equal(pmCalls.filter(c => c[1] === 'enforced-browser' && c[2] === false).length, 0,
+    'consent drift must not rewrite the profile bundle switch')
+  assert.equal(bundle.enabled, true)
 
-  // Approval re-enables exactly the approved bytes.
+  // Approval clears the block without toggling a profile bundle that is already on.
   const consent = await call('plugins-consent', { id: 'dsh:enforced-browser' })
   assert.equal(consent.ok, true)
-  assert.ok(pmCalls.some(c => c[0] === 'setBundleEnabled' && c[1] === 'enforced-browser' && c[2] === true),
-    'approval re-enables the bundle it consented')
+  assert.equal(pmCalls.filter(c => c[1] === 'enforced-browser' && c[2] === true).length, 0,
+    'approving an already-enabled profile bundle must not toggle it')
   assert.equal(bundle.enabled, true)
   const view = await call('plugins-list', {})
   assert.equal(view.value.slots.browser.status, 'ready')
@@ -2303,7 +2309,7 @@ test('browser bundle disabled directly in Engine plugins stays disabled across r
   assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'fallback stays active while disabled in Engine plugins')
 })
 
-test('approving a drifted package-only non-slot bundle clears consentRequired so users can disable it again', async (t) => {
+test('approving a drifted package-only non-slot bundle keeps it on without a toggle and clears consentRequired so users can disable it again', async (t) => {
   const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-reapprove-off-'))
   writeFileSync(join(pkgDir, 'index.js'), 'export const rev = 1\n')
   t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
@@ -2311,9 +2317,11 @@ test('approving a drifted package-only non-slot bundle clears consentRequired so
   const bundles = new Map([
     ['plain-pkg', { name: 'plain-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
   ])
+  const toggles = []
   const fakePm = {
     async listBundles() { return [...bundles.values()] },
     async setBundleEnabled(name, enabled) {
+      toggles.push([name, enabled])
       const b = bundles.get(name)
       if (b) b.enabled = enabled
       return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
@@ -2329,22 +2337,26 @@ test('approving a drifted package-only non-slot bundle clears consentRequired so
   const drifted = await call('plugins-retry', {})
   assert.equal(drifted.ok, true)
   assert.equal(drifted.value.plugins.find(p => p.id === 'dsh:plain-pkg').consentRequired, true)
-  assert.equal(bundles.get('plain-pkg').enabled, false)
+  assert.equal(bundles.get('plain-pkg').enabled, true, 'consent drift leaves the profile switch alone')
+  assert.deepEqual(toggles, [])
 
-  // Approve: bundle re-enables AND consentRequired clears immediately (not stuck on Approve).
+  // Approve: consentRequired clears immediately (not stuck on Approve) and the already-on
+  // profile bundle is not toggled.
   const approved = await call('plugins-consent', { id: 'dsh:plain-pkg' })
   assert.equal(approved.ok, true)
   const item = approved.value.view.plugins.find(p => p.id === 'dsh:plain-pkg')
   assert.equal(item.enabled, true)
   assert.equal(item.consentRequired, false, 'stale consent-required status must clear after approval so toggle switch returns')
+  assert.deepEqual(toggles, [], 'approving an already-enabled profile bundle must not toggle it')
 
   // User can turn the approved bundle off via plugins-toggle.
   const disabled = await call('plugins-toggle', { id: 'dsh:plain-pkg', enabled: false })
   assert.equal(disabled.ok, true)
   assert.equal(bundles.get('plain-pkg').enabled, false)
+  assert.deepEqual(toggles, [['plain-pkg', false]])
 })
 
-test('approving an enforcement-stopped browser bundle after switching away does not re-enable it until Use', async (t) => {
+test('approving a drifted browser bundle after switching away does not re-enable it until Use', async (t) => {
   const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-enforce-switch-'))
   writeFileSync(join(pkgDir, 'index.js'), 'export const rev = 1\n')
   t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
@@ -2374,12 +2386,14 @@ test('approving an enforcement-stopped browser bundle after switching away does 
   t.after(stop)
   await rt.load()
 
-  // Select browser, mutate files while selected, reconcile stops it via enforcement.
+  // Select browser, mutate files while selected: the slot falls back but the user's
+  // profile switch stays exactly as it was (#4126).
   assert.equal((await call('plugins-slot-set', { slot: 'browser', id: 'browser:drifted' })).ok, true)
   assert.equal(bundles.get('drifted-browser').enabled, true)
   writeFileSync(join(pkgDir, 'index.js'), 'export const rev = 2\n')
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get('drifted-browser').enabled, false, 'enforcement disables drifted browser')
+  assert.equal(bundles.get('drifted-browser').enabled, true, 'consent drift leaves the profile switch alone')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
 
   // Switch away to built-in, then approve the old drifted browser without clicking Use.
   assert.equal((await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })).ok, true)
@@ -2442,7 +2456,8 @@ test('catalog refresh detects declared capability drift on standalone package-on
   assert.equal(refreshed.ok, true)
   const item = refreshed.value.plugins.find(p => p.id === 'tools:standalone')
   assert.equal(item.consentRequired, true, 'catalog refresh must recheck package-only DSH bundles when capabilities change')
-  assert.equal(bundles.get('standalone-tool').enabled, false)
+  assert.equal(item.status, 'consent-required')
+  assert.equal(bundles.get('standalone-tool').enabled, true, 'consent drift leaves the profile switch alone')
 })
 
 const TEST_OVERSIZED_LIMITS = Object.freeze({ maxFiles: 12, maxBytes: 4096 })
@@ -2485,7 +2500,7 @@ test('default content hash limit allows 60 MB plugins automatically and blocks >
   await rt.plugins.reconcileAll()
 
   assert.equal(bundles.get('sixty-mb-bundle').enabled, true, '60 MB plugin must pass the raised 256 MB default limit automatically')
-  assert.equal(bundles.get('over-cap-bundle').enabled, false, '>256 MB plugin must still block for explicit approval')
+  assert.equal(bundles.get('over-cap-bundle').enabled, true, '>256 MB plugin must block for explicit approval without rewriting the profile switch')
 
   const listed = await call('plugins-list', {})
   const okItem = listed.value.plugins.find(p => p.id === 'dsh:sixty-mb-bundle')
@@ -2534,8 +2549,9 @@ test('oversized plugin trees (>byte cap) require explicit approval instead of de
   await rt.load()
   await rt.plugins.reconcileAll()
 
-  // Initial reconcile disables the oversized bundle and surfaces consent-required (never dead-end unverifiable).
-  assert.equal(bundles.get('big-bundle').enabled, false, 'oversized bundle must not silently auto-baseline or stay enabled')
+  // Initial reconcile surfaces consent-required without rewriting the profile switch
+  // (never dead-ends as unverifiable, and never silently auto-baselines).
+  assert.equal(bundles.get('big-bundle').enabled, true, 'oversized bundle must keep its profile switch until the user changes it')
   const before = await call('plugins-list', {})
   const itemBefore = before.value.plugins.find(p => p.id === 'tools:big')
   assert.equal(itemBefore.status, 'consent-required')
@@ -2545,12 +2561,13 @@ test('oversized plugin trees (>byte cap) require explicit approval instead of de
   // Toggling on before approval still refuses without enabling.
   const toggleRefused = await call('plugins-toggle', { id: 'tools:big', enabled: true })
   assert.equal(toggleRefused.ok, false)
-  assert.equal(bundles.get('big-bundle').enabled, false)
+  assert.equal(bundles.get('big-bundle').enabled, true)
 
-  // Explicit approval records consent, re-enables the bundle, and clears consentRequired.
+  // Explicit approval records consent and clears consentRequired; the profile switch is
+  // already on, so no toggle is needed.
   const approved = await call('plugins-consent', { id: 'tools:big' })
   assert.equal(approved.ok, true, 'oversized bundle must be approvable via plugins-consent')
-  assert.equal(bundles.get('big-bundle').enabled, true, 'approved oversized bundle re-enables')
+  assert.equal(bundles.get('big-bundle').enabled, true, 'approved oversized bundle stays enabled')
   const itemAfter = approved.value.view.plugins.find(p => p.id === 'tools:big')
   assert.equal(itemAfter.consentRequired, false)
   assert.notEqual(itemAfter.status, 'unverifiable')
@@ -2559,10 +2576,11 @@ test('oversized plugin trees (>byte cap) require explicit approval instead of de
   await rt.plugins.reconcileAll()
   assert.equal(bundles.get('big-bundle').enabled, true)
 
-  // Version drift invalidates the oversized approval and requires explicit re-approval.
+  // Version drift invalidates the oversized approval and requires explicit re-approval
+  // without disabling the profile bundle.
   bundles.get('big-bundle').version = '1.1.0'
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get('big-bundle').enabled, false, 'version change invalidates oversized approval')
+  assert.equal(bundles.get('big-bundle').enabled, true, 'version change invalidates oversized approval without toggling the profile')
   const drifted = await call('plugins-list', {})
   assert.equal(drifted.value.plugins.find(p => p.id === 'tools:big').consentRequired, true)
 
@@ -2604,7 +2622,7 @@ test('oversized plugin trees (>file cap) also allow explicit approval', async (t
   await rt.load()
   await rt.plugins.reconcileAll()
 
-  assert.equal(bundles.get('many-files-bundle').enabled, false)
+  assert.equal(bundles.get('many-files-bundle').enabled, true, 'oversized file count keeps the profile switch until the user changes it')
   const listed = await call('plugins-list', {})
   const item = listed.value.plugins.find(p => p.id === 'dsh:many-files-bundle')
   assert.equal(item.status, 'consent-required')
@@ -2660,7 +2678,7 @@ test('approving an oversized catalog bundle also mounts its folded non-slot nati
   }))
   await rt.plugins.reconcileAll()
 
-  assert.equal(bundles.get('big-native-pkg').enabled, false)
+  assert.equal(bundles.get('big-native-pkg').enabled, true, 'oversized bundle keeps its profile switch')
   assert.equal(rt.plugins.getActiveMount('plugin:ext:big-native'), null, 'oversized native extension stays unmounted before approval')
   assert.equal(mounted, false, 'oversized native extension stays unmounted before approval')
 
@@ -2712,7 +2730,7 @@ test('oversized approval walks the full tree: rejects escaping symlinks past the
   t.after(stop)
   await rt.load()
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+  assert.equal(bundles.get('fullhash-pkg').enabled, true, 'oversized bundle keeps its profile switch')
 
   // 1. Escaping symlink placed lexicographically AFTER the oversized file: the default cap
   //    stops before seeing it, so explicit approval must walk past the cap and refuse.
@@ -2721,7 +2739,7 @@ test('oversized approval walks the full tree: rejects escaping symlinks past the
   const escapedApprove = await call('plugins-consent', { id: 'tools:fullhash' })
   assert.equal(escapedApprove.ok, false, 'oversized approval must refuse escaping symlinks past the cap')
   assert.match(escapedApprove.error.message, /escapes|cannot be verified/i)
-  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+  assert.equal(bundles.get('fullhash-pkg').enabled, true)
   rmSync(escapeLink)
 
   // 2. Hash-only kill-list rule matching the full SHA-256 of the oversized tree must block approval.
@@ -2730,7 +2748,7 @@ test('oversized approval walks the full tree: rejects escaping symlinks past the
   const hashKilledApprove = await call('plugins-consent', { id: 'tools:fullhash' })
   assert.equal(hashKilledApprove.ok, false, 'hash-only kill-list entry must block oversized approval')
   assert.match(hashKilledApprove.error.message, /kill list/i)
-  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+  assert.equal(bundles.get('fullhash-pkg').enabled, true)
 
   // 3. Once a new safe tree no longer matches the revoked hash, approval succeeds and enables it.
   writeFileSync(join(pkgDir, 'zzz-tail.js'), 'export const rev = 2\n')
@@ -2738,10 +2756,11 @@ test('oversized approval walks the full tree: rejects escaping symlinks past the
   assert.equal(approved.ok, true)
   assert.equal(bundles.get('fullhash-pkg').enabled, true)
 
-  // 4. Byte drift past the oversized file invalidates the oversized approval on reconcile.
+  // 4. Byte drift past the oversized file invalidates the oversized approval on reconcile
+  //    without rewriting the user's profile switch.
   writeFileSync(join(pkgDir, 'zzz-tail.js'), 'export const rev = 3\n')
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get('fullhash-pkg').enabled, false, 'byte drift past the cap invalidates oversized consent')
+  assert.equal(bundles.get('fullhash-pkg').enabled, true, 'byte drift past the cap invalidates oversized consent without toggling the switch')
 })
 
 test('approving a separately listed native plugin does not record consent for the first plugin in the same package', async (t) => {
@@ -2859,7 +2878,7 @@ test('approving a native plugin cannot enable a shared oversized bundle when a s
     mount() { return { dispose() {} } },
   }))
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get('revoked-sibling-pkg').enabled, false)
+  assert.equal(bundles.get('revoked-sibling-pkg').enabled, true, 'oversized bundle keeps its profile switch until a revoked id is applied')
 
   const directApproved = await call('plugins-consent', { id: 'ext:healthy-second' })
   assert.equal(directApproved.ok, false, 'direct native approval must refuse when a sibling native id in the shared package is killed')
@@ -3010,7 +3029,7 @@ test('approving a native plugin via provider: alias enforces kill-list rules tar
   assert.equal(bundles.get('alias-kill-pkg').enabled, false, 'bundle reconciliation must disable bundle killed by canonical native id')
 })
 
-test('primary oversized catalog approval does not re-enable an installed fallback alias bundle', async (t) => {
+test('primary oversized catalog approval does not consent to or mount the installed fallback alias bundle', async (t) => {
   const primaryDir = mkdtempSync(join(tmpdir(), 'ds-bot-primary-pkg-'))
   const aliasDir = mkdtempSync(join(tmpdir(), 'ds-bot-alias-pkg-'))
   writeFileSync(join(primaryDir, 'index.js'), 'export const pkg = "primary"\n')
@@ -3028,9 +3047,11 @@ test('primary oversized catalog approval does not re-enable an installed fallbac
     ['primary-pkg', { name: 'primary-pkg', version: '1.0.0', source: `link:${primaryDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
     ['alias-pkg', { name: 'alias-pkg', version: '1.0.0', source: `link:${aliasDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
   ])
+  const toggles = []
   const fakePm = {
     async listBundles() { return [...bundles.values()] },
     async setBundleEnabled(name, enabled) {
+      toggles.push([name, enabled])
       const b = bundles.get(name)
       if (b) b.enabled = enabled
       return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
@@ -3056,17 +3077,25 @@ test('primary oversized catalog approval does not re-enable an installed fallbac
   t.after(stop)
   await rt.load()
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get('primary-pkg').enabled, false)
-  assert.equal(bundles.get('alias-pkg').enabled, false)
+  assert.equal(bundles.get('primary-pkg').enabled, true, 'oversized primary keeps its profile switch')
+  assert.equal(bundles.get('alias-pkg').enabled, true, 'oversized fallback alias keeps its profile switch')
+  assert.deepEqual(toggles, [], 'reconciliation must not rewrite profile switches')
 
   const approved = await call('plugins-consent', { id: 'tools:dual-pkg' })
   assert.equal(approved.ok, true)
   assert.equal(bundles.get('primary-pkg').enabled, true, 'primary package should be enabled after approval')
-  assert.equal(bundles.get('alias-pkg').enabled, false, 'unapproved fallback alias package must stay disabled')
+  assert.equal(bundles.get('alias-pkg').enabled, true, 'unapproved fallback alias keeps the profile switch as the user left it')
+  const aliasAfterApproval = approved.value.view.plugins.find(p => p.id === 'dsh:alias-pkg')
+  assert.equal(aliasAfterApproval?.status, 'consent-required', 'primary approval must not consent to the alias bundle')
+  assert.equal(aliasAfterApproval?.consentRequired, true)
+  assert.deepEqual(toggles, [], 'approval of already-enabled profile bundles must not toggle them')
 
   await rt.plugins.reconcileAll()
+  const listed = await call('plugins-list', {})
   assert.equal(bundles.get('primary-pkg').enabled, true)
-  assert.equal(bundles.get('alias-pkg').enabled, false, 'reconciliation must not reuse primary approval to enable alias bundle')
+  assert.equal(bundles.get('alias-pkg').enabled, true)
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:alias-pkg')?.consentRequired, true, 'reconciliation must not reuse primary approval to clear the alias consent gate')
+  assert.equal(toggles.filter(([name, enabled]) => name === 'alias-pkg' && enabled === true).length, 0, 'reconciliation must never enable the alias bundle from primary approval')
 })
 
 test('standalone native slot enable checks revocations filed under the package catalog id before setBundleEnabled', async (t) => {
@@ -3165,7 +3194,7 @@ test('provider: alias slot assignment recovers its approved oversized bundle whe
   rt.state.plugins.slots.browser = 'provider:ext:alias-browser'
   await rt.save()
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get('provider-slot-pkg').enabled, false)
+  assert.equal(bundles.get('provider-slot-pkg').enabled, true, 'oversized bundle keeps its profile switch before approval')
 
   // Approve through the native card's canonical id (as Settings -> Plugins submits it).
   // Both the backing bundle AND the browser slot mount (saved under `provider:`) must activate.
@@ -3310,10 +3339,11 @@ test('canonical re-approval after byte drift mounts provider:-aliased slot even 
   }
   await rt.save()
 
-  // Mutate plugin bytes so the previous approval is invalidated and slot falls back.
+  // Mutate plugin bytes so the previous approval is invalidated and slot falls back
+  // without rewriting the user's profile switch.
   writeFileSync(join(dir, 'index.js'), 'export const v = 2\n')
   await rt.plugins.reconcileAll()
-  assert.equal(bundles.get('stale-alias-pkg').enabled, false)
+  assert.equal(bundles.get('stale-alias-pkg').enabled, true, 'byte drift leaves the profile switch alone')
   assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:stale-alias-browser')
 
   // Re-approve through the canonical native card: the fresh canonical approval must

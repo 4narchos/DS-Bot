@@ -5,7 +5,6 @@
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { isBlockedEngineBundle } from '../../shared/engine-bundles.js'
 import { own } from '../store.js'
 import { encodeUrlComponent } from '../secrets.js'
 import {
@@ -1947,7 +1946,9 @@ function oversizedConsentMessage(hashError) {
         key,
         inputs,
         fingerprint: (unverifiableError || oversizedError) ? null : consentFingerprint(inputs),
-        kill: unverifiableError ? null : killHitForInputs(key, inputs),
+        // A kill-list entry that names only the id (or id+version) still matches when
+        // the tree cannot be hashed; removing files must never bypass a revocation.
+        kill: killHitForInputs(key, inputs),
       }))
       const killHit = evaluated.map(e => e.kill).find(Boolean) ?? null
       const states = evaluated.map(({ key, fingerprint: fp }) => ({
@@ -1960,19 +1961,24 @@ function oversizedConsentMessage(hashError) {
       const oversizedUnconsented = Boolean(oversizedError) && !consented
       const invalid = unverifiable || Boolean(killHit) || oversizedUnconsented || (!consented && states.some(s => s.state === 'required'))
 
+      if (!killHit) enforcementWarned.delete(bundle.name)
       if (invalid) {
-        const status = unverifiable ? 'unverifiable' : killHit ? 'killed' : 'consent-required'
-        const error = unverifiable
-          ? unverifiableMessage(unverifiableError)
-          : killHit
-            ? (killHit.reason ? `Plugin disabled by the kill list: ${killHit.reason}` : 'Plugin disabled by the kill list.')
+        const status = killHit ? 'killed' : unverifiable ? 'unverifiable' : 'consent-required'
+        const error = killHit
+          ? (killHit.reason ? `Plugin disabled by the kill list: ${killHit.reason}` : 'Plugin disabled by the kill list.')
+          : unverifiable
+            ? unverifiableMessage(unverifiableError)
             : oversizedUnconsented
               ? oversizedConsentMessage(oversizedError)
               : 'This plugin changed since it was approved (capabilities, execution tier, executable entry, content, or placement). It needs explicit approval before it can run again.'
-        if (bundle.enabled) {
+        // Only an explicit kill-list hit rewrites the user's DSH profile. Consent
+        // drift, an unreadable tree or an unapproved oversized bundle stay exactly
+        // as the user left them and surface as blocked in DS Bot's own view; a
+        // transient hash failure must never look like a consent violation.
+        if (killHit && bundle.enabled) {
           enforcementDisabled.delete(bundle.name)
           try {
-            const res = await pm.setBundleEnabled(bundle.name, false)
+            const res = await withHostMutation(() => pm.setBundleEnabled(bundle.name, false))
             const current = (await refreshBundles()).get(bundle.name)
             if ((res?.application !== 'applied' && res?.application !== 'restart-required') || current?.enabled) {
               rt.warn?.('ds-bot: could not disable plugin bundle %s: %s', bundle.name, res?.error?.diagnostic ?? res?.error?.code
@@ -1981,15 +1987,9 @@ function oversizedConsentMessage(hashError) {
               enforcementDisabled.add(bundle.name)
               if (!enforcementWarned.has(bundle.name)) {
                 enforcementWarned.add(bundle.name)
-                const why = status === 'consent-required' && oversizedUnconsented
-                  ? `Plugin files exceed the content hash limit (${oversizedError?.message ?? oversizedError}).`
-                  : error
-                const recovery = status === 'consent-required' && isBundleResolvable(current)
-                  && !current.error && !current.readOnlyReason && !isBlockedEngineBundle(bundle.name)
-                  ? (oversizedUnconsented ? ' Approve it in Settings → Plugins to re-enable.' : ' Approve it again in Settings → Plugins to re-enable.')
-                  : ''
+                const why = error
                 const restart = res.application === 'restart-required' ? ' Restart the host to apply the disable.' : ''
-                rt.warn?.('ds-bot: disabled plugin bundle %s in the profile: %s%s%s', bundle.name, why, restart, recovery)
+                rt.warn?.('ds-bot: disabled plugin bundle %s in the profile: %s%s', bundle.name, why, restart)
               }
             }
           } catch (error) {
@@ -2035,7 +2035,7 @@ function oversizedConsentMessage(hashError) {
           enforcementDisabled.delete(bundle.name)
         } else {
           try {
-            const res = await pm.setBundleEnabled(bundle.name, true)
+            const res = await withHostMutation(() => pm.setBundleEnabled(bundle.name, true))
             if (res?.application === 'applied' || res?.application === 'restart-required' || res?.application === 'overridden') {
               enforcementDisabled.delete(bundle.name)
               clearBlockedStatusForKeys(keysToClear)
