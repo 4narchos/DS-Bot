@@ -23,7 +23,6 @@ import { addPage, applyFrame, emptyLog, pageBefore, writingBlocks } from '../../
 import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client/message-jump.js'
 import { deepEqual } from '../../../ds-bot/src/client/sources.js'
 import { clockLabel, messageClock, normalizeFileLinks, toolName } from '../../../ds-bot/src/client/text.js'
-import { walkCalls } from '../../../ds-bot/src/client/transcript-compaction.js'
 import { layoutOf, thinkingShown } from '../../../ds-bot/src/client/themes.js'
 import { ViaTag, contentParts, mentionableBots } from '../../../ds-bot/src/client/user-message.js'
 import { AnsweredReply } from '../../../ds-bot/src/client/widget-cell.js'
@@ -1311,7 +1310,21 @@ const AssistantRow = memo(function AssistantRow({
 
 // Returns true if the tool call tree (root or any nested PTC sub-call) contains a
 // Bot-level tool rendered by DS Bot's `ToolCell`.
-const hasBotToolInTree = block => typeof isBotTool === 'function' && walkCalls(block).some(cur => {
+const walkCallTree = (root) => {
+  if (!root || typeof root !== 'object') return []
+  const out = []
+  const seen = new Set()
+  const stack = [root]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (!cur || typeof cur !== 'object' || seen.has(cur.callId ?? cur)) continue
+    seen.add(cur.callId ?? cur)
+    out.push(cur)
+    if (Array.isArray(cur.subCalls)) for (let i = cur.subCalls.length - 1; i >= 0; i -= 1) stack.push(cur.subCalls[i])
+  }
+  return out
+}
+const hasBotToolInTree = block => typeof isBotTool === 'function' && walkCallTree(block).some(cur => {
   const name = toolName(cur)
   return name !== '' && isBotTool(name)
 })

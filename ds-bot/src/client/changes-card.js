@@ -18,12 +18,15 @@ function ChangesFilePath({ path }) {
     const dir = raw.slice(0, sep + 1)
     const base = raw.slice(sep + 1)
     return h('span', { className: 'bt-changes-path' },
-      h(MiddleEllipsis, { text: dir, kind: 'path', minLength: 14, className: 'bt-changes-dir', title: null }),
+      h('span', { className: 'bt-changes-dir' },
+        h(MiddleEllipsis, { text: dir, kind: 'path', minLength: 14, title: null })),
       base.length > 26
-        ? h(MiddleEllipsis, { text: base, kind: 'path', minLength: 26, className: 'bt-changes-base', title: null })
+        ? h('span', { className: 'bt-changes-base' },
+            h(MiddleEllipsis, { text: base, kind: 'path', minLength: 26, title: null }))
         : h('span', { className: 'bt-changes-base' }, base))
   }
-  return h(MiddleEllipsis, { text: raw, kind: 'path', minLength: 20, className: 'bt-changes-base', title: null })
+  return h('span', { className: 'bt-changes-base' },
+    h(MiddleEllipsis, { text: raw, kind: 'path', minLength: 20, title: null }))
 }
 
 export function ChangesCard({ changes, actions }) {

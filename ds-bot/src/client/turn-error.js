@@ -2,7 +2,6 @@ import { createElement as h, useEffect, useMemo, useState, useSyncExternalStore 
 import { currentPart, isHiddenTurn } from './text.js'
 import { CheckIcon, CopyIcon } from './icons.js'
 import { ModelKeyCard, manageModels } from './model-menu.js'
-import { writeClipboard } from './dsh-primitives.js'
 import { extractProviderReason, failureLabelWithStatus, isAuthLikeFailure, knownFailure, shouldShowProviderReason } from './diagnostics.js'
 import { hostText, t } from './i18n.js'
 import { useRosterPick } from './memo.js'
@@ -447,10 +446,9 @@ export function GroupFailureEvent({ reply, bot }) {
   const title = [reply.code, reply.status, isAuthLikeFailure(reply.code, reply.status) ? '' : reply.text].filter(Boolean).join(' · ') || undefined
   const copy = () => {
     const text = facts.map(([name, , value]) => `${name}: ${value}`).join('\n')
-    const write = navigator.clipboard?.writeText
-      ? () => navigator.clipboard.writeText(text)
-      : () => Promise.resolve(writeClipboard(text))
-    void Promise.resolve(write()).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1000) }).catch(() => {})
+    const writer = navigator.clipboard?.writeText
+    if (typeof writer !== 'function') return
+    void Promise.resolve(writer.call(navigator.clipboard, text)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1000) }).catch(() => {})
   }
   const repeatCount = Number.isInteger(reply.repeatCount) && reply.repeatCount > 1 ? reply.repeatCount : 1
   const failBadges = [

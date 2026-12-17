@@ -50476,11 +50476,23 @@ function ChangesFilePath({ path: path2 }) {
     return (0, import_react16.createElement)(
       "span",
       { className: "bt-changes-path" },
-      (0, import_react16.createElement)(MiddleEllipsis, { text: dir, kind: "path", minLength: 14, className: "bt-changes-dir", title: null }),
-      base.length > 26 ? (0, import_react16.createElement)(MiddleEllipsis, { text: base, kind: "path", minLength: 26, className: "bt-changes-base", title: null }) : (0, import_react16.createElement)("span", { className: "bt-changes-base" }, base)
+      (0, import_react16.createElement)(
+        "span",
+        { className: "bt-changes-dir" },
+        (0, import_react16.createElement)(MiddleEllipsis, { text: dir, kind: "path", minLength: 14, title: null })
+      ),
+      base.length > 26 ? (0, import_react16.createElement)(
+        "span",
+        { className: "bt-changes-base" },
+        (0, import_react16.createElement)(MiddleEllipsis, { text: base, kind: "path", minLength: 26, title: null })
+      ) : (0, import_react16.createElement)("span", { className: "bt-changes-base" }, base)
     );
   }
-  return (0, import_react16.createElement)(MiddleEllipsis, { text: raw, kind: "path", minLength: 20, className: "bt-changes-base", title: null });
+  return (0, import_react16.createElement)(
+    "span",
+    { className: "bt-changes-base" },
+    (0, import_react16.createElement)(MiddleEllipsis, { text: raw, kind: "path", minLength: 20, title: null })
+  );
 }
 function ChangesCard({ changes, actions }) {
   if (changes === null || typeof changes !== "object") return null;
@@ -77523,8 +77535,9 @@ function GroupFailureEvent({ reply, bot }) {
   const title = [reply.code, reply.status, isAuthLikeFailure(reply.code, reply.status) ? "" : reply.text].filter(Boolean).join(" · ") || void 0;
   const copy2 = () => {
     const text = facts2.map(([name, , value]) => `${name}: ${value}`).join("\n");
-    const write = navigator.clipboard?.writeText ? () => navigator.clipboard.writeText(text) : () => Promise.resolve((0, import_dsh_client_ui_primitives.writeClipboard)(text));
-    void Promise.resolve(write()).then(() => {
+    const writer = navigator.clipboard?.writeText;
+    if (typeof writer !== "function") return;
+    void Promise.resolve(writer.call(navigator.clipboard, text)).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1e3);
     }).catch(() => {
