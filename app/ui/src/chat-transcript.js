@@ -730,6 +730,7 @@ export const Transcript = memo(function Transcript({
   const viewedUpdatedAt = useSessions(list => list.byId[viewedSessionId]?.updatedAt)
   const messageJump = hooks.useUi?.(state => state?.messageJump?.sessionId === sessionId ? state.messageJump : null)
   const sessionRunning = hooks.useSessionStatus(map => map.get(activeSessionId)?.running === true)
+  const hasCorruptRecord = hooks.useRoster(r => Boolean(activeSessionId && r?.corruptSessions?.[activeSessionId]))
   const feedDisconnected = hooks.useConnection ? hooks.useConnection(state => state.status !== 'connected') : false
 
   const earlierTopRef = useRef(null)
@@ -1437,7 +1438,10 @@ export const Transcript = memo(function Transcript({
           }, t('Load earlier'))
           : null)
 
-  const sessionNotice = !isRoom && (dmChat.terminalError || dmChat.failed)
+  const hasRecoveryCard = !isRoom
+    && dmChat.terminalError?.code === 'bot/session-corrupt'
+    && hasCorruptRecord
+  const sessionNotice = !isRoom && !hasRecoveryCard && (dmChat.terminalError || dmChat.failed)
     ? h('div', { className: 'dsb-session-error', role: 'alert' },
       h('span', null, dmChat.terminalError?.code === 'bot/stream-overflow'
         ? t('Live updates paused: message too large')

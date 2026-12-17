@@ -4,7 +4,7 @@ import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadRareRows = createChunkLoader(
   () => import('../session-rare-rows.js'),
-  /\/session-rare-rows(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'session-rare-rows',
 )
 
 const LazyCompactionRow = createRetryableLazy(loadRareRows, m => m.CompactionRow)
