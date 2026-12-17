@@ -31,14 +31,16 @@ const DOC_SEGMENT = 'doc'
 const TICKET_ID = /^[A-Za-z0-9_-]{16,64}$/
 
 // Loopback hosts exactly as the renderer CSP's `frame-src` tokens spell them
-// (`http://127.0.0.1:* http://localhost:* http://[::1]:*`, #4011): a WHATWG URL parser
-// already normalizes `127.1`, `2130706433` and `[0::1]` onto these spellings, so an
-// exact comparison after parsing is what Chromium's CSP matcher sees too. Broader
-// loopback spellings that neither CSP token covers (`127.0.0.2`, `foo.localhost`,
-// IPv4-mapped IPv6) are deliberately refused here as well — fail-closed over-deny,
-// never an escape the CSP would have stopped anyway.
+// (`http://127.0.0.1:* http://localhost:*`, #4011). Chromium has no IPv6 host syntax in
+// CSP source lists at all — `http://[::1]:*` parses as an invalid source and is ignored
+// with a console error — so `[::1]` can never load in a real window and the guard
+// refuses it too instead of admitting a dead capability. A WHATWG URL parser already
+// normalizes `127.1` and `2130706433` onto `127.0.0.1`, so an exact comparison after
+// parsing is what Chromium's CSP matcher sees. Broader loopback spellings that neither
+// CSP token covers (`127.0.0.2`, `foo.localhost`, IPv4-mapped IPv6) are deliberately
+// refused here as well — fail-closed over-deny, never an escape the CSP would stop.
 function loopbackHostOf(parsed) {
-  if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]') {
+  if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
     return parsed.hostname
   }
   return undefined

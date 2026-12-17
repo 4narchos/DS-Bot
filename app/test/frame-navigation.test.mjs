@@ -433,7 +433,7 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
   // The CSP in app/ui/index.html must mirror this allowance exactly: only the three
   // loopback spellings on wildcard ports, never a wildcard host or scheme.
   const indexHtml = readFileSync(fileURLToPath(new URL('../ui/index.html', import.meta.url)), 'utf8')
-  assert.match(indexHtml, /frame-src 'self' blob: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\* http:\/\/\[::1\]:\*/)
+  assert.match(indexHtml, /frame-src 'self' blob: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*;/)
   // Never a bare wildcard source, a wildcard host, or https: in frame-src.
   assert.doesNotMatch(indexHtml, /frame-src[^;"]*\s\*/)
   assert.doesNotMatch(indexHtml, /frame-src[^;"]*https?:\/\/\*/)
@@ -443,15 +443,18 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
   // initiated by the app origin itself — every loopback spelling works.
   assert.equal(subframeNavigationAllowed(preview, ORIGIN, mountFrame(), trustedDetails), true)
   assert.equal(subframeNavigationAllowed('http://localhost:8734/preview/', ORIGIN, mountFrame(), trustedDetails), true)
-  assert.equal(subframeNavigationAllowed('http://[::1]:8734/preview/', ORIGIN, mountFrame(), trustedDetails), true)
   // WHATWG normalization lands exotic spellings on the canonical hosts.
   assert.equal(subframeNavigationAllowed('http://127.1:8734/preview/', ORIGIN, mountFrame(), trustedDetails), true)
+  // IPv6 loopback is refused in BOTH layers: Chromium parses `http://[::1]:*` as an
+  // invalid CSP source and ignores it (console error on every window load), so the
+  // guard never admits a capability the renderer cannot honor anyway.
+  assert.equal(subframeNavigationAllowed('http://[::1]:8734/preview/', ORIGIN, mountFrame(), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('http://[0::1]:8734/preview/', ORIGIN, mountFrame(), trustedDetails), false)
 
   // The privileged app origin stays forbidden however the loopback host is spelled —
   // matching by port, not by origin string, closes the localhost/127.0.0.1 swap.
   assert.equal(subframeNavigationAllowed(`${ORIGIN}/`, ORIGIN, mountFrame(), trustedDetails), false)
   assert.equal(subframeNavigationAllowed('http://localhost:4321/', ORIGIN, mountFrame(), trustedDetails), false)
-  assert.equal(subframeNavigationAllowed('http://[::1]:4321/api/bot', ORIGIN, mountFrame(), trustedDetails), false)
   assert.equal(subframeNavigationAllowed('http://127.1:4321/', ORIGIN, mountFrame(), trustedDetails), false)
 
   // Everything outside plain-http loopback stays refused: external hosts, external
@@ -462,6 +465,7 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
     'https://127.0.0.1:8734/preview/',
     'https://localhost:8734/',
     'http://127.0.0.2:8734/',
+    'http://[::1]:8734/',
     'http://foo.localhost:8734/',
     'http://localhost.evil.test:8734/',
     'http://[::ffff:127.0.0.1]:8734/',
@@ -491,7 +495,6 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
   assert.equal(subframeNavigationAllowed(preview, ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('http://127.0.0.1:8734/preview/other.html', ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('http://localhost:9090/hmr', ORIGIN, loaded), true)
-  assert.equal(subframeNavigationAllowed('http://[::1]:8734/', ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('about:blank', ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, loaded), true)
   // …but the confinement never leaves loopback, and never re-enters the app origin
@@ -502,7 +505,7 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
     `${ORIGIN}/`,
     `${ORIGIN}/settings`,
     'http://localhost:4321/',
-    'http://[::1]:4321/api/bot',
+    'http://[::1]:8734/',
     'https://127.0.0.1:8734/upgrade-insecure',
     'file:///etc/passwd',
     `blob:${ORIGIN}/escape`,
