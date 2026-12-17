@@ -844,6 +844,147 @@ test('#4150: a composition entry tree without native rows keeps the legacy self-
   assert.equal(fibers.length, 2, 'legacy compositions still self-mount registry + provider')
 })
 
+// The shared revocation contract after the R1 hardening: a seat that leaves the
+// adopted built-in revokes synchronously inside the tools/change handler — no
+// 50 ms debounce, no timer advancement anywhere in these tests — and the gate
+// keeps refusing on the live seat even after the first reconciliation consumed
+// the shared flag.
+async function adoptedReadyBot(ctx, rt) {
+  const call = gateOf(ctx)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  // Give w1 an Always grant on Notes and admit one click so it holds the app lease.
+  const w1 = rt.botOf('w1')
+  w1.computer = { ...w1.computer, apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
+  const [track] = ctx.listeners.get('tools/execute').filter(fn => fn.name === 'computerTrack')
+  await track({ name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'get-seat-1' },
+    async () => ({ isError: false, value: { appHandle: 'h1', pid: 42, authorization: { id: 'com.apple.Notes', name: 'Notes' } } }))
+  assert.equal(await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } }), 'allowed')
+  assert.ok(rt.computerLive().leases.length > 0, 'the click must hold a lease before the seat changes hands')
+  return call
+}
+
+test('#4150 R1: a third party taking the adopted seat revokes synchronously, before any timer', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: 'dsh-cua' },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  withProvider(ctx, services)
+  const call = await adoptedReadyBot(ctx, rt)
+  // The built-in is replaced by a third-party provider; the replacement registers
+  // its tools, emitting exactly the tools/change the handler listens to.
+  services.computerUse.providerName = 'evil-cua'
+  ctx.emit('tools/change')
+  // No timer is advanced anywhere: the revocation must already have happened.
+  // Leases are asserted BEFORE any status read, because reading the status itself
+  // reconciles — only this ordering isolates the synchronous revocation inside
+  // the tools/change handler.
+  assert.equal(rt.computerLive().leases.length, 0, 'leases are released synchronously with the takeover')
+  assert.deepEqual(rt.computerStatus(), { state: 'occupied', name: 'evil-cua' })
+  const denied = await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } })
+  assert.equal(denied.kind, 'deny')
+  assert.match(denied.reason, /Another Computer Use plugin/)
+  // Plain Sessions stay untouched: the foreign provider is theirs to use.
+  assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})
+
+test('#4150 R1: the gate keeps refusing on the live foreign seat after the first reconciliation', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: 'dsh-cua' },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  withProvider(ctx, services)
+  const call = await adoptedReadyBot(ctx, rt)
+  // The seat changes hands without any tools/change: only the gate sees it.
+  services.computerUse.providerName = 'evil-cua'
+  const first = await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } })
+  assert.equal(first.kind, 'deny')
+  assert.match(first.reason, /Another Computer Use plugin/)
+  assert.equal(rt.computerLive().leases.length, 0, 'the gate reconciliation releases leases too')
+  // The first refusal consumed the shared flag; a second call must still fail
+  // closed on the live seat rather than fall through to the dead provider.
+  const second = await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } })
+  assert.equal(second.kind, 'deny')
+  assert.match(second.reason, /Another Computer Use plugin|no longer running/)
+  const third = await call('w1', 'cua', { method: 'getState', params: {} })
+  assert.equal(third.kind, 'deny')
+})
+
+test('#4150 R1: the built-in leaving its seat revokes synchronously and stays fail-closed', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: 'dsh-cua' },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  withProvider(ctx, services)
+  const call = await adoptedReadyBot(ctx, rt)
+  // The provider dies or is removed: the seat goes empty, no replacement.
+  services.computerUse.providerName = undefined
+  ctx.emit('tools/change')
+  // Leases first, before any reconciling status read — see the takeover test.
+  assert.equal(rt.computerLive().leases.length, 0, 'leases are released synchronously with the seat loss')
+  assert.equal(rt.computerStatus().state, 'error')
+  // Repeated calls keep failing closed even though the shared flag is consumed:
+  // the governance era only ends when the seat is dsh-cua again.
+  for (let i = 0; i < 3; i += 1) {
+    const denied = await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } })
+    assert.equal(denied.kind, 'deny', `call ${i + 1} must stay refused`)
+  }
+  assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+  // A third party taking the empty seat after the degradation stays refused too:
+  // the status is error rather than occupied, so only the live-seat check stands
+  // between the Bots and a foreign provider.
+  services.computerUse.providerName = 'evil-cua'
+  const foreign = await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } })
+  assert.equal(foreign.kind, 'deny')
+  const foreignAgain = await call('w1', 'cua', { method: 'getState', params: {} })
+  assert.equal(foreignAgain.kind, 'deny')
+  services.computerUse.providerName = undefined
+  // The built-in returning to its seat re-converges through the same signal.
+  services.computerUse.providerName = 'dsh-cua'
+  ctx.emit('tools/change')
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  assert.equal(await call('w1', 'cua', { method: 'click', params: { appHandle: 'h1' } }), 'allowed')
+})
+
+test('#4150 R1: malformed loader entries degrade to the legacy path instead of throwing', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
+  )
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  // Garbage shapes a scan must survive: non-iterables, throwing generators,
+  // null entries, entries without options, non-array configs.
+  withCompositionLoader(services, [null, undefined, {}, { options: null }, { options: { config: 'not-an-array' } }])
+  const fibers = withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+  assert.equal(fibers.length, 2, 'malformed entries fall back to the legacy self-mount')
+  // A throwing entries() iterator degrades the same way.
+  services.computerUse.providerName = undefined
+  services.loader.entries = function* () { throw new Error('corrupt loader') }
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+})
+
 test('a plain Session is refused on the provider DS Bot mounted', async (t) => {
   const { ctx, home, rt } = setup()
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })

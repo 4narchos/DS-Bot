@@ -778,6 +778,7 @@ export function install(rt) {
         await providerFiber.await?.()
         if (stopped || !enabled()) return
         mountedByUs = true
+        adoptedBuiltin = false
         if (adoptOrOccupyExisting()) {
           // The built-in claimed the seat while our fiber started: drop the duplicate
           // copy we just mounted so it never competes with the composition's provider.
@@ -1055,7 +1056,10 @@ export function install(rt) {
     if (providerStatus.shared !== true) return false
     const currentName = service('computerUse')?.providerName
     if (currentName === BUILTIN_PROVIDER_NAME) return false
-    adoptedBuiltin = false
+    // `adoptedBuiltin` deliberately survives the degradation: it marks the
+    // governance era, so the gate keeps refusing bot calls even after this
+    // first reconciliation consumed the shared flag — otherwise the second
+    // call would fall through every check against a dead or foreign seat.
     setProviderStatus(currentName !== undefined
       ? { state: 'occupied', name: String(currentName) }
       : { state: 'error', message: 'DSH Computer Use is no longer running.' })
@@ -1299,15 +1303,22 @@ export function install(rt) {
     // event, so the tool change is the deterministic adoption signal. While DS Bot
     // is still waiting on the composition provider (loading/error/missing — but
     // never an occupied foreign seat, which must stay fail-closed), a claimed
-    // `dsh-cua` seat converges to ready without waiting for a manual retry.
-    if (enabled() && !mountedByUs && !adoptedBuiltin
+    // `dsh-cua` seat converges to ready without waiting for a manual retry. This
+    // intentionally does not exclude the adopted era: after a crash degradation,
+    // the provider returning to its seat re-converges the same way.
+    if (enabled() && !mountedByUs
       && ['loading', 'error', 'missing'].includes(providerStatus.state)
       && service('computerUse')?.providerName === BUILTIN_PROVIDER_NAME) {
       adoptedBuiltin = true
       mountedPackage = undefined
       setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
     }
-    if (refreshTimer === undefined) {
+    // A seat loss must never ride the 50 ms masking debounce: a removed or
+    // third-party-replaced built-in revokes synchronously, before any running
+    // agent is re-admitted below — switching to occupied/error, releasing leases,
+    // and aborting in-flight calls right now.
+    const seatReconciled = reconcileSharedProvider()
+    if (!seatReconciled && refreshTimer === undefined) {
       refreshTimer = setTimeout(() => {
         refreshTimer = undefined
         if (!stopped && !reconcileSharedProvider()) refreshComputer()
@@ -2346,6 +2357,25 @@ export function install(rt) {
           ? 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.'
           : 'DSH Computer Use is no longer running. The user can check Settings → Computer use.',
       }
+    }
+    // The live seat is the final authority, checked on every single call — the
+    // status snapshot alone goes stale the moment the provider changes hands:
+    // - a foreign seat never serves DS Bot's Bots, whoever mounted it (a provider
+    //   DS Bot mounted itself can never be displaced, so this cannot false-fire);
+    // - a governance era that began by adopting the built-in ends the moment the
+    //   seat stops being `dsh-cua`, whether the seat is now empty (the provider
+    //   died or was removed) or was taken over. This refusal persists past the
+    //   first reconciliation, which would otherwise consume the shared flag and
+    //   fail open on the next call.
+    // Neither clause fires while the seat is merely unclaimed (`undefined`)
+    // outside an adopted era, which keeps consent/lease admission independent of
+    // any mounted provider.
+    const liveSeat = service('computerUse')?.providerName
+    if (!mountedByUs && liveSeat !== undefined && liveSeat !== BUILTIN_PROVIDER_NAME) {
+      return { kind: 'deny', reason: 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.' }
+    }
+    if (adoptedBuiltin && liveSeat !== BUILTIN_PROVIDER_NAME) {
+      return { kind: 'deny', reason: 'DSH Computer Use is no longer running. The user can check Settings → Computer use.' }
     }
     const level = effectiveLevelOf(bot)
     normalizeCuaExecutionArguments(exec)
