@@ -4,6 +4,7 @@ Machine-oriented engineering reference for extending **DS Bot** across all suppo
 
 - **Bundled runtime skill:** [`ds-bot/src/host/skills/ds-bot-plugin-dev/SKILL.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/SKILL.md) with progressive-disclosure references:
   - [`capabilities-and-mcp.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/capabilities-and-mcp.md)
+  - [`side-apps-and-ui-plugins.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/side-apps-and-ui-plugins.md)
   - [`dsh-plugins-and-connectors.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/dsh-plugins-and-connectors.md)
   - [`local-agents-and-core.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/local-agents-and-core.md)
 - **Operations & recovery counterpart:** [Self-Maintenance & Operations Reference](self-maintenance.md) (`ds-bot-maintenance`).
