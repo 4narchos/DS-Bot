@@ -612,10 +612,15 @@ export function install(rt) {
         if (!sid) return { sessionId: null, botId: null, botName: null, roomId: null, roomName: null }
         const taskOwner = rt.taskOwners?.get?.(sid)
         const groupOwner = rt.groupOwners?.get?.(sid)
-        const rawRoomId = typeof groupOwner === 'string' ? groupOwner : (groupOwner?.roomId ?? taskOwner?.roomId ?? null)
+        const ownRoom = rt.roomOf?.(sid)
+        const rawRoomId = ownRoom?.id
+          ?? (typeof groupOwner === 'string' ? groupOwner : groupOwner?.roomId)
+          ?? taskOwner?.roomId
+          ?? rt.pastOwners?.get?.(sid)?.roomId
+          ?? null
         const botId = rt.chatOwners?.get?.(sid) ?? rt.selfOf?.(sid) ?? taskOwner?.botId ?? null
         const bot = botId ? rt.botOf?.(botId) : null
-        const room = rawRoomId ? rt.roomOf?.(rawRoomId) : null
+        const room = ownRoom ?? (rawRoomId ? rt.roomOf?.(rawRoomId) : null)
         return {
           sessionId: sid,
           botId: bot?.id ?? botId,
@@ -701,7 +706,7 @@ export function install(rt) {
         }
         // Validate sessionId strictly against team ownership (bot chat, group, or task) — never forward arbitrary sessions.
         const resolved = host.resolveSessionContext(sessionId)
-        const directRoom = rt.roomOf?.(sessionId) ?? (resolved.roomId ? rt.roomOf?.(resolved.roomId) : undefined)
+        const directRoom = resolved.roomId ? rt.roomOf?.(resolved.roomId) : undefined
         if (directRoom) return await deliverToRoom(directRoom)
         const directBot = rt.botOf?.(sessionId) ?? (resolved.botId ? rt.botOf?.(resolved.botId) : undefined)
         if (directBot) return await deliverToBot(directBot)
