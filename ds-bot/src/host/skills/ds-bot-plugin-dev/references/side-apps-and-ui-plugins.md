@@ -55,11 +55,11 @@ ctx.slot({
 - `sessionId` (`string | null`): active DM, group, or Classic session ID.
 - `team` (`object`): live team snapshot (`roster`, Bots, rooms).
 - `actions` (`object`): DS Bot client actions (`openFile`, `openFiles`, `openBrowser`, `browserOpenUrl`, `reportError`, etc.).
-- `visible` (`boolean`): right panel visibility (`false` while hidden/leaving).
-- `active` (`boolean`): whether this plugin tab is the selected tab.
+- `visible` (`boolean`): `true` only when the right panel is open and this plugin tab is selected (`WorkspacePaneBody` currently passes `panelVisible && activeTab === 'plugin:<id>'` to both `visible` and `active`).
+- `active` (`boolean`): whether this plugin tab is currently visible and selected (currently identical to `visible`).
 
 **Mandatory component practices:**
-- Gate timers, polling, and heavy work on `visible && active`.
+- Gate timers, polling, and heavy work on `visible && active`. Both are the same boolean today, and both become `false` when another right-panel tab is selected. The pane stays mounted while hidden, so do not treat a `false` → `true` edge as a fresh mount or reload unsaved input.
 - Abort stale async requests with `AbortController` when `sessionId` changes.
 - Style exclusively with `--bt-*` tokens (`--bt-main`, `--bt-sidebar`, `--bt-card`, `--bt-ink`, `--bt-ink-2`, `--bt-ink-3`, `--bt-line`, `--bt-line-2`, `--bt-hover`, `--bt-active`, `--bt-accent`, `--bt-accent-ink`, `--bt-danger`, `--bt-green`, `--bt-font`, `--bt-mono`) so both light/dark modes and custom themes work cleanly.
 - Call same-origin host endpoints via relative `fetch('/api/...')` so the authenticated session cookie applies automatically.

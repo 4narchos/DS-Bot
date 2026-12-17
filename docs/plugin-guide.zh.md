@@ -156,11 +156,11 @@ ctx.slot({
 | `sessionId` | `string \| null` | 当前所在对话的 Session ID（Bot 私聊、群聊或经典模式会话）；切对话时会更新 |
 | `team` | `object` | 当前团队只读快照与状态源（如 `roster`、Bot/群聊信息等） |
 | `actions` | `object` | DS Bot 客户端动作集（如 `openFile`、`openFiles`、`openBrowser`、`browserOpenUrl`、`reportError` 等） |
-| `visible` | `boolean` | 整个右侧栏是否处于可见状态（收起/离场动画期间为 `false`） |
-| `active` | `boolean` | 当前是否选中了你的这个插件标签 |
+| `visible` | `boolean` | 仅当右侧栏处于展开可见状态**且**当前选中本插件标签时为 `true`（`WorkspacePaneBody` 当前向 `visible` 与 `active` 均传入 `panelVisible && activeTab === 'plugin:<id>'`） |
+| `active` | `boolean` | 当前插件标签是否处于可见且选中状态（当前与 `visible` 取值一致） |
 
 **生命周期最佳实践**：
-- 轮询、定时器、动画、订阅刷新等重操作，一律以 `visible && active` 为门控条件，切去其他标签或收起面板时立即暂停。
+- 轮询、定时器、动画、订阅刷新等重操作，一律以 `visible && active` 为门控条件。切到其他标签或收起面板时两者都会变为 `false`。宿主保持该标签挂载（仅 `hidden`），组件状态在切回后仍在，不要在 `visible` / `active` 重新变为 `true` 时无条件覆盖未保存输入。
 - 切换 `sessionId` 时注意清理旧会话的异步请求（使用 `AbortController` 或取消标志位），防止竞态回写。
 - 如需读取宿主数据或自定义后端接口，使用同源相对路径 `fetch('/api/...')`（自动携带当前桌面端会话认证），不要硬编码端口或绕过主机权限边界。
 
@@ -247,10 +247,14 @@ export function apply(ctx) {
     const [note, setNote] = React.useState('')
     const [savedAt, setSavedAt] = React.useState(null)
 
+    const loadedKeyRef = React.useRef(null)
+
     React.useEffect(() => {
       if (!visible || !active) return undefined
-      // 仅在面板可见且本标签激活时拉取或同步状态
+      // 仅在面板可见且本标签激活、且会话发生切换时拉取初始草稿，避免切回标签覆盖未保存输入
       const key = `session-inspector:${sessionId ?? 'none'}`
+      if (loadedKeyRef.current === key) return undefined
+      loadedKeyRef.current = key
       try {
         setNote(localStorage.getItem(key) ?? '')
       } catch {

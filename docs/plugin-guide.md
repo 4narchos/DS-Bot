@@ -156,11 +156,11 @@ Your component receives these **5 props**:
 | `sessionId` | `string \| null` | Active conversation session ID (Bot DM, group chat, or Classic session) |
 | `team` | `object` | Live team snapshot / store facade (`roster`, Bots, rooms, etc.) |
 | `actions` | `object` | DS Bot client actions (`openFile`, `openFiles`, `openBrowser`, `browserOpenUrl`, `reportError`, etc.) |
-| `visible` | `boolean` | Whether the right panel itself is currently visible (`false` while closing/hidden) |
-| `active` | `boolean` | Whether this specific plugin tab is currently selected |
+| `visible` | `boolean` | `true` only when the right panel is open **and** this plugin tab is currently selected (`WorkspacePaneBody` currently passes `panelVisible && activeTab === 'plugin:<id>'` to both `visible` and `active`) |
+| `active` | `boolean` | Whether this plugin tab is currently visible and selected (currently identical to `visible`) |
 
 **Lifecycle best practices**:
-- Gate polling, timers, and expensive subscriptions on `visible && active`.
+- Gate polling, timers, and expensive subscriptions on `visible && active`. Both are `false` when another right-panel tab is selected, not only when the panel is hidden. The host keeps the tab mounted (`hidden`), so React state survives a tab switch — do not reload saved drafts on every `visible` / `active` rising edge.
 - Cancel in-flight async work when `sessionId` changes (`AbortController` or cancellation flag).
 - Talk to host routes over same-origin relative `fetch('/api/...')` so the authenticated desktop session cookie applies automatically.
 
@@ -247,9 +247,13 @@ export function apply(ctx) {
     const [note, setNote] = React.useState('')
     const [savedAt, setSavedAt] = React.useState(null)
 
+    const loadedKeyRef = React.useRef(null)
+
     React.useEffect(() => {
       if (!visible || !active) return undefined
       const key = `session-inspector:${sessionId ?? 'none'}`
+      if (loadedKeyRef.current === key) return undefined
+      loadedKeyRef.current = key
       try {
         setNote(localStorage.getItem(key) ?? '')
       } catch {
