@@ -2,16 +2,19 @@
 // capability diagnostic helpers. Runs directly under Node for unit tests.
 
 import { RUNNING_STATES } from '../../../ds-bot/src/shared/mark-states.js'
+import { lookOf } from '../../../ds-bot/src/shared/characters.js'
+import { GRADIENTS, INKS, inkName, isHex } from '../../../ds-bot/src/shared/inks.js'
 import type { Bot, Room, TeamState } from '../connection.ts'
 import { pendingItemsOf, type PendingItem } from '../nav/pending.ts'
 import type { ChatTarget } from '../screens/TeamList.tsx'
 import { getLang, setLang, t } from '../ui/i18n.ts'
-import { roomTitle, workPhrase, type WorkDetail } from '../ui/phrases.ts'
+import { roomTitle, workPhrase, workStage, type WorkDetail, type WorkStage } from '../ui/phrases.ts'
 import { buildOpenChatUrl, type NotifyPrefs } from './notifications.ts'
 
 export const LIVE_SETTLE_MS = 15_000
 
 export type LiveActivityKind = 'running' | 'waiting' | 'done' | 'failed'
+export type LiveStage = WorkStage | 'waiting' | 'done' | 'failed'
 export type LiveActivityBackend = 'activitykit' | 'android16' | 'xiaomi_focus' | 'android16+xiaomi_focus' | 'none'
 
 export interface LiveActivityPayload {
@@ -34,6 +37,16 @@ export interface LiveActivityPayload {
   staleLabel?: string
   isForeground?: boolean
   forceRefresh?: boolean
+  stage?: LiveStage
+  stageLabel?: string
+  steps?: LiveStage[]
+  avatarColor?: string
+  waitGroups?: { kind: string; count: number; label: string }[]
+  waitSuffix?: string
+  waitBotsText?: string
+  leadName?: string
+  leadText?: string
+  othersText?: string
 }
 
 export interface LiveActivityStatus {
@@ -61,6 +74,11 @@ export interface TrackedLiveTarget {
   sinceMs?: number
   lastTurn?: number
   lastFailureAt?: number
+  stage?: LiveStage
+  // Recent action kinds for this turn, oldest first (at most four).
+  steps?: LiveStage[]
+  // The Bot's own avatar ink (hex) for the island's real avatar shape.
+  color?: string
 }
 
 export interface LiveSettleState {
@@ -70,6 +88,7 @@ export interface LiveSettleState {
   targetId: string
   title: string
   character: string
+  avatarColor?: string
   detailText: string
   publicText: string
   deepLink: string
@@ -181,6 +200,43 @@ function staleLabelFor(locale: 'zh' | 'en'): string {
   return locale === 'zh' ? '后台已暂停' : 'Paused in background'
 }
 
+// The widget maps a bot's character id to a glyph. Normalize legacy aliases (hex → bloom)
+// and unknown ids so the island shows the same character as the app's avatar.
+function botCharacter(bot: Bot | undefined): string {
+  if (!bot) return 'bot'
+  return lookOf(bot).shape
+}
+
+// The Bot's own avatar ink as a hex color for the widget's 100-unit shape artwork.
+// The island is dark, so use the dark-theme ink; gradients pick their middle stop.
+function botAvatarColor(bot: Bot | undefined): string | undefined {
+  if (!bot) return undefined
+  const color = lookOf(bot).color
+  if (isHex(color)) return color
+  const gradient = (GRADIENTS as unknown as Record<string, [number, string][]>)[color]
+  if (gradient && gradient.length > 0) return gradient[Math.floor(gradient.length / 2)][1]
+  return (INKS as Record<string, string[]>)[inkName(color)]?.[1]
+}
+
+// Human wording for the stage badge. Reuses the existing work phrases so the island
+// never shows a raw tool name.
+function stageLabelFor(stage: LiveStage): string {
+  switch (stage) {
+    case 'thinking': return t('Thinking about it')
+    case 'search': return t('Searching online')
+    case 'browse': return t('Reading a page')
+    case 'command': return t('Running shell commands')
+    case 'read': return t('Opening a file')
+    case 'write': return t('Writing changes')
+    case 'memory': return t('Checking memory')
+    case 'send': return t('Sending a message')
+    case 'waiting': return t('Waiting for you')
+    case 'done': return t('Completed')
+    case 'failed': return t('Turn failed')
+    default: return t('On it')
+  }
+}
+
 function genericWaitingText(kind: string): string {
   switch (kind) {
     case 'approval':
@@ -209,6 +265,46 @@ function genericWaitingText(kind: string): string {
   }
 }
 
+// Waiting items grouped for the island's compact stat tiles. Only the first three
+// kinds are shown; anything left is aggregated into "Other".
+const WAIT_KIND_ORDER = ['approval', 'question', 'secret', 'connector', 'handoff', 'view', 'blocked', 'mail']
+
+function waitKindLabel(kind: string): string {
+  switch (kind) {
+    case 'approval': return t('Approval')
+    case 'question': return t('Question')
+    case 'secret': return t('Secrets')
+    case 'connector': return t('Connectors')
+    case 'handoff': return t('Browser')
+    case 'view': return t('View')
+    case 'blocked': return t('Stuck')
+    case 'mail': return t('Email')
+    default: return t('Other')
+  }
+}
+
+function waitingGroups(items: PendingItem[]): { kind: string; count: number; label: string }[] {
+  const counts = new Map<string, number>()
+  for (const item of items) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1)
+  const rank = (kind: string): number => {
+    const at = WAIT_KIND_ORDER.indexOf(kind)
+    return at < 0 ? WAIT_KIND_ORDER.length : at
+  }
+  const kinds = [...counts.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+  const shown = kinds.slice(0, 3)
+  const groups = shown.map(kind => ({ kind, count: counts.get(kind) ?? 0, label: waitKindLabel(kind) }))
+  const rest = kinds.slice(3).reduce((sum, kind) => sum + (counts.get(kind) ?? 0), 0)
+  if (rest > 0) groups.push({ kind: 'other', count: rest, label: t('Other') })
+  return groups
+}
+
+// Drop bare tool ids ("run_command") from an approval summary so the island never
+// shows a raw tool name to the user.
+function waitingLeadLine(summary: string): string {
+  const parts = cleanLine(summary).split(/\s+·\s+/).filter(part => !/^[a-z]+(?:_[a-z]+)+$/.test(part))
+  return cleanLine(parts.join(' · ') || summary, 64)
+}
+
 function sameChatTarget(
   activeChat: ChatTarget | null | undefined,
   kind: 'bot' | 'room' | 'agent' | 'needs',
@@ -228,6 +324,7 @@ interface ActiveEntry {
   tracked: TrackedLiveTarget
   tier: number // 0 = foreground DM/room, 1 = activity/agent, 2 = background task
   detail: string
+  stage: WorkStage
   deepLink: string
 }
 
@@ -302,6 +399,7 @@ function collectActiveEntries(
     addEntry({
       tier: 0,
       detail,
+      stage: workStage(primaryMember),
       deepLink: buildOpenChatUrl({ kind: 'room', id: roomId, ...(hostId ? { hostId } : {}) }),
       tracked: {
         key,
@@ -333,13 +431,15 @@ function collectActiveEntries(
     addEntry({
       tier: 0,
       detail: workPhrase(workBot),
+      stage: workStage(workBot),
       deepLink: buildOpenChatUrl({ kind: 'bot', id: botId, ...(hostId ? { hostId } : {}) }),
       tracked: {
         key,
         targetKind: 'bot',
         targetId: botId,
         name: bot?.name || 'DS Bot',
-        character: bot?.avatar?.shape || 'bot',
+        character: botCharacter(bot),
+        color: botAvatarColor(bot),
         sessionId,
         sinceMs,
         lastTurn: bot?.latestTurn,
@@ -361,13 +461,15 @@ function collectActiveEntries(
     addEntry({
       tier: 1,
       detail: workPhrase(word),
+      stage: workStage(word),
       deepLink: buildOpenChatUrl({ kind: 'bot', id: botId, ...(hostId ? { hostId } : {}) }),
       tracked: {
         key,
         targetKind: 'bot',
         targetId: botId,
         name: bot?.name || 'DS Bot',
-        character: bot?.avatar?.shape || 'bot',
+        character: botCharacter(bot),
+        color: botAvatarColor(bot),
         sessionId,
         sinceMs,
         lastTurn: bot?.latestTurn,
@@ -392,6 +494,7 @@ function collectActiveEntries(
     addEntry({
       tier: 1,
       detail: workPhrase(agentWork as WorkDetail),
+      stage: workStage(agentWork as WorkDetail),
       deepLink: buildOpenChatUrl({ kind: 'needs', ...(hostId ? { hostId } : {}) }),
       tracked: {
         key,
@@ -418,6 +521,7 @@ function collectActiveEntries(
         addEntry({
           tier: 2,
           detail: cleanLine(task.title) || t('Running background task'),
+          stage: 'working',
           deepLink: buildOpenChatUrl({ kind: 'room', id: task.roomId, ...(hostId ? { hostId } : {}) }),
           tracked: {
             key: roomKey,
@@ -439,13 +543,15 @@ function collectActiveEntries(
       addEntry({
         tier: 2,
         detail: cleanLine(task.title) || t('Running background task'),
+        stage: 'working',
         deepLink: buildOpenChatUrl({ kind: 'bot', id: bot.id, ...(hostId ? { hostId } : {}) }),
         tracked: {
           key: botKey,
           targetKind: 'bot',
           targetId: bot.id,
           name: bot.name,
-          character: bot.avatar?.shape || 'bot',
+          character: botCharacter(bot),
+          color: botAvatarColor(bot),
           sessionId: task.sessionId,
           sinceMs,
           lastTurn: bot.latestTurn,
@@ -455,7 +561,15 @@ function collectActiveEntries(
     }
   }
 
-  return [...entries.values()]
+  const collected = [...entries.values()]
+  for (const entry of collected) {
+    const previous = prevTrackedByKey.get(entry.tracked.key)
+    const previousSteps = previous?.steps ?? []
+    const last = previousSteps[previousSteps.length - 1]
+    entry.tracked.stage = entry.stage
+    entry.tracked.steps = last === entry.stage ? previousSteps : [...previousSteps, entry.stage].slice(-4)
+  }
+  return collected
 }
 
 function detectFailureForTracked(
@@ -521,12 +635,15 @@ function buildSettlePayload(
     badgeCount: 0,
     accentHex: LIVE_ACCENTS[settle.kind],
     character: settle.character,
+    ...(settle.avatarColor ? { avatarColor: settle.avatarColor } : {}),
     preview: opts.preview,
     deepLink: settle.deepLink,
     eventId: settle.eventId,
     locale: opts.locale,
     staleLabel: staleLabelFor(opts.locale),
     isForeground: opts.isForeground,
+    stage: settle.kind,
+    stageLabel: stageLabelFor(settle.kind),
   }
 }
 
@@ -576,11 +693,9 @@ export function reduceLiveActivity(
       const primaryBot = primary.botId ? botById.get(primary.botId) : undefined
       const singleTargetTitle = primaryRoom ? roomTitle(primaryRoom) : (primaryBot?.name || 'DS Bot')
       const title = totalWaiting > 1 ? t('Needs you') : singleTargetTitle
-      const character = totalWaiting > 1
-        ? 'inbox'
-        : primaryRoom
-          ? 'room'
-          : (primaryBot?.avatar?.shape || 'bot')
+      const character = primaryRoom
+        ? 'room'
+        : botCharacter(primaryBot)
       const publicText = totalWaiting > 1
         ? t('{count} items waiting for you', { count: totalWaiting })
         : genericWaitingText(primary.kind)
@@ -597,6 +712,12 @@ export function reduceLiveActivity(
             ? buildOpenChatUrl({ kind: 'bot', id: primary.botId, ...(hostId ? { hostId } : {}) })
             : buildOpenChatUrl({ kind: 'needs', ...(hostId ? { hostId } : {}) })
       const sinceMs = validEpochMs(primary.at)
+      const avatarColor = primaryRoom ? undefined : botAvatarColor(primaryBot)
+      const waitGroups = waitingGroups(urgentWaiting)
+      const waitBots = new Set(urgentWaiting.map(item => item.botId ?? item.roomId ?? item.key)).size
+      const leadText = opts.prefs.preview ? waitingLeadLine(primary.summary) : ''
+      // If the summary already starts with the target name, show it alone instead of "Coder · Coder ...".
+      const leadName = leadText.toLowerCase().startsWith(singleTargetTitle.toLowerCase()) ? '' : singleTargetTitle
       const payload: LiveActivityPayload = {
         enabled: true,
         active: true,
@@ -616,6 +737,14 @@ export function reduceLiveActivity(
         locale,
         staleLabel: staleLabelFor(locale),
         isForeground: opts.isForeground,
+        stage: 'waiting',
+        stageLabel: genericWaitingText(primary.kind),
+        waitGroups,
+        waitSuffix: t('waiting for you'),
+        waitBotsText: t('{count} Bots', { count: waitBots }),
+        ...(leadName ? { leadName } : {}),
+        ...(leadText ? { leadText } : {}),
+        ...(avatarColor ? { avatarColor } : {}),
       }
       return {
         payload: withForce(payload),
@@ -663,6 +792,11 @@ export function reduceLiveActivity(
         locale,
         staleLabel: staleLabelFor(locale),
         isForeground: opts.isForeground,
+        stage: primary.stage,
+        stageLabel: stageLabelFor(primary.stage),
+        ...(primary.tracked.steps ? { steps: primary.tracked.steps } : {}),
+        ...(badgeCount > 0 ? { othersText: t('{count} Bots also working', { count: badgeCount }) } : {}),
+        ...(primary.tracked.color ? { avatarColor: primary.tracked.color } : {}),
       }
       return {
         payload: withForce(payload),
@@ -730,6 +864,7 @@ export function reduceLiveActivity(
         targetId: chosen.targetId,
         title,
         character: chosen.character,
+        ...(chosen.color ? { avatarColor: chosen.color } : {}),
         detailText: previewSnippet,
         publicText,
         deepLink,
@@ -797,6 +932,9 @@ export function buildLiveActivityPreviewPayload(
     staleLabel: staleLabelFor(locale),
     isForeground: true,
     forceRefresh: true,
+    stage: 'working',
+    stageLabel: stageLabelFor('working'),
+    steps: ['working'],
   }))
 }
 
