@@ -9,11 +9,20 @@ import { isDeepStrictEqual } from 'node:util'
 import * as zlib from 'node:zlib'
 
 const ZSTD_MAGIC = 0xfd2fb528
+const ZSTD_MAGIC_BYTES = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const ZSTD_SKIPPABLE_MASK = 0xfffffff0
 const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50
 const DICT_ID_BYTES = [0, 1, 2, 4]
 const EVENT_FRAME_MAX_BYTES = 64 * 1024
 const EVENT_FRAME_MAX_LINES = 256
+const TAIL_SCAN_MAX_CANDIDATES = 64
+const NON_ZSTD_ERROR_CODES = new Set([
+  'ERR_MEMORY_ALLOCATION_FAILED',
+  'ERR_OUT_OF_RANGE',
+  'ERR_INVALID_ARG_TYPE',
+  'ERR_INVALID_ARG_VALUE',
+  'ZSTD_error_memory_allocation',
+])
 const ZSTD_TAIL_CORRUPT = 'zstd-tail-corrupt'
 const JSONL_TAIL_TRUNCATED = 'jsonl-tail-truncated'
 const TAIL_TRUNCATION_CODES = new Set([ZSTD_TAIL_CORRUPT, JSONL_TAIL_TRUNCATED])
@@ -195,6 +204,79 @@ export function isTailTruncationIssue(issue) {
 }
 
 /**
+ * Whether an exception is a real Zstandard decompression/data/checksum error.
+ * Buffer-range and allocation failures (RangeError, ERR_MEMORY_ALLOCATION_FAILED,
+ * TypeError, ...) are caller/environment faults and must never be mistaken for a
+ * corrupt tail frame.
+ */
+export function isZstdDecompressError(error) {
+  if (error === null || typeof error !== 'object') return false
+  const name = typeof error.name === 'string' ? error.name : ''
+  if (name === 'RangeError' || name === 'TypeError' || name === 'ReferenceError' || name === 'SyntaxError') return false
+  if (error instanceof RangeError || error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) return false
+  const code = typeof error.code === 'string' ? error.code : ''
+  if (code === '' || NON_ZSTD_ERROR_CODES.has(code)) return false
+  return code.startsWith('ZSTD_error_') || code.startsWith('ERR_ZSTD_') || code === 'Z_BUF_ERROR' || code === 'Z_DATA_ERROR' || code === 'Z_STREAM_ERROR'
+}
+
+function containsJsonObjectLine(plain) {
+  let text
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(plain)
+  } catch {
+    return false
+  }
+  for (const line of text.split('\n')) {
+    if (line.length === 0) continue
+    try {
+      const parsed = JSON.parse(line)
+      if (isPlainObject(parsed) && typeof parsed.type === 'string') return true
+    } catch { /* keep scanning the candidate frame */ }
+  }
+  return false
+}
+
+// Frame 0 was readable but a later frame bound failed. A later, complete,
+// decompressible event frame proves the damage sits in the middle of the stream
+// (not at the crash tail), so the caller must keep failing closed instead of
+// silently dropping the remaining readable history.
+function laterZstdEventFrameExists(view, startIndex) {
+  let search = startIndex
+  let attempts = 0
+  while (attempts < TAIL_SCAN_MAX_CANDIDATES) {
+    const at = view.indexOf(ZSTD_MAGIC_BYTES, search)
+    if (at < 0) return false
+    search = at + 1
+    attempts += 1
+    let next
+    try {
+      next = nextZstdFrame(view, at)
+    } catch {
+      continue
+    }
+    if (next.skippable) continue
+    let plain
+    try {
+      plain = zlib.zstdDecompressSync(view.subarray(at, next.end))
+    } catch {
+      continue
+    }
+    if (plain.length > 0 && containsJsonObjectLine(plain)) return true
+  }
+  return false
+}
+
+function laterFrameDecompresses(frames, index) {
+  for (let j = index + 1; j < frames.length; j += 1) {
+    try {
+      const plain = zlib.zstdDecompressSync(frames[j].bytes)
+      if (plain.length > 0) return true
+    } catch { /* an unreadable later frame does not prove readable history follows */ }
+  }
+  return false
+}
+
+/**
  * Decode physical `sourceEventSeqs` (expanding `[start, end]` runs) into a flat array.
  * Returns `{ values, error }` so callers can collect fail-all diagnostics without stopping.
  */
@@ -316,6 +398,7 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
         next = nextZstdFrame(view, offset)
       } catch (error) {
         if (headerFrame === undefined) throw error
+        if (laterZstdEventFrameExists(view, offset + 1)) throw error
         tailIssue = { offset, droppedBytes: view.length - offset, reason: error?.message ?? String(error) }
         break
       }
@@ -345,11 +428,14 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
       headerLineBuffer = headerLineBuffer.subarray(0, firstNewline + 1)
     }
     let keptFrames = 0
-    for (const frame of frames) {
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i]
       let plain
       try {
         plain = zlib.zstdDecompressSync(frame.bytes)
       } catch (error) {
+        if (!isZstdDecompressError(error)) throw error
+        if (laterFrameDecompresses(frames, i)) throw error
         tailIssue = { offset: frame.start, droppedBytes: view.length - frame.start, reason: error?.message ?? String(error) }
         break
       }
@@ -385,6 +471,7 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
   }
 
   const events = []
+  const rawRows = []
   let carry = Buffer.alloc(0)
   const pushLine = lineBytes => {
     if (lineBytes.length === 0) return
@@ -400,6 +487,7 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
     } catch {
       throw new Error(`Corrupt session log: unparsable JSON at event row ${events.length}.`)
     }
+    rawRows.push(parsed)
     events.push(decodePhysicalEventRow(parsed, events.length, frameIssues))
   }
   for (const chunk of eventBuffers) {
@@ -428,7 +516,7 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
     throw new Error('Corrupt session log: no complete event records remain before the corrupt tail.')
   }
 
-  return { header, rawHeader, events, compressed: isCompressed, frameCount, frameIssues }
+  return { header, rawHeader, events, rawRows, compressed: isCompressed, frameCount, frameIssues }
 }
 
 /**
@@ -1048,6 +1136,84 @@ export function deriveVisibleMessages(events) {
     }
   }
   return surface.map(seq => messages.get(seq))
+}
+
+/**
+ * Tool calls announced by the final assistant/message of an open (never closed by
+ * step/end or turn/end) trailing step that have no recorded tool/result yet. A crash
+ * between tool/call and tool/result leaves exactly this shape at the log tail; DSH
+ * cold recovery closes them, so the repair planner must not reject a prefix carrying
+ * them just because it also had to repair an earlier closed turn.
+ */
+function trailingOpenStepToolCalls(events) {
+  if (!Array.isArray(events) || events.length === 0) return new Set()
+  let turn = null
+  let step = null
+  let openStepStart = -1
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i]
+    const data = isPlainObject(ev?.data) ? ev.data : {}
+    if (ev?.type === 'turn/start') {
+      turn = data.turn ?? null
+      step = null
+      openStepStart = -1
+    } else if (ev?.type === 'turn/end' || ev?.type === 'session/end-seed') {
+      turn = null
+      step = null
+      openStepStart = -1
+    } else if (ev?.type === 'step/start') {
+      step = data.step ?? null
+      openStepStart = i
+    } else if (ev?.type === 'step/end') {
+      step = null
+      openStepStart = -1
+    }
+  }
+  if (turn === null || step === null || openStepStart < 0) return new Set()
+  let lastAssistantIndex = -1
+  for (let i = openStepStart + 1; i < events.length; i += 1) {
+    if (events[i]?.type === 'assistant/message') lastAssistantIndex = i
+  }
+  if (lastAssistantIndex < 0) return new Set()
+  for (let i = lastAssistantIndex + 1; i < events.length; i += 1) {
+    const type = events[i]?.type
+    if (type === 'user/message' || type === 'assistant/message') return new Set()
+  }
+  const assistant = events[lastAssistantIndex]
+  const assistantData = isPlainObject(assistant.data) ? assistant.data : {}
+  if (assistantData.turn !== turn || assistantData.step !== step) return new Set()
+  const content = isPlainObject(assistantData.message) && Array.isArray(assistantData.message.content)
+    ? assistantData.message.content
+    : []
+  const callIds = content
+    .filter(block => isPlainObject(block) && block.type === 'tool-call'
+      && typeof block.id === 'string' && block.id.length > 0)
+    .map(block => block.id)
+  if (callIds.length === 0) return new Set()
+  const resolved = new Set()
+  for (let i = lastAssistantIndex + 1; i < events.length; i += 1) {
+    const ev = events[i]
+    if (ev?.type !== 'tool/result') continue
+    const data = isPlainObject(ev.data) ? ev.data : {}
+    const message = isPlainObject(data.message) ? data.message : undefined
+    const id = typeof message?.toolCallId === 'string' && message.toolCallId.length > 0
+      ? message.toolCallId
+      : (typeof message?.source?.callId === 'string' && message.source.callId.length > 0
+        ? message.source.callId
+        : undefined)
+    if (id !== undefined) resolved.add(id)
+  }
+  return new Set(callIds.filter(id => !resolved.has(id)))
+}
+
+function malformedToolHistoryOf(events, messages) {
+  const malformed = findMalformedToolHistory(messages)
+  if (malformed === undefined || malformed.kind !== 'missing-tool-result') return malformed
+  const trailing = trailingOpenStepToolCalls(events)
+  if (trailing.size > 0 && malformed.callIds.length > 0 && malformed.callIds.every(id => trailing.has(id))) {
+    return undefined
+  }
+  return malformed
 }
 
 /**
@@ -2405,7 +2571,7 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
           reason: `repaired messages could not be derived: ${error?.message ?? error}`,
         }
       }
-      const malformed = findMalformedToolHistory(repairedMessages)
+      const malformed = malformedToolHistoryOf(candidate, repairedMessages)
       if (malformed !== undefined) {
         return {
           status: 'unrepairable',
@@ -2505,7 +2671,7 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
             reason: `repaired messages could not be derived: ${error?.message ?? error}`,
           }
         }
-        const malformed = findMalformedToolHistory(repairedMessages)
+        const malformed = malformedToolHistoryOf(finalEvents, repairedMessages)
         if (malformed !== undefined) {
           return {
             status: 'unrepairable',
