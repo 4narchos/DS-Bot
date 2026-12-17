@@ -751,6 +751,14 @@ test('live group API run ignores archived group segment approvals while still wa
   assert.equal(archivedEntry.sessionId, 'g-b1-old')
   assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
 
+  // Open an approval from a state.switching group member session — must NOT put the live run into waiting_human.
+  rt.state.switching['g-b1-switch'] = { botId: 'b1', roomId: 'r1' }
+  const pendingSwitching = ask({ agent: agentOf('g-b1-switch'), toolName: 'delegate_work', callId: 'c-switch-grp', reason: 'Switching segment approval' })
+  await ticks()
+  const switchingEntry = rt.approvalsView().find(e => e.sessionId === 'g-b1-switch')
+  assert.ok(switchingEntry)
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+
   // Open an approval from the live group member session — MUST put the live run into waiting_human.
   const pendingLive = ask({ agent: agentOf('g-b1-live'), toolName: 'delegate_work', callId: 'c-live-grp', reason: 'Live group approval' })
   await ticks()
@@ -761,6 +769,8 @@ test('live group API run ignores archived group segment approvals while still wa
 
   rt.answerApproval(liveEntry.id, 'allow')
   assert.equal(await pendingLive, 'allowed-once')
+  rt.answerApproval(switchingEntry.id, 'reject')
+  assert.equal(await pendingSwitching, 'rejected')
   rt.answerApproval(archivedEntry.id, 'reject')
   assert.equal(await pendingArchived, 'rejected')
 })

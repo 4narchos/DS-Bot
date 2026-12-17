@@ -994,7 +994,7 @@ export function createRunCoordinator(rt, auth) {
     if (ownerSid === undefined) return true
     if (tracker.sessions.has(ownerSid) || tracker.sessions.has(entry.sessionId)) return true
     if (rt.groupOwners?.get(ownerSid)?.roomId === tracker.run.target.id) return true
-    if (rt.pastOwners?.has(ownerSid)) return false
+    if (rt.pastOwners?.has(ownerSid) || rt.own?.(rt.state?.switching, ownerSid) !== undefined) return false
     return true
   }
 
