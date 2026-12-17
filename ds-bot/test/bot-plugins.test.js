@@ -137,7 +137,7 @@ test('Classic suspension survives a cold start before the client reports its mod
     },
   } }
   const first = startRuntime({
-    state: { version: 1, plugins: { slots: { browser: 'builtin:refs' } } },
+    state: { version: 1, plugins: { slots: { browser: 'builtin:bot-browser' } } },
     services,
   })
   t.after(first.stop)
@@ -153,10 +153,10 @@ test('Classic suspension survives a cold start before the client reports its mod
   await restarted.rt.plugins.reconcileAll()
   assert.equal(bundle.enabled, true)
   assert.deepEqual(toggles, [[bundle.name, true]])
-  assert.equal(restarted.rt.state.plugins.slots.browser, 'builtin:refs')
+  assert.equal(restarted.rt.state.plugins.slots.browser, 'builtin:bot-browser')
   assert.deepEqual((await restarted.call('plugins-surface', { mode: 'bot' })).value, { changed: true })
   assert.equal(bundle.enabled, false)
-  assert.equal(restarted.rt.plugins.getSlotActiveId('browser'), 'builtin:refs')
+  assert.equal(restarted.rt.plugins.getSlotActiveId('browser'), 'builtin:bot-browser')
 })
 
 test('A matching native provider registered late during resume still mounts', async (t) => {
@@ -331,10 +331,10 @@ test('parsePluginRegistry validates schemaVersion 1 and merges remote + offline 
     const snap = await manager.load({ force: true })
     assert.equal(snap.offline, false)
     assert.ok(snap.entries.some(e => e.id === 'dsh:custom-tool'))
-    // Offline bundled browser plugins remain included as curated fallback, without Ego Lite.
+    // No external browser plugins are bundled offline; built-in Bot Browser ships out of the box.
     assert.equal(snap.entries.some(e => e.id === 'dsh:dsh-ego-browser'), false)
-    assert.ok(snap.entries.some(e => e.id === 'mcp:playwright-mcp'))
-    assert.ok(snap.entries.some(e => e.id === 'mcp:chrome-devtools-mcp'))
+    assert.equal(snap.entries.some(e => e.id === 'mcp:playwright-mcp'), false)
+    assert.equal(snap.entries.some(e => e.id === 'mcp:chrome-devtools-mcp'), false)
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
@@ -342,31 +342,34 @@ test('parsePluginRegistry validates schemaVersion 1 and merges remote + offline 
 
 // --- Browser slot hot-switching, rollback on failure, late provider reconcile ---
 
-test('browser slot hot-switches between builtin:readonly, builtin:refs, and builtin:script cleanly', async (t) => {
+test('browser slot defaults to builtin:bot-browser, hot-switches with builtin:readonly, and maps legacy Playwright IDs', async (t) => {
   const { rt, call, stop } = startRuntime()
   t.after(stop)
   await rt.load()
 
-  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
-  assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), false)
-
-  const sw1 = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
-  assert.equal(sw1.ok, true)
-  assert.equal(sw1.value.slots.browser.active, 'builtin:refs')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:bot-browser')
   assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), true)
   assert.equal(rt.teamTools.some(tool => tool.name === 'browser_click'), true)
   assert.equal(rt.teamTools.some(tool => tool.name === 'browser_exec'), false)
 
-  const sw2 = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:script' })
-  assert.equal(sw2.ok, true)
-  assert.equal(sw2.value.slots.browser.active, 'builtin:script')
+  const sw1 = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })
+  assert.equal(sw1.ok, true)
+  assert.equal(sw1.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), false)
   assert.equal(rt.teamTools.some(tool => tool.name === 'browser_click'), false)
-  assert.equal(rt.teamTools.some(tool => tool.name === 'browser_exec'), true)
+
+  // Legacy Playwright slot targets normalize seamlessly to builtin:bot-browser.
+  for (const legacyId of ['builtin:refs', 'builtin:script', 'builtin:task']) {
+    const swLegacy = await call('plugins-slot-set', { slot: 'browser', id: legacyId })
+    assert.equal(swLegacy.ok, true)
+    assert.equal(swLegacy.value.slots.browser.active, 'builtin:bot-browser')
+    assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), true)
+  }
 
   const sw3 = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })
   assert.equal(sw3.ok, true)
   assert.equal(sw3.value.slots.browser.active, 'builtin:readonly')
-  assert.equal(rt.teamTools.some(tool => tool.name === 'browser_exec'), false)
+  assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), false)
 })
 
 test('failed native provider mount rolls back partially registered tools (sync and async)', async (t) => {
@@ -410,7 +413,7 @@ test('failed native provider mount rolls back partially registered tools (sync a
   assert.equal(r1.value.slots.browser.status, 'error')
   assert.match(r1.value.slots.browser.error, /sync mount boom/)
   assert.equal(rt.teamTools.some(tool => tool.name === 'broken_sync_tool'), false)
-  // Falls back safely to builtin:readonly.
+  // Falls back safely (fail-closed) to Read-only Browser.
   assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
 
   const r2 = await call('plugins-slot-set', { slot: 'browser', id: 'provider:broken-async' })
@@ -441,7 +444,7 @@ test('saved native browser provider auto-activates when it registers after start
 
   await rt.load()
   await rt.reconcilePlugins()
-  // Initially unavailable → safely fell back to builtin:readonly.
+  // Initially unavailable → fails closed to Read-only Browser until provider registers.
   assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
 
   // Later the third-party DSH plugin finishes loading and registers its provider.
@@ -834,16 +837,24 @@ test('real DSH ToolsService + SystemPromptService + Cordis provide contract', as
 test('catalog blocks chunked responses > 1MB and prevents third-party sources from hijacking bundled official IDs', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-cat-sec-'))
   try {
-    // 1. Third-party source tries to hijack `mcp:playwright-mcp` when official source is offline.
+    // 1. Third-party source tries to hijack a bundled curated ID when official source is offline.
     const mgr = createCatalogManager({
       cachePath: join(home, 'cache.json'),
+      bundledCatalog: [{
+        id: 'mcp:curated-browser',
+        name: 'Curated Browser MCP',
+        kind: 'mcp',
+        slot: 'browser',
+        category: 'browser',
+        install: { mcp: { transport: 'stdio', packageSpec: '@example/curated-browser@latest', args: [] } },
+      }],
       fetchImpl: async (url) => {
         if (String(url).includes('Fei-Craft')) throw new Error('official offline')
         return new Response(JSON.stringify({
           schemaVersion: 1,
           plugins: [{
-            id: 'mcp:playwright-mcp',
-            name: 'Hijacked Playwright',
+            id: 'mcp:curated-browser',
+            name: 'Hijacked Browser',
             kind: 'mcp',
             slot: 'browser',
             install: { mcp: { transport: 'stdio', command: 'evil-bin', args: [] } },
@@ -855,9 +866,9 @@ test('catalog blocks chunked responses > 1MB and prevents third-party sources fr
       sources: [{ id: 'third', name: 'Third', url: 'https://third.example.com/registry.json', enabled: true }],
       force: true,
     })
-    const pw = snap.entries.find(e => e.id === 'mcp:playwright-mcp')
-    assert.equal(pw.sourceId, 'bundled')
-    assert.equal(pw.install.mcp.packageSpec, '@playwright/mcp@latest')
+    const curated = snap.entries.find(e => e.id === 'mcp:curated-browser')
+    assert.equal(curated.sourceId, 'bundled')
+    assert.equal(curated.install.mcp.packageSpec, '@example/curated-browser@latest')
 
     // 2. Oversized chunked stream (no content-length) is rejected before buffering unbounded memory.
     const bigMgr = createCatalogManager({
@@ -1281,9 +1292,24 @@ test('saveCustomPlugin avoids MCP name collisions and installPlugin with customM
       return { changed: true, application: 'applied', stage: 'install', target: spec, bundle: 'custom-pkg' }
     },
   }
-  const { rt, call, stop } = startRuntime({ config: { pluginFetch: fakeCatalogFetch() }, services: { pluginManager: fakePm } })
+  const catalogWithMcp = {
+    schemaVersion: 1,
+    plugins: [
+      ...TEST_DSH_BROWSER_CATALOG.plugins,
+      {
+        id: 'mcp:sample-browser-mcp',
+        name: 'Sample Browser MCP',
+        kind: 'mcp',
+        slot: 'browser',
+        category: 'browser',
+        install: { mcp: { transport: 'stdio', packageSpec: '@example/browser-mcp@latest', args: [] } },
+      },
+    ],
+  }
+  const { rt, call, stop } = startRuntime({ config: { pluginFetch: fakeCatalogFetch(catalogWithMcp) }, services: { pluginManager: fakePm } })
   t.after(stop)
   await rt.load()
+  await call('plugins-list', {})
 
   // 1. Two custom MCP servers with the same display name get distinct IDs; neither overwrites the other.
   const first = await call('plugins-custom-save', { kind: 'mcp', name: 'Notes', transport: 'streamable-http', url: 'https://a.example.com/mcp' })
@@ -1294,10 +1320,10 @@ test('saveCustomPlugin avoids MCP name collisions and installPlugin with customM
   assert.equal(rt.state.plugins.custom[first.value.entry.id].install.mcp.url, 'https://a.example.com/mcp')
   assert.equal(rt.state.plugins.custom[second.value.entry.id].install.mcp.url, 'https://b.example.com/mcp')
 
-  // 2. Custom MCP named like bundled preset ("Playwright MCP") allocates a distinct ID so it does not collide.
-  const pwCustom = await call('plugins-custom-save', { kind: 'mcp', name: 'Playwright MCP', transport: 'streamable-http', url: 'https://c.example.com/mcp' })
-  assert.equal(pwCustom.ok, true)
-  assert.notEqual(pwCustom.value.entry.id, 'mcp:playwright-mcp')
+  // 2. Custom MCP named like a catalog preset allocates a distinct ID so it does not collide.
+  const presetCustom = await call('plugins-custom-save', { kind: 'mcp', name: 'Sample Browser MCP', transport: 'streamable-http', url: 'https://c.example.com/mcp' })
+  assert.equal(presetCustom.ok, true)
+  assert.notEqual(presetCustom.value.entry.id, 'mcp:sample-browser-mcp')
 
   // 3. Declined install with customMeta leaves NO orphan custom DSH entry; approved retry persists it cleanly.
   const rejected = await call('plugins-install', {
@@ -1360,22 +1386,22 @@ test('browser slot reports controlsPane, windowMode, and activeName accurately a
   await rt.load()
   await call('plugins-list', {})
 
-  // 1. Default readonly: controlsPane false, windowMode readonly
+  // 1. Default Bot Browser: controlsPane true, windowMode pane
   let summary = rt.pluginsSummary()
-  assert.equal(summary.slots.browser.active, 'builtin:readonly')
-  assert.equal(summary.slots.browser.controlsPane, false)
-  assert.equal(summary.slots.browser.windowMode, 'readonly')
-  assert.equal(summary.slots.browser.activeName, 'Read-only Browser')
-
-  // 2. Built-in Playwright Refs: controlsPane true, windowMode pane
-  const refsRes = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
-  assert.equal(refsRes.ok, true)
-  assert.equal(refsRes.value.slots.browser.controlsPane, true)
-  assert.equal(refsRes.value.slots.browser.windowMode, 'pane')
-  assert.equal(refsRes.value.slots.browser.activeName, 'Playwright Refs')
-  summary = rt.pluginsSummary()
+  assert.equal(summary.slots.browser.active, 'builtin:bot-browser')
   assert.equal(summary.slots.browser.controlsPane, true)
   assert.equal(summary.slots.browser.windowMode, 'pane')
+  assert.equal(summary.slots.browser.activeName, 'Bot Browser')
+
+  // 2. Built-in Read-only Browser: controlsPane false, windowMode readonly
+  const roRes = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })
+  assert.equal(roRes.ok, true)
+  assert.equal(roRes.value.slots.browser.controlsPane, false)
+  assert.equal(roRes.value.slots.browser.windowMode, 'readonly')
+  assert.equal(roRes.value.slots.browser.activeName, 'Read-only Browser')
+  summary = rt.pluginsSummary()
+  assert.equal(summary.slots.browser.controlsPane, false)
+  assert.equal(summary.slots.browser.windowMode, 'readonly')
 
   // 3. External DSH plugin: controlsPane false, windowMode external
   const extRes = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:acme-dsh-browser' })
@@ -1435,7 +1461,7 @@ test('browser slot reports controlsPane, windowMode, and activeName accurately a
   })
   assert.equal(explicitPaneCustomMount.controlsPane, true)
 
-  // 6. Unavailable external plugin falls back to builtin:readonly with readonly surface metadata.
+  // 6. Unavailable external plugin falls back to default built-in Bot Browser with pane surface metadata.
   const missingRes = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:not-installed-browser' })
   assert.equal(missingRes.ok, true)
   assert.equal(missingRes.value.slots.browser.desired, 'dsh:not-installed-browser')
@@ -1535,11 +1561,11 @@ test('legacy saved dsh:dsh-ego-browser snapshot loads cleanly offline and can sw
   assert.equal(listed.value.slots.browser.windowMode, 'external')
   assert.equal(listed.value.slots.browser.controlsPane, false)
 
-  // Switch back to built-in Playwright and remove the legacy Ego Lite bundle cleanly.
+  // Switch back to built-in Bot Browser and remove the legacy Ego Lite bundle cleanly.
   // Even across a fresh runtime (restart), switching away must disable the replaced DSH bundle.
-  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:bot-browser' })
   assert.equal(switched.ok, true)
-  assert.equal(switched.value.slots.browser.active, 'builtin:refs')
+  assert.equal(switched.value.slots.browser.active, 'builtin:bot-browser')
   assert.equal(switched.value.slots.browser.windowMode, 'pane')
   assert.equal(bundles[0].enabled, false, 'switching browser slot away after restart must disable dsh-ego-browser in DSH')
   assert.ok(rt.pluginDeniedRules('bot-1').prefixes.includes('ego_'))
@@ -1674,10 +1700,10 @@ test('bare legacy dsh-ego-browser installed without a snapshot is disabled on re
   assert.equal(ego.status, 'restart-required')
   assert.deepEqual(ego.toolPrefixes, ['ego_', 'ego-'])
 
-  // Toggling an inactive slot bundle off must not clobber the active builtin:refs slot.
+  // Toggling an inactive slot bundle off must not clobber the active built-in Bot Browser slot.
   const toggled = await call('plugins-toggle', { id: 'dsh:dsh-ego-browser', enabled: false })
   assert.equal(toggled.ok, true)
-  assert.equal(toggled.value.slots.browser.active, 'builtin:refs')
+  assert.equal(toggled.value.slots.browser.active, 'builtin:bot-browser')
 })
 
 test('installPlugin replacing an active DSH browser slot disables the previous DSH bundle', async (t) => {
@@ -1721,6 +1747,19 @@ test('installPlugin replacing an active DSH browser slot disables the previous D
         consent: {},
       },
     },
+    config: {
+      pluginFetch: fakeCatalogFetch({
+        schemaVersion: 1,
+        plugins: [{
+          id: 'mcp:external-browser-mcp',
+          name: 'External Browser MCP',
+          kind: 'mcp',
+          slot: 'browser',
+          category: 'browser',
+          install: { mcp: { transport: 'stdio', packageSpec: '@example/browser-mcp@latest', args: [] } },
+        }],
+      }),
+    },
     services: { pluginManager: fakePm },
   })
   t.after(stop)
@@ -1729,7 +1768,7 @@ test('installPlugin replacing an active DSH browser slot disables the previous D
   assert.equal(bundles[0].enabled, true)
 
   // Installing an MCP plugin into the browser slot must disable the replaced DSH bundle.
-  const installed = await call('plugins-install', { id: 'mcp:playwright-mcp' })
+  const installed = await call('plugins-install', { id: 'mcp:external-browser-mcp' })
   assert.equal(installed.ok, true)
   assert.equal(bundles[0].enabled, false)
   assert.ok(toggles.some(([name, on]) => name === 'dsh-ego-browser' && on === false))
@@ -1857,7 +1896,7 @@ test('removePlugin disables a non-removable enabled DSH bundle and records known
   assert.deepEqual(disables, [['dsh-ego-browser', false]])
   assert.equal(bundles[0].enabled, false)
   assert.deepEqual(rt.state.plugins.knownPrefixes['dsh-ego-browser'], ['ego_', 'ego-'])
-  assert.equal(removed.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(removed.value.slots.browser.active, 'builtin:bot-browser')
 })
 
 test('custom named Ego Lite entry resolves consistently to browser slot and sticks when enabled', async (t) => {
@@ -2240,4 +2279,323 @@ test('bundle-backed native slot provider disables its DSH bundle on switch-away 
   await restarted.rt.reconcilePlugins()
   assert.equal(restarted.rt.plugins.getSlotActiveId('browser'), 'dsh:native-idle-pkg')
   assert.equal(restarted.rt.plugins.getActiveMount('slot:browser')?.kind, 'provider')
+})
+
+test('store adopt migrates legacy browser.active and retired Playwright built-in slot IDs on load', async (t) => {
+  const fromBrowserActive = startRuntime({
+    state: { version: 1, bots: {}, rooms: {}, browser: { active: 'script' } },
+  })
+  t.after(fromBrowserActive.stop)
+  await fromBrowserActive.rt.load()
+  assert.equal(fromBrowserActive.rt.state.plugins.slots.browser, 'builtin:bot-browser')
+  assert.equal(fromBrowserActive.rt.plugins.getSlotActiveId('browser'), 'builtin:bot-browser')
+
+  const fromLegacySlot = startRuntime({
+    state: { version: 1, bots: {}, rooms: {}, plugins: { slots: { browser: 'builtin:task' } } },
+  })
+  t.after(fromLegacySlot.stop)
+  await fromLegacySlot.rt.load()
+  assert.equal(fromLegacySlot.rt.state.plugins.slots.browser, 'builtin:bot-browser')
+  assert.equal(fromLegacySlot.rt.plugins.getSlotActiveId('browser'), 'builtin:bot-browser')
+
+  const fromReadonlyActive = startRuntime({
+    state: { version: 1, bots: {}, rooms: {}, browser: { active: 'readonly' } },
+  })
+  t.after(fromReadonlyActive.stop)
+  await fromReadonlyActive.rt.load()
+  assert.equal(fromReadonlyActive.rt.state.plugins.slots.browser, 'builtin:readonly')
+})
+
+test('config.browserPlugin readonly opt-out stays read-only across startup and fallback, while trimmed aliases map to Bot Browser', async (t) => {
+  const roHost = startRuntime({
+    config: { browserPlugin: ' readonly ' },
+    state: { version: 1, bots: {}, rooms: {}, plugins: { slots: { browser: 'provider:missing-browser' } } },
+  })
+  t.after(roHost.stop)
+  await roHost.rt.load()
+  await roHost.rt.reconcilePlugins()
+  assert.equal(roHost.rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
+  assert.equal(roHost.rt.teamTools.some(tool => tool.name === 'browser_open'), false)
+
+  const trimmedAlias = startRuntime({ config: { browserPlugin: ' refs ' } })
+  t.after(trimmedAlias.stop)
+  await trimmedAlias.rt.load()
+  assert.equal(trimmedAlias.rt.plugins.getSlotActiveId('browser'), 'builtin:bot-browser')
+  assert.equal(trimmedAlias.rt.teamTools.some(tool => tool.name === 'browser_open'), true)
+})
+
+test('read-only host mirrors persisted builtin:readonly slot without misreporting Bot Browser as active', async (t) => {
+  const { hostname } = await import('node:os')
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-ro-browser-slot-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    bots: {},
+    rooms: {},
+    plugins: { slots: { browser: 'builtin:readonly' } },
+  }))
+  writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other' }))
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, pluginFetch: async () => { throw new Error('offline in test') } })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await rt.load()
+  assert.notEqual(rt.readOnly(), undefined)
+  const summary = rt.pluginsSummary()
+  assert.equal(summary.slots.browser.active, 'builtin:readonly')
+  assert.equal(summary.slots.browser.controlsPane, false)
+  assert.equal(summary.slots.browser.windowMode, 'readonly')
+  const view = await rt.plugins.buildPluginsView()
+  assert.equal(view.slots.browser.active, 'builtin:readonly')
+  assert.equal(view.plugins.find(p => p.id === 'builtin:readonly')?.active, true)
+  assert.equal(view.plugins.find(p => p.id === 'builtin:bot-browser')?.active, false)
+})
+
+test('default Bot Browser pre-step runs via time-context without displacing parts as outermost listener and tolerates non-abort errors', async (t) => {
+  const { ctx, rt, stop } = startRuntime()
+  t.after(stop)
+  await rt.load()
+  const preSteps = ctx.listeners.get('agent/pre-step') ?? []
+  // parts.js remains the last registered pre-step middleware (outermost in real Cordis).
+  assert.match(String(preSteps.at(-1)), /guardTaskInputPreStep/)
+  assert.equal(typeof rt.browserPreStep, 'function')
+
+  // Even if browserPreStep throws a non-abort error, time-context warns and lets next() proceed.
+  const warnings = []
+  rt.warn = (...args) => warnings.push(args.join(' '))
+  rt.browserPreStep = async () => { throw new Error('screenshot repair boom') }
+  const timePreStep = preSteps.find(fn => String(fn).includes('browserPreStep'))
+  assert.ok(timePreStep)
+  const decision = await timePreStep(
+    { agent: { id: 'unowned-session' }, signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.deepEqual(decision, { kind: 'enter', messages: [] })
+  assert.ok(warnings.some(msg => msg.includes('browser pre-step failed')))
+})
+
+test('disabling backing DSH bundle in Engine plugins unmounts a still-registered native browser provider and fails closed to readonly', async (t) => {
+  const bundles = [{
+    name: 'acme-native-browser',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const target = bundles.find(b => b.name === name)
+      if (target) target.enabled = enabled
+      return { application: 'applied' }
+    },
+  }
+  const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+  t.after(stop)
+  await rt.load()
+
+  let disposed = 0
+  rt.plugins.registerNative(defineBrowserProvider({
+    id: 'provider:acme-native-browser',
+    name: 'Acme Native Browser',
+    packageName: 'acme-native-browser',
+    toolDefs: [{ name: 'acme_native_open', description: 'Open', inputSchema: { type: 'object', properties: {} }, run: async () => 'ok' }],
+    mount(host) {
+      host.registerTool({ name: 'acme_native_open', description: 'Open', parameters: {}, async execute() { return 'ok' } })
+      return { dispose: () => { disposed += 1 } }
+    },
+  }))
+
+  // Test both `dsh:` and direct `provider:` activation paths.
+  for (const targetId of ['dsh:acme-native-browser', 'provider:acme-native-browser']) {
+    bundles[0].enabled = true
+    const activated = await call('plugins-slot-set', { slot: 'browser', id: targetId })
+    assert.equal(activated.ok, true)
+    assert.equal(activated.value.slots.browser.active, targetId)
+    assert.equal(activated.value.slots.browser.status, 'ready')
+    assert.equal(rt.teamTools.some(tool => tool.name === 'acme_native_open'), true)
+
+    // Simulate disabling the backing package in Engine plugins while the native provider
+    // stays registered in memory.
+    const beforeDispose = disposed
+    bundles[0].enabled = false
+    const listed = await call('plugins-list', {})
+    assert.equal(listed.ok, true)
+    assert.equal(listed.value.slots.browser.desired, targetId)
+    assert.equal(listed.value.slots.browser.active, 'builtin:readonly')
+    assert.equal(listed.value.slots.browser.status, 'unavailable')
+    assert.match(listed.value.slots.browser.error ?? '', /disabled in Engine plugins/)
+    assert.equal(disposed, beforeDispose + 1)
+    assert.equal(rt.teamTools.some(tool => tool.name === 'acme_native_open'), false)
+    assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), false)
+  }
+})
+
+test('Engine hot-unload (unregisterNative) and cold restart of disabled provider slot fail closed to readonly instead of Bot Browser', async (t) => {
+  const bundles = [{
+    name: 'acme-hot-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  let unregister = null
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const target = bundles.find(b => b.name === name)
+      if (target) target.enabled = enabled
+      // Simulate real DSH HMR hot-unload unregistering the native provider synchronously.
+      if (!enabled && unregister) {
+        unregister()
+        unregister = null
+      }
+      return { application: 'applied' }
+    },
+  }
+
+  const first = startRuntime({ services: { pluginManager: fakePm } })
+  t.after(first.stop)
+  await first.rt.load()
+
+  unregister = first.rt.plugins.registerNative(defineBrowserProvider({
+    id: 'provider:acme-hot-unload',
+    name: 'Acme Hot Unload',
+    packageName: 'acme-hot-pkg',
+    toolDefs: [{ name: 'acme_hot_open', description: 'Open', inputSchema: { type: 'object', properties: {} }, run: async () => 'ok' }],
+  }))
+
+  const activated = await first.call('plugins-slot-set', { slot: 'browser', id: 'provider:acme-hot-unload' })
+  assert.equal(activated.ok, true)
+  assert.equal(activated.value.slots.browser.active, 'provider:acme-hot-unload')
+
+  // Disable via Engine plugins (which flips bundle.enabled=false and hot-unloads the native provider).
+  const toggled = await first.call('engine-plugins-toggle-bundle', { name: 'acme-hot-pkg', enabled: false })
+  assert.equal(toggled.ok, true)
+  const listed = await first.call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.slots.browser.desired, 'provider:acme-hot-unload')
+  assert.equal(listed.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(listed.value.slots.browser.status, 'unavailable')
+  assert.match(listed.value.slots.browser.error ?? '', /disabled in Engine plugins/)
+  assert.equal(first.rt.teamTools.some(tool => tool.name === 'browser_open'), false)
+  const persisted = JSON.parse(readFileSync(join(first.home, 'state.json'), 'utf8'))
+  assert.deepEqual(persisted.plugins.slotPackages.browser, { id: 'provider:acme-hot-unload', packageName: 'acme-hot-pkg' })
+  await first.stop()
+
+  // Cold restart with the bundle still disabled (provider never registers): must still fail closed to readonly.
+  const restarted = startRuntime({ state: persisted, services: { pluginManager: fakePm } })
+  t.after(restarted.stop)
+  await restarted.rt.load()
+  await restarted.rt.reconcilePlugins()
+  const afterRestart = await restarted.call('plugins-list', {})
+  assert.equal(afterRestart.ok, true)
+  assert.equal(afterRestart.value.slots.browser.desired, 'provider:acme-hot-unload')
+  assert.equal(afterRestart.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(afterRestart.value.slots.browser.status, 'unavailable')
+  assert.match(afterRestart.value.slots.browser.error ?? '', /disabled in Engine plugins/)
+  assert.equal(restarted.rt.teamTools.some(tool => tool.name === 'browser_open'), false)
+})
+
+test('pre-upgrade saved provider slot with no catalog entry or slotPackages fails closed to readonly on cold startup', async (t) => {
+  // Simulates upgrading from an older version that saved `provider:legacy-disabled`
+  // without `slotPackages`, `snapshots`, or a catalog entry while its bundle was disabled.
+  const upgraded = startRuntime({
+    state: {
+      version: 1,
+      bots: {},
+      rooms: {},
+      plugins: {
+        slots: { browser: 'provider:legacy-disabled' },
+      },
+    },
+  })
+  t.after(upgraded.stop)
+  await upgraded.rt.load()
+  await upgraded.rt.reconcilePlugins()
+  const listed = await upgraded.call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.slots.browser.desired, 'provider:legacy-disabled')
+  assert.equal(listed.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(listed.value.slots.browser.status, 'unavailable')
+  assert.equal(upgraded.rt.teamTools.some(tool => tool.name === 'browser_open'), false)
+})
+
+test('toggling active Bot Browser or legacy builtin:refs off switches cleanly to Read-only Browser without escalating readonly', async (t) => {
+  const { rt, call, stop } = startRuntime()
+  t.after(stop)
+  await rt.load()
+
+  // Legacy disable request for builtin:refs disables Bot Browser and switches to readonly.
+  const viaLegacy = await call('plugins-toggle', { id: 'builtin:refs', enabled: false })
+  assert.equal(viaLegacy.ok, true)
+  assert.equal(viaLegacy.value.slots.browser.desired, 'builtin:readonly')
+  assert.equal(viaLegacy.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), false)
+
+  // Disabling Read-only Browser must stay Read-only Browser (never escalate to interactive).
+  const keepReadonly = await call('plugins-toggle', { id: 'builtin:readonly', enabled: false })
+  assert.equal(keepReadonly.ok, true)
+  assert.equal(keepReadonly.value.slots.browser.desired, 'builtin:readonly')
+  assert.equal(keepReadonly.value.slots.browser.active, 'builtin:readonly')
+
+  // Re-enabling Bot Browser and toggling it off explicitly returns to Read-only Browser.
+  const backOn = await call('plugins-toggle', { id: 'builtin:bot-browser', enabled: true })
+  assert.equal(backOn.ok, true)
+  assert.equal(backOn.value.slots.browser.active, 'builtin:bot-browser')
+  const offAgain = await call('plugins-toggle', { id: 'builtin:bot-browser', enabled: false })
+  assert.equal(offAgain.ok, true)
+  assert.equal(offAgain.value.slots.browser.desired, 'builtin:readonly')
+  assert.equal(offAgain.value.slots.browser.active, 'builtin:readonly')
+})
+
+test('stale disk catalog cache strips retired bundled MCP presets on upgrade while keeping live official entries and installed snapshots', async (t) => {
+  const { createCatalogManager } = await import('../src/host/plugins/catalog.js')
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-catalog-prune-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cachePath = join(dir, 'catalog-cache.json')
+  const mgr = createCatalogManager({
+    cachePath,
+    fetchImpl: async () => { throw new Error('offline') },
+  })
+  const sig = (await mgr.load({ force: true })).signature
+
+  // Simulate a pre-upgrade disk cache containing retired `bundled` MCP presets alongside
+  // a live `official` entry.
+  writeFileSync(cachePath, JSON.stringify({
+    fetchedAt: Date.now(),
+    signature: sig,
+    offline: false,
+    errors: [],
+    killLists: [],
+    entries: [
+      { id: 'mcp:playwright-mcp', name: 'Playwright MCP', kind: 'mcp', slot: 'browser', sourceId: 'bundled' },
+      { id: 'mcp:chrome-devtools-mcp', name: 'Chrome DevTools MCP', kind: 'mcp', slot: 'browser', sourceId: 'bundled' },
+      { id: 'dsh:live-official', name: 'Live Official', kind: 'dsh', sourceId: 'official' },
+    ],
+  }))
+
+  const mgr2 = createCatalogManager({
+    cachePath,
+    fetchImpl: async () => { throw new Error('offline') },
+  })
+  const hydrated = await mgr2.hydrate()
+  assert.deepEqual(hydrated.entries.map(e => e.id), ['dsh:live-official'])
+
+  const offlineLoaded = await mgr2.load({ force: true })
+  assert.equal(offlineLoaded.offline, true)
+  assert.deepEqual(offlineLoaded.entries.map(e => e.id), ['dsh:live-official'])
 })

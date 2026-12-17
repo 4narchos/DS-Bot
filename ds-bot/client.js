@@ -2551,9 +2551,7 @@ var init_zh = __esm({
       "Read-only Browser": "只读浏览器",
       "Browser plugin": "浏览器插件",
       "Switch browser plugin": "切换浏览器插件",
-      "Playwright Refs": "Playwright 编号模式",
-      "Playwright Script": "Playwright 脚本模式",
-      "Playwright Task": "Playwright 任务模式",
+      "Bot Browser": "Bot Browser",
       "Approve & install": "批准并安装",
       "Build scripts require approval for: {packages}": "以下包的构建脚本需要你的批准：{packages}",
       "Catalog sync failed: {details}": "插件目录同步失败：{details}",
@@ -6870,9 +6868,7 @@ var init_ja = __esm({
       "Read-only Browser": "読み取り専用ブラウザー",
       "Browser plugin": "ブラウザー プラグイン",
       "Switch browser plugin": "ブラウザー プラグインを切り替え",
-      "Playwright Refs": "Playwright 参照",
-      "Playwright Script": "Playwright スクリプト",
-      "Playwright Task": "Playwright タスク",
+      "Bot Browser": "Bot Browser",
       "Approve & install": "承認してインストール",
       "Build scripts require approval for: {packages}": "ビルドスクリプトの承認が必要です: {packages}",
       "Catalog sync failed: {details}": "カタログの同期に失敗しました: {details}",
@@ -11498,9 +11494,7 @@ var init_ko = __esm({
       "Read-only Browser": "읽기 전용 브라우저",
       "Browser plugin": "브라우저 플러그인",
       "Switch browser plugin": "브라우저 플러그인 전환",
-      "Playwright Refs": "Playwright 참조",
-      "Playwright Script": "Playwright 스크립트",
-      "Playwright Task": "Playwright 작업",
+      "Bot Browser": "Bot Browser",
       "Approve & install": "승인 후 설치",
       "Build scripts require approval for: {packages}": "빌드 스크립트 승인이 필요합니다: {packages}",
       "Catalog sync failed: {details}": "카탈로그 동기화 실패: {details}",
@@ -16127,9 +16121,7 @@ var init_es = __esm({
       "Read-only Browser": "Navegador de solo lectura",
       "Browser plugin": "Plugin de navegador",
       "Switch browser plugin": "Cambiar plugin de navegador",
-      "Playwright Refs": "Playwright Refs",
-      "Playwright Script": "Playwright Script",
-      "Playwright Task": "Playwright Task",
+      "Bot Browser": "Bot Browser",
       "Approve & install": "Aprobar e instalar",
       "Build scripts require approval for: {packages}": "Los scripts de compilación requieren aprobación para: {packages}",
       "Catalog sync failed: {details}": "Error al sincronizar el catálogo: {details}",
@@ -20712,9 +20704,7 @@ var init_fr = __esm({
       "Read-only Browser": "Navigateur en lecture seule",
       "Browser plugin": "Extension de navigateur",
       "Switch browser plugin": "Changer d’extension de navigateur",
-      "Playwright Refs": "Playwright Refs",
-      "Playwright Script": "Playwright Script",
-      "Playwright Task": "Playwright Task",
+      "Bot Browser": "Bot Browser",
       "Approve & install": "Approuver et installer",
       "Build scripts require approval for: {packages}": "Les scripts de build nécessitent une approbation pour : {packages}",
       "Catalog sync failed: {details}": "Échec de la synchronisation du catalogue : {details}",
@@ -25340,9 +25330,7 @@ var init_de = __esm({
       "Read-only Browser": "Schreibgeschützter Browser",
       "Browser plugin": "Browser-Plugin",
       "Switch browser plugin": "Browser-Plugin wechseln",
-      "Playwright Refs": "Playwright Refs",
-      "Playwright Script": "Playwright Script",
-      "Playwright Task": "Playwright Task",
+      "Bot Browser": "Bot Browser",
       "Approve & install": "Genehmigen & installieren",
       "Build scripts require approval for: {packages}": "Build-Skripte erfordern Genehmigung für: {packages}",
       "Catalog sync failed: {details}": "Katalogsynchronisierung fehlgeschlagen: {details}",
@@ -88064,11 +88052,8 @@ function ImportCard({ flow, page = { url: "" }, busy, canApply = true, imports, 
 // src/client/browser-plugin-mode.js
 init_i18n();
 var KNOWN_BROWSER_LABELS = {
+  "builtin:bot-browser": () => t("Bot Browser"),
   "builtin:readonly": () => t("Read-only Browser"),
-  "builtin:refs": () => t("Playwright Refs"),
-  "builtin:script": () => t("Playwright Script"),
-  "builtin:task": () => t("Playwright Task"),
-  "mcp:playwright-mcp": () => "Playwright MCP",
   "mcp:chrome-devtools-mcp": () => "Chrome DevTools MCP"
 };
 function localizedNameFrom(locales) {
@@ -88088,8 +88073,8 @@ function isExternalBrowserPlugin(plugin) {
   return !plugin.builtin && plugin.controlsPane !== true;
 }
 function browserPaneMode(browserSlot, hold = null) {
-  const active = browserSlot?.active ?? "builtin:readonly";
-  const controlsPane = typeof browserSlot?.controlsPane === "boolean" ? browserSlot.controlsPane : browserSlot?.windowMode === "pane" || browserSlot?.windowMode == null && /^builtin:(refs|script|task|injected)$/.test(active);
+  const active = browserSlot?.active ?? "builtin:bot-browser";
+  const controlsPane = typeof browserSlot?.controlsPane === "boolean" ? browserSlot.controlsPane : browserSlot?.windowMode === "pane" || browserSlot?.windowMode == null && /^builtin:(bot-browser|refs|script|task|injected)$/.test(active);
   const windowMode = browserSlot?.windowMode === "pane" || browserSlot?.windowMode === "readonly" || browserSlot?.windowMode === "external" ? browserSlot.windowMode : controlsPane ? "pane" : active === "builtin:readonly" ? "readonly" : "external";
   const customName = browserSlot?.customName === true && typeof browserSlot?.activeName === "string" && browserSlot.activeName.trim() !== "";
   const localized = customName ? null : localizedNameFrom(browserSlot?.activeLocales);
@@ -93921,16 +93906,18 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
 // src/client/plugin-marks.js
 var import_react89 = require("react");
 var svg2 = (...kids) => (0, import_react89.createElement)("svg", { width: 22, height: 22, viewBox: "0 0 24 24", fill: "none", "aria-hidden": true }, ...kids);
-var PlaywrightOfficialMark = () => (0, import_react89.createElement)(
-  "svg",
-  { width: 22, height: 22, viewBox: "20 68 352 270", fill: "none", "aria-hidden": true },
-  (0, import_react89.createElement)("path", { d: "M136.444 221.556C123.558 225.213 115.104 231.625 109.535 238.032C114.869 233.364 122.014 229.08 131.652 226.348C141.51 223.554 149.92 223.574 156.869 224.915V219.481C150.941 218.939 144.145 219.371 136.444 221.556ZM108.946 175.876L61.0895 188.484C61.0895 188.484 61.9617 189.716 63.5767 191.36L104.153 180.668C104.153 180.668 103.578 188.077 98.5847 194.705C108.03 187.559 108.946 175.876 108.946 175.876ZM149.005 288.347C81.6582 306.486 46.0272 228.438 35.2396 187.928C30.2556 169.229 28.0799 155.067 27.5 145.928C27.4377 144.979 27.4665 144.179 27.5336 143.446C24.04 143.657 22.3674 145.473 22.7077 150.721C23.2876 159.855 25.4633 174.016 30.4473 192.721C41.2301 233.225 76.8659 311.273 144.213 293.134C158.872 289.185 169.885 281.992 178.152 272.81C170.532 279.692 160.995 285.112 149.005 288.347ZM161.661 128.11V132.903H188.077C187.535 131.206 186.989 129.677 186.447 128.11H161.661Z", fill: "#2D4552" }),
-  (0, import_react89.createElement)("path", { d: "M193.981 167.584C205.861 170.958 212.144 179.287 215.465 186.658L228.711 190.42C228.711 190.42 226.904 164.623 203.57 157.995C181.741 151.793 168.308 170.124 166.674 172.496C173.024 167.972 182.297 164.268 193.981 167.584ZM299.422 186.777C277.573 180.547 264.145 198.916 262.535 201.255C268.89 196.736 278.158 193.031 289.837 196.362C301.698 199.741 307.976 208.06 311.307 215.436L324.572 219.212C324.572 219.212 322.736 193.41 299.422 186.777ZM286.262 254.795L176.072 223.99C176.072 223.99 177.265 230.038 181.842 237.869L274.617 263.805C282.255 259.386 286.262 254.795 286.262 254.795ZM209.867 321.102C122.618 297.71 133.166 186.543 147.284 133.865C153.097 112.156 159.073 96.0203 164.029 85.204C161.072 84.5953 158.623 86.1529 156.203 91.0746C150.941 101.747 144.212 119.124 137.7 143.45C123.586 196.127 113.038 307.29 200.283 330.682C241.406 341.699 273.442 324.955 297.323 298.659C274.655 319.19 245.714 330.701 209.867 321.102Z", fill: "#2D4552" }),
-  (0, import_react89.createElement)("path", { d: "M161.661 262.296V239.863L99.3324 257.537C99.3324 257.537 103.938 230.777 136.444 221.556C146.302 218.762 154.713 218.781 161.661 220.123V128.11H192.869C189.471 117.61 186.184 109.526 183.423 103.909C178.856 94.612 174.174 100.775 163.545 109.665C156.059 115.919 137.139 129.261 108.668 136.933C80.1966 144.61 57.179 142.574 47.5752 140.911C33.9601 138.562 26.8387 135.572 27.5049 145.928C28.0847 155.062 30.2605 169.224 35.2445 187.928C46.0272 228.433 81.663 306.481 149.01 288.342C166.602 283.602 179.019 274.233 187.626 262.291H161.661V262.296ZM61.0848 188.484L108.946 175.876C108.946 175.876 107.551 194.288 89.6087 199.018C71.6614 203.743 61.0848 188.484 61.0848 188.484Z", fill: "#E2574C" }),
-  (0, import_react89.createElement)("path", { d: "M341.786 129.174C329.345 131.355 299.498 134.072 262.612 124.185C225.716 114.304 201.236 97.0224 191.537 88.8994C177.788 77.3834 171.74 69.3802 165.788 81.4857C160.526 92.163 153.797 109.54 147.284 133.866C133.171 186.543 122.623 297.706 209.867 321.098C297.093 344.47 343.53 242.92 357.644 190.238C364.157 165.917 367.013 147.5 367.799 135.625C368.695 122.173 359.455 126.078 341.786 129.174ZM166.497 172.756C166.497 172.756 180.246 151.372 203.565 158C226.899 164.628 228.706 190.425 228.706 190.425L166.497 172.756ZM223.42 268.713C182.403 256.698 176.077 223.99 176.077 223.99L286.262 254.796C286.262 254.791 264.021 280.578 223.42 268.713ZM262.377 201.495C262.377 201.495 276.107 180.126 299.422 186.773C322.736 193.411 324.572 219.208 324.572 219.208L262.377 201.495Z", fill: "#2EAD33" }),
-  (0, import_react89.createElement)("path", { d: "M139.88 246.04L99.3324 257.532C99.3324 257.532 103.737 232.44 133.607 222.496L110.647 136.33L108.663 136.933C80.1918 144.611 57.1742 142.574 47.5704 140.911C33.9554 138.563 26.834 135.572 27.5001 145.929C28.08 155.063 30.2557 169.224 35.2397 187.929C46.0225 228.433 81.6583 306.481 149.005 288.342L150.989 287.719L139.88 246.04ZM61.0848 188.485L108.946 175.876C108.946 175.876 107.551 194.288 89.6087 199.018C71.6615 203.743 61.0848 188.485 61.0848 188.485Z", fill: "#D65348" }),
-  (0, import_react89.createElement)("path", { d: "M225.27 269.163L223.415 268.712C182.398 256.698 176.072 223.99 176.072 223.99L232.89 239.872L262.971 124.281L262.607 124.185C225.711 114.304 201.232 97.0224 191.532 88.8994C177.783 77.3834 171.735 69.3802 165.783 81.4857C160.526 92.163 153.797 109.54 147.284 133.866C133.171 186.543 122.623 297.706 209.867 321.097L211.655 321.5L225.27 269.163ZM166.497 172.756C166.497 172.756 180.246 151.372 203.565 158C226.899 164.628 228.706 190.425 228.706 190.425L166.497 172.756Z", fill: "#1D8D22" }),
-  (0, import_react89.createElement)("path", { d: "M141.946 245.451L131.072 248.537C133.641 263.019 138.169 276.917 145.276 289.195C146.513 288.922 147.74 288.687 149 288.342C152.302 287.451 155.364 286.348 158.312 285.145C150.371 273.361 145.118 259.789 141.946 245.451ZM137.7 143.451C132.112 164.307 127.113 194.326 128.489 224.436C130.952 223.367 133.554 222.371 136.444 221.551L138.457 221.101C136.003 188.939 141.308 156.165 147.284 133.866C148.799 128.225 150.318 122.978 151.832 118.085C149.393 119.637 146.767 121.228 143.776 122.867C141.759 129.093 139.722 135.898 137.7 143.451Z", fill: "#C04B41" })
+var BotBrowserMark = () => svg2(
+  (0, import_react89.createElement)("rect", { x: 2.5, y: 4, width: 19, height: 16, rx: 3.2, stroke: "#2563EB", strokeWidth: 1.6 }),
+  (0, import_react89.createElement)("path", { d: "M2.5 8.5h19", stroke: "#3B82F6", strokeWidth: 1.4 }),
+  (0, import_react89.createElement)("circle", { cx: 5.4, cy: 6.3, r: 0.85, fill: "#3B82F6" }),
+  (0, import_react89.createElement)("circle", { cx: 7.9, cy: 6.3, r: 0.85, fill: "#60A5FA" }),
+  (0, import_react89.createElement)("path", {
+    d: "M10.2 11.1 16.4 13.7l-2.6.8-.9 2.6-2.7-6Z",
+    fill: "#10B981",
+    stroke: "#059669",
+    strokeWidth: 1.15,
+    strokeLinejoin: "round"
+  })
 );
 var ChromeDevtoolsMark = () => svg2(
   (0, import_react89.createElement)("path", { d: "M3.51 7.1A9.8 9.8 0 0 1 20.49 7.1H12a4.9 4.9 0 0 0-4.24 7.35Z", fill: "#EA4335" }),
@@ -93980,11 +93967,8 @@ var ModularPluginMark = () => svg2(
 );
 var ExtensionsClusterMark = ModularPluginMark;
 var PLUGIN_MARKS = {
+  "builtin:bot-browser": BotBrowserMark,
   "builtin:readonly": ReadonlyBrowserMark,
-  "builtin:refs": PlaywrightOfficialMark,
-  "builtin:script": PlaywrightOfficialMark,
-  "builtin:task": PlaywrightOfficialMark,
-  "mcp:playwright-mcp": PlaywrightOfficialMark,
   "mcp:chrome-devtools-mcp": ChromeDevtoolsMark
 };
 var DOMAIN_HINT_RULES = [
@@ -94001,7 +93985,8 @@ function hashHue(id) {
 function PluginMark({ plugin }) {
   if (!plugin) return null;
   const Known = PLUGIN_MARKS[plugin.id];
-  if (Known) return (0, import_react89.createElement)(Known);
+  const trustedKnown = Known && (String(plugin.id ?? "").startsWith("builtin:") || !plugin.custom && (plugin.verified === true || plugin.sourceId === "official" || plugin.sourceId === "bundled"));
+  if (trustedKnown) return (0, import_react89.createElement)(Known);
   if (plugin.custom) {
     const letter = String(plugin.name || plugin.id || "?").trim().slice(0, 1).toUpperCase();
     return (0, import_react89.createElement)("span", { className: "bt-plg-mono", style: { "--bt-hue": hashHue(plugin.id) }, "aria-hidden": true }, letter);
@@ -94015,25 +94000,13 @@ function PluginMark({ plugin }) {
   return (0, import_react89.createElement)(ModularPluginMark);
 }
 var BROWSER_META = {
+  "builtin:bot-browser": {
+    url: "browser://bot-browser",
+    traits: ["Sidebar browser", "Click & forms", "Screenshots"]
+  },
   "builtin:readonly": {
     url: "browser://readonly",
     traits: ["Sidebar browser", "Read current page", "Zero writes"]
-  },
-  "builtin:refs": {
-    url: "browser://playwright/refs",
-    traits: ["Sidebar browser", "Click & forms", "Element refs"]
-  },
-  "builtin:script": {
-    url: "browser://playwright/script",
-    traits: ["Sidebar browser", "JS scripts", "Batch steps"]
-  },
-  "builtin:task": {
-    url: "browser://playwright/task",
-    traits: ["Sidebar browser", "Multi-step", "Autonomous"]
-  },
-  "mcp:playwright-mcp": {
-    url: "browser://playwright-mcp",
-    traits: ["External window", "Accessibility tree", "Standard MCP"]
   },
   "mcp:chrome-devtools-mcp": {
     url: "browser://chrome-devtools",
@@ -94753,7 +94726,7 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
             (0, import_react91.createElement)(
               Row4,
               { key: "args", label: t("Arguments") },
-              (0, import_react91.createElement)("input", { className: "bt-input bt-plg-field", type: "text", "aria-label": t("Arguments"), disabled, value: args, placeholder: "-y @playwright/mcp@latest", onChange: (e) => setArgs(e.target.value) })
+              (0, import_react91.createElement)("input", { className: "bt-input bt-plg-field", type: "text", "aria-label": t("Arguments"), disabled, value: args, placeholder: "-y @org/mcp-server", onChange: (e) => setArgs(e.target.value) })
             ),
             (0, import_react91.createElement)(
               Row4,
@@ -101503,7 +101476,7 @@ var SEARCH_ENTRIES = [
   { id: "computer", label: "Computer use", group: "Tools", page: "computer", icon: "computer", isPage: true, keywords: "screen accessibility mouse keyboard desktop 电脑操控 屏幕 辅助功能 键鼠" },
   { id: "computer-enabled", label: "Let Bots use the computer", group: "Tools", section: "Computer use", page: "computer", icon: "computer", settingId: "computer-enabled", keywords: "enable computer use screen control mouse keyboard 允许 Bot 操控电脑 开启电脑操控" },
   { id: "browser", label: "Browser", group: "Tools", page: "browser", icon: "browser", isPage: true, keywords: "grants site web interactive cookies import login 浏览器 权限 网站 导入 登录" },
-  { id: "browser-plugin", label: "Browser plugin", group: "Tools", section: "Browser", page: "browser", icon: "browser", settingId: "browser-plugin", keywords: "browser plugin ego playwright chrome extension 浏览器插件 浏览器引擎" },
+  { id: "browser-plugin", label: "Browser plugin", group: "Tools", section: "Browser", page: "browser", icon: "browser", settingId: "browser-plugin", keywords: "browser plugin bot browser chrome extension 浏览器插件 浏览器引擎 浏览器操控" },
   { id: "browser-cookies", label: "Import cookies", group: "Tools", section: "Browser", page: "browser", icon: "browser", settingId: "browser-cookies", keywords: "import cookies chrome edge safari arc login session 导入 Cookie 登录态 同步登录" },
   { id: "browser-grants", label: "Allowed actions", group: "Tools", section: "Browser", page: "browser", icon: "browser", settingId: "browser-grants", keywords: "allowed actions site grants permission web 已允许的操作 网站权限 授权" },
   { id: "web-search", label: "Web search", group: "Tools", page: "web-search", icon: "web-search", isPage: true, keywords: "web search fetch provider billing deepseek search api credential 联网搜索 网页搜索 搜索引擎 抓取 计费 凭据" },
@@ -101519,7 +101492,7 @@ var SEARCH_ENTRIES = [
   { id: "secret-encrypt", label: "Encryption at rest", group: "Tools", section: "Secrets", page: "secrets", icon: "secrets", settingId: "secret-encrypt", keywords: "encrypt passphrase lock unlock vault password 静态加密 密钥加密 口令 密码保护" },
   { id: "secret-providers", label: "Shell & external providers", group: "Tools", section: "Secrets", page: "secrets", icon: "secrets", settingId: "secret-providers", keywords: "1password op cli env shell external secret provider 外部密钥源 环境变量" },
   // Plugins & Usage
-  { id: "plugins", label: "Plugins", group: "Plugins", page: "plugins", icon: "plugins", isPage: true, keywords: "plugin extension browser ego playwright mcp registry catalog diagnostics shell bash agent loop 插件 扩展 浏览器 市场 仓库 诊断 命令执行 运行" },
+  { id: "plugins", label: "Plugins", group: "Plugins", page: "plugins", icon: "plugins", isPage: true, keywords: "plugin extension browser bot browser mcp registry catalog diagnostics shell bash agent loop 插件 扩展 浏览器 市场 仓库 诊断 命令执行 运行" },
   { id: "usage", label: "Usage", group: "Usage", page: "usage", icon: "usage", isPage: true, keywords: "tokens cost stats chart spend 用量 统计 消耗 费用" },
   // About, Privacy, Feedback
   { id: "about", label: "About DS Bot", group: "About DS Bot", page: "about", icon: "about", isPage: true, keywords: "version update auto-update automatic release github guide walkthrough 关于 版本 更新 自动更新 引导" },

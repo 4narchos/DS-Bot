@@ -19,7 +19,17 @@ test('pages go anywhere on http(s) but the app’s own Host', () => {
     assert.equal(allowedNavigation(`http://${host}:43117/`, ORIGIN), false, host)
   }
   assert.equal(allowedNavigation('https://user:pass@example.com/', ORIGIN), false)
-  for (const url of ['file:///C:/', 'javascript:alert(1)', 'chrome://settings', 'data:text/html,x', 'not a url']) {
+  for (const url of [
+    'file:///C:/',
+    'javascript:alert(1)',
+    'chrome://settings',
+    'data:text/html,x',
+    'not a url',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://[::ffff:169.254.169.254]/latest/meta-data/',
+    'http://[fd00:ec2::254]/',
+    'http://metadata.google.internal/',
+  ]) {
     assert.equal(allowedNavigation(url, ORIGIN), false, url)
   }
 })
@@ -30,6 +40,9 @@ test('a page’s requests reach the network and inert local schemes, not the Hos
   assert.equal(requestAllowed('blob:https://example.com/1', ORIGIN), true)
   assert.equal(requestAllowed('ws://localhost:43117/api', ORIGIN), false)
   assert.equal(requestAllowed('file:///etc/passwd', ORIGIN), false)
+  assert.equal(requestAllowed('http://169.254.169.254/latest/meta-data/', ORIGIN), false)
+  assert.equal(requestAllowed('http://[::ffff:169.254.169.254]/', ORIGIN), false)
+  assert.equal(requestAllowed('ws://metadata.google.internal/ws', ORIGIN), false)
 })
 
 function fakeElectron() {
@@ -40,7 +53,10 @@ function fakeElectron() {
         const storage = Object.assign(new EventEmitter(), {
           name, cleared: 0,
           setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, setDevicePermissionHandler() {}, setDisplayMediaRequestHandler() {},
-          webRequest: { onBeforeRequest(handler) { storage.beforeRequest = handler } },
+          webRequest: {
+            onBeforeRequest(handler) { storage.beforeRequest = handler },
+            onHeadersReceived(handler) { storage.headersReceived = handler },
+          },
           async clearStorageData() { storage.cleared += 1 },
           async clearCache() {},
         })
@@ -119,4 +135,28 @@ test('a guest without a lease is closed, and a lease of another window is not re
   assert.equal(stray.closed, true)
   const { lease } = guests.acquire(electron.owner, 'bot:a')
   await assert.rejects(guests.release({}, lease), /another window/u)
+})
+
+test('guest network guards block hostnames resolving to cloud metadata and connected metadata IPs while allowing local previews', async () => {
+  const electron = fakeElectron()
+  const lookup = async (host) => {
+    if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
+    if (host === 'rebind-meta6.example') return [{ address: 'fd00:ec2::254', family: 6 }]
+    return [{ address: '93.184.216.34', family: 4 }]
+  }
+  const guests = new BotBrowserGuests({ session: electron.session, origin: () => ORIGIN, devTools: false, lookup })
+  const { partition } = guests.acquire(electron.owner, 'bot:a')
+  const storage = electron.sessions.get(partition)
+  const askBefore = details => new Promise(resolve => storage.beforeRequest(details, resolve))
+  const askHeaders = details => new Promise(resolve => storage.headersReceived(details, resolve))
+
+  assert.deepEqual(await askBefore({ url: 'http://rebind-meta.example/latest/meta-data/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.deepEqual(await askBefore({ url: 'wss://rebind-meta6.example/ws', resourceType: 'webSocket' }), { cancel: true })
+  assert.deepEqual(await askBefore({ url: 'https://example.com/', resourceType: 'mainFrame' }), { cancel: false })
+  assert.deepEqual(await askBefore({ url: 'http://localhost:5173/', resourceType: 'mainFrame' }), { cancel: false })
+
+  assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: '169.254.169.254' }), { cancel: true })
+  assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: '::ffff:169.254.169.254' }), { cancel: true })
+  assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: 'fd00:ec2::254' }), { cancel: true })
+  assert.deepEqual(await askHeaders({ url: 'http://localhost:5173/', ip: '127.0.0.1' }), { cancel: false })
 })

@@ -4,6 +4,8 @@
 // gets fixed preferences. Unlike DSH Desktop's, a key's storage is kept on disk: a Bot stays signed
 // in after a restart until ds-bot forgets the key.
 import { createHash, randomUUID } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 
 const KEY_MAX = 4096
 const BLANK = 'about:blank#'
@@ -23,18 +25,40 @@ export function isAppHost(url, origin) {
 
 const credentialFree = url => url.username === '' && url.password === ''
 
-/** Where a page may go, or open a new tab to: http(s) without credentials, never the app's Host. */
+function isMetadataHost(hostname) {
+  const host = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
+  const mapped = host.match(/^(?:(?:0+:){5}|::)ffff:(?:(\d+)\.(\d+)\.(\d+)\.(\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/)
+  const ipv4Host = mapped && mapped[1] !== undefined ? `${mapped[1]}.${mapped[2]}.${mapped[3]}.${mapped[4]}`
+    : mapped ? [parseInt(mapped[5], 16) >> 8, parseInt(mapped[5], 16) & 0xff, parseInt(mapped[6], 16) >> 8, parseInt(mapped[6], 16) & 0xff].join('.')
+    : host
+  return /^169\.254\.\d+\.\d+$/.test(ipv4Host) || host === 'fd00:ec2::254' || host === 'metadata.google.internal'
+}
+
+async function hostResolvesToMetadata(hostname, lookupImpl) {
+  const bare = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
+  if (!bare) return false
+  if (isMetadataHost(bare)) return true
+  if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return false
+  try {
+    const records = await lookupImpl(bare, { all: true, verbatim: true })
+    return Array.isArray(records) && records.some(r => typeof r?.address === 'string' && isMetadataHost(r.address))
+  } catch {
+    return false
+  }
+}
+
+/** Where a page may go, or open a new tab to: http(s) without credentials, never the app's Host or cloud metadata. */
 export function allowedNavigation(value, origin) {
   if (!URL.canParse(value)) return false
   const url = new URL(value)
-  return (url.protocol === 'http:' || url.protocol === 'https:') && credentialFree(url) && !isAppHost(url, origin)
+  return (url.protocol === 'http:' || url.protocol === 'https:') && credentialFree(url) && !isAppHost(url, origin) && !isMetadataHost(url.hostname)
 }
 
 /** Every request of a guest: network ones as navigations allow, else only inert local schemes. */
 export function requestAllowed(value, origin) {
   if (!URL.canParse(value)) return false
   const url = new URL(value)
-  if (['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return credentialFree(url) && !isAppHost(url, origin)
+  if (['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return credentialFree(url) && !isAppHost(url, origin) && !isMetadataHost(url.hostname)
   return ['about:', 'data:', 'blob:'].includes(url.protocol)
 }
 
@@ -50,15 +74,16 @@ export class BotBrowserGuests {
   #downloadHandlers = new Map()
 
   /**
-   * @param {{ session: any, origin: () => string | undefined, devTools: boolean, configureSession?: (storage: any) => void, onProxyLogin?: (authInfo: any) => { username: string, password: string } | null }} options - Electron's
+   * @param {{ session: any, origin: () => string | undefined, devTools: boolean, configureSession?: (storage: any) => void, onProxyLogin?: (authInfo: any) => { username: string, password: string } | null, lookup?: Function }} options - Electron's
    * `session` module, the Host's loopback origin, which guests cannot reach, and whether guests open DevTools.
    */
-  constructor({ session, origin, devTools, configureSession, onProxyLogin }) {
+  constructor({ session, origin, devTools, configureSession, onProxyLogin, lookup = dnsLookup }) {
     this.session = session
     this.origin = origin
     this.devTools = devTools
     this.configureSession = configureSession
     this.onProxyLogin = onProxyLogin
+    this.lookup = lookup
   }
 
   /** Re-apply proxy configuration to every already-configured Bot browser partition. */
@@ -200,7 +225,44 @@ export class BotBrowserGuests {
       if (handler) handler(event, item, source)
       else event.preventDefault()
     })
-    storage.webRequest.onBeforeRequest((details, callback) => { callback({ cancel: !requestAllowed(details.url, this.origin()) }) })
+    const inflightDns = new Map()
+    const checkDnsMetadata = (hostname, isMain) => {
+      if (isMain) return hostResolvesToMetadata(hostname, this.lookup)
+      const key = String(hostname ?? '').toLowerCase()
+      let pending = inflightDns.get(key)
+      if (pending === undefined) {
+        pending = hostResolvesToMetadata(hostname, this.lookup).finally(() => {
+          if (inflightDns.get(key) === pending) inflightDns.delete(key)
+        })
+        inflightDns.set(key, pending)
+      }
+      return pending
+    }
+    storage.webRequest.onBeforeRequest((details, callback) => {
+      if (!requestAllowed(details.url, this.origin())) {
+        callback({ cancel: true })
+        return
+      }
+      const parsed = new URL(details.url)
+      const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
+      if (['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)
+        && isIP(bare) === 0
+        && bare !== 'localhost'
+        && !bare.endsWith('.localhost')) {
+        void checkDnsMetadata(parsed.hostname, details.resourceType === 'mainFrame')
+          .then(blocked => callback({ cancel: blocked }), () => callback({ cancel: false }))
+        return
+      }
+      callback({ cancel: false })
+    })
+    // Enforce the actual connected IP on response headers as DNS-rebinding / proxy defense-in-depth.
+    storage.webRequest.onHeadersReceived?.((details, callback) => {
+      if (typeof details?.ip === 'string' && details.ip.length > 0 && isMetadataHost(details.ip)) {
+        callback({ cancel: true })
+        return
+      }
+      callback({ cancel: false })
+    })
     void Promise.resolve(this.configureSession?.(storage)).catch(() => {})
   }
 }

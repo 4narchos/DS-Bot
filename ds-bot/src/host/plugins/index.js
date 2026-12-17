@@ -81,6 +81,16 @@ function normalizeRetiredSlotEntry(entry) {
   }
 }
 
+const DEFAULT_BROWSER_SLOT_ID = 'builtin:bot-browser'
+const LEGACY_BROWSER_SLOT_ALIASES = new Set(['builtin:refs', 'builtin:script', 'builtin:task'])
+
+function normalizeSlotTarget(slot, id) {
+  if (typeof id !== 'string') return id
+  const trimmed = id.trim()
+  if (slot === 'browser' && LEGACY_BROWSER_SLOT_ALIASES.has(trimmed)) return DEFAULT_BROWSER_SLOT_ID
+  return trimmed
+}
+
 const DEFAULT_TOOL_OUTPUT = {
   schema: { type: 'string' },
   render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
@@ -213,9 +223,10 @@ export function install(rt) {
   // The probe is deferred to the first stdio MCP config resolution, which awaits it.
   const pluginStore = () => {
     if (!state.plugins || typeof state.plugins !== 'object' || Array.isArray(state.plugins)) {
-      state.plugins = { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} }
+      state.plugins = { slots: {}, slotPackages: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} }
     }
     state.plugins.slots ??= {}
+    state.plugins.slotPackages ??= {}
     state.plugins.enabled ??= {}
     state.plugins.offFor ??= {}
     state.plugins.custom ??= {}
@@ -274,10 +285,23 @@ export function install(rt) {
   const builtinPlugins = new Map()
   /** @type {Map<string, any>} */
   const nativePlugins = new Map()
+  // Retain the backing DSH package name of registered native providers even after
+  // HMR hot-unload calls `unregisterNativePlugin`, so Engine disable still fails closed.
+  /** @type {Map<string, string>} */
+  const nativePackageByTarget = new Map()
   /** @type {Map<string, (rt: any, plugin: any, host: any) => object>} */
   const slotContextFactories = new Map()
   /** @type {Map<string, string>} */
-  const slotDefaults = new Map([['browser', 'builtin:readonly']])
+  const configuredBrowserReadonly = rt.config.browserPlugin === false
+    || (typeof rt.config.browserPlugin === 'string' && rt.config.browserPlugin.trim() === 'readonly')
+  const slotDefaults = new Map([['browser', configuredBrowserReadonly ? 'builtin:readonly' : DEFAULT_BROWSER_SLOT_ID]])
+  const defaultBrowserSlotId = () => slotDefaults.get('browser') ?? DEFAULT_BROWSER_SLOT_ID
+  const displayedSlotTarget = (slot) => {
+    const live = activeMounts.get(`slot:${slot}`)?.slotTargetId ?? null
+    if (live) return live
+    if (isReadOnly()) return desiredSlotTarget(slot) ?? slotDefaults.get(slot) ?? null
+    return slot === 'browser' ? 'builtin:readonly' : null
+  }
   // Active runtime mounts keyed by `slot:<slot>` or `plugin:<id>`.
   /** @type {Map<string, { id: string, slotTargetId?: string, kind: string, packageName?: string, configHash?: string, dispose: () => Promise<void>, handle?: any, ownedTools: Set<string> }>} */
   const activeMounts = new Map()
@@ -856,8 +880,10 @@ export function install(rt) {
   const slotOfTarget = (targetId) => {
     const slots = pluginStore().slots ?? {}
     const canonical = canonicalSlotTarget(targetId)
-    for (const [slotName, assigned] of Object.entries(slots)) {
-      if (assigned === targetId || (canonical && canonicalSlotTarget(assigned) === canonical)) return slotName
+    for (const [slotName, rawAssigned] of Object.entries(slots)) {
+      const assigned = normalizeSlotTarget(slotName, rawAssigned)
+      const normalizedTarget = normalizeSlotTarget(slotName, targetId)
+      if (assigned === normalizedTarget || (canonical && canonicalSlotTarget(assigned) === canonical)) return slotName
     }
     return null
   }
@@ -1225,12 +1251,14 @@ function oversizedConsentMessage(hashError) {
   function desiredSlotTarget(slot) {
     const store = pluginStore()
     const saved = own(store.slots, slot)
-    if (typeof saved === 'string' && saved.trim()) return saved.trim()
+    if (typeof saved === 'string' && saved.trim()) return normalizeSlotTarget(slot, saved)
     if (slot === 'browser') {
       if (rt.config.browserPluginApi) return 'builtin:injected'
+      if (rt.config.browserPlugin === false) return 'builtin:readonly'
       const legacy = rt.config.browserPlugin
-      if (typeof legacy === 'string' && builtinPlugins.has(`builtin:${legacy}`)) {
-        return `builtin:${legacy}`
+      if (typeof legacy === 'string' && legacy.trim()) {
+        const candidate = normalizeSlotTarget('browser', `builtin:${legacy.trim()}`)
+        if (builtinPlugins.has(candidate)) return candidate
       }
     }
     return slotDefaults.get(slot) ?? null
@@ -1239,9 +1267,9 @@ function oversizedConsentMessage(hashError) {
   // Synchronously mount a built-in plugin into a slot during startup so callers/tests
   // that inspect `rt.teamTools` immediately after `createRuntime()` see the tools at once.
   function mountBuiltinSlotSync(slot, targetId) {
-    // A read-only host, or a state still loading, must not mount synchronously: the saved target is
-    // not known yet, and the async paths all check the same two things before they mount.
-    if (isReadOnly() || rt.hasLoaded?.() === false) return false
+    // A read-only host, an unloaded store, or Classic Agent suspension must not mount
+    // synchronously: the async paths all check the same guards before mounting.
+    if (isReadOnly() || slotsSuspended()) return false
     const desc = builtinPlugins.get(targetId)
     if (!desc) return false
     const mountKey = `slot:${slot}`
@@ -1263,6 +1291,29 @@ function oversizedConsentMessage(hashError) {
       return true
     } catch (error) {
       void cleanup()
+      if (error?.code === 'browser/unavailable') {
+        runtimeStatus.set(mountKey, { status: 'unavailable', desiredId: targetId, error: redactError(rt, error) })
+        if (slot === 'browser' && targetId !== 'builtin:readonly' && builtinPlugins.has('builtin:readonly')) {
+          const fbDesc = builtinPlugins.get('builtin:readonly')
+          const fb = createPluginHost(fbDesc, slot)
+          try {
+            const fbHandle = fbDesc.mount(fb.host)
+            fb.finalize(fbHandle)
+            activeMounts.set(mountKey, {
+              id: fbDesc.id,
+              slotTargetId: 'builtin:readonly',
+              kind: 'builtin',
+              descriptor: fbDesc,
+              ownedTools: fb.ownedTools,
+              handle: fbHandle,
+              dispose: fb.cleanup,
+            })
+          } catch {
+            void fb.cleanup()
+          }
+        }
+        return true
+      }
       throw error
     }
   }
@@ -1348,13 +1399,27 @@ function oversizedConsentMessage(hashError) {
     return backing?.version ?? descriptor?.version ?? null
   }
 
+  function nativeBackingBundleState(descriptor, fallbackPkg = null) {
+    const pkgName = descriptor?.packageName ?? fallbackPkg
+    if (!pkgName) return null
+    const bundle = cachedBundles.get(pkgName) ?? null
+    if (!bundle) return null
+    if (!isBundleResolvable(bundle)) return { kind: 'missing', pkgName: bundle.name ?? pkgName, bundle }
+    if (!bundle.enabled) return { kind: 'disabled', pkgName: bundle.name ?? pkgName, bundle }
+    return null
+  }
+
   async function resolveSlotDesired(targetId, entry) {
     if (!targetId) return { kind: 'none' }
     const builtinDesc = builtinPlugins.get(targetId)
     if (builtinDesc) return { kind: 'builtin', descriptor: builtinDesc }
     const nativeDesc = nativePlugins.get(targetId)
       ?? (targetId.startsWith('provider:') ? nativePlugins.get(targetId.slice('provider:'.length)) : null)
-    if (nativeDesc) return { kind: 'provider', descriptor: nativeDesc, version: providerVersionOf(nativeDesc) }
+    if (nativeDesc) {
+      const backing = nativeBackingBundleState(nativeDesc)
+      if (backing) return { kind: 'unavailable', actualPkg: backing.pkgName }
+      return { kind: 'provider', descriptor: nativeDesc, version: providerVersionOf(nativeDesc) }
+    }
     if (entry?.kind === 'mcp') {
       try {
         await rt.loadSecrets?.()
@@ -1370,8 +1435,13 @@ function oversizedConsentMessage(hashError) {
       const actualPkg = bundle?.name ?? pkgName
       const pending = pendingRestartPackages.get(actualPkg) ?? pendingRestartPackages.get(pkgName)
       if (pending) return { kind: 'pending', actualPkg, pending }
+      if (bundle && (!isBundleAvailable(bundle) || !bundle.enabled)) return { kind: 'unavailable', actualPkg }
       const nativeFromBundle = findNativeForPackage(actualPkg)
-      if (nativeFromBundle) return { kind: 'provider', descriptor: nativeFromBundle, version: providerVersionOf(nativeFromBundle) }
+      if (nativeFromBundle) {
+        const backing = nativeBackingBundleState(nativeFromBundle, actualPkg)
+        if (backing) return { kind: 'unavailable', actualPkg: backing.pkgName }
+        return { kind: 'provider', descriptor: nativeFromBundle, version: providerVersionOf(nativeFromBundle) }
+      }
       if (!isBundleAvailable(bundle) || !bundle.enabled) return { kind: 'unavailable', actualPkg }
       return { kind: 'dsh', actualPkg, version: bundle?.version ?? null }
     }
@@ -1408,6 +1478,11 @@ function oversizedConsentMessage(hashError) {
     const mountKey = `slot:${slot}`
     const targetId = desiredSlotTarget(slot)
     const fallbackId = slotDefaults.get(slot) ?? null
+    // Security blocks (kill list, consent drift, unverifiable bytes, invalid manifest) and
+    // manual disables in Engine plugins fail closed to zero-write read-only browsing.
+    const failClosedFallbackId = slot === 'browser' && builtinPlugins.has('builtin:readonly')
+      ? 'builtin:readonly'
+      : fallbackId
     const catalogEntries = peekCatalog().entries
 
     const current = activeMounts.get(mountKey)
@@ -1431,7 +1506,7 @@ function oversizedConsentMessage(hashError) {
         })
         if (!stopped && !isReadOnly()) {
           try {
-            const fb = slotDefaults.get(slot)
+            const fb = failClosedFallbackId
             if (fb && fb !== targetId && builtinPlugins.has(fb)) {
               const fbMount = await mountNativeDescriptor(builtinPlugins.get(fb), { slotTargetId: fb })
               if (fbMount) activeMounts.set(mountKey, fbMount)
@@ -1459,12 +1534,16 @@ function oversizedConsentMessage(hashError) {
     const activateFallback = async (statusInfo) => {
       if (slotsSuspended()) return
       runtimeStatus.set(mountKey, statusInfo)
-      if (allowFallback && fallbackId && fallbackId !== targetId && builtinPlugins.has(fallbackId)) {
+      // Any runtime failure, missing/not-loaded plugin (including pre-upgrade disabled
+      // `provider:` slots), Engine disable, pending restart, or security block fails closed
+      // to zero-write Read-only Browser rather than silently substituting an interactive browser.
+      const chosenFallback = failClosedFallbackId
+      if (allowFallback && chosenFallback && chosenFallback !== targetId && builtinPlugins.has(chosenFallback)) {
         try {
-          const fbMount = await mountNativeDescriptor(builtinPlugins.get(fallbackId), { slotTargetId: fallbackId })
+          const fbMount = await mountNativeDescriptor(builtinPlugins.get(chosenFallback), { slotTargetId: chosenFallback })
           if (fbMount) activeMounts.set(mountKey, fbMount)
         } catch (fbError) {
-          rt.warn?.('ds-bot: fallback plugin %s failed: %s', fallbackId, fbError?.message ?? fbError)
+          rt.warn?.('ds-bot: fallback plugin %s failed: %s', chosenFallback, fbError?.message ?? fbError)
         }
       }
       rt.reapplyToolMasks?.()
@@ -1485,7 +1564,8 @@ function oversizedConsentMessage(hashError) {
           runtimeStatus.set(mountKey, { status: 'ready', activeId: targetId })
         }
       } catch (error) {
-        await activateFallback({ status: 'error', desiredId: targetId, error: redactError(rt, error) })
+        const status = error?.code === 'browser/unavailable' ? 'unavailable' : 'error'
+        await activateFallback({ status, desiredId: targetId, error: redactError(rt, error) })
       }
       rt.reapplyToolMasks?.()
       return
@@ -1495,10 +1575,56 @@ function oversizedConsentMessage(hashError) {
     const nativeDesc = nativePlugins.get(targetId)
       ?? (targetId.startsWith('provider:') ? nativePlugins.get(targetId.slice('provider:'.length)) : null)
     if (nativeDesc) {
+      const backing = nativeBackingBundleState(nativeDesc)
+      if (backing?.kind === 'missing') {
+        await activateFallback({
+          status: 'unavailable',
+          desiredId: targetId,
+          error: `Plugin "${backing.pkgName}" is not installed in this profile.`,
+        })
+        return
+      }
       const gate = await activationSecurityCheck(targetId, { activationKind: 'provider', descriptor: nativeDesc, entry, slot })
       if (gate?.blocked) {
         await activateFallback({ status: gate.blocked.status, desiredId: targetId, error: gate.blocked.error })
         return
+      }
+      if (backing?.kind === 'disabled') {
+        if (slotsSuspended()) return
+        if (!enforcementDisabled.has(backing.pkgName) || typeof pluginManager()?.setBundleEnabled !== 'function') {
+          await activateFallback({
+            status: 'unavailable',
+            desiredId: targetId,
+            error: `Plugin "${backing.pkgName}" is disabled in Engine plugins.`,
+          })
+          return
+        }
+        let res = null
+        try {
+          res = await pluginManager().setBundleEnabled(backing.pkgName, true)
+        } catch (enableError) {
+          await activateFallback({ status: 'error', desiredId: targetId, error: redactError(rt, enableError) })
+          return
+        }
+        if (res?.application === 'failed' || res?.application === 'cancelled') {
+          await activateFallback({
+            status: 'error',
+            desiredId: targetId,
+            error: res.error?.diagnostic || res.error?.code || `Could not enable "${backing.pkgName}".`,
+          })
+          return
+        }
+        enforcementDisabled.delete(backing.pkgName)
+        if (res?.application === 'restart-required') {
+          pendingRestartPackages.set(backing.pkgName, { action: 'enable', reason: res.restartReason ?? 'no-hmr' })
+          await activateFallback({
+            status: 'restart-required',
+            desiredId: targetId,
+            restartReason: res.restartReason ?? 'no-hmr',
+          })
+          return
+        }
+        await refreshBundles()
       }
       try {
         const mount = await mountNativeDescriptor(nativeDesc, { slotTargetId: targetId })
@@ -1559,6 +1685,28 @@ function oversizedConsentMessage(hashError) {
       }
       const nativeFromBundle = findNativeForPackage(actualPkg)
       if (nativeFromBundle) {
+        const backing = nativeBackingBundleState(nativeFromBundle, actualPkg)
+        if (backing?.kind === 'missing') {
+          await activateFallback({
+            status: 'unavailable',
+            desiredId: targetId,
+            error: `Plugin "${backing.pkgName}" is not installed in this profile.`,
+          })
+          return
+        }
+        if (backing?.kind === 'disabled') {
+          if (slotsSuspended()) return
+          if (!enforcementDisabled.has(backing.pkgName) || typeof pluginManager()?.setBundleEnabled !== 'function') {
+            await activateFallback({
+              status: 'unavailable',
+              desiredId: targetId,
+              error: `Plugin "${backing.pkgName}" is disabled in Engine plugins.`,
+            })
+            return
+          }
+        }
+      }
+      if (nativeFromBundle && (!bundle || bundle.enabled)) {
         const gate = await activationSecurityCheck(targetId, { activationKind: 'provider', descriptor: nativeFromBundle, entry, slot })
         if (gate?.blocked) {
           await activateFallback({ status: gate.blocked.status, desiredId: targetId, error: gate.blocked.error })
@@ -1659,6 +1807,46 @@ function oversizedConsentMessage(hashError) {
       return
     }
 
+    const savedSlotPkg = own(pluginStore().slotPackages, slot)
+    const knownPkg = nativePackageByTarget.get(targetId)
+      ?? (targetId.startsWith('provider:') ? nativePackageByTarget.get(targetId.slice('provider:'.length)) : null)
+      ?? (savedSlotPkg?.id === targetId ? savedSlotPkg.packageName : null)
+      ?? entry?.install?.packageName
+      ?? entry?.packageName
+      ?? null
+    if (knownPkg) {
+      if (typeof pluginManager()?.listBundles === 'function' && (!cachedBundles.has(knownPkg) || cachedBundles.get(knownPkg)?.enabled)) {
+        await refreshBundles()
+        if (stopped || isReadOnly() || slotsSuspended()) return
+      }
+      const pending = pendingRestartPackages.get(knownPkg)
+      if (pending) {
+        await activateFallback({
+          status: 'restart-required',
+          desiredId: targetId,
+          restartReason: pending.reason,
+        })
+        return
+      }
+      const bundle = cachedBundles.get(knownPkg)
+      if (bundle && !isBundleResolvable(bundle)) {
+        await activateFallback({
+          status: 'unavailable',
+          desiredId: targetId,
+          error: `Plugin "${knownPkg}" is not installed in this profile.`,
+        })
+        return
+      }
+      if (bundle && !bundle.enabled) {
+        await activateFallback({
+          status: 'unavailable',
+          desiredId: targetId,
+          error: `Plugin "${knownPkg}" is disabled in Engine plugins.`,
+        })
+        return
+      }
+    }
+
     await activateFallback({
       status: 'unavailable',
       desiredId: targetId,
@@ -1728,6 +1916,17 @@ function oversizedConsentMessage(hashError) {
 
     for (const [id, desc] of nativePlugins) {
       if (desc.slot) continue
+      const backing = nativeBackingBundleState(desc)
+      if (backing) {
+        await unmountKey(`plugin:${id}`)
+        runtimeStatus.set(`plugin:${id}`, {
+          status: 'unavailable',
+          error: backing.kind === 'disabled'
+            ? `Plugin "${backing.pkgName}" is disabled in Engine plugins.`
+            : `Plugin "${backing.pkgName}" is not installed in this profile.`,
+        })
+        continue
+      }
       const enabled = own(store.enabled, id) !== false
       if (enabled) {
         desiredActive.add(id)
@@ -1852,7 +2051,7 @@ function oversizedConsentMessage(hashError) {
   function installedCatalogInputsSignature(catalogEntries = peekCatalog().entries) {
     const store = pluginStore()
     const ids = new Set([
-      ...Object.values(store.slots).filter(Boolean),
+      ...Object.entries(store.slots).map(([slotName, val]) => normalizeSlotTarget(slotName, val)).filter(Boolean),
       ...Object.keys(store.enabled).filter(id => store.enabled[id] === true),
     ])
     for (const [mountKey, mount] of activeMounts.entries()) {
@@ -2328,7 +2527,7 @@ function oversizedConsentMessage(hashError) {
     const scopedDenied = new Set()
     const catalogEntries = peekCatalog().entries
     const activeBrowserMount = activeMounts.get('slot:browser')
-    const activeBrowserId = activeBrowserMount?.slotTargetId ?? 'builtin:readonly'
+    const activeBrowserId = activeBrowserMount?.slotTargetId ?? defaultBrowserSlotId()
 
     // 1. Hide `read_browser`/`open_browser` (Agent-scoped tools) when an external browser plugin is active.
     if (activeBrowserId !== 'builtin:readonly' && activeBrowserMount && activeBrowserMount.kind !== 'builtin') {
@@ -2438,7 +2637,7 @@ function oversizedConsentMessage(hashError) {
   }
 
   function resolveActiveBrowserMeta(activeId, catalogEntries = peekCatalog().entries) {
-    const id = activeId ?? 'builtin:readonly'
+    const id = activeId ?? defaultBrowserSlotId()
     const mount = activeMounts.get('slot:browser')
     const mountedDesc = mount?.slotTargetId === id ? mount.descriptor : null
     const builtinDesc = builtinPlugins.get(id)
@@ -2492,7 +2691,12 @@ function oversizedConsentMessage(hashError) {
       && (Object.keys(store.consent).length > 0 || killListStore.listEntries().length > 0
         || [...cachedBundles.values()].some(bundle => !isSystemBundle(bundle, catalogSnapshot.entries)
           && isManagedBundle(bundle, catalogSnapshot.entries)))
-    if ((killChanged || killListGeneration > lastReconciledKillGen || catalogInputsChanged || needsInitialConsentCheck) && !stopped && !isReadOnly()) {
+    const activeMountBundleDrifted = [...activeMounts.values()].some(mount => (
+      (mount.kind === 'provider' && nativeBackingBundleState(mount.descriptor) !== null)
+      || (mount.kind === 'dsh' && mount.packageName
+        && (!isBundleResolvable(cachedBundles.get(mount.packageName)) || !cachedBundles.get(mount.packageName)?.enabled))
+    ))
+    if ((killChanged || killListGeneration > lastReconciledKillGen || catalogInputsChanged || needsInitialConsentCheck || activeMountBundleDrifted) && !stopped && !isReadOnly()) {
       await reconcileAll()
     } else if (lastReconciledCatalogInputsSig === null) {
       lastReconciledCatalogInputsSig = nextCatalogInputsSig
@@ -2503,7 +2707,8 @@ function oversizedConsentMessage(hashError) {
     const matchedBundles = new Set()
     const matchedNativeIds = new Set()
 
-    const activeSlotTarget = slot => activeMounts.get(`slot:${slot}`)?.slotTargetId ?? null
+    const activeSlotTarget = slot => activeMounts.get(`slot:${slot}`)?.slotTargetId
+      ?? (isReadOnly() ? (desiredSlotTarget(slot) ?? slotDefaults.get(slot) ?? null) : null)
     const slotDesired = slot => desiredSlotTarget(slot)
     const slotStat = slot => runtimeStatus.get(`slot:${slot}`)
     // A slot has ONE runtime status but several entries sharing it: the status belongs
@@ -2857,12 +3062,12 @@ function oversizedConsentMessage(hashError) {
       sources: store.sources.map(s => ({ ...s })),
       slots: {
         browser: {
-          active: activeSlotTarget('browser') ?? 'builtin:readonly',
-          desired: slotDesired('browser') ?? 'builtin:readonly',
+          active: displayedSlotTarget('browser') ?? 'builtin:readonly',
+          desired: slotDesired('browser') ?? defaultBrowserSlotId(),
           status: slotStat('browser')?.status ?? 'ready',
           error: slotStat('browser')?.error ?? null,
           restartReason: slotStat('browser')?.restartReason ?? null,
-          ...resolveActiveBrowserMeta(activeSlotTarget('browser') ?? 'builtin:readonly', catalogSnapshot.entries),
+          ...resolveActiveBrowserMeta(displayedSlotTarget('browser') ?? 'builtin:readonly', catalogSnapshot.entries),
         },
       },
       plugins: items,
@@ -2870,8 +3075,8 @@ function oversizedConsentMessage(hashError) {
   }
 
   function summaryView() {
-    const activeBrowser = activeMounts.get('slot:browser')?.slotTargetId ?? 'builtin:readonly'
-    const desiredBrowser = desiredSlotTarget('browser') ?? 'builtin:readonly'
+    const activeBrowser = displayedSlotTarget('browser') ?? 'builtin:readonly'
+    const desiredBrowser = desiredSlotTarget('browser') ?? defaultBrowserSlotId()
     const browserStat = runtimeStatus.get('slot:browser')
     const store = pluginStore()
     let installedCount = builtinPlugins.size + nativePlugins.size
@@ -2935,7 +3140,7 @@ function oversizedConsentMessage(hashError) {
       ensureWritable()
       const cleanSlot = String(slot ?? '').trim().toLowerCase()
       if (!SLOT_RE.test(cleanSlot)) throw Object.assign(new Error('Invalid plugin slot.'), { code: 'bot/invalid' })
-      const id = String(pluginId ?? '').trim()
+      const id = normalizeSlotTarget(cleanSlot, String(pluginId ?? '').trim())
       if (!id) throw Object.assign(new Error('Plugin id is required.'), { code: 'bot/invalid' })
 
       await rt.load()
@@ -3005,6 +3210,8 @@ function oversizedConsentMessage(hashError) {
       }
 
       store.slots[cleanSlot] = id
+      if (nextDshPkg) store.slotPackages[cleanSlot] = { id, packageName: nextDshPkg }
+      else delete store.slotPackages[cleanSlot]
       lastSyncSignature = fingerprint(store)
       await rt.save()
       await reconcileSlot(cleanSlot)
@@ -3258,8 +3465,9 @@ function oversizedConsentMessage(hashError) {
   async function togglePluginInternal(id, enabled) {
     return withHostMutation(async () => {
       ensureWritable()
-      const targetId = String(id ?? '').trim()
-      if (!targetId) throw Object.assign(new Error('Plugin id is required.'), { code: 'bot/invalid' })
+      const rawTargetId = String(id ?? '').trim()
+      if (!rawTargetId) throw Object.assign(new Error('Plugin id is required.'), { code: 'bot/invalid' })
+      const targetId = LEGACY_BROWSER_SLOT_ALIASES.has(rawTargetId) ? DEFAULT_BROWSER_SLOT_ID : rawTargetId
       await rt.load()
       await Promise.all([refreshBundles(), loadCatalogFresh()])
       const store = pluginStore()
@@ -3273,8 +3481,17 @@ function oversizedConsentMessage(hashError) {
           await reconcileSlot(toggleSlot)
           return { view: await buildPluginsView(), result: { changed: false, application: 'applied' } }
         }
-        const fallback = slotDefaults.get(toggleSlot)
-        if (fallback) return setSlotInternal(toggleSlot, fallback)
+        // Disabling Read-only Browser stays read-only (never escalates into interactive browsing).
+        if (toggleSlot === 'browser' && targetId === 'builtin:readonly') {
+          await reconcileSlot(toggleSlot)
+          return { view: await buildPluginsView(), result: { changed: false, application: 'applied' } }
+        }
+        const defaultTarget = slotDefaults.get(toggleSlot)
+        // Explicitly disabling the active default interactive browser switches to read-only.
+        const fallback = (toggleSlot === 'browser' && targetId === defaultTarget && builtinPlugins.has('builtin:readonly'))
+          ? 'builtin:readonly'
+          : defaultTarget
+        if (fallback && fallback !== targetId) return setSlotInternal(toggleSlot, fallback)
         delete store.slots[toggleSlot]
         lastSyncSignature = fingerprint(store)
         await rt.save()
@@ -3344,8 +3561,9 @@ function oversizedConsentMessage(hashError) {
   async function removePluginInternal(id) {
     return withHostMutation(async () => {
       ensureWritable()
-      const targetId = String(id ?? '').trim()
-      if (!targetId) throw Object.assign(new Error('Plugin id is required.'), { code: 'bot/invalid' })
+      const rawTargetId = String(id ?? '').trim()
+      if (!rawTargetId) throw Object.assign(new Error('Plugin id is required.'), { code: 'bot/invalid' })
+      const targetId = LEGACY_BROWSER_SLOT_ALIASES.has(rawTargetId) ? DEFAULT_BROWSER_SLOT_ID : rawTargetId
       await rt.load()
       await Promise.all([refreshBundles(), hydrateCatalog()])
       const store = pluginStore()
@@ -3841,6 +4059,10 @@ function oversizedConsentMessage(hashError) {
   function registerNativePlugin(spec) {
     const desc = defineBotPlugin(spec)
     nativePlugins.set(desc.id, desc)
+    if (desc.packageName) {
+      nativePackageByTarget.set(desc.id, desc.packageName)
+      if (!desc.id.startsWith('provider:')) nativePackageByTarget.set(`provider:${desc.id}`, desc.packageName)
+    }
     if (!isReadOnly()) {
       if (desc.slot) {
         if (!slotsSuspended() && isDesiredNativeSlot(desc)) void reconcileSlot(desc.slot)
@@ -3857,7 +4079,10 @@ function oversizedConsentMessage(hashError) {
     nativePlugins.delete(id)
     if (desc.slot) {
       if (!slotsSuspended() && (isDesiredNativeSlot(desc) || activeMounts.get(`slot:${desc.slot}`)?.descriptor === desc)) {
-        void reconcileSlot(desc.slot)
+        void enqueueReconcile(async () => {
+          if (desc.packageName) await refreshBundles()
+          await reconcileSlotInner(desc.slot)
+        })
       }
     } else {
       void enqueueReconcile(() => unmountKey(`plugin:${id}`))
@@ -3942,7 +4167,7 @@ function oversizedConsentMessage(hashError) {
     listProviders: () => [...builtinPlugins.values(), ...nativePlugins.values()]
       .filter(p => p.slot === 'browser')
       .map(({ mount, ...meta }) => meta),
-    getActive: () => activeMounts.get('slot:browser')?.slotTargetId ?? 'builtin:readonly',
+    getActive: () => displayedSlotTarget('browser') ?? 'builtin:readonly',
     defineBrowserProvider,
   }
   if (typeof ctx.provide === 'function') {

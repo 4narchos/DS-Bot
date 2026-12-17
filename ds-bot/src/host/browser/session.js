@@ -4,8 +4,11 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, realpath, stat, unlink } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative as relativePath } from 'node:path'
+import { hostResolvesToMetadata, isMetadataBrowserHost, OPEN_BROWSER_BAD_URL, safeBrowserRequestUrl, safeOpenBrowserUrl } from '../browser.js'
 import { replaceFile, writeFileFlushed } from '../files.js'
+import { resolveBrowserLaunch } from './executable.js'
 import { gateScope } from './gate.js'
+import { createBrowserGuardProxy } from './proxy.js'
 import { runIsolatedScript } from './script-runner.js'
 
 // Login cookies are the session's only state: writing them in place would leave a
@@ -446,30 +449,130 @@ async function loadChromium(playwrightUrl) {
   return chromium
 }
 
+async function installNavigationGuard(context, dnsLookup) {
+  const inflightDns = new Map()
+  const isDnsMetadata = (hostname, fresh) => {
+    const key = String(hostname ?? '').toLowerCase()
+    if (fresh) return hostResolvesToMetadata(hostname, dnsLookup)
+    let pending = inflightDns.get(key)
+    if (pending === undefined) {
+      pending = hostResolvesToMetadata(hostname, dnsLookup).finally(() => {
+        if (inflightDns.get(key) === pending) inflightDns.delete(key)
+      })
+      inflightDns.set(key, pending)
+    }
+    return pending
+  }
+
+  const isRequestUrlAllowed = async (rawUrl, { navigation = false, freshDns = navigation } = {}) => {
+    if (!safeBrowserRequestUrl(rawUrl, { navigation })) return false
+    try {
+      const parsed = new URL(rawUrl)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'ws:' || parsed.protocol === 'wss:') {
+        if (await isDnsMetadata(parsed.hostname, freshDns)) return false
+      }
+    } catch {
+      return false
+    }
+    return true
+  }
+
+  // Chromium WebSocket handshakes bypass CDP Fetch.requestPaused; intercept them
+  // via Playwright's WebSocket routing before connectToServer() opens a socket.
+  let wsRouted = false
+  if (typeof context.routeWebSocket === 'function') {
+    await context.routeWebSocket('**/*', async ws => {
+      const allowed = await isRequestUrlAllowed(ws.url(), { navigation: false, freshDns: true })
+      if (!allowed) {
+        try { ws.close({ code: 1008, reason: 'Blocked' }) } catch { /* ignore */ }
+        return
+      }
+      ws.connectToServer()
+    })
+    wsRouted = true
+  }
+
+  const hostBrowser = typeof context.browser === 'function' ? context.browser() : null
+  let cdp = null
+  let onPaused = null
+  if (typeof hostBrowser?.newBrowserCDPSession === 'function') {
+    cdp = await hostBrowser.newBrowserCDPSession()
+    onPaused = async event => {
+      const navigation = event.resourceType === 'Document'
+      const allowed = await isRequestUrlAllowed(event.request?.url, { navigation, freshDns: navigation })
+      if (allowed) {
+        await cdp.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => {})
+      } else {
+        await cdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
+      }
+    }
+    cdp.on('Fetch.requestPaused', onPaused)
+    try {
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] })
+    } catch (error) {
+      cdp.off?.('Fetch.requestPaused', onPaused)
+      await cdp.detach?.().catch(() => {})
+      throw error
+    }
+  }
+  return async () => {
+    if (cdp && onPaused) {
+      cdp.off?.('Fetch.requestPaused', onPaused)
+      await cdp.send('Fetch.disable').catch(() => {})
+      await cdp.detach?.().catch(() => {})
+    }
+    if (wsRouted) {
+      await context.unrouteAll?.({ behavior: 'ignoreErrors' }).catch(() => {})
+    }
+  }
+}
+
 /**
- * @param {{ botId: string, profileRoot: string, headless?: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, downloadDir?: string | (() => Promise<string | undefined>), uploadRoots?: () => Promise<string[]>, connect?: (botId: string) => Promise<string>, getHold?: () => any, onHold?: (hold: any) => void }} options
+ * @param {{ botId: string, profileRoot: string, headless?: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, downloadDir?: string | (() => Promise<string | undefined>), uploadRoots?: () => Promise<string[]>, connect?: (botId: string) => Promise<string>, getHold?: () => any, onHold?: (hold: any) => void, dnsLookup?: Function }} options
  */
-export async function openBotBrowser({ botId, profileRoot, downloadDir, headless = true, playwrightUrl, executablePath, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, connect, getHold, onHold, uploadRoots }) {
+export async function openBotBrowser({ botId, profileRoot, downloadDir, headless = true, playwrightUrl, executablePath, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, connect, getHold, onHold, uploadRoots, dnsLookup }) {
   const getDownloadDir = typeof downloadDir === 'function' ? downloadDir : async () => downloadDir
   const userDataDir = join(profileRoot, botId)
   const chromium = await loadChromium(playwrightUrl)
+  let launchExecutablePath = executablePath
+  let launchHeadless = headless
+  if (!connect && !playwrightUrl) {
+    const pwPath = typeof chromium.executablePath === 'function' ? chromium.executablePath() : null
+    const resolved = resolveBrowserLaunch({ executablePath, headless, playwrightExecutablePath: pwPath })
+    if (!resolved.ok) throw Object.assign(new Error(resolved.reason), { code: 'browser/unavailable' })
+    launchExecutablePath = resolved.executablePath
+    launchHeadless = resolved.headless
+  }
   let browser
   let context
+  let guardProxy = null
+  let disposeGuard = null
   try {
     browser = connect
       ? await chromium.connectOverCDP(await connect(botId))
       : undefined
-    if (!connect) await mkdir(userDataDir, { recursive: true })
+    if (!connect) {
+      await mkdir(userDataDir, { recursive: true })
+      guardProxy = await createBrowserGuardProxy({ dnsLookup })
+    }
     context = browser
       ? browser.contexts()[0]
       : await chromium.launchPersistentContext(userDataDir, {
-        headless,
+        headless: launchHeadless,
         viewport: { width: 1280, height: 900 },
         acceptDownloads: true,
-        ...(executablePath ? { executablePath } : {}),
+        ...(launchExecutablePath ? { executablePath: launchExecutablePath } : {}),
+        ...(guardProxy ? { proxy: guardProxy.proxy } : {}),
         args: ['--disable-dev-shm-usage'],
       })
     if (!context) throw new Error('The app browser relay has no browser context.')
+    if (!browser) {
+      const disposeCdp = await installNavigationGuard(context, dnsLookup)
+      disposeGuard = async () => {
+        await disposeCdp?.().catch(() => {})
+        await guardProxy?.close().catch(() => {})
+      }
+    }
     const page = context.pages()[0] ?? await context.newPage()
     const cookieFile = join(userDataDir, 'cookies.json')
     if (!browser) {
@@ -478,15 +581,17 @@ export async function openBotBrowser({ botId, profileRoot, downloadDir, headless
         if (Array.isArray(saved) && saved.length > 0) await context.addCookies(saved)
       } catch { /* no cookies yet */ }
     }
-    return createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir: getDownloadDir, actionTimeout, downloadGraceMs, getHold, onHold, uploadRoots })
+    return createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir: getDownloadDir, actionTimeout, downloadGraceMs, getHold, onHold, uploadRoots, disposeGuard, dnsLookup })
   } catch (error) {
+    await disposeGuard?.().catch(() => {})
+    await guardProxy?.close().catch(() => {})
     if (browser) await browser.close().catch(() => {})
     else if (context) await context.close().catch(() => {})
     throw error
   }
 }
 
-export function createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, getHold, onHold, uploadRoots }) {
+export function createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, getHold, onHold, uploadRoots, disposeGuard, dnsLookup }) {
   const pages = new Set()
   const unknownByOrigin = new Map()
   const unknownPageOrigins = new WeakMap()
@@ -917,9 +1022,19 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
 
   async function authorizeWrite(action, gate = gateScope.getStore()) {
     if (action.kind !== 'delete') await clearPendingDelete()
-    const previous = unknownByOrigin.get(action.origin)
-    if (previous && !previous.observed) throw pendingWriteError(previous)
-    if (previous) unknownByOrigin.delete(action.origin)
+    const origins = action.sourceOrigin && action.sourceOrigin !== action.origin
+      ? [action.origin, action.sourceOrigin]
+      : [action.origin]
+    // Check every involved origin before clearing any observed lock so an observed
+    // lock on the page origin can never mask an unresolved write on a cross-origin
+    // download source.
+    for (const origin of origins) {
+      const previous = unknownByOrigin.get(origin)
+      if (previous && !previous.observed) throw pendingWriteError(previous)
+    }
+    for (const origin of origins) {
+      if (unknownByOrigin.has(origin)) unknownByOrigin.delete(origin)
+    }
     await gate?.(action)
     ready()
   }
@@ -1487,6 +1602,11 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     url: () => activePage()?.url() ?? '',
     async open(url) {
       ready()
+      const safeUrl = safeOpenBrowserUrl(typeof url === 'string' ? url : String(url ?? ''))
+      if (safeUrl === null) throw new Error(OPEN_BROWSER_BAD_URL)
+      if (await hostResolvesToMetadata(new URL(safeUrl).hostname, dnsLookup)) {
+        throw new Error(OPEN_BROWSER_BAD_URL)
+      }
       await clearPendingDelete()
       ready()
       const target = activePage() ?? await context.newPage()
@@ -1497,7 +1617,14 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       // fallback binding; navigating back to the write's origin still unlocks via its
       // live origin, while opening an unrelated site must never unlock it.
       unknownPageOrigins.delete(target)
-      return finishAction(() => target.goto(String(url), { waitUntil: 'domcontentloaded', timeout: 30_000 }), target, false)
+      return finishAction(async () => {
+        const response = await target.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 })
+        const server = await response?.serverAddr?.().catch(() => null)
+        if (server?.ipAddress && isMetadataBrowserHost(server.ipAddress)) {
+          await target.goto('about:blank').catch(() => {})
+          throw new Error(OPEN_BROWSER_BAD_URL)
+        }
+      }, target, false)
     },
     tabs,
     async selectTab(index) {
@@ -1948,6 +2075,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
               await writeCookiesFile(cookieFile, kept).catch(() => {})
             }
           }
+          await disposeGuard?.().catch(() => {})
           await context.close().catch(() => {})
         } finally {
           context.off?.('close', noteExternalEnd)

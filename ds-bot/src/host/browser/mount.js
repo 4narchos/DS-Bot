@@ -68,9 +68,9 @@ const DEFAULT_MAX_SESSIONS = 4
 
 /**
  * @param {any} ctx
- * @param {{ toolDefs: any[], defineTool: Function, keyOf: (exec: any) => Promise<string|undefined>, profileRoot: string, downloadRoot?: string, downloadRoots?: (botId: string) => Promise<string[]>, uploadRoots?: (botId: string) => Promise<string[]>, headless: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, idleTimeoutMs?: number, maxSessions?: number, authorize?: (exec: any, botId: string, action: any) => Promise<void>, completeFor?: (exec: any) => Function, connect?: (botId: string, downloadRoots?: string[]) => Promise<string>, getHold?: (botId: string) => any, onHold?: (botId: string, hold: any) => void, subscribeHolds?: (listener: (botId: string, hold: any) => void) => (() => void) | undefined, openSession?: typeof openBotBrowser, api?: object, register?: (tool: any) => void }} options
+ * @param {{ toolDefs: any[], defineTool: Function, keyOf: (exec: any) => Promise<string|undefined>, profileRoot: string, downloadRoot?: string, downloadRoots?: (botId: string) => Promise<string[]>, uploadRoots?: (botId: string) => Promise<string[]>, headless: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, idleTimeoutMs?: number, maxSessions?: number, authorize?: (exec: any, botId: string, action: any) => Promise<void>, completeFor?: (exec: any) => Function, connect?: (botId: string, downloadRoots?: string[]) => Promise<string>, getHold?: (botId: string) => any, onHold?: (botId: string, hold: any) => void, subscribeHolds?: (listener: (botId: string, hold: any) => void) => (() => void) | undefined, onPreStep?: (fn: (payload: { agent: any, signal?: AbortSignal }) => Promise<void>) => (() => void) | undefined, openSession?: typeof openBotBrowser, api?: object, register?: (tool: any) => void }} options
  */
-export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRoot, downloadRoot, downloadRoots, uploadRoots, headless, playwrightUrl, executablePath, actionTimeout, downloadGraceMs, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxSessions = DEFAULT_MAX_SESSIONS, authorize, completeFor, connect, getHold, onHold, subscribeHolds, openSession = openBotBrowser, api, register }) {
+export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRoot, downloadRoot, downloadRoots, uploadRoots, headless, playwrightUrl, executablePath, actionTimeout, downloadGraceMs, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxSessions = DEFAULT_MAX_SESSIONS, authorize, completeFor, connect, getHold, onHold, subscribeHolds, onPreStep, openSession = openBotBrowser, api, register }) {
   const sessions = new Map()
   const openedSessions = new Map()
   const pendingCalls = new Map()
@@ -158,11 +158,12 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     return true
   }
   const checkedState = new WeakMap()
-  const offPreStep = ctx.on?.('agent/pre-step', async ({ agent, signal }, next) => {
-    if (disposed || signal?.aborted) return next()
-    const session = agent.session
+  const repairLegacyScreenshots = async ({ agent, signal }) => {
+    if (disposed || signal?.aborted) return
+    const session = agent?.session
+    if (!session) return
     const nodes = session.surface?.nodes ?? []
-    if (nodes.length === 0) return next()
+    if (nodes.length === 0) return
     const prev = checkedState.get(session)
     const replaceGen = session.surface?.replaceGeneration
     const contentGen = session.surface?.contentGeneration
@@ -174,7 +175,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
       && prev.contentGen === contentGen
       && prev.nodesLen === nodes.length
       && prev.lastSeq === lastSeq
-    ) return next()
+    ) return
     const through = prev?.through ?? -1
     let changed = false
     let highest = through
@@ -190,8 +191,8 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
       }
       if (seq > initialMax) initialMax = seq
       if (seq <= through) continue
-      const event = session.eventAt(seq)
-      if (event.type !== 'tool/result') {
+      const event = session.eventAt?.(seq)
+      if (!event || event.type !== 'tool/result') {
         if (seq > highest) highest = seq
         continue
       }
@@ -253,8 +254,13 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
       }
     }
     if (changed) await ctx.sessions.flush(session)
-    return next()
-  }, { prepend: true })
+  }
+  const offPreStep = typeof onPreStep === 'function'
+    ? onPreStep(repairLegacyScreenshots)
+    : ctx.on?.('agent/pre-step', async ({ agent, signal }, next) => {
+      await repairLegacyScreenshots({ agent, signal })
+      return next()
+    }, { prepend: true })
   const unsubscribeHolds = subscribeHolds?.((botId, hold) => {
     if (hold?.by === 'user') {
       evictSession(botId)
@@ -292,105 +298,111 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   }
 
   const registerTool = register ?? (tool => ctx.tools.register(tool))
-  for (const spec of toolDefs) {
-    registerTool(defineTool({
-      name: spec.name,
-      description: spec.description,
-      parameters: spec.parameters ?? {},
-      output: browserOutput,
-      async execute(args, exec) {
-        const botId = await keyOf(exec)
-        if (!botId) return 'Only Bots on the team have a browser.'
-        exec.signal?.throwIfAborted()
-        if (disposed) throw new Error('The browser plugin is closed.')
-        if (getHold?.(botId)?.by === 'user') throw new Error('The user has taken over this browser. Wait for them to give it back.')
-        inFlight.set(botId, (inFlight.get(botId) ?? 0) + 1)
-        clearIdle(botId)
-        lastUsed.set(botId, ++useSeq)
-        try {
-          let session = sessions.get(botId)
-          if (spec.needsBrowser && session === undefined) {
-            enforceSessionCap(botId)
-            // Store the opening promise before resolving roots so concurrent calls share the launch.
-            const opening = Promise.resolve().then(async () => {
-              const roots = downloadRoots ? await downloadRoots(botId) : undefined
-              const opened = await openSession({
-                botId,
-                profileRoot,
-                downloadDir: roots === undefined
-                  ? join(downloadRoot ?? join(profileRoot, 'browser-downloads'), botId)
-                  : async () => (await downloadRoots(botId))[0],
-                headless,
-                playwrightUrl,
-                executablePath,
-                actionTimeout,
-                downloadGraceMs,
-                connect: connect ? id => connect(id, roots ?? []) : undefined,
-                getHold: getHold ? () => getHold(botId) : undefined,
-                onHold: hold => onHold?.(botId, hold),
-                uploadRoots: uploadRoots ? () => uploadRoots(botId) : undefined,
+  try {
+    for (const spec of toolDefs) {
+      registerTool(defineTool({
+        name: spec.name,
+        description: spec.description,
+        parameters: spec.parameters ?? {},
+        output: browserOutput,
+        async execute(args, exec) {
+          const botId = await keyOf(exec)
+          if (!botId) return 'Only Bots on the team have a browser.'
+          exec.signal?.throwIfAborted()
+          if (disposed) throw new Error('The browser plugin is closed.')
+          if (getHold?.(botId)?.by === 'user') throw new Error('The user has taken over this browser. Wait for them to give it back.')
+          inFlight.set(botId, (inFlight.get(botId) ?? 0) + 1)
+          clearIdle(botId)
+          lastUsed.set(botId, ++useSeq)
+          try {
+            let session = sessions.get(botId)
+            if (spec.needsBrowser && session === undefined) {
+              enforceSessionCap(botId)
+              // Store the opening promise before resolving roots so concurrent calls share the launch.
+              const opening = Promise.resolve().then(async () => {
+                const roots = downloadRoots ? await downloadRoots(botId) : undefined
+                const opened = await openSession({
+                  botId,
+                  profileRoot,
+                  downloadDir: roots === undefined
+                    ? join(downloadRoot ?? join(profileRoot, 'browser-downloads'), botId)
+                    : async () => (await downloadRoots(botId))[0],
+                  headless,
+                  playwrightUrl,
+                  executablePath,
+                  actionTimeout,
+                  downloadGraceMs,
+                  connect: connect ? id => connect(id, roots ?? []) : undefined,
+                  getHold: getHold ? () => getHold(botId) : undefined,
+                  onHold: hold => onHold?.(botId, hold),
+                  uploadRoots: uploadRoots ? () => uploadRoots(botId) : undefined,
+                })
+                opened.signal?.throwIfAborted()
+                if (sessions.get(botId) === opening) openedSessions.set(botId, opened)
+                opened.signal?.addEventListener('abort', () => {
+                  if (sessions.get(botId) === opening) {
+                    sessions.delete(botId)
+                    openedSessions.delete(botId)
+                    clearIdle(botId)
+                    lastUsed.delete(botId)
+                  }
+                }, { once: true })
+                return opened
               })
-              opened.signal?.throwIfAborted()
-              if (sessions.get(botId) === opening) openedSessions.set(botId, opened)
-              opened.signal?.addEventListener('abort', () => {
+              sessions.set(botId, opening)
+              opening.catch(() => {
                 if (sessions.get(botId) === opening) {
                   sessions.delete(botId)
                   openedSessions.delete(botId)
                   clearIdle(botId)
                   lastUsed.delete(botId)
                 }
-              }, { once: true })
-              return opened
+              })
+              session = opening
+            }
+            const sessionEntry = session
+            session = await session
+            const gate = authorize ? async action => {
+              exec.signal?.throwIfAborted()
+              await authorize(exec, botId, action)
+              exec.signal?.throwIfAborted()
+            } : undefined
+            // A Bot shares one browser across Sessions. Keep its action and any
+            // delayed download inside the call that owns the approval context.
+            const previous = pendingCalls.get(botId) ?? Promise.resolve()
+            const running = previous.catch(() => {}).then(async () => {
+              exec.signal?.throwIfAborted()
+              if (disposed) throw new Error('The browser plugin is closed.')
+              if (getHold?.(botId)?.by === 'user') throw new Error('The user has taken over this browser. Wait for them to give it back.')
+              if (sessionEntry !== undefined && sessions.get(botId) !== sessionEntry) throw new Error('The browser session is closed.')
+              return saveShot(ctx, await gateScope.run(gate, () => spec.execute(args ?? {}, {
+                botId,
+                profileDir: join(profileRoot, botId),
+                session,
+                complete: completeFor?.(exec),
+                origin: { ...(exec.callId !== undefined ? { callId: exec.callId } : {}), ...(exec.agent?.id !== undefined ? { sessionId: exec.agent.id } : {}) },
+                signal: exec.signal,
+              })))
             })
-            sessions.set(botId, opening)
-            opening.catch(() => {
-              if (sessions.get(botId) === opening) {
-                sessions.delete(botId)
-                openedSessions.delete(botId)
-                clearIdle(botId)
-                lastUsed.delete(botId)
-              }
-            })
-            session = opening
-          }
-          const sessionEntry = session
-          session = await session
-          const gate = authorize ? async action => {
-            exec.signal?.throwIfAborted()
-            await authorize(exec, botId, action)
-            exec.signal?.throwIfAborted()
-          } : undefined
-          // A Bot shares one browser across Sessions. Keep its action and any
-          // delayed download inside the call that owns the approval context.
-          const previous = pendingCalls.get(botId) ?? Promise.resolve()
-          const running = previous.catch(() => {}).then(async () => {
-            exec.signal?.throwIfAborted()
-            if (disposed) throw new Error('The browser plugin is closed.')
-            if (getHold?.(botId)?.by === 'user') throw new Error('The user has taken over this browser. Wait for them to give it back.')
-            if (sessionEntry !== undefined && sessions.get(botId) !== sessionEntry) throw new Error('The browser session is closed.')
-            return saveShot(ctx, await gateScope.run(gate, () => spec.execute(args ?? {}, {
-              botId,
-              profileDir: join(profileRoot, botId),
-              session,
-              complete: completeFor?.(exec),
-              origin: { ...(exec.callId !== undefined ? { callId: exec.callId } : {}), ...(exec.agent?.id !== undefined ? { sessionId: exec.agent.id } : {}) },
-              signal: exec.signal,
-            })))
-          })
-          pendingCalls.set(botId, running)
-          try {
-            return await running
+            pendingCalls.set(botId, running)
+            try {
+              return await running
+            } finally {
+              if (pendingCalls.get(botId) === running) pendingCalls.delete(botId)
+            }
           } finally {
-            if (pendingCalls.get(botId) === running) pendingCalls.delete(botId)
+            const remaining = (inFlight.get(botId) ?? 1) - 1
+            if (remaining <= 0) inFlight.delete(botId)
+            else inFlight.set(botId, remaining)
+            if (sessions.has(botId)) touch(botId)
           }
-        } finally {
-          const remaining = (inFlight.get(botId) ?? 1) - 1
-          if (remaining <= 0) inFlight.delete(botId)
-          else inFlight.set(botId, remaining)
-          if (sessions.has(botId)) touch(botId)
-        }
-      },
-    }))
+        },
+      }))
+    }
+  } catch (error) {
+    try { offEffect?.() } catch { /* ignore */ }
+    void closeAll()
+    throw error
   }
 
   // An object return would be collected as an effect by cordis, so the api is an out-param.

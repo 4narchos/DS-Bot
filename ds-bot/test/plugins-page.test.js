@@ -193,7 +193,7 @@ const SAMPLE_VIEW = {
       status: 'ready', builtin: true, removable: false, supportsPerBot: false, toolPrefixes: ['read_browser'],
     },
     {
-      id: 'builtin:refs', name: 'Playwright Refs', description: 'Click by ref',
+      id: 'builtin:bot-browser', name: 'Bot Browser', description: 'Built-in browser control',
       category: 'browser', slot: 'browser', kind: 'builtin', installed: true, enabled: false, active: false,
       status: 'inactive', builtin: true, removable: false, supportsPerBot: false, toolPrefixes: ['browser_open'],
     },
@@ -228,31 +228,31 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   // Browser Control Stage & tiles render official marks; inactive tiles start without data-active.
   const stage = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
   assert.ok(stage)
-  const refsTileBefore = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright Refs'))[0]
-  assert.ok(refsTileBefore)
-  assert.equal(refsTileBefore.props['data-active'], undefined)
+  const botBrowserTileBefore = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Bot Browser'))[0]
+  assert.ok(botBrowserTileBefore)
+  assert.equal(botBrowserTileBefore.props['data-active'], undefined)
 
   // General plugin switch renders real `.bt-switch-knob`.
   const generalSwitch = findAll(tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props['aria-label'] === 'Notes MCP')[0]
   assert.ok(generalSwitch)
   assert.ok(findAll(generalSwitch, n => n.type === 'span' && n.props?.className === 'bt-switch-knob').length === 1)
 
-  // Click "Use" on Playwright Refs → stage switches to Playwright emerald and plays activation sweep.
+  // Click "Use" on Bot Browser → stage switches to Bot Browser and plays activation sweep.
   const useBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Use')[0]
   useBtn.props.onClick()
   await flush()
-  assert.deepEqual(calls[0], ['slot', 'browser', 'builtin:refs'])
+  assert.deepEqual(calls[0], ['slot', 'browser', 'builtin:bot-browser'])
 
   // First draw updates props/effect (`setFresh(true)`); next draw reflects `data-fresh`.
   tree = draw()
   tree = draw()
   const stageAfter = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
   assert.ok(stageAfter)
-  assert.match(textOf(stageAfter), /browser:\/\/playwright\/refs/)
+  assert.match(textOf(stageAfter), /browser:\/\/bot-browser/)
   assert.equal(stageAfter.props['data-fresh'], '')
-  const refsTileAfter = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright Refs'))[0]
-  assert.equal(refsTileAfter.props['data-active'], '')
-  assert.equal(refsTileAfter.props['data-fresh'], '')
+  const botBrowserTileAfter = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Bot Browser'))[0]
+  assert.equal(botBrowserTileAfter.props['data-active'], '')
+  assert.equal(botBrowserTileAfter.props['data-fresh'], '')
 
   // Switching away within the 1100ms sweep window immediately clears `data-fresh` on the deactivated tile.
   const backUseBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Use')[0]
@@ -260,9 +260,9 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   await flush()
   tree = draw()
   tree = draw()
-  const refsTileDeactivated = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright Refs'))[0]
-  assert.equal(refsTileDeactivated.props['data-active'], undefined)
-  assert.equal(refsTileDeactivated.props['data-fresh'], undefined)
+  const botBrowserTileDeactivated = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Bot Browser'))[0]
+  assert.equal(botBrowserTileDeactivated.props['data-active'], undefined)
+  assert.equal(botBrowserTileDeactivated.props['data-fresh'], undefined)
 
   // Open Notes MCP detail subview → unsafe `javascript:` homepage is NOT rendered; per-Bot switches include `.bt-switch-knob`.
   const notesBtn = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Notes MCP'))[0]
@@ -738,9 +738,9 @@ test('PluginsPage labels external browser plugins as External window and shows B
   assert.ok(egoTile)
   assert.ok(findAll(egoTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'External window').length === 1)
 
-  const refsTile = findAll(tree, n => n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright Refs'))[0]
-  assert.ok(refsTile)
-  assert.equal(findAll(refsTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'External window').length, 0)
+  const botBrowserTile = findAll(tree, n => n.props?.className === 'bt-plg-tile' && textOf(n).includes('Bot Browser'))[0]
+  assert.ok(botBrowserTile)
+  assert.equal(findAll(botBrowserTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'External window').length, 0)
 
   // Open Ego Lite details -> Browser window: External window
   findAll(egoTile, n => n.type === 'button' && n.props?.className === 'bt-plg-main')[0].props.onClick()
@@ -748,11 +748,11 @@ test('PluginsPage labels external browser plugins as External window and shows B
   assert.match(textOf(tree), /Browser window/)
   assert.match(textOf(tree), /External window/)
 
-  // Navigate back and open Playwright Refs details -> Browser window: Sidebar browser
+  // Navigate back and open Bot Browser details -> Browser window: Sidebar browser
   findAll(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Back')[0].props.onClick()
   tree = draw()
-  const refsMain = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Playwright Refs'))[0]
-  refsMain.props.onClick()
+  const botBrowserMain = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Bot Browser'))[0]
+  botBrowserMain.props.onClick()
   tree = draw()
   assert.match(textOf(tree), /Browser window/)
   assert.match(textOf(tree), /Sidebar browser/)

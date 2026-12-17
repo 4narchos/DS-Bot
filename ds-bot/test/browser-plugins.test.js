@@ -529,13 +529,19 @@ test('user takeover refuses a browser call before opening or connecting', async 
   assert.equal(connectCalls, 0)
 })
 
-test('no browser plugin is mounted unless one is selected for the team', (t) => {
+test('Bot Browser is mounted by default; readonly config disables interactive tools', (t) => {
   const { ctx, stop } = start({})
   t.after(stop)
-  assert.equal(ctx.calls.includes('effect ds-bot: browser plugin'), false)
-  assert.equal(rt.teamTools.some(d => d.name === 'browser_open'), false)
+  assert.equal(ctx.calls.includes('effect ds-bot: browser plugin'), true)
+  assert.equal(rt.teamTools.some(d => d.name === 'browser_open'), true)
+  assert.equal(rt.teamTools.some(d => d.name === 'browser_click'), true)
   assert.equal(rt.teamTools.some(d => d.name === 'browser_exec'), false)
   assert.equal(rt.teamTools.some(d => d.name === 'browser_task'), false)
+
+  const ro = start({ browserPlugin: false })
+  t.after(ro.stop)
+  assert.equal(ro.ctx.calls.includes('effect ds-bot: browser plugin'), false)
+  assert.equal(ro.rt.teamTools.some(d => d.name === 'browser_open'), false)
 })
 
 test('user browser controls are not exposed as Bot tools', (t) => {
@@ -658,7 +664,7 @@ test('the selected plugin is the same for every Bot, and profiles stay apart', a
 test('an unknown browser plugin is refused', () => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-browser-plugin-'))
   try {
-    assert.throws(() => createRuntime(fakeContext(), { home, browserPlugin: 'devtools' }), /Choose refs, script, task/)
+    assert.throws(() => createRuntime(fakeContext(), { home, browserPlugin: 'devtools' }), /Choose bot-browser or readonly/)
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
@@ -976,4 +982,275 @@ test('an aborted queued browser call never executes after the earlier call finis
   await first
   await rejected
   assert.deepEqual(started, ['first'])
+})
+
+test('local browser executable resolver handles system Chrome, Playwright headless shell, and missing binary fallback', async (t) => {
+  const { checkLocalBrowserAvailable, resolveBrowserLaunch } = await import('../src/host/browser/executable.js')
+
+  const pwMac = '/cache/ms-playwright/chromium-1248/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
+  const pwMacShell = '/cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell'
+  const chromeMac = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  const edgeWin = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
+
+  // Headed mode falls back to system Chrome when Playwright full Chromium is absent.
+  assert.deepEqual(
+    resolveBrowserLaunch({
+      headless: false,
+      playwrightExecutablePath: pwMac,
+      platform: 'darwin',
+      exists: p => p === chromeMac,
+    }),
+    { ok: true, executablePath: chromeMac, headless: false, source: 'system' },
+  )
+
+  // Headed mode degrades to headless shell when only Playwright headless shell is installed.
+  assert.deepEqual(
+    resolveBrowserLaunch({
+      headless: false,
+      playwrightExecutablePath: pwMac,
+      platform: 'darwin',
+      exists: p => p === pwMacShell,
+    }),
+    { ok: true, executablePath: undefined, headless: true, source: 'playwright-headless-shell' },
+  )
+
+  // Headless mode prefers Playwright headless shell directly.
+  assert.deepEqual(
+    resolveBrowserLaunch({
+      headless: true,
+      playwrightExecutablePath: pwMac,
+      platform: 'darwin',
+      exists: p => p === pwMacShell || p === chromeMac,
+    }),
+    { ok: true, executablePath: undefined, headless: true, source: 'playwright' },
+  )
+
+  // Headless mode with ONLY full Playwright Chromium installed passes its path explicitly
+  // instead of letting Playwright fail looking for a missing headless shell.
+  assert.deepEqual(
+    resolveBrowserLaunch({
+      headless: true,
+      playwrightExecutablePath: pwMac,
+      platform: 'darwin',
+      exists: p => p === pwMac,
+    }),
+    { ok: true, executablePath: pwMac, headless: true, source: 'playwright-full' },
+  )
+
+  // Windows detects installed Edge when Chrome and Playwright binaries are absent.
+  assert.deepEqual(
+    resolveBrowserLaunch({
+      headless: false,
+      playwrightExecutablePath: null,
+      platform: 'win32',
+      env: { 'PROGRAMFILES(X86)': 'C:\\Program Files (x86)' },
+      exists: p => p === edgeWin,
+    }),
+    { ok: true, executablePath: edgeWin, headless: false, source: 'system' },
+  )
+
+  // Missing binary reports unavailable with actionable guidance.
+  const missing = checkLocalBrowserAvailable({
+    headless: false,
+    platform: 'linux',
+    exists: () => false,
+    getPlaywrightExecutablePath: () => '/cache/ms-playwright/chromium-1248/chrome-linux/chrome',
+  })
+  assert.equal(missing.ok, false)
+  assert.match(missing.reason, /No local Chromium-compatible browser was found/)
+
+  // Runtime with an unresolvable browserExecutablePath and no desktop relay reports
+  // Bot Browser unavailable and falls back to Read-only Browser instead of claiming ready.
+  const { rt, call, stop } = start({
+    browserExecutablePath: join(tmpdir(), 'ds-bot-definitely-missing-chromium-binary'),
+  })
+  t.after(stop)
+  await rt.load()
+  assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), false)
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.slots.browser.desired, 'builtin:bot-browser')
+  assert.equal(listed.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(listed.value.slots.browser.status, 'unavailable')
+  assert.match(listed.value.slots.browser.error ?? '', /browserExecutablePath does not exist/)
+})
+
+test('browser guard proxy pins verified IPs on upstream HTTP/CONNECT chains, preserves origin Host, fails closed on unresolvable DNS, omits proxy credentials, and attaches to custom playwrightUrl', async (t) => {
+  const { createServer, request: httpRequest } = await import('node:http')
+  const { connect: netConnect } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+  const { openBotBrowser } = await import('../src/host/browser/session.js')
+
+  // Real origin HTTP server to verify virtual-host `Host` header survives upstream proxying intact.
+  const seenOrigin = []
+  const origin = createServer((req, res) => {
+    seenOrigin.push({ url: req.url, host: req.headers.host })
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('origin-ok')
+  })
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve))
+  const originPort = origin.address().port
+  t.after(() => new Promise(resolve => origin.close(resolve)))
+
+  const seenConnect = []
+  const seenFallbackHttp = []
+  const upstreamSockets = new Set()
+  let refuseHttpConnect = false
+  const upstream = createServer((req, res) => {
+    seenFallbackHttp.push({ url: req.url, host: req.headers.host })
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('squid-fallback-ok')
+  })
+  upstream.on('connect', (req, clientSocket, head) => {
+    seenConnect.push({ url: req.url, host: req.headers.host })
+    upstreamSockets.add(clientSocket)
+    clientSocket.once('close', () => upstreamSockets.delete(clientSocket))
+    if (refuseHttpConnect) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      return
+    }
+    const match = req.url.match(/^([^:]+):(\d+)$/)
+    if (!match || Number(match[2]) !== originPort) {
+      clientSocket.end('HTTP/1.1 200 Connection Established\r\n\r\n')
+      return
+    }
+    const target = netConnect({ host: match[1], port: Number(match[2]) })
+    upstreamSockets.add(target)
+    target.once('close', () => upstreamSockets.delete(target))
+    target.once('connect', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head?.length) target.write(head)
+      clientSocket.pipe(target)
+      target.pipe(clientSocket)
+    })
+    target.on('error', () => clientSocket.destroy())
+    clientSocket.on('error', () => target.destroy())
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const upstreamPort = upstream.address().port
+  t.after(async () => {
+    for (const s of upstreamSockets) s.destroy()
+    await new Promise(resolve => upstream.close(resolve))
+  })
+
+  const guard = await createBrowserGuardProxy({
+    env: {
+      HTTP_PROXY: `http://127.0.0.1:${upstreamPort}`,
+      HTTPS_PROXY: `http://127.0.0.1:${upstreamPort}`,
+    },
+    dnsLookup: async (host) => {
+      if (host === 'pinned.example') return [{ address: '127.0.0.1', family: 4 }]
+      if (host === 'pinned-tls.example') return [{ address: '93.184.216.34', family: 4 }]
+      if (host === 'meta.example') return [{ address: '169.254.169.254', family: 4 }]
+      throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })
+    },
+  })
+  t.after(() => guard.close())
+
+  // No proxy username/password passed into Playwright (prevents origin 401 credential leaks).
+  assert.equal(guard.proxy.username, undefined)
+  assert.equal(guard.proxy.password, undefined)
+  assert.equal(guard.proxy.bypass, '<-loopback>,localhost,127.0.0.1,[::1]')
+  const guardPort = Number(new URL(guard.proxy.server).port)
+
+  const sendHttp = (targetUrl, hostHeader) => new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: guardPort,
+      method: 'GET',
+      path: targetUrl,
+      headers: { host: hostHeader },
+    }, res => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  const sendConnect = (authority) => new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: guardPort,
+      method: 'CONNECT',
+      path: authority,
+    })
+    req.on('connect', (res, socket) => {
+      socket.destroy()
+      resolve(res.statusCode)
+    })
+    req.on('error', reject)
+    req.end()
+  })
+
+  // Plain HTTP via upstream proxy tunnels to the pinned IP literal (with matching outer Host)
+  // AND delivers the exact virtual-host `Host` header unchanged to the origin server.
+  const httpRes = await sendHttp(`http://pinned.example:${originPort}/hello?a=1`, `pinned.example:${originPort}`)
+  assert.deepEqual(httpRes, { status: 200, body: 'origin-ok' })
+  assert.deepEqual(seenConnect, [{ url: `127.0.0.1:${originPort}`, host: `127.0.0.1:${originPort}` }])
+  assert.deepEqual(seenOrigin, [{ url: '/hello?a=1', host: `pinned.example:${originPort}` }])
+
+  // CONNECT via upstream proxy pins verified IP literal in both request-target and outer Host header.
+  assert.equal(await sendConnect('pinned-tls.example:443'), 200)
+  assert.deepEqual(seenConnect, [
+    { url: `127.0.0.1:${originPort}`, host: `127.0.0.1:${originPort}` },
+    { url: '93.184.216.34:443', host: '93.184.216.34:443' },
+  ])
+
+  // Squid-style HTTP proxy that refuses CONNECT on non-SSL ports falls back cleanly to IP-pinned absolute-form HTTP.
+  refuseHttpConnect = true
+  const squidRes = await sendHttp(`http://pinned.example:${originPort}/squid`, `pinned.example:${originPort}`)
+  assert.deepEqual(squidRes, { status: 200, body: 'squid-fallback-ok' })
+  assert.deepEqual(seenFallbackHttp, [{ url: `http://127.0.0.1:${originPort}/squid`, host: `pinned.example:${originPort}` }])
+  refuseHttpConnect = false
+
+  // Metadata-resolving and unresolvable hostnames both fail closed even when HTTP_PROXY/HTTPS_PROXY is set.
+  assert.equal((await sendHttp('http://meta.example/latest/meta-data/', 'meta.example')).status, 403)
+  assert.equal((await sendHttp('http://nxdomain.example/path', 'nxdomain.example')).status, 502)
+  assert.equal(await sendConnect('meta.example:443'), 403)
+  assert.equal(await sendConnect('nxdomain.example:443'), 502)
+  assert.equal(seenConnect.length, 3)
+  assert.equal(seenOrigin.length, 1)
+
+  // Standalone launch with custom `playwrightUrl` still attaches the guard proxy.
+  const stubDir = mkdtempSync(join(tmpdir(), 'ds-bot-pw-proxy-'))
+  t.after(() => rmSync(stubDir, { recursive: true, force: true }))
+  const captureKey = `__dsbPwProxy_${Date.now()}`
+  writeFileSync(join(stubDir, 'stub-pw.mjs'), `
+    export const chromium = {
+      async launchPersistentContext(_dir, opts) {
+        globalThis[${JSON.stringify(captureKey)}] = opts
+        const page = {
+          url: () => 'about:blank',
+          isClosed: () => false,
+          setDefaultTimeout() {},
+          setDefaultNavigationTimeout() {},
+          on() {},
+        }
+        return {
+          pages: () => [page],
+          on() {},
+          off() {},
+          async cookies() { return [] },
+          async close() {},
+        }
+      },
+    }
+  `)
+  const session = await openBotBrowser({
+    botId: 'b1',
+    profileRoot: join(stubDir, 'profiles'),
+    playwrightUrl: pathToFileURL(join(stubDir, 'stub-pw.mjs')).href,
+  })
+  t.after(async () => {
+    await session.close()
+    delete globalThis[captureKey]
+  })
+  const captured = globalThis[captureKey]
+  assert.match(captured?.proxy?.server ?? '', /^http:\/\/127\.0\.0\.1:\d+$/)
+  assert.equal(captured?.proxy?.username, undefined)
+  assert.equal(captured?.proxy?.password, undefined)
+  assert.equal(captured?.proxy?.bypass, '<-loopback>,localhost,127.0.0.1,[::1]')
 })

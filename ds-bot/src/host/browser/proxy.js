@@ -1,0 +1,467 @@
+// Loopback HTTP/CONNECT guard proxy for standalone Bot Browser Chromium launches.
+// Resolves each non-loopback hostname once, blocks cloud instance metadata targets
+// (`169.254.0.0/16`, `::ffff:169.254.*`, `fd00:ec2::254`, `metadata.google.internal`),
+// and connects directly to the verified IP (including via IP-pinned CONNECT tunnels
+// when chaining to HTTP_PROXY / HTTPS_PROXY, with IP-pinned absolute-form fallback
+// for Squid-style HTTP proxies that restrict CONNECT to SSL ports). Local previews
+// (`localhost`, `127.0.0.1`, `[::1]`) bypass directly.
+import { lookup as defaultDnsLookup } from 'node:dns/promises'
+import { Agent, createServer, request as httpRequest } from 'node:http'
+import { connect as netConnect, isIP } from 'node:net'
+import { isMetadataBrowserHost } from '../browser.js'
+
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+])
+
+function normalizeHost(raw) {
+  return String(raw ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+}
+
+function formatHostForAuthority(address) {
+  return address.includes(':') ? `[${address}]` : address
+}
+
+function isLoopbackRemote(address) {
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
+}
+
+function parseAuthority(authority, fallbackPort) {
+  const text = String(authority ?? '').trim()
+  if (!text) return null
+  if (text.startsWith('[')) {
+    const close = text.indexOf(']')
+    if (close === -1) return null
+    const host = text.slice(1, close)
+    const rest = text.slice(close + 1)
+    if (rest && !rest.startsWith(':')) return null
+    const port = rest ? Number(rest.slice(1)) : fallbackPort
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+    return { host, port }
+  }
+  const colon = text.lastIndexOf(':')
+  const host = colon === -1 ? text : text.slice(0, colon)
+  const port = colon === -1 ? fallbackPort : Number(text.slice(colon + 1))
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host, port }
+}
+
+function shouldBypassUpstream(host, noProxy) {
+  if (!noProxy) return false
+  const bare = normalizeHost(host)
+  for (const raw of String(noProxy).split(',')) {
+    const entry = raw.trim().toLowerCase()
+    if (!entry) continue
+    if (entry === '*') return true
+    const clean = entry.replace(/^\./, '')
+    if (bare === clean || bare.endsWith(`.${clean}`)) return true
+  }
+  return false
+}
+
+function upstreamProxyFor(protocol, host, env) {
+  if (shouldBypassUpstream(host, env.NO_PROXY ?? env.no_proxy)) return null
+  const raw = protocol === 'http:'
+    ? (env.HTTP_PROXY ?? env.http_proxy ?? env.ALL_PROXY ?? env.all_proxy)
+    : (env.HTTPS_PROXY ?? env.https_proxy ?? env.ALL_PROXY ?? env.all_proxy)
+  if (!raw) return null
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:') return null
+    return {
+      host: parsed.hostname,
+      port: Number(parsed.port || 80),
+      auth: parsed.username || parsed.password
+        ? `Basic ${Buffer.from(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`).toString('base64')}`
+        : null,
+    }
+  } catch {
+    return null
+  }
+}
+
+function stripHopByHop(headers) {
+  const out = {}
+  const extra = new Set()
+  const conn = headers.connection
+  if (typeof conn === 'string') {
+    for (const token of conn.split(',')) {
+      const name = token.trim().toLowerCase()
+      if (name) extra.add(name)
+    }
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase()
+    if (HOP_BY_HOP.has(lower) || extra.has(lower)) continue
+    out[key] = value
+  }
+  return out
+}
+
+/**
+ * Resolve `hostname` once and reject if the hostname or any resolved IP targets
+ * a cloud metadata address. Returns a pinned `{ address, family }` for direct TCP
+ * connection (or IP-pinned upstream CONNECT tunneling), eliminating DNS-rebinding TOCTOU.
+ */
+export async function resolvePinnedBrowserTarget(hostname, lookupFn = defaultDnsLookup) {
+  const bare = normalizeHost(hostname)
+  if (!bare) return { ok: false, status: 400, reason: 'invalid host' }
+  if (isMetadataBrowserHost(bare)) return { ok: false, status: 403, reason: 'metadata host blocked' }
+  const ipFamily = isIP(bare)
+  if (ipFamily !== 0) return { ok: true, address: bare, family: ipFamily }
+  let records
+  try {
+    records = await lookupFn(bare, { all: true, verbatim: true })
+  } catch (error) {
+    return { ok: false, status: 502, reason: error?.message ?? 'DNS lookup failed' }
+  }
+  const valid = Array.isArray(records) ? records.filter(r => typeof r?.address === 'string') : []
+  if (valid.length === 0) return { ok: false, status: 502, reason: 'no DNS records' }
+  if (valid.some(r => isMetadataBrowserHost(r.address))) {
+    return { ok: false, status: 403, reason: 'metadata address blocked' }
+  }
+  const first = valid[0]
+  return { ok: true, address: first.address, family: first.family || isIP(first.address) || 4 }
+}
+
+// Open an isolated (`new Agent({ keepAlive: false })`) TCP tunnel to the upstream
+// proxy's verified IP using an IP-pinned `CONNECT <targetIp>:<targetPort>` authority
+// with matching outer `Host` header (RFC 9112 §3.2). Propagates client aborts and
+// guard shutdown immediately even before the upstream responds.
+function openUpstreamConnectTunnel({ upstreamProxy, pinnedUpstream, targetAddress, targetPort, trackSocket, trackInflight, cancelSource }) {
+  return new Promise((resolve, reject) => {
+    const authority = `${formatHostForAuthority(targetAddress)}:${targetPort}`
+    const proxyHeaders = {
+      host: authority,
+      ...(upstreamProxy.auth ? { 'proxy-authorization': upstreamProxy.auth } : {}),
+    }
+    const agent = new Agent({ keepAlive: false })
+    const tunnelReq = httpRequest({
+      agent,
+      host: pinnedUpstream.address,
+      port: upstreamProxy.port,
+      family: pinnedUpstream.family,
+      method: 'CONNECT',
+      path: authority,
+      headers: proxyHeaders,
+    })
+    let settled = false
+    const cancel = () => {
+      if (settled) return
+      settled = true
+      tunnelReq.destroy()
+      agent.destroy()
+      reject(Object.assign(new Error('CONNECT canceled'), { status: 502 }))
+    }
+    const untrack = trackInflight(cancel)
+    const onCancel = () => cancel()
+    cancelSource?.once?.('close', onCancel)
+    cancelSource?.once?.('aborted', onCancel)
+    const finish = () => {
+      untrack()
+      cancelSource?.off?.('close', onCancel)
+      cancelSource?.off?.('aborted', onCancel)
+    }
+    tunnelReq.once('connect', (proxyRes, upstreamSocket, upstreamHead) => {
+      if (settled) {
+        upstreamSocket.destroy()
+        agent.destroy()
+        return
+      }
+      settled = true
+      finish()
+      trackSocket(upstreamSocket)
+      if (proxyRes.statusCode !== 200) {
+        upstreamSocket.destroy()
+        agent.destroy()
+        reject(Object.assign(new Error(`Upstream proxy refused CONNECT (${proxyRes.statusCode ?? 502})`), { status: proxyRes.statusCode ?? 502 }))
+        return
+      }
+      resolve({ socket: upstreamSocket, head: upstreamHead })
+    })
+    tunnelReq.once('error', error => {
+      if (settled) return
+      settled = true
+      finish()
+      agent.destroy()
+      reject(Object.assign(error, { status: 502 }))
+    })
+    tunnelReq.end()
+  })
+}
+
+export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, env = process.env } = {}) {
+  const sockets = new Set()
+  const inflightCancels = new Set()
+
+  const trackSocket = socket => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+    return socket
+  }
+
+  const trackInflight = cancel => {
+    inflightCancels.add(cancel)
+    return () => inflightCancels.delete(cancel)
+  }
+
+  const server = createServer(async (req, res) => {
+    if (!isLoopbackRemote(req.socket.remoteAddress)) {
+      res.writeHead(403, { connection: 'close' })
+      res.end()
+      return
+    }
+    let parsed
+    try {
+      parsed = new URL(req.url ?? '')
+    } catch {
+      res.writeHead(400, { connection: 'close' })
+      res.end()
+      return
+    }
+    if (parsed.protocol !== 'http:' || parsed.username !== '' || parsed.password !== '') {
+      res.writeHead(403, { connection: 'close' })
+      res.end()
+      return
+    }
+    const port = Number(parsed.port || 80)
+    const pinned = await resolvePinnedBrowserTarget(parsed.hostname, dnsLookup)
+    if (!pinned.ok) {
+      res.writeHead(pinned.status, { connection: 'close' })
+      res.end()
+      return
+    }
+
+    const upstreamProxy = upstreamProxyFor('http:', parsed.hostname, env)
+    let pinnedUpstream = null
+    let tunnel = null
+    let useAbsoluteUpstreamFallback = false
+    if (upstreamProxy) {
+      pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
+      if (!pinnedUpstream.ok) {
+        res.writeHead(pinnedUpstream.status, { connection: 'close' })
+        res.end()
+        return
+      }
+      try {
+        tunnel = await openUpstreamConnectTunnel({
+          upstreamProxy,
+          pinnedUpstream,
+          targetAddress: pinned.address,
+          targetPort: port,
+          trackSocket,
+          trackInflight,
+          cancelSource: req,
+        })
+      } catch (error) {
+        if (req.destroyed || res.destroyed) return
+        // Squid-style HTTP proxies often restrict CONNECT to SSL ports (403/405). Fall
+        // back to IP-pinned absolute-form forwarding so port-80 HTTP still works safely.
+        if (error?.status === 403 || error?.status === 405) {
+          useAbsoluteUpstreamFallback = true
+        } else {
+          res.writeHead(error?.status ?? 502, { connection: 'close' })
+          res.end()
+          return
+        }
+      }
+    }
+
+    const forwardHeaders = stripHopByHop(req.headers)
+    if (!forwardHeaders.host) forwardHeaders.host = parsed.host
+
+    // Always use an isolated non-pooled Agent per request so every request opens a
+    // dedicated socket to the verified IP without reusing globalAgent pools or
+    // inheriting Node 24's `NODE_USE_ENV_PROXY` globalAgent proxy configuration.
+    const requestAgent = new Agent({ keepAlive: false })
+    if (tunnel) {
+      requestAgent.createConnection = () => {
+        if (tunnel.head?.length) tunnel.socket.unshift(tunnel.head)
+        return tunnel.socket
+      }
+    }
+    const pinnedAuthority = `${formatHostForAuthority(pinned.address)}${parsed.port ? `:${port}` : ''}`
+    const options = tunnel
+      ? {
+        agent: requestAgent,
+        method: req.method,
+        path: `${parsed.pathname}${parsed.search}`,
+        headers: forwardHeaders,
+      }
+      : useAbsoluteUpstreamFallback && upstreamProxy && pinnedUpstream
+        ? {
+          agent: requestAgent,
+          host: pinnedUpstream.address,
+          port: upstreamProxy.port,
+          family: pinnedUpstream.family,
+          method: req.method,
+          path: `http://${pinnedAuthority}${parsed.pathname}${parsed.search}`,
+          headers: upstreamProxy.auth
+            ? { ...forwardHeaders, 'proxy-authorization': upstreamProxy.auth }
+            : forwardHeaders,
+        }
+        : {
+          agent: requestAgent,
+          host: pinned.address,
+          port,
+          family: pinned.family,
+          method: req.method,
+          path: `${parsed.pathname}${parsed.search}`,
+          headers: forwardHeaders,
+        }
+
+    const upstream = httpRequest(options, upstreamRes => {
+      res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
+      upstreamRes.pipe(res)
+    })
+    const untrackReq = trackInflight(() => {
+      upstream.destroy()
+      tunnel?.socket?.destroy()
+      requestAgent.destroy()
+    })
+    const cleanup = () => {
+      untrackReq()
+      requestAgent.destroy()
+    }
+    upstream.on('error', () => {
+      tunnel?.socket?.destroy()
+      cleanup()
+      if (!res.headersSent) res.writeHead(502, { connection: 'close' })
+      res.end()
+    })
+    res.once('close', cleanup)
+    req.on('aborted', () => {
+      upstream.destroy()
+      tunnel?.socket?.destroy()
+      cleanup()
+    })
+    req.pipe(upstream)
+  })
+
+  server.on('connection', trackSocket)
+
+  server.on('connect', async (req, clientSocket, head) => {
+    trackSocket(clientSocket)
+    clientSocket.on('error', () => {})
+    if (!isLoopbackRemote(clientSocket.remoteAddress)) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      return
+    }
+    const target = parseAuthority(req.url, 443)
+    if (!target) {
+      clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+      return
+    }
+    const pinned = await resolvePinnedBrowserTarget(target.host, dnsLookup)
+    if (!pinned.ok) {
+      const line = pinned.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
+      clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
+      return
+    }
+
+    const upstreamProxy = upstreamProxyFor('https:', target.host, env)
+    if (upstreamProxy) {
+      const pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
+      if (!pinnedUpstream.ok) {
+        const line = pinnedUpstream.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
+        clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
+        return
+      }
+      try {
+        const tunnel = await openUpstreamConnectTunnel({
+          upstreamProxy,
+          pinnedUpstream,
+          targetAddress: pinned.address,
+          targetPort: target.port,
+          trackSocket,
+          trackInflight,
+          cancelSource: clientSocket,
+        })
+        if (clientSocket.destroyed) {
+          tunnel.socket.destroy()
+          return
+        }
+        tunnel.socket.on('error', () => clientSocket.destroy())
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (head?.length) tunnel.socket.write(head)
+        if (tunnel.head?.length) clientSocket.write(tunnel.head)
+        clientSocket.pipe(tunnel.socket)
+        tunnel.socket.pipe(clientSocket)
+        clientSocket.once('close', () => tunnel.socket.destroy())
+      } catch (error) {
+        if (!clientSocket.destroyed) {
+          clientSocket.end(`HTTP/1.1 ${error?.status ?? 502} Bad Gateway\r\nConnection: close\r\n\r\n`)
+        }
+      }
+      return
+    }
+
+    const upstreamSocket = trackSocket(netConnect({
+      host: pinned.address,
+      port: target.port,
+      family: pinned.family,
+    }))
+    upstreamSocket.on('error', () => {
+      if (!clientSocket.destroyed) {
+        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+      }
+    })
+    upstreamSocket.once('connect', () => {
+      if (clientSocket.destroyed) {
+        upstreamSocket.destroy()
+        return
+      }
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head?.length) upstreamSocket.write(head)
+      clientSocket.pipe(upstreamSocket)
+      upstreamSocket.pipe(clientSocket)
+    })
+    clientSocket.once('close', () => upstreamSocket.destroy())
+  })
+
+  // Plain non-CONNECT Upgrade requests (if any) are refused; Chromium uses CONNECT for ws:/wss:.
+  server.on('upgrade', (_req, socket) => {
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+  })
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+
+  let closed = false
+  return {
+    // Deliberately omit username/password: Playwright 1.64 applies proxy credentials as
+    // origin-unscoped httpCredentials, which would leak to website 401 challenges.
+    // The proxy binds strictly to 127.0.0.1 and holds no secrets.
+    proxy: {
+      server: `http://127.0.0.1:${port}`,
+      // `<-loopback>` disables Chromium's implicit bypass of link-local `169.254.0.0/16`
+      // so literal metadata IPs also pass through the guard proxy (including from Web
+      // Workers), while explicitly keeping localhost/127.0.0.1/[::1] direct for previews.
+      bypass: '<-loopback>,localhost,127.0.0.1,[::1]',
+    },
+    async close() {
+      if (closed) return
+      closed = true
+      for (const cancel of Array.from(inflightCancels)) cancel()
+      inflightCancels.clear()
+      for (const socket of sockets) socket.destroy()
+      sockets.clear()
+      await new Promise(resolve => server.close(() => resolve()))
+    },
+  }
+}
