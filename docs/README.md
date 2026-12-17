@@ -36,6 +36,8 @@
 | 文档 | 内容 |
 |---|---|
 | [参与开发（中文）](../CONTRIBUTING.zh.md) · [Contributing](../CONTRIBUTING.md) | 开发环境、测试命令、分支与 PR 协作规则、发版步骤 |
+| [插件开发指南（中文）](plugin-guide.zh.md) · [Plugin Developer Guide](plugin-guide.md) | 第三方插件开发指引：侧边栏 App（`sidebar.right.pane.tab`）、宿主 SDK（`ds-bot/plugin-sdk`）、主题、能力与连接器 |
+| [插件扩展底层参考（English）](plugin-development.md) | 面向 Agent 与工程排障的底层扩展参考（Capabilities / Connectors / DSH / ACP / Core） |
 | [发版前真机检查](dev/release-checklist.md) | Windows / macOS / 插件版 / Android 发版前的真机验收清单 |
 | [更新日志](../CHANGELOG.md) | 各已发布版本的用户可见变更历史 |
 

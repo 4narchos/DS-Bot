@@ -7,7 +7,8 @@ Machine-oriented engineering reference for extending **DS Bot** across all suppo
   - [`dsh-plugins-and-connectors.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/dsh-plugins-and-connectors.md)
   - [`local-agents-and-core.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/local-agents-and-core.md)
 - **Operations & recovery counterpart:** [Self-Maintenance & Operations Reference](self-maintenance.md) (`ds-bot-maintenance`).
-- **Human-oriented plugin docs:** [`ds-bot/README.md`](../ds-bot/README.md).
+- **Human-oriented developer guide (Side Apps & plugins):** [Plugin Developer Guide](plugin-guide.md) · [插件开发指南（中文）](plugin-guide.zh.md).
+- **Human-oriented core module docs:** [`ds-bot/README.md`](../ds-bot/README.md).
 - **Official DeepSeek Harness docs:** [Documentation Root](https://deepseek-harness.github.io/deepseek-harness/), [LLM Markdown Index (`llms.txt`)](https://deepseek-harness.github.io/deepseek-harness/llms.txt), and [Source Repository](https://github.com/deepseek-ai/deepseek-harness).
 
 ---
