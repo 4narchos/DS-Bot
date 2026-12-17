@@ -70,6 +70,7 @@ export function failureText(code, { name, provider, status }) {
       : t('{provider} refused this request ({status}).', { provider, status })
     case 'INTERRUPTED': return t('DeepSeek Harness stopped before this turn finished.')
     case 'CONTEXT_WINDOW_EXCEEDED': return t('This conversation no longer fits in the context window. Start a new part to continue.')
+    case 'IMAGE_REQUEST_TOO_LARGE': return t('Image too large for {provider}. Send a smaller image or switch models.', { provider })
     case REQUEST_TOO_LARGE: return status === undefined
       ? t('This request is too large for {provider}. Start a new part or send less content.', { provider })
       : t('{provider} rejected this request because it is too large ({status}). Start a new part or send less content.', { provider, status })
@@ -127,6 +128,7 @@ export function fixesFor(code, { canSignIn, official, topUp, onAccount = false }
     case TOOL_HISTORY_INVALID:
     case 'INVALID_REPLAY_STATE': return ['new-part']
     case 'CONTEXT_WINDOW_EXCEEDED':
+    case 'IMAGE_REQUEST_TOO_LARGE':
     case REQUEST_TOO_LARGE: return ['new-part', 'model']
     case 'INVALID_CONFIG':
     case 'UNSUPPORTED_OPTION':
@@ -388,6 +390,7 @@ function groupFailureHint(code) {
     case 'ACCOUNT_QUOTA':
     case 'LOCAL_AGENT_QUOTA': return t('Top up the account or switch its model.')
     case 'CONTEXT_WINDOW_EXCEEDED': return t('Switch to a larger-context model or start a new part.')
+    case 'IMAGE_REQUEST_TOO_LARGE':
     case 'REQUEST_TOO_LARGE': return t('Send less content or switch its model.')
     case 'TOOL_HISTORY_INVALID':
     case 'INVALID_REPLAY_STATE': return t('Start a new part for this Bot to continue.')

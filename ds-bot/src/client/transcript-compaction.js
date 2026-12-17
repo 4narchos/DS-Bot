@@ -13,7 +13,7 @@ const FOLD_EVENTS = new Set('update,resume,retry,continue,schedule,report,reques
 const FOLD_RELAYS = new Set('goal,lookup,missed,admin-passed,resumed,cut,approval,working,folder,schedule,stopped,done'.split(','))
 const MEM_OK = /^(?:Saved to|Updated in|Removed from|Already in) /
 const GRP_OK = /^(?:Created group|Updated|Nothing changed in|Deleted|Posted in) "([^"]+)"/
-export const isCua = n => n === 'cua' || n?.startsWith('cua_driver_native__') === true
+export const isCua = n => n === 'cua' || n === 'cua_run_code' || n?.startsWith('cua_driver_native__') === true
 const isDone = c => c?.kind === 'tool-result' || c?.phase === 'result'
 const hasGap = (a, b, g) => Number.isFinite(a) && Number.isFinite(b) && (b - a) >= g
 const unseenAt = (v, ts) => typeof v?.seen === 'number' && Number.isFinite(ts) && ts > v.seen && ts <= v.entered
