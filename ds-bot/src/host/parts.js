@@ -1377,11 +1377,16 @@ export function install(rt) {
   // output budget, so ask for the least the model offers — 'off' when it has one, else
   // its lowest level; a model without reasoning levels gets none. The output room is the
   // route's own cap, else the model's declared default, else the retry budget.
-  async function notePlan(route) {
+  // `skipOff` steps down past 'off' for the retry of a request it already failed on:
+  // 'off' is config-declared support, not verified wire behavior — an adaptive-only
+  // model (claude-opus-5-5) or a strict gateway rejects it with a 400, and asking for
+  // it again would repeat the exact same rejection (#4057).
+  async function notePlan(route, { skipOff = false } = {}) {
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
     const efforts = info?.reasoning?.efforts ?? []
+    const nonOff = efforts.find(entry => entry.id !== 'off')?.id
     const effort = efforts.length === 0 ? undefined
-      : efforts.some(entry => entry.id === 'off') ? 'off' : efforts.at(0)?.id
+      : !skipOff && efforts.some(entry => entry.id === 'off') ? 'off' : nonOff
     const limit = route.maxTokens ?? info?.defaultMaxTokens ?? NOTE_RETRY_MAX_TOKENS
     const resolved = await contextRuntime.resolveWindow?.(undefined, { route, info }).catch(() => undefined)
     const window = Number.isInteger(resolved?.window) && resolved.window > 0 ? resolved.window : undefined
@@ -1606,12 +1611,18 @@ export function install(rt) {
   // retry or tool-stripped retry does it step down reasoning via notePlan.
   async function noteThrough(session, header, messages, route, base, signal, { withoutTools: startWithoutTools = false } = {}) {
     let plan
-    const planned = async (refresh = false) => {
-      if (refresh || plan === undefined) plan = await notePlan(route)
+    let planSkipsOff = false
+    const planned = async (refresh = false, skipOff = false) => {
+      // 'off' is never asked twice in one chain (see notePlan); a refresh that skipped
+      // it once keeps skipping it for the rest of the note's attempts.
+      if (refresh || plan === undefined) {
+        planSkipsOff = planSkipsOff || skipOff
+        plan = await notePlan(route, { skipOff: planSkipsOff })
+      }
       return plan
     }
-    return noteAttempts(session, route, base, async (prompt, _attempt, { withoutTools = false, lowerEffort = false, compactInput = false } = {}) => {
-      const { effort, limit, window } = await planned(compactInput)
+    return noteAttempts(session, route, base, async (prompt, _attempt, { withoutTools = false, lowerEffort = false, compactInput = false, skipOff = false } = {}) => {
+      const { effort, limit, window } = await planned(compactInput, skipOff)
       const windowCap = Number.isInteger(window) && window > 0 ? Math.max(512, Math.floor(window * 0.25)) : NOTE_RETRY_MAX_TOKENS
       const retryBudget = Math.min(NOTE_RETRY_MAX_TOKENS, limit, windowCap)
       const dropTools = withoutTools || compactInput
@@ -1699,6 +1710,7 @@ export function install(rt) {
       current === undefined || candidate.score > current.score || (candidate.score === current.score && candidate.note.length > current.note.length)
         ? candidate : current
     )
+    let skipOff = false
     for (let attempt = 1; attempt <= NOTE_ATTEMPTS; attempt += 1) {
       const prompt = retry === undefined ? base : `${base}\n\n${retry}`
       const routeEpoch = route?.provider && route?.model ? contextRuntime.captureRouteEpoch?.(route) : undefined
@@ -1706,7 +1718,7 @@ export function install(rt) {
       let finish
       let usage
       try {
-        ;({ text, finish, usage } = await request(prompt, attempt, { withoutTools, lowerEffort, compactInput }))
+        ;({ text, finish, usage } = await request(prompt, attempt, { withoutTools, lowerEffort, compactInput, skipOff }))
       } catch (error) {
         const sizeFailure = isSizeError(error)
         if (sizeFailure && route?.provider && route?.model) {
@@ -1729,6 +1741,11 @@ export function install(rt) {
           compactInput = true
           withoutTools = true
           lowerEffort = true
+          // A rejected request proves nothing about size but everything about what it
+          // asked for: a config-declared 'off' effort is omission-on-the-wire, which an
+          // adaptive-only model or strict gateway refuses. The retry must not ask it
+          // again, or it dies on the exact same 400 (#4057).
+          skipOff = skipOff || shapeFailure
           problem = sizeFailure
             ? 'the conversation was too large for a full-prefix note'
             : 'the provider rejected the full-prefix note request'
@@ -2014,7 +2031,7 @@ export function install(rt) {
       const wanted = splitRef(ref)
       if (wanted !== undefined && routes.every(one => one.provider !== wanted.provider || one.model !== wanted.model)) routes.push({ ...wanted, sameRoute: false })
     }
-    const callOnce = async (one, { routeMaxTokens, withoutTools = false, compactInput = false, trimmed = false, shorter = false, lowerEffort = false, plannedEffort } = {}) => {
+    const callOnce = async (one, { routeMaxTokens, withoutTools = false, compactInput = false, trimmed = false, shorter = false, lowerEffort = false, plannedEffort, skipOff = false } = {}) => {
       const dropTools = withoutTools || compactInput
       const keepPrefix = prefixPreserved && one.sameRoute === true && !dropTools && !trimmed && !shorter && !lowerEffort
       const retryPrompt = shorter ? `${prompt}\n\n${CHECKPOINT_RETRY_SHORTER}` : prompt
@@ -2035,7 +2052,7 @@ export function install(rt) {
           signal,
         }
       } else {
-        const plan = await notePlan({ ...one, ...(routeMaxTokens === undefined ? {} : { maxTokens: routeMaxTokens }) })
+        const plan = await notePlan({ ...one, ...(routeMaxTokens === undefined ? {} : { maxTokens: routeMaxTokens }) }, { skipOff })
         const effort = plannedEffort !== undefined ? plannedEffort : plan.effort
         const windowCap = Number.isInteger(plan.window) && plan.window > 0 ? Math.max(512, Math.floor(plan.window * 0.25)) : NOTE_RETRY_MAX_TOKENS
         const retryBudget = Math.min(NOTE_RETRY_MAX_TOKENS, plan.limit, windowCap)
@@ -2135,8 +2152,8 @@ export function install(rt) {
         if (!signal?.aborted && ((sizeFailure && (!compacted || (forSwitch && index > 0))) || shapeFailure)) {
           try {
             const res = forSwitch && index > 0
-              ? await callOnce(one, { routeMaxTokens, withoutTools: true, trimmed: true })
-              : await callOnce(one, { routeMaxTokens, withoutTools: true, compactInput: true, shorter: sizeFailure })
+              ? await callOnce(one, { routeMaxTokens, withoutTools: true, trimmed: true, skipOff: shapeFailure })
+              : await callOnce(one, { routeMaxTokens, withoutTools: true, compactInput: true, shorter: sizeFailure, skipOff: shapeFailure })
             rememberTruncated(res)
             if (res.finish !== 'max-tokens' && res.summary !== '') {
               return { summary: res.summary, rawOutput: res.rawOutput, provider: one.provider, model: one.model, usage: res.usage }
@@ -2185,31 +2202,42 @@ export function install(rt) {
     // A part on a local agent CLI asks its own CLI and model, in a one-off session.
     if (local) return parseDecision(stripReasoning(await rt.localAgentAsk(agent.id, { system: STEWARD_SYSTEM, prompt: request, signal: AbortSignal.timeout(STEWARD_TIMEOUT_MS) })))
     const route = own
-    const { effort, limit } = await notePlan(route)
-    // The decision needs no long thinking.
-    const callOptions = {
-      provider: route.provider,
-      model: route.model,
-      ...(effort === undefined ? {} : { reasoningEffort: effort }),
-      system: STEWARD_SYSTEM,
-      messages: rt.tagUsage([{ role: 'user', content: [{ type: 'text', text: request }] }], { sessionId: agent.id, kind: 'compaction' }),
-      maxTokens: Math.min(STEWARD_MAX_TOKENS, limit),
-      sessionId: session.id,
-      // The steward decides whether and how room is made; it is no compaction
-      // checkpoint itself, so gateways that refuse 'compaction' still answer it,
-      // while its usage stays in the "Compaction and handoff" bucket through the tag.
-      purpose: 'steward',
-      signal: AbortSignal.timeout(STEWARD_TIMEOUT_MS),
+    // The decision needs no long thinking: the cheapest level first. A gateway or
+    // adaptive-only model that rejects that ask gets one retry without it — the
+    // steward failing entirely would default the decision blind (#4057).
+    const askOnce = async ({ skipOff = false } = {}) => {
+      const { effort, limit } = await notePlan(route, { skipOff })
+      const callOptions = {
+        provider: route.provider,
+        model: route.model,
+        ...(effort === undefined ? {} : { reasoningEffort: effort }),
+        system: STEWARD_SYSTEM,
+        messages: rt.tagUsage([{ role: 'user', content: [{ type: 'text', text: request }] }], { sessionId: agent.id, kind: 'compaction' }),
+        maxTokens: Math.min(STEWARD_MAX_TOKENS, limit),
+        sessionId: session.id,
+        // The steward decides whether and how room is made; it is no compaction
+        // checkpoint itself, so gateways that refuse 'compaction' still answer it,
+        // while its usage stays in the "Compaction and handoff" bucket through the tag.
+        purpose: 'steward',
+        signal: AbortSignal.timeout(STEWARD_TIMEOUT_MS),
+      }
+      const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      const finish = assembler.finish
+      if (finish.kind === 'error' || finish.kind === 'aborted') {
+        const err = new Error(finish.failure?.message ?? finish.kind)
+        if (finish.failure?.code !== undefined) err.code = finish.failure.code
+        if (finish.failure?.status !== undefined) err.status = finish.failure.status
+        throw err
+      }
+      return parseDecision(stripReasoning(assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n')))
     }
-    const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
-    const finish = assembler.finish
-    if (finish.kind === 'error' || finish.kind === 'aborted') {
-      const err = new Error(finish.failure?.message ?? finish.kind)
-      if (finish.failure?.code !== undefined) err.code = finish.failure.code
-      if (finish.failure?.status !== undefined) err.status = finish.failure.status
-      throw err
+    try {
+      return await askOnce()
+    } catch (error) {
+      if (!isPrefixShapeError(error)) throw error
+      rt.warn('ds-bot: the steward\'s first answer was rejected on %s/%s; asking again at a positive thinking level: %s', route.provider, route.model, error?.message ?? error)
+      return askOnce({ skipOff: true })
     }
-    return parseDecision(stripReasoning(assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n')))
   }
 
   // Structured live signals proving work is still under way on this part. Checking

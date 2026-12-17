@@ -347,7 +347,9 @@ test('handoff note retries empty first response without tools/lower effort and r
   assert.equal(afterShape.bot.sessionId, 's2')
   assert.equal(afterShape.requests.length, 2)
   assert.ok(Array.isArray(afterShape.requests[0].tools) && afterShape.requests[0].tools.length > 0)
-  assert.equal(afterShape.requests[1].reasoningEffort, 'off')
+  // A rejected request must not re-ask 'off': config-declared support is not verified
+  // wire behavior, so the compacted retry steps down to the first positive level (#4057).
+  assert.equal(afterShape.requests[1].reasoningEffort, 'high')
   assert.equal(afterShape.requests[1].tools, undefined)
   assert.equal(afterShape.requests[1].toolHistory, undefined)
   assert.doesNotMatch(afterShape.requests[1].prompt, /cut off at the output limit/i)
@@ -368,4 +370,61 @@ test('handoff note retries empty first response without tools/lower effort and r
   assert.equal(fromFenced.bot.sessionId, 's2')
   assert.equal(fromFenced.requests.length, 1)
   assert.match(fromFenced.packageText, /fenced-0/)
+})
+
+test('#4057: a shape-rejected full-prefix note never asks for the unverifiable off level again', async () => {
+  // claude-opus-5-5-style route: the model declares off + positive levels, attempt 1
+  // keeps the user's prefix verbatim (effort 'high' here), the gateway rejects it, and
+  // the compacted retry must step the effort DOWN past 'off' to a positive level —
+  // re-asking 'off' would fail byte-for-byte the same way.
+  const downgraded = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' } },
+      { text: note('positive-effort-retry') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(downgraded.bot.sessionId, 's2')
+  assert.equal(downgraded.requests.length, 2)
+  assert.equal(downgraded.requests[0].reasoningEffort, 'high')
+  assert.equal(downgraded.requests[1].reasoningEffort, 'low', 'the retry skips the unverifiable off level')
+  assert.match(downgraded.packageText, /positive-effort-retry/)
+
+  // A route whose only positive level is off-adjacent still degrades rather than repeat.
+  const onlyHigh = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'requires adaptive thinking' } },
+      { text: note('high-only') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'high' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(onlyHigh.requests[1].reasoningEffort, 'high')
+  assert.match(onlyHigh.packageText, /high-only/)
+
+  // When the model offers no positive level at all, the retry drops the explicit effort
+  // rather than sending off again.
+  const offOnly = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'requires adaptive thinking' } },
+      { text: note('no-explicit-effort') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(offOnly.requests[1].reasoningEffort, undefined)
+  assert.match(offOnly.packageText, /no-explicit-effort/)
+
+  // A size failure is not effort-driven: 'off' stays the cheapest retry there.
+  const sized = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'REQUEST_TOO_LARGE', status: 413, message: 'request entity too large' } },
+      { text: note('still-off') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(sized.requests[1].reasoningEffort, 'off')
+  assert.match(sized.packageText, /still-off/)
 })

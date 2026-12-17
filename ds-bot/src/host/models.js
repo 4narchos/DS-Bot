@@ -399,10 +399,21 @@ export function install(rt) {
     }
   })
   ctx.on?.('agent/error', ({ agent, turn, step, error }) => {
-    if (failureCode(error?.failure ?? error) !== 'UNSUPPORTED_REASONING_EFFORT' || readOnly()) return
-    const id = agent.id
+    if (readOnly()) return
+    const id = agent?.id
+    if (id === undefined) return
     const attempt = effortSteps.get(id)
-    if (attempt === undefined || attempt.turn !== turn || attempt.step !== step || attempt.signal?.aborted || !rt.isBotSession?.(id)) return
+    if (attempt === undefined) return
+    // An explicit effort the adapter refuses by name, or the wire-level 'off' refusal:
+    // a config-declared `off` is omission-on-the-wire, which an adaptive-only model
+    // (claude-opus-5-5) or a strict gateway rejects as a plain 400 rather than as
+    // UNSUPPORTED_REASONING_EFFORT. That 400 is the only proof the level cannot run,
+    // so the same recovery clears it instead of failing every later turn (#4057).
+    const code = failureCode(error?.failure ?? error)
+    const effortRejected = code === 'UNSUPPORTED_REASONING_EFFORT'
+      || (code === 'INVALID_REQUEST' && attempt.selection?.reasoningEffort === 'off')
+    if (!effortRejected) return
+    if (attempt.turn !== turn || attempt.step !== step || attempt.signal?.aborted || !rt.isBotSession?.(id)) return
     effortSteps.delete(id)
     const current = agent.model.current()
     if (current === undefined || !sameSelection(current, attempt.selection)) return

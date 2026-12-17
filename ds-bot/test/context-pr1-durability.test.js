@@ -2925,3 +2925,65 @@ test('held recovery migrates group relay schedules when an earlier room-only rel
   assert.deepEqual(moved, [['relay-1', 'relay-2']], 'group relay schedules must migrate from missing relay-1 to relay-2')
   assert.equal(host.state().switching['relay-1'], undefined, 'switching record clears after group schedule migration succeeds')
 })
+
+test('#4057: a wire-level 400 rejection of the explicit off thinking level is repaired the same way', { timeout: 8_000 }, async (t) => {
+  // claude-opus-5-5-style endpoint: `off` passes the adapter's level validation (the
+  // model declares it), but the server rejects the wire form as a plain 400
+  // INVALID_REQUEST. Without recovery every later turn fails the same way; the session
+  // must drop the explicit effort and replay the input once.
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const efforts = []
+  const { root, agent, calls } = await bootRealDshBot(t, {
+    withReasoning: true,
+    withPersistence: true,
+    onTurn: async (_step, req) => {
+      efforts.push(req.reasoningEffort)
+      return req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered without off' }
+    },
+  })
+  const route = { provider: 'mock', model: 'm' }
+  agent.model.select({ ...route, reasoningEffort: 'off' })
+  const message = createUserMessage({ content: [{ type: 'text', text: 'original input' }], source: { kind: 'user' } })
+  agent.followup(message)
+  await agent.whenIdle()
+  assert.equal(await waitFor(() => calls.some(call => call.kind === 'turn')), true, 'the failing attempt reaches the adapter')
+  await agent.whenIdle()
+  assert.deepEqual(agent.model.current(), route)
+  // The input was already admitted into the conversation when the wire refused it, so
+  // it is never silently duplicated; what heals is the selection itself.
+  assert.deepEqual(efforts, ['off'], 'the failing off effort is never asked twice')
+  const events = agent.session.snapshotEvents()
+  const ends = events.filter(event => event.type === 'turn/end').map(event => event.data.reason)
+  assert.deepEqual(ends.map(reason => reason.kind), ['error'])
+  assert.equal(ends[0].error.code, failure.code)
+  assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === message.id).length, 1)
+  assert.equal(events.filter(event => event.type === 'model/selection' && event.data.reasoningEffort === undefined).length, 1)
+  // The session no longer holds the dead level durably, so the next turn it runs on
+  // answers at a positive level instead of repeating the same 400.
+  await root.sessions.flush(agent.session)
+  const disk = await root.sessionPersistence.open(agent.id, 'read')
+  try {
+    const { events: recorded } = await disk.read()
+    assert.deepEqual(recorded.findLast(event => event.type === 'model/selection').data, route)
+  } finally {
+    await disk.close()
+  }
+
+  // A plain 400 on a positive effort is the user's own problem (endpoint shape, not the
+  // level): it must NOT silently clear the effort the user picked.
+  const failures2 = []
+  const { root: root2, agent: agent2 } = await bootRealDshBot(t, {
+    withReasoning: true,
+    onTurn: async (_step, req) => {
+      failures2.push(req.reasoningEffort)
+      return req.reasoningEffort === 'high' ? { error: failure } : { text: 'would clear' }
+    },
+  })
+  agent2.model.select({ ...route, reasoningEffort: 'high' })
+  agent2.followup(createUserMessage({ content: [{ type: 'text', text: 'positive effort input' }], source: { kind: 'user' } }))
+  await agent2.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.deepEqual(failures2, ['high'], 'no silent retry on a positive effort rejection')
+  assert.deepEqual(agent2.model.current(), { ...route, reasoningEffort: 'high' })
+  await root2.fiber.dispose()
+})
