@@ -274,11 +274,11 @@ test('SessionRecoveryTail triggers host inspection on DSH plugin openError and r
     repairable: true,
     violationCount: 4,
     violationSummary: '4x tool-result-outside-turn',
-    logPath: '/Users/demo/.dsh/sessions/s-1/session.v4.jsonl.zstd',
+    logPath: '/var/tmp/demo/.dsh/sessions/s-1/session.v4.jsonl.zstd',
     shell: 'posix',
     hasPath: true,
-    checkCommand: "npm exec --legacy-peer-deps --package=ds-bot -- ds-bot repair-session --check '/Users/demo/.dsh/sessions/s-1/session.v4.jsonl.zstd'",
-    repairCommand: "npm exec --legacy-peer-deps --package=ds-bot -- ds-bot repair-session --in-place '/Users/demo/.dsh/sessions/s-1/session.v4.jsonl.zstd'",
+    checkCommand: "npm exec --legacy-peer-deps --package=ds-bot -- ds-bot repair-session --check '/var/tmp/demo/.dsh/sessions/s-1/session.v4.jsonl.zstd'",
+    repairCommand: "npm exec --legacy-peer-deps --package=ds-bot -- ds-bot repair-session --in-place '/var/tmp/demo/.dsh/sessions/s-1/session.v4.jsonl.zstd'",
     docsUrl: OFFLINE_REPAIR_DOCS_URL,
   }
   await act(async () => {
