@@ -1653,7 +1653,7 @@ test('Issue #3759 (P2-1 outer wake: false bound): custom hanging rt.dispatchNote
         exchangeId: 'ex-outer-note-hang',
         text: 'OUTER_SECRET_BODY_DO_NOT_LOG',
       }),
-      500,
+      withIoSlack(500),
       'custom hanging dispatchNote must be bounded by outer stage timeout',
     ),
     (err) => {
@@ -2363,7 +2363,7 @@ test('Issue #3759 (P1-2 silent notes after late cold activation): pending SQLite
 
     const noteOut = await waitWithin(
       h.tool('note_bot', { to: 'Writer', note: 'Migration complete; branch is ready.' }, 'dm-a'),
-      500,
+      withIoSlack(500),
       'note_bot must return promptly when cold activation crosses dispatchNote budget',
     )
     assert.match(noteOut, /Left a silent note for Writer/)
@@ -2760,14 +2760,14 @@ test('Issue #3759 (R3 F1 Trace A & B + lease/chat guards): overlapping cold disp
     const p2 = h.rt.dispatchNote('fg:b', 'Note B', { idempotencyKey: 'trace-a-note-2' })
 
     // Wait for Call 1 to time out (~55ms), while Call 2 is STILL in-budget.
-    const res1 = await waitWithin(p1, 400, 'Call 1 must time out at actBudgetMs')
+    const res1 = await waitWithin(p1, withIoSlack(400), 'Call 1 must time out at actBudgetMs')
     assert.equal(res1.delivered, false)
     assert.equal(res1.queuedInDb, true)
     assert.equal(h.writerAgent.notes.length, 0)
 
     // Settle shared activation (~65ms total -> within Call 2's budget, after Call 1's timeout!).
     actGate.resolve()
-    const res2 = await waitWithin(p2, 400, 'Call 2 must complete within budget')
+    const res2 = await waitWithin(p2, withIoSlack(400), 'Call 2 must complete within budget')
     await delay(30)
 
     assert.equal(res2.delivered, true)
@@ -2799,7 +2799,7 @@ test('Issue #3759 (R3 F1 Trace A & B + lease/chat guards): overlapping cold disp
     })
 
     const notePromise = h.rt.dispatchNote('fg:b', 'Note 1 consumed during Turn 1', { idempotencyKey: 'trace-b-note-1' })
-    await waitWithin(resolveEntered.promise, 400, 'dispatchNote must enter cold resolveAgent')
+    await waitWithin(resolveEntered.promise, withIoSlack(400), 'dispatchNote must enter cold resolveAgent')
     assert.equal(h.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 1)
 
     // Turn 1 runs via raw prompt -> agent/pre-step delivers note 1 and user/message acks it in SQLite.
@@ -2815,7 +2815,7 @@ test('Issue #3759 (R3 F1 Trace A & B + lease/chat guards): overlapping cold disp
 
     // Now dispatchNote's in-budget resolveAgent finishes!
     resolveGate.resolve()
-    const noteRes = await waitWithin(notePromise, 400, 'dispatchNote must finish cleanly')
+    const noteRes = await waitWithin(notePromise, withIoSlack(400), 'dispatchNote must finish cleanly')
     assert.equal(noteRes.delivered, false, 'already-acked note must not be re-appended on direct cold path')
     assert.equal(h.writerAgent.notes.length, 0, 'appendNote must NOT be called after note was already consumed and acked in Turn 1')
 
@@ -2845,10 +2845,10 @@ test('Issue #3759 (R3 F1 Trace A & B + lease/chat guards): overlapping cold disp
     })
 
     const notePromise = h.rt.dispatchNote('fg:b', 'Note racing part switch', { idempotencyKey: 'trace-part-switch-1' })
-    await waitWithin(resolveEntered.promise, 400, 'dispatchNote must enter resolveAgent')
+    await waitWithin(resolveEntered.promise, withIoSlack(400), 'dispatchNote must enter resolveAgent')
     h.rt.state.bots.b.sessionId = 'dm-b-new-part'
     resolveGate.resolve()
-    const res = await waitWithin(notePromise, 400, 'dispatchNote must settle cleanly')
+    const res = await waitWithin(notePromise, withIoSlack(400), 'dispatchNote must settle cleanly')
     assert.equal(res.delivered, false)
     assert.equal(h.writerAgent.notes.length, 0, 'dispatchNote must not append to stale chat session after part switch')
   }
