@@ -46,11 +46,16 @@ function loopbackHostOf(parsed) {
   return undefined
 }
 
-// An http(s) URL on a loopback host that is NOT the privileged app origin itself.
-// The app origin is matched by port too: `http://localhost:<appPort>` and
-// `http://127.0.0.1:<appPort>` are the same server however the host is spelled,
-// so comparing origins string-wise would let a subframe re-enter the privileged
+// A plain `http:` URL on a loopback host that is NOT the privileged app origin itself.
+// The app origin is matched by effective port too: `http://localhost:<appPort>` and
+// `http://127.0.0.1:<appPort>` (and `[::1]`) are the same server however the host is
+// spelled, so comparing origins string-wise would let a subframe re-enter the privileged
 // application through a loopback spelling variant.
+function effectivePortOf(parsed) {
+  if (parsed.port) return parsed.port
+  return parsed.protocol === 'https:' ? '443' : '80'
+}
+
 function loopbackPreviewOf(rawUrl, origin) {
   if (typeof rawUrl !== 'string' || rawUrl === '' || typeof origin !== 'string' || origin === '') return undefined
   let parsed
@@ -62,10 +67,13 @@ function loopbackPreviewOf(rawUrl, origin) {
     return undefined
   }
   if (parsed.protocol !== 'http:') return undefined
+  if (parsed.username !== '' || parsed.password !== '') return undefined
   const host = loopbackHostOf(parsed)
   if (host === undefined) return undefined
-  if (loopbackHostOf(originParsed) !== undefined && parsed.port === originParsed.port) return undefined
-  return { host, port: parsed.port }
+  const port = effectivePortOf(parsed)
+  const originIsLoopback = loopbackHostOf(originParsed) !== undefined || originParsed.hostname === '[::1]'
+  if (originIsLoopback && port === effectivePortOf(originParsed)) return undefined
+  return { host, port }
 }
 
 // Walking a destroyed frame's getters throws; the guard reads every one of them inside a
@@ -209,15 +217,24 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     }
 
     // Loopback preview confinement (#4011): once any ancestor — or the navigating frame
-    // itself — sits on a non-app loopback URL, the whole subtree is bound to loopback
-    // exactly the way a Canvas subtree is bound to its ticket. The preview document is
-    // a live dev server (HMR, user links, redirects), so reloads and in-document
-    // navigation must work, but they may only ever reach another loopback address and
-    // never the privileged app origin nor anything external.
-    if (loopbackPreviewOf(frameUrl, origin) !== undefined
-      || chain.some(entry => loopbackPreviewOf(entry.url, origin) !== undefined)) {
+    // itself — sits on a non-app loopback URL, the whole subtree is bound to that mounted
+    // loopback port (just as a Canvas subtree is bound to its ticket). Reloads and
+    // in-document navigation on the same port keep working, while untrusted preview code
+    // and nested iframes cannot pivot sideways to unrelated local services (e.g. DS Bot's
+    // external API port 17830, other DSH instances, or local OAuth/MCP servers). Only a
+    // direct child of the top-level app frame initiated by the trusted app origin may
+    // switch the iframe to a different loopback preview port.
+    const mountedLoopback = loopbackPreviewOf(frameUrl, origin)
+      ?? chain.map(entry => loopbackPreviewOf(entry.url, origin)).find(Boolean)
+    if (mountedLoopback !== undefined) {
       if (inertAboutUrl(url)) return true
-      return loopbackPreviewOf(url, origin) !== undefined
+      const targetLoopback = loopbackPreviewOf(url, origin)
+      if (targetLoopback === undefined) return false
+      if (targetLoopback.port === mountedLoopback.port) return true
+      return chain.length === 1
+        && typeof origin === 'string' && origin !== ''
+        && chain[0].origin === origin
+        && initiatorOrigin === origin
     }
 
     // The outer wrapper frame: first mount and ticket switches are initiated by the trusted
@@ -242,9 +259,12 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     }
 
     // Initial mount of the static Deep View HTML sandbox frame directly beneath the
-    // trusted top-level app frame, initiated by the app origin itself.
+    // trusted top-level app frame, initiated by the app origin itself. Require an opaque
+    // sandboxed frame origin (`'null'`) so a non-sandboxed preview cannot 302-redirect
+    // into `/api/bot/deep-view-html-frame.html` on the privileged app origin.
     if (isDeepViewHtmlFrameUrl(url, origin)) {
       return (frameUrl === '' || frameUrl === 'about:blank')
+        && frameOrigin === 'null'
         && chain.length === 1
         && typeof origin === 'string' && origin !== ''
         && chain[0].origin === origin

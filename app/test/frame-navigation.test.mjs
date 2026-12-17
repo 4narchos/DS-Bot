@@ -462,6 +462,9 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
   for (const bad of [
     'http://evil.com/',
     'http://evil.com:8734/',
+    'http://127.0.0.1@evil.com:8734/',
+    'http://user:pass@127.0.0.1:8734/',
+    'http://0.0.0.0:8734/',
     'https://127.0.0.1:8734/preview/',
     'https://localhost:8734/',
     'http://127.0.0.2:8734/',
@@ -469,12 +472,24 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
     'http://foo.localhost:8734/',
     'http://localhost.evil.test:8734/',
     'http://[::ffff:127.0.0.1]:8734/',
+    'chrome://settings',
     'file:///etc/passwd',
     'data:text/html,hi',
     'javascript:alert(1)',
   ]) {
     assert.equal(subframeNavigationAllowed(bad, ORIGIN, mountFrame(), trustedDetails), false, bad)
   }
+  // A non-sandboxed loopback preview iframe (frameOrigin !== 'null') cannot 302-redirect
+  // before commit into the privileged app-origin Deep View HTML frame route.
+  assert.equal(
+    subframeNavigationAllowed(
+      `${ORIGIN}/api/bot/deep-view-html-frame.html`,
+      ORIGIN,
+      mockFrame({ url: 'about:blank', origin: ORIGIN }, [MAIN_FRAME]),
+      trustedDetails,
+    ),
+    false,
+  )
 
   // No trusted mount proof, no mount: untrusted or missing initiator, missing details,
   // deeper nesting, or no app-frame parent all fail closed.
@@ -489,22 +504,31 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
     { url: 'about:blank', origin: 'null' }, MAIN_FRAME,
   ]), trustedDetails), false)
 
-  // Once mounted, the preview is a live dev server: reloads, HMR client navigations
-  // and in-document links must keep working across loopback hosts and ports…
+  // Once mounted, the preview is locked to its own loopback port: same-port reloads,
+  // in-document links, and localhost/127.0.0.1 spellings keep working, while untrusted
+  // preview code cannot pivot sideways to unrelated local ports (e.g. 17830).
   const loaded = mockFrame({ url: preview, origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
   assert.equal(subframeNavigationAllowed(preview, ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('http://127.0.0.1:8734/preview/other.html', ORIGIN, loaded), true)
-  assert.equal(subframeNavigationAllowed('http://localhost:9090/hmr', ORIGIN, loaded), true)
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/preview/hmr.html', ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('about:blank', ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, loaded), true)
-  // …but the confinement never leaves loopback, and never re-enters the app origin
-  // in any spelling.
+  // Trusted app-origin initiator on a direct child may switch ports (e.g. plugin restarts on a new port).
+  assert.equal(subframeNavigationAllowed('http://localhost:9090/preview/', ORIGIN, loaded, trustedDetails), true)
+  // Untrusted self-navigation or missing initiator cannot jump to another loopback port.
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:17830/v1/bots', ORIGIN, loaded), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:9090/other', ORIGIN, loaded, { initiator: { url: preview, origin: 'http://127.0.0.1:8734' } }), false)
+  // …and the confinement never leaves loopback, and never re-enters the app origin
+  // in any spelling (including IPv6 app origin).
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:4321/', 'http://[::1]:4321', mountFrame(), { initiator: { url: 'http://[::1]:4321/', origin: 'http://[::1]:4321' } }), false)
   for (const bad of [
     'http://evil.com/',
     'https://attacker.example/',
     `${ORIGIN}/`,
     `${ORIGIN}/settings`,
     'http://localhost:4321/',
+    'http://127.0.0.1:17830/',
+    'http://user:pass@127.0.0.1:8734/',
     'http://[::1]:8734/',
     'https://127.0.0.1:8734/upgrade-insecure',
     'file:///etc/passwd',
@@ -514,11 +538,14 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
     assert.equal(subframeNavigationAllowed(bad, ORIGIN, loaded), false, `loaded -> ${bad}`)
   }
 
-  // The confinement reaches descendants: a frame the preview nests stays loopback-bound.
+  // The confinement reaches descendants: a nested frame stays locked to the mounted port
+  // and cannot pivot to other loopback ports even with trusted details.
   const nested = mockFrame({ url: '', origin: 'null' }, [
     { url: preview, origin: 'http://127.0.0.1:8734' }, MAIN_FRAME,
   ])
   assert.equal(subframeNavigationAllowed('http://localhost:8734/inner/frame.html', ORIGIN, nested), true)
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:17830/v1/bots', ORIGIN, nested), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:9090/other', ORIGIN, nested, trustedDetails), false)
   assert.equal(subframeNavigationAllowed('http://evil.com/', ORIGIN, nested), false)
   assert.equal(subframeNavigationAllowed(`${ORIGIN}/`, ORIGIN, nested), false)
   assert.equal(subframeNavigationAllowed('http://localhost:4321/', ORIGIN, nested), false)
