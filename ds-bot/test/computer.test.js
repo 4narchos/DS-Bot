@@ -425,6 +425,41 @@ function withProvider(ctx, services, { providerName } = {}) {
   return fibers
 }
 
+// #4150: the DSH 0.3.0+ platform composition. `cua-runtime` keeps its child rows in
+// the loader entry's static config even while the built-in switch is off (the rows
+// just never mount then), so DS Bot must read composition ownership from them
+// instead of racing a duplicate provider mount.
+function compositionEntries({ fiberState, platform = process.platform } = {}) {
+  const native = { darwin: '@deepseek-ai/dsh-cua-macos', win32: '@deepseek-ai/dsh-cua-windows' }[platform] ?? '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'
+  const providerEntry = {
+    options: { id: 'cua-native', name: native },
+    fiber: fiberState === undefined ? undefined : { state: fiberState },
+  }
+  return [
+    { options: { id: 'ui-cua', name: '@deepseek-ai/dsh-cua' } },
+    {
+      options: {
+        id: 'cua-runtime',
+        name: '@deepseek-ai/dsh-cua/runtime-group',
+        group: true,
+        config: [
+          { id: 'cua-provider-registry', name: '@deepseek-ai/dsh-computer-use' },
+          { id: 'cua-native', name: native },
+        ],
+      },
+    },
+    providerEntry,
+  ]
+}
+
+function withCompositionLoader(services, entries) {
+  const inner = services.loader?.import ?? (async name => ({ name }))
+  services.loader = {
+    import: inner,
+    entries: function* () { yield* entries },
+  }
+}
+
 test('the provider mounts when the switch comes on and reports its status', async (t) => {
   const { ctx, home, rt } = setup()
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
@@ -650,6 +685,163 @@ test('with DSH\'s own dsh-cua provider in place DS Bot adopts it for Bots while 
   assert.equal(services.computerUse.providerName, 'dsh-cua')
   assert.equal((await call('w1', 'cua', { method: 'getCapabilities', params: {} })).kind, 'deny')
   assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})
+
+test('#4150: a composition with native rows never gets a duplicate provider, even when the seat is still unclaimed', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  let importCalls = 0
+  const services = {
+    loader: { import: async name => { importCalls += 1; return { name } } },
+    agents: { list: () => [] },
+    // The registry row is mounted but the async native preparation has not claimed
+    // the seat yet — the exact startup window in which the duplicate mount raced.
+    computerUse: { providerName: undefined },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  withCompositionLoader(services, compositionEntries())
+  withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  // No self-mount, no import of a competing copy: the status is loading, not ready.
+  const status = rt.computerStatus()
+  assert.equal(status.state, 'loading', `expected loading, got ${JSON.stringify(status)}`)
+  assert.equal(importCalls, 0, 'composition ownership must skip every provider import')
+  assert.equal(services.computerUse.providerName, undefined)
+  // The built-in claims the seat mid-boot and registers its tools: adoption converges.
+  services.computerUse.providerName = 'dsh-cua'
+  ctx.emit('tools/change')
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  assert.equal(importCalls, 0)
+  const call = gateOf(ctx)
+  assert.equal(await call('w1', 'cua', { method: 'getCapabilities', params: {} }), 'allowed')
+  assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+  assert.match(ctx.sections.get('computer-use:ds-bot').text({ agent: { id: 'w1' } }), /## Using the computer/)
+  // A retry after adoption stays adopted and still mounts nothing.
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  assert.equal(importCalls, 0)
+})
+
+test('#4150: an unknown third-party seat stays occupied even inside a native composition', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: 'other-provider' },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  withCompositionLoader(services, compositionEntries())
+  withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'occupied', name: 'other-provider' })
+  // tools/change adoption must not soften a foreign seat into the built-in either.
+  ctx.emit('tools/change')
+  assert.equal(rt.computerStatus().state, 'occupied')
+  assert.equal((await gateOf(ctx)('w1', 'cua', { method: 'getState', params: {} })).kind, 'deny')
+  assert.equal(await gateOf(ctx)('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})
+
+test('#4150: disposing DS Bot never tears down the adopted built-in provider', async (t) => {
+  const { ctx, home, rt } = setup()
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: 'dsh-cua' },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  const fibers = withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+  assert.equal(fibers.length, 0, 'adoption must not mount any fiber')
+  // DS Bot disposal (plugin reload/stop) releases its own cleanup only.
+  await ctx.dispose()
+  assert.equal(services.computerUse.providerName, 'dsh-cua', 'the built-in seat must survive DS Bot disposal')
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('#4150: the seat lifecycle matrix — off switch guidance, late claim convergence, crash degradation, fail-safe retry', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  let importCalls = 0
+  const services = {
+    loader: { import: async name => { importCalls += 1; return { name } } },
+    agents: { list: () => [] },
+    computerUse: { providerName: undefined },
+    // The built-in computer-use switch is OFF: cuaEnabled is not provided at all.
+  }
+  ctx.get = name => services[name]
+  // The provider fiber starts PENDING: a mutable fiber object is needed for the
+  // crash/recovery steps below.
+  const entries = compositionEntries({ fiberState: 0 })
+  withCompositionLoader(services, entries)
+  withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  const offStatus = rt.computerStatus()
+  assert.equal(offStatus.state, 'missing')
+  assert.match(offStatus.message, /Built-in Computer use is turned off/)
+  assert.equal(offStatus.install, undefined, 'composition guidance must not offer duplicate package installs')
+  assert.equal(importCalls, 0, 'an off built-in switch must never trigger a self-mount')
+  // The user flips the built-in switch on; a retry now reports the provider starting.
+  services.cuaEnabled = true
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'loading')
+  assert.equal(importCalls, 0)
+  // The seat is claimed and convergence completes without any further user action.
+  services.computerUse.providerName = 'dsh-cua'
+  ctx.emit('tools/change')
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  // The built-in disappears mid-run: the first Bot call reconciles the degradation
+  // and is refused honestly, while the status degrades to error.
+  services.computerUse.providerName = undefined
+  assert.match((await gateOf(ctx)('w1', 'cua', { method: 'click', params: {} })).reason, /no longer running/)
+  assert.equal(rt.computerStatus().state, 'error')
+  assert.equal(await gateOf(ctx)('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+  // Fail-safe retry: the crash is permanent (failed fiber), so the status reports
+  // the built-in's own state — and crucially never remounts a competing copy.
+  const providerEntry = entries.find(entry => entry?.options?.name !== undefined && entry.fiber !== undefined)
+  assert.ok(providerEntry, 'composition fixture must carry the provider entry')
+  providerEntry.fiber.state = 3 // FiberState.FAILED
+  await rt.computerEndpoint('provider-retry', {})
+  const crashed = rt.computerStatus()
+  assert.equal(crashed.state, 'error')
+  assert.match(crashed.message, /built-in Computer use provider is not running/)
+  assert.equal(importCalls, 0, 'a disappeared built-in must never trigger a self-mount retry')
+  // The provider fiber recovers (DSH remounts it) and claims the seat again:
+  // the retry adopts it back instead of duplicating.
+  providerEntry.fiber.state = 1 // FiberState.LOADING
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'loading')
+  services.computerUse.providerName = 'dsh-cua'
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  assert.equal(importCalls, 0)
+})
+
+test('#4150: a composition entry tree without native rows keeps the legacy self-mount path', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  // 0.2.x-style composition: a loader with entries, but no cua-runtime provider rows.
+  withCompositionLoader(services, [{ options: { id: 'ui-cua', name: '@deepseek-ai/dsh-cua' } }])
+  const fibers = withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+  assert.equal(fibers.length, 2, 'legacy compositions still self-mount registry + provider')
 })
 
 test('a plain Session is refused on the provider DS Bot mounted', async (t) => {

@@ -21,6 +21,15 @@ const PROVIDER_PACKAGES = {
   win32: ['@deepseek-ai/dsh-cua-windows', '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'],
   linux: ['@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'],
 }
+// The one and only name DSH's native providers register through `brandString('dsh-cua')`
+// (a type-only cast — the runtime seat string is the literal 'dsh-cua'). Experimental
+// providers register their own names ('cua-driver-native', …) and stay foreign:
+// a seat held by anything but this exact name is never adopted (#4150).
+const BUILTIN_PROVIDER_NAME = 'dsh-cua'
+// Packages DSH 0.3.0+ mounts itself inside the platform composition's `cua-runtime`
+// group (cua.patch.yml). On Linux there is no native provider, so only the
+// experimental driver can be composition-mounted there.
+const NATIVE_030_PACKAGES = { darwin: '@deepseek-ai/dsh-cua-macos', win32: '@deepseek-ai/dsh-cua-windows' }
 const isDsh030OrLater = (version = dshVersion()) => {
   if (typeof version !== 'string') return false
   const match = version.trim().match(/^(\d+)\.(\d+)/)
@@ -35,6 +44,11 @@ const providerCandidatesFor = (platform) => {
   // while still falling back to the 0.3.x name if installed directly.
   return [...list].reverse()
 }
+// The provider package this platform's `cua-runtime` composition rows would mount:
+// the native one where it exists (macOS/Windows), the experimental driver on Linux.
+// A composition row for a foreign platform's provider never mounts here, so it is
+// deliberately not counted.
+const compositionProviderPackage = platform => NATIVE_030_PACKAGES[platform] ?? (platform === 'linux' ? PROVIDER_PACKAGES.linux?.[0] : undefined)
 // DSH 0.3.0 unified system mouse/keyboard consent under `cua-system-input`
 // (previously `cua-mouse-control` in 0.2.2).
 const SYSTEM_INPUT_QUESTION_IDS = new Set(['cua-system-input', 'cua-mouse-control'])
@@ -310,7 +324,15 @@ export function install(rt) {
     providerStatus = next
     void rt.save().catch(error => rt.warn('ds-bot: computer-use status not saved: %s', error))
   }
+  // Provider ownership has exactly two distinct states, never both:
+  // - `mountedByUs === true`: DS Bot mounted the provider fiber itself (legacy
+  //   0.2.x path, or a composition without native rows) and owns its lifecycle:
+  //   disposal tears it down, plain DSH Sessions are denied on it.
+  // - `adoptedBuiltin === true`: the seat belongs to DSH's own built-in `dsh-cua`
+  //   provider. DS Bot governs Bot Sessions on it but must never dispose, race,
+  //   or remount it; plain DSH Sessions stay untouched (#4150, #3890).
   let mountedByUs = false
+  let adoptedBuiltin = false
   let mountedPackage
   let registryFiber
   let providerFiber
@@ -668,16 +690,24 @@ export function install(rt) {
       const primary = candidates[0]
       setProviderStatus({ state: 'loading' })
       try {
-        if (service('computerUse') === undefined) {
-          // Without the registry the provider is missing too; install both at once.
-          const registry = await importPackage(REGISTRY_PACKAGE).catch(error => { throw missing(error, [REGISTRY_PACKAGE, primary]) })
-          if (stopped || !enabled()) return
-          registryFiber = ctx.plugin(registry)
-          await registryFiber.await?.()
-        }
-        if (stopped || !enabled()) return
+        // DSH 0.3.0+ ships native computer use inside the platform composition: the
+        // `cua-runtime` group row (cua.patch.yml) carries a child row for this
+        // platform's provider package. Composition ownership decides the whole
+        // strategy, before any seat is examined:
+        // - native rows present → the composition owns the provider lifecycle, so
+        //   DS Bot must NEVER mount a competing copy of the same packages. Its
+        //   async native preparation means the seat is claimed well after boot
+        //   starts; a copy registered in that window breaks the built-in mount
+        //   (the registry rejects a second registration, same name included).
+        //   DS Bot adopts the seat when it is claimed, or reports the built-in's
+        //   own state (off / starting / failed) — and never self-mounts (#4150).
+        // - no native rows (0.2.x, or custom/server compositions without the cua
+        //   group) → nobody else will provide the seat, so DS Bot self-mounts as
+        //   before.
+        const composition = compositionProviderRows()
+        const seatOf = () => service('computerUse')?.providerName
         const adoptOrOccupyExisting = () => {
-          const existing = service('computerUse').providerName
+          const existing = seatOf()
           if (existing === undefined || mountedByUs) return false
           // DSH 0.3.0+ mounts its own `dsh-cua` provider (macOS/Windows) directly in the
           // profile (#3890). Adopt it for Bot sessions without taking ownership of its
@@ -686,16 +716,40 @@ export function install(rt) {
           // bounded by DSH's own `blockSystemInput` setting, fail-closed), and disabling
           // DS Bot computer use masks Bots without disposing DSH's provider. Unknown
           // third-party providers still fail closed as `occupied`.
-          if (String(existing) === 'dsh-cua') {
+          if (String(existing) === BUILTIN_PROVIDER_NAME) {
+            adoptedBuiltin = true
             mountedPackage = undefined
-            setProviderStatus({ state: 'ready', name: 'dsh-cua', shared: true })
+            setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
             refreshComputer()
             return true
           }
           setProviderStatus({ state: 'occupied', name: String(existing) })
           return true
         }
+        // The built-in path needs no package imports at all: the composition already
+        // loads the registry and the provider. Importing them here would only duplicate
+        // the mount race this branch exists to prevent.
+        if (composition.present) {
+          if (adoptOrOccupyExisting()) return
+          setProviderStatus(builtinAvailability(composition))
+          return
+        }
+        if (service('computerUse') === undefined) {
+          // Without the registry the provider is missing too; install both at once.
+          const registry = await importPackage(REGISTRY_PACKAGE).catch(error => { throw missing(error, [REGISTRY_PACKAGE, primary]) })
+          if (stopped || !enabled()) return
+          registryFiber = ctx.plugin(registry)
+          await registryFiber.await?.()
+        }
+        if (stopped || !enabled()) return
         if (adoptOrOccupyExisting()) return
+        // A late-binding composition (or one mounted after this scan) must still win:
+        // re-scan right before mounting our own fiber.
+        if (compositionProviderRows().present) {
+          if (adoptOrOccupyExisting()) return
+          setProviderStatus(builtinAvailability(compositionProviderRows()))
+          return
+        }
         const { name: loadedName, plugin: provider } = await importProviderCandidate(candidates)
         if (stopped || !enabled()) return
         // DSH 0.3.0 defaults `blockSystemInput` to blocked when omitted; pass
@@ -716,14 +770,27 @@ export function install(rt) {
         // Re-check after async package import & helper prep so a built-in `dsh-cua`
         // registered during startup is adopted instead of raced by a duplicate mount.
         if (adoptOrOccupyExisting()) return
+        if (compositionProviderRows().present) {
+          setProviderStatus(builtinAvailability(compositionProviderRows()))
+          return
+        }
         providerFiber = ctx.plugin(provider, config)
         await providerFiber.await?.()
         if (stopped || !enabled()) return
         mountedByUs = true
+        if (adoptOrOccupyExisting()) {
+          // The built-in claimed the seat while our fiber started: drop the duplicate
+          // copy we just mounted so it never competes with the composition's provider.
+          await unmountProvider().catch(() => {})
+          return
+        }
         mountedPackage = loadedName
         setProviderStatus({ state: 'ready', name: service('computerUse').providerName ?? 'dsh-cua' })
         refreshComputer()
       } catch (error) {
+        // A registration collision means someone else claimed the seat first — which is
+        // exactly what adoption exists for: re-classify instead of reporting a failure.
+        if (adoptAfterCollision()) return
         await unmountProvider().catch(() => {})
         setProviderStatus(error?.code === 'bot/missing'
           ? { state: 'missing', message: error.message, install: error.install }
@@ -731,6 +798,70 @@ export function install(rt) {
       }
     })().finally(() => { ensuring = undefined })
     return ensuring
+  }
+  // Whether the running composition carries a child row for this platform's
+  // computer-use provider package. Rows are read from the loader's static config:
+  // the cua-runtime group keeps them in its `config` even while the built-in
+  // computer-use switch is off (rows then stay unmounted), so the answer never
+  // depends on switch state, mount progress, or boot timing.
+  function compositionProviderRows() {
+    const loader = service('loader')
+    if (typeof loader?.entries !== 'function') return { present: false }
+    const wanted = compositionProviderPackage(process.platform)
+    if (wanted === undefined) return { present: false }
+    let entries
+    try {
+      entries = [...loader.entries()]
+    } catch {
+      return { present: false }
+    }
+    let providerEntry
+    for (const entry of entries) {
+      const options = entry?.options
+      // A cua-runtime composition group is recognized by its structure: a nested
+      // row list that names this platform's provider package. The group row's own
+      // package may be renamed by profile overrides, so the child rows decide.
+      if (!Array.isArray(options?.config)) continue
+      for (const row of options.config) {
+        if (row?.name !== wanted) continue
+        providerEntry ??= entries.find(item => item?.options?.name === wanted)
+        return { present: true, providerEntry }
+      }
+    }
+    return { present: false }
+  }
+  // The honest, actionable state of a built-in provider seat that has not been
+  // claimed yet, read entirely from composition state — never by remounting.
+  function builtinAvailability(composition) {
+    if (service('cuaEnabled') === undefined) {
+      return {
+        state: 'missing',
+        message: 'Built-in Computer use is turned off. Enable it in the DSH settings (Plugins → Built-in plugin settings), then retry.',
+      }
+    }
+    const fiberState = composition.providerEntry?.fiber?.state
+    // FiberState: PENDING 0, LOADING 1, ACTIVE 2, FAILED 3, DISPOSED 4, UNLOADING 5.
+    // Native preparation is async and the registration effect is part of activation,
+    // so while the fiber is absent (its row is still being created), starting, or
+    // active-but-not-yet-registered, the seat may simply be on its way. Only a
+    // fiber that failed or is being torn down guarantees the seat will not arrive.
+    if (fiberState === 3 || fiberState === 4 || fiberState === 5) {
+      return {
+        state: 'error',
+        message: 'The built-in Computer use provider is not running. Open the DSH Computer use page to check it, then retry.',
+      }
+    }
+    return { state: 'loading' }
+  }
+  // After a failed mount attempt, a claimed `dsh-cua` seat means the built-in won
+  // the race: adopt it instead of surfacing the collision.
+  function adoptAfterCollision() {
+    if (service('computerUse')?.providerName !== BUILTIN_PROVIDER_NAME) return false
+    adoptedBuiltin = true
+    mountedPackage = undefined
+    setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
+    refreshComputer()
+    return true
   }
   // DSH 0.3.0 held inputs (`sendKeyEvent('down')` / `toggleMouse('down')`) persist across
   // programs and turns until released. Always release tracked inputs on handoff, takeover,
@@ -900,9 +1031,13 @@ export function install(rt) {
   }
   async function unmountProvider() {
     await releaseHeldInputsForAll()
+    // Ownership separation is load-bearing here: only a fiber DS Bot mounted itself
+    // is ever disposed. An adopted built-in provider belongs to the composition, so
+    // turning DS Bot off (or reloading it) leaves DSH's own computer use running.
     const fiber = providerFiber
     providerFiber = undefined
     mountedByUs = false
+    adoptedBuiltin = false
     mountedPackage = undefined
     if (fiber) await Promise.resolve().then(() => fiber.dispose()).catch(() => {})
     if (service('computerUse')?.providerName === undefined && registryFiber === undefined) {
@@ -919,7 +1054,8 @@ export function install(rt) {
   function reconcileSharedProvider() {
     if (providerStatus.shared !== true) return false
     const currentName = service('computerUse')?.providerName
-    if (currentName === 'dsh-cua') return false
+    if (currentName === BUILTIN_PROVIDER_NAME) return false
+    adoptedBuiltin = false
     setProviderStatus(currentName !== undefined
       ? { state: 'occupied', name: String(currentName) }
       : { state: 'error', message: 'DSH Computer Use is no longer running.' })
@@ -1158,6 +1294,19 @@ export function install(rt) {
   })
   ctx.on('tools/change', () => {
     if (stopped || selfToolOpDepth !== 0) return
+    // The built-in provider claims its seat asynchronously (native preparation) and
+    // registers its tools right after; the registration itself emits no dedicated
+    // event, so the tool change is the deterministic adoption signal. While DS Bot
+    // is still waiting on the composition provider (loading/error/missing — but
+    // never an occupied foreign seat, which must stay fail-closed), a claimed
+    // `dsh-cua` seat converges to ready without waiting for a manual retry.
+    if (enabled() && !mountedByUs && !adoptedBuiltin
+      && ['loading', 'error', 'missing'].includes(providerStatus.state)
+      && service('computerUse')?.providerName === BUILTIN_PROVIDER_NAME) {
+      adoptedBuiltin = true
+      mountedPackage = undefined
+      setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
+    }
     if (refreshTimer === undefined) {
       refreshTimer = setTimeout(() => {
         refreshTimer = undefined
