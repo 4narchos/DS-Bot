@@ -7779,6 +7779,9 @@ export function install(rt) {
       round.closed = true
       await Promise.allSettled([...turns])
     } finally {
+      // A round that leaves the loop by throwing never reaches the close above, and a round
+      // that still reads as open keeps every later post parked on it until the host restarts.
+      round.closed = true
       signal.removeEventListener('abort', onAbort)
       delete round.nudge
     }
