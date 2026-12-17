@@ -825,6 +825,7 @@ test('forwarded https:// to a trusted IP-literal target verifies IP SAN without 
   // end to end (single connection, IP SAN check via tlsTargetOptions, no IP SNI per RFC 6066).
   let serverConnections = 0
   let seenServername
+  const tlsErrors = []
   const { key, cert } = createSelfSignedLoopbackCert()
   const tlsTarget = https.createServer({ key, cert }, (req, res) => {
     seenServername = req.socket.servername
@@ -832,6 +833,9 @@ test('forwarded https:// to a trusted IP-literal target verifies IP SAN without 
     res.end(`tls-ok:${req.url}`)
   })
   tlsTarget.on('connection', () => { serverConnections += 1 })
+  // Server-side TLS failures (client aborts mid-handshake, alert rejections) never
+  // surface through the client; capture them so a flake run reports both ends.
+  tlsTarget.on('tlsClientError', (error) => tlsErrors.push(`${error.code ?? 'err'}: ${error.message}`))
   const tlsPort = await listen(tlsTarget)
 
   const dir = mkdtempSync(join(tmpdir(), 'dsb-proxy-tls-'))
@@ -849,6 +853,9 @@ test('forwarded https:// to a trusted IP-literal target verifies IP SAN without 
       "  getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),",
       '  allowLoopbackTargets: true,',
       '  timeoutMs: 4000,',
+      // The bridge otherwise swallows the upstream error identity behind a 502;
+      // capture its warning so a failure names the exact upstream error code.
+      '  log: { warn: (msg) => process.stderr.write(`bridge-warn: ${msg}\\n`) },',
       '})',
       'try {',
       "  const auth = 'Basic ' + Buffer.from(new URL(bridge.proxyUrl).username + ':' + new URL(bridge.proxyUrl).password).toString('base64')",
@@ -870,12 +877,26 @@ test('forwarded https:// to a trusted IP-literal target verifies IP SAN without 
       '  await bridge.close()',
       '}',
     ].join('\n'))
-    const { stdout } = await execFileAsync(process.execPath, [scriptPath], {
-      env: { ...process.env, NODE_EXTRA_CA_CERTS: caPath },
-      timeout: 10_000,
-    })
-    const result = JSON.parse(stdout)
-    assert.deepEqual(result, { status: 200, body: 'tls-ok:/verified-ip' })
+    let child
+    try {
+      child = await execFileAsync(process.execPath, [scriptPath], {
+        env: { ...process.env, NODE_EXTRA_CA_CERTS: caPath },
+        timeout: 10_000,
+      })
+    } catch (error) {
+      throw new Error(`probe child failed: ${String(error.message).slice(0, 300)} stderr=${String(error.stderr ?? '').slice(0, 500)} serverConnections=${String(serverConnections)} tlsErrors=${JSON.stringify(tlsErrors)}`)
+    }
+    let result
+    try {
+      result = JSON.parse(child.stdout)
+    } catch {
+      throw new Error(`probe child output unparsable: stdout=${child.stdout.slice(0, 200)} stderr=${child.stderr.slice(0, 500)}`)
+    }
+    assert.deepEqual(
+      result,
+      { status: 200, body: 'tls-ok:/verified-ip' },
+      `bridge-warnings=${child.stderr.trim() || '(none)'} serverConnections=${String(serverConnections)} tlsErrors=${JSON.stringify(tlsErrors)}`,
+    )
     assert.equal(serverConnections, 1, 'positive HTTPS forwarding must open exactly 1 TCP connection')
     assert.equal(Boolean(seenServername), false, 'IP literal target must not emit TLS SNI (RFC 6066)')
   } finally {
