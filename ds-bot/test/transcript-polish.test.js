@@ -11,7 +11,7 @@ const { outputFiles } = await build({
       "import './src/client/locales/all.js'",
       "export { EventGroup, compactChatRows, compactGroupReplies, summarizeEventGroup, turnErrorSignature } from './src/client/transcript-grouping.js'",
       "export { ChangesCard, CHANGES_CSS } from './src/client/changes-card.js'",
-      "export { FailureCell, TURN_ERROR_CSS } from './src/client/turn-error.js'",
+      "export { FailureCell, GroupFailureEvent, TURN_ERROR_CSS } from './src/client/turn-error.js'",
       "export { CONVERSATION_CSS } from './src/client/styles.js'",
       "export { DSH_CONVERSATION_CSS } from './src/client/styles-dsh.js'",
       "export { installLocale } from './src/client/i18n.js'",
@@ -84,6 +84,7 @@ const {
   ChangesCard,
   CHANGES_CSS,
   FailureCell,
+  GroupFailureEvent,
   TURN_ERROR_CSS,
   CONVERSATION_CSS,
   DSH_CONVERSATION_CSS,
@@ -171,16 +172,42 @@ test('EventGroup summarizes participating bots and latest preview, and toggles a
   const list = walk(expanded, n => n.props?.className === 'bt-event-group-list')[0]
   assert.ok(list)
   assert.equal(walk(list, n => n.props?.className === 'bt-event').length, 3)
+
+  // Keyed EventGroup preserves expanded state across unmount/remount (e.g. list virtualization).
+  const renderKeyed = () => expand(react.createElement(
+    EventGroup,
+    { groupKey: 'persist-group-1', count: 2, bots: [roster.byId.b1], preview: 'Note from Coder' },
+    react.createElement('div', { className: 'bt-event', key: 'x' }, 'Note from Coder'),
+  ))
+  stateSlots.clear(); scope = ''; cursor = 0
+  const k1 = renderKeyed()
+  walk(k1, n => n.type === 'button' && n.props?.className === 'bt-event-group-toggle')[0].props.onClick()
+  // Simulate full unmount + remount by wiping React state slots.
+  stateSlots.clear(); scope = ''; cursor = 0
+  const kRemounted = renderKeyed()
+  const kBtn = walk(kRemounted, n => n.type === 'button' && n.props?.className === 'bt-event-group-toggle')[0]
+  assert.equal(kBtn.props['aria-expanded'], true, 'keyed EventGroup preserves expanded state across remount')
+  kBtn.props.onClick()
 })
 
-test('turnErrorSignature groups identical codes/statuses while separating distinct failures', () => {
+test('turnErrorSignature preserves distinct raw messages without exposing auth secrets', () => {
   const errA = { code: 'LOCAL_AGENT_SIGNIN', message: 'sign in required' }
+  const errASameReqId = { code: 'LOCAL_AGENT_SIGNIN', message: 'sign in required (request_id: req_99)' }
+  const errADiffMsg = { code: 'LOCAL_AGENT_SIGNIN', message: 'different raw' }
   const errB = { code: 'RATE_LIMIT', status: 429, message: 'slow down' }
-  assert.equal(turnErrorSignature(errA), turnErrorSignature({ code: 'LOCAL_AGENT_SIGNIN', message: 'different raw' }))
+  const authAudit = { code: 'AUTH', status: 403, message: 'Content audit blocked this request' }
+  const authBadKey = { code: 'AUTH', status: 403, message: 'Invalid API key sk-example-token-123' }
+  const authBadKeySame = { code: 'AUTH', status: 403, message: 'Invalid API key sk-example-token-123 [x-request-id: req_2]' }
+
+  assert.equal(turnErrorSignature(errA), turnErrorSignature(errASameReqId))
+  assert.notEqual(turnErrorSignature(errA), turnErrorSignature(errADiffMsg), 'distinct raw messages must not collide')
   assert.notEqual(turnErrorSignature(errA), turnErrorSignature(errB))
+  assert.notEqual(turnErrorSignature(authAudit), turnErrorSignature(authBadKey), 'AUTH 403 content audit must not merge with AUTH 403 rejected API key')
+  assert.equal(turnErrorSignature(authBadKey), turnErrorSignature(authBadKeySame), 'identical AUTH 403 errors with different request_id still merge')
+  assert.equal(turnErrorSignature(authBadKey).includes('sk-example-token-123'), false, 'signature must hash non-detail-bearing messages instead of echoing raw secrets')
 })
 
-test('FailureCell renders ×N count badge in both settled and active states with localized aria-label', () => {
+test('FailureCell and GroupFailureEvent render ×N badge with visual-only count and .bt-sr localized text', () => {
   const renderCell = (later) => {
     stateSlots.clear()
     scope = ''
@@ -200,16 +227,28 @@ test('FailureCell renders ×N count badge in both settled and active states with
     }))
   }
 
+  const assertBadge = (badge, visible, sr) => {
+    assert.ok(badge, 'repeat count badge must render')
+    assert.equal(badge.props['aria-label'], undefined, 'generic span must not carry aria-label')
+    assert.equal(badge.props.title, sr)
+    const visNode = walk(badge, n => n.type === 'span' && n.props?.['aria-hidden'] === true)[0]
+    const srNode = walk(badge, n => n.type === 'span' && n.props?.className === 'bt-sr')[0]
+    assert.equal(textOf(visNode), visible)
+    assert.equal(textOf(srNode), sr)
+  }
+
   const active = renderCell(false)
-  const activeBadge = walk(active, n => n.props?.className === 'bt-fail-count')[0]
-  assert.ok(activeBadge, 'active FailureCell renders repeat count badge')
-  assert.equal(textOf(activeBadge), '×3')
-  assert.equal(activeBadge.props['aria-label'], 'Repeated 3 times')
+  assertBadge(walk(active, n => n.props?.className === 'bt-fail-count')[0], '×3', 'Repeated 3 times')
 
   const settled = renderCell(true)
-  const settledBadge = walk(settled, n => n.props?.className === 'bt-fail-count')[0]
-  assert.ok(settledBadge, 'settled FailureCell renders repeat count badge')
-  assert.equal(textOf(settledBadge), '×3')
+  assertBadge(walk(settled, n => n.props?.className === 'bt-fail-count')[0], '×3', 'Repeated 3 times')
+
+  stateSlots.clear(); scope = ''; cursor = 0
+  const groupFail = expand(react.createElement(GroupFailureEvent, {
+    reply: { kind: 'failed', botId: 'b1', code: 'TIMEOUT', repeatCount: 4, text: 'timed out' },
+    bot: roster.byId.b1,
+  }))
+  assertBadge(walk(groupFail, n => n.props?.className === 'bt-fail-count')[0], '×4', 'Repeated 4 times')
 
   const dicts = new Map()
   const resetLocale = installLocale({
@@ -222,15 +261,15 @@ test('FailureCell renders ×N count badge in both settled and active states with
   try {
     const zhSettled = renderCell(true)
     const zhBadge = walk(zhSettled, n => typeof n.type === 'string' && n.props?.className === 'bt-fail-count')[0]
-    assert.equal(textOf(zhBadge), '×3')
-    assert.equal(zhBadge.props['aria-label'], '连续出现 3 次')
+    assertBadge(zhBadge, '×3', '连续出现 3 次')
     assert.match(textOf(zhSettled), /本地代理需要先登录才能运行/)
   } finally {
     resetLocale()
   }
 })
 
-test('ChatRows and GroupReplies compact consecutive quiet events and merge duplicate group failures', () => {
+test('ChatRows and GroupReplies enforce 30m split, distinct AUTH messages, unread watermarks, and schedule text retention', () => {
+  const GAP = 30 * 60 * 1000
   const chatItems = [
     { kind: 'event', role: 'reply', botId: 'b1', time: 1000 },
     { kind: 'event', role: 'note', botId: 'b2', time: 1200 },
@@ -244,19 +283,70 @@ test('ChatRows and GroupReplies compact consecutive quiet events and merge dupli
   assert.equal(compactedChat[1].kind, 'relay')
   assert.equal(compactedChat[1].reply.repeatCount, 2)
 
+  // P1-1: Earlier-part ChatRows (clock: false) still enforces 30m split on both events and failures.
+  const earlierGapItems = [
+    { kind: 'event', role: 'reply', botId: 'b1', time: 0 },
+    { kind: 'event', role: 'note', botId: 'b2', time: GAP - 1 },
+    { kind: 'event', role: 'note', botId: 'b2', time: GAP - 1 + GAP },
+    { kind: 'relay', time: 10_000, reply: { kind: 'failed', botId: 'b1', code: 'TIMEOUT', text: 'timeout' } },
+    { kind: 'relay', time: 10_000 + GAP, reply: { kind: 'failed', botId: 'b1', code: 'TIMEOUT', text: 'timeout' } },
+  ]
+  const earlierCompacted = compactChatRows(earlierGapItems, { clock: false })
+  assert.equal(earlierCompacted.length, 4, 'clock:false must still split events and failures separated by >= 30m')
+  assert.equal(earlierCompacted[0].kind, 'event-group')
+  assert.equal(earlierCompacted[0].items.length, 2)
+  assert.equal(earlierCompacted[1].kind, 'event')
+  assert.equal(earlierCompacted[2].reply.repeatCount, undefined)
+  assert.equal(earlierCompacted[3].reply.repeatCount, undefined)
+
+  // P1-2: AUTH 403 content audit vs API key rejection never merge in ChatRows or GroupReplies.
+  const distinctAuth = [
+    { kind: 'relay', time: 1000, reply: { kind: 'failed', botId: 'b1', code: 'AUTH', status: 403, text: 'content audit blocked' } },
+    { kind: 'relay', time: 1200, reply: { kind: 'failed', botId: 'b1', code: 'AUTH', status: 403, text: 'invalid api key' } },
+  ]
+  const authOut = compactChatRows(distinctAuth, { clock: true })
+  assert.equal(authOut.length, 2, 'distinct AUTH 403 messages must remain separate rows')
+
+  // P1-3: ChatRows failure compaction splits cleanly across unread watermark so NewDivider is never swallowed.
+  const unreadChatItems = [
+    { kind: 'relay', time: 1000, reply: { kind: 'failed', botId: 'b1', code: 'TIMEOUT', text: 'timeout' } },
+    { kind: 'relay', time: 1200, reply: { kind: 'failed', botId: 'b1', code: 'TIMEOUT', text: 'timeout' } },
+    { kind: 'relay', time: 2000, reply: { kind: 'failed', botId: 'b1', code: 'TIMEOUT', text: 'timeout' } },
+    { kind: 'relay', time: 2200, reply: { kind: 'failed', botId: 'b1', code: 'TIMEOUT', text: 'timeout' } },
+  ]
+  const unreadOut = compactChatRows(unreadChatItems, { clock: true, visit: { seen: 1500, entered: 3000 } })
+  assert.equal(unreadOut.length, 2, 'read and unread identical failures must split at unread watermark')
+  assert.equal(unreadOut[0].time, 1000)
+  assert.equal(unreadOut[0].reply.repeatCount, 2)
+  assert.equal(unreadOut[1].time, 2000, 'unread group must preserve first unread timestamp for NewDivider')
+  assert.equal(unreadOut[1].reply.repeatCount, 2)
+
+  // P2: Schedule reminder with text is excluded from ChatRows quiet-event folding.
+  const schedItems = [
+    { kind: 'event', role: 'reply', botId: 'b1', time: 1000 },
+    { kind: 'event', role: 'schedule', text: 'Check PR queue', time: 1100 },
+    { kind: 'event', role: 'note', botId: 'b2', time: 1200 },
+  ]
+  assert.equal(compactChatRows(schedItems).length, 3, 'schedule reminder with text must not fold into event-group')
+
+  // P1-1: GroupReplies enforces 30m gap when timestamps are present while grouping adjacent/untimed entries.
   const stacked = [
-    { index: 0, reply: { kind: 'working', botId: 'b1' } },
-    { index: 1, reply: { kind: 'lookup', botId: 'b2', text: 'docs' } },
-    { index: 2, reply: { kind: 'done', botId: 'b2', changes: { files: [{ path: 'a.js' }] } } },
-    { index: 3, reply: { kind: 'failed', botId: 'b2', code: 'TIMEOUT' } },
-    { index: 4, reply: { kind: 'failed', botId: 'b2', code: 'TIMEOUT' } },
+    { index: 0, time: 1000, reply: { kind: 'working', botId: 'b1', time: 1000 } },
+    { index: 1, time: 1200, reply: { kind: 'lookup', botId: 'b2', text: 'docs', time: 1200 } },
+    { index: 2, time: 1200 + GAP, reply: { kind: 'lookup', botId: 'b2', text: 'later', time: 1200 + GAP } },
+    { index: 3, reply: { kind: 'done', botId: 'b2', changes: { files: [{ path: 'a.js' }] } } },
+    { index: 4, time: 2000, reply: { kind: 'failed', botId: 'b2', code: 'TIMEOUT', time: 2000 } },
+    { index: 5, time: 2100, reply: { kind: 'failed', botId: 'b2', code: 'TIMEOUT', time: 2100 } },
+    { index: 6, time: 2100 + GAP, reply: { kind: 'failed', botId: 'b2', code: 'TIMEOUT', time: 2100 + GAP } },
   ]
   const compactedReplies = compactGroupReplies(stacked)
-  assert.equal(compactedReplies.length, 3)
+  assert.equal(compactedReplies.length, 5)
   assert.equal(compactedReplies[0].kind, 'event-group')
   assert.equal(compactedReplies[0].items.length, 2)
-  assert.equal(compactedReplies[1].reply.kind, 'done')
-  assert.equal(compactedReplies[2].reply.repeatCount, 2)
+  assert.equal(compactedReplies[1].reply.text, 'later')
+  assert.equal(compactedReplies[2].reply.kind, 'done')
+  assert.equal(compactedReplies[3].reply.repeatCount, 2)
+  assert.equal(compactedReplies[4].reply.repeatCount, undefined)
 })
 
 test('ChangesCard renders separated file chips with dir/base parts, DM flush-left alignment, and attaches to owning assistant reply', () => {
@@ -279,6 +369,9 @@ test('ChangesCard renders separated file chips with dir/base parts, DM flush-lef
     },
     actions: { openChanges: () => {} },
   }))
+  const headBtn = walk(node, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-changes'))[0]
+  assert.ok(headBtn)
+  assert.equal(headBtn.props['aria-expanded'], undefined, 'ChangesCard review button must not emit aria-expanded')
   const chips = walk(node, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-changes-file-btn'))
   assert.equal(chips.length, 3)
   assert.equal(textOf(chips[0]), 'ds-bot/src/client/changes-card.js')
@@ -297,6 +390,7 @@ test('top DynamicIsland fade mask, tightened wide-screen measure, softened New d
   assert.match(appCss, /\.dsb-main:not\(\[data-classic\]\) \.dsb-scroll:not\(\[data-empty-hero\]\)\{[^}]*mask-image:linear-gradient\(to bottom,transparent 0%/)
   assert.match(appCss, /body\[data-bt-goal\] \.dsb-main:not\(\[data-classic\]\) \.dsb-head::before\{height:calc\(112px/)
   assert.match(DSH_CONVERSATION_CSS, /mask-image:linear-gradient\(to bottom,transparent 0%/)
+  assert.match(DSH_CONVERSATION_CSS, /html\.dsh-native-mobile-active \[class\*="_scroll"\]:has\(> \[class\*="_column"\]\),body:has\(\[data-dsh-mobile-header\]\) \[class\*="_scroll"\]:has\(> \[class\*="_column"\]\)\{-webkit-mask-image:none;mask-image:none\}/)
 
   // Pain point 4: settled turn errors have restrained left-aligned framing & count badge style
   assert.match(TURN_ERROR_CSS, /\.bt-fail\[data-settled\]\{[^}]*padding:8px 12px;border-radius:12px/)

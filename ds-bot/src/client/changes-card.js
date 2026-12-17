@@ -48,6 +48,7 @@ export function ChangesCard({ changes, actions }) {
     ].filter(Boolean),
     expanded: true,
     hasBody: true,
+    collapsible: false,
     showChevron: false,
     onToggle: () => actions.openChanges?.(changes),
   },

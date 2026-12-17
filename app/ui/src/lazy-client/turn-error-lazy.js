@@ -46,10 +46,3 @@ export const FailureCell = createCompactLazy({
   chunkPattern: /\/turn-error(?:-[^/?#]+)?\.js(?:$|[?#])/i,
   pick: m => m.FailureCell,
 })
-
-export const GroupFailureEvent = createCompactLazy({
-  name: 'group-failure',
-  load: () => import('../../../../ds-bot/src/client/turn-error.js'),
-  chunkPattern: /\/turn-error(?:-[^/?#]+)?\.js(?:$|[?#])/i,
-  pick: m => m.GroupFailureEvent,
-})

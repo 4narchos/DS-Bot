@@ -45924,6 +45924,7 @@ function DeepViewRow({
   onToggle = null,
   hasBody = false,
   showChevron = true,
+  collapsible = true,
   tone = void 0,
   className = "",
   headClassName = "",
@@ -45951,7 +45952,7 @@ function DeepViewRow({
     type: "button",
     className: headClassName ? `dsb-tool-head ${headClassName}` : "dsb-tool-head",
     title: headTitle,
-    "aria-expanded": hasBody ? expanded : void 0,
+    "aria-expanded": hasBody && collapsible ? expanded : void 0,
     onClick: onToggle,
     ...headDataAttrs
   }, ...headContent) : (0, import_react4.createElement)("div", {
@@ -49642,7 +49643,7 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 [class*="_scroll"]:has(> [class*="_column"]){padding:calc(60px + env(safe-area-inset-top,0px)) calc(11px + env(safe-area-inset-right,0px)) calc(16px + env(safe-area-inset-bottom,0px)) calc(16px + env(safe-area-inset-left,0px))!important;scroll-padding-top:calc(64px + env(safe-area-inset-top,0px));--bt-top-fade-a:26px;--bt-top-fade-b:40px;--bt-top-fade-c:52px;--bt-top-fade-d:60px;-webkit-mask-image:linear-gradient(to bottom,transparent 0%,transparent calc(var(--bt-top-fade-a) + env(safe-area-inset-top,0px)),rgba(0,0,0,.18) calc(var(--bt-top-fade-b) + env(safe-area-inset-top,0px)),rgba(0,0,0,.76) calc(var(--bt-top-fade-c) + env(safe-area-inset-top,0px)),#000 calc(var(--bt-top-fade-d) + env(safe-area-inset-top,0px)),#000 100%);mask-image:linear-gradient(to bottom,transparent 0%,transparent calc(var(--bt-top-fade-a) + env(safe-area-inset-top,0px)),rgba(0,0,0,.18) calc(var(--bt-top-fade-b) + env(safe-area-inset-top,0px)),rgba(0,0,0,.76) calc(var(--bt-top-fade-c) + env(safe-area-inset-top,0px)),#000 calc(var(--bt-top-fade-d) + env(safe-area-inset-top,0px)),#000 100%)}
 body[data-bt-goal] [class*="_scroll"]:has(> [class*="_column"]){padding-top:calc(90px + env(safe-area-inset-top,0px))!important;scroll-padding-top:calc(94px + env(safe-area-inset-top,0px));--bt-top-fade-a:52px;--bt-top-fade-b:68px;--bt-top-fade-c:82px;--bt-top-fade-d:90px}
 body[data-bt-goal="2"] [class*="_scroll"]:has(> [class*="_column"]){padding-top:calc(120px + env(safe-area-inset-top,0px))!important;scroll-padding-top:calc(124px + env(safe-area-inset-top,0px));--bt-top-fade-a:80px;--bt-top-fade-b:96px;--bt-top-fade-c:110px;--bt-top-fade-d:120px}
-html.dsh-native-mobile-active [class*="_scroll"]:has(> [class*="_column"]){-webkit-mask-image:none;mask-image:none}
+html.dsh-native-mobile-active [class*="_scroll"]:has(> [class*="_column"]),body:has([data-dsh-mobile-header]) [class*="_scroll"]:has(> [class*="_column"]){-webkit-mask-image:none;mask-image:none}
 [data-composer-card]:has(> [data-slot="conversation.input.attachments"] :not([data-slot-item])),[data-composer-card]:has([data-composer-input] br + *),[data-composer-card]:has([data-composer-input] > :nth-child(2)){border-radius:18px!important}
 [class*="_root"]:has(> [data-composer-card]){padding:0 11px 13px 16px!important}
 [class*="_root"]:has(> [data-composer-card])>[data-composer-card]{max-width:min(812px,100%)!important}
@@ -50505,6 +50506,7 @@ function ChangesCard({ changes, actions }) {
       ].filter(Boolean),
       expanded: true,
       hasBody: true,
+      collapsible: false,
       showChevron: false,
       onToggle: () => actions.openChanges?.(changes)
     },
@@ -50588,79 +50590,6 @@ function SideAppCard({ tool, done, isError, content, arg, sessionId, actions }) 
     headerAction: descriptor ? (0, import_react18.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: reopen }, t("Open")) : null,
     dataAttrs: { "data-failed": failed || void 0, "data-app": meta.app }
   });
-}
-
-// src/client/goal-model.js
-init_i18n();
-var REPORTED = /* @__PURE__ */ new Set(["reported", "done"]);
-var RUNNING = /* @__PURE__ */ new Set(["active", "paused"]);
-var isTaskReported = (status) => REPORTED.has(status);
-var isGoalRunning = (status) => RUNNING.has(status);
-var hasGoalAdmin = (room2, roster) => room2 !== void 0 && room2.members?.includes(room2.admin) === true && roster.byId?.[room2.admin] !== void 0;
-var canSetGoal = (room2, roster) => hasGoalAdmin(room2, roster) && room2.goal?.status !== "active" && room2.goal?.status !== "paused";
-function goalView(goal, { roster = {}, roomWork = [] } = {}) {
-  if (goal === null || goal === void 0) return null;
-  const stages = goal.stages ?? [];
-  const count = stages.length;
-  const at3 = goal.current;
-  const current2 = RUNNING.has(goal.status) ? stages[at3] : void 0;
-  const checking = current2 !== void 0 && (current2.tasks ?? []).every((task) => REPORTED.has(task.status));
-  const number = goal.status === "drafting" ? void 0 : goal.status === "stopped" ? stages.filter((stage) => stage.status === "passed").length : current2 !== void 0 ? at3 + 1 : count;
-  const barLabel = goal.status === "drafting" ? t("Aligning the goal with you") : goal.status === "stopped" ? t("Stopped") : goal.status === "complete" ? t("Goal reached") : goal.status === "paused" ? current2 ? t("Paused · {title}", { title: current2.title }) : t("Paused") : goal.idle === true ? current2 ? t("Waiting for you · {title}", { title: current2.title }) : t("Waiting for you") : current2 === void 0 ? t("Final check") : checking ? t("Checking · {title}", { title: current2.title }) : current2.title;
-  const segments = stages.map((stage, i) => stage.status === "passed" ? "done" : i === at3 && goal.status === "paused" ? "paused" : i === at3 && goal.status === "active" ? checking ? "checking" : "current" : "todo");
-  const working = new Set((roomWork ?? []).map((entry) => entry.botId));
-  const seen = /* @__PURE__ */ new Set();
-  const faces = (current2?.tasks ?? []).filter((task) => {
-    if (seen.has(task.botId) || roster.byId?.[task.botId] === void 0) return false;
-    seen.add(task.botId);
-    return true;
-  }).map((task) => ({ bot: roster.byId[task.botId], working: working.has(task.botId) || task.status === "working" }));
-  const stageViews = stages.map((stage, i) => ({
-    n: i + 1,
-    title: stage.title,
-    acceptance: stage.acceptance,
-    status: stage.status,
-    kind: stage.status === "passed" ? "passed" : i === at3 && RUNNING.has(goal.status) ? "current" : "upcoming",
-    tasks: (stage.tasks ?? []).map((task) => ({ bot: roster.byId?.[task.botId], task: task.task, status: task.status })),
-    evidence: stage.evidence,
-    reworks: stage.reworks ?? 0,
-    feedback: stage.feedback
-  }));
-  return {
-    status: goal.status,
-    idle: goal.idle === true,
-    title: goal.title ?? "",
-    number,
-    count,
-    segments,
-    barLabel,
-    faces,
-    stages: stageViews
-  };
-}
-function goalEventText(reply) {
-  switch (reply?.event) {
-    case "draft":
-      return t("Setting a goal");
-    case "start":
-      return t("Goal set: {title} · {count} stages", { title: reply.title, count: reply.count });
-    case "pass":
-      return reply.next === void 0 ? t("All {count} stages passed", { count: reply.count }) : t("Stage {n} passed · now stage {m}: {next}", { n: reply.stage, m: (reply.stage ?? 0) + 1, next: reply.next });
-    case "rework":
-      return t("Stage {n} sent back for rework", { n: reply.stage });
-    case "revise":
-      return t("Goal updated");
-    case "pause":
-      return t("Goal paused");
-    case "resume":
-      return t("Goal resumed");
-    case "complete":
-      return t("Goal reached: {title}", { title: reply.title });
-    case "stop":
-      return t("Goal stopped");
-    default:
-      return reply?.title ?? "";
-  }
 }
 
 // src/client/cell-empty.js
@@ -75616,554 +75545,6 @@ var CONNECTOR_CSS = `
 .bt-mail-attachments{font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 `;
 
-// src/shared/failure-recovery.js
-var NON_CONSECUTIVE_RECOVERY_CODES = /* @__PURE__ */ new Set([
-  "MISSING_CREDENTIAL",
-  "INVALID_CREDENTIAL",
-  "AUTH",
-  "HTTP_401",
-  "HTTP_403",
-  "ACCOUNT_SIGN_IN_REQUIRED",
-  "ACCOUNT_SIGNED_OUT",
-  "ACCOUNT_TOKEN_INVALID",
-  "QUOTA",
-  "ACCOUNT_QUOTA",
-  "LOCAL_AGENT_QUOTA",
-  "LOCAL_AGENT_SIGNIN",
-  "LOCAL_AGENT_MISSING",
-  "NO_ADAPTER",
-  "UNKNOWN_MODEL",
-  "MODEL_UNSUPPORTED",
-  "INVALID_CONFIG",
-  "CLIENT_UPGRADE_REQUIRED",
-  "TURN_PAUSED_LOOP",
-  "TURN_PAUSED_SWITCH_LIMIT"
-]);
-function isConsecutiveRecoverableCode(code, status) {
-  if (typeof code !== "string" || code === "" || NON_CONSECUTIVE_RECOVERY_CODES.has(code)) return false;
-  const numeric2 = status === void 0 || status === null ? NaN : Number(status);
-  if (numeric2 === 401 || numeric2 === 402) return false;
-  if (numeric2 === 403 && code !== "CONTENT_POLICY" && code !== "CONTENT_REFUSED") return false;
-  return true;
-}
-
-// src/client/turn-error.js
-var import_react57 = require("react");
-init_text();
-init_i18n();
-var OFFICIAL = "deepseek-official";
-var ACCOUNT = "deepseek-account";
-var TOP_UP_URL = "https://platform.deepseek.com/top_up";
-var ACCOUNT_MODELS_WAIT_MS = 2e4;
-var SIGNED_OUT = /* @__PURE__ */ new Set(["ACCOUNT_SIGN_IN_REQUIRED", "ACCOUNT_SIGNED_OUT", "ACCOUNT_TOKEN_INVALID"]);
-var KEY_CODES = /* @__PURE__ */ new Set(["MISSING_CREDENTIAL", "INVALID_CREDENTIAL", "AUTH"]);
-var CREDENTIAL_CODES = /* @__PURE__ */ new Set([...KEY_CODES, ...SIGNED_OUT]);
-var PAUSED_CODES = /* @__PURE__ */ new Set(["TURN_PAUSED_LOOP", "TURN_PAUSED_SWITCH_LIMIT"]);
-var INPUT_CONTENT_BLOCKED = "INPUT_CONTENT_BLOCKED";
-var REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE";
-var TOOL_HISTORY_INVALID = "TOOL_HISTORY_INVALID";
-function failureText(code, { name, provider, status }) {
-  switch (code) {
-    case "MISSING_CREDENTIAL":
-      return t("{name}'s model has no API key yet.", { name });
-    case "INVALID_CREDENTIAL":
-      return t("This API key is not in the right format.");
-    case "AUTH":
-      return status === void 0 ? t("{provider} did not accept the current API key.", { provider }) : t("{provider} did not accept the current API key ({status}).", { provider, status });
-    case "CONTENT_POLICY":
-      return status === void 0 ? t("{provider} blocked this request with its content filter. The API key is not the problem; edit the input or start a new chat.", { provider }) : t("{provider} blocked this request with its content filter ({status}). The API key is not the problem; edit the input or start a new chat.", { provider, status });
-    case "CONTENT_REFUSED":
-      return status === void 0 ? t("{provider} refused this request under its content safety policy. Edit the input or start a new chat.", { provider }) : t("{provider} refused this request under its content safety policy ({status}). Edit the input or start a new chat.", { provider, status });
-    case INPUT_CONTENT_BLOCKED:
-      return t("The model service blocked this input.");
-    case "QUOTA":
-      return status === void 0 ? t("{provider} is out of balance or quota.", { provider }) : t("{provider} is out of balance or quota ({status}).", { provider, status });
-    case "ACCOUNT_QUOTA":
-      return t("The DeepSeek account balance is too low.");
-    case "ACCOUNT_SIGN_IN_REQUIRED":
-    case "ACCOUNT_SIGNED_OUT":
-    case "ACCOUNT_TOKEN_INVALID":
-      return t("The DeepSeek account sign-in has expired.");
-    case "TRANSPORT":
-    case "TIMEOUT":
-      return t("Could not reach the model service.");
-    case "RATE_LIMIT":
-      return status === void 0 ? t("Too many requests. Wait a moment, then try again.") : t("Too many requests ({status}). Wait a moment, then try again.", { status });
-    case "SERVER":
-      return status === void 0 ? t("The model service failed.") : t("{provider} failed ({status}).", { provider, status });
-    case "INVALID_REQUEST":
-    case "BAD_REQUEST":
-      return status === void 0 ? t("The model service refused the request.") : t("{provider} refused this request ({status}).", { provider, status });
-    case "INTERRUPTED":
-      return t("DeepSeek Harness stopped before this turn finished.");
-    case "CONTEXT_WINDOW_EXCEEDED":
-      return t("This conversation no longer fits in the context window. Start a new part to continue.");
-    case "IMAGE_REQUEST_TOO_LARGE":
-      return t("Image too large for {provider}. Send a smaller image or switch models.", { provider });
-    case REQUEST_TOO_LARGE:
-      return status === void 0 ? t("This request is too large for {provider}. Start a new part or send less content.", { provider }) : t("{provider} rejected this request because it is too large ({status}). Start a new part or send less content.", { provider, status });
-    case TOOL_HISTORY_INVALID:
-      return t("This conversation has an incomplete tool call in its history. Start a new part to continue.");
-    case "INVALID_REPLAY_STATE":
-      return t("The conversation history could not be replayed. Start a new part to continue.");
-    case "UNKNOWN_MODEL":
-      return t("This model is unavailable or not found. Pick another model.");
-    case "MODEL_UNSUPPORTED":
-      return t("This model is not supported by {provider}. Pick another model.", { provider });
-    case "UNSUPPORTED_CONTENT":
-      return t("This model does not support part of this message (such as an image or attachment).");
-    case "UNSUPPORTED_OPTION":
-      return t("This model does not support one of the current request settings.");
-    case "UNSUPPORTED_REASONING_EFFORT":
-      return t("This model does not support the chosen thinking level.");
-    case "EMPTY_RESPONSE":
-      return t("The model returned an empty reply. Try again.");
-    case "STREAM_CLOSED":
-      return t("The connection closed before the model finished. Try again.");
-    case "INVALID_TOOL_ARGUMENTS":
-    case "MALFORMED_RESPONSE":
-      return t("The model returned an unreadable reply. Try again.");
-    case "INVALID_CONFIG":
-      return t("The model configuration is invalid. Check model settings or pick another model.");
-    case "CLIENT_UPGRADE_REQUIRED":
-      return t("DS Bot needs to be updated to use this model service.");
-    case "LOCAL_AGENT_MISSING":
-      return t("The local agent is not available. Check its installation or pick another model.");
-    case "LOCAL_AGENT_SIGNIN":
-      return t("The local agent needs a sign-in before it can run.");
-    case "LOCAL_AGENT_QUOTA":
-      return t("The local agent is out of quota.");
-    case "LOCAL_AGENT_BUSY":
-      return t("The local agent is busy right now. Wait a moment, then try again.");
-    case "LOCAL_AGENT_EXIT":
-      return t("The local agent closed unexpectedly. Try again.");
-    case "LOCAL_AGENT_ERROR":
-      return t("The local agent ran into an error.");
-    case "LOCAL_AGENT_MODEL":
-      return t("The local agent could not switch to that model. Pick another model.");
-    case "LOCAL_AGENT_MODE":
-      return t("The local agent could not switch to the selected permission mode.");
-    case "MODEL_SWITCH_COMPACTION_FAILED":
-      return t("The conversation could not be compacted for this model. Try again or choose another model.");
-    case "TURN_PAUSED_LOOP":
-      return t("{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.", { name });
-    case "TURN_PAUSED_SWITCH_LIMIT":
-      return t("{name} paused after switching conversation parts several times without stopping. Reply with guidance or click Continue.", { name });
-    default:
-      return knownFailure(code) ?? t("This turn failed.");
-  }
-}
-function fixesFor(code, { canSignIn, official, topUp, onAccount = false }) {
-  if (onAccount && KEY_CODES.has(code)) return [];
-  if (SIGNED_OUT.has(code)) return canSignIn ? ["sign-in-again"] : ["model"];
-  switch (code) {
-    case "MISSING_CREDENTIAL":
-      return ["key", canSignIn ? "sign-in" : null, "model"].filter(Boolean);
-    case "INVALID_CREDENTIAL":
-      return ["rekey", "model"];
-    case "AUTH":
-      return ["rekey", canSignIn ? "use-account" : null, "model"].filter(Boolean);
-    // A content audit or refusal is about the input, not the credentials; no key action helps.
-    case "CONTENT_POLICY":
-    case "CONTENT_REFUSED":
-      return [];
-    case "QUOTA":
-      return official ? ["top-up"] : [];
-    case "ACCOUNT_QUOTA":
-      return topUp ? ["top-up"] : [];
-    case "NO_ADAPTER":
-    case "UNKNOWN_MODEL":
-    case "MODEL_UNSUPPORTED":
-    case "UNSUPPORTED_CONTENT":
-    case "UNSUPPORTED_REASONING_EFFORT":
-    case "LOCAL_AGENT_MISSING":
-    case "LOCAL_AGENT_MODEL":
-      return ["model"];
-    case INPUT_CONTENT_BLOCKED:
-    case TOOL_HISTORY_INVALID:
-    case "INVALID_REPLAY_STATE":
-      return ["new-part"];
-    case "CONTEXT_WINDOW_EXCEEDED":
-    case "IMAGE_REQUEST_TOO_LARGE":
-    case REQUEST_TOO_LARGE:
-      return ["new-part", "model"];
-    case "INVALID_CONFIG":
-    case "UNSUPPORTED_OPTION":
-    case "MODEL_SWITCH_COMPACTION_FAILED":
-      return ["model", "model-settings"];
-    default:
-      return [];
-  }
-}
-var retryShown = (code, blocked) => code !== INPUT_CONTENT_BLOCKED && (!CREDENTIAL_CODES.has(code) || blocked === void 0);
-var FIX_LABELS = {
-  key: () => t("Enter API key"),
-  "model-settings": () => t("Open model settings"),
-  rekey: () => t("Enter the key again"),
-  "sign-in": (signedIn) => signedIn ? t("Use the DeepSeek account") : t("Sign in with a DeepSeek account"),
-  "use-account": () => t("Use a DeepSeek account instead"),
-  "sign-in-again": () => t("Sign in again"),
-  "new-part": (code) => code === INPUT_CONTENT_BLOCKED ? t("Start a clean part") : t("Start a new part"),
-  model: () => t("Pick another model"),
-  "top-up": () => t("Top up ↗")
-};
-var NO_SUBSCRIBE = () => () => {
-};
-var NO_VIEW = () => null;
-function useAccountView(actions) {
-  const entry = actions.signInEntry?.() ?? null;
-  const ops = (0, import_react57.useMemo)(() => entry?.inject?.() ?? {}, [entry]);
-  const source = ops.hooks?.account;
-  const read = source ? () => source.getSnapshot()?.view ?? null : NO_VIEW;
-  return (0, import_react57.useSyncExternalStore)(source?.subscribe ?? NO_SUBSCRIBE, read, read);
-}
-var topUpOf = (view) => {
-  const url = view?.links?.topUpUrl;
-  return typeof url === "string" && url.startsWith("https://") ? url : void 0;
-};
-function accountModel(roster) {
-  const models2 = (roster.models ?? []).filter((model) => model.provider === ACCOUNT);
-  return (models2.find((model) => model.ref === roster.defaultModel) ?? models2[0])?.ref;
-}
-var providerOf = (bot, roster) => {
-  const ref = bot?.model ?? bot?.appliedModel;
-  if (!ref) return void 0;
-  return (roster.models ?? []).find((model) => model.ref === ref)?.provider ?? ref.split("/")[0];
-};
-var KNOWN_PROVIDERS = { "deepseek-official": "DeepSeek", "deepseek-account": "DeepSeek account" };
-var providerName = (roster, provider) => provider === void 0 ? t("The model service") : (roster.models ?? []).find((model) => model.provider === provider)?.providerName ?? (KNOWN_PROVIDERS[provider] ? t(KNOWN_PROVIDERS[provider]) : provider);
-function failureFacts(data, blocked) {
-  const facts2 = [];
-  if (data.code) facts2.push(["Code", t("Code"), data.code]);
-  const status = data.status ?? blocked?.status;
-  if (status !== void 0) facts2.push(["HTTP status", t("HTTP status"), String(status)]);
-  const requestId = data.requestId ?? blocked?.requestId;
-  if (requestId) facts2.push(["Request ID", t("Request ID"), requestId]);
-  if (!isAuthLikeFailure(data.code, status) && data.message) facts2.push(["Message", t("Provider message"), data.message]);
-  return facts2;
-}
-function TechnicalDetails({ facts: facts2 }) {
-  const [copied, setCopied] = (0, import_react57.useState)(false);
-  if (facts2.length === 0) return null;
-  const copy2 = () => {
-    const text = facts2.map(([name, , value]) => `${name}: ${value}`).join("\n");
-    void navigator.clipboard?.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1e3);
-    }).catch(() => {
-    });
-  };
-  return (0, import_react57.createElement)(
-    "details",
-    { className: "bt-fail-tech" },
-    (0, import_react57.createElement)("summary", null, t("Technical details")),
-    (0, import_react57.createElement)("dl", null, facts2.map(([name, label, value]) => [(0, import_react57.createElement)("dt", { key: `${name}:t` }, label), (0, import_react57.createElement)("dd", { key: `${name}:d` }, value)])),
-    (0, import_react57.createElement)("button", { type: "button", className: "bt-mini bt-fail-copy", onClick: copy2 }, copied ? (0, import_react57.createElement)(CheckIcon) : (0, import_react57.createElement)(CopyIcon), copied ? t("Copied") : t("Copy"))
-  );
-}
-var FAILURE_ROSTER_FIELDS = ["byId", "rooms", "models", "defaultModel", "exchangeTurns"];
-function blockedForFailure(bot, code, sessionId) {
-  const blocked = bot?.blocked;
-  return blocked != null && blocked.code === code && (blocked.sessionId === void 0 || blocked.sessionId === sessionId) ? blocked : void 0;
-}
-function retryShownForFailure(bot, code, sessionId) {
-  const blocked = CREDENTIAL_CODES.has(code) && bot?.blocked?.code === code ? bot.blocked : blockedForFailure(bot, code, sessionId);
-  return retryShown(code, blocked);
-}
-function groupFailureOwner(roster, sessionId) {
-  for (const room2 of roster.rooms ?? []) {
-    const member = Object.entries(room2.memberSessions ?? {}).find(([, current2]) => current2 === sessionId);
-    if (member !== void 0) return { bot: roster.byId?.[member[0]], roomId: room2.id };
-  }
-  return void 0;
-}
-function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
-  const roster = useRosterPick(useRoster, FAILURE_ROSTER_FIELDS);
-  const failRow = node?.data ?? {};
-  const chatBot = roster.byId?.[sessionId];
-  const groupOwner = chatBot === void 0 ? groupFailureOwner(roster, sessionId) : void 0;
-  const bot = chatBot ?? groupOwner?.bot;
-  const host = bot?.failures?.[sessionId];
-  const data = host !== void 0 && host.turn === failRow.turn ? { ...failRow, ...host } : failRow;
-  const later = useTurnClock((state) => Object.keys(state[sessionId] ?? {}).some((turn) => Number(turn) > data.turn));
-  const account = useAccountView(actions);
-  const signedIn = account?.status === "credential-stored";
-  const topUp = topUpOf(account);
-  const [keying, setKeying] = (0, import_react57.useState)(false);
-  const [retry, setRetry] = (0, import_react57.useState)("idle");
-  const [switching, setSwitching] = (0, import_react57.useState)("idle");
-  const [error, setError] = (0, import_react57.useState)("");
-  const [joining, setJoining] = (0, import_react57.useState)(null);
-  const blocked = blockedForFailure(bot, data.code, sessionId);
-  const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster);
-  const status = data.status ?? blocked?.status;
-  const text = failureText(data.code, { name: bot?.name ?? t("This Bot"), provider: providerName(roster, provider), status });
-  const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : "";
-  const facts2 = failureFacts(data, blocked);
-  const current2 = bot !== void 0 && (currentPart(bot) === sessionId || groupOwner !== void 0) && !later;
-  const moveToAccount = () => {
-    const model = accountModel(roster);
-    if (model === void 0) {
-      actions.showDetails?.(sessionId);
-      return;
-    }
-    if (model === bot.model) return;
-    setError("");
-    void Promise.resolve(actions.updateBot(bot.id, { model })).catch((failure) => setError(hostText(failure?.message ?? String(failure))));
-  };
-  const listed = accountModel(roster);
-  (0, import_react57.useEffect)(() => {
-    if (joining === null || !signedIn) return void 0;
-    if (bot === void 0 || bot.model !== joining.from) {
-      setJoining(null);
-      return void 0;
-    }
-    if (listed !== void 0) {
-      setJoining(null);
-      moveToAccount();
-      return void 0;
-    }
-    void actions.refreshModels?.();
-    const timer3 = setTimeout(() => {
-      setJoining(null);
-      actions.showDetails?.(sessionId);
-    }, ACCOUNT_MODELS_WAIT_MS);
-    return () => clearTimeout(timer3);
-  }, [joining, signedIn, listed]);
-  const mergedRepeat = Number.isInteger(data.repeatCount) && data.repeatCount > 1 ? data.repeatCount : 1;
-  const repeatBadge = mergedRepeat > 1 ? (0, import_react57.createElement)("span", { className: "bt-fail-count", "aria-label": t("Repeated {count} times", { count: mergedRepeat }) }, `×${mergedRepeat}`) : null;
-  const settled = () => (0, import_react57.createElement)(
-    "div",
-    { className: "bt-fail", "data-settled": "", role: "status" },
-    (0, import_react57.createElement)("div", { className: "bt-fail-head" }, (0, import_react57.createElement)("span", { className: "bt-fail-dot", "aria-hidden": true }), (0, import_react57.createElement)("span", { className: "bt-fail-text" }, text), repeatBadge),
-    reason ? (0, import_react57.createElement)("div", { className: "bt-fail-reason", "data-provider-reason": "" }, reason) : null,
-    (0, import_react57.createElement)(TechnicalDetails, { facts: facts2 })
-  );
-  if (!current2) return settled();
-  const official = provider === OFFICIAL;
-  const canSignIn = typeof actions.signIn === "function" && actions.canSignIn?.() === true;
-  const keyHere = typeof actions.setProviderKey === "function" && provider !== void 0;
-  const keyElsewhere = official && actions.openHarnessOnboarding ? () => actions.openHarnessOnboarding(OFFICIAL) : manageModels(actions);
-  const viaAccount = () => {
-    if (signedIn) {
-      moveToAccount();
-      return;
-    }
-    setJoining({ from: bot.model });
-    actions.signIn();
-  };
-  const startNewPart = (options) => {
-    setSwitching("busy");
-    setError("");
-    const request2 = options === void 0 ? actions.newPart(bot.id, sessionId) : actions.newPart(bot.id, sessionId, options);
-    void Promise.resolve(request2).then(() => setSwitching("sent"), (failure) => {
-      setSwitching("idle");
-      setError(hostText(failure?.message ?? String(failure)));
-    });
-  };
-  const runs = {
-    key: keyHere ? () => setKeying((value) => !value) : keyElsewhere,
-    rekey: keyHere ? () => setKeying((value) => !value) : keyElsewhere,
-    "sign-in": viaAccount,
-    "use-account": viaAccount,
-    "sign-in-again": () => actions.signIn(),
-    "new-part": typeof actions.newPart === "function" ? startNewPart : void 0,
-    model: actions.showDetails ? () => actions.showDetails(sessionId) : void 0,
-    "model-settings": manageModels(actions)
-  };
-  const fixes = fixesFor(data.code, { canSignIn, official, topUp: topUp !== void 0, onAccount: provider === ACCOUNT }).filter((fix) => fix === "top-up" || runs[fix] !== void 0);
-  const repeatedCount = Math.max(Number.isInteger(data.consecutive) ? data.consecutive : 1, mergedRepeat);
-  const repeatedCleanPart = !fixes.includes("new-part") && repeatedCount >= 2 && isConsecutiveRecoverableCode(data.code, status) && typeof actions.newPart === "function";
-  const asked = isHiddenTurn(roster, sessionId, data.turn);
-  const retrying = !asked && typeof actions.resume === "function" && retryShownForFailure(bot, data.code, sessionId);
-  const retryFirst = retrying && (fixes.length === 0 || CREDENTIAL_CODES.has(data.code));
-  const resume = () => {
-    setRetry("busy");
-    setError("");
-    void Promise.resolve(actions.resume(bot.id, { sessionId, roomId: groupOwner?.roomId })).then(() => setRetry("sent"), (failure) => {
-      setRetry("idle");
-      setError(hostText(failure?.message ?? String(failure)));
-    });
-  };
-  const button = (fix, primary) => {
-    const className = primary ? "bt-send bt-fail-go" : "bt-soft bt-soft-sm";
-    if (fix === "top-up") {
-      return (0, import_react57.createElement)("a", { key: fix, className: `${className} bt-fail-link`, href: data.code === "ACCOUNT_QUOTA" ? topUp : TOP_UP_URL, target: "_blank", rel: "noopener noreferrer" }, FIX_LABELS[fix]());
-    }
-    if (fix === "new-part") {
-      return (0, import_react57.createElement)("button", { key: fix, type: "button", className, disabled: switching !== "idle", onClick: () => startNewPart() }, switching === "idle" ? FIX_LABELS[fix](data.code) : t("Starting a new part…"));
-    }
-    const toggles = keyHere && (fix === "key" || fix === "rekey");
-    return (0, import_react57.createElement)("button", { key: fix, type: "button", className, "aria-expanded": toggles ? keying : void 0, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn));
-  };
-  const paused = PAUSED_CODES.has(data.code);
-  const retryButton = (primary) => (0, import_react57.createElement)("button", { key: "retry", type: "button", className: primary ? "bt-send bt-fail-go" : "bt-soft bt-soft-sm", disabled: retry !== "idle", onClick: resume }, retry === "idle" ? paused ? t("Continue") : t("Retry") : paused ? t("Continuing…") : t("Retrying…"));
-  const cleanPartButton = repeatedCleanPart ? (0, import_react57.createElement)("button", {
-    key: "new-part",
-    type: "button",
-    className: "bt-soft bt-soft-sm",
-    disabled: switching !== "idle",
-    onClick: () => startNewPart({ clean: true })
-  }, switching === "idle" ? t("Start a clean part") : t("Starting a new part…")) : null;
-  const row = retryFirst ? [retryButton(true), ...fixes.map((fix) => button(fix, false)), cleanPartButton] : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null, cleanPartButton];
-  if (!row.some(Boolean)) return settled();
-  return (0, import_react57.createElement)(
-    "div",
-    { className: "bt-fail", role: "status" },
-    (0, import_react57.createElement)("div", { className: "bt-fail-head" }, (0, import_react57.createElement)("span", { className: "bt-fail-dot", "aria-hidden": true }), (0, import_react57.createElement)("span", { className: "bt-fail-text" }, text), repeatBadge),
-    reason ? (0, import_react57.createElement)("div", { className: "bt-fail-reason", "data-provider-reason": "" }, reason) : null,
-    repeatedCleanPart ? (0, import_react57.createElement)("div", { className: "bt-fail-hint" }, t("Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.", { count: repeatedCount })) : null,
-    (0, import_react57.createElement)("div", { className: "bt-fail-actions" }, row),
-    keying && keyHere ? (0, import_react57.createElement)(ModelKeyCard, { model: { provider, providerName: providerName(roster, provider) }, actions, onSaved: () => setKeying(false) }) : null,
-    error ? (0, import_react57.createElement)("div", { className: "bt-fail-error", role: "alert" }, error) : null,
-    (0, import_react57.createElement)(TechnicalDetails, { facts: facts2 })
-  );
-}
-function groupFailureHint(code) {
-  switch (code) {
-    case "MISSING_CREDENTIAL":
-    case "INVALID_CREDENTIAL":
-    case "AUTH":
-      return t("Check its model API key in Settings.");
-    case "ACCOUNT_SIGN_IN_REQUIRED":
-    case "ACCOUNT_SIGNED_OUT":
-    case "ACCOUNT_TOKEN_INVALID":
-      return t("Sign in to the DeepSeek account again.");
-    case "QUOTA":
-    case "ACCOUNT_QUOTA":
-    case "LOCAL_AGENT_QUOTA":
-      return t("Top up the account or switch its model.");
-    case "CONTEXT_WINDOW_EXCEEDED":
-      return t("Switch to a larger-context model or start a new part.");
-    case "IMAGE_REQUEST_TOO_LARGE":
-    case "REQUEST_TOO_LARGE":
-      return t("Send less content or switch its model.");
-    case "TOOL_HISTORY_INVALID":
-    case "INVALID_REPLAY_STATE":
-      return t("Start a new part for this Bot to continue.");
-    case "INPUT_CONTENT_BLOCKED":
-    case "CONTENT_POLICY":
-    case "CONTENT_REFUSED":
-      return t("Edit the input or start a clean part.");
-    case "UNKNOWN_MODEL":
-    case "MODEL_UNSUPPORTED":
-    case "NO_ADAPTER":
-    case "UNSUPPORTED_CONTENT":
-    case "UNSUPPORTED_OPTION":
-    case "UNSUPPORTED_REASONING_EFFORT":
-    case "INVALID_CONFIG":
-    case "LOCAL_AGENT_MODEL":
-      return t("Switch its model in Bot settings.");
-    case "RATE_LIMIT":
-    case "LOCAL_AGENT_BUSY":
-      return t("Wait a moment, then ask it to go on.");
-    case "TIMEOUT":
-    case "TRANSPORT":
-    case "SERVER":
-    case "STREAM_CLOSED":
-    case "EMPTY_RESPONSE":
-    case "INVALID_TOOL_ARGUMENTS":
-    case "MALFORMED_RESPONSE":
-    case "INTERRUPTED":
-    case "LOCAL_AGENT_EXIT":
-    case "LOCAL_AGENT_ERROR":
-      return t("Ask it to go on, or switch its model.");
-    case "LOCAL_AGENT_MISSING":
-    case "LOCAL_AGENT_SIGNIN":
-    case "LOCAL_AGENT_MODE":
-      return t("Check its local agent settings or switch its model.");
-    case "CLIENT_UPGRADE_REQUIRED":
-      return t("Update DS Bot to use this model service.");
-    default:
-      return t("Switch its model or ask it to go on.");
-  }
-}
-function GroupFailureEvent({ reply, bot }) {
-  const [open, setOpen] = (0, import_react57.useState)(false);
-  const [copied, setCopied] = (0, import_react57.useState)(false);
-  const reason = failureLabelWithStatus(reply.code, reply.status, reply.text);
-  const hint = groupFailureHint(reply.code);
-  const extracted = shouldShowProviderReason(reply.code, reply.status) ? extractProviderReason(reply.text, reply.code, reply.status) : "";
-  const detail = extracted !== "" && extracted !== reason ? extracted : "";
-  const facts2 = failureFacts({
-    code: reply.code,
-    status: reply.status,
-    requestId: reply.requestId,
-    message: reply.text
-  });
-  const title = [reply.code, reply.status, isAuthLikeFailure(reply.code, reply.status) ? "" : reply.text].filter(Boolean).join(" · ") || void 0;
-  const copy2 = () => {
-    const text = facts2.map(([name, , value]) => `${name}: ${value}`).join("\n");
-    const write = navigator.clipboard?.writeText ? () => navigator.clipboard.writeText(text) : () => Promise.resolve((0, import_dsh_client_ui_primitives.writeClipboard)(text));
-    void Promise.resolve(write()).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1e3);
-    }).catch(() => {
-    });
-  };
-  const repeatCount = Number.isInteger(reply.repeatCount) && reply.repeatCount > 1 ? reply.repeatCount : 1;
-  const failBadges = [
-    repeatCount > 1 ? (0, import_react57.createElement)("span", { key: "repeat", className: "bt-fail-count", "aria-label": t("Repeated {count} times", { count: repeatCount }) }, `×${repeatCount}`) : null,
-    facts2.length > 0 ? (0, import_react57.createElement)("span", { key: "toggle", className: "bt-fail-row-toggle-label" }, open ? t("Hide details") : t("Details")) : null
-  ].filter(Boolean);
-  return (0, import_react57.createElement)(
-    DeepViewRow,
-    {
-      className: "bt-event bt-event-error bt-fail-row",
-      headClassName: facts2.length > 0 ? "bt-fail-row-toggle" : "",
-      isError: true,
-      label: t("{name} stopped: {reason}. {hint}", { name: bot.name, reason, hint }),
-      summary: detail && !open ? (0, import_react57.createElement)("span", { className: "bt-fail-row-reason", "data-provider-reason": "" }, detail) : null,
-      summaryTitle: detail || void 0,
-      badges: failBadges.length > 0 ? failBadges : null,
-      hasBody: facts2.length > 0,
-      expanded: open,
-      onToggle: facts2.length > 0 ? () => setOpen((value) => !value) : null,
-      dataAttrs: { role: "status", title }
-    },
-    (0, import_react57.createElement)(
-      "div",
-      { className: "bt-fail-row-details" },
-      (0, import_react57.createElement)("dl", null, facts2.map(([name, label, value]) => [(0, import_react57.createElement)("dt", { key: `${name}:t` }, label), (0, import_react57.createElement)("dd", { key: `${name}:d` }, value)])),
-      (0, import_react57.createElement)("button", { type: "button", className: "bt-fail-copy", onClick: copy2 }, copied ? (0, import_react57.createElement)(CheckIcon) : (0, import_react57.createElement)(CopyIcon), copied ? t("Copied") : t("Copy"))
-    )
-  );
-}
-var TURN_ERROR_CSS = `
-.bt-fail{display:flex;flex-direction:column;gap:10px;margin:4px 0 6px;width:max-content;max-width:min(550px,86%);padding:12px 14px;border-radius:16px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);box-sizing:border-box;color:var(--bt-ink);font-size:14px;line-height:20px}
-.bt-fail[data-settled]{gap:4px;margin:2px 0 4px;padding:8px 12px;border-radius:12px;background:color-mix(in srgb,var(--bt-danger) 5%,transparent);box-shadow:inset 0 0 0 .5px color-mix(in srgb,var(--bt-danger) 20%,var(--bt-line));color:var(--bt-ink-2);font-size:13px;line-height:18px}
-.bt-fail-head{display:flex;align-items:flex-start;gap:8px;min-width:0}
-.bt-fail-dot{flex:none;width:7px;height:7px;margin-top:6.5px;border-radius:50%;background:var(--bt-danger)}
-.bt-fail[data-settled] .bt-fail-dot{margin-top:5.5px}
-.bt-fail-text{min-width:0;overflow-wrap:anywhere}
-.bt-fail-count{flex:none;display:inline-flex;align-items:center;justify-content:center;height:18px;padding:0 6px;margin-top:1px;border-radius:999px;background:var(--bt-danger-soft);color:var(--bt-danger);font-size:11px;line-height:16px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
-.bt-fail[data-settled] .bt-fail-count{margin-top:0}
-.bt-fail-reason{margin-left:15px;padding:6px 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:17px;overflow-wrap:anywhere;user-select:text}
-.bt-fail[data-settled] .bt-fail-reason{background:none;padding:0;font-size:11.5px;line-height:16px;color:var(--bt-ink-3)}
-.bt-fail-hint{margin-left:15px;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-fail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:15px}
-.bt-fail-actions .bt-fail-go{height:28px;padding:0 12px;font:inherit;font-size:12px}
-.bt-fail-link{display:inline-flex;align-items:center;box-sizing:border-box;text-decoration:none}
-.bt-fail:has(.bt-model-key){width:min(480px,86%)}
-.bt-fail .bt-q.bt-model-key{margin:0 0 0 15px;width:auto;padding:0;background:none;box-shadow:none;border-radius:0;animation:none}
-.bt-fail-error{margin-left:15px;font-size:12px;line-height:17px;color:var(--bt-danger);overflow-wrap:anywhere}
-.bt-fail-tech{margin-left:15px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
-.bt-fail-tech summary{width:max-content;cursor:pointer;color:var(--bt-ink-3)}
-.bt-fail-tech summary:hover{color:var(--bt-ink-2)}
-.bt-fail-tech dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;margin:6px 0}
-.bt-fail-tech dt{color:var(--bt-ink-3)}
-.bt-fail-tech dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
-.bt-fail-copy{display:inline-flex;align-items:center;gap:4px}
-.bt-fail-copy svg{width:13px;height:13px}
-.bt-event.bt-fail-row{margin:6px auto;max-width:min(580px,92%);text-align:left;box-sizing:border-box}
-.bt-event.bt-fail-row .bt-fail-row-details{font-size:11.5px;line-height:16px;color:var(--bt-ink-2)}
-.bt-event.bt-fail-row .bt-fail-row-details dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;margin:0 0 6px}
-.bt-event.bt-fail-row .bt-fail-row-details dt{color:var(--bt-ink-3)}
-.bt-event.bt-fail-row .bt-fail-row-details dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
-.bt-event.bt-fail-row .bt-fail-copy{height:24px;padding:0 8px;border:0;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2);font:inherit;font-size:11.5px;cursor:pointer}
-.bt-event.bt-fail-row .bt-fail-copy:hover{background:var(--bt-active);color:var(--bt-ink)}
-`;
-
 // src/client/turn-reasoning.js
 function turnReasoning(steps, current2) {
   const members = steps.length ? steps : [current2];
@@ -76672,7 +76053,7 @@ function visibleCharCount(text, { markdown = false } = {}) {
 }
 
 // src/client/fold.js
-var import_react58 = require("react");
+var import_react57 = require("react");
 init_i18n();
 init_mentions();
 init_assistant_text();
@@ -76782,18 +76163,18 @@ ${opened.marker}`,
   };
 }
 function useFold(text, { limit = FOLD_AT, whole: whole2, live: live2 = false, markdown = true, mentionRefs } = {}) {
-  const [open, setOpen] = (0, import_react58.useState)(false);
-  const [read, setRead] = (0, import_react58.useState)();
+  const [open, setOpen] = (0, import_react57.useState)(false);
+  const [read, setRead] = (0, import_react57.useState)();
   const cut = whole2 !== void 0 && whole2.length > text.length;
   const effectiveLimit = !cut && markdown && limit === FOLD_AT && text.length <= FOLD_HUGE.chars && hasCompleteUiFence(text) ? FOLD_HUGE : limit;
-  const view = (0, import_react58.useMemo)(() => live2 ? null : foldView(text, cut ? ALWAYS : effectiveLimit, markdown), [text, live2, effectiveLimit, markdown, cut]);
-  const visibleCount = (0, import_react58.useMemo)(() => {
+  const view = (0, import_react57.useMemo)(() => live2 ? null : foldView(text, cut ? ALWAYS : effectiveLimit, markdown), [text, live2, effectiveLimit, markdown, cut]);
+  const visibleCount = (0, import_react57.useMemo)(() => {
     if (view === null) return 0;
     if (cut) return Number.isFinite(whole2?.displayLength) ? whole2.displayLength : whole2.length;
     return visibleCharCount(text, { markdown });
   }, [view, cut, whole2?.displayLength, whole2?.length, text, markdown]);
   const loaded = typeof read?.text === "string" ? read : void 0;
-  const loadedCount = (0, import_react58.useMemo)(
+  const loadedCount = (0, import_react57.useMemo)(
     () => loaded !== void 0 && !loaded.whole && loaded.text.length > text.length ? visibleCharCount(loaded.text, { markdown }) : null,
     [loaded, text.length, markdown]
   );
@@ -76824,24 +76205,24 @@ function useFold(text, { limit = FOLD_AT, whole: whole2, live: live2 = false, ma
       code,
       codeHead: view.codeHead,
       shownMentionRefs: sliceMentionRefs(mentionRefs, view.start, view.start + shown.length),
-      control: (0, import_react58.createElement)("span", { className: "bt-fold" }, (0, import_react58.createElement)("button", { type: "button", className: "bt-more", onClick: show2 }, t("Show all · {count} characters", { count })))
+      control: (0, import_react57.createElement)("span", { className: "bt-fold" }, (0, import_react57.createElement)("button", { type: "button", className: "bt-more", onClick: show2 }, t("Show all · {count} characters", { count })))
     };
   }
   const note = !cut || read === void 0 || read === "loading" || loaded?.whole ? null : loadedCount !== null ? t("Showing the first {count} characters", { count: loadedCount.toLocaleString() }) : t("Only the start of this message is kept here");
   return {
     shown: loaded?.text ?? text,
     shownMentionRefs: loaded === void 0 ? mentionRefs : whole2?.mentionRefs ?? mentionRefs,
-    control: (0, import_react58.createElement)(
+    control: (0, import_react57.createElement)(
       "span",
       { className: "bt-fold" },
-      note ? (0, import_react58.createElement)("span", { className: "bt-fold-note" }, note) : null,
-      (0, import_react58.createElement)("button", { type: "button", className: "bt-more", onClick: () => setOpen(false) }, t("Show less"))
+      note ? (0, import_react57.createElement)("span", { className: "bt-fold-note" }, note) : null,
+      (0, import_react57.createElement)("button", { type: "button", className: "bt-more", onClick: () => setOpen(false) }, t("Show less"))
     )
   };
 }
 
 // src/client/session-mentions.js
-var import_react59 = require("react");
+var import_react58 = require("react");
 var batches = /* @__PURE__ */ new Map();
 function request(sessionId, seq) {
   let batch = batches.get(sessionId);
@@ -76867,8 +76248,8 @@ function request(sessionId, seq) {
   });
 }
 function useSessionMentions(sessionId, seq) {
-  const [read, setRead] = (0, import_react59.useState)();
-  (0, import_react59.useEffect)(() => {
+  const [read, setRead] = (0, import_react58.useState)();
+  (0, import_react58.useEffect)(() => {
     if (!sessionId || !Number.isSafeInteger(seq)) return void 0;
     let current2 = true;
     void request(sessionId, seq).then((refs) => {
@@ -76882,7 +76263,7 @@ function useSessionMentions(sessionId, seq) {
 }
 
 // src/client/reading.js
-var import_react60 = require("react");
+var import_react59 = require("react");
 var import_react_dom12 = require("react-dom");
 init_i18n();
 var GAP = 8;
@@ -77130,16 +76511,16 @@ function sameOutline(a, b2) {
   return true;
 }
 function ReplyGuide({ box, active }) {
-  const [scroller, setScroller] = (0, import_react60.useState)(null);
-  const [long, setLong] = (0, import_react60.useState)(false);
-  const [view, setView] = (0, import_react60.useState)(null);
-  const [menu, setMenu] = (0, import_react60.useState)(false);
-  const pill = (0, import_react60.useRef)(null);
-  const placeRef = (0, import_react60.useRef)(null);
-  const pop = (0, import_react60.useRef)(null);
-  const trigger = (0, import_react60.useRef)(null);
-  const headingsRef = (0, import_react60.useRef)([]);
-  (0, import_react60.useEffect)(() => {
+  const [scroller, setScroller] = (0, import_react59.useState)(null);
+  const [long, setLong] = (0, import_react59.useState)(false);
+  const [view, setView] = (0, import_react59.useState)(null);
+  const [menu, setMenu] = (0, import_react59.useState)(false);
+  const pill = (0, import_react59.useRef)(null);
+  const placeRef = (0, import_react59.useRef)(null);
+  const pop = (0, import_react59.useRef)(null);
+  const trigger = (0, import_react59.useRef)(null);
+  const headingsRef = (0, import_react59.useRef)([]);
+  (0, import_react59.useEffect)(() => {
     const node = box.current;
     if (active && node) syncHostAncestors(node);
     const own = active && node ? node.closest("[data-bt-scroll]") : null;
@@ -77174,7 +76555,7 @@ function ReplyGuide({ box, active }) {
       }
     };
   }, [active]);
-  (0, import_react60.useEffect)(() => {
+  (0, import_react59.useEffect)(() => {
     if (!long || !scroller) {
       setView(null);
       headingsRef.current = [];
@@ -77200,7 +76581,7 @@ function ReplyGuide({ box, active }) {
     });
   }, [long, scroller]);
   const activePill = view !== null;
-  (0, import_react60.useEffect)(() => {
+  (0, import_react59.useEffect)(() => {
     const node = box.current;
     if (!long || !scroller || !activePill || !node || typeof MutationObserver !== "function") return void 0;
     const syncOutline = () => {
@@ -77215,10 +76596,10 @@ function ReplyGuide({ box, active }) {
     observer2.observe(node, { childList: true, subtree: true, characterData: true });
     return () => observer2.disconnect();
   }, [long, scroller, activePill]);
-  (0, import_react60.useEffect)(() => {
+  (0, import_react59.useEffect)(() => {
     if (view === null) setMenu(false);
   }, [view === null]);
-  (0, import_react60.useEffect)(() => {
+  (0, import_react59.useEffect)(() => {
     if (!menu) return void 0;
     const onDown = (event) => {
       if (pop.current?.contains(event.target) || trigger.current?.contains(event.target)) return;
@@ -77240,11 +76621,11 @@ function ReplyGuide({ box, active }) {
       window.removeEventListener("keydown", onKey, true);
     };
   }, [menu]);
-  (0, import_react60.useLayoutEffect)(() => {
+  (0, import_react59.useLayoutEffect)(() => {
     if (menu) (pop.current?.querySelector("[aria-current=true]") ?? pop.current?.querySelector("button"))?.focus();
   }, [menu]);
   const [shown, leaving] = useLinger(view, 120);
-  (0, import_react60.useLayoutEffect)(() => {
+  (0, import_react59.useLayoutEffect)(() => {
     if (shown) applyPlace(pill.current, placeRef.current);
   });
   if (!shown || !scroller) return null;
@@ -77263,12 +76644,12 @@ function ReplyGuide({ box, active }) {
   };
   const label = outline2[shown.current]?.text ?? t("Contents");
   return (0, import_react_dom12.createPortal)(
-    (0, import_react60.createElement)(
+    (0, import_react59.createElement)(
       "div",
       { ref: pill, className: "bt-reading", "data-leaving": leaving || void 0, style: placeStyle(placeRef.current) },
-      outline2.length === 0 ? (0, import_react60.createElement)("button", { type: "button", className: "bt-reading-start", onClick: toStart }, (0, import_react60.createElement)(ArrowUpIcon), t("Start of reply")) : [
-        (0, import_react60.createElement)("button", { key: "start", type: "button", className: "bt-reading-up", "aria-label": t("Back to the start of this reply"), title: t("Back to the start of this reply"), onClick: toStart }, (0, import_react60.createElement)(ArrowUpIcon)),
-        (0, import_react60.createElement)("button", {
+      outline2.length === 0 ? (0, import_react59.createElement)("button", { type: "button", className: "bt-reading-start", onClick: toStart }, (0, import_react59.createElement)(ArrowUpIcon), t("Start of reply")) : [
+        (0, import_react59.createElement)("button", { key: "start", type: "button", className: "bt-reading-up", "aria-label": t("Back to the start of this reply"), title: t("Back to the start of this reply"), onClick: toStart }, (0, import_react59.createElement)(ArrowUpIcon)),
+        (0, import_react59.createElement)("button", {
           key: "sections",
           ref: trigger,
           type: "button",
@@ -77284,22 +76665,22 @@ function ReplyGuide({ box, active }) {
               setMenu(true);
             }
           }
-        }, (0, import_react60.createElement)("span", { className: "bt-reading-label" }, label), (0, import_react60.createElement)(ChevronDownIcon))
+        }, (0, import_react59.createElement)("span", { className: "bt-reading-label" }, label), (0, import_react59.createElement)(ChevronDownIcon))
       ],
-      menu && !leaving ? (0, import_react60.createElement)("div", {
+      menu && !leaving ? (0, import_react59.createElement)("div", {
         ref: pop,
         className: "bt-menu bt-reading-menu",
         role: "menu",
         "aria-label": t("Sections in this reply"),
         onKeyDown: (event) => stepMenuFocus(pop.current, event, trigger.current)
-      }, outline2.map((entry, index) => (0, import_react60.createElement)("button", {
+      }, outline2.map((entry, index) => (0, import_react59.createElement)("button", {
         key: index,
         type: "button",
         role: "menuitem",
         "data-depth": entry.depth || void 0,
         "aria-current": index === shown.current || void 0,
         onClick: () => toSection(index)
-      }, (0, import_react60.createElement)("span", { className: "bt-menu-label" }, entry.text)))) : null
+      }, (0, import_react59.createElement)("span", { className: "bt-menu-label" }, entry.text)))) : null
     ),
     document.body
   );
@@ -77349,11 +76730,23 @@ var FOLD_EVENTS = new Set("update,resume,retry,continue,schedule,report,request,
 var FOLD_RELAYS = new Set("goal,lookup,missed,admin-passed,resumed,cut,approval,working,folder,schedule,stopped,done".split(","));
 var MEM_OK = /^(?:Saved to|Updated in|Removed from|Already in) /;
 var GRP_OK = /^(?:Created group|Updated|Nothing changed in|Deleted|Posted in) "([^"]+)"/;
+var REQ_ID_TAIL = /\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i;
 var isCua = (n) => n === "cua" || n === "cua_run_code" || n?.startsWith("cua_driver_native__") === true;
 var isDone = (c) => c?.kind === "tool-result" || c?.phase === "result";
 var hasGap = (a, b2, g) => Number.isFinite(a) && Number.isFinite(b2) && b2 - a >= g;
 var unseenAt = (v, ts) => typeof v?.seen === "number" && Number.isFinite(ts) && ts > v.seen && ts <= v.entered;
 var rowTime = (r) => Number.isFinite(r?.time) ? r.time : r?.reply?.time;
+var normErrMsg = (raw) => typeof raw === "string" ? raw.replace(REQ_ID_TAIL, "").replace(/\s+/g, " ").trim() : "";
+var hashText = (s) => {
+  let a = 2166136261;
+  let b2 = 2654435761;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s.charCodeAt(i);
+    a = Math.imul(a ^ ch, 16777619) >>> 0;
+    b2 = Math.imul(b2 ^ ch, 2246822507) >>> 0;
+  }
+  return `${a.toString(36)}_${b2.toString(36)}`;
+};
 function walkCalls(root) {
   if (!root || typeof root !== "object") return [];
   const out = [];
@@ -77370,7 +76763,7 @@ function walkCalls(root) {
 }
 var findBot = (roster, ref) => ref && roster ? roster.byId?.[ref] ?? roster.bots?.find((b2) => typeof b2?.name === "string" && b2.name.toLowerCase() === String(ref).toLowerCase()) : void 0;
 function isEventOnlyTool(block, roster, sid, turn) {
-  if (!block || typeof block !== "object" || isHiddenTurn(roster, sid, turn ?? block.turn)) return false;
+  if (!block || typeof block !== "object" || roster?.exchangeTurns && sid && isHiddenTurn(roster, sid, turn ?? block.turn)) return false;
   let vis = 0;
   for (const c of walkCalls(block)) {
     const n = toolName(c);
@@ -77413,13 +76806,17 @@ function turnErrorSignature(e) {
   if (!e || typeof e !== "object") return "unknown\0\0";
   const c = typeof e.code === "string" ? e.code.trim() : "";
   const s = e.status != null && e.status !== "" ? String(e.status) : "";
-  const r = shouldShowProviderReason(c, e.status) ? extractProviderReason(e.message, c, e.status) : c === "" ? String(e.message ?? "").trim() : "";
-  return `${c}\0${s}\0${r}`;
+  const reason = shouldShowProviderReason(c, e.status) ? extractProviderReason(e.message, c, e.status) : "";
+  const detail = reason !== "" ? reason : (() => {
+    const m = normErrMsg(e.message);
+    return m !== "" ? `h:${hashText(m)}` : "";
+  })();
+  return `${c}\0${s}\0${detail}`;
 }
 var groupFailureSignature = (r) => !r || typeof r !== "object" ? "" : `${r.botId ?? ""}\0${turnErrorSignature({ code: r.code, status: r.status, message: r.text })}`;
 var isFoldableRelay = (r) => Boolean(r && typeof r === "object" && FOLD_RELAYS.has(r.kind) && !(r.kind === "done" && r.changes !== void 0) && !(r.kind === "schedule" && isScheduleChangeText(r.text)));
-var isFoldableChatEventRow = (r) => Boolean(r && typeof r === "object" && (r.kind === "event" || r.kind === "relay" && isFoldableRelay(r.reply)));
-function collectRun(list, start, { checkTime = true, gap = GAP_MS, skip, keep, match }) {
+var isFoldableChatEventRow = (r) => Boolean(r && typeof r === "object" && (r.kind === "event" && FOLD_EVENTS.has(r.role) && !(r.role === "schedule" && (typeof r.text === "string" && r.text.trim() !== "" || typeof r.fullText === "string" && r.fullText.trim() !== "")) || r.kind === "relay" && isFoldableRelay(r.reply)));
+function collectRun(list, start, { gap = GAP_MS, skip, keep, match }) {
   const run2 = [list[start]];
   const bridged = [];
   let lastTs = rowTime(list[start]);
@@ -77427,13 +76824,13 @@ function collectRun(list, start, { checkTime = true, gap = GAP_MS, skip, keep, m
   while (cur < list.length) {
     let p = cur;
     const step = [];
-    if (skip) while (p < list.length && skip(list[p])) {
+    if (skip) while (p < list.length && skip(list[p], lastTs)) {
       if (!keep || keep(list[p])) step.push(list[p]);
       p += 1;
     }
     const next = list[p];
     const ts = rowTime(next);
-    if (next && (!checkTime || !hasGap(lastTs, ts, gap)) && match(next, ts)) {
+    if (next && !hasGap(lastTs, ts, gap) && match(next, ts)) {
       bridged.push(...step);
       run2.push(next);
       if (Number.isFinite(ts)) lastTs = ts;
@@ -77445,6 +76842,9 @@ function collectRun(list, start, { checkTime = true, gap = GAP_MS, skip, keep, m
 function compactSessionRows(rows2, { classic = false, roster = null, sessionId = "", showThinking = false, firstUnreadKey = null, separatorGapMs = GAP_MS } = {}) {
   if (!Array.isArray(rows2) || rows2.length === 0) return rows2;
   const inv = (r) => isInvisible(r, classic, showThinking);
+  const isUnread = (r) => firstUnreadKey !== null && r?.key === firstUnreadKey;
+  const hostFailure = sessionId ? roster?.byId?.[sessionId]?.failures?.[sessionId] : void 0;
+  const errOf = (r) => hostFailure !== void 0 && hostFailure.turn === r?.turn ? { ...r.error, ...hostFailure } : r?.error;
   const afterErr = [];
   let changed = false;
   for (let i = 0; i < rows2.length; i += 1) {
@@ -77453,18 +76853,17 @@ function compactSessionRows(rows2, { classic = false, roster = null, sessionId =
       afterErr.push(row);
       continue;
     }
-    const sig = turnErrorSignature(row.error);
+    const sig = turnErrorSignature(errOf(row));
     const { run: run2, bridged, end } = collectRun(rows2, i, {
       gap: separatorGapMs,
-      skip: (r) => inv(r) || r?.kind === "event" && (r.eventKind === "continue" || r.eventKind === "retry"),
+      skip: (r, lastTs) => !isUnread(r) && (inv(r) || r?.kind === "event" && (r.eventKind === "continue" || r.eventKind === "retry") && !hasGap(lastTs, rowTime(r), separatorGapMs)),
       keep: (r) => r?.kind !== "event",
-      match: (r) => r.kind === "turn-error" && turnErrorSignature(r.error) === sig
+      match: (r) => !isUnread(r) && r.kind === "turn-error" && turnErrorSignature(errOf(r)) === sig
     });
     if (run2.length > 1) {
       changed = true;
       const latest = run2[run2.length - 1];
-      const unread = firstUnreadKey !== null && run2.some((r) => r.key === firstUnreadKey);
-      afterErr.push({ ...latest, repeatCount: run2.length, firstTime: row.time, ...unread && latest.key !== firstUnreadKey ? { unreadHere: true } : {} }, ...bridged);
+      afterErr.push({ ...latest, repeatCount: run2.length, ...isUnread(row) && latest.key !== firstUnreadKey ? { unreadHere: true } : {} }, ...bridged);
       i = end;
     } else afterErr.push(row);
   }
@@ -77478,12 +76877,12 @@ function compactSessionRows(rows2, { classic = false, roster = null, sessionId =
     }
     const { run: run2, bridged, lastTs, end } = collectRun(afterErr, i, {
       gap: separatorGapMs,
-      skip: inv,
-      match: (r) => isFoldSessionEv(r, roster, sessionId) && (firstUnreadKey === null || r.key !== firstUnreadKey)
+      skip: (r) => !isUnread(r) && inv(r),
+      match: (r) => !isUnread(r) && isFoldSessionEv(r, roster, sessionId)
     });
     if (run2.length >= 2) {
       changed = true;
-      afterEv.push({ kind: "event-group", key: `event-group:${run2[0].key}`, items: run2, time: run2[0].time, endTime: lastTs ?? run2[0].time, ...firstUnreadKey !== null && run2[0].key === firstUnreadKey ? { unreadHere: true } : {} }, ...bridged);
+      afterEv.push({ kind: "event-group", key: `event-group:${run2[0].key}`, items: run2, time: run2[0].time, endTime: lastTs ?? run2[0].time, ...isUnread(run2[0]) ? { unreadHere: true } : {} }, ...bridged);
       i = end;
     } else afterEv.push(row);
   }
@@ -77492,9 +76891,9 @@ function compactSessionRows(rows2, { classic = false, roster = null, sessionId =
     const row = out[i];
     if (row?.kind !== "assistant" || row.streaming || !Number.isInteger(row.turn) || (row.texts?.length ?? 0) === 0 && (row.images?.length ?? 0) === 0) continue;
     let p = i + 1;
-    while (p < out.length && inv(out[p])) p += 1;
+    while (p < out.length && !isUnread(out[p]) && inv(out[p])) p += 1;
     const next = out[p];
-    if (next?.kind === "changes" && next.turn === row.turn && (firstUnreadKey === null || next.key !== firstUnreadKey) && !hasGap(row.time, next.time, separatorGapMs)) {
+    if (next?.kind === "changes" && next.turn === row.turn && !isUnread(next) && !hasGap(row.time, next.time, separatorGapMs)) {
       changed = true;
       const groupTime = Number.isFinite(row.time) ? row.time : next.time;
       if (Number.isFinite(row.time)) out[i] = { ...row, suppressTime: true };
@@ -77507,14 +76906,19 @@ function compactRelayList(list, o) {
   if (!Array.isArray(list) || list.length === 0) return list;
   const pass1 = [];
   let changed = false;
+  let unreadFail = false;
   for (let i = 0; i < list.length; i += 1) {
     const cur = list[i];
+    if (o.visit && !unreadFail && cur?.kind !== "divider" && unseenAt(o.visit, rowTime(cur))) unreadFail = true;
     if (!o.isFail(cur)) {
       pass1.push(cur);
       continue;
     }
     const sig = groupFailureSignature(cur.reply);
-    const { run: run2, lastTs, end } = collectRun(list, i, { checkTime: Boolean(o.clock), gap: o.gap, match: (r) => o.isFail(r) && groupFailureSignature(r.reply) === sig });
+    const { run: run2, lastTs, end } = collectRun(list, i, {
+      gap: o.gap,
+      match: (r, ts) => o.isFail(r) && !(o.visit && !unreadFail && unseenAt(o.visit, ts)) && groupFailureSignature(r.reply) === sig
+    });
     if (run2.length > 1) {
       changed = true;
       pass1.push(o.mergeFail(cur, run2[run2.length - 1], run2.length, lastTs));
@@ -77522,15 +76926,18 @@ function compactRelayList(list, o) {
     } else pass1.push(cur);
   }
   const out = [];
-  let unread = false;
+  let unreadEv = false;
   for (let i = 0; i < pass1.length; i += 1) {
     const cur = pass1[i];
-    if (o.visit && !unread && cur?.kind !== "divider" && unseenAt(o.visit, cur?.time)) unread = true;
+    if (o.visit && !unreadEv && cur?.kind !== "divider" && unseenAt(o.visit, rowTime(cur))) unreadEv = true;
     if (!o.isEv(cur)) {
       out.push(cur);
       continue;
     }
-    const { run: run2, lastTs, end } = collectRun(pass1, i, { checkTime: Boolean(o.clock), gap: o.gap, match: (r, ts) => o.isEv(r) && !(o.visit && !unread && unseenAt(o.visit, ts)) });
+    const { run: run2, lastTs, end } = collectRun(pass1, i, {
+      gap: o.gap,
+      match: (r, ts) => o.isEv(r) && !(o.visit && !unreadEv && unseenAt(o.visit, ts))
+    });
     if (run2.length >= 2) {
       changed = true;
       out.push(o.group(run2, lastTs));
@@ -77539,70 +76946,1215 @@ function compactRelayList(list, o) {
   }
   return changed ? out : list;
 }
-var compactChatRows = (rows2, { clock: clock6 = false, visit = null, separatorGapMs = GAP_MS } = {}) => compactRelayList(rows2, {
-  clock: clock6,
+var compactChatRows = (rows2, { visit = null, separatorGapMs = GAP_MS } = {}) => compactRelayList(rows2, {
   visit,
   gap: separatorGapMs,
   isFail: (r) => r?.kind === "relay" && r.reply?.kind === "failed",
   isEv: isFoldableChatEventRow,
-  mergeFail: (a, b2, repeatCount, end) => ({ ...b2, reply: { ...b2.reply, repeatCount }, time: a.time ?? b2.time, end: end ?? b2.time }),
+  mergeFail: (a, b2, repeatCount, end) => ({ ...b2, reply: { ...b2.reply, repeatCount }, time: rowTime(a) ?? rowTime(b2), end: end ?? rowTime(b2) }),
   group: (items, end) => ({ kind: "event-group", items, time: rowTime(items[0]), end: end ?? rowTime(items[0]) })
 });
-var compactGroupReplies = (stacked) => compactRelayList(stacked, {
+var compactGroupReplies = (stacked, { separatorGapMs = GAP_MS } = {}) => compactRelayList(stacked, {
+  gap: separatorGapMs,
   isFail: (e) => e?.reply?.kind === "failed",
   isEv: (e) => isFoldableRelay(e?.reply),
   mergeFail: (_a, b2, repeatCount) => ({ ...b2, reply: { ...b2.reply, repeatCount } }),
   group: (items) => ({ kind: "event-group", index: items[0].index, items })
 });
 
+// src/client/goal-model.js
+init_i18n();
+var REPORTED = /* @__PURE__ */ new Set(["reported", "done"]);
+var RUNNING = /* @__PURE__ */ new Set(["active", "paused"]);
+var isTaskReported = (status) => REPORTED.has(status);
+var isGoalRunning = (status) => RUNNING.has(status);
+var hasGoalAdmin = (room2, roster) => room2 !== void 0 && room2.members?.includes(room2.admin) === true && roster.byId?.[room2.admin] !== void 0;
+var canSetGoal = (room2, roster) => hasGoalAdmin(room2, roster) && room2.goal?.status !== "active" && room2.goal?.status !== "paused";
+function goalView(goal, { roster = {}, roomWork = [] } = {}) {
+  if (goal === null || goal === void 0) return null;
+  const stages = goal.stages ?? [];
+  const count = stages.length;
+  const at3 = goal.current;
+  const current2 = RUNNING.has(goal.status) ? stages[at3] : void 0;
+  const checking = current2 !== void 0 && (current2.tasks ?? []).every((task) => REPORTED.has(task.status));
+  const number = goal.status === "drafting" ? void 0 : goal.status === "stopped" ? stages.filter((stage) => stage.status === "passed").length : current2 !== void 0 ? at3 + 1 : count;
+  const barLabel = goal.status === "drafting" ? t("Aligning the goal with you") : goal.status === "stopped" ? t("Stopped") : goal.status === "complete" ? t("Goal reached") : goal.status === "paused" ? current2 ? t("Paused · {title}", { title: current2.title }) : t("Paused") : goal.idle === true ? current2 ? t("Waiting for you · {title}", { title: current2.title }) : t("Waiting for you") : current2 === void 0 ? t("Final check") : checking ? t("Checking · {title}", { title: current2.title }) : current2.title;
+  const segments = stages.map((stage, i) => stage.status === "passed" ? "done" : i === at3 && goal.status === "paused" ? "paused" : i === at3 && goal.status === "active" ? checking ? "checking" : "current" : "todo");
+  const working = new Set((roomWork ?? []).map((entry) => entry.botId));
+  const seen = /* @__PURE__ */ new Set();
+  const faces = (current2?.tasks ?? []).filter((task) => {
+    if (seen.has(task.botId) || roster.byId?.[task.botId] === void 0) return false;
+    seen.add(task.botId);
+    return true;
+  }).map((task) => ({ bot: roster.byId[task.botId], working: working.has(task.botId) || task.status === "working" }));
+  const stageViews = stages.map((stage, i) => ({
+    n: i + 1,
+    title: stage.title,
+    acceptance: stage.acceptance,
+    status: stage.status,
+    kind: stage.status === "passed" ? "passed" : i === at3 && RUNNING.has(goal.status) ? "current" : "upcoming",
+    tasks: (stage.tasks ?? []).map((task) => ({ bot: roster.byId?.[task.botId], task: task.task, status: task.status })),
+    evidence: stage.evidence,
+    reworks: stage.reworks ?? 0,
+    feedback: stage.feedback
+  }));
+  return {
+    status: goal.status,
+    idle: goal.idle === true,
+    title: goal.title ?? "",
+    number,
+    count,
+    segments,
+    barLabel,
+    faces,
+    stages: stageViews
+  };
+}
+function goalEventText(reply) {
+  switch (reply?.event) {
+    case "draft":
+      return t("Setting a goal");
+    case "start":
+      return t("Goal set: {title} · {count} stages", { title: reply.title, count: reply.count });
+    case "pass":
+      return reply.next === void 0 ? t("All {count} stages passed", { count: reply.count }) : t("Stage {n} passed · now stage {m}: {next}", { n: reply.stage, m: (reply.stage ?? 0) + 1, next: reply.next });
+    case "rework":
+      return t("Stage {n} sent back for rework", { n: reply.stage });
+    case "revise":
+      return t("Goal updated");
+    case "pause":
+      return t("Goal paused");
+    case "resume":
+      return t("Goal resumed");
+    case "complete":
+      return t("Goal reached: {title}", { title: reply.title });
+    case "stop":
+      return t("Goal stopped");
+    default:
+      return reply?.title ?? "";
+  }
+}
+
+// src/shared/failure-recovery.js
+var NON_CONSECUTIVE_RECOVERY_CODES = /* @__PURE__ */ new Set([
+  "MISSING_CREDENTIAL",
+  "INVALID_CREDENTIAL",
+  "AUTH",
+  "HTTP_401",
+  "HTTP_403",
+  "ACCOUNT_SIGN_IN_REQUIRED",
+  "ACCOUNT_SIGNED_OUT",
+  "ACCOUNT_TOKEN_INVALID",
+  "QUOTA",
+  "ACCOUNT_QUOTA",
+  "LOCAL_AGENT_QUOTA",
+  "LOCAL_AGENT_SIGNIN",
+  "LOCAL_AGENT_MISSING",
+  "NO_ADAPTER",
+  "UNKNOWN_MODEL",
+  "MODEL_UNSUPPORTED",
+  "INVALID_CONFIG",
+  "CLIENT_UPGRADE_REQUIRED",
+  "TURN_PAUSED_LOOP",
+  "TURN_PAUSED_SWITCH_LIMIT"
+]);
+function isConsecutiveRecoverableCode(code, status) {
+  if (typeof code !== "string" || code === "" || NON_CONSECUTIVE_RECOVERY_CODES.has(code)) return false;
+  const numeric2 = status === void 0 || status === null ? NaN : Number(status);
+  if (numeric2 === 401 || numeric2 === 402) return false;
+  if (numeric2 === 403 && code !== "CONTENT_POLICY" && code !== "CONTENT_REFUSED") return false;
+  return true;
+}
+
+// src/client/turn-error.js
+var import_react60 = require("react");
+init_text();
+init_i18n();
+var OFFICIAL = "deepseek-official";
+var ACCOUNT = "deepseek-account";
+var TOP_UP_URL = "https://platform.deepseek.com/top_up";
+var ACCOUNT_MODELS_WAIT_MS = 2e4;
+var SIGNED_OUT = /* @__PURE__ */ new Set(["ACCOUNT_SIGN_IN_REQUIRED", "ACCOUNT_SIGNED_OUT", "ACCOUNT_TOKEN_INVALID"]);
+var KEY_CODES = /* @__PURE__ */ new Set(["MISSING_CREDENTIAL", "INVALID_CREDENTIAL", "AUTH"]);
+var CREDENTIAL_CODES = /* @__PURE__ */ new Set([...KEY_CODES, ...SIGNED_OUT]);
+var PAUSED_CODES = /* @__PURE__ */ new Set(["TURN_PAUSED_LOOP", "TURN_PAUSED_SWITCH_LIMIT"]);
+var INPUT_CONTENT_BLOCKED = "INPUT_CONTENT_BLOCKED";
+var REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE";
+var TOOL_HISTORY_INVALID = "TOOL_HISTORY_INVALID";
+function failureText(code, { name, provider, status }) {
+  switch (code) {
+    case "MISSING_CREDENTIAL":
+      return t("{name}'s model has no API key yet.", { name });
+    case "INVALID_CREDENTIAL":
+      return t("This API key is not in the right format.");
+    case "AUTH":
+      return status === void 0 ? t("{provider} did not accept the current API key.", { provider }) : t("{provider} did not accept the current API key ({status}).", { provider, status });
+    case "CONTENT_POLICY":
+      return status === void 0 ? t("{provider} blocked this request with its content filter. The API key is not the problem; edit the input or start a new chat.", { provider }) : t("{provider} blocked this request with its content filter ({status}). The API key is not the problem; edit the input or start a new chat.", { provider, status });
+    case "CONTENT_REFUSED":
+      return status === void 0 ? t("{provider} refused this request under its content safety policy. Edit the input or start a new chat.", { provider }) : t("{provider} refused this request under its content safety policy ({status}). Edit the input or start a new chat.", { provider, status });
+    case INPUT_CONTENT_BLOCKED:
+      return t("The model service blocked this input.");
+    case "QUOTA":
+      return status === void 0 ? t("{provider} is out of balance or quota.", { provider }) : t("{provider} is out of balance or quota ({status}).", { provider, status });
+    case "ACCOUNT_QUOTA":
+      return t("The DeepSeek account balance is too low.");
+    case "ACCOUNT_SIGN_IN_REQUIRED":
+    case "ACCOUNT_SIGNED_OUT":
+    case "ACCOUNT_TOKEN_INVALID":
+      return t("The DeepSeek account sign-in has expired.");
+    case "TRANSPORT":
+    case "TIMEOUT":
+      return t("Could not reach the model service.");
+    case "RATE_LIMIT":
+      return status === void 0 ? t("Too many requests. Wait a moment, then try again.") : t("Too many requests ({status}). Wait a moment, then try again.", { status });
+    case "SERVER":
+      return status === void 0 ? t("The model service failed.") : t("{provider} failed ({status}).", { provider, status });
+    case "INVALID_REQUEST":
+    case "BAD_REQUEST":
+      return status === void 0 ? t("The model service refused the request.") : t("{provider} refused this request ({status}).", { provider, status });
+    case "INTERRUPTED":
+      return t("DeepSeek Harness stopped before this turn finished.");
+    case "CONTEXT_WINDOW_EXCEEDED":
+      return t("This conversation no longer fits in the context window. Start a new part to continue.");
+    case "IMAGE_REQUEST_TOO_LARGE":
+      return t("Image too large for {provider}. Send a smaller image or switch models.", { provider });
+    case REQUEST_TOO_LARGE:
+      return status === void 0 ? t("This request is too large for {provider}. Start a new part or send less content.", { provider }) : t("{provider} rejected this request because it is too large ({status}). Start a new part or send less content.", { provider, status });
+    case TOOL_HISTORY_INVALID:
+      return t("This conversation has an incomplete tool call in its history. Start a new part to continue.");
+    case "INVALID_REPLAY_STATE":
+      return t("The conversation history could not be replayed. Start a new part to continue.");
+    case "UNKNOWN_MODEL":
+      return t("This model is unavailable or not found. Pick another model.");
+    case "MODEL_UNSUPPORTED":
+      return t("This model is not supported by {provider}. Pick another model.", { provider });
+    case "UNSUPPORTED_CONTENT":
+      return t("This model does not support part of this message (such as an image or attachment).");
+    case "UNSUPPORTED_OPTION":
+      return t("This model does not support one of the current request settings.");
+    case "UNSUPPORTED_REASONING_EFFORT":
+      return t("This model does not support the chosen thinking level.");
+    case "EMPTY_RESPONSE":
+      return t("The model returned an empty reply. Try again.");
+    case "STREAM_CLOSED":
+      return t("The connection closed before the model finished. Try again.");
+    case "INVALID_TOOL_ARGUMENTS":
+    case "MALFORMED_RESPONSE":
+      return t("The model returned an unreadable reply. Try again.");
+    case "INVALID_CONFIG":
+      return t("The model configuration is invalid. Check model settings or pick another model.");
+    case "CLIENT_UPGRADE_REQUIRED":
+      return t("DS Bot needs to be updated to use this model service.");
+    case "LOCAL_AGENT_MISSING":
+      return t("The local agent is not available. Check its installation or pick another model.");
+    case "LOCAL_AGENT_SIGNIN":
+      return t("The local agent needs a sign-in before it can run.");
+    case "LOCAL_AGENT_QUOTA":
+      return t("The local agent is out of quota.");
+    case "LOCAL_AGENT_BUSY":
+      return t("The local agent is busy right now. Wait a moment, then try again.");
+    case "LOCAL_AGENT_EXIT":
+      return t("The local agent closed unexpectedly. Try again.");
+    case "LOCAL_AGENT_ERROR":
+      return t("The local agent ran into an error.");
+    case "LOCAL_AGENT_MODEL":
+      return t("The local agent could not switch to that model. Pick another model.");
+    case "LOCAL_AGENT_MODE":
+      return t("The local agent could not switch to the selected permission mode.");
+    case "MODEL_SWITCH_COMPACTION_FAILED":
+      return t("The conversation could not be compacted for this model. Try again or choose another model.");
+    case "TURN_PAUSED_LOOP":
+      return t("{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.", { name });
+    case "TURN_PAUSED_SWITCH_LIMIT":
+      return t("{name} paused after switching conversation parts several times without stopping. Reply with guidance or click Continue.", { name });
+    default:
+      return knownFailure(code) ?? t("This turn failed.");
+  }
+}
+function fixesFor(code, { canSignIn, official, topUp, onAccount = false }) {
+  if (onAccount && KEY_CODES.has(code)) return [];
+  if (SIGNED_OUT.has(code)) return canSignIn ? ["sign-in-again"] : ["model"];
+  switch (code) {
+    case "MISSING_CREDENTIAL":
+      return ["key", canSignIn ? "sign-in" : null, "model"].filter(Boolean);
+    case "INVALID_CREDENTIAL":
+      return ["rekey", "model"];
+    case "AUTH":
+      return ["rekey", canSignIn ? "use-account" : null, "model"].filter(Boolean);
+    // A content audit or refusal is about the input, not the credentials; no key action helps.
+    case "CONTENT_POLICY":
+    case "CONTENT_REFUSED":
+      return [];
+    case "QUOTA":
+      return official ? ["top-up"] : [];
+    case "ACCOUNT_QUOTA":
+      return topUp ? ["top-up"] : [];
+    case "NO_ADAPTER":
+    case "UNKNOWN_MODEL":
+    case "MODEL_UNSUPPORTED":
+    case "UNSUPPORTED_CONTENT":
+    case "UNSUPPORTED_REASONING_EFFORT":
+    case "LOCAL_AGENT_MISSING":
+    case "LOCAL_AGENT_MODEL":
+      return ["model"];
+    case INPUT_CONTENT_BLOCKED:
+    case TOOL_HISTORY_INVALID:
+    case "INVALID_REPLAY_STATE":
+      return ["new-part"];
+    case "CONTEXT_WINDOW_EXCEEDED":
+    case "IMAGE_REQUEST_TOO_LARGE":
+    case REQUEST_TOO_LARGE:
+      return ["new-part", "model"];
+    case "INVALID_CONFIG":
+    case "UNSUPPORTED_OPTION":
+    case "MODEL_SWITCH_COMPACTION_FAILED":
+      return ["model", "model-settings"];
+    default:
+      return [];
+  }
+}
+var retryShown = (code, blocked) => code !== INPUT_CONTENT_BLOCKED && (!CREDENTIAL_CODES.has(code) || blocked === void 0);
+var FIX_LABELS = {
+  key: () => t("Enter API key"),
+  "model-settings": () => t("Open model settings"),
+  rekey: () => t("Enter the key again"),
+  "sign-in": (signedIn) => signedIn ? t("Use the DeepSeek account") : t("Sign in with a DeepSeek account"),
+  "use-account": () => t("Use a DeepSeek account instead"),
+  "sign-in-again": () => t("Sign in again"),
+  "new-part": (code) => code === INPUT_CONTENT_BLOCKED ? t("Start a clean part") : t("Start a new part"),
+  model: () => t("Pick another model"),
+  "top-up": () => t("Top up ↗")
+};
+var NO_SUBSCRIBE = () => () => {
+};
+var NO_VIEW = () => null;
+function useAccountView(actions) {
+  const entry = actions.signInEntry?.() ?? null;
+  const ops = (0, import_react60.useMemo)(() => entry?.inject?.() ?? {}, [entry]);
+  const source = ops.hooks?.account;
+  const read = source ? () => source.getSnapshot()?.view ?? null : NO_VIEW;
+  return (0, import_react60.useSyncExternalStore)(source?.subscribe ?? NO_SUBSCRIBE, read, read);
+}
+var topUpOf = (view) => {
+  const url = view?.links?.topUpUrl;
+  return typeof url === "string" && url.startsWith("https://") ? url : void 0;
+};
+function accountModel(roster) {
+  const models2 = (roster.models ?? []).filter((model) => model.provider === ACCOUNT);
+  return (models2.find((model) => model.ref === roster.defaultModel) ?? models2[0])?.ref;
+}
+var providerOf = (bot, roster) => {
+  const ref = bot?.model ?? bot?.appliedModel;
+  if (!ref) return void 0;
+  return (roster.models ?? []).find((model) => model.ref === ref)?.provider ?? ref.split("/")[0];
+};
+var KNOWN_PROVIDERS = { "deepseek-official": "DeepSeek", "deepseek-account": "DeepSeek account" };
+var providerName = (roster, provider) => provider === void 0 ? t("The model service") : (roster.models ?? []).find((model) => model.provider === provider)?.providerName ?? (KNOWN_PROVIDERS[provider] ? t(KNOWN_PROVIDERS[provider]) : provider);
+function failureFacts(data, blocked) {
+  const facts2 = [];
+  if (data.code) facts2.push(["Code", t("Code"), data.code]);
+  const status = data.status ?? blocked?.status;
+  if (status !== void 0) facts2.push(["HTTP status", t("HTTP status"), String(status)]);
+  const requestId = data.requestId ?? blocked?.requestId;
+  if (requestId) facts2.push(["Request ID", t("Request ID"), requestId]);
+  if (!isAuthLikeFailure(data.code, status) && data.message) facts2.push(["Message", t("Provider message"), data.message]);
+  return facts2;
+}
+function TechnicalDetails({ facts: facts2 }) {
+  const [copied, setCopied] = (0, import_react60.useState)(false);
+  if (facts2.length === 0) return null;
+  const copy2 = () => {
+    const text = facts2.map(([name, , value]) => `${name}: ${value}`).join("\n");
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1e3);
+    }).catch(() => {
+    });
+  };
+  return (0, import_react60.createElement)(
+    "details",
+    { className: "bt-fail-tech" },
+    (0, import_react60.createElement)("summary", null, t("Technical details")),
+    (0, import_react60.createElement)("dl", null, facts2.map(([name, label, value]) => [(0, import_react60.createElement)("dt", { key: `${name}:t` }, label), (0, import_react60.createElement)("dd", { key: `${name}:d` }, value)])),
+    (0, import_react60.createElement)("button", { type: "button", className: "bt-mini bt-fail-copy", onClick: copy2 }, copied ? (0, import_react60.createElement)(CheckIcon) : (0, import_react60.createElement)(CopyIcon), copied ? t("Copied") : t("Copy"))
+  );
+}
+var FAILURE_ROSTER_FIELDS = ["byId", "rooms", "models", "defaultModel", "exchangeTurns"];
+function blockedForFailure(bot, code, sessionId) {
+  const blocked = bot?.blocked;
+  return blocked != null && blocked.code === code && (blocked.sessionId === void 0 || blocked.sessionId === sessionId) ? blocked : void 0;
+}
+function retryShownForFailure(bot, code, sessionId) {
+  const blocked = CREDENTIAL_CODES.has(code) && bot?.blocked?.code === code ? bot.blocked : blockedForFailure(bot, code, sessionId);
+  return retryShown(code, blocked);
+}
+function renderRepeatBadge(count, key) {
+  if (!Number.isInteger(count) || count <= 1) return null;
+  const label = t("Repeated {count} times", { count });
+  return (0, import_react60.createElement)(
+    "span",
+    { ...key !== void 0 ? { key } : {}, className: "bt-fail-count", title: label },
+    (0, import_react60.createElement)("span", { "aria-hidden": true }, `×${count}`),
+    (0, import_react60.createElement)("span", { className: "bt-sr" }, label)
+  );
+}
+function groupFailureOwner(roster, sessionId) {
+  for (const room2 of roster.rooms ?? []) {
+    const member = Object.entries(room2.memberSessions ?? {}).find(([, current2]) => current2 === sessionId);
+    if (member !== void 0) return { bot: roster.byId?.[member[0]], roomId: room2.id };
+  }
+  return void 0;
+}
+function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
+  const roster = useRosterPick(useRoster, FAILURE_ROSTER_FIELDS);
+  const failRow = node?.data ?? {};
+  const chatBot = roster.byId?.[sessionId];
+  const groupOwner = chatBot === void 0 ? groupFailureOwner(roster, sessionId) : void 0;
+  const bot = chatBot ?? groupOwner?.bot;
+  const host = bot?.failures?.[sessionId];
+  const data = host !== void 0 && host.turn === failRow.turn ? { ...failRow, ...host } : failRow;
+  const later = useTurnClock((state) => Object.keys(state[sessionId] ?? {}).some((turn) => Number(turn) > data.turn));
+  const account = useAccountView(actions);
+  const signedIn = account?.status === "credential-stored";
+  const topUp = topUpOf(account);
+  const [keying, setKeying] = (0, import_react60.useState)(false);
+  const [retry, setRetry] = (0, import_react60.useState)("idle");
+  const [switching, setSwitching] = (0, import_react60.useState)("idle");
+  const [error, setError] = (0, import_react60.useState)("");
+  const [joining, setJoining] = (0, import_react60.useState)(null);
+  const blocked = blockedForFailure(bot, data.code, sessionId);
+  const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster);
+  const status = data.status ?? blocked?.status;
+  const text = failureText(data.code, { name: bot?.name ?? t("This Bot"), provider: providerName(roster, provider), status });
+  const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : "";
+  const facts2 = failureFacts(data, blocked);
+  const current2 = bot !== void 0 && (currentPart(bot) === sessionId || groupOwner !== void 0) && !later;
+  const moveToAccount = () => {
+    const model = accountModel(roster);
+    if (model === void 0) {
+      actions.showDetails?.(sessionId);
+      return;
+    }
+    if (model === bot.model) return;
+    setError("");
+    void Promise.resolve(actions.updateBot(bot.id, { model })).catch((failure) => setError(hostText(failure?.message ?? String(failure))));
+  };
+  const listed = accountModel(roster);
+  (0, import_react60.useEffect)(() => {
+    if (joining === null || !signedIn) return void 0;
+    if (bot === void 0 || bot.model !== joining.from) {
+      setJoining(null);
+      return void 0;
+    }
+    if (listed !== void 0) {
+      setJoining(null);
+      moveToAccount();
+      return void 0;
+    }
+    void actions.refreshModels?.();
+    const timer3 = setTimeout(() => {
+      setJoining(null);
+      actions.showDetails?.(sessionId);
+    }, ACCOUNT_MODELS_WAIT_MS);
+    return () => clearTimeout(timer3);
+  }, [joining, signedIn, listed]);
+  const mergedRepeat = Number.isInteger(data.repeatCount) && data.repeatCount > 1 ? data.repeatCount : 1;
+  const repeatBadge = renderRepeatBadge(mergedRepeat);
+  const settled = () => (0, import_react60.createElement)(
+    "div",
+    { className: "bt-fail", "data-settled": "", role: "status" },
+    (0, import_react60.createElement)("div", { className: "bt-fail-head" }, (0, import_react60.createElement)("span", { className: "bt-fail-dot", "aria-hidden": true }), (0, import_react60.createElement)("span", { className: "bt-fail-text" }, text), repeatBadge),
+    reason ? (0, import_react60.createElement)("div", { className: "bt-fail-reason", "data-provider-reason": "" }, reason) : null,
+    (0, import_react60.createElement)(TechnicalDetails, { facts: facts2 })
+  );
+  if (!current2) return settled();
+  const official = provider === OFFICIAL;
+  const canSignIn = typeof actions.signIn === "function" && actions.canSignIn?.() === true;
+  const keyHere = typeof actions.setProviderKey === "function" && provider !== void 0;
+  const keyElsewhere = official && actions.openHarnessOnboarding ? () => actions.openHarnessOnboarding(OFFICIAL) : manageModels(actions);
+  const viaAccount = () => {
+    if (signedIn) {
+      moveToAccount();
+      return;
+    }
+    setJoining({ from: bot.model });
+    actions.signIn();
+  };
+  const startNewPart = (options) => {
+    setSwitching("busy");
+    setError("");
+    const request2 = options === void 0 ? actions.newPart(bot.id, sessionId) : actions.newPart(bot.id, sessionId, options);
+    void Promise.resolve(request2).then(() => setSwitching("sent"), (failure) => {
+      setSwitching("idle");
+      setError(hostText(failure?.message ?? String(failure)));
+    });
+  };
+  const runs = {
+    key: keyHere ? () => setKeying((value) => !value) : keyElsewhere,
+    rekey: keyHere ? () => setKeying((value) => !value) : keyElsewhere,
+    "sign-in": viaAccount,
+    "use-account": viaAccount,
+    "sign-in-again": () => actions.signIn(),
+    "new-part": typeof actions.newPart === "function" ? startNewPart : void 0,
+    model: actions.showDetails ? () => actions.showDetails(sessionId) : void 0,
+    "model-settings": manageModels(actions)
+  };
+  const fixes = fixesFor(data.code, { canSignIn, official, topUp: topUp !== void 0, onAccount: provider === ACCOUNT }).filter((fix) => fix === "top-up" || runs[fix] !== void 0);
+  const repeatedCount = Math.max(Number.isInteger(data.consecutive) ? data.consecutive : 1, mergedRepeat);
+  const repeatedCleanPart = !fixes.includes("new-part") && repeatedCount >= 2 && isConsecutiveRecoverableCode(data.code, status) && typeof actions.newPart === "function";
+  const asked = isHiddenTurn(roster, sessionId, data.turn);
+  const retrying = !asked && typeof actions.resume === "function" && retryShownForFailure(bot, data.code, sessionId);
+  const retryFirst = retrying && (fixes.length === 0 || CREDENTIAL_CODES.has(data.code));
+  const resume = () => {
+    setRetry("busy");
+    setError("");
+    void Promise.resolve(actions.resume(bot.id, { sessionId, roomId: groupOwner?.roomId })).then(() => setRetry("sent"), (failure) => {
+      setRetry("idle");
+      setError(hostText(failure?.message ?? String(failure)));
+    });
+  };
+  const button = (fix, primary) => {
+    const className = primary ? "bt-send bt-fail-go" : "bt-soft bt-soft-sm";
+    if (fix === "top-up") {
+      return (0, import_react60.createElement)("a", { key: fix, className: `${className} bt-fail-link`, href: data.code === "ACCOUNT_QUOTA" ? topUp : TOP_UP_URL, target: "_blank", rel: "noopener noreferrer" }, FIX_LABELS[fix]());
+    }
+    if (fix === "new-part") {
+      return (0, import_react60.createElement)("button", { key: fix, type: "button", className, disabled: switching !== "idle", onClick: () => startNewPart() }, switching === "idle" ? FIX_LABELS[fix](data.code) : t("Starting a new part…"));
+    }
+    const toggles = keyHere && (fix === "key" || fix === "rekey");
+    return (0, import_react60.createElement)("button", { key: fix, type: "button", className, "aria-expanded": toggles ? keying : void 0, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn));
+  };
+  const paused = PAUSED_CODES.has(data.code);
+  const retryButton = (primary) => (0, import_react60.createElement)("button", { key: "retry", type: "button", className: primary ? "bt-send bt-fail-go" : "bt-soft bt-soft-sm", disabled: retry !== "idle", onClick: resume }, retry === "idle" ? paused ? t("Continue") : t("Retry") : paused ? t("Continuing…") : t("Retrying…"));
+  const cleanPartButton = repeatedCleanPart ? (0, import_react60.createElement)("button", {
+    key: "new-part",
+    type: "button",
+    className: "bt-soft bt-soft-sm",
+    disabled: switching !== "idle",
+    onClick: () => startNewPart({ clean: true })
+  }, switching === "idle" ? t("Start a clean part") : t("Starting a new part…")) : null;
+  const row = retryFirst ? [retryButton(true), ...fixes.map((fix) => button(fix, false)), cleanPartButton] : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null, cleanPartButton];
+  if (!row.some(Boolean)) return settled();
+  return (0, import_react60.createElement)(
+    "div",
+    { className: "bt-fail", role: "status" },
+    (0, import_react60.createElement)("div", { className: "bt-fail-head" }, (0, import_react60.createElement)("span", { className: "bt-fail-dot", "aria-hidden": true }), (0, import_react60.createElement)("span", { className: "bt-fail-text" }, text), repeatBadge),
+    reason ? (0, import_react60.createElement)("div", { className: "bt-fail-reason", "data-provider-reason": "" }, reason) : null,
+    repeatedCleanPart ? (0, import_react60.createElement)("div", { className: "bt-fail-hint" }, t("Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.", { count: repeatedCount })) : null,
+    (0, import_react60.createElement)("div", { className: "bt-fail-actions" }, row),
+    keying && keyHere ? (0, import_react60.createElement)(ModelKeyCard, { model: { provider, providerName: providerName(roster, provider) }, actions, onSaved: () => setKeying(false) }) : null,
+    error ? (0, import_react60.createElement)("div", { className: "bt-fail-error", role: "alert" }, error) : null,
+    (0, import_react60.createElement)(TechnicalDetails, { facts: facts2 })
+  );
+}
+function groupFailureHint(code) {
+  switch (code) {
+    case "MISSING_CREDENTIAL":
+    case "INVALID_CREDENTIAL":
+    case "AUTH":
+      return t("Check its model API key in Settings.");
+    case "ACCOUNT_SIGN_IN_REQUIRED":
+    case "ACCOUNT_SIGNED_OUT":
+    case "ACCOUNT_TOKEN_INVALID":
+      return t("Sign in to the DeepSeek account again.");
+    case "QUOTA":
+    case "ACCOUNT_QUOTA":
+    case "LOCAL_AGENT_QUOTA":
+      return t("Top up the account or switch its model.");
+    case "CONTEXT_WINDOW_EXCEEDED":
+      return t("Switch to a larger-context model or start a new part.");
+    case "IMAGE_REQUEST_TOO_LARGE":
+    case "REQUEST_TOO_LARGE":
+      return t("Send less content or switch its model.");
+    case "TOOL_HISTORY_INVALID":
+    case "INVALID_REPLAY_STATE":
+      return t("Start a new part for this Bot to continue.");
+    case "INPUT_CONTENT_BLOCKED":
+    case "CONTENT_POLICY":
+    case "CONTENT_REFUSED":
+      return t("Edit the input or start a clean part.");
+    case "UNKNOWN_MODEL":
+    case "MODEL_UNSUPPORTED":
+    case "NO_ADAPTER":
+    case "UNSUPPORTED_CONTENT":
+    case "UNSUPPORTED_OPTION":
+    case "UNSUPPORTED_REASONING_EFFORT":
+    case "INVALID_CONFIG":
+    case "LOCAL_AGENT_MODEL":
+      return t("Switch its model in Bot settings.");
+    case "RATE_LIMIT":
+    case "LOCAL_AGENT_BUSY":
+      return t("Wait a moment, then ask it to go on.");
+    case "TIMEOUT":
+    case "TRANSPORT":
+    case "SERVER":
+    case "STREAM_CLOSED":
+    case "EMPTY_RESPONSE":
+    case "INVALID_TOOL_ARGUMENTS":
+    case "MALFORMED_RESPONSE":
+    case "INTERRUPTED":
+    case "LOCAL_AGENT_EXIT":
+    case "LOCAL_AGENT_ERROR":
+      return t("Ask it to go on, or switch its model.");
+    case "LOCAL_AGENT_MISSING":
+    case "LOCAL_AGENT_SIGNIN":
+    case "LOCAL_AGENT_MODE":
+      return t("Check its local agent settings or switch its model.");
+    case "CLIENT_UPGRADE_REQUIRED":
+      return t("Update DS Bot to use this model service.");
+    default:
+      return t("Switch its model or ask it to go on.");
+  }
+}
+function GroupFailureEvent({ reply, bot }) {
+  const [open, setOpen] = (0, import_react60.useState)(false);
+  const [copied, setCopied] = (0, import_react60.useState)(false);
+  const reason = failureLabelWithStatus(reply.code, reply.status, reply.text);
+  const hint = groupFailureHint(reply.code);
+  const extracted = shouldShowProviderReason(reply.code, reply.status) ? extractProviderReason(reply.text, reply.code, reply.status) : "";
+  const detail = extracted !== "" && extracted !== reason ? extracted : "";
+  const facts2 = failureFacts({
+    code: reply.code,
+    status: reply.status,
+    requestId: reply.requestId,
+    message: reply.text
+  });
+  const title = [reply.code, reply.status, isAuthLikeFailure(reply.code, reply.status) ? "" : reply.text].filter(Boolean).join(" · ") || void 0;
+  const copy2 = () => {
+    const text = facts2.map(([name, , value]) => `${name}: ${value}`).join("\n");
+    const write = navigator.clipboard?.writeText ? () => navigator.clipboard.writeText(text) : () => Promise.resolve((0, import_dsh_client_ui_primitives.writeClipboard)(text));
+    void Promise.resolve(write()).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1e3);
+    }).catch(() => {
+    });
+  };
+  const repeatCount = Number.isInteger(reply.repeatCount) && reply.repeatCount > 1 ? reply.repeatCount : 1;
+  const failBadges = [
+    renderRepeatBadge(repeatCount, "repeat"),
+    facts2.length > 0 ? (0, import_react60.createElement)("span", { key: "toggle", className: "bt-fail-row-toggle-label" }, open ? t("Hide details") : t("Details")) : null
+  ].filter(Boolean);
+  return (0, import_react60.createElement)(
+    DeepViewRow,
+    {
+      className: "bt-event bt-event-error bt-fail-row",
+      headClassName: facts2.length > 0 ? "bt-fail-row-toggle" : "",
+      isError: true,
+      label: t("{name} stopped: {reason}. {hint}", { name: bot.name, reason, hint }),
+      summary: detail && !open ? (0, import_react60.createElement)("span", { className: "bt-fail-row-reason", "data-provider-reason": "" }, detail) : null,
+      summaryTitle: detail || void 0,
+      badges: failBadges.length > 0 ? failBadges : null,
+      hasBody: facts2.length > 0,
+      expanded: open,
+      onToggle: facts2.length > 0 ? () => setOpen((value) => !value) : null,
+      dataAttrs: { role: "status", title }
+    },
+    (0, import_react60.createElement)(
+      "div",
+      { className: "bt-fail-row-details" },
+      (0, import_react60.createElement)("dl", null, facts2.map(([name, label, value]) => [(0, import_react60.createElement)("dt", { key: `${name}:t` }, label), (0, import_react60.createElement)("dd", { key: `${name}:d` }, value)])),
+      (0, import_react60.createElement)("button", { type: "button", className: "bt-fail-copy", onClick: copy2 }, copied ? (0, import_react60.createElement)(CheckIcon) : (0, import_react60.createElement)(CopyIcon), copied ? t("Copied") : t("Copy"))
+    )
+  );
+}
+var TURN_ERROR_CSS = `
+.bt-fail{display:flex;flex-direction:column;gap:10px;margin:4px 0 6px;width:max-content;max-width:min(550px,86%);padding:12px 14px;border-radius:16px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);box-sizing:border-box;color:var(--bt-ink);font-size:14px;line-height:20px}
+.bt-fail[data-settled]{gap:4px;margin:2px 0 4px;padding:8px 12px;border-radius:12px;background:color-mix(in srgb,var(--bt-danger) 5%,transparent);box-shadow:inset 0 0 0 .5px color-mix(in srgb,var(--bt-danger) 20%,var(--bt-line));color:var(--bt-ink-2);font-size:13px;line-height:18px}
+.bt-fail-head{display:flex;align-items:flex-start;gap:8px;min-width:0}
+.bt-fail-dot{flex:none;width:7px;height:7px;margin-top:6.5px;border-radius:50%;background:var(--bt-danger)}
+.bt-fail[data-settled] .bt-fail-dot{margin-top:5.5px}
+.bt-fail-text{min-width:0;overflow-wrap:anywhere}
+.bt-fail-count{flex:none;display:inline-flex;align-items:center;justify-content:center;height:18px;padding:0 6px;margin-top:1px;border-radius:999px;background:var(--bt-danger-soft);color:var(--bt-danger);font-size:11px;line-height:16px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bt-fail[data-settled] .bt-fail-count{margin-top:0}
+.bt-fail-reason{margin-left:15px;padding:6px 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:17px;overflow-wrap:anywhere;user-select:text}
+.bt-fail[data-settled] .bt-fail-reason{background:none;padding:0;font-size:11.5px;line-height:16px;color:var(--bt-ink-3)}
+.bt-fail-hint{margin-left:15px;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-fail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:15px}
+.bt-fail-actions .bt-fail-go{height:28px;padding:0 12px;font:inherit;font-size:12px}
+.bt-fail-link{display:inline-flex;align-items:center;box-sizing:border-box;text-decoration:none}
+.bt-fail:has(.bt-model-key){width:min(480px,86%)}
+.bt-fail .bt-q.bt-model-key{margin:0 0 0 15px;width:auto;padding:0;background:none;box-shadow:none;border-radius:0;animation:none}
+.bt-fail-error{margin-left:15px;font-size:12px;line-height:17px;color:var(--bt-danger);overflow-wrap:anywhere}
+.bt-fail-tech{margin-left:15px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
+.bt-fail-tech summary{width:max-content;cursor:pointer;color:var(--bt-ink-3)}
+.bt-fail-tech summary:hover{color:var(--bt-ink-2)}
+.bt-fail-tech dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;margin:6px 0}
+.bt-fail-tech dt{color:var(--bt-ink-3)}
+.bt-fail-tech dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+.bt-fail-copy{display:inline-flex;align-items:center;gap:4px}
+.bt-fail-copy svg{width:13px;height:13px}
+.bt-event.bt-fail-row{margin:6px auto;max-width:min(580px,92%);text-align:left;box-sizing:border-box}
+.bt-event.bt-fail-row .bt-fail-row-details{font-size:11.5px;line-height:16px;color:var(--bt-ink-2)}
+.bt-event.bt-fail-row .bt-fail-row-details dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;margin:0 0 6px}
+.bt-event.bt-fail-row .bt-fail-row-details dt{color:var(--bt-ink-3)}
+.bt-event.bt-fail-row .bt-fail-row-details dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+.bt-event.bt-fail-row .bt-fail-copy{height:24px;padding:0 8px;border:0;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2);font:inherit;font-size:11.5px;cursor:pointer}
+.bt-event.bt-fail-row .bt-fail-copy:hover{background:var(--bt-active);color:var(--bt-ink)}
+`;
+
 // src/client/transcript-grouping.js
 var import_react61 = require("react");
 init_i18n();
+init_text();
 var ROLE_PREFIX = { stopped: "Stopped by", cancelled: "Cancelled by", note: "Note from", ask_back: "Question from", answer: "Answer from", reply: "Reply from" };
+var GROUP_ACTION_RE = /^(Created group|Updated|Nothing changed in|Deleted|Posted in) "([^"]+)"/;
+var MEMORY_SAVED = /^(Saved to|Updated in|Removed from) /;
+var MEMORY_ALREADY = /^Already in /;
+var MEMORY_TEAM = /^(team|团队|共享)$/i;
+var MEMORY_OWN = /^(own|me|mine|self|yours?|自己|我)$/i;
+var MEMORY_GROUP = /^(group|this group|群|本群|群聊)$/i;
 var joinLabel = (p, n) => !n ? p : /[:：]$/.test(p) ? `${p}${n}` : `${p} ${n}`;
-function summarizeEventGroup(items, { roster = null } = {}) {
+function findRosterBot(roster, ref) {
+  if (!ref || !roster) return void 0;
+  if (roster.byId?.[ref]) return roster.byId[ref];
+  const low = String(ref).toLowerCase();
+  return Array.isArray(roster.bots) ? roster.bots.find((b2) => typeof b2?.name === "string" && b2.name.toLowerCase() === low) : void 0;
+}
+function summarizeEventGroup(items, { roster = null, sessionId = "" } = {}) {
   const bots = [];
   const seen = /* @__PURE__ */ new Set();
+  const addBot = (bot) => {
+    const key = bot?.id || bot?.name;
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    bots.push(bot);
+  };
   let preview = "";
+  const self = roster?.byId?.[sessionId];
   for (const item of Array.isArray(items) ? items : []) {
     if (!item) continue;
-    let bot = null;
     if (item.kind === "event") {
-      if (item.role === "report") preview = joinLabel(t("Replies from"), roster?.roomsById?.[item.roomId]?.name ?? t("a group chat"));
-      else {
-        bot = roster?.byId?.[item.botId] ?? { id: item.botId, name: item.name ?? t("a Bot"), color: "gray" };
-        preview = joinLabel(t(ROLE_PREFIX[item.role] ?? "Message from"), bot.name);
+      const evKind = item.eventKind ?? item.role;
+      switch (evKind) {
+        case "update":
+          preview = t("Profile updated");
+          break;
+        case "resume":
+          preview = t("Picked up its work after a restart");
+          break;
+        case "retry":
+          preview = t("Asked to make the tool call it wrote as text");
+          break;
+        case "continue":
+          preview = t("Went on after the failed turn");
+          break;
+        case "schedule":
+          preview = item.text ? t("Scheduled task: {text}", { text: item.text }) : t("Routine started");
+          break;
+        case "report":
+          preview = joinLabel(t("Replies from"), roster?.roomsById?.[item.roomId]?.name ?? t("a group chat"));
+          break;
+        default: {
+          const sender = roster?.byId?.[item.botId] ?? { id: item.botId, name: item.name ?? t("a Bot"), color: "gray" };
+          addBot(sender);
+          preview = joinLabel(t(ROLE_PREFIX[evKind] ?? "Message from"), sender.name);
+          break;
+        }
       }
-    } else if (item.reply) {
+      continue;
+    }
+    if (item.kind === "tool" && item.block) {
+      for (const call2 of walkCalls(item.block)) {
+        const tool = toolName(call2);
+        const { text: arg } = toolArgs(call2);
+        const res = contentText(call2.content);
+        switch (tool) {
+          case "wait_for_script":
+            preview = arg("action") === "kill" ? t("Stopped script") : arg("action") === "status" ? t("Checked script status") : t("Script finished");
+            break;
+          case "message_bot": {
+            const target = findRosterBot(roster, arg("to")) ?? { name: arg("to") ?? "…", color: "gray" };
+            addBot(target);
+            preview = joinLabel(t("Messaged"), target.name);
+            break;
+          }
+          case "delegate_work": {
+            const target = findRosterBot(roster, arg("to")) ?? { name: arg("to") ?? "…", color: "gray" };
+            addBot(target);
+            preview = joinLabel(/^Paused work\b/.test(res) ? t("Paused delegation to") : t("Delegated to"), target.name);
+            break;
+          }
+          case "note_bot": {
+            const target = findRosterBot(roster, arg("to")) ?? { name: arg("to") ?? "…", color: "gray" };
+            addBot(target);
+            preview = joinLabel(t("Left a note for"), target.name);
+            break;
+          }
+          case "cancel_work": {
+            const raw = arg("target");
+            const target = findRosterBot(roster, raw);
+            if (target) {
+              addBot(target);
+              preview = joinLabel(t("Cancelled work for"), target.name);
+            } else preview = raw ? t("Cancelled work {ref}", { ref: raw }) : t("Cancelled work");
+            break;
+          }
+          case "ask_back":
+            preview = t("Asked caller for input");
+            break;
+          case "answer_work":
+            preview = t("Answered teammate");
+            break;
+          case "stop_bot": {
+            const target = findRosterBot(roster, arg("bot")) ?? { name: arg("bot") ?? "…", color: "gray" };
+            addBot(target);
+            preview = joinLabel(t("Stopped"), target.name);
+            break;
+          }
+          case "create_bot": {
+            const created = findRosterBot(roster, arg("name"));
+            if (created) {
+              addBot(created);
+              preview = joinLabel(t("Created"), created.name);
+            }
+            break;
+          }
+          case "update_bot": {
+            const target = findRosterBot(roster, arg("name")) ?? findRosterBot(roster, arg("bot")) ?? (!arg("bot") ? self : void 0);
+            if (target) {
+              addBot(target);
+              preview = joinLabel(t("Updated"), target.name);
+            }
+            break;
+          }
+          case "create_group":
+          case "update_group":
+          case "delete_group":
+          case "post_to_group": {
+            const m = GROUP_ACTION_RE.exec(res);
+            const verb = { create_group: "Created group", update_group: "Updated group", delete_group: "Deleted group", post_to_group: "Posted in" }[tool];
+            if (m) preview = joinLabel(t(verb), m[2]);
+            break;
+          }
+          case "read_group_chat": {
+            const room2 = (roster?.rooms ?? []).find((r) => r?.name === arg("group"));
+            if (room2) preview = joinLabel(t("Read"), room2.name);
+            break;
+          }
+          case "bot_remember":
+          case "remember":
+          case "bot_forget":
+          case "forget": {
+            if (MEMORY_ALREADY.test(res)) {
+              preview = t("Already saved");
+              break;
+            }
+            const named = String(arg("scope") ?? "").trim();
+            const team = MEMORY_TEAM.test(named);
+            const other = team || named === "" ? void 0 : findRosterBot(roster, named);
+            const target = other && other.id !== self?.id ? other : self;
+            if (target) {
+              if (target !== self && !MEMORY_OWN.test(named) && !MEMORY_GROUP.test(named)) addBot(target);
+              preview = team ? t("Team memory updated") : target === self ? t("Memory updated") : t("Updated {name}'s memory", { name: target.name });
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      }
+      continue;
+    }
+    if (item.reply) {
       const r = item.reply;
-      bot = roster?.byId?.[r.botId] ?? (r.name ? { id: r.botId, name: r.name, color: r.color ?? "gray" } : null);
+      const bot = roster?.byId?.[r.botId] ?? (r.name ? { id: r.botId, name: r.name, color: r.color ?? "gray" } : null);
       if (r.kind === "goal" || r.kind === "folder") preview = r.text ? String(r.text) : t("Goal updated");
       else if (bot?.name) preview = bot.name;
-    }
-    const key = bot?.id || bot?.name;
-    if (key && !seen.has(key)) {
-      seen.add(key);
-      bots.push(bot);
+      addBot(bot);
     }
   }
   return { bots: bots.slice(0, 3), preview };
 }
-function EventGroup({ count, bots = [], preview = "", className = "", children }) {
-  const [open, setOpen] = (0, import_react61.useState)(false);
-  const shown = Array.isArray(bots) ? bots.slice(0, 3) : [];
+var MAX_EXPANDED_GROUPS = 200;
+var expandedEventGroups = /* @__PURE__ */ new Set();
+function EventGroup({ groupKey, items, roster = null, sessionId = "", count, bots, preview, className = "", children }) {
+  const [open, setOpen] = (0, import_react61.useState)(() => Boolean(groupKey && expandedEventGroups.has(groupKey)));
+  const list = Array.isArray(items) ? items : null;
+  const derived = list !== null && bots === void 0 && preview === void 0 ? summarizeEventGroup(list, { roster, sessionId }) : null;
+  const shown = Array.isArray(derived ? derived.bots : bots) ? (derived ? derived.bots : bots).slice(0, 3) : [];
+  const labelPreview = derived ? derived.preview : preview ?? "";
+  const total = count ?? list?.length ?? 0;
+  const toggle = () => setOpen((prev) => {
+    const next = !prev;
+    if (groupKey) {
+      if (next) {
+        expandedEventGroups.delete(groupKey);
+        expandedEventGroups.add(groupKey);
+        if (expandedEventGroups.size > MAX_EXPANDED_GROUPS) {
+          expandedEventGroups.delete(expandedEventGroups.values().next().value);
+        }
+      } else {
+        expandedEventGroups.delete(groupKey);
+      }
+    }
+    return next;
+  });
   return (0, import_react61.createElement)(
     "div",
-    { className: className ? `bt-event-group ${className}` : "bt-event-group", "data-open": open ? "" : void 0, "data-event-count": String(count) },
+    { className: className ? `bt-event-group ${className}` : "bt-event-group", "data-open": open ? "" : void 0, "data-event-count": String(total) },
     (0, import_react61.createElement)(
       "button",
-      { type: "button", className: "bt-event-group-toggle", "aria-expanded": open, onClick: () => setOpen((v) => !v) },
+      { type: "button", className: "bt-event-group-toggle", "aria-expanded": open, onClick: toggle },
       shown.length > 0 ? (0, import_react61.createElement)("span", { className: "bt-event-group-marks", "aria-hidden": true }, shown.map((bot, i) => (0, import_react61.createElement)("span", { key: bot.id ?? bot.name ?? i, className: "bt-event-group-mark" }, (0, import_react61.createElement)(BotMark, { bot, size: 15 })))) : null,
-      (0, import_react61.createElement)("span", { className: "bt-event-group-label" }, t("{count} activity updates", { count })),
-      preview ? (0, import_react61.createElement)("span", { className: "bt-event-group-sep", "aria-hidden": true }, "·") : null,
-      preview ? (0, import_react61.createElement)("span", { className: "bt-event-group-preview" }, preview) : null,
+      (0, import_react61.createElement)("span", { className: "bt-event-group-label" }, t("{count} activity updates", { count: total })),
+      labelPreview ? (0, import_react61.createElement)("span", { className: "bt-event-group-sep", "aria-hidden": true }, "·") : null,
+      labelPreview ? (0, import_react61.createElement)("span", { className: "bt-event-group-preview" }, labelPreview) : null,
       (0, import_react61.createElement)("span", { className: "bt-event-group-chev", "aria-hidden": true }, (0, import_react61.createElement)(ChevronDownIcon))
     ),
     open ? (0, import_react61.createElement)("div", { className: "bt-event-group-list" }, children) : null
+  );
+}
+function memoryFailure(code) {
+  if (!code) return void 0;
+  switch (code) {
+    case "memory/empty":
+      return t("Write something to save");
+    case "memory/no-match":
+      return t("No saved entry matched");
+    case "memory/refused":
+    case "memory/denied":
+      return t("The memory refused this change");
+    default:
+      return t("The memory could not be changed");
+  }
+}
+function MemoryEvent({ sessionId, scope, tool, result, failed, code, roster, actions, findBot: findBot2 }) {
+  const self = roster.byId[sessionId];
+  const room2 = roster.roomsById[sessionId];
+  const named = String(scope ?? "").trim();
+  const team = MEMORY_TEAM.test(named);
+  const other = team || named === "" ? void 0 : findBot2(named);
+  const target = other && other.id !== self?.id ? other : self;
+  const panel = team ? self?.id : MEMORY_OWN.test(named) ? self?.id : MEMORY_GROUP.test(named) ? room2?.id : named === "" ? room2?.id ?? self?.id : other?.id;
+  if (!failed && MEMORY_ALREADY.test(result)) {
+    return (0, import_react61.createElement)(
+      "div",
+      { className: "bt-event" },
+      panel === void 0 ? (0, import_react61.createElement)("span", null, (0, import_react61.createElement)(MemoryIcon), t("Already saved")) : (0, import_react61.createElement)("button", { type: "button", onClick: () => actions.openMemory(panel) }, (0, import_react61.createElement)(MemoryIcon), t("Already saved"))
+    );
+  }
+  if (!failed && MEMORY_SAVED.test(result)) {
+    if (!target) return (0, import_react61.createElement)(CellEmpty);
+    const label2 = team ? t("Team memory updated") : target === self ? t("Memory updated") : t("Updated {name}'s memory", { name: target.name });
+    return (0, import_react61.createElement)(
+      "div",
+      { className: "bt-event" },
+      (0, import_react61.createElement)("button", { type: "button", title: result, onClick: () => actions.openMemory(target.id) }, (0, import_react61.createElement)(MemoryIcon), label2)
+    );
+  }
+  const reason = memoryFailure(code);
+  const label = failed ? tool === "forget" || tool === "bot_forget" ? t("Couldn't remove from memory") : t("Couldn't save to memory") : t("Memory not changed");
+  return (0, import_react61.createElement)(
+    "div",
+    { className: "bt-event bt-event-error", role: "status", title: code },
+    (0, import_react61.createElement)("span", null, (0, import_react61.createElement)(MemoryIcon), label),
+    reason ? (0, import_react61.createElement)("span", null, ` · ${reason}`) : null,
+    panel === void 0 ? null : (0, import_react61.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.openMemory(panel) }, t("Manage"))
+  );
+}
+function helperFailureReason(reply) {
+  let why;
+  switch (reply.stopReason) {
+    case "max-tokens":
+      why = t("Reached the output limit");
+      break;
+    case "aborted":
+      why = t("Stopped before finishing");
+      break;
+    case "refusal":
+      why = t("Declined the task");
+      break;
+    case "error":
+      why = t("Run failed");
+      break;
+    default:
+      why = reply.stopReason ? `${t("Run failed")} (${reply.stopReason})` : reply.text || t("Run failed");
+      break;
+  }
+  return reply.helper ? `${reply.helper} (${why})` : why;
+}
+function RoomPauseEvent({ reply, bot, room: room2, canResume, actions }) {
+  const [busy, setBusy] = (0, import_react61.useState)(false);
+  const onContinue = () => {
+    if (busy || !room2?.id) return;
+    setBusy(true);
+    Promise.resolve(actions.resumeRoomPause(room2.id)).catch((error) => actions.reportError?.(error, "room-pause")).finally(() => setBusy(false));
+  };
+  return (0, import_react61.createElement)(
+    "div",
+    { className: "bt-event" },
+    (0, import_react61.createElement)("span", null, reply.idle ? t("{names} went back and forth {count} times without progress and paused. Write here to go on", { count: reply.count, names: [bot.name, ...reply.names ?? []].join(t(" and ")) }) : t("Paused after {count} Bot relays. Waiting: {names}", { count: reply.count, names: (reply.names ?? []).join(t(" and ")) })),
+    canResume ? (0, import_react61.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: onContinue }, t("Continue")) : null
+  );
+}
+function RelayEvent({ reply, bot, room: room2, sessionId, actions, latestPaused = false }) {
+  if (reply.kind === "failed") {
+    return (0, import_react61.createElement)(GroupFailureEvent, { reply, bot });
+  }
+  if (reply.kind === "helper-failed") {
+    return (0, import_react61.createElement)(
+      "div",
+      { className: "bt-event bt-event-error", role: "status", title: reply.text || void 0 },
+      t("{name}'s background helper did not finish: {reason}. Ask it to go on if it still matters.", { name: bot.name, reason: helperFailureReason(reply) })
+    );
+  }
+  if (reply.kind === "lookup") {
+    return (0, import_react61.createElement)(
+      "div",
+      { className: "bt-event" },
+      reply.text ? t("{name} looked up its own chat for “{text}”", { name: bot.name, text: reply.text }) : t("{name} looked up its own chat", { name: bot.name })
+    );
+  }
+  if (reply.kind === "missed") {
+    return (0, import_react61.createElement)("div", { className: "bt-event" }, t("{name} didn't answer in time", { name: bot.name }));
+  }
+  if (reply.kind === "admin-passed") {
+    return (0, import_react61.createElement)(
+      "div",
+      { className: "bt-event" },
+      t("{name} did not answer or delegate to anyone. The user can address a member with @Name.", { name: bot.name })
+    );
+  }
+  if (reply.kind === "paused") {
+    const canResume = latestPaused && room2?.idlePaused !== void 0 && typeof actions?.resumeRoomPause === "function";
+    return (0, import_react61.createElement)(RoomPauseEvent, { reply, bot, room: room2, canResume, actions });
+  }
+  if (reply.kind === "resumed") {
+    return (0, import_react61.createElement)("div", { className: "bt-event" }, t("{name} was cut off by a restart and picked its work back up", { name: bot.name }));
+  }
+  if (reply.kind === "cut") {
+    return (0, import_react61.createElement)("div", { className: "bt-event" }, t("{name} was cut off by a restart again and stopped", { name: bot.name }));
+  }
+  if (reply.kind === "approval" || reply.kind === "working") {
+    return (0, import_react61.createElement)(
+      "div",
+      { className: "bt-event" },
+      (0, import_react61.createElement)(
+        "button",
+        { type: "button", className: "bt-event-whole", onClick: () => actions.showDetails(sessionId) },
+        (0, import_react61.createElement)(BotMark, { bot, size: 16 }),
+        (0, import_react61.createElement)("span", { className: "bt-event-name" }, t(reply.kind === "working" ? "{name} started on it" : "{name} paused for your approval", { name: bot.name }))
+      )
+    );
+  }
+  if (reply.kind === "folder") {
+    return (0, import_react61.createElement)("div", { className: "bt-event" }, reply.text);
+  }
+  if (reply.kind === "schedule") {
+    if (isScheduleChangeText(reply.text)) return null;
+    return (0, import_react61.createElement)("div", { className: "bt-event" }, reply.text ? t("Scheduled task: {text}", { text: reply.text.slice(0, 80) }) : t("Routine started"));
+  }
+  if (reply.kind === "stopped") {
+    return (0, import_react61.createElement)("div", { className: "bt-event" }, t("You stopped {name}'s work", { name: bot.name }));
+  }
+  if (reply.kind === "done") {
+    const line = (0, import_react61.createElement)("div", { className: "bt-event" }, t("{name} finished its work", { name: bot.name }));
+    return reply.changes === void 0 ? line : (0, import_react61.createElement)(import_react61.Fragment, null, line, (0, import_react61.createElement)(ChangesCard, { changes: reply.changes, actions }));
+  }
+  return null;
+}
+var MAX_SETTLED_ROWS = 120;
+var settledRows = /* @__PURE__ */ new Map();
+function GroupReplies({ sessionId, callId, done, content, roster, actions, useRoster, useUi, useWork, openFile, parts }) {
+  const { GroupMessage: GroupMessage2, EarlierUser: EarlierUser2, Shimmer: Shimmer2, workPhrase: workPhrase2 } = parts;
+  const [live2, setLive] = (0, import_react61.useState)({ replies: [], speaking: [] });
+  (0, import_react61.useEffect)(() => {
+    if (done) return void 0;
+    let stop = false;
+    let timer3;
+    let seen = "";
+    let delay = 1e3;
+    const tick = async () => {
+      try {
+        const result = await actions.roomProgress(sessionId);
+        if (stop) return;
+        if (Array.isArray(result)) {
+          delay = 1e3;
+          const entry = result.find((item) => item.callId === callId) ?? result[0];
+          const key = entry ? JSON.stringify([entry.replies, entry.speaking]) : "";
+          if (entry && key !== seen) {
+            seen = key;
+            setLive({ replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() });
+          }
+        } else {
+          delay = Math.min(delay * 2, 3e4);
+        }
+      } catch {
+        if (stop) return;
+        delay = Math.min(delay * 2, 3e4);
+      }
+      timer3 = setTimeout(tick, document.hidden ? Math.max(5e3, delay) : delay);
+    };
+    void tick();
+    return () => {
+      stop = true;
+      clearTimeout(timer3);
+    };
+  }, [done, sessionId, callId]);
+  const resultText = done ? contentText(content) : "";
+  const range = done ? relayRange(resultText) : void 0;
+  const preview = compressedRelayPreview(resultText);
+  const [recovered, setRecovered] = (0, import_react61.useState)(null);
+  (0, import_react61.useEffect)(() => {
+    if (preview === void 0) return void 0;
+    let stop = false;
+    void actions.groupRelayReplies(sessionId, preview).then((replies2) => {
+      if (!stop) setRecovered({ sessionId, preview, replies: replies2 });
+    });
+    return () => {
+      stop = true;
+    };
+  }, [sessionId, preview]);
+  const rowsKey = range === void 0 ? void 0 : `${sessionId}:${range.from}:${range.to ?? ""}:${range.anchor ?? ""}`;
+  const [view, setView] = (0, import_react61.useState)(() => rowsKey === void 0 ? null : lruGet(settledRows, rowsKey) ?? null);
+  const quiet2 = view?.open === true && view.active !== true;
+  const quietRevision = useRoster?.((value) => quiet2 ? value.revision : void 0);
+  const quietKey = quiet2 ? quietRevision ?? roster.revision : void 0;
+  (0, import_react61.useEffect)(() => {
+    if (rowsKey === void 0) return void 0;
+    const known = lruGet(settledRows, rowsKey);
+    if (known !== void 0) {
+      setView(known);
+      return void 0;
+    }
+    let stop = false;
+    let timer3;
+    let seen = "";
+    let delay = 1e3;
+    const tick = async () => {
+      try {
+        const next = await actions.groupRows(sessionId, range.from, range.to, range.anchor);
+        if (stop) return;
+        if (next !== null && Array.isArray(next?.rows)) {
+          delay = 1e3;
+          if (!next.open) lruSet(settledRows, rowsKey, next, MAX_SETTLED_ROWS);
+          const key = JSON.stringify(next);
+          if (key !== seen) {
+            seen = key;
+            setView(next);
+          }
+          if (!next.open || next.active !== true) return;
+        } else {
+          delay = Math.min(delay * 2, 3e4);
+        }
+      } catch {
+        if (stop) return;
+        delay = Math.min(delay * 2, 3e4);
+      }
+      timer3 = setTimeout(tick, document.hidden ? Math.max(5e3, delay) : delay);
+    };
+    void tick();
+    return () => {
+      stop = true;
+      clearTimeout(timer3);
+    };
+  }, [rowsKey, quietKey]);
+  let replies = live2.replies;
+  let broken = false;
+  if (range !== void 0) {
+    replies = view?.rows ?? live2.replies;
+  } else if (done) {
+    const restored = recovered?.sessionId === sessionId && recovered.preview === preview ? recovered.replies : null;
+    if (Array.isArray(restored)) replies = restored;
+    else {
+      const parsed = parseReplies(resultText);
+      replies = parsed.replies.length ? parsed.replies : live2.replies;
+      broken = parsed.broken;
+    }
+  }
+  const pending = range !== void 0 ? view?.open ? view.speaking ?? [] : [] : done ? [] : live2.speaking;
+  const doing = JSON.parse(useWork?.((work) => JSON.stringify(pending.map((id) => {
+    const entry = work.rooms?.[roster.roomsById[sessionId]?.id]?.find((item) => item.botId === id);
+    return entry ? [entry.tool, entry.tool ? workPhrase2(entry) : "", entry.since, entry.switching === true] : [];
+  }))) ?? "[]");
+  if (replies.length === 0 && pending.length === 0) {
+    return broken ? (0, import_react61.createElement)("div", { className: "bt-group-replies" }, (0, import_react61.createElement)("div", { className: "bt-event" }, t("The group replies could not be shown"))) : (0, import_react61.createElement)(CellEmpty);
+  }
+  const room2 = roster.roomsById[sessionId];
+  const stacked = stackReplies(replies);
+  const compacted = compactGroupReplies(stacked);
+  const latestRound = range === void 0 || view?.open === true;
+  let lastPausedIndex = -1;
+  if (latestRound) {
+    for (let at3 = compacted.length - 1; at3 >= 0; at3 -= 1) {
+      if (compacted[at3].reply?.kind === "paused") {
+        lastPausedIndex = at3;
+        break;
+      }
+    }
+  }
+  const renderRelayEntry = (entry, at3) => {
+    const { reply, index } = entry;
+    const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? "gray" };
+    if (reply.kind === "goal") {
+      return (0, import_react61.createElement)(
+        "div",
+        { key: `goal-${index}`, className: "bt-event", title: reply.text || void 0 },
+        (0, import_react61.createElement)("span", { className: "bt-event-ico", "aria-hidden": true }, (0, import_react61.createElement)(GoalIcon)),
+        goalEventText(reply)
+      );
+    }
+    return (0, import_react61.createElement)(RelayEvent, { key: `${reply.botId ?? reply.kind}-${index}`, reply, bot, room: room2, sessionId, actions, latestPaused: at3 === lastPausedIndex });
+  };
+  return (0, import_react61.createElement)(
+    "div",
+    { className: "bt-group-replies" },
+    compacted.map((entry, at3) => {
+      if (entry.kind === "event-group") {
+        const gKey = `${sessionId}:${callId ?? ""}:event-group:${entry.index}`;
+        return (0, import_react61.createElement)(
+          EventGroup,
+          { key: `event-group-${entry.index}`, groupKey: gKey, items: entry.items, roster, sessionId },
+          entry.items.map((sub2) => renderRelayEntry(sub2, -1))
+        );
+      }
+      const { reply, index, texts: texts2, roomSeqs, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText } = entry;
+      const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? "gray" };
+      if (reply.kind === "user") {
+        return (0, import_react61.createElement)(EarlierUser2, {
+          key: `user-${index}`,
+          row: { ...reply, time },
+          sessionId,
+          roster,
+          actions,
+          showTime: true
+        });
+      }
+      if (reply.kind === "goal" || reply.kind !== void 0) {
+        return renderRelayEntry(entry, at3);
+      }
+      const postMessageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : void 0;
+      const postMessageIds = roomSeqs.length > 1 ? roomSeqs.map((seq) => `line:${seq}`) : void 0;
+      const reactionId = postReactionIdentity({
+        partSessionId: sessionId,
+        sessionId,
+        roster,
+        callId,
+        index,
+        messageId: postMessageId,
+        time
+      });
+      return (0, import_react61.createElement)(GroupMessage2, { key: `${reply.botId}-${index}`, bot, texts: texts2, files, openFile, room: room2, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, anchorSessionId: sessionId, messageId: postMessageId, messageIds: postMessageIds, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText });
+    }),
+    pending.map((id, at3) => {
+      const bot = roster.byId[id];
+      if (!bot) return null;
+      const [tool, phrase, since, switching] = doing[at3] ?? [];
+      const text = phrase ? `${bot.name} · ${phrase}…` : t("{name} is typing…", { name: bot.name });
+      const canOpen = room2 && actions.openGroupActivity;
+      const label = t("View {name}’s group activity", { name: bot.name });
+      return (0, import_react61.createElement)(
+        canOpen ? "button" : "div",
+        {
+          key: `pending-${id}`,
+          className: canOpen ? "bt-activity bt-activity-open" : "bt-activity",
+          ...canOpen ? { type: "button", title: label, "aria-label": `${text} · ${label}`, onClick: () => actions.openGroupActivity(room2.id, id, since, switching) } : {}
+        },
+        (0, import_react61.createElement)(BotMark, { bot, size: 22, state: tool ? toolState(tool) : "thinking" }),
+        (0, import_react61.createElement)(Shimmer2, null, text)
+      );
+    })
   );
 }
 
@@ -79281,60 +79833,6 @@ function GroupEvent({ prefix, room: room2, name, roster, actions }) {
     room2 ? (0, import_react64.createElement)("button", { type: "button", onClick: () => actions.openSession(room2.id) }, (0, import_react64.createElement)(RoomAvatar, { room: room2, roster, size: 16 }), room2.name) : name ? (0, import_react64.createElement)("span", null, name) : null
   );
 }
-var MEMORY_SAVED = /^(Saved to|Updated in|Removed from) /;
-var MEMORY_ALREADY = /^Already in /;
-var MEMORY_TEAM = /^(team|团队|共享)$/i;
-var MEMORY_OWN = /^(own|me|mine|self|yours?|自己|我)$/i;
-var MEMORY_GROUP = /^(group|this group|群|本群|群聊)$/i;
-function memoryFailure(code) {
-  if (!code) return void 0;
-  switch (code) {
-    case "memory/empty":
-      return t("Write something to save");
-    case "memory/no-match":
-      return t("No saved entry matched");
-    case "memory/refused":
-    case "memory/denied":
-      return t("The memory refused this change");
-    // A write that broke, and any failure this interface does not know.
-    default:
-      return t("The memory could not be changed");
-  }
-}
-function MemoryEvent({ sessionId, scope, tool, result, failed, code, roster, actions, findBot: findBot2 }) {
-  const self = roster.byId[sessionId];
-  const room2 = roster.roomsById[sessionId];
-  const named = String(scope ?? "").trim();
-  const team = MEMORY_TEAM.test(named);
-  const other = team || named === "" ? void 0 : findBot2(named);
-  const target = other && other.id !== self?.id ? other : self;
-  const panel = team ? self?.id : MEMORY_OWN.test(named) ? self?.id : MEMORY_GROUP.test(named) ? room2?.id : named === "" ? room2?.id ?? self?.id : other?.id;
-  if (!failed && MEMORY_ALREADY.test(result)) {
-    return (0, import_react64.createElement)(
-      "div",
-      { className: "bt-event" },
-      panel === void 0 ? (0, import_react64.createElement)("span", null, (0, import_react64.createElement)(MemoryIcon), t("Already saved")) : (0, import_react64.createElement)("button", { type: "button", onClick: () => actions.openMemory(panel) }, (0, import_react64.createElement)(MemoryIcon), t("Already saved"))
-    );
-  }
-  if (!failed && MEMORY_SAVED.test(result)) {
-    if (!target) return (0, import_react64.createElement)(CellEmpty);
-    const label2 = team ? t("Team memory updated") : target === self ? t("Memory updated") : t("Updated {name}'s memory", { name: target.name });
-    return (0, import_react64.createElement)(
-      "div",
-      { className: "bt-event" },
-      (0, import_react64.createElement)("button", { type: "button", title: result, onClick: () => actions.openMemory(target.id) }, (0, import_react64.createElement)(MemoryIcon), label2)
-    );
-  }
-  const reason = memoryFailure(code);
-  const label = failed ? tool === "forget" || tool === "bot_forget" ? t("Couldn't remove from memory") : t("Couldn't save to memory") : t("Memory not changed");
-  return (0, import_react64.createElement)(
-    "div",
-    { className: "bt-event bt-event-error", role: "status", title: code },
-    (0, import_react64.createElement)("span", null, (0, import_react64.createElement)(MemoryIcon), label),
-    reason ? (0, import_react64.createElement)("span", null, ` · ${reason}`) : null,
-    panel === void 0 ? null : (0, import_react64.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.openMemory(panel) }, t("Manage"))
-  );
-}
 function PartLine({ time }) {
   return (0, import_react64.createElement)("div", { className: "bt-part-line", role: "separator" }, Number.isFinite(time) ? (0, import_react64.createElement)("span", null, dayLabel(time)) : null);
 }
@@ -79927,11 +80425,10 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
     }
     case "event-group": {
       const items = Array.isArray(row.items) ? row.items : [];
-      const { bots, preview } = summarizeEventGroup(items, { roster, sessionId });
       const innerProps = { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, locale };
       return (0, import_react64.createElement)(
         EventGroup,
-        { key, count: items.length, bots, preview },
+        { key, groupKey: `${sessionId}:${key}`, items, roster, sessionId },
         items.map((item, idx) => chatRow(item, `${key}:${idx}:${stableChatRowBaseKey(item)}`, innerProps))
       );
     }
@@ -80465,309 +80962,7 @@ function useLiveNote(actions, sessionId, id, entry) {
     }
   }, [sessionId, id]);
 }
-function helperFailureReason(reply) {
-  let why;
-  switch (reply.stopReason) {
-    case "max-tokens":
-      why = t("Reached the output limit");
-      break;
-    case "aborted":
-      why = t("Stopped before finishing");
-      break;
-    case "refusal":
-      why = t("Declined the task");
-      break;
-    case "error":
-      why = t("Run failed");
-      break;
-    default:
-      why = reply.stopReason ? `${t("Run failed")} (${reply.stopReason})` : reply.text || t("Run failed");
-      break;
-  }
-  return reply.helper ? `${reply.helper} (${why})` : why;
-}
-function RoomPauseEvent({ reply, bot, room: room2, canResume, actions }) {
-  const [busy, setBusy] = (0, import_react64.useState)(false);
-  const onContinue = () => {
-    if (busy || !room2?.id) return;
-    setBusy(true);
-    Promise.resolve(actions.resumeRoomPause(room2.id)).catch((error) => actions.reportError?.(error, "room-pause")).finally(() => setBusy(false));
-  };
-  return (0, import_react64.createElement)(
-    "div",
-    { className: "bt-event" },
-    (0, import_react64.createElement)("span", null, reply.idle ? t("{names} went back and forth {count} times without progress and paused. Write here to go on", { count: reply.count, names: [bot.name, ...reply.names ?? []].join(t(" and ")) }) : t("Paused after {count} Bot relays. Waiting: {names}", { count: reply.count, names: (reply.names ?? []).join(t(" and ")) })),
-    canResume ? (0, import_react64.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: onContinue }, t("Continue")) : null
-  );
-}
-function RelayEvent({ reply, bot, room: room2, sessionId, actions, latestPaused = false }) {
-  if (reply.kind === "failed") {
-    return (0, import_react64.createElement)(GroupFailureEvent, { reply, bot });
-  }
-  if (reply.kind === "helper-failed") {
-    return (0, import_react64.createElement)(
-      "div",
-      { className: "bt-event bt-event-error", role: "status", title: reply.text || void 0 },
-      t("{name}'s background helper did not finish: {reason}. Ask it to go on if it still matters.", { name: bot.name, reason: helperFailureReason(reply) })
-    );
-  }
-  if (reply.kind === "lookup") {
-    return (0, import_react64.createElement)(
-      "div",
-      { className: "bt-event" },
-      reply.text ? t("{name} looked up its own chat for “{text}”", { name: bot.name, text: reply.text }) : t("{name} looked up its own chat", { name: bot.name })
-    );
-  }
-  if (reply.kind === "missed") {
-    return (0, import_react64.createElement)("div", { className: "bt-event" }, t("{name} didn't answer in time", { name: bot.name }));
-  }
-  if (reply.kind === "admin-passed") {
-    return (0, import_react64.createElement)(
-      "div",
-      { className: "bt-event" },
-      t("{name} did not answer or delegate to anyone. The user can address a member with @Name.", { name: bot.name })
-    );
-  }
-  if (reply.kind === "paused") {
-    const canResume = latestPaused && room2?.idlePaused !== void 0 && typeof actions?.resumeRoomPause === "function";
-    return (0, import_react64.createElement)(RoomPauseEvent, { reply, bot, room: room2, canResume, actions });
-  }
-  if (reply.kind === "resumed") {
-    return (0, import_react64.createElement)("div", { className: "bt-event" }, t("{name} was cut off by a restart and picked its work back up", { name: bot.name }));
-  }
-  if (reply.kind === "cut") {
-    return (0, import_react64.createElement)("div", { className: "bt-event" }, t("{name} was cut off by a restart again and stopped", { name: bot.name }));
-  }
-  if (reply.kind === "approval" || reply.kind === "working") {
-    return (0, import_react64.createElement)(
-      "div",
-      { className: "bt-event" },
-      (0, import_react64.createElement)(
-        "button",
-        { type: "button", className: "bt-event-whole", onClick: () => actions.showDetails(sessionId) },
-        (0, import_react64.createElement)(BotMark, { bot, size: 16 }),
-        (0, import_react64.createElement)("span", { className: "bt-event-name" }, t(reply.kind === "working" ? "{name} started on it" : "{name} paused for your approval", { name: bot.name }))
-      )
-    );
-  }
-  if (reply.kind === "folder") {
-    return (0, import_react64.createElement)("div", { className: "bt-event" }, reply.text);
-  }
-  if (reply.kind === "schedule") {
-    if (isScheduleChangeText(reply.text)) return null;
-    return (0, import_react64.createElement)("div", { className: "bt-event" }, reply.text ? t("Scheduled task: {text}", { text: reply.text.slice(0, 80) }) : t("Routine started"));
-  }
-  if (reply.kind === "stopped") {
-    return (0, import_react64.createElement)("div", { className: "bt-event" }, t("You stopped {name}'s work", { name: bot.name }));
-  }
-  if (reply.kind === "done") {
-    const line = (0, import_react64.createElement)("div", { className: "bt-event" }, t("{name} finished its work", { name: bot.name }));
-    return reply.changes === void 0 ? line : (0, import_react64.createElement)(import_react64.Fragment, null, line, (0, import_react64.createElement)(ChangesCard, { changes: reply.changes, actions }));
-  }
-  return null;
-}
-var MAX_SETTLED_ROWS = 120;
-var settledRows = /* @__PURE__ */ new Map();
-function GroupReplies({ sessionId, callId, done, content, roster, actions, useRoster, useUi, useWork, openFile }) {
-  const [live2, setLive] = (0, import_react64.useState)({ replies: [], speaking: [] });
-  (0, import_react64.useEffect)(() => {
-    if (done) return void 0;
-    let stop = false;
-    let timer3;
-    let seen = "";
-    let delay = 1e3;
-    const tick = async () => {
-      try {
-        const result = await actions.roomProgress(sessionId);
-        if (stop) return;
-        if (Array.isArray(result)) {
-          delay = 1e3;
-          const entry = result.find((item) => item.callId === callId) ?? result[0];
-          const key = entry ? JSON.stringify([entry.replies, entry.speaking]) : "";
-          if (entry && key !== seen) {
-            seen = key;
-            setLive({ replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() });
-          }
-        } else {
-          delay = Math.min(delay * 2, 3e4);
-        }
-      } catch {
-        if (stop) return;
-        delay = Math.min(delay * 2, 3e4);
-      }
-      timer3 = setTimeout(tick, document.hidden ? Math.max(5e3, delay) : delay);
-    };
-    void tick();
-    return () => {
-      stop = true;
-      clearTimeout(timer3);
-    };
-  }, [done, sessionId, callId]);
-  const resultText = done ? contentText(content) : "";
-  const range = done ? relayRange(resultText) : void 0;
-  const preview = compressedRelayPreview(resultText);
-  const [recovered, setRecovered] = (0, import_react64.useState)(null);
-  (0, import_react64.useEffect)(() => {
-    if (preview === void 0) return void 0;
-    let stop = false;
-    void actions.groupRelayReplies(sessionId, preview).then((replies2) => {
-      if (!stop) setRecovered({ sessionId, preview, replies: replies2 });
-    });
-    return () => {
-      stop = true;
-    };
-  }, [sessionId, preview]);
-  const rowsKey = range === void 0 ? void 0 : `${sessionId}:${range.from}:${range.to ?? ""}:${range.anchor ?? ""}`;
-  const [view, setView] = (0, import_react64.useState)(() => rowsKey === void 0 ? null : lruGet(settledRows, rowsKey) ?? null);
-  const quiet2 = view?.open === true && view.active !== true;
-  const quietRevision = useRoster?.((value) => quiet2 ? value.revision : void 0);
-  const quietKey = quiet2 ? quietRevision ?? roster.revision : void 0;
-  (0, import_react64.useEffect)(() => {
-    if (rowsKey === void 0) return void 0;
-    const known = lruGet(settledRows, rowsKey);
-    if (known !== void 0) {
-      setView(known);
-      return void 0;
-    }
-    let stop = false;
-    let timer3;
-    let seen = "";
-    let delay = 1e3;
-    const tick = async () => {
-      try {
-        const next = await actions.groupRows(sessionId, range.from, range.to, range.anchor);
-        if (stop) return;
-        if (next !== null && Array.isArray(next?.rows)) {
-          delay = 1e3;
-          if (!next.open) lruSet(settledRows, rowsKey, next, MAX_SETTLED_ROWS);
-          const key = JSON.stringify(next);
-          if (key !== seen) {
-            seen = key;
-            setView(next);
-          }
-          if (!next.open || next.active !== true) return;
-        } else {
-          delay = Math.min(delay * 2, 3e4);
-        }
-      } catch {
-        if (stop) return;
-        delay = Math.min(delay * 2, 3e4);
-      }
-      timer3 = setTimeout(tick, document.hidden ? Math.max(5e3, delay) : delay);
-    };
-    void tick();
-    return () => {
-      stop = true;
-      clearTimeout(timer3);
-    };
-  }, [rowsKey, quietKey]);
-  let replies = live2.replies;
-  let broken = false;
-  if (range !== void 0) {
-    replies = view?.rows ?? live2.replies;
-  } else if (done) {
-    const restored = recovered?.sessionId === sessionId && recovered.preview === preview ? recovered.replies : null;
-    if (Array.isArray(restored)) replies = restored;
-    else {
-      const parsed = parseReplies(resultText);
-      replies = parsed.replies.length ? parsed.replies : live2.replies;
-      broken = parsed.broken;
-    }
-  }
-  const pending = range !== void 0 ? view?.open ? view.speaking ?? [] : [] : done ? [] : live2.speaking;
-  const doing = JSON.parse(useWork?.((work) => JSON.stringify(pending.map((id) => {
-    const entry = work.rooms?.[roster.roomsById[sessionId]?.id]?.find((item) => item.botId === id);
-    return entry ? [entry.tool, entry.tool ? workPhrase(entry) : "", entry.since, entry.switching === true] : [];
-  }))) ?? "[]");
-  if (replies.length === 0 && pending.length === 0) {
-    return broken ? (0, import_react64.createElement)("div", { className: "bt-group-replies" }, (0, import_react64.createElement)("div", { className: "bt-event" }, t("The group replies could not be shown"))) : (0, import_react64.createElement)(CellEmpty);
-  }
-  const room2 = roster.roomsById[sessionId];
-  const stacked = stackReplies(replies);
-  const compacted = compactGroupReplies(stacked);
-  const latestRound = range === void 0 || view?.open === true;
-  let lastPausedIndex = -1;
-  if (latestRound) {
-    for (let at3 = compacted.length - 1; at3 >= 0; at3 -= 1) {
-      if (compacted[at3].reply?.kind === "paused") {
-        lastPausedIndex = at3;
-        break;
-      }
-    }
-  }
-  const renderRelayEntry = (entry, at3) => {
-    const { reply, index } = entry;
-    const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? "gray" };
-    if (reply.kind === "goal") {
-      return (0, import_react64.createElement)(
-        "div",
-        { key: `goal-${index}`, className: "bt-event", title: reply.text || void 0 },
-        (0, import_react64.createElement)("span", { className: "bt-event-ico", "aria-hidden": true }, (0, import_react64.createElement)(GoalIcon)),
-        goalEventText(reply)
-      );
-    }
-    return (0, import_react64.createElement)(RelayEvent, { key: `${reply.botId ?? reply.kind}-${index}`, reply, bot, room: room2, sessionId, actions, latestPaused: at3 === lastPausedIndex });
-  };
-  return (0, import_react64.createElement)(
-    "div",
-    { className: "bt-group-replies" },
-    compacted.map((entry, at3) => {
-      if (entry.kind === "event-group") {
-        const { bots, preview: preview2 } = summarizeEventGroup(entry.items, { roster, sessionId });
-        return (0, import_react64.createElement)(
-          EventGroup,
-          { key: `event-group-${entry.index}`, count: entry.items.length, bots, preview: preview2 },
-          entry.items.map((sub2) => renderRelayEntry(sub2, -1))
-        );
-      }
-      const { reply, index, texts: texts2, roomSeqs, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText } = entry;
-      const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? "gray" };
-      if (reply.kind === "user") {
-        return (0, import_react64.createElement)(EarlierUser, {
-          key: `user-${index}`,
-          row: { ...reply, time },
-          sessionId,
-          roster,
-          actions,
-          showTime: true
-        });
-      }
-      if (reply.kind === "goal" || reply.kind !== void 0) {
-        return renderRelayEntry(entry, at3);
-      }
-      const postMessageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : void 0;
-      const postMessageIds = roomSeqs.length > 1 ? roomSeqs.map((seq) => `line:${seq}`) : void 0;
-      const reactionId = postReactionIdentity({
-        partSessionId: sessionId,
-        sessionId,
-        roster,
-        callId,
-        index,
-        messageId: postMessageId,
-        time
-      });
-      return (0, import_react64.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, files, openFile, room: room2, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, anchorSessionId: sessionId, messageId: postMessageId, messageIds: postMessageIds, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText });
-    }),
-    pending.map((id, at3) => {
-      const bot = roster.byId[id];
-      if (!bot) return null;
-      const [tool, phrase, since, switching] = doing[at3] ?? [];
-      const text = phrase ? `${bot.name} · ${phrase}…` : t("{name} is typing…", { name: bot.name });
-      const canOpen = room2 && actions.openGroupActivity;
-      const label = t("View {name}’s group activity", { name: bot.name });
-      return (0, import_react64.createElement)(
-        canOpen ? "button" : "div",
-        {
-          key: `pending-${id}`,
-          className: canOpen ? "bt-activity bt-activity-open" : "bt-activity",
-          ...canOpen ? { type: "button", title: label, "aria-label": `${text} · ${label}`, onClick: () => actions.openGroupActivity(room2.id, id, since, switching) } : {}
-        },
-        (0, import_react64.createElement)(BotMark, { bot, size: 22, state: tool ? toolState(tool) : "thinking" }),
-        (0, import_react64.createElement)(Shimmer, null, text)
-      );
-    })
-  );
-}
+var GROUP_REPLY_PARTS = { GroupMessage, EarlierUser, Shimmer, workPhrase };
 var DRAWN = /* @__PURE__ */ new Set([...EVENT_TOOLS, ...CARD_TOOLS]);
 var CARDS = /* @__PURE__ */ new Set(["ask_user", "request_secret", "request_connector", "mail_send", "show_view", "browser_handoff", "computer_handoff"]);
 var isBotTool = (name) => DRAWN.has(name) || isCua(name);
@@ -80852,7 +81047,7 @@ function renderCall(call2, { sessionId, roster, actions, useRoster, useUi, useWo
       return target ? (0, import_react64.createElement)(EventLine, { prefix: t("Updated"), bots: [target], onOpen: (bot) => actions.openSession(bot.id) }) : (0, import_react64.createElement)(CellEmpty);
     }
     case "group_relay":
-      return (0, import_react64.createElement)(GroupReplies, { sessionId, callId: call2.callId, done, content: call2.content, roster, actions, useRoster, useUi, useWork, openFile });
+      return (0, import_react64.createElement)(GroupReplies, { sessionId, callId: call2.callId, done, content: call2.content, roster, actions, useRoster, useUi, useWork, openFile, parts: GROUP_REPLY_PARTS });
     case "create_group":
     case "update_group":
     case "delete_group":

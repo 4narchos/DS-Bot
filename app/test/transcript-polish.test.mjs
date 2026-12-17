@@ -297,19 +297,22 @@ test('SessionTranscript folds consecutive events, attaches ChangesCard with unif
     assert.equal(all(changesGroup, n => n.type === 'button' && n.props?.['data-bt-changes'] === '').length, 1)
     assert.equal(all(changesGroup, n => n.props?.className === 'bt-utime').length, 1)
 
-    // 3. Consecutive identical LOCAL_AGENT_SIGNIN errors merge into 1 .bt-fail with ×2 badge
+    // 3. Consecutive identical LOCAL_AGENT_SIGNIN errors merge into 1 .bt-fail with ×2 badge + .bt-sr text
     const fails = all(expandedTree, n => n.props?.className === 'bt-fail')
     assert.equal(fails.length, 1, 'consecutive identical errors must collapse into one card')
     const badge = all(fails[0], n => n.props?.className === 'bt-fail-count')[0]
     assert.ok(badge, 'collapsed failure card must show repeat count badge')
-    assert.equal(textOf(badge), '×2')
+    assert.equal(badge.props['aria-label'], undefined, 'generic span must not carry aria-label')
+    assert.equal(textOf(all(badge, n => n.type === 'span' && n.props?.['aria-hidden'] === true)[0]), '×2')
+    assert.equal(textOf(all(badge, n => n.type === 'span' && n.props?.className === 'bt-sr')[0]), 'Repeated 2 times')
   } finally {
     inst.unmount()
     sandbox.__testCall = async () => ({})
   }
 })
 
-test('compactSessionRows respects unread boundaries, skips cards/errors, and merges duplicate failures across retry events', () => {
+test('compactSessionRows respects unread boundaries (including bridged retry/continue), 30m gaps, and distinct error messages', () => {
+  const GAP = 30 * 60 * 1000
   const errA = { code: 'LOCAL_AGENT_SIGNIN', message: 'sign in' }
   const errB = { code: 'RATE_LIMIT', status: 429, message: 'slow down' }
   const rows = [
@@ -331,6 +334,122 @@ test('compactSessionRows respects unread boundaries, skips cards/errors, and mer
   assert.equal(errors.length, 2)
   assert.equal(errors[0].key, 'err:2')
   assert.equal(errors[0].repeatCount, 2)
+  assert.equal('firstTime' in errors[0], false, 'unused firstTime field must not be emitted')
   assert.equal(errors[1].key, 'err:3')
   assert.equal(errors[1].repeatCount, undefined)
+
+  // P1-3a: firstUnreadKey on a bridged continue/retry event must break failure merge so NewDivider is never swallowed.
+  const bridgedUnread = compactSessionRows([
+    { kind: 'turn-error', key: 'err:1', seq: 1, time: 1000, turn: 1, error: errA },
+    { kind: 'event', key: 'ev:retry', eventKind: 'retry', time: 1100, turn: 2 },
+    { kind: 'turn-error', key: 'err:2', seq: 2, time: 1200, turn: 2, error: errA },
+  ], { firstUnreadKey: 'ev:retry' })
+  assert.equal(bridgedUnread.length, 3, 'must split before unread retry event instead of dropping it')
+  assert.equal(bridgedUnread[1].key, 'ev:retry')
+  assert.equal(bridgedUnread[0].repeatCount, undefined)
+  assert.equal(bridgedUnread[2].repeatCount, undefined)
+
+  // P1-3b: firstUnreadKey on the second identical failure splits read/unread and marks the unread group with unreadHere.
+  const splitUnreadErr = compactSessionRows([
+    { kind: 'turn-error', key: 'err:1', seq: 1, time: 1000, turn: 1, error: errA },
+    { kind: 'turn-tail', key: 'tail:1', turn: 1, time: null },
+    { kind: 'turn-error', key: 'err:2', seq: 2, time: 2000, turn: 2, error: errA },
+    { kind: 'turn-error', key: 'err:3', seq: 3, time: 2100, turn: 3, error: errA },
+  ], { firstUnreadKey: 'err:2' })
+  const splitErrs = splitUnreadErr.filter(r => r.kind === 'turn-error')
+  assert.equal(splitErrs.length, 2)
+  assert.equal(splitErrs[0].key, 'err:1')
+  assert.equal(splitErrs[0].repeatCount, undefined)
+  assert.equal(splitErrs[1].key, 'err:3')
+  assert.equal(splitErrs[1].repeatCount, 2)
+  assert.equal(splitErrs[1].unreadHere, true, 'merged unread failure run must preserve unreadHere for NewDivider')
+
+  // P1-1: >= 30m gap splits both failures (even across retry) and events.
+  const gapOut = compactSessionRows([
+    { kind: 'turn-error', key: 'err:1', seq: 1, time: 0, turn: 1, error: errA },
+    { kind: 'event', key: 'ev:c', eventKind: 'continue', time: 1000, turn: 2 },
+    { kind: 'turn-error', key: 'err:2', seq: 2, time: GAP, turn: 2, error: errA },
+    { kind: 'event', key: 'ev:a', eventKind: 'update', time: GAP + 1000, turn: 3 },
+    { kind: 'event', key: 'ev:b', eventKind: 'update', time: GAP + 1000 + GAP, turn: 4 },
+  ])
+  assert.equal(gapOut.filter(r => r.kind === 'turn-error').length, 2)
+  assert.equal(gapOut.filter(r => r.kind === 'event-group').length, 0)
+
+  // P1-2: AUTH 403 content audit vs API key rejection and host-corrected failures never merge.
+  const authOut = compactSessionRows([
+    { kind: 'turn-error', key: 'err:1', seq: 1, time: 1000, turn: 1, error: { code: 'AUTH', status: 403, message: 'content audit blocked' } },
+    { kind: 'turn-error', key: 'err:2', seq: 2, time: 1200, turn: 2, error: { code: 'AUTH', status: 403, message: 'invalid api key' } },
+  ])
+  assert.equal(authOut.length, 2)
+
+  const hostCorrectedOut = compactSessionRows([
+    { kind: 'turn-error', key: 'err:1', seq: 1, time: 1000, turn: 1, error: { code: 'AUTH', status: 403, message: '' } },
+    { kind: 'turn-error', key: 'err:2', seq: 2, time: 1200, turn: 2, error: { code: 'AUTH', status: 403, message: '' } },
+  ], {
+    sessionId: 's1',
+    roster: { byId: { s1: { id: 'b1', failures: { s1: { turn: 2, code: 'CONTENT_POLICY', status: 403 } } } } },
+  })
+  assert.equal(hostCorrectedOut.length, 2, 'host-corrected error identity must separate from earlier raw AUTH failure')
+})
+
+test('SessionTranscript uses event-group endTime for subsequent time-separator gaps and renders NewDivider on unread retry', () => {
+  const MIN = 60 * 1000
+  const base = Date.UTC(2026, 5, 1, 10, 0, 0)
+  const snapshot = {
+    type: 'snapshot',
+    header: { id: 's-end', cwd: '/repo' },
+    cursor: 20,
+    hasMore: false,
+    records: [
+      // Long event-group spanning 25 minutes: t+0m, t+12m, t+25m
+      { type: 'event', event: { type: 'turn/start', seq: 1, time: base, data: { turn: 1 } } },
+      { type: 'event', event: { type: 'user/message', seq: 2, time: base, data: { turn: 1, source: { kind: 'bot', role: 'update' }, content: [] } } },
+      { type: 'event', event: { type: 'turn/end', seq: 3, time: base + 10, data: { turn: 1, reason: { kind: 'done' } } } },
+      { type: 'event', event: { type: 'turn/start', seq: 4, time: base + 12 * MIN, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 5, time: base + 12 * MIN, data: { turn: 2, source: { kind: 'bot', role: 'update' }, content: [] } } },
+      { type: 'event', event: { type: 'turn/end', seq: 6, time: base + 12 * MIN + 10, data: { turn: 2, reason: { kind: 'done' } } } },
+      { type: 'event', event: { type: 'turn/start', seq: 7, time: base + 25 * MIN, data: { turn: 3 } } },
+      { type: 'event', event: { type: 'user/message', seq: 8, time: base + 25 * MIN, data: { turn: 3, source: { kind: 'bot', role: 'update' }, content: [] } } },
+      { type: 'event', event: { type: 'turn/end', seq: 9, time: base + 25 * MIN + 10, data: { turn: 3, reason: { kind: 'done' } } } },
+      // Next reply at t+35m (10m after group endTime, 35m after group start): must NOT draw a second time separator!
+      { type: 'event', event: { type: 'turn/start', seq: 10, time: base + 35 * MIN, data: { turn: 4 } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 11, time: base + 35 * MIN, data: { turn: 4, step: 1, message: { content: [{ type: 'text', text: 'Within 10m of group end.' }] } } } },
+      { type: 'event', event: { type: 'turn/end', seq: 12, time: base + 35 * MIN + 10, data: { turn: 4, reason: { kind: 'done' } } } },
+      // Read failure + unread retry + unread identical failure: NewDivider must appear!
+      { type: 'event', event: { type: 'turn/start', seq: 13, time: base + 40 * MIN, data: { turn: 5 } } },
+      { type: 'event', event: { type: 'turn/end', seq: 14, time: base + 40 * MIN, data: { turn: 5, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'timed out' } } } } },
+      { type: 'event', event: { type: 'turn/start', seq: 15, time: base + 42 * MIN, data: { turn: 6 } } },
+      { type: 'event', event: { type: 'user/message', seq: 16, time: base + 42 * MIN, data: { turn: 6, source: { kind: 'bot', role: 'continue' }, content: [] } } },
+      { type: 'event', event: { type: 'turn/end', seq: 17, time: base + 43 * MIN, data: { turn: 6, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'timed out' } } } } },
+    ],
+  }
+  const { log } = applyFrame(emptyLog(), snapshot)
+  const roster = {
+    bots: [{ id: 'b1', name: 'Lead', color: 'blue', sessionId: 's-end' }],
+    rooms: [],
+    byId: { b1: { id: 'b1', name: 'Lead', color: 'blue', sessionId: 's-end' }, 's-end': { id: 'b1', name: 'Lead', color: 'blue', sessionId: 's-end' } },
+    roomsById: {},
+    exchangeTurns: {},
+    prefs: {},
+  }
+  const visit = { seen: base + 41 * MIN, entered: base + 50 * MIN }
+  const inst = mount(SessionTranscript, {
+    log,
+    sessionId: 's-end',
+    bot: roster.byId.b1,
+    roster,
+    useUi: sel => sel({ visits: { 's-end': visit } }),
+    actions: { openChanges: () => {}, openExchange: () => {} },
+  })
+  try {
+    const tree = inst.render()
+    const seps = all(tree, n => n.props?.className === 'bt-time-sep')
+    assert.equal(seps.length, 1, 'only opening time separator should render when reply is 10m after event-group endTime')
+    const newDivs = all(tree, n => n.props?.className === 'bt-new-sep')
+    assert.equal(newDivs.length, 1, 'NewDivider must render when unread watermark lands on continue/retry between identical failures')
+    const fails = all(tree, n => n.props?.className === 'bt-fail')
+    assert.equal(fails.length, 2, 'read and unread identical failures across unread continue must remain separate')
+  } finally {
+    inst.unmount()
+  }
 })

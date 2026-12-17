@@ -229,6 +229,14 @@ export function retryShownForFailure(bot, code, sessionId) {
   return retryShown(code, blocked)
 }
 
+function renderRepeatBadge(count, key) {
+  if (!Number.isInteger(count) || count <= 1) return null
+  const label = t('Repeated {count} times', { count })
+  return h('span', { ...(key !== undefined ? { key } : {}), className: 'bt-fail-count', title: label },
+    h('span', { 'aria-hidden': true }, `×${count}`),
+    h('span', { className: 'bt-sr' }, label))
+}
+
 function groupFailureOwner(roster, sessionId) {
   for (const room of roster.rooms ?? []) {
     const member = Object.entries(room.memberSessions ?? {}).find(([, current]) => current === sessionId)
@@ -289,9 +297,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     return () => clearTimeout(timer)
   }, [joining, signedIn, listed])
   const mergedRepeat = Number.isInteger(data.repeatCount) && data.repeatCount > 1 ? data.repeatCount : 1
-  const repeatBadge = mergedRepeat > 1
-    ? h('span', { className: 'bt-fail-count', 'aria-label': t('Repeated {count} times', { count: mergedRepeat }) }, `×${mergedRepeat}`)
-    : null
+  const repeatBadge = renderRepeatBadge(mergedRepeat)
   const settled = () => h('div', { className: 'bt-fail', 'data-settled': '', role: 'status' },
     h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text), repeatBadge),
     reason ? h('div', { className: 'bt-fail-reason', 'data-provider-reason': '' }, reason) : null,
@@ -448,9 +454,7 @@ export function GroupFailureEvent({ reply, bot }) {
   }
   const repeatCount = Number.isInteger(reply.repeatCount) && reply.repeatCount > 1 ? reply.repeatCount : 1
   const failBadges = [
-    repeatCount > 1
-      ? h('span', { key: 'repeat', className: 'bt-fail-count', 'aria-label': t('Repeated {count} times', { count: repeatCount }) }, `×${repeatCount}`)
-      : null,
+    renderRepeatBadge(repeatCount, 'repeat'),
     facts.length > 0
       ? h('span', { key: 'toggle', className: 'bt-fail-row-toggle-label' }, open ? t('Hide details') : t('Details'))
       : null,

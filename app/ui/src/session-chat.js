@@ -22,7 +22,8 @@ import { ReplyGuide } from '../../../ds-bot/src/client/reading.js'
 import { addPage, applyFrame, emptyLog, pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
 import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client/message-jump.js'
 import { deepEqual } from '../../../ds-bot/src/client/sources.js'
-import { clockLabel, messageClock, normalizeFileLinks } from '../../../ds-bot/src/client/text.js'
+import { clockLabel, messageClock, normalizeFileLinks, toolName } from '../../../ds-bot/src/client/text.js'
+import { walkCalls } from '../../../ds-bot/src/client/transcript-compaction.js'
 import { layoutOf, thinkingShown } from '../../../ds-bot/src/client/themes.js'
 import { ViaTag, contentParts, mentionableBots } from '../../../ds-bot/src/client/user-message.js'
 import { AnsweredReply } from '../../../ds-bot/src/client/widget-cell.js'
@@ -1310,22 +1311,10 @@ const AssistantRow = memo(function AssistantRow({
 
 // Returns true if the tool call tree (root or any nested PTC sub-call) contains a
 // Bot-level tool rendered by DS Bot's `ToolCell`.
-function hasBotToolInTree(block) {
-  if (!block || typeof isBotTool !== 'function') return false
-  const seen = new Set()
-  const stack = [block]
-  while (stack.length > 0) {
-    const cur = stack.pop()
-    if (!cur || seen.has(cur)) continue
-    seen.add(cur)
-    const name = cur.name || cur.call?.name || ''
-    if (name !== '' && isBotTool(name)) return true
-    if (Array.isArray(cur.subCalls)) {
-      for (const child of cur.subCalls) stack.push(child)
-    }
-  }
-  return false
-}
+const hasBotToolInTree = block => typeof isBotTool === 'function' && walkCalls(block).some(cur => {
+  const name = toolName(cur)
+  return name !== '' && isBotTool(name)
+})
 
 // A tool row, memoized like the message rows: the fallback closures exist only when the
 // row itself renders, so a committed tool card renders once per roster or language change
@@ -1520,7 +1509,8 @@ function renderTranscriptRows(props) {
     }
 
     const pause = !classic && !silentTool && Number.isFinite(row.time) && (prevTime === undefined || row.time - prevTime >= SEPARATOR_GAP_MS)
-    if (!silentTool && Number.isFinite(row.time)) prevTime = row.time
+    const rowEndTime = Number.isFinite(row.endTime) ? row.endTime : row.time
+    if (!silentTool && Number.isFinite(rowEndTime)) prevTime = rowEndTime
     if (!silentTool) prevWasUser = row.kind === 'user'
 
     const renderDefault = () => {
@@ -1566,7 +1556,7 @@ function renderTranscriptRows(props) {
             wrapVirtualRow: null,
             firstUnreadKey: null,
           })
-          return h(SessionEventGroupRow, { items, roster, sessionId, lang }, inner)
+          return h(SessionEventGroupRow, { groupKey: `${sessionId}:${row.key}`, items, roster, sessionId, lang }, inner)
         }
         case 'event': return h(SessionEventRow, { row, selfId, roster, actions, lang })
         case 'turn-trigger': return h(TurnTriggerRow, { row, lang })
@@ -1698,7 +1688,8 @@ function scanRowMeta(rows, end, classic, showThinking) {
       if (row.texts.length === 0 && (row.images?.length ?? 0) === 0 && !(showThinking && (row.activity.length > 0 || row.reasoning !== ''))) continue
       speakers.add(row.turn ?? row.key)
     }
-    if (!silent && Number.isFinite(row.time)) prevTime = row.time
+    const rowEndTime = Number.isFinite(row.endTime) ? row.endTime : row.time
+    if (!silent && Number.isFinite(rowEndTime)) prevTime = rowEndTime
     if (!silent) prevWasUser = row.kind === 'user'
   }
   return { speakers, prevTime, prevWasUser }

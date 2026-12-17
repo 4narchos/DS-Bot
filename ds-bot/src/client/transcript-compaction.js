@@ -13,11 +13,26 @@ const FOLD_EVENTS = new Set('update,resume,retry,continue,schedule,report,reques
 const FOLD_RELAYS = new Set('goal,lookup,missed,admin-passed,resumed,cut,approval,working,folder,schedule,stopped,done'.split(','))
 const MEM_OK = /^(?:Saved to|Updated in|Removed from|Already in) /
 const GRP_OK = /^(?:Created group|Updated|Nothing changed in|Deleted|Posted in) "([^"]+)"/
+const REQ_ID_TAIL = /\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i
 export const isCua = n => n === 'cua' || n === 'cua_run_code' || n?.startsWith('cua_driver_native__') === true
 const isDone = c => c?.kind === 'tool-result' || c?.phase === 'result'
 const hasGap = (a, b, g) => Number.isFinite(a) && Number.isFinite(b) && (b - a) >= g
 const unseenAt = (v, ts) => typeof v?.seen === 'number' && Number.isFinite(ts) && ts > v.seen && ts <= v.entered
 const rowTime = r => (Number.isFinite(r?.time) ? r.time : r?.reply?.time)
+const normErrMsg = raw => (typeof raw === 'string' ? raw.replace(REQ_ID_TAIL, '').replace(/\s+/g, ' ').trim() : '')
+
+// Stable 64-bit digest used strictly for signature equality so non-detail-bearing errors
+// (such as AUTH 403 content audits vs rejected API keys) never collide and never expose raw text.
+const hashText = (s) => {
+  let a = 0x811c9dc5
+  let b = 0x9e3779b1
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s.charCodeAt(i)
+    a = Math.imul(a ^ ch, 0x01000193) >>> 0
+    b = Math.imul(b ^ ch, 0x85ebca6b) >>> 0
+  }
+  return `${a.toString(36)}_${b.toString(36)}`
+}
 
 export function walkCalls(root) {
   if (!root || typeof root !== 'object') return []
@@ -39,7 +54,7 @@ const findBot = (roster, ref) => (ref && roster
   : undefined)
 
 function isEventOnlyTool(block, roster, sid, turn) {
-  if (!block || typeof block !== 'object' || isHiddenTurn(roster, sid, turn ?? block.turn)) return false
+  if (!block || typeof block !== 'object' || (roster?.exchangeTurns && sid && isHiddenTurn(roster, sid, turn ?? block.turn))) return false
   let vis = 0
   for (const c of walkCalls(block)) {
     const n = toolName(c)
@@ -75,15 +90,21 @@ export function turnErrorSignature(e) {
   if (!e || typeof e !== 'object') return 'unknown\0\0'
   const c = typeof e.code === 'string' ? e.code.trim() : ''
   const s = e.status != null && e.status !== '' ? String(e.status) : ''
-  const r = shouldShowProviderReason(c, e.status) ? extractProviderReason(e.message, c, e.status) : (c === '' ? String(e.message ?? '').trim() : '')
-  return `${c}\0${s}\0${r}`
+  const reason = shouldShowProviderReason(c, e.status) ? extractProviderReason(e.message, c, e.status) : ''
+  const detail = reason !== '' ? reason : (() => { const m = normErrMsg(e.message); return m !== '' ? `h:${hashText(m)}` : '' })()
+  return `${c}\0${s}\0${detail}`
 }
 
 export const groupFailureSignature = r => (!r || typeof r !== 'object' ? '' : `${r.botId ?? ''}\0${turnErrorSignature({ code: r.code, status: r.status, message: r.text })}`)
 export const isFoldableRelay = r => Boolean(r && typeof r === 'object' && FOLD_RELAYS.has(r.kind) && !(r.kind === 'done' && r.changes !== undefined) && !(r.kind === 'schedule' && isScheduleChangeText(r.text)))
-export const isFoldableChatEventRow = r => Boolean(r && typeof r === 'object' && (r.kind === 'event' || (r.kind === 'relay' && isFoldableRelay(r.reply))))
+export const isFoldableChatEventRow = r => Boolean(r && typeof r === 'object' && (
+  (r.kind === 'event'
+    && FOLD_EVENTS.has(r.role)
+    && !(r.role === 'schedule' && ((typeof r.text === 'string' && r.text.trim() !== '') || (typeof r.fullText === 'string' && r.fullText.trim() !== ''))))
+  || (r.kind === 'relay' && isFoldableRelay(r.reply))
+))
 
-function collectRun(list, start, { checkTime = true, gap = GAP_MS, skip, keep, match }) {
+function collectRun(list, start, { gap = GAP_MS, skip, keep, match }) {
   const run = [list[start]]
   const bridged = []
   let lastTs = rowTime(list[start])
@@ -91,10 +112,10 @@ function collectRun(list, start, { checkTime = true, gap = GAP_MS, skip, keep, m
   while (cur < list.length) {
     let p = cur
     const step = []
-    if (skip) while (p < list.length && skip(list[p])) { if (!keep || keep(list[p])) step.push(list[p]); p += 1 }
+    if (skip) while (p < list.length && skip(list[p], lastTs)) { if (!keep || keep(list[p])) step.push(list[p]); p += 1 }
     const next = list[p]
     const ts = rowTime(next)
-    if (next && (!checkTime || !hasGap(lastTs, ts, gap)) && match(next, ts)) {
+    if (next && !hasGap(lastTs, ts, gap) && match(next, ts)) {
       bridged.push(...step); run.push(next)
       if (Number.isFinite(ts)) lastTs = ts
       cur = p + 1
@@ -106,23 +127,25 @@ function collectRun(list, start, { checkTime = true, gap = GAP_MS, skip, keep, m
 export function compactSessionRows(rows, { classic = false, roster = null, sessionId = '', showThinking = false, firstUnreadKey = null, separatorGapMs = GAP_MS } = {}) {
   if (!Array.isArray(rows) || rows.length === 0) return rows
   const inv = r => isInvisible(r, classic, showThinking)
+  const isUnread = r => firstUnreadKey !== null && r?.key === firstUnreadKey
+  const hostFailure = sessionId ? roster?.byId?.[sessionId]?.failures?.[sessionId] : undefined
+  const errOf = r => (hostFailure !== undefined && hostFailure.turn === r?.turn ? { ...r.error, ...hostFailure } : r?.error)
   const afterErr = []
   let changed = false
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i]
     if (row?.kind !== 'turn-error') { afterErr.push(row); continue }
-    const sig = turnErrorSignature(row.error)
+    const sig = turnErrorSignature(errOf(row))
     const { run, bridged, end } = collectRun(rows, i, {
       gap: separatorGapMs,
-      skip: r => inv(r) || (r?.kind === 'event' && (r.eventKind === 'continue' || r.eventKind === 'retry')),
+      skip: (r, lastTs) => !isUnread(r) && (inv(r) || (r?.kind === 'event' && (r.eventKind === 'continue' || r.eventKind === 'retry') && !hasGap(lastTs, rowTime(r), separatorGapMs))),
       keep: r => r?.kind !== 'event',
-      match: r => r.kind === 'turn-error' && turnErrorSignature(r.error) === sig,
+      match: r => !isUnread(r) && r.kind === 'turn-error' && turnErrorSignature(errOf(r)) === sig,
     })
     if (run.length > 1) {
       changed = true
       const latest = run[run.length - 1]
-      const unread = firstUnreadKey !== null && run.some(r => r.key === firstUnreadKey)
-      afterErr.push({ ...latest, repeatCount: run.length, firstTime: row.time, ...(unread && latest.key !== firstUnreadKey ? { unreadHere: true } : {}) }, ...bridged)
+      afterErr.push({ ...latest, repeatCount: run.length, ...(isUnread(row) && latest.key !== firstUnreadKey ? { unreadHere: true } : {}) }, ...bridged)
       i = end
     } else afterErr.push(row)
   }
@@ -134,12 +157,12 @@ export function compactSessionRows(rows, { classic = false, roster = null, sessi
     if (!isFoldSessionEv(row, roster, sessionId)) { afterEv.push(row); continue }
     const { run, bridged, lastTs, end } = collectRun(afterErr, i, {
       gap: separatorGapMs,
-      skip: inv,
-      match: r => isFoldSessionEv(r, roster, sessionId) && (firstUnreadKey === null || r.key !== firstUnreadKey),
+      skip: r => !isUnread(r) && inv(r),
+      match: r => !isUnread(r) && isFoldSessionEv(r, roster, sessionId),
     })
     if (run.length >= 2) {
       changed = true
-      afterEv.push({ kind: 'event-group', key: `event-group:${run[0].key}`, items: run, time: run[0].time, endTime: lastTs ?? run[0].time, ...(firstUnreadKey !== null && run[0].key === firstUnreadKey ? { unreadHere: true } : {}) }, ...bridged)
+      afterEv.push({ kind: 'event-group', key: `event-group:${run[0].key}`, items: run, time: run[0].time, endTime: lastTs ?? run[0].time, ...(isUnread(run[0]) ? { unreadHere: true } : {}) }, ...bridged)
       i = end
     } else afterEv.push(row)
   }
@@ -149,9 +172,9 @@ export function compactSessionRows(rows, { classic = false, roster = null, sessi
     const row = out[i]
     if (row?.kind !== 'assistant' || row.streaming || !Number.isInteger(row.turn) || ((row.texts?.length ?? 0) === 0 && (row.images?.length ?? 0) === 0)) continue
     let p = i + 1
-    while (p < out.length && inv(out[p])) p += 1
+    while (p < out.length && !isUnread(out[p]) && inv(out[p])) p += 1
     const next = out[p]
-    if (next?.kind === 'changes' && next.turn === row.turn && (firstUnreadKey === null || next.key !== firstUnreadKey) && !hasGap(row.time, next.time, separatorGapMs)) {
+    if (next?.kind === 'changes' && next.turn === row.turn && !isUnread(next) && !hasGap(row.time, next.time, separatorGapMs)) {
       changed = true
       const groupTime = Number.isFinite(row.time) ? row.time : next.time
       if (Number.isFinite(row.time)) out[i] = { ...row, suppressTime: true }
@@ -165,36 +188,45 @@ function compactRelayList(list, o) {
   if (!Array.isArray(list) || list.length === 0) return list
   const pass1 = []
   let changed = false
+  let unreadFail = false
   for (let i = 0; i < list.length; i += 1) {
     const cur = list[i]
+    if (o.visit && !unreadFail && cur?.kind !== 'divider' && unseenAt(o.visit, rowTime(cur))) unreadFail = true
     if (!o.isFail(cur)) { pass1.push(cur); continue }
     const sig = groupFailureSignature(cur.reply)
-    const { run, lastTs, end } = collectRun(list, i, { checkTime: Boolean(o.clock), gap: o.gap, match: r => o.isFail(r) && groupFailureSignature(r.reply) === sig })
+    const { run, lastTs, end } = collectRun(list, i, {
+      gap: o.gap,
+      match: (r, ts) => o.isFail(r) && !(o.visit && !unreadFail && unseenAt(o.visit, ts)) && groupFailureSignature(r.reply) === sig,
+    })
     if (run.length > 1) { changed = true; pass1.push(o.mergeFail(cur, run[run.length - 1], run.length, lastTs)); i = end }
     else pass1.push(cur)
   }
   const out = []
-  let unread = false
+  let unreadEv = false
   for (let i = 0; i < pass1.length; i += 1) {
     const cur = pass1[i]
-    if (o.visit && !unread && cur?.kind !== 'divider' && unseenAt(o.visit, cur?.time)) unread = true
+    if (o.visit && !unreadEv && cur?.kind !== 'divider' && unseenAt(o.visit, rowTime(cur))) unreadEv = true
     if (!o.isEv(cur)) { out.push(cur); continue }
-    const { run, lastTs, end } = collectRun(pass1, i, { checkTime: Boolean(o.clock), gap: o.gap, match: (r, ts) => o.isEv(r) && !(o.visit && !unread && unseenAt(o.visit, ts)) })
+    const { run, lastTs, end } = collectRun(pass1, i, {
+      gap: o.gap,
+      match: (r, ts) => o.isEv(r) && !(o.visit && !unreadEv && unseenAt(o.visit, ts)),
+    })
     if (run.length >= 2) { changed = true; out.push(o.group(run, lastTs)); i = end }
     else out.push(cur)
   }
   return changed ? out : list
 }
 
-export const compactChatRows = (rows, { clock = false, visit = null, separatorGapMs = GAP_MS } = {}) => compactRelayList(rows, {
-  clock, visit, gap: separatorGapMs,
+export const compactChatRows = (rows, { visit = null, separatorGapMs = GAP_MS } = {}) => compactRelayList(rows, {
+  visit, gap: separatorGapMs,
   isFail: r => r?.kind === 'relay' && r.reply?.kind === 'failed',
   isEv: isFoldableChatEventRow,
-  mergeFail: (a, b, repeatCount, end) => ({ ...b, reply: { ...b.reply, repeatCount }, time: a.time ?? b.time, end: end ?? b.time }),
+  mergeFail: (a, b, repeatCount, end) => ({ ...b, reply: { ...b.reply, repeatCount }, time: rowTime(a) ?? rowTime(b), end: end ?? rowTime(b) }),
   group: (items, end) => ({ kind: 'event-group', items, time: rowTime(items[0]), end: end ?? rowTime(items[0]) }),
 })
 
-export const compactGroupReplies = stacked => compactRelayList(stacked, {
+export const compactGroupReplies = (stacked, { separatorGapMs = GAP_MS } = {}) => compactRelayList(stacked, {
+  gap: separatorGapMs,
   isFail: e => e?.reply?.kind === 'failed',
   isEv: e => isFoldableRelay(e?.reply),
   mergeFail: (_a, b, repeatCount) => ({ ...b, reply: { ...b.reply, repeatCount } }),
