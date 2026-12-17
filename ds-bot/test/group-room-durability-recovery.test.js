@@ -1260,7 +1260,12 @@ test('PR #3128 R19 P1-2: transient EIO during cold orphan reconstruction retains
   // (a row landing on disk despite the injected failure, or a write path bypassing the
   // hook) fails here deterministically instead of relying on end-state inference.
   const coldLedgerFile = join(coldBaseDir, 'bot-home', 'ledger', `${book}.jsonl`)
-  const coldLedgerText = await fsPromises.readFile(coldLedgerFile, 'utf8').catch(() => '')
+  // Only a genuinely absent file reads as an empty ledger; any other read error
+  // (EIO/EACCES/…) must surface instead of masquerading as a clean disk.
+  const coldLedgerText = await fsPromises.readFile(coldLedgerFile, 'utf8').catch(err => {
+    if (err?.code === 'ENOENT') return ''
+    throw err
+  })
   const durablePendingRows = coldLedgerText
     .split('\n')
     .filter(row => row !== '')
