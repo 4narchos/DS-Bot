@@ -651,12 +651,14 @@ test('Qoder sign-in lookup keeps POSIX paths case-sensitive end to end (#4139 R2
     await ctx.dispose()
     await owner.fiber.dispose()
     ENGINES[route] = qoder
-    rmSync(home, { recursive: true, force: true })
+    rmSync(home, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })
   })
 
+  let activeCli
   const selectCli = (name) => {
     const cli = join(home, name)
     writeFileSync(cli, '')
+    activeCli = cli
     ENGINES[route] = { ...qoder, commands: [cli] }
   }
   selectCli('qoderclicn')
@@ -665,6 +667,8 @@ test('Qoder sign-in lookup keeps POSIX paths case-sensitive end to end (#4139 R2
     platform: 'linux',
     probeSignIn: (path, check, opts) => probeSignIn(path, check, { ...opts, home, platform: 'linux' }),
     probeVersion: async () => ({ version: '1.0.0' }),
+    // Simulate POSIX executable discovery even on Windows where PATHEXT skips extensionless files.
+    findExecutable: name => (name === activeCli ? activeCli : undefined),
   })
   const refresh = async () => (await rt.localAgentsEndpoint('local-agent-refresh', {})).detected.find(entry => entry.route === route)
 
