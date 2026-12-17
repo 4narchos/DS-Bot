@@ -25,19 +25,30 @@ npm installs `ds-bot` from `../ds-bot` as a copy of its package files (`install-
 
 Existing installations keep their shell data, browser logins and saved locations in place. New installations use the DS Bot directory. A saved team workspace keeps its path; only a new workspace defaults to `~/DS Bot`.
 
-## Run from source (Windows)
+## Run from source
 
-From the repository root, run in PowerShell (Node.js 22.19 or later and npm required):
+From the repository root, with Node.js 22.19 or later and npm installed:
 
-```powershell
-.\start.ps1
-```
+| Platform | How to start |
+|---|---|
+| Windows | Double-click `start.cmd`, or in PowerShell run `.\start.ps1` (old flags keep working: `-DataRoot`, `-PrepareOnly`, `-Dev`) |
+| macOS | Double-click `start.command` in Finder |
+| Linux | `./start.sh` |
+| Any platform, terminal | `node scripts/start.mjs` |
 
-The launcher builds the plugin, installs dependencies when they change, refreshes the app's copy of the plugin when its source changes, and starts the desktop app. The first run downloads dependencies and Electron; later runs reuse them. Configure real model providers in the app's Settings.
+All wrappers forward to `scripts/start.mjs`. The launcher builds the plugin, installs dependencies when they change, refreshes the app's copies of the plugin and the engine when their sources change, and starts the desktop app. The first run downloads dependencies and Electron; later runs reuse them. Configure real model providers in the app's Settings.
 
-Data persists across starts under the gitignored `.ds-bot-local/` in the repository: `data/` holds profiles, model settings, credentials, Bots and chats; `workspace` holds the Bots' files; `shell/` holds window and browser storage. The launcher does not clear these folders or import another team's data. Back up this directory before removing the checkout. Close the app before updating dependencies or launching changed source.
+Options: `--data-root <folder>` uses a different data root (relative paths are resolved against the repository root); `--prepare-only` installs and builds without opening a window; `--dev` turns on watch mode (see below); `--help` lists them. In `start.ps1` these are `-DataRoot`, `-PrepareOnly` and `-Dev`. On Linux the launcher runs `npm run runtime` automatically before starting, since the Host needs that payload there; on Windows and macOS it stays optional. If script execution is blocked in PowerShell, use `pwsh -NoProfile -ExecutionPolicy Bypass -File .\start.ps1`; this applies only to that process.
 
-Use `.\start.ps1 -DataRoot <folder>` for a different data root (relative paths are resolved against the repository root). The launcher always uses `data/`, `workspace` and `shell/` inside that root. It does not use the installed app's data or the user's `~/.dsh`. `-PrepareOnly` installs and builds without opening a window. If script execution is blocked, use `pwsh -NoProfile -ExecutionPolicy Bypass -File .\start.ps1`; this applies only to that process.
+Data persists across starts under the gitignored `.ds-bot-local/` in the repository: `data/` holds profiles, model settings, credentials, Bots and chats; `workspace` holds the Bots' files; `shell/` holds window and browser storage. The launcher always uses `data/`, `workspace` and `shell/` inside the data root. It does not clear these folders, use the installed app's data, use the user's `~/.dsh`, or import another team's data. Back up this directory before removing the checkout. Close the app before updating dependencies or launching changed source.
+
+The app installs the local packages `ds-bot` and `dsbot-engine` (from `app/engine`) as copies of their files. When only their files change, the launcher syncs the changed copy into `app/node_modules` instead of running `npm ci`; when a manifest or lock file changes, it installs again.
+
+`--dev` keeps the launcher in front of the app:
+
+- Edits under `app/ui/src` or `ds-bot/src/client` rebuild the window bundle on save; press Ctrl+R in the DS Bot window to load it. A failed rebuild logs the error and keeps watching.
+- Edits to Host code (`ds-bot/src/host`, `ds-bot/src/shared`, `ds-bot/src/deep-view`, `ds-bot/src/office`, the plugin entry files, `app/src`, `app/engine`) are not synced while the app runs. Quit DS Bot from the tray, and the launcher rebuilds the plugin, syncs the copies and reopens the app.
+- Ctrl+C in the terminal stops the launcher and the app.
 
 ## First start and import
 
