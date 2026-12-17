@@ -328,6 +328,32 @@ test('Scenario A1 (#3770): group overflow rollover failing createSession and per
     flush: new Error('disk flush failed'),
   }
   const host1 = await startHost({ fail: fail1 })
+  // Both generations share host1's root. `node:test` runs `t.after` hooks FIFO, so one hook
+  // per generation would synchronously delete the shared root while the newer generation
+  // still holds SQLite/lock handles open on it — on Windows that rm fails EPERM no matter
+  // how often it retries inside the same blocking call. Register the single hook right
+  // after host1 exists so a failed assertion or a rejected host2 start cannot leak host1,
+  // dispose every generation in reverse creation order even when one stop() rejects, and
+  // only then remove the root once — preserving the original error(s) instead of masking
+  // them behind a later teardown failure.
+  const hosts = [host1]
+  t.after(async () => {
+    const errors = []
+    for (let i = hosts.length - 1; i >= 0; i -= 1) {
+      try {
+        await hosts[i].stop({ keep: true })
+      } catch (err) {
+        errors.push(err)
+      }
+    }
+    try {
+      rmSync(host1.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    } catch (err) {
+      errors.push(err)
+    }
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, 'teardown of shared-home host generations failed')
+  })
 
   const b1Agent = host1.agentOf('g-b1-1')
   b1Agent.inbox.nextTurn.push(createUserMessage({
@@ -360,19 +386,7 @@ test('Scenario A1 (#3770): group overflow rollover failing createSession and per
     resolveError: new Error('session log locked'),
   }
   const host2 = await startHost({ home: host1.home, fail: fail2 })
-  // Both generations share host1's root. `node:test` runs `t.after` hooks FIFO, so one hook
-  // per generation would synchronously delete the shared root while the newer generation
-  // still holds SQLite/lock handles open on it — on Windows that rm fails EPERM no matter
-  // how often it retries inside the same blocking call. Dispose both generations in reverse
-  // creation order inside this single hook first, and only then remove the root once.
-  t.after(async () => {
-    try {
-      await host2.stop({ keep: true })
-      await host1.stop({ keep: true })
-    } finally {
-      rmSync(host1.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-    }
-  })
+  hosts.push(host2)
 
   // Drive bounded heldBack recovery passes until exhaustion (must not loop silently forever).
   for (let i = 0; i < 6; i += 1) {
@@ -3316,18 +3330,30 @@ test('R3 P2-3 (#3770): missing-session /new-part preserves PART_SWITCH_FAILED in
     fail: { resolve: new Set(['g-b1-2']), resolveError: missingErr },
   })
   // All three generations share host1's root. `node:test` runs `t.after` hooks FIFO, so one
-  // hook per generation would synchronously delete the shared root while a newer generation
+  // hook per generation would synchronously delete the shared root while the newer generation
   // still holds SQLite/lock handles open on it — on Windows that rm fails EPERM no matter
-  // how often it retries inside the same blocking call. Dispose every generation in reverse
-  // creation order inside this single hook first, and only then remove the root once. The
-  // trailing comma expression keeps the loop concise while `.reverse()` mutates in place.
+  // how often it retries inside the same blocking call. Register the single hook right
+  // after host1 exists so a failed assertion or a rejected restart cannot leak host1,
+  // dispose every generation in reverse creation order even when one stop() rejects, and
+  // only then remove the root once — preserving the original error(s) instead of masking
+  // them behind a later teardown failure.
   const hosts = [host1]
   t.after(async () => {
-    try {
-      for (const h of [...hosts].reverse()) await h.stop({ keep: true })
-    } finally {
-      rmSync(host1.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    const errors = []
+    for (let i = hosts.length - 1; i >= 0; i -= 1) {
+      try {
+        await hosts[i].stop({ keep: true })
+      } catch (err) {
+        errors.push(err)
+      }
     }
+    try {
+      rmSync(host1.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    } catch (err) {
+      errors.push(err)
+    }
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, 'teardown of shared-home host generations failed')
   })
 
   // Park a held group message in g-b1-1 (persisted via inbox.append so it survives full restart)
@@ -5047,20 +5073,21 @@ test('R6 P1-2 + P2-2 (#3770): rebindPendingContinuation fails closed without del
     // deliberately unref'd in the host: in production the event loop never drains, but in a
     // test a bare `await` of a promise only that timer can resolve leaves zero ref'd handles —
     // Node 22 then declares the loop resolved while the await still pends (Node 24 happens to
-    // survive by re-entering beforeExit). Race the entry signal against a ref'd timeout instead:
-    // the ref'd timeout keeps the loop alive exactly like production does so the unref'd retry
-    // genuinely fires, the race wakes at the exact tick attempt #2 starts (no 15ms poll jitter
-    // right beside the 40ms dispatch timeout), and `finally` drops the ref'd handle the moment
-    // the signal lands so nothing keeps the loop artificially alive afterwards.
-    const keepAlive = setTimeout(() => {}, 3000)
+    // survive by re-entering beforeExit). Race the entry signal against ONE ref'd deadline
+    // timer instead: the ref'd timer keeps the loop alive exactly like production does so the
+    // unref'd retry genuinely fires, the race wakes at the exact tick attempt #2 starts (no
+    // 15ms poll jitter right beside the 40ms dispatch timeout), and `finally` clears the very
+    // same handle that participated in the race the moment the signal lands — no stray 3s
+    // keep-alive handle can outlive the await.
+    let deadlineTimer
+    const deadline = new Promise((_, reject) => {
+      deadlineTimer = setTimeout(() => reject(new Error('timed out: scheduled retry firing queryDeliveryStatus attempt #2')), 3000)
+    })
     try {
-      await Promise.race([
-        secondPageStarted,
-        new Promise((resolve) => setTimeout(resolve, 3000)),
-      ])
+      await Promise.race([secondPageStarted, deadline])
       assert.ok(pageAttempts >= 2, `scheduled retry must fire queryDeliveryStatus attempt #2, got ${pageAttempts} attempt(s)`)
     } finally {
-      clearTimeout(keepAlive)
+      clearTimeout(deadlineTimer)
     }
     assert.equal(host.agentOf('g-b1-2').calls.length, 0, 'transient queryDeliveryStatus timeout must hold unverified even when wasPreviouslyClaimedOnOld is false')
     assert.equal(db.getWork(work.workId).meta?.pendingDirectContinuations?.[0]?.sessionId, 'g-b1-1')
