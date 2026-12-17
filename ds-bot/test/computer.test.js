@@ -750,6 +750,7 @@ test('#4150: an unknown third-party seat stays occupied even inside a native com
 
 test('#4150: disposing DS Bot never tears down the adopted built-in provider', async (t) => {
   const { ctx, home, rt } = setup()
+  t.after(() => { rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   const services = {
     loader: { import: async name => ({ name }) },
     agents: { list: () => [] },
@@ -766,7 +767,6 @@ test('#4150: disposing DS Bot never tears down the adopted built-in provider', a
   // DS Bot disposal (plugin reload/stop) releases its own cleanup only.
   await ctx.dispose()
   assert.equal(services.computerUse.providerName, 'dsh-cua', 'the built-in seat must survive DS Bot disposal')
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
 
 test('#4150: the seat lifecycle matrix — off switch guidance, late claim convergence, crash degradation, fail-safe retry', async (t) => {
