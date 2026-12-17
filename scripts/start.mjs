@@ -7,7 +7,7 @@
 // Node builtins only: it runs before any dependency is installed.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -384,134 +384,230 @@ async function loadVite(appDir) {
 // How long after prepare() returns to ignore watcher events: its own writes (plugin build,
 // copy sync) and the file system's delayed notifications must not look like a host change.
 const PREPARE_SETTLE_MS = 1000
+// Windows Ctrl+C is already delivered to the console group. child.kill() there is
+// TerminateProcess, so give Electron this long to leave on its own before a fallback kill.
+export const DEV_STOP_GRACE_MS = 1500
+
+// restartPending clears in settle() itself. A timer that cleared it later would still see
+// the flag set if Electron crashed inside the ignore window (and would relaunch forever),
+// and a late timer would wipe a real change that arrived as the window ended.
+export function createHostRestart({ now = Date.now, settleMs = PREPARE_SETTLE_MS } = {}) {
+  let restartPending = false
+  let ignoreUntil = 0
+  return {
+    settle() {
+      restartPending = false
+      ignoreUntil = now() + settleMs
+    },
+    // true only for the change that first requests a restart.
+    note(at = now()) {
+      if (at < ignoreUntil) return false
+      const first = !restartPending
+      restartPending = true
+      return first
+    },
+    get pending() { return restartPending },
+  }
+}
+
+function childHasExited(child) {
+  return child == null || child.exitCode !== null || child.signalCode !== null
+}
+
+function onceChildDone(child) {
+  if (childHasExited(child)) return Promise.resolve()
+  return new Promise((resolveDone) => {
+    const done = () => resolveDone()
+    child.once('exit', done)
+    child.once('error', done)
+  })
+}
+
+// Resolves only after `child` has exited. `graceful` waits `graceMs` before kill so a
+// Windows Ctrl+C can let Electron shut the Host down; other stops kill immediately.
+export async function finishChild(child, { graceful = false, graceMs = DEV_STOP_GRACE_MS, kill } = {}) {
+  if (childHasExited(child)) return
+  const exited = onceChildDone(child)
+  const stop = kill ?? ((proc) => proc.kill())
+  if (!graceful) {
+    try { stop(child) } catch { /* already gone */ }
+    await exited
+    return
+  }
+  let timer
+  const grace = new Promise((resolveGrace) => { timer = setTimeout(resolveGrace, graceMs) })
+  const outcome = await Promise.race([exited.then(() => 'exit'), grace.then(() => 'grace')])
+  clearTimeout(timer)
+  if (outcome !== 'exit' && !childHasExited(child)) {
+    try { stop(child) } catch { /* already gone */ }
+  }
+  await exited
+}
+
+// import.meta.url is the realpath Node loaded; argv keeps the caller's spelling, a
+// symlink, or a Windows short path. Compare both after native realpath.
+export function canonicalPath(target) {
+  try { return realpathSync.native(target) } catch { return resolve(target) }
+}
+
+export function invokedDirectly(argv1 = process.argv[1], moduleUrl = import.meta.url) {
+  return argv1 !== undefined && canonicalPath(argv1) === canonicalPath(fileURLToPath(moduleUrl))
+}
+
+function defaultArmWatchers(onEvent) {
+  const fileWatchers = []
+  for (const target of watchTargets(REPO_ROOT)) {
+    const watcher = watch(target.dir, { recursive: target.recursive }, (_event, filename) => onEvent(target.dir, filename))
+    watcher.on('error', (error) => warn(`File watcher error: ${error.message}`))
+    fileWatchers.push(watcher)
+  }
+  return fileWatchers
+}
+
+// build() resolves with the watcher before the first bundle exists; wait for it.
+// emptyOutDir stays off: emptying ui/dist on every rebuild would leave a starting or
+// reloading window without index.html; stale hashed assets go at the next normal build.
+async function defaultStartUi(appDir, holdServer) {
+  const { build } = await loadVite(appDir)
+  // The config resolves its root against process.cwd(); the app directory is where it lives.
+  process.chdir(appDir)
+  const built = await build({ configFile: join(appDir, 'vite.config.js'), build: { watch: {}, emptyOutDir: false }, logLevel: 'warn' })
+  holdServer(built)
+  await waitFirstBuild(built)
+  log('UI built. Saves in app/ui/src and ds-bot/src/client rebuild it; press Ctrl+R in the DS Bot window to load it.')
+  built.on('event', (event) => {
+    if (event?.code === 'ERROR') warn(`UI build failed: ${event.error?.message ?? event.error}`)
+    else if (event?.code === 'BUNDLE_END' || event?.code === 'END') log('UI rebuilt; press Ctrl+R in the DS Bot window.')
+  })
+  return built
+}
 
 // --dev: Vite watches the window build (app/ui/src and ds-bot/src/client), Electron runs
 // directly, and file watchers over the restart paths flag host changes. The restart happens
 // on Electron exit, never while it runs: the live Host could otherwise import a mix of old
 // and new files. Watchers are created once and survive restarts.
-async function runDev({ dataRoot }) {
+export async function runDev({ dataRoot }, hooks = {}) {
+  const prepareRun = hooks.prepare ?? (() => prepare({ dataRoot }))
+  const armWatchers = hooks.armWatchers ?? defaultArmWatchers
+  const signals = hooks.signals ?? process
+  const platform = hooks.platform ?? process.platform
+  const resolveBinary = hooks.resolveBinary ?? (() => electronBinaryPath(join(REPO_ROOT, 'app')))
+  const spawnApp = hooks.spawnApp ?? ((binary, appDir, env) => spawn(binary, ['.'], { cwd: appDir, env: { ...env }, stdio: 'inherit' }))
+  const graceMs = hooks.graceMs ?? DEV_STOP_GRACE_MS
+  const kill = hooks.kill
+  const hostRestart = hooks.hostRestart ?? createHostRestart({ now: hooks.now, settleMs: hooks.settleMs })
   const appDir = join(REPO_ROOT, 'app')
-  let env = prepare({ dataRoot })
-  const { build } = await loadVite(appDir)
-  // The config resolves its root against process.cwd(); the app directory is where it lives.
-  process.chdir(appDir)
+  let env = prepareRun()
 
-  let restartPending = false
-  let ignoreUntil = 0
-  let settleToken = 0
   let stopping = false
   let stopCode = 0
   let child = null
   let server = null
   let stopResolve
   const stopped = new Promise((resolveStop) => { stopResolve = resolveStop })
-  const fileWatchers = []
+  let fileWatchers = []
+  let closing = null
 
-  const closeWatchers = async () => {
-    for (const watcher of fileWatchers.splice(0)) watcher.close()
-    try { await server?.close() } catch { /* already closed */ }
+  const closeWatchers = () => {
+    if (closing) return closing
+    const current = fileWatchers.splice(0)
+    const ui = server
     server = null
+    closing = (async () => {
+      for (const watcher of current) {
+        try { watcher.close() } catch { /* already closed */ }
+      }
+      try { await ui?.close() } catch { /* already closed */ }
+    })()
+    return closing
   }
-  const stop = (code) => {
+  // stopped resolves only after the child has exited, so runDev cannot return while Electron
+  // is still flushing .ds-bot-local. Listeners come off in finally, including when prepare() throws.
+  const requestStop = (code, graceful) => {
     if (stopping) return
     stopping = true
     stopCode = code
-    if (child && child.exitCode === null) child.kill()
-    closeWatchers().finally(() => stopResolve(stopCode))
+    void finishChild(child, { graceful, graceMs, kill })
+      .catch(() => {})
+      .then(() => closeWatchers())
+      .catch(() => {})
+      .then(() => stopResolve(stopCode))
   }
-  process.once('SIGINT', () => stop(0))
-  process.once('SIGTERM', () => stop(0))
+  const onSigint = () => requestStop(0, platform === 'win32')
+  const onSigterm = () => requestStop(0, false)
+  signals.once('SIGINT', onSigint)
+  signals.once('SIGTERM', onSigterm)
 
-  // prepare() rebuilds the plugin and syncs the copies; the watcher events for those writes
-  // can arrive after prepare() returns. Ignore them for a moment, then clear the flag.
-  const settle = () => {
-    ignoreUntil = Date.now() + PREPARE_SETTLE_MS
-    const token = (settleToken += 1)
-    setTimeout(() => {
-      if (token === settleToken) restartPending = false
-    }, PREPARE_SETTLE_MS).unref?.()
-  }
   const onWatchEvent = (base, filename) => {
     if (!filename) return
     const path = toPosix(relative(REPO_ROOT, join(base, String(filename))))
     if (!isRestartPath(path)) return
-    if (Date.now() < ignoreUntil) return
-    if (!restartPending) {
+    if (hostRestart.note()) {
       log('Host code changed. Quit DS Bot from the tray to restart with it; the launcher reopens it. Press Ctrl+C here to stop.')
     }
-    restartPending = true
   }
-  for (const target of watchTargets(REPO_ROOT)) {
-    const watcher = watch(target.dir, { recursive: target.recursive }, (_event, filename) => onWatchEvent(target.dir, filename))
-    watcher.on('error', (error) => warn(`File watcher error: ${error.message}`))
-    fileWatchers.push(watcher)
-  }
-  settle()
 
-  // build() resolves with the watcher before the first bundle exists; wait for it.
-  // emptyOutDir stays off: emptying ui/dist on every rebuild would leave a starting or
-  // reloading window without index.html; stale hashed assets go at the next normal build.
-  server = await build({ configFile: join(appDir, 'vite.config.js'), build: { watch: {}, emptyOutDir: false }, logLevel: 'warn' })
   try {
-    await waitFirstBuild(server)
-  } catch (error) {
-    await closeWatchers()
-    throw error
-  }
-  log('UI built. Saves in app/ui/src and ds-bot/src/client rebuild it; press Ctrl+R in the DS Bot window to load it.')
-  server.on('event', (event) => {
-    if (event?.code === 'ERROR') warn(`UI build failed: ${event.error?.message ?? event.error}`)
-    else if (event?.code === 'BUNDLE_END' || event?.code === 'END') log('UI rebuilt; press Ctrl+R in the DS Bot window.')
-  })
+    fileWatchers = armWatchers(onWatchEvent)
+    hostRestart.settle()
+    const startUi = hooks.startUi ?? ((dir) => defaultStartUi(dir, (next) => { server = next }))
+    server = await startUi(appDir)
 
-  for (;;) {
-    if (stopping) break
-    const binary = electronBinaryPath(appDir)
-    if (!binary) throw new Error('Electron is not installed; run the launcher with --prepare-only first.')
-    log('DS Bot is running. Quit it from the tray to reopen it after preparing changes; Ctrl+C here stops the launcher.')
-    const exit = await Promise.race([new Promise((resolveExit) => {
-      child = spawn(binary, ['.'], { cwd: appDir, env: { ...env }, stdio: 'inherit' })
-      child.on('error', (error) => {
-        warn(error.message)
-        resolveExit(1)
-      })
-      child.on('exit', (code, signal) => resolveExit(signal ? 1 : code ?? 0))
-    }), stopped])
-    child = null
-    if (stopping) break
-    if (!restartPending) {
-      await closeWatchers()
-      return exit
+    for (;;) {
+      if (stopping) break
+      const binary = resolveBinary()
+      if (!binary) throw new Error('Electron is not installed; run the launcher with --prepare-only first.')
+      log('DS Bot is running. Quit it from the tray to reopen it after preparing changes; Ctrl+C here stops the launcher.')
+      const exit = await Promise.race([new Promise((resolveExit) => {
+        child = spawnApp(binary, appDir, env)
+        child.on('error', (error) => {
+          warn(error.message)
+          resolveExit(1)
+        })
+        child.on('exit', (code, signal) => resolveExit(signal ? 1 : code ?? 0))
+      }), stopped])
+      if (stopping) break
+      child = null
+      if (!hostRestart.pending) return exit
+      log('Restarting DS Bot after host changes...')
+      env = { ...prepareRun() }
+      hostRestart.settle()
     }
-    log('Restarting DS Bot after host changes...')
-    env = { ...prepare({ dataRoot }) }
-    settle()
+    return stopCode
+  } finally {
+    signals.off('SIGINT', onSigint)
+    signals.off('SIGTERM', onSigterm)
+    await closeWatchers()
   }
-  await closeWatchers()
-  return stopCode
 }
 
-async function main() {
-  const args = parseLauncherArgs(process.argv.slice(2))
+export async function main(argv = process.argv.slice(2), hooks = {}) {
+  const args = parseLauncherArgs(argv)
   if (args.help) {
     console.log(USAGE)
     return
   }
+  const prepareRun = hooks.prepare ?? (() => prepare(args))
+  const run = hooks.runNpm ?? runNpm
+  const dev = hooks.runDev ?? runDev
   if (args.dev) {
-    process.exitCode = await runDev(args)
+    process.exitCode = await dev(args, hooks)
     return
   }
-  const env = prepare(args)
+  const env = prepareRun()
   if (args.prepareOnly) {
+    // npm start's prestart builds the window, and --dev builds it in runDev. This path exits
+    // before either, so the window build has to happen here or app/ui/dist stays missing.
+    log('Building the app window...')
+    run(['run', 'build'], join(REPO_ROOT, 'app'), { env })
     log('Ready. Run the launcher again to open DS Bot.')
     return
   }
   log('Starting DS Bot. Configure model providers in Settings; close the window to stop.')
-  runNpm(['start'], join(REPO_ROOT, 'app'), { env })
+  run(['start'], join(REPO_ROOT, 'app'), { env })
 }
 
-const invokedDirectly = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-if (invokedDirectly) {
+if (invokedDirectly()) {
   main().catch((error) => {
     console.error(`[ds-bot] ${error?.message ?? error}`)
     process.exit(1)

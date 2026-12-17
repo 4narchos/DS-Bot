@@ -1,21 +1,28 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import {
+  REPO_ROOT,
+  canonicalPath,
   checkNodeVersion,
   checkTempDirs,
+  createHostRestart,
   electronReady,
+  finishChild,
+  invokedDirectly,
   isRestartPath,
   launchEnv,
+  main,
   needsRuntime,
   parseLauncherArgs,
   planAppInstall,
   readStamp,
+  runDev,
   sourceHash,
   syncPackageCopy,
   waitFirstBuild,
@@ -408,10 +415,23 @@ test('start.ps1 stays a plain forwarder to scripts/start.mjs', () => {
   assert.match(script, /'--prepare-only'/)
   assert.match(script, /'--dev'/)
   assert.match(script, /Join-Path \$PSScriptRoot 'scripts\/start\.mjs'/)
+  assert.match(script, /@arguments @args/)
+  assert.match(script, /Get-Command node -ErrorAction SilentlyContinue/)
+  assert.match(script, /Node\.js \(node\) was not found on PATH/)
+  assert.match(script, /exit 1/)
   assert.match(script, /exit \$LASTEXITCODE/)
+  assert.doesNotMatch(script, /9009/)
 })
 
-const powershell = ['pwsh', 'powershell'].find(command => spawnSync(command, ['-NoProfile', '-Command', 'exit 0']).status === 0)
+function commandPath(name) {
+  if (spawnSync(name, ['-NoProfile', '-Command', 'exit 0']).status !== 0) return undefined
+  const locator = process.platform === 'win32' ? 'where.exe' : 'which'
+  const found = spawnSync(locator, [name], { encoding: 'utf8' })
+  if (found.status !== 0) return name
+  return found.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? name
+}
+// Absolute path: the tests below clear PATH, and spawn would otherwise fail to find the shell.
+const powershell = ['pwsh', 'powershell'].map(commandPath).find(Boolean)
 test('start.ps1 parses with PowerShell when available', { skip: powershell === undefined ? 'PowerShell is not installed' : false }, () => {
   const scriptPath = fileURLToPath(new URL('../../start.ps1', import.meta.url))
   const result = spawnSync(powershell, ['-NoProfile', '-Command', [
@@ -427,4 +447,313 @@ test('the .gitattributes file pins the wrapper line endings', () => {
   const text = read('.gitattributes')
   assert.match(text, /^\*\.cmd text eol=crlf$/m)
   assert.match(text, /^\*\.command text eol=lf$/m)
+})
+
+const wait = (ms) => new Promise((done) => setTimeout(done, ms))
+
+function fakeChild() {
+  const child = new EventEmitter()
+  child.exitCode = null
+  child.signalCode = null
+  child.kill = () => { child.killed = true }
+  return child
+}
+
+function devHooks(extra = {}) {
+  return {
+    settleMs: 60_000,
+    prepare: () => ({}),
+    armWatchers: () => [{ close() {}, on() {} }],
+    startUi: async () => ({ async close() {} }),
+    resolveBinary: () => '/electron',
+    signals: new EventEmitter(),
+    ...extra,
+  }
+}
+
+test('createHostRestart clears restartPending immediately and keeps a change at the end of the window', () => {
+  let clock = 10_000
+  const gate = createHostRestart({ now: () => clock, settleMs: 1000 })
+  assert.equal(gate.note(), true)
+  assert.equal(gate.pending, true)
+  gate.settle()
+  assert.equal(gate.pending, false)
+  clock = 10_500
+  assert.equal(gate.note(), false)
+  assert.equal(gate.pending, false)
+  clock = 11_000
+  assert.equal(gate.note(), true)
+  assert.equal(gate.pending, true)
+  gate.settle()
+  assert.equal(gate.pending, false)
+})
+
+test('finishChild does not resolve until the child exits', async () => {
+  const child = fakeChild()
+  let killed = 0
+  const pending = finishChild(child, { kill: () => { killed += 1 } })
+  let settled = false
+  pending.then(() => { settled = true })
+  await wait(20)
+  assert.equal(killed, 1)
+  assert.equal(settled, false)
+  child.exitCode = 0
+  child.emit('exit', 0, null)
+  await pending
+  assert.equal(settled, true)
+})
+
+test('finishChild on Windows waits out the grace period before a fallback kill', async () => {
+  const child = fakeChild()
+  let killed = 0
+  const pending = finishChild(child, {
+    graceful: true,
+    graceMs: 50,
+    kill: () => {
+      killed += 1
+      child.exitCode = 1
+      child.emit('exit', 1, null)
+    },
+  })
+  await wait(20)
+  assert.equal(killed, 0)
+  await pending
+  assert.equal(killed, 1)
+})
+
+test('finishChild does not kill a child that exits during the grace period or has already exited', async () => {
+  const running = fakeChild()
+  let killed = 0
+  const pending = finishChild(running, { graceful: true, graceMs: 200, kill: () => { killed += 1 } })
+  await wait(20)
+  running.exitCode = 0
+  running.emit('exit', 0, null)
+  await pending
+  assert.equal(killed, 0)
+
+  const gone = fakeChild()
+  gone.exitCode = 0
+  await finishChild(gone, { kill: () => { killed += 1 } })
+  assert.equal(killed, 0)
+})
+
+test('settle drops a host change seen while preparing, so a fast exit does not relaunch', async () => {
+  let prepares = 0
+  const code = await runDev({ dataRoot: '/data' }, devHooks({
+    prepare: () => { prepares += 1; return {} },
+    armWatchers: (handler) => {
+      handler(join(REPO_ROOT, 'ds-bot/src/host'), 'turns.js')
+      return [{ close() {}, on() {} }]
+    },
+    spawnApp: () => {
+      const child = fakeChild()
+      queueMicrotask(() => {
+        child.exitCode = 1
+        child.emit('exit', 1, null)
+      })
+      return child
+    },
+  }))
+  assert.equal(prepares, 1)
+  assert.equal(code, 1)
+})
+
+test('runDev waits for Electron to exit on SIGINT and does not kill early on Windows', async () => {
+  const signals = new EventEmitter()
+  let child
+  let killed = 0
+  const pending = runDev({ dataRoot: '/data' }, devHooks({
+    signals,
+    platform: 'win32',
+    graceMs: 80,
+    spawnApp: () => {
+      child = fakeChild()
+      return child
+    },
+    kill: () => { killed += 1 },
+  }))
+  await wait(20)
+  signals.emit('SIGINT')
+  await wait(20)
+  assert.equal(killed, 0)
+  let settled = false
+  pending.then(() => { settled = true })
+  await wait(10)
+  assert.equal(settled, false)
+  child.exitCode = 0
+  child.emit('exit', 0, null)
+  assert.equal(await pending, 0)
+  assert.equal(killed, 0)
+  assert.equal(signals.listenerCount('SIGINT'), 0)
+  assert.equal(signals.listenerCount('SIGTERM'), 0)
+})
+
+test('runDev kills immediately on SIGTERM and still waits for the child exit', async () => {
+  const signals = new EventEmitter()
+  let child
+  let killed = 0
+  const pending = runDev({ dataRoot: '/data' }, devHooks({
+    signals,
+    platform: 'linux',
+    spawnApp: () => {
+      child = fakeChild()
+      return child
+    },
+    kill: () => { killed += 1 },
+  }))
+  await wait(20)
+  signals.emit('SIGTERM')
+  await wait(20)
+  assert.equal(killed, 1)
+  let settled = false
+  pending.then(() => { settled = true })
+  await wait(10)
+  assert.equal(settled, false)
+  child.exitCode = null
+  child.signalCode = 'SIGTERM'
+  child.emit('exit', null, 'SIGTERM')
+  assert.equal(await pending, 0)
+  assert.equal(signals.listenerCount('SIGTERM'), 0)
+})
+
+test('a restart prepare failure closes watchers and removes signal handlers', async () => {
+  const signals = new EventEmitter()
+  const watcher = { closed: false, close() { this.closed = true }, on() {} }
+  let prepares = 0
+  let note
+  await assert.rejects(() => runDev({ dataRoot: '/data' }, devHooks({
+    signals,
+    settleMs: 0,
+    now: () => 5_000,
+    prepare: () => {
+      prepares += 1
+      if (prepares > 1) throw new Error('bad host')
+      return {}
+    },
+    armWatchers: (handler) => { note = handler; return [watcher] },
+    spawnApp: () => {
+      const child = fakeChild()
+      note(join(REPO_ROOT, 'ds-bot/src/host'), 'turns.js')
+      queueMicrotask(() => {
+        child.exitCode = 0
+        child.emit('exit', 0, null)
+      })
+      return child
+    },
+  })), /bad host/)
+  assert.equal(watcher.closed, true)
+  assert.equal(signals.listenerCount('SIGINT'), 0)
+  assert.equal(signals.listenerCount('SIGTERM'), 0)
+})
+
+test('a missing Electron binary still drops signal handlers', async () => {
+  const signals = new EventEmitter()
+  await assert.rejects(() => runDev({ dataRoot: '/data' }, devHooks({
+    signals,
+    resolveBinary: () => null,
+  })), /--prepare-only/)
+  assert.equal(signals.listenerCount('SIGINT'), 0)
+  assert.equal(signals.listenerCount('SIGTERM'), 0)
+})
+
+test('--prepare-only builds the app window and a normal launch only starts it', async () => {
+  const calls = []
+  const env = { DS_BOT_HOME: '/data/data' }
+  const runNpm = (args, cwd, options) => calls.push({ args, cwd, home: options.env.DS_BOT_HOME })
+  await main(['--prepare-only', '--data-root', 'my-data'], { prepare: () => env, runNpm })
+  await main(['--data-root', 'my-data'], { prepare: () => env, runNpm })
+  assert.deepEqual(calls, [
+    { args: ['run', 'build'], cwd: join(REPO_ROOT, 'app'), home: '/data/data' },
+    { args: ['start'], cwd: join(REPO_ROOT, 'app'), home: '/data/data' },
+  ])
+})
+
+test('--help and --dev do not build the app window a second time', async () => {
+  let prepared = 0
+  let built = 0
+  let dev = 0
+  const previous = process.exitCode
+  await main(['--help'], {
+    prepare: () => { prepared += 1; return {} },
+    runNpm: () => { built += 1 },
+  })
+  await main(['--dev'], {
+    prepare: () => { prepared += 1; return {} },
+    runNpm: () => { built += 1 },
+    runDev: async () => { dev += 1; return 0 },
+  })
+  process.exitCode = previous
+  assert.equal(prepared, 0)
+  assert.equal(built, 0)
+  assert.equal(dev, 1)
+})
+
+test('canonicalPath falls back to resolve when the path does not exist', () => {
+  const missing = join(tmpdir(), 'dsbot-start-missing', 'nope.mjs')
+  assert.equal(canonicalPath(missing), resolve(missing))
+})
+
+test('invokedDirectly matches the real script, a symlink to it, and nothing else', t => {
+  const startUrl = new URL('../../scripts/start.mjs', import.meta.url)
+  const real = fileURLToPath(startUrl)
+  assert.equal(invokedDirectly(real, startUrl), true)
+  assert.equal(invokedDirectly(undefined, startUrl), false)
+  assert.equal(invokedDirectly(join(tmpdir(), 'other.mjs'), startUrl), false)
+
+  const dir = tempDir(t)
+  const link = join(dir, 'start.mjs')
+  try {
+    symlinkSync(real, link)
+  } catch {
+    t.skip('symlinks unavailable on this Windows host')
+    return
+  }
+  assert.equal(invokedDirectly(link, startUrl), true)
+  const result = spawnSync(process.execPath, [link, '--help'], { encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /build the plugin and the app window/)
+})
+
+test('running scripts/start.mjs rejects an unknown option', () => {
+  const script = fileURLToPath(new URL('../../scripts/start.mjs', import.meta.url))
+  const result = spawnSync(process.execPath, [script, '--nope'], { encoding: 'utf8' })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /--nope|unknown|not recognized/i)
+})
+
+function runStartPs1(args, env) {
+  const scriptPath = fileURLToPath(new URL('../../start.ps1', import.meta.url))
+  return spawnSync(powershell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args], {
+    env,
+    encoding: 'utf8',
+  })
+}
+
+test('start.ps1 exits 1 when node is not on PATH', { skip: powershell === undefined ? 'PowerShell is not installed' : false }, () => {
+  const result = runStartPs1(['--help'], { ...process.env, PATH: '', Path: '' })
+  assert.equal(result.status, 1)
+  assert.match(`${result.stderr}\n${result.stdout}`, /Node\.js \(node\) was not found on PATH/)
+})
+
+test('start.ps1 forwards declared flags and unbound tokens to scripts/start.mjs', { skip: powershell === undefined ? 'PowerShell is not installed' : false }, t => {
+  const dir = tempDir(t)
+  const logFile = join(dir, 'args.txt')
+  const nodePath = join(dir, process.platform === 'win32' ? 'node.cmd' : 'node')
+  if (process.platform === 'win32') {
+    writeFileSync(nodePath, '@echo off\r\n> "%DSBOT_NODE_ARGS%" echo %*\r\nexit /b 3\r\n')
+  } else {
+    writeFileSync(nodePath, '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$DSBOT_NODE_ARGS"\nexit 3\n')
+    chmodSync(nodePath, 0o755)
+  }
+  const env = { ...process.env, PATH: dir, Path: dir, DSBOT_NODE_ARGS: logFile }
+  const result = runStartPs1(['-DataRoot', 'my-data', '-PrepareOnly', '-Dev', '--help', '-Nope'], env)
+  assert.equal(result.status, 3, result.stderr || result.stdout)
+  const forwarded = readFileSync(logFile, 'utf8')
+  assert.match(forwarded, /scripts[/\\]start\.mjs/)
+  assert.match(forwarded, /--data-root/)
+  assert.match(forwarded, /my-data/)
+  assert.match(forwarded, /--prepare-only/)
+  assert.match(forwarded, /--dev/)
+  assert.match(forwarded, /--help/)
+  assert.match(forwarded, /-Nope/)
 })
