@@ -27,9 +27,13 @@ import { fakeAttachments, fakeContext } from './fake-ctx.js'
 // legitimately counts as active foreground time. On loaded Windows CI
 // runners a single loop turn can cost tens of milliseconds, so the 80ms
 // window that is generous on a fast machine is already exhausted before the
-// pause can engage. The window, the holds, and the settle margins scale
-// together so every ratio the contracts depend on stays identical.
-const CM_TIMING_SCALE = process.platform === 'win32' ? 10 : 1
+// pause can engage. Congested non-Windows CI runners (observed on
+// ubuntu-latest Node 22, where cm-direct-1 still flaked with the same
+// signature at scale 1) sit between the two, so CI gets a gentler scale
+// while local development keeps the fast timings. The window, the holds,
+// and the settle margins scale together so every ratio the contracts
+// depend on stays identical.
+const CM_TIMING_SCALE = process.platform === 'win32' ? 10 : process.env.CI ? 4 : 1
 const cmTiming = {
   foregroundWaitMs: 80 * CM_TIMING_SCALE,
   slowToolMs: 180 * CM_TIMING_SCALE,
