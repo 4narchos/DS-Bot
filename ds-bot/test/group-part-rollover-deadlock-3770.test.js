@@ -328,7 +328,6 @@ test('Scenario A1 (#3770): group overflow rollover failing createSession and per
     flush: new Error('disk flush failed'),
   }
   const host1 = await startHost({ fail: fail1 })
-  t.after(async () => { await host1.stop() })
 
   const b1Agent = host1.agentOf('g-b1-1')
   b1Agent.inbox.nextTurn.push(createUserMessage({
@@ -361,7 +360,19 @@ test('Scenario A1 (#3770): group overflow rollover failing createSession and per
     resolveError: new Error('session log locked'),
   }
   const host2 = await startHost({ home: host1.home, fail: fail2 })
-  t.after(async () => { await host2.stop() })
+  // Both generations share host1's root. `node:test` runs `t.after` hooks FIFO, so one hook
+  // per generation would synchronously delete the shared root while the newer generation
+  // still holds SQLite/lock handles open on it — on Windows that rm fails EPERM no matter
+  // how often it retries inside the same blocking call. Dispose both generations in reverse
+  // creation order inside this single hook first, and only then remove the root once.
+  t.after(async () => {
+    try {
+      await host2.stop({ keep: true })
+      await host1.stop({ keep: true })
+    } finally {
+      rmSync(host1.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
 
   // Drive bounded heldBack recovery passes until exhaustion (must not loop silently forever).
   for (let i = 0; i < 6; i += 1) {
@@ -3128,11 +3139,13 @@ test('R3 P2-1 (#3770): runSwitch constructs state.switching selectively without 
     // The state.save() carrying `attempts` is queued behind the rollover settle; a fixed
     // sleep only races the write queue (a slow Windows runner snapshots the entry before
     // the attempts write lands). Poll the disk image itself until the failure count is
-    // durably recorded — the same condition the assertion below requires.
+    // durably recorded — but only wait for its arrival as *a number*, so a regression
+    // writing the wrong count (2, 6, …) surfaces at the assertion below with the exact
+    // value diffed instead of a generic waitFor timeout hiding it.
     await waitFor(
-      () => host.readDiskState().switching['g-b1-1']?.attempts === 1,
+      () => typeof host.readDiskState().switching['g-b1-1']?.attempts === 'number',
       3000,
-      'attempts=1 persisted to disk after first failure',
+      'attempts persisted to disk after first failure',
     )
 
     const afterSw = host.readDiskState().switching['g-b1-1']
@@ -3302,7 +3315,20 @@ test('R3 P2-3 (#3770): missing-session /new-part preserves PART_SWITCH_FAILED in
     seed,
     fail: { resolve: new Set(['g-b1-2']), resolveError: missingErr },
   })
-  t.after(async () => { await host1.stop() })
+  // All three generations share host1's root. `node:test` runs `t.after` hooks FIFO, so one
+  // hook per generation would synchronously delete the shared root while a newer generation
+  // still holds SQLite/lock handles open on it — on Windows that rm fails EPERM no matter
+  // how often it retries inside the same blocking call. Dispose every generation in reverse
+  // creation order inside this single hook first, and only then remove the root once. The
+  // trailing comma expression keeps the loop concise while `.reverse()` mutates in place.
+  const hosts = [host1]
+  t.after(async () => {
+    try {
+      for (const h of [...hosts].reverse()) await h.stop({ keep: true })
+    } finally {
+      rmSync(host1.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
 
   // Park a held group message in g-b1-1 (persisted via inbox.append so it survives full restart)
   // so Retry can prove end-to-end delivery to the newly created session.
@@ -3337,7 +3363,7 @@ test('R3 P2-3 (#3770): missing-session /new-part preserves PART_SWITCH_FAILED in
   await host1.stop({ keep: true })
 
   const host2 = await startHost({ home: host1.home })
-  t.after(async () => { await host2.stop() })
+  hosts.push(host2)
   assert.equal(host2.rt.roomOf('r1').sessions.b1, undefined)
   assert.equal(host2.rt.botOf('b1').blocked?.code, 'PART_SWITCH_FAILED', 'full restart must preserve PART_SWITCH_FAILED')
   assert.equal(host2.rt.botOf('b1').blocked?.roomId, 'r1')
@@ -3373,7 +3399,7 @@ test('R3 P2-3 (#3770): missing-session /new-part preserves PART_SWITCH_FAILED in
   assert.equal(host2.rt.inboxView().items.some(item => item.id === 'blocked:b1'), false, 'archiveOnly switching must NOT keep Inbox blocked card visible')
   await host2.stop({ keep: true })
   const host3 = await startHost({ home: host2.home })
-  t.after(async () => { await host3.stop() })
+  hosts.push(host3)
   assert.equal(host3.rt.botOf('b1').blocked, undefined, 'reload from disk must prune PART_SWITCH_FAILED when only archiveOnly switching remains')
 })
 
@@ -5001,12 +5027,15 @@ test('R6 P1-2 + P2-2 (#3770): rebindPendingContinuation fails closed without del
     rt.dispatchActivationTimeoutMs = 40
     rt.schedulerRetryInitialMs = 25
     let pageAttempts = 0
+    let secondPageEntered
     let releaseSecondPage
+    const secondPageStarted = new Promise((resolve) => { secondPageEntered = resolve })
     const secondPageGate = new Promise((resolve) => { releaseSecondPage = resolve })
     host.ctx.sessionController.page = async ({ address }) => {
       if (address.sessionId === 'g-b1-1') {
         pageAttempts += 1
         if (pageAttempts === 1) return new Promise(() => {})
+        secondPageEntered()
         await secondPageGate
       }
       return { records: [], hasMore: false }
@@ -5018,9 +5047,21 @@ test('R6 P1-2 + P2-2 (#3770): rebindPendingContinuation fails closed without del
     // deliberately unref'd in the host: in production the event loop never drains, but in a
     // test a bare `await` of a promise only that timer can resolve leaves zero ref'd handles —
     // Node 22 then declares the loop resolved while the await still pends (Node 24 happens to
-    // survive by re-entering beforeExit). Poll instead: the ref'd poll timers keep the loop
-    // alive exactly like production does, so the unref'd retry genuinely fires.
-    await waitFor(() => pageAttempts >= 2, 3000, 'scheduled retry firing queryDeliveryStatus attempt #2')
+    // survive by re-entering beforeExit). Race the entry signal against a ref'd timeout instead:
+    // the ref'd timeout keeps the loop alive exactly like production does so the unref'd retry
+    // genuinely fires, the race wakes at the exact tick attempt #2 starts (no 15ms poll jitter
+    // right beside the 40ms dispatch timeout), and `finally` drops the ref'd handle the moment
+    // the signal lands so nothing keeps the loop artificially alive afterwards.
+    const keepAlive = setTimeout(() => {}, 3000)
+    try {
+      await Promise.race([
+        secondPageStarted,
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ])
+      assert.ok(pageAttempts >= 2, `scheduled retry must fire queryDeliveryStatus attempt #2, got ${pageAttempts} attempt(s)`)
+    } finally {
+      clearTimeout(keepAlive)
+    }
     assert.equal(host.agentOf('g-b1-2').calls.length, 0, 'transient queryDeliveryStatus timeout must hold unverified even when wasPreviouslyClaimedOnOld is false')
     assert.equal(db.getWork(work.workId).meta?.pendingDirectContinuations?.[0]?.sessionId, 'g-b1-1')
 
