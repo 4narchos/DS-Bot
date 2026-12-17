@@ -1,4 +1,5 @@
-// Regression test for #3778: a group round whose loop throws must still end closed. A round
+// Regression test for #3778: a group round that stops with an error must end closed, retire
+// from `roomProgress`, release `finalizing`, and leave the room able to run again. A round
 // that reads as open after it stopped can never wake anyone again, so every later post is
 // parked on it and the room stays silent until the host restarts.
 import { describe, it, afterEach } from 'node:test'
@@ -9,7 +10,6 @@ import { join } from 'node:path'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
 import { install as installGroups } from '../src/host/groups.js'
 import { install as installLedger } from '../src/host/ledger.js'
-import { roomRequest } from '../src/host/room-message.js'
 
 const tempDirs = []
 function makeHome(tag) {
@@ -80,13 +80,21 @@ function makeFakeCtx(agentsMap) {
 
 // Runs one real round that fails inside its own loop: the first time the running round reads
 // its slots it throws, which is what a host-side error mid-turn does to `runRound` — the loop
-// never reaches the close that follows it. Every later read behaves normally, so the round's
-// own finalization still runs. Returns the round object to ask what it looks like afterwards.
-async function runRoundThatThrows(tag) {
+// never reaches its own close. Only the first round is armed, so every later round behaves
+// normally. `failRoundRecord` also makes the ledger refuse the round's own retirement record,
+// which is the second way a round can stop without releasing the room.
+async function runRoundThatThrows(tag, { failRoundRecord = false } = {}) {
   const home = makeHome(tag)
   const roomAgent = makeFakeAgent('sess-room-1')
-  const ctx = makeFakeCtx(new Map([['sess-room-1', roomAgent]]))
+  const adminAgent = makeFakeAgent('sess-room-admin')
+  const workerAgent = makeFakeAgent('sess-room-worker')
+  const ctx = makeFakeCtx(new Map([
+    ['sess-room-1', roomAgent],
+    ['sess-room-admin', adminAgent],
+    ['sess-room-worker', workerAgent],
+  ]))
   const warnings = []
+  const delivered = []
   const room = {
     id: 'room-1',
     name: 'Ops',
@@ -128,31 +136,53 @@ async function runRoundThatThrows(tag) {
     chatOf: id => rt.state.bots[id]?.sessionId,
     ensureCapabilities: async () => {},
     publishFeed: () => {},
+    resolveAgent: async id => (id === 'sess-room-1' ? roomAgent : id === 'sess-room-admin' ? adminAgent : id === 'sess-room-worker' ? workerAgent : undefined),
+    deliver: async (opts) => {
+      delivered.push(opts)
+      queueMicrotask(() => rt.roomWaiters.get(opts.exchangeId)?.resolve(`${opts.toId} answered`))
+    },
   }
   installLedger(rt)
   installCoordDb(rt)
   installGroups(rt)
-  rt.resolveAgent = async id => (id === 'sess-room-1' ? roomAgent : undefined)
 
+  if (failRoundRecord) {
+    const append = rt.ledger.append.bind(rt.ledger)
+    let armed = true
+    rt.ledger.append = (book, record) => {
+      if (armed && record?.event === 'round') {
+        armed = false
+        throw new Error('the ledger refused the round record')
+      }
+      return append(book, record)
+    }
+  }
+
+  const rounds = []
   let failedRound
+  let armable = true
   const progress = rt.roomProgress
   const set = progress.set.bind(progress)
   progress.set = (key, value) => {
     const isRound = value !== null && typeof value === 'object' && value.starting !== true && Array.isArray(value.slots)
-    if (isRound && value.nudge === undefined) {
-      const slots = value.slots
-      let armed = true
-      Object.defineProperty(value, 'slots', {
-        configurable: true,
-        get() {
-          if (armed && value.nudge !== undefined) {
-            armed = false
-            failedRound = value
-            throw new Error('the model call failed mid-turn')
-          }
-          return slots
-        },
-      })
+    if (isRound) {
+      rounds.push(value)
+      if (armable && value.nudge === undefined) {
+        armable = false
+        const slots = value.slots
+        let armed = true
+        Object.defineProperty(value, 'slots', {
+          configurable: true,
+          get() {
+            if (armed && value.nudge !== undefined) {
+              armed = false
+              failedRound = value
+              throw new Error('the model call failed mid-turn')
+            }
+            return slots
+          },
+        })
+      }
     }
     return set(key, value)
   }
@@ -161,13 +191,33 @@ async function runRoundThatThrows(tag) {
   assert.ok(relayTool, 'group_relay is installed')
   rt.roomInbox.set(room.id, [{ text: 'Please look at this' }])
   await relayTool.execute({ roundId: `round-${tag}` }, { agent: roomAgent })
+  await waitUntil(() => failedRound !== undefined, 15_000, 15, 'the round to hit the injected failure')
+  // The round's own retirement can fail as well, so give it a bounded moment to settle either
+  // way and let the test assert what the room looks like afterwards.
+  const deadline = Date.now() + 2_000
+  while (rt.roomActive(room.id) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  return { rt, ctx, room, roomAgent, round: failedRound, rounds, warnings, relayTool, delivered }
+}
+
+const entriesOf = (rt, room) => [...rt.roomProgress.values()].filter(entry => entry.roomId === room.id).length
+
+// The recovery every one of these cases must reach: a later message opens a round of its own,
+// wakes the member it names, and the room is idle again once that round retires.
+async function assertRoomRunsAgain({ rt, room, roomAgent, round, rounds, relayTool, delivered }) {
+  rt.roomInbox.set(room.id, [{ text: '@Worker please answer' }])
+  await relayTool.execute({ roundId: 'round-after' }, { agent: roomAgent })
   await waitUntil(
-    () => failedRound !== undefined && !rt.roomActive(room.id),
+    () => delivered.some(entry => entry.toId === 'worker') && !rt.roomActive(room.id),
     15_000,
     15,
-    () => `round=${failedRound !== undefined} active=${rt.roomActive(room.id)}`,
+    () => `delivered=${JSON.stringify(delivered.map(entry => entry.toId))} active=${rt.roomActive(room.id)} entries=${entriesOf(rt, room)}`,
   )
-  return { rt, ctx, room, roomAgent, round: failedRound, warnings, relayTool }
+  const nextRound = rounds.at(-1)
+  assert.notEqual(nextRound, round, 'the next message opens a round of its own')
+  assert.ok(nextRound.slots.some(slot => slot.id === 'worker'), 'the new round arms the member the message named')
+  assert.equal(entriesOf(rt, room), 0, 'the new round retires as well')
 }
 
 describe('#3778 a group round that stops with an error', () => {
@@ -185,24 +235,27 @@ describe('#3778 a group round that stops with an error', () => {
     ctx.dispose()
   })
 
-  it('does not take the next post: a round that already stopped arms no slot', async () => {
-    const { rt, ctx, room, roomAgent, round, relayTool } = await runRoundThatThrows('parked')
-    const slotsBefore = round.slots.length
-    // A round entry that outlives its own finalization is what silenced the room: everything
-    // that asks whether a round is open here must see this one as ended.
-    rt.roomProgress.set('stale-round', round)
-    rt.roomInbox.set(room.id, [{
-      botId: 'admin',
-      name: 'Admin',
-      text: 'Please answer',
-      route: roomRequest(['worker']),
-    }])
-    await relayTool.execute({ roundId: 'round-after' }, { agent: roomAgent })
+  it('retires, and the next message opens a new round that reaches the worker', async () => {
+    const fixture = await runRoundThatThrows('recover')
+    assert.equal(entriesOf(fixture.rt, fixture.room), 0, 'a round that stopped must not stay in roomProgress')
+    assert.equal(fixture.rt.roomActive(fixture.room.id), false, 'the room is idle again after the round retired')
+    await assertRoomRunsAgain(fixture)
+    fixture.ctx.dispose()
+  })
+
+  it('retires even when writing its own round record fails', async () => {
+    const fixture = await runRoundThatThrows('retire', { failRoundRecord: true })
     assert.equal(
-      round.slots.length,
-      slotsBefore,
-      'a stopped round must not arm a slot for a new post',
+      entriesOf(fixture.rt, fixture.room),
+      0,
+      `a round whose retirement write failed must not stay in roomProgress (warnings: ${JSON.stringify(fixture.warnings)})`,
     )
-    ctx.dispose()
+    assert.equal(
+      fixture.rt.roomActive(fixture.room.id),
+      false,
+      `the room must not stay finalizing after a failed retirement write (warnings: ${JSON.stringify(fixture.warnings)})`,
+    )
+    await assertRoomRunsAgain(fixture)
+    fixture.ctx.dispose()
   })
 })
