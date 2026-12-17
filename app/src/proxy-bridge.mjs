@@ -893,13 +893,16 @@ export async function createProxyBridge({
       const transport = target.protocol === 'https:' ? https : http
       const createTargetConnection = (socket, oncreate) => {
         if (target.protocol !== 'https:') return socket
-        // The deferred handoff below requires the async createConnection callback contract.
-        // Node always passes it (both the no-agent path in ClientRequest and Agent.createSocket),
-        // but fall back to the legacy synchronous handoff rather than hanging if it is missing.
+        // The deferred handoff below requires the async createConnection callback contract,
+        // which Node always honors (both the no-agent path in ClientRequest and
+        // Agent.createSocket). Never hand back a synchronously rewrapped TLS socket: it would
+        // bypass both the handshake timer and the post-`secureConnect` response-header timeout
+        // below, leaving a stuck peer without any deadline. When the callback contract is
+        // somehow broken, fail closed instead — destroy the pre-dialed socket and throw, which
+        // Node routes onto the upstream request 'error' path (surfacing as a contained 502).
         if (typeof oncreate !== 'function') {
-          const syncTlsSocket = trackSocket(tls.connect(tlsTargetOptions(socket, targetHost)))
-          upstreamTlsSocket = syncTlsSocket
-          return syncTlsSocket
+          socket.destroy()
+          throw new Error('createConnection callback contract missing; refusing unsafe synchronous TLS handoff')
         }
         // Hand the TLS socket to the request only after `secureConnect`, never synchronously
         // mid-handshake. Since Node 24.24.0 `onSocketNT` probes any freshly assigned socket

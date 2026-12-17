@@ -819,6 +819,81 @@ test('forwarded requests time out stalled TLS handshakes and optional headersTim
   }
 })
 
+test('client aborting during a stalled TLS handshake tears down upstream sockets, clears timers, and never hangs the bridge', async () => {
+  const openSilentSockets = new Set()
+  const silentServer = net.createServer((sock) => {
+    openSilentSockets.add(sock)
+    sock.once('close', () => openSilentSockets.delete(sock))
+    // Drain the TLS ClientHello but never complete the handshake.
+    sock.resume()
+  })
+  const silentPort = await listen(silentServer)
+
+  const plainServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('plain-ok')
+  })
+  const plainPort = await listen(plainServer)
+
+  const warnings = []
+  // timeoutMs far exceeds the client-abort delay below: upstream teardown must be caused by
+  // the abort itself (destroyUpstream), not by the bridge's own handshake deadline.
+  const bridge = await createProxyBridge({
+    getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),
+    resolveSystemProxy: async () => 'DIRECT',
+    getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
+    allowLoopbackTargets: true,
+    timeoutMs: 8000,
+    log: { warn: line => warnings.push(String(line)) },
+  })
+
+  try {
+    const bridgeAuth = `Basic ${Buffer.from(new URL(bridge.proxyUrl).username + ':' + new URL(bridge.proxyUrl).password).toString('base64')}`
+
+    // Client aborts while the upstream TLS handshake is still waiting on the peer.
+    const outcome = await new Promise((resolve) => {
+      const abortReq = http.request({
+        host: '127.0.0.1',
+        port: bridge.port,
+        method: 'GET',
+        path: `https://127.0.0.1:${String(silentPort)}/hang-tls`,
+        headers: { host: `127.0.0.1:${String(silentPort)}`, 'proxy-authorization': bridgeAuth },
+      })
+      let settled = false
+      const settle = (tag) => {
+        if (settled) return
+        settled = true
+        resolve(tag)
+      }
+      abortReq.once('response', () => settle('unexpected-response'))
+      abortReq.once('error', () => settle('error'))
+      abortReq.once('close', () => settle('close'))
+      const abortTimer = setTimeout(() => abortReq.destroy(), 60)
+      abortTimer.unref?.()
+      abortReq.end()
+    })
+    assert.ok(['error', 'close'].includes(outcome), `client abort mid-handshake must end the request, got ${outcome}`)
+
+    // No 'TLS handshake timed out' must fire: the abort-driven teardown (failHandoff) runs first.
+    const handshakeDeadline = Date.now() + 1500
+    while (openSilentSockets.size > 0 && Date.now() < handshakeDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.equal(openSilentSockets.size, 0, 'client abort mid-handshake must destroy both the TLS wrapper and the underlying upstream socket')
+    assert.ok(!warnings.some(line => line.includes('TLS handshake timed out')), 'abort teardown must cancel the handshake timer, not let it fire')
+
+    // Positive control: the same bridge instance forwards plain HTTP fine afterwards, proving
+    // the aborted handoff neither wedged it nor leaked uncaught socket errors into the process.
+    const control = await rawForwardThroughBridge(bridge.port, bridgeAuth, `http://127.0.0.1:${String(plainPort)}/control`)
+    assert.equal(control.status, 200)
+    assert.equal(control.body, 'plain-ok')
+  } finally {
+    for (const sock of openSilentSockets) sock.destroy()
+    await bridge.close()
+    await Promise.all([closeServer(silentServer), closeServer(plainServer)])
+  }
+})
+
 test('forwarded https:// to a trusted IP-literal target verifies IP SAN without SNI over a single upstream connection', async () => {
   // Node snapshots NODE_EXTRA_CA_CERTS at process start, so spin up a minimal child process
   // trusting the self-signed 127.0.0.1 fixture cert to verify the positive TLS forwarding path
