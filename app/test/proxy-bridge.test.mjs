@@ -819,12 +819,17 @@ test('forwarded requests time out stalled TLS handshakes and optional headersTim
   }
 })
 
-test('client aborting during a stalled TLS handshake tears down upstream sockets, clears timers, and never hangs the bridge', async () => {
-  const openSilentSockets = new Set()
+test('client aborting during a stalled TLS handshake tears down the exact upstream connection, cancels the handshake timer, and never hangs the bridge', async () => {
+  // Deterministic synchronization: the client abort is driven by the silent server observing
+  // the first TLS handshake bytes of THIS connection — never by a fixed sleep. The handshake is
+  // therefore provably in flight when the abort lands.
+  const silentConnections = []
+  let notifyHello = null
+  const helloSeen = new Promise((resolve) => { notifyHello = resolve })
   const silentServer = net.createServer((sock) => {
-    openSilentSockets.add(sock)
-    sock.once('close', () => openSilentSockets.delete(sock))
-    // Drain the TLS ClientHello but never complete the handshake.
+    silentConnections.push(sock)
+    sock.once('data', () => notifyHello?.())
+    // Swallow the TLS ClientHello but never complete the handshake.
     sock.resume()
   })
   const silentPort = await listen(silentServer)
@@ -836,21 +841,23 @@ test('client aborting during a stalled TLS handshake tears down upstream sockets
   const plainPort = await listen(plainServer)
 
   const warnings = []
-  // timeoutMs far exceeds the client-abort delay below: upstream teardown must be caused by
-  // the abort itself (destroyUpstream), not by the bridge's own handshake deadline.
+  // 300ms handshake deadline: the abort lands within milliseconds of the ClientHello (loopback),
+  // so a correctly cancelled timer never fires; a leaked one logs 'TLS handshake timed out' at
+  // 300ms, which the explicit post-deadline window below would catch. This keeps the teardown
+  // causally attributable to the abort AND turns timer cancellation into a positive proof.
   const bridge = await createProxyBridge({
     getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),
     resolveSystemProxy: async () => 'DIRECT',
     getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
     allowLoopbackTargets: true,
-    timeoutMs: 8000,
+    timeoutMs: 300,
     log: { warn: line => warnings.push(String(line)) },
   })
 
   try {
     const bridgeAuth = `Basic ${Buffer.from(new URL(bridge.proxyUrl).username + ':' + new URL(bridge.proxyUrl).password).toString('base64')}`
 
-    // Client aborts while the upstream TLS handshake is still waiting on the peer.
+    // Client aborts the moment the upstream peer has received this connection's handshake bytes.
     const outcome = await new Promise((resolve) => {
       const abortReq = http.request({
         host: '127.0.0.1',
@@ -868,19 +875,25 @@ test('client aborting during a stalled TLS handshake tears down upstream sockets
       abortReq.once('response', () => settle('unexpected-response'))
       abortReq.once('error', () => settle('error'))
       abortReq.once('close', () => settle('close'))
-      const abortTimer = setTimeout(() => abortReq.destroy(), 60)
-      abortTimer.unref?.()
+      void helloSeen.then(() => abortReq.destroy())
       abortReq.end()
     })
     assert.ok(['error', 'close'].includes(outcome), `client abort mid-handshake must end the request, got ${outcome}`)
 
-    // No 'TLS handshake timed out' must fire: the abort-driven teardown (failHandoff) runs first.
-    const handshakeDeadline = Date.now() + 1500
-    while (openSilentSockets.size > 0 && Date.now() < handshakeDeadline) {
-      await new Promise(resolve => setTimeout(resolve, 20))
+    // Exactly one upstream connection carries the forward (single-connection contract), and the
+    // exact instance the bytes arrived on must itself close — never an empty-set inference.
+    assert.equal(silentConnections.length, 1, 'forward must use exactly one upstream connection')
+    const upstreamSock = silentConnections[0]
+    const closeDeadline = Date.now() + 120
+    while (!upstreamSock.destroyed && Date.now() < closeDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 5))
     }
-    assert.equal(openSilentSockets.size, 0, 'client abort mid-handshake must destroy both the TLS wrapper and the underlying upstream socket')
-    assert.ok(!warnings.some(line => line.includes('TLS handshake timed out')), 'abort teardown must cancel the handshake timer, not let it fire')
+    assert.equal(upstreamSock.destroyed, true, 'the exact upstream connection must be torn down promptly after the client abort (well before the 300ms handshake deadline)')
+
+    // Wait past the 300ms handshake deadline: proof by absence that the abort-driven teardown
+    // cancelled the handshake timer instead of letting it fire.
+    await new Promise(resolve => setTimeout(resolve, 450))
+    assert.ok(!warnings.some(line => line.includes('TLS handshake timed out')), `abort teardown must cancel the handshake timer, warnings=${JSON.stringify(warnings)}`)
 
     // Positive control: the same bridge instance forwards plain HTTP fine afterwards, proving
     // the aborted handoff neither wedged it nor leaked uncaught socket errors into the process.
@@ -888,7 +901,7 @@ test('client aborting during a stalled TLS handshake tears down upstream sockets
     assert.equal(control.status, 200)
     assert.equal(control.body, 'plain-ok')
   } finally {
-    for (const sock of openSilentSockets) sock.destroy()
+    for (const sock of silentConnections) sock.destroy()
     await bridge.close()
     await Promise.all([closeServer(silentServer), closeServer(plainServer)])
   }
