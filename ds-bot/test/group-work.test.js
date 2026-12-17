@@ -9638,6 +9638,133 @@ test('agent/inbox/discarded for a queued room delivery clears unreadOf and settl
   assert.match(text(host.agentOf('a').calls[0]), /Writer: Docs checked\./)
 })
 
+test('agent/inbox/discarded for an unclaimed in-round room delivery resolves its roomWaiter', async (t) => {
+  const host = await start(t)
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer check logs', report_back: true }, 'a')
+  const round1 = host.round('discard-waiter', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const delivered = host.agentOf('gb').calls[0]
+  const exchangeId = delivered.source.exchangeId
+  assert.equal(rt.roomWaiters.get(exchangeId)?.sessionId, 'gb')
+  const settled = []
+  const origSettle = rt.settleUnadmittedRoomCall
+  rt.settleUnadmittedRoomCall = (...args) => {
+    settled.push(args[1]?.exchangeId)
+    return origSettle?.(...args)
+  }
+  const finished = []
+  const origFinish = rt.finishLateRoomExchange
+  rt.finishLateRoomExchange = (id, opts) => {
+    finished.push(id)
+    return origFinish?.(id, opts)
+  }
+  t.after(() => {
+    rt.settleUnadmittedRoomCall = origSettle
+    rt.finishLateRoomExchange = origFinish
+  })
+
+  host.agentOf('gb').inbox.nextTurn.length = 0
+  for (const listener of host.ctx.listeners.get('agent/inbox/discarded') ?? []) {
+    listener({ agent: { id: 'gb', session: { id: 'gb' } }, message: delivered })
+  }
+
+  assert.equal(rt.roomWaiters.has(exchangeId), false, 'discard must drop the matching roomWaiter')
+  assert.deepEqual(settled, [], 'a matching waiter settles the call through the round, not settleUnadmittedRoomCall')
+  assert.equal(finished.includes(exchangeId), false, 'a matching waiter must not finishLateRoomExchange')
+  await waitRound(round1)
+  await settle(() => activeRoomReports('r1').length === 0, 2000, 'round must finish after the discarded delivery resolves its waiter')
+})
+
+test('agent/inbox/discarded for a waiterless queued room_call settles the running work so the room-report can close', async (t) => {
+  const host = await start(t)
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer check docs', report_back: true }, 'a')
+  const round1 = host.round('discard-unclaimed-call', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+
+  const room = rt.roomOf('r1')
+  const call = rt.openRoomCall(room, 'a', [rt.botOf('c')]).children[0].work
+  const exchangeId = 'ex-discard-unclaimed-call'
+  const deliveryKey = `room-call:${call.workId}:${exchangeId}`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId: call.workId, idempotencyKey: deliveryKey, sessionId: 'gc' })
+  await rt.deliver({
+    toId: 'c',
+    sessionId: 'gc',
+    roomId: 'r1',
+    role: 'room',
+    exchangeId,
+    work: call.workId,
+    idempotencyKey: deliveryKey,
+    text: 'recovered room call',
+  })
+  const queued = host.agentOf('gc').calls.at(-1)
+  assert.equal(queued.source.work, call.workId)
+  assert.equal(queued.source.idempotencyKey, deliveryKey)
+  assert.equal(rt.roomWaiters.has(exchangeId), false, 'recovered room_call has no live waiter')
+  assert.equal(rt.coordDb.getWork(call.workId)?.status, 'running')
+  assert.equal(rt.unreadOf('gc').some(item => item.exchangeId === exchangeId), true)
+
+  host.begin('gb')
+  host.finish('gb', 'Docs checked.')
+  await waitRound(round1)
+  assert.equal(activeRoomReports('r1').length, 1, 'room-report stays open while the unclaimed room_call is running')
+
+  const finished = []
+  const origFinish = rt.finishLateRoomExchange
+  rt.finishLateRoomExchange = (id, opts) => {
+    finished.push({ id, opts })
+    return origFinish?.(id, opts)
+  }
+  t.after(() => { rt.finishLateRoomExchange = origFinish })
+
+  host.agentOf('gc').inbox.nextTurn.length = 0
+  for (const listener of host.ctx.listeners.get('agent/inbox/discarded') ?? []) {
+    listener({ agent: { id: 'gc', session: { id: 'gc' } }, message: queued })
+  }
+
+  assert.equal(finished.some(entry => entry.id === exchangeId), true, 'waiterless discard must finishLateRoomExchange')
+  assert.equal(rt.unreadOf('gc').some(item => item.exchangeId === exchangeId), false, 'discard must retire pendingDirectBySession')
+  await settle(() => rt.coordDb.getWork(call.workId)?.status === 'stopped', 2000, 'waiterless discarded room_call must settle through settleUnadmittedRoomCall')
+  assert.equal(rt.isRoomMemberActive('r1', 'c'), false, 'settled member must no longer appear active in the room')
+  await settle(() => activeRoomReports('r1').length === 0, 2000, 'waiting room-report must settle once the discarded room_call leaves running')
+  await settle(() => host.agentOf('a').calls.length === 1, 2000, 'Chief must receive the settled report')
+})
+
+test('agent/inbox/discarded leaves a roomWaiter owned by another session', async (t) => {
+  const host = await start(t)
+  const exchangeId = 'ex-discard-foreign-waiter'
+  let resolved = 0
+  rt.roomWaiters.set(exchangeId, {
+    sessionId: 'other',
+    resolve: () => { resolved += 1 },
+  })
+  const finished = []
+  const origFinish = rt.finishLateRoomExchange
+  rt.finishLateRoomExchange = (id) => { finished.push(id) }
+  const settled = []
+  const origSettle = rt.settleUnadmittedRoomCall
+  rt.settleUnadmittedRoomCall = (sessionId, source) => { settled.push([sessionId, source?.exchangeId]) }
+  t.after(() => {
+    rt.finishLateRoomExchange = origFinish
+    rt.settleUnadmittedRoomCall = origSettle
+    rt.roomWaiters.delete(exchangeId)
+  })
+
+  for (const listener of host.ctx.listeners.get('agent/inbox/discarded') ?? []) {
+    listener({
+      agent: { id: 'gb', session: { id: 'gb' } },
+      message: {
+        id: 'm-foreign-waiter',
+        source: { kind: SOURCE_KIND, role: 'room', exchangeId, work: 'rw-foreign', idempotencyKey: 'key-foreign' },
+      },
+    })
+  }
+
+  assert.equal(resolved, 0, 'a waiter owned by another session must not resolve')
+  assert.equal(rt.roomWaiters.has(exchangeId), true, 'a foreign waiter stays registered')
+  assert.deepEqual(finished, [], 'a foreign waiter must not finishLateRoomExchange')
+  assert.deepEqual(settled, [], 'a foreign waiter must not settleUnadmittedRoomCall')
+})
+
 test('switched turn/end preserves unreadOf until the replayed delivery commits via user/message', async (t) => {
   const host = await start(t)
   await rt.deliver({ toId: 'b', sessionId: 'gb', roomId: 'r1', role: 'room', exchangeId: 'ex-switched-keep', text: 'check release' })

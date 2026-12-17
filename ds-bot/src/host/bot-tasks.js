@@ -1339,7 +1339,18 @@ export function install(rt) {
         return
       }
       if (src.role === 'room' && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
-        rt.finishLateRoomExchange?.(src.exchangeId)
+        // Never claimed by a turn. A waiter for this session is the live round's
+        // handle: resolving it lets that round close the call. With no waiter, the
+        // queued room_call is still `running` in coordDb and blocks room-report
+        // until it is settled here. A waiter owned by another session is left alone.
+        const waiter = discardSid !== undefined ? rt.roomWaiters?.get?.(src.exchangeId) : undefined
+        if (waiter?.sessionId === discardSid) {
+          rt.roomWaiters.delete(src.exchangeId)
+          waiter.resolve(null)
+        } else if (waiter === undefined) {
+          rt.finishLateRoomExchange?.(src.exchangeId)
+          if (discardSid !== undefined) rt.settleUnadmittedRoomCall?.(discardSid, src)
+        }
       }
       const groupOwner = discardSid !== undefined ? rt.groupOwners?.get(discardSid) : undefined
       if (groupOwner !== undefined) {
