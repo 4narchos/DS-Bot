@@ -301,7 +301,7 @@ export function install(rt) {
     reconcilePmWriteDepth += 1
     for (const wake of reconcilePmWriteWaiters) wake()
     reconcilePmWriteWaiters.clear()
-    return Promise.resolve().then(fn).finally(() => {
+    return Promise.resolve().then(() => (stopped || isReadOnly() ? undefined : fn())).finally(() => {
       reconcilePmWriteDepth -= 1
     })
   }
@@ -2021,6 +2021,7 @@ function oversizedConsentMessage(hashError) {
               }
             }
           } catch (error) {
+            if (stopped) return
             rt.warn?.('ds-bot: could not disable plugin bundle %s: %s', bundle.name, error?.message ?? error)
           }
         }
@@ -2073,6 +2074,7 @@ function oversizedConsentMessage(hashError) {
             await refreshBundles()
             if (stopped) return
           } catch (error) {
+            if (stopped) return
             rt.warn?.('ds-bot: could not re-enable approved plugin bundle %s: %s', bundle.name, error?.message ?? error)
           }
         }
@@ -2137,7 +2139,7 @@ function oversizedConsentMessage(hashError) {
     return false
   }
 
-  async function disableDshSlotBundle(pkgName, { entry = null, excludeSlot = null, saveStore = false, warnOnStartup = false } = {}) {
+  async function disableDshSlotBundle(pkgName, { entry = null, excludeSlot = null, saveStore = false, warnOnStartup = false, trackReconcileWrite = false } = {}) {
     if (!pkgName || stopped || isReadOnly()) return false
     const pm = pluginManager()
     if (!pm || typeof pm.setBundleEnabled !== 'function') return false
@@ -2164,7 +2166,9 @@ function oversizedConsentMessage(hashError) {
 
     try {
       if (stopped || isReadOnly()) return false
-      const res = await runReconcilePmWrite(() => pm.setBundleEnabled(pkgName, false))
+      const res = trackReconcileWrite
+        ? await runReconcilePmWrite(() => pm.setBundleEnabled(pkgName, false))
+        : await pm.setBundleEnabled(pkgName, false)
       if (stopped) return false
       if (res?.application === 'failed' || res?.application === 'cancelled') {
         rt.warn?.('ds-bot: failed to disable inactive slot bundle %s: %s', pkgName, res.error?.diagnostic || res.error?.code || 'unknown error')
@@ -2217,6 +2221,7 @@ function oversizedConsentMessage(hashError) {
       }
       return true
     } catch (error) {
+      if (stopped) return false
       rt.warn?.('ds-bot: failed to disable inactive slot bundle %s: %s', pkgName, error?.message ?? error)
       return false
     }
@@ -2275,6 +2280,7 @@ function oversizedConsentMessage(hashError) {
           excludeSlot: entry.slot,
           saveStore: true,
           warnOnStartup: true,
+          trackReconcileWrite: true,
         })
         if (disabled) changed = true
       }
