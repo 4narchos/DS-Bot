@@ -11,7 +11,7 @@ import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { ENGINES } from '../src/host/local-agents/engines.js'
+import { ENGINES, signedInFor, signInFor } from '../src/host/local-agents/engines.js'
 import { cmdkeyHasTarget, findExecutable, probeSignIn, refreshSearchDirs } from '../src/host/local-agents/discover.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { fakeContext } from './fake-ctx.js'
@@ -529,6 +529,7 @@ test('Local Agents detects Qoder CN sign-in without using its credential for glo
   // cannot exist on POSIX.
   let pathOverride
   installLocalAgents(rt, {
+    platform: 'win32',
     probeSignIn: (path, check, opts) => probeSignIn(path, check, { ...opts, home, platform: 'win32' }),
     probeVersion: async () => ({ version: '1.0.0' }),
     findExecutable: (name) => {
@@ -638,14 +639,90 @@ test('Local Agents detects Qoder CN sign-in without using its credential for glo
   assert.equal(backslashed.signedIn, null, 'backslashed CN path must not read the international credential')
   assert.equal(backslashed.signIn, 'qoderclicn', 'backslashed CN path signs in through the CN command')
   pathOverride = undefined
+})
+
+test('Qoder sign-in lookup keeps POSIX paths case-sensitive end to end (#4139 R2)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-qoder-posix-'))
+  const route = 'local-qoder'
+  const qoder = ENGINES[route]
+  const owner = new Context()
+  const ctx = fakeContext({ services: { llm: new LlmRuntime(owner) } })
+  t.after(async () => {
+    await ctx.dispose()
+    await owner.fiber.dispose()
+    ENGINES[route] = qoder
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const selectCli = (name) => {
+    const cli = join(home, name)
+    writeFileSync(cli, '')
+    ENGINES[route] = { ...qoder, commands: [cli] }
+  }
+  selectCli('qoderclicn')
+  const rt = { ctx, state: { bots: {} } }
+  installLocalAgents(rt, {
+    platform: 'linux',
+    probeSignIn: (path, check, opts) => probeSignIn(path, check, { ...opts, home, platform: 'linux' }),
+    probeVersion: async () => ({ version: '1.0.0' }),
+  })
+  const refresh = async () => (await rt.localAgentsEndpoint('local-agent-refresh', {})).detected.find(entry => entry.route === route)
+
+  // The lowercase POSIX shim still strips its extension and hits the CN store.
+  mkdirSync(join(home, '.qoder-cn', '.auth'), { recursive: true })
+  writeFileSync(join(home, '.qoder-cn', '.auth', 'user'), 'fixture')
+  assert.equal((await refresh()).signedIn, true, 'lowercase qoderclicn hits the CN credential on POSIX')
 
   // POSIX paths stay case-sensitive: an uppercase extensionless POSIX name is not
   // the CN command, so it falls back to the international probe like qodercli.
-  writeFileSync(join(home, 'QODERCLICN'), '')
-  ENGINES[route] = { ...qoder, commands: [join(home, 'QODERCLICN')] }
+  rmSync(join(home, '.qoder-cn', '.auth', 'user'))
+  mkdirSync(join(home, '.qoder', '.auth'), { recursive: true })
+  writeFileSync(join(home, '.qoder', '.auth', 'user'), 'fixture')
+  selectCli('QODERCLICN')
   const posixMixed = await refresh()
   assert.equal(posixMixed.signedIn, true, 'POSIX uppercase names keep case-sensitive semantics')
   assert.equal(posixMixed.signIn, 'qodercli', 'POSIX uppercase names fall back to the international sign-in')
+
+  // R2-P2 regression: a POSIX file that legitimately ends in a Windows executable
+  // extension must NOT be case-folded into the CN command. `/opt/bin/QODERCLICN.CMD`
+  // keeps POSIX semantics and reads the international credential, never the CN one.
+  rmSync(join(home, '.qoder', '.auth', 'user'))
+  mkdirSync(join(home, '.qoder-cn', '.auth'), { recursive: true })
+  writeFileSync(join(home, '.qoder-cn', '.auth', 'user'), 'fixture')
+  selectCli('QODERCLICN.CMD')
+  const posixExt = await refresh()
+  assert.equal(posixExt.signInCheckable, true, 'POSIX uppercase .CMD name stays checkable through the international probe')
+  assert.equal(posixExt.signedIn, null, 'POSIX uppercase .CMD name must never be case-folded into the CN store')
+  assert.equal(posixExt.signIn, 'qodercli', 'POSIX uppercase .CMD name keeps the international sign-in')
+  writeFileSync(join(home, '.qoder', '.auth', 'user'), 'fixture')
+  assert.equal((await refresh()).signedIn, true, 'POSIX uppercase .CMD name reads the international credential')
+})
+
+test('executable command keys fold case strictly by platform, never by extension (#4139 R2)', () => {
+  const spec = ENGINES['local-qoder']
+  const win = { platform: 'win32' }
+  const linux = { platform: 'linux' }
+  const darwin = { platform: 'darwin' }
+
+  // Windows semantics: mixed-case shims case-fold into the lowercase CN keys.
+  for (const mixed of ['C:\\tools\\QODERCLICN.CMD', 'QoderCn.EXE', 'C:\\tools\\Qoder-Cn.Cmd', '/mnt/c/bin/qoderclicn.bat']) {
+    assert.deepEqual(signedInFor(spec, mixed, win), { file: ['.qoder-cn', '.auth', 'user'] }, `win32 ${mixed} hits the CN signed-in check`)
+    assert.equal(signInFor(spec, mixed, win), 'qoderclicn', `win32 ${mixed} signs in through the CN command`)
+  }
+  // With no CN spelling, Windows falls back to the international entries.
+  assert.deepEqual(signedInFor(spec, 'qodercli', win), { file: ['.qoder', '.auth', 'user'] }, 'win32 qodercli uses the international check')
+  assert.equal(signInFor(spec, 'qodercli', win), 'qodercli')
+
+  // POSIX semantics: the same spellings keep their case and never hit the CN keys.
+  for (const mixed of ['/opt/bin/QODERCLICN.CMD', 'QoderCn.EXE', '/usr/local/bin/Qoder-Cn.Cmd']) {
+    assert.deepEqual(signedInFor(spec, mixed, linux), { file: ['.qoder', '.auth', 'user'] }, `linux ${mixed} must not case-fold into the CN store`)
+    assert.equal(signInFor(spec, mixed, linux), 'qodercli', `linux ${mixed} keeps the international sign-in`)
+    assert.deepEqual(signedInFor(spec, mixed, darwin), { file: ['.qoder', '.auth', 'user'] }, `darwin ${mixed} must not case-fold into the CN store`)
+  }
+  // Lowercase POSIX spellings still strip the extension and hit the CN keys.
+  assert.deepEqual(signedInFor(spec, '/opt/bin/qoderclicn.cmd', linux), { file: ['.qoder-cn', '.auth', 'user'] }, 'linux lowercase .cmd shim hits the CN check')
+  assert.deepEqual(signedInFor(spec, 'qodercn', linux), { file: ['.qoder-cn', '.auth', 'user'] })
+  assert.equal(signInFor(spec, 'qoder-cn', linux), 'qoderclicn')
 })
 
 test('AgentBadge adapts dark monochrome SVG logos to theme ink and preserves brand colors', () => {

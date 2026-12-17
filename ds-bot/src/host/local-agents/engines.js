@@ -208,19 +208,19 @@ export function supportsSecretEnv(spec) {
   return spec.kind === 'codex' || spec.kind === 'claude' || spec.kind === 'acp'
 }
 
-// A Windows-style executable is either a path with win32 separators or drive
-// letters, or a bare name carrying a Windows executable extension (.cmd/.exe/
-// .bat; .com needs an explicit path indicator so POSIX domain-looking binary
-// names like `foo.com` keep POSIX case). Those run on case-insensitive
-// filesystems, so lookup keys (`signedInBy`, `signInBy`) must compare their
-// command lowercased — otherwise a mixed-case shim such as `QODERCLICN.CMD`
-// misses the CN entries and wrongly falls back to the international probe.
-const WIN_EXECUTABLE_RE = /(?:\\|\.(?:cmd|exe|bat)$|^[a-z]:|\.com$)/i
-
-const executableCommand = path => {
+// Lookup keys (`signedInBy`, `signInBy`) are lowercase command names. Only a
+// real Windows host resolves executables case-insensitively, so the command key
+// is case-folded strictly when `platform === 'win32'` — never guessed from the
+// file extension. A POSIX file legitimately named `QODERCLICN.CMD` is not the CN
+// command, while on Windows the same shim spelling must hit the CN entries
+// instead of falling back to the international probe. The extension is still
+// stripped the same way on every platform so a `.cmd`/`.exe` shim resolves to
+// its command name.
+const executableCommand = (path, platform = process.platform) => {
   if (typeof path !== 'string') return undefined
-  const name = win32.basename(path).replace(/\.(cmd|exe|bat|com)$/i, '')
-  return WIN_EXECUTABLE_RE.test(path) ? name.toLowerCase() : name
+  const base = (platform === 'win32' ? win32 : posix).basename(path)
+  const name = base.replace(/\.(cmd|exe|bat|com)$/i, '')
+  return platform === 'win32' ? name.toLowerCase() : name
 }
 
 function hasControlChars(value) {
@@ -245,7 +245,7 @@ function quotePowerShellSingle(value) {
 // Isolated profile specs include their config directory environment variable so the user
 // signs into that profile instead of the default global account.
 export function signInFor(spec, path, { platform = process.platform } = {}) {
-  let base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
+  let base = spec?.signInBy?.[executableCommand(path, platform)] ?? spec?.signIn
   if (!base || (typeof path === 'string' && hasControlChars(path))) return undefined
   if (platform === 'win32' && isBundledExecutable(spec.command, path)) {
     base = `& ${quotePowerShellSingle(path)}${base.slice(spec.command.length)}`
@@ -266,7 +266,7 @@ export function signInFor(spec, path, { platform = process.platform } = {}) {
   return base
 }
 
-export const signedInFor = (spec, path) => spec?.signedInBy?.[executableCommand(path)] ?? spec?.signedIn
+export const signedInFor = (spec, path, { platform = process.platform } = {}) => spec?.signedInBy?.[executableCommand(path, platform)] ?? spec?.signedIn
 
 export const CUSTOM_PREFIX = `${ROUTE_PREFIX}acp-`
 
