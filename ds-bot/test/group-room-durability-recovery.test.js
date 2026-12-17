@@ -1224,7 +1224,25 @@ test('PR #3128 R19 P1-2: transient EIO during cold orphan reconstruction retains
   // (with a hard ceiling) instead of assuming it landed during the flush above.
   await Promise.race([secondColdFailure.promise, delay(8000).then(() => assert.fail(`second transient cold failure not reached (coldFailures=${coldFailures})`))])
   assert.ok(coldFailures >= 2, `expected transient cold failures >= 2, got ${coldFailures}`)
-  assert.equal(cold.rt.ledger.records(book).filter(r => r.rpcId === rid && r.dispatch === 'pending').length, 0)
+  // Bookkeeping convergence, NOT an instant count: the failure write rejects inside the
+  // reconstruction pass, but the ledger's in-memory rollback only completes after the
+  // error path's real filesystem work (post-write stat / truncate-repair / close) settles
+  // — macrotasks — while this test's continuation after `secondColdFailure` chains in
+  // microtasks. Cold startup also fires several independent recovery triggers back to
+  // back (before the 200ms backoff timer takes over), so every few milliseconds some
+  // retry re-inserts the pending record and rolls it back again. A synchronous zero-count
+  // read therefore races those legitimate windows and can observe 1 with perfectly
+  // correct bookkeeping (Nightly ubuntu run 50067452715). The semantically meaningful
+  // contract is CONVERGENCE: correct rollback bookkeeping must reach a settled zero
+  // inside some write-chain quiet window, and those windows dominate quickly as the
+  // retry backoff grows exponentially (200ms → 400ms → …). If the rollback is broken
+  // (record never filtered out of memory) or the identity is re-appended without being
+  // rolled back (duplicate/stuck insert), the count can NEVER settle to zero and this
+  // poll deterministically fails — regression-catching strength is preserved. Because a
+  // converged zero also means no record object survived, nothing for `rid` can be
+  // persisted at this point either, so the durability dimension is covered transitively
+  // (and proven end-to-end by the strict-once healing assertions below).
+  await settle(() => cold.rt.ledger.records(book).filter(r => r.rpcId === rid && r.dispatch === 'pending').length === 0, 8000, () => `cold reconstruction bookkeeping never converged to zero pending records (attempts=${coldAttempts}, failures=${coldFailures}, mem=${cold.rt.ledger.records(book).filter(r => r.rpcId === rid && r.dispatch === 'pending').length}) — rollback must complete in a write-chain quiet window`)
 
   // Restore disk health WITHOUT any manual retry, new send, or restart -> must auto-recover!
   coldDiskDown = false
