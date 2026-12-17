@@ -401,38 +401,39 @@ export function apply(ctx) {
 import { defineBotPlugin } from 'ds-bot/plugin-sdk'
 
 export const name = 'my-dsbot-plugin'
-export const inject = { optional: ['dsBotPlugins'] }
 
 export function apply(ctx) {
-  const plugins = ctx.get?.('dsBotPlugins')
-  if (!plugins) return
+  ctx.inject?.(['dsBotPlugins'], (c) => {
+    const plugins = c.get?.('dsBotPlugins') ?? c.dsBotPlugins
+    if (!plugins) return
 
-  const descriptor = defineBotPlugin({
-    id: 'my-org.status-board',
-    name: 'Status Board',
-    description: 'Provides status tools and pairs with a Side App dashboard.',
-    category: 'general', // 'browser' | 'search' | 'memory' | 'channel' | 'tools' | 'general'
-    execution: 'trusted-worker', // 'data' | 'declarative' | 'sandboxed-ui' | 'trusted-worker'
-    mount(host) {
-      const tool = host.defineTool({
-        name: 'status_board_ping',
-        description: 'Return current board status.',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
-        async execute() {
-          return JSON.stringify({ ok: true, at: new Date().toISOString() })
-        },
-      })
-      host.registerTool(tool)
-      host.addSystemPrompt('You can inspect the live Status Board with status_board_ping.')
+    const descriptor = defineBotPlugin({
+      id: 'my-org.status-board',
+      name: 'Status Board',
+      description: 'Provides status tools and pairs with a Side App dashboard.',
+      category: 'tools', // 'browser' | 'tools' | 'productivity' | 'dev' | 'data' | 'other'
+      execution: 'trusted-worker',
+      mount(host) {
+        const tool = host.defineTool({
+          name: 'status_board_ping',
+          description: 'Return current board status.',
+          parameters: { type: 'object', properties: {}, additionalProperties: false },
+          async execute() {
+            return JSON.stringify({ ok: true, at: new Date().toISOString() })
+          },
+        })
+        host.registerTool(tool)
+        host.addSystemPrompt('You can inspect the live Status Board with status_board_ping.')
 
-      host.onDispose(() => {
-        // 清理定时任务、连接或句柄
-      })
-    },
+        host.onDispose(() => {
+          // 清理定时任务、连接或句柄
+        })
+      },
+    })
+
+    const dispose = plugins.registerPlugin(descriptor)
+    c.on('dispose', () => dispose())
   })
-
-  const dispose = plugins.register(descriptor)
-  ctx.on('dispose', () => dispose())
 }
 ```
 

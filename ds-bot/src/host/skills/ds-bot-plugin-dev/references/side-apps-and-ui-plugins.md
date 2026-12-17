@@ -127,6 +127,6 @@ All 15 host slots (`app/ui/src/slots.js`):
 
 When a Side App also needs backend tools, prompts, team delivery, or an exclusive team slot (such as `browser`), pair it with a host module importing `defineBotPlugin` or `defineBrowserProvider` from `'ds-bot/plugin-sdk'` (alias `'ds-bot/browser-provider'`):
 
-- Inject optional service `dsBotPlugins` (or `dsBotBrowser` for browser providers) and register the descriptor on `ctx.get?.('dsBotPlugins')?.register(descriptor)`.
+- Wait for `dsBotPlugins` (or `dsBotBrowser` for browser providers) via `ctx.inject(['dsBotPlugins'], (c) => ...)` — never export `inject = { optional: [...] }` (invalid in Cordis v4) — and register the descriptor via `registerPlugin(descriptor)` (or `registerProvider(descriptor)` for browsers).
 - `mount(host)` provides: `host.ctx`, `host.rt`, `host.defineTool(spec)`, `host.registerTool(def)` (cannot override core DS Bot tools), `host.unregisterTool(name)`, `host.addSystemPrompt(text)`, `host.onDispose(fn)`, `host.pluginDataDir(botId?)`, `host.resolveSessionContext(execOrSessionId)`, and `host.deliver({ text, botId | roomId | sessionId, mode?, silent?, requestId? })` (confined strictly to sessions owned by the current Bot team).
 - Security gates: execution tiers (`data`, `declarative`, `sandboxed-ui`, `trusted-worker`; DSH code bundles must use `trusted-worker`), consent fingerprints, kill-list circuit breaker, and scrubbed child env (`$DSH_SECRET_<NAME>` only).
