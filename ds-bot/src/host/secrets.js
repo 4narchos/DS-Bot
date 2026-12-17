@@ -1115,6 +1115,7 @@ export function install(rt) {
       let enqueued = false
       await rt.deliver({
         toId: botId, role: 'secret', text, sessionId, roomId: request.roomId, work: work?.workId, idempotencyKey: key,
+        ...(request?.callId ? { callId: request.callId } : {}),
         shouldEnqueue: () => (enqueued = request.answerPending === true && groupVaultSession(botId, request) === sessionId
           && (!work || db.getWork(work.workId)?.activeDeliveryKey === key)),
       })
@@ -1198,6 +1199,7 @@ export function install(rt) {
         role: 'secret',
         text,
         ...(request?.id ? { idempotencyKey: `secret:${request.id}` } : {}),
+        ...(request?.callId ? { callId: request.callId } : {}),
       })
       delivered = true
     } catch (error) {

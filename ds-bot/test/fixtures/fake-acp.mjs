@@ -326,7 +326,10 @@ async function runPrompt(session, prompt, requestId) {
     process.exit(1)
   }
   if (crashAfterToolOnce !== undefined && existsSync(crashAfterToolOnce) && text.includes('The calls that were waiting on the user are settled')) {
-    finish(`resumed after tool crash: ${text.match(/message_bot → ([^\n]+)/)?.[1] ?? ''}`)
+    const matched = text.match(/(?:message_bot|request_secret) → ([\s\S]+?)\n\nContinue from where the turn stopped\./)?.[1]
+      ?? text.match(/message_bot → ([^\n]+)/)?.[1]
+      ?? ''
+    finish(`resumed after tool crash: ${matched}${text.includes('[Secret card]') ? ` | ${text}` : ''}`)
     return
   }
   if (text.includes('call-tool-exit-once') && crashAfterToolOnce !== undefined) {
@@ -549,6 +552,87 @@ async function runPrompt(session, prompt, requestId) {
   if (text.includes('present-report')) {
     const result = await mcpCall(session.mcp, 'present', { files: [{ path: 'report.md' }] }, { requireListed: true })
     finish(result.isError ? 'present unavailable' : result.content[0].text)
+    return
+  }
+  if (text.includes('call-two-secret-cards')) {
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-sec-1', title: 'mcp dsbot request_secret', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      const results = await Promise.all([
+        mcpCall(server, 'request_secret', { name: 'KEY_ONE', purpose: 'First key', delivery: 'file' }),
+        mcpCall(server, 'request_secret', { name: 'KEY_TWO', purpose: 'Second key', delivery: 'file' }),
+      ])
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      const parts = results.map((result, idx) => `s${idx + 1}=${(result.content ?? []).map(block => block.text ?? '').join('')}`)
+      finish(`TWO_SECRETS: ${parts.join(' || ')}`)
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      finish(`tool failed: ${error.message}`)
+    }
+    return
+  }
+  if (text.includes('call-two-ask-cards')) {
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-card-1', title: 'mcp dsbot ask_user', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      const results = await Promise.all([
+        mcpCall(server, 'ask_user', { questions: [{ question: 'First?', options: [{ label: 'A' }] }] }),
+        mcpCall(server, 'ask_user', { questions: [{ question: 'Second?', options: [{ label: 'B' }] }] }),
+      ])
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      const parts = results.map((result, idx) => `c${idx + 1}=${(result.content ?? []).map(block => block.text ?? '').join('')}`)
+      finish(`TWO_CARDS: ${parts.join(' || ')}`)
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      finish(`tool failed: ${error.message}`)
+    }
+    return
+  }
+  if (text.includes('call-show-view-stall')) {
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-view', title: 'mcp dsbot show_view', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      await mcpCall(server, 'show_view', { view: { type: 'text', text: 'Chart' } })
+      return
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      finish(`tool failed: ${error.message}`)
+    }
+    return
+  }
+  const cardMatch = text.match(/call-card:(request_secret|ask_user|mail_send)/)
+  if (cardMatch) {
+    const toolName = cardMatch[1]
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Opening ${toolName} card.` } })
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-card', title: `mcp dsbot ${toolName}`, kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      const args = toolName === 'request_secret'
+        ? { name: 'PPIO_PARTNER_KEY', purpose: 'Test key', delivery: 'file' }
+        : toolName === 'mail_send'
+          ? { to: 'a@example.com', subject: 'Hello', body: 'World' }
+          : { questions: [{ question: 'Pick one', options: [{ label: 'A' }, { label: 'B' }] }] }
+      const result = await mcpCall(server, toolName, args)
+      if (text.includes('exit-after-card-once') && crashAfterToolOnce !== undefined && !existsSync(crashAfterToolOnce)) {
+        writeFileSync(crashAfterToolOnce, '1')
+        process.stderr.write('stream closed after card answer\n')
+        process.exit(1)
+      }
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      const body = (result.content ?? []).map(block => block.text ?? '').join('')
+      if (!body.includes('Update —')) {
+        finish(`STALE_WAIT: ${body}`)
+      } else {
+        finish(`CARD_CONTINUED: ${body}`)
+      }
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      finish(`tool failed: ${error.message}`)
+    }
     return
   }
   if (text.includes('call-tool') || text.includes('two-calls')) {

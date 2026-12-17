@@ -11,6 +11,7 @@ import { basename, dirname, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { LlmAdapter, LlmError, isContextWindowExceededError, isQuotaExceededError, resolveImageAttachmentAccess, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { assistantAnsweredMessages, formatOffloadedImageBlock } from '../images.js'
+import { REPLY_KIND, SOURCE_KIND } from '../constants.js'
 import { isClockSource, isContextOnlyMessage, isSnapshotContextSource } from '../context-messages.js'
 import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
@@ -63,6 +64,43 @@ const APPROVE_TOOL = 'approve_agent_action'
 // answered (even while the old SSE is still half-open), coalesce onto the
 // already-pending card instead of emitting a duplicate card (#2279).
 const DEDUP_OPEN_TOOLS = new Set(['ask_user'])
+// Bridged team tools that can conclude the DSH turn (card/handoff tools) leave
+// the local CLI suspended on its loopback MCP call until the next turn delivers
+// both the placeholder tool result ("card is on screen...") and the matching
+// card answer in the same delta. Match strictly by source/callId/role so plain
+// human steers on non-concluding calls (e.g. display-only show_view or already-
+// saved request_secret) still keep full mid-turn interrupt semantics.
+const REPLY_CARD_TOOLS = new Set(['ask_user', 'show_view', 'browser_handoff', 'computer_handoff'])
+const ROLE_CARD_TOOLS = {
+  secret: new Set(['request_secret']),
+  connector: new Set(['request_connector']),
+  mail: new Set(['mail_send']),
+  answer: new Set(['ask_back', 'browser_handoff']),
+}
+const allowedCardToolsFor = (source) => {
+  if (source?.kind === REPLY_KIND) return REPLY_CARD_TOOLS
+  if (source?.kind === SOURCE_KIND && typeof source.role === 'string') return ROLE_CARD_TOOLS[source.role]
+  return undefined
+}
+const hasImageBlock = message => Array.isArray(message?.content)
+  && message.content.some(block => block?.type === 'image')
+const isNonCardToolResult = entry => (entry.name === 'request_secret'
+  && /(?:is already saved|is already available|Saved .+ to a private temporary file)/.test(entry.text))
+  || (entry.name === 'mail_send' && /^Sent "/.test(entry.text))
+function matchCardAnswerTarget(message, resolvedPending, claimed) {
+  if (hasImageBlock(message)) return undefined
+  const source = message?.source
+  const allowed = allowedCardToolsFor(source)
+  if (allowed === undefined) return undefined
+  // Require an exact callId match so an older/legacy card receipt without a
+  // callId can never attach to a newer unrelated card of the same role.
+  if (typeof source.callId !== 'string' || source.callId === '') return undefined
+  return resolvedPending.find(entry => !entry.isError
+    && !claimed.has(entry)
+    && entry.toolCallId === source.callId
+    && allowed.has(entry.name)
+    && !isNonCardToolResult(entry))
+}
 
 function stableCallArgs(value) {
   const canonical = (node, seen) => {
@@ -1970,11 +2008,20 @@ export class LocalAgentAdapter extends LlmAdapter {
     // The persisted handoff cursor can point at a filtered message from an older host.
     const delta = fresh ? [] : messages.slice(at + 1).filter(keepCliMessage)
 
+    // Time snapshots, memory context messages, and silent Bot notices
+    // are context, not input: keep the latest snapshot per source, fold them into the
+    // next real prompt or settled continuation, never start a standalone CLI turn on
+    // their own, and never hijack an open ask_user / bridged MCP call.
+    const contextMessages = delta.filter(isContextOnlyMessage)
+    if (!fresh && contextMessages.length > 0) stagePendingContext(live, contextMessages)
+    const users = delta.filter(message => message.role === 'user' && !isContextOnlyMessage(message))
+
     // Results of the calls the last step emitted answer the suspended CLI calls.
     // A user message never resolves an approve_agent_action pending: only that
     // tool's own result may. User text may answer a pending bridged MCP call
     // whose DSH tool concluded the turn (a question-type card).
     const settled = []
+    const resolvedPending = []
     const extraOrphaned = effectiveOptions[EXIT_ORPHANED]
     for (const message of delta) {
       if (message.role !== 'tool') continue
@@ -1983,8 +2030,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.pending.delete(message.toolCallId)
         consumedPending.set(message.toolCallId, { name: pending.name })
         const text = textOf(message.content) || (message.isError ? 'the call failed' : '')
-        pending.resolve({ text, isError: message.isError === true })
-        settled.push({ name: pending.name, text, isError: message.isError === true })
+        const entry = { toolCallId: message.toolCallId, pending, name: pending.name, text, isError: message.isError === true }
+        resolvedPending.push(entry)
+        settled.push(entry)
         continue
       }
       const orphaned = live.orphanedPending?.get(message.toolCallId) ?? extraOrphaned?.get(message.toolCallId)
@@ -1995,20 +2043,52 @@ export class LocalAgentAdapter extends LlmAdapter {
       const text = textOf(message.content) || (message.isError ? 'the call failed' : '')
       settled.push({ name: orphaned.name, text, isError: message.isError === true })
     }
-    // Time snapshots, memory context messages, and silent Bot notices
-    // are context, not input: keep the latest snapshot per source, fold them into the
-    // next real prompt or settled continuation, never start a standalone CLI turn on
-    // their own, and never hijack an open ask_user / bridged MCP call.
-    const contextMessages = delta.filter(isContextOnlyMessage)
-    if (!fresh && contextMessages.length > 0) stagePendingContext(live, contextMessages)
-    const users = delta.filter(message => message.role === 'user' && !isContextOnlyMessage(message))
+    // When a turn-concluding card tool's placeholder result ("card is on screen...")
+    // and its matching card answer arrive in the same delta, fold each card answer
+    // directly into its own bridged tool result BEFORE falling back to `openCall`
+    // so an unrelated still-open MCP call can never steal another card's answer.
+    // Unmatched messages and plain human steers stay in `unmatchedUsers` so
+    // non-concluding tool calls keep immediate steer/cancel behavior.
+    const unmatchedUsers = []
+    if (users.length > 0 && resolvedPending.length > 0) {
+      const claimed = new Set()
+      for (const message of users) {
+        const target = matchCardAnswerTarget(message, resolvedPending, claimed)
+        const piece = target === undefined ? '' : textOf(message.content)
+        if (target !== undefined && piece !== '') {
+          claimed.add(target)
+          const heading = 'Update — the user has already responded:'
+          target.text = target.text === '' ? `${heading}\n\n${piece}` : `${target.text}\n\n${heading}\n\n${piece}`
+        } else {
+          unmatchedUsers.push(message)
+        }
+      }
+    } else {
+      unmatchedUsers.push(...users)
+    }
+
     // The first open bridged call that is not an approval may take the user's
-    // next message as its answer; the rest of the input is new.
+    // next message as its answer (when no conclusion tool result arrived in the
+    // step); never feed an unmatched card answer to an unrelated tool, and never
+    // swallow a plain human ACP steer while the CLI is suspended.
     const openCall = [...live.pending.entries()].find(([, entry]) => entry.name !== APPROVE_TOOL)
     const remaining = []
     let answered = openCall === undefined
-    for (const message of users) {
-      if (!answered && openCall !== undefined) {
+    for (const message of unmatchedUsers) {
+      const explicitCallId = typeof message.source?.callId === 'string' && message.source.callId !== ''
+        ? message.source.callId
+        : undefined
+      const cardTools = allowedCardToolsFor(message.source)
+      const isCardAnswer = cardTools !== undefined
+      const cardAnswerMatchesOpen = isCardAnswer
+        && openCall !== undefined
+        && explicitCallId !== undefined
+        && explicitCallId === openCall[0]
+        && cardTools.has(openCall[1].name)
+      const acpHumanSteer = live.spec.kind === 'acp'
+        && live.state !== 'idle'
+        && message.source?.kind === 'user'
+      if (!answered && openCall !== undefined && (!isCardAnswer || cardAnswerMatchesOpen) && !acpHumanSteer) {
         const [id, pending] = openCall
         live.pending.delete(id)
         const answer = textOf(message.content)
@@ -2019,6 +2099,20 @@ export class LocalAgentAdapter extends LlmAdapter {
         answered = true
       } else {
         remaining.push(message)
+      }
+    }
+
+    const willInterruptAcp = live.spec.kind === 'acp'
+      && live.state !== 'idle'
+      && live.engineSession !== undefined
+      && live.engine.canSteer?.(live.engineSession) !== false
+      && remaining.some(message => message.role === 'user' && message.source?.kind === 'user')
+      && !settled.some(entry => entry.name === APPROVE_TOOL)
+    for (const entry of resolvedPending) {
+      if (willInterruptAcp) {
+        entry.pending.resolve({ text: 'interrupted by user', isError: true })
+      } else {
+        entry.pending.resolve({ text: entry.text, isError: entry.isError })
       }
     }
 
@@ -2248,13 +2342,14 @@ export class LocalAgentAdapter extends LlmAdapter {
         const result = await live.engine.instruct?.(live.engineSession, updated)
         if (result?.ok === true) {
           sentInstructions = true
+          nextPromptHash = promptHash
         } else if (result?.unsupported === true && promptBlocks.length > 0) {
           promptBlocks = mergeTextBlocks([{ type: 'text', text: updated }, ...promptBlocks])
           sentInstructions = true
         } else {
           this.deps.rt?.warn?.('local-agents: codex thread/inject_items failed for %s; will retry instructions on next turn', sessionId)
         }
-      } else if (promptBlocks.length > 0 || live.spec.kind === 'acp' || live.spec.kind === 'claude') {
+      } else if (promptBlocks.length > 0 || (willDispatchNow && (live.spec.kind === 'acp' || live.spec.kind === 'claude'))) {
         promptBlocks = mergeTextBlocks([{ type: 'text', text: updated }, ...promptBlocks])
         sentInstructions = true
       }

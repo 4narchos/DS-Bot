@@ -20,12 +20,12 @@ import { output } from '../src/host/tools.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { install as installParts } from '../src/host/parts.js'
 import { install as installSteer } from '../src/host/steer.js'
-import { STEER_CUT } from '../src/host/constants.js'
+import { REPLY_KIND, SOURCE_KIND, STEER_CUT } from '../src/host/constants.js'
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url))
 const CLAUDE_FIXTURE = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url))
 const CODEX_FIXTURE = fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url))
-const TEAM = ['message_bot', 'approve_agent_action']
+const TEAM = ['message_bot', 'approve_agent_action', 'request_secret', 'ask_user', 'show_view', 'mail_send']
 
 function makeAdapter(ctx, records = {}, { args = [], ...deps } = {}) {
   return new LocalAgentAdapter({
@@ -957,4 +957,670 @@ test('local Codex Bot: interrupt timeout recovers seamlessly on a fresh process 
   assert.equal(r2.finish?.kind, 'stop')
   assert.match(r2.text, /ok: recovered steer/)
   assert.notEqual(adapter.live.get('s-cx-to').engine.child, firstChild)
+})
+
+test('local ACP Bot: secret card answer folds into the suspended request_secret call instead of emitting a stale waiting reply', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-secret-card-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'calls.jsonl')
+  const { ctx, agent } = await bootLocalSteerLoop(t, {
+    provider: 'local-acp-fake',
+    customAgents: [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE, '--record', recordPath] },
+      { findExecutable: path => path },
+    ),
+  })
+  let capturedCallId
+  ctx.tools.register({
+    name: 'request_secret',
+    description: 'Ask the user for a secret through a secure card',
+    parameters: { type: 'object', properties: { name: { type: 'string' }, purpose: { type: 'string' }, delivery: { type: 'string' } } },
+    output,
+    async execute(args, exec) {
+      capturedCallId = exec.callId
+      exec.concludeTurn()
+      return `The card asking the user for ${args.name} is on screen. A note arrives when the user saves or cancels; you will not see the value.`
+    },
+  })
+
+  send(agent, 'call-card:request_secret')
+  await waitForIdle(ctx, agent)
+  assert.ok(capturedCallId)
+  assert.match(texts(agent), /Opening request_secret card\./)
+  assert.doesNotMatch(texts(agent), /STALE_WAIT/)
+
+  agent.followup(createUserMessage({
+    content: [{ type: 'text', text: '[Secret card]\nThe user provided PPIO_PARTNER_KEY in a private temporary file (0600): /tmp/ppio-partner.key' }],
+    source: { kind: SOURCE_KIND, role: 'secret', callId: capturedCallId },
+  }))
+  await waitForIdle(ctx, agent)
+
+  const recordedPrompts = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(call => call.method === 'session/prompt')
+  assert.equal(recordedPrompts.length, 1, 'secret card answer must resolve the suspended MCP call without a stale wrap-up or queued second prompt')
+  const allText = texts(agent)
+  assert.doesNotMatch(allText, /STALE_WAIT/, 'CLI must never emit a stale "card is on screen" reply after the user already saved the secret')
+  assert.match(allText, /CARD_CONTINUED:[\s\S]*\/tmp\/ppio-partner\.key/)
+})
+
+test('local ACP Bot: ask_user answer folds into the suspended ask_user call via callId without a stale waiting reply', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-ask-user-card-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'calls.jsonl')
+  const { ctx, agent } = await bootLocalSteerLoop(t, {
+    provider: 'local-acp-fake',
+    customAgents: [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE, '--record', recordPath] },
+      { findExecutable: path => path },
+    ),
+  })
+  let capturedCallId
+  ctx.tools.register({
+    name: 'ask_user',
+    description: 'Ask the user a question through a card',
+    parameters: { type: 'object', properties: { questions: { type: 'array' } } },
+    output,
+    async execute(_args, exec) {
+      capturedCallId = exec.callId
+      exec.concludeTurn()
+      return 'The question is on screen. The user\'s answer arrives as their next message.'
+    },
+  })
+
+  send(agent, 'call-card:ask_user')
+  await waitForIdle(ctx, agent)
+  assert.ok(capturedCallId)
+
+  agent.followup(createUserMessage({
+    content: [{ type: 'text', text: 'The user answered your question:\n- Pick one → A' }],
+    source: { kind: REPLY_KIND, callId: capturedCallId, outcome: 'answered' },
+  }))
+  await waitForIdle(ctx, agent)
+
+  const recordedPrompts = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(call => call.method === 'session/prompt')
+  assert.equal(recordedPrompts.length, 1)
+  const allText = texts(agent)
+  assert.doesNotMatch(allText, /STALE_WAIT/)
+  assert.match(allText, /CARD_CONTINUED:[\s\S]*Pick one → A/)
+})
+
+test('local ACP Bot: image-bearing user reply after request_secret cancels cleanly and forwards the image without a stale reply', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-acp-card-img-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const recordPath = join(home, 'calls.jsonl')
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  ctx.plugin(LocalAttachmentStore, { dshHome: home })
+  const adapter = makeAdapter(ctx, {}, {
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE, '--record', recordPath] },
+      { findExecutable: path => path },
+    ),
+  })
+  ctx.llm.registerAdapter(['local-acp-fake'], adapter)
+  await mountAgentLoopTestHarness(ctx)
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  ctx.tools.register({
+    name: 'request_secret',
+    description: 'Ask the user for a secret through a secure card',
+    parameters: { type: 'object', properties: { name: { type: 'string' }, purpose: { type: 'string' }, delivery: { type: 'string' } } },
+    output,
+    async execute(args, exec) {
+      exec.concludeTurn()
+      return `The card asking the user for ${args.name} is on screen. A note arrives when the user saves or cancels; you will not see the value.`
+    },
+  })
+  const agent = await ctx.agentLoop.create(SessionId('s-card-img'), { provider: 'local-acp-fake', model: 'default' })
+
+  send(agent, 'call-card:request_secret')
+  await waitForIdle(ctx, agent)
+
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64')
+  const ref = await ctx.get('attachments').saveImage({ mediaType: 'image/png', data: png, name: 'screenshot.png' })
+  const stored = await ctx.get('attachments').readImage(ref)
+  const expectedBase64 = Buffer.from(stored.data).toString('base64')
+
+  agent.followup(createUserMessage({
+    content: [{ type: 'text', text: 'check this error screenshot instead' }, { type: 'image', attachment: ref }],
+    source: { kind: 'user' },
+  }))
+  await waitForIdle(ctx, agent)
+
+  const allText = texts(agent)
+  assert.doesNotMatch(allText, /STALE_WAIT/, 'interrupting a suspended card with an image message must not leak a stale waiting reply')
+  assert.match(allText, new RegExp(`"mimeType":"${stored.ref.mediaType}","data":"${expectedBase64}"`))
+})
+
+test('local Claude Bot: secret card answer folds into the suspended request_secret call without a stale waiting reply', async (t) => {
+  const { ctx, agent } = await bootLocalSteerLoop(t, {
+    provider: 'local-claude-code',
+    spawnEngine: (_kind, route, spec) => new ClaudeEngine(
+      route,
+      { ...spec, command: process.execPath, args: [CLAUDE_FIXTURE, '--drop-mid-tool-input'] },
+      { findExecutable: path => path },
+    ),
+  })
+  let capturedCallId
+  ctx.tools.register({
+    name: 'request_secret',
+    description: 'Ask the user for a secret through a secure card',
+    parameters: { type: 'object', properties: { name: { type: 'string' }, purpose: { type: 'string' }, delivery: { type: 'string' } } },
+    output,
+    async execute(args, exec) {
+      capturedCallId = exec.callId
+      exec.concludeTurn()
+      return `The card asking the user for ${args.name} is on screen. A note arrives when the user saves or cancels; you will not see the value.`
+    },
+  })
+
+  send(agent, 'call-secret-card')
+  await waitForIdle(ctx, agent)
+  assert.ok(capturedCallId)
+
+  agent.followup(createUserMessage({
+    content: [{ type: 'text', text: '[Secret card]\nThe user provided PPIO_PARTNER_KEY in a private temporary file (0600): /tmp/claude-ppio.key' }],
+    source: { kind: SOURCE_KIND, role: 'secret', callId: capturedCallId },
+  }))
+  await waitForIdle(ctx, agent)
+
+  const allText = texts(agent)
+  assert.doesNotMatch(allText, /STALE_WAIT/)
+  assert.match(allText, /CARD_CONTINUED:[\s\S]*\/tmp\/claude-ppio\.key/)
+})
+
+test('local ACP Bot: plain text user steer during non-concluding show_view still cancels immediately instead of folding', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-show-view-steer-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'calls.jsonl')
+  const { ctx, agent } = await bootLocalSteerLoop(t, {
+    provider: 'local-acp-fake',
+    customAgents: [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE, '--record', recordPath] },
+      { findExecutable: path => path },
+    ),
+  })
+  const toolEntered = Promise.withResolvers()
+  const releaseTool = Promise.withResolvers()
+  ctx.tools.register({
+    name: 'show_view',
+    description: 'Show a display-only view',
+    parameters: { type: 'object', properties: { view: { type: 'object' } } },
+    output,
+    async execute() {
+      toolEntered.resolve()
+      await releaseTool.promise
+      return 'View shown.'
+    },
+  })
+
+  send(agent, 'call-show-view-stall')
+  await toolEntered.promise
+  agent.steer(createUserMessage({ content: [{ type: 'text', text: 'stop immediately' }], source: { kind: 'user' } }))
+  releaseTool.resolve()
+  await Promise.race([agent.whenIdle(), new Promise((_, reject) => setTimeout(() => reject(new Error('plain steer during display-only show_view hung')), 5_000))])
+
+  const recordedPrompts = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(call => call.method === 'session/prompt')
+  assert.equal(recordedPrompts.length, 2, 'plain user steer on non-concluding show_view must interrupt and start prompt #2')
+  const secondPromptText = (recordedPrompts[1]?.params?.prompt ?? []).map(block => block.text ?? '').join('\n')
+  assert.match(secondPromptText, /stop immediately/)
+  assert.match(secondPromptText, /View shown\./)
+})
+
+test('local ACP Bot: multiple ask_user cards route each callId answer to its own call and never fall back from an errored callId', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-two-cards-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const records = {}
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  const adapter = makeAdapter(ctx, records, {
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE] },
+      { findExecutable: path => path },
+    ),
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const collect = async (stream) => {
+    let text = ''
+    let finish
+    const calls = []
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') text += chunk.text
+      else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') calls.push(chunk.block)
+      else if (chunk.type === 'finish') finish = chunk.reason
+    }
+    return { text, finish, calls }
+  }
+  const userMsg = (id, text, source = { kind: 'user' }) => ({ id, role: 'user', content: [{ type: 'text', text }], source })
+  const toolMsg = (id, toolCallId, text, isError = false) => ({ id, role: 'tool', toolCallId, content: [{ type: 'text', text }], isError })
+
+  // Case 1: two succeeding ask_user cards receive distinct callId answers in one delta.
+  const m1 = userMsg('m1', 'call-two-ask-cards')
+  const first = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-two-ok', messages: [m1] }))
+  assert.equal(first.finish?.kind, 'tool-calls')
+  assert.equal(first.calls.length, 2)
+  const askCall1 = first.calls.find(call => JSON.parse(call.arguments).questions?.[0]?.question === 'First?')
+  const askCall2 = first.calls.find(call => JSON.parse(call.arguments).questions?.[0]?.question === 'Second?')
+  assert.ok(askCall1 && askCall2)
+  const second = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-two-ok',
+    messages: [
+      m1,
+      toolMsg('t1', askCall1.id, 'First card on screen'),
+      toolMsg('t2', askCall2.id, 'Second card on screen'),
+      userMsg('a1', 'Answer-1', { kind: REPLY_KIND, callId: askCall1.id, outcome: 'answered' }),
+      userMsg('a2', 'Answer-2', { kind: REPLY_KIND, callId: askCall2.id, outcome: 'answered' }),
+    ],
+  }))
+  assert.equal(second.finish?.kind, 'stop')
+  assert.match(second.text, /c1=First card on screen[\s\S]*Answer-1 \|\| c2=Second card on screen[\s\S]*Answer-2/)
+
+  // Case 2: call 1 errored while call 2 succeeded; an answer naming call 1's callId
+  // must NOT fall back onto call 2, and stays in remaining instead.
+  const m2 = userMsg('m2', 'call-two-ask-cards')
+  const third = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-two-err', messages: [m2] }))
+  assert.equal(third.finish?.kind, 'tool-calls')
+  assert.equal(third.calls.length, 2)
+  const errCall1 = third.calls.find(call => JSON.parse(call.arguments).questions?.[0]?.question === 'First?')
+  const okCall2 = third.calls.find(call => JSON.parse(call.arguments).questions?.[0]?.question === 'Second?')
+  assert.ok(errCall1 && okCall2)
+  const fourth = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-two-err',
+    messages: [
+      m2,
+      toolMsg('t3', errCall1.id, 'card 1 failed', true),
+      toolMsg('t4', okCall2.id, 'Second card on screen', false),
+      userMsg('a3', 'Answer-for-failed-1', { kind: REPLY_KIND, callId: errCall1.id, outcome: 'answered' }),
+    ],
+  }))
+  assert.equal(fourth.finish?.kind, 'stop')
+  const [twoCardsPart, followUpPart = ''] = fourth.text.split('ok: ')
+  assert.doesNotMatch(twoCardsPart, /Answer-for-failed-1/, 'answer targeting an errored callId must never be folded into another call')
+  assert.match(followUpPart, /Answer-for-failed-1/, 'unmatched answer must continue through remaining input')
+})
+
+test('local Codex Bot: secret card answer folds into the suspended request_secret call without a stale waiting reply', async (t) => {
+  const { ctx, agent } = await bootLocalSteerLoop(t, {
+    provider: 'local-codex-cli',
+    spawnEngine: (_kind, route, spec) => new CodexEngine(
+      route,
+      { ...spec, command: process.execPath, args: [CODEX_FIXTURE] },
+      { findExecutable: path => path },
+    ),
+  })
+  let capturedCallId
+  ctx.tools.register({
+    name: 'request_secret',
+    description: 'Ask the user for a secret through a secure card',
+    parameters: { type: 'object', properties: { name: { type: 'string' }, purpose: { type: 'string' }, delivery: { type: 'string' } } },
+    output,
+    async execute(args, exec) {
+      capturedCallId = exec.callId
+      exec.concludeTurn()
+      return `The card asking the user for ${args.name} is on screen. A note arrives when the user saves or cancels; you will not see the value.`
+    },
+  })
+
+  send(agent, 'call-secret-card')
+  await waitForIdle(ctx, agent)
+  assert.ok(capturedCallId)
+
+  agent.followup(createUserMessage({
+    content: [{ type: 'text', text: '[Secret card]\nThe user provided PPIO_PARTNER_KEY in a private temporary file (0600): /tmp/codex-ppio.key' }],
+    source: { kind: SOURCE_KIND, role: 'secret', callId: capturedCallId },
+  }))
+  await waitForIdle(ctx, agent)
+
+  const allText = texts(agent)
+  assert.doesNotMatch(allText, /STALE_WAIT/)
+  assert.match(allText, /CARD_CONTINUED:[\s\S]*\/tmp\/codex-ppio\.key/)
+})
+
+test('local ACP Bot: warm worker exit after folding a secret card answer reconnects once and preserves the answer', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-card-exit-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const marker = join(dir, 'crashed-once')
+  const { ctx, agent } = await bootLocalSteerLoop(t, {
+    provider: 'local-acp-fake',
+    customAgents: [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE, `--crash-after-tool-once=${marker}`] },
+      { findExecutable: path => path },
+    ),
+  })
+  let capturedCallId
+  ctx.tools.register({
+    name: 'request_secret',
+    description: 'Ask the user for a secret through a secure card',
+    parameters: { type: 'object', properties: { name: { type: 'string' }, purpose: { type: 'string' }, delivery: { type: 'string' } } },
+    output,
+    async execute(args, exec) {
+      capturedCallId = exec.callId
+      exec.concludeTurn()
+      return `The card asking the user for ${args.name} is on screen. A note arrives when the user saves or cancels; you will not see the value.`
+    },
+  })
+
+  send(agent, 'call-card:request_secret exit-after-card-once')
+  await waitForIdle(ctx, agent)
+  assert.ok(capturedCallId)
+
+  agent.followup(createUserMessage({
+    content: [{ type: 'text', text: '[Secret card]\nThe user provided PPIO_PARTNER_KEY in a private temporary file (0600): /tmp/retry-ppio.key' }],
+    source: { kind: SOURCE_KIND, role: 'secret', callId: capturedCallId },
+  }))
+  await waitForIdle(ctx, agent)
+
+  const allText = texts(agent)
+  assert.match(allText, /resumed after tool crash:[\s\S]*\/tmp\/retry-ppio\.key/)
+  assert.equal(agent.session.snapshotEvents().filter(event => event.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
+})
+
+test('local ACP Bot: two request_secret cards route strictly by callId and refuse to guess when callId is absent', async (t) => {
+  const records = {}
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  const adapter = makeAdapter(ctx, records, {
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE] },
+      { findExecutable: path => path },
+    ),
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const collect = async (stream) => {
+    let text = ''
+    let finish
+    const calls = []
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') text += chunk.text
+      else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') calls.push(chunk.block)
+      else if (chunk.type === 'finish') finish = chunk.reason
+    }
+    return { text, finish, calls }
+  }
+  const userMsg = (id, text, source = { kind: 'user' }) => ({ id, role: 'user', content: [{ type: 'text', text }], source })
+  const toolMsg = (id, toolCallId, text) => ({ id, role: 'tool', toolCallId, content: [{ type: 'text', text }], isError: false })
+
+  // Case 1: answering card #2 first with its explicit callId folds ONLY into call #2.
+  const m1 = userMsg('m1', 'call-two-secret-cards')
+  const first = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-sec-id', messages: [m1] }))
+  assert.equal(first.finish?.kind, 'tool-calls')
+  assert.equal(first.calls.length, 2)
+  const secCall1 = first.calls.find(call => JSON.parse(call.arguments).name === 'KEY_ONE')
+  const secCall2 = first.calls.find(call => JSON.parse(call.arguments).name === 'KEY_TWO')
+  assert.ok(secCall1 && secCall2)
+  const second = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-sec-id',
+    messages: [
+      m1,
+      toolMsg('t1', secCall1.id, 'The card asking the user for KEY_ONE is on screen.'),
+      toolMsg('t2', secCall2.id, 'The card asking the user for KEY_TWO is on screen.'),
+      userMsg('a2', '[Secret card]\nProvided KEY_TWO at /tmp/k2', { kind: SOURCE_KIND, role: 'secret', callId: secCall2.id }),
+    ],
+  }))
+  assert.equal(second.finish?.kind, 'stop')
+  const [s1Part, s2Part = ''] = second.text.split(' || ')
+  assert.doesNotMatch(s1Part, /\/tmp\/k2/, 'card #2 secret must never fold into card #1')
+  assert.match(s2Part, /KEY_TWO[\s\S]*\/tmp\/k2/)
+
+  // Case 2: without callId, two same-role cards in one batch are ambiguous and must not fold into card #1.
+  const m2 = userMsg('m2', 'call-two-secret-cards')
+  const third = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-sec-ambig', messages: [m2] }))
+  assert.equal(third.finish?.kind, 'tool-calls')
+  assert.equal(third.calls.length, 2)
+  const ambigCall1 = third.calls.find(call => JSON.parse(call.arguments).name === 'KEY_ONE')
+  const ambigCall2 = third.calls.find(call => JSON.parse(call.arguments).name === 'KEY_TWO')
+  assert.ok(ambigCall1 && ambigCall2)
+  const fourth = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-sec-ambig',
+    messages: [
+      m2,
+      toolMsg('t3', ambigCall1.id, 'The card asking the user for KEY_ONE is on screen.'),
+      toolMsg('t4', ambigCall2.id, 'The card asking the user for KEY_TWO is on screen.'),
+      userMsg('a3', '[Secret card]\nProvided KEY_TWO at /tmp/k2-ambig', { kind: SOURCE_KIND, role: 'secret' }),
+    ],
+  }))
+  assert.equal(fourth.finish?.kind, 'stop')
+  const [twoSecretsPart, followUpPart = ''] = fourth.text.split('ok: ')
+  assert.doesNotMatch(twoSecretsPart, /\/tmp\/k2-ambig/, 'ambiguous secret note without callId must not guess card #1')
+  assert.match(followUpPart, /\/tmp\/k2-ambig/)
+})
+
+test('local ACP Bot: an unrelated still-open MCP call never steals a callId card answer or a plain human steer', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-open-call-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'calls.jsonl')
+  const records = {}
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  const adapter = makeAdapter(ctx, records, {
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE, '--record', recordPath] },
+      { findExecutable: path => path },
+    ),
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const collect = async (stream) => {
+    let text = ''
+    let finish
+    const calls = []
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') text += chunk.text
+      else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') calls.push(chunk.block)
+      else if (chunk.type === 'finish') finish = chunk.reason
+    }
+    return { text, finish, calls }
+  }
+  const userMsg = (id, text, source = { kind: 'user' }) => ({ id, role: 'user', content: [{ type: 'text', text }], source })
+  const toolMsg = (id, toolCallId, text) => ({ id, role: 'tool', toolCallId, content: [{ type: 'text', text }], isError: false })
+
+  // Case 1: call B (ask_user) returns in delta alongside its callId answer while
+  // an unrelated MCP call A is still open in live.pending; A must NOT steal B's answer.
+  const m1 = userMsg('m1', 'call-card:ask_user')
+  const first = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-open-card', messages: [m1] }))
+  assert.equal(first.finish?.kind, 'tool-calls')
+  const live1 = adapter.live.get('s-open-card')
+  const stolenByOpen = []
+  live1.pending.set('other-open-call', { name: 'message_bot', resolve: res => stolenByOpen.push(res) })
+  const second = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-open-card',
+    messages: [
+      m1,
+      toolMsg('t1', first.calls[0].id, 'The question is on screen.'),
+      userMsg('a1', 'Picked B', { kind: REPLY_KIND, callId: first.calls[0].id, outcome: 'answered' }),
+    ],
+  }))
+  assert.equal(second.finish?.kind, 'stop')
+  assert.equal(stolenByOpen.length, 0, 'unrelated open MCP call must not steal a card answer targeting a resolved callId')
+  assert.match(second.text, /CARD_CONTINUED:[\s\S]*Picked B/)
+
+  // Case 2: plain human ACP steer while another MCP call is still open must NOT be
+  // swallowed by openCall; ACP must cancel the suspended turn and answer the steer.
+  const m2 = userMsg('m2', 'call-show-view-stall')
+  const third = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-open-steer', messages: [m2] }))
+  assert.equal(third.finish?.kind, 'tool-calls')
+  const live2 = adapter.live.get('s-open-steer')
+  const openSteerResolutions = []
+  live2.pending.set('other-open-call', { name: 'message_bot', resolve: res => openSteerResolutions.push(res) })
+  const fourth = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-open-steer',
+    messages: [
+      m2,
+      toolMsg('t2', third.calls[0].id, 'View shown.'),
+      userMsg('u2', 'abort and pivot now', { kind: 'user' }),
+    ],
+  }))
+  assert.equal(fourth.finish?.kind, 'stop')
+  assert.deepEqual(openSteerResolutions, [{ text: 'interrupted by user', isError: true }], 'plain human ACP steer must interrupt instead of being fed as a tool answer to an open MCP call')
+  const recordedPrompts = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(call => call.method === 'session/prompt')
+  const lastPromptText = (recordedPrompts.at(-1)?.params?.prompt ?? []).map(block => block.text ?? '').join('\n')
+  assert.match(lastPromptText, /abort and pivot now/)
+  assert.match(lastPromptText, /View shown\./)
+
+  // Case 3: ambiguous secret note without callId while an unrelated MCP call is still
+  // open must NEVER be swallowed by openCall.
+  const m3 = userMsg('m3', 'call-two-secret-cards')
+  const fifth = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-open-ambig', messages: [m3] }))
+  assert.equal(fifth.finish?.kind, 'tool-calls')
+  const amb1 = fifth.calls.find(call => JSON.parse(call.arguments).name === 'KEY_ONE')
+  const amb2 = fifth.calls.find(call => JSON.parse(call.arguments).name === 'KEY_TWO')
+  const live3 = adapter.live.get('s-open-ambig')
+  const stolenAmbig = []
+  live3.pending.set('other-open-call', { name: 'message_bot', resolve: res => stolenAmbig.push(res) })
+  const sixth = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-open-ambig',
+    messages: [
+      m3,
+      toolMsg('t3', amb1.id, 'The card asking the user for KEY_ONE is on screen.'),
+      toolMsg('t4', amb2.id, 'The card asking the user for KEY_TWO is on screen.'),
+      userMsg('a3', '[Secret card]\nProvided KEY_TWO at /tmp/k2-open', { kind: SOURCE_KIND, role: 'secret' }),
+    ],
+  }))
+  assert.equal(sixth.finish?.kind, 'stop')
+  assert.equal(stolenAmbig.length, 0, 'ambiguous secret note must never be fed into an unrelated open MCP call')
+
+  // Case 4: display-only show_view still open in live.pending with NO tool result in
+  // delta; a plain human ACP steer must still interrupt instead of resolving show_view.
+  const m4 = userMsg('m4', 'call-show-view-stall')
+  const seventh = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-open-view', messages: [m4] }))
+  assert.equal(seventh.finish?.kind, 'tool-calls')
+  const eighth = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-open-view',
+    messages: [
+      m4,
+      userMsg('u4', 'stop and pivot immediately', { kind: 'user' }),
+    ],
+  }))
+  assert.equal(eighth.finish?.kind, 'stop')
+  const promptsAfterView = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(call => call.method === 'session/prompt')
+  const finalPromptText = (promptsAfterView.at(-1)?.params?.prompt ?? []).map(block => block.text ?? '').join('\n')
+  assert.match(finalPromptText, /stop and pivot immediately/)
+})
+
+test('local ACP Bot: mail_send receipt folds only on exact callId match and ignores older/callId-less mail notes', async (t) => {
+  const records = {}
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  const adapter = makeAdapter(ctx, records, {
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE] },
+      { findExecutable: path => path },
+    ),
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const collect = async (stream) => {
+    let text = ''
+    let finish
+    const calls = []
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') text += chunk.text
+      else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') calls.push(chunk.block)
+      else if (chunk.type === 'finish') finish = chunk.reason
+    }
+    return { text, finish, calls }
+  }
+  const userMsg = (id, text, source = { kind: 'user' }) => ({ id, role: 'user', content: [{ type: 'text', text }], source })
+  const toolMsg = (id, toolCallId, text) => ({ id, role: 'tool', toolCallId, content: [{ type: 'text', text }], isError: false })
+
+  // Old mail receipt with no callId must NOT fold into a new mail_send card.
+  const m1 = userMsg('m1', 'call-card:mail_send')
+  const first = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-mail-old', messages: [m1] }))
+  assert.equal(first.finish?.kind, 'tool-calls')
+  const second = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-mail-old',
+    messages: [
+      m1,
+      toolMsg('t1', first.calls[0].id, 'The send card for "Hello" is on screen.'),
+      userMsg('a1', 'The user sent "Older Mail" to old@example.com.', { kind: SOURCE_KIND, role: 'mail' }),
+    ],
+  }))
+  assert.equal(second.finish?.kind, 'stop')
+  const [cardPart, queuedPart = ''] = second.text.split('ok: ')
+  assert.doesNotMatch(cardPart, /Older Mail/, 'callId-less mail completion must never fold into a new mail_send card')
+  assert.match(queuedPart, /Older Mail/)
+
+  // Matching callId mail receipt DOES fold cleanly into its own mail_send card.
+  const m2 = userMsg('m2', 'call-card:mail_send')
+  const third = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-mail-match', messages: [m2] }))
+  assert.equal(third.finish?.kind, 'tool-calls')
+  const fourth = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-mail-match',
+    messages: [
+      m2,
+      toolMsg('t2', third.calls[0].id, 'The send card for "Hello" is on screen.'),
+      userMsg('a2', 'The user sent "Hello" to a@example.com.', { kind: SOURCE_KIND, role: 'mail', callId: third.calls[0].id }),
+    ],
+  }))
+  assert.equal(fourth.finish?.kind, 'stop')
+  assert.doesNotMatch(fourth.text, /STALE_WAIT/)
+  assert.match(fourth.text, /CARD_CONTINUED:[\s\S]*The user sent "Hello"/)
+
+  // Legacy callId-less secret receipt must NOT fold into a new single request_secret card.
+  const m3 = userMsg('m3', 'call-card:request_secret')
+  const fifth = await collect(adapter.stream({ provider: 'local-acp-fake', model: 'default', sessionId: 's-sec-legacy', messages: [m3] }))
+  assert.equal(fifth.finish?.kind, 'tool-calls')
+  const sixth = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 's-sec-legacy',
+    messages: [
+      m3,
+      toolMsg('t3', fifth.calls[0].id, 'The card asking the user for NEW_KEY is on screen.'),
+      userMsg('a3', '[Secret card]\nThe user saved LEGACY_KEY.', { kind: SOURCE_KIND, role: 'secret' }),
+    ],
+  }))
+  assert.equal(sixth.finish?.kind, 'stop')
+  const [secCardPart, secQueuedPart = ''] = sixth.text.split('ok: ')
+  assert.doesNotMatch(secCardPart, /LEGACY_KEY/, 'callId-less secret receipt must never attach to a new request_secret card')
+  assert.match(secQueuedPart, /LEGACY_KEY/)
 })
