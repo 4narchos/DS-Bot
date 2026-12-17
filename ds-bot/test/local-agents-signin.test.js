@@ -533,11 +533,14 @@ test('Local Agents detects Qoder CN sign-in without using its credential for glo
   assert.equal(unknown.signIn, 'qoderclicn')
   assert.equal(unknown.signedIn, null)
 
-  const auth = join(home, '.qoder-cn', '.auth')
-  mkdirSync(auth, { recursive: true })
-  writeFileSync(join(auth, 'user'), 'fixture')
+  const cnAuth = join(home, '.qoder-cn', '.auth')
+  const intlAuth = join(home, '.qoder', '.auth')
+  const writeCn = () => { mkdirSync(cnAuth, { recursive: true }); writeFileSync(join(cnAuth, 'user'), 'fixture') }
+  const writeIntl = () => { mkdirSync(intlAuth, { recursive: true }); writeFileSync(join(intlAuth, 'user'), 'fixture') }
+  writeCn()
   const signedIn = await refresh()
   assert.equal(signedIn.signedIn, true)
+  assert.equal(signedIn.signInCheckable, true, 'CN command must be checkable through signedInBy')
   props = { agent: signedIn, Row }
   render()
   assert.equal(text(collect(n => n.props?.className === 'bt-la-state')[0]), 'Signed in')
@@ -547,8 +550,48 @@ test('Local Agents detects Qoder CN sign-in without using its credential for glo
     selectCli(alias)
     assert.equal((await refresh()).signedIn, true, alias)
   }
+
+  // The international commands are checkable too (#4139): without their own
+  // credential they probe null (file existence says nothing more, like every
+  // file-based engine) instead of staying uncheckable unknown forever.
   selectCli('qodercli')
-  assert.equal((await refresh()).signedIn, null)
+  const intlWithoutCred = await refresh()
+  assert.equal(intlWithoutCred.signInCheckable, true, 'international qodercli must not stay Sign-in unknown')
+  assert.equal(intlWithoutCred.signedIn, null, 'qodercli must not read the CN credential')
+
+  // With only the international credential the international commands sign in…
+  writeIntl()
+  rmSync(join(cnAuth, 'user'))
+  assert.equal((await refresh()).signedIn, true, 'qodercli reads ~/.qoder/.auth/user')
+  selectCli('qoder')
+  assert.equal((await refresh()).signedIn, true, 'qoder reads ~/.qoder/.auth/user')
+
+  // …while the CN commands keep preferring their own store and never fall back
+  // to the international one, whichever file exists.
+  for (const alias of ['qoderclicn', 'qodercn', 'qoder-cn']) {
+    selectCli(alias)
+    assert.equal((await refresh()).signedIn, null, `${alias} must not read the international credential`)
+  }
+
+  // Both editions installed side by side stay independent in both directions.
+  writeCn()
+  selectCli('qodercli')
+  assert.equal((await refresh()).signedIn, true, 'qodercli stays signed in next to a CN credential')
+  selectCli('qoderclicn')
+  assert.equal((await refresh()).signedIn, true, 'qoderclicn stays signed in next to an international credential')
+
+  // An empty international credential still counts as signed in (file presence
+  // is the credential contract, identical to the CN variant), while a missing
+  // one probes null without ever losing checkability.
+  rmSync(join(intlAuth, 'user'))
+  rmSync(join(cnAuth, 'user'))
+  writeFileSync(join(intlAuth, 'user'), '')
+  selectCli('qodercli')
+  assert.equal((await refresh()).signedIn, true, 'file presence is the credential contract, even empty')
+  rmSync(join(intlAuth, 'user'))
+  const bare = await refresh()
+  assert.equal(bare.signedIn, null, 'no international credential anywhere says nothing, never signed in')
+  assert.equal(bare.signInCheckable, true, 'still checkable, never back to Sign-in unknown')
 })
 
 test('AgentBadge adapts dark monochrome SVG logos to theme ink and preserves brand colors', () => {
