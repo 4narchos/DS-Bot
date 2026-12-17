@@ -113,7 +113,7 @@ export function install(rt) {
     return error === undefined ? undefined : extractRawLogPath(error)
   }
 
-  async function inspectAndRecord(sessionId, error, { publish = true } = {}) {
+  async function inspectAndRecord(sessionId, error, { publish = true, preInspected } = {}) {
     if (disposed || typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return undefined
     const gen = generationOf(sessionId)
     const active = inFlight.get(sessionId)
@@ -121,11 +121,11 @@ export function install(rt) {
 
     const promise = (async () => {
       const prior = quarantined.get(sessionId)
-      const logPath = await resolveLogPath(sessionId, error)
+      const logPath = preInspected !== undefined ? preInspected.logPath : await resolveLogPath(sessionId, error)
       if (disposed || generationOf(sessionId) !== gen) return undefined
 
-      let inspection
-      if (typeof logPath === 'string' && logPath.length > 0) {
+      let inspection = preInspected?.inspection
+      if (inspection === undefined && typeof logPath === 'string' && logPath.length > 0) {
         try {
           inspection = await inspectSessionLogFile(logPath)
         } catch (inspectError) {
@@ -252,8 +252,11 @@ export function install(rt) {
       return undefined
     }
     if (disposed || generationOf(sessionId) !== gen) return undefined
-    if (inspection?.status === 'ok') return undefined
-    return inspectAndRecord(sessionId, undefined, { publish: true })
+    const explicitCorrupt = inspection?.status === 'repairable'
+      || inspection?.status === 'unrepairable'
+      || inspection?.status === 'parse-error'
+    if (!explicitCorrupt) return undefined
+    return inspectAndRecord(sessionId, undefined, { publish: true, preInspected: { logPath, inspection } })
   }
 
   async function decorateCorruptSessionError(sessionId, error) {

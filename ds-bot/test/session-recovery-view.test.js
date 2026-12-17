@@ -504,3 +504,45 @@ test('session-follow quarantines corrupt logs with bot/session-corrupt and clear
   assert.match(healthySse, /event: frame\ndata: .*"type":"snapshot"/)
   assert.equal(rt.corruptSessionOf('s-follow'), undefined)
 })
+
+test('inspectCorruptSession fallback without sessionController.events ignores read-error/unsupported-version/ok and reuses its scan', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-3093-fallback-probe-'))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const missingPath = join(home, 'vanished.v4.jsonl.zstd')
+  const v3Path = join(home, 'legacy-v3.jsonl.zstd')
+  writeFileSync(v3Path, zstdFrame(`${JSON.stringify({ type: 'session', version: 3, id: 's-v3', createdAt: 1, cwd: home })}\n`))
+
+  const corruptPath = join(home, 's-corrupt-fallback.v4.jsonl.zstd')
+  const corruptHeader = { version: 4, id: 's-corrupt-fallback', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
+  writeV4ZstdLog(corruptPath, corruptHeader, makeRepairableOutOfTurnRows())
+
+  let statCalls = 0
+  ctx = fakeContext()
+  ctx.sessionController = {}
+  ctx.sessionPersistence = {
+    stat: async (id) => {
+      statCalls += 1
+      if (id === 's-missing') return { location: { kind: 'jsonl', path: missingPath } }
+      if (id === 's-v3') return { location: { kind: 'jsonl', path: v3Path } }
+      if (id === 's-corrupt-fallback') return { header: corruptHeader, location: { kind: 'jsonl', path: corruptPath } }
+      return undefined
+    },
+  }
+  const rt = apply(ctx, { home })
+
+  assert.equal(await rt.inspectCorruptSession('s-missing'), undefined)
+  assert.equal(rt.corruptSessionOf('s-missing'), undefined, 'read-error after stat must not quarantine')
+
+  assert.equal(await rt.inspectCorruptSession('s-v3'), undefined)
+  assert.equal(rt.corruptSessionOf('s-v3'), undefined, 'unsupported-version legacy log must not quarantine')
+
+  statCalls = 0
+  const rec = await rt.inspectCorruptSession('s-corrupt-fallback')
+  assert.equal(rec?.status, 'repairable')
+  assert.equal(statCalls, 1, 'fallback probe must reuse its stat/scan result without a second read')
+})
