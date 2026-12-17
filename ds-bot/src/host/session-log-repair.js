@@ -1146,7 +1146,7 @@ export function deriveVisibleMessages(events) {
  * them just because it also had to repair an earlier closed turn.
  */
 function trailingOpenStepToolCalls(events) {
-  if (!Array.isArray(events) || events.length === 0) return new Set()
+  if (!Array.isArray(events) || events.length === 0) return null
   let turn = null
   let step = null
   let openStepStart = -1
@@ -1169,19 +1169,19 @@ function trailingOpenStepToolCalls(events) {
       openStepStart = -1
     }
   }
-  if (turn === null || step === null || openStepStart < 0) return new Set()
+  if (turn === null || step === null || openStepStart < 0) return null
   let lastAssistantIndex = -1
   for (let i = openStepStart + 1; i < events.length; i += 1) {
     if (events[i]?.type === 'assistant/message') lastAssistantIndex = i
   }
-  if (lastAssistantIndex < 0) return new Set()
+  if (lastAssistantIndex < 0) return null
   for (let i = lastAssistantIndex + 1; i < events.length; i += 1) {
     const type = events[i]?.type
-    if (type === 'user/message' || type === 'assistant/message') return new Set()
+    if (SURFACE_TYPES.has(type) && type !== 'tool/result') return null
   }
   const assistant = events[lastAssistantIndex]
   const assistantData = isPlainObject(assistant.data) ? assistant.data : {}
-  if (assistantData.turn !== turn || assistantData.step !== step) return new Set()
+  if (assistantData.turn !== turn || assistantData.step !== step) return null
   const content = isPlainObject(assistantData.message) && Array.isArray(assistantData.message.content)
     ? assistantData.message.content
     : []
@@ -1189,7 +1189,7 @@ function trailingOpenStepToolCalls(events) {
     .filter(block => isPlainObject(block) && block.type === 'tool-call'
       && typeof block.id === 'string' && block.id.length > 0)
     .map(block => block.id)
-  if (callIds.length === 0) return new Set()
+  if (callIds.length === 0) return null
   const resolved = new Set()
   for (let i = lastAssistantIndex + 1; i < events.length; i += 1) {
     const ev = events[i]
@@ -1203,17 +1203,54 @@ function trailingOpenStepToolCalls(events) {
         : undefined)
     if (id !== undefined) resolved.add(id)
   }
-  return new Set(callIds.filter(id => !resolved.has(id)))
+  return {
+    announced: new Set(callIds),
+    inFlight: new Set(callIds.filter(id => !resolved.has(id))),
+  }
+}
+
+function messageToolCallIds(message) {
+  const content = message !== null && typeof message === 'object' && Array.isArray(message.content)
+    ? message.content
+    : []
+  return content
+    .filter(block => isPlainObject(block) && (block.type === 'tool-call' || block.type === 'tool_use')
+      && typeof block.id === 'string' && block.id.length > 0)
+    .map(block => block.id)
+}
+
+function messageToolCallId(message) {
+  if (message === null || typeof message !== 'object') return undefined
+  if (typeof message.toolCallId === 'string' && message.toolCallId.length > 0) return message.toolCallId
+  if (typeof message.source?.callId === 'string' && message.source.callId.length > 0) return message.source.callId
+  return undefined
 }
 
 function malformedToolHistoryOf(events, messages) {
   const malformed = findMalformedToolHistory(messages)
   if (malformed === undefined || malformed.kind !== 'missing-tool-result') return malformed
   const trailing = trailingOpenStepToolCalls(events)
-  if (trailing.size > 0 && malformed.callIds.length > 0 && malformed.callIds.every(id => trailing.has(id))) {
-    return undefined
+  if (trailing === null || malformed.callIds.length === 0) return malformed
+  if (!malformed.callIds.every(id => trailing.inFlight.has(id))) return malformed
+  let trailingIndex = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (message?.role !== 'assistant') continue
+    const ids = messageToolCallIds(message)
+    if (ids.length === 0) continue
+    if (ids.length === trailing.announced.size && ids.every(id => trailing.announced.has(id))) {
+      trailingIndex = i
+      break
+    }
   }
-  return malformed
+  if (trailingIndex < 0 || malformed.messageIndex !== trailingIndex) return malformed
+  for (let i = trailingIndex + 1; i < messages.length; i += 1) {
+    const message = messages[i]
+    if (message?.role !== 'tool') return malformed
+    const callId = messageToolCallId(message)
+    if (callId === undefined || !trailing.announced.has(callId)) return malformed
+  }
+  return undefined
 }
 
 /**

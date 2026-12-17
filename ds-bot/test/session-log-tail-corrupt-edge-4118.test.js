@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createDeveloperMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { sessionFormatCatalog as format } from '@deepseek-ai/dsh-session-format-catalog'
 import { releasedV4SessionFormatCodec } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { decompressZstdFrames, findMalformedToolHistory, inspectSessionLogFile, parseSessionLogBuffer, planSessionLogRepair } from '../src/host/session-log-repair.js'
@@ -557,4 +557,111 @@ test('the open-step exemption never hides a closed or non-trailing missing tool 
   assert.equal(plan.status, 'unrepairable')
   assert.match(plan.reason ?? '', /malformed tool pairing \(missing-tool-result/)
   assert.equal((await inspectSessionLogFile(path)).status, 'unrepairable')
+})
+
+test('a repeated callId in the open tail never hides an earlier closed-step missing tool result', async (t) => {
+  const dir = tempDir(t)
+  const closedAssistant = assistantCalls([{ id: 'call_dup', name: 'inspect_status', args: '{"target":"prod"}' }])
+  const openAssistant = assistantCalls([{ id: 'call_dup', name: 'bash', args: '{"command":"pwd"}' }])
+  const rows = [
+    { seq: 0, type: 'turn/start', time: 1, data: { turn: 1 } },
+    { seq: 1, type: 'step/start', time: 2, data: { turn: 1, step: 1 } },
+    userRow(2, 'run closed tool', 3),
+    { seq: 3, type: 'assistant/message', time: 4, surfaceOp: 'append', data: { turn: 1, step: 1, message: closedAssistant, stream: [] } },
+    { seq: 4, type: 'tool/call', time: 5, data: { turn: 1, step: 1, callId: 'call_dup', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+    userRow(5, 'mid-step note makes the missing tool result visible', 6),
+    { seq: 6, type: 'step/end', time: 7, data: { turn: 1, step: 1 } },
+    { seq: 7, type: 'turn/end', time: 8, data: { turn: 1, reason: { kind: 'max-tokens' } } },
+    { seq: 8, type: 'turn/start', time: 9, data: { turn: 2 } },
+    { seq: 9, type: 'step/start', time: 10, data: { turn: 2, step: 1 } },
+    userRow(10, 'run pwd', 11),
+    { seq: 11, type: 'assistant/message', time: 12, surfaceOp: 'append', data: { turn: 2, step: 1, message: openAssistant, stream: [] } },
+    { seq: 12, type: 'tool/call', time: 13, data: { turn: 2, step: 1, callId: 'call_dup', name: 'bash', arguments: '{"command":"pwd"}' } },
+  ]
+  const path = join(dir, 'duplicate-callid.v4.jsonl.zstd')
+  writeFileSync(path, Buffer.concat([...framesFor(headerFor(dir, 's-4118-dup-callid'), rows), Buffer.from([0x00, 0x01, 0x02, 0x03])]))
+
+  const parsed = parseSessionLogBuffer(readFileSync(path))
+  assert.equal(parsed.events.length, rows.length)
+  const plan = planSessionLogRepair(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
+  assert.equal(plan.status, 'unrepairable')
+  assert.match(plan.reason ?? '', /malformed tool pairing \(missing-tool-result/)
+  const inspected = await inspectSessionLogFile(path)
+  assert.equal(inspected.status, 'unrepairable')
+  const checked = checkSessionLog(path)
+  assert.equal(checked.status, 'unrepairable')
+  assert.equal(checked.repairable, false)
+})
+
+test('a trailing developer or system message blocks the open-step exemption', async (t) => {
+  const dir = tempDir(t)
+  const rows = closedUnresolvedRows()
+  const devMessage = createDeveloperMessage({
+    content: [{ type: 'text', text: 'developer note after the in-flight call' }],
+    source: { kind: 'tool-registry' },
+  })
+  const sysMessage = createSystemMessage('system note after the in-flight call')
+  const variants = [
+    ['developer-tail', { seq: 12, type: 'developer/message', time: 13, surfaceOp: 'append', data: { turn: 2, step: 1, message: devMessage } }],
+    ['system-tail', { seq: 12, type: 'system/message', time: 13, surfaceOp: 'append', data: { turn: 2, step: 1, message: sysMessage } }],
+  ]
+  for (const [name, extra] of variants) {
+    const path = join(dir, `${name}.v4.jsonl.zstd`)
+    writeFileSync(path, Buffer.concat([...framesFor(headerFor(dir, `s-4118-${name}`), [...rows, extra]), Buffer.from([0x00, 0x01, 0x02, 0x03])]))
+    const parsed = parseSessionLogBuffer(readFileSync(path))
+    const plan = planSessionLogRepair(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
+    assert.equal(plan.status, 'unrepairable', name)
+    if (name === 'developer-tail') assert.match(plan.reason ?? '', /malformed tool pairing \(missing-tool-result/, name)
+    const inspected = await inspectSessionLogFile(path)
+    assert.equal(inspected.status, 'unrepairable', name)
+    const checked = checkSessionLog(path)
+    assert.equal(checked.status, 'unrepairable', name)
+    assert.equal(checked.repairable, false, name)
+  }
+})
+
+test('parallel calls in the open trailing step allow partial results and pending calls', async (t) => {
+  const dir = tempDir(t)
+  const openAssistant = assistantCalls([
+    { id: 'call_done', name: 'inspect_status', args: '{"target":"prod"}' },
+    { id: 'call_pending', name: 'bash', args: '{"command":"pwd"}' },
+  ])
+  const rows = [
+    ...baseRows(),
+    { seq: 5, type: 'turn/start', time: 6, data: { turn: 2 } },
+    { seq: 6, type: 'step/start', time: 7, data: { turn: 2, step: 1 } },
+    userRow(7, 'run two tools', 8),
+    { seq: 8, type: 'assistant/message', time: 9, surfaceOp: 'append', data: { turn: 2, step: 1, message: openAssistant, stream: [] } },
+    { seq: 9, type: 'tool/call', time: 10, data: { turn: 2, step: 1, callId: 'call_done', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+    { seq: 10, type: 'tool/call', time: 11, data: { turn: 2, step: 1, callId: 'call_pending', name: 'bash', arguments: '{"command":"pwd"}' } },
+    {
+      seq: 11,
+      type: 'tool/result',
+      time: 12,
+      surfaceOp: 'append',
+      sourceEventSeqs: [9],
+      data: {
+        turn: 2,
+        step: 1,
+        message: {
+          id: 'result-done',
+          role: 'tool',
+          toolCallId: 'call_done',
+          isError: false,
+          source: { kind: 'tool', callId: 'call_done' },
+          content: [{ type: 'text', text: 'done output' }],
+        },
+      },
+    },
+  ]
+  const path = join(dir, 'parallel-partial.v4.jsonl.zstd')
+  writeFileSync(path, Buffer.concat([...framesFor(headerFor(dir, 's-4118-parallel-partial'), rows), Buffer.from([0x00, 0x01, 0x02, 0x03])]))
+  const parsed = parseSessionLogBuffer(readFileSync(path))
+  const plan = planSessionLogRepair(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
+  assert.equal(plan.status, 'repairable', plan.reason ?? plan.strategy)
+  const inspected = await inspectSessionLogFile(path)
+  assert.equal(inspected.status, 'repairable')
+  const checked = checkSessionLog(path)
+  assert.equal(checked.status, 'repairable')
+  assert.equal(checked.repairable, true)
 })
