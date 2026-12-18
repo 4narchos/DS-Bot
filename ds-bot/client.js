@@ -40658,7 +40658,7 @@ function createBrowserController({
           }
           if (typeof shown?.subscribe === "function") {
             offs.push(shown.subscribe(() => {
-              if (shown.getSnapshot?.() !== shownAtRequest) clearPendingOpen();
+              if (shownChat(roster.getSnapshot(), shown.getSnapshot?.()) !== shownAtRequest) clearPendingOpen();
             }));
           }
           cleanup = () => {

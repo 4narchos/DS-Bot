@@ -3534,3 +3534,127 @@ test('PR #4185 R4 P1-2: cold shortcut recording drops DOM side-button events and
   assert.deepEqual(commands, [], 'recorded combo and its delayed IPC echo must never immediately fire the new command')
   detach()
 })
+
+test('PR #4185 R5 P1: openBrowser keeps waiting across a same-Bot segment switch and still cancels on switching to another Bot', async () => {
+  const realBrowsersMod = await import('../../ds-bot/src/client/bot-browsers.js')
+  const { createSource } = await import('../../ds-bot/src/client/sources.js')
+  const { outputFiles } = await build({
+    stdin: {
+      contents: [
+        "export { createBrowserController } from './ds-bot/src/client/team-core/actions.js'",
+        "export { createTeamStore } from './ds-bot/src/client/team-core/store.js'",
+      ].join('\n'),
+      resolveDir: repoDir,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    write: false,
+    logLevel: 'silent',
+    nodePaths: [fileURLToPath(new URL('../node_modules', import.meta.url))],
+    plugins: [{
+      name: 'lazy-bot-browsers-deferred-r5',
+      setup(bundler) {
+        bundler.onResolve({ filter: /^\.\.\/bot-browsers\.js$/ }, () => ({
+          path: `${repoDir}/app/ui/src/lazy-client/bot-browsers-lazy.js`,
+        }))
+        bundler.onLoad({ filter: /bot-browsers-lazy\.js$/ }, (args) => ({
+          contents: readFileSync(args.path, 'utf8').replace(
+            "() => import('../../../../ds-bot/src/client/bot-browsers.js')",
+            '() => globalThis.__TEST_DEFERRED_BROWSERS_LOAD_R5__()',
+          ),
+          loader: 'js',
+        }))
+      },
+    }],
+  })
+
+  const makeHarness = () => {
+    let resolveLoad = null
+    globalThis.__TEST_DEFERRED_BROWSERS_LOAD_R5__ = () => new Promise((resolve) => { resolveLoad = resolve })
+    const mod = { exports: {} }
+    new Function('module', 'exports', outputFiles[0].text)(mod, mod.exports)
+    const store = mod.exports.createTeamStore()
+    const botA = { id: 'bot-a', name: 'Alpha', sessionId: 'a-s1', parts: ['a-s1'] }
+    const botB = { id: 'bot-b', name: 'Beta', sessionId: 'b-s1', parts: ['b-s1'] }
+    store.roster.set({
+      ready: true,
+      browser: true,
+      bots: [botA, botB],
+      rooms: [],
+      byId: { 'bot-a': botA, 'bot-b': botB },
+      roomsById: {},
+      agentOf: {},
+    })
+    const shown = createSource('a-s1')
+    const bridge = {
+      acquire: async key => ({ partition: `persist:${key}` }),
+      forget: async () => {},
+      views: {
+        create: async () => 'ok',
+        sync: async () => [],
+        place: async () => {},
+        navigate: async () => true,
+        command: async () => {},
+        focus: async () => {},
+        read: async () => '',
+        close: async () => {},
+        hold: async () => {},
+        subscribe: () => () => {},
+      },
+    }
+    const ctrl = mod.exports.createBrowserController({
+      call: async () => ({}),
+      store,
+      shown,
+      bridge,
+      resolveOwner: (id) => {
+        const snap = store.roster.getSnapshot()
+        return snap.byId?.[id] ? { ownerId: id, detailsId: id, isClassic: false, toggleId: id } : null
+      },
+      onClosePanel: () => {},
+    })
+    return {
+      ctrl,
+      roster: store.roster,
+      ui: store.ui,
+      shown,
+      resolve: async () => {
+        await Promise.resolve()
+        resolveLoad?.(realBrowsersMod)
+        await ctrl.browsers.ready()
+      },
+    }
+  }
+
+  try {
+    // 1. Same-Bot segment switch (a-s1 -> a-s2) while browser chunk loads: openBrowser must NOT cancel.
+    {
+      const h = makeHarness()
+      h.ctrl.actions.openBrowser('bot-a')
+      assert.equal(h.ui.getSnapshot().details, null, 'cold openBrowser waits until chunk loads')
+      h.roster.set((snap) => {
+        const nextA = { ...snap.byId['bot-a'], sessionId: 'a-s2', parts: ['a-s1', 'a-s2'] }
+        return { ...snap, bots: [nextA, snap.byId['bot-b']], byId: { ...snap.byId, 'bot-a': nextA } }
+      })
+      h.shown.set('a-s2')
+      await h.resolve()
+      assert.equal(h.ui.getSnapshot().details, 'bot-a', 'same-Bot segment switch must keep pending openBrowser alive')
+      assert.equal(h.ui.getSnapshot().view, 'browser')
+      h.ctrl.browsers.dispose()
+    }
+
+    // 2. Switching to another Bot (b-s1) while browser chunk loads: openBrowser MUST cancel.
+    {
+      const h = makeHarness()
+      h.ctrl.actions.openBrowser('bot-a')
+      h.shown.set('b-s1')
+      await h.resolve()
+      assert.equal(h.ui.getSnapshot().details, null, 'moving to another Bot must cancel pending openBrowser')
+      h.ctrl.browsers.dispose()
+    }
+  } finally {
+    delete globalThis.__TEST_DEFERRED_BROWSERS_LOAD_R5__
+  }
+})
