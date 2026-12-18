@@ -52559,46 +52559,56 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
   const running = items.some((item) => item.running);
   const failedCount = items.filter((item) => item.failed).length;
   const shots = items.filter((item) => item.shot?.attachmentId !== void 0);
-  const apps = [];
+  const appCounts = /* @__PURE__ */ new Map();
   for (const item of items) {
-    if (item.app && !apps.includes(item.app)) apps.push(item.app);
+    if (item.app) appCounts.set(item.app, (appCounts.get(item.app) ?? 0) + 1);
+  }
+  let primaryApp = "";
+  let bestCount = 0;
+  for (const [name, count] of appCounts) {
+    if (count > bestCount) {
+      primaryApp = name;
+      bestCount = count;
+    }
   }
   const single = items.length === 1 ? items[0] : null;
-  const title = running ? items.length > 1 ? `${t("Using the computer")} · ${t("{count} steps", { count: items.length })}` : t("Using the computer") : single ? t("Used the computer") : `${t("Used the computer")} · ${t("{count} steps", { count: items.length })}`;
-  const previewParts = [];
-  if (single && single.summary) previewParts.push(single.summary);
-  else if (!single && apps.length > 0) previewParts.push(apps.slice(0, 2).join(", "));
-  if (shots.length > 0) {
-    previewParts.push(shots.length === 1 ? t("1 screenshot") : t("{count} screenshots", { count: shots.length }));
-  }
-  const preview = previewParts.join(" · ");
+  const pillLabel = running ? primaryApp ? `${primaryApp} · ${t("Using the computer")}` : t("Using the computer") : single ? single.summary || t("Used the computer") : primaryApp || t("Used the computer");
+  const pillCount = items.length > 1 ? t("{count} steps", { count: items.length }) : "";
+  const shotBadge = shots.length > 0 ? shots.length === 1 ? t("1 screenshot") : t("{count} screenshots", { count: shots.length }) : "";
+  const failBadge = failedCount > 0 ? single ? t("failed") : t("{count} failed", { count: failedCount }) : "";
   const canOpenComputer = Boolean(bot) && roster?.computer?.enabled === true && typeof actions?.showDetails === "function";
-  const summaryTitle = single ? single.errorHint || [title, single.summary].filter(Boolean).join(" · ") : title;
+  const summaryTitle = [pillLabel, pillCount, shotBadge, failBadge].filter(Boolean).join(" · ");
   return (0, import_react25.createElement)(
     "details",
     {
-      className: "bt-think bt-crun",
+      className: "bt-crun",
       open,
+      "data-open": open ? "" : void 0,
       "data-error": failedCount > 0 ? "true" : void 0,
+      "data-running": running ? "true" : void 0,
       onToggle: (event) => setOpen(event.currentTarget.open)
     },
     (0, import_react25.createElement)(
       "summary",
-      { className: "bt-crun-sum", title: summaryTitle },
+      { className: "bt-crun-head", title: single?.errorHint || summaryTitle },
       (0, import_react25.createElement)("span", { className: "bt-crun-ico", "aria-hidden": true }, (0, import_react25.createElement)(MonitorIcon)),
-      (0, import_react25.createElement)("span", { className: "bt-crun-title" }, title),
-      preview !== "" ? (0, import_react25.createElement)("span", { className: "bt-think-preview" }, preview) : null,
-      failedCount > 0 ? (0, import_react25.createElement)("span", { className: "bt-crun-fail" }, single ? t("failed") : t("{count} failed", { count: failedCount })) : null,
-      (0, import_react25.createElement)("span", { className: "bt-crun-chev", "aria-hidden": true }, (0, import_react25.createElement)(ChevronRightIcon))
+      (0, import_react25.createElement)("span", { className: "bt-crun-label" }, pillLabel),
+      pillCount !== "" ? (0, import_react25.createElement)("span", { className: "bt-crun-sep", "aria-hidden": true }, "·") : null,
+      pillCount !== "" ? (0, import_react25.createElement)("span", { className: "bt-crun-meta" }, pillCount) : null,
+      shotBadge !== "" ? (0, import_react25.createElement)("span", { className: "bt-crun-sep", "aria-hidden": true }, "·") : null,
+      shotBadge !== "" ? (0, import_react25.createElement)("span", { className: "bt-crun-meta" }, shotBadge) : null,
+      failedCount > 0 ? (0, import_react25.createElement)("span", { className: "bt-crun-warn-dot", "aria-label": failBadge, title: failBadge }) : null,
+      (0, import_react25.createElement)("span", { className: "bt-crun-chev", "aria-hidden": true }, (0, import_react25.createElement)(ChevronDownIcon))
     ),
     open ? (0, import_react25.createElement)(
       "div",
-      { className: "bt-think-text bt-crun-body", role: "region", "aria-label": title },
+      { className: "bt-crun-body", role: "region", "aria-label": summaryTitle },
       (0, import_react25.createElement)(
         "div",
-        { className: "bt-crun-list" },
-        items.map((item) => {
-          const head = [item.app, item.action].filter(Boolean).join(" · ");
+        { className: "bt-crun-timeline" },
+        items.map((item, idx) => {
+          const prevApp = idx > 0 ? items[idx - 1].app : void 0;
+          const showApp = Boolean(item.app) && item.app !== prevApp;
           return (0, import_react25.createElement)(
             "div",
             {
@@ -52607,11 +52617,20 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
               "data-state": item.failed ? "error" : item.running ? "running" : "done",
               title: item.errorHint || item.summary || void 0
             },
-            (0, import_react25.createElement)("span", { className: "bt-crun-dot", "aria-hidden": true }),
-            (0, import_react25.createElement)("span", { className: "bt-crun-step-main" }, head),
-            item.detail ? (0, import_react25.createElement)("span", { className: "bt-crun-step-detail" }, item.detail) : null,
-            item.failed ? (0, import_react25.createElement)("span", { className: "bt-cstep-err" }, t("failed")) : null,
-            item.failed && item.errorHint ? (0, import_react25.createElement)("span", { className: "bt-cstep-err-detail" }, compactStepText(item.errorHint, 72)) : null
+            (0, import_react25.createElement)("span", { className: "bt-crun-rail", "aria-hidden": true }, (0, import_react25.createElement)("span", { className: "bt-crun-dot" })),
+            (0, import_react25.createElement)(
+              "div",
+              { className: "bt-crun-step-body" },
+              (0, import_react25.createElement)(
+                "div",
+                { className: "bt-crun-step-line" },
+                showApp ? (0, import_react25.createElement)("span", { className: "bt-crun-step-app" }, item.app) : null,
+                (0, import_react25.createElement)("span", { className: "bt-crun-step-act" }, item.action),
+                item.detail ? (0, import_react25.createElement)("span", { className: "bt-crun-step-detail" }, item.detail) : null,
+                item.failed ? (0, import_react25.createElement)("span", { className: "bt-cstep-err" }, t("failed")) : null
+              ),
+              item.failed && item.errorHint ? (0, import_react25.createElement)("div", { className: "bt-cstep-err-detail" }, compactStepText(item.errorHint, 100)) : null
+            )
           );
         })
       ),
@@ -52625,11 +52644,15 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
           actions
         }))
       ) : null,
-      canOpenComputer ? (0, import_react25.createElement)("button", {
-        type: "button",
-        className: "bt-crun-open",
-        onClick: () => actions.showDetails(sessionId, "computer")
-      }, t("Open computer panel")) : null
+      canOpenComputer ? (0, import_react25.createElement)(
+        "div",
+        { className: "bt-crun-foot" },
+        (0, import_react25.createElement)("button", {
+          type: "button",
+          className: "bt-crun-open",
+          onClick: () => actions.showDetails(sessionId, "computer")
+        }, t("Open computer panel"))
+      ) : null
     ) : null
   );
 }
@@ -52840,35 +52863,50 @@ var COMPUTER_CSS = `
 .bt-cuse-go{background:var(--bt-accent-soft);color:var(--bt-accent);border-color:var(--bt-accent-soft)}
 .bt-cuse-stop{background:var(--bt-danger-soft);color:var(--bt-danger);border-color:var(--bt-danger-soft)}
 .bt-cuse-all{margin-left:auto;height:28px;font-size:12px}
-.bt-crun{margin:2px 0 4px}
-.bt-think.bt-crun>summary{display:inline-flex;width:fit-content;align-items:center;gap:6px;max-width:100%;min-width:0;min-height:24px;padding:2px 8px 2px 6px;margin-left:-7px;border-radius:8px;transition:background-color .12s ease}
-.bt-think.bt-crun>summary:hover{background:var(--bt-hover)}
-.bt-crun-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--bt-ink-2);opacity:.8}
+.bt-crun{width:fit-content;max-width:min(520px,calc(var(--bt-msg-w) * 100%));margin:2px 0 4px;border-radius:12px;background:color-mix(in srgb,var(--bt-ink) 3.5%,transparent);box-shadow:inset 0 0 0 .5px var(--bt-line);transition:background-color .14s ease,box-shadow .14s ease}
+body[data-bt-layout=flat] .bt-crun{max-width:min(520px,calc(var(--bt-flat-w) * 100%))}
+.bt-crun:not([open]):hover{background:var(--bt-hover);box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
+.bt-crun[open]{width:min(460px,100%);background:color-mix(in srgb,var(--bt-ink) 2.5%,transparent)}
+.bt-crun-head{list-style:none;display:flex;align-items:center;gap:6px;min-height:28px;padding:4px 10px;border-radius:12px;cursor:pointer;color:var(--bt-ink-2);font-size:12px;line-height:16px;user-select:none;box-sizing:border-box}
+.bt-crun-head:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-crun-head::-webkit-details-marker{display:none}
+.bt-crun-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--bt-ink-2);opacity:.78}
+.bt-crun[data-running=true] .bt-crun-ico{color:var(--bt-accent);opacity:1}
 .bt-crun-ico svg{width:14px;height:14px}
-.bt-crun-title{flex:none;white-space:nowrap;color:var(--bt-ink-2);font-size:12.5px;line-height:18px}
-.bt-crun .bt-think-preview{flex:0 1 auto;min-width:0;font-size:12px}
-.bt-crun-fail{flex:none;font-size:12px;color:var(--bt-danger);white-space:nowrap}
-.bt-crun-chev{flex:none;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:var(--bt-ink-3);transition:transform .14s ease}
+.bt-crun-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--bt-ink-2)}
+.bt-crun-sep{flex:none;color:var(--bt-ink-3);opacity:.65}
+.bt-crun-meta{flex:none;color:var(--bt-ink-3);white-space:nowrap;font-variant-numeric:tabular-nums}
+.bt-crun-warn-dot{flex:none;width:5px;height:5px;border-radius:50%;corner-shape:round;background:var(--bt-danger);opacity:.85}
+.bt-crun-chev{flex:none;margin-left:auto;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:var(--bt-ink-3);transition:transform .14s ease,color .14s ease}
 .bt-crun-chev svg{width:12px;height:12px}
-.bt-crun[open] .bt-crun-chev{transform:rotate(90deg)}
-.bt-crun-body{max-height:360px;padding:2px 0 4px 10px}
-.bt-crun-list{display:flex;flex-direction:column;gap:2px}
-.bt-crun-step{display:flex;align-items:center;gap:7px;min-height:22px;font-size:12px;line-height:17px;color:var(--bt-ink-2);min-width:0}
-.bt-crun-step[data-state=error]{color:var(--bt-danger)}
-.bt-crun-dot{flex:none;width:5px;height:5px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3);opacity:.65}
+.bt-crun[open] .bt-crun-chev{transform:rotate(180deg);color:var(--bt-ink-2)}
+.bt-crun-body{border-top:.5px solid var(--bt-line);padding:8px 12px 10px;max-height:360px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.bt-crun-timeline{display:flex;flex-direction:column}
+.bt-crun-step{display:flex;align-items:stretch;gap:8px;min-width:0;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
+.bt-crun-rail{position:relative;flex:none;width:10px;display:flex;justify-content:center}
+.bt-crun-rail::before{content:"";position:absolute;top:0;bottom:0;left:50%;width:1px;transform:translateX(-.5px);background:var(--bt-line)}
+.bt-crun-step:first-child .bt-crun-rail::before{top:11px}
+.bt-crun-step:last-child .bt-crun-rail::before{bottom:calc(100% - 11px)}
+.bt-crun-step:only-child .bt-crun-rail::before{display:none}
+.bt-crun-dot{position:relative;margin-top:8px;width:5px;height:5px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3);opacity:.7;flex:none}
 .bt-crun-step[data-state=error] .bt-crun-dot{background:var(--bt-danger);opacity:1}
 .bt-crun-step[data-state=running] .bt-crun-dot{background:var(--bt-accent);opacity:1}
-.bt-crun-step-main{flex:0 0 auto;max-width:62%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bt-crun-step-detail{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-3)}
-.bt-cstep-err{flex:none;font-size:11px;font-weight:500;padding:0 5px;border-radius:999px;background:var(--bt-danger-soft);color:var(--bt-danger)}
-.bt-cstep-err-detail{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.82}
-.bt-crun-shots{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.bt-cstep-shot{flex:none;border:1px solid var(--bt-line);border-radius:8px;padding:0;background:none;cursor:zoom-in;overflow:hidden;width:96px;height:60px;transition:border-color .12s ease}
-.bt-cstep-shot:hover{border-color:var(--bt-line-2)}
+.bt-crun-step-body{flex:1 1 auto;min-width:0;padding:2px 0 6px}
+.bt-crun-step:last-child .bt-crun-step-body{padding-bottom:2px}
+.bt-crun-step-line{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px;min-width:0}
+.bt-crun-step-app{flex:none;font-size:11px;line-height:15px;font-weight:500;padding:1px 6px;border-radius:999px;background:var(--bt-tag-bg);color:var(--bt-ink-2)}
+.bt-crun-step-act{flex:none;color:var(--bt-ink)}
+.bt-crun-step-detail{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-3)}
+.bt-cstep-err{flex:none;font-size:11px;line-height:16px;font-weight:500;padding:0 5px;border-radius:4px;background:var(--bt-danger-soft);color:var(--bt-danger)}
+.bt-cstep-err-detail{margin-top:2px;font-size:11px;line-height:15px;color:var(--bt-ink-3);overflow-wrap:anywhere}
+.bt-crun-shots{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;padding-left:18px}
+.bt-cstep-shot{flex:none;border:.5px solid var(--bt-line-2);border-radius:8px;padding:0;background:var(--bt-card);cursor:zoom-in;overflow:hidden;width:108px;height:68px;transition:border-color .12s ease}
+.bt-cstep-shot:hover{border-color:var(--bt-ink-3)}
 .bt-cstep-shot img{display:block;width:100%;height:100%;object-fit:cover}
-.bt-cstep-shot-open{width:auto;height:auto;max-width:min(460px,100%);cursor:zoom-out}
-.bt-cstep-shot-open img{width:auto;height:auto;max-width:100%;max-height:280px;object-fit:contain}
-.bt-crun-open{margin-top:6px;border:0;background:none;padding:2px 6px;margin-left:-6px;border-radius:6px;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-cstep-shot-open{width:auto;height:auto;max-width:min(420px,100%);cursor:zoom-out}
+.bt-cstep-shot-open img{width:auto;height:auto;max-width:100%;max-height:260px;object-fit:contain}
+.bt-crun-foot{margin-top:8px;padding-top:6px;border-top:.5px solid var(--bt-line);display:flex;justify-content:flex-end}
+.bt-crun-open{border:0;background:none;padding:2px 6px;border-radius:6px;color:var(--bt-ink-2);font:inherit;font-size:11.5px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-crun-open:hover{background:var(--bt-hover);color:var(--bt-ink)}
 @container (max-width:440px){.bt-sel.bt-level-pick{width:100%;min-width:0;max-width:100%}}
 @media (max-width:768px){.bt-sel.bt-level-pick{width:100%;min-width:0;max-width:100%}}

@@ -241,8 +241,8 @@ test('ComputerIslandPod lists entries inside the island panel with localized Sto
 })
 
 
-// Computer steps collapse into a single quiet disclosure row ("Used the computer · ...").
-// Expanding reveals the per-step timeline, error reasons, and optional computer-panel link.
+// Computer steps collapse into a single hairline disclosure pill.
+// Expanding reveals the connected timeline (with deduplicated app badges), error reasons, and optional computer-panel link.
 test('a computer call row names the app and the action', () => {
   const live = { bots: { w1: { steps: [{ callId: 'c1', app: 'Notes' }] } } }
   const props = (call, botsLive = live, actions = {}, extra = {}) => ({
@@ -255,22 +255,22 @@ test('a computer call row names the app and the action', () => {
   })
   // arguments may arrive as a JSON string; the app comes from the step record
   const row = render('ComputerCallRow', props({ name: 'cua', callId: 'c1', argsRaw: '{"method":"click","params":{"appHandle":"h1","x":120,"y":88}}', content: [] }))
-  assert.deepEqual(texts(row).slice(0, 2), ['Used the computer', 'Notes · Click · (120, 88)'])
+  assert.equal(texts(row)[0], 'Notes · Click · (120, 88)')
   // getApp names its target by the selector, before any step record exists
   const getApp = render('ComputerCallRow', props({ name: 'cua', callId: 'c2', argsRaw: '{"method":"getApp","params":{"selector":"TextEdit"}}', content: [] }, { bots: {} }))
-  assert.deepEqual(texts(getApp).slice(0, 2), ['Used the computer', 'TextEdit · Select app'])
+  assert.equal(texts(getApp)[0], 'TextEdit · Select app')
   // no app yet: just the action
   const caps = render('ComputerCallRow', props({ name: 'cua', callId: 'c3', argsRaw: '{"method":"getCapabilities","params":{}}', content: [] }, { bots: {} }))
-  assert.deepEqual(texts(caps).slice(0, 2), ['Used the computer', 'Capabilities'])
+  assert.equal(texts(caps)[0], 'Capabilities')
   // cua-driver: the tool suffix is the action, and top-level params carry app + detail when no live step exists
   const driver = render('ComputerCallRow', props({ name: '', callId: 'c1', call: { name: 'cua_driver_native__screenshot', argsRaw: '{}' }, content: [] }))
-  assert.deepEqual(texts(driver).slice(0, 2), ['Used the computer', 'Notes · Screenshot'])
+  assert.equal(texts(driver)[0], 'Notes · Screenshot')
   const driverTop = render('ComputerCallRow', props({ name: 'cua_driver_native__type_text', callId: 'c1b', argsRaw: '{"app":"Notepad","text":"hello"}', content: [] }, { bots: {} }))
-  assert.deepEqual(texts(driverTop).slice(0, 2), ['Used the computer', 'Notepad · Type text · “hello”'])
+  assert.equal(texts(driverTop)[0], 'Notepad · Type text · “hello”')
 
   // Prototype property names (e.g. "toString") never resolve to Object.prototype functions.
   const protoMethod = render('ComputerCallRow', props({ name: 'cua', callId: 'c3b', argsRaw: '{"method":"toString","params":{}}', content: [] }, { bots: {} }))
-  assert.deepEqual(texts(protoMethod).slice(0, 2), ['Used the computer', 'To String'])
+  assert.equal(texts(protoMethod)[0], 'To String')
 
   // DSH PartialArguments contract: value('method') returns undefined for strings, text('method') returns the method.
   const partialReader = {
@@ -278,12 +278,12 @@ test('a computer call row names the app and the action', () => {
     value: () => undefined,
   }
   const fromPartial = render('ComputerCallRow', props({ name: 'cua', callId: 'c4', args: partialReader, argsRaw: '', content: [] }, { bots: {} }))
-  assert.deepEqual(texts(fromPartial).slice(0, 2), ['Used the computer', 'Safari · Type text · “hello world”'])
+  assert.equal(texts(fromPartial)[0], 'Safari · Type text · “hello world”')
   assert.ok(!texts(fromPartial).join(' ').includes('Cua'))
 
   // Streaming / missing method on `cua` falls back to a readable label instead of raw "Cua".
   const preparing = render('ComputerCallRow', props({ name: 'cua', callId: 'c5', argsRaw: '', content: [] }, { bots: {} }))
-  assert.deepEqual(texts(preparing).slice(0, 2), ['Used the computer', 'Computer action'])
+  assert.equal(texts(preparing)[0], 'Computer action')
 
   // Malformed non-string entries in keys/menuPath never throw during render.
   const malformedKeys = render('ComputerCallRow', props({
@@ -292,9 +292,9 @@ test('a computer call row names the app and the action', () => {
     args: { text: key => (key === 'method' ? 'hotkey' : undefined), value: key => (key === 'params' ? { keys: [Object.create(null), 'Cmd', 'K'] } : undefined) },
     content: [],
   }, { bots: {} }))
-  assert.deepEqual(texts(malformedKeys).slice(0, 2), ['Used the computer', 'Hotkey · Cmd+K'])
+  assert.equal(texts(malformedKeys)[0], 'Hotkey · Cmd+K')
 
-  // Multi-step ComputerRunRow collapses into a single summary by default and shows steps + open button when expanded.
+  // Multi-step ComputerRunRow collapses into a single hairline pill by default and expands into a timeline.
   const calls = [
     { kind: 'tool-result', name: 'cua', callId: 'm1', argsRaw: '{"method":"getCapabilities","params":{}}', content: [] },
     { kind: 'tool-result', name: 'cua', callId: 'm2', argsRaw: '{"method":"getApp","params":{"selector":"Chrome"}}', content: [] },
@@ -311,11 +311,11 @@ test('a computer call row names the app and the action', () => {
   assert.equal(collapsedRun.props.open, false)
   assert.equal(collapsedRun.props['data-error'], 'true')
   const collapsedTexts = texts(collapsedRun)
-  assert.ok(collapsedTexts.includes('Used the computer · 3 steps'))
   assert.ok(collapsedTexts.includes('Chrome'))
+  assert.ok(collapsedTexts.includes('3 steps'))
   assert.ok(collapsedTexts.includes('1 failed'))
 
-  // Expanded view reveals per-step lines and structured error; open-panel button is gated on computer.enabled.
+  // Expanded view reveals per-step timeline with deduplicated app tags and structured error; open-panel button is gated on computer.enabled.
   let opened = null
   const disabledExpanded = render('ComputerRunRow', {
     sessionId: 's-w1',
@@ -337,11 +337,18 @@ test('a computer call row names the app and the action', () => {
   })
   const expandedTexts = texts(enabledExpanded)
   assert.ok(expandedTexts.includes('Capabilities'))
-  assert.ok(expandedTexts.includes('Chrome · Select app'))
+  assert.ok(expandedTexts.includes('Select app'))
+  assert.ok(expandedTexts.includes('Focus app'))
   assert.ok(expandedTexts.includes('CUA_DENIED · permission denied'))
   assert.ok(expandedTexts.includes('Open computer panel'))
+  // Consecutive steps on Chrome show the app pill only once (on the first Chrome step).
   const body = enabledExpanded.props.children[1]
-  const openBtn = body.props.children[2]
+  const timeline = body.props.children[0]
+  const appPills = timeline.props.children.map(step => step.props.children[1].props.children[0].props.children[0]).filter(Boolean)
+  assert.equal(appPills.length, 1)
+  assert.equal(appPills[0].props.children, 'Chrome')
+  const foot = body.props.children[2]
+  const openBtn = foot.props.children
   assert.equal(openBtn.type, 'button')
   openBtn.props.onClick()
   assert.deepEqual(opened, ['s-w1', 'computer'])

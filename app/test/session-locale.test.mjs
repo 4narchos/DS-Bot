@@ -411,7 +411,7 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
     const cruns = [...container.querySelectorAll('.bt-crun')]
     assert.equal(cruns.length, 1, 'consecutive cua calls collapse into one ComputerRunRow')
     assert.equal(Boolean(cruns[0].open), false, 'ComputerRunRow stays collapsed by default')
-    assert.match(cruns[0].querySelector('summary')?.textContent ?? '', /Used the computer · 2 steps/)
+    assert.match(cruns[0].querySelector('summary')?.textContent ?? '', /Used the computer\s*·\s*2 steps/)
     assert.match(cruns[0].querySelector('summary')?.textContent ?? '', /2 screenshots/)
     assert.doesNotMatch(container.textContent, /\bCua\b/, 'never leaks raw tool name "Cua" in Bot DM transcript')
 
@@ -421,7 +421,7 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
       cruns[0].dispatchEvent(new window.Event('toggle'))
       await new Promise(resolve => setTimeout(resolve, 25))
     })
-    const stepLabels = [...container.querySelectorAll('.bt-crun-step-main')].map(el => el.textContent)
+    const stepLabels = [...container.querySelectorAll('.bt-crun-step-act')].map(el => el.textContent)
     assert.deepEqual(stepLabels, ['Screenshot', 'Screenshot'], 'real PartialArguments cua calls display their parsed action instead of raw "Cua"')
     const shotImgs = [...container.querySelectorAll('.bt-cstep-shot')].map(btn => btn.querySelector('img')).filter(Boolean)
     assert.equal(shotImgs.length, 2, 'both persisted and live cua screenshots rendered in expanded ComputerRunRow')
