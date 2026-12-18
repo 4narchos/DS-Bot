@@ -24,6 +24,7 @@ import { absoluteLinks } from './links.js'
 import { splitProfileRoute } from './local-agents/engines.js'
 import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
+import { serviceOf } from './services.js'
 import { splitRef, unquote } from './text.js'
 import { foregroundAddress, ownChatSessions } from './threads.js'
 import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
@@ -1809,6 +1810,7 @@ export function install(rt) {
       done: { type: 'boolean', description: 'true ticks the item, false unticks it; defaults to true (action "check")' },
     },
     output,
+    isConcurrencySafe: args => args?.action === 'list',
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
@@ -3389,7 +3391,7 @@ export function install(rt) {
     return next()
   })
 
-  const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
+  const systemPrompt = serviceOf(ctx, 'systemPrompt')
   const assemblyOverrides = new WeakMap()
   const canAssignProp = (obj, prop) => {
     let cur = obj
@@ -3676,6 +3678,7 @@ export function install(rt) {
     description: 'List shared MCP servers, skills, and packs, plus the capabilities attached to you.',
     parameters: {},
     output,
+    isConcurrencySafe: () => true,
     async execute(_args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
