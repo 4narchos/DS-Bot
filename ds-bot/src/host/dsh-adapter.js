@@ -2737,8 +2737,13 @@ export function install(rt) {
   // the Bot as a message of its own: folding it into a mixed batch would both
   // drop its call identity behind the batch's metadata and bury unrelated
   // content inside the tool result the suspended call receives.
-  const isCardReceiptInboxMessage = msg => typeof msg?.payload?.callId === 'string' && msg.payload.callId !== ''
-    || typeof msg?.payload?.rootCallId === 'string' && msg.payload.rootCallId !== ''
+  // Only card-receipt roles count (the same roles whose receipts the local-agent
+  // bridge folds into a suspended card call): a delegated request also names
+  // its coordination call in `payload.callId`, and that is not a card call.
+  const CARD_RECEIPT_ROLES = new Set(['secret', 'connector', 'mail', 'answer'])
+  const isCardReceiptInboxMessage = msg => CARD_RECEIPT_ROLES.has(msg?.payload?.role)
+    && ((typeof msg.payload.callId === 'string' && msg.payload.callId !== '')
+      || (typeof msg.payload.rootCallId === 'string' && msg.payload.rootCallId !== ''))
 
   // Split the unread set into delivery parts in input order: card receipts
   // ride as singletons, everything else batches as before.

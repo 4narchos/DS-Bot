@@ -4247,6 +4247,64 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('coordination delivery keeps a delegated request carrying its coordination callId batched with the answer that follows it', async () => {
+    const home = makeHome()
+    const fgAgent = makeFakeAgent('sess-fg')
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-fg', fgAgent]]) })
+    const rt = {
+      ctx,
+      home,
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async id => ctx.get('agents').get(id),
+      localAgentCapability: () => ({ isLocalAgent: false, supportsSteer: true, serialPerSession: false, exclusiveWorkspace: false }),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-fg' })
+    // A delegated request names its coordination call (`c_<workId>`) in
+    // `payload.callId`, and the answer to its ask_back follows it. Neither is a
+    // card receipt: the call id of a delegation is not a card tool call, so both
+    // rows must reach the Bot together in one ordinary batch.
+    rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'plain:req', required: false })
+    rt.coordDb.resolveWait({
+      workId: fg.workId,
+      kind: 'secret',
+      targetId: 'plain:req',
+      inboxMessage: {
+        kind: 'request',
+        senderAddress: 'user',
+        bodyPreview: 'Investigate bug',
+        payload: { role: 'request', text: 'Investigate bug', renderedText: '[Work]\nInvestigate bug', callId: 'c_w-delegated' },
+      },
+      wake: false,
+    })
+    rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'plain:answer', required: false })
+    rt.coordDb.resolveWait({
+      workId: fg.workId,
+      kind: 'secret',
+      targetId: 'plain:answer',
+      inboxMessage: {
+        kind: 'answer',
+        senderAddress: 'user',
+        bodyPreview: 'Confirmed, proceed.',
+        payload: { role: 'answer', text: 'Confirmed, proceed.', renderedText: '[Answer]\nConfirmed, proceed.' },
+      },
+      wake: true,
+    })
+
+    await rt.kickScheduler()
+
+    assert.equal(fgAgent.followups.length, 1, 'the request and its answer are one ordinary batch')
+    const msg = fgAgent.followups[0].msg
+    assert.match(msg.content[0].text, /Investigate bug/)
+    assert.match(msg.content[0].text, /Confirmed, proceed\./)
+    assert.equal(msg.source.coordExactSeq, undefined, 'an ordinary batch is never an exact-seq partial delivery')
+    assert.equal(Number.isInteger(msg.source.coordThroughSeq), true)
+    ctx.dispose()
+  })
+
   it('coordination re-delivery keeps plain-message images and files off the secret card receipt', async () => {
     const home = makeHome()
     const fgAgent = makeFakeAgent('sess-fg')
