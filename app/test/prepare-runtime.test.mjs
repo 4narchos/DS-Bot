@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { parsePrimaryRuntime, workspaceDependencyPaths } from '@deepseek-ai/dsh-tool-workspace-dependencies'
-import { downloadArchive, primaryRuntimeManifest, runtimeReusable, runtimeTarget } from '../scripts/prepare-runtime.mjs'
+import { canRunPrimaryRuntime, downloadArchive, precompilePrimaryRuntimePython, primaryRuntimeManifest, runtimeReusable, runtimeTarget } from '../scripts/prepare-runtime.mjs'
 
 /** An answer the download can read, standing in for fetch's Response. */
 function answer(status, body = '') {
@@ -154,5 +154,81 @@ describe('runtimeReusable', () => {
     assert.equal(runtimeReusable(output, manifest), true)
     writeFileSync(join(root, 'runtime.json'), JSON.stringify({ ...manifest, payloadDigest: '0'.repeat(64) }))
     assert.equal(runtimeReusable(output, manifest), false)
+  })
+})
+
+describe('precompilePrimaryRuntimePython', () => {
+  test('canRunPrimaryRuntime matches only the host platform and architecture', () => {
+    assert.equal(canRunPrimaryRuntime({ platform: 'darwin', arch: 'arm64' }, { platform: 'darwin', arch: 'arm64' }), true)
+    assert.equal(canRunPrimaryRuntime({ platform: 'darwin', arch: 'x64' }, { platform: 'darwin', arch: 'arm64' }), false)
+    assert.equal(canRunPrimaryRuntime({ platform: 'linux', arch: 'arm64' }, { platform: 'darwin', arch: 'arm64' }), false)
+  })
+
+  test('compiles stdlib and site-packages with checked-hash invalidation when target matches host', () => {
+    const posixManifest = primaryRuntimeManifest('mac-arm64', '1.0.0')
+    const root = join('/tmp', 'staging', 'payload')
+    const calls = []
+    const ran = precompilePrimaryRuntimePython(root, posixManifest, {
+      host: { platform: 'darwin', arch: 'arm64' },
+      execFileSyncImpl: (file, args, options) => { calls.push({ file, args, options }) },
+    })
+    assert.equal(ran, true)
+    assert.equal(calls.length, 1)
+    const entries = workspaceDependencyPaths(root, posixManifest)
+    assert.equal(calls[0].file, entries.python)
+    assert.deepEqual(calls[0].args, [
+      '-I', '-B', '-m', 'compileall', '-q', '-f',
+      '--invalidation-mode=checked-hash', '-s', root,
+      dirname(entries.pythonPackages),
+    ])
+    assert.equal(calls[0].options.stdio, 'inherit')
+    assert.ok(calls[0].options.timeout >= 120_000)
+
+    const winManifest = primaryRuntimeManifest('win-x64', '1.0.0')
+    const winCalls = []
+    const winRan = precompilePrimaryRuntimePython(root, winManifest, {
+      host: { platform: 'win32', arch: 'x64' },
+      execFileSyncImpl: (file, args, options) => { winCalls.push({ file, args, options }) },
+    })
+    assert.equal(winRan, true)
+    const winEntries = workspaceDependencyPaths(root, winManifest)
+    assert.equal(winCalls[0].file, winEntries.python)
+    assert.equal(winCalls[0].args.at(-1), dirname(winEntries.pythonPackages))
+  })
+
+  test('skips precompilation without executing target python on cross-arch or cross-platform builds', () => {
+    const calls = []
+    const execFileSyncImpl = (...args) => { calls.push(args) }
+    assert.equal(
+      precompilePrimaryRuntimePython('/tmp/payload', primaryRuntimeManifest('mac-x64', '1.0.0'), {
+        host: { platform: 'darwin', arch: 'arm64' },
+        execFileSyncImpl,
+      }),
+      false,
+    )
+    assert.equal(
+      precompilePrimaryRuntimePython('/tmp/payload', primaryRuntimeManifest('linux-x64', '1.0.0'), {
+        host: { platform: 'darwin', arch: 'arm64' },
+        execFileSyncImpl,
+      }),
+      false,
+    )
+    assert.deepEqual(calls, [])
+  })
+
+  test('wraps compileall failures with context and preserves the underlying cause', () => {
+    const cause = Object.assign(new Error('Command failed'), { status: 1 })
+    const manifest = primaryRuntimeManifest('mac-arm64', '1.0.0')
+    assert.throws(
+      () => precompilePrimaryRuntimePython('/tmp/payload', manifest, {
+        host: { platform: 'darwin', arch: 'arm64' },
+        execFileSyncImpl: () => { throw cause },
+      }),
+      (error) => {
+        assert.match(error.message, /failed to precompile Python bytecode/u)
+        assert.equal(error.cause, cause)
+        return true
+      },
+    )
   })
 })

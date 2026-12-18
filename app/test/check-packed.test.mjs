@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createContext, runInContext, runInNewContext } from 'node:vm'
@@ -361,4 +362,209 @@ test('check-packed model-choice selector matches real DeepView ModelChoiceTail o
   for (const btn of setupBtns) {
     assert.doesNotMatch(btn, /\baria-label=/, 'setup choice buttons must not match [aria-label] model selector')
   }
+})
+
+test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or PYTHONDONTWRITEBYTECODE (#2352)', (t) => {
+  assert.match(source, /verifyPrimaryRuntimeSeal\(packedApp/u)
+  const fnSource = source.slice(
+    source.indexOf('const PRIMARY_RUNTIME_SEAL_IMPORTS'),
+    source.indexOf('\nfunction startMock()'),
+  )
+  const verifyPrimaryRuntimeSeal = runInNewContext(fnSource + '\nverifyPrimaryRuntimeSeal', {
+    existsSync,
+    lstatSync,
+    readdirSync,
+    dirname,
+    join,
+    relative,
+    resolve,
+    tmpdir,
+    spawnSync,
+    process,
+    console,
+  })
+
+  const work = mkdtempSync(join(tmpdir(), 'dsb-check-packed-pyc-'))
+  t.after(() => rmSync(work, { recursive: true, force: true, maxRetries: 5 }))
+
+  const appPath = join(work, 'DS Bot.app')
+  const mainExe = join(appPath, 'Contents', 'MacOS', 'DS Bot')
+  const runtimeRoot = join(appPath, 'Contents', 'Resources', 'primary-runtime')
+  const pyBin = join(runtimeRoot, 'dependencies', 'python', 'bin', 'python3')
+  const pyMod = join(runtimeRoot, 'dependencies', 'python', 'lib', 'python3.12', 'sample.py')
+
+  const plain = value => JSON.parse(JSON.stringify(value))
+
+  // Skips gracefully when primary-runtime python is absent.
+  assert.deepEqual(
+    plain(verifyPrimaryRuntimeSeal(mainExe, { platform: 'darwin', log() {} })),
+    { skipped: true, checkedEntries: 0, codesignVerified: false },
+  )
+
+  mkdirSync(dirname(mainExe), { recursive: true })
+  writeFileSync(mainExe, '')
+  mkdirSync(dirname(pyBin), { recursive: true })
+  writeFileSync(pyBin, '')
+  mkdirSync(dirname(pyMod), { recursive: true })
+  writeFileSync(pyMod, 'x = 1\n')
+
+  // Clean run: invokes python3 without -B, strips bytecode env vars, and runs codesign on darwin.
+  const calls = []
+  const passed = verifyPrimaryRuntimeSeal(mainExe, {
+    platform: 'darwin',
+    env: {
+      PATH: '/usr/bin:/bin',
+      PYTHONDONTWRITEBYTECODE: '1',
+      pythondontwritebytecode: '1',
+      PYTHONPYCACHEPREFIX: '/tmp/pycache',
+    },
+    cwd: work,
+    log() {},
+    spawnSyncImpl: (cmd, args, opts) => {
+      calls.push({ cmd, args, opts })
+      return { status: 0, signal: null, stdout: '', stderr: '' }
+    },
+  })
+  assert.equal(passed.skipped, false)
+  assert.ok(passed.checkedEntries > 0)
+  assert.equal(passed.codesignVerified, true)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].cmd, pyBin)
+  assert.equal(calls[0].args.includes('-B'), false, 'must not pass -B so real runtime bytecode behavior is tested')
+  assert.equal(calls[0].args[0], '-c')
+  assert.match(calls[0].args[1], /\bjson\b.*\bcsv\b.*\bhashlib\b/u)
+  assert.equal('PYTHONDONTWRITEBYTECODE' in calls[0].opts.env, false)
+  assert.equal('pythondontwritebytecode' in calls[0].opts.env, false)
+  assert.equal('PYTHONPYCACHEPREFIX' in calls[0].opts.env, false)
+  assert.equal(calls[0].opts.cwd, work)
+  assert.equal(calls[1].cmd, 'codesign')
+  assert.deepEqual(plain(calls[1].args), ['--verify', '--deep', '--strict', appPath])
+
+  // Fails when python creates a new .pyc inside primary-runtime.
+  const leakedPyc = join(dirname(pyMod), '__pycache__', 'sample.cpython-312.pyc')
+  assert.throws(
+    () => verifyPrimaryRuntimeSeal(mainExe, {
+      platform: 'darwin',
+      cwd: work,
+      log() {},
+      spawnSyncImpl: (cmd) => {
+        if (cmd === pyBin) {
+          mkdirSync(dirname(leakedPyc), { recursive: true })
+          writeFileSync(leakedPyc, 'pyc')
+        }
+        return { status: 0, signal: null, stdout: '', stderr: '' }
+      },
+    }),
+    /primary-runtime mutated during bundled Python imports: added/u,
+  )
+
+  // Fails when python modifies an existing file inside primary-runtime.
+  assert.throws(
+    () => verifyPrimaryRuntimeSeal(mainExe, {
+      platform: 'darwin',
+      cwd: work,
+      log() {},
+      spawnSyncImpl: (cmd) => {
+        if (cmd === pyBin) writeFileSync(leakedPyc, 'rewritten-pyc')
+        return { status: 0, signal: null, stdout: '', stderr: '' }
+      },
+    }),
+    /primary-runtime mutated during bundled Python imports: modified/u,
+  )
+
+  // Fails when python deletes an existing file inside primary-runtime.
+  assert.throws(
+    () => verifyPrimaryRuntimeSeal(mainExe, {
+      platform: 'darwin',
+      cwd: work,
+      log() {},
+      spawnSyncImpl: (cmd) => {
+        if (cmd === pyBin) rmSync(leakedPyc)
+        return { status: 0, signal: null, stdout: '', stderr: '' }
+      },
+    }),
+    /primary-runtime mutated during bundled Python imports: removed/u,
+  )
+
+  // Fails when codesign fails on darwin.
+  assert.throws(
+    () => verifyPrimaryRuntimeSeal(mainExe, {
+      platform: 'darwin',
+      cwd: work,
+      log() {},
+      spawnSyncImpl: (cmd) => (
+        cmd === 'codesign'
+          ? { status: 1, signal: null, stdout: '', stderr: 'a sealed resource is missing or invalid' }
+          : { status: 0, signal: null, stdout: '', stderr: '' }
+      ),
+    }),
+    /a sealed resource is missing or invalid/u,
+  )
+
+  // Skips codesign cleanly when the binary is absent (ENOENT).
+  const noCodesign = verifyPrimaryRuntimeSeal(mainExe, {
+    platform: 'darwin',
+    cwd: work,
+    log() {},
+    spawnSyncImpl: (cmd) => (
+      cmd === 'codesign'
+        ? { status: null, signal: null, error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), stdout: '', stderr: '' }
+        : { status: 0, signal: null, stdout: '', stderr: '' }
+    ),
+  })
+  assert.equal(noCodesign.codesignVerified, false)
+})
+
+test('verifyPrimaryRuntimeSeal runs real macOS codesign --verify --deep --strict on a signed bundle (#2352)', { skip: process.platform !== 'darwin' }, (t) => {
+  const fnSource = source.slice(
+    source.indexOf('const PRIMARY_RUNTIME_SEAL_IMPORTS'),
+    source.indexOf('\nfunction startMock()'),
+  )
+  const verifyPrimaryRuntimeSeal = runInNewContext(fnSource + '\nverifyPrimaryRuntimeSeal', {
+    existsSync,
+    lstatSync,
+    readdirSync,
+    dirname,
+    join,
+    relative,
+    resolve,
+    tmpdir,
+    spawnSync,
+    process,
+    console,
+  })
+  const work = mkdtempSync(join(tmpdir(), 'dsb-check-packed-real-cs-'))
+  t.after(() => rmSync(work, { recursive: true, force: true, maxRetries: 5 }))
+
+  const appPath = join(work, 'SealTest.app')
+  const mainExe = join(appPath, 'Contents', 'MacOS', 'SealTest')
+  const pyBin = join(appPath, 'Contents', 'Resources', 'primary-runtime', 'dependencies', 'python', 'bin', 'python3')
+  mkdirSync(dirname(mainExe), { recursive: true })
+  copyFileSync('/usr/bin/true', mainExe)
+  writeFileSync(join(appPath, 'Contents', 'Info.plist'), [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0"><dict>',
+    '<key>CFBundleExecutable</key><string>SealTest</string>',
+    '<key>CFBundleIdentifier</key><string>com.example.sealtest</string>',
+    '<key>CFBundlePackageType</key><string>APPL</string>',
+    '</dict></plist>',
+  ].join('\n'))
+  mkdirSync(dirname(pyBin), { recursive: true })
+  copyFileSync('/usr/bin/true', pyBin)
+
+  const sign = spawnSync('codesign', ['--force', '--deep', '--sign', '-', appPath], { encoding: 'utf8' })
+  assert.equal(sign.status, 0, sign.stderr)
+
+  // Real binary executes with exit 0 and writes nothing -> both snapshot and real codesign pass.
+  const ok = verifyPrimaryRuntimeSeal(mainExe, { platform: 'darwin', cwd: work, log() {} })
+  assert.equal(ok.skipped, false)
+  assert.equal(ok.codesignVerified, true)
+
+  // Tampering with primary-runtime after signing breaks real codesign --verify --deep --strict.
+  writeFileSync(join(appPath, 'Contents', 'Resources', 'primary-runtime', 'leaked.pyc'), 'pyc')
+  assert.throws(
+    () => verifyPrimaryRuntimeSeal(mainExe, { platform: 'darwin', cwd: work, log() {} }),
+    /a sealed resource is missing or invalid/u,
+  )
 })

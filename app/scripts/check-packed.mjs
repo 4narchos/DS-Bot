@@ -6,7 +6,7 @@
 // The executable defaults to the one that `npm run pack` or `npm run dist` writes into dist-pack/.
 import { spawn, spawnSync } from 'node:child_process'
 import { connect, createServer } from 'node:net'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -311,6 +311,82 @@ function checkComputerUse(app) {
       console.log('check-packed: the Cua Driver loads from ' + sdk + ' and lists ' + tools.length + ' tools')
     })().then(() => process.exit(process.exitCode ?? 0), error => { console.error(error); process.exit(1) })
   `, 60_000)
+}
+
+const PRIMARY_RUNTIME_SEAL_IMPORTS = 'import json, csv, hashlib, docx, pptx, openpyxl, pandas, lxml, PIL'
+
+function snapshotPrimaryRuntime(rootDir) {
+  const entries = new Map()
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const full = join(directory, entry.name)
+      const stat = lstatSync(full, { bigint: true })
+      const kind = stat.isDirectory() ? 'd' : stat.isSymbolicLink() ? 'l' : 'f'
+      entries.set(relative(rootDir, full), `${kind}:${String(stat.size)}:${String(stat.mtimeNs)}:${String(stat.ino)}`)
+      if (stat.isDirectory()) walk(full)
+    }
+  }
+  walk(rootDir)
+  return entries
+}
+
+// Importing stdlib and Office packages with the bundled Python (without -B or
+// PYTHONDONTWRITEBYTECODE) must neither create nor modify anything inside primary-runtime,
+// otherwise macOS codesign reports "a sealed resource is missing or invalid" (#2352).
+function verifyPrimaryRuntimeSeal(app, options = {}) {
+  const {
+    platform = process.platform,
+    env = process.env,
+    cwd = tmpdir(),
+    imports = PRIMARY_RUNTIME_SEAL_IMPORTS,
+    spawnSyncImpl = spawnSync,
+    log = console.log,
+  } = options
+  const resources = platform === 'darwin' ? resolve(app, '..', '..', 'Resources') : join(dirname(app), 'resources')
+  const runtimeRoot = join(resources, 'primary-runtime')
+  const pythonPath = join(runtimeRoot, 'dependencies', 'python', ...(platform === 'win32' ? ['python.exe'] : ['bin', 'python3']))
+  if (!existsSync(runtimeRoot) || !existsSync(pythonPath)) {
+    return { skipped: true, checkedEntries: 0, codesignVerified: false }
+  }
+  const before = snapshotPrimaryRuntime(runtimeRoot)
+  const cleanEnv = Object.fromEntries(
+    Object.entries(env).filter(([key]) => !/^(?:PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX)$/iu.test(key)),
+  )
+  const pythonResult = spawnSyncImpl(pythonPath, ['-c', imports], {
+    cwd,
+    env: cleanEnv,
+    encoding: 'utf8',
+    timeout: 120_000,
+  })
+  if (pythonResult.error || pythonResult.status !== 0) {
+    throw new Error(`bundled Python import check failed (exit ${String(pythonResult.status)}, signal ${String(pythonResult.signal)}): ${pythonResult.error?.message ?? ''}\n${pythonResult.stderr ?? ''}`)
+  }
+  const after = snapshotPrimaryRuntime(runtimeRoot)
+  const added = [...after.keys()].filter(path => !before.has(path)).sort()
+  const removed = [...before.keys()].filter(path => !after.has(path)).sort()
+  const modified = [...after.keys()].filter(path => before.has(path) && before.get(path) !== after.get(path)).sort()
+  if (added.length > 0 || removed.length > 0 || modified.length > 0) {
+    const sample = (label, list) => (list.length === 0 ? null : `${label} (${String(list.length)}): ${list.slice(0, 10).join(', ')}`)
+    const summary = [sample('added', added), sample('removed', removed), sample('modified', modified)].filter(Boolean).join('; ')
+    throw new Error(`primary-runtime mutated during bundled Python imports: ${summary}`)
+  }
+  let codesignVerified = false
+  if (platform === 'darwin') {
+    const appPath = resolve(app, '..', '..', '..')
+    const codesignResult = spawnSyncImpl('codesign', ['--verify', '--deep', '--strict', appPath], {
+      encoding: 'utf8',
+      timeout: 120_000,
+    })
+    if (codesignResult.error?.code === 'ENOENT') {
+      codesignVerified = false
+    } else if (codesignResult.error || codesignResult.status !== 0) {
+      throw new Error(`macOS codesign verification failed after bundled Python imports (exit ${String(codesignResult.status)}): ${codesignResult.error?.message ?? codesignResult.stderr ?? ''}`)
+    } else {
+      codesignVerified = true
+    }
+  }
+  log(`check-packed: primary-runtime stayed immutable across ${String(before.size)} entries after Python imports${codesignVerified ? ' and macOS codesign passed' : ''}`)
+  return { skipped: false, checkedEntries: before.size, codesignVerified }
 }
 
 function startMock() {
@@ -665,6 +741,7 @@ try {
   checkSharp(packedApp)
   checkOffice(packedApp)
   checkPlaywright(packedApp)
+  verifyPrimaryRuntimeSeal(packedApp, { cwd: work })
   if (process.platform === 'win32') checkComputerUse(packedApp)
   const modelUrl = await startMock()
   const port = await freePort()
