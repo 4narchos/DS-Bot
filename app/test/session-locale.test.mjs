@@ -407,12 +407,24 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
     assert.doesNotMatch(container.textContent, /mcp__github__search_issues|mcp__github__get_me|run_code|compacted/)
     // Visible Bot tool nested inside PTC run_code renders its real MemoryEvent cleanly.
     assert.match(container.textContent, /Memory updated/, 'PTC nested bot_remember renders via real ToolCell')
-    // Both persisted (session `image` endpoint) and live (`actions.computerShot` fallback) cua screenshots render.
-    const shotImgs = [...container.querySelectorAll('.bt-cstep-shot')].map(btn => btn.querySelector('img')).filter(Boolean)
-    assert.equal(shotImgs.length, 2, 'both persisted and live cua screenshots rendered in ComputerCallRow')
-    const cstepLabels = [...container.querySelectorAll('.bt-cstep-text')].map(el => el.textContent)
-    assert.deepEqual(cstepLabels, ['Screenshot', 'Screenshot'], 'real PartialArguments cua calls display their parsed action instead of raw "Cua"')
+    // Consecutive cua calls coalesce into a single collapsed disclosure row with zero raw "Cua" text.
+    const cruns = [...container.querySelectorAll('.bt-crun')]
+    assert.equal(cruns.length, 1, 'consecutive cua calls collapse into one ComputerRunRow')
+    assert.equal(Boolean(cruns[0].open), false, 'ComputerRunRow stays collapsed by default')
+    assert.match(cruns[0].querySelector('summary')?.textContent ?? '', /Used the computer · 2 steps/)
+    assert.match(cruns[0].querySelector('summary')?.textContent ?? '', /2 screenshots/)
     assert.doesNotMatch(container.textContent, /\bCua\b/, 'never leaks raw tool name "Cua" in Bot DM transcript')
+
+    // Expanding the disclosure reveals parsed actions and loads both persisted and live screenshots.
+    await act(async () => {
+      cruns[0].open = true
+      cruns[0].dispatchEvent(new window.Event('toggle'))
+      await new Promise(resolve => setTimeout(resolve, 25))
+    })
+    const stepLabels = [...container.querySelectorAll('.bt-crun-step-main')].map(el => el.textContent)
+    assert.deepEqual(stepLabels, ['Screenshot', 'Screenshot'], 'real PartialArguments cua calls display their parsed action instead of raw "Cua"')
+    const shotImgs = [...container.querySelectorAll('.bt-cstep-shot')].map(btn => btn.querySelector('img')).filter(Boolean)
+    assert.equal(shotImgs.length, 2, 'both persisted and live cua screenshots rendered in expanded ComputerRunRow')
     assert.ok(shotImgs.some(img => img.getAttribute('src') === 'data:image/png;base64,iVBORw0KGgo='), 'persisted cua screenshot loaded via session image endpoint after restart')
     assert.ok(shotImgs.some(img => img.getAttribute('src') === 'data:image/png;base64,LIVE'), 'live cua screenshot fell back to actions.computerShot')
     assert.ok(imageRequests.some(req => req.attachmentId === 'shot-persisted-1'), 'session image endpoint called for persisted cua screenshot')

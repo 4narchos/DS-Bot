@@ -2404,7 +2404,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
 
 // The calls ToolCell draws. A PTC program (`run_code`) dispatches the real tools as
 // its sub-calls, so a call draws by its own name wherever it sits in the tree.
-const isComputerCall = name => name === 'cua' || name === 'cua_run_code' || name?.startsWith('cua_driver_native__') === true
+export const isComputerCall = name => name === 'cua' || name === 'cua_run_code' || name?.startsWith('cua_driver_native__') === true
 const DRAWN = new Set(['message_bot', 'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'computer_handoff', 'read_group_chat', 'bot_remember', 'bot_forget', 'remember', 'forget', 'open_canvas', 'open_reader', 'wait_for_script'])
 // Calls whose card a dock above the composer carries when the call is not drawn.
 const CARDS = new Set(['ask_user', 'request_secret', 'request_connector', 'mail_send', 'show_view', 'browser_handoff', 'computer_handoff'])
@@ -2423,7 +2423,11 @@ export function callTree(root) {
     calls.push(call)
     for (const child of Array.isArray(call.subCalls) ? call.subCalls : []) visit(child)
   }
-  visit(root)
+  if (Array.isArray(root.computerGroup)) {
+    for (const item of root.computerGroup) visit(item)
+  } else {
+    visit(root)
+  }
   return calls
 }
 
@@ -2569,9 +2573,7 @@ function renderCall(call, { sessionId, roster, actions, useRoster, useUi, useWor
       return done ? h(MemoryEvent, { sessionId, scope: arg('scope'), tool, result: contentText(call.content), failed: call.isError === true, code: call.error?.code, roster, actions, findBot }) : h(CellEmpty)
     default:
       if (isComputerCall(tool)) {
-        return h(Fragment, null,
-          h(ComputerCallRow, { sessionId, call, roster, actions, hooks }),
-          h(AppAccessCall, { sessionId, callId: call.callId, roster, actions, heldCards, hooks }))
+        return h(AppAccessCall, { sessionId, callId: call.callId, roster, actions, heldCards, hooks })
       }
       return h(CellEmpty)
   }
@@ -2613,7 +2615,9 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   }) ?? ''
   const inlineApprovals = useMemo(() => (inlineApprovalsKey ? JSON.parse(inlineApprovalsKey) : []), [inlineApprovalsKey])
   // The newest call still running names the work, so a program reads as the tool it is in.
-  const running = !safeRoot || safeRoot.kind === 'tool-result' ? undefined : calls.findLast(call => call.kind !== 'tool-result')
+  const running = !safeRoot || (safeRoot.kind === 'tool-result' && !Array.isArray(safeRoot.computerGroup))
+    ? undefined
+    : calls.findLast(call => !isSettledCall(call))
   const note = running ? toolActivity(toolName(running), toolArgs(running).text, findBot, bot) : null
   // A running tool shows only as the activity row's phrase.
   useLiveNote(actions, sessionId, `tool:${safeRoot?.callId ?? node?.key ?? ''}`, note)
@@ -2624,15 +2628,22 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
       || (!isSettledCall(call) && matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call.callId, turn }).length > 0))
   if (visibleCalls.length === 0) return h(CellEmpty)
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
+  const allComputerCalls = visibleCalls.filter(call => isComputerCall(toolName(call)))
+  const computerRunCalls = allComputerCalls.filter(call => !(toolName(call) === 'cua_run_code' && Array.isArray(call.subCalls) && call.subCalls.some(child => isComputerCall(toolName(child)))))
+  let renderedComputerRun = false
   return h(Fragment, null, visibleCalls.map((call, index) => {
     const key = call.callId ?? index
     const name = toolName(call) || 'tool'
-    const isDrawn = DRAWN.has(name) || isComputerCall(name)
+    const isComp = isComputerCall(name)
+    const isDrawn = DRAWN.has(name) || isComp
+    const showRun = isComp && !renderedComputerRun && computerRunCalls.length > 0
+    if (showRun) renderedComputerRun = true
     const callApprovals = inlineApprovals.length > 0 && !isSettledCall(call)
       ? matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call.callId, turn })
       : []
     return safeRenderCard(
       () => h(Fragment, { key },
+        showRun ? h(ComputerCallRow, { sessionId, calls: computerRunCalls, roster, actions, hooks: env.hooks }) : null,
         isDrawn ? renderCall(call, env) : null,
         callApprovals.length > 0
           ? h(InlineToolApprovals, {

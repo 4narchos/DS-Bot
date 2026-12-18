@@ -3164,6 +3164,11 @@ var init_zh = __esm({
       "Mouse button": "鼠标按键",
       "Invoke": "触发操作",
       "Run computer script": "运行电脑脚本",
+      "Used the computer": "操控电脑",
+      "1 screenshot": "1 张截图",
+      "{count} screenshots": "{count} 张截图",
+      "{count} failed": "{count} 项失败",
+      "Open computer panel": "打开电脑面板",
       "Fork subagent": "派生子智能体",
       "List agents": "智能体列表",
       "Wait for agent": "等待智能体",
@@ -7544,6 +7549,11 @@ var init_ja = __esm({
       "Mouse button": "マウスボタン",
       "Invoke": "実行",
       "Run computer script": "PCスクリプトを実行",
+      "Used the computer": "PCを操作",
+      "1 screenshot": "スクリーンショット 1枚",
+      "{count} screenshots": "スクリーンショット {count}枚",
+      "{count} failed": "{count}件失敗",
+      "Open computer panel": "PCパネルを開く",
       "Fork subagent": "サブエージェントを分岐",
       "List agents": "エージェント一覧",
       "Wait for agent": "エージェントを待機",
@@ -12182,6 +12192,11 @@ var init_ko = __esm({
       "Mouse button": "마우스 버튼",
       "Invoke": "호출",
       "Run computer script": "컴퓨터 스크립트 실행",
+      "Used the computer": "컴퓨터 조작",
+      "1 screenshot": "스크린샷 1장",
+      "{count} screenshots": "스크린샷 {count}장",
+      "{count} failed": "{count}건 실패",
+      "Open computer panel": "컴퓨터 패널 열기",
       "Fork subagent": "서브에이전트 분기",
       "List agents": "에이전트 목록",
       "Wait for agent": "에이전트 대기",
@@ -16821,6 +16836,11 @@ var init_es = __esm({
       "Mouse button": "Botón del ratón",
       "Invoke": "Invocar",
       "Run computer script": "Ejecutar script del equipo",
+      "Used the computer": "Usó el equipo",
+      "1 screenshot": "1 captura",
+      "{count} screenshots": "{count} capturas",
+      "{count} failed": "{count} con error",
+      "Open computer panel": "Abrir panel del equipo",
       "Fork subagent": "Bifurcar subagente",
       "List agents": "Listar agentes",
       "Wait for agent": "Esperar agente",
@@ -21416,6 +21436,11 @@ var init_fr = __esm({
       "Mouse button": "Bouton de souris",
       "Invoke": "Exécuter",
       "Run computer script": "Exécuter un script sur l’ordinateur",
+      "Used the computer": "Ordinateur utilisé",
+      "1 screenshot": "1 capture",
+      "{count} screenshots": "{count} captures",
+      "{count} failed": "{count} échec(s)",
+      "Open computer panel": "Ouvrir le panneau Ordinateur",
       "Fork subagent": "Dupliquer le sous-agent",
       "List agents": "Lister les agents",
       "Wait for agent": "Attendre l’agent",
@@ -26054,6 +26079,11 @@ var init_de = __esm({
       "Mouse button": "Maustaste",
       "Invoke": "Ausführen",
       "Run computer script": "Computer-Skript ausführen",
+      "Used the computer": "Computer verwendet",
+      "1 screenshot": "1 Screenshot",
+      "{count} screenshots": "{count} Screenshots",
+      "{count} failed": "{count} fehlgeschlagen",
+      "Open computer panel": "Computer-Panel öffnen",
       "Fork subagent": "Subagent abzweigen",
       "List agents": "Agenten auflisten",
       "Wait for agent": "Auf Agent warten",
@@ -52178,23 +52208,34 @@ var stepErrorSummary = (call2) => {
   const first = (String(msg ?? "").split(/\r?\n/).find((line) => line.trim() !== "") ?? "").replace(/^Error:\s*/i, "").trim();
   return first ? compactStepText(first, 140) : "";
 };
-function ComputerCallRow({ sessionId, call: call2, roster, actions, hooks }) {
+var describeComputerCall = (call2, stepMap) => {
   const { text: arg, value: argValue } = toolArgs(call2);
   const rawName = String(toolName(call2 ?? {}) ?? "");
   const method = arg("method") ?? (rawName === "cua" ? "" : rawName.replace(/^cua_driver_native__/, ""));
   const params = readCuaParams(arg, argValue);
-  const bot = roster?.byId?.[sessionId];
-  const stepApp = hooks?.useComputer?.((map) => call2?.callId ? (map.bots?.[bot?.id]?.steps ?? []).find((step) => step.callId === call2.callId)?.app : void 0);
+  const stepApp = call2?.callId ? stepMap.get(call2.callId) : void 0;
   const paramApp = (typeof params?.app === "string" && params.app.trim() !== "" ? params.app.trim() : void 0) ?? (typeof params?.appName === "string" && params.appName.trim() !== "" ? params.appName.trim() : void 0) ?? (typeof params?.app_name === "string" && params.app_name.trim() !== "" ? params.app_name.trim() : void 0) ?? ((method === "getApp" || method === "launchApp" || method === "launch_app" || method === "killApp" || method === "kill_app") && typeof (params?.selector ?? params?.name) === "string" && String(params.selector ?? params.name).trim() !== "" ? String(params.selector ?? params.name).trim() : void 0);
   const app = stepApp ?? paramApp;
   const action = actionName(method);
   const detail = stepDetail(method, params, app);
-  const summary = [app, action, detail].filter(Boolean).join(" · ");
-  const failed = (call2?.kind === "tool-result" || call2?.phase === "result") && call2?.isError === true;
+  const settled = call2?.kind === "tool-result" || call2?.phase === "result";
+  const failed = settled && call2?.isError === true;
   const errorHint = failed ? stepErrorSummary(call2) : "";
   const shot = (call2?.content ?? []).find((block) => (block?.type === "image" || block?.type === "file") && block.attachment !== void 0)?.attachment;
+  return {
+    app,
+    action,
+    detail,
+    summary: [app, action, detail].filter(Boolean).join(" · "),
+    running: !settled,
+    failed,
+    errorHint,
+    shot
+  };
+};
+function ComputerShotThumb({ shot, alt, actions }) {
   const [url, setUrl] = (0, import_react24.useState)(null);
-  const [open, setOpen] = (0, import_react24.useState)(false);
+  const [zoomed, setZoomed] = (0, import_react24.useState)(false);
   (0, import_react24.useEffect)(() => {
     const id = shot?.attachmentId;
     if (id === void 0 || !actions?.computerShot) {
@@ -52209,32 +52250,105 @@ function ComputerCallRow({ sessionId, call: call2, roster, actions, hooks }) {
     return () => {
       current2 = false;
     };
-  }, [shot?.attachmentId]);
+  }, [shot?.attachmentId, actions?.computerShot]);
+  if (url === null) return null;
+  return (0, import_react24.createElement)("button", {
+    type: "button",
+    className: zoomed ? "bt-cstep-shot bt-cstep-shot-open" : "bt-cstep-shot",
+    onClick: () => setZoomed((value) => !value),
+    title: alt || void 0
+  }, (0, import_react24.createElement)("img", { src: url, alt: alt || t("Screenshot") }));
+}
+function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen = false }) {
+  const list = Array.isArray(calls) ? calls.filter(Boolean) : [];
+  const bot = roster?.byId?.[sessionId];
+  const liveSteps = hooks?.useComputer?.((map) => map.bots?.[bot?.id]?.steps);
+  const [open, setOpen] = (0, import_react24.useState)(Boolean(defaultOpen));
+  if (list.length === 0) return null;
+  const stepMap = /* @__PURE__ */ new Map();
+  if (Array.isArray(liveSteps)) {
+    for (const step of liveSteps) {
+      if (step?.callId && step.app) stepMap.set(step.callId, step.app);
+    }
+  }
+  const items = list.map((call2, index) => ({ key: call2.callId ?? index, ...describeComputerCall(call2, stepMap) }));
+  const running = items.some((item) => item.running);
+  const failedCount = items.filter((item) => item.failed).length;
+  const shots = items.filter((item) => item.shot?.attachmentId !== void 0);
+  const apps = [];
+  for (const item of items) {
+    if (item.app && !apps.includes(item.app)) apps.push(item.app);
+  }
+  const single = items.length === 1 ? items[0] : null;
+  const title = running ? items.length > 1 ? `${t("Using the computer")} · ${t("{count} steps", { count: items.length })}` : t("Using the computer") : single ? `${t("Used the computer")} · ${single.summary}` : `${t("Used the computer")} · ${t("{count} steps", { count: items.length })}`;
+  const previewParts = [];
+  if (!single && apps.length > 0) previewParts.push(apps.slice(0, 2).join(", "));
+  if (shots.length > 0) {
+    previewParts.push(shots.length === 1 ? t("1 screenshot") : t("{count} screenshots", { count: shots.length }));
+  }
+  const preview = previewParts.join(" · ");
   const canOpenComputer = Boolean(bot) && roster?.computer?.enabled === true && typeof actions?.showDetails === "function";
-  const openDetails = canOpenComputer ? () => actions.showDetails(sessionId, "computer") : null;
-  const label = (0, import_react24.createElement)(
-    openDetails ? "button" : "span",
-    {
-      type: openDetails ? "button" : void 0,
-      className: openDetails ? "bt-cstep-label bt-cstep-btn" : "bt-cstep-label",
-      onClick: openDetails ?? void 0,
-      title: errorHint || summary || void 0
-    },
-    (0, import_react24.createElement)("span", { className: "bt-cstep-ico", "aria-hidden": true }, (0, import_react24.createElement)(MonitorIcon)),
-    (0, import_react24.createElement)("span", { className: "bt-cstep-text" }, summary),
-    failed ? (0, import_react24.createElement)("span", { className: "bt-cstep-err" }, t("failed")) : null,
-    failed && errorHint ? (0, import_react24.createElement)("span", { className: "bt-cstep-err-detail" }, compactStepText(errorHint, 64)) : null
-  );
   return (0, import_react24.createElement)(
-    "div",
-    { className: "bt-cstep", "data-error": failed ? "true" : void 0 },
-    label,
-    url !== null ? (0, import_react24.createElement)(
-      "button",
-      { type: "button", className: open ? "bt-cstep-shot bt-cstep-shot-open" : "bt-cstep-shot", onClick: () => setOpen((value) => !value) },
-      (0, import_react24.createElement)("img", { src: url, alt: action })
+    "details",
+    {
+      className: "bt-think bt-crun",
+      open,
+      "data-error": failedCount > 0 ? "true" : void 0,
+      onToggle: (event) => setOpen(event.currentTarget.open)
+    },
+    (0, import_react24.createElement)(
+      "summary",
+      { className: "bt-crun-sum", title: single?.errorHint || title },
+      (0, import_react24.createElement)("span", { className: "bt-crun-ico", "aria-hidden": true }, (0, import_react24.createElement)(MonitorIcon)),
+      (0, import_react24.createElement)("span", { className: "bt-crun-title" }, title),
+      preview !== "" ? (0, import_react24.createElement)("span", { className: "bt-think-preview" }, preview) : null,
+      failedCount > 0 ? (0, import_react24.createElement)("span", { className: "bt-crun-fail" }, single ? t("failed") : t("{count} failed", { count: failedCount })) : null,
+      (0, import_react24.createElement)("span", { className: "bt-crun-chev", "aria-hidden": true }, (0, import_react24.createElement)(ChevronRightIcon))
+    ),
+    open ? (0, import_react24.createElement)(
+      "div",
+      { className: "bt-think-text bt-crun-body", role: "region", "aria-label": title },
+      (0, import_react24.createElement)(
+        "div",
+        { className: "bt-crun-list" },
+        items.map((item) => {
+          const head = [item.app, item.action].filter(Boolean).join(" · ");
+          return (0, import_react24.createElement)(
+            "div",
+            {
+              key: item.key,
+              className: "bt-crun-step",
+              "data-state": item.failed ? "error" : item.running ? "running" : "done",
+              title: item.errorHint || item.summary || void 0
+            },
+            (0, import_react24.createElement)("span", { className: "bt-crun-dot", "aria-hidden": true }),
+            (0, import_react24.createElement)("span", { className: "bt-crun-step-main" }, head),
+            item.detail ? (0, import_react24.createElement)("span", { className: "bt-crun-step-detail" }, item.detail) : null,
+            item.failed ? (0, import_react24.createElement)("span", { className: "bt-cstep-err" }, t("failed")) : null,
+            item.failed && item.errorHint ? (0, import_react24.createElement)("span", { className: "bt-cstep-err-detail" }, compactStepText(item.errorHint, 72)) : null
+          );
+        })
+      ),
+      shots.length > 0 ? (0, import_react24.createElement)(
+        "div",
+        { className: "bt-crun-shots" },
+        shots.map((item) => (0, import_react24.createElement)(ComputerShotThumb, {
+          key: item.shot.attachmentId,
+          shot: item.shot,
+          alt: [item.app, item.action].filter(Boolean).join(" · "),
+          actions
+        }))
+      ) : null,
+      canOpenComputer ? (0, import_react24.createElement)("button", {
+        type: "button",
+        className: "bt-crun-open",
+        onClick: () => actions.showDetails(sessionId, "computer")
+      }, t("Open computer panel")) : null
     ) : null
   );
+}
+function ComputerCallRow({ sessionId, call: call2, calls, roster, actions, hooks, defaultOpen = false }) {
+  return ComputerRunRow({ sessionId, calls: calls ?? (call2 ? [call2] : []), roster, actions, hooks, defaultOpen });
 }
 function AppAccessCall({ sessionId, callId, roster, actions, heldCards, hooks }) {
   const bot = roster.byId[sessionId];
@@ -52440,21 +52554,36 @@ var COMPUTER_CSS = `
 .bt-cuse-go{background:var(--bt-accent-soft);color:var(--bt-accent);border-color:var(--bt-accent-soft)}
 .bt-cuse-stop{background:var(--bt-danger-soft);color:var(--bt-danger);border-color:var(--bt-danger-soft)}
 .bt-cuse-all{margin-left:auto;height:28px;font-size:12px}
-.bt-cstep{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:2px 0;color:var(--bt-ink-2);font-size:12px;line-height:16px}
-.bt-cstep[data-error=true]{color:var(--bt-danger)}
-.bt-cstep-label{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%}
-.bt-cstep-btn{border:0;background:none;color:inherit;font:inherit;cursor:pointer;min-height:24px;padding:3px 8px 3px 6px;margin-left:-6px;border-radius:999px;transition:background-color .12s ease}
-.bt-cstep-btn:hover{background:var(--bt-hover)}
-.bt-cstep-btn:active{background:var(--bt-active)}
-.bt-cstep-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;opacity:.78}
-.bt-cstep-ico svg{width:14px;height:14px}
-.bt-cstep-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-crun{margin:2px 0 4px}
+.bt-think.bt-crun>summary{display:inline-flex;width:fit-content;align-items:center;gap:6px;max-width:100%;min-width:0;min-height:24px;padding:2px 8px 2px 6px;margin-left:-6px;border-radius:8px;transition:background-color .12s ease}
+.bt-think.bt-crun>summary:hover{background:var(--bt-hover)}
+.bt-crun-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--bt-ink-2);opacity:.8}
+.bt-crun-ico svg{width:14px;height:14px}
+.bt-crun-title{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-2);font-size:12.5px;line-height:18px}
+.bt-crun .bt-think-preview{flex:0 1 auto;font-size:12px}
+.bt-crun-fail{flex:none;font-size:12px;color:var(--bt-danger);white-space:nowrap}
+.bt-crun-chev{flex:none;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:var(--bt-ink-3);transition:transform .14s ease}
+.bt-crun-chev svg{width:12px;height:12px}
+.bt-crun[open] .bt-crun-chev{transform:rotate(90deg)}
+.bt-crun-body{max-height:360px;padding:2px 0 4px 10px}
+.bt-crun-list{display:flex;flex-direction:column;gap:2px}
+.bt-crun-step{display:flex;align-items:center;gap:7px;min-height:22px;font-size:12px;line-height:17px;color:var(--bt-ink-2);min-width:0}
+.bt-crun-step[data-state=error]{color:var(--bt-danger)}
+.bt-crun-dot{flex:none;width:5px;height:5px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3);opacity:.65}
+.bt-crun-step[data-state=error] .bt-crun-dot{background:var(--bt-danger);opacity:1}
+.bt-crun-step[data-state=running] .bt-crun-dot{background:var(--bt-accent);opacity:1}
+.bt-crun-step-main{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-crun-step-detail{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-3)}
 .bt-cstep-err{flex:none;font-size:11px;font-weight:500;padding:0 5px;border-radius:999px;background:var(--bt-danger-soft);color:var(--bt-danger)}
-.bt-cstep-err-detail{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.82}
-.bt-cstep-shot{flex:none;border:1px solid var(--bt-line);border-radius:8px;padding:0;background:none;cursor:zoom-in;overflow:hidden;max-height:40px}
-.bt-cstep-shot img{display:block;max-height:40px;max-width:72px;object-fit:cover}
-.bt-cstep-shot-open{max-height:none;cursor:zoom-out}
-.bt-cstep-shot-open img{max-height:280px;max-width:480px}
+.bt-cstep-err-detail{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.82}
+.bt-crun-shots{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.bt-cstep-shot{flex:none;border:1px solid var(--bt-line);border-radius:8px;padding:0;background:none;cursor:zoom-in;overflow:hidden;width:96px;height:60px;transition:border-color .12s ease}
+.bt-cstep-shot:hover{border-color:var(--bt-line-2)}
+.bt-cstep-shot img{display:block;width:100%;height:100%;object-fit:cover}
+.bt-cstep-shot-open{width:auto;height:auto;max-width:min(460px,100%);cursor:zoom-out}
+.bt-cstep-shot-open img{width:auto;height:auto;max-width:100%;max-height:280px;object-fit:contain}
+.bt-crun-open{margin-top:6px;border:0;background:none;padding:2px 6px;margin-left:-6px;border-radius:6px;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-crun-open:hover{background:var(--bt-hover);color:var(--bt-ink)}
 @container (max-width:440px){.bt-sel.bt-level-pick{width:100%;min-width:0;max-width:100%}}
 @media (max-width:768px){.bt-sel.bt-level-pick{width:100%;min-width:0;max-width:100%}}
 `;
@@ -80653,7 +80782,11 @@ function callTree(root) {
     calls.push(call2);
     for (const child of Array.isArray(call2.subCalls) ? call2.subCalls : []) visit(child);
   };
-  visit(root);
+  if (Array.isArray(root.computerGroup)) {
+    for (const item of root.computerGroup) visit(item);
+  } else {
+    visit(root);
+  }
   return calls;
 }
 function useShownCards(actions, sessionId, callIds) {
@@ -80798,12 +80931,7 @@ function renderCall(call2, { sessionId, roster, actions, useRoster, useUi, useWo
       return done ? (0, import_react63.createElement)(MemoryEvent, { sessionId, scope: arg("scope"), tool, result: contentText(call2.content), failed: call2.isError === true, code: call2.error?.code, roster, actions, findBot }) : (0, import_react63.createElement)(CellEmpty);
     default:
       if (isComputerCall(tool)) {
-        return (0, import_react63.createElement)(
-          import_react63.Fragment,
-          null,
-          (0, import_react63.createElement)(ComputerCallRow, { sessionId, call: call2, roster, actions, hooks }),
-          (0, import_react63.createElement)(AppAccessCall, { sessionId, callId: call2.callId, roster, actions, heldCards, hooks })
-        );
+        return (0, import_react63.createElement)(AppAccessCall, { sessionId, callId: call2.callId, roster, actions, heldCards, hooks });
       }
       return (0, import_react63.createElement)(CellEmpty);
   }
@@ -80835,22 +80963,29 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
     return matched.length > 0 ? JSON.stringify(matched) : "";
   }) ?? "";
   const inlineApprovals = (0, import_react63.useMemo)(() => inlineApprovalsKey ? JSON.parse(inlineApprovalsKey) : [], [inlineApprovalsKey]);
-  const running = !safeRoot || safeRoot.kind === "tool-result" ? void 0 : calls.findLast((call2) => call2.kind !== "tool-result");
+  const running = !safeRoot || safeRoot.kind === "tool-result" && !Array.isArray(safeRoot.computerGroup) ? void 0 : calls.findLast((call2) => !isSettledCall(call2));
   const note = running ? toolActivity(toolName(running), toolArgs(running).text, findBot, bot) : null;
   useLiveNote(actions, sessionId, `tool:${safeRoot?.callId ?? node?.key ?? ""}`, note);
   useShownCards(actions, sessionId, drawn.filter((call2) => (CARDS.has(toolName(call2)) || isComputerCall(toolName(call2))) && call2.callId).map((call2) => call2.callId));
   const visibleCalls = inlineApprovals.length === 0 ? drawn : calls.filter((call2) => DRAWN.has(toolName(call2)) || isComputerCall(toolName(call2)) || !isSettledCall(call2) && matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call2.callId, turn }).length > 0);
   if (visibleCalls.length === 0) return (0, import_react63.createElement)(CellEmpty);
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } };
+  const allComputerCalls = visibleCalls.filter((call2) => isComputerCall(toolName(call2)));
+  const computerRunCalls = allComputerCalls.filter((call2) => !(toolName(call2) === "cua_run_code" && Array.isArray(call2.subCalls) && call2.subCalls.some((child) => isComputerCall(toolName(child)))));
+  let renderedComputerRun = false;
   return (0, import_react63.createElement)(import_react63.Fragment, null, visibleCalls.map((call2, index) => {
     const key = call2.callId ?? index;
     const name = toolName(call2) || "tool";
-    const isDrawn = DRAWN.has(name) || isComputerCall(name);
+    const isComp = isComputerCall(name);
+    const isDrawn = DRAWN.has(name) || isComp;
+    const showRun = isComp && !renderedComputerRun && computerRunCalls.length > 0;
+    if (showRun) renderedComputerRun = true;
     const callApprovals = inlineApprovals.length > 0 && !isSettledCall(call2) ? matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call2.callId, turn }) : [];
     return safeRenderCard(
       () => (0, import_react63.createElement)(
         import_react63.Fragment,
         { key },
+        showRun ? (0, import_react63.createElement)(ComputerCallRow, { sessionId, calls: computerRunCalls, roster, actions, hooks: env.hooks }) : null,
         isDrawn ? renderCall(call2, env) : null,
         callApprovals.length > 0 ? (0, import_react63.createElement)(InlineToolApprovals, {
           approvals: callApprovals,
