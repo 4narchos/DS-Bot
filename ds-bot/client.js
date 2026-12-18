@@ -28129,14 +28129,14 @@ function isHiddenTurn(roster, sessionId, turn) {
   return (roster.exchangeTurns[sessionId] ?? []).includes(turn);
 }
 function toolArgs(root) {
-  if (typeof root?.args?.text === "function") {
+  const args = root?.args;
+  if (typeof args?.text === "function") {
     return {
-      text: (key) => root.args.text(key) ?? void 0,
-      // DSH PartialArguments.value(key) intentionally returns undefined for string fields;
-      // fall back to text(key) so `value` matches the JSON-parsed fallback contract.
-      value: (key) => {
-        const val = typeof root.args.value === "function" ? root.args.value(key) : void 0;
-        return val !== void 0 ? val : root.args.text(key) ?? void 0;
+      text: (k) => args.text(k) ?? void 0,
+      // DSH PartialArguments.value() returns undefined for strings; fall back to text().
+      value: (k) => {
+        const v = args.value?.(k);
+        return v !== void 0 ? v : args.text(k) ?? void 0;
       }
     };
   }

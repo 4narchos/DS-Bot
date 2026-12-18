@@ -387,15 +387,12 @@ export function isHiddenTurn(roster, sessionId, turn) {
 export const toolName = root => root.name || root.call?.name
 
 export function toolArgs(root) {
-  if (typeof root?.args?.text === 'function') {
+  const args = root?.args
+  if (typeof args?.text === 'function') {
     return {
-      text: key => root.args.text(key) ?? undefined,
-      // DSH PartialArguments.value(key) intentionally returns undefined for string fields;
-      // fall back to text(key) so `value` matches the JSON-parsed fallback contract.
-      value: (key) => {
-        const val = typeof root.args.value === 'function' ? root.args.value(key) : undefined
-        return val !== undefined ? val : (root.args.text(key) ?? undefined)
-      },
+      text: k => args.text(k) ?? undefined,
+      // DSH PartialArguments.value() returns undefined for strings; fall back to text().
+      value: (k) => { const v = args.value?.(k); return v !== undefined ? v : args.text(k) ?? undefined },
     }
   }
   let parsed
