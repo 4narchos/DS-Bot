@@ -825,8 +825,12 @@ describe('CI workflow separation and path classification', () => {
       '.github/workflows/release.yml',
       '.github/workflows/alpha-release.yml',
       '.github/workflows/cut-release.yml',
+      '.github/workflows/release-auto-fixes.yml',
+      '.github/workflows/issue-housekeeping.yml',
       'scripts/alpha-version.mjs',
       'scripts/check-release-milestone.mjs',
+      'scripts/release-auto-fixes.mjs',
+      'scripts/issue-housekeeping.mjs',
     ]) {
       const fast = runClassifier('test.yml', [file])
       assert.equal(fast.ds_bot, 'true', `${file} must run ds_bot tests in test.yml`)
@@ -1018,5 +1022,39 @@ describe('CI workflow separation and path classification', () => {
     assert.equal(mainPkgPush.app_package_linux, 'true')
     assert.equal(mainPkgPush.mobile_ios, 'false')
     assert.equal(mainPkgPush.mobile_android, 'false')
+  })
+
+  it('enforces release-auto-fixes.yml and issue-housekeeping.yml security and wiring contracts', () => {
+    const autoFixesWf = loadWorkflow('release-auto-fixes.yml')
+    const housekeepingWf = loadWorkflow('issue-housekeeping.yml')
+    const cutReleaseWf = loadWorkflow('cut-release.yml')
+
+    for (const [name, wf] of [
+      ['release-auto-fixes.yml', autoFixesWf],
+      ['issue-housekeeping.yml', housekeepingWf],
+    ]) {
+      assert.deepEqual(wf.permissions, { contents: 'read' }, `${name} must declare minimal top-level contents:read`)
+      for (const [jobName, job] of Object.entries(wf.jobs)) {
+        for (const step of job.steps || []) {
+          if (typeof step.run === 'string') {
+            assert.doesNotMatch(step.run, /\$\{\{/u, `${name} ${jobName} step "${step.name}" must pass expressions via env:, not inline in run:`)
+          }
+        }
+      }
+    }
+
+    assert.match(String(autoFixesWf.jobs['reconcile-pr'].if || ''), /head\.repo\.full_name == github\.repository/u)
+    assert.equal(autoFixesWf.jobs['reconcile-pr'].permissions?.['pull-requests'], 'write')
+    assert.match(String(autoFixesWf.jobs['close-on-main'].if || ''), /refs\/heads\/main/u)
+    assert.match(String(autoFixesWf.jobs['close-on-main'].if || ''), /Fei-Craft\/DS-Bot/u)
+    assert.equal(autoFixesWf.jobs['close-on-main'].permissions?.issues, 'write')
+    assert.ok(!autoFixesWf.on.pull_request.types.includes('edited'), 'reconcile-pr must not trigger on edited to avoid edit loops')
+
+    assert.match(String(housekeepingWf.jobs.housekeeping.if || ''), /Fei-Craft\/DS-Bot/u)
+    assert.equal(housekeepingWf.on.workflow_dispatch.inputs.dry_run.default, true)
+    assert.equal(housekeepingWf.jobs.housekeeping.permissions?.issues, 'write')
+
+    const cutAllRuns = Object.values(cutReleaseWf.jobs).flatMap((j) => (j.steps || []).map((s) => s.run || '')).join('\n')
+    assert.match(cutAllRuns, /scripts\/release-auto-fixes\.mjs/u)
   })
 })

@@ -185,6 +185,13 @@ jobs:
             fs.writeFileSync(process.argv[2], [...nums].sort((a, b) => a - b).join(" "));
           ' "$RUNNER_TEMP/milestone-check.json" "$RUNNER_TEMP/resolved-issues.txt"
           resolved_issues="$(cat "$RUNNER_TEMP/resolved-issues.txt")"
+          if [ "$status" -eq 0 ] && [ "$MODE" != "hotfix" ]; then
+            collect_args=(--mode collect --base-ref origin/main --head-ref "$BASE_REF" --repo "$GITHUB_REPOSITORY" --allow-api-failure)
+            if [ -n "$resolved_issues" ]; then
+              collect_args+=(--extra-issues "$resolved_issues")
+            fi
+            resolved_issues="$(node scripts/release-auto-fixes.mjs "${collect_args[@]}")"
+          fi
           echo "resolved_issues=$resolved_issues" >> "$GITHUB_OUTPUT"
           exit "$status"
 
