@@ -907,6 +907,82 @@ test('step rail resets when a new turn starts without an idle poll in between', 
   assert.deepEqual(third.payload.steps, ['search'])
 })
 
+test('group step rail preserves steps across speaker changes in the same round and resets on a new round', () => {
+  const round1Speaker1 = baseTeam({
+    work: {
+      bots: {},
+      rooms: {
+        r1: [
+          { botId: 'b1', tool: 'write_file', target: 'a.ts', speaking: true, since: 1_700_000_001_000 } as never,
+          { botId: 'b2', tool: 'web_search', target: 'docs', since: 1_700_000_002_000 } as never,
+        ],
+      },
+      agents: {},
+      approvals: [],
+      waiting: {},
+      turns: { sr1: 1_700_000_000_500 },
+    },
+  })
+  const first = reduceLiveActivity(round1Speaker1, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'en',
+    isForeground: false,
+    nowMs: 1_700_000_003_000,
+  })
+  assert.deepEqual(first.payload.steps, ['write'])
+
+  // First Bot finishes while second Bot is still working in the same round: sinceMs changes, roundSinceMs does not.
+  const round1Speaker2 = baseTeam({
+    work: {
+      bots: {},
+      rooms: {
+        r1: [
+          { botId: 'b2', tool: 'web_search', target: 'docs', speaking: true, since: 1_700_000_002_000 } as never,
+        ],
+      },
+      agents: {},
+      approvals: [],
+      waiting: {},
+      turns: { sr1: 1_700_000_000_500 },
+    },
+  })
+  const second = reduceLiveActivity(round1Speaker2, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'en',
+    isForeground: false,
+    prevSnapshot: first.nextSnapshot,
+    nowMs: 1_700_000_005_000,
+  })
+  assert.deepEqual(second.payload.steps, ['write', 'search'])
+
+  // New group round starts without an idle snapshot: roundSinceMs changes so steps reset.
+  const round2 = baseTeam({
+    work: {
+      bots: {},
+      rooms: {
+        r1: [
+          { botId: 'b1', tool: 'run_command', said: 'npm test', speaking: true, since: 1_700_000_010_000 } as never,
+        ],
+      },
+      agents: {},
+      approvals: [],
+      waiting: {},
+      turns: { sr1: 1_700_000_010_000 },
+    },
+  })
+  const third = reduceLiveActivity(round2, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'en',
+    isForeground: false,
+    prevSnapshot: second.nextSnapshot,
+    nowMs: 1_700_000_011_000,
+  })
+  assert.deepEqual(third.payload.steps, ['command'])
+})
+
 test('leadName deduplication requires a word boundary for ASCII Bot names', () => {
   const shortBotTeam = baseTeam({
     bots: [{ id: 'b1', name: 'Al', sessionId: 's1', avatar: { shape: 'whale' } }],

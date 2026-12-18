@@ -72,6 +72,9 @@ export interface TrackedLiveTarget {
   character: string
   sessionId?: string
   sinceMs?: number
+  // Group round start timestamp (from work.turns), kept separate from the active
+  // speaker's sinceMs so switching speakers mid-round does not reset the step rail.
+  roundSinceMs?: number
   lastTurn?: number
   lastFailureAt?: number
   stage?: LiveStage
@@ -450,6 +453,7 @@ function collectActiveEntries(
         character: 'room',
         sessionId,
         sinceMs,
+        ...(turnSince !== undefined ? { roundSinceMs: turnSince } : (prev?.roundSinceMs !== undefined ? { roundSinceMs: prev.roundSinceMs } : {})),
       },
     })
   }
@@ -605,9 +609,13 @@ function collectActiveEntries(
   const collected = [...entries.values()]
   for (const entry of collected) {
     const previous = prevTrackedByKey.get(entry.tracked.key)
-    const isNewTurn = previous?.sinceMs !== undefined
-      && entry.tracked.sinceMs !== undefined
-      && previous.sinceMs !== entry.tracked.sinceMs
+    const isNewTurn = entry.tracked.targetKind === 'room'
+      ? (previous?.roundSinceMs !== undefined
+        && entry.tracked.roundSinceMs !== undefined
+        && previous.roundSinceMs !== entry.tracked.roundSinceMs)
+      : (previous?.sinceMs !== undefined
+        && entry.tracked.sinceMs !== undefined
+        && previous.sinceMs !== entry.tracked.sinceMs)
     const previousSteps = isNewTurn ? [] : (previous?.steps ?? [])
     const last = previousSteps[previousSteps.length - 1]
     entry.tracked.stage = entry.stage
