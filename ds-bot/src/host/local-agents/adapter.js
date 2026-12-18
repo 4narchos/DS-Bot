@@ -3782,9 +3782,19 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
+      if (signal?.aborted) {
+        if (!live._closeLiveAwaitsOpen) {
+          if (!isSharedAcp || live._releaseMcpOnClose !== false) {
+            await live.engine.closeSession?.(opened).catch(() => {})
+          }
+          live.engine.forget?.(sessionId, { expectedSession: opened })
+          if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
+        }
+        if (!live.dead && live.engineSession === undefined) live.scheduleIdle?.()
+        throw signal.reason ?? new Error('aborted')
+      }
       live.engineSession = opened
       live.scheduleIdle?.()
-      if (signal?.aborted) throw signal.reason ?? new Error('aborted')
       const latestPreset = this.deps.presetFor(sessionId)
       const latestReview = this.deps.reviewFor?.(sessionId) === true
       if (latestPreset === effectivePreset && latestReview === effectiveReview) return live.engineSession
