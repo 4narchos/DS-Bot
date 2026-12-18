@@ -638,3 +638,152 @@ test('describeLiveActivityStatus provides honest vendor-specific diagnostics acr
 
   setLang('system')
 })
+
+test('waiting lead line strips raw tool prefixes, bare single-word tools, and falls back when empty', () => {
+  // Modern host inboxSummary format: "run_command: deploy"
+  const colonApproval = baseTeam({
+    inbox: {
+      count: 1,
+      counts: { decide: 1, fix: 0, suggest: 0 },
+      items: [{ id: 'approval:a1', kind: 'approval', group: 'decide', ref: 'a1', at: 1_700_000_010_000, botId: 'b1', tool: 'run_command', text: 'deploy' }],
+    },
+  })
+  const colonRes = reduceLiveActivity(colonApproval, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'en',
+    isForeground: false,
+    nowMs: 1_700_000_011_000,
+  })
+  assert.equal(colonRes.payload.leadText, 'deploy')
+  assert.equal(colonRes.payload.leadText?.includes('run_command'), false)
+
+  // Task-prefixed colon approval: "Release · run_command: npm publish"
+  const taskApproval = baseTeam({
+    inbox: {
+      count: 1,
+      counts: { decide: 1, fix: 0, suggest: 0 },
+      items: [{ id: 'approval:a2', kind: 'approval', group: 'decide', ref: 'a2', at: 1_700_000_010_000, botId: 'b1', tool: 'run_command', taskTitle: 'Release', text: 'npm publish' }],
+    },
+  })
+  const taskRes = reduceLiveActivity(taskApproval, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'en',
+    isForeground: false,
+    nowMs: 1_700_000_011_000,
+  })
+  assert.equal(taskRes.payload.leadText, 'Release · npm publish')
+
+  // Legacy fromTeam format without underscore: "bash · npm test"
+  const legacyBash = baseTeam({
+    work: {
+      bots: {},
+      rooms: {},
+      agents: {},
+      approvals: [{ id: 'a3', sessionId: 's1', botId: 'b1', tool: 'bash', reason: 'npm test', at: 1_700_000_010_000, answerable: true }],
+      waiting: {},
+      turns: {},
+    },
+  })
+  const bashRes = reduceLiveActivity(legacyBash, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'en',
+    isForeground: false,
+    nowMs: 1_700_000_011_000,
+  })
+  assert.equal(bashRes.payload.leadText, 'npm test')
+  assert.equal(bashRes.payload.leadText?.includes('bash'), false)
+
+  // Approval with no extra description must fall back to human copy, never raw tool id.
+  const bareApproval = baseTeam({
+    inbox: {
+      count: 1,
+      counts: { decide: 1, fix: 0, suggest: 0 },
+      items: [{ id: 'approval:a4', kind: 'approval', group: 'decide', ref: 'a4', at: 1_700_000_010_000, botId: 'b1', tool: 'run_command', text: '' }],
+    },
+  })
+  const bareRes = reduceLiveActivity(bareApproval, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'en',
+    isForeground: false,
+    nowMs: 1_700_000_011_000,
+  })
+  assert.equal(bareRes.payload.leadText, 'Needs your approval')
+})
+
+test('preview=false clears waiting leadName and leadText so target names and secrets never leak', () => {
+  const secretTeam = baseTeam({
+    inbox: {
+      count: 1,
+      counts: { decide: 1, fix: 0, suggest: 0 },
+      items: [{ id: 'secret:k1', kind: 'secret', group: 'decide', ref: 'k1', at: 1_700_000_005_000, botId: 'b1', text: 'STRIPE_LIVE_SECRET' }],
+    },
+  })
+  const hidden = reduceLiveActivity(secretTeam, {
+    hostId: 'h1',
+    prefs: { enabled: true, liveActivity: true, preview: false },
+    locale: 'en',
+    isForeground: false,
+    nowMs: 1_700_000_010_000,
+  })
+  assert.equal(hidden.payload.leadName, undefined)
+  assert.equal(hidden.payload.leadText, undefined)
+  assert.equal(hidden.payload.stageLabel, 'Waiting for a secret')
+})
+
+test('waitingGroups merges all unmapped urgent kinds into a single Other tile and aligns view/handoff labels', () => {
+  const mixed = baseTeam({
+    inbox: {
+      count: 6,
+      counts: { decide: 4, fix: 2, suggest: 0 },
+      items: [
+        { id: 'approval:a1', kind: 'approval', group: 'decide', ref: 'a1', at: 1_700_000_006_000, botId: 'b1', tool: 'run_command', text: 'deploy' },
+        { id: 'view:v1', kind: 'view', group: 'decide', ref: 'v1', at: 1_700_000_005_000, botId: 'b1', text: 'Fill config' },
+        { id: 'handoff:h1', kind: 'handoff', group: 'decide', ref: 'h1', at: 1_700_000_004_000, botId: 'b1', surface: 'computer', text: 'Take over' },
+        { id: 'computer:c1', kind: 'computer', group: 'decide', ref: 'c1', at: 1_700_000_003_000, botId: 'b1', text: 'Terminal' },
+        { id: 'model:m1', kind: 'model', group: 'fix', ref: 'm1', at: 1_700_000_002_000, botId: 'b2', text: '' },
+        { id: 'paused:p1', kind: 'paused', group: 'fix', ref: 'p1', at: 1_700_000_001_000, botId: 'b2', text: '' },
+      ],
+    },
+  })
+  const resZh = reduceLiveActivity(mixed, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'zh',
+    isForeground: false,
+    nowMs: 1_700_000_010_000,
+  })
+  assert.deepEqual(resZh.payload.waitGroups, [
+    { kind: 'approval', count: 1, label: '审批' },
+    { kind: 'handoff', count: 1, label: '交接' },
+    { kind: 'view', count: 1, label: '表单' },
+    { kind: 'other', count: 3, label: '其他' },
+  ])
+  // Even with only 1 known kind + multiple unknown kinds, there must still be only one Other tile.
+  const mostlyUnknown = baseTeam({
+    inbox: {
+      count: 4,
+      counts: { decide: 2, fix: 2, suggest: 0 },
+      items: [
+        { id: 'approval:a1', kind: 'approval', group: 'decide', ref: 'a1', at: 1_700_000_004_000, botId: 'b1', tool: 'run_command', text: 'deploy' },
+        { id: 'computer:c1', kind: 'computer', group: 'decide', ref: 'c1', at: 1_700_000_003_000, botId: 'b1', text: 'Terminal' },
+        { id: 'model:m1', kind: 'model', group: 'fix', ref: 'm1', at: 1_700_000_002_000, botId: 'b2', text: '' },
+        { id: 'paused:p1', kind: 'paused', group: 'fix', ref: 'p1', at: 1_700_000_001_000, botId: 'b2', text: '' },
+      ],
+    },
+  })
+  const resUnknown = reduceLiveActivity(mostlyUnknown, {
+    hostId: 'h1',
+    prefs: DEFAULT_PREFS,
+    locale: 'en',
+    isForeground: false,
+    nowMs: 1_700_000_010_000,
+  })
+  assert.deepEqual(resUnknown.payload.waitGroups, [
+    { kind: 'approval', count: 1, label: 'Approval' },
+    { kind: 'other', count: 3, label: 'Other' },
+  ])
+})

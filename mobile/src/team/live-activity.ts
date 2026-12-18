@@ -268,6 +268,7 @@ function genericWaitingText(kind: string): string {
 // Waiting items grouped for the island's compact stat tiles. Only the first three
 // kinds are shown; anything left is aggregated into "Other".
 const WAIT_KIND_ORDER = ['approval', 'question', 'secret', 'connector', 'handoff', 'view', 'blocked', 'mail']
+const WAIT_KIND_SET = new Set(WAIT_KIND_ORDER)
 
 function waitKindLabel(kind: string): string {
   switch (kind) {
@@ -275,8 +276,8 @@ function waitKindLabel(kind: string): string {
     case 'question': return t('Question')
     case 'secret': return t('Secrets')
     case 'connector': return t('Connectors')
-    case 'handoff': return t('Browser')
-    case 'view': return t('View')
+    case 'handoff': return t('Hand-off')
+    case 'view': return t('Form')
     case 'blocked': return t('Stuck')
     case 'mail': return t('Email')
     default: return t('Other')
@@ -285,24 +286,52 @@ function waitKindLabel(kind: string): string {
 
 function waitingGroups(items: PendingItem[]): { kind: string; count: number; label: string }[] {
   const counts = new Map<string, number>()
-  for (const item of items) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1)
-  const rank = (kind: string): number => {
-    const at = WAIT_KIND_ORDER.indexOf(kind)
-    return at < 0 ? WAIT_KIND_ORDER.length : at
+  let otherCount = 0
+  for (const item of items) {
+    if (WAIT_KIND_SET.has(item.kind)) {
+      counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1)
+    } else {
+      otherCount += 1
+    }
   }
-  const kinds = [...counts.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+  const rank = (kind: string): number => WAIT_KIND_ORDER.indexOf(kind)
+  const kinds = [...counts.keys()].sort((a, b) => rank(a) - rank(b))
   const shown = kinds.slice(0, 3)
   const groups = shown.map(kind => ({ kind, count: counts.get(kind) ?? 0, label: waitKindLabel(kind) }))
-  const rest = kinds.slice(3).reduce((sum, kind) => sum + (counts.get(kind) ?? 0), 0)
+  const rest = otherCount + kinds.slice(3).reduce((sum, kind) => sum + (counts.get(kind) ?? 0), 0)
   if (rest > 0) groups.push({ kind: 'other', count: rest, label: t('Other') })
   return groups
 }
 
-// Drop bare tool ids ("run_command") from an approval summary so the island never
-// shows a raw tool name to the user.
-function waitingLeadLine(summary: string): string {
-  const parts = cleanLine(summary).split(/\s+·\s+/).filter(part => !/^[a-z]+(?:_[a-z]+)+$/.test(part))
-  return cleanLine(parts.join(' · ') || summary, 64)
+const RAW_TOOL_NAMES = new Set([
+  'bash', 'exec', 'shell', 'sh', 'zsh', 'terminal', 'cmd', 'powershell',
+  'read', 'write', 'edit', 'patch', 'grep', 'glob', 'find', 'ls',
+  'fetch', 'search', 'browser', 'computer', 'mail', 'email', 'python', 'node',
+])
+
+function isRawToolToken(token: string): boolean {
+  const trimmed = token.trim()
+  if (!trimmed) return false
+  if (/^[a-z][a-z0-9]*(?:_{1,2}[a-z0-9]+)+$/i.test(trimmed)) return true
+  return RAW_TOOL_NAMES.has(trimmed.toLowerCase())
+}
+
+function stripLeadingToolPrefix(segment: string): string {
+  const match = segment.match(/^([A-Za-z][A-Za-z0-9_.-]{1,64}):\s*(.*)$/)
+  if (match && isRawToolToken(match[1])) return match[2].trim()
+  return segment
+}
+
+// Drop raw tool ids ("run_command: deploy", "bash · npm test", bare "run_command")
+// from an approval summary so the island never shows a raw tool name to the user.
+function waitingLeadLine(summary: string, kind?: string): string {
+  const parts = cleanLine(summary)
+    .split(/\s+·\s+/)
+    .map(part => stripLeadingToolPrefix(part.trim()))
+    .filter(part => part !== '' && !isRawToolToken(part))
+  const joined = cleanLine(parts.join(' · '), 64)
+  if (joined) return joined
+  return kind ? cleanLine(genericWaitingText(kind), 64) : ''
 }
 
 function sameChatTarget(
@@ -715,9 +744,12 @@ export function reduceLiveActivity(
       const avatarColor = primaryRoom ? undefined : botAvatarColor(primaryBot)
       const waitGroups = waitingGroups(urgentWaiting)
       const waitBots = new Set(urgentWaiting.map(item => item.botId ?? item.roomId ?? item.key)).size
-      const leadText = opts.prefs.preview ? waitingLeadLine(primary.summary) : ''
+      const leadText = opts.prefs.preview ? waitingLeadLine(primary.summary, primary.kind) : ''
       // If the summary already starts with the target name, show it alone instead of "Coder · Coder ...".
-      const leadName = leadText.toLowerCase().startsWith(singleTargetTitle.toLowerCase()) ? '' : singleTargetTitle
+      // When previews are disabled, keep leadName empty too so Bot/group names never leak.
+      const leadName = opts.prefs.preview && !leadText.toLowerCase().startsWith(singleTargetTitle.toLowerCase())
+        ? singleTargetTitle
+        : ''
       const payload: LiveActivityPayload = {
         enabled: true,
         active: true,
