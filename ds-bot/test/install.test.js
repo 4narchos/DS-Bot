@@ -237,6 +237,8 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on session-manager/session-deleted',
     'on session/disposed',
     'on agent/disposed',
+    // mcp-calls.js: the MCP call log.
+    'on tools/execute',
     'effect ds-bot: update check',
     'effect ds-bot: dsh update install',
     'on session-telemetry/record',
