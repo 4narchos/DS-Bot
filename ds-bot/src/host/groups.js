@@ -8182,18 +8182,16 @@ export function install(rt) {
     const gen = roomStopGen.get(room.id) ?? 0
     const stamped = posts.map(post => (post && typeof post === 'object' && !Number.isInteger(post.stopGen) ? { ...post, stopGen: gen } : post))
     laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...stamped])
-    const open = [...rt.roomProgress.values()].find(other => other.roomId === room.id
-      && other.closed !== true && other.abort?.signal.aborted !== true)
-    if (open !== undefined || typeof rt.resolveAgent !== 'function') return
+    // Wait for any round still in `roomProgress` (including a closed/aborted round draining
+    // its in-flight turns) or currently finalizing; its `runRoundFrom` finally block will
+    // drain `laterPosts` once it fully retires.
+    if (runningRound(room.id) !== undefined || finalizing.has(room.id) || typeof rt.resolveAgent !== 'function') return
     // Resolve the agent before taking the queue: a post that lands while the lookup runs
     // would otherwise see an empty queue and open a second round of its own.
     const resolved = await rt.resolveAgent(rt.sessionOfRoom(room)).catch(() => undefined)
     if (resolved === undefined) return
     const later = laterPosts.get(room.id) ?? []
-    if (later.length === 0 || finalizing.has(room.id)) return
-    const claimed = [...rt.roomProgress.values()].some(other => other.roomId === room.id
-      && other.closed !== true && other.abort?.signal.aborted !== true)
-    if (claimed) return
+    if (later.length === 0 || finalizing.has(room.id) || runningRound(room.id) !== undefined) return
     if (hasBlockingPendingLedgerHead(room, posts)) {
       schedulePendingRoomLedgerRetry(room.id)
       return
@@ -8686,7 +8684,7 @@ export function install(rt) {
         // whose own retirement threw must not stay discoverable — `runningRound` does not
         // filter closed rounds, so a leftover entry keeps the room parked (#3778).
         const leftover = rt.roomProgress.get(key)
-        if (leftover === holder || leftover === holder.round) {
+        if (leftover !== undefined && (leftover === holder || leftover === holder.round)) {
           rt.roomProgress.delete(key)
           rt.publishFeed?.('live', {})
         }
