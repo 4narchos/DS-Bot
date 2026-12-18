@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -31,10 +31,11 @@ const botEvent = (seq, text, time = seq * 1000, turn = 1) => ({
   data: { turn, message: { content: [{ type: 'text', text }] } },
 })
 
-function makeHost({ home, bots, history, readOnly = false, failPage = false, projections, revisions, leaseState, pageImpl } = {}) {
+function makeHost({ home, bots, history, readOnly = false, failPage = false, projections, revisions, statImpl, leaseState, pageImpl, loadImpl, hasLoaded } = {}) {
   const ctx = fakeContext()
   let pageCalls = 0
   let projectionCalls = 0
+  let statCalls = 0
   let currentReadOnly = readOnly
   let shouldFailPage = failPage
   const deleteHooks = []
@@ -48,9 +49,11 @@ function makeHost({ home, bots, history, readOnly = false, failPage = false, pro
     views: {},
     mainBotIds: [],
   }
-  if (revisions !== undefined) {
+  if (revisions !== undefined || statImpl !== undefined) {
     ctx.sessionPersistence = {
       async stat(sessionId) {
+        statCalls += 1
+        if (statImpl) return statImpl(sessionId, statCalls)
         const rev = revisions[sessionId]
         return rev === undefined ? undefined : { revision: rev }
       },
@@ -129,7 +132,8 @@ function makeHost({ home, bots, history, readOnly = false, failPage = false, pro
       for (const hook of [...deleteHooks]) await hook(botId)
       delete state.bots[botId]
     },
-    load: async () => {},
+    load: loadImpl ?? (async () => {}),
+    ...(hasLoaded ? { hasLoaded } : {}),
     save: async () => {},
     createSession: async () => 's-fresh',
     applyPermission: async () => {},
@@ -148,6 +152,7 @@ function makeHost({ home, bots, history, readOnly = false, failPage = false, pro
     rt,
     get pageCalls() { return pageCalls },
     get projectionCalls() { return projectionCalls },
+    get statCalls() { return statCalls },
     async dispose() {
       await ctx.dispose()
     },
@@ -738,4 +743,340 @@ test('safeTailFile ignores Windows-invalid and reserved Bot IDs without throwing
   await waitFor(() => host.rt.chatTail('s-con') && host.rt.chatTail('s-bad'))
   await new Promise(resolve => setTimeout(resolve, 30))
   assert.equal(existsSync(join(home, 'chat-tails')), false)
+})
+
+test('chat-tails directory and files enforce 0o700/0o600 on async write, sync exit flush, and writable startup tightening', async (t) => {
+  const isPosix = process.platform !== 'win32'
+
+  // 1. Async write path creates chat-tails (0o700) and <botId>.json (0o600).
+  const asyncHome = mkdtempSync(join(tmpdir(), 'ds-bot-tail-perm-async-'))
+  t.after(() => rmSync(asyncHome, { recursive: true, force: true, maxRetries: 5 }))
+  const asyncHost = makeHost({
+    home: asyncHome,
+    bots: { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } },
+    history: { s1: [botEvent(1, 'Private preview', 1000, 1)] },
+  })
+  t.after(() => asyncHost.dispose())
+  asyncHost.rt.chatTail('s1')
+  const asyncDir = join(asyncHome, 'chat-tails')
+  const asyncFile = join(asyncDir, 'b1.json')
+  await waitFor(() => existsSync(asyncFile))
+  if (isPosix) {
+    assert.equal(statSync(asyncDir).mode & 0o777, 0o700, 'async write must create chat-tails with 0o700')
+    assert.equal(statSync(asyncFile).mode & 0o777, 0o600, 'async write must create tail file with 0o600')
+  }
+
+  // Widen permissions after creation and verify a subsequent async write tightens both dir and file.
+  if (isPosix) {
+    chmodSync(asyncDir, 0o755)
+    chmodSync(asyncFile, 0o644)
+    assert.equal(statSync(asyncDir).mode & 0o777, 0o755)
+    assert.equal(statSync(asyncFile).mode & 0o777, 0o644)
+  }
+  asyncHost.rt.emitSessionEvent('s1', botEvent(2, 'Updated preview', 2000, 2))
+  await waitFor(() => JSON.parse(readFileSync(asyncFile, 'utf8')).preview === 'Updated preview')
+  if (isPosix) {
+    assert.equal(statSync(asyncDir).mode & 0o777, 0o700, 'async write must re-tighten existing loose chat-tails dir')
+    assert.equal(statSync(asyncFile).mode & 0o777, 0o600, 'async write must leave replaced tail file at 0o600')
+  }
+  await asyncHost.dispose()
+
+  // 2. Sync exit flush path (flushPendingTailsSync) creates chat-tails (0o700) and <botId>.json (0o600).
+  const syncHome = mkdtempSync(join(tmpdir(), 'ds-bot-tail-perm-sync-'))
+  t.after(() => rmSync(syncHome, { recursive: true, force: true, maxRetries: 5 }))
+  let fillStatDone = false
+  let releaseFlush
+  const syncHost = makeHost({
+    home: syncHome,
+    bots: { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } },
+    history: { s1: [botEvent(1, 'Initial', 1000, 1)] },
+    statImpl: async () => {
+      if (!fillStatDone) {
+        fillStatDone = true
+        return { revision: 'rev-1' }
+      }
+      await new Promise(resolve => { releaseFlush = resolve })
+      return { revision: 'rev-2' }
+    },
+  })
+  const syncDir = join(syncHome, 'chat-tails')
+  const syncFile = join(syncDir, 'b1.json')
+  syncHost.rt.chatTail('s1')
+  await waitFor(() => syncHost.rt.chatTail('s1'))
+  await waitFor(() => existsSync(syncFile))
+  // Remove dir+file, then queue a live write paused before mkdir so dispose() must flush it synchronously.
+  rmSync(syncDir, { recursive: true, force: true })
+  assert.equal(existsSync(syncDir), false)
+  syncHost.rt.emitSessionEvent('s1', botEvent(2, 'Sync exit flush', 2500, 2))
+  await waitFor(() => releaseFlush !== undefined)
+  assert.equal(existsSync(syncDir), false, 'async write must still be paused before mkdir')
+  const disposePromise = syncHost.dispose()
+  releaseFlush()
+  await disposePromise
+  assert.equal(existsSync(syncFile), true, 'sync exit flush must commit queued snapshot')
+  assert.equal(JSON.parse(readFileSync(syncFile, 'utf8')).preview, 'Sync exit flush')
+  if (isPosix) {
+    assert.equal(statSync(syncDir).mode & 0o777, 0o700, 'sync exit flush must create chat-tails with 0o700')
+    assert.equal(statSync(syncFile).mode & 0o777, 0o600, 'sync exit flush must create tail file with 0o600')
+  }
+
+  // 3. Pre-existing loose dir/files stay untouched by read-only host and get tightened on writable startup (including deferred load).
+  const legacyHome = mkdtempSync(join(tmpdir(), 'ds-bot-tail-perm-legacy-'))
+  t.after(() => rmSync(legacyHome, { recursive: true, force: true, maxRetries: 5 }))
+  const legacyDir = join(legacyHome, 'chat-tails')
+  const legacyFile1 = join(legacyDir, 'b1.json')
+  const legacyFile2 = join(legacyDir, 'b2.json')
+  mkdirSync(legacyDir, { recursive: true })
+  writeFileSync(legacyFile1, JSON.stringify({ session: 's1', lastAt: 1000, preview: 'Legacy 1' }), 'utf8')
+  writeFileSync(legacyFile2, JSON.stringify({ session: 's2', lastAt: 2000, preview: 'Legacy 2' }), 'utf8')
+  if (isPosix) {
+    chmodSync(legacyDir, 0o755)
+    chmodSync(legacyFile1, 0o644)
+    chmodSync(legacyFile2, 0o644)
+  }
+
+  const roHost = makeHost({
+    home: legacyHome,
+    bots: { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } },
+    history: {},
+    readOnly: true,
+  })
+  t.after(() => roHost.dispose())
+  await new Promise(resolve => setTimeout(resolve, 40))
+  if (isPosix) {
+    assert.equal(statSync(legacyDir).mode & 0o777, 0o755, 'read-only host must not chmod chat-tails dir')
+    assert.equal(statSync(legacyFile1).mode & 0o777, 0o644, 'read-only host must not chmod tail files')
+  }
+  await roHost.dispose()
+
+  let loaded = false
+  const deferredLease = { valid: false, epoch: 1, serial: 1 }
+  const rwHost = makeHost({
+    home: legacyHome,
+    bots: {
+      b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] },
+      b2: { id: 'b2', sessionId: 's2', name: 'Beta', segments: [] },
+    },
+    history: {},
+    leaseState: deferredLease,
+    hasLoaded: () => loaded,
+    loadImpl: async () => {
+      await new Promise(resolve => setTimeout(resolve, 15))
+      loaded = true
+      deferredLease.valid = true
+    },
+  })
+  t.after(() => rwHost.dispose())
+  if (isPosix) {
+    await waitFor(() => (statSync(legacyDir).mode & 0o777) === 0o700
+      && (statSync(legacyFile1).mode & 0o777) === 0o600
+      && (statSync(legacyFile2).mode & 0o777) === 0o600)
+    assert.equal(statSync(legacyDir).mode & 0o777, 0o700, 'writable startup must tighten legacy chat-tails dir to 0o700')
+    assert.equal(statSync(legacyFile1).mode & 0o777, 0o600, 'writable startup must tighten legacy b1.json to 0o600')
+    assert.equal(statSync(legacyFile2).mode & 0o777, 0o600, 'writable startup must tighten legacy b2.json to 0o600')
+  }
+  await rwHost.dispose()
+})
+
+test('transient stat failure keeps pending verification, never stamps stale cache with a new revision, and reconciles on retry', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-stat-retry-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const tailDir = join(home, 'chat-tails')
+  const tailPath = join(tailDir, 'b1.json')
+  mkdirSync(tailDir, { recursive: true })
+  writeFileSync(tailPath, JSON.stringify({
+    session: 's1',
+    lastAt: 9000,
+    preview: 'Rolled-back reply',
+    lastBotAt: 9000,
+    latestTurn: 12,
+    revision: 'rev-old',
+  }), 'utf8')
+
+  let failStat = true
+  let currentRev = 'rev-new'
+  const history = {
+    s1: [botEvent(1, 'Surviving earlier reply', 1500, 2)],
+  }
+  const host = makeHost({
+    home,
+    bots,
+    history,
+    statImpl: async () => {
+      if (failStat) throw Object.assign(new Error('transient disk I/O error'), { code: 'EIO' })
+      return { revision: currentRev }
+    },
+  })
+  t.after(() => host.dispose())
+
+  // 1. Hydrate serves cached preview while first stat() fails transiently with EIO.
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Rolled-back reply')
+  await waitFor(() => host.statCalls >= 1)
+
+  // 2. Live user message + turn/end arrives while verification is still pending/failed:
+  //    must NOT persist inherited stale lastBotAt (9000) / latestTurn (12) under a new revision.
+  host.rt.emitSessionEvent('s1', userEvent(2, 'Fresh prompt while unverified', 3000, 3))
+  host.rt.emitSessionEvent('s1', { type: 'turn/end', seq: 3, time: 3010, data: { turn: 3 } })
+  await new Promise(resolve => setTimeout(resolve, 40))
+
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Fresh prompt while unverified')
+  const stillOldOnDisk = JSON.parse(readFileSync(tailPath, 'utf8'))
+  assert.equal(stillOldOnDisk.revision, 'rev-old', 'disk cache must not be stamped while stat verification is unresolved')
+  assert.equal(stillOldOnDisk.preview, 'Rolled-back reply')
+
+  // 3. Transient stat fault clears: retry detects rev-new !== rev-old, runs replaceStale scan,
+  //    drops rolled-back lastBotAt/latestTurn, keeps the live prompt, and persists rev-new.
+  failStat = false
+  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'rev-new')
+  const reconciled = JSON.parse(readFileSync(tailPath, 'utf8'))
+  assert.deepEqual(reconciled, {
+    session: 's1',
+    lastAt: 3000,
+    preview: 'Fresh prompt while unverified',
+    lastBotAt: 1500,
+    latestTurn: 3,
+    revision: 'rev-new',
+  })
+  assert.deepEqual(host.rt.chatTail('s1'), {
+    lastAt: 3000,
+    preview: 'Fresh prompt while unverified',
+    lastBotAt: 1500,
+    latestTurn: 3,
+  })
+  assert.equal(host.pageCalls, 1)
+})
+
+test('ENOENT stat settles verification without retry while transient stat failure blocks sync exit flush too', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-stat-enoent-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bots = {
+    bMissing: { id: 'bMissing', sessionId: 's-missing', name: 'Missing', segments: [] },
+    bBusy: { id: 'bBusy', sessionId: 's-busy', name: 'Busy', segments: [] },
+  }
+  const tailDir = join(home, 'chat-tails')
+  const missingPath = join(tailDir, 'bMissing.json')
+  const busyPath = join(tailDir, 'bBusy.json')
+  mkdirSync(tailDir, { recursive: true })
+  writeFileSync(missingPath, JSON.stringify({
+    session: 's-missing',
+    lastAt: 1000,
+    preview: 'Carried preview',
+    carried: true,
+  }), 'utf8')
+  writeFileSync(busyPath, JSON.stringify({
+    session: 's-busy',
+    lastAt: 9000,
+    preview: 'Unverified old preview',
+    lastBotAt: 9000,
+    latestTurn: 12,
+    revision: 'rev-old',
+  }), 'utf8')
+
+  const callsBySession = { 's-missing': 0, 's-busy': 0 }
+  const host = makeHost({
+    home,
+    bots,
+    history: {},
+    statImpl: async (sessionId) => {
+      callsBySession[sessionId] = (callsBySession[sessionId] ?? 0) + 1
+      if (sessionId === 's-missing') {
+        throw Object.assign(new Error('ENOENT: no such session file'), { code: 'ENOENT' })
+      }
+      throw Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' })
+    },
+  })
+  t.after(() => host.dispose())
+
+  // 1. ENOENT settles verification once: does not retry on later chatTail() and allows normal live persistence.
+  assert.equal(host.rt.chatTail('s-missing')?.preview, 'Carried preview')
+  await waitFor(() => callsBySession['s-missing'] === 1)
+  await new Promise(resolve => setTimeout(resolve, 70))
+  host.rt.chatTail('s-missing')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(callsBySession['s-missing'], 1, 'ENOENT must settle verification instead of retrying as transient error')
+  assert.equal(host.pageCalls, 0)
+
+  host.rt.emitSessionEvent('s-missing', userEvent(1, 'First live message', 2000, 1))
+  await waitFor(() => JSON.parse(readFileSync(missingPath, 'utf8')).preview === 'First live message')
+  assert.deepEqual(JSON.parse(readFileSync(missingPath, 'utf8')), {
+    session: 's-missing',
+    lastAt: 2000,
+    preview: 'First live message',
+    latestTurn: 1,
+  })
+
+  // 2. Transient EBUSY keeps verification pending and blocks sync exit flush on dispose().
+  assert.equal(host.rt.chatTail('s-busy')?.preview, 'Unverified old preview')
+  await waitFor(() => callsBySession['s-busy'] >= 1)
+  host.rt.emitSessionEvent('s-busy', userEvent(2, 'Live before dispose', 3000, 3))
+  await host.dispose()
+
+  const afterDispose = JSON.parse(readFileSync(busyPath, 'utf8'))
+  assert.deepEqual(afterDispose, {
+    session: 's-busy',
+    lastAt: 9000,
+    preview: 'Unverified old preview',
+    lastBotAt: 9000,
+    latestTurn: 12,
+    revision: 'rev-old',
+  })
+})
+
+test('transient stat failure followed by matching revision retry stays zero-page and unblocks later persistence', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-stat-match-retry-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const tailDir = join(home, 'chat-tails')
+  const tailPath = join(tailDir, 'b1.json')
+  mkdirSync(tailDir, { recursive: true })
+  writeFileSync(tailPath, JSON.stringify({
+    session: 's1',
+    lastAt: 1500,
+    preview: 'Authentic cached reply',
+    lastBotAt: 1500,
+    latestTurn: 2,
+    revision: 'rev-1',
+  }), 'utf8')
+
+  let failFirst = true
+  const host = makeHost({
+    home,
+    bots,
+    history: { s1: [botEvent(1, 'Should not page', 1500, 2)] },
+    statImpl: async () => {
+      if (failFirst) {
+        failFirst = false
+        throw Object.assign(new Error('transient EIO'), { code: 'EIO' })
+      }
+      return { revision: 'rev-1' }
+    },
+  })
+  t.after(() => host.dispose())
+
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Authentic cached reply')
+  await waitFor(() => host.statCalls === 1)
+
+  // Wait past the 50ms initial retry backoff and poll chatTail() to trigger retry.
+  await new Promise(resolve => setTimeout(resolve, 65))
+  host.rt.chatTail('s1')
+  await waitFor(() => host.statCalls === 2)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(host.pageCalls, 0, 'matching retry must settle without cold paging')
+
+  // Subsequent live event persists normally while preserving verified lastBotAt.
+  host.rt.emitSessionEvent('s1', userEvent(2, 'Follow-up after verify', 2500, 3))
+  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).preview === 'Follow-up after verify')
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1',
+    lastAt: 2500,
+    preview: 'Follow-up after verify',
+    lastBotAt: 1500,
+    latestTurn: 3,
+    revision: 'rev-1',
+  })
+  assert.equal(host.pageCalls, 0)
 })

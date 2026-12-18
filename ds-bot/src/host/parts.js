@@ -15,8 +15,8 @@
 // word, and where the rest is. Input that arrives meanwhile waits and moves along.
 // read_own_chat searches every part, the condensed messages included.
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
-import { mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
+import { chmodSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmod, lstat, mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { replaceFile, replaceFileSync } from './files.js'
@@ -5920,6 +5920,7 @@ export function install(rt) {
     }
     if (bot !== undefined && effectiveRoom === undefined && rt.chatOf?.(bot.id) === freshId) {
       if (job.manualClean === true || job.contentBlocked === true) {
+        clearPendingVerify(freshId)
         incompleteTails.delete(freshId)
         incompleteRetryAt.delete(freshId)
         cappedTails.delete(freshId)
@@ -7711,6 +7712,9 @@ export function install(rt) {
   // so it never bumps team revision) so startup avoids cold full-log replays (#1666).
   const PREVIEWABLE = new Set(['bot', 'user', 'answer', 'post', 'view'])
   const INCOMPLETE_TAIL_RETRY_COOLDOWN_MS = 30_000
+  const VERIFY_TAIL_RETRY_MS = [50, 250, 1_000, 5_000, 30_000]
+  const TAIL_DIR_MODE = 0o700
+  const TAIL_FILE_MODE = 0o600
   const tails = new Map()
   const fillingTails = new Map()
   const staleLiveOverlays = new Map()
@@ -7720,6 +7724,7 @@ export function install(rt) {
   const incompleteRetryAt = new Map()
   const cappedTails = new Set()
   const verifiedTails = new Set()
+  const pendingVerifyTails = new Map()
   const pendingTailTurns = new Map()
   const deletingBots = new Set()
   const tailDir = typeof rt.home === 'string' && rt.home !== '' ? join(rt.home, 'chat-tails') : undefined
@@ -7728,8 +7733,29 @@ export function install(rt) {
   const pendingTailSnapshots = new Map()
   let tailsAcceptingWrites = true
   let tailsDisposed = false
+  let tailPermsTightened = false
+  let tailPermsLoadWired = false
+  let tailPermSweep
   const INVALID_TAIL_ID_CHARS = /[<>:"/\\|?*]/
   const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
+  const tightenTailMode = async (filePath, mode) => {
+    if (process.platform === 'win32') return
+    try { await chmod(filePath, mode) } catch { /* best-effort POSIX tightening */ }
+  }
+  const tightenTailModeSync = (filePath, mode) => {
+    if (process.platform === 'win32') return
+    try { chmodSync(filePath, mode) } catch { /* best-effort POSIX tightening */ }
+  }
+  const clearPendingVerify = (sessionId) => {
+    const entry = pendingVerifyTails.get(sessionId)
+    if (entry === undefined) return
+    clearTimeout(entry.timer)
+    pendingVerifyTails.delete(sessionId)
+  }
+  const clearAllPendingVerifies = () => {
+    for (const entry of pendingVerifyTails.values()) clearTimeout(entry.timer)
+    pendingVerifyTails.clear()
+  }
   const clearTailState = (sessionId) => {
     tails.delete(sessionId)
     fillingTails.delete(sessionId)
@@ -7740,6 +7766,7 @@ export function install(rt) {
     incompleteRetryAt.delete(sessionId)
     cappedTails.delete(sessionId)
     verifiedTails.delete(sessionId)
+    clearPendingVerify(sessionId)
     pendingTailTurns.delete(sessionId)
   }
   const safeTailFile = (botId) => {
@@ -7777,14 +7804,19 @@ export function install(rt) {
       ...(carried ? { carried: true } : {}),
     }
   }
-  const sessionRevisionOf = async (sessionId) => {
+  const isMissingStatError = error => error?.code === 'ENOENT' || isMissingSessionError(error)
+  const statSessionRevision = async (sessionId) => {
     const persistence = serviceOf(ctx, 'sessionPersistence')
-    if (typeof persistence?.stat !== 'function') return undefined
+    if (typeof persistence?.stat !== 'function') return { status: 'unavailable', revision: undefined }
     try {
       const snap = await persistence.stat(sessionId)
-      return typeof snap?.revision === 'string' && snap.revision !== '' ? snap.revision : undefined
-    } catch {
-      return undefined
+      if (snap === undefined || snap === null) return { status: 'missing', revision: undefined }
+      return typeof snap.revision === 'string' && snap.revision !== ''
+        ? { status: 'ok', revision: snap.revision }
+        : { status: 'unavailable', revision: undefined }
+    } catch (error) {
+      if (isMissingStatError(error)) return { status: 'missing', revision: undefined }
+      return { status: 'error', revision: undefined, error }
     }
   }
   const parseSavedTail = (raw, expectedSessionId) => {
@@ -7831,17 +7863,62 @@ export function install(rt) {
       return undefined
     }
   }
-  const verifyHydratedTail = (sessionId, savedRevision) => {
+  const scheduleVerifyRetry = (sessionId, entry) => {
+    if (tailsDisposed || disposed || entry.inFlight || entry.timer !== undefined) return
+    const delayMs = Math.max(0, entry.retryAt - Date.now())
+    const timer = setTimeout(() => {
+      if (pendingVerifyTails.get(sessionId) !== entry) return
+      entry.timer = undefined
+      if (tailsDisposed || disposed || fillingTails.has(sessionId)) return
+      verifyHydratedTail(sessionId)
+    }, delayMs)
+    timer.unref?.()
+    entry.timer = timer
+  }
+  const verifyHydratedTail = (sessionId) => {
     if (verifiedTails.has(sessionId) || fillingTails.has(sessionId)) return
+    const entry = pendingVerifyTails.get(sessionId)
+    if (entry === undefined || entry.inFlight) return
     const persistence = serviceOf(ctx, 'sessionPersistence')
-    if (typeof persistence?.stat !== 'function') return
-    verifiedTails.add(sessionId)
-    void sessionRevisionOf(sessionId).then((currentRevision) => {
+    if (typeof persistence?.stat !== 'function') {
+      clearPendingVerify(sessionId)
+      return
+    }
+    clearTimeout(entry.timer)
+    entry.timer = undefined
+    entry.inFlight = true
+    void statSessionRevision(sessionId).then((result) => {
+      if (pendingVerifyTails.get(sessionId) !== entry) return
+      entry.inFlight = false
       if (tailsDisposed || disposed || fillingTails.has(sessionId)) return
       const botId = ownChatBotOf(sessionId)
-      if (botId === undefined || deletingBots.has(botId)) return
-      if (currentRevision !== undefined && currentRevision !== savedRevision) {
-        void fillTail(sessionId, { replaceStale: true })
+      if (botId === undefined || deletingBots.has(botId)) {
+        clearPendingVerify(sessionId)
+        return
+      }
+      if (result.status === 'error') {
+        entry.attempts += 1
+        const delayMs = VERIFY_TAIL_RETRY_MS[Math.min(entry.attempts - 1, VERIFY_TAIL_RETRY_MS.length - 1)]
+        entry.retryAt = Date.now() + delayMs
+        if (entry.dirty) scheduleVerifyRetry(sessionId, entry)
+        return
+      }
+      if (result.status === 'ok' && result.revision !== entry.savedRevision) {
+        const { overlay, flushSession } = entry
+        clearPendingVerify(sessionId)
+        void fillTail(sessionId, { replaceStale: true, initialOverlay: overlay, flushSession })
+        return
+      }
+      // Revision matched or the session file genuinely does not exist (ENOENT):
+      // settle verification and flush any live update deferred while unverified.
+      const { dirty, flushSession } = entry
+      clearPendingVerify(sessionId)
+      verifiedTails.add(sessionId)
+      if (dirty && !incompleteTails.has(sessionId) && !staleRefreshPending.has(sessionId) && !cappedTails.has(sessionId)) {
+        const current = tails.get(sessionId)
+        if (current !== null && current !== undefined) {
+          persistTail(botId, sessionId, current, flushSession !== undefined ? { flushSession } : {})
+        }
       }
     })
   }
@@ -7854,13 +7931,75 @@ export function install(rt) {
     tails.set(sessionId, saved.tail)
     incompleteTails.delete(sessionId)
     incompleteRetryAt.delete(sessionId)
-    verifyHydratedTail(sessionId, saved.revision)
+    const persistence = serviceOf(ctx, 'sessionPersistence')
+    if (typeof persistence?.stat === 'function' && !verifiedTails.has(sessionId) && !fillingTails.has(sessionId)) {
+      clearPendingVerify(sessionId)
+      pendingVerifyTails.set(sessionId, {
+        savedRevision: saved.revision,
+        inFlight: false,
+        attempts: 0,
+        retryAt: 0,
+        timer: undefined,
+        dirty: false,
+        flushSession: undefined,
+        overlay: {},
+      })
+      verifyHydratedTail(sessionId)
+    }
     return saved.tail
   }
   const captureTailLease = () => {
     if (typeof rt.teamWriteLease === 'function') return rt.teamWriteLease()
     return readOnly() ? undefined : true
   }
+  const tightenExistingTails = () => {
+    if (tailPermsTightened || tailPermSweep !== undefined || process.platform === 'win32' || tailDir === undefined || !tailsAcceptingWrites || tailsDisposed || disposed) return
+    const lease = captureTailLease()
+    if (lease === undefined) return
+    const checkLease = () => {
+      if (!tailsAcceptingWrites || tailsDisposed || disposed) throw Object.assign(new Error('chat tail writer stopped'), { code: 'ELOCKLOST' })
+      if (typeof rt.assertTeamWriteLease === 'function') rt.assertTeamWriteLease(lease, 'tail:perms')
+      else if (readOnly()) throw Object.assign(new Error('This host cannot write the Bot team (tail:perms)'), { code: 'bot/read-only' })
+    }
+    const run = (async () => {
+      try {
+        checkLease()
+        const dirStat = await lstat(tailDir).catch(error => (error?.code === 'ENOENT' ? undefined : Promise.reject(error)))
+        if (dirStat === undefined) {
+          tailPermsTightened = true
+          return
+        }
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return
+        checkLease()
+        await tightenTailMode(tailDir, TAIL_DIR_MODE)
+        const entries = await readdir(tailDir, { withFileTypes: true }).catch(() => [])
+        for (const entry of entries) {
+          if (!entry.isFile() || (!entry.name.endsWith('.json') && !entry.name.endsWith('.tmp'))) continue
+          checkLease()
+          await tightenTailMode(join(tailDir, entry.name), TAIL_FILE_MODE)
+        }
+        tailPermsTightened = true
+      } catch { /* best-effort POSIX tightening */ }
+    })().finally(() => {
+      if (tailPermSweep === run) tailPermSweep = undefined
+    })
+    tailPermSweep = run
+  }
+  const scheduleTailPermsTighten = () => {
+    if (tailPermsTightened || process.platform === 'win32' || tailDir === undefined || !tailsAcceptingWrites || tailsDisposed || disposed) return
+    if (captureTailLease() !== undefined) {
+      tightenExistingTails()
+      return
+    }
+    if (typeof rt.load === 'function' && rt.hasLoaded?.() === false && !tailPermsLoadWired) {
+      tailPermsLoadWired = true
+      void Promise.resolve()
+        .then(() => (disposed || tailsDisposed || !tailsAcceptingWrites ? undefined : rt.load()))
+        .then(() => tightenExistingTails())
+        .catch(() => {})
+    }
+  }
+  scheduleTailPermsTighten()
   const assertTailWriteAllowed = (lease, botId, sessionId, seq, { allowDeleting = false } = {}) => {
     if (tailsDisposed) throw Object.assign(new Error(`chat tail writer stopped for ${botId}`), { code: 'ELOCKLOST' })
     if (typeof rt.assertTeamWriteLease === 'function') {
@@ -7878,9 +8017,10 @@ export function install(rt) {
   const persistTail = (botId, sessionId, tail, { revision, flushSession } = {}) => {
     const target = safeTailFile(botId)
     if (target === undefined || tail === null || tail === undefined) return
-    if (!tailsAcceptingWrites || tailsDisposed || deletingBots.has(botId) || rt.botOf?.(botId) === undefined || rt.chatOf?.(botId) !== sessionId) return
+    if (!tailsAcceptingWrites || tailsDisposed || deletingBots.has(botId) || pendingVerifyTails.has(sessionId) || rt.botOf?.(botId) === undefined || rt.chatOf?.(botId) !== sessionId) return
     const lease = captureTailLease()
     if (lease === undefined) return
+    scheduleTailPermsTighten()
     const seq = (tailWriteSeq.get(botId) ?? 0) + 1
     tailWriteSeq.set(botId, seq)
     const snapshot = {
@@ -7900,20 +8040,27 @@ export function install(rt) {
         await ctx.sessions.flush(flushSession).catch(() => {})
         checkCommit()
       }
-      const resolvedRevision = revision ?? await sessionRevisionOf(sessionId)
+      const resolvedRevision = revision === null
+        ? undefined
+        : revision !== undefined
+          ? revision
+          : (await statSessionRevision(sessionId)).revision
       checkCommit()
       const payload = JSON.stringify({
         ...snapshot,
-        ...(resolvedRevision !== undefined ? { revision: resolvedRevision } : {}),
+        ...(typeof resolvedRevision === 'string' && resolvedRevision !== '' ? { revision: resolvedRevision } : {}),
       })
       const temp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
       try {
-        await mkdir(tailDir, { recursive: true })
+        await mkdir(tailDir, { recursive: true, mode: TAIL_DIR_MODE })
         checkCommit()
-        await writeFile(temp, payload, 'utf8')
+        await tightenTailMode(tailDir, TAIL_DIR_MODE)
+        checkCommit()
+        await writeFile(temp, payload, { encoding: 'utf8', flag: 'wx', mode: TAIL_FILE_MODE })
+        await tightenTailMode(temp, TAIL_FILE_MODE)
         await replaceFile(temp, target, checkCommit, { sync: true })
       } catch (error) {
-        await unlink(temp).catch(() => {})
+        if (error?.code !== 'EEXIST') await unlink(temp).catch(() => {})
         if (!tailsDisposed && !isExpectedTailAbort(error)) {
           rt.warn('ds-bot: chat tail for %s not saved: %s', botId, error)
         }
@@ -7944,6 +8091,7 @@ export function install(rt) {
     const existing = tails.get(freshId)
     const merged = mergeTail(existing, carried)
     tails.set(freshId, merged)
+    clearPendingVerify(freshId)
     incompleteTails.delete(freshId)
     incompleteRetryAt.delete(freshId)
     cappedTails.delete(freshId)
@@ -8001,7 +8149,10 @@ export function install(rt) {
     incompleteRetryAt.clear()
     cappedTails.clear()
     verifiedTails.clear()
+    clearAllPendingVerifies()
     pendingTailTurns.clear()
+    tailPermsTightened = false
+    scheduleTailPermsTighten()
   })
   const flushPendingTailsSync = () => {
     for (const [botId, entry] of [...pendingTailSnapshots.entries()]) {
@@ -8015,15 +8166,20 @@ export function install(rt) {
       tailWriteSeq.set(botId, entry.seq + 1)
       const temp = `${entry.target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
       try {
-        mkdirSync(tailDir, { recursive: true })
+        mkdirSync(tailDir, { recursive: true, mode: TAIL_DIR_MODE })
+        assertTailWriteAllowed(entry.lease, botId, entry.sessionId, entry.seq + 1)
+        tightenTailModeSync(tailDir, TAIL_DIR_MODE)
         writeFileSync(temp, JSON.stringify({
           ...entry.snapshot,
-          ...(entry.revision !== undefined ? { revision: entry.revision } : {}),
-        }), 'utf8')
+          ...(typeof entry.revision === 'string' && entry.revision !== '' ? { revision: entry.revision } : {}),
+        }), { encoding: 'utf8', flag: 'wx', mode: TAIL_FILE_MODE })
+        tightenTailModeSync(temp, TAIL_FILE_MODE)
         assertTailWriteAllowed(entry.lease, botId, entry.sessionId, entry.seq + 1)
         replaceFileSync(temp, entry.target)
-      } catch {
-        try { unlinkSync(temp) } catch { /* ignore */ }
+      } catch (error) {
+        if (error?.code !== 'EEXIST') {
+          try { unlinkSync(temp) } catch { /* ignore */ }
+        }
       }
     }
   }
@@ -8032,8 +8188,10 @@ export function install(rt) {
     // before store.js flips `stopped = true` during parallel Cordis disposal.
     tailsAcceptingWrites = false
     offTailAdopted?.()
+    clearAllPendingVerifies()
     flushPendingTailsSync()
-    return Promise.allSettled([...tailWrites.values()]).finally(() => {
+    const inFlight = [...tailWrites.values(), ...(tailPermSweep === undefined ? [] : [tailPermSweep])]
+    return Promise.allSettled(inFlight).finally(() => {
       tailsDisposed = true
       deletingBots.clear()
     })
@@ -8072,22 +8230,34 @@ export function install(rt) {
     tails.set(sessionId, next)
     return next
   }
-  const fillTail = async (sessionId, { replaceStale = false } = {}) => {
+  const fillTail = async (sessionId, { replaceStale = false, initialOverlay, flushSession } = {}) => {
     // Walk newest pages back until both a previewable row and the latest turn number are known;
     // chats almost always find both on page one, and a long tool turn that splits across
     // the 60-event boundary keeps walking until it recovers its turn number.
     const runToken = Symbol('fillTail')
     fillingTails.set(sessionId, runToken)
+    const pendingVerify = pendingVerifyTails.get(sessionId)
+    const mergedOverlay = initialOverlay ?? pendingVerify?.overlay
+    const effectiveFlushSession = flushSession ?? pendingVerify?.flushSession
+    if (pendingVerify !== undefined) clearPendingVerify(sessionId)
     if (replaceStale) {
       staleRefreshPending.add(sessionId)
-      staleLiveOverlays.set(sessionId, { runToken })
+      staleLiveOverlays.set(sessionId, { ...mergedOverlay, runToken })
     }
     const prevAtStart = tails.get(sessionId)
     try {
+      if (effectiveFlushSession !== undefined && typeof ctx.sessions?.flush === 'function') {
+        await ctx.sessions.flush(effectiveFlushSession).catch(() => {})
+        if (fillingTails.get(sessionId) !== runToken) return
+      }
       const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
-      const revisionBeforeRead = typeof serviceOf(ctx, 'sessionPersistence')?.stat === 'function'
-        ? await sessionRevisionOf(sessionId)
-        : undefined
+      const statBeforeRead = await statSessionRevision(sessionId)
+      if (fillingTails.get(sessionId) !== runToken) return
+      const revisionBeforeRead = statBeforeRead.status === 'ok'
+        ? statBeforeRead.revision
+        : statBeforeRead.status === 'error'
+          ? null
+          : undefined
       let beforeSeq
       let latest
       let lastBotAt
@@ -8195,6 +8365,7 @@ export function install(rt) {
         if (currentBotId !== undefined) {
           persistTail(currentBotId, sessionId, merged, {
             revision: concurrentLiveUpdate ? undefined : revisionBeforeRead,
+            ...(concurrentLiveUpdate && effectiveFlushSession !== undefined ? { flushSession: effectiveFlushSession } : {}),
           })
         }
       }
@@ -8229,6 +8400,11 @@ export function install(rt) {
     if ((incompleteTails.has(sessionId) || staleRefreshPending.has(sessionId)) && !fillingTails.has(sessionId)) {
       const nextTry = incompleteRetryAt.get(sessionId) ?? 0
       if (Date.now() >= nextTry) void fillTail(sessionId, { replaceStale: staleRefreshPending.has(sessionId) })
+    } else {
+      const pendingVerify = pendingVerifyTails.get(sessionId)
+      if (pendingVerify !== undefined && !pendingVerify.inFlight && !fillingTails.has(sessionId) && Date.now() >= pendingVerify.retryAt) {
+        verifyHydratedTail(sessionId)
+      }
     }
     return tails.get(sessionId) ?? undefined
   }
@@ -8250,7 +8426,7 @@ export function install(rt) {
         }
       }
       if (isPresented && items.length === 0) pendingPresentedTail.add(session.id)
-      const overlay = staleLiveOverlays.get(session.id)
+      const overlay = staleLiveOverlays.get(session.id) ?? pendingVerifyTails.get(session.id)?.overlay
       let changed = false
       if (eventTurn !== undefined) {
         if (overlay !== undefined) overlay.latestTurn = maxTurn(overlay.latestTurn, eventTurn)
@@ -8294,9 +8470,18 @@ export function install(rt) {
         }
         return
       }
+      const pendingVerify = pendingVerifyTails.get(session.id)
+      if (pendingVerify !== undefined && (changed || isTurnEnd)) {
+        pendingVerify.dirty = true
+        if (isTurnEnd) pendingVerify.flushSession = session
+        if (!pendingVerify.inFlight && !fillingTails.has(session.id)) {
+          if (Date.now() >= pendingVerify.retryAt) verifyHydratedTail(session.id)
+          else scheduleVerifyRetry(session.id, pendingVerify)
+        }
+      }
       // On `turn/end`, refresh the persisted revision after the session log flushes so
       // non-previewable trailing events (`step/end`, `turn/end`) do not cause revision drift on restart.
-      if ((changed || isTurnEnd) && botId !== undefined && !fillingTails.has(session.id) && !incompleteTails.has(session.id) && !staleRefreshPending.has(session.id) && !cappedTails.has(session.id)) {
+      if ((changed || isTurnEnd) && botId !== undefined && !fillingTails.has(session.id) && !incompleteTails.has(session.id) && !staleRefreshPending.has(session.id) && !pendingVerifyTails.has(session.id) && !cappedTails.has(session.id)) {
         const current = tails.get(session.id)
         if (current !== null && current !== undefined) {
           persistTail(botId, session.id, current, isTurnEnd ? { flushSession: session } : {})
