@@ -1472,19 +1472,32 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   // Loopback admission is paused for the turn being cancelled. The gate binds
-  // to the CLI session object so the cancel-ack timeout recovery path (a fresh
-  // engine session) reopens admission on its own, and `startTurn` lifts it the
-  // moment the replacement prompt is actually sent — at which point every new
-  // tool call necessarily belongs to the new turn.
+  // to both the CLI session object and the LoopbackMcp admission epoch so any
+  // HTTP request whose headers arrived before cancel is rejected even if its
+  // body finishes streaming after the replacement prompt opens a new epoch, and
+  // the cancel-ack timeout recovery path (a fresh engine session) reopens
+  // admission on a fresh epoch as well.
   gateLoopbackCalls(live, reason) {
     if (live.engineSession === undefined) return
-    live.mcpGate = { session: live.engineSession, reason: String(reason ?? 'the turn was stopped') }
+    const text = String(reason ?? 'the turn was stopped')
+    live.mcpGate = { session: live.engineSession, reason: text }
+    live.mcp?.closeAdmission(text)
   }
 
-  loopbackGateError(live) {
+  openLoopbackCalls(live) {
+    live.mcpGate = undefined
+    live.mcp?.openAdmission()
+  }
+
+  loopbackGateError(live, admissionEpoch) {
     const gate = live.mcpGate
-    if (gate === undefined || gate.session !== live.engineSession) return undefined
-    return { isError: true, text: `${gate.reason}. This tool call belongs to the cancelled turn and was not run; the replacement prompt starts over.` }
+    if (gate !== undefined && gate.session === live.engineSession) {
+      return { isError: true, text: `${gate.reason}. This tool call belongs to the cancelled turn and was not run; the replacement prompt starts over.` }
+    }
+    if (admissionEpoch !== undefined && live.mcp !== undefined) {
+      return live.mcp.admissionError(admissionEpoch)
+    }
+    return undefined
   }
 
   // Close idle and suspended CLI sessions whose secret environment changed so
@@ -1770,11 +1783,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     if (live.mcpInitPromise !== undefined) return live.mcpInitPromise
     const init = (async () => {
-      const onCall = ({ name, arguments: args, callId }) => {
+      const onCall = ({ name, arguments: args, callId, admissionEpoch }) => {
         // A cancelled turn's late tool calls are refused before they can become
         // DSH work: admission stays closed from session/cancel until the
-        // replacement prompt is sent (or the wedged session is swapped out).
-        const gated = this.loopbackGateError(live)
+        // replacement prompt is sent (or the wedged session is swapped out),
+        // and any HTTP request captured in an older admission epoch is refused.
+        const gated = this.loopbackGateError(live, admissionEpoch)
         if (gated !== undefined) return gated
         const argsKey = stableCallArgs(args)
         if (argsKey !== undefined) {
@@ -2789,8 +2803,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.dispatched = true
         // The replacement prompt is on the wire: the cancelled prompt is
         // confirmed over (the engine waits for it before sending), so loopback
-        // admission reopens for calls that now genuinely belong to this turn.
-        live.mcpGate = undefined
+        // admission opens a fresh epoch for calls that now genuinely belong to
+        // this turn while keeping pre-cancel in-flight HTTP requests invalid.
+        this.openLoopbackCalls(live)
         onDispatch?.()
       }
       const promptOpts = { signal, effort, onProgress: live.scheduleIdle, onDispatch: markDispatched }
@@ -3921,6 +3936,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
       live.engineSession = opened
+      if (live.mcpGate !== undefined && live.mcpGate.session !== opened) {
+        this.openLoopbackCalls(live)
+      }
       if (signal?.aborted) throw signal.reason ?? new Error('aborted')
       const latestPreset = this.deps.presetFor(sessionId)
       const latestReview = this.deps.reviewFor?.(sessionId) === true

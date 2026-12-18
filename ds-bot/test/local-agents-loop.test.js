@@ -1,6 +1,7 @@
 // A real DSH agent turn through the local-agent adapter: the loop, its tool
 // dispatch and its steering deliver to the fake ACP CLI, not stubs.
 import assert from 'node:assert/strict'
+import { request as httpRequest } from 'node:http'
 import { test } from 'node:test'
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,6 +18,8 @@ import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { output } from '../src/host/tools.js'
+import { install as installCoordDb } from '../src/host/coordination-db.js'
+import { install as installDshAdapter } from '../src/host/dsh-adapter.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { install as installParts } from '../src/host/parts.js'
 import { install as installSteer } from '../src/host/steer.js'
@@ -1853,4 +1856,206 @@ test('local ACP Bot under a real PtcExecutor: a card answer folds by rootCallId 
   const recordedPrompts = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
     .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(call => call.method === 'session/prompt')
   assert.equal(recordedPrompts.length, 1, 'the folded answer resolves the suspended call without a stale wrap-up prompt')
+})
+
+test('local ACP Bot: mixed coordination redelivery folds the secret card receipt first without STALE_WAIT and preserves the plain message for the next turn', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-mixed-coord-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { ctx, adapter } = await boot()
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const calls = []
+  ctx.tools.register({
+    name: 'request_secret',
+    description: 'Request a secret through a card',
+    parameters: { type: 'object', properties: { name: { type: 'string' } } },
+    output,
+    async execute(_args, exec) {
+      calls.push({ callId: exec.callId })
+      exec.concludeTurn()
+      return 'The request card is on screen. Wait for the user to respond.'
+    },
+  })
+  const sid = SessionId('s-mixed-coord')
+  const agent = await ctx.agentLoop.create(sid, { provider: 'local-acp-fake', model: 'default' })
+
+  const rt = {
+    ctx,
+    home: dir,
+    readOnly: () => undefined,
+    warn: () => {},
+    resolveAgent: async id => (id === sid ? agent : undefined),
+    localAgentCapability: () => ({ isLocalAgent: true, supportsSteer: false, serialPerSession: true, exclusiveWorkspace: false }),
+  }
+  installCoordDb(rt)
+  installDshAdapter(rt)
+  t.after(() => rt.coordDb?.close?.())
+
+  // Mirror turns.js lifecycle forwarding for this real ReactLoopAgent session.
+  const turnInfos = new Map()
+  const turnHadUserMsg = new Set()
+  let activeTurn = 0
+  ctx.on('session/event', (session, event) => {
+    if (session.id !== sid) return
+    if (event.type === 'turn/start') {
+      activeTurn = event.data.turn
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: sid, turn: activeTurn })
+    } else if (event.type === 'user/message') {
+      turnHadUserMsg.add(activeTurn)
+      if (!turnInfos.has(activeTurn)) turnInfos.set(activeTurn, event.data.source)
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: sid, turn: activeTurn, source: event.data.source })
+    } else if (event.type === 'turn/end') {
+      const turn = event.data.turn
+      rt.notifyTurnLifecycle({
+        type: 'turn/ended',
+        sessionId: sid,
+        turn,
+        info: turnInfos.get(turn),
+        hadUserMessage: turnHadUserMsg.has(turn),
+      })
+    }
+  })
+
+  send(agent, 'call-card:request_secret')
+  await waitForIdle(ctx, agent)
+  assert.equal(calls.length, 1)
+  const secretCallId = calls[0].callId
+
+  // Queue a plain note (seq 1) ahead of the secret card receipt (seq 2) in coordDb.
+  const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: sid })
+  rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'plain:note', required: false })
+  rt.coordDb.resolveWait({
+    workId: fg.workId,
+    kind: 'secret',
+    targetId: 'plain:note',
+    inboxMessage: {
+      kind: 'answer',
+      senderAddress: 'user',
+      bodyPreview: 'Unrelated follow-up note',
+      payload: {
+        text: 'Unrelated follow-up note',
+        renderedText: '[Note]\nUnrelated follow-up note',
+      },
+    },
+    wake: false,
+  })
+  rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'secret:req-mixed', required: false })
+  rt.coordDb.resolveWait({
+    workId: fg.workId,
+    kind: 'secret',
+    targetId: 'secret:req-mixed',
+    inboxMessage: {
+      kind: 'answer',
+      senderAddress: 'user',
+      dedupKey: 'secret:req-mixed',
+      bodyPreview: '[Secret card]\nThe user provided API_KEY',
+      payload: {
+        text: 'The user provided API_KEY in a private temporary file (0600): /tmp/secret-key',
+        renderedText: '[Secret card]\nThe user provided API_KEY in a private temporary file (0600): /tmp/secret-key',
+        role: 'secret',
+        callId: secretCallId,
+      },
+    },
+    wake: true,
+  })
+
+  await rt.kickScheduler()
+  await agent.whenIdle()
+  // Give the post-turn microtask kickScheduler a moment to dispatch and finish Turn 2.
+  for (let i = 0; i < 40; i += 1) {
+    await agent.whenIdle()
+    if (rt.coordDb.listInbox(fg.workId, { unreadOnly: true, includeNotes: false }).length === 0 && rt.coordDb.getWork(fg.workId).status === 'idle') break
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  await agent.whenIdle()
+
+  const allText = texts(agent)
+  assert.doesNotMatch(allText, /STALE_WAIT/, 'card receipt must fold into the suspended request_secret call without being deferred behind the plain message')
+  assert.match(allText, /CARD_CONTINUED:[\s\S]*\/tmp\/secret-key/)
+  assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true, includeNotes: false }).length, 0, 'both the receipt and the plain message must be delivered and acknowledged')
+})
+
+test('local ACP Bot: a tools/call HTTP request started before stopTurn is refused even after startTurn dispatches the replacement prompt', async (t) => {
+  const { ctx, adapter } = await boot()
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const sid = SessionId('s-pre-cancel-http')
+  const agent = await ctx.agentLoop.create(sid, { provider: 'local-acp-fake', model: 'default' })
+
+  // Run one quick turn to establish the live session and its LoopbackMcp server.
+  send(agent, 'hello')
+  await waitForIdle(ctx, agent)
+  const live = adapter.live.get(String(sid))
+  assert.ok(live?.mcp, 'live session must have a LoopbackMcp server')
+
+  const pushedBefore = live.events.length
+  const url = new URL(live.mcp.url)
+  let sawFirstChunkResolve
+  const sawFirstChunk = new Promise((resolve) => { sawFirstChunkResolve = resolve })
+  live.mcp.server.once('request', (srvReq) => {
+    srvReq.once('data', () => sawFirstChunkResolve())
+  })
+
+  const staleBody = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 901,
+    method: 'tools/call',
+    params: { name: 'message_bot', arguments: { to: 'other', message: 'stale-before-cancel' } },
+  })
+  const splitAt = Math.floor(staleBody.length / 2)
+  const req = httpRequest({
+    hostname: url.hostname,
+    port: url.port,
+    path: '/mcp',
+    method: 'POST',
+    agent: false,
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${live.mcp.token}`,
+      'transfer-encoding': 'chunked',
+    },
+  })
+  const responseDone = new Promise((resolve, reject) => {
+    req.on('response', (res) => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => { body += chunk })
+      res.on('end', () => resolve({ status: res.statusCode, body }))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+  })
+
+  // Start streaming the stale request BEFORE stopTurn cancels the turn.
+  req.write(staleBody.slice(0, splitAt))
+  await sawFirstChunk
+
+  // Cancel the turn and dispatch a replacement prompt BEFORE the stale body finishes.
+  adapter.stopTurn(live, 'interrupted by user')
+  const dispatched = Promise.withResolvers()
+  adapter.startTurn(live, 'replacement prompt', undefined, undefined, { onDispatch: () => dispatched.resolve() })
+  await dispatched.promise
+
+  // Now complete the stale request's body: it must be refused immediately with
+  // isError: true and must never push a 'call' event into the replacement turn.
+  req.end(staleBody.slice(splitAt))
+  const res = await Promise.race([
+    responseDone,
+    new Promise((_resolve, reject) => setTimeout(() => {
+      req.destroy()
+      reject(new Error('stale pre-cancel request leaked into live.pending instead of being refused immediately'))
+    }, 1500)),
+  ])
+  assert.equal(res.status, 200)
+  const dataLine = res.body.split('\n').find(line => line.startsWith('data: '))
+  assert.ok(dataLine, `expected SSE data line, got: ${res.body}`)
+  const payload = JSON.parse(dataLine.slice('data: '.length))
+  assert.equal(payload.id, 901)
+  assert.equal(payload.result?.isError, true, 'stale HTTP request started before stopTurn must be rejected with isError: true')
+  const addedCalls = live.events.slice(pushedBefore).filter(ev => ev?.type === 'call')
+  assert.equal(addedCalls.length, 0, 'stale pre-cancel request must not emit a call event into the replacement turn')
 })

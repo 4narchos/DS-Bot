@@ -2620,6 +2620,7 @@ export function openCoordinationDb({
     workId,
     claimToken,
     throughSeq,
+    exactSeq,
     idempotencyKey,
     sessionId,
   }) {
@@ -2631,29 +2632,52 @@ export function openCoordinationDb({
         throw new CoordinationError('coordination/claim_mismatch', `Claim token mismatch on work ${workId}`)
       }
       const attempt = (work.delivery_attempt ?? 0) + 1
-      const deliveryThroughSeq = Math.max(0, Math.trunc(throughSeq ?? work.claimed_inbox_seq ?? 0))
+      const hasExactSeq = Number.isInteger(exactSeq) && exactSeq > 0
+      const deliveryThroughSeq = hasExactSeq
+        ? 0
+        : Math.max(0, Math.trunc(throughSeq ?? work.claimed_inbox_seq ?? 0))
       const bound = Math.max(work.last_delivered_seq ?? 0, deliveryThroughSeq)
-      const deliveryKey = idempotencyKey ?? `coord:${workId}:rev${work.revision}:seq${bound}:a${attempt}`
+      const deliveryKey = idempotencyKey ?? (hasExactSeq
+        ? `coord:${workId}:rev${work.revision}:exact${exactSeq}:a${attempt}`
+        : `coord:${workId}:rev${work.revision}:seq${bound}:a${attempt}`)
       const ts = now()
+      if (hasExactSeq) {
+        db.prepare(`
+          UPDATE inbox
+          SET dsh_idempotency_key = ?
+          WHERE work_id = ? AND seq = ? AND read_at IS NULL
+        `).run(deliveryKey, workId, exactSeq)
+      }
       const meta = fromJson(work.meta_json) ?? {}
       const nextMeta = {
         ...meta,
         activeDelivery: {
           idempotencyKey: deliveryKey,
           throughSeq: deliveryThroughSeq,
-          consumesInbox: deliveryThroughSeq > 0,
+          ...(hasExactSeq ? { exactSeq } : {}),
+          consumesInbox: hasExactSeq || deliveryThroughSeq > 0,
         },
       }
       db.prepare(`
         UPDATE works
         SET delivery_attempt = ?,
             active_delivery_key = ?,
+            claimed_inbox_seq = ?,
             last_delivered_seq = MAX(last_delivered_seq, ?),
             session_id = COALESCE(?, session_id),
             meta_json = ?,
             updated_at = ?
         WHERE work_id = ?
-      `).run(attempt, deliveryKey, bound, toSql(sessionId), toJson(nextMeta), ts, workId)
+      `).run(
+        attempt,
+        deliveryKey,
+        hasExactSeq ? (work.last_consumed_seq ?? 0) : work.claimed_inbox_seq,
+        bound,
+        toSql(sessionId),
+        toJson(nextMeta),
+        ts,
+        workId,
+      )
       return {
         deliveryKey,
         attempt,

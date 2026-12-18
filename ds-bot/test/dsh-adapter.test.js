@@ -4147,7 +4147,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
-  it('coordination re-delivery keeps a card receipt callId/rootCallId and delivers it as its own message outside the mixed batch', async () => {
+  it('coordination re-delivery dispatches a card receipt first as a single exact-seq turn without prematurely acking the mixed plain message', async () => {
     const home = makeHome()
     const fgAgent = makeFakeAgent('sess-fg')
     const ctx = makeFakeCtx({ agentsMap: new Map([['sess-fg', fgAgent]]) })
@@ -4163,8 +4163,10 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     installAdapter(rt)
 
     const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-fg' })
-    // Two wakes on the same work: an ordinary note first, then the secret card
-    // receipt — the reverse order of what the batch metadata used to expose.
+    // Two wakes on the same work: an ordinary note first (seq 1), then the secret card
+    // receipt (seq 2). In the real DSH ReactLoopInbox, followup() claims only one
+    // next-turn message per turn, so the receipt must go first in Turn 1 while seq 1
+    // stays unread until Turn 2.
     rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'plain:1', required: false })
     rt.coordDb.resolveWait({
       workId: fg.workId,
@@ -4183,7 +4185,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       wake: false,
     })
     rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'secret:req-1', required: false })
-    rt.coordDb.resolveWait({
+    const receiptRes = rt.coordDb.resolveWait({
       workId: fg.workId,
       kind: 'secret',
       targetId: 'secret:req-1',
@@ -4202,25 +4204,128 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       },
       wake: true,
     })
+    const receiptSeq = receiptRes.message.seq
 
     await rt.kickScheduler()
 
-    assert.equal(fgAgent.followups.length, 2, 'the batch and the card receipt arrive as two separate messages')
-    const [batchMsg, receiptMsg] = fgAgent.followups.map(entry => entry.msg)
-    assert.match(batchMsg.content[0].text, /Unrelated teammate note/)
-    assert.doesNotMatch(batchMsg.content[0].text, /private temporary file/, 'the card answer must not be folded into the mixed batch')
-    assert.equal(batchMsg.source.callId, undefined, 'the unrelated batch must not carry the receipt call identity')
-
+    assert.equal(fgAgent.followups.length, 1, 'Turn 1 dispatches only the prioritized card receipt so DSH claims it immediately')
+    const receiptEntry = fgAgent.followups[0]
+    const receiptMsg = receiptEntry.msg
     assert.equal(receiptMsg.source.callId, 'dsbot-mcp-abc:ptc:1', 'the receipt keeps the sub-call id it answers')
     assert.equal(receiptMsg.source.rootCallId, 'dsbot-mcp-abc', 'the receipt keeps the outer run_code call id for bridge matching')
     assert.equal(receiptMsg.source.role, 'secret')
     assert.match(receiptMsg.content[0].text, /private temporary file/)
     assert.doesNotMatch(receiptMsg.content[0].text, /Unrelated teammate note/)
-    const keys = fgAgent.followups.map(entry => entry.opts?.idempotencyKey)
-    assert.notEqual(keys[0], keys[1], 'each delivery part carries a distinct idempotency key')
-    assert.equal(keys[0].includes('#'), false, 'the first part keeps the primary delivery key so status queries track it')
-    assert.equal(receiptMsg.source.idempotencyKey, keys[1])
-    assert.equal(receiptMsg.source.coordDeliveryKey, batchMsg.source.coordDeliveryKey, 'both parts belong to the same delivery')
+    assert.equal(receiptMsg.source.coordExactSeq, receiptSeq, 'partial delivery must carry coordExactSeq for its own row')
+    assert.equal(receiptMsg.source.coordThroughSeq, undefined, 'partial delivery must not carry coordThroughSeq that would ack earlier unread rows')
+    assert.equal(receiptMsg.source.idempotencyKey, receiptEntry.opts?.idempotencyKey)
+    assert.equal(receiptMsg.source.idempotencyKey.includes('#'), false)
+
+    // Committing Turn 1's receipt acknowledges ONLY the receipt row; seq 1 stays unread.
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-fg', turn: 1 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-fg', turn: 1, source: receiptMsg.source })
+    const unreadAfterCommit = rt.coordDb.listInbox(fg.workId, { unreadOnly: true, includeNotes: false })
+    assert.equal(unreadAfterCommit.length, 1, 'earlier plain message must remain unread after receipt commits')
+    assert.match(unreadAfterCommit[0].bodyPreview, /Unrelated teammate note/)
+
+    // Finishing Turn 1 requeues the work so Turn 2 delivers the remaining plain message.
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-fg', turn: 1, info: receiptMsg.source, hadUserMessage: true })
+    await new Promise(resolve => setImmediate(resolve))
+    await rt.kickScheduler()
+
+    assert.equal(fgAgent.followups.length, 2, 'Turn 2 dispatches the remaining plain message once Turn 1 ends')
+    const batchMsg = fgAgent.followups[1].msg
+    assert.match(batchMsg.content[0].text, /Unrelated teammate note/)
+    assert.doesNotMatch(batchMsg.content[0].text, /private temporary file/)
+    assert.equal(batchMsg.source.callId, undefined, 'the unrelated batch must not carry the receipt call identity')
+
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-fg', turn: 2 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-fg', turn: 2, source: batchMsg.source })
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-fg', turn: 2, info: batchMsg.source, hadUserMessage: true })
+    assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true, includeNotes: false }).length, 0)
+    assert.equal(rt.coordDb.getWork(fg.workId).status, 'idle')
+    ctx.dispose()
+  })
+
+  it('coordination re-delivery keeps plain-message images and files off the secret card receipt', async () => {
+    const home = makeHome()
+    const fgAgent = makeFakeAgent('sess-fg')
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-fg', fgAgent]]) })
+    const rt = {
+      ctx,
+      home,
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async id => ctx.get('agents').get(id),
+      localAgentCapability: () => ({ isLocalAgent: false, supportsSteer: true, serialPerSession: false, exclusiveWorkspace: false }),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-fg' })
+    const imgAttachment = { id: 'img-plain-1', mimeType: 'image/png', bytes: 42 }
+    const fileAttachment = { id: 'file-plain-1', name: 'notes.txt' }
+
+    // Receipt first (seq 1) and plain message with image/file second (seq 2):
+    // attachments from the plain message must never leak onto the card receipt
+    // (which would make matchCardAnswerTarget reject it via hasImageBlock).
+    rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'secret:req-img', required: false })
+    rt.coordDb.resolveWait({
+      workId: fg.workId,
+      kind: 'secret',
+      targetId: 'secret:req-img',
+      inboxMessage: {
+        kind: 'answer',
+        senderAddress: 'user',
+        dedupKey: 'secret:req-img',
+        bodyPreview: '[Secret card]\nThe user provided API_KEY',
+        payload: {
+          text: 'The user provided API_KEY in a private temporary file (0600): /tmp/api-key',
+          renderedText: '[Secret card]\nThe user provided API_KEY in a private temporary file (0600): /tmp/api-key',
+          role: 'secret',
+          callId: 'dsbot-mcp-img-1',
+        },
+      },
+      wake: false,
+    })
+    rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'plain:img', required: false })
+    rt.coordDb.resolveWait({
+      workId: fg.workId,
+      kind: 'secret',
+      targetId: 'plain:img',
+      inboxMessage: {
+        kind: 'answer',
+        senderAddress: 'user',
+        bodyPreview: 'Screenshot from teammate',
+        payload: {
+          text: 'Screenshot from teammate',
+          renderedText: '[Note]\nScreenshot from teammate',
+          images: [imgAttachment],
+          files: [fileAttachment],
+        },
+      },
+      wake: true,
+    })
+
+    await rt.kickScheduler()
+
+    assert.equal(fgAgent.followups.length, 1)
+    const receiptMsg = fgAgent.followups[0].msg
+    assert.equal(receiptMsg.source.callId, 'dsbot-mcp-img-1')
+    assert.equal(receiptMsg.content.some(block => block.type === 'image'), false, 'plain-message image must not attach to the secret card receipt')
+    assert.equal(receiptMsg.content.some(block => block.type === 'file'), false, 'plain-message file must not attach to the secret card receipt')
+
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-fg', turn: 1 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-fg', turn: 1, source: receiptMsg.source })
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-fg', turn: 1, info: receiptMsg.source, hadUserMessage: true })
+    await new Promise(resolve => setImmediate(resolve))
+    await rt.kickScheduler()
+
+    assert.equal(fgAgent.followups.length, 2)
+    const plainMsg = fgAgent.followups[1].msg
+    assert.match(plainMsg.content[0].text, /Screenshot from teammate/)
+    assert.deepEqual(plainMsg.content.filter(block => block.type === 'image').map(block => block.attachment), [imgAttachment], 'plain message keeps its own image')
+    assert.deepEqual(plainMsg.content.filter(block => block.type === 'file').map(block => block.attachment), [fileAttachment], 'plain message keeps its own file')
     ctx.dispose()
   })
 
