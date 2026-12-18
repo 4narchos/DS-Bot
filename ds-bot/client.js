@@ -52564,14 +52564,16 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
     if (item.app && !apps.includes(item.app)) apps.push(item.app);
   }
   const single = items.length === 1 ? items[0] : null;
-  const title = running ? items.length > 1 ? `${t("Using the computer")} · ${t("{count} steps", { count: items.length })}` : t("Using the computer") : single ? `${t("Used the computer")} · ${single.summary}` : `${t("Used the computer")} · ${t("{count} steps", { count: items.length })}`;
+  const title = running ? items.length > 1 ? `${t("Using the computer")} · ${t("{count} steps", { count: items.length })}` : t("Using the computer") : single ? t("Used the computer") : `${t("Used the computer")} · ${t("{count} steps", { count: items.length })}`;
   const previewParts = [];
-  if (!single && apps.length > 0) previewParts.push(apps.slice(0, 2).join(", "));
+  if (single && single.summary) previewParts.push(single.summary);
+  else if (!single && apps.length > 0) previewParts.push(apps.slice(0, 2).join(", "));
   if (shots.length > 0) {
     previewParts.push(shots.length === 1 ? t("1 screenshot") : t("{count} screenshots", { count: shots.length }));
   }
   const preview = previewParts.join(" · ");
   const canOpenComputer = Boolean(bot) && roster?.computer?.enabled === true && typeof actions?.showDetails === "function";
+  const summaryTitle = single ? single.errorHint || [title, single.summary].filter(Boolean).join(" · ") : title;
   return (0, import_react25.createElement)(
     "details",
     {
@@ -52582,7 +52584,7 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
     },
     (0, import_react25.createElement)(
       "summary",
-      { className: "bt-crun-sum", title: single?.errorHint || title },
+      { className: "bt-crun-sum", title: summaryTitle },
       (0, import_react25.createElement)("span", { className: "bt-crun-ico", "aria-hidden": true }, (0, import_react25.createElement)(MonitorIcon)),
       (0, import_react25.createElement)("span", { className: "bt-crun-title" }, title),
       preview !== "" ? (0, import_react25.createElement)("span", { className: "bt-think-preview" }, preview) : null,
@@ -52839,12 +52841,12 @@ var COMPUTER_CSS = `
 .bt-cuse-stop{background:var(--bt-danger-soft);color:var(--bt-danger);border-color:var(--bt-danger-soft)}
 .bt-cuse-all{margin-left:auto;height:28px;font-size:12px}
 .bt-crun{margin:2px 0 4px}
-.bt-think.bt-crun>summary{display:inline-flex;width:fit-content;align-items:center;gap:6px;max-width:100%;min-width:0;min-height:24px;padding:2px 8px 2px 6px;margin-left:-6px;border-radius:8px;transition:background-color .12s ease}
+.bt-think.bt-crun>summary{display:inline-flex;width:fit-content;align-items:center;gap:6px;max-width:100%;min-width:0;min-height:24px;padding:2px 8px 2px 6px;margin-left:-7px;border-radius:8px;transition:background-color .12s ease}
 .bt-think.bt-crun>summary:hover{background:var(--bt-hover)}
 .bt-crun-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--bt-ink-2);opacity:.8}
 .bt-crun-ico svg{width:14px;height:14px}
-.bt-crun-title{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-2);font-size:12.5px;line-height:18px}
-.bt-crun .bt-think-preview{flex:0 1 auto;font-size:12px}
+.bt-crun-title{flex:none;white-space:nowrap;color:var(--bt-ink-2);font-size:12.5px;line-height:18px}
+.bt-crun .bt-think-preview{flex:0 1 auto;min-width:0;font-size:12px}
 .bt-crun-fail{flex:none;font-size:12px;color:var(--bt-danger);white-space:nowrap}
 .bt-crun-chev{flex:none;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:var(--bt-ink-3);transition:transform .14s ease}
 .bt-crun-chev svg{width:12px;height:12px}
@@ -52856,7 +52858,7 @@ var COMPUTER_CSS = `
 .bt-crun-dot{flex:none;width:5px;height:5px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3);opacity:.65}
 .bt-crun-step[data-state=error] .bt-crun-dot{background:var(--bt-danger);opacity:1}
 .bt-crun-step[data-state=running] .bt-crun-dot{background:var(--bt-accent);opacity:1}
-.bt-crun-step-main{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-crun-step-main{flex:0 0 auto;max-width:62%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-crun-step-detail{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-3)}
 .bt-cstep-err{flex:none;font-size:11px;font-weight:500;padding:0 5px;border-radius:999px;background:var(--bt-danger-soft);color:var(--bt-danger)}
 .bt-cstep-err-detail{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.82}
