@@ -433,7 +433,7 @@ const catalogModel = { id: 'alpha', name: 'Alpha' }
 const catalogModeOption = { id: 'mode', category: 'mode', currentValue: 'ask', options: [{ value: 'ask' }] }
 const catalogModelOption = { id: 'model', category: 'model', currentValue: catalogModel.id, options: [{ value: catalogModel.id, name: catalogModel.name }] }
 
-function wireCatalogPeer(engine, { name, advertisesModel, modelConfigOption, switchNoticeConfigOptions, acceptsModel }, calls) {
+function wireCatalogPeer(engine, { name, advertisesModel, modelConfigOption, modeReplyConfigOptions, switchNoticeConfigOptions, acceptsModel }, calls) {
   let sessions = 0
   const peer = new JsonRpcPeer(({ id, method, params }) => {
     calls.push({ method, params })
@@ -451,6 +451,11 @@ function wireCatalogPeer(engine, { name, advertisesModel, modelConfigOption, swi
         break
       }
       case 'session/set_config_option':
+        if (params.configId === 'mode') {
+          respond({ result: { configOptions: modeReplyConfigOptions ?? [catalogModeOption] } })
+          break
+        }
+        // fall through for model switch
       case 'session/set_model':
         if (switchNoticeConfigOptions !== undefined) {
           peer.handleLine(JSON.stringify({
@@ -605,6 +610,40 @@ test('ACP empty model configOption arrays trigger empty-catalog retry while non-
   ], { catalogRetryDelaysMs: [0] })
   await assert.rejects(noticeEngine.open('session', { cwd: tmpdir(), model: catalogModel.id }), { code: 'LOCAL_AGENT_MODEL' })
   assert.equal(noticePeers.length, 1)
+
+  // Conversely, if the initial reply had a model option (no legacy availableModels)
+  // and the CLI clears session configOptions via an explicit empty update before
+  // rejecting the switch, open() treats the cleared catalog as transient and recovers.
+  const { engine: clearedEngine, peers: clearedPeers } = catalogWorkerEngine(t, [
+    {
+      name: 'cleared-notice',
+      advertisesModel: false,
+      modelConfigOption: catalogModelOption,
+      switchNoticeConfigOptions: [],
+      acceptsModel: false,
+    },
+    { name: 'recovered', advertisesModel: true, acceptsModel: true },
+  ], { catalogRetryDelaysMs: [0] })
+  const recoveredAfterClear = await clearedEngine.open('session', { cwd: tmpdir(), model: catalogModel.id })
+  assert.equal(clearedPeers.length, 2)
+  assert.equal(recoveredAfterClear.acpSessionId, 'recovered-1')
+
+  // If the mode switch reply populates a non-empty model catalog before model
+  // setup runs, a subsequent model refusal is LOCAL_AGENT_MODEL without retry.
+  const { engine: modePopulatedEngine, peers: modePopulatedPeers } = catalogWorkerEngine(t, [
+    {
+      name: 'mode-populated',
+      advertisesModel: false,
+      modelConfigOption: { id: 'model', category: 'model', options: [] },
+      modeReplyConfigOptions: [
+        catalogModeOption,
+        { id: 'model', category: 'model', currentValue: 'beta', options: [{ value: 'beta', name: 'Beta' }] },
+      ],
+      acceptsModel: false,
+    },
+  ], { catalogRetryDelaysMs: [0] })
+  await assert.rejects(modePopulatedEngine.open('session', { cwd: tmpdir(), preset: 'read-only', model: catalogModel.id }), { code: 'LOCAL_AGENT_MODEL' })
+  assert.equal(modePopulatedPeers.length, 1)
 })
 
 test('ACP shared peer reports an empty catalog as transient and keeps other sessions usable', async (t) => {
