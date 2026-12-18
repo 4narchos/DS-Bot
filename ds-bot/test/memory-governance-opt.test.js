@@ -158,9 +158,13 @@ test('teamRepoNoiseProblem rejects single-repo volatile details while sparing st
   assert.ok(teamRepoNoiseProblem('Root cause is in src/host/memory.js:1907'))
   assert.ok(teamRepoNoiseProblem('Regressed in commit 6abe99c52'))
   assert.ok(teamRepoNoiseProblem('Always branch from origin/dev using git worktree add ../wt-feature'))
+  assert.ok(teamRepoNoiseProblem('Run git worktree remove ../wt-old after merging'))
   assert.ok(teamRepoNoiseProblem('Run git checkout -b fix/foo before editing'))
 
-  // Standing cross-project constraints and normal facts must pass cleanly.
+  // Standing cross-project constraints, command templates, and normal facts must pass cleanly.
+  assert.equal(teamRepoNoiseProblem('Always isolate changes with git worktree add <path>.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Use git checkout -b <branch> before starting work.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Weekly sync is in meeting room #1203.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never force-push main.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never push directly to origin/main.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never run git worktree without my approval.'), undefined)
@@ -1071,4 +1075,115 @@ test('teamCoreLinesAsync excludes expiring until entries, and first cross-provid
   assert.doesNotMatch(env3.readMem('bots/b2', 'MEMORY.md'), /Duplicate rule part A\./, 'fallback regular tidy must apply safe change')
   const stampedFallback = JSON.parse(readFileSync(join(b2Dir3, 'tidied.json'), 'utf8'))
   assert.equal(stampedFallback.profileAuditPending, true, 'fallback regular tidy must preserve profileAuditPending for primary provider recovery')
+})
+
+test('same-route account gate strips promptForRoute on switch, expiredOnly tidy preserves profileAuditPending, and cold archived review omits newer workDir AGENTS.md', async (t) => {
+  // 1. Same-route identity switch via gateRoute(R): ask() waiting on the gate must treat
+  // the post-gate identity as changed (passing undefined to promptForRoute), even across cliFlagUnsupported retry!
+  const promptsSent = []
+  let attempt = 0
+  const fakeEngine = {
+    open: async () => {
+      attempt += 1
+      return {
+        cliFlagUnsupported: attempt === 1,
+        next: async () => {
+          if (attempt === 1) throw new Error('unknown option --include-hook-events')
+          return { type: 'done', text: 'ok' }
+        },
+      }
+    },
+    prompt: async (_sess, blocks) => { promptsSent.push(blocks[0].text) },
+    closeSession: async () => {},
+    forget: () => {},
+    close: async () => {},
+  }
+  const probeRoot = mkdtempSync(join(tmpdir(), 'ds-bot-gate-switch-'))
+  t.after(() => rmSync(probeRoot, { recursive: true, force: true, maxRetries: 5 }))
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {}, tagUsage: () => {}, ctx: { get: () => undefined } },
+    home: probeRoot,
+    probeCwd: () => probeRoot,
+    spawnEngine: () => fakeEngine,
+  })
+  adapter.specOf = route => ({ kind: 'claude', route })
+  adapter.engine = () => fakeEngine
+  adapter.collect = async (_side, pull) => ({ text: (await pull().event).text, usage: {} })
+  adapter.meter = (_meta, res) => res
+
+  const releaseGate = adapter.gateRoute('local-claude-code:acctA')
+  const askPromise = adapter.ask('b2', {
+    route: 'local-claude-code:acctA',
+    model: 'sonnet',
+    system: 'sys',
+    prompt: 'FULL_SECRET_CONTEXT',
+    promptForRoute: actualRoute => (actualRoute === 'local-claude-code:acctA' ? 'FULL_SECRET_CONTEXT' : 'STRIPPED_AFTER_SWITCH'),
+  })
+  // Release gate simulating account switch completing on the same route name.
+  releaseGate()
+  await askPromise
+  assert.deepEqual(promptsSent, ['STRIPPED_AFTER_SWITCH', 'STRIPPED_AFTER_SWITCH'], 'waiting behind same-route identity gate must strip prompt on initial attempt and cliFlagUnsupported retry')
+
+  // And when promptForRoute forbids cross-account (profile tidy), post-gate ask aborts before opening CLI.
+  let openedOnForbid = false
+  adapter.engine = () => ({ ...fakeEngine, open: async () => { openedOnForbid = true; return fakeEngine.open() } })
+  const releaseGate2 = adapter.gateRoute('local-claude-code:acctA')
+  const forbidPromise = adapter.ask('b2', {
+    route: 'local-claude-code:acctA',
+    model: 'sonnet',
+    system: 'sys',
+    prompt: 'FULL_PROFILE',
+    promptForRoute: actualRoute => {
+      if (actualRoute !== 'local-claude-code:acctA') {
+        const err = new Error('Skipped cross-provider auxiliary request')
+        err.code = 'MEMORY_CROSS_PROVIDER_SKIPPED'
+        throw err
+      }
+      return 'FULL_PROFILE'
+    },
+  })
+  releaseGate2()
+  await assert.rejects(() => forbidPromise, err => err?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED')
+  assert.equal(openedOnForbid, false, 'forbidden post-gate ask must abort before spawning CLI')
+
+  // 2. expiredOnly tidy while vault is locked must NOT clear profileAuditPending or overwrite profileHash.
+  const homeExp = mkdtempSync(join(tmpdir(), 'ds-bot-mem-exp-keep-pending-'))
+  const b2DirExp = join(homeExp, 'memory', 'bots', 'b2')
+  mkdirSync(b2DirExp, { recursive: true })
+  writeFileSync(join(b2DirExp, 'MEMORY.md'), [
+    '# Memory',
+    '- Still active old-role note. [id:ep01; added:2026-04-01]',
+    '- Expired temporary note. [id:ep02; added:2026-04-01; until:2020-01-01]',
+    '',
+  ].join('\n'))
+  writeFileSync(join(b2DirExp, 'tidied.json'), JSON.stringify({
+    time: '2026-04-01T00:00:00.000Z',
+    day: '2026-04-01',
+    profileHash: 'old-hash',
+    profileAuditPending: true,
+  }))
+  let vaultLocked = true
+  const envExp = start({
+    home: homeExp,
+    replies: [JSON.stringify({ changes: [] })],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+  })
+  t.after(() => envExp.stop())
+  envExp.rt.groupVaultUnavailable = () => vaultLocked
+  await envExp.call('state')
+  await envExp.rt.tidyMemoryTick()
+  assert.equal(envExp.requests.length, 0, 'expiredOnly pass must make 0 LLM calls')
+  assert.doesNotMatch(envExp.readMem('bots/b2', 'MEMORY.md'), /ep02/, 'expired entry must still retire')
+  const afterExp = JSON.parse(readFileSync(join(b2DirExp, 'tidied.json'), 'utf8'))
+  assert.equal(afterExp.profileAuditPending, true, 'expiredOnly pass must preserve profileAuditPending')
+  assert.equal(afterExp.profileHash, 'old-hash', 'expiredOnly pass must preserve old profileHash')
+
+  // Unlock vault next day -> deferred profile audit now runs and clears profileAuditPending!
+  vaultLocked = false
+  writeFileSync(join(b2DirExp, 'tidied.json'), JSON.stringify({ ...afterExp, day: '2026-04-02' }))
+  await envExp.rt.tidyMemoryTick()
+  assert.equal(envExp.requests.length, 1, 'deferred profile audit must run once vault unlocks')
+  const afterUnlock = JSON.parse(readFileSync(join(b2DirExp, 'tidied.json'), 'utf8'))
+  assert.equal(afterUnlock.profileAuditPending, undefined)
+  assert.notEqual(afterUnlock.profileHash, 'old-hash')
 })

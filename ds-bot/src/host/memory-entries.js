@@ -532,15 +532,16 @@ export function parseReview(text) {
 // unrelated projects. Never applied to explicit user writes or group/own memory.
 const REPO_PR_ISSUE_EXPLICIT_RE = /\b(?:PR|pull\s+request|issue|fix(?:es|ed)?|close[sd]?|merge[sd]?|revert(?:ed)?)\s*#\d+\b|(?:[\w.-]+\/[\w.-]+)#\d+\b/i
 const REPO_BARE_ISSUE_RE = /(?:^|[\s(（【[])#\d{4,5}\b(?![0-9a-fA-F])/
+const REPO_ISSUE_CONTEXT_RE = /\b(?:repo|repository|github|gitlab|branch|commit|milestone|release|ticket|bug|patch|changelog|review|backlog|sprint)\b|仓库|分支|提交|发版|工单|缺陷|里程碑/i
 const COLOR_CONTEXT_RE = /\b(?:colou?r|hex|rgb|rgba|accent|background|bg|border|tint|shade|palette|theme|css|fill|stroke|ink)\b|颜色|配色|色值/i
 const REPO_FILE_LINE_RE = /(?:^|[\s(`"'（【[])[\w./-]+\.(?:[cm]?js|[cm]?ts|tsx|jsx|py|go|rs|java|kt|swift|rb|php|css|scss|html|vue|svelte|json|ya?ml|toml|sql|sh):\d+\b/i
 const REPO_COMMIT_SHA_RE = /\b(?:commit|sha|rev|cherry-pick)\s+[0-9a-f]{7,40}\b/i
-const REPO_BRANCH_WORKTREE_RE = /\bgit\s+(?:worktree\s+add\s+\S+|cherry-pick\s+[0-9a-f]{7,40}\b|checkout\s+-[bB]\s+[a-z0-9._/-]+)/i
+const REPO_BRANCH_WORKTREE_RE = /\bgit\s+(?:worktree\s+(?:add|remove)\s+(?!<[^>]+>)(?:--force\s+)?(?:[~/]|\.\.?\/|[\w.-]+\/[\w./-]+)|cherry-pick\s+[0-9a-f]{7,40}\b|checkout\s+-[bB]\s+(?!<[^>]+>)[a-z0-9._/-]+)\b/i
 
 export function teamRepoNoiseProblem(text) {
   const value = String(text ?? '').trim()
   if (value === '') return undefined
-  if (REPO_PR_ISSUE_EXPLICIT_RE.test(value) || (REPO_BARE_ISSUE_RE.test(value) && !COLOR_CONTEXT_RE.test(value))) return 'contains a PR or issue number'
+  if (REPO_PR_ISSUE_EXPLICIT_RE.test(value) || (REPO_BARE_ISSUE_RE.test(value) && REPO_ISSUE_CONTEXT_RE.test(value) && !COLOR_CONTEXT_RE.test(value))) return 'contains a PR or issue number'
   if (REPO_FILE_LINE_RE.test(value)) return 'contains a source file:line reference'
   if (REPO_COMMIT_SHA_RE.test(value)) return 'contains a commit SHA reference'
   if (REPO_BRANCH_WORKTREE_RE.test(value)) return 'contains a repo-specific branch or worktree command'

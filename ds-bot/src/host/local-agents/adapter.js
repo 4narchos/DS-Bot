@@ -181,6 +181,7 @@ const EXIT_ORPHANED = Symbol('exit orphaned')
 // Carries cross-account quota failover state across recursive stream/ask attempts.
 const FAILOVER_ROUTE = Symbol('failover route')
 const FAILOVER_TRIED = Symbol('failover tried')
+const FAILOVER_IDENTITY_CHANGED = Symbol('failover identity changed')
 const QUOTA_REPORTED = Symbol('quota reported')
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
 const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
@@ -211,6 +212,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.modelEpochs = new Map() // route -> monotonic epoch for modelCache writes
     this.closingRoutes = new Map() // route -> in-flight closeRoute promise
     this.routeGates = new Map() // route -> [{gate, release}] identity-change holds
+    this.routeIdentityEpochs = new Map() // route -> monotonic epoch bumped on gateRoute / closeRoute
     this.closingSessions = new Map() // sessionId -> Set<Promise> of in-flight closeSession/closeLive barriers
     this.maintainingSessions = new Map() // sessionId -> Array<{ promise, route, isolated, controller, cancelError, cancel }> FIFO queue
     this.windows = new Map()   // route\0model -> the window the CLI reported for it
@@ -601,6 +603,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // Any session with an in-flight turn or waiting reader fails explicitly so an
   // interrupted reply is never reported as completed and unread markers roll back.
   async closeRoute(route, reason = 'the local agent configuration changed', { code = 'LOCAL_AGENT_EXIT' } = {}) {
+    this.routeIdentityEpochs.set(route, (this.routeIdentityEpochs.get(route) ?? 0) + 1)
     const cancelError = new LlmError(reason, code)
     const cancelRouteMaintains = () => {
       for (const [sessionKey, queue] of this.maintainingSessions) {
@@ -659,6 +662,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // the gate exactly like it waits for a closing route. The returned release
   // function is idempotent.
   gateRoute(route) {
+    this.routeIdentityEpochs.set(route, (this.routeIdentityEpochs.get(route) ?? 0) + 1)
     let release
     const gate = new Promise((resolve) => { release = resolve })
     let waiters = this.routeGates.get(route)
@@ -3938,7 +3942,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     return 'The local agent is out of quota'
   }
 
-  async ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags = 2, [FAILOVER_TRIED]: triedRoutes, [FAILOVER_ROUTE]: pinnedRoute } = {}) {
+  async ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags = 2, [FAILOVER_TRIED]: triedRoutes, [FAILOVER_ROUTE]: pinnedRoute, [FAILOVER_IDENTITY_CHANGED]: priorIdentityChanged = false } = {}) {
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     const record = named !== undefined ? { route: named, model: namedModel } : this.live.get(String(sessionId)) ?? this.deps.record(sessionId)
     const requestedRoute = record?.route
@@ -3952,17 +3956,27 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (resolution?.route == null && resolution?.allExhausted === true) {
       throw new LlmError(this.allExhaustedMessage(requestedRoute, resolution, tried), 'LOCAL_AGENT_QUOTA')
     }
-    const spec = route === undefined ? undefined : this.specOf(route)
-    if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')
-    // Resolve route-scoped prompt before opening the CLI session so quota failover to
-    // another account cannot carry reference material authorized only for the original account
-    // (or throw early if cross-account fallback is forbidden).
-    const effectivePrompt = typeof promptForRoute === 'function' ? promptForRoute(route) : prompt
+    const hadGateOrClosing = route !== undefined && (this.hasRouteGate(route) || this.closingRoutes.has(route))
+    const identityEpochBefore = route === undefined ? 0 : (this.routeIdentityEpochs.get(route) ?? 0)
     // An identity change in progress bars even an auxiliary one-shot: it would
     // spawn a CLI against the account being replaced. Waiting is safe here —
     // unlike askModels, a side-ask never runs inside the invalidation chain.
-    if (route !== undefined) await this.gateOfRoute(route)
-    signal?.throwIfAborted()
+    while (route !== undefined && (this.hasRouteGate(route) || this.closingRoutes.has(route))) {
+      await this.gateOfRoute(route)
+      const closing = this.closingRoutes.get(route)
+      if (closing !== undefined) await closing.catch(() => {})
+      signal?.throwIfAborted()
+    }
+    const spec = route === undefined ? undefined : this.specOf(route)
+    if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')
+    const identityChanged = priorIdentityChanged || hadGateOrClosing || (route !== undefined && (this.routeIdentityEpochs.get(route) ?? 0) !== identityEpochBefore)
+    // Resolve route-scoped prompt AFTER waiting behind any identity-change gate so
+    // quota failover OR an in-place account switch on the same route name cannot
+    // carry reference material authorized only for the prior account (or throw early
+    // if cross-account fallback is forbidden).
+    const effectivePrompt = typeof promptForRoute === 'function'
+      ? promptForRoute(identityChanged ? undefined : route)
+      : prompt
     // Same generation contract as the streaming path: an auxiliary ask that ends
     // successfully may only clear a cooldown when none fresher was written since
     // this attempt started.
@@ -4045,7 +4059,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         [FAILOVER_TRIED]: failoverNext.tried,
       })
     }
-    if (retry) return await this.ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags: retryCliFlags - 1, [FAILOVER_ROUTE]: route, [FAILOVER_TRIED]: tried })
+    if (retry) return await this.ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags: retryCliFlags - 1, [FAILOVER_ROUTE]: route, [FAILOVER_TRIED]: tried, [FAILOVER_IDENTITY_CHANGED]: identityChanged })
   }
 
   async dispose() {

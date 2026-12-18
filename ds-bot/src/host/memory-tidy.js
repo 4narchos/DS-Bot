@@ -229,7 +229,7 @@ export function installTidy(rt, memory) {
     const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper))
     const profileEpoch = job.scope.kind === 'bot' ? (profileVersion.get(key) ?? 0) : 0
     const profileHash = job.scope.kind === 'bot' ? profileHashOf(job.keeper) : undefined
-    let profileAudited = job.scope.kind === 'bot'
+    let profileAudited = false
     let teamCoreSnapshot = ''
     let usedLlm = false
     let changes = []
@@ -250,7 +250,7 @@ export function installTidy(rt, memory) {
       // If a profile audit was triggered while the secret vault is locked, wait until
       // it unlocks rather than running blind and losing the pending profile audit.
       if (profileChanged && vaultUnavailable) return
-      if (vaultUnavailable) profileAudited = false
+      let crossProviderUsed = false
       const scrubReference = (text) => {
         if (typeof text !== 'string' || text === '') return ''
         return redactSecretsForLog(rt.redactSecrets?.(text) ?? text)
@@ -282,7 +282,7 @@ export function installTidy(rt, memory) {
         : {
             ...(crossProviderRequest === undefined ? {} : { crossProviderText: mask?.(crossProviderRequest) ?? crossProviderRequest }),
             forbidCrossProvider: profileChanged,
-            onCrossProvider: () => { profileAudited = false },
+            onCrossProvider: () => { crossProviderUsed = true },
           }
       usedLlm = true
       let reply
@@ -292,7 +292,7 @@ export function installTidy(rt, memory) {
       } catch (error) {
         if (error?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED') {
           skippedCrossProvider = true
-          profileAudited = false
+          crossProviderUsed = true
           // Do not let a deferred profile audit starve regular tidy indefinitely when
           // the scope also has enough entries and regular tidy (changed/drift) is due:
           // fall back to a profile-free pass while keeping profileAuditPending for retry.
@@ -327,6 +327,7 @@ export function installTidy(rt, memory) {
           if (ended.length === 0) throw new Error('the memory tidy got no list of changes from the model')
         } else {
           changes = parsed
+          if (job.scope.kind === 'bot' && !vaultUnavailable && !crossProviderUsed) profileAudited = true
         }
       }
     }

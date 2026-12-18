@@ -915,13 +915,22 @@ export function installReview(rt, memory) {
           const rawInstructions = typeof keeper.instructions === 'string' ? keeper.instructions.trim() : ''
           const scrubbedInstructions = scrubReference(rawInstructions).trim()
           if (scrubbedInstructions !== '') instructions = clip(scrubbedInstructions, 2_000)
-          const agentsCtx = await resolveBotAgentsContext(rt, keeper, {
-            sessionId: retrySeen?.sessionId,
-            maxChars: 8_000,
-            scrub: scrubReference,
-          })
-          if (interrupted() || !alive()) return
-          agentsMd = agentsCtx?.text
+          const sid = retrySeen?.sessionId
+          const liveSession = typeof sid === 'string' && sid !== ''
+            ? (rt.ctx?.get?.('sessions')?.get?.(sid) ?? rt.ctx?.get?.('agents')?.get?.(sid)?.session)
+            : undefined
+          const isColdArchivedSession = typeof sid === 'string' && sid !== ''
+            && liveSession === undefined
+            && (sid !== rt.chatOf?.(keeper.id) || rt.pastOwners?.has?.(sid) === true)
+          if (!isColdArchivedSession) {
+            const agentsCtx = await resolveBotAgentsContext(rt, keeper, {
+              sessionId: sid,
+              maxChars: 8_000,
+              scrub: scrubReference,
+            })
+            if (interrupted() || !alive()) return
+            agentsMd = agentsCtx?.text
+          }
         }
       }
       const baseRequestArgs = { who, tag: tagged, teamWrites: teamWrites(), numbered, left, topics: existingTopics, sizes, today: today(), where: batch.where, earlier: fencedEarlier, fresh: fencedFresh, more, language }
