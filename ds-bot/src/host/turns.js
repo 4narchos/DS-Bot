@@ -2994,6 +2994,15 @@ export function install(rt) {
         }
         break
       }
+      case 'step/end': {
+        // Any step-scoped tool/PTC sub-call that did not emit a matching completion
+        // record must never leak into the next step's model phase and block STEER_CUT.
+        if (entry.calls !== undefined && entry.calls.size > 0) {
+          entry.calls.clear()
+          showCall(id, entry)
+        }
+        break
+      }
       case 'turn/start': {
         // A model that could not be applied before is tried again now that a turn has
         // proved its Session can be reached; the first try may have come too early (#1937).

@@ -678,3 +678,33 @@ test('real DSH ReactLoopAgent: sendUser(mode=steer) on a running session does no
   await rig.agent.whenIdle()
   assert.deepEqual(committedUserTexts(rig.agent), ['SLOW_FIRST', 'URGENT_STEER'])
 })
+
+test('real DSH ReactLoopAgent: step/end clears unpaired PTC sub-calls so STEER_CUT still fires on step 2', async (t) => {
+  const rig = await createSteerLoopRig(t, { toolOnFirstCall: true, holdCallNumbers: new Set([2]) })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'STEP_ONE' }], source: { kind: 'user' } }))
+  await rig.toolStarted.promise
+
+  // Simulate an unpaired PTC sub-call that never emitted `tool/ptc-dispatch` before `step/end`.
+  rig.agent.session.append('tool/ptc-dispatch-start', {
+    rootCallId: 'call-1',
+    parentCallId: 'call-1',
+    subCallId: 'leaked-ptc-sub-1',
+    name: 'bash',
+    arguments: { command: 'sleep 10' },
+  })
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.has('leaked-ptc-sub-1'), true)
+
+  rig.toolGate.resolve()
+  await rig.callStarted.get(2).promise
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0, 'step/end must clear unpaired step calls before step 2 model phase')
+
+  // Steering during step 2's model call must cut immediately instead of waiting behind leaked calls.
+  rig.agent.steer(createUserMessage({ content: [{ type: 'text', text: 'CUT_STEP_TWO' }], source: { kind: 'user' } }))
+  await Promise.race([
+    rig.agent.whenIdle(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('STEER_CUT blocked by leaked entry.calls after step/end')), 3_000)),
+  ])
+
+  assert.deepEqual(committedUserTexts(rig.agent), ['STEP_ONE', 'CUT_STEP_TWO'])
+})
