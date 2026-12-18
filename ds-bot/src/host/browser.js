@@ -352,10 +352,22 @@ export function safeBrowserRequestUrl(value, { navigation = false } = {}) {
   if (!navigation && (parsed.protocol === 'ws:' || parsed.protocol === 'wss:')) {
     return parsed.username === '' && parsed.password === '' && !isMetadataBrowserHost(parsed.hostname)
   }
-  if (!navigation && (parsed.protocol === 'about:' || parsed.protocol === 'data:' || parsed.protocol === 'blob:')) {
+  if (parsed.protocol === 'blob:') {
+    // Reject blob URLs carrying a cloud metadata origin; allow ordinary blob documents and subresources.
+    try {
+      const inner = new URL(parsed.pathname)
+      if (isMetadataBrowserHost(inner.hostname)) return false
+    } catch { /* opaque/null blob origin */ }
     return true
   }
-  return parsed.href === 'about:blank' || parsed.protocol === 'chrome-error:'
+  if (parsed.protocol === 'data:'
+    || parsed.href === 'about:blank'
+    || parsed.href === 'about:srcdoc'
+    || parsed.protocol === 'chrome-error:'
+    || parsed.protocol === 'chrome-extension:') {
+    return true
+  }
+  return !navigation && parsed.protocol === 'about:'
 }
 
 export const OPEN_BROWSER_BAD_URL = 'That address cannot open in your browser panel. Give a credential-free http(s) URL (a local preview such as http://localhost:5173/ works).'

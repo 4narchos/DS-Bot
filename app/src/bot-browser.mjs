@@ -34,16 +34,18 @@ function isMetadataHost(hostname) {
   return /^169\.254\.\d+\.\d+$/.test(ipv4Host) || host === 'fd00:ec2::254' || host === 'metadata.google.internal'
 }
 
-async function hostResolvesToMetadata(hostname, lookupImpl) {
+async function resolveMetadataStatus(hostname, lookupImpl) {
   const bare = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
-  if (!bare) return false
-  if (isMetadataHost(bare)) return true
-  if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return false
+  if (!bare) return { blocked: false, cacheable: false }
+  if (isMetadataHost(bare)) return { blocked: true, cacheable: false }
+  if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return { blocked: false, cacheable: false }
   try {
     const records = await lookupImpl(bare, { all: true, verbatim: true })
-    return Array.isArray(records) && records.some(r => typeof r?.address === 'string' && isMetadataHost(r.address))
+    if (!Array.isArray(records) || records.length === 0) return { blocked: false, cacheable: false }
+    const blocked = records.some(r => typeof r?.address === 'string' && isMetadataHost(r.address))
+    return { blocked, cacheable: !blocked }
   } catch {
-    return false
+    return { blocked: false, cacheable: false }
   }
 }
 
@@ -225,13 +227,38 @@ export class BotBrowserGuests {
       if (handler) handler(event, item, source)
       else event.preventDefault()
     })
+    const DNS_CACHE_TTL_MS = 30_000
+    const DNS_CACHE_MAX = 512
+    const dnsCache = new Map()
     const inflightDns = new Map()
+    const rememberSafeHost = (key) => {
+      if (dnsCache.size >= DNS_CACHE_MAX) {
+        const oldest = dnsCache.keys().next().value
+        if (oldest !== undefined) dnsCache.delete(oldest)
+      }
+      dnsCache.set(key, Date.now() + DNS_CACHE_TTL_MS)
+    }
     const checkDnsMetadata = (hostname, isMain) => {
-      if (isMain) return hostResolvesToMetadata(hostname, this.lookup)
       const key = String(hostname ?? '').toLowerCase()
+      if (!isMain) {
+        const expiresAt = dnsCache.get(key)
+        if (expiresAt !== undefined && expiresAt > Date.now()) return Promise.resolve(false)
+        if (expiresAt !== undefined) dnsCache.delete(key)
+      }
+      if (isMain) {
+        return resolveMetadataStatus(hostname, this.lookup).then(({ blocked, cacheable }) => {
+          if (blocked) dnsCache.delete(key)
+          else if (cacheable) rememberSafeHost(key)
+          return blocked
+        })
+      }
       let pending = inflightDns.get(key)
       if (pending === undefined) {
-        pending = hostResolvesToMetadata(hostname, this.lookup).finally(() => {
+        pending = resolveMetadataStatus(hostname, this.lookup).then(({ blocked, cacheable }) => {
+          if (blocked) dnsCache.delete(key)
+          else if (cacheable) rememberSafeHost(key)
+          return blocked
+        }).finally(() => {
           if (inflightDns.get(key) === pending) inflightDns.delete(key)
         })
         inflightDns.set(key, pending)

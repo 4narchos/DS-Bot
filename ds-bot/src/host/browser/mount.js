@@ -65,12 +65,13 @@ async function saveShot(ctx, value) {
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000
 const DEFAULT_MAX_SESSIONS = 4
+const DEFAULT_CAP_RECLAIM_DELAY_MS = 30_000
 
 /**
  * @param {any} ctx
- * @param {{ toolDefs: any[], defineTool: Function, keyOf: (exec: any) => Promise<string|undefined>, profileRoot: string, downloadRoot?: string, downloadRoots?: (botId: string) => Promise<string[]>, uploadRoots?: (botId: string) => Promise<string[]>, headless: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, idleTimeoutMs?: number, maxSessions?: number, authorize?: (exec: any, botId: string, action: any) => Promise<void>, completeFor?: (exec: any) => Function, connect?: (botId: string, downloadRoots?: string[]) => Promise<string>, getHold?: (botId: string) => any, onHold?: (botId: string, hold: any) => void, subscribeHolds?: (listener: (botId: string, hold: any) => void) => (() => void) | undefined, onPreStep?: (fn: (payload: { agent: any, signal?: AbortSignal }) => Promise<void>) => (() => void) | undefined, openSession?: typeof openBotBrowser, api?: object, register?: (tool: any) => void }} options
+ * @param {{ toolDefs: any[], defineTool: Function, keyOf: (exec: any) => Promise<string|undefined>, profileRoot: string, downloadRoot?: string, downloadRoots?: (botId: string) => Promise<string[]>, uploadRoots?: (botId: string) => Promise<string[]>, headless: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, idleTimeoutMs?: number, maxSessions?: number, capReclaimDelayMs?: number, authorize?: (exec: any, botId: string, action: any) => Promise<void>, completeFor?: (exec: any) => Function, connect?: (botId: string, downloadRoots?: string[]) => Promise<string>, getHold?: (botId: string) => any, onHold?: (botId: string, hold: any) => void, subscribeHolds?: (listener: (botId: string, hold: any) => void) => (() => void) | undefined, onPreStep?: (fn: (payload: { agent: any, signal?: AbortSignal }) => Promise<void>) => (() => void) | undefined, openSession?: typeof openBotBrowser, api?: object, register?: (tool: any) => void }} options
  */
-export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRoot, downloadRoot, downloadRoots, uploadRoots, headless, playwrightUrl, executablePath, actionTimeout, downloadGraceMs, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxSessions = DEFAULT_MAX_SESSIONS, authorize, completeFor, connect, getHold, onHold, subscribeHolds, onPreStep, openSession = openBotBrowser, api, register }) {
+export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRoot, downloadRoot, downloadRoots, uploadRoots, headless, playwrightUrl, executablePath, actionTimeout, downloadGraceMs, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxSessions = DEFAULT_MAX_SESSIONS, capReclaimDelayMs = Math.min(idleTimeoutMs || DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_CAP_RECLAIM_DELAY_MS), authorize, completeFor, connect, getHold, onHold, subscribeHolds, onPreStep, openSession = openBotBrowser, api, register }) {
   const sessions = new Map()
   const closingSessions = new Map()
   const openedSessions = new Map()
@@ -78,6 +79,8 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   const inFlight = new Map()
   const idleTimers = new Map()
   const lastUsed = new Map()
+  const lastActiveAt = new Map()
+  let capReclaimTimer = null
   let useSeq = 0
   let disposed = false
   const names = new Set(toolDefs.map(tool => tool.name))
@@ -90,9 +93,16 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
       idleTimers.delete(botId)
     }
   }
+  const clearCapReclaim = () => {
+    if (capReclaimTimer !== null) {
+      clearTimeout(capReclaimTimer)
+      capReclaimTimer = null
+    }
+  }
   const clearAllIdle = () => {
     for (const timer of idleTimers.values()) clearTimeout(timer)
     idleTimers.clear()
+    clearCapReclaim()
   }
   const trackClosing = (botId, entry) => {
     const prev = closingSessions.get(botId) ?? Promise.resolve()
@@ -107,6 +117,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   const evictSession = botId => {
     clearIdle(botId)
     lastUsed.delete(botId)
+    lastActiveAt.delete(botId)
     openedSessions.delete(botId)
     const entry = sessions.get(botId)
     if (entry === undefined) return
@@ -130,17 +141,49 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   }
   const touch = botId => {
     lastUsed.set(botId, ++useSeq)
+    lastActiveAt.set(botId, Date.now())
     if (!isBusy(botId)) scheduleIdle(botId)
   }
-  const enforceSessionCap = (protectBotId, targetSize = maxSessions - 1) => {
+  const enforceSessionCap = (protectBotId, targetSize = maxSessions - 1, minIdleMs = 0) => {
     if (connect || !maxSessions || maxSessions <= 0 || sessions.size <= targetSize) return
+    const now = minIdleMs > 0 ? Date.now() : 0
     const victims = [...sessions.keys()]
-      .filter(id => id !== protectBotId && !isBusy(id) && !isHeld(id))
+      .filter(id => id !== protectBotId
+        && !isBusy(id)
+        && !isHeld(id)
+        && (minIdleMs <= 0 || (now - (lastActiveAt.get(id) ?? 0)) >= minIdleMs))
       .sort((a, b) => (lastUsed.get(a) ?? 0) - (lastUsed.get(b) ?? 0))
     for (const victimId of victims) {
       if (sessions.size <= targetSize) break
       evictSession(victimId)
     }
+  }
+  // When concurrent multi-Bot calls briefly exceed maxSessions, never tear down a
+  // just-finished Bot's session (which would invalidate its fresh page snapshot before
+  // its next click). Instead, trim excess idle LRU sessions after `capReclaimDelayMs`.
+  const scheduleCapReclaim = (delayMs = capReclaimDelayMs) => {
+    if (connect || disposed || !maxSessions || maxSessions <= 0 || sessions.size <= maxSessions) {
+      clearCapReclaim()
+      return
+    }
+    if (capReclaimTimer !== null) return
+    const wait = Math.max(1, delayMs)
+    capReclaimTimer = setTimeout(() => {
+      capReclaimTimer = null
+      if (disposed || sessions.size <= maxSessions) return
+      enforceSessionCap(undefined, maxSessions, capReclaimDelayMs)
+      if (sessions.size > maxSessions) {
+        const now = Date.now()
+        let nextWait = capReclaimDelayMs
+        for (const id of sessions.keys()) {
+          if (isBusy(id) || isHeld(id)) continue
+          const remaining = capReclaimDelayMs - (now - (lastActiveAt.get(id) ?? 0))
+          if (remaining > 0 && remaining < nextWait) nextWait = remaining
+        }
+        scheduleCapReclaim(nextWait)
+      }
+    }, wait)
+    capReclaimTimer.unref?.()
   }
   // Tool results persist their rendered blocks, so changing render() cannot fix
   // old screenshots. Replace only this plugin's malformed image blocks through
@@ -285,6 +328,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     disposed = true
     clearAllIdle()
     lastUsed.clear()
+    lastActiveAt.clear()
     openedSessions.clear()
     closing = (async () => {
       try { offPreStep?.() } catch { /* ignore */ }
@@ -302,6 +346,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   async function drop(botId) {
     clearIdle(botId)
     lastUsed.delete(botId)
+    lastActiveAt.delete(botId)
     openedSessions.delete(botId)
     const session = sessions.get(botId)
     sessions.delete(botId)
@@ -327,6 +372,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
           inFlight.set(botId, (inFlight.get(botId) ?? 0) + 1)
           clearIdle(botId)
           lastUsed.set(botId, ++useSeq)
+          lastActiveAt.set(botId, Date.now())
           try {
             let session = sessions.get(botId)
             if (spec.needsBrowser && session === undefined) {
@@ -418,7 +464,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
             else inFlight.set(botId, remaining)
             if (sessions.has(botId)) touch(botId)
             if (!isBusy(botId) && sessions.size > maxSessions) {
-              enforceSessionCap(undefined, maxSessions)
+              scheduleCapReclaim()
             }
           }
         },

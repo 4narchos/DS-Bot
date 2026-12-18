@@ -159,4 +159,17 @@ test('guest network guards block hostnames resolving to cloud metadata and conne
   assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: '::ffff:169.254.169.254' }), { cancel: true })
   assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: 'fd00:ec2::254' }), { cancel: true })
   assert.deepEqual(await askHeaders({ url: 'http://localhost:5173/', ip: '127.0.0.1' }), { cancel: false })
+
+  // Positive subresource DNS results are short-TTL cached while mainFrame always refreshes.
+  let count = 0
+  const countingLookup = async () => { count += 1; return [{ address: '93.184.216.34', family: 4 }] }
+  const cachedGuests = new BotBrowserGuests({ session: electron.session, origin: () => ORIGIN, devTools: false, lookup: countingLookup })
+  const { partition: p2 } = cachedGuests.acquire(electron.owner, 'bot:b')
+  const askBefore2 = details => new Promise(resolve => electron.sessions.get(p2).beforeRequest(details, resolve))
+  assert.deepEqual(await askBefore2({ url: 'https://cdn.example/a.js', resourceType: 'script' }), { cancel: false })
+  assert.deepEqual(await askBefore2({ url: 'https://cdn.example/b.js', resourceType: 'script' }), { cancel: false })
+  assert.deepEqual(await askBefore2({ url: 'https://cdn.example/c.css', resourceType: 'stylesheet' }), { cancel: false })
+  assert.equal(count, 1, 'subresources on the same verified host reuse the short-TTL DNS cache')
+  assert.deepEqual(await askBefore2({ url: 'https://cdn.example/', resourceType: 'mainFrame' }), { cancel: false })
+  assert.equal(count, 2, 'mainFrame navigations bypass the cache for fresh DNS checks')
 })

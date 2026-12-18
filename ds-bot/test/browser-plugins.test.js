@@ -1455,7 +1455,7 @@ test('browser guard proxy terminates downstream HTTP response when upstream disc
   assert.notEqual(outcome, 'complete', 'truncated upstream body must not appear complete')
 })
 
-test('mountBrowserPlugin reclaims excess idle sessions after concurrent multi-Bot launches exceed maxSessions', async (t) => {
+test('mountBrowserPlugin preserves a just-finished Bot snapshot across concurrent cap bursts and reclaims excess idle sessions after grace', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ds-bot-cap-reclaim-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -1463,6 +1463,7 @@ test('mountBrowserPlugin reclaims excess idle sessions after concurrent multi-Bo
   const api = {}
   const opened = []
   const closed = []
+  let seq = 0
   let releaseA
   let releaseB
 
@@ -1473,12 +1474,14 @@ test('mountBrowserPlugin reclaims excess idle sessions after concurrent multi-Bo
       description: 'Probe',
       parameters: {},
       needsBrowser: true,
-      async execute(_args, { botId }) {
-        await new Promise(resolve => {
-          if (botId === 'a') releaseA = resolve
-          else releaseB = resolve
-        })
-        return botId
+      async execute(args, { botId, session }) {
+        if (args.wait) {
+          await new Promise(resolve => {
+            if (botId === 'a') releaseA = resolve
+            else releaseB = resolve
+          })
+        }
+        return `${botId}:${session.id}`
       },
     }],
     defineTool: spec => spec,
@@ -1488,31 +1491,126 @@ test('mountBrowserPlugin reclaims excess idle sessions after concurrent multi-Bo
     headless: true,
     maxSessions: 1,
     idleTimeoutMs: 60_000,
+    capReclaimDelayMs: 60,
     async openSession({ botId }) {
-      opened.push(botId)
+      const id = ++seq
+      opened.push(`${botId}:${id}`)
       return {
+        id,
         signal: new AbortController().signal,
-        async close() { closed.push(botId) },
+        async close() { closed.push(`${botId}:${id}`) },
       }
     },
   })
   t.after(() => api.dispose())
 
   const tool = registered.get('cap_probe')
-  const callA = tool.execute({}, { botId: 'a', signal: new AbortController().signal })
-  const callB = tool.execute({}, { botId: 'b', signal: new AbortController().signal })
-  await new Promise(resolve => setTimeout(resolve, 25))
-  assert.deepEqual(opened, ['a', 'b'])
+  const callA = tool.execute({ wait: true }, { botId: 'a', signal: new AbortController().signal })
+  const callB = tool.execute({ wait: true }, { botId: 'b', signal: new AbortController().signal })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(opened, ['a:1', 'b:2'])
   assert.deepEqual(closed, [])
 
+  // Bot A finishes first while Bot B is still running: Bot A keeps its live session so its
+  // immediate follow-up click still hits the same snapshot instead of tearing down mid-turn.
   releaseA()
-  assert.equal(await callA, 'a')
-  await new Promise(resolve => setTimeout(resolve, 10))
-  // Bot A finished while Bot B is still running: idle excess Bot A is reclaimed immediately so live count returns to maxSessions (1).
-  assert.deepEqual(closed, ['a'])
+  assert.equal(await callA, 'a:1')
+  assert.deepEqual(closed, [])
+  assert.equal(await tool.execute({ wait: false }, { botId: 'a', signal: new AbortController().signal }), 'a:1')
+  assert.deepEqual(opened, ['a:1', 'b:2'], 'follow-up call on Bot A must reuse its live session')
 
   releaseB()
-  assert.equal(await callB, 'b')
-  await new Promise(resolve => setTimeout(resolve, 10))
-  assert.deepEqual(closed, ['a'], 'remaining single session stays within maxSessions')
+  assert.equal(await callB, 'b:2')
+  // Wait past capReclaimDelayMs so excess idle LRU session (a:1) is reclaimed down to maxSessions (1).
+  await new Promise(resolve => setTimeout(resolve, 110))
+  assert.deepEqual(closed, ['a:1'])
+})
+
+test('safeBrowserRequestUrl allows srcdoc/data/blob/PDF-viewer documents while blocking dangerous schemes and metadata blobs', async () => {
+  const { safeBrowserRequestUrl, safeOpenBrowserUrl } = await import('../src/host/browser.js')
+
+  // Explicit tool entry stays strict http(s) only.
+  assert.equal(safeOpenBrowserUrl('data:text/html,<h1>x</h1>'), null)
+  assert.equal(safeOpenBrowserUrl('blob:https://example.com/123'), null)
+  assert.equal(safeOpenBrowserUrl('about:srcdoc'), null)
+  assert.equal(safeOpenBrowserUrl('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html'), null)
+
+  // Request-layer Document navigation allows embedded iframe / PDF viewer documents.
+  assert.equal(safeBrowserRequestUrl('about:srcdoc', { navigation: true }), true)
+  assert.equal(safeBrowserRequestUrl('about:blank', { navigation: true }), true)
+  assert.equal(safeBrowserRequestUrl('data:text/html,<p>mail</p>', { navigation: true }), true)
+  assert.equal(safeBrowserRequestUrl('blob:https://example.com/uuid-1', { navigation: true }), true)
+  assert.equal(safeBrowserRequestUrl('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html', { navigation: true }), true)
+
+  // Dangerous schemes, credentials, and metadata origins stay blocked.
+  assert.equal(safeBrowserRequestUrl('file:///etc/passwd', { navigation: true }), false)
+  assert.equal(safeBrowserRequestUrl('javascript:alert(1)', { navigation: true }), false)
+  assert.equal(safeBrowserRequestUrl('chrome://settings', { navigation: true }), false)
+  assert.equal(safeBrowserRequestUrl('http://user:pass@example.com/', { navigation: true }), false)
+  assert.equal(safeBrowserRequestUrl('http://169.254.169.254/latest/meta-data/', { navigation: true }), false)
+  assert.equal(safeBrowserRequestUrl('blob:http://169.254.169.254/uuid-meta', { navigation: true }), false)
+})
+
+test('browser guard proxy falls back across multiple DNS-verified addresses for direct HTTP and CONNECT', async (t) => {
+  const { createServer, request: httpRequest } = await import('node:http')
+  const { createServer: createNetServer } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  // Listen only on IPv4 127.0.0.1 so an IPv6 ::1 first-record fails fast and must fall back to 127.0.0.1.
+  const origin = createServer((_req, res) => { res.writeHead(200); res.end('v4-fallback-ok') })
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => origin.close(resolve)))
+  const originPort = origin.address().port
+
+  const tcpTarget = createNetServer(sock => { sock.end('tcp-v4-ok') })
+  await new Promise(resolve => tcpTarget.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => tcpTarget.close(resolve)))
+  const tcpPort = tcpTarget.address().port
+
+  const guard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async () => [
+      { address: '::1', family: 6 },
+      { address: '127.0.0.1', family: 4 },
+    ],
+  })
+  t.after(() => guard.close())
+  const guardPort = Number(new URL(guard.proxy.server).port)
+
+  const httpBody = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: guardPort,
+      method: 'GET',
+      path: `http://dualstack.example:${originPort}/ok`,
+      headers: { host: `dualstack.example:${originPort}` },
+    }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.deepEqual(httpBody, { status: 200, body: 'v4-fallback-ok' })
+
+  const connectBody = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: guardPort,
+      method: 'CONNECT',
+      path: `dualstack.example:${tcpPort}`,
+    })
+    req.on('connect', (res, socket, head) => {
+      const chunks = head?.length ? [head] : []
+      socket.on('data', c => chunks.push(c))
+      socket.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+      socket.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.deepEqual(connectBody, { status: 200, body: 'tcp-v4-ok' })
 })

@@ -116,7 +116,10 @@ export async function resolvePinnedBrowserTarget(hostname, lookupFn = defaultDns
   if (!bare) return { ok: false, status: 400, reason: 'invalid host' }
   if (isMetadataBrowserHost(bare)) return { ok: false, status: 403, reason: 'metadata host blocked' }
   const ipFamily = isIP(bare)
-  if (ipFamily !== 0) return { ok: true, address: bare, family: ipFamily }
+  if (ipFamily !== 0) {
+    const single = { address: bare, family: ipFamily }
+    return { ok: true, address: bare, family: ipFamily, addresses: [single] }
+  }
   let records
   try {
     records = await lookupFn(bare, { all: true, verbatim: true })
@@ -128,8 +131,86 @@ export async function resolvePinnedBrowserTarget(hostname, lookupFn = defaultDns
   if (valid.some(r => isMetadataBrowserHost(r.address))) {
     return { ok: false, status: 403, reason: 'metadata address blocked' }
   }
-  const first = valid[0]
-  return { ok: true, address: first.address, family: first.family || isIP(first.address) || 4 }
+  const seen = new Set()
+  const addresses = []
+  for (const r of valid) {
+    if (seen.has(r.address)) continue
+    seen.add(r.address)
+    addresses.push({ address: r.address, family: r.family || isIP(r.address) || 4 })
+  }
+  const first = addresses[0]
+  return { ok: true, address: first.address, family: first.family, addresses }
+}
+
+// Connect sequentially across all DNS-verified non-metadata candidate addresses
+// (preserving IPv6->IPv4 Happy Eyeballs fallback when the first resolved address
+// has no route), while propagating client aborts and proxy shutdown immediately.
+function connectVerifiedTarget({ addresses, port, trackSocket, trackInflight, cancelSource }) {
+  return new Promise((resolve, reject) => {
+    const candidates = Array.isArray(addresses) && addresses.length > 0 ? addresses : []
+    if (candidates.length === 0) {
+      reject(Object.assign(new Error('No verified target addresses.'), { status: 502 }))
+      return
+    }
+    let settled = false
+    let activeSocket = null
+    let index = 0
+    let lastError = null
+    let untrack = () => {}
+    const onCancel = () => {
+      if (settled) return
+      settled = true
+      activeSocket?.destroy()
+      cleanup()
+      reject(Object.assign(new Error('Connection cancelled.'), { status: 502 }))
+    }
+    const cleanup = () => {
+      untrack()
+      cancelSource?.off?.('aborted', onCancel)
+      cancelSource?.off?.('close', onCancel)
+    }
+    untrack = trackInflight(onCancel)
+    cancelSource?.once?.('aborted', onCancel)
+    cancelSource?.once?.('close', onCancel)
+
+    const tryNext = () => {
+      if (settled) return
+      if (index >= candidates.length) {
+        settled = true
+        cleanup()
+        reject(Object.assign(lastError ?? new Error('Connection failed.'), { status: 502 }))
+        return
+      }
+      const candidate = candidates[index++]
+      const socket = trackSocket(netConnect({
+        host: candidate.address,
+        port,
+        family: candidate.family,
+      }))
+      activeSocket = socket
+      const onError = error => {
+        if (settled) return
+        lastError = error
+        socket.off('connect', onConnect)
+        socket.destroy()
+        tryNext()
+      }
+      const onConnect = () => {
+        if (settled) {
+          socket.destroy()
+          return
+        }
+        settled = true
+        socket.off('error', onError)
+        cleanup()
+        resolve(socket)
+      }
+      socket.once('error', onError)
+      socket.once('connect', onConnect)
+    }
+
+    tryNext()
+  })
 }
 
 // Open an isolated (`new Agent({ keepAlive: false })`) TCP tunnel to the upstream
@@ -281,15 +362,34 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
     // Always use an isolated non-pooled Agent per request so every request opens a
     // dedicated socket to the verified IP without reusing globalAgent pools or
     // inheriting Node 24's `NODE_USE_ENV_PROXY` globalAgent proxy configuration.
+    let directSocket = null
+    if (!upstreamProxy) {
+      try {
+        directSocket = await connectVerifiedTarget({
+          addresses: pinned.addresses,
+          port,
+          trackSocket,
+          trackInflight,
+          cancelSource: req,
+        })
+      } catch (error) {
+        if (req.destroyed || res.destroyed) return
+        res.writeHead(error?.status ?? 502, { connection: 'close' })
+        res.end()
+        return
+      }
+    }
     const requestAgent = new Agent({ keepAlive: false })
     if (tunnel) {
       requestAgent.createConnection = () => {
         if (tunnel.head?.length) tunnel.socket.unshift(tunnel.head)
         return tunnel.socket
       }
+    } else if (directSocket) {
+      requestAgent.createConnection = () => directSocket
     }
     const pinnedAuthority = `${formatHostForAuthority(pinned.address)}${parsed.port ? `:${port}` : ''}`
-    const options = tunnel
+    const options = tunnel || directSocket
       ? {
         agent: requestAgent,
         method: req.method,
@@ -329,6 +429,7 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
     }
     const abortDownstream = () => {
       tunnel?.socket?.destroy()
+      directSocket?.destroy()
       cleanup()
       if (!res.headersSent) {
         res.writeHead(502, { connection: 'close' })
@@ -351,6 +452,7 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
       activeUpstreamRes?.destroy()
       upstream.destroy()
       tunnel?.socket?.destroy()
+      directSocket?.destroy()
       requestAgent.destroy()
     })
     upstream.on('error', abortDownstream)
@@ -359,6 +461,7 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
         activeUpstreamRes?.destroy()
         upstream.destroy()
         tunnel?.socket?.destroy()
+        directSocket?.destroy()
       }
       cleanup()
     })
@@ -366,6 +469,7 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
       activeUpstreamRes?.destroy()
       upstream.destroy()
       tunnel?.socket?.destroy()
+      directSocket?.destroy()
       cleanup()
     })
     req.pipe(upstream)
@@ -429,27 +533,29 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
       return
     }
 
-    const upstreamSocket = trackSocket(netConnect({
-      host: pinned.address,
-      port: target.port,
-      family: pinned.family,
-    }))
-    upstreamSocket.on('error', () => {
-      if (!clientSocket.destroyed) {
-        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
-      }
-    })
-    upstreamSocket.once('connect', () => {
+    try {
+      const upstreamSocket = await connectVerifiedTarget({
+        addresses: pinned.addresses,
+        port: target.port,
+        trackSocket,
+        trackInflight,
+        cancelSource: clientSocket,
+      })
       if (clientSocket.destroyed) {
         upstreamSocket.destroy()
         return
       }
+      upstreamSocket.on('error', () => clientSocket.destroy())
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
       if (head?.length) upstreamSocket.write(head)
       clientSocket.pipe(upstreamSocket)
       upstreamSocket.pipe(clientSocket)
-    })
-    clientSocket.once('close', () => upstreamSocket.destroy())
+      clientSocket.once('close', () => upstreamSocket.destroy())
+    } catch {
+      if (!clientSocket.destroyed) {
+        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+      }
+    }
   })
 
   // Plain non-CONNECT Upgrade requests (if any) are refused; Chromium uses CONNECT for ws:/wss:.
