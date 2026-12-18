@@ -311,21 +311,21 @@ const presetLabel = (value: string, options?: { value: string; name: string }[])
 // only a non-empty string means the group sets one preset for every member.
 const hasRoomPermission = (room: Room) => Boolean(room.permission)
 
-// Turning off a non-Full-access group override restores each member's own preset
-// (or the host default preset when the member has none). Ask once more if that
-// grants any member Full access.
-function clearingRestoresFullAccess(room: Room, bots: Bot[], defaultPreset?: string): boolean {
-  if (room.permission === 'danger-full-access') return false
-  const members = new Set(room.members ?? [])
-  return bots.some(bot => members.has(bot.id) && (bot.permission || defaultPreset) === 'danger-full-access')
-}
-
-// Full access asks once more before it is written (roles-and-permissions); every
-// other preset, and clearing one that cannot restore Full access, writes at once.
-// `write` re-checks the host state.
-function pickPreset(permission: string | null, write: () => void, confirmClearFullAccess = false) {
-  if (permission !== 'danger-full-access' && !(permission === null && confirmClearFullAccess)) { write(); return }
-  confirmDanger(t('Use Full access?'), t('Full access'), write, t('Edit files and run commands without asking.'))
+// Full access asks once more before it is written (roles-and-permissions).
+// Turning off a restrictive group override also confirms, because it restores each
+// member's own permissions on the host (which may include Full access even if an
+// optimistic member change is still in flight or later rejected). Turning off an
+// override that is already Full access can never widen access and writes at once.
+function pickPreset(permission: string | null, write: () => void, currentRoomPermission?: string | null) {
+  if (permission === 'danger-full-access') {
+    confirmDanger(t('Use Full access?'), t('Full access'), write, t('Edit files and run commands without asking.'))
+    return
+  }
+  if (permission === null && Boolean(currentRoomPermission) && currentRoomPermission !== 'danger-full-access') {
+    confirmDanger(t('Turn off shared permissions?'), t('Turn off'), write, t('Members with Full access can edit files and run commands without asking.'))
+    return
+  }
+  write()
 }
 
 // The presets DeepSeek Harness offers, as one segmented choice (permission-picker.js).
@@ -699,7 +699,7 @@ export function GroupSettings({ route, navigation }: any) {
   const update = (patch: Record<string, unknown>) => { if (!readOnlyNow.current) void run('update-room', { id: room.id, ...patch }) }
   const setPermission = (permission: string | null) => {
     if (!readOnlyNow.current) {
-      pickPreset(permission, () => update({ permission }), clearingRestoresFullAccess(room, bots, permissions?.defaultPreset))
+      pickPreset(permission, () => update({ permission }), room.permission)
     }
   }
   const upload = async () => {

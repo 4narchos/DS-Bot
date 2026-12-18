@@ -1519,6 +1519,51 @@ test('a same-revision event from the computer rebuilds full state instead of sta
   assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
 })
 
+test('a same-boot host that replaced state at the same revision while disconnected rebuilds once on reconnect', async (t) => {
+  let host: TeamState = {
+    revision: 5,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'read-only' }],
+  }
+  const asked: number[] = []
+  let opens = 0
+  const h = mountUseTeamLink({
+    onOpen(attempt) { opens = attempt },
+    async onHelloCall() {
+      return { api: 1, capabilities: [], boot: 'boot-same', seq: 0, revision: host.revision }
+    },
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      return since === host.revision
+        ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState
+        : structuredClone(host)
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(opens, 1)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'read-only')
+
+  // Phone disconnects; while offline, same host adopts a different team file that happens to have revision 5.
+  h.dropLink()
+  host = {
+    ...structuredClone(host),
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'danger-full-access' }],
+  }
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(opens, 2)
+  assert.equal(asked.at(-1), -1, 'same-boot same-revision reconnect reads full state once')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
+
+  // Subsequent refreshes resume incremental sync.
+  h.render().refresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), 5)
+})
+
 test('a guessed write still on the wire when the link drops makes the next link to that computer read the whole state', async (t) => {
   const host: TeamState = {
     revision: 5,

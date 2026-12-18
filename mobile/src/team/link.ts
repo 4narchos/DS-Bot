@@ -556,12 +556,12 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         // back down. A state taken on an earlier link whose boot was never told counts
         // as a restart too.
         const restarted = hostBoot.current === undefined ? bootUnknown.current : hostBoot.current !== helloResult.boot
-        const rolledBack = typeof helloResult.revision === 'number'
+        const rolledBackOrSame = typeof helloResult.revision === 'number'
           && revisionBeforeHello >= 0
-          && helloResult.revision < revisionBeforeHello
+          && helloResult.revision <= revisionBeforeHello
         hostBoot.current = helloResult.boot
         bootUnknown.current = false
-        if (restarted || rolledBack) {
+        if (restarted || rolledBackOrSame) {
           rebuild()
           void poll()
         }

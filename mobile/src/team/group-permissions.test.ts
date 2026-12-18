@@ -355,22 +355,26 @@ test('group settings still lets the user clear a saved permission when the host 
   assert.equal(nodes(emptyTree).find(node => node.props.accessibilityRole === 'switch'), undefined)
 })
 
-test('turning off shared group permission confirms when a member would regain Full access (directly or via host default)', () => {
-  for (const scenario of ['member-full', 'default-full', 'member-safe'] as const) {
+test('turning off a non-Full-access shared group permission always confirms, even after optimistic member edits', () => {
+  for (const scenario of ['member-full', 'default-full', 'optimistic-removed-member', 'cancel'] as const) {
     const writes: unknown[] = []
     const prompts: string[] = []
     let confirm: (() => void) | undefined
     const team: Record<string, unknown> = settingsTeam(
-      { permission: 'read-only', members: ['b1'] },
+      {
+        permission: 'read-only',
+        // In optimistic-removed-member, the Full access bot was optimistically removed locally
+        // even though the host will reject shrinking a 2-bot group.
+        members: scenario === 'optimistic-removed-member' ? ['b2'] : ['b1'],
+      },
       scenario === 'default-full'
         ? { permissions: { options: OPTIONS, defaultPreset: 'danger-full-access' } }
         : undefined,
     )
-    team.bots = [{
-      id: 'b1',
-      name: 'Chief',
-      ...(scenario === 'member-full' ? { permission: 'danger-full-access' } : scenario === 'member-safe' ? { permission: 'workspace-write' } : {}),
-    }]
+    team.bots = [
+      { id: 'b1', name: 'Chief', ...(scenario === 'member-full' || scenario === 'optimistic-removed-member' ? { permission: 'danger-full-access' } : {}) },
+      { id: 'b2', name: 'Coder', permission: 'workspace-write' },
+    ]
     const { render } = screen(
       team,
       async (name, body) => { writes.push([name, body]); return {} },
@@ -379,14 +383,12 @@ test('turning off shared group permission confirms when a member would regain Fu
     const tree = render('GroupSettings', groupProps)
     const toggle = nodes(tree).find(node => node.props.accessibilityRole === 'switch')!
     toggle.props.onPress()
-    if (scenario === 'member-safe') {
-      assert.deepEqual(prompts, [], 'no confirm when no member regains Full access')
-      assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: null }]])
-    } else {
-      assert.deepEqual(prompts, ['Use Full access?'], `${scenario}: must confirm before restoring Full access`)
-      assert.deepEqual(writes, [], `${scenario}: does not write before confirm`)
-      confirm!()
-      assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: null }]])
-    }
+    assert.deepEqual(prompts, ['Turn off shared permissions?'], `${scenario}: must confirm before clearing restrictive group override`)
+    assert.deepEqual(writes, [], `${scenario}: does not write before confirm`)
+    if (scenario !== 'cancel') confirm!()
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(writes)),
+      scenario === 'cancel' ? [] : [['update-room', { id: 'room-1', permission: null }]],
+    )
   }
 })
