@@ -68,17 +68,107 @@ async function resolvePinnedDirectAddresses(host, dnsLookup) {
   return out
 }
 
-async function connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup) {
+async function connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup, dial = net.connect) {
   const addresses = await resolvePinnedDirectAddresses(targetHost, dnsLookup)
-  let lastError
-  for (const addr of addresses) {
-    try {
-      return await connectSocket({ host: addr.address, port: targetPort, family: addr.family }, timeoutMs)
-    } catch (error) {
-      lastError = error
-    }
+  if (addresses.length === 1 && dial === net.connect) {
+    return connectSocket({ host: addresses[0].address, port: targetPort, family: addresses[0].family }, timeoutMs)
   }
-  throw lastError ?? new Error('Connection failed')
+  // Staggered Happy Eyeballs across ALL verified non-metadata addresses (both dual-stack
+  // IPv6+IPv4 and multi-A/AAAA records) under one unified `timeoutMs` deadline.
+  const staggerMs = Math.min(250, Math.max(20, Math.floor(timeoutMs / 4)))
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let nextIndex = 0
+    let lastError = null
+    let staggerTimer = null
+    const pending = new Set()
+
+    const clearStagger = () => {
+      if (staggerTimer !== null) {
+        clearTimeout(staggerTimer)
+        staggerTimer = null
+      }
+    }
+    const destroyPending = (keep = null) => {
+      for (const sock of pending) {
+        if (sock !== keep) {
+          sock.on('error', () => {})
+          sock.destroy()
+        }
+      }
+      pending.clear()
+    }
+    const overallTimer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      clearStagger()
+      destroyPending()
+      reject(new Error('Connection timed out'))
+    }, timeoutMs)
+    overallTimer.unref?.()
+
+    const finishReject = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(overallTimer)
+      clearStagger()
+      destroyPending()
+      reject(error ?? new Error('Connection failed'))
+    }
+
+    const scheduleNext = () => {
+      clearStagger()
+      if (settled || nextIndex >= addresses.length) return
+      staggerTimer = setTimeout(() => {
+        staggerTimer = null
+        startNext()
+      }, staggerMs)
+      staggerTimer.unref?.()
+    }
+
+    const startNext = () => {
+      if (settled || nextIndex >= addresses.length) {
+        if (!settled && pending.size === 0) finishReject(lastError)
+        return
+      }
+      const addr = addresses[nextIndex++]
+      const socket = dial({ host: addr.address, port: targetPort, family: addr.family })
+      pending.add(socket)
+      const onError = (error) => {
+        pending.delete(socket)
+        socket.off('connect', onConnect)
+        socket.destroy()
+        if (settled) return
+        lastError = error
+        if (nextIndex < addresses.length && pending.size === 0) {
+          clearStagger()
+          startNext()
+        } else if (pending.size === 0 && nextIndex >= addresses.length) {
+          finishReject(lastError)
+        }
+      }
+      const onConnect = () => {
+        pending.delete(socket)
+        socket.off('error', onError)
+        if (settled) {
+          socket.destroy()
+          return
+        }
+        settled = true
+        clearTimeout(overallTimer)
+        clearStagger()
+        destroyPending(socket)
+        attachPreHandoffGuard(socket)
+        socket.setNoDelay?.(true)
+        resolve(socket)
+      }
+      socket.once('error', onError)
+      socket.once('connect', onConnect)
+      if (nextIndex < addresses.length) scheduleNext()
+    }
+
+    startNext()
+  })
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -398,9 +488,9 @@ async function dialSocks4(candidate, targetHost, targetPort, timeoutMs) {
   }
 }
 
-async function dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup) {
+async function dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup, dial = net.connect) {
   if (candidate.type === 'direct') {
-    const socket = await connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup)
+    const socket = await connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup, dial)
     return { socket }
   }
   if (candidate.type === 'http' || candidate.type === 'https') {
@@ -415,11 +505,11 @@ async function dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLo
   throw new Error(`Unsupported proxy candidate type: ${String(candidate.type)}`)
 }
 
-async function dialWithFallback(candidates, targetHost, targetPort, timeoutMs, dnsLookup) {
+async function dialWithFallback(candidates, targetHost, targetPort, timeoutMs, dnsLookup, dial = net.connect) {
   let lastError
   for (const candidate of candidates) {
     try {
-      return await dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup)
+      return await dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup, dial)
     } catch (error) {
       if (error?.code === 'METADATA_BLOCKED') throw error
       lastError = error
@@ -596,6 +686,7 @@ export async function createProxyBridge({
   resolveSystemProxy = async () => 'DIRECT',
   getEnvProxy = () => readEnvProxyConfig(process.env),
   dnsLookup = defaultDnsLookup,
+  dialDirect = net.connect,
   timeoutMs = CONNECT_TIMEOUT_MS,
   headersTimeoutMs = DEFAULT_HEADERS_TIMEOUT_MS,
   allowLoopbackTargets = false,
@@ -1031,7 +1122,7 @@ export async function createProxyBridge({
         if (closed || aborted || res.destroyed) return
         try {
           if (candidate.type === 'direct') {
-            const socket = await connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup)
+            const socket = await connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup, dialDirect)
             if (closed || aborted || res.destroyed) { detachPreHandoffGuard(socket); socket.destroy(); return }
             upstreamSocket = trackSocket(socket)
             assertPreHandoffHealthy(socket)
@@ -1073,7 +1164,7 @@ export async function createProxyBridge({
             })
             break
           }
-          const { socket } = await dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup)
+          const { socket } = await dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup, dialDirect)
           if (closed || aborted || res.destroyed) { detachPreHandoffGuard(socket); socket.destroy(); return }
           upstreamSocket = trackSocket(socket)
           assertPreHandoffHealthy(socket)
@@ -1297,7 +1388,7 @@ export async function createProxyBridge({
       const candidates = await resolveCandidates(targetUrl, authority.host, authority.port, 'https:')
       let upstream
       try {
-        ;({ socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs, dnsLookup))
+        ;({ socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs, dnsLookup, dialDirect))
       } catch (error) {
         invalidateSystemProxyCache(candidates._systemProxyCacheKey)
         throw error

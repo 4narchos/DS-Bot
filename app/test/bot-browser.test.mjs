@@ -195,23 +195,29 @@ test('guest network guards block hostnames resolving to cloud metadata via Elect
   assert.deepEqual(await askBefore2({ url: 'https://broken-dns.example/', resourceType: 'mainFrame' }), { cancel: true })
   assert.deepEqual(await askBefore2({ url: 'https://broken-dns.example/a.js', resourceType: 'script' }), { cancel: true })
 
-  // When Electron routes a URL through a configured proxy, proxy-only hostnames that local DNS
-  // cannot resolve are allowed while literal metadata targets and local metadata resolutions stay blocked.
+  // When Electron routes a URL through a configured proxy (e.g. DS Bot's IP-pinned proxyBridge or
+  // a corporate remote-DNS proxy), onBeforeRequest checks resolveProxy first and does NOT trigger
+  // leaking/redundant local DNS queries, while literal metadata targets stay blocked by requestAllowed.
   const proxyElectron = fakeElectron()
+  let proxyDnsCalls = 0
   const proxyLookup = async (host) => {
+    proxyDnsCalls += 1
     if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
     throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })
   }
   const proxyGuests = new BotBrowserGuests({ session: proxyElectron.session, origin: () => ORIGIN, devTools: false, lookup: proxyLookup })
   const { partition: p3 } = proxyGuests.acquire(proxyElectron.owner, 'bot:c')
   const proxyStorage = proxyElectron.sessions.get(p3)
-  proxyStorage.resolveProxy = async (url) => (url.includes('direct-only.example') ? 'DIRECT' : 'PROXY corp-proxy.local:8080')
+  proxyStorage.resolveProxy = async (url) => (url.includes('direct-only.example') || url.includes('rebind-meta.example') ? 'DIRECT' : 'PROXY corp-proxy.local:8080')
   const askProxy = details => new Promise(resolve => proxyStorage.beforeRequest(details, resolve))
   assert.deepEqual(await askProxy({ url: 'https://intranet.corp/dashboard', resourceType: 'mainFrame' }), { cancel: false })
   assert.deepEqual(await askProxy({ url: 'https://intranet.corp/app.js', resourceType: 'script' }), { cancel: false })
+  assert.equal(proxyDnsCalls, 0, 'proxied routes must not perform unconditional local DNS lookups')
+  assert.deepEqual(await askProxy({ url: 'http://169.254.169.254/latest/meta-data/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.deepEqual(await askProxy({ url: 'http://100.100.100.200/latest/meta-data/', resourceType: 'mainFrame' }), { cancel: true })
   assert.deepEqual(await askProxy({ url: 'https://direct-only.example/', resourceType: 'mainFrame' }), { cancel: true })
   assert.deepEqual(await askProxy({ url: 'https://rebind-meta.example/', resourceType: 'mainFrame' }), { cancel: true })
-  assert.deepEqual(await askProxy({ url: 'http://169.254.169.254/latest/meta-data/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.equal(proxyDnsCalls, 2)
 
   // Slow/hanging local DNS must hit the bounded timeout: proxied routes proceed without hanging,
   // while direct routes fail closed promptly.

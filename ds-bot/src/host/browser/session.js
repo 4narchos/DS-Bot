@@ -498,11 +498,15 @@ async function installNavigationGuard(context, dnsLookup) {
   if (typeof hostBrowser?.newBrowserCDPSession === 'function') {
     cdp = await hostBrowser.newBrowserCDPSession()
     onPaused = async event => {
-      const navigation = event.resourceType === 'Document'
-      const allowed = await isRequestUrlAllowed(event.request?.url, { navigation, freshDns: navigation })
-      if (allowed) {
-        await cdp.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => {})
-      } else {
+      try {
+        const navigation = event.resourceType === 'Document'
+        const allowed = await isRequestUrlAllowed(event.request?.url, { navigation, freshDns: navigation })
+        if (allowed) {
+          await cdp.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => {})
+        } else {
+          await cdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
+        }
+      } catch {
         await cdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
       }
     }

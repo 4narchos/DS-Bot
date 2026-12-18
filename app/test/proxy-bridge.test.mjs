@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
@@ -2407,17 +2408,47 @@ test('proxy bridge pins verified direct DNS IPs to defeat cloud metadata rebindi
   const originPort = await listen(origin)
 
   let lookupCount = 0
+  let stalledDestroyed = false
   const bridge = await createProxyBridge({
     getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),
     resolveSystemProxy: async () => 'DIRECT',
     getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
     allowLoopbackTargets: true,
+    timeoutMs: 1200,
+    dialDirect(opts) {
+      if (opts.host === '2001:db8::1') {
+        const stalled = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          destroy() {
+            if (!this.destroyed) {
+              this.destroyed = true
+              stalledDestroyed = true
+              this.emit('close')
+            }
+          },
+        })
+        return stalled
+      }
+      return net.connect(opts)
+    },
     dnsLookup: async (host) => {
       lookupCount += 1
       if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
       if (host === 'rebind-ali.example') return [{ address: '100.100.100.200', family: 4 }]
       if (host === 'rebind-azure.example') return [{ address: '168.63.129.16', family: 4 }]
       if (host === 'rebind-ll6.example') return [{ address: 'fe80::1', family: 6 }]
+      if (host === 'dualstack-pinned.example') {
+        return [
+          { address: '::1', family: 6 },
+          { address: '127.0.0.1', family: 4 },
+        ]
+      }
+      if (host === 'stalled-dualstack.example') {
+        return [
+          { address: '2001:db8::1', family: 6 },
+          { address: '127.0.0.1', family: 4 },
+        ]
+      }
       if (host === 'pinned-safe.example') {
         // Return safe loopback IP on the single lookup; if code re-resolved DNS a second time it would hit metadata.
         return lookupCount === 1
@@ -2479,6 +2510,15 @@ test('proxy bridge pins verified direct DNS IPs to defeat cloud metadata rebindi
     assert.equal((await sendHttp('http://rebind-ll6.example/', 'rebind-ll6.example')).status, 403)
     assert.equal(await sendConnect('rebind-meta.example:443'), 403)
     assert.equal(await sendConnect('metadata.google.internal:443'), 403)
+
+    // Multi-address pinned lookup uses Happy Eyeballs to fail over promptly across unreachable/stalled addresses.
+    const dualRes = await sendHttp(`http://dualstack-pinned.example:${String(originPort)}/dual`, `dualstack-pinned.example:${String(originPort)}`)
+    assert.deepEqual(dualRes, { status: 200, body: `ok:dualstack-pinned.example:${String(originPort)}` })
+    const tDual = Date.now()
+    const stalledRes = await sendHttp(`http://stalled-dualstack.example:${String(originPort)}/stalled`, `stalled-dualstack.example:${String(originPort)}`)
+    assert.deepEqual(stalledRes, { status: 200, body: `ok:stalled-dualstack.example:${String(originPort)}` })
+    assert.equal(stalledDestroyed, true, 'losing stalled IPv6 attempt must be destroyed once IPv4 connects')
+    assert.ok(Date.now() - tDual < 900, 'stalled first address must fall over via Happy Eyeballs well before full connect timeout')
   } finally {
     await bridge.close()
     await closeServer(origin)

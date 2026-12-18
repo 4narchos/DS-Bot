@@ -293,18 +293,17 @@ export class BotBrowserGuests {
     const checkDnsMetadata = async (hostname, url, isMain) => {
       const startedAt = Date.now()
       const proxyCapMs = Math.min(this.dnsTimeoutMs, 250)
-      const proxyPromise = typeof storage.resolveProxy === 'function'
-        ? raceTimeout(storage.resolveProxy(url), proxyCapMs, 'DIRECT')
-        : Promise.resolve('DIRECT')
-      const verdictPromise = lookupVerdict(hostname, isMain, this.dnsTimeoutMs)
-      const proxyString = await proxyPromise
-      const proxied = isProxiedRoute(proxyString)
-      const budgetMs = proxied ? proxyCapMs : this.dnsTimeoutMs
-      const remainingMs = Math.max(1, budgetMs - (Date.now() - startedAt))
-      const verdict = await raceTimeout(verdictPromise, remainingMs, 'unresolved')
-      if (verdict === 'blocked') return true
-      if (verdict === 'allowed') return false
-      return !proxied
+      const proxyString = typeof storage.resolveProxy === 'function'
+        ? await raceTimeout(storage.resolveProxy(url), proxyCapMs, 'DIRECT')
+        : 'DIRECT'
+      // When routed through a proxy (including DS Bot's IP-pinned proxyBridge or a remote-DNS
+      // corporate proxy), do not trigger redundant/leaking local DNS queries here: literal
+      // metadata targets are already blocked by `requestAllowed`, and proxyBridge enforces
+      // single-lookup IP pinning at TCP connect time.
+      if (isProxiedRoute(proxyString)) return false
+      const remainingMs = Math.max(1, this.dnsTimeoutMs - (Date.now() - startedAt))
+      const verdict = await lookupVerdict(hostname, isMain, remainingMs)
+      return verdict !== 'allowed'
     }
     storage.webRequest.onBeforeRequest((details, callback) => {
       if (!requestAllowed(details.url, this.origin())) {
