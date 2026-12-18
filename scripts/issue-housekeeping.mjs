@@ -255,7 +255,8 @@ export function evaluateNeedsInfoIssue({
     if (latestHumanCommentMs === null || t > latestHumanCommentMs) {
       latestHumanCommentMs = t
     }
-    if (issueAuthor && commenter === issueAuthor && t > cycleStartMs) {
+    const isAfterCycle = latestReopenedMs !== null ? t >= cycleStartMs : t > cycleStartMs
+    if (issueAuthor && commenter === issueAuthor && isAfterCycle) {
       authorRepliedAfterCycle = true
     }
   }
@@ -317,6 +318,17 @@ function sanitizeDuplicateText(text) {
  *      code blocks, HTML comments, blockquotes, and lines containing negation or questions.
  * External comments and untrusted bodies are never trusted to close issues.
  */
+function extractDuplicateEventTarget(ev, selfNum) {
+  const canonicalNum = Number(ev?.canonical?.number || 0)
+  if (Number.isSafeInteger(canonicalNum) && canonicalNum > 0) {
+    // If `ev.canonical` is present and points to `selfNum`, this issue is the canonical target,
+    // not the duplicate — never reverse the relationship onto `ev.duplicate`.
+    return canonicalNum === selfNum ? 0 : canonicalNum
+  }
+  const fallback = Number(ev?.duplicate?.number || ev?.source?.issue?.number || 0)
+  return Number.isSafeInteger(fallback) && fallback > 0 && fallback !== selfNum ? fallback : 0
+}
+
 export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comments = [] } = {}) {
   const selfNum = Number(issue?.number || 0)
   const markedEvents = []
@@ -331,16 +343,16 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
         ? Math.max(latestReopenedMs ?? 0, evMs)
         : Number.POSITIVE_INFINITY
     } else if (ev?.event === 'marked_as_duplicate') {
-      const target = Number(ev.duplicate?.number || ev.canonical?.number || ev.source?.issue?.number || 0)
-      if (Number.isSafeInteger(target) && target > 0 && target !== selfNum) {
+      const target = extractDuplicateEventTarget(ev, selfNum)
+      if (target > 0) {
         markedEvents.push({ target, ms: evMs })
       }
     } else if (ev?.event === 'unmarked_as_duplicate') {
-      const target = Number(ev.duplicate?.number || ev.canonical?.number || ev.source?.issue?.number || 0)
-      if (Number.isSafeInteger(target) && target > 0) {
+      const target = extractDuplicateEventTarget(ev, selfNum)
+      if (target > 0) {
         const prev = unmarkedTargets.get(target)
         unmarkedTargets.set(target, evMs !== null ? Math.max(prev ?? 0, evMs) : Number.POSITIVE_INFINITY)
-      } else {
+      } else if (!ev?.canonical?.number || Number(ev.canonical.number) !== selfNum) {
         globalUnmarkedAtMs = evMs !== null
           ? Math.max(globalUnmarkedAtMs ?? 0, evMs)
           : Number.POSITIVE_INFINITY

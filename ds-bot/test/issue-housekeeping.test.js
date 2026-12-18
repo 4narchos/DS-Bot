@@ -156,6 +156,32 @@ describe('issue-housekeeping', () => {
     assert.equal(reopenedWarn.action, 'warn')
     assert.equal(reopenedWarn.reason, 'inactive-needs-info')
 
+    // Reopen-with-comment on the exact same second must recognize author reply and skip
+    const sameSecondReopen = evaluateNeedsInfoIssue({
+      issue: baseIssue,
+      events: [
+        { event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) },
+        { event: 'reopened', created_at: daysAgo(10) },
+      ],
+      comments: [
+        {
+          created_at: daysAgo(20),
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: `${STALE_MARKER}\nold reminder`,
+        },
+        {
+          created_at: daysAgo(10),
+          user: { login: 'reporter' },
+          author_association: 'NONE',
+          body: 'Reopened with fresh logs.',
+        },
+      ],
+      now: NOW,
+    })
+    assert.equal(sameSecondReopen.action, 'skip')
+    assert.equal(sameSecondReopen.reason, 'author-replied-awaiting-triage')
+
     // Reopened 16 days ago with a NEW trusted warning 8 days ago -> closes after the fresh grace period
     const reopenedClose = evaluateNeedsInfoIssue({
       issue: baseIssue,
@@ -480,6 +506,27 @@ describe('issue-housekeeping', () => {
         ],
         comments: [
           { author_association: 'OWNER', body: 'Duplicate of #2647', created_at: daysAgo(1) },
+        ],
+      }),
+      [],
+    )
+
+    // Composite marked_as_duplicate payload carrying both duplicate and canonical prioritizes canonical
+    // and never reverses direction when viewed on the canonical issue itself
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [
+          { event: 'marked_as_duplicate', duplicate: { number: 3923 }, canonical: { number: 2647 }, created_at: daysAgo(2) },
+        ],
+      }),
+      [2647],
+    )
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: { number: 2647, state: 'open', labels: [{ name: 'duplicate' }] },
+        timelineEvents: [
+          { event: 'marked_as_duplicate', duplicate: { number: 3923 }, canonical: { number: 2647 }, created_at: daysAgo(2) },
         ],
       }),
       [],

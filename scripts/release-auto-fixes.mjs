@@ -759,7 +759,8 @@ export async function collectClosingIssuesForRelease({
     }
   }
 
-  const headRefExistsLocally = spawnSync('git', ['rev-parse', '--verify', `${headRef}^{commit}`], {
+  const safeHead = assertSafeGitRef(headRef, 'headRef')
+  const headRefExistsLocally = spawnSync('git', ['rev-parse', '--verify', `${safeHead}^{commit}`], {
     cwd,
     encoding: 'utf8',
   }).status === 0
