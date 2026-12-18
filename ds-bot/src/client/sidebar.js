@@ -467,7 +467,7 @@ const SectionBlock = memo(function SectionBlock({ section, entries, rowProps, ma
       restoreHeadFocus.current = false
       head.current?.focus()
     }
-  }, [renaming])
+  }, [renaming, wide])
   const visibleEntries = entries.filter(entry => !entry.item.hidden || (entry.kind === 'bot' && isMainOf(roster, entry.item.id)))
   const botsInSec = useMemo(() => {
     const seen = new Set()
@@ -545,7 +545,7 @@ const SectionBlock = memo(function SectionBlock({ section, entries, rowProps, ma
       const folderRoom = { id: section.id, name: section.name, members: botsInSec.map(bot => bot.id) }
       return h('div', tray,
         h('button', {
-          type: 'button', className: 'bt-rail-folder', 'aria-label': section.name, title: `${section.name} (${visibleEntries.length})`,
+          type: 'button', className: 'bt-rail-folder', 'aria-label': section.name, 'aria-expanded': false, title: `${section.name} (${visibleEntries.length})`,
           'aria-current': activeEntry ? 'page' : undefined,
           onClick,
           onContextMenu,
@@ -665,6 +665,14 @@ function topInList(row, list) {
     node = node.offsetParent
   }
   return node === list ? top : row.offsetTop
+}
+
+// The rail has no name field, so a rename that starts there (a section menu, or a
+// new section from the palette) opens the full sidebar, where SectionBlock draws it.
+export function useOpenForRename(renameSection, wide, actions) {
+  useEffect(() => {
+    if (renameSection && !wide) actions.setSidebarPref?.('open')
+  }, [renameSection])
 }
 
 function useListGlide(listRef, layout, key) {
@@ -872,6 +880,7 @@ export function TeamSidebar(props) {
     [sections, order, wideContent],
   )
   useListGlide(listRef, wideContent, glideKey)
+  useOpenForRename(renameSection, wideContent, actions)
   useLandOnMainBot(roster, useSessions, actions)
   useReportReady(roster.ready, roster)
   const dragItemRef = useRef(null)

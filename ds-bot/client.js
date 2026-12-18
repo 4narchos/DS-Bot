@@ -81510,7 +81510,7 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries3, row
       restoreHeadFocus.current = false;
       head.current?.focus();
     }
-  }, [renaming]);
+  }, [renaming, wide]);
   const visibleEntries = entries3.filter((entry) => !entry.item.hidden || entry.kind === "bot" && isMainOf(roster, entry.item.id));
   const botsInSec = (0, import_react67.useMemo)(() => {
     const seen = /* @__PURE__ */ new Set();
@@ -81594,6 +81594,7 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries3, row
             type: "button",
             className: "bt-rail-folder",
             "aria-label": section.name,
+            "aria-expanded": false,
             title: `${section.name} (${visibleEntries.length})`,
             "aria-current": activeEntry ? "page" : void 0,
             onClick,
@@ -81762,6 +81763,11 @@ function topInList(row, list) {
     node = node.offsetParent;
   }
   return node === list ? top : row.offsetTop;
+}
+function useOpenForRename(renameSection, wide, actions) {
+  (0, import_react67.useEffect)(() => {
+    if (renameSection && !wide) actions.setSidebarPref?.("open");
+  }, [renameSection]);
 }
 function useListGlide(listRef, layout, key) {
   const tops = (0, import_react67.useRef)({ layout, map: /* @__PURE__ */ new Map() });
@@ -81952,6 +81958,7 @@ function TeamSidebar(props) {
     [sections, order, wideContent]
   );
   useListGlide(listRef, wideContent, glideKey);
+  useOpenForRename(renameSection, wideContent, actions);
   useLandOnMainBot(roster, useSessions, actions);
   useReportReady(roster.ready, roster);
   const dragItemRef = (0, import_react67.useRef)(null);

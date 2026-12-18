@@ -10,17 +10,18 @@ const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 // The sidebar's components run as plain functions over a minimal React stand-in,
 // as in sidebar-switch.test.js.
 const { outputFiles } = await build({
-  stdin: { contents: "export { TeamSidebar } from './src/client/sidebar.js'", resolveDir: PLUGIN },
+  stdin: { contents: "export { TeamSidebar, useOpenForRename } from './src/client/sidebar.js'", resolveDir: PLUGIN },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
+let effects = null
 const react = {
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
   useCallback: fn => fn,
   useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: Symbol('Fragment'),
-  useEffect() {}, useLayoutEffect() {}, useState: initial => [initial, () => {}],
+  useEffect: effect => { effects?.push(effect) }, useLayoutEffect() {}, useState: initial => [initial, () => {}],
   useMemo: make => make(), useRef: current => ({ current }), useId: () => 'id',
 }
 const module = { exports: {} }
@@ -29,7 +30,7 @@ runInNewContext(outputFiles[0].text, {
   document: { body: {}, documentElement: { hasAttribute: () => false }, querySelector: () => null },
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: child => child } : {}),
 })
-const { TeamSidebar } = module.exports
+const { TeamSidebar, useOpenForRename } = module.exports
 
 const expand = (node) => {
   if (Array.isArray(node)) return node.map(expand)
@@ -87,6 +88,7 @@ test('the rail draws each section as its own tray, around its members or their f
   assert.equal(walk(open, node => node.props?.['data-bot-id'] === 'a').length, 1)
   const [fold] = walk(open, named('bt-rail-sec-fold'))
   assert.equal(fold.props['aria-label'], 'Writing')
+  assert.equal(fold.props['aria-expanded'], true)
   fold.props.onClick()
   assert.deepEqual(saved, [{ id: 'open', collapsed: true }])
 
@@ -98,7 +100,8 @@ test('the rail draws each section as its own tray, around its members or their f
   assert.equal(blurred, 1)
 
   assert.equal(shut.props['data-color'], undefined)
-  assert.equal(walk(shut, named('bt-rail-folder')).length, 1)
+  const [folder] = walk(shut, named('bt-rail-folder'))
+  assert.equal(folder.props['aria-expanded'], false)
   assert.equal(walk(shut, node => node.props?.['data-bot-id'] !== undefined).length, 0)
 })
 
@@ -110,4 +113,20 @@ test('the rail marks no pin on a row', () => {
   })
   assert.equal(walk(tree, node => node.props?.['data-bot-id'] !== undefined).length, 2)
   assert.equal(walk(tree, named('bt-pin')).length, 0)
+})
+
+test('a rename that starts in the rail opens the full sidebar, and only then', () => {
+  const opened = []
+  const actions = { setSidebarPref: pref => opened.push(pref) }
+  const run = (renameSection, wide) => {
+    effects = []
+    useOpenForRename(renameSection, wide, actions)
+    for (const effect of effects) effect()
+    effects = null
+  }
+  run(null, false)
+  run('sec-1', true)
+  assert.deepEqual(opened, [])
+  run('sec-1', false)
+  assert.deepEqual(opened, ['open'])
 })
