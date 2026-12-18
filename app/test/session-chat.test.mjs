@@ -1075,6 +1075,98 @@ test('openSessionFollow aborts a stalled opening SSE stream after openingTimeout
   }
 })
 
+test('openSessionFollow default watchdog exceeds host 30s opening budget, lets slow cold reads finish on attempt 1, and times out stalled non-2xx bodies', async () => {
+  fetchCtrl.reset()
+  recordedTimers.length = 0
+  const events = []
+  let attempts = 0
+  fetchCtrl.setImpl(async () => {
+    attempts += 1
+    // Slow-but-valid cold snapshot arrives at 55ms (past a shorter budget, within client's 120ms budget).
+    await new Promise(resolve => setTimeout(resolve, 55))
+    const payload = 'event: frame\ndata: {"type":"snapshot","header":{"id":"b1"},"cursor":2,"records":[],"hasMore":false}\n\n'
+    let sent = false
+    let release = null
+    return {
+      ok: true,
+      body: {
+        getReader: () => ({
+          read() {
+            if (!sent) {
+              sent = true
+              return Promise.resolve({ value: new TextEncoder().encode(payload), done: false })
+            }
+            return new Promise((resolve) => { release = resolve })
+          },
+          async cancel() { release?.({ value: undefined, done: true }) },
+        }),
+      },
+    }
+  })
+  // First verify the default opening watchdog exceeds host's 30s timeout (35s).
+  const defaultHandle = openSessionFollow({ sessionId: 'b1' }, (event, data) => events.push([event, data]))
+  try {
+    await new Promise(resolve => setTimeout(resolve, 90))
+    assert.equal(attempts, 1, 'slow cold read within host budget must deliver snapshot on attempt 1 without aborting')
+    assert.equal(recordedTimers.some(ms => ms >= 35_000), true, 'default client opening watchdog must exceed host 30s timeout')
+    assert.equal(events.some(([ev, data]) => ev === 'frame' && data?.type === 'snapshot'), true)
+  } finally {
+    defaultHandle.close()
+  }
+
+  // Now verify a non-2xx HTTP 503 whose body hangs is aborted by openingTimeoutMs, emits lost, and retries cleanly.
+  fetchCtrl.reset()
+  recordedTimers.length = 0
+  const bodyEvents = []
+  let bodyAttempts = 0
+  let stalledBodyCancelled = false
+  fetchCtrl.setImpl(async () => {
+    bodyAttempts += 1
+    if (bodyAttempts === 1) {
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          cancel: async () => { stalledBodyCancelled = true },
+        },
+        json: () => new Promise(() => {}),
+      }
+    }
+    const payload = 'event: frame\ndata: {"type":"snapshot","header":{"id":"b1"},"cursor":3,"records":[],"hasMore":false}\n\n'
+    let sent = false
+    let release = null
+    return {
+      ok: true,
+      body: {
+        getReader: () => ({
+          read() {
+            if (!sent) {
+              sent = true
+              return Promise.resolve({ value: new TextEncoder().encode(payload), done: false })
+            }
+            return new Promise((resolve) => { release = resolve })
+          },
+          async cancel() { release?.({ value: undefined, done: true }) },
+        }),
+      },
+    }
+  })
+  const stalled503 = openSessionFollow({ sessionId: 'b1', openingTimeoutMs: 40 }, (event, data) => bodyEvents.push([event, data]))
+  try {
+    await new Promise(resolve => setTimeout(resolve, 90))
+    assert.equal(stalledBodyCancelled, true, 'stalled non-2xx error body must be cancelled when opening watchdog fires')
+    assert.equal(bodyEvents.some(([ev]) => ev === 'lost'), true, 'stalled non-2xx body timeout must emit lost instead of hanging')
+    assert.equal(bodyEvents.some(([ev]) => ev === 'error'), false, 'stalled non-2xx body timeout must not synthesize terminal error')
+
+    await new Promise(resolve => setTimeout(resolve, 560))
+    assert.equal(bodyAttempts, 2, 'stalled non-2xx body timeout must reconnect automatically')
+    assert.equal(bodyEvents.some(([ev, data]) => ev === 'frame' && data?.type === 'snapshot'), true)
+  } finally {
+    stalled503.close()
+    fetchCtrl.reset()
+  }
+})
+
 test('message jump pages the active DM until it mounts the hit, exhausts history, stalls, or fails', async () => {
   const previousCall = sandbox.__testCall
   const bot = { id: 'b1', name: 'Chief', color: 'blue', parts: [] }

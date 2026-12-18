@@ -806,6 +806,39 @@ test('Fix #4: Directory drop guard, image count/total-bytes limits, and binary X
   const callerPromise = uploadAttachment(regularFile, { isImage: true, mediaType: 'image/png', name: 'cancel.png', signal: callerAc.signal, stallTimeoutMs: 200 })
   callerAc.abort()
   await assert.rejects(() => callerPromise, (err) => err?.name === 'AbortError')
+
+  // 8. After upload.onload fires (body completely transmitted), watchdog extends to responseTimeoutMs
+  //    so slow host staging completes cleanly, and X-Upload-Idempotency-Key header is forwarded.
+  let capturedHeaders = null
+  sandbox.XMLHttpRequest = class SlowResponseXHR {
+    constructor() { this.upload = {}; this.headers = {} }
+    open() {}
+    setRequestHeader(k, v) { this.headers[k] = v }
+    send() {
+      capturedHeaders = this.headers
+      setTimeout(() => {
+        this.upload.onprogress?.({ lengthComputable: true, loaded: 100, total: 100 })
+        this.upload.onload?.()
+      }, 15)
+      // Host replies at 75ms: longer than stallTimeoutMs (40ms) but within responseTimeoutMs (140ms).
+      setTimeout(() => {
+        this.status = 200
+        this.responseText = JSON.stringify({ ok: true, value: { id: 'slow-stage-ok' } })
+        this.onload?.()
+      }, 75)
+    }
+    abort() { this.onabort?.() }
+  }
+  const slowStageUploaded = await uploadAttachment(regularFile, {
+    isImage: true,
+    mediaType: 'image/png',
+    name: 'slow-stage.png',
+    idempotencyKey: 'idem-key-123',
+    stallTimeoutMs: 40,
+    responseTimeoutMs: 140,
+  })
+  assert.equal(slowStageUploaded.id, 'slow-stage-ok')
+  assert.equal(capturedHeaders['X-Upload-Idempotency-Key'], 'idem-key-123')
 })
 
 test('Fix #5: TodoIslandPod, ClassicGoalIslandPod, and ContextMeter render and handle actions', async () => {

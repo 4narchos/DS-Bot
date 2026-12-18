@@ -3,7 +3,9 @@
 // for a Session's follow stream (host/session-follow.js).
 const RETRY_MS = [500, 1000, 2000, 5000]
 const HEALTHY_MS = 5_000
-const OPENING_FRAME_TIMEOUT_MS = 15_000
+// Must exceed host `OPENING_SNAPSHOT_TIMEOUT_MS` (30s) with room for error-frame delivery so
+// valid slow cold reads complete on the first attempt instead of aborting and restarting.
+const OPENING_FRAME_TIMEOUT_MS = 35_000
 const MAX_SSE_BUFFER_CHARS = 8 * 1024 * 1024
 // A Session that is gone, refused, malformed, stale, corrupt, or oversized stops the follow loop instead of retrying forever.
 const STREAM_OVERFLOW_CODE = 'bot/stream-overflow'
@@ -335,9 +337,37 @@ export function openSessionFollow({ sessionId, parent, mode, max, after, stats, 
         try {
           const response = await fetch(followUrl(), { signal: myController.signal, cache: 'no-store' })
           if (!response.ok) {
-            clearOpeningTimer()
             let body = null
-            try { body = await response.json() } catch { /* plain status */ }
+            try {
+              body = await new Promise((resolve, reject) => {
+                if (myController.signal.aborted) {
+                  void response.body?.cancel?.().catch(() => {})
+                  reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+                  return
+                }
+                const onAbort = () => {
+                  void response.body?.cancel?.().catch(() => {})
+                  reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+                }
+                myController.signal.addEventListener('abort', onAbort, { once: true })
+                Promise.resolve(response.json()).then(
+                  (parsed) => {
+                    myController.signal.removeEventListener('abort', onAbort)
+                    resolve(parsed)
+                  },
+                  (err) => {
+                    myController.signal.removeEventListener('abort', onAbort)
+                    if (myController.signal.aborted) reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+                    else resolve(null)
+                  },
+                )
+              })
+            } catch (err) {
+              if (myController.signal.aborted || err?.name === 'AbortError') throw err
+              body = null
+            }
+            if (myController.signal.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
+            clearOpeningTimer()
             const code = body?.error?.code ?? (response.status === 400 ? 'bot/invalid' : 'bot/error')
             const message = body?.error?.message ?? `HTTP ${response.status}`
             if (TERMINAL_SESSION_ERRORS.has(code) || response.status === 400) {

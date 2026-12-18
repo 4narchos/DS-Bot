@@ -398,7 +398,7 @@ export function install(rt) {
   }
 
   async function* resumedFollow(request, after, signal) {
-    const rawOpeningTimeout = rt.sessionFollowOpeningTimeoutMs ?? rt.config?.sessionFollowOpeningTimeoutMs
+    const rawOpeningTimeout = rt.config?.sessionFollowOpeningTimeoutMs
     const openingTimeoutMs = Number.isFinite(rawOpeningTimeout) && rawOpeningTimeout > 0
       ? rawOpeningTimeout
       : OPENING_SNAPSHOT_TIMEOUT_MS
@@ -417,7 +417,7 @@ export function install(rt) {
     const stream = controller().follow(request, followStop.signal)
     const iterator = stream[Symbol.asyncIterator]()
     try {
-      const first = await new Promise((resolve, reject) => {
+      const openingPhase = await new Promise((resolve, reject) => {
         openingTimer = setTimeout(() => {
           openingTimer = null
           openingTimedOut = true
@@ -426,17 +426,22 @@ export function install(rt) {
           reject(err)
         }, openingTimeoutMs)
         openingTimer.unref?.()
-        Promise.resolve(iterator.next()).then(
+        ;(async () => {
+          const first = await iterator.next()
+          if (first.done) return { done: true, gap: [], opening: undefined }
+          const opening = first.value
+          const gap = opening?.type === 'snapshot' && after !== undefined
+            ? await gapBefore(request.address, after, opening, request.maxMessages, followStop.signal)
+            : []
+          return { done: false, gap, opening }
+        })().then(
           (res) => { clearOpeningTimer(); resolve(res) },
           (err) => { clearOpeningTimer(); reject(err) },
         )
       })
-      if (first.done) return
-      const opening = first.value
-      if (opening?.type === 'snapshot' && after !== undefined) {
-        for (const frame of await gapBefore(request.address, after, opening, request.maxMessages, followStop.signal)) yield frame
-      }
-      yield opening
+      if (openingPhase.done) return
+      for (const frame of openingPhase.gap) yield frame
+      yield openingPhase.opening
       for (;;) {
         const next = await iterator.next()
         if (next.done) return

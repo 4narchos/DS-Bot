@@ -936,3 +936,27 @@ test('session follow emits retryable bot/unavailable error when opening snapshot
   assert.equal(received[0].event, 'error')
   assert.equal(received[0].data.code, 'bot/unavailable')
 })
+
+test('session follow bounds reconnect gapBefore paging under the opening snapshot timeout', async (t) => {
+  let pageSignalAborted = false
+  const { open, stop } = start({
+    config: { sessionFollowOpeningTimeoutMs: 40 },
+    follow: (_request, signal) => frames([
+      { type: 'snapshot', cursor: 10, hasMore: true, records: [{ type: 'event', event: { seq: 10, type: 'turn/end', data: {} } }] },
+    ], signal),
+    page: (_request, signal) => new Promise((_resolve, reject) => {
+      signal?.addEventListener?.('abort', () => {
+        pageSignalAborted = true
+        reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+      }, { once: true })
+    }),
+  })
+  t.after(stop)
+  const response = await open('id=m1&after=1')
+  assert.equal(response.status, 200)
+  const received = await events(response)
+  assert.equal(pageSignalAborted, true, 'stalled gapBefore paging must abort when opening timeout expires')
+  assert.equal(received.length, 1)
+  assert.equal(received[0].event, 'error')
+  assert.equal(received[0].data.code, 'bot/unavailable')
+})

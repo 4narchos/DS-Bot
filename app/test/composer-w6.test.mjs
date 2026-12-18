@@ -926,15 +926,17 @@ test('attachment upload auto-retries transient transport/unsolicited-abort error
   sandbox.setTimeout = setTimeout
   sandbox.clearTimeout = clearTimeout
   let uploadCalls = 0
+  const transientIdemKeys = []
   let resolveHydratedUpload
   const rosterRef = { current: { ready: false, prefs: {}, bots: [], byId: {}, rooms: [], roomsById: {} } }
   const addFilesRef = { current: null }
   let rejectFirstSend = null
 
   const actions = {
-    uploadAttachment: async (file) => {
+    uploadAttachment: async (file, opts) => {
       uploadCalls += 1
       if (file.name === 'transient.PNG') {
+        transientIdemKeys.push(opts?.idempotencyKey)
         if (uploadCalls === 1) {
           throw Object.assign(new Error('Upload failed'), { code: 'bot/network', transport: true })
         }
@@ -983,6 +985,9 @@ test('attachment upload auto-retries transient transport/unsolicited-abort error
     await tick()
     let tree = inst.render()
     assert.equal(uploadCalls, 2, 'transient transport upload failure must auto-retry once')
+    assert.equal(transientIdemKeys.length, 2)
+    assert.ok(typeof transientIdemKeys[0] === 'string' && transientIdemKeys[0] !== '')
+    assert.equal(transientIdemKeys[1], transientIdemKeys[0], 'auto-retry must reuse the same idempotencyKey')
     const thumb = all(tree, n => n.props?.className === 'dsb-attach-thumb')[0]
     assert.ok(thumb, 'extension-inferred .PNG file must render as image thumbnail')
     assert.equal(thumb.props['data-status'], 'ready')
@@ -1023,8 +1028,8 @@ test('attachment upload auto-retries transient transport/unsolicited-abort error
     assert.equal(hydratedThumb.props['data-status'], 'ready', 'attachment must settle to ready after chatKey hydrates from sessionId to chatId')
     assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.disabled, false)
 
-    // 4. Non-transport send failure into an empty composer restores the draft and automatically
-    //    re-triggers upload for unstaged items instead of stranding them in error.
+    // 4. Non-transport send failure into an empty composer preserves already-staged attachments
+    //    without re-uploading them, AND automatically re-triggers upload for unstaged items.
     let restoreUploadCalls = 0
     actions.uploadAttachment = async () => {
       restoreUploadCalls += 1
@@ -1040,6 +1045,40 @@ test('attachment upload auto-retries transient transport/unsolicited-abort error
     const restoredAfterFail = all(tree, n => n.props?.className === 'dsb-attach-thumb')[0]
     assert.equal(restoredAfterFail.props['data-status'], 'ready', 'already-staged attachment stays ready on restoreFailed')
     assert.equal(restoreUploadCalls, 0, 'restoreFailed must not re-upload already-staged attachment')
+
+    // 5. When an unstaged attachment is restored via restoreFailed (e.g. eager upload was skipped
+    //    because uploadAttachment wasn't available initially, then becomes available before retry),
+    //    restoreFailed automatically re-triggers upload and settles it to `ready`.
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-x')[0].props.onClick()
+    inst.render()
+    const prevUploadAttachment = actions.uploadAttachment
+    const prevStageImage = actions.stageImage
+    const prevFetch = sandbox.fetch
+    actions.uploadAttachment = undefined
+    actions.stageImage = undefined
+    sandbox.fetch = undefined
+    const unstagedImg = { name: 'unstaged-restore.png', type: 'image/png', size: 20, arrayBuffer: async () => new Uint8Array([9, 10]).buffer }
+    addFilesRef.current([unstagedImg])
+    tree = inst.render()
+    // Without staging transport, item stays status='ready' with stagedId=null so Send can dispatch.
+    actions.uploadAttachment = async () => {
+      restoreUploadCalls += 1
+      return { id: `img-restored-unstaged-${restoreUploadCalls}` }
+    }
+    actions.stageImage = prevStageImage
+    sandbox.fetch = prevFetch
+    rejectFirstSend = null
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    tree = inst.render()
+    assert.equal(typeof rejectFirstSend, 'function')
+    rejectFirstSend(Object.assign(new Error('Refused'), { code: 'bot/refused' }))
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(restoreUploadCalls, 1, 'restoreFailed must automatically re-trigger upload for unstaged attachment')
+    const reuploadedThumb = all(tree, n => n.props?.className === 'dsb-attach-thumb')[0]
+    assert.equal(reuploadedThumb.props['data-status'], 'ready', 'unstaged item restored via restoreFailed settles to ready')
+    actions.uploadAttachment = prevUploadAttachment
   } finally {
     sandbox.setTimeout = prevSetTimeout
     sandbox.clearTimeout = prevClearTimeout

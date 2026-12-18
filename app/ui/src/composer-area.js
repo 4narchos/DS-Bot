@@ -305,7 +305,7 @@ function markPreSendFailure(error) {
   }
 }
 
-export async function stageSingleAttachment(item, actions, { sessionId = '', onProgress, signal } = {}) {
+export async function stageSingleAttachment(item, actions, { sessionId = '', idempotencyKey = '', onProgress, signal } = {}) {
   if (signal?.aborted) throw makeUploadAbortError()
   if (typeof actions?.uploadAttachment === 'function') {
     onProgress?.(5)
@@ -315,6 +315,7 @@ export async function stageSingleAttachment(item, actions, { sessionId = '', onP
         mediaType: item.mediaType,
         name: item.name,
         sessionId,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
         onProgress,
         signal,
       })
@@ -1085,9 +1086,11 @@ export const Composer = memo(function Composer({
       && uploadTokensRef.current.get(item.id) === attemptToken
       && draftViewRef.current === uploadView
     )
+    const idempotencyKey = newSendRequestId()
     const runAttempt = async () => {
       const stageOnce = () => stageSingleAttachment(item, actions, {
         sessionId: sessionIdRef.current ?? '',
+        idempotencyKey,
         signal: controller?.signal,
         onProgress: (progress) => {
           if (!isCurrentAttempt()) return

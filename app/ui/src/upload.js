@@ -3,16 +3,18 @@ import { DELIVERY_PHASE } from '../../../ds-bot/src/client/rpc-error.js'
 
 const GATEWAY_TRANSPORT_CODES = new Set(['gateway/internal', 'gateway/timeout', 'gateway/unavailable'])
 const DEFAULT_STALL_TIMEOUT_MS = 30_000
+// After the request body is completely transmitted, allow the host's 120s file staging budget plus margin.
+const DEFAULT_RESPONSE_TIMEOUT_MS = 125_000
 
 /**
  * Uploads one raw binary attachment to `POST api/bot/upload` with real XHR upload progress,
  * stall-timeout protection, and AbortSignal support, avoiding base64-in-JSON memory expansion
  * for large files.
  * @param {Blob|File} file
- * @param {{ isImage?: boolean, mediaType?: string, name?: string, sessionId?: string, onProgress?: (pct: number) => void, signal?: AbortSignal, stallTimeoutMs?: number }} [options]
+ * @param {{ isImage?: boolean, mediaType?: string, name?: string, sessionId?: string, idempotencyKey?: string, onProgress?: (pct: number) => void, signal?: AbortSignal, stallTimeoutMs?: number, responseTimeoutMs?: number }} [options]
  * @returns {Promise<{ id: string }>}
  */
-export function uploadAttachment(file, { isImage = false, mediaType = '', name = '', sessionId = '', onProgress, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS } = {}) {
+export function uploadAttachment(file, { isImage = false, mediaType = '', name = '', sessionId = '', idempotencyKey = '', onProgress, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, responseTimeoutMs = DEFAULT_RESPONSE_TIMEOUT_MS } = {}) {
   const makeAbort = () => {
     const err = new Error('Upload aborted')
     err.name = 'AbortError'
@@ -23,11 +25,15 @@ export function uploadAttachment(file, { isImage = false, mediaType = '', name =
     return Promise.reject(Object.assign(new Error('Binary upload unavailable'), { code: 'bot/upload-unavailable' }))
   }
   const effectiveStallMs = Number.isFinite(stallTimeoutMs) && stallTimeoutMs > 0 ? stallTimeoutMs : DEFAULT_STALL_TIMEOUT_MS
+  const effectiveResponseMs = Number.isFinite(responseTimeoutMs) && responseTimeoutMs > 0
+    ? Math.max(responseTimeoutMs, effectiveStallMs)
+    : Math.max(DEFAULT_RESPONSE_TIMEOUT_MS, effectiveStallMs)
   return new Promise((resolve, reject) => {
     const xhr = new globalThis.XMLHttpRequest()
     let settled = false
     let stallTimer = null
     let lastLoaded = -1
+    let bodySent = false
     const clearStallTimer = () => {
       if (stallTimer !== null) {
         clearTimeout(stallTimer)
@@ -52,9 +58,9 @@ export function uploadAttachment(file, { isImage = false, mediaType = '', name =
         }))
       })
     }
-    const armStallTimer = () => {
+    const armStallTimer = (ms = effectiveStallMs) => {
       clearStallTimer()
-      stallTimer = setTimeout(rejectTimeout, effectiveStallMs)
+      stallTimer = setTimeout(rejectTimeout, ms)
       stallTimer?.unref?.()
     }
     const onAbort = () => {
@@ -70,17 +76,23 @@ export function uploadAttachment(file, { isImage = false, mediaType = '', name =
     const contentType = mediaType || file?.type || 'application/octet-stream'
     xhr.setRequestHeader('X-Media-Type', contentType)
     if (sessionId) xhr.setRequestHeader('X-Session-Id', sessionId)
+    if (idempotencyKey) xhr.setRequestHeader('X-Upload-Idempotency-Key', idempotencyKey)
     if (xhr.upload) {
       xhr.upload.onprogress = (event) => {
         if (settled) return
         if (Number.isFinite(event.loaded) && event.loaded > lastLoaded) {
           lastLoaded = event.loaded
-          armStallTimer()
+          if (!bodySent) armStallTimer(effectiveStallMs)
         }
         if (event.lengthComputable && event.total > 0) {
           const pct = Math.max(5, Math.min(95, Math.round((event.loaded / event.total) * 95)))
           onProgress?.(pct)
         }
+      }
+      xhr.upload.onload = () => {
+        if (settled || bodySent) return
+        bodySent = true
+        armStallTimer(effectiveResponseMs)
       }
     }
     xhr.onload = () => {
