@@ -538,24 +538,32 @@ test('ACP repeated empty catalog reports a transient failure after default gradu
   assert.ok(peers.every(peer => peer.closeError !== undefined))
   assert.deepEqual(calls.map(requests => requests.filter(call => call.method === 'session/new').length), [1, 1, 1])
 
-  // A model-switch RPC timeout must surface as a timeout rather than triggering
-  // empty-catalog retries across extra workers.
-  const { engine: timeoutEngine, peers: timeoutPeers } = catalogWorkerEngine(t, [
+  // A model-switch RPC timeout must surface as non-blocking LOCAL_AGENT_BUSY
+  // without falling back to legacy session/set_model or spawning extra workers.
+  const { engine: timeoutEngine, peers: timeoutPeers, calls: timeoutCalls } = catalogWorkerEngine(t, [
     { name: 'timeout-worker', advertisesModel: false, acceptsModel: false },
     { name: 'unexpected-retry', advertisesModel: true, acceptsModel: true },
   ], { catalogRetryDelaysMs: [0, 0] })
   const origSpawn = timeoutEngine.spawnWorker.bind(timeoutEngine)
   t.mock.method(timeoutEngine, 'spawnWorker', (...args) => {
     const worker = origSpawn(...args)
-    const origSetOption = worker.setOption.bind(worker)
-    worker.setOption = async (session, category, value, opts) => {
-      if (category === 'model') throw new Error('ACP request session/set_config_option timed out after 15000ms')
-      return origSetOption(session, category, value, opts)
+    const origRequest = worker.peer.request.bind(worker.peer)
+    worker.peer.request = (method, params, opts) => {
+      if (method === 'session/set_config_option' && params?.configId === 'model') {
+        timeoutCalls[0].push({ method, params })
+        return Promise.reject(new Error('ACP request session/set_config_option timed out after 15000ms'))
+      }
+      return origRequest(method, params, opts)
     }
     return worker
   })
-  await assert.rejects(timeoutEngine.open('timeout-session', { cwd: tmpdir(), model: catalogModel.id }), /timed out/)
+  await assert.rejects(timeoutEngine.open('timeout-session', { cwd: tmpdir(), model: catalogModel.id }), error => {
+    assert.equal(error.code, 'LOCAL_AGENT_BUSY')
+    assert.match(error.message, /timed out/)
+    return true
+  })
   assert.equal(timeoutPeers.length, 1, 'model-switch timeout must not trigger empty-catalog worker retries')
+  assert.equal(timeoutCalls[0].some(call => call.method === 'session/set_model'), false, 'model-switch timeout must not fall back to session/set_model')
 })
 
 function makeFakeClock() {

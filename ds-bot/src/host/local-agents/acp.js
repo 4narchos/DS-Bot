@@ -1521,7 +1521,9 @@ export class AcpEngine {
         modelReply = await this.setOption(session, 'model', modelKey, { signal }).catch((error) => {
           if (signal?.aborted || peer.closeError !== undefined || this.peer === undefined || error?.code === 'LOCAL_AGENT_EXIT') throw error
           if (isModelAuthError(error)) throw error
-          if (TIMEOUT_ERROR.test(String(error?.message ?? error))) throw error
+          if (TIMEOUT_ERROR.test(String(error?.message ?? error))) {
+            throw Object.assign(new Error(`${this.engine.name} timed out while switching to model ${modelKey}: ${error?.message ?? error}`), { code: 'LOCAL_AGENT_BUSY' })
+          }
           if (configOptionsOf(reply?.configOptions ?? [], 'model') === undefined && (reply?.models?.availableModels?.length ?? 0) === 0) {
             throw Object.assign(new Error(`${this.engine.name} model catalog is temporarily unavailable.`), { code: 'LOCAL_AGENT_BUSY', [EMPTY_MODEL_CATALOG]: true })
           }
@@ -1650,7 +1652,7 @@ export class AcpEngine {
     } catch (error) {
       if (signal?.aborted || session?._aborted === true) throw error
       // Agents from before configOptions take model or mode via the legacy request.
-      if (category === 'model' && option === undefined && !this.catalog.hasModelConfig && !isModelAuthError(error)) {
+      if (category === 'model' && option === undefined && !this.catalog.hasModelConfig && !isModelAuthError(error) && !TIMEOUT_ERROR.test(String(error?.message ?? error))) {
         await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply, signal })
         return
       }
