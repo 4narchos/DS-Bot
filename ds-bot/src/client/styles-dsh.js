@@ -12,6 +12,8 @@ const SHELL_SIDEBAR = `:has(>[class*="_sidebarCol"],>.dshDesktopSidebarSurface $
 const SHELL_CENTER = ':is([class*="_centerCol"],.dshDesktopConversationSurface)'
 const COLLAPSED_SHELL = `${SHELL_FRAME}[data-sidebar-collapsed][data-rightbar-collapsed]`
 const COLLAPSED_BOT_SHELL = `${COLLAPSED_SHELL}:has(>${SHELL_CENTER} .bt-head)`
+const FULLSCREEN_RIGHTBAR_COL = '[data-rightbar-fullscreen]:not([data-rightbar-fullscreen="false"]) [data-rightbar-col],[data-rightbar-col][data-rightbar-fullscreen]:not([data-rightbar-fullscreen="false"])'
+const FULLSCREEN_RIGHTBAR_PANES = '[data-rightbar-fullscreen]:not([data-rightbar-fullscreen="false"]) [data-rightbar-col] :is([data-dockkit-pane],[data-dockkit-empty]),[data-rightbar-col] [data-sidebar-right-panel="fullscreen"] :is([data-dockkit-pane],[data-dockkit-empty]),[data-sidebar-right-panel="fullscreen"][data-sidebar-right-open] :is([data-dockkit-pane],[data-dockkit-empty])'
 
 // Maps DSH's private `--dsh-*` tokens onto DS Bot's `--bt-*` contract at the exact
 // DOM element level where DSH declares each token (CSS custom properties resolve var()
@@ -85,6 +87,11 @@ html:not([data-windows-titlebar]) [class*="_footArea"],:not([class*="_collapsed"
 body :is([data-composer-card],[class*="_toBottomSlot"]>button){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 body[data-bt-effects=off] [class*="_centerCol"]{transition:none!important}
 [data-composer-overlay] [data-menu-material],[data-trigger-menu]{--dsw-menu-surface-fill:var(--bt-card);--dsw-specific-menu:var(--bt-card)}
+/* Fullscreen rightbar sits over the sidebar and conversation while custom backgrounds
+   set --dsw-alias-bg-base to transparent; restore the opaque theme surface inside it
+   without painting the .panel wrapper (which stays 100vw while collapsed). */
+${FULLSCREEN_RIGHTBAR_COL},[data-sidebar-right-panel="fullscreen"]{--dsw-alias-bg-base:var(--bt-solid-main)}
+${FULLSCREEN_RIGHTBAR_COL},${FULLSCREEN_RIGHTBAR_PANES}{background:var(--bt-solid-main)}
 `
 
 // Adapts DSH's conversation DOM (header, scroller, step-process, composer card,
