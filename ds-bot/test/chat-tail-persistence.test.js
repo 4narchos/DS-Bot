@@ -1973,3 +1973,45 @@ test('P2 (publish flush retry): a failed publish-stage flush keeps pendingFlush 
     session: 's1', lastAt: 3000, preview: 'Fresh prompt', lastBotAt: 1500, latestTurn: 3, revision: 'r3',
   })
 })
+
+test('P1 (cold read rollback): revision rollback between initial fillTail read and expectRevision check replaces stale r1 fields with r2', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-cold-rollback-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+
+  // No saved tail file yet (initial cold fillTail, replaceStale: false).
+  // stat #1 (before read) & #2 (after read) see r1; stat #3 (persistTail expectRevision) sees rollback r2!
+  let statSeq = 0
+  const host = makeHost({
+    home,
+    bots,
+    history: {},
+    statImpl: async () => {
+      statSeq += 1
+      return { revision: statSeq <= 2 ? 'r1' : 'r2' }
+    },
+    pageImpl: async (_args, calls) => {
+      if (calls === 1) {
+        return {
+          records: [
+            { event: botEvent(1, 'Surviving reply', 1500, 2) },
+            { event: botEvent(2, 'Rolled-back newer reply', 9000, 5) },
+          ],
+          hasMore: false,
+        }
+      }
+      return { records: [{ event: botEvent(1, 'Surviving reply', 1500, 2) }], hasMore: false }
+    },
+  })
+  t.after(() => host.dispose())
+
+  assert.equal(host.rt.chatTail('s1'), undefined)
+  await waitFor(() => existsSync(tailPath) && JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'r2', { timeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1', lastAt: 1500, preview: 'Surviving reply', lastBotAt: 1500, latestTurn: 2, revision: 'r2',
+  }, 'rollback detected at expectRevision must replace r1 fields instead of merging them into r2')
+  assert.deepEqual(host.rt.chatTail('s1'), { lastAt: 1500, preview: 'Surviving reply', lastBotAt: 1500, latestTurn: 2 })
+  assert.equal(host.pageCalls, 2)
+})

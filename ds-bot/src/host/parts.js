@@ -8211,7 +8211,7 @@ export function install(rt) {
   const isExpectedTailAbort = error => error?.code === 'ETAILSTALE' || error?.code === 'ELOCKLOST' || error?.code === 'bot/read-only'
   // `expectRevision` is the revision a rebuild read its pages at: the write lands only while the
   // log is still there (before any `flushSession` flush), otherwise it reads the log again.
-  const persistTail = (botId, sessionId, tail, { revision, flushSession, expectRevision, rebuild } = {}) => {
+  const persistTail = (botId, sessionId, tail, { revision, flushSession, expectRevision } = {}) => {
     const target = safeTailFile(botId)
     if (target === undefined || tail === null || tail === undefined) return
     if (!tailsAcceptingWrites || tailsDisposed || deletingBots.has(botId) || pendingVerifyTails.has(sessionId) || rt.botOf?.(botId) === undefined || rt.chatOf?.(botId) !== sessionId) return
@@ -8238,8 +8238,16 @@ export function install(rt) {
         checkCommit()
         if (now.status !== 'ok' || now.revision !== expectRevision) {
           if (pendingTailSnapshots.get(botId)?.seq === seq) pendingTailSnapshots.delete(botId)
-          if (!fillingTails.has(sessionId) && !tailsDisposed && !disposed) {
-            void fillTail(sessionId, { replaceStale: rebuild?.replaceStale === true, flushSession })
+          if (!tailsDisposed && !disposed) {
+            if (!fillingTails.has(sessionId)) {
+              // The log moved or rolled back since the read: rebuild with replaceStale: true so
+              // stale in-memory tail fields from the superseded revision are never merged back.
+              void fillTail(sessionId, { replaceStale: true, flushSession })
+            } else if (flushSession !== undefined) {
+              const activeOverlay = staleLiveOverlays.get(sessionId) ?? {}
+              if (activeOverlay.pendingFlush === undefined) activeOverlay.pendingFlush = flushSession
+              staleLiveOverlays.set(sessionId, activeOverlay)
+            }
           }
           return
         }
@@ -8675,7 +8683,7 @@ export function install(rt) {
           const publishFlush = lateFlush ?? (concurrentLiveUpdate ? startFlush : undefined)
           persistTail(currentBotId, sessionId, merged, {
             revision: publishFlush !== undefined ? undefined : revisionBeforeRead,
-            ...(typeof revisionBeforeRead === 'string' ? { expectRevision: revisionBeforeRead, rebuild: { replaceStale } } : {}),
+            ...(typeof revisionBeforeRead === 'string' ? { expectRevision: revisionBeforeRead } : {}),
             ...(publishFlush !== undefined ? { flushSession: publishFlush } : {}),
           })
         }
