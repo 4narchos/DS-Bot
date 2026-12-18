@@ -1876,3 +1876,100 @@ test('a cross-revision rebuild never merges live updates collected on the old re
   await new Promise(resolve => setTimeout(resolve, 30))
   assert.deepEqual(JSON.parse(readFileSync(two.tailPath, 'utf8')), rebuilt, 'live updates from before the rebuild must not be merged')
 })
+
+test('P1 (drift rollback): live reply collected before a replaceStale reread drift never lands in the new revision', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-drift-overlay-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  mkdirSync(join(home, 'chat-tails'), { recursive: true })
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+  writeFileSync(tailPath, JSON.stringify({ session: 's1', lastAt: 1000, preview: 'Old', lastBotAt: 1000, latestTurn: 1, revision: 'r1' }), 'utf8')
+
+  let currentRev = 'r2'
+  let releasePage
+  const host = makeHost({
+    home,
+    bots,
+    history: {},
+    statImpl: async () => ({ revision: currentRev }),
+    pageImpl: async (_args, calls) => {
+      if (calls === 1) {
+        await new Promise(resolve => { releasePage = resolve })
+        return { records: [{ event: botEvent(1, 'Surviving reply', 1500, 2) }, { event: botEvent(2, 'Rolled-back reply', 9000, 5) }], hasMore: false }
+      }
+      return { records: [{ event: botEvent(1, 'Surviving reply', 1500, 2) }], hasMore: false }
+    },
+  })
+  t.after(() => host.dispose())
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Old')
+  await waitFor(() => releasePage !== undefined)
+  // Live reply arrives while reading r2, then log rolls back to r3 before statAfterRead.
+  host.rt.emitSessionEvent('s1', botEvent(2, 'Rolled-back live reply', 9000, 5))
+  currentRev = 'r3'
+  releasePage()
+  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'r3', { timeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1', lastAt: 1500, preview: 'Surviving reply', lastBotAt: 1500, latestTurn: 2, revision: 'r3',
+  }, 'live updates collected before the r2->r3 drift must be dropped before merging r3')
+  assert.deepEqual(host.rt.chatTail('s1'), { lastAt: 1500, preview: 'Surviving reply', lastBotAt: 1500, latestTurn: 2 })
+  assert.equal(host.pageCalls, 2)
+})
+
+test('P2 (publish flush retry): a failed publish-stage flush keeps pendingFlush for cooldown retry', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-publish-flush-retry-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  mkdirSync(join(home, 'chat-tails'), { recursive: true })
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+  writeFileSync(tailPath, JSON.stringify({ session: 's1', lastAt: 1000, preview: 'Old', lastBotAt: 1000, latestTurn: 1, revision: 'r1' }), 'utf8')
+
+  let currentRev = 'r2'
+  let releasePage
+  let flushCalls = 0
+  const log = { s1: [botEvent(1, 'Surviving reply', 1500, 2)] }
+  const host = makeHost({
+    home,
+    bots,
+    history: log,
+    statImpl: async () => ({ revision: currentRev }),
+    pageImpl: async (_args, calls) => {
+      if (calls === 1) await new Promise(resolve => { releasePage = resolve })
+      return { records: log.s1.map(event => ({ event })), hasMore: false }
+    },
+  })
+  host.ctx.sessions = {
+    async flush() {
+      flushCalls += 1
+      if (flushCalls === 1) return false
+      if (currentRev !== 'r3') log.s1.push(userEvent(2, 'Fresh prompt', 3000, 3))
+      currentRev = 'r3'
+      return true
+    },
+  }
+  t.after(() => host.dispose())
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Old')
+  await waitFor(() => releasePage !== undefined)
+  host.rt.emitSessionEvent('s1', userEvent(2, 'Fresh prompt', 3000, 3))
+  host.rt.emitSessionEvent('s1', { type: 'turn/end', seq: 3, time: 3010, data: { turn: 3 } })
+  releasePage()
+  await waitFor(() => flushCalls >= 1, { timeoutMs: 1000 })
+  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).preview === 'Fresh prompt', { timeoutMs: 1000 })
+  assert.equal(JSON.parse(readFileSync(tailPath, 'utf8')).revision, undefined, 'failed flush writes without revision')
+
+  const realNow = Date.now
+  let offset = 0
+  Date.now = () => realNow.call(Date) + offset
+  t.after(() => { Date.now = realNow })
+  try {
+    offset = 31_000
+    host.rt.chatTail('s1')
+    await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'r3', { timeoutMs: 1000 })
+  } finally {
+    Date.now = realNow
+  }
+  assert.equal(flushCalls, 2, 'failed publish flush must be retried after cooldown')
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1', lastAt: 3000, preview: 'Fresh prompt', lastBotAt: 1500, latestTurn: 3, revision: 'r3',
+  })
+})

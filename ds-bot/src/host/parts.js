@@ -7953,20 +7953,6 @@ export function install(rt) {
       ...(carried ? { carried: true } : {}),
     }
   }
-  // Folds live updates from `extra` into `target` in place (both hold only live events).
-  const mergeLiveOverlay = (target, extra) => {
-    if (extra === undefined || extra === null || extra === target) return target
-    if (extra.lastAt !== undefined && extra.preview !== undefined && (target.lastAt === undefined || extra.lastAt >= target.lastAt)) {
-      target.lastAt = extra.lastAt
-      target.preview = extra.preview
-    }
-    const lastBotAt = maxNumber(target.lastBotAt, extra.lastBotAt)
-    if (lastBotAt !== undefined) target.lastBotAt = lastBotAt
-    const latestTurn = maxTurn(target.latestTurn, extra.latestTurn)
-    if (latestTurn !== undefined) target.latestTurn = latestTurn
-    if (target.pendingFlush === undefined && extra.pendingFlush !== undefined) target.pendingFlush = extra.pendingFlush
-    return target
-  }
   const isMissingStatError = error => error?.code === 'ENOENT' || isMissingSessionError(error)
   const statSessionRevision = async (sessionId) => {
     const persistence = serviceOf(ctx, 'sessionPersistence')
@@ -8253,7 +8239,7 @@ export function install(rt) {
         if (now.status !== 'ok' || now.revision !== expectRevision) {
           if (pendingTailSnapshots.get(botId)?.seq === seq) pendingTailSnapshots.delete(botId)
           if (!fillingTails.has(sessionId) && !tailsDisposed && !disposed) {
-            void fillTail(sessionId, { replaceStale: rebuild?.replaceStale === true, carryOverlay: rebuild?.overlay, flushSession })
+            void fillTail(sessionId, { replaceStale: rebuild?.replaceStale === true, flushSession })
           }
           return
         }
@@ -8262,6 +8248,13 @@ export function install(rt) {
       if (flushSession !== undefined && typeof ctx.sessions?.flush === 'function') {
         flushed = await ctx.sessions.flush(flushSession).then(result => result !== false, () => false)
         checkCommit()
+        if (!flushed && !tailsDisposed && !disposed) {
+          const retryOverlay = staleLiveOverlays.get(sessionId) ?? {}
+          if (retryOverlay.pendingFlush === undefined) retryOverlay.pendingFlush = flushSession
+          staleLiveOverlays.set(sessionId, retryOverlay)
+          staleRefreshPending.add(sessionId)
+          incompleteRetryAt.set(sessionId, Date.now() + INCOMPLETE_TAIL_RETRY_COOLDOWN_MS)
+        }
       }
       // After a failed flush the log may lack these live updates: write without a revision.
       const resolvedRevision = revision === null || !flushed
@@ -8505,7 +8498,7 @@ export function install(rt) {
   }
   // A log that keeps moving while its pages are read is read again a few times, then retried later.
   const TAIL_READ_DRIFT_REREADS = 3
-  const fillTail = async (sessionId, { replaceStale = false, flushSession, carryOverlay } = {}) => {
+  const fillTail = async (sessionId, { replaceStale = false, flushSession } = {}) => {
     // Walk newest pages back until a previewable row, the latest turn number and the latest Bot
     // reply are known; chats almost always find all three on page one, and a long tool turn that
     // splits across the 60-event boundary keeps walking until it recovers its turn number.
@@ -8521,7 +8514,7 @@ export function install(rt) {
     let liveOverlay
     if (replaceStale) {
       staleRefreshPending.add(sessionId)
-      liveOverlay = mergeLiveOverlay(staleLiveOverlays.get(sessionId) ?? {}, carryOverlay)
+      liveOverlay = staleLiveOverlays.get(sessionId) ?? {}
       liveOverlay.runToken = runToken
       if (liveOverlay.pendingFlush === undefined && startFlush !== undefined) liveOverlay.pendingFlush = startFlush
       staleLiveOverlays.set(sessionId, liveOverlay)
@@ -8582,10 +8575,18 @@ export function install(rt) {
         }
         if (fillingTails.get(sessionId) !== runToken) return
         // The pages describe `statBeforeRead` only while the log is still there. When it moved
-        // during the read, read again; live updates from this run stay in the overlay.
+        // during the read, discard unconfirmed live updates from the superseded revision (keeping
+        // any pending flush) and read again from the new revision.
         const statAfterRead = await statSessionRevision(sessionId)
         if (fillingTails.get(sessionId) !== runToken) return
         if (statAfterRead.status === statBeforeRead.status && statAfterRead.revision === statBeforeRead.revision) break
+        pendingTailTurns.delete(sessionId)
+        if (replaceStale && liveOverlay !== undefined) {
+          delete liveOverlay.lastAt
+          delete liveOverlay.preview
+          delete liveOverlay.lastBotAt
+          delete liveOverlay.latestTurn
+        }
         if (attempt + 1 >= TAIL_READ_DRIFT_REREADS) {
           throw Object.assign(new Error(`chat tail log kept moving during the read: ${sessionId}`), { code: 'ETAILDRIFT' })
         }
@@ -8674,7 +8675,7 @@ export function install(rt) {
           const publishFlush = lateFlush ?? (concurrentLiveUpdate ? startFlush : undefined)
           persistTail(currentBotId, sessionId, merged, {
             revision: publishFlush !== undefined ? undefined : revisionBeforeRead,
-            ...(typeof revisionBeforeRead === 'string' ? { expectRevision: revisionBeforeRead, rebuild: { replaceStale, overlay } } : {}),
+            ...(typeof revisionBeforeRead === 'string' ? { expectRevision: revisionBeforeRead, rebuild: { replaceStale } } : {}),
             ...(publishFlush !== undefined ? { flushSession: publishFlush } : {}),
           })
         }
