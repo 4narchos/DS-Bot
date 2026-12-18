@@ -51,7 +51,7 @@ const TURN_CONFIRMING_EVENTS = new Set(['text', 'thought', 'activity', 'call', '
 // breaks during real tasks do not trigger unnecessary cold starts.
 const IDLE_CLOSE_MS = 10 * 60_000
 const IDLE_SESSION_CLOSE_MS = 45 * 60_000
-const hasUnackedCancel = live => live?.engineSession?.pendingPrompt !== undefined && live.engineSession.promptTurn?.cancelled === true
+const hasUnackedCancel = live => live?.engineSession !== undefined && live.engine?.hasPendingCancel?.(live.engineSession) === true
 // A turn whose CLI reports a tool call still running (a long build or test run)
 // is not idle; only one silent this long is treated as stalled.
 const ACTIVE_TOOL_CLOSE_MS = 60 * 60_000

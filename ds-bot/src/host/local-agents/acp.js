@@ -1857,6 +1857,10 @@ export class AcpEngine {
       && (turn.openToolCalls.size > 0 || (turn.asyncSubagents?.size ?? 0) > 0)
   }
 
+  hasPendingCancel(session) {
+    return session?.pendingPrompt !== undefined && session.promptTurn?.cancelled === true
+  }
+
   // The agent's own compaction, through the command it lists for it. False when it
   // lists none: it then condenses only on its own.
   compact(session, { signal } = {}) {

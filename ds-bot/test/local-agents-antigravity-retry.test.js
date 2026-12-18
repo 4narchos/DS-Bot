@@ -12,6 +12,8 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { ClaudeEngine } from '../src/host/local-agents/claude.js'
+import { CodexEngine } from '../src/host/local-agents/codex.js'
 
 const FIXTURE = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
 const FAKE_ACP = FIXTURE('fake-acp.mjs')
@@ -436,4 +438,86 @@ test('an unacknowledged ACP Stop does not get 45m warm keepalive or SessionPool 
   assert.equal(live.dead, false)
   clock.advance(1)
   assert.equal(live.dead, true)
+})
+
+test('unacknowledged Stop on Claude Code and Codex also withholds 45m keepalive and warm exemption', async (t) => {
+  const claudeEngine = new ClaudeEngine('local-claude', { name: 'Claude Code', kind: 'claude' })
+  const codexEngine = new CodexEngine('local-codex', { name: 'Codex', kind: 'codex' })
+  t.after(async () => {
+    await claudeEngine.close()
+    await codexEngine.close()
+  })
+
+  for (const { route, spec, engine, makePendingSession, settleCancel } of [
+    {
+      route: 'local-claude',
+      spec: { name: 'Claude Code', kind: 'claude' },
+      engine: claudeEngine,
+      makePendingSession: () => ({ dead: false, pendingCancel: Promise.withResolvers(), cancelledPrompts: 1 }),
+      settleCancel: (session) => { session.pendingCancel = undefined; session.cancelledPrompts = 0 },
+    },
+    {
+      route: 'local-codex',
+      spec: { name: 'Codex', kind: 'codex' },
+      engine: codexEngine,
+      makePendingSession: () => ({ dead: false, interruptFailed: true, pendingInterrupt: undefined }),
+      settleCancel: (session) => { session.interruptFailed = false },
+    },
+  ]) {
+    const clock = makeFakeClock()
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      idleCloseMs: 400,
+      idleSessionCloseMs: 2_000,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      spawnEngine: () => engine,
+    })
+    t.after(() => adapter.dispose())
+
+    const session = makePendingSession()
+    const live = adapter.createLive({
+      sessionId: `s-${spec.kind}`,
+      route,
+      spec,
+      engine,
+      model: 'default',
+      effectivePreset: 'workspace-write',
+    })
+    live.engineSession = session
+    live.state = 'idle'
+    adapter.live.set(live.sessionId, live)
+    live.scheduleIdle()
+
+    assert.equal(engine.hasPendingCancel(session), true, `${spec.name} reports pending cancel`)
+    assert.equal(adapter.hasWarmSession(live.sessionId), false, `${spec.name} with unacked cancel must not report warm`)
+
+    clock.advance(399)
+    assert.equal(live.dead, false)
+    clock.advance(1)
+    assert.equal(live.dead, true, `${spec.name} with unacked cancel must close at idleCloseMs (400ms), not 2000ms`)
+
+    // Control: once cancel settles, the idle session gets full idleSessionCloseMs and reports warm.
+    const cleanSession = makePendingSession()
+    settleCancel(cleanSession)
+    const cleanLive = adapter.createLive({
+      sessionId: `s-${spec.kind}-clean`,
+      route,
+      spec,
+      engine,
+      model: 'default',
+      effectivePreset: 'workspace-write',
+    })
+    cleanLive.engineSession = cleanSession
+    cleanLive.state = 'idle'
+    adapter.live.set(cleanLive.sessionId, cleanLive)
+    cleanLive.scheduleIdle()
+
+    assert.equal(engine.hasPendingCancel(cleanSession), false)
+    assert.equal(adapter.hasWarmSession(cleanLive.sessionId), true)
+    clock.advance(400)
+    assert.equal(cleanLive.dead, false)
+    clock.advance(1_600)
+    assert.equal(cleanLive.dead, true)
+  }
 })
