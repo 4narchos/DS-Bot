@@ -761,15 +761,15 @@ test('unmatched @ prefixes never eat trailing CJK prose after the caret', () => 
   assert.deepEqual(trigger2, { kind: 'mention', start: 0, end: 11, query: 'Alice Smit' })
   assert.equal(applyMentionInsert(text2, trigger2, '@Alice Smith ', enBots).text, '@Alice Smith 你好')
 
-  // Editing mid-word inside an unmatched ASCII @ token still replaces the full ASCII token.
+  // Editing mid-word inside an unmatched ASCII @ token extends only when matching the picked Bot.
   const midAscii = '@Alic please review'
   const midAsciiTrigger = activeComposerTrigger(midAscii, 3, { mentionBots: enBots })!
-  assert.deepEqual(midAsciiTrigger, { kind: 'mention', start: 0, end: 5, query: 'Al' })
+  assert.deepEqual(midAsciiTrigger, { kind: 'mention', start: 0, end: 3, query: 'Al' })
   assert.equal(applyMentionInsert(midAscii, midAsciiTrigger, '@Alice ', enBots).text, '@Alice please review')
 
   const midMultiWord = '@Alice Smit please review'
   const midMultiTrigger = activeComposerTrigger(midMultiWord, 9, { mentionBots: enBots })!
-  assert.deepEqual(midMultiTrigger, { kind: 'mention', start: 0, end: 11, query: 'Alice Sm' })
+  assert.deepEqual(midMultiTrigger, { kind: 'mention', start: 0, end: 9, query: 'Alice Sm' })
   assert.equal(applyMentionInsert(midMultiWord, midMultiTrigger, '@Alice Smith ', enBots).text, '@Alice Smith please review')
 
   // Typing `@` or `@Al` directly before an unrelated existing ASCII word never deletes that word.
@@ -783,12 +783,23 @@ test('unmatched @ prefixes never eat trailing CJK prose after the caret', () => 
   assert.deepEqual(prefixBeforeWordTrigger, { kind: 'mention', start: 0, end: 3, query: 'Al' })
   assert.equal(applyMentionInsert(prefixBeforeWord, prefixBeforeWordTrigger, '@Alice ', enBots).text, '@Alice please review')
 
-  // Substring mention completion mid-word (`@sea|rch` -> `@Researcher`) replaces the full matching ASCII token.
-  const subBots: Bot[] = [{ id: 'bot-res', name: 'Researcher', role: 'Research' }]
+  // Substring mention completion mid-word (`@sea|rch` -> `@Researcher`) replaces the full matching ASCII token,
+  // while picking another Bot that doesn't match the trailing word (`@re|view` -> `@Reese`) preserves the word.
+  const subBots: Bot[] = [
+    { id: 'bot-res', name: 'Researcher', role: 'Research' },
+    { id: 'bot-reese', name: 'Reese', role: 'Ops' },
+    { id: 'bot-rev', name: 'Code Reviewer', role: 'Review' },
+  ]
   const midSub = '@search please review'
   const midSubTrigger = activeComposerTrigger(midSub, 4, { mentionBots: subBots })!
-  assert.deepEqual(midSubTrigger, { kind: 'mention', start: 0, end: 7, query: 'sea' })
+  assert.deepEqual(midSubTrigger, { kind: 'mention', start: 0, end: 4, query: 'sea' })
   assert.equal(applyMentionInsert(midSub, midSubTrigger, '@Researcher ', subBots).text, '@Researcher please review')
+
+  const reView = '@review the logs'
+  const reViewTrigger = activeComposerTrigger(reView, 3, { mentionBots: subBots })!
+  assert.deepEqual(reViewTrigger, { kind: 'mention', start: 0, end: 3, query: 're' })
+  assert.equal(applyMentionInsert(reView, reViewTrigger, '@Reese ', subBots).text, '@Reese view the logs')
+  assert.equal(applyMentionInsert(reView, reViewTrigger, '@Code Reviewer ', subBots).text, '@Code Reviewer the logs')
 })
 
 test('exact primary slash skill names outrank built-in command aliases', () => {
