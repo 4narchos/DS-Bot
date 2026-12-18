@@ -377,8 +377,36 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
     const root1 = createRoot(document.getElementById('m1'))
     const root2 = createRoot(document.getElementById('m2'))
     const frame = observable({ viewport: 1280, sidebarWidth: 280, collapsedWidth: 0, collapsed: true })
-    const pref1 = observable('open')
-    const pref2 = observable('open')
+    const sharedPref = observable('open')
+    const sharedActions = {
+      setPanelYieldCalls: 0,
+      setLeftDrawerCalls: 0,
+      setSidebarWidthCalls: 0,
+      setSidebarPrefCalls: 0,
+      setPanelYield() { sharedActions.setPanelYieldCalls += 1 },
+      setLeftDrawer() { sharedActions.setLeftDrawerCalls += 1 },
+      setSidebarWidth(w) {
+        sharedActions.setSidebarWidthCalls += 1
+        frame.set({ ...frame.getSnapshot(), sidebarWidth: w })
+      },
+      setSidebarPref(v) {
+        sharedActions.setSidebarPrefCalls += 1
+        sharedPref.set(v)
+      },
+    }
+    const makeSharedProps = () => {
+      const base = makeSidebarProps(sharedPref, frame)
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          setPanelYield: sharedActions.setPanelYield,
+          setLeftDrawer: sharedActions.setLeftDrawer,
+          setSidebarWidth: sharedActions.setSidebarWidth,
+          setSidebarPref: sharedActions.setSidebarPref,
+        },
+      }
+    }
 
     const readRoomTransition = () => {
       for (const style of document.head.querySelectorAll('style')) {
@@ -390,7 +418,7 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
 
     try {
       await act(async () => {
-        root1.render(h(TeamSidebar, makeSidebarProps(pref1, frame)))
+        root1.render(h(TeamSidebar, makeSharedProps()))
       })
       const grip1 = document.querySelector('.bt-leftcol-grip')
       assert.ok(grip1)
@@ -410,7 +438,7 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
       // Taking over left ownership must release the superseded drag's hold & inline
       // transition AND restore the kept .bt-pane back to its pre-drag declarative left.
       await act(async () => {
-        root2.render(h(TeamSidebar, makeSidebarProps(pref2, frame)))
+        root2.render(h(TeamSidebar, makeSharedProps()))
       })
       assert.equal(center.style.marginLeft, '')
       assert.equal(center.style.transition, '')
@@ -418,6 +446,12 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
       assert.equal(readMarginLeft(), '280px')
       assert.equal(readLeftInset(), '280px')
       assert.equal(sharedPane.style.left, '280px')
+      assert.equal(frame.getSnapshot().sidebarWidth, 280)
+      assert.equal(sharedPref.getSnapshot(), 'open')
+      assert.equal(sharedActions.setSidebarWidthCalls, 0)
+      assert.equal(sharedActions.setSidebarPrefCalls, 0)
+      assert.equal(sharedActions.setLeftDrawerCalls, 0)
+      assert.equal(sharedActions.setPanelYieldCalls, 0)
 
       // Subsequent drag moves, release, and unmount on stale instance #1 must not clobber instance #2
       // or leave transition holds stuck.
@@ -432,6 +466,12 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
       assert.equal(readMarginLeft(), '280px')
       assert.equal(readLeftInset(), '280px')
       assert.equal(sharedPane.style.left, '280px')
+      assert.equal(frame.getSnapshot().sidebarWidth, 280)
+      assert.equal(sharedPref.getSnapshot(), 'open')
+      assert.equal(sharedActions.setSidebarWidthCalls, 0)
+      assert.equal(sharedActions.setSidebarPrefCalls, 0)
+      assert.equal(sharedActions.setLeftDrawerCalls, 0)
+      assert.equal(sharedActions.setPanelYieldCalls, 0)
 
       // If React already committed a newer declarative pane left before claimLeft runs,
       // superseding the old owner must keep React's fresh value instead of reverting it.

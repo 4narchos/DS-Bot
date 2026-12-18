@@ -83515,7 +83515,7 @@ function TeamSidebar(props) {
       grip.removeEventListener("pointermove", onMove);
       for (const name of ends) grip.removeEventListener(name, onEnd);
       setDrag(null);
-      if (last === null) {
+      if (last === null || !chatRoom.isLeftOwner(roomOwner.current)) {
         dragState.cancel(false);
         return;
       }
