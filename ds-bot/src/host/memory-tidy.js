@@ -217,7 +217,6 @@ export function installTidy(rt, memory) {
 
   async function tidy(job, { expiredOnly = false, reason = 'changed', manual = false } = {}) {
     const key = scopeKey(job.scope)
-    const prior = await doneOfAsync(job.scope)
     const day = today()
     const profileChanged = reason === 'profile'
     const minEntries = profileChanged ? 1 : entriesMinFor()
@@ -273,15 +272,19 @@ export function installTidy(rt, memory) {
         changes = parsed
       }
     }
+    const isStaleNow = () => {
+      const cur = rt.botOf(job.keeper.id)
+      if (cur === undefined) return true
+      if (job.scope.kind !== 'bot') return false
+      if (!manual && cur.hidden === true) return true
+      return (profileVersion.get(key) ?? 0) !== profileEpoch || profileHashOf(cur) !== profileHash
+    }
     let committed = false
     await queued(async () => {
       await recoverPending()
+      if (isStaleNow()) return
       const liveBot = rt.botOf(job.keeper.id)
-      if (liveBot === undefined) return
       if (job.scope.kind === 'bot') {
-        if (!manual && liveBot.hidden === true) return
-        // Discard stale LLM results if the Bot's profile changed while in flight.
-        if ((profileVersion.get(key) ?? 0) !== profileEpoch || profileHashOf(liveBot) !== profileHash) return
         // Re-verify reference context (AGENTS.md + team core) when the model proposed changes,
         // so branch switches or team-core edits mid-flight cannot retire the last copy of a rule.
         if (usedLlm && changes.length > 0) {
@@ -296,14 +299,15 @@ export function installTidy(rt, memory) {
           }
         }
       }
+      if (isStaleNow()) return
       writable(job.scope, USER)
-      await applyTidy(job, key, day, changes, selected, ended, prior, { profileChanged, profileHash, agentsHash })
-      committed = true
+      committed = await applyTidy(job, key, day, changes, selected, ended, { profileChanged, profileHash, agentsHash, isStaleNow })
     })
     if (committed && (profileVersion.get(key) ?? 0) === profileEpoch) profileDirty.delete(key)
   }
 
-  async function applyTidy(job, key, day, changes, numbered, ended, prior, { profileChanged = false, profileHash, agentsHash = '' } = {}) {
+  async function applyTidy(job, key, day, changes, numbered, ended, { profileChanged = false, profileHash, agentsHash = '', isStaleNow } = {}) {
+    const freshPrior = await doneOfAsync(job.scope)
     const files = await readScope(job.scope)
     const offered = offeredOf(job, files)
     const byId = new Map(offered.map(entry => [entryId(entry), entry]))
@@ -431,24 +435,25 @@ export function installTidy(rt, memory) {
     const record = {
       time,
       day,
-      ...(prior?.batch === undefined ? {} : { previous: prior.batch }),
+      ...(freshPrior?.batch === undefined ? {} : { previous: freshPrior.batch }),
       ...(profileHash === undefined ? {} : { profileHash }),
       ...(agentsHash === '' ? {} : { agentsHash }),
     }
     const stamp = { ...record, ...counts, ...(touched.length === 0 ? {} : { batch, items: items.slice(0, ITEMS_SHOWN) }) }
+    if (isStaleNow?.()) return false
     if (touched.length === 0) {
       if (rt.readOnly() === undefined) {
-        // Preserve any prior undoable batch metadata and batch file on a no-op re-check
-        // (e.g. a same-day profile/drift check that made zero changes).
-        const keepBatch = typeof prior?.batch === 'string' && prior.batch !== ''
-        const { agentsHash: _oldAgentsHash, ...priorBase } = prior ?? {}
+        // Preserve any currently-valid undoable batch from freshPrior (re-read inside
+        // the write queue so a concurrent undo/tidy is never overwritten or unlinked).
+        const keepBatch = typeof freshPrior?.batch === 'string' && freshPrior.batch !== ''
+        const { agentsHash: _oldAgentsHash, ...priorBase } = freshPrior ?? {}
         const noopStamp = keepBatch
           ? { ...priorBase, time, day, ...(profileHash === undefined ? {} : { profileHash }), ...(agentsHash === '' ? {} : { agentsHash }) }
           : stamp
         await writeText(statePath(job.scope), JSON.stringify(noopStamp))
-        for (const oldPath of await staleBatchFilesAsync(job.scope, keepBatch ? prior.batch : '')) await unlink(oldPath).catch(() => {})
+        for (const oldPath of await staleBatchFilesAsync(job.scope, keepBatch ? freshPrior.batch : '')) await unlink(oldPath).catch(() => {})
       }
-      return
+      return true
     }
     for (const item of touched) steps.push(item.after === null ? removeStep(join(dir, item.file)) : writeStep(join(dir, item.file), item.after))
     const retiredPath = join(dir, RETIRED)
@@ -459,7 +464,11 @@ export function installTidy(rt, memory) {
     steps.push(writeStep(batchPath(job.scope, batch), JSON.stringify({ batch, scope: key, files: touched, retiredOffset, retiredLines: retired.length, retiredHash })))
     for (const oldPath of await staleBatchFilesAsync(job.scope, batch)) steps.push(removeStep(oldPath))
     steps.push(writeStep(statePath(job.scope), JSON.stringify(stamp)))
+    // Final synchronous guard right before publishing closes any async yield race
+    // between initial check and publish (single-threaded JS boundary).
+    if (isStaleNow?.()) return false
     await publish({ op: 'tidy', scope: key, steps, row: { op: 'tidy', scope: key, batch, ...counts, actor: job.keeper.id, actorName: job.keeper.name, auto: true } })
+    return true
   }
 
   // A batch comes back whole, or not at all: a file changed since is left as it reads.

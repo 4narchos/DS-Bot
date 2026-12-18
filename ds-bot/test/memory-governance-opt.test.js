@@ -118,10 +118,12 @@ test('clipAgentsMarkdown and readAgentsContext preserve full headings and tail r
     'Filler line '.repeat(400),
     '## Section Middle',
     '- Critical middle section heading rule.',
+    '````markdown',
     '```bash',
     '# FAKE_SHELL_COMMENT_HEADING',
-    'echo ok',
     '```',
+    '# FAKE_NESTED_HEADING_AFTER_INNER_FENCE',
+    '````',
     'More filler '.repeat(400),
     '## Local Environment & CI',
     '- Always offload multi-file tests to the CI runner.',
@@ -135,10 +137,17 @@ test('clipAgentsMarkdown and readAgentsContext preserve full headings and tail r
   assert.match(clipped, /\[AGENTS\.md outline\]/)
   assert.match(clipped, /## Section Middle/)
   assert.doesNotMatch(clipped, /FAKE_SHELL_COMMENT_HEADING/)
+  assert.doesNotMatch(clipped, /FAKE_NESTED_HEADING_AFTER_INNER_FENCE/)
   assert.match(clipped, /## Local Environment & CI/)
   assert.match(clipped, /Rule at the top of the file\./)
   assert.match(clipped, /Always offload multi-file tests to the CI runner\./)
   assert.equal(await readAgentsContext(join(dir, 'missing')), undefined)
+
+  // Oversized AGENTS.md (> 1 MiB, skipped by DSH's instruction loader) returns undefined.
+  const hugeDir = join(dir, 'huge')
+  mkdirSync(hugeDir, { recursive: true })
+  writeFileSync(join(hugeDir, 'AGENTS.md'), 'x'.repeat(1_048_577))
+  assert.equal(await readAgentsContext(hugeDir), undefined)
 })
 
 test('teamRepoNoiseProblem rejects single-repo volatile details while sparing standing rules', () => {
@@ -147,12 +156,13 @@ test('teamRepoNoiseProblem rejects single-repo volatile details while sparing st
   assert.ok(teamRepoNoiseProblem('Tracked under #1234 in the repo'))
   assert.ok(teamRepoNoiseProblem('Root cause is in src/host/memory.js:1907'))
   assert.ok(teamRepoNoiseProblem('Regressed in commit 6abe99c52'))
-  assert.ok(teamRepoNoiseProblem('Always branch from origin/dev using git worktree add'))
+  assert.ok(teamRepoNoiseProblem('Always branch from origin/dev using git worktree add ../wt-feature'))
   assert.ok(teamRepoNoiseProblem('Run git checkout -b fix/foo before editing'))
 
   // Standing cross-project constraints and normal facts must pass cleanly.
   assert.equal(teamRepoNoiseProblem('Never force-push main.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never push directly to origin/main.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Never run git worktree without my approval.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never run git push --force without approval.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never touch ~/app-data/prod/.'), undefined)
   assert.equal(teamRepoNoiseProblem('Team release freeze is 13:00-15:00 CST.'), undefined)
