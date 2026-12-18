@@ -566,7 +566,10 @@ test('DSH PluginManager contract: recognizes manual alias, handles restart-requi
   assert.equal(extBrowser.installed, true)
   assert.equal(extBrowser.packageName, '@acme/dsh-browser')
 
-  // While browser slot is builtin:readonly, external browser tool prefixes are masked.
+  // While browser slot is builtin:readonly, external browser tool prefixes are masked
+  // and sidebar read_browser remains available.
+  const setReadonly = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })
+  assert.equal(setReadonly.ok, true)
   const rulesWhileReadonly = rt.pluginDeniedRules('bot-1')
   assert.ok(rulesWhileReadonly.prefixes.includes('acme_b_'))
   assert.equal(rulesWhileReadonly.exact.includes('read_browser'), false)
@@ -775,6 +778,7 @@ test('real DSH ToolsService + SystemPromptService + Cordis provide contract', as
   const namesOf = agent => root.tools.schemas(agent).map(s => s.name)
 
   // Under builtin:readonly: `acme_b_open` (global) is masked, `read_browser` (scoped) is present.
+  await rt.plugins.setSlot('browser', 'builtin:readonly')
   assert.equal(namesOf(agentA).includes('acme_b_open'), false)
   assert.equal(namesOf(agentA).includes('read_browser'), true)
 
@@ -1381,7 +1385,14 @@ test('browser slot reports controlsPane, windowMode, and activeName accurately a
       return { application: 'applied' }
     },
   }
-  const { rt, call, stop } = startRuntime({ config: { pluginFetch: fakeCatalogFetch() }, services: { pluginManager: fakePm } })
+  const { rt, call, stop } = startRuntime({
+    config: {
+      pluginFetch: fakeCatalogFetch(),
+      browserPaneEnv: { DS_BOT_APP: '1' },
+      browserPaneIpc: { send() {} },
+    },
+    services: { pluginManager: fakePm },
+  })
   t.after(stop)
   await rt.load()
   await call('plugins-list', {})
@@ -1548,6 +1559,10 @@ test('legacy saved dsh:dsh-ego-browser snapshot loads cleanly offline and can sw
         knownPrefixes: {},
         consent: {},
       },
+    },
+    config: {
+      browserPaneEnv: { DS_BOT_APP: '1' },
+      browserPaneIpc: { send() {} },
     },
     services: { pluginManager: fakePm },
   })
@@ -2650,4 +2665,76 @@ test('stale disk catalog cache strips retired bundled MCP presets on upgrade whi
   const offlineLoaded = await mgr2.load({ force: true })
   assert.equal(offlineLoaded.offline, true)
   assert.deepEqual(offlineLoaded.entries.map(e => e.id), ['dsh:live-official'])
+})
+
+test('resolveSessionContext maps a group\'s own Session and its archived parts to the room', async (t) => {
+  let host
+  const { rt, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-a'],
+      bots: {
+        'bot-a': { id: 'bot-a', name: 'Alpha', role: 'Lead', sessionId: 'bot-a-chat', capabilities: [], packs: [] },
+        'bot-b': { id: 'bot-b', name: 'Beta', role: 'Helper', sessionId: 'bot-b-chat', capabilities: [], packs: [] },
+      },
+      rooms: {
+        'room-1': {
+          id: 'room-1',
+          name: 'Crew',
+          named: true,
+          members: ['bot-a', 'bot-b'],
+          sessionId: 'room-1-p2',
+          parts: [{ sessionId: 'room-1-old' }],
+          sessions: { 'bot-a': 'gs-a', 'bot-b': 'gs-b' },
+          segments: { 'bot-a': [{ sessionId: 'gs-a-old' }] },
+        },
+      },
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:context-probe',
+    name: 'Context probe',
+    category: 'tools',
+    mount(pluginHost) {
+      host = pluginHost
+      return { dispose() {} }
+    },
+  }))
+  await rt.reconcilePlugins()
+  assert.ok(host, 'general native plugin should mount and expose its host')
+
+  const resolve = id => host.resolveSessionContext(id)
+  const roomCtx = resolve('room-1')
+  assert.deepEqual(
+    { sessionId: roomCtx.sessionId, botId: roomCtx.botId, roomId: roomCtx.roomId, roomName: roomCtx.roomName },
+    { sessionId: 'room-1', botId: null, roomId: 'room-1', roomName: 'Crew' },
+  )
+  const currentRoomCtx = resolve('room-1-p2')
+  assert.deepEqual(
+    { sessionId: currentRoomCtx.sessionId, botId: currentRoomCtx.botId, roomId: currentRoomCtx.roomId, roomName: currentRoomCtx.roomName },
+    { sessionId: 'room-1-p2', botId: null, roomId: 'room-1', roomName: 'Crew' },
+  )
+  const oldPartCtx = resolve('room-1-old')
+  assert.deepEqual(
+    { sessionId: oldPartCtx.sessionId, botId: oldPartCtx.botId, roomId: oldPartCtx.roomId, roomName: oldPartCtx.roomName },
+    { sessionId: 'room-1-old', botId: null, roomId: 'room-1', roomName: 'Crew' },
+  )
+  const memberCtx = resolve('gs-a')
+  assert.deepEqual(
+    { sessionId: memberCtx.sessionId, botId: memberCtx.botId, roomId: memberCtx.roomId, roomName: memberCtx.roomName },
+    { sessionId: 'gs-a', botId: 'bot-a', roomId: 'room-1', roomName: 'Crew' },
+  )
+  const oldSegmentCtx = resolve('gs-a-old')
+  assert.deepEqual(
+    { sessionId: oldSegmentCtx.sessionId, botId: oldSegmentCtx.botId, roomId: oldSegmentCtx.roomId, roomName: oldSegmentCtx.roomName },
+    { sessionId: 'gs-a-old', botId: 'bot-a', roomId: 'room-1', roomName: 'Crew' },
+  )
+  const chatCtx = resolve('bot-a-chat')
+  assert.deepEqual(
+    { sessionId: chatCtx.sessionId, botId: chatCtx.botId, roomId: chatCtx.roomId, roomName: chatCtx.roomName },
+    { sessionId: 'bot-a-chat', botId: 'bot-a', roomId: null, roomName: null },
+  )
+  assert.deepEqual(resolve('nope'), { sessionId: 'nope', botId: null, botName: null, roomId: null, roomName: null })
 })
