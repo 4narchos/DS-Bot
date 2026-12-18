@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { blockedFailureMessage, currentChatFailure, failureCardActions, failureText, offersModelFix } from './failure-copy.ts'
 import { roundEventText } from './settled.ts'
-import { failureReasonText, setLang } from '../../ui/i18n.ts'
+import { cardFailureReasonText, failureReasonText, setLang } from '../../ui/i18n.ts'
 
 // P1: the phone's direct-chat failure card reads the host's `bot.failures` entry of the
 // current part and says what went wrong — never the generic "本轮执行失败" — while the
@@ -44,30 +44,56 @@ test('the failure card reason unwraps host JSON payloads and localizes in Chines
     failureReasonText('502 {"error":{"message":"Upstream gateway timed ou', 'SERVER'),
     'Upstream gateway timed ou…',
   )
-  // Generic noise inside truncated JSON drops cleanly for BOTH external and local-agent codes,
+  // Generic noise or truncated message-less JSON drops cleanly on cards (P1-b + P2)
   // and external upstream text under LOCAL_AGENT_ERROR is never mis-localized as a host wrapper.
   assert.equal(
-    failureReasonText(`400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'INVALID_REQUEST'),
+    cardFailureReasonText(`400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'INVALID_REQUEST'),
     '',
   )
   assert.equal(
-    failureReasonText(`400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'LOCAL_AGENT_EXIT'),
+    cardFailureReasonText(`400 {"error":{"code":"bad_thing","extra":"${'x'.repeat(450)}`, 'INVALID_REQUEST'),
     '',
   )
   assert.equal(
-    failureReasonText('Upstream worker is closed.', 'LOCAL_AGENT_ERROR'),
+    cardFailureReasonText(`400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'LOCAL_AGENT_EXIT'),
+    '',
+  )
+  assert.equal(
+    cardFailureReasonText('Upstream worker is closed.', 'LOCAL_AGENT_ERROR'),
     'Upstream worker is closed.',
   )
-  assert.equal(roundEventText('Beacon', 'failed', `400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'LOCAL_AGENT_EXIT'), 'Beacon 无法回答')
-  // Group round event omits the dangling colon when failureReasonText drops noise/auth details.
-  assert.equal(roundEventText('Beacon', 'failed', '400 Bad Request', 'INVALID_REQUEST'), 'Beacon 无法回答')
-  assert.equal(roundEventText('Beacon', 'failed', 'Invalid api_key sk-secret', 'AUTH'), 'Beacon 无法回答')
+  // P1-b: shouldShowProviderReason parity with desktop diagnostics.js — cards hide
+  // redundant English text on QUOTA, RATE_LIMIT, LOCAL_AGENT_SIGNIN, and plain MISSING,
+  // while keeping the mid-run removed-profile reason.
+  assert.equal(cardFailureReasonText('Insufficient Balance', 'QUOTA'), '')
+  assert.equal(cardFailureReasonText('429 Too Many Requests', 'RATE_LIMIT'), '')
+  assert.equal(cardFailureReasonText('Claude Code needs a sign-in. Run claude login.', 'LOCAL_AGENT_SIGNIN'), '')
+  assert.equal(cardFailureReasonText('Codex is not installed', 'LOCAL_AGENT_MISSING'), '')
+  assert.equal(
+    cardFailureReasonText('Antigravity stopped: the local agent profile was removed.', 'LOCAL_AGENT_MISSING'),
+    'Antigravity 已停止：运行中移除了本地 Agent 配置',
+  )
+  // P1-a: Group round failure line keeps the short localized label when noise/auth/empty
+  // hides the raw detail (never dropping the cause or printing raw code like NO_ADAPTER),
+  // and only omits the colon when neither detail nor code exists.
+  assert.equal(
+    roundEventText('Beacon', 'failed', `400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'LOCAL_AGENT_EXIT'),
+    'Beacon 无法回答：本地 Agent 意外退出',
+  )
+  assert.equal(roundEventText('Beacon', 'failed', '429 Too Many Requests', 'RATE_LIMIT'), 'Beacon 无法回答：模型请求太频繁')
+  assert.equal(roundEventText('Beacon', 'failed', undefined, 'NO_ADAPTER'), 'Beacon 无法回答：这个 Bot 使用的模型服务已不存在')
+  assert.equal(roundEventText('Beacon', 'failed', '400 Bad Request', 'INVALID_REQUEST'), 'Beacon 无法回答：模型服务拒绝了请求')
+  assert.equal(roundEventText('Beacon', 'failed', 'Invalid api_key sk-secret', 'AUTH'), 'Beacon 无法回答：API 密钥无效')
+  assert.equal(roundEventText('Beacon', 'failed', 'Invalid api_key sk-secret', 'SERVER', 401), 'Beacon 无法回答：API 密钥无效')
+  assert.equal(roundEventText('Beacon', 'failed', undefined, undefined), 'Beacon 无法回答')
   setLang('en')
-  assert.equal(roundEventText('Beacon', 'failed', '400 Bad Request', 'INVALID_REQUEST'), 'Beacon could not answer')
-  assert.equal(roundEventText('Beacon', 'failed', 'Invalid api_key sk-secret', 'AUTH'), 'Beacon could not answer')
+  assert.equal(roundEventText('Beacon', 'failed', '400 Bad Request', 'INVALID_REQUEST'), 'Beacon could not answer: The model service refused the request')
+  assert.equal(roundEventText('Beacon', 'failed', 'Invalid api_key sk-secret', 'AUTH'), 'Beacon could not answer: The API key was rejected')
+  assert.equal(roundEventText('Beacon', 'failed', undefined, undefined), 'Beacon could not answer')
   setLang('zh')
   assert.equal(failureReasonText(undefined, 'LOCAL_AGENT_EXIT'), '本地 Agent 意外退出')
-  assert.equal(failureReasonText(undefined, 'SERVER'), 'SERVER')
+  assert.equal(failureReasonText(undefined, 'SERVER'), '模型服务出错')
+  assert.equal(failureReasonText(undefined, 'NO_ADAPTER'), '这个 Bot 使用的模型服务已不存在')
   setLang('en')
   assert.equal(
     failureReasonText('Claude Code exited with code 1: CUDA: out of memory', 'LOCAL_AGENT_EXIT'),

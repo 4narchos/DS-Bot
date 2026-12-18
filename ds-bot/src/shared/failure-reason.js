@@ -51,6 +51,116 @@ export const LOCAL_AGENT_DETAIL_WRAPPERS = [
 // card's headline ("not available") by saying why.
 export const LOCAL_AGENT_PROFILE_REMOVED = /\bstopped: the local agent profile was removed\.?\s*$/
 
+// Short words for the provider-neutral failure codes of DSH's LLM layer.
+// Shared by desktop (src/client/diagnostics.js) and mobile (mobile/src/ui/i18n.ts)
+// so both surfaces translate the exact same keys through the desktop dictionary.
+export const FAILURE_SHORT_LABELS = {
+  MISSING_CREDENTIAL: 'The model has no API key',
+  INVALID_CREDENTIAL: 'The API key is not in the right format',
+  AUTH: 'The API key was rejected',
+  CONTENT_POLICY: 'The model service blocked the content',
+  CONTENT_REFUSED: 'The model service refused the content',
+  INPUT_CONTENT_BLOCKED: 'The model service blocked this input',
+  QUOTA: 'The account is out of quota',
+  ACCOUNT_QUOTA: 'The account is out of quota',
+  ACCOUNT_SIGN_IN_REQUIRED: 'The DeepSeek account needs a sign-in',
+  ACCOUNT_SIGNED_OUT: 'The DeepSeek account is signed out',
+  ACCOUNT_TOKEN_INVALID: 'The DeepSeek account sign-in has expired',
+  RATE_LIMIT: 'Too many requests to the model',
+  CONTEXT_WINDOW_EXCEEDED: 'The conversation is too long for the model',
+  IMAGE_REQUEST_TOO_LARGE: 'An image in the request is too large for the model service',
+  REQUEST_TOO_LARGE: 'The request is too large for the model service',
+  TOOL_HISTORY_INVALID: 'The conversation history has an incomplete tool call',
+  LOCAL_AGENT_SESSION_LOST: 'The local agent session could not be resumed',
+  LOCAL_AGENT_MISSING: 'The local agent is not available',
+  LOCAL_AGENT_SIGNIN: 'The local agent needs a sign-in',
+  LOCAL_AGENT_QUOTA: 'The local agent is out of quota',
+  LOCAL_AGENT_BUSY: 'The local agent is busy right now',
+  LOCAL_AGENT_EXIT: 'The local agent closed unexpectedly',
+  LOCAL_AGENT_ERROR: 'The local agent failed',
+  LOCAL_AGENT_MODEL: 'The local agent could not switch to that model',
+  LOCAL_AGENT_MODE: 'The local agent could not switch permission mode',
+  INVALID_REQUEST: 'The model service refused the request',
+  BAD_REQUEST: 'The model service refused the request',
+  SERVER: 'The model service failed',
+  NO_ADAPTER: 'The model service this Bot is set to no longer exists',
+  UNKNOWN_MODEL: 'This model is unavailable or not found',
+  MODEL_UNSUPPORTED: 'This model is not supported by the provider',
+  UNSUPPORTED_CONTENT: 'This model does not support part of the message',
+  UNSUPPORTED_OPTION: 'This model does not support one of the request settings',
+  UNSUPPORTED_REASONING_EFFORT: 'This model does not support the chosen thinking level',
+  EMPTY_RESPONSE: 'The model returned an empty reply',
+  STREAM_CLOSED: 'The connection closed before the model finished',
+  INVALID_TOOL_ARGUMENTS: 'The model returned an unreadable reply',
+  MALFORMED_RESPONSE: 'The model returned an unreadable reply',
+  INVALID_REPLAY_STATE: 'The conversation history could not be replayed',
+  INVALID_CONFIG: 'The model configuration is invalid',
+  CLIENT_UPGRADE_REQUIRED: 'DS Bot needs to be updated to use this model service',
+  TIMEOUT: 'The model took too long to answer',
+  TRANSPORT: 'Could not reach the model service',
+  INTERRUPTED: 'DeepSeek Harness stopped before this turn finished',
+  MODEL_SWITCH_COMPACTION_FAILED: 'The conversation could not be compacted for the model switch',
+  TURN_PAUSED_LOOP: 'Paused to prevent a repeating loop',
+  TURN_PAUSED_SWITCH_LIMIT: 'Paused after repeated automatic part switches',
+  COORDINATION: 'The team coordination service hit an error',
+  SESSION: 'Its group conversation could not open',
+  SESSION_RESET: 'Its group conversation could not open, so it starts a new one next time',
+}
+
+// Codes where surfacing the concise extracted provider reason materially explains
+// why the request failed (AUTH is never included because providers may echo keys).
+export const DETAIL_BEARING_CODES = new Set([
+  'INVALID_REQUEST',
+  'BAD_REQUEST',
+  'PI_AI_ERROR',
+  'UNKNOWN',
+  'SERVER',
+  'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION',
+  'UNSUPPORTED_REASONING_EFFORT',
+  'INVALID_CONFIG',
+  'INVALID_REPLAY_STATE',
+  'LOCAL_AGENT_ERROR',
+  'LOCAL_AGENT_EXIT',
+  'LOCAL_AGENT_MODEL',
+  'LOCAL_AGENT_MODE',
+  'LOCAL_AGENT_SESSION_LOST',
+  'COORDINATION',
+  'SESSION',
+  'SESSION_RESET',
+])
+
+// Auth-shaped failures (exact AUTH, HTTP_401/403, or non-policy 401/403 status)
+// must never surface raw provider messages because providers may echo API keys.
+/**
+ * @param {string | undefined} code
+ * @param {number | string | undefined} [status]
+ * @returns {boolean}
+ */
+export function isAuthLikeFailure(code, status) {
+  if (code === 'AUTH' || code === 'HTTP_401' || code === 'HTTP_403') return true
+  if (code === 'CONTENT_POLICY' || code === 'CONTENT_REFUSED') return false
+  const numeric = Number(status)
+  return numeric === 401 || numeric === 403
+}
+
+// Whether showing the extracted provider reason directly in the UI clarifies the error.
+// `message` lets a code that usually says it all show the one message that adds why:
+// a running local agent whose profile the user removed.
+/**
+ * @param {string | undefined} code
+ * @param {number | string | undefined} [status]
+ * @param {string | undefined} [message]
+ * @returns {boolean}
+ */
+export function shouldShowProviderReason(code, status, message) {
+  if (isAuthLikeFailure(code, status)) return false
+  if (typeof code !== 'string' || code === '') return true
+  if (DETAIL_BEARING_CODES.has(code) || /^HTTP_\d{3}$/.test(code)) return true
+  if (code === 'LOCAL_AGENT_MISSING') return typeof message === 'string' && LOCAL_AGENT_PROFILE_REMOVED.test(message.trim())
+  return !Object.hasOwn(FAILURE_SHORT_LABELS, code)
+}
+
 export const PROVIDER_REASON_MAX = 180
 
 // Rethrown wrappers that carry no information of their own: JS exception class
@@ -225,6 +335,10 @@ export function extractLocalAgentDetail(message) {
   return null
 }
 
+// Truncated or opaque JSON payload with no extractable message/msg/detail field
+// (e.g. `400 {"error":{"code":"bad_thing","extra":"...`): never dump raw JSON to UI.
+const RAW_JSON_PAYLOAD = /^(?:(?:HTTP\s*)?\d{3}(?::\s*|\s+))?(?:\{|\[(?:\s*\{|\s*"))/i
+
 // Generic noise words that explain nothing ("400 Bad Request", "Request failed").
 export const GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i
 
@@ -251,6 +365,6 @@ export function extractFailureReason(raw, { code, max = PROVIDER_REASON_MAX } = 
   } else {
     extracted = extractEmbeddedReason(text, { code })
   }
-  if (extracted === '' || GENERIC_NOISE_MESSAGE.test(extracted) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(extracted)) return ''
+  if (extracted === '' || RAW_JSON_PAYLOAD.test(extracted) || GENERIC_NOISE_MESSAGE.test(extracted) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(extracted)) return ''
   return max !== false && extracted.length > max ? `${extracted.slice(0, max - 1).trimEnd()}…` : extracted
 }

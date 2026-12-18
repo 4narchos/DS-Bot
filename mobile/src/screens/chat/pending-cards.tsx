@@ -5,7 +5,7 @@ import type { Approval, Bot, ConnectorRequest, MailRequest, Question, SecretRequ
 import { connectorCanConnectOnMobile } from '../../team/connectors.ts'
 import { canCallEndpoint } from '../../../../ds-bot/src/shared/browser-endpoints.js'
 import { agentEditRows, answerKeepsCard, lineDiff } from '../../../../ds-bot/src/shared/learning-card-model.js'
-import { failureReasonText, t } from '../../ui/i18n.ts'
+import { cardFailureReasonText, t } from '../../ui/i18n.ts'
 import { DeepViewBadge, DeepViewButton, DeepViewCard, DeepViewMetaChip } from '../../ui/DeepViewCard.tsx'
 import { MONO, radius, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import type { LearningProposal } from './learning.ts'
@@ -436,7 +436,7 @@ export function BlockedBody({ bot, onOpenProviders, onOpenBotDetails, onTopUp, p
   // place when the upstream message says more (its extracted/localized detail). A
   // later failure of the part has its own card: its message never lands under this title.
   const message = blockedFailureMessage(blocked, bot.failures)
-  const reason = message !== undefined && message.trim() !== '' ? failureReasonText(message, blocked.code, blocked.status) : ''
+  const reason = cardFailureReasonText(message, blocked.code, blocked.status)
   return (
     <View>
       {reason !== '' ? <Text selectable style={[type.small, { color: p.ink2, marginBottom: 10 }]}>{reason}</Text> : null}
@@ -463,7 +463,7 @@ export function FailureBody({ failure, botId, sessionId, onOpenBotDetails, call,
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const [error, setError] = useState('')
-  const reason = failure.message !== undefined && failure.message.trim() !== '' ? failureReasonText(failure.message, failure.code, failure.status) : ''
+  const reason = cardFailureReasonText(failure.message, failure.code, failure.status)
   const actions = failureCardActions(failure.code, Platform.OS)
   // A paused turn goes on through the desktop card's Continue (channel.js `resume`).
   const resume = () => {

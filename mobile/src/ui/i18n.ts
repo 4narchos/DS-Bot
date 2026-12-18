@@ -1,5 +1,12 @@
 import { LOCAL_AGENT_HOST_ERRORS as DESKTOP_LOCAL_AGENT_HOST_ERRORS, ZH as DESKTOP_ZH } from '../../../ds-bot/src/client/locales/zh.js'
-import { extractFailureReason, LOCAL_AGENT_FAILURE_CODES, LOCAL_AGENT_HOST_REASON_CODES, PROVIDER_REASON_MAX } from '../../../ds-bot/src/shared/failure-reason.js'
+import {
+  extractFailureReason,
+  FAILURE_SHORT_LABELS,
+  isAuthLikeFailure,
+  LOCAL_AGENT_HOST_REASON_CODES,
+  PROVIDER_REASON_MAX,
+  shouldShowProviderReason,
+} from '../../../ds-bot/src/shared/failure-reason.js'
 
 // Phone copy shares the desktop dictionary. Mobile-only strings have their own
 // Chinese entries here; the English source stays the key, as on the desktop.
@@ -422,49 +429,41 @@ export function localAgentHostText(message: string): string {
   return message
 }
 
-export const isLocalAgentFailureCode = (code?: string): boolean =>
-  typeof code === 'string' && LOCAL_AGENT_FAILURE_CODES.has(code)
+export { isAuthLikeFailure, shouldShowProviderReason }
 
-// Auth-shaped failures never surface raw provider text: the host already blanks them
-// (providers may echo API keys), and the phone suppresses them again in depth, as the
-// desktop's extractProviderReason does.
-export const isAuthLikeFailure = (code: string | undefined, status?: number): boolean =>
-  code === 'AUTH' || code === 'HTTP_401' || code === 'HTTP_403'
-  || ((status === 401 || status === 403) && code !== 'CONTENT_POLICY' && code !== 'CONTENT_REFUSED')
+// Short localized words for a known failure code, sharing desktop diagnostics.js FAILURES.
+export function knownFailure(code?: string): string | undefined {
+  if (typeof code !== 'string' || !Object.hasOwn(FAILURE_SHORT_LABELS, code)) return undefined
+  return t(FAILURE_SHORT_LABELS[code as keyof typeof FAILURE_SHORT_LABELS])
+}
 
-// The reason a group round or a chat failure names, decoded for the caption/card line:
-// non-auth errors unwrap embedded JSON/HTML payloads through the shared extractor first,
-// and only host-constructed local-agent codes translate their wrapper in Chinese — the
-// phone must neither misread an external service's error as a local-agent death nor dump
-// a raw/truncated JSON payload.
+// The extra detail line below a DM failure/blocked card title: only shown when
+// shouldShowProviderReason says the upstream message adds to the title (hiding
+// redundant English text on QUOTA, RATE_LIMIT, LOCAL_AGENT_SIGNIN, plain MISSING,
+// and auth-shaped failures), matching desktop turn-error.js / diagnostics.js.
+export function cardFailureReasonText(message: string | undefined, code: string | undefined, status?: number): string {
+  if (!shouldShowProviderReason(code, status, message)) return ''
+  if (message === undefined || message.trim() === '') return ''
+  const extracted = extractFailureReason(message, { code, max: false })
+  if (extracted === '') return ''
+  const localized = isZh() && typeof code === 'string' && LOCAL_AGENT_HOST_REASON_CODES.has(code)
+    ? localAgentHostText(extracted)
+    : extracted
+  return localized.length > PROVIDER_REASON_MAX ? `${localized.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : localized
+}
+
+// The reason a group round failure line names: prefers the extracted/localized
+// detail when shouldShowProviderReason allows it, and otherwise falls back to the
+// code's localized short label (AUTH label for auth-shaped failures, never leaking
+// keys; knownFailure(code) for known codes like RATE_LIMIT/NO_ADAPTER/SERVER) so
+// generic noise or empty text never leaves the user with no cause or a raw code.
 export function failureReasonText(text: string | undefined, code: string | undefined, status?: number): string {
-  if (text !== undefined && text.trim() !== '') {
-    if (isAuthLikeFailure(code, status)) return ''
-    const extracted = extractFailureReason(text, { code, max: false })
-    if (extracted === '') return ''
-    const localized = isZh() && typeof code === 'string' && LOCAL_AGENT_HOST_REASON_CODES.has(code)
-      ? localAgentHostText(extracted)
-      : extracted
-    return localized.length > PROVIDER_REASON_MAX ? `${localized.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : localized
-  }
-  if (code !== undefined) {
-    // No upstream text: the short words for a local-agent code translate through the
-    // desktop dictionary, everything else shows its code as before.
-    const shortWords: Record<string, string> = {
-      LOCAL_AGENT_MISSING: 'The local agent is not available',
-      LOCAL_AGENT_SIGNIN: 'The local agent needs a sign-in',
-      LOCAL_AGENT_QUOTA: 'The local agent is out of quota',
-      LOCAL_AGENT_BUSY: 'The local agent is busy right now',
-      LOCAL_AGENT_EXIT: 'The local agent closed unexpectedly',
-      LOCAL_AGENT_ERROR: 'The local agent failed',
-      LOCAL_AGENT_MODEL: 'The local agent could not switch to that model',
-      LOCAL_AGENT_MODE: 'The local agent could not switch permission mode',
-      LOCAL_AGENT_SESSION_LOST: 'The local agent session could not be resumed',
-    }
-    const words = shortWords[code]
-    return words !== undefined ? t(words) : code
-  }
-  return ''
+  const detail = cardFailureReasonText(text, code, status)
+  if (detail !== '') return detail
+  if (isAuthLikeFailure(code, status)) return knownFailure('AUTH') ?? ''
+  const short = knownFailure(code)
+  if (short !== undefined) return short
+  return typeof code === 'string' && code.trim() !== '' ? code : ''
 }
 
 // Built by hand: Hermes formats dates in the system locale whatever locale is
