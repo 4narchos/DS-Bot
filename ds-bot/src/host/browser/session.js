@@ -633,9 +633,10 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   const ready = () => {
     if (closed) throw new Error('The browser session is closed.')
     const externalHold = getHold?.()
-    if (externalHold?.by === 'user') throw new Error('The user has taken over this browser. Wait for them to give it back.')
     if (hold && getHold && externalHold == null) hold = null
-    if (hold) throw new Error(`The browser is waiting for the user (${hold.reason}). Ask them to ${hold.note || 'take over'}, then call browser_resume.`)
+    const activeHold = getHold ? externalHold : hold
+    if (activeHold?.by === 'user') throw new Error('The user has taken over this browser. Wait for them to give it back.')
+    if (activeHold) throw new Error(`The browser is waiting for the user (${activeHold.reason || 'other'}). Ask them to ${activeHold.note || 'take over'}, then call browser_resume.`)
   }
 
   // Every later action waits for this. A tab that cannot load (it crashed, say) is not made

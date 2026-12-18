@@ -20,7 +20,7 @@ DS Bot 的桌面应用和插件版都基于 DSH 引擎，但 DSH 原生插件管
 
 DS Bot 插件运行时（`ds-bot/src/host/plugins/`）统一纳管三类插件：
 
-- **`builtin`（内置插件）**：随 DS Bot 内置提供，遵循与第三方一致的生命周期契约（如 `builtin:readonly`、`builtin:refs`、`builtin:script`、`builtin:task`）。
+- **`builtin`（内置插件）**：随 DS Bot 内置提供，遵循与第三方一致的生命周期契约（`builtin:bot-browser` 与内部只读兜底 `builtin:readonly`）。
 - **`dsh`（DSH / Bot 原生包）**：通过 DSH 引擎的 `ctx.pluginManager` 安装、启停、更新与卸载（支持 npm 包名、GitHub 仓库、本地绝对路径）。该包既可以是标准 DSH 插件，也可以向 `ctx.dsBotPlugins` / `ctx.dsBotBrowser` 注册原生扩展以获得热插拔生命周期与 Bot 上下文。
 - **`mcp`（MCP 封装插件）**：通过 `@deepseek-ai/dsh-mcp-client` 动态挂载 stdio 或 Streamable HTTP 服务，支持 `$DSH_SECRET_<NAME>` 密钥引用展开，卸载或切换时自动释放连接与子进程。
 
@@ -40,7 +40,7 @@ DS Bot 插件运行时（`ds-bot/src/host/plugins/`）统一纳管三类插件�
   - `builtin:readonly`：仅保留桌面只读 `read_browser` / `open_browser`。
 - 向后兼容旧配置与已保存状态：旧的 `builtin:refs` / `builtin:script` / `builtin:task` 以及旧 profile `config.browserPlugin`（`refs` / `script` / `task` / `bot-browser`）自动平滑映射到 `builtin:bot-browser`；`browserPlugin: false` / `'readonly'` 映射到 `builtin:readonly`。
 - 不在内置离线目录预置外部 Playwright MCP 或 Chrome DevTools MCP；有需要的用户仍可通过「添加插件」或第三方目录源接入任意外部浏览器插件/MCP。
-- 激活任意非 `builtin` 外部浏览器插件时，自动在 Bot 会话中隐藏 `read_browser` / `open_browser` 并注入 `bot-browser` 系统提示词段落，要求将网页内容视为不可信数据。
+- 激活运行在外部窗口的浏览器后端时（包括任意外部浏览器插件，以及在无桌面应用 CDP 面板中继的 DSH Desktop 插件模式 / Web 宿主下运行独立 Chromium 窗口的 `builtin:bot-browser`，见 `#3543`），自动在 Bot 会话中隐藏 `read_browser` / `open_browser` 并注入 `bot-browser` 系统提示词段落，要求将网页内容视为不可信数据；在 **设置 → 插件** 关闭 `Bot Browser` 开关即可切回内部只读模式以恢复侧边栏 `read_browser` / `open_browser`。
 
 ### 4. 插件收录仓库与目录源（Registry Schema v1）
 

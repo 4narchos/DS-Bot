@@ -1084,7 +1084,9 @@ export function install(rt) {
         const bundleName = typeof body.name === 'string' ? body.name.trim() : ''
         if (bundleName === '' || typeof body.enabled !== 'boolean') throw invalid('Bundle name and enabled flag are required')
         const res = await pm.setBundleEnabled(bundleName, body.enabled)
-        await rt.reconcilePlugins?.().catch(() => {})
+        await rt.reconcilePlugins?.().catch((error) => {
+          rt.warn?.('ds-bot: reconcile after bundle toggle failed: %s', error)
+        })
         return res
       }
       case 'plugins-toggle-plugin': {

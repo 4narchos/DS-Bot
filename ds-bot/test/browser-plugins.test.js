@@ -1614,3 +1614,57 @@ test('browser guard proxy falls back across multiple DNS-verified addresses for 
   })
   assert.deepEqual(connectBody, { status: 200, body: 'tcp-v4-ok' })
 })
+
+test('bot-initiated handoff hold persists across browser exit and reconnect until browser_resume clears it', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-handoff-reconnect-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  let sharedHold = null
+  const makeFakeSession = () => {
+    const page = Object.assign(new EventEmitter(), {
+      url: () => 'https://example.com/',
+      isClosed: () => false,
+      setDefaultTimeout() {},
+      setDefaultNavigationTimeout() {},
+      async title() { return 'Example' },
+      async screenshot() { return Buffer.from('') },
+    })
+    const context = Object.assign(new EventEmitter(), {
+      pages: () => [page],
+      async cookies() { return [] },
+      async close() {},
+    })
+    return {
+      context,
+      session: createSession({
+        context,
+        page,
+        botId: 'b1',
+        userDataDir: dir,
+        downloadDir: dir,
+        getHold: () => sharedHold,
+        onHold: next => { sharedHold = next },
+      }),
+    }
+  }
+
+  // 1. Bot requests handoff on session 1, then Chromium exits externally.
+  const first = makeFakeSession()
+  const handoffMsg = first.session.handoff('login', 'Sign in to continue', { callId: 'c1', sessionId: 'b1' })
+  assert.match(handoffMsg, /Waiting for the user \(login\)/)
+  assert.equal(sharedHold?.by, 'bot')
+  first.context.emit('close')
+  assert.equal(first.session.signal.aborted, true)
+
+  // 2. Reconnected session 2 starts with local hold=null, but must still enforce the active
+  // external Bot handoff hold on normal actions until browser_resume clears it.
+  const second = makeFakeSession()
+  t.after(() => second.session.close())
+  await assert.rejects(() => second.session.open('https://example.com/'), /waiting for the user \(login\).*browser_resume/i)
+
+  assert.equal(second.session.resume(), 'The browser is yours again.')
+  assert.equal(sharedHold, null)
+  // After resume clears the hold, ready() succeeds (open proceeds past ready() without handoff error).
+  assert.doesNotThrow(() => second.session.handoff('captcha', 'Solve captcha'))
+  assert.equal(second.session.resume(), 'The browser is yours again.')
+})
