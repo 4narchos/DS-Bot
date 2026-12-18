@@ -2145,28 +2145,37 @@ test('real DSH SessionPool respects warm idle local-agent CLI keepalive, never p
   const warmBot = await rt.createBot({ name: 'WarmCli', role: 'Worker', model: 'pool-test/m1' })
   const forceBot = await rt.createBot({ name: 'ForceCli', role: 'Worker', model: 'pool-test/m1' })
   const suspendedBot = await rt.createBot({ name: 'SuspendedCli', role: 'Worker', model: 'pool-test/m1' })
+  const exitedBot = await rt.createBot({ name: 'ExitedCli', role: 'Worker', model: 'pool-test/m1' })
   const sidWarm = rt.chatOf(warmBot.id)
   const sidForce = rt.chatOf(forceBot.id)
   const sidSuspended = rt.chatOf(suspendedBot.id)
-  await waitKickoffs(root, rt, seenPrompts, [sidWarm, sidForce, sidSuspended])
+  const sidExited = rt.chatOf(exitedBot.id)
+  await waitKickoffs(root, rt, seenPrompts, [sidWarm, sidForce, sidSuspended, sidExited])
+
+  assert.equal(typeof rt.hasWarmLocalAgentSession, 'function', 'createRuntime wires rt.hasWarmLocalAgentSession from local-agents')
+  assert.equal(rt.hasWarmLocalAgentSession(sidWarm), false, 'non-CLI session reports not warm')
 
   const warmLive = seedLive(sidWarm, 'idle')
   seedLive(sidForce, 'idle')
   seedLive(sidSuspended, 'suspended')
+  const exitedLive = seedLive(sidExited, 'idle')
+  exitedLive.engineSession.dead = true
   rt.hasWarmLocalAgentSession = id => adapter.hasWarmSession(id)
 
   assert.equal(adapter.hasWarmSession(sidWarm), true, 'idle live with armed 45m timer reports warm')
   assert.equal(adapter.hasWarmSession(sidForce), true)
   assert.equal(adapter.hasWarmSession(sidSuspended), false, 'suspended live must NOT be treated as bounded warm keepalive')
+  assert.equal(adapter.hasWarmSession(sidExited), false, 'exited CLI handle must NOT report warm')
 
   // Periodic sweeps past idleUnloadMs keep warm idle CLI sessions alive,
-  // while an abandoned suspended CLI session with idle DSH Agent is evicted normally.
+  // while suspended or exited CLI handles are evicted normally.
   await delay(180)
   const swept = await rt.evictIdleSessions()
-  assert.deepEqual(swept.evicted, [sidSuspended], 'periodic sweep skips warm idle sessions but evicts suspended session')
+  assert.deepEqual(new Set(swept.evicted), new Set([sidSuspended, sidExited]), 'periodic sweep skips warm idle sessions but evicts suspended and exited CLI sessions')
   assert.ok(root.agents.get(sidWarm) !== undefined)
   assert.ok(root.agents.get(sidForce) !== undefined)
   assert.equal(root.agents.get(sidSuspended), undefined)
+  assert.equal(root.agents.get(sidExited), undefined)
 
   // Explicit forceIds eviction still unloads immediately even while warm.
   const forced = await rt.evictIdleSessions({ forceIds: [sidForce] })

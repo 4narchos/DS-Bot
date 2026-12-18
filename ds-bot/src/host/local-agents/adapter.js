@@ -1509,7 +1509,12 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   hasWarmSession(sessionId) {
     const live = this.live.get(String(sessionId))
-    return live !== undefined && !live.dead && live.state === 'idle' && live.engineSession !== undefined && live.idle !== undefined
+    return live !== undefined
+      && !live.dead
+      && live.state === 'idle'
+      && live.engineSession !== undefined
+      && live.engineSession.dead !== true
+      && live.idle !== undefined
   }
 
   isForkUnsupported(route) {
@@ -3684,7 +3689,10 @@ export class LocalAgentAdapter extends LlmAdapter {
   async openEngineSession(live, sessionId, buildOpenArgs, { onOpenError, signal } = {}) {
     const isSharedAcp = usesSharedAcpPeer(live)
     for (let attempt = 0; ; attempt += 1) {
-      signal?.throwIfAborted()
+      if (signal?.aborted) {
+        if (!live.dead && live.engineSession === undefined && live.openPromise === undefined) live.scheduleIdle?.()
+        signal.throwIfAborted()
+      }
       if (live.dead) {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before opening.`, 'LOCAL_AGENT_EXIT'), live)
       }

@@ -689,6 +689,49 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
   inflightStop.abort(new Error('caller timeout reason'))
   await assert.rejects(inflightAsking, /caller timeout reason/)
   assert.ok(inflightAskPeers[0].closeError, 'in-flight ask worker should be closed on abort')
+
+  // Aborting before engine.open starts (e.g. while ensureMcp is finishing) must
+  // still arm the idle timer on the unopened live so its MCP bridge is reclaimed.
+  const preAbortClock = makeFakeClock()
+  const { engine: preAbortEngine, peers: preAbortPeers } = catalogWorkerEngine(t, [
+    { name: 'never-spawned', advertisesModel: true, acceptsModel: true },
+  ])
+  const preStopped = new AbortController()
+  const preAbortAdapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    idleCloseMs: 400,
+    idleSessionCloseMs: 2_000,
+    setTimeout: preAbortClock.setTimeout,
+    clearTimeout: preAbortClock.clearTimeout,
+    findExecutable: path => path,
+    spawnEngine: () => preAbortEngine,
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => dir,
+    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-preabort-probe-')),
+    toolsFor: () => {
+      if (!preStopped.signal.aborted) preStopped.abort(new Error('stopped before open'))
+      return []
+    },
+  })
+  t.after(() => preAbortAdapter.dispose())
+
+  await assert.rejects(collect(preAbortAdapter.stream({
+    provider: 'local-antigravity',
+    model: catalogModel.id,
+    sessionId: 's-preabort',
+    messages: [user('m1', 'hello')],
+    tools: [],
+    signal: preStopped.signal,
+  })), /stopped before open/)
+  assert.equal(preAbortPeers.length, 0, 'pre-aborted stream must not spawn any worker')
+  const preAbortLive = preAbortAdapter.live.get('s-preabort')
+  assert.equal(preAbortLive?.dead, false)
+  assert.ok(preAbortLive?.mcp !== undefined, 'MCP bridge was started before openEngineSession saw the abort')
+  preAbortClock.advance(2_000)
+  await delay(20)
+  assert.equal(preAbortLive?.dead, true, 'pre-open abort must arm idle timer to reclaim live and MCP')
 })
 
 test('stale idle timer after cancelled cold start does not kill a subsequent pending open, and exhausted retries reclaim MCP', async (t) => {
