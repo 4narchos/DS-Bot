@@ -1499,6 +1499,11 @@ export function install(rt) {
           continue
         }
         const job = queue.jobs[0]
+        if (typeof job.beforeSend === 'function' && !job.beforeSend()) {
+          queue.jobs.shift()
+          await Promise.resolve(job.onDrop?.()).catch(() => {})
+          continue
+        }
         queue.sending = true
         let sent
         try {
@@ -2826,11 +2831,20 @@ export function install(rt) {
         }
       }
       const message = entries.find(entry => entry.chatKey === chatKey).text
+      const approvalId = (cardKey.startsWith('a:') || cardKey.startsWith('p:')) ? cardKey.slice(2) : undefined
       inFlightCards.add(inFlightCardKey(conn.id, cardKey, chatKey))
       enqueueAfterStage(conn, chatKey, {
         chat: { key: chatKey, kind: chat.kind, title: chat.title },
         text: message,
         buttons,
+        ...(approvalId === undefined ? {} : {
+          beforeSend: () => {
+            const current = (rt.approvalsView?.() ?? []).find(entry => entry.id === approvalId)
+            if (current === undefined) return false
+            const liveOrigin = approvalOrigin(current)
+            return liveOrigin?.conn.id === conn.id && liveOrigin.chatKey === chatKey
+          },
+        }),
         after: (sent) => markCard(conn.id, cardKey, chatKey, sent?.messageId, message),
         onDrop: () => unmarkCard(conn.id, cardKey, chatKey),
       })

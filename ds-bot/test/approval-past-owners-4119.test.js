@@ -2040,7 +2040,7 @@ test('P2 (settlement): 50+ newer historical Works never hide an older still-runn
   assert.equal(statusOf(runA).status, 'completed')
 })
 
-async function imHarness(t, state) {
+async function imHarness(t, state, { onSend } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-4119-im2-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify({
     version: 1,
@@ -2066,6 +2066,7 @@ async function imHarness(t, state) {
       handlers.onStatus({ state: 'ready', account: { id: 'im-bot-1', name: '@chief' } })
       return {
         send: async (chat, body) => {
+          if (typeof onSend === 'function') await onSend(chat, body)
           const messageId = String(++nextMsg)
           sent.push({ chatKey: chat.key, messageId, text: body.text ?? '', buttons: body.buttons })
           return { messageId }
@@ -2865,4 +2866,72 @@ test('P2 (IM group): a pure IM group round keeps sending a switching member\'s a
   assert.deepEqual(sent, [])
   for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
   assert.equal(await pRoomDesk, 'rejected')
+})
+
+test('P1 (IM group queue): queued switching-member approval is dropped before send when desktop input clears group IM origin in flight', async (t) => {
+  let gateFirstSend = false
+  let releaseFirstSend
+  let firstSendEntered
+  const firstSendStarted = new Promise(resolve => { firstSendEntered = resolve })
+  const { rt, conn, sent, prompts, fakeAdapter, liveAgentOf, emitEvent, flush } = await imHarness(t, {
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Ops', sessionId: 'b1-cur', segments: [], createdAt: 1 },
+    },
+    rooms: {
+      r1: { id: 'r1', sessionId: 'r1-relay', name: 'Ops Room', members: ['b1'], sessions: { b1: 'g-b1-cur' }, segments: { b1: [] }, log: [] },
+    },
+  }, {
+    onSend: async (_chat, body) => {
+      if (gateFirstSend && String(body.text ?? '').includes('BLOCKER_APPROVAL')) {
+        gateFirstSend = false
+        firstSendEntered()
+        await new Promise(resolve => { releaseFirstSend = resolve })
+      }
+    },
+  })
+  rt.state.im.connections[conn.id].chats['grp-r1'] = { key: 'grp-r1', kind: 'group', title: 'Ops Group', target: { roomId: 'r1' } }
+  await rt.save()
+
+  await fakeAdapter.handlers.onMessage({ chat: { key: 'grp-r1', kind: 'group', title: 'Ops Group' }, sender: { id: 'u1', name: 'U1' }, text: 'start group', mentioned: true })
+  const rpcId = prompts.at(-1)?.requestId
+  assert.match(String(rpcId), /^im:/)
+  emitEvent('r1-relay', 'turn/start', { turn: 1 })
+  emitEvent('r1-relay', 'user/message', { source: { kind: 'user', rpcId }, content: [{ type: 'text', text: 'start group' }] })
+  emitEvent('g-b1-cur', 'turn/start', { turn: 1 })
+  emitEvent('g-b1-cur', 'user/message', { source: { kind: 'bot', role: 'room', roomId: 'r1', exchangeId: 'ex-q1' }, content: [{ type: 'text', text: 'group asks' }] })
+  rt.state.switching['g-b1-cur'] = { botId: 'b1', roomId: 'r1', since: Date.now() }
+  await flush()
+  sent.length = 0
+
+  // Block the first outbound approval on grp-r1 so the second approval queues behind it.
+  gateFirstSend = true
+  const pBlocker = rt.requestActionApproval({ agent: liveAgentOf('g-b1-cur'), toolName: 'bash', callId: 'grp-q-1', reason: 'BLOCKER_APPROVAL' })
+  await firstSendStarted
+
+  // Second approval passes initial origin check and queues behind BLOCKER_APPROVAL.
+  const pQueued = rt.requestActionApproval({ agent: liveAgentOf('g-b1-cur'), toolName: 'bash', callId: 'grp-q-2', reason: 'QUEUED_STALE_APPROVAL' })
+  await flush()
+
+  // Desktop input joins the group round BEFORE the first send finishes, clearing the group IM origin.
+  emitEvent('r1-relay', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'desktop takes over' }] })
+  assert.equal(rt.roomHasImOrigin('r1'), false)
+
+  // Release the first send: the queued second approval must be dropped before adapter.send().
+  releaseFirstSend()
+  await flush()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(sent.length, 1, 'only the already-in-flight first approval should be sent')
+  assert.match(sent[0].text, /BLOCKER_APPROVAL/)
+  assert.equal(sent.some(msg => msg.text.includes('QUEUED_STALE_APPROVAL')), false, 'queued approval must be dropped once group IM origin is cleared')
+
+  // Reconnect replay must also not send the dropped approval.
+  await rt.imEndpoint('im-update', { id: conn.id, enabled: false })
+  await rt.imEndpoint('im-update', { id: conn.id, enabled: true })
+  await flush()
+  assert.equal(sent.some(msg => msg.text.includes('QUEUED_STALE_APPROVAL')), false, 'reconnect replay must also withhold it')
+
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.equal(await pBlocker, 'rejected')
+  assert.equal(await pQueued, 'rejected')
 })
