@@ -354,10 +354,10 @@ test('a computer call row names the app and the action', () => {
   assert.deepEqual(opened, ['s-w1', 'computer'])
 })
 
-test('ComputerRunRow extracts website targets and renders app/site icons with graceful fallback', () => {
+test('ComputerRunRow extracts confirmed website targets, ignores typed/failed URLs, and handles icon switching & retry', async () => {
   const calls = [
     { kind: 'tool-result', name: 'cua', callId: 'w1', argsRaw: '{"method":"getApp","params":{"selector":"Google Chrome"}}', content: [] },
-    { kind: 'tool-result', name: 'cua', callId: 'w2', argsRaw: '{"method":"typeText","params":{"app":"Google Chrome","text":"https://docs.google.com/forms/d/e/abc/viewform"}}', content: [] },
+    { kind: 'tool-result', name: 'cua', callId: 'w2', argsRaw: '{"method":"openUrl","params":{"app":"Google Chrome","url":"https://docs.google.com/forms/d/e/abc/viewform"}}', content: [] },
     { kind: 'tool-result', name: 'cua', callId: 'w3', argsRaw: '{"method":"click","params":{"app":"Google Chrome","x":200,"y":120}}', content: [{ type: 'text', text: '{"url":"https://docs.google.com/forms/d/e/abc/viewform"}' }] },
   ]
   const liveFavicon = 'data:image/png;base64,FAVICON'
@@ -398,6 +398,102 @@ test('ComputerRunRow extracts website targets and renders app/site icons with gr
   const renderedSiteBadge = siteBadges[0].type(siteBadges[0].props)
   assert.equal(renderedSiteBadge.props.children[0].type, 'img')
   assert.equal(renderedSiteBadge.props.children[0].props.src, liveFavicon)
+
+  // Free-form typed URLs and failed calls NEVER become website targets or trigger outbound site icon fetches.
+  const iconCalls = []
+  const privacyCalls = [
+    { kind: 'tool-result', name: 'cua', callId: 'p1', argsRaw: '{"method":"typeText","params":{"app":"Notes","text":"See https://private-draft.example.com/secret"}}', content: [] },
+    { kind: 'tool-result', name: 'cua', callId: 'p2', argsRaw: '{"method":"setValue","params":{"app":"Notes","value":"https://another-draft.example.com"}}', content: [] },
+    { kind: 'tool-result', name: 'cua', callId: 'p3', isError: true, error: { code: 'CUA_DENIED' }, argsRaw: '{"method":"openUrl","params":{"app":"Notes","url":"https://denied.example.com"}}', content: [] },
+  ]
+  const privacyRow = render('ComputerRunRow', {
+    sessionId: 's-w1',
+    calls: privacyCalls,
+    roster: { byId: { 's-w1': { id: 'w1', name: 'Chief' } } },
+    actions: { computerTargetIcon: async (kind, target) => { iconCalls.push([kind, target]); return null } },
+    hooks: { useComputer: map => map({ bots: {} }) },
+  })
+  const privacyMarks = privacyRow.props.children[0].props.children[0]
+  assert.deepEqual(JSON.parse(JSON.stringify(privacyMarks.props.targets)), [{ kind: 'app', target: 'Notes' }])
+  privacyMarks.type(privacyMarks.props)
+  for (const fx of current.effects) fx()
+  await Promise.resolve()
+  assert.equal(iconCalls.some(([kind]) => kind === 'site'), false, 'typed or failed URLs must never trigger site icon fetches')
+
+  // Switching the same mounted ComputerHeadMarks instance from loaded target A to pending target B clears A immediately.
+  const HeadMarks = headMarksNode.type
+  let resolveB
+  const switchActions = {
+    computerTargetIcon: (kind, target) => (target === 'AppA'
+      ? Promise.resolve({ dataUrl: 'data:image/png;base64,AAA' })
+      : new Promise(resolve => { resolveB = resolve })),
+  }
+  const slots = []
+  const runMounted = (targets) => {
+    current = { index: 0, slots, effects: [] }
+    const out = HeadMarks({ targets, actions: switchActions, hooks: {} })
+    const fxs = current.effects.splice(0)
+    for (const fx of fxs) fx()
+    return out
+  }
+  runMounted([{ kind: 'app', target: 'AppA' }])
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const withA = runMounted([{ kind: 'app', target: 'AppA' }])
+  assert.equal(withA.props.children[2].props.children[0].props.children.props.src, 'data:image/png;base64,AAA')
+  const switchingToB = runMounted([{ kind: 'app', target: 'AppB' }])
+  assert.equal(switchingToB.props.children[2], null, 'must not show stale AppA icon while AppB is still loading')
+  await Promise.resolve()
+  assert.equal(typeof resolveB, 'function')
+  resolveB({ dataUrl: 'data:image/png;base64,BBB' })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const withB = runMounted([{ kind: 'app', target: 'AppB' }])
+  assert.equal(withB.props.children[2].props.children[0].props.children.props.src, 'data:image/png;base64,BBB')
+
+  // Transient icon failures expire from the client negative cache instead of sticking permanently.
+  let flakyCalls = 0
+  const flakyActions = {
+    computerTargetIcon: async () => {
+      flakyCalls += 1
+      return flakyCalls === 1 ? null : { dataUrl: 'data:image/png;base64,RECOVERED' }
+    },
+  }
+  const origDate = Date
+  let fakeNow = origDate.now()
+  const flakyMod = run(outputFiles[0].text, { Date: Object.assign(function FakeDate(...a) { return new origDate(...a) }, { now: () => fakeNow }) })
+  try {
+    const renderFlakyMarks = (callId, headSlots = []) => {
+      current = { index: 0, slots: [], effects: [] }
+      const row = flakyMod.ComputerRunRow({
+        sessionId: 's-w1',
+        calls: [{ kind: 'tool-result', name: 'cua', callId, argsRaw: '{"method":"getApp","params":{"selector":"FlakyApp"}}', content: [] }],
+        roster: { byId: { 's-w1': { id: 'w1', name: 'Chief' } } },
+        actions: flakyActions,
+        hooks: { useComputer: map => map({ bots: {} }) },
+      })
+      const marks = row.props.children[0].props.children[0]
+      current = { index: 0, slots: headSlots, effects: [] }
+      const out = marks.type(marks.props)
+      for (const fx of current.effects.splice(0)) fx()
+      return out
+    }
+    renderFlakyMarks('f1')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(flakyCalls, 1)
+    // Within 30s TTL: cached miss avoids spamming host.
+    renderFlakyMarks('f2')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(flakyCalls, 1)
+    // After 31s TTL expiry: retries and caches the recovered icon.
+    fakeNow += 31_000
+    const retryHeadSlots = []
+    renderFlakyMarks('f3', retryHeadSlots)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(flakyCalls, 2)
+    const recovered = renderFlakyMarks('f3', retryHeadSlots)
+    assert.equal(recovered.props.children[2].props.children[0].props.children.props.src, 'data:image/png;base64,RECOVERED')
+  } finally {
+    void origDate
+  }
 })
 
 test('ComputerView formats recent step actions into human labels', () => {

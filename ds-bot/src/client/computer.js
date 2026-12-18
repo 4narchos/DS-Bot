@@ -299,12 +299,8 @@ const parseWebTarget = (raw, allowBareDomain = false) => {
     return null
   }
 }
-const extractUrlFromText = (text) => {
-  if (typeof text !== 'string') return null
-  const match = /https?:\/\/[^\s"'<>)\]]+/i.exec(text)
-  return match ? parseWebTarget(match[0], false) : null
-}
-const extractCallSite = (params, call) => {
+const extractCallSite = (params, call, failed) => {
+  if (failed) return null
   if (params) {
     for (const key of ['url', 'href', 'uri', 'origin']) {
       const hit = parseWebTarget(params[key], false)
@@ -314,8 +310,6 @@ const extractCallSite = (params, call) => {
       const hit = parseWebTarget(params[key], true)
       if (hit) return hit
     }
-    const fromText = extractUrlFromText(params.text) ?? extractUrlFromText(params.value)
-    if (fromText) return fromText
   }
   const rawResult = contentText(call?.content).trim()
   if (rawResult.startsWith('{') && rawResult.length <= 16_384) {
@@ -383,11 +377,11 @@ const describeComputerCall = (call, stepMap) => {
       ? String(params.selector ?? params.name).trim()
       : undefined)
   const app = stepApp ?? paramApp
-  const site = extractCallSite(params, call)
   const action = actionName(method)
   const detail = stepDetail(method, params, app)
   const settled = call?.kind === 'tool-result' || call?.phase === 'result'
   const failed = settled && call?.isError === true
+  const site = extractCallSite(params, call, failed)
   const errorHint = failed ? stepErrorSummary(call) : ''
   const shot = (call?.content ?? []).find(block => (block?.type === 'image' || block?.type === 'file') && block.attachment !== undefined)?.attachment
   return {
@@ -406,10 +400,24 @@ const describeComputerCall = (call, stepMap) => {
 const TARGET_ICON_CACHE = new Map()
 const TARGET_ICON_FLIGHT = new Map()
 const TARGET_ICON_CACHE_MAX = 128
+const TARGET_ICON_NEG_TTL_MS = 30_000
+
+const readCachedTargetIcon = (key) => {
+  if (!key || !TARGET_ICON_CACHE.has(key)) return undefined
+  const entry = TARGET_ICON_CACHE.get(key)
+  if (entry.expiresAt !== 0 && Date.now() >= entry.expiresAt) {
+    TARGET_ICON_CACHE.delete(key)
+    return undefined
+  }
+  return entry.url
+}
 
 const cacheTargetIcon = (key, dataUrl) => {
   if (TARGET_ICON_CACHE.has(key)) TARGET_ICON_CACHE.delete(key)
-  TARGET_ICON_CACHE.set(key, dataUrl)
+  TARGET_ICON_CACHE.set(key, {
+    url: dataUrl,
+    expiresAt: dataUrl === null ? Date.now() + TARGET_ICON_NEG_TTL_MS : 0,
+  })
   if (TARGET_ICON_CACHE.size > TARGET_ICON_CACHE_MAX) {
     const oldest = TARGET_ICON_CACHE.keys().next().value
     if (oldest !== undefined) TARGET_ICON_CACHE.delete(oldest)
@@ -427,16 +435,17 @@ function useTargetIcon(kind, target, actions, hooks) {
     return null
   }) ?? null
   const key = kind && target ? `${kind}:${target.toLowerCase()}` : ''
-  const cached = key && TARGET_ICON_CACHE.has(key) ? TARGET_ICON_CACHE.get(key) : undefined
-  const [loaded, setLoaded] = useState(() => (liveFavicon ?? (cached !== undefined ? cached : null)))
+  const cached = readCachedTargetIcon(key)
+  const [loaded, setLoaded] = useState(() => ({ key, url: liveFavicon ?? (cached !== undefined ? cached : null) }))
   const [failedSrc, setFailedSrc] = useState(null)
 
   useEffect(() => {
-    if (liveFavicon) { setLoaded(liveFavicon); return undefined }
-    if (!key) { setLoaded(null); return undefined }
-    if (TARGET_ICON_CACHE.has(key)) { setLoaded(TARGET_ICON_CACHE.get(key)); return undefined }
+    if (liveFavicon) { setLoaded({ key, url: liveFavicon }); return undefined }
+    if (!key) { setLoaded({ key: '', url: null }); return undefined }
+    const hit = readCachedTargetIcon(key)
+    if (hit !== undefined) { setLoaded({ key, url: hit }); return undefined }
     const fetchIcon = actions?.computerTargetIcon
-    if (typeof fetchIcon !== 'function') { setLoaded(null); return undefined }
+    if (typeof fetchIcon !== 'function') { setLoaded({ key, url: null }); return undefined }
     let active = true
     let pending = TARGET_ICON_FLIGHT.get(key)
     if (!pending) {
@@ -450,11 +459,12 @@ function useTargetIcon(kind, target, actions, hooks) {
         .finally(() => { TARGET_ICON_FLIGHT.delete(key) })
       TARGET_ICON_FLIGHT.set(key, pending)
     }
-    void pending.then((url) => { if (active) setLoaded(url) })
+    void pending.then((url) => { if (active) setLoaded({ key, url }) })
     return () => { active = false }
   }, [key, kind, target, liveFavicon, actions?.computerTargetIcon])
 
-  const src = liveFavicon ?? (cached !== undefined ? cached : loaded)
+  const asyncUrl = loaded.key === key ? loaded.url : null
+  const src = liveFavicon ?? (cached !== undefined ? cached : asyncUrl)
   if (!src || failedSrc === src) return { src: null, onError: null }
   return { src, onError: () => setFailedSrc(src) }
 }

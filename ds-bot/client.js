@@ -53016,12 +53016,8 @@ var parseWebTarget = (raw, allowBareDomain = false) => {
     return null;
   }
 };
-var extractUrlFromText = (text) => {
-  if (typeof text !== "string") return null;
-  const match = /https?:\/\/[^\s"'<>)\]]+/i.exec(text);
-  return match ? parseWebTarget(match[0], false) : null;
-};
-var extractCallSite = (params, call2) => {
+var extractCallSite = (params, call2, failed) => {
+  if (failed) return null;
   if (params) {
     for (const key of ["url", "href", "uri", "origin"]) {
       const hit = parseWebTarget(params[key], false);
@@ -53031,8 +53027,6 @@ var extractCallSite = (params, call2) => {
       const hit = parseWebTarget(params[key], true);
       if (hit) return hit;
     }
-    const fromText = extractUrlFromText(params.text) ?? extractUrlFromText(params.value);
-    if (fromText) return fromText;
   }
   const rawResult = contentText(call2?.content).trim();
   if (rawResult.startsWith("{") && rawResult.length <= 16384) {
@@ -53089,11 +53083,11 @@ var describeComputerCall = (call2, stepMap) => {
   const stepApp = call2?.callId ? stepMap.get(call2.callId) : void 0;
   const paramApp = (typeof params?.app === "string" && params.app.trim() !== "" ? params.app.trim() : void 0) ?? (typeof params?.appName === "string" && params.appName.trim() !== "" ? params.appName.trim() : void 0) ?? (typeof params?.app_name === "string" && params.app_name.trim() !== "" ? params.app_name.trim() : void 0) ?? ((method === "getApp" || method === "launchApp" || method === "launch_app" || method === "killApp" || method === "kill_app") && typeof (params?.selector ?? params?.name) === "string" && String(params.selector ?? params.name).trim() !== "" ? String(params.selector ?? params.name).trim() : void 0);
   const app = stepApp ?? paramApp;
-  const site = extractCallSite(params, call2);
   const action = actionName(method);
   const detail = stepDetail(method, params, app);
   const settled = call2?.kind === "tool-result" || call2?.phase === "result";
   const failed = settled && call2?.isError === true;
+  const site = extractCallSite(params, call2, failed);
   const errorHint = failed ? stepErrorSummary(call2) : "";
   const shot = (call2?.content ?? []).find((block) => (block?.type === "image" || block?.type === "file") && block.attachment !== void 0)?.attachment;
   return {
@@ -53111,9 +53105,22 @@ var describeComputerCall = (call2, stepMap) => {
 var TARGET_ICON_CACHE = /* @__PURE__ */ new Map();
 var TARGET_ICON_FLIGHT = /* @__PURE__ */ new Map();
 var TARGET_ICON_CACHE_MAX = 128;
+var TARGET_ICON_NEG_TTL_MS = 3e4;
+var readCachedTargetIcon = (key) => {
+  if (!key || !TARGET_ICON_CACHE.has(key)) return void 0;
+  const entry = TARGET_ICON_CACHE.get(key);
+  if (entry.expiresAt !== 0 && Date.now() >= entry.expiresAt) {
+    TARGET_ICON_CACHE.delete(key);
+    return void 0;
+  }
+  return entry.url;
+};
 var cacheTargetIcon = (key, dataUrl) => {
   if (TARGET_ICON_CACHE.has(key)) TARGET_ICON_CACHE.delete(key);
-  TARGET_ICON_CACHE.set(key, dataUrl);
+  TARGET_ICON_CACHE.set(key, {
+    url: dataUrl,
+    expiresAt: dataUrl === null ? Date.now() + TARGET_ICON_NEG_TTL_MS : 0
+  });
   if (TARGET_ICON_CACHE.size > TARGET_ICON_CACHE_MAX) {
     const oldest = TARGET_ICON_CACHE.keys().next().value;
     if (oldest !== void 0) TARGET_ICON_CACHE.delete(oldest);
@@ -53133,25 +53140,26 @@ function useTargetIcon(kind, target, actions, hooks) {
     return null;
   }) ?? null;
   const key = kind && target ? `${kind}:${target.toLowerCase()}` : "";
-  const cached = key && TARGET_ICON_CACHE.has(key) ? TARGET_ICON_CACHE.get(key) : void 0;
-  const [loaded, setLoaded] = (0, import_react25.useState)(() => liveFavicon ?? (cached !== void 0 ? cached : null));
+  const cached = readCachedTargetIcon(key);
+  const [loaded, setLoaded] = (0, import_react25.useState)(() => ({ key, url: liveFavicon ?? (cached !== void 0 ? cached : null) }));
   const [failedSrc, setFailedSrc] = (0, import_react25.useState)(null);
   (0, import_react25.useEffect)(() => {
     if (liveFavicon) {
-      setLoaded(liveFavicon);
+      setLoaded({ key, url: liveFavicon });
       return void 0;
     }
     if (!key) {
-      setLoaded(null);
+      setLoaded({ key: "", url: null });
       return void 0;
     }
-    if (TARGET_ICON_CACHE.has(key)) {
-      setLoaded(TARGET_ICON_CACHE.get(key));
+    const hit = readCachedTargetIcon(key);
+    if (hit !== void 0) {
+      setLoaded({ key, url: hit });
       return void 0;
     }
     const fetchIcon = actions?.computerTargetIcon;
     if (typeof fetchIcon !== "function") {
-      setLoaded(null);
+      setLoaded({ key, url: null });
       return void 0;
     }
     let active = true;
@@ -53166,13 +53174,14 @@ function useTargetIcon(kind, target, actions, hooks) {
       TARGET_ICON_FLIGHT.set(key, pending);
     }
     void pending.then((url) => {
-      if (active) setLoaded(url);
+      if (active) setLoaded({ key, url });
     });
     return () => {
       active = false;
     };
   }, [key, kind, target, liveFavicon, actions?.computerTargetIcon]);
-  const src = liveFavicon ?? (cached !== void 0 ? cached : loaded);
+  const asyncUrl = loaded.key === key ? loaded.url : null;
+  const src = liveFavicon ?? (cached !== void 0 ? cached : asyncUrl);
   if (!src || failedSrc === src) return { src: null, onError: null };
   return { src, onError: () => setFailedSrc(src) };
 }

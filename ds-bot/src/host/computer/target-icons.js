@@ -72,15 +72,35 @@ function run(argv) {
   if (!path) return "";
   const src = ws.iconForFile(path);
   if (!src || src.isNil()) return "";
-  const dst = $.NSImage.alloc.initWithSize($.NSMakeSize(24, 24));
-  dst.lockFocus;
-  src.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, 24, 24), $.NSZeroRect, $.NSCompositingOperationSourceOver, 1.0);
-  dst.unlockFocus;
-  const rep = $.NSBitmapImageRep.imageRepWithData(dst.TIFFRepresentation);
-  if (!rep || rep.isNil()) return "";
-  const data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
-  if (!data || data.isNil()) return "";
-  return ObjC.unwrap(data.base64EncodedStringWithOptions(0));
+  try {
+    const dst = $.NSImage.alloc.initWithSize($.NSMakeSize(24, 24));
+    dst.lockFocus;
+    src.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, 24, 24), $.NSZeroRect, $.NSCompositingOperationSourceOver, 1.0);
+    dst.unlockFocus;
+    const rep = $.NSBitmapImageRep.imageRepWithData(dst.TIFFRepresentation);
+    if (rep && !rep.isNil()) {
+      const data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+      if (data && !data.isNil()) {
+        const out = ObjC.unwrap(data.base64EncodedStringWithOptions(0));
+        if (out && out.length > 0) return out;
+      }
+    }
+  } catch (e) {}
+  // Headless fallback (e.g. launchd/CI without WindowServer): extract smallest 32-128px bitmap rep directly.
+  const tiff = src.TIFFRepresentation;
+  if (!tiff || tiff.isNil()) return "";
+  const reps = $.NSBitmapImageRep.imageRepsWithData(tiff);
+  if (!reps || reps.isNil() || reps.count === 0) return "";
+  let best = null;
+  for (let i = 0; i < reps.count; i++) {
+    const r = reps.objectAtIndex(i);
+    const w = r.pixelsWide;
+    if (w >= 32 && w <= 128 && (!best || w < best.pixelsWide)) best = r;
+  }
+  if (!best) best = reps.objectAtIndex(reps.count - 1);
+  const fallbackData = best.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+  if (!fallbackData || fallbackData.isNil()) return "";
+  return ObjC.unwrap(fallbackData.base64EncodedStringWithOptions(0));
 }
 `
 
