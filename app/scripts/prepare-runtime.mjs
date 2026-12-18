@@ -191,8 +191,22 @@ export function primaryRuntimeManifest(target, version) {
 }
 
 export const PRIMARY_RUNTIME_PRECOMPILED_MARKER = '.pyc-precompiled'
-// Standard CPython Makefile exclusions for intentionally invalid syntax fixtures.
-export const PRIMARY_RUNTIME_COMPILEALL_EXCLUDE = 'bad_coding|badsyntax|test/test_lib2to3/data'
+// Standard CPython Makefile exclusions scoped to stdlib test fixtures so a parent
+// build/temp directory name (e.g. /tmp/badsyntax-build) can never exclude real modules.
+export const PRIMARY_RUNTIME_COMPILEALL_EXCLUDE = '(?:^|[\\\\/])test[\\\\/](?:bad_coding|badsyntax|test_lib2to3[\\\\/]data)'
+
+function precompiledMarkerMatches(root, manifest) {
+  const markerPath = join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER)
+  if (!existsSync(markerPath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(markerPath, 'utf8'))
+    return parsed?.payloadDigest === manifest.payloadDigest
+      && Array.isArray(parsed?.opt)
+      && [0, 1, 2].every(level => parsed.opt.includes(level))
+  } catch {
+    return false
+  }
+}
 
 /**
  * Whether an output directory already holds a complete payload for the manifest.
@@ -208,7 +222,7 @@ export function runtimeReusable(output, manifest, host = process) {
   let existing
   try { existing = parsePrimaryRuntime(JSON.parse(readFileSync(join(root, 'runtime.json'), 'utf8'))) } catch { return false }
   if (existing.payloadDigest !== manifest.payloadDigest) return false
-  if (canRunPrimaryRuntime(manifest, host) && !existsSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER))) return false
+  if (canRunPrimaryRuntime(manifest, host) && !precompiledMarkerMatches(root, manifest)) return false
   const entries = workspaceDependencyPaths(root, manifest)
   return [entries.python, entries.node].every(path => existsSync(path)) && existsSync(entries.pythonPackages)
 }
@@ -319,7 +333,10 @@ export function precompilePrimaryRuntimePython(root, manifest, options = {}) {
     const detail = error instanceof Error ? error.message : String(error)
     throw new Error(`primary runtime: failed to precompile Python bytecode in ${stdlibDir}: ${detail}`, { cause: error })
   }
-  writeFileSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER), 'opt=0,1,2\n')
+  writeFileSync(
+    join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER),
+    `${JSON.stringify({ payloadDigest: manifest.payloadDigest, opt: [0, 1, 2] })}\n`,
+  )
   return true
 }
 

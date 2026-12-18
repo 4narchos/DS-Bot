@@ -313,7 +313,13 @@ function checkComputerUse(app) {
   `, 60_000)
 }
 
-const PRIMARY_RUNTIME_SEAL_IMPORTS = 'import json, csv, hashlib, docx, pptx, openpyxl, pandas, lxml, PIL'
+const PRIMARY_RUNTIME_SEAL_IMPORTS = [
+  'import os, sys',
+  'expected_root = os.path.realpath(sys.argv[1])',
+  'actual_prefix = os.path.realpath(sys.prefix)',
+  'assert actual_prefix == expected_root or actual_prefix.startswith(expected_root + os.sep), f"unexpected sys.prefix={actual_prefix} outside {expected_root}"',
+  'import json, csv, hashlib, docx, pptx, openpyxl, pandas, lxml, PIL',
+].join('\n')
 
 function snapshotPrimaryRuntime(rootDir) {
   const entries = new Map()
@@ -360,6 +366,14 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
   let checkedEntries = 0
   try {
     cpSync(runtimeRoot, probeRoot, { recursive: true, verbatimSymlinks: true })
+    // Verify the probe interpreter stays strictly inside the disposable copy so an
+    // absolute symlink can never escape to mutate the signed bundle or probe host Python.
+    const realProbeRoot = realpathSync(probeRoot)
+    const realProbePython = realpathSync(probePython)
+    const relPython = relative(realProbeRoot, realProbePython)
+    if (relPython === '' || relPython.startsWith('..') || isAbsolute(relPython)) {
+      throw new Error(`primary-runtime seal check failed: bundled Python resolves outside disposable copy (${realProbePython})`)
+    }
     const before = snapshotPrimaryRuntime(probeRoot)
     checkedEntries = before.size
     const cleanEnv = Object.fromEntries(
@@ -370,7 +384,7 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
     // still tries to write `.pyc` / `.opt-1.pyc` / `.opt-2.pyc` if any bundled
     // bytecode is missing or stale and cannot be masked by host user-site packages.
     for (const flags of [['-I'], ['-I', '-O'], ['-I', '-OO']]) {
-      const pythonResult = spawnSyncImpl(probePython, [...flags, '-c', imports], {
+      const pythonResult = spawnSyncImpl(probePython, [...flags, '-c', imports, realProbeRoot], {
         cwd,
         env: cleanEnv,
         encoding: 'utf8',

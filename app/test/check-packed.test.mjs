@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createContext, runInContext, runInNewContext } from 'node:vm'
@@ -376,8 +376,10 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
     lstatSync,
     mkdtempSync,
     readdirSync,
+    realpathSync,
     rmSync,
     dirname,
+    isAbsolute,
     join,
     relative,
     resolve,
@@ -445,13 +447,15 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
     `expected disposable probe python path, got ${calls[0].cmd}`,
   )
   assert.deepEqual(
-    plain(calls.slice(0, 3).map(call => call.args.slice(0, -1))),
+    plain(calls.slice(0, 3).map(call => call.args.slice(0, -2))),
     [['-I', '-c'], ['-I', '-O', '-c'], ['-I', '-OO', '-c']],
     'must test isolated mode across opt levels 0, 1 (-O), and 2 (-OO) without -B',
   )
   for (const pyCall of calls.slice(0, 3)) {
     assert.equal(pyCall.args.includes('-B'), false, 'must not pass -B so real runtime bytecode behavior is tested')
-    assert.match(pyCall.args.at(-1), /\bjson\b.*\bcsv\b.*\bhashlib\b/u)
+    assert.match(pyCall.args.at(-2), /\bjson\b.*\bcsv\b.*\bhashlib\b/u)
+    assert.match(pyCall.args.at(-2), /sys\.prefix/u)
+    assert.ok(pyCall.args.at(-1).endsWith('primary-runtime'))
     assert.equal('PYTHONDONTWRITEBYTECODE' in pyCall.opts.env, false)
     assert.equal('pythondontwritebytecode' in pyCall.opts.env, false)
     assert.equal('PYTHONPYCACHEPREFIX' in pyCall.opts.env, false)
@@ -569,8 +573,10 @@ test('verifyPrimaryRuntimeSeal runs real macOS codesign --verify --deep --strict
     lstatSync,
     mkdtempSync,
     readdirSync,
+    realpathSync,
     rmSync,
     dirname,
+    isAbsolute,
     join,
     relative,
     resolve,

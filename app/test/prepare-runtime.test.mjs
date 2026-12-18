@@ -159,7 +159,10 @@ describe('runtimeReusable', () => {
     // but NOT on a native host, so native builds never skip precompiling bytecode (#2352).
     assert.equal(runtimeReusable(output, manifest, foreignHost), true)
     assert.equal(runtimeReusable(output, manifest, nativeHost), false)
-    writeFileSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER), 'opt=0,1,2\n')
+    // Stale marker with a mismatched digest must NOT satisfy native reuse.
+    writeFileSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER), JSON.stringify({ payloadDigest: 'stale', opt: [0, 1, 2] }))
+    assert.equal(runtimeReusable(output, manifest, nativeHost), false)
+    writeFileSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER), JSON.stringify({ payloadDigest: manifest.payloadDigest, opt: [0, 1, 2] }))
     assert.equal(runtimeReusable(output, manifest, nativeHost), true)
     writeFileSync(join(root, 'runtime.json'), JSON.stringify({ ...manifest, payloadDigest: '0'.repeat(64) }))
     assert.equal(runtimeReusable(output, manifest, nativeHost), false)
