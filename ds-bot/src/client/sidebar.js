@@ -1182,9 +1182,9 @@ export function TeamSidebar(props) {
     if (mode !== 'hidden') chatRoom.claimLeft(roomOwner.current)
     const state = slideRef.current
     const current = activeDrag.current
-    if (state.initialized && state.finalPushed !== pushed) {
-      // React just committed a new declarative column width; drop any prior
-      // transient drag baseline so a later cancel/supersession cannot revert it.
+    if (state.initialized && state.finalPushed !== pushed && (current === null || current.settling)) {
+      // React just committed a new declarative column width outside an uncommitted
+      // drag; drop any prior transient baseline so a later cancel/supersession cannot revert it.
       chatRoom.finishPanes(roomOwner.current, { restore: false })
     }
     let abortedDrag = false
@@ -1194,7 +1194,9 @@ export function TeamSidebar(props) {
     }
     if (mode !== 'hidden') setHeldMode(mode)
     const docked = shown !== 'drawer'
-    chatRoom.setLeftInset(mode === 'hidden' ? 0 : pushed, roomOwner.current)
+    if (mode !== 'hidden' || chatRoom.isLeftOwner(roomOwner.current)) {
+      chatRoom.setLeftInset(mode === 'hidden' ? 0 : pushed, roomOwner.current)
+    }
     if (activeDrag.current !== null) {
       state.springs.seed({ slide: targetSlide, margin: targetMargin, pane: pushed })
       state.docked = docked

@@ -50090,6 +50090,7 @@ var chatRoom = {
   /** Claim ownership of the left-column offset; supersedes any previous holder. */
   claimLeft(owner) {
     if (owner === void 0 || owner === null) return false;
+    if (leftOwner === null && typeof owner === "object") supersededOwners.delete(owner);
     if (typeof owner === "object" && supersededOwners.has(owner)) return false;
     const prev = leftOwner;
     const superseded = prev !== null && prev !== owner;
@@ -50130,14 +50131,12 @@ var chatRoom = {
   /** The margin our own left column takes while the shell sidebar is collapsed. */
   setLeft(width, owner) {
     if (!canWriteLeft(owner)) return;
-    if (owner !== void 0 && owner !== null) leftOwner = owner;
-    else if (width === null) leftOwner = null;
+    if (owner === void 0 && width === null) leftOwner = null;
     margin("left", width, roomRule().style);
   },
   /** The width full-width host rows must leave clear for our docked left column. */
   setLeftInset(width, owner) {
     if (!canWriteLeft(owner)) return;
-    if (owner !== void 0 && owner !== null) leftOwner = owner;
     if (typeof document === "undefined") return;
     document.documentElement?.style?.setProperty("--bt-left-inset", `${Math.max(0, Math.round(width))}px`);
   },
@@ -83331,7 +83330,7 @@ function TeamSidebar(props) {
     if (mode !== "hidden") chatRoom.claimLeft(roomOwner.current);
     const state = slideRef.current;
     const current2 = activeDrag.current;
-    if (state.initialized && state.finalPushed !== pushed) {
+    if (state.initialized && state.finalPushed !== pushed && (current2 === null || current2.settling)) {
       chatRoom.finishPanes(roomOwner.current, { restore: false });
     }
     let abortedDrag = false;
@@ -83341,7 +83340,9 @@ function TeamSidebar(props) {
     }
     if (mode !== "hidden") setHeldMode(mode);
     const docked = shown !== "drawer";
-    chatRoom.setLeftInset(mode === "hidden" ? 0 : pushed, roomOwner.current);
+    if (mode !== "hidden" || chatRoom.isLeftOwner(roomOwner.current)) {
+      chatRoom.setLeftInset(mode === "hidden" ? 0 : pushed, roomOwner.current);
+    }
     if (activeDrag.current !== null) {
       state.springs.seed({ slide: targetSlide, margin: targetMargin, pane: pushed });
       state.docked = docked;

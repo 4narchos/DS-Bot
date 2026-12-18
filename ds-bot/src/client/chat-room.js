@@ -103,6 +103,7 @@ export const chatRoom = {
   /** Claim ownership of the left-column offset; supersedes any previous holder. */
   claimLeft(owner) {
     if (owner === undefined || owner === null) return false
+    if (leftOwner === null && typeof owner === 'object') supersededOwners.delete(owner)
     if (typeof owner === 'object' && supersededOwners.has(owner)) return false
     const prev = leftOwner
     const superseded = prev !== null && prev !== owner
@@ -143,14 +144,12 @@ export const chatRoom = {
   /** The margin our own left column takes while the shell sidebar is collapsed. */
   setLeft(width, owner) {
     if (!canWriteLeft(owner)) return
-    if (owner !== undefined && owner !== null) leftOwner = owner
-    else if (width === null) leftOwner = null
+    if (owner === undefined && width === null) leftOwner = null
     margin('left', width, roomRule().style)
   },
   /** The width full-width host rows must leave clear for our docked left column. */
   setLeftInset(width, owner) {
     if (!canWriteLeft(owner)) return
-    if (owner !== undefined && owner !== null) leftOwner = owner
     if (typeof document === 'undefined') return
     document.documentElement?.style?.setProperty('--bt-left-inset', `${Math.max(0, Math.round(width))}px`)
   },

@@ -249,7 +249,8 @@ test('chatRoom guards left offset by owner token while staying backward compatib
     assert.equal(readLeftInset(), '0px')
     assert.equal(center.style.marginLeft, '')
 
-    // Owner A writes and holds ownership; null token cannot disturb it.
+    // Owner A claims ownership, writes, and holds it; null token cannot disturb it.
+    chatRoom.claimLeft(ownerA)
     chatRoom.setLeft(88, ownerA)
     chatRoom.setLeftInset(88, ownerA)
     assert.equal(chatRoom.isLeftOwner(ownerA), true)
@@ -527,7 +528,7 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
 })
 
 test('committed drag pane left survives settle-window remount, superseded pointerdown cannot steal, and hidden sibling cannot clobber open owner', async (t) => {
-  await withDom(t, async ({ win, document, readMarginLeft, readLeftInset }) => {
+  await withDom(t, async ({ win, document, flushRaf, readMarginLeft, readLeftInset }) => {
     const { TeamSidebar } = loadBundle()
     const sharedPane = document.querySelector('.bt-pane')
     const root1 = createRoot(document.getElementById('m1'))
@@ -593,6 +594,58 @@ test('committed drag pane left survives settle-window remount, superseded pointe
         assert.equal(readLeftInset(), '280px', 'hidden sibling must not zero active open owner inset')
       } finally {
         await act(async () => { hiddenRoot.unmount() })
+      }
+
+      // 4. Uncommitted cross-threshold drag flushed in its own act retains pane rollback baseline on remount before pointerup.
+      sharedPane.style.left = '280px'
+      const grip2 = document.querySelector('.bt-leftcol-grip')
+      assert.ok(grip2)
+      await act(async () => {
+        grip2.dispatchEvent(new win.MouseEvent('pointerdown', { button: 0, clientX: 280, bubbles: true }))
+        grip2.dispatchEvent(new win.MouseEvent('pointermove', { clientX: 100, bubbles: true }))
+      })
+      assert.equal(sharedPane.style.left, '88px')
+      const root3 = createRoot(document.getElementById('m1'))
+      try {
+        await act(async () => {
+          root3.render(h(TeamSidebar, makeProps()))
+        })
+        assert.equal(sharedPane.style.left, '280px', 'remount before pointerup must restore pane to pre-drag 280px even after cross-threshold setDrag render')
+      } finally {
+        await act(async () => {
+          root2.unmount()
+          root3.unmount()
+        })
+      }
+
+      // 5. Hidden sibling mounting FIRST (when leftOwner is null) is never adopted/blacklisted and can later open normally.
+      const firstHiddenPref = observable('hidden')
+      const visiblePref = observable('open')
+      const firstHiddenRoot = createRoot(document.getElementById('m1'))
+      const visibleRoot = createRoot(document.getElementById('m2'))
+      try {
+        await act(async () => {
+          firstHiddenRoot.render(h(TeamSidebar, makeProps(firstHiddenPref)))
+        })
+        await act(async () => {
+          visibleRoot.render(h(TeamSidebar, makeProps(visiblePref)))
+        })
+        assert.equal(readMarginLeft(), '280px')
+        await act(async () => {
+          visibleRoot.unmount()
+        })
+        await act(async () => {
+          firstHiddenPref.set('open')
+          firstHiddenRoot.render(h(TeamSidebar, makeProps(firstHiddenPref)))
+        })
+        for (let now = 16; now <= 1500; now += 16) flushRaf(now)
+        assert.equal(readMarginLeft(), '280px', 'initially-hidden instance can claim leftOwner when later opened')
+        assert.equal(readLeftInset(), '280px')
+      } finally {
+        await act(async () => {
+          visibleRoot.unmount()
+          firstHiddenRoot.unmount()
+        })
       }
     } finally {
       await act(async () => {
