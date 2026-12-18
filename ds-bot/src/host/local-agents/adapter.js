@@ -71,6 +71,9 @@ const DEDUP_OPEN_TOOLS = new Set(['ask_user'])
 // human steers on non-concluding calls (e.g. display-only show_view or already-
 // saved request_secret) still keep full mid-turn interrupt semantics.
 const REPLY_CARD_TOOLS = new Set(['ask_user', 'show_view', 'browser_handoff', 'computer_handoff'])
+// Tools that always wait on user text when left open in `live.pending` without
+// a tool result (unlike `show_view`, which can be display-only).
+const OPEN_TEXT_ANSWER_TOOLS = new Set(['ask_user', 'browser_handoff', 'computer_handoff'])
 const ROLE_CARD_TOOLS = {
   secret: new Set(['request_secret']),
   connector: new Set(['request_connector']),
@@ -1982,6 +1985,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     let live
     let yieldedFromDrain = false
     const consumedPending = new Map()
+    const deferredInterruptPending = []
+    const settleDeferredInterruptPending = (reason = 'interrupted by user') => {
+      if (deferredInterruptPending.length === 0) return false
+      for (const entry of deferredInterruptPending.splice(0)) {
+        entry.pending.resolve({ text: reason, isError: true })
+      }
+      return true
+    }
     const releaseClaim = () => {
       if (claimedLive !== undefined) {
         claimedLive.activeStreams = Math.max(0, claimedLive.activeStreams - 1)
@@ -2088,6 +2099,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       const acpHumanSteer = live.spec.kind === 'acp'
         && live.state !== 'idle'
         && message.source?.kind === 'user'
+        && (resolvedPending.length > 0 || (openCall !== undefined && !OPEN_TEXT_ANSWER_TOOLS.has(openCall[1].name)))
       if (!answered && openCall !== undefined && (!isCardAnswer || cardAnswerMatchesOpen) && !acpHumanSteer) {
         const [id, pending] = openCall
         live.pending.delete(id)
@@ -2110,7 +2122,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       && !settled.some(entry => entry.name === APPROVE_TOOL)
     for (const entry of resolvedPending) {
       if (willInterruptAcp) {
-        entry.pending.resolve({ text: 'interrupted by user', isError: true })
+        // Defer waking the suspended ACP call until sendInput() cancels the turn
+        // synchronously after async prompt/image rendering finishes; resolving it
+        // early lets the child resume and emit stale output before session/cancel.
+        deferredInterruptPending.push(entry)
       } else {
         entry.pending.resolve({ text: entry.text, isError: entry.isError })
       }
@@ -2370,6 +2385,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       // The turn this answer belongs to is over: it needs a turn of its own, in the same
       // prompt as whatever else this call brought — runtime context, a further user
       // message — because context alone would carry the turn without the decision.
+      settleDeferredInterruptPending('interrupted by user')
       const blocks = mergeTextBlocks([{ type: 'text', text: settledText }, ...promptBlocks])
       this.discardTurnOutput(live)
       if (sentInstructions) nextPromptHash = promptHash
@@ -2389,10 +2405,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     const hasUserSteer = remaining.some(message => message.role === 'user' && message.source?.kind === 'user')
       && !settled.some(entry => entry.name === APPROVE_TOOL)
     if (promptBlocks.length > 0) {
-      await this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, settledText, flushedContext, { interruptAcp: hasUserSteer })
+      await this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, settledText, flushedContext, {
+        interruptAcp: hasUserSteer,
+        onInterruptPending: deferredInterruptPending.length > 0 ? settleDeferredInterruptPending : undefined,
+      })
       if (sentInstructions) nextPromptHash = promptHash
       // ACP only counts instructions once they reach the agent with a prompt.
       if (live.spec.kind === 'acp' && (startedFreshCli || sentInstructions)) nextPromptHash = promptHash
+    } else if (deferredInterruptPending.length > 0) {
+      for (const entry of deferredInterruptPending.splice(0)) {
+        entry.pending.resolve({ text: entry.text, isError: entry.isError })
+      }
     }
     if (live.spec.kind === 'acp' && startedFreshCli && promptBlocks.length === 0 && instructions !== undefined) {
       await this.sendInput(live, `Follow these instructions from the user's team for everything you do here. They sit on top of your own; when they conflict, these win.\n\n${instructions}`, options.signal, options.reasoningEffort)
@@ -2567,6 +2590,12 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       throw error
     } finally {
+      if (deferredInterruptPending.length > 0) {
+        if (live !== undefined && !live.dead && live.state !== 'idle') {
+          this.stopTurn(live, 'the turn was stopped')
+        }
+        settleDeferredInterruptPending('the turn was stopped')
+      }
       releaseClaim()
     }
   }
@@ -2590,7 +2619,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // started, or the prompt is away. The caller waits for it before reading the CLI,
   // so a steer that fails after the finished turn's `done` arrived still gets a turn
   // of its own instead of being read as this turn's end (#1513).
-  sendInput(live, input, signal, effort, settled, flushedContext, { onDispatch, interruptAcp = false } = {}) {
+  sendInput(live, input, signal, effort, settled, flushedContext, { onDispatch, interruptAcp = false, onInterruptPending } = {}) {
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
     const steerInput = typeof input === 'string' ? input : blocks
     live.mute = false
@@ -2618,6 +2647,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             for (const pending of live.pending.values()) pending.resolve({ text: 'interrupted by user', isError: true })
             live.pending.clear()
           }
+          onInterruptPending?.('interrupted by user')
           if (live.sessionId !== undefined) this.approvalDecisions.delete(String(live.sessionId))
           this.clearCancelledEvents(live)
           live.engine.cancel?.(live.engineSession)
@@ -2672,8 +2702,13 @@ export class LocalAgentAdapter extends LlmAdapter {
         return recover()
       }
     }
+    const hadDeferred = onInterruptPending?.('interrupted by user') === true
+    if (hadDeferred) {
+      live.continuation = undefined
+      this.clearCancelledEvents(live)
+    }
     if (flushedContext !== undefined && flushedContext.length > 0) live.flushedContext = flushedContext
-    return this.startTurn(live, blocks, signal, effort, { onDispatch })
+    return this.startTurn(live, hadDeferred ? body : blocks, signal, effort, { onDispatch })
   }
 
   discardTurnOutput(live) {

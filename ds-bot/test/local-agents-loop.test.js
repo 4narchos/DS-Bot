@@ -1624,3 +1624,70 @@ test('local ACP Bot: mail_send receipt folds only on exact callId match and igno
   assert.doesNotMatch(secCardPart, /LEGACY_KEY/, 'callId-less secret receipt must never attach to a new request_secret card')
   assert.match(secQueuedPart, /LEGACY_KEY/)
 })
+
+test('local ACP Bot: willInterruptAcp defers pending tool resolution past slow async image loading until cancel fires', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-acp-defer-img-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  ctx.plugin(LocalAttachmentStore, { dshHome: home })
+  const adapter = makeAdapter(ctx, {}, {
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE] },
+      { findExecutable: path => path },
+    ),
+  })
+  ctx.llm.registerAdapter(['local-acp-fake'], adapter)
+  await mountAgentLoopTestHarness(ctx)
+  const attachments = ctx.get('attachments')
+  const origReadImage = attachments.readImage.bind(attachments)
+  let imageReadCompleted = false
+  attachments.readImage = async (ref, signal) => {
+    await new Promise(resolve => setTimeout(resolve, 60))
+    imageReadCompleted = true
+    return origReadImage(ref, signal)
+  }
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  ctx.tools.register({
+    name: 'request_secret',
+    description: 'Ask the user for a secret through a secure card',
+    parameters: { type: 'object', properties: { name: { type: 'string' }, purpose: { type: 'string' }, delivery: { type: 'string' } } },
+    output,
+    async execute(args, exec) {
+      exec.concludeTurn()
+      return `The card asking the user for ${args.name} is on screen.`
+    },
+  })
+  const agent = await ctx.agentLoop.create(SessionId('s-defer-img'), { provider: 'local-acp-fake', model: 'default' })
+
+  send(agent, 'call-card:request_secret')
+  await waitForIdle(ctx, agent)
+
+  const live = adapter.live.get('s-defer-img')
+  let resolvedBeforeImageRead = false
+  for (const pending of live.pending.values()) {
+    const origResolve = pending.resolve
+    pending.resolve = (value) => {
+      if (!imageReadCompleted) resolvedBeforeImageRead = true
+      return origResolve(value)
+    }
+  }
+
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64')
+  const ref = await attachments.saveImage({ mediaType: 'image/png', data: png, name: 'slow.png' })
+
+  agent.followup(createUserMessage({
+    content: [{ type: 'text', text: 'slow image steer' }, { type: 'image', attachment: ref }],
+    source: { kind: 'user' },
+  }))
+  await waitForIdle(ctx, agent)
+
+  assert.equal(resolvedBeforeImageRead, false, 'suspended MCP call must not resolve before async image loading completes and session/cancel is ready')
+  const allText = texts(agent)
+  assert.doesNotMatch(allText, /STALE_WAIT/)
+  assert.match(allText, /"mimeType":"image\/png"/)
+})
