@@ -677,6 +677,7 @@ export function GroupSettings({ route, navigation }: any) {
   const bots = team?.bots ?? []
   const permissions = team?.permissions
   const permissionOptions = permissions?.options
+  const hasPermissionOptions = Boolean(permissionOptions && permissionOptions.length > 0)
   const sharedPermission = hasRoomPermission(room)
   const readOnly = Boolean(team?.readOnly)
   const canSetAvatar = hello?.capabilities?.includes('room-avatars') === true
@@ -721,14 +722,18 @@ export function GroupSettings({ route, navigation }: any) {
               options={ROOM_MODES.map(([id, label]) => ({ id, label: t(label) }))} />
           </View>
         </Section>
-        {permissionOptions && permissionOptions.length > 0 ? (
+        {hasPermissionOptions || sharedPermission ? (
           <Section label={t('Permissions')}>
             <SwitchRow label={t('Same for every member')} hint={t("Replaces each member's own permissions in this group.")}
-              on={sharedPermission} disabled={readOnly}
-              onChange={on => setPermission(on ? defaultPreset ?? permissionOptions[0].value : null)} />
-            {sharedPermission ? (
+              on={sharedPermission} disabled={readOnly || (!sharedPermission && !hasPermissionOptions)}
+              onChange={on => {
+                if (!on) { setPermission(null); return }
+                const next = defaultPreset ?? permissionOptions?.[0]?.value
+                if (next !== undefined) setPermission(next)
+              }} />
+            {sharedPermission && hasPermissionOptions ? (
               <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                <PermissionPicker options={permissionOptions} saved={room.permission} disabled={readOnly}
+                <PermissionPicker options={permissionOptions!} saved={room.permission} disabled={readOnly}
                   onPick={setPermission} />
               </View>
             ) : null}

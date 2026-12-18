@@ -334,3 +334,23 @@ test('a demo permission pick keeps every Bot named, so the new Bot sheet still c
   nodes(first).find(node => node.props.placeholder === 'New Bot')!.props.onChangeText('chief')
   assert.equal(create(render('NewBot', props)).props.right.disabled, true, 'a taken name is caught')
 })
+
+test('group settings still lets the user clear a saved permission when the host serves no preset catalog', () => {
+  const writes: unknown[] = []
+  const { render } = screen(settingsTeam({ permission: 'danger-full-access' }, { permissions: null }), async (name, body) => {
+    writes.push([name, body])
+    return {}
+  })
+  const tree = render('GroupSettings', groupProps)
+  const toggle = nodes(tree).find(node => node.props.accessibilityRole === 'switch')
+  assert.ok(toggle, 'the shared-permission switch still renders so the saved override can be cleared')
+  assert.equal(toggle.props.accessibilityState.checked, true)
+  assert.equal(toggle.props.accessibilityState.disabled, false)
+  assert.equal(permissionRadios(tree).length, 0, 'no preset picker renders without catalog options')
+  toggle.props.onPress()
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: null }]])
+
+  // Without a saved permission and without options, the section stays hidden.
+  const emptyTree = screen(settingsTeam({}, { permissions: null })).render('GroupSettings', groupProps)
+  assert.equal(nodes(emptyTree).find(node => node.props.accessibilityRole === 'switch'), undefined)
+})

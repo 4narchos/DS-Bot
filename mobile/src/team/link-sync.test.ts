@@ -1357,6 +1357,77 @@ test('a revision event below the phone\'s revision from the same computer takes 
   assert.equal(asked.at(-1), 6, 'after the rebuild, reads ask for changes since revision 6')
 })
 
+test('a same-boot host that rolled back while disconnected makes the reconnected phone rebuild from hello.revision', async (t) => {
+  const saved: TeamState = {
+    revision: 6,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'danger-full-access' }],
+  }
+  let host: TeamState = {
+    ...structuredClone(saved),
+    revision: 9,
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'read-only' }],
+  }
+  const asked: number[] = []
+  let opens = 0
+  let releaseFirstReconnectPoll: (() => void) | undefined
+  let releaseHello: (() => void) | undefined
+  let reconnectPolls = 0
+  const h = mountUseTeamLink({
+    onOpen(attempt) { opens = attempt },
+    async onHelloCall() {
+      if (opens === 2) {
+        await new Promise<void>(resolve => { releaseHello = resolve })
+      }
+      return { api: 1, capabilities: [], boot: 'boot-same', seq: 0, revision: host.revision }
+    },
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      const snapshot = since === host.revision
+        ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState
+        : structuredClone(host)
+      if (opens === 2) {
+        reconnectPolls += 1
+        if (reconnectPolls === 1) {
+          await new Promise<void>(resolve => { releaseFirstReconnectPoll = resolve })
+        }
+      }
+      return snapshot
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(opens, 1)
+  assert.equal(h.render().team?.revision, 9)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'read-only')
+
+  // Phone disconnects; while offline, the same host process adopts disk revision 6.
+  h.dropLink()
+  host = structuredClone(saved)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(opens, 2)
+  assert.ok(releaseHello, 'reconnect hello is in flight')
+  assert.ok(releaseFirstReconnectPoll, 'initial reconnect poll is in flight')
+
+  // Hello finishes first with same boot and lower revision 6 while the first reconnect
+  // poll is still in flight; once that pre-rebuild poll returns a stale rev 9 answer,
+  // it is voided and the queued full rebuild read lands rev 6.
+  releaseHello!()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  releaseFirstReconnectPoll!()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), -1, 'lower hello.revision triggers a full rebuild read')
+  assert.equal(h.render().team?.revision, 6)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
+
+  h.render().refresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), 6, 'subsequent reads resume incremental sync from revision 6')
+})
+
 test('a guessed write still on the wire when the link drops makes the next link to that computer read the whole state', async (t) => {
   const host: TeamState = {
     revision: 5,

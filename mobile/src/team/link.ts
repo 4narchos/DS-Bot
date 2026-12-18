@@ -56,7 +56,7 @@ const PENDING_MUTATING = new Set([
 const photoCache = new Map<string, string>()
 const photoFetching = new Set<string>()
 
-export interface Hello { api: number | null; capabilities: string[]; boot: string; seq: number }
+export interface Hello { api: number | null; capabilities: string[]; boot: string; seq: number; revision?: number }
 interface Asked { since: number; gen: number }
 export type FeedHandler = (event: string, data: any) => void
 export interface TeamLinkHooks {
@@ -495,6 +495,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         // The handshake: its api is null when the computer's DS Bot is too old for
         // this app. The team read goes out with it, not after it: each is a round
         // trip through the relay.
+        const revisionBeforeHello = revision.current
         void poll()
         const [helloResult, persisted] = await Promise.all([
           callBot<Hello>(client, 'hello', {}),
@@ -515,14 +516,18 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         hadLink = true
         failStreak = 0
         activeBoot = helloResult.boot
-        // The computer restarted: it serves what is on disk, which can be a lower
-        // revision than an unsaved one the phone took before. Void every answer from
-        // before and read the whole state, which may take the phone back down. A state
-        // taken on an earlier link whose boot was never told counts as a restart too.
+        // The computer restarted or adopted an older team file on disk while the link
+        // was down: it may now serve a lower revision than the phone took before. Void
+        // every answer from before and read the whole state, which may take the phone
+        // back down. A state taken on an earlier link whose boot was never told counts
+        // as a restart too.
         const restarted = hostBoot.current === undefined ? bootUnknown.current : hostBoot.current !== helloResult.boot
+        const rolledBack = typeof helloResult.revision === 'number'
+          && revisionBeforeHello >= 0
+          && helloResult.revision < revisionBeforeHello
         hostBoot.current = helloResult.boot
         bootUnknown.current = false
-        if (restarted) {
+        if (restarted || rolledBack) {
           rebuild()
           void poll()
         }
