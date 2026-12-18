@@ -51,6 +51,7 @@ const TURN_CONFIRMING_EVENTS = new Set(['text', 'thought', 'activity', 'call', '
 // breaks during real tasks do not trigger unnecessary cold starts.
 const IDLE_CLOSE_MS = 10 * 60_000
 const IDLE_SESSION_CLOSE_MS = 45 * 60_000
+const hasUnackedCancel = live => live?.engineSession?.pendingPrompt !== undefined && live.engineSession.promptTurn?.cancelled === true
 // A turn whose CLI reports a tool call still running (a long build or test run)
 // is not idle; only one silent this long is treated as stalled.
 const ACTIVE_TOOL_CLOSE_MS = 60 * 60_000
@@ -847,9 +848,10 @@ export class LocalAgentAdapter extends LlmAdapter {
             live.scheduleIdle()
             return
           }
-          if (!(idleSessionCloseMs > 0)) return
-          if (quietMs < idleSessionCloseMs) {
-            arm(idleSessionCloseMs - quietMs)
+          const deadlineMs = hasUnackedCancel(live) ? idleCloseMs : idleSessionCloseMs
+          if (!(deadlineMs > 0)) return
+          if (quietMs < deadlineMs) {
+            arm(deadlineMs - quietMs)
             return
           }
           void this.closeLive(live, { idle: true })
@@ -881,7 +883,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.idle = undefined
       quietMs = 0
       toolWasRunning = false
-      const deadlineMs = live.state === 'idle' ? idleSessionCloseMs : idleCloseMs
+      const deadlineMs = live.state === 'idle' && !hasUnackedCancel(live) ? idleSessionCloseMs : idleCloseMs
       if (live.dead || !(deadlineMs > 0)) return
       arm(deadlineMs)
     }
@@ -1418,11 +1420,13 @@ export class LocalAgentAdapter extends LlmAdapter {
   stopTurn(live, reason) {
     live.state = 'idle'
     live.stopped = true
-    // A stopped turn may hold the longer running-tool deadline; idle again starts the idle one.
-    live.scheduleIdle?.()
     live.queue.length = 0
     this.clearCancelledEvents(live)
     const stopped = live.engineSession === undefined ? undefined : live.engine.cancel?.(live.engineSession)
+    // A stopped turn may hold the longer running-tool deadline; idle again starts
+    // the idle one (staying on the shorter idleCloseMs while an ACP cancel is
+    // unacknowledged, then extending to idleSessionCloseMs in arm() once settled).
+    live.scheduleIdle?.()
     live.mcp?.failAll(new Error(reason))
     for (const pending of live.pending.values()) pending.resolve({ text: reason, isError: true })
     live.pending.clear()
@@ -1516,6 +1520,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       && live.state === 'idle'
       && live.engineSession !== undefined
       && live.engineSession.dead !== true
+      && !hasUnackedCancel(live)
       && live.idle !== undefined
   }
 

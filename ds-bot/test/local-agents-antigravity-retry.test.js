@@ -142,12 +142,12 @@ const GRACE_MS = 2 * MIN
 
 // Start a turn whose CLI goes silent ('hang' never answers the prompt until
 // session/cancel) and wait until its session/prompt is recorded as dispatched.
-async function startHangingTurn(adapter, { provider = 'local-antigravity', dir } = {}) {
+async function startHangingTurn(adapter, { provider = 'local-antigravity', dir, signal } = {}) {
   const recordPath = join(dir, 'requests.jsonl')
   writeFileSync(recordPath, '')
   const prompts = () => readFileSync(recordPath, 'utf8').split('\n').filter(Boolean)
     .map(JSON.parse).filter(entry => entry.method === 'session/prompt')
-  const pending = collect(adapter.stream(options('s1', [user('m1', 'hang')], { provider }))).catch(error => ({ error }))
+  const pending = collect(adapter.stream(options('s1', [user('m1', 'hang')], { provider, ...(signal ? { signal } : {}) }))).catch(error => ({ error }))
   for (let attempt = 0; !prompts().length && attempt < 300; attempt++) await delay(10)
   assert.equal(prompts().length, 1, 'exactly one session/prompt is dispatched')
   return { pending, prompts }
@@ -405,4 +405,35 @@ test('injected idleSessionCloseMs controls idle keepalive independently of runni
   clock.advance(1)
   assert.equal(live.dead, true)
   assert.equal(adapter.hasWarmSession('s1'), false)
+})
+
+test('an unacknowledged ACP Stop does not get 45m warm keepalive or SessionPool warm exemption', async (t) => {
+  const clock = makeFakeClock()
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-unacked-stop-'))
+  const adapter = makeAdapter({
+    idleCloseMs: 400,
+    idleSessionCloseMs: 2_000,
+    activeToolCloseMs: 3_000,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    acpArgs: ['--no-cancel-ack', '--record', join(dir, 'requests.jsonl')],
+    cwdFor: async () => dir,
+  })
+  t.after(() => teardown(() => adapter.dispose(), dir))
+
+  const stop = new AbortController()
+  const { pending } = await startHangingTurn(adapter, { dir, signal: stop.signal })
+  const live = adapter.live.get('s1')
+  stop.abort(new Error('user clicked stop'))
+  await pending
+
+  assert.equal(live.state, 'idle')
+  assert.equal(live.dead, false)
+  assert.equal(adapter.hasWarmSession('s1'), false, 'unacknowledged cancel must not report warm to SessionPool')
+
+  // Must close at the shorter idleCloseMs (400ms), NOT idleSessionCloseMs (2000ms).
+  clock.advance(399)
+  assert.equal(live.dead, false)
+  clock.advance(1)
+  assert.equal(live.dead, true)
 })
