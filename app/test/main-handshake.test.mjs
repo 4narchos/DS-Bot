@@ -53,7 +53,7 @@ test('failed reload on an already-connected team window enters viewFailed via di
   await waitFor(() => startState()?.view === 'viewFailed', 'wait for viewFailed before establishing host cookie')
   // Establish an authenticated Host cookie so connectHost marks hostReady = true and loads ${origin}/.
   const originUrl = `${win.loaded[0].split('?')[0]}`
-  state.cookies.push({ name: 'dsh-auth', value: 'cookie', domain: '127.0.0.1', path: '/' })
+  state.cookies.push({ name: 'dsh-auth', value: 'cookie', domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'strict' })
   const loadsBeforeCookie = win.loaded.length
   await startAct('reloadView')
   await waitFor(() => win.loaded.length > loadsBeforeCookie, 'connectHost with cookie')

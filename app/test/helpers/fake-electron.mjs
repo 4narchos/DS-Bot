@@ -60,6 +60,8 @@ export const state = {
   holdLoads: false,
   // The cookies of the browser: the Host's address keeps one after the launch URL was used.
   cookies: [],
+  // Every cookies.remove() call the app made, in order: { url, name }.
+  cookieRemovals: [],
   paths: {},
   switches: new Map(),
   safeStorageCalls: [],
@@ -71,13 +73,52 @@ export const state = {
 }
 
 // The cookies of the browser: the Host's address keeps one after the launch URL was used.
-const cookieJar = {
+// The jar answers the Electron Cookies surface the app relies on — get(), remove() and the
+// 'changed' event — with the host-only entries of state.cookies as its backing store.
+const cookieJar = new EventEmitter()
+const cookieDomainOf = (entry) => String(entry?.domain ?? '').replace(/^\.+/, '')
+const cookieMatches = (entry, { hostname, path = undefined, name = undefined }) =>
+  cookieDomainOf(entry) === hostname
+  && (path === undefined || (entry.path ?? '/') === path)
+  && (name === undefined || entry.name === name)
+Object.assign(cookieJar, {
   get: async ({ url } = {}) => {
     if (url === undefined) return state.cookies.map(entry => ({ ...entry }))
     const wanted = new URL(url)
-    return state.cookies.filter(entry => entry.domain === wanted.hostname).map(entry => ({ ...entry }))
+    return state.cookies.filter(entry => cookieMatches(entry, { hostname: wanted.hostname })).map(entry => ({ ...entry }))
   },
-}
+  // Chromium keys jar entries by (name, domain, path): the removal URL supplies all three,
+  // and removing a name the jar does not hold is a silent no-op there too.
+  remove: async (url, name) => {
+    const wanted = new URL(url)
+    const removalPath = wanted.pathname === '' ? '/' : wanted.pathname
+    const kept = []
+    let removed = null
+    for (const entry of state.cookies) {
+      if (removed === null && cookieMatches(entry, { hostname: wanted.hostname, path: removalPath, name })) {
+        removed = entry
+        continue
+      }
+      kept.push(entry)
+    }
+    if (removed === null) return
+    state.cookies = kept
+    state.cookieRemovals.push({ url, name })
+    cookieJar.emit('changed', {}, { ...removed }, 'explicit', true)
+  },
+  // The test's way of saying what a renderer's document.cookie or a Set-Cookie did, with
+  // real jar semantics: the entry is in the jar (under its (name, domain, path) key, with
+  // overwrite) BEFORE the 'changed' event fires, and a removal takes it out again.
+  emitChanged: (cookie, cause = 'explicit', removed = false) => {
+    const keyMatches = entry =>
+      entry.name === cookie.name
+      && cookieDomainOf(entry) === cookieDomainOf(cookie)
+      && (entry.path ?? '/') === (cookie.path ?? '/')
+    state.cookies = state.cookies.filter(entry => !keyMatches(entry))
+    if (!removed) state.cookies.push({ ...cookie })
+    cookieJar.emit('changed', {}, { ...cookie }, cause, removed)
+  },
+})
 
 const makeSession = (partition = 'default') => {
   const webRequest = {
@@ -188,10 +229,14 @@ export class FakeWindow extends EventEmitter {
     // 'request': the load stalls before the Host answers, so no cookie comes of it.
     if (state.holdLoads === 'request') await this.hold()
     // The Host trades the token of the launch URL for a cookie of the browser's session.
+    // The real session cookie is `HttpOnly; SameSite=Strict` — attributes document.cookie
+    // can never produce, which the Host cookie isolation watcher relies on.
     try {
       const parsed = new URL(url)
       const token = parsed.searchParams.get('token')
-      if (token !== null) state.cookies.push({ name: 'dsh-auth', value: token, domain: parsed.hostname, path: '/' })
+      if (token !== null) {
+        cookieJar.emitChanged({ name: 'dsh-auth', value: token, domain: parsed.hostname, path: '/', httpOnly: true, sameSite: 'strict' }, 'explicit', false)
+      }
     } catch { /* a page without an address of its own */ }
     // A page that hangs on its first load: the load ends only when its renderer goes.
     if (state.holdLoads === true) await this.hold()

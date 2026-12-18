@@ -447,6 +447,15 @@ function stripHeaders(headers, blocked) {
  * cookie jar via `Set-Cookie`. Requiring both exact Host origin (http/ws scheme family +
  * canonical hostname + effective port) and a browser- or Host-origin initiator also blocks
  * cross-port same-site CSRF from preview iframes against the Host.
+ *
+ * This is only the request-level half of the isolation: webRequest never sees what a
+ * preview script writes with `document.cookie` (no network is involved), so renderer-side
+ * writes are evicted by the `cookies.on('changed')` watcher in installHostCookieIsolation
+ * instead. One residual risk is accepted and documented: Chromium evicts the least
+ * recently used cookies of a host once its jar passes the per-host cap (~180 entries),
+ * so a preview flooding `document.cookie` can push even the `HttpOnly` owner cookie out
+ * of the jar (losing the session until the next restart re-authenticates through the
+ * launch token); it cannot, however, shadow the owner value in requests anymore.
  */
 export function isHostCookieRequestAllowed(rawUrl, hostOrigin, initiatorOrigin = undefined) {
   if (typeof rawUrl !== 'string' || rawUrl === '' || typeof hostOrigin !== 'string' || hostOrigin === '') {
@@ -475,9 +484,131 @@ export function isHostCookieRequestAllowed(rawUrl, hostOrigin, initiatorOrigin =
 }
 
 /**
- * Installs default-session webRequest hooks that strip `Cookie` on outbound requests and
- * `Set-Cookie` on responses for every non-Host origin (or non-Host initiator), keeping
- * Host owner cookies strictly scoped to the Host's exact origin + port.
+ * The hostname of a well-formed http(s)/ws(s) Host origin, lower-cased for jar matching;
+ * `null` while the Host's port is unknown or the origin cannot parse.
+ */
+function hostHostnameOf(hostOrigin) {
+  if (typeof hostOrigin !== 'string' || hostOrigin === '') return null
+  try {
+    return new URL(hostOrigin).hostname.toLowerCase() || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether a request target shares the Host's cookie jar. Cookie jars are scoped by host,
+ * never by port: `127.0.0.1:<previewPort>` reads and writes the very jar of
+ * `127.0.0.1:<hostPort>`, while `localhost:<anyPort>`, `[::1]` or any other hostname is a
+ * separate jar that can neither leak the owner cookie nor receive one — so only requests
+ * to the Host's own hostname need their Cookie/Set-Cookie stripped, and other services
+ * (a user's dev server on `localhost` that signs in with cookies) keep working.
+ */
+function sharesHostCookieJar(rawUrl, hostOrigin) {
+  const hostName = hostHostnameOf(hostOrigin)
+  if (hostName === null) return false
+  try {
+    return new URL(rawUrl).hostname.toLowerCase() === hostName
+  } catch {
+    return false
+  }
+}
+
+// A Cookie-change domain is either host-only (`127.0.0.1`) or carries the leading dot of a
+// Domain attribute (`.127.0.0.1`); a trailing-dot spelling (`127.0.0.1.`) is a different,
+// unrelated host entry that never matches the Host jar.
+function hostCookieDomainMatches(domain, hostName) {
+  if (typeof domain !== 'string' || domain === '') return false
+  return domain.replace(/^\.+/, '').toLowerCase() === hostName
+}
+
+// The exact URL cookies.remove expects for one cookie of a host-only loopback jar: scheme
+// from its Secure flag, bare hostname (bracketed for IPv6), no port, and its own path —
+// Chromium keys jar entries by (name, domain, path), so the path must come along.
+function cookieRemovalUrl(cookie) {
+  const domain = typeof cookie?.domain === 'string' ? cookie.domain.replace(/^\.+/, '') : ''
+  if (domain === '') return null
+  const host = domain.includes(':') ? `[${domain}]` : domain
+  const path = typeof cookie.path === 'string' && cookie.path !== '' ? cookie.path : '/'
+  return `${cookie.secure === true ? 'https' : 'http'}://${host}${path}`
+}
+
+/**
+ * Removes one jar entry, silently: the eviction of a hostile cookie must never surface as
+ * an unhandled rejection, and a double removal (overwrite races) is harmless.
+ */
+function removeHostCookie(cookies, cookie) {
+  const url = cookieRemovalUrl(cookie)
+  if (url === null || typeof cookie?.name !== 'string') return
+  cookies.remove(url, cookie.name).catch(() => {})
+}
+
+/**
+ * Evicts renderer-written cookies out of the Host's jar. The Host's owner cookie is
+ * `HttpOnly` (which `document.cookie` can never produce) and the Host UI never writes
+ * cookies of its own, so every non-HttpOnly entry on the Host's hostname is hostile by
+ * construction: at best a preview's own session state it has no business keeping in the
+ * shared jar, at worst a `Path=/api` shadow of the owner cookie that survives restarts.
+ * `document.cookie` writes bypass webRequest entirely, so this `changed` subscription is
+ * the only line of defense against them.
+ */
+function installHostCookieWatcher(ses, readOrigin) {
+  const cookies = ses?.cookies
+  if (
+    !cookies
+    || typeof cookies.on !== 'function'
+    || typeof cookies.remove !== 'function'
+  ) {
+    return false
+  }
+  cookies.on('changed', (_event, cookie, _cause, removed) => {
+    try {
+      if (removed === true || cookie == null || cookie.httpOnly === true) return
+      const hostName = hostHostnameOf(readOrigin())
+      if (hostName === null || !hostCookieDomainMatches(cookie.domain, hostName)) return
+      removeHostCookie(cookies, cookie)
+    } catch {
+      // A destroyed session or a late event must never break the emitter chain.
+    }
+  })
+  return true
+}
+
+/**
+ * Removes every already-planted non-HttpOnly cookie of the Host's jar. Called once the
+ * Host origin is first known: the `changed` watcher only sees writes that happen after
+ * install, so without this sweep a poisoned jar written before the guard was wired (or
+ * by a build predating it) would persist forever.
+ */
+export async function sweepHostCookieJar(ses, hostOrigin) {
+  const cookies = ses?.cookies
+  if (!cookies || typeof cookies.get !== 'function' || typeof cookies.remove !== 'function') return 0
+  const hostName = hostHostnameOf(hostOrigin)
+  if (hostName === null) return 0
+  let entries
+  try {
+    entries = await cookies.get({})
+  } catch {
+    return 0
+  }
+  if (!Array.isArray(entries)) return 0
+  let swept = 0
+  for (const cookie of entries) {
+    if (cookie == null || cookie.httpOnly === true) continue
+    if (!hostCookieDomainMatches(cookie.domain, hostName)) continue
+    removeHostCookie(cookies, cookie)
+    swept += 1
+  }
+  return swept
+}
+
+/**
+ * Installs the Host cookie isolation of the default session:
+ * - webRequest hooks strip `Cookie` on outbound requests and `Set-Cookie` on responses for
+ *   every request that shares the Host's cookie jar (same hostname at any port) but is not
+ *   the Host's exact origin + port initiated by the browser or the Host page itself;
+ * - a `cookies.on('changed')` watcher evicts non-HttpOnly entries of the Host's jar, the
+ *   only artifacts `document.cookie` can plant there (see installHostCookieWatcher).
  */
 export function installHostCookieIsolation(ses, getOrigin) {
   const webRequest = ses?.webRequest
@@ -490,14 +621,24 @@ export function installHostCookieIsolation(ses, getOrigin) {
   }
   const readOrigin = typeof getOrigin === 'function' ? getOrigin : () => getOrigin
 
-  webRequest.onBeforeSendHeaders((details, callback) => {
-    let allow = false
+  // Cookie/Set-Cookie stripping applies only where a leak or a poisoning is possible at
+  // all: a request target that shares the Host's host-scoped cookie jar. Other hostnames
+  // (the user's dev server on `localhost:<port>`, foreign sites) never carry the owner
+  // cookie, and stripping theirs would only break their own sign-in cookies.
+  const mustStrip = (rawUrl, hostOrigin, initiatorOrigin) => {
     try {
-      allow = isHostCookieRequestAllowed(details?.url, readOrigin(), details?.initiatorOrigin)
+      // An unreadable Host origin fails closed: when its hostname cannot be determined at
+      // all, no cookie of any jar may ride on these requests.
+      if (hostHostnameOf(hostOrigin) === null) return true
+      if (!sharesHostCookieJar(rawUrl, hostOrigin)) return false
+      return !isHostCookieRequestAllowed(rawUrl, hostOrigin, initiatorOrigin)
     } catch {
-      allow = false
+      return true
     }
-    if (!allow) {
+  }
+
+  webRequest.onBeforeSendHeaders((details, callback) => {
+    if (mustStrip(details?.url, readOrigin(), details?.initiatorOrigin)) {
       const requestHeaders = stripHeaders(details?.requestHeaders, REQUEST_COOKIE_HEADERS)
       if (requestHeaders !== null) {
         callback({ requestHeaders })
@@ -508,13 +649,7 @@ export function installHostCookieIsolation(ses, getOrigin) {
   })
 
   webRequest.onHeadersReceived((details, callback) => {
-    let allow = false
-    try {
-      allow = isHostCookieRequestAllowed(details?.url, readOrigin(), details?.initiatorOrigin)
-    } catch {
-      allow = false
-    }
-    if (!allow) {
+    if (mustStrip(details?.url, readOrigin(), details?.initiatorOrigin)) {
       const responseHeaders = stripHeaders(details?.responseHeaders, RESPONSE_COOKIE_HEADERS)
       if (responseHeaders !== null) {
         callback({ responseHeaders })
@@ -523,6 +658,8 @@ export function installHostCookieIsolation(ses, getOrigin) {
     }
     callback({})
   })
+
+  installHostCookieWatcher(ses, readOrigin)
 
   return true
 }
@@ -560,24 +697,27 @@ function referrerOriginOf(details) {
 
 /**
  * Decides how `webContents.setWindowOpenHandler` handles a `window.open()` request:
- * - `'allow-blank'`: ONLY for `about:blank` initiated by the trusted top-level app frame
- *   (used by DSH sign-in to reserve a hidden popup before redirecting externally; must
- *   still be re-verified against `child.webContents.opener` in `did-create-window`).
+ * - `'allow-blank'`: ONLY for `about:blank` whose referrer proves the exact Host origin
+ *   (used by DSH sign-in to reserve a hidden popup before redirecting externally; the
+ *   created child is independently re-verified against `child.webContents.opener` in
+ *   `did-create-window`, where the opener frame IS available).
  * - `'open-external'`: deny creating an Electron window and hand the URL to the OS browser.
  * - `'deny'`: refuse completely without creating a window or opening externally.
+ *
+ * Electron 44's HandlerDetails carries no information about which frame initiated the
+ * popup — its fields are exactly `url`, `frameName`, `features`, `disposition`,
+ * `referrer` and `postBody` (see electron.d.ts) — so every popup is treated as untrusted
+ * unless the referrer itself vouches for the Host origin. One consequence is accepted
+ * rather than fought: a `noopener,noreferrer` external open (from any page, including a
+ * loopback preview iframe) arrives indistinguishable from the app's own privacy-minded
+ * external links and is handed to the OS browser, which is where link clicks go anyway;
+ * it can never become an in-app window, and `openOutside` restricts it to http(s).
  */
-export function windowOpenAction(details, origin, expectedMainFrame = undefined) {
+export function windowOpenAction(details, origin) {
   if (typeof origin !== 'string' || origin === '' || details == null || typeof details !== 'object') return 'deny'
   try {
     const url = typeof details.url === 'string' ? details.url : ''
     if (url === '') return 'deny'
-
-    // If the initiating frame is supplied, it must prove it is the trusted top-level app
-    // frame. Any subframe (loopback preview iframe, Canvas, srcdoc) is refused outright.
-    const hasFrame = 'frame' in details && details.frame !== undefined
-    if (hasFrame && !isTrustedTopLevelFrame(details.frame, origin, expectedMainFrame)) {
-      return 'deny'
-    }
 
     const refOrigin = referrerOriginOf(details)
     if (refOrigin === null) return 'deny'

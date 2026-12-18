@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -8,6 +9,7 @@ import {
   isHostCookieRequestAllowed,
   isTrustedTopLevelFrame,
   subframeNavigationAllowed,
+  sweepHostCookieJar,
   windowOpenAction,
 } from '../src/frame-navigation.mjs'
 
@@ -676,7 +678,7 @@ test('loopback preview guard blocks cross-origin and cross-port 302 redirects ev
   assert.equal(guard.allowRedirect('http://127.0.0.1:9090/stale', committed, trustedDetails), false)
 })
 
-test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS and strips Cookie/Set-Cookie on all other ports/origins (#4011)', () => {
+test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS and strips Cookie/Set-Cookie on non-Host ports of the Host hostname (#4011)', () => {
   // Exact Host HTTP and WS requests with browser- or Host-origin initiator keep cookies.
   assert.equal(isHostCookieRequestAllowed(`${ORIGIN}/`, ORIGIN), true)
   assert.equal(isHostCookieRequestAllowed(`${ORIGIN}/api/bot`, ORIGIN, ORIGIN), true)
@@ -712,7 +714,8 @@ test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS an
   assert.equal(isHostCookieRequestAllowed('not-a-url', ORIGIN), false)
 
   // End-to-end webRequest hook behavior: strips Cookie/Cookie2 and Set-Cookie/Set-Cookie2
-  // case-insensitively while preserving non-cookie headers and Host requests.
+  // case-insensitively for targets sharing the Host's cookie jar (the Host hostname at any
+  // port), while preserving non-cookie headers, Host requests, and foreign cookie jars.
   let beforeSend = null
   let headersReceived = null
   let currentOrigin = ORIGIN
@@ -775,15 +778,154 @@ test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS an
   })
   assert.deepEqual(respOut, { responseHeaders: { 'content-type': ['text/html'] } })
 
+  // Hostnames with their own cookie jar are NOT stripped (P2: jar isolation is host-scoped,
+  // and neither 127.0.0.1 nor any other host can read or write the jar of localhost, [::1],
+  // 127.0.0.2 or a foreign site): a user's dev server that signs in with cookies keeps its
+  // session inside the preview, while the Host jar stays unreachable for it either way.
+  for (const [url, initiatorOrigin] of [
+    ['http://localhost:4321/', ORIGIN],
+    ['http://localhost:8734/api', 'http://localhost:8734'],
+    ['http://[::1]:8734/api', 'http://[::1]:8734'],
+    ['http://127.0.0.2:8734/api', 'http://127.0.0.2:8734'],
+    ['https://example.test/image.png', ORIGIN],
+  ]) {
+    assert.deepEqual(runBeforeSend({
+      url,
+      initiatorOrigin,
+      requestHeaders: { cookie: 'dev-session=abc', 'X-Custom': 'keep' },
+    }), {}, `foreign cookie jar stays functional: ${url}`)
+    assert.deepEqual(runHeadersReceived({
+      url,
+      initiatorOrigin,
+      responseHeaders: { 'set-cookie': ['dev-session=abc; Path=/'], 'content-type': ['text/html'] },
+    }), {}, `foreign Set-Cookie passes through: ${url}`)
+  }
+
+  // The Host jar boundary does not depend on which jar the initiator lives in: any request
+  // targeting the Host hostname at a non-Host port is stripped whoever initiated it.
+  assert.deepEqual(runBeforeSend({
+    url: 'http://127.0.0.1:8734/api',
+    initiatorOrigin: 'http://localhost:8734',
+    requestHeaders: { Cookie: 'x=1' },
+  }), { requestHeaders: {} })
+
   // Uninitialized or throwing origin getter fails closed and still strips Cookie.
   currentOrigin = undefined
   assert.deepEqual(runBeforeSend({
     url: `${ORIGIN}/`,
     requestHeaders: { Cookie: 'dsh-auth-4321=secret', Accept: '*/*' },
   }), { requestHeaders: { Accept: '*/*' } })
+  // While the Host origin is unknown even foreign jars are stripped: nothing may ride anywhere.
+  assert.deepEqual(runBeforeSend({
+    url: 'http://localhost:8734/api',
+    requestHeaders: { Cookie: 'dev-session=abc', 'X-Custom': 'keep' },
+  }), { requestHeaders: { 'X-Custom': 'keep' } })
 })
 
-test('windowOpenAction and isTrustedTopLevelFrame confine about:blank popups strictly to the trusted top-level app frame (#4011)', () => {
+test('Host cookie watcher evicts renderer-written non-HttpOnly cookies of the Host jar and sweepHostCookieJar removes pre-planted ones (#4011)', async () => {
+  // What document.cookie can produce: the exact Host cookie name (sha256-derived, as the
+  // real dsh-auth-<hash> names are) on any path, never HttpOnly. The watcher must remove
+  // such entries the moment they land, because webRequest never sees renderer-side writes.
+  let currentOrigin = ORIGIN
+  const jar = new EventEmitter()
+  const removedCalls = []
+  const jarEntries = []
+  Object.assign(jar, {
+    get: async () => jarEntries.map(entry => ({ ...entry })),
+    remove: async (url, name) => {
+      removedCalls.push({ url, name })
+      const index = jarEntries.findIndex(entry => entry.name === name)
+      if (index !== -1) jarEntries.splice(index, 1)
+    },
+  })
+  const fakeSession = {
+    cookies: jar,
+    webRequest: {
+      onBeforeSendHeaders() {},
+      onHeadersReceived() {},
+    },
+  }
+  assert.equal(installHostCookieIsolation(fakeSession, () => currentOrigin), true)
+  assert.equal(jar.listenerCount('changed'), 1, 'the changed watcher is wired')
+  const emitChanged = (cookie, cause = 'explicit', removed = false) => {
+    jarEntries.push(cookie)
+    jar.emit('changed', {}, { ...cookie }, cause, removed)
+  }
+
+  // The persistent poisoning variant of the review's P1: a preview script writes
+  // `<name>=junk; Path=/api` so every API call shadows the HttpOnly owner cookie first.
+  // Its removal URL must carry the cookie's own path — Chromium keys entries by
+  // (name, domain, path), so a pathless removal would miss it.
+  emitChanged({ name: 'dsh-auth-x', value: 'junk', domain: '127.0.0.1', path: '/api', httpOnly: false })
+  assert.deepEqual(removedCalls, [{ url: 'http://127.0.0.1/api', name: 'dsh-auth-x' }])
+  assert.equal(jarEntries.some(entry => entry.name === 'dsh-auth-x'), false, 'the shadow cookie is gone')
+
+  // A Domain-attribute spelling (leading dot) and a missing path are evicted as well,
+  // the latter through the default '/' path.
+  removedCalls.length = 0
+  emitChanged({ name: 'probe-a', value: '1', domain: '.127.0.0.1', path: '/', httpOnly: false })
+  emitChanged({ name: 'probe-b', value: '1', domain: '127.0.0.1', httpOnly: false })
+  assert.deepEqual(removedCalls, [
+    { url: 'http://127.0.0.1/', name: 'probe-a' },
+    { url: 'http://127.0.0.1/', name: 'probe-b' },
+  ])
+
+  // The Host's own HttpOnly session cookie is never touched, and neither are entries of
+  // foreign cookie jars (localhost, [::1], 127.0.0.2, a trailing-dot or foreign host):
+  // those can neither shadow the owner cookie nor be written into the Host jar.
+  removedCalls.length = 0
+  const untouched = [
+    { name: 'dsh-auth-x', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
+    { name: 'dev-session', value: '1', domain: 'localhost', path: '/', httpOnly: false },
+    { name: 'v6', value: '1', domain: '[::1]', path: '/', httpOnly: false },
+    { name: 'second-loopback', value: '1', domain: '127.0.0.2', path: '/', httpOnly: false },
+    { name: 'trailing-dot', value: '1', domain: '127.0.0.1.', path: '/', httpOnly: false },
+    { name: 'foreign', value: '1', domain: 'example.test', path: '/', httpOnly: false },
+  ]
+  for (const cookie of untouched) emitChanged(cookie)
+  assert.deepEqual(removedCalls, [], 'HttpOnly and foreign-jar cookies are never evicted')
+
+  // Removal/expiry events are ignored, so the eviction itself cannot loop, and while the
+  // Host origin is unknown nothing is touched either (a preview cannot exist before it).
+  removedCalls.length = 0
+  jar.emit('changed', {}, { name: 'expired-x', value: '', domain: '127.0.0.1', path: '/' }, 'expired', true)
+  jar.emit('changed', {}, { name: 'evicted-x', value: '', domain: '127.0.0.1', path: '/' }, 'evicted', true)
+  currentOrigin = undefined
+  emitChanged({ name: 'during-boot', value: '1', domain: '127.0.0.1', path: '/', httpOnly: false })
+  assert.deepEqual(removedCalls, [], 'removed events and unknown origins never trigger removal')
+
+  // Even when a hostile write lands before the origin getter first answers, the next write
+  // once it does is evicted — and sweepHostCookieJar covers everything planted earlier.
+  currentOrigin = ORIGIN
+  emitChanged({ name: 'after-boot', value: '1', domain: '127.0.0.1', path: '/', httpOnly: false })
+  assert.deepEqual(removedCalls, [{ url: 'http://127.0.0.1/', name: 'after-boot' }])
+
+  // The startup sweep removes every pre-planted non-HttpOnly Host-jar entry — including the
+  // boot-time one above that the watcher could not attribute yet — while sparing the
+  // HttpOnly owner cookie and foreign jars.
+  jarEntries.length = 0
+  removedCalls.length = 0
+  jarEntries.push(
+    { name: 'dsh-auth-x', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
+    { name: 'during-boot', value: '1', domain: '127.0.0.1', path: '/', httpOnly: false },
+    { name: 'shadow', value: 'junk', domain: '127.0.0.1', path: '/api', httpOnly: false },
+    { name: 'dev-session', value: '1', domain: 'localhost', path: '/', httpOnly: false },
+  )
+  assert.equal(await sweepHostCookieJar(fakeSession, ORIGIN), 2)
+  assert.deepEqual(removedCalls, [
+    { url: 'http://127.0.0.1/', name: 'during-boot' },
+    { url: 'http://127.0.0.1/api', name: 'shadow' },
+  ])
+  assert.deepEqual(jarEntries.map(entry => entry.name), ['dsh-auth-x', 'dev-session'], 'owner cookie and foreign jar survive the sweep')
+
+  // Sweep edge cases: unknown origin, broken/missing jar surface — all silent no-ops.
+  assert.equal(await sweepHostCookieJar(fakeSession, undefined), 0)
+  assert.equal(await sweepHostCookieJar(fakeSession, 'not-a-url'), 0)
+  assert.equal(await sweepHostCookieJar({}, ORIGIN), 0)
+  assert.equal(await sweepHostCookieJar({ cookies: { get: async () => { throw new Error('gone') }, remove: async () => {} } }, ORIGIN), 0)
+})
+
+test('windowOpenAction and isTrustedTopLevelFrame confine about:blank popups strictly by Host-origin referrer and opener re-verification (#4011)', () => {
   const previewFrame = mockFrame({ url: 'http://127.0.0.1:8734/frame', origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
   const sameOriginSubframe = mockFrame({ url: `${ORIGIN}/sub`, origin: ORIGIN }, [MAIN_FRAME])
   const dyingFrame = {
@@ -799,67 +941,55 @@ test('windowOpenAction and isTrustedTopLevelFrame confine about:blank popups str
   assert.equal(isTrustedTopLevelFrame(dyingFrame, ORIGIN, MAIN_FRAME), false)
   assert.equal(isTrustedTopLevelFrame(null, ORIGIN, MAIN_FRAME), false)
 
+  // Every details object below carries exactly the fields of Electron 44's HandlerDetails
+  // — url, frameName, features, disposition, referrer, postBody — and nothing more:
+  // there is no `frame` field in production, so the referrer is the only provenance signal
+  // the window-open handler can act on (the opener frame is verified separately once the
+  // child window exists, in did-create-window).
+  const detailsOf = (url, referrerUrl, policy = 'strict-origin-when-cross-origin') => ({
+    url,
+    frameName: '',
+    features: '',
+    disposition: 'new-window',
+    referrer: { url: referrerUrl, policy },
+    postBody: undefined,
+  })
+
   // DSH sign-in from the trusted top-level app frame: about:blank with Host referrer is allowed.
-  assert.equal(windowOpenAction({
-    url: 'about:blank',
-    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
-  }, ORIGIN, MAIN_FRAME), 'allow-blank')
-  assert.equal(windowOpenAction({
-    url: 'about:blank',
-    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
-    frame: MAIN_FRAME,
-  }, ORIGIN, MAIN_FRAME), 'allow-blank')
+  assert.equal(windowOpenAction(detailsOf('about:blank', `${ORIGIN}/`), ORIGIN), 'allow-blank')
 
-  // Untrusted preview iframe (with or without referrer, with or without explicit frame)
-  // is denied for about:blank — never creates an unguarded child window.
-  assert.equal(windowOpenAction({
-    url: 'about:blank',
-    referrer: { url: 'http://127.0.0.1:8734/', policy: 'strict-origin-when-cross-origin' },
-  }, ORIGIN, MAIN_FRAME), 'deny')
-  assert.equal(windowOpenAction({
-    url: 'about:blank',
-    referrer: { url: '', policy: 'no-referrer' },
-  }, ORIGIN, MAIN_FRAME), 'deny')
-  assert.equal(windowOpenAction({
-    url: 'about:blank',
-    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
-    frame: previewFrame,
-  }, ORIGIN, MAIN_FRAME), 'deny')
-  assert.equal(windowOpenAction({
-    url: 'about:blank',
-    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
-    frame: sameOriginSubframe,
-  }, ORIGIN, MAIN_FRAME), 'deny')
-  assert.equal(windowOpenAction({
-    url: 'about:blank',
-    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
-    frame: null,
-  }, ORIGIN, MAIN_FRAME), 'deny')
-  assert.equal(windowOpenAction({
-    url: 'about:blank',
-    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
-    frame: dyingFrame,
-  }, ORIGIN, MAIN_FRAME), 'deny')
+  // Preview iframes, opaque sandboxes and noreferrer popups can never reserve about:blank —
+  // with a foreign referrer, an empty one, or none at all.
+  assert.equal(windowOpenAction(detailsOf('about:blank', 'http://127.0.0.1:8734/'), ORIGIN), 'deny')
+  assert.equal(windowOpenAction(detailsOf('about:blank', '', 'no-referrer'), ORIGIN), 'deny')
+  assert.equal(windowOpenAction(detailsOf('about:blank', 'https://attacker.example/'), ORIGIN), 'deny')
+  assert.equal(windowOpenAction({ ...detailsOf('about:blank', `${ORIGIN}/`), referrer: { url: 'javascript:alert(1)', policy: '' } }, ORIGIN), 'deny')
+  assert.equal(windowOpenAction({ url: 'about:blank' }, ORIGIN), 'deny')
+  assert.equal(windowOpenAction({ ...detailsOf('about:blank', `${ORIGIN}/`), url: '' }, ORIGIN), 'deny')
+  assert.equal(windowOpenAction(detailsOf('about:blank', `${ORIGIN}/`), ''), 'deny')
+  assert.equal(windowOpenAction(detailsOf('about:blank', `${ORIGIN}/`), undefined), 'deny')
+  assert.equal(windowOpenAction(null, ORIGIN), 'deny')
 
-  // External link clicks from the main app (with `noopener,noreferrer` -> empty referrer,
-  // or with Host referrer) open externally without creating an Electron window.
-  assert.equal(windowOpenAction({
-    url: 'https://example.test/docs',
-    referrer: { url: '', policy: 'no-referrer' },
-  }, ORIGIN, MAIN_FRAME), 'open-external')
-  assert.equal(windowOpenAction({
-    url: 'https://example.test/docs',
-    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
-  }, ORIGIN, MAIN_FRAME), 'open-external')
+  // A key lying on the ground does not open the door: even if hostile content somehow
+  // produced a Host-origin referrer (it cannot — the referrer is computed by Chromium
+  // from the initiating document, and a loopback preview iframe is never same-origin with
+  // the Host), did-create-window still destroys the child unless its opener is the trusted
+  // top-level frame; that second layer lives in main-frame-navigation.test.mjs.
 
-  // Preview iframe trying to open an external URL with its own referrer or frame is denied.
-  assert.equal(windowOpenAction({
-    url: 'https://evil.example/phish',
-    referrer: { url: 'http://127.0.0.1:8734/', policy: 'strict-origin-when-cross-origin' },
-  }, ORIGIN, MAIN_FRAME), 'deny')
-  assert.equal(windowOpenAction({
-    url: 'https://evil.example/phish',
-    referrer: { url: '', policy: 'no-referrer' },
-    frame: previewFrame,
-  }, ORIGIN, MAIN_FRAME), 'deny')
+  // External link clicks from the main app open externally without an Electron window,
+  // both with a Host referrer and with an empty one: `noopener,noreferrer` links (the
+  // privacy-minded default of rendered chat HTML) arrive indistinguishable from the same
+  // call made by any other page. That residue is accepted because the worst it can do is
+  // open http(s) URLs in the OS browser — the destination of a link click anyway — and
+  // never an in-app window.
+  assert.equal(windowOpenAction(detailsOf('https://example.test/docs', `${ORIGIN}/`), ORIGIN), 'open-external')
+  assert.equal(windowOpenAction(detailsOf('https://example.test/docs', '', 'no-referrer'), ORIGIN), 'open-external')
+
+  // An external popup carrying a foreign referrer — the shape a loopback preview iframe
+  // produces for a plain window.open — is refused completely.
+  assert.equal(windowOpenAction(detailsOf('https://evil.example/phish', 'http://127.0.0.1:8734/'), ORIGIN), 'deny')
+  assert.equal(windowOpenAction(detailsOf('https://evil.example/phish', 'https://other.example/'), ORIGIN), 'deny')
+
+  // A malformed referrer fails closed instead of slipping past the origin comparison.
+  assert.equal(windowOpenAction(detailsOf('https://example.test/docs', 'not a url at all'), ORIGIN), 'deny')
 })

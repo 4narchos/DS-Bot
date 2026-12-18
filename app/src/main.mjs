@@ -54,6 +54,7 @@ import {
   createSubframeNavigationGuard,
   installHostCookieIsolation,
   isTrustedTopLevelFrame,
+  sweepHostCookieJar,
   windowOpenAction,
 } from './frame-navigation.mjs'
 import { zoomKey, zoomLevel } from './zoom-keys.mjs'
@@ -759,6 +760,11 @@ async function prepare() {
         port = await hostPort(join(app.getPath('userData'), 'host-port.json'))
         origin = `http://127.0.0.1:${String(port)}`
         startupStep('hostPort', portAt)
+        // The cookie watcher of installHostCookieIsolation only sees writes after it was
+        // wired, and it is wired before the origin is known: sweep the Host jar once here
+        // so a non-HttpOnly cookie planted before this build cannot persist (#4011).
+        await sweepHostCookieJar(session.defaultSession, origin)
+          .catch((error) => { console.error('DS Bot: Host cookie jar sweep failed:', error) })
       })()
     : Promise.resolve()
   const modulesWork = (modulesLoading ??= (async () => {
@@ -2687,9 +2693,11 @@ function createWindow() {
   contents.on('dom-ready', () => { void contents.insertCSS(card) })
   contents.setWindowOpenHandler((details) => {
     // DSH's sign-in opens a blank window during the click and sends it to the sign-in page later.
-    // Only the trusted top-level app frame may reserve `about:blank`; untrusted subframes
-    // (such as loopback preview iframes) are denied outright.
-    const action = windowOpenAction(details, origin, contents.mainFrame)
+    // Electron 44's HandlerDetails carries no initiating frame, so `about:blank` may be
+    // reserved only when the referrer proves the exact Host origin; untrusted subframes
+    // (such as loopback preview iframes) produce a foreign or empty referrer and are
+    // denied outright, and `did-create-window` independently re-verifies the opener.
+    const action = windowOpenAction(details, origin)
     if (action === 'allow-blank') {
       return {
         action: 'allow',
