@@ -8,6 +8,7 @@
 //    (including remote DNS resolution via SOCKS5 ATYP 0x03),
 // 3) explicit launch environment variables or `$DSH_HOME/.env` when in `system` mode.
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { lookup as defaultDnsLookup } from 'node:dns/promises'
 import http from 'node:http'
 import https from 'node:https'
 import net, { isIP } from 'node:net'
@@ -29,6 +30,56 @@ const DEFAULT_HEADERS_TIMEOUT_MS = 0
 const EXPECT_CONTINUE_TIMEOUT_MS = 500
 const MAX_UPSTREAM_HEADER_BYTES = 16 * 1024
 const LOOPBACK_NO_PROXY = 'localhost,127.0.0.1,::1,[::1],0.0.0.0'
+
+function isMetadataHost(hostname) {
+  const host = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '').replace(/\.$/u, '')
+  const mapped = host.match(/^(?:(?:0+:){5}|::)ffff:(?:(\d+)\.(\d+)\.(\d+)\.(\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/)
+  const ipv4Host = mapped && mapped[1] !== undefined ? `${mapped[1]}.${mapped[2]}.${mapped[3]}.${mapped[4]}`
+    : mapped ? [parseInt(mapped[5], 16) >> 8, parseInt(mapped[5], 16) & 0xff, parseInt(mapped[6], 16) >> 8, parseInt(mapped[6], 16) & 0xff].join('.')
+    : host
+  return /^169\.254\.\d+\.\d+$/.test(ipv4Host)
+    || ipv4Host === '168.63.129.16'
+    || ipv4Host === '100.100.100.200'
+    || /^fe[89ab][0-9a-f]:/.test(host)
+    || host === 'fd00:ec2::254'
+    || host === 'metadata.google.internal'
+}
+
+function metadataBlockedError() {
+  return Object.assign(new Error('Metadata target refused'), { code: 'METADATA_BLOCKED', status: 403 })
+}
+
+async function resolvePinnedDirectAddresses(host, dnsLookup) {
+  const bare = stripBrackets(host).toLowerCase().replace(/\.$/u, '')
+  if (!bare || isMetadataHost(bare)) throw metadataBlockedError()
+  const family = isIP(bare)
+  if (family !== 0) return [{ address: bare, family }]
+  const records = await dnsLookup(bare, { all: true, verbatim: true })
+  const valid = Array.isArray(records) ? records.filter(r => typeof r?.address === 'string') : []
+  if (valid.length === 0) throw Object.assign(new Error(`DNS lookup returned no records for ${bare}`), { code: 'ENOTFOUND' })
+  if (valid.some(r => isMetadataHost(r.address))) throw metadataBlockedError()
+  const seen = new Set()
+  const out = []
+  for (const r of valid) {
+    if (seen.has(r.address)) continue
+    seen.add(r.address)
+    out.push({ address: r.address, family: r.family || isIP(r.address) || 4 })
+  }
+  return out
+}
+
+async function connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup) {
+  const addresses = await resolvePinnedDirectAddresses(targetHost, dnsLookup)
+  let lastError
+  for (const addr of addresses) {
+    try {
+      return await connectSocket({ host: addr.address, port: targetPort, family: addr.family }, timeoutMs)
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw lastError ?? new Error('Connection failed')
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -347,9 +398,9 @@ async function dialSocks4(candidate, targetHost, targetPort, timeoutMs) {
   }
 }
 
-async function dialCandidate(candidate, targetHost, targetPort, timeoutMs) {
+async function dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup) {
   if (candidate.type === 'direct') {
-    const socket = await connectSocket({ host: targetHost, port: targetPort }, timeoutMs)
+    const socket = await connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup)
     return { socket }
   }
   if (candidate.type === 'http' || candidate.type === 'https') {
@@ -364,12 +415,13 @@ async function dialCandidate(candidate, targetHost, targetPort, timeoutMs) {
   throw new Error(`Unsupported proxy candidate type: ${String(candidate.type)}`)
 }
 
-async function dialWithFallback(candidates, targetHost, targetPort, timeoutMs) {
+async function dialWithFallback(candidates, targetHost, targetPort, timeoutMs, dnsLookup) {
   let lastError
   for (const candidate of candidates) {
     try {
-      return await dialCandidate(candidate, targetHost, targetPort, timeoutMs)
+      return await dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup)
     } catch (error) {
+      if (error?.code === 'METADATA_BLOCKED') throw error
       lastError = error
     }
   }
@@ -543,6 +595,7 @@ export async function createProxyBridge({
   getPrefs,
   resolveSystemProxy = async () => 'DIRECT',
   getEnvProxy = () => readEnvProxyConfig(process.env),
+  dnsLookup = defaultDnsLookup,
   timeoutMs = CONNECT_TIMEOUT_MS,
   headersTimeoutMs = DEFAULT_HEADERS_TIMEOUT_MS,
   allowLoopbackTargets = false,
@@ -733,6 +786,10 @@ export async function createProxyBridge({
     }
     const targetHost = stripBrackets(target.hostname)
     const targetPort = target.port ? Number(target.port) : (target.protocol === 'https:' ? 443 : 80)
+    if (isMetadataHost(targetHost)) {
+      res.writeHead(403, { connection: 'close' }).end('Metadata target refused')
+      return
+    }
     if (isLoopbackHost(targetHost) && (targetPort === bridgePort || !allowLoopbackTargets)) {
       res.writeHead(403, { connection: 'close' }).end('Loopback target refused')
       return
@@ -974,7 +1031,7 @@ export async function createProxyBridge({
         if (closed || aborted || res.destroyed) return
         try {
           if (candidate.type === 'direct') {
-            const socket = await connectSocket({ host: targetHost, port: targetPort }, timeoutMs)
+            const socket = await connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup)
             if (closed || aborted || res.destroyed) { detachPreHandoffGuard(socket); socket.destroy(); return }
             upstreamSocket = trackSocket(socket)
             assertPreHandoffHealthy(socket)
@@ -1016,7 +1073,7 @@ export async function createProxyBridge({
             })
             break
           }
-          const { socket } = await dialCandidate(candidate, targetHost, targetPort, timeoutMs)
+          const { socket } = await dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup)
           if (closed || aborted || res.destroyed) { detachPreHandoffGuard(socket); socket.destroy(); return }
           upstreamSocket = trackSocket(socket)
           assertPreHandoffHealthy(socket)
@@ -1043,6 +1100,7 @@ export async function createProxyBridge({
             upstreamSocket.destroy()
             upstreamSocket = undefined
           }
+          if (error?.code === 'METADATA_BLOCKED') throw error
           lastError = error
         }
       }
@@ -1194,6 +1252,14 @@ export async function createProxyBridge({
       }
     })().catch((error) => {
       destroyUpstream()
+      if (error?.code === 'METADATA_BLOCKED') {
+        if (!responseReceived && !res.headersSent && !res.destroyed) {
+          res.writeHead(403, { connection: 'close' }).end('Metadata target refused')
+        } else if (!responseFinished && !res.destroyed) {
+          res.destroy()
+        }
+        return
+      }
       if (!responseReceived && !res.headersSent && !res.destroyed) sendBadGateway(error)
       else if (!responseFinished && !res.destroyed) res.destroy()
     })
@@ -1218,6 +1284,10 @@ export async function createProxyBridge({
       clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
+    if (isMetadataHost(authority.host)) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      return
+    }
     if (isLoopbackHost(authority.host) && (authority.port === bridgePort || !allowLoopbackTargets)) {
       clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
@@ -1227,7 +1297,7 @@ export async function createProxyBridge({
       const candidates = await resolveCandidates(targetUrl, authority.host, authority.port, 'https:')
       let upstream
       try {
-        ;({ socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs))
+        ;({ socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs, dnsLookup))
       } catch (error) {
         invalidateSystemProxyCache(candidates._systemProxyCacheKey)
         throw error
@@ -1260,6 +1330,12 @@ export async function createProxyBridge({
       clientSocket.pipe(upstream)
       upstream.pipe(clientSocket)
     })().catch((error) => {
+      if (error?.code === 'METADATA_BLOCKED') {
+        if (!clientSocket.destroyed) {
+          clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        }
+        return
+      }
       warnBadGateway('CONNECT', authority.host, authority.port, error)
       if (!clientSocket.destroyed) {
         clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
@@ -1350,6 +1426,17 @@ export async function createProxyBridge({
         mode: 'fixed_servers',
         proxyRules: `http=127.0.0.1:${String(bridgePort)};https=127.0.0.1:${String(bridgePort)}`,
       })
+  // Guest Bot Browser partitions route through the bridge so direct connections are DNS-pinned
+  // against cloud-metadata rebinding while still honoring DS Bot's live proxy settings (system,
+  // PAC, HTTP/HTTPS, SOCKS4/5). `<-loopback>` prevents Chromium's implicit link-local bypass so
+  // literal 169.254.0.0/16 stays guarded while local previews bypass directly.
+  const guestSessionProxy = () => (closed
+    ? null
+    : {
+        mode: 'fixed_servers',
+        proxyRules: `http=127.0.0.1:${String(bridgePort)};https=127.0.0.1:${String(bridgePort)}`,
+        proxyBypassRules: '<-loopback>;localhost;*.localhost;127.0.0.1;[::1]',
+      })
   const answerLogin = authInfo => (!closed
     && authInfo?.isProxy === true
     && String(authInfo.scheme ?? '').toLowerCase() === 'basic'
@@ -1373,5 +1460,5 @@ export async function createProxyBridge({
     await new Promise(resolve => server.close(() => resolve()))
   }
 
-  return { port: bridgePort, proxyUrl, applyHostEnv, createFetch, sessionProxy, answerLogin, close }
+  return { port: bridgePort, proxyUrl, applyHostEnv, createFetch, sessionProxy, guestSessionProxy, answerLogin, close }
 }

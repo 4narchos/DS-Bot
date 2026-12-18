@@ -2398,3 +2398,89 @@ test('createFetch({ headersTimeoutMs }) aborts stalled proxies/upstreams cleanly
     await Promise.all([closeServer(silentProxy), closeServer(slowBodyServer)])
   }
 })
+
+test('proxy bridge pins verified direct DNS IPs to defeat cloud metadata rebinding and exposes guestSessionProxy', async () => {
+  const origin = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end(`ok:${req.headers.host ?? ''}`)
+  })
+  const originPort = await listen(origin)
+
+  let lookupCount = 0
+  const bridge = await createProxyBridge({
+    getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),
+    resolveSystemProxy: async () => 'DIRECT',
+    getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
+    allowLoopbackTargets: true,
+    dnsLookup: async (host) => {
+      lookupCount += 1
+      if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
+      if (host === 'rebind-ali.example') return [{ address: '100.100.100.200', family: 4 }]
+      if (host === 'rebind-azure.example') return [{ address: '168.63.129.16', family: 4 }]
+      if (host === 'rebind-ll6.example') return [{ address: 'fe80::1', family: 6 }]
+      if (host === 'pinned-safe.example') {
+        // Return safe loopback IP on the single lookup; if code re-resolved DNS a second time it would hit metadata.
+        return lookupCount === 1
+          ? [{ address: '127.0.0.1', family: 4 }]
+          : [{ address: '169.254.169.254', family: 4 }]
+      }
+      throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })
+    },
+  })
+  const auth = `Basic ${Buffer.from(`${new URL(bridge.proxyUrl).username}:${new URL(bridge.proxyUrl).password}`).toString('base64')}`
+
+  const sendHttp = (targetUrl, hostHeader) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: bridge.port,
+      method: 'GET',
+      path: targetUrl,
+      headers: { host: hostHeader, 'proxy-authorization': auth, connection: 'close' },
+    }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+
+  const sendConnect = (authority) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: bridge.port,
+      method: 'CONNECT',
+      path: authority,
+      headers: { 'proxy-authorization': auth },
+    })
+    req.on('connect', (res, socket) => {
+      socket.destroy()
+      resolve(res.statusCode)
+    })
+    req.on('error', reject)
+    req.end()
+  })
+
+  try {
+    const guestProxy = bridge.guestSessionProxy()
+    assert.equal(guestProxy.mode, 'fixed_servers')
+    assert.equal(guestProxy.proxyBypassRules, '<-loopback>;localhost;*.localhost;127.0.0.1;[::1]')
+
+    // Single DNS lookup is pinned directly to the TCP socket (no second DNS lookup / rebinding TOCTOU) while preserving Host.
+    const safeRes = await sendHttp(`http://pinned-safe.example:${String(originPort)}/hello`, `pinned-safe.example:${String(originPort)}`)
+    assert.deepEqual(safeRes, { status: 200, body: `ok:pinned-safe.example:${String(originPort)}` })
+    assert.equal(lookupCount, 1)
+
+    // Literal and DNS-resolved cloud metadata targets return 403 Forbidden for both HTTP and CONNECT.
+    assert.equal((await sendHttp('http://169.254.169.254/latest/meta-data/', '169.254.169.254')).status, 403)
+    assert.equal((await sendHttp('http://rebind-meta.example/latest/meta-data/', 'rebind-meta.example')).status, 403)
+    assert.equal((await sendHttp('http://rebind-ali.example/latest/meta-data/', 'rebind-ali.example')).status, 403)
+    assert.equal((await sendHttp('http://rebind-azure.example/', 'rebind-azure.example')).status, 403)
+    assert.equal((await sendHttp('http://rebind-ll6.example/', 'rebind-ll6.example')).status, 403)
+    assert.equal(await sendConnect('rebind-meta.example:443'), 403)
+    assert.equal(await sendConnect('metadata.google.internal:443'), 403)
+  } finally {
+    await bridge.close()
+    await closeServer(origin)
+  }
+})

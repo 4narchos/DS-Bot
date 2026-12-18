@@ -2015,4 +2015,58 @@ test('user takeover in visible standalone Chromium keeps the window open and reu
   shellNotifyHold?.('b1', shellHold)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(shellCloses, 1, 'headless-shell fallback session must still evict on user takeover')
+
+  // If user takeover arrives WHILE openSession is still in flight:
+  // - a headless-shell fallback (opened.headless === true) must close once and reject cleanly;
+  // - a truly visible standalone window (opened.headless === false) stays open and is reused after handback.
+  for (const actualHeadless of [true, false]) {
+    const midReg = new Map()
+    const midApi = {}
+    let midHold = null
+    let midNotifyHold
+    let midOpens = 0
+    let midCloses = 0
+    let releaseOpen
+    let openStarted
+    const startedPromise = new Promise(resolve => { openStarted = resolve })
+    mountBrowserPlugin(fakeContext(), {
+      api: midApi,
+      toolDefs: [{ name: 'mid_probe', description: 'Probe', parameters: {}, needsBrowser: true, async execute(_a, { session: s }) { return `ok:${s.id}` } }],
+      defineTool: spec => spec,
+      register: tSpec => midReg.set(tSpec.name, tSpec),
+      keyOf: async () => 'b1',
+      profileRoot: dir,
+      headless: false,
+      getHold: () => midHold,
+      subscribeHolds: listener => { midNotifyHold = listener; return () => {} },
+      async openSession() {
+        const id = ++midOpens
+        openStarted?.()
+        if (id === 1) await new Promise(resolve => { releaseOpen = resolve })
+        return {
+          id,
+          headless: actualHeadless,
+          signal: new AbortController().signal,
+          async close() { midCloses += 1 },
+        }
+      },
+    })
+    t.after(() => midApi.dispose())
+    const pendingCall = midReg.get('mid_probe').execute({}, { signal: new AbortController().signal })
+    await startedPromise
+    midHold = { by: 'user', reason: 'takeover' }
+    midNotifyHold?.('b1', midHold)
+    releaseOpen()
+    await assert.rejects(pendingCall, /The user has taken over this browser/)
+    await new Promise(resolve => setImmediate(resolve))
+    if (actualHeadless) {
+      assert.equal(midCloses, 1, 'in-flight headless-shell launch must close once on mid-launch takeover')
+    } else {
+      assert.equal(midCloses, 0, 'in-flight visible standalone launch must stay open on mid-launch takeover')
+      midHold = null
+      midNotifyHold?.('b1', null)
+      assert.equal(await midReg.get('mid_probe').execute({}, { signal: new AbortController().signal }), 'ok:1')
+      assert.equal(midOpens, 1, 'visible standalone launch must be reused after handback')
+    }
+  }
 })

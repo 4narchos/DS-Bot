@@ -428,7 +428,20 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
                   uploadRoots: uploadRoots ? () => uploadRoots(botId) : undefined,
                 })
                 opened.signal?.throwIfAborted()
-                if (sessions.get(botId) === opening) openedSessions.set(botId, opened)
+                if (sessions.get(botId) === opening) {
+                  const actualHeadless = opened.headless ?? (headless !== false)
+                  if (getHold?.(botId)?.by === 'user' && (connect || actualHeadless)) {
+                    clearIdle(botId)
+                    lastUsed.delete(botId)
+                    lastActiveAt.delete(botId)
+                    overflowProtectedUntil.delete(botId)
+                    openedSessions.delete(botId)
+                    sessions.delete(botId)
+                    void trackClosing(botId, opened)
+                    throw new Error('The user has taken over this browser. Wait for them to give it back.')
+                  }
+                  openedSessions.set(botId, opened)
+                }
                 opened.signal?.addEventListener('abort', () => {
                   if (sessions.get(botId) === opening) {
                     sessions.delete(botId)
