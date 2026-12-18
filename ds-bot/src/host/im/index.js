@@ -1835,6 +1835,7 @@ export function install(rt) {
       requestId,
       callerSupplied: true,
       targetOnly: true,
+      includeMemberSegments: true,
     })
     if (admitted?.admitted !== true) return { status: 'absent' }
     let userMessage = admitted.userMessage === true

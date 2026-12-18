@@ -882,7 +882,7 @@ export function install(rt) {
     return undefined
   }
 
-  const findAdmittedForSend = async ({ ref, refs, sessionId, requestId, callerSupplied = true, freshAttempt = false, targetOnly = false } = {}) => {
+  const findAdmittedForSend = async ({ ref, refs, sessionId, requestId, callerSupplied = true, freshAttempt = false, targetOnly = false, includeMemberSegments = false } = {}) => {
     if (requestId === undefined) return { admitted: false }
     const owner = logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref)
     const ownerKey = ownerKeyOf(owner)
@@ -1011,10 +1011,28 @@ export function install(rt) {
       }
       // `room.segments` is keyed by member botId (`{ [botId]: Segment[] }`) and stores each
       // member's private group-working segments, never room-level user `source.rpcId`s.
-      // Only include `room.segments` if a legacy/synthetic caller supplies a flat array of room parts.
+      // Ordinary room sends skip member segments; IM stale card-action receipt lookups opt in
+      // via `includeMemberSegments: true` because answers to a group member's question card are
+      // recorded on that member's group session (and move to `room.segments[botId]` on rotation).
       if (Array.isArray(room?.segments)) {
         for (const seg of [...room.segments].reverse().slice(0, 4)) {
           addCandidate(seg?.sessionId, true, scoped)
+        }
+      } else if (includeMemberSegments && room?.segments !== null && typeof room?.segments === 'object') {
+        if (room?.sessions !== null && typeof room?.sessions === 'object') {
+          for (const memberSid of Object.values(room.sessions)) {
+            addCandidate(memberSid, false, scoped)
+          }
+        }
+        for (const list of Object.values(room.segments)) {
+          if (!Array.isArray(list)) continue
+          for (const seg of [...list].reverse().slice(0, 4)) {
+            addCandidate(seg?.sessionId, true, scoped)
+          }
+        }
+      } else if (includeMemberSegments && room?.sessions !== null && typeof room?.sessions === 'object') {
+        for (const memberSid of Object.values(room.sessions)) {
+          addCandidate(memberSid, false, scoped)
         }
       }
     }

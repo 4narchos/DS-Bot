@@ -89,6 +89,48 @@ test('findAdmittedForSend does not scan member private room.segments[botId] whil
   })
   assert.deepEqual(res, { admitted: false })
   assert.deepEqual(scanned, ['room-1-cur', 'room-1-part-1'])
+
+  // Opt-in `includeMemberSegments: true` (used by IM stale card-action receipt lookup)
+  // still finds receipts stored on a group member's active or rotated cold segment.
+  const memberScanned = []
+  const roomWithCardReceipt = {
+    id: 'room-1',
+    sessionId: 'room-1-cur',
+    parts: [{ sessionId: 'room-1-part-1' }],
+    sessions: { botA: 'member-botA-cur' },
+    segments: {
+      botA: [{ sessionId: 'member-botA-seg-1' }],
+    },
+  }
+  const h2 = makeBotTasksHarness({
+    rooms: { 'room-1': roomWithCardReceipt },
+    readSessionEvidence: async (sid) => {
+      memberScanned.push(sid)
+      if (sid === 'member-botA-seg-1') {
+        return {
+          status: 'ok',
+          persisted: true,
+          source: 'persisted',
+          events: [{ seq: 0, type: 'user/message', data: { source: { kind: 'user', rpcId: 'im:tg:card-1' } } }],
+        }
+      }
+      return { status: 'ok', events: [], persisted: true, source: 'persisted' }
+    },
+  })
+  const cardHit = await h2.rt.findAdmittedForSend({
+    ref: 'room-1',
+    refs: ['room-1'],
+    requestId: 'im:tg:card-1',
+    callerSupplied: true,
+    targetOnly: true,
+    includeMemberSegments: true,
+  })
+  assert.equal(cardHit.admitted, true)
+  assert.equal(cardHit.durable, true)
+  assert.equal(cardHit.sessionId, 'member-botA-seg-1')
+  assert.ok(memberScanned.includes('member-botA-cur'))
+  assert.ok(memberScanned.includes('member-botA-seg-1'))
+  await h2.ctx.dispose()
   await ctx.dispose()
 })
 
