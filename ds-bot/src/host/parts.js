@@ -7051,6 +7051,7 @@ export function install(rt) {
       clearTimeout(heldRetryTimer)
       heldRetryTimer = undefined
       handoffClaimedTargets.clear()
+      return disposeChatTails()
     }
   }, 'ds-bot: hand on input kept in earlier parts')
 
@@ -7924,7 +7925,7 @@ export function install(rt) {
       }
     }
   }
-  ctx.effect(() => () => {
+  function disposeChatTails() {
     // Stop accepting new tail writes and synchronously commit any queued snapshots
     // before store.js flips `stopped = true` during parallel Cordis disposal.
     tailsAcceptingWrites = false
@@ -7934,7 +7935,7 @@ export function install(rt) {
       tailsDisposed = true
       deletingBots.clear()
     })
-  }, 'ds-bot: chat tail persistence flush')
+  }
   const projectionLatestTurn = async (sessionId) => {
     let latest
     const liveSession = ctx.get?.('agents')?.get?.(sessionId)?.session ?? ctx.get?.('sessions')?.get?.(sessionId)
