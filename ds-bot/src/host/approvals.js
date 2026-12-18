@@ -177,7 +177,7 @@ export function install(rt) {
       rt.warn?.('ds-bot: local approval wait listener failed: %s', error)
     }
   }
-  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, answering, coordWait: _coordWait, activityTurn: _activityTurn, privacy: _, localHumanOnly: _localHumanOnly, evidenceKind: _evidenceKind, ...entry }) => {
+  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, isActiveOwner: _isActiveOwner, archived: _archived, answering, coordWait: _coordWait, activityTurn: _activityTurn, privacy: _, localHumanOnly: _localHumanOnly, evidenceKind: _evidenceKind, ...entry }) => {
     const taskSessionId = rt.taskOwners?.has(entry.sessionId) ? entry.sessionId : ownerSessionId ?? entry.sessionId
     const liveTask = entry.taskId === undefined ? rt.taskOwners?.get(taskSessionId) : undefined
     const liveEntry = liveTask === undefined ? undefined : rt.taskBySession?.(taskSessionId)?.task
@@ -245,6 +245,7 @@ export function install(rt) {
           ...(entry.botId !== undefined ? { botId: entry.botId } : {}),
           ...(entry.roomId !== undefined ? { roomId: entry.roomId } : {}),
           ...(entry.taskId !== undefined ? { taskId: entry.taskId, ...(entry.taskTitle ? { taskTitle: entry.taskTitle } : {}) } : {}),
+          ...(owner.archived === true ? { archived: true } : {}),
           ...(entry.privacy === true ? { privacy: true } : {}),
           localHumanOnly: entry.localHumanOnly === true,
           ...(entry.evidenceKind !== undefined ? { evidenceKind: entry.evidenceKind } : {}),
@@ -448,6 +449,44 @@ export function install(rt) {
     return { sessionId, ownerSessionId: id, lineageSessionIds: [...seen] }
   }
 
+  // Re-checks that the original approval owner's session is still the live, active
+  // owner of the exact same Bot / group / task scope (never rotated into pastOwners,
+  // state.switching, or replaced by a newer segment).
+  const isActiveOwner = (owner) => {
+    if (!owner || owner.archived === true || owner.botId === undefined || owner.sessionId !== owner.ownerSessionId) {
+      return false
+    }
+    const sid = owner.ownerSessionId
+    if (typeof sid !== 'string' || sid === '') return false
+    if (rt.pastOwners?.has(sid) === true || own(rt.state?.switching, sid) !== undefined) return false
+    const current = ownerAt(owner.sessionId, sid, new Set([sid]))
+    if (!current || current.archived === true) return false
+    if (current.botId !== owner.botId || current.roomId !== owner.roomId || current.taskId !== owner.taskId) {
+      return false
+    }
+    if (typeof rt.botOf === 'function' && rt.botOf(owner.botId) === undefined) return false
+    if (owner.taskId !== undefined) {
+      const liveTask = rt.taskOwners?.get(sid)
+      if (!liveTask || liveTask.taskId !== owner.taskId || liveTask.botId !== owner.botId) return false
+      if (owner.roomId !== undefined && rt.roomOf?.(owner.roomId) === undefined) return false
+      return true
+    }
+    if (owner.roomId !== undefined) {
+      const room = rt.roomOf?.(owner.roomId)
+      if (room === undefined) return false
+      const liveGroup = rt.groupOwners?.get(sid)
+      if (!liveGroup || liveGroup.roomId !== owner.roomId || liveGroup.botId !== owner.botId) return false
+      if (room.sessions !== undefined && room.sessions[owner.botId] !== undefined && room.sessions[owner.botId] !== sid) {
+        return false
+      }
+      return true
+    }
+    if (rt.chatOwners?.get(sid) !== owner.botId) return false
+    const currentChat = rt.chatOf?.(owner.botId)
+    if (currentChat !== undefined && currentChat !== sid) return false
+    return true
+  }
+
   async function ownerOf(agent, signal) {
     const immediate = ownerNow(agent)
     if (immediate !== undefined && immediate !== followParent) return immediate
@@ -574,6 +613,7 @@ export function install(rt) {
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
+      ...(owner.archived === true ? { archived: true } : {}),
       tool: String(request.toolName ?? ''), reason: vaultShell ? 'Run a vault command with approval.' : sanitize(String(request.reason ?? '')).slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
       ...(privacy ? { privacy: true } : {}),
@@ -726,7 +766,7 @@ export function install(rt) {
           args: execution.arguments,
         }).then((dirs) => {
           if (!pending.has(id) || entry.answering || !Array.isArray(dirs) || dirs.length === 0) return
-          if (ownerAt(owner.sessionId, owner.ownerSessionId, new Set([owner.ownerSessionId]))?.archived === true) return
+          if (!isActiveOwner(owner)) return
           const scopeRoom = owner.roomId ? rt.roomOf(owner.roomId) : undefined
           const groupScoped = scopeRoom?.workDir !== undefined
           const scope = groupScoped ? 'group' : 'bot'
@@ -736,7 +776,15 @@ export function install(rt) {
             scope,
             ...(groupScoped && scopeRoom?.name ? { scopeName: scopeRoom.name } : {}),
           }
-          entry.prepareAlways = () => rt.prepareGrantExtraDirs({ botId: owner.botId, roomId: owner.roomId, dirs, scope })
+          entry.isActiveOwner = () => isActiveOwner(owner)
+          entry.prepareAlways = () => rt.prepareGrantExtraDirs({
+            botId: owner.botId,
+            roomId: owner.roomId,
+            dirs,
+            scope,
+            sessionId: owner.ownerSessionId,
+            taskId: owner.taskId,
+          })
           changed(entry)
         }).catch(() => {})
       }
@@ -871,6 +919,12 @@ export function install(rt) {
           throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
         }
         if (entry.answering) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+        if (typeof entry.isActiveOwner === 'function' && !entry.isActiveOwner()) {
+          delete entry.alwaysAllow
+          delete entry.prepareAlways
+          changed(entry)
+          throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
+        }
         // Two-phase validate -> settle -> commit: reserve the approval and cancel automatic
         // review synchronously while keeping the tool blocked until Phase 1 validation succeeds.
         // If validation fails, release the reservation so the approval stays open and answerable.
@@ -889,8 +943,16 @@ export function install(rt) {
           } catch (error) {
             if (pending.has(key)) {
               entry.answering = false
+              const ownerLost = typeof entry.isActiveOwner === 'function' && !entry.isActiveOwner()
+              if (ownerLost) {
+                delete entry.alwaysAllow
+                delete entry.prepareAlways
+              }
               if (entry.isAborted?.()) entry.cancel()
-              else entry.toManual?.()
+              else {
+                entry.toManual?.()
+                if (ownerLost) changed(entry)
+              }
             }
             throw error
           }
@@ -898,9 +960,15 @@ export function install(rt) {
             if (pending.has(key)) entry.cancel()
             throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
           }
-          if (typeof prepared?.verifySync === 'function' && !prepared.verifySync()) {
+          const ownerStillActive = typeof entry.isActiveOwner !== 'function' || entry.isActiveOwner()
+          if (!ownerStillActive || (typeof prepared?.verifySync === 'function' && !prepared.verifySync())) {
             entry.answering = false
+            if (!ownerStillActive) {
+              delete entry.alwaysAllow
+              delete entry.prepareAlways
+            }
             entry.toManual?.()
+            if (!ownerStillActive) changed(entry)
             throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
           }
           const settled = entry.answer('allowed-once')

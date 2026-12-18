@@ -210,12 +210,45 @@ export function install(rt) {
 
   const refused = () => Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
 
-  // Phase 1 of "Always allow": validates bot/room eligibility, scope match (preventing TOCTOU
-  // if `room.workDir` was toggled while the approval was open), incoming & existing folders,
-  // MAX_EXTRA_DIRS, root/home/ancestor guards, and privacy clashes without mutating
-  // `holder.extraDirs` or saving state. Call `verifySync()` + `commit()` only after settling.
-  async function prepareGrantExtraDirs({ botId, roomId, dirs, scope } = {}) {
+  const isSessionActiveForGrant = ({ sessionId, botId, roomId, taskId }) => {
+    if (sessionId === undefined) return true
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    if (rt.pastOwners?.has(sessionId) === true) return false
+    if (rt.state?.switching && Object.hasOwn(rt.state.switching, sessionId)) return false
+    if (taskId !== undefined) {
+      const liveTask = rt.taskOwners?.get(sessionId)
+      if (!liveTask || liveTask.taskId !== taskId || liveTask.botId !== botId) return false
+      if (roomId !== undefined) {
+        const task = rt.taskBySession?.(sessionId)?.task
+        const liveRoomId = liveTask.roomId ?? task?.roomId
+        if (liveRoomId !== roomId) return false
+      }
+      return true
+    }
+    if (roomId !== undefined) {
+      const liveGroup = rt.groupOwners?.get(sessionId)
+      if (!liveGroup || liveGroup.roomId !== roomId || liveGroup.botId !== botId) return false
+      const room = rt.roomOf(roomId)
+      if (room?.sessions !== undefined && room.sessions[botId] !== undefined && room.sessions[botId] !== sessionId) {
+        return false
+      }
+      return true
+    }
+    if (rt.groupOwners?.has(sessionId) === true || rt.taskOwners?.has(sessionId) === true) return false
+    if (rt.chatOwners?.get(sessionId) !== botId) return false
+    const currentChat = rt.chatOf?.(botId)
+    if (currentChat !== undefined && currentChat !== sessionId) return false
+    return true
+  }
+
+  // Phase 1 of "Always allow": validates bot/room eligibility, active session ownership,
+  // scope match (preventing TOCTOU if `room.workDir` was toggled or the segment rotated while
+  // the approval was open), incoming & existing folders, MAX_EXTRA_DIRS, root/home/ancestor
+  // guards, and privacy clashes without mutating `holder.extraDirs` or saving state. Call
+  // `verifySync()` + `commit()` only after settling.
+  async function prepareGrantExtraDirs({ botId, roomId, dirs, scope, sessionId, taskId } = {}) {
     await rt.load()
+    if (!isSessionActiveForGrant({ sessionId, botId, roomId, taskId })) throw refused()
     const bot = rt.botOf(botId)
     if (bot === undefined || bot.private === true || onLocalAgent(bot)) throw refused()
     const room = rt.roomOf(roomId)
@@ -239,6 +272,7 @@ export function install(rt) {
     }
     const snapshot = JSON.stringify(current)
     const verifySync = () => {
+      if (!isSessionActiveForGrant({ sessionId, botId, roomId, taskId })) return false
       const latestBot = rt.botOf(botId)
       if (latestBot === undefined || latestBot.private === true || onLocalAgent(latestBot)) return false
       const latestRoom = rt.roomOf(roomId)

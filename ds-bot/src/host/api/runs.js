@@ -987,15 +987,38 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
-  function matchesGroupApproval(tracker, entry) {
-    if (entry?.roomId !== tracker.run.target.id) return false
-    if (entry.taskId !== undefined) return false
+  function isArchivedOrSwitchingSession(sid) {
+    if (typeof sid !== 'string' || sid === '') return false
+    return rt.pastOwners?.has(sid) === true || rt.own?.(rt.state?.switching, sid) !== undefined
+  }
+
+  function matchesGroupApproval(tracker, entry, { workId } = {}) {
+    if (!entry || entry.roomId !== tracker.run.target.id) return false
+    if (entry.taskId !== undefined || (typeof workId === 'string' && workId.startsWith('task:'))) return false
+    const approvalId = entry.id ?? entry.approvalId
+    if (entry.archived === true || (approvalId !== undefined && rt.approvalById?.(approvalId)?.archived === true)) {
+      return false
+    }
     const ownerSid = entry.ownerSessionId ?? entry.sessionId
     if (ownerSid === undefined) return true
-    if (tracker.sessions.has(ownerSid) || tracker.sessions.has(entry.sessionId)) return true
+    if (tracker.sessions.has(ownerSid) || (entry.sessionId !== undefined && tracker.sessions.has(entry.sessionId))) return true
     if (rt.groupOwners?.get(ownerSid)?.roomId === tracker.run.target.id) return true
-    if (rt.pastOwners?.has(ownerSid) || rt.own?.(rt.state?.switching, ownerSid) !== undefined) return false
+    if (isArchivedOrSwitchingSession(ownerSid) || isArchivedOrSwitchingSession(entry.sessionId)) return false
     return true
+  }
+
+  function matchesRunApproval(tracker, entry, { workId, requireChatTurn = false } = {}) {
+    if (!entry) return false
+    const { run } = tracker
+    if (run.target.kind === 'group') {
+      return matchesGroupApproval(tracker, entry, { workId })
+    }
+    if (run.mode === 'chat') {
+      if (requireChatTurn && tracker.chatTurn === undefined) return false
+      return entry.sessionId === run.sessionId
+    }
+    return tracker.sessions.has(entry.sessionId)
+      || Boolean(run.taskId && (entry.taskId === run.taskId || workId === `task:${run.taskId}`))
   }
 
   // Inspects whether a Bot/session/room currently has any open human-interaction card
@@ -1011,10 +1034,7 @@ export function createRunCoordinator(rt, auth) {
     // 1. Open tool approvals (live view, preserving privacy check)
     const approvals = rt.approvalsView?.() ?? []
     for (const entry of approvals) {
-      const match = roomId !== undefined
-        ? matchesGroupApproval(tracker, entry)
-        : (sessionIds.includes(entry.sessionId) || (run.taskId && entry.taskId === run.taskId))
-      if (!match) continue
+      if (!matchesRunApproval(tracker, entry)) continue
       return approvalActionOf(entry)
     }
 
@@ -1103,28 +1123,42 @@ export function createRunCoordinator(rt, auth) {
         for (const wait of openWaits) {
           if (wait.kind !== 'approval' && wait.kind !== 'secret' && wait.kind !== 'user_question') continue
           const meta = wait.meta ?? {}
-          const match = roomId !== undefined
-            ? meta.roomId === roomId
-            : (sessionIds.includes(meta.sessionId)
-              || (run.taskId && (meta.taskId === run.taskId || wait.workId === `task:${run.taskId}`)))
-          if (!match) continue
           if (wait.kind === 'approval') {
             const approvalId = String(meta.approvalId ?? (wait.targetId.startsWith('approval:') ? wait.targetId.slice(9) : wait.waitId))
+            const liveEntry = rt.approvalById?.(approvalId)
+            const candidate = {
+              ...meta,
+              ...(liveEntry !== undefined ? {
+                id: liveEntry.id,
+                sessionId: liveEntry.sessionId ?? meta.sessionId,
+                ownerSessionId: liveEntry.ownerSessionId ?? meta.ownerSessionId,
+                botId: liveEntry.botId ?? meta.botId,
+                roomId: liveEntry.roomId ?? meta.roomId,
+                taskId: liveEntry.taskId ?? meta.taskId,
+              } : { id: approvalId }),
+              ...(liveEntry?.archived === true || meta.archived === true ? { archived: true } : {}),
+            }
+            if (!matchesRunApproval(tracker, candidate, { workId: wait.workId })) continue
             const isLocalOnly = meta.privacy === true
               || meta.localHumanOnly === true
               || rt.isPrivacyApproval?.(approvalId) === true
               || rt.isLocalOnlyApproval?.(approvalId) === true
-            const reason = rt.redactGroupVault?.(meta.sessionId, meta.reason) ?? meta.reason
+            const reason = rt.redactGroupVault?.(candidate.sessionId, meta.reason) ?? meta.reason
             return {
               kind: 'approval',
               actionId: approvalId,
-              botId: meta.botId ?? botId ?? null,
-              sessionId: meta.sessionId ?? run.sessionId,
+              botId: candidate.botId ?? botId ?? null,
+              sessionId: candidate.sessionId ?? run.sessionId,
               summary: `${meta.tool || 'tool'}${reason ? `: ${reason}` : ''}`,
               options: ['allow', 'reject'],
-              canRespondViaApi: !isLocalOnly && rt.approvalById?.(approvalId)?.answer !== undefined,
+              canRespondViaApi: !isLocalOnly && liveEntry?.answer !== undefined,
             }
           }
+          const match = roomId !== undefined
+            ? matchesGroupApproval(tracker, meta, { workId: wait.workId })
+            : (sessionIds.includes(meta.sessionId)
+              || (run.taskId && (meta.taskId === run.taskId || wait.workId === `task:${run.taskId}`)))
+          if (!match) continue
           if (wait.kind === 'secret') {
             if (roomId !== undefined || meta.roomId !== undefined) continue
             return {
@@ -1780,20 +1814,21 @@ export function createRunCoordinator(rt, auth) {
   const offApproval = rt.onApproval?.((kind, data) => {
     for (const tracker of active.values()) {
       if (isTerminal(tracker.run.status)) continue
-      const match = tracker.run.target.kind === 'group'
-        ? tracksGroupWork(tracker) && matchesGroupApproval(tracker, data)
-        : tracker.run.mode === 'chat'
-          ? tracker.chatTurn !== undefined && data?.sessionId === tracker.run.sessionId
-          : (tracker.sessions.has(data?.sessionId) || (tracker.run.taskId && data?.taskId === tracker.run.taskId))
-      if (!match) continue
-      if (kind === 'open') {
-        setWaitingHuman(tracker, approvalActionOf(data))
-      } else if (kind === 'settled') {
+      if (kind === 'settled') {
+        // Settlement events carry `{ id, outcome, taskId? }` without roomId/sessionId,
+        // so clear `waiting_human` directly by the tracked approval id.
         if (tracker.run.pendingAction?.kind === 'approval' && tracker.run.pendingAction.actionId === data?.id) {
           clearWaitingHuman(tracker)
+          if (tracker.run.target.kind === 'group') scheduleGroupSettleCheck(tracker)
         }
-        if (tracker.run.target.kind === 'group') scheduleGroupSettleCheck(tracker)
+        continue
       }
+      if (kind !== 'open') continue
+      const match = tracker.run.target.kind === 'group'
+        ? tracksGroupWork(tracker) && matchesGroupApproval(tracker, data)
+        : matchesRunApproval(tracker, data, { requireChatTurn: true })
+      if (!match) continue
+      setWaitingHuman(tracker, approvalActionOf(data))
     }
   })
 
@@ -2566,6 +2601,10 @@ export function createRunCoordinator(rt, auth) {
     if (action.kind === 'approval') {
       const live = (rt.approvalsView?.() ?? []).find(entry => entry.id === action.actionId && entry.sessionId === action.sessionId && entry.botId === action.botId && entry.answerable === true)
       if (!live) return { ok: false, status: 409, code: 'run/stale-action', message: 'This approval is no longer open' }
+      const effectiveTracker = tracker ?? { run: record, sessions: new Set(record.sessionId ? [record.sessionId] : []) }
+      if (!matchesRunApproval(effectiveTracker, live)) {
+        return { ok: false, status: 409, code: 'run/stale-action', message: 'This approval is no longer open' }
+      }
       if (rt.isPrivacyApproval?.(live.id) === true) {
         return { ok: false, status: 403, code: 'api/action-not-permitted', message: 'Privacy approvals must be completed by the user on the computer or phone' }
       }

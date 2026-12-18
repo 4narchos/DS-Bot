@@ -1302,18 +1302,90 @@ export function install(rt) {
   }
   // The Session a Bot writes into now, for a card that carries no Session of its own.
   const chatOfBot = botId => rt.botOf(botId) === undefined ? undefined : rt.chatOf(botId)
+  const isArchivedOrSwitchingSession = (sid) => typeof sid === 'string' && sid !== ''
+    && (rt.pastOwners?.has(sid) === true || rt.own?.(state?.switching, sid) !== undefined)
+
+  const isArchivedOrSwitchingApproval = (entry) => {
+    if (!entry) return false
+    const raw = entry.id === undefined ? undefined : rt.approvalById?.(entry.id)
+    if (entry.archived === true || raw?.archived === true) return true
+    const ownerSid = entry.ownerSessionId ?? raw?.ownerSessionId ?? entry.sessionId
+    return isArchivedOrSwitchingSession(ownerSid) || isArchivedOrSwitchingSession(entry.sessionId)
+  }
+
+  const verifiedApprovalOrigin = (entry, origin) => {
+    if (origin === undefined) return undefined
+    if (entry.taskId === undefined) {
+      const expectedBinding = entry.roomId !== undefined
+        ? `room:${entry.roomId}`
+        : (entry.botId !== undefined ? `bot:${entry.botId}` : undefined)
+      if (expectedBinding !== undefined && bindingOf(origin.conn, origin.chatKey) !== expectedBinding) {
+        return undefined
+      }
+    }
+    return origin
+  }
+
+  // Historical (`pastOwners`) and switching (`state.switching`) segment approvals may only
+  // route to a verified IM origin belonging to that exact request's own Session or coord Work,
+  // never falling back to the Bot's or group's current segment IM chat.
+  const archivedApprovalOrigin = (entry) => {
+    const raw = entry.id === undefined ? undefined : rt.approvalById?.(entry.id)
+    const ownerSid = entry.ownerSessionId ?? raw?.ownerSessionId ?? entry.sessionId
+    const sessionIds = [...new Set([entry.sessionId, ownerSid, ...(raw?.lineageSessionIds ?? [])].filter(sid => typeof sid === 'string' && sid !== ''))]
+    if (sessionIds.some(sid => mixed.has(sid))) return undefined
+    for (const sid of sessionIds) {
+      const live = verifiedApprovalOrigin(entry, originOf(sid))
+      if (live !== undefined) return live
+    }
+    const db = readableCoordDb()
+    if (!db) return undefined
+    try {
+      const seenWorkIds = new Set()
+      const works = []
+      const addWork = (work) => {
+        if (!work || seenWorkIds.has(work.workId)) return
+        if (work.kind === 'foreground' && !sessionIds.includes(work.sessionId)) return
+        seenWorkIds.add(work.workId)
+        works.push(work)
+      }
+      if (raw?.coordWait?.workId) addWork(db.getWork(raw.coordWait.workId))
+      if (entry.id !== undefined) {
+        const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${entry.id}`, limit: 1 })[0]
+        if (wait?.workId) addWork(db.getWork(wait.workId))
+      }
+      for (const sid of sessionIds) {
+        addWork(db.getWorkBySessionId(sid))
+      }
+      let picked
+      for (const work of works) {
+        const saved = extractWorkImOrigin(work)
+        if (saved?.mixed === true) return undefined
+        if (saved === undefined) continue
+        if (picked === undefined) picked = saved
+        else if (!sameImChat(picked, saved)) return undefined
+      }
+      return picked === undefined ? undefined : verifiedApprovalOrigin(entry, originFromSaved(picked))
+    } catch {
+      return undefined
+    }
+  }
+
   // A card answered here continues that turn: its replies belong to this chat too.
   // Only approvals that belong directly to this chat's bound target claim it; approvals
-  // forwarded from a background task or a dispatched group report must never claim an
-  // unrelated foreground Web or IM turn on this Bot.
+  // forwarded from a background task, archived/switching segment, or a dispatched group report
+  // must never claim an unrelated foreground Web or IM turn on this Bot.
   const shouldClaimApprovalChat = (conn, chat, entry) => {
-    if (entry === undefined || entry.taskId !== undefined) return false
+    if (entry === undefined || entry.taskId !== undefined || isArchivedOrSwitchingApproval(entry)) return false
     const target = conn.chats?.[chat.key]?.target ?? (chat.kind === 'direct' ? { botId: conn.botId } : undefined)
     if (target === undefined) return false
     if (target.roomId !== undefined) return entry.roomId === target.roomId
     return entry.roomId === undefined && entry.botId === target.botId
   }
   const approvalOrigin = (entry) => {
+    if (isArchivedOrSwitchingApproval(entry)) return archivedApprovalOrigin(entry)
+    const raw = entry.id === undefined ? undefined : rt.approvalById?.(entry.id)
+    const ownerSid = entry.ownerSessionId ?? raw?.ownerSessionId ?? entry.sessionId
     if (entry.taskId !== undefined) {
       const coordOrigin = coordImOriginOfTask(entry.taskId)
       if (coordOrigin?.mixed === true) return undefined
@@ -1332,13 +1404,22 @@ export function install(rt) {
       return undefined
     }
     if (entry.roomId !== undefined) {
-      const roomSid = rt.roomOf(entry.roomId)?.sessionId ?? entry.roomId
+      const room = rt.roomOf(entry.roomId)
+      const currentMemberSid = room?.sessions?.[entry.botId]
+      if (ownerSid !== undefined && currentMemberSid !== undefined && ownerSid !== currentMemberSid) {
+        return archivedApprovalOrigin(entry)
+      }
+      const roomSid = room?.sessionId ?? entry.roomId
       if (mixed.has(roomSid)) return undefined
       const coordRoom = coordImOriginOfRoom(entry.roomId, entry.botId)
       if (coordRoom?.mixed === true) return undefined
       return originOf(roomSid) ?? originFromSaved(coordRoom ?? rt.roomReportImOrigin?.(entry.roomId, entry.botId))
     }
-    return originOf(chatOfBot(entry.botId))
+    const currentChat = chatOfBot(entry.botId)
+    if (ownerSid !== undefined && currentChat !== undefined && ownerSid !== currentChat) {
+      return archivedApprovalOrigin(entry)
+    }
+    return originOf(currentChat)
   }
   const claimChat = (conn, chat, senderId) => {
     const target = conn.chats?.[chat.key]?.target ?? (chat.kind === 'direct' ? { botId: conn.botId } : undefined)

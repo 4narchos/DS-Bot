@@ -1,17 +1,21 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { createRuntime } from '../index.js'
 import { install as installApprovals } from '../src/host/approvals.js'
 import { install as installBotTasks } from '../src/host/bot-tasks.js'
 import { VAULT_SHELL_TOOL } from '../src/host/constants.js'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
-import { ESCALATION } from '../src/host/extra-folders.js'
+import { ESCALATION, install as installExtraFolders } from '../src/host/extra-folders.js'
+import { install as installFolders } from '../src/host/folders.js'
+import { adapters } from '../src/host/im/platforms/index.js'
 import { install as installInbox } from '../src/host/inbox.js'
 import { install as installStore } from '../src/host/store.js'
 import { foregroundApprovalsOf } from '../src/client/approval-match.js'
 import { roomApprovals } from '../src/client/member-model.js'
+import { fakeContext } from './fake-ctx.js'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const ticks = async (n = 6) => { for (let i = 0; i < n; i += 1) await tick() }
@@ -881,4 +885,733 @@ test('does not attach rotated or switching background task segment approvals to 
   rt.answerApproval(boundEntry.id, 'allow')
   assert.equal(await boundPending, 'allowed-once')
   assert.equal(db.listWaits({ workId: boundOldWork.workId, kind: 'approval', status: 'open' }).length, 0)
+})
+
+test('P1-1: SQLite approval fallback excludes archived/switching group segments, respondToRun re-validates ownership, and settled clears waiting_human by id', async (t) => {
+  const { createRunCoordinator } = await import('../src/host/api/runs.js')
+  let sentRequestId
+  const { rt, listeners, ask } = makeHarness(t, {
+    team: {
+      bots: {
+        b1: { id: 'b1', sessionId: 'b1-cur', name: 'Chief', role: 'Ops', instructions: '', createdAt: 1 },
+      },
+      rooms: {
+        r1: {
+          id: 'r1',
+          sessionId: 'r1-relay',
+          name: 'Ops Room',
+          members: ['b1'],
+          sessions: { b1: 'g-b1-live' },
+          segments: { b1: [{ sessionId: 'g-b1-old', endedAt: 100 }] },
+          log: [],
+        },
+      },
+      switching: {
+        'g-b1-switch': { botId: 'b1', roomId: 'r1', since: 110 },
+      },
+    },
+    extraRt: {
+      roomActive: () => false,
+      workingInRoom: () => [],
+      roomWorkView: () => ({}),
+      sendUser: async ({ requestId }) => { sentRequestId = requestId; return { ok: true } },
+      stopRoom: async () => {},
+      stopBot: async () => {},
+      roomWorkSnapshot: () => ({ state: 'idle', members: [] }),
+    },
+  })
+  await rt.load()
+
+  const auth = {
+    canAccessGroup: () => true,
+    hasScope: () => true,
+    audit: () => {},
+    acquireRunSlot: () => ({ ok: true, release: () => {} }),
+  }
+  const runs = createRunCoordinator(rt, auth)
+  runs.attachListeners()
+  t.after(() => runs.dispose())
+
+  const principal = {
+    keyId: 'k1',
+    name: 'test',
+    scopes: ['run', 'read', 'approval'],
+    hasScope: () => true,
+    assertRoomAccess: () => ({ ok: true }),
+    assertBotAccess: () => ({ ok: true }),
+    canAccessRoom: () => true,
+    canAccessBot: () => true,
+  }
+  const started = await runs.startGroupRun({ principal, room: rt.roomOf('r1'), text: 'go' })
+  const runId = started.run.runId
+  for (const fn of listeners.get('session/event') ?? []) {
+    fn({ id: 'r1-relay' }, { type: 'turn/start', data: { turn: 1 } })
+    fn({ id: 'r1-relay' }, { type: 'user/message', data: { source: { rpcId: sentRequestId } } })
+  }
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+
+  // Bind real non-terminal coord works to the historical and switching member segments so
+  // openCoordWait persists open approval rows into SQLite with roomId: 'r1'.
+  const db = rt.coordDb
+  const oldWork = db.createWork({
+    workId: 'w_old_grp_member',
+    botId: 'b1',
+    roomId: 'r1',
+    kind: 'room_work',
+    logicalAddress: 'room:r1:b1:old',
+    status: 'running',
+    title: 'Old member segment',
+    sessionId: 'g-b1-old',
+  }).work
+  const switchWork = db.createWork({
+    workId: 'w_switch_grp_member',
+    botId: 'b1',
+    roomId: 'r1',
+    kind: 'room_work',
+    logicalAddress: 'room:r1:b1:switch',
+    status: 'running',
+    title: 'Switching member segment',
+    sessionId: 'g-b1-switch',
+  }).work
+
+  // Open approvals from both archived and switching member segments; verify both wrote SQLite waits.
+  const pendingOld = ask({ agent: agentOf('g-b1-old'), toolName: 'delegate_work', callId: 'c-old-sql', reason: 'Archived SQLite approval' })
+  const pendingSwitch = ask({ agent: agentOf('g-b1-switch'), toolName: 'delegate_work', callId: 'c-sw-sql', reason: 'Switching SQLite approval' })
+  await ticks()
+
+  assert.equal(db.listWaits({ workId: oldWork.workId, kind: 'approval', status: 'open' }).length, 1)
+  assert.equal(db.listWaits({ workId: switchWork.workId, kind: 'approval', status: 'open' }).length, 1)
+
+  // Fire a group tool/result event so scheduleGroupSettleCheck runs detectPendingAction
+  // (including the SQLite openWaits branch). The active group Run must stay running!
+  for (const fn of listeners.get('session/event') ?? []) {
+    fn({ id: 'r1-relay' }, { type: 'tool/result', data: { name: 'group_relay', message: { toolCallId: 'tc-1' } } })
+  }
+  await ticks()
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.pendingAction, null)
+
+  // Open a live group member approval -> Run transitions to waiting_human.
+  const pendingLive1 = ask({ agent: agentOf('g-b1-live'), toolName: 'delegate_work', callId: 'c-live-1', reason: 'Live member approval' })
+  await ticks()
+  const live1 = rt.approvalsView().find(e => e.sessionId === 'g-b1-live')
+  assert.ok(live1)
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'waiting_human')
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.pendingAction?.actionId, live1.id)
+
+  // If the live member segment rotates into pastOwners in the race window BEFORE onSaved runs,
+  // respondToRun must re-validate ownership and refuse with 409 run/stale-action.
+  const room = rt.roomOf('r1')
+  room.segments.b1.push({ sessionId: 'g-b1-live', endedAt: 200 })
+  room.sessions.b1 = 'g-b1-live-2'
+  rt.groupOwners.delete('g-b1-live')
+  rt.groupOwners.set('g-b1-live-2', { botId: 'b1', roomId: 'r1' })
+  rt.pastOwners.set('g-b1-live', { botId: 'b1', roomId: 'r1' })
+  const staleResp = await runs.respondToRun(runId, principal, { actionId: live1.id, choice: 'allow' })
+  assert.equal(staleResp.ok, false)
+  assert.equal(staleResp.status, 409)
+  assert.equal(staleResp.code, 'run/stale-action')
+  assert.ok(rt.approvalsView().some(e => e.id === live1.id), 'refused respondToRun must not settle rotated approval')
+
+  // Once rt.save() persists the rotation, onSaved re-runs detectPendingAction (including SQLite)
+  // and clears waiting_human automatically as well.
+  await rt.save()
+  assert.equal(rt.pastOwners.has('g-b1-live'), true)
+  const afterSaveResp = await runs.respondToRun(runId, principal, { actionId: live1.id, choice: 'allow' })
+  assert.equal(afterSaveResp.ok, false)
+  assert.equal(afterSaveResp.status, 409)
+  assert.equal(afterSaveResp.code, 'run/not-waiting')
+
+  rt.answerApproval(live1.id, 'reject')
+  assert.equal(await pendingLive1, 'rejected')
+  await ticks()
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.pendingAction, null)
+
+  // New live segment g-b1-live-2 approval enters waiting_human and clears immediately when settled via answerApproval
+  // (settled event carries only { id, outcome }, without roomId).
+  const pendingLive2 = ask({ agent: agentOf('g-b1-live-2'), toolName: 'delegate_work', callId: 'c-live-2', reason: 'Live member 2 approval' })
+  await ticks()
+  const live2 = rt.approvalsView().find(e => e.sessionId === 'g-b1-live-2')
+  assert.ok(live2)
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'waiting_human')
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.pendingAction?.actionId, live2.id)
+
+  rt.answerApproval(live2.id, 'allow')
+  assert.equal(await pendingLive2, 'allowed-once')
+  await ticks()
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+  assert.equal(runs.getRunForPrincipal(runId, principal).run?.pendingAction, null)
+
+  // Clean up archived/switching approvals.
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.deepEqual(await Promise.all([pendingOld, pendingSwitch]), ['rejected', 'rejected'])
+})
+
+test('P1-2: historical and switching segment approvals never leak to current segment IM chat on open or reconnect replay', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-4119-im-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: {
+        id: 'b1',
+        name: 'Chief',
+        role: 'Ops',
+        sessionId: 'b1-cur',
+        segments: [{ sessionId: 'b1-old', endedAt: 100 }],
+        createdAt: 1,
+      },
+    },
+    rooms: {
+      r1: {
+        id: 'r1',
+        sessionId: 'r1-relay',
+        name: 'Ops Room',
+        members: ['b1'],
+        sessions: { b1: 'g-b1-cur' },
+        segments: {
+          b1: [
+            { sessionId: 'g-b1-old', endedAt: 100 },
+            { sessionId: 'g-b1-old-im', endedAt: 105 },
+          ],
+        },
+        log: [],
+      },
+    },
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    views: {},
+    switching: {
+      'b1-sw': { botId: 'b1', since: 110 },
+      'g-b1-sw': { botId: 'b1', roomId: 'r1', since: 110 },
+    },
+    prefs: {},
+  }))
+
+  const sent = []
+  let nextMsg = 0
+  const fakeAdapter = {
+    id: 'fake',
+    buttons: true,
+    handlers: null,
+    async check() { return { account: { id: 'im-bot-1', name: '@chief' } } },
+    connect(_fields, _env, handlers) {
+      fakeAdapter.handlers = handlers
+      handlers.onStatus({ state: 'ready', account: { id: 'im-bot-1', name: '@chief' } })
+      return {
+        send: async (chat, body) => {
+          const messageId = String(++nextMsg)
+          sent.push({ chatKey: chat.key, messageId, text: body.text ?? '', buttons: body.buttons })
+          return { messageId }
+        },
+        edit: async () => {},
+        typing: async () => {},
+        stop: () => {},
+      }
+    },
+  }
+  const origTelegram = adapters.telegram
+  adapters.telegram = fakeAdapter
+
+  const ctx = fakeContext()
+  const prompts = []
+  const agents = new Map()
+  const liveAgentOf = (id) => {
+    if (!agents.has(id)) {
+      agents.set(id, {
+        id,
+        session: { id, header: {}, requestHeader: () => undefined },
+        followup() {},
+        steer() {},
+        cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      })
+    }
+    return agents.get(id)
+  }
+  const fireApprovals = (request, next) => [...(ctx.listeners.get('approval/request') ?? [])]
+    .reduce((rest, listener) => () => listener(request, rest), next)().then(outcome => [outcome])
+  const baseGet = ctx.get
+  ctx.get = (name) => {
+    if (name === 'approval') return { request: async req => (await fireApprovals(req, () => new Promise(() => {})))[0] }
+    if (name === 'agents') return agents
+    return baseGet(name)
+  }
+  Object.assign(ctx, {
+    llm: { listProviders: () => [] },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: {
+      prompt: async (request) => {
+        prompts.push(request)
+        const session = liveAgentOf(request.sessionId).session
+        if (!Array.isArray(session.promptEvents)) {
+          session.promptEvents = []
+          session.snapshotEvents = () => [...session.promptEvents]
+        }
+        session.promptEvents.push({ type: 'user/message', data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } } })
+        return { ok: true }
+      },
+      resolveAgent: async sid => ({ agent: liveAgentOf(sid) }),
+      selectModel: async () => {},
+    },
+    sessions: { flush: async () => true },
+  })
+
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    adapters.telegram = origTelegram
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const conn = await rt.imEndpoint('im-add', { platform: 'telegram', botId: 'b1', fields: { token: 'tok-1234' } })
+  const savedConn = rt.state.im.connections[conn.id]
+  savedConn.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  savedConn.chats = {
+    'dm-u1': { key: 'dm-u1', kind: 'direct', title: 'U1' },
+    'grp-r1': { key: 'grp-r1', kind: 'group', title: 'Ops Group', target: { roomId: 'r1' } },
+  }
+  await rt.save()
+  const flush = () => new Promise(resolve => setTimeout(resolve, 30))
+  const emitEvent = (sessionId, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+    }
+  }
+
+  // Establish active IM origins on BOTH the current DM segment (`b1-cur`) and current room (`r1-relay`).
+  await fakeAdapter.handlers.onMessage({
+    chat: { key: 'dm-u1', kind: 'direct', title: 'U1' },
+    sender: { id: 'u1', name: 'U1' },
+    text: 'hello dm',
+  })
+  const dmReqId = prompts.at(-1)?.requestId
+  emitEvent('b1-cur', 'turn/start', { turn: 1 })
+  emitEvent('b1-cur', 'user/message', { source: { kind: 'user', rpcId: dmReqId }, content: [{ type: 'text', text: 'hello dm' }] })
+
+  await fakeAdapter.handlers.onMessage({
+    chat: { key: 'grp-r1', kind: 'group', title: 'Ops Group' },
+    sender: { id: 'u1', name: 'U1' },
+    text: 'hello group',
+  })
+  const grpReqId = prompts.at(-1)?.requestId
+  emitEvent('r1-relay', 'turn/start', { turn: 1 })
+  emitEvent('r1-relay', 'user/message', { source: { kind: 'user', rpcId: grpReqId }, content: [{ type: 'text', text: 'hello group' }] })
+  await flush()
+
+  // Also attach a verified IM origin on the CURRENT group member's coord work to prove
+  // historical member segments do NOT borrow the room's current coord work IM origin.
+  rt.coordDb.createWork({
+    workId: 'w_cur_grp_im',
+    botId: 'b1',
+    roomId: 'r1',
+    kind: 'room_work',
+    logicalAddress: 'room:r1:b1',
+    status: 'running',
+    title: 'Current member IM work',
+    sessionId: 'g-b1-cur',
+    imOrigin: { connId: conn.id, chatKey: 'grp-r1', senderId: 'u1', binding: 'room:r1' },
+  })
+  // Register active switching segments right before requesting approvals.
+  rt.state.switching['b1-sw'] = { botId: 'b1', since: Date.now() }
+  rt.state.switching['g-b1-sw'] = { botId: 'b1', roomId: 'r1', since: Date.now() }
+
+  sent.length = 0
+
+  // 1. Historical & switching DM + group member approvals with NO own IM origin must NOT push to IM.
+  const pOldDm = rt.requestActionApproval({ agent: liveAgentOf('b1-old'), toolName: 'bash', callId: 'im-old-dm', reason: 'OLD_DM_SECRET_REASON' })
+  const pSwDm = rt.requestActionApproval({ agent: liveAgentOf('b1-sw'), toolName: 'bash', callId: 'im-sw-dm', reason: 'SW_DM_SECRET_REASON' })
+  const pOldGrp = rt.requestActionApproval({ agent: liveAgentOf('g-b1-old'), toolName: 'bash', callId: 'im-old-grp', reason: 'OLD_GRP_SECRET_REASON' })
+  const pSwGrp = rt.requestActionApproval({ agent: liveAgentOf('g-b1-sw'), toolName: 'bash', callId: 'im-sw-grp', reason: 'SW_GRP_SECRET_REASON' })
+  await flush()
+
+  assert.equal(rt.approvalsView().length, 4, 'all 4 historical/switching approvals remain visible in desktop approvalsView')
+  assert.equal((rt.inboxView()?.items ?? []).filter(item => item.kind === 'approval').length, 4, 'all 4 remain visible in inbox')
+  assert.equal(sent.length, 0, 'none of the historical/switching approvals without own IM origin may push to IM on open')
+
+  // Trigger reconnect / state-save card replay (`dispatchCards`) -> STILL zero IM cards for these 4!
+  await rt.save()
+  await rt.imEndpoint('im-update', { id: conn.id, enabled: false })
+  await rt.imEndpoint('im-update', { id: conn.id, enabled: true })
+  await flush()
+  assert.equal(sent.length, 0, 'reconnect replay must also withhold historical/switching approvals without own IM origin')
+
+  // 2. An archived segment WITH its own verified coord Work IM origin MUST route to that exact IM chat.
+  rt.coordDb.createWork({
+    workId: 'w_old_grp_verified_im',
+    botId: 'b1',
+    roomId: 'r1',
+    kind: 'room_work',
+    logicalAddress: 'room:r1:b1:old-im',
+    status: 'running',
+    title: 'Archived member with own verified IM origin',
+    sessionId: 'g-b1-old-im',
+    imOrigin: { connId: conn.id, chatKey: 'grp-r1', senderId: 'u1', binding: 'room:r1' },
+  })
+  const pOldGrpIm = rt.requestActionApproval({ agent: liveAgentOf('g-b1-old-im'), toolName: 'bash', callId: 'im-old-grp-ok', reason: 'VERIFIED_OWN_WORK_ORIGIN' })
+  await flush()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].chatKey, 'grp-r1')
+  assert.match(sent[0].text, /VERIFIED_OWN_WORK_ORIGIN/)
+
+  // 3. Live current DM segment approval MUST still route to dm-u1.
+  const pLiveDm = rt.requestActionApproval({ agent: liveAgentOf('b1-cur'), toolName: 'bash', callId: 'im-live-dm', reason: 'LIVE_DM_APPROVAL' })
+  await flush()
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].chatKey, 'dm-u1')
+  assert.match(sent[1].text, /LIVE_DM_APPROVAL/)
+
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.deepEqual(
+    await Promise.all([pOldDm, pSwDm, pOldGrp, pSwGrp, pOldGrpIm, pLiveDm]),
+    ['rejected', 'rejected', 'rejected', 'rejected', 'rejected', 'rejected'],
+  )
+})
+
+test('P1-3: bot-only API token cannot read unauthorized group approvals (live or archived) via GET /v1/bots/:id', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-4119-api-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Ops', sessionId: 'b1-cur', createdAt: 1 },
+    },
+    rooms: {
+      r1: {
+        id: 'r1',
+        sessionId: 'r1-relay',
+        name: 'Secret Room 1',
+        members: ['b1'],
+        sessions: { b1: 'g-b1-r1-cur' },
+        segments: { b1: [{ sessionId: 'g-b1-r1-old', endedAt: 100 }] },
+        log: [],
+      },
+      r2: {
+        id: 'r2',
+        sessionId: 'r2-relay',
+        name: 'Secret Room 2',
+        members: ['b1'],
+        sessions: { b1: 'g-b1-r2-cur' },
+        log: [],
+      },
+    },
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    views: {},
+    switching: {
+      'g-b1-r1-sw': { botId: 'b1', roomId: 'r1', since: 110 },
+    },
+    prefs: {},
+  }))
+
+  const ctx = fakeContext()
+  const fireApprovals = (request, next) => [...(ctx.listeners.get('approval/request') ?? [])]
+    .reduce((rest, listener) => () => listener(request, rest), next)().then(outcome => [outcome])
+  const baseGet = ctx.get
+  ctx.get = (name) => name === 'approval'
+    ? { request: async req => (await fireApprovals(req, () => new Promise(() => {})))[0] }
+    : baseGet(name)
+  ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
+  ctx.sessions = { flush: async () => {}, rename: async () => {} }
+  ctx.sessionController = {
+    resolveAgent: async sid => ({ agent: agentOf(sid) }),
+    page: async () => ({ records: [], hasMore: false }),
+    prompt: async () => ({ ok: true }),
+  }
+
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  await rt.load()
+  rt.state.switching['g-b1-r1-sw'] = { botId: 'b1', roomId: 'r1', since: Date.now() }
+
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token: botOnlyToken } = await rt.apiEndpoint('api-token-create', {
+    name: 'Bot-only token',
+    scopes: ['read'],
+    targetScope: 'selected',
+    botIds: ['b1'],
+    roomIds: [],
+  })
+  const { token: botAndR1Token } = await rt.apiEndpoint('api-token-create', {
+    name: 'Bot + R1 token',
+    scopes: ['read'],
+    targetScope: 'selected',
+    botIds: ['b1'],
+    roomIds: ['r1'],
+  })
+
+  // Open 4 approvals for b1: DM, archived r1, switching r1, and live r2.
+  const pDm = rt.requestActionApproval({ agent: agentOf('b1-cur'), toolName: 'bash', callId: 'api-dm', reason: 'DM_ALLOWED_REASON' })
+  const pR1Old = rt.requestActionApproval({ agent: agentOf('g-b1-r1-old'), toolName: 'bash', callId: 'api-r1-old', reason: 'R1_ARCHIVED_SECRET' })
+  const pR1Sw = rt.requestActionApproval({ agent: agentOf('g-b1-r1-sw'), toolName: 'bash', callId: 'api-r1-sw', reason: 'R1_SWITCHING_SECRET' })
+  const pR2Live = rt.requestActionApproval({ agent: agentOf('g-b1-r2-cur'), toolName: 'bash', callId: 'api-r2-live', reason: 'R2_LIVE_SECRET' })
+  await ticks()
+  assert.equal(rt.approvalsView().length, 4)
+
+  // Bot-only token: group detail is 403, and GET /v1/bots/b1 must ONLY expose the DM approval.
+  const r1Forbidden = await fetch(`${view.baseUrl}/v1/groups/r1`, { headers: { Authorization: `Bearer ${botOnlyToken}` } })
+  assert.equal(r1Forbidden.status, 403)
+  const botOnlyRes = await fetch(`${view.baseUrl}/v1/bots/b1`, { headers: { Authorization: `Bearer ${botOnlyToken}` } })
+  assert.equal(botOnlyRes.status, 200)
+  const botOnlyBody = await botOnlyRes.json()
+  assert.equal(botOnlyBody.pendingActions.length, 1)
+  assert.equal(botOnlyBody.pendingActions[0].sessionId, 'b1-cur')
+  assert.match(botOnlyBody.pendingActions[0].summary, /DM_ALLOWED_REASON/)
+  assert.equal(JSON.stringify(botOnlyBody).includes('R1_ARCHIVED_SECRET'), false)
+  assert.equal(JSON.stringify(botOnlyBody).includes('R1_SWITCHING_SECRET'), false)
+  assert.equal(JSON.stringify(botOnlyBody).includes('R2_LIVE_SECRET'), false)
+
+  // Bot + R1 token: R1 group detail is 200, R2 is 403, and GET /v1/bots/b1 exposes DM + R1 approvals only (never R2).
+  assert.equal((await fetch(`${view.baseUrl}/v1/groups/r1`, { headers: { Authorization: `Bearer ${botAndR1Token}` } })).status, 200)
+  assert.equal((await fetch(`${view.baseUrl}/v1/groups/r2`, { headers: { Authorization: `Bearer ${botAndR1Token}` } })).status, 403)
+  const botR1Res = await fetch(`${view.baseUrl}/v1/bots/b1`, { headers: { Authorization: `Bearer ${botAndR1Token}` } })
+  assert.equal(botR1Res.status, 200)
+  const botR1Body = await botR1Res.json()
+  assert.deepEqual(
+    botR1Body.pendingActions.map(a => a.sessionId).sort(),
+    ['b1-cur', 'g-b1-r1-old', 'g-b1-r1-sw'],
+  )
+  assert.equal(JSON.stringify(botR1Body).includes('R2_LIVE_SECRET'), false)
+
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.deepEqual(await Promise.all([pDm, pR1Old, pR1Sw, pR2Live]), ['rejected', 'rejected', 'rejected', 'rejected'])
+})
+
+test('P1-4: Always allow refuses permanent extraDirs grant if segment rotates before click or during async directory verification', async (t) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-4119-always-')))
+  const home = join(root, 'home')
+  const dshHome = join(root, 'dsh')
+  const ws = join(root, 'workspace')
+  const extraDir = join(root, 'external-docs')
+  mkdirSync(home, { recursive: true })
+  mkdirSync(dshHome, { recursive: true })
+  mkdirSync(ws, { recursive: true })
+  mkdirSync(extraDir, { recursive: true })
+
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    workspaceId: 'ws-1',
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Helper', role: 'Assistant', sessionId: 'b1-s1', segments: [], createdAt: 1 },
+    },
+    rooms: {
+      r1: {
+        id: 'r1',
+        sessionId: 'r1-relay',
+        name: 'Design',
+        workDir: ws,
+        members: ['b1'],
+        sessions: { b1: 'g-b1-s1' },
+        segments: { b1: [] },
+        log: [],
+      },
+    },
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    views: {},
+    switching: {},
+    prefs: {},
+  }))
+
+  let clashGate = null
+  const listeners = new Map()
+  const disposers = []
+  const runChain = (name, arg, terminal = async () => 'unavailable') => {
+    const list = listeners.get(name) ?? []
+    let idx = 0
+    const next = () => {
+      const fn = list[idx++]
+      return fn ? fn(arg, next) : terminal()
+    }
+    return Promise.resolve().then(next)
+  }
+  const services = {
+    sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: ws }) },
+    fs: { resolve: async target => target, processPath: p => p, processPathFromHostPath: p => p },
+    approval: { request: req => runChain('approval/request', req) },
+  }
+  const ctx = {
+    logger: { warn() {}, info() {} },
+    get: name => services[name],
+    reflect: { get: name => services[name] },
+    on(name, fn, opts) {
+      const prev = listeners.get(name) ?? []
+      listeners.set(name, opts?.prepend ? [fn, ...prev] : [...prev, fn])
+      return () => {}
+    },
+    effect(fn) { disposers.push(fn()) },
+    systemPrompt: { section: () => () => {} },
+    workspaceRegistry: { get: id => (id === 'ws-1' ? { id: 'ws-1', path: ws } : undefined) },
+  }
+  const rt = {
+    ctx,
+    home,
+    dshHome,
+    statePath: join(home, 'state.json'),
+    config: {},
+    live: new Map(),
+    warn() {},
+    autoRoomName: () => 'Group',
+    retitleRoom: async () => {},
+    callDetail: () => ({}),
+    redactGroupVault: (_sid, value) => value,
+    sessionOfRoom: room => room?.sessionId ?? room?.id,
+    resolveAgent: async () => undefined,
+    privateClash: async () => {
+      if (clashGate !== null) await clashGate
+      return false
+    },
+  }
+
+  installStore(rt)
+  installFolders(rt)
+  installExtraFolders(rt)
+  installApprovals(rt)
+  await rt.load()
+
+  t.after(() => {
+    for (const fn of disposers) {
+      try { fn?.() } catch {}
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const waitFor = async (fn, ms = 1000) => {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      const val = fn()
+      if (val) return val
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return fn()
+  }
+
+  // Case 1: DM Bot segment rotates into pastOwners DURING async directory validation (after rt.load() has passed).
+  const dmAgent1 = { id: 'b1-s1', session: { id: 'b1-s1', header: { id: 'b1-s1', cwd: ws } } }
+  await runChain('tools/pre-execute', {
+    agent: dmAgent1,
+    callId: 'c-dm-race',
+    name: 'write',
+    arguments: { file_path: join(extraDir, 'race.md'), content: 'x', sandbox_permissions: 'danger-full-access' },
+  })
+  let dmSettled = false
+  const dmPending = runChain('approval/request', {
+    agent: dmAgent1,
+    toolName: 'write',
+    callId: 'c-dm-race',
+    reason: `${ESCALATION} write outside workspace`,
+  }).then(res => { dmSettled = true; return res })
+  await waitFor(() => rt.approvalsView()[0]?.alwaysAllow)
+  const dmApprovalId = rt.approvalsView()[0].id
+
+  let releaseClash
+  clashGate = new Promise(resolve => { releaseClash = resolve })
+  const alwaysPromise = rt.answerApproval(dmApprovalId, 'always')
+  // Wait a couple ticks so prepareGrantExtraDirs passes rt.load() and blocks inside privateClash().
+  await new Promise(resolve => setTimeout(resolve, 25))
+  // Rotate b1 from b1-s1 -> b1-s2 while directory verification is in flight!
+  rt.state.bots.b1.segments.push({ sessionId: 'b1-s1', endedAt: 200 })
+  rt.state.bots.b1.sessionId = 'b1-s2'
+  await rt.save()
+  assert.equal(rt.pastOwners.has('b1-s1'), true)
+  assert.equal(rt.chatOwners.has('b1-s1'), false)
+
+  clashGate = null
+  releaseClash()
+  await assert.rejects(() => alwaysPromise, { code: 'bot/refused' })
+  await ticks()
+  assert.equal(dmSettled, false, 'refused Always allow must not settle the approval')
+  assert.equal(rt.state.bots.b1.extraDirs, undefined, 'rotated segment must NEVER persist extraDirs')
+  assert.equal(rt.approvalsView()[0]?.alwaysAllow, undefined, 'alwaysAllow must be stripped after rotation')
+  // User can still approve one-time without writing permanent extraDirs.
+  rt.answerApproval(dmApprovalId, 'allow')
+  assert.equal(await dmPending, 'allowed-once')
+  assert.equal(rt.state.bots.b1.extraDirs, undefined)
+
+  // Case 2: DM Bot segment enters state.switching BEFORE user clicks Always allow.
+  const dmAgent2 = { id: 'b1-s2', session: { id: 'b1-s2', header: { id: 'b1-s2', cwd: ws } } }
+  await runChain('tools/pre-execute', {
+    agent: dmAgent2,
+    callId: 'c-dm-sw',
+    name: 'write',
+    arguments: { file_path: join(extraDir, 'sw.md'), content: 'x', sandbox_permissions: 'danger-full-access' },
+  })
+  const dmPending2 = runChain('approval/request', {
+    agent: dmAgent2,
+    toolName: 'write',
+    callId: 'c-dm-sw',
+    reason: `${ESCALATION} write outside workspace 2`,
+  })
+  await waitFor(() => rt.approvalsView()[0]?.alwaysAllow)
+  const dmApprovalId2 = rt.approvalsView()[0].id
+  rt.state.switching['b1-s2'] = { botId: 'b1', since: 300 }
+  assert.throws(() => rt.answerApproval(dmApprovalId2, 'always'), { code: 'bot/refused' })
+  assert.equal(rt.state.bots.b1.extraDirs, undefined)
+  assert.equal(rt.approvalsView()[0]?.alwaysAllow, undefined)
+  rt.answerApproval(dmApprovalId2, 'reject')
+  assert.equal(await dmPending2, 'rejected')
+  delete rt.state.switching['b1-s2']
+
+  // Case 3: Group member segment rotates during async directory validation + direct verifySync check.
+  const grpAgent1 = { id: 'g-b1-s1', session: { id: 'g-b1-s1', header: { id: 'g-b1-s1', cwd: ws } } }
+  await runChain('tools/pre-execute', {
+    agent: grpAgent1,
+    callId: 'c-grp-race',
+    name: 'write',
+    arguments: { file_path: join(extraDir, 'group.md'), content: 'x', sandbox_permissions: 'danger-full-access' },
+  })
+  const grpPending = runChain('approval/request', {
+    agent: grpAgent1,
+    toolName: 'write',
+    callId: 'c-grp-race',
+    reason: `${ESCALATION} group write outside workspace`,
+  })
+  const grpAlways = await waitFor(() => rt.approvalsView()[0]?.alwaysAllow)
+  assert.equal(grpAlways.scope, 'group')
+  const grpApprovalId = rt.approvalsView()[0].id
+
+  let releaseGrpClash
+  clashGate = new Promise(resolve => { releaseGrpClash = resolve })
+  const grpAlwaysPromise = rt.answerApproval(grpApprovalId, 'always')
+  await new Promise(resolve => setTimeout(resolve, 25))
+  rt.state.rooms.r1.segments.b1.push({ sessionId: 'g-b1-s1', endedAt: 400 })
+  rt.state.rooms.r1.sessions.b1 = 'g-b1-s2'
+  await rt.save()
+
+  clashGate = null
+  releaseGrpClash()
+  await assert.rejects(() => grpAlwaysPromise, { code: 'bot/refused' })
+  assert.equal(rt.state.rooms.r1.extraDirs, undefined, 'rotated group member must NEVER persist room extraDirs')
+  assert.equal(rt.state.bots.b1.extraDirs, undefined)
+  rt.answerApproval(grpApprovalId, 'reject')
+  assert.equal(await grpPending, 'rejected')
+
+  // Direct prepareGrantExtraDirs + verifySync check for active vs rotated session ownership.
+  const prepared = await rt.prepareGrantExtraDirs({
+    botId: 'b1',
+    roomId: 'r1',
+    dirs: [extraDir],
+    scope: 'group',
+    sessionId: 'g-b1-s2',
+  })
+  assert.equal(prepared.verifySync(), true)
+  rt.state.rooms.r1.segments.b1.push({ sessionId: 'g-b1-s2', endedAt: 500 })
+  rt.state.rooms.r1.sessions.b1 = 'g-b1-s3'
+  await rt.save()
+  assert.equal(prepared.verifySync(), false)
 })
