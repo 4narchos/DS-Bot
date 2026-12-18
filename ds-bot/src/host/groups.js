@@ -444,6 +444,20 @@ export function install(rt) {
   const { ctx } = rt
 
   const bookOf = roomId => `group-${roomId}`
+  // A persistence predicate for one synchronous scan. `ledger.persistedSnapshot(book)` opens
+  // the book (and with it the write lease/lock state and `pendingImport`) once, then answers
+  // each record in O(1) memory; do not carry it across an `await`. Light test doubles without
+  // the snapshot method fall back to the single-record probe.
+  const persistedCheck = (book) => {
+    if (typeof rt.ledger?.persistedSnapshot === 'function') {
+      const check = rt.ledger.persistedSnapshot(book)
+      if (typeof check === 'function') return check
+    }
+    if (typeof rt.ledger?.isPersisted === 'function') {
+      return record => rt.ledger.isPersisted(book, record) === true
+    }
+    return () => true
+  }
   const activityContexts = new Map()
   rt.groupActivityContext = (room, sessionId, turn) => {
     const context = activityContexts.get(`${sessionId}:${turn}`)
@@ -1155,9 +1169,10 @@ export function install(rt) {
     const book = bookOf(roomId)
     if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return false
     const records = rt.ledger?.records?.(book) ?? []
+    const persisted = persistedCheck(book)
     for (const record of records) {
       if (record?.event !== 'dispatched' || record.targetSeq !== seq || record.all !== true || record.cancelled !== true) continue
-      if (typeof rt.ledger?.isPersisted === 'function' && rt.ledger.isPersisted(book, record) !== true) continue
+      if (!persisted(record)) continue
       return true
     }
     return false
@@ -1445,6 +1460,7 @@ export function install(rt) {
     let messageIds
     if (!Array.isArray(records) || records.length === 0) return { rpcIds, messageIds }
     let bySeq
+    const persisted = persistedOnly ? persistedCheck(book) : undefined
     for (const record of records) {
       if (record === null || typeof record !== 'object') continue
       if (record.event === undefined && Number.isInteger(record.seq)) {
@@ -1453,7 +1469,7 @@ export function install(rt) {
         continue
       }
       if (record.event !== 'dispatched' || record.all !== true || record.cancelled !== true) continue
-      if (persistedOnly && typeof rt.ledger?.isPersisted === 'function' && rt.ledger.isPersisted(book, record) !== true) continue
+      if (persisted !== undefined && !persisted(record)) continue
       const addId = (rpc, msg) => {
         if (typeof rpc === 'string' && rpc.trim() !== '') {
           rpcIds ??= new Set()
@@ -2423,10 +2439,9 @@ export function install(rt) {
         && !isLegacyColdDuplicateRecord(record, legacySkippedAll, legacyUserEvents)
       ))
     const persistedBooked = new WeakSet()
+    const persisted = persistedCheck(book)
     for (const record of booked) {
-      if (typeof rt.ledger.isPersisted !== 'function' || rt.ledger.isPersisted(book, record) === true) {
-        persistedBooked.add(record)
-      }
+      if (persisted(record)) persistedBooked.add(record)
     }
     const known = new Set(booked.map(record => record.seq).filter(Number.isInteger))
     // A line the book refused stays only in room.log; the window must still see the ones the
@@ -2475,15 +2490,13 @@ export function install(rt) {
     }
     const records = rt.ledger?.records?.(book) ?? []
     const superseded = supersededSeqsOf(records)
+    const persisted = persistedCheck(book)
     let pendingMatch
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const record = records[i]
       if (!isRoomLedgerUserHandoverRecord(record, trimmedInboxId, trimmedRpcId)) continue
       if (isSeqSuperseded(roomId, record.seq, superseded)) continue
-      const persisted = typeof rt.ledger.isPersisted === 'function'
-        ? rt.ledger.isPersisted(book, record) === true
-        : true
-      if (persisted) return { found: true, persisted: true, record }
+      if (persisted(record)) return { found: true, persisted: true, record }
       pendingMatch ??= record
     }
     if (pendingMatch !== undefined) return { found: true, persisted: false, record: pendingMatch }
@@ -2506,7 +2519,7 @@ export function install(rt) {
     }
     return matches
   }
-  const findMatchingRoomLedgerDispatchRecord = (roomId, { inboxId, rpcId } = {}) => {
+  const findMatchingRoomLedgerDispatchRecord = (roomId, { inboxId, rpcId } = {}, checkPersisted = undefined) => {
     if (typeof roomId !== 'string' || roomId === '') return undefined
     const trimmedInboxId = typeof inboxId === 'string' ? inboxId.trim() : ''
     const trimmedRpcId = typeof rpcId === 'string' ? rpcId.trim() : ''
@@ -2514,14 +2527,13 @@ export function install(rt) {
     const book = bookOf(roomId)
     if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return undefined
     const records = rt.ledger?.records?.(book) ?? []
+    const persisted = checkPersisted ?? persistedCheck(book)
     let fallback
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const record = records[i]
       if (record?.dispatch !== 'pending' || !Number.isInteger(record.seq)) continue
       if (!isRoomLedgerUserHandoverRecord(record, trimmedInboxId, trimmedRpcId)) continue
-      if (typeof rt.ledger.isPersisted !== 'function' || rt.ledger.isPersisted(book, record) === true) {
-        return record
-      }
+      if (persisted(record)) return record
       fallback ??= record
     }
     return fallback
@@ -2531,23 +2543,6 @@ export function install(rt) {
     if (room === undefined || !Array.isArray(events) || events.length === 0) return 0
     const book = bookOf(room.id)
     if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return 0
-    const records = rt.ledger?.records?.(book) ?? []
-    if (records.length === 0) return 0
-    const superseded = supersededSeqsOf(records)
-    const activeUserRecords = records.filter(record => (
-      record !== null
-      && typeof record === 'object'
-      && record.kind === undefined
-      && record.botId === undefined
-      && record.session !== true
-      && record.event === undefined
-      && Number.isInteger(record.seq)
-      && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, record) === true)
-      && superseded?.has(record.seq) !== true
-      && ((typeof record.rpcId === 'string' && record.rpcId.trim() !== '')
-        || (typeof record.messageId === 'string' && record.messageId.trim() !== ''))
-    ))
-    if (activeUserRecords.length === 0) return 0
     const nativeInboxIds = new Set()
     const nativeRpcIds = new Set()
     for (const ev of events) {
@@ -2558,14 +2553,27 @@ export function install(rt) {
       }
     }
     if (nativeInboxIds.size === 0 && nativeRpcIds.size === 0) return 0
+    const records = rt.ledger?.records?.(book) ?? []
+    if (records.length === 0) return 0
+    const superseded = supersededSeqsOf(records)
+    const persisted = persistedCheck(book)
+    const activeUserRecords = records.filter(record => (
+      record !== null
+      && typeof record === 'object'
+      && record.kind === undefined
+      && record.botId === undefined
+      && record.session !== true
+      && record.event === undefined
+      && Number.isInteger(record.seq)
+      && superseded?.has(record.seq) !== true
+      && ((typeof record.rpcId === 'string' && nativeRpcIds.has(record.rpcId.trim()))
+        || (typeof record.messageId === 'string' && nativeInboxIds.has(record.messageId.trim())))
+      && persisted(record)
+    ))
     let fixed = 0
     for (const record of activeUserRecords) {
-      const rpc = typeof record.rpcId === 'string' ? record.rpcId.trim() : ''
-      const msgId = typeof record.messageId === 'string' ? record.messageId.trim() : ''
-      if ((rpc !== '' && nativeRpcIds.has(rpc)) || (msgId !== '' && nativeInboxIds.has(msgId))) {
-        if (await supersedeRoomLedgerLine(room, record, 'session-claimed-reconcile', options)) {
-          fixed += 1
-        }
+      if (await supersedeRoomLedgerLine(room, record, 'session-claimed-reconcile', options)) {
+        fixed += 1
       }
     }
     return fixed
@@ -2728,7 +2736,9 @@ export function install(rt) {
   // In 0.4.10+, every native user turn eligible for cold reconstruction carries a non-empty
   // `rpcId` and persists `rpcId` (and `messageId`) onto its ledger row, so a persisted user
   // row lacking both IDs is positive proof of pre-0.4.10 history.
-  const isPersistedLegacyUserRow = (book, rec, skipPersistedCheck = false) => (
+  // `persisted` is null when persistence is not checked (read-only window or a double with
+  // no ledger probe), or the predicate from `persistedCheck(book)` shared by one sync scan.
+  const isLegacyUserRowShape = rec => (
     rec !== null
     && typeof rec === 'object'
     && rec.event === undefined
@@ -2740,22 +2750,28 @@ export function install(rt) {
     && !Number.isFinite(rec.originTime)
     && !(typeof rec.rpcId === 'string' && rec.rpcId.trim() !== '')
     && !(typeof rec.messageId === 'string' && rec.messageId.trim() !== '')
-    && (skipPersistedCheck || typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, rec) === true)
   )
-  const isPersistedLegacyUserEventRow = (book, rec, skipPersistedCheck = false) => (
-    isPersistedLegacyUserRow(book, rec, skipPersistedCheck)
+  const isPersistedLegacyUserRow = (rec, persisted) => (
+    isLegacyUserRowShape(rec)
+    && (persisted === null || persisted(rec))
+  )
+  // Validate the v0.4.0–0.4.9 event fields before probing persistence, so unrelated or
+  // legacy rows never trigger a ledger open/lease check.
+  const isPersistedLegacyUserEventRow = (rec, persisted) => (
+    isLegacyUserRowShape(rec)
     && Number.isInteger(rec.eventSeq)
     && typeof rec.eventSession === 'string'
     && rec.eventSession !== ''
+    && (persisted === null || persisted(rec))
   )
   const collectLegacyUserEventSeqs = (book, records) => {
     const bySession = new Map()
     if (!Array.isArray(records) || records.length === 0) return bySession
-    // In a read-only window, every record in `records` was read from disk; calling
-    // `rt.ledger.isPersisted` per row would trigger O(N) synchronous `statSync` calls.
-    const skipPersistedCheck = rt.readOnly?.() !== undefined
+    // One snapshot per synchronous scan: a read-only window reads every record from disk,
+    // and a writable host reuses one open(book)/lease check for all legacy rows.
+    const persisted = rt.readOnly?.() !== undefined ? null : persistedCheck(book)
     for (const rec of records) {
-      if (!isPersistedLegacyUserEventRow(book, rec, skipPersistedCheck)) continue
+      if (!isPersistedLegacyUserEventRow(rec, persisted)) continue
       let seqs = bySession.get(rec.eventSession)
       if (seqs === undefined) {
         seqs = new Set()
@@ -2968,7 +2984,7 @@ export function install(rt) {
     let hasLegacyUserRow = false
     let hasModernRecord = false
     const book = room?.id !== undefined ? bookOf(room.id) : undefined
-    const skipPersistedCheck = rt.readOnly?.() !== undefined
+    const persisted = book !== undefined && rt.readOnly?.() === undefined ? persistedCheck(book) : null
     for (const rec of list) {
       if (rec === null || typeof rec !== 'object') continue
       const isColdOnlyLifecycle = (
@@ -3009,7 +3025,7 @@ export function install(rt) {
           maxLegacySettledSeq = rec.to
         }
       }
-      if (book !== undefined && isPersistedLegacyUserRow(book, rec, skipPersistedCheck)) {
+      if (book !== undefined && isPersistedLegacyUserRow(rec, persisted)) {
         hasLegacyUserRow = true
         if (Number.isInteger(rec.seq) && (maxLegacySettledSeq === undefined || rec.seq > maxLegacySettledSeq)) {
           maxLegacySettledSeq = rec.seq
@@ -3019,7 +3035,7 @@ export function install(rt) {
     for (const rec of lines) {
       if (rec === null || typeof rec !== 'object' || isLedgerLifecycleEvent(rec)) continue
       if (Number.isInteger(rec.seq) && coldReconstructedSeqs.has(rec.seq)) continue
-      if (list.length === 0 && book !== undefined && isPersistedLegacyUserRow(book, rec, true)) {
+      if (list.length === 0 && book !== undefined && isPersistedLegacyUserRow(rec, null)) {
         hasLegacyUserRow = true
         if (Number.isInteger(rec.seq) && (maxLegacySettledSeq === undefined || rec.seq > maxLegacySettledSeq)) {
           maxLegacySettledSeq = rec.seq
@@ -3149,6 +3165,7 @@ export function install(rt) {
     const { dispatchedAll: rawDispatchedAll } = dispatchedStateOf(records)
     const dispatchedAll = rawDispatchedAll ?? new Set()
     const cancelledIndex = cancelledIdentitiesOf(records, { book })
+    const persisted = persistedCheck(book)
     const coldPending = records.filter(record => (
       record !== null
       && typeof record === 'object'
@@ -3161,7 +3178,7 @@ export function install(rt) {
       && Number.isFinite(record.originTime)
       && dispatchedAll.has(record.seq) !== true
       && !isRoomIdentityCancelled(room, { inboxId: record.messageId, rpcId: record.rpcId, cancelledIndex })
-      && (typeof rt.ledger.isPersisted !== 'function' || rt.ledger.isPersisted(book, record) === true)
+      && persisted(record)
       && !hasInFlightRoomDrainSeq(room.id, record.seq)
     ))
     if (coldPending.length === 0) return { pruned: 0, verifiedModernSeqs }
@@ -3327,14 +3344,15 @@ export function install(rt) {
     const hasExistingLedgerDispatch = (rpcId, inboxId, { persistedOnly = false } = {}) => {
       if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return false
       const records = rt.ledger?.records?.(book) ?? []
+      const persisted = persistedOnly ? persistedCheck(book) : undefined
       return records.some(rec => (
         rec !== null
         && typeof rec === 'object'
         && rec.event === undefined
         && rec.session !== true
-        && (!persistedOnly || typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, rec) === true)
         && ((rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === rpcId)
           || (inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === inboxId))
+        && (persisted === undefined || persisted(rec))
       ))
     }
     const noteBlockedOrigin = (ev) => {
@@ -3480,7 +3498,7 @@ export function install(rt) {
           rt.warn?.('ds-bot: cold reconstruction of orphaned native turn for %s failed: %s', room.id, error?.message ?? error)
           break
         }
-        if (typeof rt.ledger.isPersisted === 'function' && rt.ledger.isPersisted(book, rec) !== true) {
+        if (!persistedCheck(book)(rec)) {
           clearSessionClaimedSeq(room.id, rec.seq)
           hadFailure = true
           noteBlockedOrigin(ev)
@@ -3550,12 +3568,12 @@ export function install(rt) {
       const book = bookOf(roomId)
       if (typeof rt.ledger?.hasBook !== 'function' || rt.ledger.hasBook(book)) {
         const records = rt.ledger?.records?.(book) ?? []
+        const persisted = persistedCheck(book)
         for (let i = records.length - 1; i >= 0; i -= 1) {
           const rec = records[i]
           if (rec?.event !== 'dispatched' || rec.all !== true || rec.cancelled !== true) continue
           if (typeof rec.rpcId !== 'string' || rec.rpcId.trim() !== trimmedRpcId) continue
-          const persisted = typeof rt.ledger.isPersisted === 'function' ? rt.ledger.isPersisted(book, rec) === true : true
-          if (persisted) return { found: true, persisted: true, cancelled: true, record: rec }
+          if (persisted(rec)) return { found: true, persisted: true, cancelled: true, record: rec }
         }
       }
     }
@@ -4258,23 +4276,25 @@ export function install(rt) {
   }
 
   const namedExternalPost = post => post.externalPost === true && isCallRoute(post.route) && (post.mentions?.ids?.length ?? 0) > 0
-  const visibleInvitePost = (room, postSeq, posterId, botId) => {
+  const visibleInvitePost = (room, postSeq, posterId, botId, persisted = undefined) => {
     if (!Number.isInteger(postSeq) || isPrivateBot(rt.botOf(posterId))) return false
     const book = bookOf(room.id)
     const record = rt.ledger.record(book, postSeq)
     return record?.botId === posterId && record.kind === undefined && record.openingPost === true
-      && isCallRoute(record.route) && record.route.to?.includes(botId) && rt.ledger.isPersisted(book, record)
+      && isCallRoute(record.route) && record.route.to?.includes(botId) && (persisted ?? persistedCheck(book))(record)
   }
-  const projectExternalInvites = (handle, room, active, limit) =>
-    (handle.listExternalGroupInvites?.(room.id, { active, limit }) ?? [])
-      .filter(invite => !isPrivateBot(rt.botOf(invite.botId)) && visibleInvitePost(room, invite.postSeq, invite.posterId, invite.botId))
+  const projectExternalInvites = (handle, room, active, limit) => {
+    const book = bookOf(room.id)
+    const persisted = persistedCheck(book)
+    return (handle.listExternalGroupInvites?.(room.id, { active, limit }) ?? [])
+      .filter(invite => !isPrivateBot(rt.botOf(invite.botId)) && visibleInvitePost(room, invite.postSeq, invite.posterId, invite.botId, persisted))
       .map(invite => {
-        const book = bookOf(room.id)
         const record = invite.resultSeq === null ? undefined : rt.ledger.record(book, invite.resultSeq)
         const verified = invite.status === 'done' && invite.resultSeq > invite.postSeq && record !== undefined
-          && rt.ledger.isPersisted(book, record)
+          && persisted(record)
         return projectRoomDelegation(room, verified ? invite : { ...invite, resultRef: undefined })
       })
+  }
 
   const warnInvite = (error) => rt.warn('ds-bot: external group delegation projection failed: %s', error?.message ?? error)
   rt.onRoomDelete?.(roomId => {
@@ -6627,12 +6647,13 @@ export function install(rt) {
     if (slot.workId === undefined && !slot.resultOnly) {
       const roomMembers = room.members.map(rt.botOf).filter(Boolean)
       const book = bookOf(room.id)
+      const persisted = persistedCheck(book)
       for (const line of shown) {
         if (line === undefined || line === null || line.botId !== undefined || line.kind !== undefined || line.event !== undefined) continue
         const lineIdentityKeys = roomIdentityKeysOf({ inboxId: line.messageId, rpcId: line.rpcId })
         const matched = line.dispatch === 'pending' && Number.isInteger(line.seq)
           ? (rt.ledger?.record?.(book, line.seq) ?? line)
-          : findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: line.messageId, rpcId: line.rpcId })
+          : findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: line.messageId, rpcId: line.rpcId }, persisted)
         const requiresReferencePayload = line.hasReferences === true || matched?.hasReferences === true
         const roundCarriesLineRefs = (round.references?.length ?? 0) > 0
           && lineIdentityKeys.some(key => round.userIdentities?.has(key))
@@ -6647,7 +6668,7 @@ export function install(rt) {
         }
         if (matched === undefined || matched.dispatch !== 'pending' || !Number.isInteger(matched.seq)) continue
         if (slot.ledgerDispatchSeqs?.has(matched.seq) === true) continue
-        if (typeof rt.ledger?.isPersisted === 'function' && rt.ledger.isPersisted(book, matched) !== true) continue
+        if (!persisted(matched)) continue
         if (isRoomLedgerSeqClosed(room, matched.seq, member.id)) continue
         if (isPermanentlyUnverifiablePendingSeq(room.id, matched.seq)) continue
         if (isRoomIdentityCancelled(room, { inboxId: matched.messageId, rpcId: matched.rpcId })) continue
@@ -7654,7 +7675,7 @@ export function install(rt) {
               sayUnsaved(room, error)
               continue
             }
-            if (typeof rt.ledger.isPersisted === 'function' && rt.ledger.isPersisted(book, record) !== true) {
+            if (!persistedCheck(book)(record)) {
               round.unwritableInboxIds ??= new Set()
               round.unwritableInboxIds.add(line.id)
               drainEntry.writeFailed = true
@@ -8144,6 +8165,7 @@ export function install(rt) {
       const records = typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)
         ? []
         : (rt.ledger?.records?.(book) ?? [])
+      const persisted = records.length > 0 ? persistedCheck(book) : null
       const running = runningRound(room.id)
       const roomSid = rt.sessionOfRoom(room)
       const historySummary = summarizeRoomLedgerHistory(room, records)
@@ -8175,9 +8197,9 @@ export function install(rt) {
           && typeof rec === 'object'
           && rec.event === undefined
           && rec.session !== true
-          && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, rec) === true)
           && ((turn.rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === turn.rpcId)
             || (turn.inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === turn.inboxId))
+          && (persisted === null || persisted(rec))
         ))
         if (hasPersistedLedgerRow) continue
         return true
@@ -11921,6 +11943,7 @@ export function install(rt) {
     if (records.length === 0) return []
     const { dispatchedAll, dispatchedBots } = dispatchedStateOf(records)
     const cancelledIndex = cancelledIdentitiesOf(records, { book })
+    const persisted = persistedCheck(book)
     const recovering = inFlightRecoveredDispatches.get(room.id)
     const activeRound = runningRound(room.id)
     const queuedSeqs = new Set()
@@ -11928,7 +11951,7 @@ export function install(rt) {
       if (Number.isInteger(post?.ledgerDispatchSeq)) {
         queuedSeqs.add(post.ledgerDispatchSeq)
       } else if (post?.botId === undefined) {
-        const matched = findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: post?.messageId, rpcId: post?.rpcId })
+        const matched = findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: post?.messageId, rpcId: post?.rpcId }, persisted)
         if (Number.isInteger(matched?.seq)) queuedSeqs.add(matched.seq)
       }
     }
@@ -11962,7 +11985,7 @@ export function install(rt) {
       if (dispatchedAll?.has(record.seq) === true) continue
       if (!includeUnverifiable && isPermanentlyUnverifiablePendingSeq(room.id, record.seq)) continue
       if (isRoomIdentityCancelled(room, { inboxId: record.messageId, rpcId: record.rpcId, cancelledIndex })) continue
-      if (typeof rt.ledger.isPersisted === 'function' && rt.ledger.isPersisted(book, record) !== true) continue
+      if (!persisted(record)) continue
       if (hasInFlightRoomDrainSeq(room.id, record.seq)) continue
       const isColdReconstructedHead = Number.isFinite(record.originTime)
       if (isColdReconstructedHead) {
@@ -12973,7 +12996,7 @@ export function install(rt) {
     const task = (async () => {
       try {
         if (write !== undefined) await write
-        if (typeof rt.ledger.isPersisted === 'function' && rt.ledger.isPersisted(book, rec) !== true) {
+        if (!persistedCheck(book)(rec)) {
           clearSessionClaimedSeq(room.id, rec.seq)
           schedulePendingRoomLedgerRetry(room.id)
           return
@@ -13024,6 +13047,7 @@ export function install(rt) {
       return returnPromises ? { count: 0, promises: [] } : 0
     }
     const book = bookOf(room.id)
+    const persisted = persistedCheck(book)
     let released = 0
     const promises = []
     const kept = []
@@ -13051,13 +13075,11 @@ export function install(rt) {
         released += 1
         continue
       }
-      const matched = findMatchingRoomLedgerDispatchRecord(room.id, identity)
+      const matched = findMatchingRoomLedgerDispatchRecord(room.id, identity, persisted)
       // Only release the native queue copy once the ledger dispatch record is durably persisted
       // on disk; if an uncommitted ledger append fails with EIO and rolls back, reconstruct a
       // durable `dispatch: 'pending'` ledger record so both live and cold recovery share one identity.
-      const persisted = matched !== undefined
-        && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, matched) === true)
-      if (persisted) {
+      if (matched !== undefined && persisted(matched)) {
         clearFailedRoomLedgerHandover(room.id, identity)
         released += 1
         continue
