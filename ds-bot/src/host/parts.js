@@ -5925,6 +5925,7 @@ export function install(rt) {
         incompleteRetryAt.delete(freshId)
         cappedTails.delete(freshId)
         pendingTailTurns.delete(freshId)
+        pendingTailFlushes.delete(freshId)
         const existing = tails.get(freshId)
         if (existing === undefined || existing === null) {
           const empty = { lastAt: 0, preview: '' }
@@ -7729,6 +7730,7 @@ export function install(rt) {
   // when the log moves on they are rebuilt from the log instead of stamped with the new revision.
   const inheritedTails = new Map()
   const pendingTailTurns = new Map()
+  const pendingTailFlushes = new Map()
   const deletingBots = new Set()
   const tailDir = typeof rt.home === 'string' && rt.home !== '' ? join(rt.home, 'chat-tails') : undefined
   const tailWriteSeq = new Map()
@@ -7917,6 +7919,18 @@ export function install(rt) {
     clearPendingVerify(sessionId)
     inheritedTails.delete(sessionId)
     pendingTailTurns.delete(sessionId)
+    pendingTailFlushes.delete(sessionId)
+  }
+  const activeTailSession = sessionId => ctx.get?.('sessions')?.get?.(sessionId)
+    ?? ctx.sessions?.get?.(sessionId)
+    ?? ctx.get?.('agents')?.get?.(sessionId)?.session
+  const deferTailFlush = (sessionId, session, { overwrite = true } = {}) => {
+    if (session === undefined) return
+    const activeToken = fillingTails.get(sessionId)
+    if (activeToken === undefined && !staleRefreshPending.has(sessionId) && !incompleteTails.has(sessionId)) return
+    const existing = pendingTailFlushes.get(sessionId)
+    if (!overwrite && existing !== undefined && (activeToken === undefined || existing.runToken === activeToken)) return
+    pendingTailFlushes.set(sessionId, { session, runToken: activeToken })
   }
   const safeTailFile = (botId) => {
     if (tailDir === undefined || typeof botId !== 'string' || botId === '' || botId === '.' || botId === '..') return undefined
@@ -8159,6 +8173,7 @@ export function install(rt) {
       try {
         guard = await openTailDir({ create: false, check: checkLease })
         if (guard === undefined) {
+          checkLease()
           tailPermsTightened = true
           return
         }
@@ -8166,11 +8181,13 @@ export function install(rt) {
           checkLease()
           guard.assertSame()
         }
+        checkChild()
         const entries = await readdir(tailDir, { withFileTypes: true }).catch(() => [])
         for (const entry of entries) {
           if (!entry.isFile() || (!entry.name.endsWith('.json') && !entry.name.endsWith('.tmp'))) continue
           await tightenTailFile(join(tailDir, entry.name), checkChild)
         }
+        checkChild()
         tailPermsTightened = true
       } catch { /* lease lost or directory changed: stop; best-effort POSIX tightening */ } finally {
         await guard?.close()
@@ -8211,7 +8228,7 @@ export function install(rt) {
   const isExpectedTailAbort = error => error?.code === 'ETAILSTALE' || error?.code === 'ELOCKLOST' || error?.code === 'bot/read-only'
   // `expectRevision` is the revision a rebuild read its pages at: the write lands only while the
   // log is still there (before any `flushSession` flush), otherwise it reads the log again.
-  const persistTail = (botId, sessionId, tail, { revision, flushSession, expectRevision } = {}) => {
+  const persistTail = (botId, sessionId, tail, { revision, flushSession, expectRevision, liveSession } = {}) => {
     const target = safeTailFile(botId)
     if (target === undefined || tail === null || tail === undefined) return
     if (!tailsAcceptingWrites || tailsDisposed || deletingBots.has(botId) || pendingVerifyTails.has(sessionId) || rt.botOf?.(botId) === undefined || rt.chatOf?.(botId) !== sessionId) return
@@ -8228,7 +8245,8 @@ export function install(rt) {
       ...(tail.latestTurn !== undefined ? { latestTurn: tail.latestTurn } : {}),
       ...(tail.carried === true ? { carried: true } : {}),
     }
-    pendingTailSnapshots.set(botId, { lease, sessionId, seq, target, snapshot, revision })
+    const pendingEntry = { lease, sessionId, seq, target, snapshot, revision, expectRevision }
+    pendingTailSnapshots.set(botId, pendingEntry)
     const prevQueue = tailWrites.get(botId) ?? Promise.resolve()
     const run = prevQueue.then(async () => {
       const checkCommit = () => assertTailWriteAllowed(lease, botId, sessionId, seq)
@@ -8238,30 +8256,30 @@ export function install(rt) {
         checkCommit()
         if (now.status !== 'ok' || now.revision !== expectRevision) {
           if (pendingTailSnapshots.get(botId)?.seq === seq) pendingTailSnapshots.delete(botId)
-          if (!tailsDisposed && !disposed) {
+          if (tailsAcceptingWrites && !tailsDisposed && !disposed) {
             if (!fillingTails.has(sessionId)) {
               // The log moved or rolled back since the read: rebuild with replaceStale: true so
               // stale in-memory tail fields from the superseded revision are never merged back.
               void fillTail(sessionId, { replaceStale: true, flushSession })
             } else if (flushSession !== undefined) {
-              const activeOverlay = staleLiveOverlays.get(sessionId) ?? {}
-              if (activeOverlay.pendingFlush === undefined) activeOverlay.pendingFlush = flushSession
-              staleLiveOverlays.set(sessionId, activeOverlay)
+              deferTailFlush(sessionId, flushSession, { overwrite: false })
             }
           }
           return
         }
+        pendingEntry.expectRevision = undefined
       }
       let flushed = true
       if (flushSession !== undefined && typeof ctx.sessions?.flush === 'function') {
         flushed = await ctx.sessions.flush(flushSession).then(result => result !== false, () => false)
         checkCommit()
-        if (!flushed && !tailsDisposed && !disposed) {
-          const retryOverlay = staleLiveOverlays.get(sessionId) ?? {}
-          if (retryOverlay.pendingFlush === undefined) retryOverlay.pendingFlush = flushSession
-          staleLiveOverlays.set(sessionId, retryOverlay)
-          staleRefreshPending.add(sessionId)
-          incompleteRetryAt.set(sessionId, Date.now() + INCOMPLETE_TAIL_RETRY_COOLDOWN_MS)
+        if (!flushed && tailsAcceptingWrites && !tailsDisposed && !disposed) {
+          if (!fillingTails.has(sessionId)) {
+            staleRefreshPending.add(sessionId)
+            if (!staleLiveOverlays.has(sessionId)) staleLiveOverlays.set(sessionId, {})
+            incompleteRetryAt.set(sessionId, Date.now() + INCOMPLETE_TAIL_RETRY_COOLDOWN_MS)
+          }
+          deferTailFlush(sessionId, flushSession, { overwrite: false })
         }
       }
       // After a failed flush the log may lack these live updates: write without a revision.
@@ -8276,8 +8294,14 @@ export function install(rt) {
       const inherited = inheritedTails.get(sessionId)
       if (revision === undefined && inherited !== undefined && resolvedRevision !== inherited.verifiedRevision) {
         if (pendingTailSnapshots.get(botId)?.seq === seq) pendingTailSnapshots.delete(botId)
-        if (!fillingTails.has(sessionId) && !tailsDisposed && !disposed) {
-          void fillTail(sessionId, { replaceStale: true, ...(flushed ? {} : { flushSession }) })
+        if (tailsAcceptingWrites && !tailsDisposed && !disposed) {
+          const rebuildFlush = (!flushed ? flushSession : undefined)
+            ?? (flushSession === undefined ? (activeTailSession(sessionId) ?? liveSession) : undefined)
+          if (!fillingTails.has(sessionId)) {
+            void fillTail(sessionId, { replaceStale: true, ...(rebuildFlush !== undefined ? { flushSession: rebuildFlush } : {}) })
+          } else if (rebuildFlush !== undefined) {
+            deferTailFlush(sessionId, rebuildFlush, { overwrite: false })
+          }
         }
         return
       }
@@ -8345,6 +8369,7 @@ export function install(rt) {
     incompleteTails.delete(freshId)
     incompleteRetryAt.delete(freshId)
     cappedTails.delete(freshId)
+    pendingTailFlushes.delete(freshId)
     persistTail(botId, freshId, merged)
   }
   const removeTailArtifacts = async (botId, lease) => {
@@ -8416,12 +8441,14 @@ export function install(rt) {
     clearAllPendingVerifies()
     inheritedTails.clear()
     pendingTailTurns.clear()
+    pendingTailFlushes.clear()
     tailPermsTightened = false
     scheduleTailPermsTighten()
   })
   const flushPendingTailsSync = () => {
     for (const [botId, entry] of [...pendingTailSnapshots.entries()]) {
       pendingTailSnapshots.delete(botId)
+      if (entry.expectRevision !== undefined) continue
       try {
         assertTailWriteAllowed(entry.lease, botId, entry.sessionId, entry.seq)
       } catch {
@@ -8515,16 +8542,21 @@ export function install(rt) {
     const pendingVerify = pendingVerifyTails.get(sessionId)
     const startFlush = flushSession ?? pendingVerify?.flushSession
     if (pendingVerify !== undefined) clearPendingVerify(sessionId)
-    // A rebuild keeps one live overlay with its pending turn/end flush until it publishes, so a
-    // failed or drifted read hands both on to the retry instead of dropping them. The overlay only
-    // holds live updates that arrived once this rebuild (or an earlier attempt at it) started:
-    // older ones may belong to a log that was rolled back, and the read brings back the survivors.
+    const carriedFlush = pendingTailFlushes.get(sessionId)
+    const initialFlush = startFlush ?? (carriedFlush?.runToken === undefined ? carriedFlush?.session : undefined)
+    if (initialFlush !== undefined) pendingTailFlushes.set(sessionId, { session: initialFlush, runToken })
+    else pendingTailFlushes.delete(sessionId)
+    // A rebuild keeps one live overlay until it publishes, so a failed or drifted read hands it
+    // on to the retry instead of dropping live updates. The overlay only holds live updates that
+    // arrived once this rebuild (or an earlier attempt at it) started: older ones may belong to a
+    // log that was rolled back, and the read brings back the survivors. Pending turn/end flushes
+    // live in `pendingTailFlushes` (bound to `runToken` while a read is active) so both cold and
+    // replaceStale reads flush without leaving orphan overlays.
     let liveOverlay
     if (replaceStale) {
       staleRefreshPending.add(sessionId)
       liveOverlay = staleLiveOverlays.get(sessionId) ?? {}
       liveOverlay.runToken = runToken
-      if (liveOverlay.pendingFlush === undefined && startFlush !== undefined) liveOverlay.pendingFlush = startFlush
       staleLiveOverlays.set(sessionId, liveOverlay)
     }
     const prevAtStart = tails.get(sessionId)
@@ -8535,12 +8567,15 @@ export function install(rt) {
       let latestTurn
       let hasMoreRemaining
       for (let attempt = 0; ; attempt += 1) {
-        const flushNow = replaceStale ? liveOverlay.pendingFlush : (attempt === 0 ? startFlush : undefined)
+        const queuedFlush = pendingTailFlushes.get(sessionId)
+        const flushNow = queuedFlush?.runToken === runToken ? queuedFlush.session : undefined
         if (flushNow !== undefined) {
-          if (replaceStale) liveOverlay.pendingFlush = undefined
+          pendingTailFlushes.delete(sessionId)
           const flushed = await flushTailSession(flushNow)
-          if (!flushed && replaceStale && liveOverlay.pendingFlush === undefined) liveOverlay.pendingFlush = flushNow
           if (fillingTails.get(sessionId) !== runToken) return
+          if (!flushed && pendingTailFlushes.get(sessionId)?.runToken !== runToken) {
+            pendingTailFlushes.set(sessionId, { session: flushNow, runToken })
+          }
         }
         const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
         statBeforeRead = await statSessionRevision(sessionId)
@@ -8589,7 +8624,14 @@ export function install(rt) {
         if (fillingTails.get(sessionId) !== runToken) return
         if (statAfterRead.status === statBeforeRead.status && statAfterRead.revision === statBeforeRead.revision) break
         pendingTailTurns.delete(sessionId)
-        if (replaceStale && liveOverlay !== undefined) {
+        if (!replaceStale) {
+          // A cold read that saw the log move or roll back mid-read upgrades in place to
+          // replaceStale so live updates collected on the superseded revision are never merged back.
+          replaceStale = true
+          staleRefreshPending.add(sessionId)
+          liveOverlay = { runToken }
+          staleLiveOverlays.set(sessionId, liveOverlay)
+        } else if (liveOverlay !== undefined) {
           delete liveOverlay.lastAt
           delete liveOverlay.preview
           delete liveOverlay.lastBotAt
@@ -8607,6 +8649,9 @@ export function install(rt) {
       const prev = tails.get(sessionId)
       const bufferedTurn = pendingTailTurns.get(sessionId)
       pendingTailTurns.delete(sessionId)
+      const queuedFlush = pendingTailFlushes.get(sessionId)
+      const lateFlush = queuedFlush?.runToken === runToken ? queuedFlush.session : undefined
+      if (queuedFlush?.runToken === runToken) pendingTailFlushes.delete(sessionId)
       const overlay = replaceStale && staleLiveOverlays.get(sessionId)?.runToken === runToken
         ? staleLiveOverlays.get(sessionId)
         : undefined
@@ -8636,7 +8681,6 @@ export function install(rt) {
       // overlay only the live events that arrived *during* this refresh onto the fresh log scan.
       let merged
       let concurrentLiveUpdate = false
-      const lateFlush = overlay?.pendingFlush
       if (replaceStale) {
         const overlayHasPreview = overlay?.lastAt !== undefined && overlay?.preview !== undefined
         const overlayHasData = overlayHasPreview || overlay?.lastBotAt !== undefined || overlay?.latestTurn !== undefined
@@ -8658,7 +8702,7 @@ export function install(rt) {
           merged = incoming
         }
       } else {
-        concurrentLiveUpdate = prev !== prevAtStart
+        concurrentLiveUpdate = prev !== prevAtStart || bufferedTurn !== undefined || lateFlush !== undefined
         merged = mergeTail(prev, incoming)
       }
       tails.set(sessionId, merged)
@@ -8692,14 +8736,21 @@ export function install(rt) {
     } catch {
       if (fillingTails.get(sessionId) !== runToken) return
       pendingTailTurns.delete(sessionId)
+      const keepForRetry = tails.get(sessionId) !== null && tails.has(sessionId)
       const failedOverlay = staleLiveOverlays.get(sessionId)
       if (failedOverlay?.runToken === runToken) {
-        // Keep the live overlay and its pending flush for the retry; only this run's token goes.
-        if (replaceStale && tails.get(sessionId) !== null && tails.has(sessionId)) delete failedOverlay.runToken
+        // Keep the live overlay for the retry; only this run's token goes.
+        if (replaceStale && keepForRetry) delete failedOverlay.runToken
         else staleLiveOverlays.delete(sessionId)
+      }
+      const failedFlush = pendingTailFlushes.get(sessionId)
+      if (failedFlush?.runToken === runToken) {
+        if (keepForRetry) delete failedFlush.runToken
+        else pendingTailFlushes.delete(sessionId)
       }
       if (tails.get(sessionId) === null) {
         tails.delete(sessionId)
+        staleRefreshPending.delete(sessionId)
       } else if (tails.has(sessionId)) {
         // Keep current preview in memory for display, block persisting unverified/partial data,
         // and schedule a retry after cooldown (preserving `replaceStale` if this was a revision refresh).
@@ -8709,6 +8760,8 @@ export function install(rt) {
       }
     } finally {
       if (fillingTails.get(sessionId) === runToken) fillingTails.delete(sessionId)
+      if (pendingTailFlushes.get(sessionId)?.runToken === runToken) pendingTailFlushes.delete(sessionId)
+      if (staleLiveOverlays.get(sessionId)?.runToken === runToken) staleLiveOverlays.delete(sessionId)
     }
   }
   rt.chatTail = sessionId => {
@@ -8751,11 +8804,9 @@ export function install(rt) {
       }
       if (isPresented && items.length === 0) pendingPresentedTail.add(session.id)
       const overlay = staleLiveOverlays.get(session.id)
-      // A rebuild in flight (or waiting to retry) keeps the turn/end flush until it publishes.
-      if (isTurnEnd) {
-        const rebuilding = staleLiveOverlays.get(session.id)
-        if (rebuilding !== undefined) rebuilding.pendingFlush = session
-      }
+      // Any fillTail in flight (cold or replaceStale) or waiting to retry keeps the turn/end flush
+      // until it publishes, without creating an orphan staleLiveOverlays entry.
+      if (isTurnEnd) deferTailFlush(session.id, session)
       let changed = false
       if (eventTurn !== undefined) {
         if (overlay !== undefined) overlay.latestTurn = maxTurn(overlay.latestTurn, eventTurn)
@@ -8813,7 +8864,7 @@ export function install(rt) {
       if ((changed || isTurnEnd) && botId !== undefined && !fillingTails.has(session.id) && !incompleteTails.has(session.id) && !staleRefreshPending.has(session.id) && !pendingVerifyTails.has(session.id) && !cappedTails.has(session.id)) {
         const current = tails.get(session.id)
         if (current !== null && current !== undefined) {
-          persistTail(botId, session.id, current, isTurnEnd ? { flushSession: session } : {})
+          persistTail(botId, session.id, current, isTurnEnd ? { flushSession: session } : { liveSession: session })
         }
       }
     } catch { /* a tail miss must never take out the other listeners */ }

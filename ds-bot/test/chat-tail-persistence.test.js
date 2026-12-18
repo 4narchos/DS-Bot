@@ -2015,3 +2015,333 @@ test('P1 (cold read rollback): revision rollback between initial fillTail read a
   assert.deepEqual(host.rt.chatTail('s1'), { lastAt: 1500, preview: 'Surviving reply', lastBotAt: 1500, latestTurn: 2 })
   assert.equal(host.pageCalls, 2)
 })
+
+test('P1 (cold read drift rollback): cold fillTail that sees stat drift upgrades to replaceStale and drops r1 live reply', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-cold-drift-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+
+  let currentRev = 'r1'
+  let releasePage
+  const host = makeHost({
+    home,
+    bots,
+    history: {},
+    statImpl: async () => ({ revision: currentRev }),
+    pageImpl: async (_args, calls) => {
+      if (calls === 1) {
+        await new Promise(resolve => { releasePage = resolve })
+        return {
+          records: [
+            { event: botEvent(1, 'Surviving reply', 1500, 2) },
+            { event: botEvent(2, 'Rolled-back live reply', 9000, 5) },
+          ],
+          hasMore: false,
+        }
+      }
+      return { records: [{ event: botEvent(1, 'Surviving reply', 1500, 2) }], hasMore: false }
+    },
+  })
+  t.after(() => host.dispose())
+
+  // Cold fillTail (replaceStale: false) starts on r1.
+  assert.equal(host.rt.chatTail('s1'), undefined)
+  await waitFor(() => releasePage !== undefined)
+  // Live reply arrives on r1, then the log rolls back to r2 before statAfterRead.
+  host.rt.emitSessionEvent('s1', { type: 'turn/start', seq: 2, time: 8900, data: { turn: 5 } })
+  host.rt.emitSessionEvent('s1', botEvent(3, 'Rolled-back live reply', 9000, 5))
+  currentRev = 'r2'
+  releasePage()
+
+  await waitFor(() => existsSync(tailPath) && JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'r2', { timeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1', lastAt: 1500, preview: 'Surviving reply', lastBotAt: 1500, latestTurn: 2, revision: 'r2',
+  }, 'cold fillTail drift rollback must upgrade to replaceStale and drop r1 live reply')
+  assert.deepEqual(host.rt.chatTail('s1'), { lastAt: 1500, preview: 'Surviving reply', lastBotAt: 1500, latestTurn: 2 })
+  assert.equal(host.pageCalls, 2)
+})
+
+test('P2-1 (exit sync flush): flushPendingTailsSync skips snapshots whose expectRevision has not yet been verified', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-sync-expect-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+
+  let statSeq = 0
+  let releaseExpectStat
+  const host = makeHost({
+    home,
+    bots,
+    history: { s1: [botEvent(1, 'Rolled-back r1 reply', 9000, 5)] },
+    statImpl: async () => {
+      statSeq += 1
+      if (statSeq <= 2) return { revision: 'r1' }
+      await new Promise(resolve => { releaseExpectStat = resolve })
+      return { revision: 'r2' }
+    },
+  })
+  t.after(() => host.dispose())
+
+  assert.equal(host.rt.chatTail('s1'), undefined)
+  await waitFor(() => releaseExpectStat !== undefined, { timeoutMs: 1000 })
+
+  // Host disposes while persistTail is still waiting on expectRevision verification (log already rolled back to r2).
+  const disposePromise = host.dispose()
+  assert.equal(existsSync(tailPath), false, 'sync exit flush must not commit an unverified expectRevision snapshot')
+  releaseExpectStat()
+  await disposePromise
+  assert.equal(existsSync(tailPath), false, 'rolled-back snapshot must not be written after expectRevision mismatch')
+})
+
+test('P2-2 (cold read turn/end flush & no orphan overlay): cold fillTail flushes in-flight turn/end and expectRevision mismatch leaves no orphan staleLiveOverlays', async (t) => {
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+
+  // 1. turn/end during a cold fillTail (replaceStale: false) must flush on publish.
+  const home1 = mkdtempSync(join(tmpdir(), 'ds-bot-tail-cold-turnend-'))
+  t.after(() => rmSync(home1, { recursive: true, force: true, maxRetries: 5 }))
+  const tailPath1 = join(home1, 'chat-tails', 'b1.json')
+  let rev1 = 'r1'
+  let releasePage1
+  let flushCalls1 = 0
+  const host1 = makeHost({
+    home: home1,
+    bots,
+    history: {},
+    statImpl: async () => ({ revision: rev1 }),
+    pageImpl: async () => {
+      await new Promise(resolve => { releasePage1 = resolve })
+      return { records: [{ event: botEvent(1, 'Initial reply', 1000, 1) }], hasMore: false }
+    },
+  })
+  const session1 = { id: 's1' }
+  host1.ctx.sessions = {
+    async flush(target) {
+      if (target === session1) {
+        flushCalls1 += 1
+        rev1 = 'r2'
+      }
+      return true
+    },
+  }
+  t.after(() => host1.dispose())
+
+  assert.equal(host1.rt.chatTail('s1'), undefined)
+  await waitFor(() => releasePage1 !== undefined)
+  for (const fn of host1.ctx.listeners.get('session/event') ?? []) {
+    fn(session1, botEvent(2, 'Live reply during cold read', 2000, 2))
+    fn(session1, { type: 'turn/end', seq: 3, time: 2010, data: { turn: 2 } })
+  }
+  releasePage1()
+  await waitFor(() => existsSync(tailPath1) && JSON.parse(readFileSync(tailPath1, 'utf8')).revision === 'r2', { timeoutMs: 1000 })
+  assert.equal(flushCalls1, 1, 'turn/end during cold fillTail must flush before stamping revision')
+  assert.deepEqual(JSON.parse(readFileSync(tailPath1, 'utf8')), {
+    session: 's1', lastAt: 2000, preview: 'Live reply during cold read', lastBotAt: 2000, latestTurn: 2, revision: 'r2',
+  })
+  await host1.dispose()
+
+  // 2. expectRevision mismatch while a cold fillTail is in flight hands off flushSession without creating an orphan staleLiveOverlays entry.
+  const home2 = mkdtempSync(join(tmpdir(), 'ds-bot-tail-orphan-overlay-'))
+  t.after(() => rmSync(home2, { recursive: true, force: true, maxRetries: 5 }))
+  const tailPath2 = join(home2, 'chat-tails', 'b1.json')
+  let rev2 = 'r1'
+  let statSeq2 = 0
+  let releasePage2A
+  let releaseExpectStat2
+  let releasePage2B
+  let flushCalls2 = 0
+  const session2 = { id: 's1' }
+  const host2 = makeHost({
+    home: home2,
+    bots,
+    history: {},
+    statImpl: async () => {
+      statSeq2 += 1
+      if (statSeq2 === 3) {
+        await new Promise(resolve => { releaseExpectStat2 = resolve })
+        return { revision: 'r2' }
+      }
+      return { revision: rev2 }
+    },
+    pageImpl: async (_args, calls) => {
+      if (calls === 1) {
+        await new Promise(resolve => { releasePage2A = resolve })
+        return { records: [{ event: botEvent(1, 'Initial', 1000, 1) }], hasMore: false }
+      }
+      if (calls === 2) {
+        await new Promise(resolve => { releasePage2B = resolve })
+        return { records: [{ event: botEvent(1, 'Initial', 1000, 1) }], hasMore: false }
+      }
+      return { records: [{ event: botEvent(1, 'Surviving after rollback', 1500, 2) }], hasMore: false }
+    },
+  })
+  host2.ctx.sessions = {
+    async flush(target) {
+      if (target === session2) {
+        flushCalls2 += 1
+        if (flushCalls2 === 1) rev2 = 'r3'
+      }
+      return true
+    },
+  }
+  t.after(() => host2.dispose())
+
+  // First cold read completes with an in-flight turn/end and pauses inside persistTail's expectRevision stat.
+  assert.equal(host2.rt.chatTail('s1'), undefined)
+  await waitFor(() => releasePage2A !== undefined)
+  for (const fn of host2.ctx.listeners.get('session/event') ?? []) {
+    fn(session2, { type: 'turn/end', seq: 2, time: 1010, data: { turn: 1 } })
+  }
+  releasePage2A()
+  await waitFor(() => releaseExpectStat2 !== undefined, { timeoutMs: 1000 })
+
+  // Trigger adopt -> starts a second cold fillTail (replaceStale: false) that pauses in pageImpl.
+  rev2 = 'r2'
+  host2.rt.triggerAdopted()
+  assert.equal(host2.rt.chatTail('s1'), undefined)
+  await waitFor(() => releasePage2B !== undefined, { timeoutMs: 1000 })
+
+  // Release first persistTail's expectRevision stat -> sees r2 !== r1 while cold fillTail #2 is in flight.
+  releaseExpectStat2()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // Now let cold fillTail #2 complete: it must flush session2 (advancing to r3) and leave no orphan overlay.
+  releasePage2B()
+  await waitFor(() => existsSync(tailPath2) && JSON.parse(readFileSync(tailPath2, 'utf8')).revision === 'r3', { timeoutMs: 1000 })
+  assert.equal(flushCalls2, 1, 'handed-off flushSession from expectRevision mismatch must run when cold fillTail publishes')
+
+  // Verify no orphan staleLiveOverlays was left behind: emit a live reply, then roll back via hydrate + replaceStale;
+  // an orphan overlay would have captured this live reply and merged it back into the rolled-back r4 tail.
+  for (const fn of host2.ctx.listeners.get('session/event') ?? []) {
+    fn(session2, botEvent(9, 'Must not stick in orphan overlay', 9000, 9))
+  }
+  await waitFor(() => JSON.parse(readFileSync(tailPath2, 'utf8')).preview === 'Must not stick in orphan overlay', { timeoutMs: 1000 })
+  rev2 = 'r4'
+  host2.rt.triggerAdopted()
+  // Hydrate sees r3 !== r4 and triggers replaceStale rebuild; only the r4 log event should survive.
+  host2.rt.chatTail('s1')
+  await waitFor(() => JSON.parse(readFileSync(tailPath2, 'utf8')).revision === 'r4', { timeoutMs: 1000 })
+  assert.deepEqual(JSON.parse(readFileSync(tailPath2, 'utf8')), {
+    session: 's1', lastAt: 1500, preview: 'Surviving after rollback', lastBotAt: 1500, latestTurn: 2, revision: 'r4',
+  })
+})
+
+test('P2-3 (inheritedTails rebuild flushes active session): cross-revision rebuild from live reply flushes active session before reading pages', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-inherited-flush-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+  mkdirSync(join(home, 'chat-tails'), { recursive: true })
+  writeFileSync(tailPath, JSON.stringify({
+    session: 's1', lastAt: 1000, preview: 'Old cached reply', lastBotAt: 1000, latestTurn: 1, revision: 'r1',
+  }), 'utf8')
+
+  let currentRev = 'r1'
+  const history = { s1: [botEvent(1, 'Old cached reply', 1000, 1)] }
+  const host = makeHost({
+    home,
+    bots,
+    history,
+    statImpl: async () => ({ revision: currentRev }),
+  })
+  const liveSession = { id: 's1' }
+  let flushCalls = 0
+  const sessionsSvc = Object.assign(new Map([['s1', liveSession]]), {
+    async flush(target) {
+      if (target === liveSession) {
+        flushCalls += 1
+        if (history.s1.length === 1) {
+          history.s1 = [...history.s1, botEvent(2, 'Unflushed live reply', 3000, 2)]
+        }
+        currentRev = 'r3'
+      }
+      return true
+    },
+  })
+  host.ctx.sessions = sessionsSvc
+  const origGet = host.ctx.get
+  host.ctx.get = name => (name === 'sessions' ? sessionsSvc : origGet(name))
+  t.after(() => host.dispose())
+
+  // Hydrate and verify against r1 -> sets inheritedTails('s1', { verifiedRevision: 'r1' }).
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Old cached reply')
+  await waitFor(() => host.statCalls >= 1)
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Log revision moved to r2 while a new live bot reply has not been flushed to disk yet.
+  currentRev = 'r2'
+  for (const fn of host.ctx.listeners.get('session/event') ?? []) {
+    fn(liveSession, botEvent(2, 'Unflushed live reply', 3000, 2))
+  }
+
+  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'r3', { timeoutMs: 1000 })
+  assert.ok(flushCalls >= 1, 'inheritedTails cross-revision rebuild must flush the active session before paging')
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1', lastAt: 3000, preview: 'Unflushed live reply', lastBotAt: 3000, latestTurn: 2, revision: 'r3',
+  })
+  assert.deepEqual(host.rt.chatTail('s1'), {
+    lastAt: 3000, preview: 'Unflushed live reply', lastBotAt: 3000, latestTurn: 2,
+  })
+})
+
+test('P3 (tightenExistingTails swap window): swapping chat-tails to an empty dir during dir chmod does not mark tailPermsTightened done', { skip: process.platform === 'win32' }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-tighten-swap-'))
+  const emptySwap = mkdtempSync(join(tmpdir(), 'ds-bot-tail-tighten-empty-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.after(() => rmSync(emptySwap, { recursive: true, force: true, maxRetries: 5 }))
+
+  const dir = join(home, 'chat-tails')
+  mkdirSync(dir, { recursive: true })
+  chmodSync(dir, 0o755)
+  const looseFile = join(dir, 'b2.json')
+  writeFileSync(looseFile, JSON.stringify({ session: 's2', lastAt: 1000, preview: 'Loose' }), 'utf8')
+  chmodSync(looseFile, 0o644)
+
+  const bots = {
+    b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] },
+    b2: { id: 'b2', sessionId: 's2', name: 'Beta', segments: [] },
+  }
+
+  const probe = await fsPromises.open(fileURLToPath(import.meta.url), 'r')
+  const proto = Object.getPrototypeOf(probe)
+  await probe.close()
+  const realChmod = proto.chmod
+  let swapped = false
+  proto.chmod = async function (...args) {
+    const res = await realChmod.apply(this, args)
+    if (!swapped && fstatSync(this.fd).isDirectory()) {
+      swapped = true
+      renameSync(dir, `${dir}-moved`)
+      renameSync(emptySwap, dir)
+    }
+    return res
+  }
+  const restore = () => { proto.chmod = realChmod }
+  t.after(restore)
+
+  const host = makeHost({
+    home,
+    bots,
+    history: { s1: [botEvent(1, 'Trigger write', 2000, 1)] },
+    leaseState: { valid: true, epoch: 1, serial: 1 },
+  })
+  t.after(() => host.dispose())
+
+  await waitFor(() => swapped, { timeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  restore()
+
+  // Put the original chat-tails directory (still holding loose 0o644 b2.json) back in place.
+  rmSync(dir, { recursive: true, force: true })
+  renameSync(`${dir}-moved`, dir)
+  assert.equal(statSync(looseFile).mode & 0o777, 0o644, 'b2.json should still be 0o644 before retry sweep')
+
+  // Next write calls scheduleTailPermsTighten(); since the interrupted sweep must NOT have set
+  // tailPermsTightened = true, the retry sweep now tightens b2.json to 0o600.
+  host.rt.chatTail('s1')
+  await waitFor(() => existsSync(join(dir, 'b1.json')), { timeoutMs: 1000 })
+  assert.ok(
+    await waitFor(() => (statSync(looseFile).mode & 0o777) === 0o600, { timeoutMs: 1000 }),
+    'tightenExistingTails must not mark done when directory changed during chmod before readdir',
+  )
+})
