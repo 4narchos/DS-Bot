@@ -2345,3 +2345,92 @@ test('P3 (tightenExistingTails swap window): swapping chat-tails to an empty dir
     'tightenExistingTails must not mark done when directory changed during chmod before readdir',
   )
 })
+
+test('R8 P1 (migrateOwnChatTail race): an in-flight cold fillTail started during rt.save() cannot wipe the migrated carried preview on revision drift', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-migrate-race-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  let freshRevision = 'r0'
+  let releaseColdPage
+  const coldPageStarted = new Promise(resolve => {
+    const releasePromise = new Promise(res => { releaseColdPage = res })
+    t._coldPage = { notifyStarted: resolve, waitRelease: () => releasePromise }
+  })
+
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const host = makeHost({
+    home,
+    bots,
+    history: {
+      s1: [
+        { type: 'turn/start', seq: 1, time: 1000, data: { turn: 9 } },
+        botEvent(2, 'Carry this preview', 5000, 9),
+      ],
+      's-fresh': [],
+    },
+    statImpl: async (id) => ({ revision: id === 's-fresh' ? freshRevision : 'r-old' }),
+    pageImpl: async (args) => {
+      const id = args.address.sessionId
+      if (id === 's-fresh') {
+        t._coldPage.notifyStarted()
+        await t._coldPage.waitRelease()
+      }
+      const events = id === 's1'
+        ? [
+            { type: 'turn/start', seq: 1, time: 1000, data: { turn: 9 } },
+            botEvent(2, 'Carry this preview', 5000, 9),
+          ]
+        : []
+      return { records: events.map(event => ({ event })), hasMore: false }
+    },
+  })
+  t.after(() => host.dispose())
+
+  host.rt.chatTail('s1')
+  await waitFor(() => host.rt.chatTail('s1'))
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+  await waitFor(() => existsSync(tailPath))
+
+  const origSave = host.rt.save
+  let saveIntercepted = false
+  host.rt.save = async (...args) => {
+    if (!saveIntercepted && host.rt.chatOf('b1') === 's-fresh') {
+      saveIntercepted = true
+      // Client poll hits chatTail('s-fresh') while rt.save() is still awaiting,
+      // launching a cold fillTail('s-fresh') before migrateOwnChatTail runs.
+      host.rt.chatTail('s-fresh')
+      await coldPageStarted
+    }
+    return origSave(...args)
+  }
+
+  host.rt.resolveAgent = async () => { throw Object.assign(new Error('Session not found'), { code: 'session/not-found' }) }
+  host.rt.desiredModel = async () => undefined
+  host.rt.resolveModel = async () => undefined
+  host.rt.defaultModel = async () => undefined
+  host.rt.sessionModelScope = async () => undefined
+  host.rt.applyModel = async () => {}
+
+  const result = await host.rt.recoverMissingSession('b1', 's1')
+  assert.equal(result.recovered, true)
+  assert.equal(result.sessionId, 's-fresh')
+  assert.equal(saveIntercepted, true)
+
+  // Post-switch metadata bumps s-fresh revision, then the pre-migration cold fillTail resumes.
+  freshRevision = 'r1'
+  releaseColdPage()
+  await new Promise(resolve => setTimeout(resolve, 60))
+
+  assert.deepEqual(host.rt.chatTail('s-fresh'), {
+    lastAt: 5000,
+    preview: 'Carry this preview',
+    lastBotAt: 5000,
+    carried: true,
+  })
+  const persisted = await waitFor(() => {
+    const data = JSON.parse(readFileSync(tailPath, 'utf8'))
+    return data.session === 's-fresh' ? data : undefined
+  })
+  assert.equal(persisted.preview, 'Carry this preview')
+  assert.equal(persisted.carried, true)
+})

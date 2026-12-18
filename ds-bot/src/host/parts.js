@@ -5921,6 +5921,10 @@ export function install(rt) {
     if (bot !== undefined && effectiveRoom === undefined && rt.chatOf?.(bot.id) === freshId) {
       if (job.manualClean === true || job.contentBlocked === true) {
         clearPendingVerify(freshId)
+        fillingTails.delete(freshId)
+        staleLiveOverlays.delete(freshId)
+        staleRefreshPending.delete(freshId)
+        inheritedTails.delete(freshId)
         incompleteTails.delete(freshId)
         incompleteRetryAt.delete(freshId)
         cappedTails.delete(freshId)
@@ -8365,6 +8369,10 @@ export function install(rt) {
     const merged = mergeTail(existing, carried)
     tails.set(freshId, merged)
     clearPendingVerify(freshId)
+    fillingTails.delete(freshId)
+    staleLiveOverlays.delete(freshId)
+    staleRefreshPending.delete(freshId)
+    pendingTailTurns.delete(freshId)
     inheritedTails.delete(freshId)
     incompleteTails.delete(freshId)
     incompleteRetryAt.delete(freshId)
