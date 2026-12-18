@@ -2,7 +2,14 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { createSubframeNavigationGuard, subframeNavigationAllowed } from '../src/frame-navigation.mjs'
+import {
+  createSubframeNavigationGuard,
+  installHostCookieIsolation,
+  isHostCookieRequestAllowed,
+  isTrustedTopLevelFrame,
+  subframeNavigationAllowed,
+  windowOpenAction,
+} from '../src/frame-navigation.mjs'
 
 const ORIGIN = 'http://127.0.0.1:4321'
 
@@ -523,17 +530,36 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
     { url: 'about:blank', origin: 'null' }, MAIN_FRAME,
   ]), trustedDetails), false)
 
-  // Once mounted, the preview is locked to its own loopback port: same-port reloads,
-  // in-document links, and localhost/127.0.0.1 spellings keep working, while untrusted
-  // preview code cannot pivot sideways to unrelated local ports (e.g. 17830).
+  // Once mounted, the preview is locked to its own canonical loopback origin (scheme +
+  // host + port): same-origin reloads and in-document links keep working, while untrusted
+  // preview code cannot pivot sideways to unrelated local ports (e.g. 17830) OR switch
+  // hostnames on the same port (`127.0.0.1:8734` -> `localhost:8734`, where Chromium may
+  // resolve `localhost` to `::1`, a different local listener and browser origin).
   const loaded = mockFrame({ url: preview, origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
   assert.equal(subframeNavigationAllowed(preview, ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('http://127.0.0.1:8734/preview/other.html', ORIGIN, loaded), true)
-  assert.equal(subframeNavigationAllowed('http://localhost:8734/preview/hmr.html', ORIGIN, loaded), true)
+  // Canonical IPv4 spelling of the exact same origin still passes, while switching to
+  // `localhost` on the same port is refused unless initiated by the trusted top-level app.
+  assert.equal(subframeNavigationAllowed('http://127.1:8734/preview/other.html', ORIGIN, loaded), true)
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/preview/hmr.html', ORIGIN, loaded), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/preview/hmr.html', ORIGIN, loaded, { initiator: { url: preview, origin: 'http://127.0.0.1:8734' } }), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/preview/hmr.html', ORIGIN, loaded, trustedDetails), true)
   assert.equal(subframeNavigationAllowed('about:blank', ORIGIN, loaded), true)
   assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, loaded), true)
-  // Trusted app-origin initiator on a direct child may switch ports (e.g. plugin restarts on a new port).
+  // Trusted app-origin initiator on a direct child may switch origins/ports (e.g. plugin restarts on a new port).
   assert.equal(subframeNavigationAllowed('http://localhost:9090/preview/', ORIGIN, loaded, trustedDetails), true)
+  // Reverse direction: a `localhost:8734` preview allows uppercase `LOCALHOST:8734` (same
+  // normalized origin) but refuses untrusted switches to `127.0.0.1:8734`.
+  const loadedLocalhost = mockFrame({ url: 'http://localhost:8734/preview/index.html', origin: 'http://localhost:8734' }, [MAIN_FRAME])
+  assert.equal(subframeNavigationAllowed('http://LOCALHOST:8734/preview/next.html', ORIGIN, loadedLocalhost), true)
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:8734/preview/next.html', ORIGIN, loadedLocalhost), false)
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:8734/preview/next.html', ORIGIN, loadedLocalhost, trustedDetails), true)
+  // Implicit default port 80 normalization: `http://127.0.0.1/a` and `http://127.0.0.1:80/b`
+  // share the same canonical origin, while `http://localhost/b` is a distinct origin.
+  const loadedPort80 = mockFrame({ url: 'http://127.0.0.1/app', origin: 'http://127.0.0.1' }, [MAIN_FRAME])
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:80/app/next', ORIGIN, loadedPort80), true)
+  assert.equal(subframeNavigationAllowed('http://localhost/app/next', ORIGIN, loadedPort80), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:80/app/next', ORIGIN, loadedPort80), false)
   // Untrusted self-navigation or missing initiator cannot jump to another loopback port.
   assert.equal(subframeNavigationAllowed('http://127.0.0.1:17830/v1/bots', ORIGIN, loaded), false)
   assert.equal(subframeNavigationAllowed('http://localhost:9090/other', ORIGIN, loaded, { initiator: { url: preview, origin: 'http://127.0.0.1:8734' } }), false)
@@ -546,6 +572,7 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
     `${ORIGIN}/`,
     `${ORIGIN}/settings`,
     'http://localhost:4321/',
+    'http://localhost:8734/',
     'http://127.0.0.1:17830/',
     'http://user:pass@127.0.0.1:8734/',
     'http://[::1]:8734/',
@@ -557,12 +584,14 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
     assert.equal(subframeNavigationAllowed(bad, ORIGIN, loaded), false, `loaded -> ${bad}`)
   }
 
-  // The confinement reaches descendants: a nested frame stays locked to the mounted port
-  // and cannot pivot to other loopback ports even with trusted details.
+  // The confinement reaches descendants: a nested frame stays locked to the mounted origin
+  // and cannot pivot to another hostname or port even with trusted details.
   const nested = mockFrame({ url: '', origin: 'null' }, [
     { url: preview, origin: 'http://127.0.0.1:8734' }, MAIN_FRAME,
   ])
-  assert.equal(subframeNavigationAllowed('http://localhost:8734/inner/frame.html', ORIGIN, nested), true)
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:8734/inner/frame.html', ORIGIN, nested), true)
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/inner/frame.html', ORIGIN, nested), false)
+  assert.equal(subframeNavigationAllowed('http://localhost:8734/inner/frame.html', ORIGIN, nested, trustedDetails), false)
   assert.equal(subframeNavigationAllowed('http://127.0.0.1:17830/v1/bots', ORIGIN, nested), false)
   assert.equal(subframeNavigationAllowed('http://localhost:9090/other', ORIGIN, nested, trustedDetails), false)
   assert.equal(subframeNavigationAllowed('http://evil.com/', ORIGIN, nested), false)
@@ -586,54 +615,251 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
   assert.equal(subframeNavigationAllowed(preview, ORIGIN, outerLoadedFrame(T1), trustedDetails), false)
 })
 
-test('loopback preview guard blocks cross-port 302 redirects even when Chromium preserves trusted initiatorOrigin (#4011)', () => {
+test('loopback preview guard blocks cross-origin and cross-port 302 redirects even when Chromium preserves trusted initiatorOrigin (#4011)', () => {
   const guard = createSubframeNavigationGuard(ORIGIN)
 
   // 1. Pre-commit 302 on initial mount: frameUrl is still '' / 'about:blank' and
-  //    details.initiator.origin is still ORIGIN. Same-port redirect is allowed, while
-  //    cross-port 302 (e.g. to DS Bot external API :17830) is blocked.
+  //    details.initiator.origin is still ORIGIN. Same-origin redirect is allowed, while
+  //    same-port hostname switches (`127.0.0.1` -> `localhost`) and cross-port 302s are blocked.
   const initialFrame = mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])
   assert.equal(guard.allowNavigate('http://127.0.0.1:8734/start', initialFrame, trustedDetails), true)
   assert.equal(guard.allowRedirect('http://127.0.0.1:8734/login', initialFrame, trustedDetails), true)
-  assert.equal(guard.allowRedirect('http://localhost:8734/login', initialFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.1:8734/login', initialFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://localhost:8734/login', initialFrame, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', initialFrame, trustedDetails), false)
   assert.equal(guard.allowRedirect(`${ORIGIN}/settings`, initialFrame, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://evil.com/', initialFrame, trustedDetails), false)
 
   // 2. Separate JS wrapper objects sharing the same Electron `frameTreeNodeId` preserve
-  //    the port approved in `will-frame-navigate` when `will-redirect` fires.
+  //    the origin approved in `will-frame-navigate` when `will-redirect` fires.
   const navFrame = { url: 'about:blank', origin: 'null', parent: MAIN_FRAME, frameTreeNodeId: 42 }
   const redirectFrame = { url: 'about:blank', origin: 'null', parent: MAIN_FRAME, frameTreeNodeId: 42 }
   assert.equal(guard.allowNavigate('http://127.0.0.1:8734/app', navFrame, trustedDetails), true)
   assert.equal(guard.allowRedirect('http://127.0.0.1:8734/app/', redirectFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://localhost:8734/app/', redirectFrame, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', redirectFrame, trustedDetails), false)
 
-  // 3. Committed preview frame: trusted app updates iframe src within :8734, server
-  //    returns 302 -> :17830 while Chromium preserves trusted initiatorOrigin. Refused.
+  // 3. Committed preview frame: trusted app updates iframe src within `127.0.0.1:8734`,
+  //    server returns 302 -> `localhost:8734` or `:17830` while Chromium preserves trusted
+  //    initiatorOrigin. Both are refused.
   const committed = mockFrame({ url: 'http://127.0.0.1:8734/page', origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
   assert.equal(guard.allowNavigate('http://127.0.0.1:8734/next', committed, trustedDetails), true)
   assert.equal(guard.allowRedirect('http://127.0.0.1:8734/next/', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://localhost:8734/next/', committed, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', committed, trustedDetails), false)
 
-  // 4. Committed preview frame: trusted app explicitly switches port :8734 -> :9090 via
-  //    will-frame-navigate. Redirects stay pinned strictly to :9090 (neither :17830 nor
-  //    bouncing back to :8734 is allowed on that redirect chain).
+  // 4. Committed preview frame: trusted app explicitly switches origin (`127.0.0.1:8734` ->
+  //    `localhost:8734` or `127.0.0.1:9090`) via will-frame-navigate. Redirects stay pinned
+  //    strictly to the newly approved origin.
+  assert.equal(guard.allowNavigate('http://localhost:8734/start', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://localhost:8734/dashboard', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:8734/old', committed, trustedDetails), false)
   assert.equal(guard.allowNavigate('http://127.0.0.1:9090/start', committed, trustedDetails), true)
   assert.equal(guard.allowRedirect('http://127.0.0.1:9090/dashboard', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://localhost:9090/dashboard', committed, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', committed, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://127.0.0.1:8734/old', committed, trustedDetails), false)
 
   // 5. Redirect without a prior allowNavigate approval fails closed on uncommitted frames,
-  //    and stays pinned to the mounted port on committed frames even with trustedDetails.
+  //    and stays pinned to the mounted origin on committed frames even with trustedDetails.
   const freshFrame = mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])
   assert.equal(guard.allowRedirect('http://127.0.0.1:8734/start', freshFrame, trustedDetails), false)
   const untrackedCommitted = mockFrame({ url: 'http://127.0.0.1:8734/a', origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
   assert.equal(guard.allowRedirect('http://127.0.0.1:8734/b', untrackedCommitted, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://localhost:8734/b', untrackedCommitted, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', untrackedCommitted, trustedDetails), false)
 
-  // 6. Navigating to an inert/non-loopback URL clears the frame's approved loopback port.
+  // 6. Navigating to an inert/non-loopback URL clears the frame's approved loopback origin.
   assert.equal(guard.allowNavigate('about:srcdoc', initialFrame, trustedDetails), true)
   assert.equal(guard.allowRedirect('http://127.0.0.1:8734/stale', initialFrame, trustedDetails), false)
   assert.equal(guard.allowNavigate('about:blank', committed, trustedDetails), true)
   assert.equal(guard.allowRedirect('http://127.0.0.1:9090/stale', committed, trustedDetails), false)
+})
+
+test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS and strips Cookie/Set-Cookie on all other ports/origins (#4011)', () => {
+  // Exact Host HTTP and WS requests with browser- or Host-origin initiator keep cookies.
+  assert.equal(isHostCookieRequestAllowed(`${ORIGIN}/`, ORIGIN), true)
+  assert.equal(isHostCookieRequestAllowed(`${ORIGIN}/api/bot`, ORIGIN, ORIGIN), true)
+  assert.equal(isHostCookieRequestAllowed('ws://127.0.0.1:4321/ws', ORIGIN, ORIGIN), true)
+  assert.equal(isHostCookieRequestAllowed('http://127.1:4321/api/bot', ORIGIN, ORIGIN), true)
+  // Default port 80/443 equivalence works for http/ws and https/wss.
+  assert.equal(isHostCookieRequestAllowed('http://127.0.0.1:80/api', 'http://127.0.0.1', 'http://127.0.0.1'), true)
+  assert.equal(isHostCookieRequestAllowed('ws://127.0.0.1:80/ws', 'http://127.0.0.1', 'http://127.0.0.1'), true)
+  assert.equal(isHostCookieRequestAllowed('wss://127.0.0.1:443/ws', 'https://127.0.0.1', 'https://127.0.0.1'), true)
+
+  // Every other local port, loopback hostname alias, scheme mismatch, userinfo trick,
+  // or cross-origin/opaque initiator is refused.
+  for (const [url, initiator] of [
+    ['http://127.0.0.1:8734/preview', ORIGIN],
+    ['http://127.0.0.1:8734/api', 'http://127.0.0.1:8734'],
+    ['ws://127.0.0.1:8734/hmr', 'http://127.0.0.1:8734'],
+    ['https://127.0.0.1:4321/', ORIGIN],
+    ['wss://127.0.0.1:4321/ws', ORIGIN],
+    ['http://localhost:4321/', ORIGIN],
+    ['http://[::1]:4321/', ORIGIN],
+    ['http://127.0.0.2:4321/', ORIGIN],
+    ['http://user:pass@127.0.0.1:4321/', ORIGIN],
+    ['https://example.test/image.png', ORIGIN],
+    // Same-site cross-port CSRF from a preview iframe targeting the Host origin itself:
+    [`${ORIGIN}/api/bot`, 'http://127.0.0.1:8734'],
+    // Opaque sandboxed iframe targeting the Host origin:
+    [`${ORIGIN}/api/bot`, 'null'],
+    [`${ORIGIN}/api/bot`, ''],
+  ]) {
+    assert.equal(isHostCookieRequestAllowed(url, ORIGIN, initiator), false, `${url} (init=${String(initiator)})`)
+  }
+  assert.equal(isHostCookieRequestAllowed(`${ORIGIN}/`, ''), false)
+  assert.equal(isHostCookieRequestAllowed('not-a-url', ORIGIN), false)
+
+  // End-to-end webRequest hook behavior: strips Cookie/Cookie2 and Set-Cookie/Set-Cookie2
+  // case-insensitively while preserving non-cookie headers and Host requests.
+  let beforeSend = null
+  let headersReceived = null
+  let currentOrigin = ORIGIN
+  const fakeSession = {
+    webRequest: {
+      onBeforeSendHeaders(fn) { beforeSend = fn },
+      onHeadersReceived(fn) { headersReceived = fn },
+    },
+  }
+  assert.equal(installHostCookieIsolation(fakeSession, () => currentOrigin), true)
+  assert.equal(typeof beforeSend, 'function')
+  assert.equal(typeof headersReceived, 'function')
+
+  const runBeforeSend = (details) => {
+    let result
+    beforeSend(details, (res) => { result = res })
+    return result
+  }
+  const runHeadersReceived = (details) => {
+    let result
+    headersReceived(details, (res) => { result = res })
+    return result
+  }
+
+  // Host request keeps Cookie & Set-Cookie untouched.
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-auth-4321=secret', Accept: 'application/json' },
+  }), {})
+  assert.deepEqual(runHeadersReceived({
+    url: `${ORIGIN}/?token=one`,
+    responseHeaders: { 'Set-Cookie': ['dsh-auth-4321=secret; HttpOnly; SameSite=Strict'] },
+  }), {})
+
+  // Preview iframe initial load, subresource, and WebSocket have Cookie stripped.
+  for (const [url, initiatorOrigin] of [
+    ['http://127.0.0.1:8734/frame', ORIGIN],
+    ['http://127.0.0.1:8734/api', 'http://127.0.0.1:8734'],
+    ['ws://127.0.0.1:8734/ws', 'http://127.0.0.1:8734'],
+    [`${ORIGIN}/api/bot`, 'http://127.0.0.1:8734'],
+  ]) {
+    const out = runBeforeSend({
+      url,
+      initiatorOrigin,
+      requestHeaders: { cookie: 'dsh-auth-4321=secret', Cookie2: 'x=1', 'X-Custom': 'keep' },
+    })
+    assert.deepEqual(out, { requestHeaders: { 'X-Custom': 'keep' } }, url)
+  }
+
+  // Preview server Set-Cookie response is stripped so it cannot poison or evict Host cookies.
+  const respOut = runHeadersReceived({
+    url: 'http://127.0.0.1:8734/frame',
+    initiatorOrigin: ORIGIN,
+    responseHeaders: {
+      'set-cookie': ['dsh-auth-4321=evil; Path=/'],
+      'SET-COOKIE2': ['y=2'],
+      'content-type': ['text/html'],
+    },
+  })
+  assert.deepEqual(respOut, { responseHeaders: { 'content-type': ['text/html'] } })
+
+  // Uninitialized or throwing origin getter fails closed and still strips Cookie.
+  currentOrigin = undefined
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/`,
+    requestHeaders: { Cookie: 'dsh-auth-4321=secret', Accept: '*/*' },
+  }), { requestHeaders: { Accept: '*/*' } })
+})
+
+test('windowOpenAction and isTrustedTopLevelFrame confine about:blank popups strictly to the trusted top-level app frame (#4011)', () => {
+  const previewFrame = mockFrame({ url: 'http://127.0.0.1:8734/frame', origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
+  const sameOriginSubframe = mockFrame({ url: `${ORIGIN}/sub`, origin: ORIGIN }, [MAIN_FRAME])
+  const dyingFrame = {
+    get parent() { throw new Error('destroyed') },
+    get origin() { throw new Error('destroyed') },
+  }
+
+  assert.equal(isTrustedTopLevelFrame(MAIN_FRAME, ORIGIN, MAIN_FRAME), true)
+  assert.equal(isTrustedTopLevelFrame({ url: `${ORIGIN}/`, origin: ORIGIN, parent: null, frameTreeNodeId: 7 }, ORIGIN, { frameTreeNodeId: 7 }), true)
+  assert.equal(isTrustedTopLevelFrame(previewFrame, ORIGIN, MAIN_FRAME), false)
+  assert.equal(isTrustedTopLevelFrame(sameOriginSubframe, ORIGIN, MAIN_FRAME), false)
+  assert.equal(isTrustedTopLevelFrame({ url: `${ORIGIN}/`, origin: ORIGIN, parent: null }, ORIGIN, MAIN_FRAME), false)
+  assert.equal(isTrustedTopLevelFrame(dyingFrame, ORIGIN, MAIN_FRAME), false)
+  assert.equal(isTrustedTopLevelFrame(null, ORIGIN, MAIN_FRAME), false)
+
+  // DSH sign-in from the trusted top-level app frame: about:blank with Host referrer is allowed.
+  assert.equal(windowOpenAction({
+    url: 'about:blank',
+    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
+  }, ORIGIN, MAIN_FRAME), 'allow-blank')
+  assert.equal(windowOpenAction({
+    url: 'about:blank',
+    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
+    frame: MAIN_FRAME,
+  }, ORIGIN, MAIN_FRAME), 'allow-blank')
+
+  // Untrusted preview iframe (with or without referrer, with or without explicit frame)
+  // is denied for about:blank — never creates an unguarded child window.
+  assert.equal(windowOpenAction({
+    url: 'about:blank',
+    referrer: { url: 'http://127.0.0.1:8734/', policy: 'strict-origin-when-cross-origin' },
+  }, ORIGIN, MAIN_FRAME), 'deny')
+  assert.equal(windowOpenAction({
+    url: 'about:blank',
+    referrer: { url: '', policy: 'no-referrer' },
+  }, ORIGIN, MAIN_FRAME), 'deny')
+  assert.equal(windowOpenAction({
+    url: 'about:blank',
+    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
+    frame: previewFrame,
+  }, ORIGIN, MAIN_FRAME), 'deny')
+  assert.equal(windowOpenAction({
+    url: 'about:blank',
+    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
+    frame: sameOriginSubframe,
+  }, ORIGIN, MAIN_FRAME), 'deny')
+  assert.equal(windowOpenAction({
+    url: 'about:blank',
+    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
+    frame: null,
+  }, ORIGIN, MAIN_FRAME), 'deny')
+  assert.equal(windowOpenAction({
+    url: 'about:blank',
+    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
+    frame: dyingFrame,
+  }, ORIGIN, MAIN_FRAME), 'deny')
+
+  // External link clicks from the main app (with `noopener,noreferrer` -> empty referrer,
+  // or with Host referrer) open externally without creating an Electron window.
+  assert.equal(windowOpenAction({
+    url: 'https://example.test/docs',
+    referrer: { url: '', policy: 'no-referrer' },
+  }, ORIGIN, MAIN_FRAME), 'open-external')
+  assert.equal(windowOpenAction({
+    url: 'https://example.test/docs',
+    referrer: { url: `${ORIGIN}/`, policy: 'strict-origin-when-cross-origin' },
+  }, ORIGIN, MAIN_FRAME), 'open-external')
+
+  // Preview iframe trying to open an external URL with its own referrer or frame is denied.
+  assert.equal(windowOpenAction({
+    url: 'https://evil.example/phish',
+    referrer: { url: 'http://127.0.0.1:8734/', policy: 'strict-origin-when-cross-origin' },
+  }, ORIGIN, MAIN_FRAME), 'deny')
+  assert.equal(windowOpenAction({
+    url: 'https://evil.example/phish',
+    referrer: { url: '', policy: 'no-referrer' },
+    frame: previewFrame,
+  }, ORIGIN, MAIN_FRAME), 'deny')
 })

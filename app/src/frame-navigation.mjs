@@ -47,13 +47,16 @@ function loopbackHostOf(parsed) {
 }
 
 // A plain `http:` URL on a loopback host that is NOT the privileged app origin itself.
-// The app origin is matched by effective port too: `http://localhost:<appPort>` and
-// `http://127.0.0.1:<appPort>` (and `[::1]`) are the same server however the host is
-// spelled, so comparing origins string-wise would let a subframe re-enter the privileged
-// application through a loopback spelling variant.
+// The app origin is excluded by effective port too: `http://localhost:<appPort>` and
+// `http://127.0.0.1:<appPort>` (and `[::1]`) can target the same local Host server however
+// the host is spelled, so excluding by port blocks loopback spelling variants into the app.
+// For allowed preview targets we return the canonical normalized `origin` (`scheme + host
+// + effective port` via WHATWG URL) so mounted previews and 302 redirects stay pinned to
+// one exact origin and cannot pivot from `127.0.0.1:<port>` to `localhost:<port>` (which
+// Chromium may resolve to `::1`, a different local listener and browser origin).
 function effectivePortOf(parsed) {
   if (parsed.port) return parsed.port
-  return parsed.protocol === 'https:' ? '443' : '80'
+  return parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? '443' : '80'
 }
 
 function loopbackPreviewOf(rawUrl, origin) {
@@ -73,7 +76,7 @@ function loopbackPreviewOf(rawUrl, origin) {
   const port = effectivePortOf(parsed)
   const originIsLoopback = loopbackHostOf(originParsed) !== undefined || originParsed.hostname === '[::1]'
   if (originIsLoopback && port === effectivePortOf(originParsed)) return undefined
-  return { host, port }
+  return { host, port, origin: parsed.origin }
 }
 
 // Walking a destroyed frame's getters throws; the guard reads every one of them inside a
@@ -151,8 +154,8 @@ function isDeepViewHtmlFrameUrl(rawUrl, origin) {
  * `details` is Electron's `will-frame-navigate`/`will-redirect` event payload when the
  * caller has it: its `initiator` (a WebFrameMain) must prove the trusted app origin for a
  * first outer Canvas mount. `options` carries event-kind context that cannot be read off
- * the Electron payload itself (`isRedirect`, and the `approvedLoopbackPort` recorded when
- * `will-frame-navigate` admitted a loopback mount or port switch). Every frame, ancestor
+ * the Electron payload itself (`isRedirect`, and the `approvedLoopbackOrigin` recorded when
+ * `will-frame-navigate` admitted a loopback mount or origin switch). Every frame, ancestor
  * and initiator getter that throws — destroyed frames do — closes the decision rather
  * than degrading it.
  */
@@ -160,8 +163,8 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
   if (typeof url !== 'string' || url === '') return false
   try {
     const isRedirect = options?.isRedirect === true
-    const approvedLoopbackPort = typeof options?.approvedLoopbackPort === 'string' && options.approvedLoopbackPort !== ''
-      ? options.approvedLoopbackPort
+    const approvedLoopbackOrigin = typeof options?.approvedLoopbackOrigin === 'string' && options.approvedLoopbackOrigin !== ''
+      ? loopbackPreviewOf(options.approvedLoopbackOrigin, origin)?.origin
       : undefined
     let frameUrl = ''
     let frameOrigin = ''
@@ -225,15 +228,16 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
 
     // Loopback preview confinement (#4011): once any ancestor — or the navigating frame
     // itself — sits on a non-app loopback URL, the whole subtree is bound to that mounted
-    // loopback port (just as a Canvas subtree is bound to its ticket). Reloads and
-    // in-document navigation on the same port keep working, while untrusted preview code
-    // and nested iframes cannot pivot sideways to unrelated local services (e.g. DS Bot's
-    // external API port 17830, other DSH instances, or local OAuth/MCP servers). Only a
-    // direct child of the top-level app frame initiated by the trusted app origin may
-    // switch the iframe to a different loopback preview port — and a server-side 302
-    // redirect (`isRedirect === true`) may NEVER switch ports on its own even though
-    // Chromium preserves the original trusted `initiator.origin === origin`: it must stay
-    // on the mounted port (or the specific port just approved by `will-frame-navigate`).
+    // canonical loopback origin (scheme + host + port, just as a Canvas subtree is bound
+    // to its ticket). Reloads and in-document navigation on the exact same origin keep
+    // working, while untrusted preview code and nested iframes cannot pivot sideways to
+    // unrelated local ports or switch hostnames on the same port (`127.0.0.1:<p>` ->
+    // `localhost:<p>`, where Chromium may resolve `localhost` to `::1`). Only a direct
+    // child of the top-level app frame initiated by the trusted app origin may switch the
+    // iframe to a different loopback preview origin — and a server-side 302 redirect
+    // (`isRedirect === true`) may NEVER switch origins on its own even though Chromium
+    // preserves the original trusted `initiator.origin === origin`: it must stay on the
+    // mounted origin (or the specific origin just approved by `will-frame-navigate`).
     const mountedLoopback = loopbackPreviewOf(frameUrl, origin)
       ?? chain.map(entry => loopbackPreviewOf(entry.url, origin)).find(Boolean)
     if (mountedLoopback !== undefined) {
@@ -241,15 +245,15 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
       const targetLoopback = loopbackPreviewOf(url, origin)
       if (targetLoopback === undefined) return false
       if (isRedirect) {
-        const canUseApprovedSwitch = approvedLoopbackPort !== undefined
+        const canUseApprovedSwitch = approvedLoopbackOrigin !== undefined
           && chain.length === 1
           && typeof origin === 'string' && origin !== ''
           && chain[0].origin === origin
           && initiatorOrigin === origin
-        const expectedPort = canUseApprovedSwitch ? approvedLoopbackPort : mountedLoopback.port
-        return targetLoopback.port === expectedPort
+        const expectedOrigin = canUseApprovedSwitch ? approvedLoopbackOrigin : mountedLoopback.origin
+        return targetLoopback.origin === expectedOrigin
       }
-      if (targetLoopback.port === mountedLoopback.port) return true
+      if (targetLoopback.origin === mountedLoopback.origin) return true
       return chain.length === 1
         && typeof origin === 'string' && origin !== ''
         && chain[0].origin === origin
@@ -299,11 +303,12 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     // because the CSP token list spells no secure loopback either.
     // On a pre-commit server redirect (`isRedirect === true`), Chromium keeps
     // `initiator.origin === origin` and `frameUrl === ''`/`'about:blank'`: pin the
-    // redirect strictly to `approvedLoopbackPort` recorded by `will-frame-navigate` so a
-    // preview server on port 8734 cannot 302-pivot to an unrelated local port like 17830.
+    // redirect strictly to `approvedLoopbackOrigin` recorded by `will-frame-navigate` so a
+    // preview server on `127.0.0.1:8734` cannot 302-pivot to `localhost:8734` or another
+    // local port like 17830.
     const initialLoopback = loopbackPreviewOf(url, origin)
     if (initialLoopback !== undefined) {
-      if (isRedirect && initialLoopback.port !== approvedLoopbackPort) return false
+      if (isRedirect && initialLoopback.origin !== approvedLoopbackOrigin) return false
       return (frameUrl === '' || frameUrl === 'about:blank')
         && chain.length === 1
         && typeof origin === 'string' && origin !== ''
@@ -348,9 +353,10 @@ const MAX_TRACKED_FRAME_NODES = 512
 
 /**
  * Stateful per-WebContents subframe guard pairing `will-frame-navigate` and `will-redirect`.
- * Records the loopback preview port approved by `will-frame-navigate` for each frame so
- * `will-redirect` can permit same-port dev-server redirects before commit while blocking
- * cross-port 302 pivots that inherit the app's trusted `initiator.origin`.
+ * Records the canonical loopback preview origin approved by `will-frame-navigate` for each
+ * frame so `will-redirect` can permit same-origin dev-server redirects before commit while
+ * blocking cross-port and cross-hostname (e.g. `127.0.0.1` -> `localhost`) 302 pivots that
+ * inherit the app's trusted `initiator.origin`.
  */
 export function createSubframeNavigationGuard(origin) {
   const byFrame = new WeakMap()
@@ -361,25 +367,25 @@ export function createSubframeNavigationGuard(origin) {
     return typeof id === 'number' && Number.isInteger(id) ? id : undefined
   }
 
-  const getApprovedPort = (frame) => {
+  const getApprovedOrigin = (frame) => {
     if (frame == null || typeof frame !== 'object') return undefined
     const nodeId = readNodeId(frame)
     if (nodeId !== undefined && byNodeId.has(nodeId)) return byNodeId.get(nodeId)
     return byFrame.get(frame)
   }
 
-  const setApprovedPort = (frame, port) => {
+  const setApprovedOrigin = (frame, approvedOrigin) => {
     if (frame == null || typeof frame !== 'object') return
     const nodeId = readNodeId(frame)
-    if (port === undefined) {
+    if (approvedOrigin === undefined) {
       byFrame.delete(frame)
       if (nodeId !== undefined) byNodeId.delete(nodeId)
       return
     }
-    byFrame.set(frame, port)
+    byFrame.set(frame, approvedOrigin)
     if (nodeId !== undefined) {
       byNodeId.delete(nodeId)
-      byNodeId.set(nodeId, port)
+      byNodeId.set(nodeId, approvedOrigin)
       if (byNodeId.size > MAX_TRACKED_FRAME_NODES) {
         const oldest = byNodeId.keys().next().value
         if (oldest !== undefined) byNodeId.delete(oldest)
@@ -393,24 +399,200 @@ export function createSubframeNavigationGuard(origin) {
       if (!allowed) return false
       try {
         const target = loopbackPreviewOf(url, origin)
-        setApprovedPort(frame, target?.port)
+        setApprovedOrigin(frame, target?.origin)
       } catch {
-        // Destroyed frame getter after allow: fail closed so no stale port is trusted.
+        // Destroyed frame getter after allow: fail closed so no stale origin is trusted.
         return false
       }
       return true
     },
     allowRedirect(url, frame = null, details = undefined) {
-      let approvedLoopbackPort
+      let approvedLoopbackOrigin
       try {
-        approvedLoopbackPort = getApprovedPort(frame)
+        approvedLoopbackOrigin = getApprovedOrigin(frame)
       } catch {
         return false
       }
       return subframeNavigationAllowed(url, origin, frame, details, {
         isRedirect: true,
-        approvedLoopbackPort,
+        approvedLoopbackOrigin,
       })
     },
+  }
+}
+
+const REQUEST_COOKIE_HEADERS = new Set(['cookie', 'cookie2'])
+const RESPONSE_COOKIE_HEADERS = new Set(['set-cookie', 'set-cookie2'])
+
+function stripHeaders(headers, blocked) {
+  if (!headers || typeof headers !== 'object') return null
+  let changed = false
+  const next = {}
+  for (const [key, value] of Object.entries(headers)) {
+    if (blocked.has(key.toLowerCase())) {
+      changed = true
+      continue
+    }
+    next[key] = value
+  }
+  return changed ? next : null
+}
+
+/**
+ * Whether a request in the desktop default session is allowed to send Host `Cookie`
+ * headers and accept `Set-Cookie` responses. Cookies in RFC 6265 are host-scoped, not
+ * port-scoped, so without this guard Chromium sends the Host's `HttpOnly; SameSite=Strict`
+ * owner cookie to every other service on `127.0.0.1:<previewPort>` (iframe initial load,
+ * fetch/XHR, images, WebSockets) and lets preview servers poison or evict the Host's
+ * cookie jar via `Set-Cookie`. Requiring both exact Host origin (http/ws scheme family +
+ * canonical hostname + effective port) and a browser- or Host-origin initiator also blocks
+ * cross-port same-site CSRF from preview iframes against the Host.
+ */
+export function isHostCookieRequestAllowed(rawUrl, hostOrigin, initiatorOrigin = undefined) {
+  if (typeof rawUrl !== 'string' || rawUrl === '' || typeof hostOrigin !== 'string' || hostOrigin === '') {
+    return false
+  }
+  let parsed
+  let originParsed
+  try {
+    parsed = new URL(rawUrl)
+    originParsed = new URL(hostOrigin)
+  } catch {
+    return false
+  }
+  if (parsed.username !== '' || parsed.password !== '') return false
+  if (originParsed.protocol === 'http:') {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'ws:') return false
+  } else if (originParsed.protocol === 'https:') {
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'wss:') return false
+  } else {
+    return false
+  }
+  if (parsed.hostname !== originParsed.hostname) return false
+  if (effectivePortOf(parsed) !== effectivePortOf(originParsed)) return false
+  if (initiatorOrigin !== undefined && initiatorOrigin !== originParsed.origin) return false
+  return true
+}
+
+/**
+ * Installs default-session webRequest hooks that strip `Cookie` on outbound requests and
+ * `Set-Cookie` on responses for every non-Host origin (or non-Host initiator), keeping
+ * Host owner cookies strictly scoped to the Host's exact origin + port.
+ */
+export function installHostCookieIsolation(ses, getOrigin) {
+  const webRequest = ses?.webRequest
+  if (
+    !webRequest
+    || typeof webRequest.onBeforeSendHeaders !== 'function'
+    || typeof webRequest.onHeadersReceived !== 'function'
+  ) {
+    return false
+  }
+  const readOrigin = typeof getOrigin === 'function' ? getOrigin : () => getOrigin
+
+  webRequest.onBeforeSendHeaders((details, callback) => {
+    let allow = false
+    try {
+      allow = isHostCookieRequestAllowed(details?.url, readOrigin(), details?.initiatorOrigin)
+    } catch {
+      allow = false
+    }
+    if (!allow) {
+      const requestHeaders = stripHeaders(details?.requestHeaders, REQUEST_COOKIE_HEADERS)
+      if (requestHeaders !== null) {
+        callback({ requestHeaders })
+        return
+      }
+    }
+    callback({})
+  })
+
+  webRequest.onHeadersReceived((details, callback) => {
+    let allow = false
+    try {
+      allow = isHostCookieRequestAllowed(details?.url, readOrigin(), details?.initiatorOrigin)
+    } catch {
+      allow = false
+    }
+    if (!allow) {
+      const responseHeaders = stripHeaders(details?.responseHeaders, RESPONSE_COOKIE_HEADERS)
+      if (responseHeaders !== null) {
+        callback({ responseHeaders })
+        return
+      }
+    }
+    callback({})
+  })
+
+  return true
+}
+
+/**
+ * Whether `frame` proves it is the trusted top-level app frame on `origin` (never a
+ * subframe, never an opaque/foreign frame, and matching `expectedMainFrame` when given).
+ * Destroyed frames throw on getter reads and fail closed.
+ */
+export function isTrustedTopLevelFrame(frame, origin, expectedMainFrame = undefined) {
+  if (typeof origin !== 'string' || origin === '' || frame == null || typeof frame !== 'object') return false
+  try {
+    if (frame.parent !== null) return false
+    if (frame.origin !== origin) return false
+    if (expectedMainFrame != null && frame !== expectedMainFrame) {
+      const frameId = frame.frameTreeNodeId
+      const mainId = expectedMainFrame.frameTreeNodeId
+      if (typeof frameId !== 'number' || !Number.isInteger(frameId) || frameId !== mainId) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function referrerOriginOf(details) {
+  const raw = details?.referrer?.url
+  if (typeof raw !== 'string' || raw === '') return ''
+  try {
+    return new URL(raw).origin
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Decides how `webContents.setWindowOpenHandler` handles a `window.open()` request:
+ * - `'allow-blank'`: ONLY for `about:blank` initiated by the trusted top-level app frame
+ *   (used by DSH sign-in to reserve a hidden popup before redirecting externally; must
+ *   still be re-verified against `child.webContents.opener` in `did-create-window`).
+ * - `'open-external'`: deny creating an Electron window and hand the URL to the OS browser.
+ * - `'deny'`: refuse completely without creating a window or opening externally.
+ */
+export function windowOpenAction(details, origin, expectedMainFrame = undefined) {
+  if (typeof origin !== 'string' || origin === '' || details == null || typeof details !== 'object') return 'deny'
+  try {
+    const url = typeof details.url === 'string' ? details.url : ''
+    if (url === '') return 'deny'
+
+    // If the initiating frame is supplied, it must prove it is the trusted top-level app
+    // frame. Any subframe (loopback preview iframe, Canvas, srcdoc) is refused outright.
+    const hasFrame = 'frame' in details && details.frame !== undefined
+    if (hasFrame && !isTrustedTopLevelFrame(details.frame, origin, expectedMainFrame)) {
+      return 'deny'
+    }
+
+    const refOrigin = referrerOriginOf(details)
+    if (refOrigin === null) return 'deny'
+
+    // Reserved blank windows are allowed only when the referrer proves the exact Host
+    // origin (blocking preview iframes, `noreferrer`, and opaque sandboxes up front;
+    // `did-create-window` independently enforces `child.webContents.opener === mainFrame`).
+    if (url === 'about:blank') {
+      return refOrigin === origin ? 'allow-blank' : 'deny'
+    }
+
+    // Refuse external opens carrying a foreign referrer (e.g. a loopback preview iframe).
+    if (refOrigin !== '' && refOrigin !== origin) return 'deny'
+    return 'open-external'
+  } catch {
+    return 'deny'
   }
 }

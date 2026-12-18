@@ -70,6 +70,51 @@ export const state = {
   dock: { setIcon: () => {} },
 }
 
+// The cookies of the browser: the Host's address keeps one after the launch URL was used.
+const cookieJar = {
+  get: async ({ url } = {}) => {
+    if (url === undefined) return state.cookies.map(entry => ({ ...entry }))
+    const wanted = new URL(url)
+    return state.cookies.filter(entry => entry.domain === wanted.hostname).map(entry => ({ ...entry }))
+  },
+}
+
+const makeSession = (partition = 'default') => {
+  const webRequest = {
+    beforeSendHeaders: null,
+    headersReceived: null,
+    onBeforeSendHeaders(filterOrListener, maybeListener) {
+      const listener = typeof filterOrListener === 'function' ? filterOrListener : maybeListener
+      webRequest.beforeSendHeaders = typeof listener === 'function' ? listener : null
+    },
+    onHeadersReceived(filterOrListener, maybeListener) {
+      const listener = typeof filterOrListener === 'function' ? filterOrListener : maybeListener
+      webRequest.headersReceived = typeof listener === 'function' ? listener : null
+    },
+  }
+  return Object.assign(new EventEmitter(), {
+    cookies: cookieJar,
+    webRequest,
+    resolveProxy: async (url) => (typeof state.resolvedProxy === 'function' ? state.resolvedProxy(url) : (state.resolvedProxy ?? 'DIRECT')),
+    setProxy: async (config) => {
+      state.proxyConfigs.push(config)
+      if (!state.partitionProxies.has(partition)) state.partitionProxies.set(partition, [])
+      state.partitionProxies.get(partition).push(config)
+    },
+    closeAllConnections: async () => {
+      state.closedConnections ??= new Map()
+      state.closedConnections.set(partition, (state.closedConnections.get(partition) ?? 0) + 1)
+    },
+  })
+}
+
+const defaultSession = makeSession()
+
+export const session = {
+  defaultSession,
+  fromPartition: partition => makeSession(partition),
+}
+
 export class FakeWindow extends EventEmitter {
   constructor(options = {}) {
     super()
@@ -91,7 +136,7 @@ export class FakeWindow extends EventEmitter {
     this.shown = 0
     this.focused = 0
     this.webContents = new FakeWebContents(this)
-    state.windows.push(this)
+    if (!options._popup) state.windows.push(this)
   }
 
   isDestroyed() { return this.destroyed }
@@ -137,6 +182,7 @@ export class FakeWindow extends EventEmitter {
   async loadURL(url) {
     this.url = url
     this.webContents.mainFrame.url = url
+    try { this.webContents.mainFrame.origin = new URL(url).origin } catch { this.webContents.mainFrame.origin = '' }
     this.loaded.push(url)
     if (state.rejectLoads || this.rejectLoads) throw new Error(`the page ${url} did not load`)
     // 'request': the load stalls before the Host answers, so no cookie comes of it.
@@ -183,8 +229,10 @@ class FakeWebContents extends EventEmitter {
   constructor(win) {
     super()
     this.win = win
-    this.session = new EventEmitter()
-    this.mainFrame = {}
+    this.session = win?.options?.webPreferences?.session
+      ?? (win?.options?.webPreferences?.partition ? session.fromPartition(win.options.webPreferences.partition) : defaultSession)
+    this.mainFrame = { url: '', origin: '', parent: null, frameTreeNodeId: 1 }
+    this.opener = win?.options?.opener ?? null
     this.isDestroyed = () => this.win.destroyed
     this.getURL = () => this.win.url
     this.isLoading = () => false
@@ -195,7 +243,17 @@ class FakeWebContents extends EventEmitter {
       this.sent.push(args)
       if (args[0] === 'ds-bot:app-picker') answerPicker(this, args[1])
     }
-    this.setWindowOpenHandler = () => {}
+    this.windowOpenHandler = null
+    this.openedWindows = []
+    this.setWindowOpenHandler = (handler) => { this.windowOpenHandler = typeof handler === 'function' ? handler : null }
+    this.openWindow = (details, { opener = null } = {}) => {
+      const response = this.windowOpenHandler ? this.windowOpenHandler(details) : { action: 'allow' }
+      if (response?.action !== 'allow') return { response, child: null }
+      const child = new FakeWindow({ ...response.overrideBrowserWindowOptions, opener, _popup: true })
+      this.openedWindows.push(child)
+      this.emit('did-create-window', child, details)
+      return { response, child }
+    }
     this.insertCSS = async () => {}
     this.toggleDevTools = () => {}
     this.loadURL = async url => { await this.win.loadURL(url) }
@@ -363,34 +421,6 @@ export const clipboard = {
 }
 
 export const powerMonitor = new EventEmitter()
-
-// The cookies of the browser: the Host's address keeps one after the launch URL was used.
-const cookieJar = {
-  get: async ({ url } = {}) => {
-    if (url === undefined) return state.cookies.map(entry => ({ ...entry }))
-    const wanted = new URL(url)
-    return state.cookies.filter(entry => entry.domain === wanted.hostname).map(entry => ({ ...entry }))
-  },
-}
-
-const makeSession = (partition = 'default') => Object.assign(new EventEmitter(), {
-  cookies: cookieJar,
-  resolveProxy: async (url) => (typeof state.resolvedProxy === 'function' ? state.resolvedProxy(url) : (state.resolvedProxy ?? 'DIRECT')),
-  setProxy: async (config) => {
-    state.proxyConfigs.push(config)
-    if (!state.partitionProxies.has(partition)) state.partitionProxies.set(partition, [])
-    state.partitionProxies.get(partition).push(config)
-  },
-  closeAllConnections: async () => {
-    state.closedConnections ??= new Map()
-    state.closedConnections.set(partition, (state.closedConnections.get(partition) ?? 0) + 1)
-  },
-})
-
-export const session = {
-  defaultSession: makeSession(),
-  fromPartition: partition => makeSession(partition),
-}
 
 export const ipcMain = {
   handle: (channel, handler) => { state.ipc.set(channel, handler) },

@@ -50,7 +50,12 @@ import { createDeferredPrompt } from './update-prompt.mjs'
 import { CAPTION_HEIGHT, cssColor, frameOptions, framelessOn, keepVibrancy, materialOf, nativeThemeSource } from './window-frame.mjs'
 import { deferMaximizeOnShow, isAllowedWindowTitle, readWindowBounds, resolveRestoredBounds, watchWindowBounds, WINDOW_BOUNDS_FILE } from './window-bounds.mjs'
 import { pickPreferredLanguageTag } from './locale-match.mjs'
-import { createSubframeNavigationGuard } from './frame-navigation.mjs'
+import {
+  createSubframeNavigationGuard,
+  installHostCookieIsolation,
+  isTrustedTopLevelFrame,
+  windowOpenAction,
+} from './frame-navigation.mjs'
 import { zoomKey, zoomLevel } from './zoom-keys.mjs'
 import { appCommandHistoryDirection, matchBrowserViewSurfaceAction, matchForwardedShortcut } from './shortcut-match.mjs'
 import { clearDetectedAppsCache, detectInstalledAppsCached, openInExternalApp, OpenInAppStore, withinRoot } from './open-in-app.mjs'
@@ -324,8 +329,9 @@ let bootstrap
 // The launch URL is good for one use only: once a browser has carried it, no browser
 // carries it again.
 let tokenSpent = false
-// The download handler of the app's session is bound once, not once per window.
+// The download handler and Host cookie isolation of the app's session are bound once, not once per window.
 let downloadsBound = false
+let cookieIsolationBound = false
 // Quitting during the first run's import (its card or its copy) or a data move waits for it to
 // stop at a safe point, so that it leaves no half team and no temporary copy.
 let copying
@@ -718,6 +724,9 @@ async function start() {
 async function prepare() {
   // Open the start window first so nothing async (port checks, dynamic imports, or OS keychain
   // access) blocks the first paint (#2415, #2436). ChatGPT sign-in initializes lazily on first use.
+  if (!cookieIsolationBound) {
+    cookieIsolationBound = installHostCookieIsolation(session.defaultSession, () => origin)
+  }
   const openAt = Date.now()
   startWindow.open(startKind())
   startupStep('startWindow.open', openAt)
@@ -2636,7 +2645,10 @@ function createWindow() {
       reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
     })
   })
-  // The session is the same for every window of the app, so the handler is bound once.
+  // The session is the same for every window of the app, so the handlers are bound once.
+  if (!cookieIsolationBound) {
+    cookieIsolationBound = installHostCookieIsolation(contents.session, () => origin)
+  }
   if (!downloadsBound) {
     downloadsBound = true
     contents.session.on('will-download', downloadSaver({
@@ -2673,14 +2685,29 @@ function createWindow() {
   contents.on('dom-ready', () => { void contents.insertCSS(fonts) })
   const card = readFileSync(join(here, 'page-card.css'), 'utf8')
   contents.on('dom-ready', () => { void contents.insertCSS(card) })
-  contents.setWindowOpenHandler(({ url }) => {
+  contents.setWindowOpenHandler((details) => {
     // DSH's sign-in opens a blank window during the click and sends it to the sign-in page later.
-    if (url === 'about:blank') return { action: 'allow', overrideBrowserWindowOptions: { show: false, webPreferences: { sandbox: true, webviewTag: false } } }
-    openOutside(url)
+    // Only the trusted top-level app frame may reserve `about:blank`; untrusted subframes
+    // (such as loopback preview iframes) are denied outright.
+    const action = windowOpenAction(details, origin, contents.mainFrame)
+    if (action === 'allow-blank') {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          show: false,
+          webPreferences: { sandbox: true, webviewTag: false, contextIsolation: true, nodeIntegration: false },
+        },
+      }
+    }
+    if (action === 'open-external') openOutside(details.url)
     return { action: 'deny' }
   })
   contents.on('did-create-window', (child) => {
     const destroyChild = () => { if (!child.isDestroyed()) child.destroy() }
+    if (!isTrustedTopLevelFrame(child.webContents?.opener, origin, contents.mainFrame)) {
+      destroyChild()
+      return
+    }
     const timer = setTimeout(destroyChild, 30_000)
     timer.unref?.()
     const cleanup = () => {
@@ -2689,14 +2716,38 @@ function createWindow() {
     }
     child.once('closed', cleanup)
     win.once('closed', destroyChild)
-    const away = (event, url) => {
+    child.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }))
+    let handedOff = false
+    const awayMain = (event, url) => {
       if (url === 'about:blank') return
-      event.preventDefault()
-      openOutside(url)
+      event?.preventDefault?.()
+      if (!handedOff) {
+        handedOff = true
+        if (typeof url === 'string') openOutside(url)
+      }
       destroyChild()
     }
-    child.webContents.on('will-navigate', away)
-    child.webContents.on('will-redirect', away)
+    child.webContents.on('will-navigate', awayMain)
+    // Refuse every subframe navigation and redirect inside the temporary blank popup so it
+    // can never host an unguarded iframe; main-frame navigation hands off externally once.
+    child.webContents.on('will-frame-navigate', (navDetails) => {
+      if (navDetails?.isMainFrame !== true) {
+        navDetails?.preventDefault?.()
+        return
+      }
+      awayMain(navDetails, navDetails.url)
+    })
+    child.webContents.on('will-redirect', (redirDetails, legacyUrl, _isInPlace, legacyIsMainFrame) => {
+      const url = typeof redirDetails?.url === 'string' ? redirDetails.url : legacyUrl
+      const isMainFrame = typeof redirDetails?.isMainFrame === 'boolean'
+        ? redirDetails.isMainFrame
+        : legacyIsMainFrame === true
+      if (!isMainFrame) {
+        redirDetails?.preventDefault?.()
+        return
+      }
+      awayMain(redirDetails, url)
+    })
   })
   const subframeGuard = createSubframeNavigationGuard(origin)
   contents.on('will-frame-navigate', (details) => {
@@ -2705,7 +2756,7 @@ function createWindow() {
   })
   // Server-side redirects navigate the frame too, without ever firing will-frame-navigate:
   // a subframe redirect answers the same subframe guard (pinned to the approved loopback
-  // port so a preview server cannot 302-pivot to another local port), a main-frame redirect
+  // origin so a preview server cannot 302-pivot to another host/port), a main-frame redirect
   // the same same-origin rule as will-navigate, so neither can smuggle a navigation past them.
   contents.on('will-redirect', (details, legacyUrl) => {
     // Electron 44 passes one details object; the positional url argument is the deprecated form.
