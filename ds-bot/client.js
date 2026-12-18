@@ -81956,6 +81956,9 @@ function TeamSidebar(props) {
   (0, import_react67.useEffect)(() => {
     if (renameSection && !wideContent) actions.setSidebarPref?.("open");
   }, [renameSection]);
+  (0, import_react67.useEffect)(() => {
+    if (!wideContent && !drag) actions.endSectionRename?.();
+  }, [wideContent, drag]);
   useLandOnMainBot(roster, useSessions, actions);
   useReportReady(roster.ready, roster);
   const dragItemRef = (0, import_react67.useRef)(null);
@@ -82435,7 +82438,6 @@ function TeamSidebar(props) {
       if (last.left === "rail") {
         actions.setLeftDrawer?.(false);
         actions.setSidebarPref?.("rail");
-        actions.endSectionRename?.();
       } else {
         actions.setSidebarWidth?.(last.width);
         actions.setSidebarPref?.("open");

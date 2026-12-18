@@ -872,10 +872,15 @@ export function TeamSidebar(props) {
     [sections, order, wideContent],
   )
   useListGlide(listRef, wideContent, glideKey)
-  // The rail has no name field: a rename asked for there (section menu, palette) opens the full sidebar.
+  // The rail has no name field: a rename asked for there (section menu, palette) opens the full sidebar,
+  // and one left open when the sidebar settles into the rail ends, so a later request starts fresh.
+  // (A resize drag previews the rail before it commits, so it is left alone until it lands.)
   useEffect(() => {
     if (renameSection && !wideContent) actions.setSidebarPref?.('open')
   }, [renameSection])
+  useEffect(() => {
+    if (!wideContent && !drag) actions.endSectionRename?.()
+  }, [wideContent, drag])
   useLandOnMainBot(roster, useSessions, actions)
   useReportReady(roster.ready, roster)
   const dragItemRef = useRef(null)
@@ -1374,7 +1379,7 @@ export function TeamSidebar(props) {
       if (last === null) { dragState.cancel(false); return }
       // The drag is the latest explicit gesture: it takes back a yielded panel's room.
       actions.setPanelYield?.(false)
-      if (last.left === 'rail') { actions.setLeftDrawer?.(false); actions.setSidebarPref?.('rail'); actions.endSectionRename?.() }
+      if (last.left === 'rail') { actions.setLeftDrawer?.(false); actions.setSidebarPref?.('rail') }
       else {
         actions.setSidebarWidth?.(last.width)
         actions.setSidebarPref?.('open')

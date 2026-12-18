@@ -21,7 +21,7 @@ const react = {
   useCallback: fn => fn,
   useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: Symbol('Fragment'),
-  useEffect: effect => { effects?.push(effect) }, useLayoutEffect() {}, useState: initial => [initial, () => {}],
+  useEffect: (effect, deps) => { effects?.push({ effect, deps }) }, useLayoutEffect() {}, useState: initial => [initial, () => {}],
   useMemo: make => make(), useRef: current => ({ current }), useId: () => 'id',
 }
 const module = { exports: {} }
@@ -47,7 +47,7 @@ const walk = (node, match, out = []) => {
 }
 const named = name => node => String(node.props?.className ?? '').split(' ').includes(name)
 
-function renderRail({ bots, sections, saveSection, pref = 'rail', renameSection = null, setSidebarPref }) {
+function renderRail({ bots, sections, saveSection, pref = 'rail', renameSection = null, setSidebarPref, endSectionRename }) {
   const roster = {
     ready: true, bots, rooms: [], agents: [], sections,
     byId: Object.fromEntries(bots.map(bot => [bot.id, bot])), roomsById: {}, agentsById: {},
@@ -57,7 +57,7 @@ function renderRail({ bots, sections, saveSection, pref = 'rail', renameSection 
   const actions = Object.fromEntries(['openSession', 'openMenu', 'openPalette', 'openNewChat', 'toggleSidebar', 'clearUnread', 'reportError'].map(name => [name, () => {}]))
   const empty = new Map()
   return expand(TeamSidebar({
-    actions: { ...actions, saveSection, setSidebarPref },
+    actions: { ...actions, saveSection, setSidebarPref, endSectionRename },
     useSidebarPref: () => pref,
     useRoster: pick => pick(roster),
     useUi: pick => pick({ unread: {}, renameSection }),
@@ -115,17 +115,43 @@ test('the rail marks no pin on a row', () => {
   assert.equal(walk(tree, named('bt-pin')).length, 0)
 })
 
-test('a rename asked for from the rail opens the full sidebar; the full sidebar is left alone', () => {
-  const opened = []
-  const render = (pref, renameSection) => {
+// Renders the sidebar again and again, running each effect on its first render and whenever
+// its dependency list changed, as React does.
+function renderOver() {
+  const seen = []
+  return (options) => {
     effects = []
-    renderRail({ bots: [], sections: [{ id: 'sec-1', name: 'Writing' }], saveSection: () => {}, pref, renameSection, setSidebarPref: next => opened.push(next) })
-    for (const effect of effects) effect()
+    renderRail({ bots: [], sections: [{ id: 'sec-1', name: 'Writing' }], saveSection: () => {}, ...options })
+    const list = effects
     effects = null
+    list.forEach(({ effect, deps }, i) => {
+      const before = seen[i]
+      seen[i] = deps
+      if (!before || !deps || deps.some((dep, j) => !Object.is(dep, before[j]))) effect()
+    })
   }
-  render('rail', null)
-  render('open', 'sec-1')
-  assert.deepEqual(opened, [])
-  render('rail', 'sec-1')
-  assert.deepEqual(opened, ['open'])
+}
+
+test('a rename asked for from the rail opens the full sidebar, and one left behind there ends', () => {
+  const calls = []
+  const options = { setSidebarPref: pref => calls.push(`pref:${pref}`), endSectionRename: () => calls.push('end') }
+  const render = renderOver()
+  render({ ...options, pref: 'rail' })
+  assert.deepEqual(calls.filter(call => call !== 'end'), [])
+  calls.length = 0
+
+  // Asked for from the rail: the sidebar opens, and the request stays.
+  render({ ...options, pref: 'rail', renameSection: 'sec-1' })
+  assert.deepEqual(calls, ['pref:open'])
+  render({ ...options, pref: 'open', renameSection: 'sec-1' })
+  assert.deepEqual(calls, ['pref:open'])
+
+  // The sidebar settles into the rail with the name field still open: that rename ends.
+  render({ ...options, pref: 'rail', renameSection: 'sec-1' })
+  assert.deepEqual(calls, ['pref:open', 'end'])
+
+  // So the same section can be asked for again, and it opens again.
+  render({ ...options, pref: 'rail', renameSection: null })
+  render({ ...options, pref: 'rail', renameSection: 'sec-1' })
+  assert.deepEqual(calls, ['pref:open', 'end', 'pref:open'])
 })
