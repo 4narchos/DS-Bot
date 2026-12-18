@@ -325,6 +325,19 @@ export function install(rt) {
     clearSettledTimedOutState(agent)
   }
   const startupSessions = new Map()
+  const visibleSessions = new Map()
+  const beginVisibleCapabilities = (sessionId) => {
+    if (stopped || !sessionId) return () => {}
+    visibleSessions.set(sessionId, (visibleSessions.get(sessionId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (visibleSessions.get(sessionId) ?? 0) - 1
+      if (next > 0) visibleSessions.set(sessionId, next)
+      else visibleSessions.delete(sessionId)
+    }
+  }
   const inflightResolutions = new Map()
 
   const redact = value => (typeof rt.redactSecrets === 'function' ? rt.redactSecrets(String(value)) : String(value))
@@ -1884,7 +1897,8 @@ export function install(rt) {
       const remainingMs = firstPass ? totalTimeoutMs : Math.max(0, deadline - Date.now())
       firstPass = false
       const key = preparationKeyFor(agent, sessionId)
-      const needsPreparing = visible === true && !isStartup && hasPendingCapabilityWork(agent, sessionId)
+      const isVisible = visible === true || visibleSessions.has(sessionId)
+      const needsPreparing = isVisible && !isStartup && hasPendingCapabilityWork(agent, sessionId)
       let preparation = preparations.get(agent)
       const shouldPromoteQueued = !isStartup && preparation?.timedOut && !preparation.started && !preparation.retained
       // A request after a settings, secret, or pack change — or when any non-timed-out sibling
@@ -1970,9 +1984,14 @@ export function install(rt) {
     if (!bot) return
     if ((bot.capabilities ?? []).length === 0 && !loaded.get(sessionId)?.size && !mounts.get(agents.get(sessionId)?.deref())?.size) return
     const { visible, ...resolveOpts } = options ?? {}
-    const agent = await resolveCapabilityAgent(sessionId, { options: resolveOpts, rethrowTimeouts: true })
-    if (stopped || !agent) return
-    await prepare(agent, sessionId, { foreground: true, visible: visible === true })
+    const endVisible = visible === true ? beginVisibleCapabilities(sessionId) : undefined
+    try {
+      const agent = await resolveCapabilityAgent(sessionId, { options: resolveOpts, rethrowTimeouts: true })
+      if (stopped || !agent) return
+      await prepare(agent, sessionId, { foreground: true, visible: visible === true })
+    } finally {
+      endVisible?.()
+    }
   }
   const effectRegistered = new WeakSet()
   const releaseTrackedSession = (sessionId, agent) => {
@@ -2399,7 +2418,8 @@ export function install(rt) {
       const bot = botOfSession(agent.session.id)
       const sessionId = agent.session.id
       if ((bot?.capabilities ?? []).length > 0 || (loaded.get(sessionId)?.size ?? 0) > 0) {
-        await prepare(agent, sessionId, { signal })
+        const isVisible = visibleSessions.has(sessionId)
+        await prepare(agent, sessionId, { signal, foreground: isVisible, visible: isVisible })
       }
     } catch (error) {
       if (!stopped && !signal?.aborted) rt.warn('ds-bot: capability load failed: %s', redact(error))
@@ -2421,6 +2441,7 @@ export function install(rt) {
       backgroundLimiter.cancelAll()
       inflightResolutions.clear()
       startupSessions.clear()
+      visibleSessions.clear()
       const live = [...mounts.values()]
       const trackedAgents = new Set(mounts.keys())
       for (const reference of agents.values()) {
@@ -2465,6 +2486,7 @@ export function install(rt) {
     reconcileCapabilities: reconcile,
     scheduleCapabilitiesReconcile: scheduleReconcile,
     ensureCapabilities,
+    beginVisibleCapabilities,
     expandCapabilities: names => expandCapabilityNames(names, library()),
     changeCapabilityAttachment: changeAttachment,
     usePack,

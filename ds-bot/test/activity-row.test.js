@@ -774,7 +774,7 @@ test('ActivityIndicator renders localized DM Preparing tools before running beco
     }),
     useSessionStatus: sel => sel(new Map([['b1-part-2', { running: state.running }]])),
     useSession: sel => sel({ pendingSubmissions: [] }),
-    useLive: sel => sel({}),
+    useLive: sel => sel(state.live ?? {}),
     useWork: sel => sel(state.work),
     actions: { clearLive() {}, reportError() {} },
   })
@@ -819,12 +819,17 @@ test('ActivityIndicator renders localized DM Preparing tools before running beco
     assert.equal(textOf(findNode(tree, n => n.props?.className === 'bt-typing-label')), 'Preparing tools…')
 
     const liveTurnStart = Date.now() - 12_000
-    state = { running: true, work: { turns: { 'b1-part-2': liveTurnStart }, steered: {}, bots: {} } }
+    state = {
+      running: true,
+      live: { 'b1-part-2': { c1: { kind: 'tool', label: 'Running shell', at: liveTurnStart + 1000 } } },
+      work: { turns: { 'b1-part-2': liveTurnStart }, steered: {}, bots: {} },
+    }
     tree = render(React.createElement(ActivityIndicator, makeProps()))
     tree = render(React.createElement(ActivityIndicator, makeProps()))
     const rowLive = findNode(tree, n => n.props?.className === 'bt-typing')
     assert.ok(rowLive, 'ActivityIndicator stays visible when transitioning from prepare to live turn')
-    assert.notEqual(textOf(findNode(rowLive, n => n.props?.className === 'bt-typing-label')), 'Preparing tools…')
+    const liveLabel = textOf(findNode(rowLive, n => n.props?.className === 'bt-typing-label'))
+    assert.equal(liveLabel, 'Running shell…', 'live turn switches label off Preparing tools to running tool status')
     assert.match(textOf(findNode(rowLive, n => n.props?.className === 'bt-typing-time')), /^· (12|13)s$/, 'live turn keeps its own start time after prepare clears')
   } finally {
     offLocale()

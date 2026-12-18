@@ -1938,9 +1938,14 @@ export function install(rt) {
 
   const activityView = () => {
     const merged = {}
+    const dmActive = new Set()
     for (const [id, value] of Object.entries(activity)) {
       if (isQuietHandoff(live.get(id))) continue
-      if (!rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) merged[rt.chatOwners.get(id) ?? id] = value
+      if (!rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) {
+        const botId = rt.chatOwners.get(id) ?? id
+        merged[botId] = value
+        dmActive.add(botId)
+      }
     }
     for (const [id, value] of Object.entries(activity)) {
       if (isQuietHandoff(live.get(id))) continue
@@ -1955,14 +1960,20 @@ export function install(rt) {
     }
     for (const job of rt.switchJobs?.() ?? []) {
       if (isQuietEngineSwitch(job)) continue
-      if (job.roomId === undefined) merged[job.botId] = 'thinking'
-      else merged[job.botId ?? job.roomId] ??= 'thinking'
+      if (job.roomId === undefined) {
+        merged[job.botId] = 'thinking'
+        if (job.botId !== undefined) dmActive.add(job.botId)
+      } else {
+        merged[job.botId ?? job.roomId] ??= 'thinking'
+      }
     }
     for (const id of preparing.keys()) {
       if (rt.taskOwners?.has(id)) continue
       const owner = rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
-      if (botId !== undefined) merged[botId] ??= 'working'
+      if (botId === undefined) continue
+      if (owner === undefined && !dmActive.has(botId)) merged[botId] = 'working'
+      else merged[botId] ??= 'working'
     }
     // Only answerable foreground DM approvals alert the Bot's own mascot; group approvals
     // live on the group row/island (#1623) and background task approvals live in the task deck.

@@ -156,6 +156,8 @@ export interface HostRuntime {
   backgroundWaitMs: any
   /** @owner src/host/turns.js */
   beginPreparing: any
+  /** @owner src/host/capabilities.js */
+  beginVisibleCapabilities: any
   /** @owner src/host/room-reports.js */
   beginWithdrawingRelay: any
   /** @owner src/host/turns.js */

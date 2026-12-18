@@ -616,48 +616,55 @@ export function install(rt) {
             timings.leaseMs = elapsedSince(leaseStartedAt)
             // Activate/resolve the target Agent BEFORE ensuring capabilities so cold
             // session activation uses its own `activationTimeoutMs` budget and timing
-            // attribution.
-            const agent = await boundedDispatchStage(
-              () => resolveAgent(targetSessionId, activationOpts),
-              'session activation',
-              targetSessionId,
-              actTimeoutMs,
-              {
-                onTimeout: ({ elapsedMs }) => {
-                  timedOutStages.push('session activation')
-                  timings.resolveAgentMs = elapsedMs
+            // attribution. Register visibility before activation so cold `agent/created`
+            // capability mounts surface "Preparing tools" while silent wakes stay quiet.
+            const endVisible = wake !== false ? rt.beginVisibleCapabilities?.(targetSessionId) : undefined
+            let agent
+            try {
+              agent = await boundedDispatchStage(
+                () => resolveAgent(targetSessionId, activationOpts),
+                'session activation',
+                targetSessionId,
+                actTimeoutMs,
+                {
+                  onTimeout: ({ elapsedMs }) => {
+                    timedOutStages.push('session activation')
+                    timings.resolveAgentMs = elapsedMs
+                  },
+                  onLateRejection: (lateError, { elapsedMs }) => {
+                    rt.warn?.(
+                      'ds-bot: background delivery stage failed stage=%s sessionId=%s messageId=%s elapsedMs=%d errorCode=%s',
+                      'session activation',
+                      targetSessionId,
+                      exchangeId,
+                      elapsedMs,
+                      safeDispatchErrorCode(lateError),
+                    )
+                  },
+                  onComplete: ({ elapsedMs }) => {
+                    if (timings.resolveAgentMs === undefined) timings.resolveAgentMs = elapsedMs
+                  },
                 },
-                onLateRejection: (lateError, { elapsedMs }) => {
-                  rt.warn?.(
-                    'ds-bot: background delivery stage failed stage=%s sessionId=%s messageId=%s elapsedMs=%d errorCode=%s',
-                    'session activation',
-                    targetSessionId,
-                    exchangeId,
-                    elapsedMs,
-                    safeDispatchErrorCode(lateError),
-                  )
-                },
-                onComplete: ({ elapsedMs }) => {
-                  if (timings.resolveAgentMs === undefined) timings.resolveAgentMs = elapsedMs
-                },
-              },
-            )
+              )
 
-            // Delegate single-flight coalescing, config/secret keying, per-MCP timeout
-            // isolation, and visible preparation status directly to `capabilities.js` —
-            // never silently skip healthy MCP startup with a short outer timeout, and
-            // never flash preparation status for Bots without capabilities.
-            const ensureFn = typeof rt.ensureCapabilities === 'function' ? rt.ensureCapabilities : undefined
-            if (ensureFn !== undefined) {
-              const capStartedAt = performance.now()
-              const ensureOpts = wake !== false ? { ...activationOpts, visible: true } : activationOpts
-              try {
-                await ensureFn.call(rt, targetSessionId, ensureOpts)
-              } finally {
-                timings.capabilitiesMs = elapsedSince(capStartedAt)
+              // Delegate single-flight coalescing, config/secret keying, per-MCP timeout
+              // isolation, and visible preparation status directly to `capabilities.js` —
+              // never silently skip healthy MCP startup with a short outer timeout, and
+              // never flash preparation status for Bots without capabilities.
+              const ensureFn = typeof rt.ensureCapabilities === 'function' ? rt.ensureCapabilities : undefined
+              if (ensureFn !== undefined) {
+                const capStartedAt = performance.now()
+                const ensureOpts = wake !== false ? { ...activationOpts, visible: true } : activationOpts
+                try {
+                  await ensureFn.call(rt, targetSessionId, ensureOpts)
+                } finally {
+                  timings.capabilitiesMs = elapsedSince(capStartedAt)
+                }
+              } else {
+                timings.capabilitiesMs = 0
               }
-            } else {
-              timings.capabilitiesMs = 0
+            } finally {
+              endVisible?.()
             }
 
             const injectStartedAt = performance.now()

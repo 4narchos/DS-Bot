@@ -3385,3 +3385,81 @@ test('35. #1406 startup telemetry stays quiet when bots === 0 and keeps healthy 
   const diagEntries = await healthyEnv.rt.diagnostics.entries()
   assert.equal(diagEntries.some(entry => entry.source === 'startup'), false, 'healthy startup must not pollute diagnostics failure ring buffer')
 })
+
+test('36. #3759 cold session activation awaiting agent/created shows Preparing tools for visible callers (and stays silent for background callers)', async (t) => {
+  const visibleEntered = Promise.withResolvers()
+  const visibleRelease = Promise.withResolvers()
+  const deliveryEntered = Promise.withResolvers()
+  const deliveryRelease = Promise.withResolvers()
+  const bgEntered = Promise.withResolvers()
+  const bgRelease = Promise.withResolvers()
+  const state = startupTeam({ chief: undefined, worker: 'slow-cap', helper: 'delivery-cap' })
+  state.bots.bgWorker = { id: 'bgWorker', sessionId: 'bgWorker', name: 'BG', role: 'BG', lab: 'deepseek', instructions: '', capabilities: ['slow-cap'], createdAt: 4 }
+  state.rooms = {
+    r1: { id: 'r1', sessionId: 'r1', name: 'Ops', members: ['worker'], mode: 'admin', admin: 'worker', named: true, sessions: { worker: 'r1-worker' }, createdAt: 1 },
+  }
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      const createdAgents = new Map()
+      rt.resolveAgent = async (sid) => {
+        if (createdAgents.has(sid)) return createdAgents.get(sid)
+        const agent = sid === 'worker'
+          ? testAgent(sid, mounts, skills, { awaitMount: async () => { visibleEntered.resolve(); await visibleRelease.promise } })
+          : sid === 'helper'
+            ? testAgent(sid, mounts, skills, { awaitMount: async () => { deliveryEntered.resolve(); await deliveryRelease.promise } })
+            : sid === 'bgWorker'
+              ? testAgent(sid, mounts, skills, { awaitMount: async () => { bgEntered.resolve(); await bgRelease.promise } })
+              : testAgent(sid, mounts, skills)
+        createdAgents.set(sid, agent)
+        // Real DSH SessionController awaits `agent/created` listeners BEFORE resolveAgent returns.
+        const prepareCapabilities = ctx.listeners.get('agent/created')?.find(listener => listener.name === 'prepareCapabilities')
+        assert.ok(prepareCapabilities, 'prepareCapabilities listener must be registered')
+        await prepareCapabilities({ agent })
+        return agent
+      }
+    },
+  })
+  t.after(async () => {
+    visibleRelease.resolve()
+    deliveryRelease.resolve()
+    bgRelease.resolve()
+    await env.dispose()
+  })
+
+  // 1. Background cold activation without visible: true (e.g. script-schedules.js) must stay silent during agent/created.
+  const bgPending = env.rt.ensureCapabilities('bgWorker')
+  await withinBudget(bgEntered.promise, 1000, 'bg cold agent/created mount never entered')
+  assert.equal(env.rt.workView().bgWorker, undefined, 'background cold activation must not show DM preparing')
+  assert.equal(env.rt.activityView().bgWorker, undefined, 'background cold activation must not mark avatar working')
+  bgRelease.resolve()
+  await withinBudget(bgPending, 1000, 'bg cold ensureCapabilities never settled')
+
+  // 2. Visible cold activation (ensureCapabilities(..., { visible: true })) shows Preparing tools DURING agent/created,
+  // and DM preparing overrides concurrent group room activity in BOTH workView and activityView.
+  for (const listener of env.ctx.listeners.get('session/event') ?? []) {
+    if (listener.length >= 2) listener({ id: 'r1-worker' }, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+  }
+  assert.equal(env.rt.activityView().worker, 'thinking')
+  const visPending = env.rt.ensureCapabilities('worker', { visible: true })
+  await withinBudget(visibleEntered.promise, 1000, 'visible cold agent/created mount never entered')
+  assert.equal(env.rt.workView().worker?.tool, 'capabilities', 'cold ensureCapabilities({ visible: true }) must show Preparing tools during agent/created')
+  assert.equal(env.rt.workView().worker?.roomId, undefined, 'DM preparing takes precedence over group room work')
+  assert.equal(env.rt.activityView().worker, 'working', 'DM preparing overrides group activity so avatar matches DM preparing label')
+  visibleRelease.resolve()
+  await withinBudget(visPending, 1000, 'visible cold ensureCapabilities never settled')
+  assert.equal(env.rt.workView().worker?.roomId, 'r1', 'after DM preparing clears, group room work resumes cleanly')
+  assert.equal(env.rt.activityView().worker, 'thinking', 'after DM preparing clears, group room activity resumes cleanly')
+
+  // 3. Delivery wake path registers beginVisibleCapabilities before resolveAgent so cold agent/created is visible too.
+  const endVisible = env.rt.beginVisibleCapabilities('helper')
+  const delivPending = env.rt.resolveAgent('helper').finally(() => endVisible())
+  await withinBudget(deliveryEntered.promise, 1000, 'delivery cold agent/created mount never entered')
+  assert.equal(env.rt.workView().helper?.tool, 'capabilities', 'delivery beginVisibleCapabilities exposes Preparing tools during cold resolveAgent')
+  assert.equal(env.rt.activityView().helper, 'working')
+  deliveryRelease.resolve()
+  await withinBudget(delivPending, 1000, 'delivery cold resolveAgent never settled')
+  assert.equal(env.rt.workView().helper, undefined)
+  assert.equal(env.rt.activityView().helper, undefined)
+})
