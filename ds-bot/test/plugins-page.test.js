@@ -221,13 +221,16 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   let tree = draw()
 
   assert.match(textOf(tree), /Browser control/)
-  assert.match(textOf(tree), /browser:\/\/readonly/)
+  assert.match(textOf(tree), /browser:\/\/bot-browser/)
   assert.match(textOf(tree), /Ego Lite Browser/)
   assert.match(textOf(tree), /Notes MCP/)
+  // Read-only Browser is an internal fallback, not a competing tile in Browser control.
+  assert.equal(findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Read-only Browser')).length, 0)
 
   // Browser Control Stage & tiles render official marks; inactive tiles start without data-active.
   const stage = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
   assert.ok(stage)
+  assert.equal(stage.props['data-tone'], 'off')
   const botBrowserTileBefore = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Bot Browser'))[0]
   assert.ok(botBrowserTileBefore)
   assert.equal(botBrowserTileBefore.props['data-active'], undefined)
@@ -238,7 +241,7 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   assert.ok(findAll(generalSwitch, n => n.type === 'span' && n.props?.className === 'bt-switch-knob').length === 1)
 
   // Click "Use" on Bot Browser → stage switches to Bot Browser and plays activation sweep.
-  const useBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Use')[0]
+  const useBtn = findAll(botBrowserTileBefore, n => n.type === 'button' && textOf(n) === 'Use')[0]
   useBtn.props.onClick()
   await flush()
   assert.deepEqual(calls[0], ['slot', 'browser', 'builtin:bot-browser'])
@@ -249,20 +252,11 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   const stageAfter = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
   assert.ok(stageAfter)
   assert.match(textOf(stageAfter), /browser:\/\/bot-browser/)
+  assert.equal(stageAfter.props['data-tone'], 'ready')
   assert.equal(stageAfter.props['data-fresh'], '')
   const botBrowserTileAfter = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Bot Browser'))[0]
   assert.equal(botBrowserTileAfter.props['data-active'], '')
   assert.equal(botBrowserTileAfter.props['data-fresh'], '')
-
-  // Switching away within the 1100ms sweep window immediately clears `data-fresh` on the deactivated tile.
-  const backUseBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Use')[0]
-  backUseBtn.props.onClick()
-  await flush()
-  tree = draw()
-  tree = draw()
-  const botBrowserTileDeactivated = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Bot Browser'))[0]
-  assert.equal(botBrowserTileDeactivated.props['data-active'], undefined)
-  assert.equal(botBrowserTileDeactivated.props['data-fresh'], undefined)
 
   // Open Notes MCP detail subview → unsafe `javascript:` homepage is NOT rendered; per-Bot switches include `.bt-switch-knob`.
   const notesBtn = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Notes MCP'))[0]
@@ -275,7 +269,7 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   assert.ok(findAll(writerSwitch, n => n.type === 'span' && n.props?.className === 'bt-switch-knob').length === 1)
   writerSwitch.props.onClick()
   await flush()
-  assert.deepEqual(calls[2], ['bot', 'mcp:notes', 'writer', false])
+  assert.deepEqual(calls[1], ['bot', 'mcp:notes', 'writer', false])
 
   // Two-step remove confirmation executes removal.
   tree = draw()
@@ -283,7 +277,7 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   tree = draw()
   findAll(tree, n => n.type === 'button' && textOf(n) === 'Confirm remove')[0].props.onClick()
   await flush()
-  assert.deepEqual(calls[3], ['remove', 'mcp:notes'])
+  assert.deepEqual(calls[2], ['remove', 'mcp:notes'])
 
   // Back on main catalog, open Ego Lite Browser detail subview → safe `https:` links rendered with `noopener noreferrer`.
   tree = draw()
@@ -444,31 +438,56 @@ test('PluginsPage clears busyId when exec falls back to load(false) without wedg
   assert.equal(useBtnAfter.props.disabled, false)
 })
 
-test('PluginsPage keeps Use button on active read-only fallback when another browser is desired and reloads on live roster change', async () => {
-  const fallbackView = {
-    ...SAMPLE_VIEW,
+test('PluginsPage shows clean single Bot Browser stage with Switch when no third-party browser plugin exists, and reloads on live roster change', async () => {
+  const singleView = {
+    managerAvailable: true,
     slots: {
-      browser: { active: 'builtin:readonly', desired: 'dsh:dsh-ego-browser', status: 'restart-required', error: null, restartReason: 'no-hmr' },
+      browser: { active: 'builtin:bot-browser', desired: 'builtin:bot-browser', status: 'ready', error: null, restartReason: null },
     },
-    plugins: SAMPLE_VIEW.plugins.map(p => (p.id === 'builtin:readonly' ? { ...p, active: true, desired: false } : p)),
+    catalog: { fetchedAt: Date.now(), offline: false, errors: [] },
+    sources: [],
+    plugins: [
+      {
+        id: 'builtin:bot-browser', name: 'Bot Browser', description: 'Built-in browser',
+        category: 'browser', slot: 'browser', kind: 'builtin', installed: true, enabled: true, active: true, desired: true,
+        status: 'ready', builtin: true, supportsPerBot: false, offFor: [], toolPrefixes: ['browser_open'],
+      },
+      {
+        id: 'builtin:readonly', name: 'Read-only Browser', description: 'Read open page',
+        category: 'browser', slot: 'browser', kind: 'builtin', installed: true, enabled: false, active: false, desired: false,
+        status: 'inactive', builtin: true, supportsPerBot: false, offFor: [], toolPrefixes: ['read_browser'],
+      },
+    ],
   }
   let listCalls = 0
-  const currentRoster = { ...DEFAULT_ROSTER, plugins: { slots: { browser: { active: 'builtin:readonly' } } } }
-  const { draw } = mountPluginsPage({
-    view: fallbackView,
+  const currentRoster = { ...DEFAULT_ROSTER, plugins: { slots: { browser: { active: 'builtin:bot-browser' } } } }
+  const { draw, calls } = mountPluginsPage({
+    view: singleView,
     roster: currentRoster,
     actions: {
-      pluginsList: () => { listCalls += 1; return Promise.resolve(fallbackView) },
+      pluginsList: () => { listCalls += 1; return Promise.resolve(singleView) },
     },
   })
   draw()
   await flush()
   const tree = draw()
-  const readonlyTile = findAll(tree, n => n.props?.className === 'bt-plg-tile' && textOf(n).includes('Read-only Browser'))[0]
-  assert.ok(findAll(readonlyTile, n => n.type === 'button' && textOf(n) === 'Use').length === 1)
+  // Only the single Bot Browser stage card is rendered — no redundant tile grid or Read-only tile.
+  const stage = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
+  assert.ok(stage)
+  assert.equal(stage.props['data-tone'], 'ready')
+  assert.match(textOf(stage), /Bot Browser/)
+  assert.equal(findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile').length, 0)
+  assert.match(textOf(tree), /1 installed/)
+
+  // Direct Switch on the stage card toggles Bot Browser off (to internal read-only fallback).
+  const botSwitch = findAll(stage, n => n.type === 'button' && n.props?.role === 'switch' && n.props['aria-label'] === 'Bot Browser')[0]
+  assert.ok(botSwitch)
+  botSwitch.props.onClick()
+  await flush()
+  assert.deepEqual(calls[0], ['toggle', 'builtin:bot-browser', false])
   assert.equal(listCalls, 1)
 
-  currentRoster.plugins = { slots: { browser: { active: 'builtin:refs' } } }
+  currentRoster.plugins = { slots: { browser: { active: 'builtin:readonly' } } }
   draw()
   await flush()
   assert.equal(listCalls, 2)

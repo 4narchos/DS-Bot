@@ -83,6 +83,10 @@ function normalizeRetiredSlotEntry(entry) {
 
 const DEFAULT_BROWSER_SLOT_ID = 'builtin:bot-browser'
 const LEGACY_BROWSER_SLOT_ALIASES = new Set(['builtin:refs', 'builtin:script', 'builtin:task'])
+// Retired official browser MCP presets: hidden from uninstalled discovery (including
+// against older remote registries or cached official snapshots), while preserving any
+// user-installed snapshot or manually added custom MCP server.
+const RETIRED_OFFICIAL_BROWSER_PRESETS = new Set(['mcp:playwright-mcp', 'mcp:chrome-devtools-mcp'])
 
 function normalizeSlotTarget(slot, id) {
   if (typeof id !== 'string') return id
@@ -2769,8 +2773,8 @@ function oversizedConsentMessage(hashError) {
         enabled: active,
         active,
         desired,
-        status: active ? 'ready' : (desired && stat?.status === 'error' ? 'error' : 'inactive'),
-        error: desired && stat?.status === 'error' ? stat.error : null,
+        status: active ? 'ready' : (desired && (stat?.status === 'error' || stat?.status === 'unavailable') ? stat.status : 'inactive'),
+        error: desired && (stat?.status === 'error' || stat?.status === 'unavailable') ? stat.error : null,
         restartReason: null,
         builtin: true,
         custom: false,
@@ -2828,9 +2832,16 @@ function oversizedConsentMessage(hashError) {
         : ownStat
 
       if (entry.kind === 'mcp') {
-        const installed = entry.custom || own(store.enabled, entry.id) !== undefined || (slot && slotDesired(slot) === entry.id)
+        const installed = entry.custom
+          || own(store.enabled, entry.id) !== undefined
+          || (slot && slotDesired(slot) === entry.id)
+          || Boolean(own(store.snapshots, entry.id))
         const active = slot ? activeSlotTarget(slot) === entry.id : activeMounts.has(mountKey)
         const desired = slot ? slotDesired(slot) === entry.id : own(store.enabled, entry.id) === true
+        if (!entry.custom && !installed && !active && RETIRED_OFFICIAL_BROWSER_PRESETS.has(entry.id)
+          && (entry.sourceId === 'official' || entry.sourceId === 'bundled' || !entry.sourceId)) {
+          continue
+        }
         const failed = desired && stat?.status === 'error'
         items.push({
           id: entry.id,
@@ -2960,8 +2971,8 @@ function oversizedConsentMessage(hashError) {
         enabled: active,
         active,
         desired,
-        status: active ? 'ready' : (desired && stat?.status === 'error' ? 'error' : 'inactive'),
-        error: desired && stat?.status === 'error' ? stat.error : null,
+        status: active ? 'ready' : (desired && (stat?.status === 'error' || stat?.status === 'unavailable') ? stat.status : 'inactive'),
+        error: desired && (stat?.status === 'error' || stat?.status === 'unavailable') ? stat.error : null,
         restartReason: null,
         builtin: false,
         custom: false,

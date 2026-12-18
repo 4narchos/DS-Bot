@@ -44229,7 +44229,9 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-plg-stage-dot{width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-green)}
 .bt-plg-stage[data-tone=warn] .bt-plg-stage-dot{background:var(--bt-warn)}
 .bt-plg-stage[data-tone=error] .bt-plg-stage-dot{background:var(--bt-danger)}
+.bt-plg-stage[data-tone=off] .bt-plg-stage-dot{background:var(--bt-ink-3)}
 .bt-plg-stage-body{display:flex;align-items:center;gap:12px;padding:12px 14px}
+.bt-plg-stage-end{flex:none;display:inline-flex;align-items:center;gap:10px}
 .bt-plg-stage-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .bt-plg-stage-main:focus-visible,.bt-plg-stage-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px;border-radius:10px}
 .bt-plg-stage .bt-plg-icon{border-radius:10px}
@@ -88053,8 +88055,7 @@ function ImportCard({ flow, page = { url: "" }, busy, canApply = true, imports, 
 init_i18n();
 var KNOWN_BROWSER_LABELS = {
   "builtin:bot-browser": () => t("Bot Browser"),
-  "builtin:readonly": () => t("Read-only Browser"),
-  "mcp:chrome-devtools-mcp": () => "Chrome DevTools MCP"
+  "builtin:readonly": () => t("Read-only Browser")
 };
 function localizedNameFrom(locales) {
   if (!locales || typeof locales !== "object") return null;
@@ -93919,13 +93920,6 @@ var BotBrowserMark = () => svg2(
     strokeLinejoin: "round"
   })
 );
-var ChromeDevtoolsMark = () => svg2(
-  (0, import_react89.createElement)("path", { d: "M3.51 7.1A9.8 9.8 0 0 1 20.49 7.1H12a4.9 4.9 0 0 0-4.24 7.35Z", fill: "#EA4335" }),
-  (0, import_react89.createElement)("path", { d: "M20.49 7.1A9.8 9.8 0 0 1 12 21.8l4.24-7.35A4.9 4.9 0 0 0 12 7.1Z", fill: "#FBBC04" }),
-  (0, import_react89.createElement)("path", { d: "M12 21.8A9.8 9.8 0 0 1 3.51 7.1l4.25 7.35a4.9 4.9 0 0 0 8.48 0Z", fill: "#34A853" }),
-  (0, import_react89.createElement)("circle", { cx: 12, cy: 12, r: 5.05, fill: "#FFFFFF" }),
-  (0, import_react89.createElement)("circle", { cx: 12, cy: 12, r: 3.85, fill: "#4285F4" })
-);
 var ReadonlyBrowserMark = () => svg2(
   (0, import_react89.createElement)("rect", { x: 2.5, y: 4, width: 19, height: 16, rx: 3.2, stroke: "#3B82F6", strokeWidth: 1.6 }),
   (0, import_react89.createElement)("path", { d: "M2.5 8.5h19", stroke: "#3B82F6", strokeWidth: 1.4 }),
@@ -93968,8 +93962,7 @@ var ModularPluginMark = () => svg2(
 var ExtensionsClusterMark = ModularPluginMark;
 var PLUGIN_MARKS = {
   "builtin:bot-browser": BotBrowserMark,
-  "builtin:readonly": ReadonlyBrowserMark,
-  "mcp:chrome-devtools-mcp": ChromeDevtoolsMark
+  "builtin:readonly": ReadonlyBrowserMark
 };
 var DOMAIN_HINT_RULES = [
   [/(?:^|[-_:/\s])(acp|protocol|rpc|bridge)(?:$|[-_:/\s])/i, ProtocolMark],
@@ -94007,10 +94000,6 @@ var BROWSER_META = {
   "builtin:readonly": {
     url: "browser://readonly",
     traits: ["Sidebar browser", "Read current page", "Zero writes"]
-  },
-  "mcp:chrome-devtools-mcp": {
-    url: "browser://chrome-devtools",
-    traits: ["External window", "DOM & console", "CDP"]
   }
 };
 function browserMetaFor(plugin) {
@@ -94222,14 +94211,14 @@ function PluginIcon({ plugin, size = 36 }) {
     "aria-hidden": true
   }, (0, import_react91.createElement)(PluginMark, { plugin }));
 }
-function BrowserStage({ plugin, slotStatus, onOpen }) {
-  const fresh = useJustSwitched(plugin?.id ?? "");
+function BrowserStage({ plugin, slotStatus, isOff = false, onToggle = null, toggleDisabled = false, onOpen }) {
+  const fresh = useJustSwitched(isOff ? "off" : plugin?.id ?? "");
   if (!plugin) return null;
   const name = localizedField(plugin, "name") || plugin.name || plugin.id;
   const desc = localizedField(plugin, "description") || plugin.description || "";
   const meta = browserMetaFor(plugin);
-  const statusTone = slotStatus === "error" || slotStatus === "unavailable" || plugin.error ? "error" : slotStatus === "restart-required" || plugin.status === "restart-required" ? "warn" : "ready";
-  const statusLabel = statusTone === "error" ? t("Unavailable") : statusTone === "warn" ? t("Restart required") : t("In use");
+  const statusTone = slotStatus === "error" || slotStatus === "unavailable" || plugin.error ? "error" : slotStatus === "restart-required" || plugin.status === "restart-required" ? "warn" : isOff ? "off" : "ready";
+  const statusLabel = statusTone === "error" ? t("Unavailable") : statusTone === "warn" ? t("Restart required") : statusTone === "off" ? t("Off") : t("In use");
   return (0, import_react91.createElement)(
     "div",
     {
@@ -94278,11 +94267,21 @@ function BrowserStage({ plugin, slotStatus, onOpen }) {
           ) : null
         )
       ),
-      (0, import_react91.createElement)("button", {
-        type: "button",
-        className: "bt-plg-stage-btn",
-        onClick: () => onOpen(plugin.id)
-      }, t("Details"), (0, import_react91.createElement)(ChevronRightIcon))
+      (0, import_react91.createElement)(
+        "div",
+        { className: "bt-plg-stage-end" },
+        onToggle ? (0, import_react91.createElement)(Switch, {
+          on: !isOff && statusTone === "ready",
+          label: name,
+          disabled: toggleDisabled,
+          onChange: (next) => onToggle(plugin.id, next)
+        }) : null,
+        (0, import_react91.createElement)("button", {
+          type: "button",
+          className: "bt-plg-stage-btn",
+          onClick: () => onOpen(plugin.id)
+        }, t("Details"), (0, import_react91.createElement)(ChevronRightIcon))
+      )
     )
   );
 }
@@ -94309,7 +94308,7 @@ function Subview3({ title, onBack, end = null, children }) {
     children
   );
 }
-function PluginAction({ plugin, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent }) {
+function PluginAction({ plugin, singleBrowser = false, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent }) {
   const name = localizedField(plugin, "name") || plugin.name || plugin.id;
   const isBusy = busyId === plugin.id;
   const disabled = readOnly || busyId !== null;
@@ -94322,6 +94321,14 @@ function PluginAction({ plugin, managerAvailable, busyId, readOnly, onActivateSl
       disabled,
       onClick: () => onConsent(plugin.id)
     }, isBusy ? t("Approving…") : t("Approve"));
+  }
+  if (singleBrowser && plugin.id === "builtin:bot-browser") {
+    return (0, import_react91.createElement)(Switch, {
+      on: Boolean(plugin.active && plugin.desired !== false),
+      label: name,
+      disabled,
+      onChange: (next) => onToggle(plugin.id, next)
+    });
   }
   if (isSlot) {
     if (plugin.active && plugin.desired !== false) {
@@ -94383,14 +94390,14 @@ function PluginAction({ plugin, managerAvailable, busyId, readOnly, onActivateSl
     onChange: (next) => onToggle(plugin.id, next)
   });
 }
-function PluginTile({ plugin, managerAvailable, busyId, readOnly, onOpen, onActivateSlot, onInstall, onToggle, onCopy, onConsent }) {
+function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, readOnly, onOpen, onActivateSlot, onInstall, onToggle, onCopy, onConsent }) {
   const name = localizedField(plugin, "name") || plugin.name || plugin.id;
   const desc = localizedField(plugin, "description") || plugin.description || "";
   const isActive = Boolean(plugin.slot ? plugin.active && plugin.desired !== false : plugin.installed && plugin.enabled);
   const externalBrowser = isExternalBrowserPlugin(plugin);
   const fresh = useJustActivated(isActive);
   const subtitle = plugin.error ? hostText(plugin.error) : plugin.status === "restart-required" ? t("Restart required") : desc;
-  const tone = plugin.status === "error" || plugin.killed || plugin.status === "unverifiable" || plugin.error && !plugin.consentRequired ? "error" : plugin.status === "restart-required" || plugin.consentRequired ? "warn" : void 0;
+  const tone = plugin.status === "error" || plugin.status === "unavailable" || plugin.killed || plugin.status === "unverifiable" || plugin.error && !plugin.consentRequired ? "error" : plugin.status === "restart-required" || plugin.consentRequired ? "warn" : void 0;
   return (0, import_react91.createElement)(
     "div",
     {
@@ -94424,10 +94431,10 @@ function PluginTile({ plugin, managerAvailable, busyId, readOnly, onOpen, onActi
         subtitle ? (0, import_react91.createElement)("span", { className: "bt-plg-sub" }, subtitle) : null
       )
     ),
-    (0, import_react91.createElement)(PluginAction, { plugin, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
+    (0, import_react91.createElement)(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
   );
 }
-function PluginDetailView({ plugin, bots, managerAvailable, busyId, readOnly, onBack, onActivateSlot, onInstall, onToggle, onUpdate, onRemove, onBotToggle, onCopy, onConsent, Section: Section2, Row: Row4 }) {
+function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailable, busyId, readOnly, onBack, onActivateSlot, onInstall, onToggle, onUpdate, onRemove, onBotToggle, onCopy, onConsent, Section: Section2, Row: Row4 }) {
   const [confirmRemove, setConfirmRemove] = (0, import_react91.useState)(false);
   const name = localizedField(plugin, "name") || plugin.name || plugin.id;
   const desc = localizedField(plugin, "description") || plugin.description || "";
@@ -94461,7 +94468,7 @@ function PluginDetailView({ plugin, bots, managerAvailable, busyId, readOnly, on
           (0, import_react91.createElement)("span", { className: "bt-plg-detail-name" }, name),
           metaParts ? (0, import_react91.createElement)("span", { className: "bt-plg-detail-meta" }, metaParts) : null
         ),
-        plugin.consentRequired ? null : (0, import_react91.createElement)(PluginAction, { plugin, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
+        plugin.consentRequired ? null : (0, import_react91.createElement)(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
       ),
       plugin.error && !plugin.consentRequired ? (0, import_react91.createElement)("div", { className: "bt-plg-detail-err", role: "alert" }, hostText(plugin.error)) : null
     ),
@@ -94971,6 +94978,8 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
   const bots = roster?.bots ?? [];
   const browserSlot = view?.slots?.browser;
   const activeBrowserPlugin = plugins.find((p) => p.id === browserSlot?.active);
+  const desiredBrowserPlugin = browserSlot?.desired ? plugins.find((p) => p.id === browserSlot.desired) : null;
+  const botBrowserPlugin = plugins.find((p) => p.id === "builtin:bot-browser");
   const hasPendingRestart = Boolean(
     browserSlot?.status === "restart-required" || roster?.plugins?.pendingRestart || plugins.some((p) => p.status === "restart-required")
   );
@@ -94978,13 +94987,24 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
   const availableCategories = (0, import_react91.useMemo)(() => {
     const present = /* @__PURE__ */ new Set(["all", "browser"]);
     for (const p of plugins) {
+      if (p.id === "builtin:readonly") continue;
       if (p.slot) present.add(p.slot);
       if (p.category) present.add(p.category);
     }
     return CATEGORIES2.filter(([id]) => present.has(id));
   }, [plugins]);
+  const allVisibleBrowsers = (0, import_react91.useMemo)(
+    () => plugins.filter((p) => p.slot === "browser" && p.id !== "builtin:readonly"),
+    [plugins]
+  );
+  const singleBrowserMode = allVisibleBrowsers.length <= 1;
+  const stagePlugin = activeBrowserPlugin && activeBrowserPlugin.id !== "builtin:readonly" ? activeBrowserPlugin : desiredBrowserPlugin && desiredBrowserPlugin.id !== "builtin:readonly" ? desiredBrowserPlugin : botBrowserPlugin ?? activeBrowserPlugin;
+  const stageIsOff = Boolean(
+    stagePlugin?.id === "builtin:bot-browser" && browserSlot?.active === "builtin:readonly" && (!browserSlot?.desired || browserSlot.desired === "builtin:readonly")
+  );
+  const stageSlotStatus = stageIsOff ? "ready" : browserSlot?.status;
   const installedAll = (0, import_react91.useMemo)(
-    () => plugins.filter((p) => p.installed || p.active),
+    () => plugins.filter((p) => p.id !== "builtin:readonly" && (p.installed || p.active)),
     [plugins]
   );
   const activeInstalledIcons = (0, import_react91.useMemo)(
@@ -94996,7 +95016,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
     [plugins, query, category]
   );
   const browserList = (0, import_react91.useMemo)(
-    () => filtered.filter((p) => p.slot === "browser"),
+    () => filtered.filter((p) => p.slot === "browser" && p.id !== "builtin:readonly"),
     [filtered]
   );
   const generalInstalled = (0, import_react91.useMemo)(
@@ -95052,6 +95072,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
         key: detailPlugin.id,
         plugin: detailPlugin,
         bots,
+        singleBrowser: singleBrowserMode,
         managerAvailable: view?.managerAvailable === true,
         busyId,
         readOnly,
@@ -95107,7 +95128,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
             "div",
             { className: "bt-plg-sec-head" },
             (0, import_react91.createElement)("h3", null, t("Browser plugins")),
-            activeBrowserPlugin ? (0, import_react91.createElement)("span", { className: "bt-plg-sec-meta" }, `${t("In use")}: ${localizedField(activeBrowserPlugin, "name") || activeBrowserPlugin.name}`) : null
+            stagePlugin && !stageIsOff ? (0, import_react91.createElement)("span", { className: "bt-plg-sec-meta" }, `${t("In use")}: ${localizedField(stagePlugin, "name") || stagePlugin.name}`) : null
           ),
           (0, import_react91.createElement)(
             "div",
@@ -95115,6 +95136,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
             installedBrowser.map((plugin) => (0, import_react91.createElement)(PluginTile, {
               key: plugin.id,
               plugin,
+              singleBrowser: singleBrowserMode,
               managerAvailable: view?.managerAvailable === true,
               busyId,
               readOnly,
@@ -95227,17 +95249,21 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
           { className: "bt-plg-sec-head" },
           (0, import_react91.createElement)("h3", null, t("Browser control"))
         ),
-        !searching && activeBrowserPlugin ? (0, import_react91.createElement)(BrowserStage, {
-          plugin: activeBrowserPlugin,
-          slotStatus: browserSlot?.status,
+        !searching && stagePlugin ? (0, import_react91.createElement)(BrowserStage, {
+          plugin: stagePlugin,
+          slotStatus: stageSlotStatus,
+          isOff: stageIsOff,
+          onToggle: singleBrowserMode && stagePlugin.id === "builtin:bot-browser" ? handleToggle : null,
+          toggleDisabled: readOnly || busyId !== null,
           onOpen: (id) => setSubview({ plugin: id })
         }) : null,
-        (0, import_react91.createElement)(
+        searching || browserList.length > 1 ? (0, import_react91.createElement)(
           "div",
           { className: "bt-plg-grid" },
           browserList.map((plugin) => (0, import_react91.createElement)(PluginTile, {
             key: plugin.id,
             plugin,
+            singleBrowser: singleBrowserMode,
             managerAvailable: view?.managerAvailable === true,
             busyId,
             readOnly,
@@ -95248,7 +95274,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
             onCopy: handleCopy,
             onConsent: handleConsent
           }))
-        )
+        ) : null
       ) : null,
       generalInstalled.length > 0 ? (0, import_react91.createElement)(
         "section",

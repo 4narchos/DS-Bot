@@ -2534,6 +2534,58 @@ test('pre-upgrade saved provider slot with no catalog entry or slotPackages fail
   assert.equal(upgraded.rt.teamTools.some(tool => tool.name === 'browser_open'), false)
 })
 
+test('retired official Playwright MCP and Chrome DevTools MCP presets are hidden from uninstalled discovery while preserving custom/installed entries', async (t) => {
+  const remoteOfficial = {
+    schemaVersion: 1,
+    plugins: [
+      {
+        id: 'mcp:playwright-mcp',
+        name: 'Playwright MCP',
+        description: 'Official Playwright MCP',
+        category: 'browser',
+        slot: 'browser',
+        kind: 'mcp',
+        install: { mcp: { transport: 'stdio', packageSpec: '@playwright/mcp@latest', args: [] } },
+      },
+      {
+        id: 'mcp:chrome-devtools-mcp',
+        name: 'Chrome DevTools MCP',
+        description: 'Chrome DevTools MCP',
+        category: 'browser',
+        slot: 'browser',
+        kind: 'mcp',
+        install: { mcp: { transport: 'stdio', packageSpec: 'chrome-devtools-mcp@latest', args: [] } },
+      },
+      {
+        id: 'dsh:live-ext',
+        name: 'Live Extension',
+        description: 'Keep non-retired catalog entries',
+        category: 'tools',
+        kind: 'dsh',
+        install: { packageName: 'live-ext', spec: 'live-ext' },
+      },
+    ],
+  }
+  const { rt, call, stop } = startRuntime({
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify(remoteOfficial), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+
+  const listed = await call('plugins-list', { refresh: true })
+  assert.equal(listed.ok, true)
+  const ids = listed.value.plugins.map(p => p.id)
+  assert.equal(ids.includes('builtin:bot-browser'), true)
+  assert.equal(ids.includes('mcp:playwright-mcp'), false)
+  assert.equal(ids.includes('mcp:chrome-devtools-mcp'), false)
+  assert.equal(ids.includes('dsh:live-ext'), true)
+})
+
 test('toggling active Bot Browser or legacy builtin:refs off switches cleanly to Read-only Browser without escalating readonly', async (t) => {
   const { rt, call, stop } = startRuntime()
   t.after(stop)

@@ -1,6 +1,5 @@
 // Brand marks and clean domain metadata for DS Bot's Plugins panel.
-// - Bot Browser / Read-only Browser marks: original DS Bot browser icons
-// - Chrome mark: clean 4-color Chrome wheel for Chrome DevTools MCP
+// All built-in marks are original DS Bot artwork.
 // Marks render in calm grayscale when inactive and bloom into full color on
 // activation, matching Connectors (connectors-page.js).
 import { createElement as h } from 'react'
@@ -21,15 +20,6 @@ const BotBrowserMark = () => svg(
     strokeWidth: 1.15,
     strokeLinejoin: 'round',
   }),
-)
-
-// Official-geometry 4-color Chrome wheel for Chrome DevTools MCP (zero SVG IDs).
-const ChromeDevtoolsMark = () => svg(
-  h('path', { d: 'M3.51 7.1A9.8 9.8 0 0 1 20.49 7.1H12a4.9 4.9 0 0 0-4.24 7.35Z', fill: '#EA4335' }),
-  h('path', { d: 'M20.49 7.1A9.8 9.8 0 0 1 12 21.8l4.24-7.35A4.9 4.9 0 0 0 12 7.1Z', fill: '#FBBC04' }),
-  h('path', { d: 'M12 21.8A9.8 9.8 0 0 1 3.51 7.1l4.25 7.35a4.9 4.9 0 0 0 8.48 0Z', fill: '#34A853' }),
-  h('circle', { cx: 12, cy: 12, r: 5.05, fill: '#FFFFFF' }),
-  h('circle', { cx: 12, cy: 12, r: 3.85, fill: '#4285F4' }),
 )
 
 // Read-only Browser: clean browser frame with a quiet cobalt viewing eye.
@@ -86,7 +76,6 @@ export const ExtensionsClusterMark = ModularPluginMark
 const PLUGIN_MARKS = {
   'builtin:bot-browser': BotBrowserMark,
   'builtin:readonly': ReadonlyBrowserMark,
-  'mcp:chrome-devtools-mcp': ChromeDevtoolsMark,
 }
 
 const DOMAIN_HINT_RULES = [
@@ -131,10 +120,6 @@ const BROWSER_META = {
   'builtin:readonly': {
     url: 'browser://readonly',
     traits: ['Sidebar browser', 'Read current page', 'Zero writes'],
-  },
-  'mcp:chrome-devtools-mcp': {
-    url: 'browser://chrome-devtools',
-    traits: ['External window', 'DOM & console', 'CDP'],
   },
 }
 

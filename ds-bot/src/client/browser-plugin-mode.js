@@ -5,7 +5,6 @@ import { language, t } from './i18n.js'
 const KNOWN_BROWSER_LABELS = {
   'builtin:bot-browser': () => t('Bot Browser'),
   'builtin:readonly': () => t('Read-only Browser'),
-  'mcp:chrome-devtools-mcp': () => 'Chrome DevTools MCP',
 }
 
 function localizedNameFrom(locales) {
