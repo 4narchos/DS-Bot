@@ -2718,12 +2718,32 @@ export function openCoordinationDb({
       }
       const ts = now()
       const attempt = (work.delivery_attempt ?? 0) + 1
+      const prevDeliveryKey = work.active_delivery_key
       const meta = fromJson(work.meta_json) ?? {}
+      const prevActiveDelivery = meta.activeDelivery && typeof meta.activeDelivery === 'object'
+        ? meta.activeDelivery
+        : undefined
+      const activeExactSeq = Number.isInteger(prevActiveDelivery?.exactSeq) && prevActiveDelivery.exactSeq > 0
+        ? prevActiveDelivery.exactSeq
+        : null
+      if (activeExactSeq !== null) {
+        db.prepare(`
+          UPDATE inbox
+          SET dsh_idempotency_key = ?
+          WHERE work_id = ? AND seq = ? AND read_at IS NULL
+        `).run(nextDeliveryKey, workId, activeExactSeq)
+      } else if (typeof prevDeliveryKey === 'string' && prevDeliveryKey !== '') {
+        db.prepare(`
+          UPDATE inbox
+          SET dsh_idempotency_key = ?
+          WHERE work_id = ? AND dsh_idempotency_key = ? AND read_at IS NULL
+        `).run(nextDeliveryKey, workId, prevDeliveryKey)
+      }
       const nextMeta = {
         ...meta,
-        activeDelivery: meta.activeDelivery && typeof meta.activeDelivery === 'object'
+        activeDelivery: prevActiveDelivery !== undefined
           ? {
-              ...meta.activeDelivery,
+              ...prevActiveDelivery,
               idempotencyKey: nextDeliveryKey,
             }
           : {
@@ -3013,40 +3033,48 @@ export function openCoordinationDb({
           ? stmt.countInboxByIdempotencyKeyForSession.get(workId, deliveryKey, scopedTargetSessionId).n > 0
           : stmt.countInboxByIdempotencyKey.get(workId, deliveryKey).n > 0)
       const consumeDelivered = () => {
+        if (scopedTargetSessionId !== undefined) {
+          if (hasKeyedRows) {
+            stmt.ackInboxByIdempotencyKeyForSession.run(ts, workId, deliveryKey, scopedTargetSessionId)
+            const contiguous = stmt.contiguousConsumedSeq.get(workId, workId).contiguous_seq
+            return Math.max(work.last_consumed_seq, contiguous)
+          }
+          return work.last_consumed_seq
+        }
+        const meta = fromJson(work.meta_json) ?? {}
+        const activeDelivery = meta.activeDelivery && typeof meta.activeDelivery === 'object' ? meta.activeDelivery : undefined
+        const rawExactSeq = deliveryStatus.exactSeq
+          ?? deliveryStatus.coordExactSeq
+          ?? (activeDelivery?.idempotencyKey === deliveryKey ? activeDelivery.exactSeq : null)
+        const resolvedExactSeq = Number.isInteger(rawExactSeq) && rawExactSeq > 0 ? rawExactSeq : null
+        if (resolvedExactSeq !== null) {
+          stmt.ackInboxExact.run(ts, workId, resolvedExactSeq)
+          const contiguous = stmt.contiguousConsumedSeq.get(workId, workId).contiguous_seq
+          return Math.max(work.last_consumed_seq, contiguous)
+        }
         if (hasKeyedRows) {
           // Exact key-based consumption: ONLY marks inbox rows tagged with THIS deliveryKey
           // (skipping `targetSessionId`-scoped notes unless matched explicitly), and advances
           // `last_consumed_seq` only to the contiguous consumed watermark so earlier unread
           // `result`/`answer`/`note` rows (including unread scoped notes) are never crossed.
-          if (scopedTargetSessionId !== undefined) {
-            stmt.ackInboxByIdempotencyKeyForSession.run(ts, workId, deliveryKey, scopedTargetSessionId)
-          } else {
-            stmt.ackInboxByIdempotencyKey.run(ts, workId, deliveryKey)
-          }
+          stmt.ackInboxByIdempotencyKey.run(ts, workId, deliveryKey)
           const contiguous = stmt.contiguousConsumedSeq.get(workId, workId).contiguous_seq
           return Math.max(work.last_consumed_seq, contiguous)
         }
-        if (scopedTargetSessionId !== undefined) return work.last_consumed_seq
         // A card continuation consumes no inbox rows at all. Never let its completed
         // delivery reuse an older batch watermark: that would ack unread input the card
         // turn never saw. Prefer the durable shape recorded when the delivery started;
         // explicit reconciliation fields override it, and the key-prefix test is only a
         // compatibility fallback for scheduler batches that predate exact inbox-key stamping.
-        const meta = fromJson(work.meta_json) ?? {}
-        const activeDelivery = meta.activeDelivery && typeof meta.activeDelivery === 'object' ? meta.activeDelivery : undefined
-        const exactSeq = Number.isInteger(deliveryStatus.exactSeq)
-          ? deliveryStatus.exactSeq
-          : (Number.isInteger(deliveryStatus.coordExactSeq) ? deliveryStatus.coordExactSeq : null)
         const explicitThroughSeq = Number.isInteger(deliveryStatus.throughSeq)
           ? Math.max(0, Math.trunc(deliveryStatus.throughSeq))
           : (Number.isInteger(deliveryStatus.coordThroughSeq) ? Math.max(0, Math.trunc(deliveryStatus.coordThroughSeq)) : null)
         const legacyBatchDelivery = typeof deliveryKey === 'string'
           && deliveryKey.startsWith('coord:')
           && !deliveryKey.startsWith('coord-direct:')
-        const carriesInboxInput = exactSeq !== null
-          || (explicitThroughSeq !== null
-            ? explicitThroughSeq > 0
-            : (activeDelivery?.idempotencyKey === deliveryKey ? activeDelivery.consumesInbox === true : legacyBatchDelivery))
+        const carriesInboxInput = explicitThroughSeq !== null
+          ? explicitThroughSeq > 0
+          : (activeDelivery?.idempotencyKey === deliveryKey ? activeDelivery.consumesInbox === true : legacyBatchDelivery)
         if (!carriesInboxInput) return work.last_consumed_seq
         const bound = Math.max(work.last_consumed_seq, work.last_delivered_seq)
         if (bound > work.last_consumed_seq) {

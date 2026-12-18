@@ -4807,7 +4807,13 @@ export function install(rt) {
               const activeDelivery = current.meta?.activeDelivery && typeof current.meta.activeDelivery === 'object'
                 ? current.meta.activeDelivery
                 : undefined
+              const resolvedExactSeq = activeDelivery?.idempotencyKey === deliveryKey
+                && Number.isInteger(activeDelivery.exactSeq)
+                && activeDelivery.exactSeq > 0
+                ? activeDelivery.exactSeq
+                : null
               const consumesBatch = hasKeyedRows
+                || resolvedExactSeq !== null
                 || (activeDelivery?.idempotencyKey === deliveryKey
                   ? activeDelivery.consumesInbox === true
                   : (typeof deliveryKey === 'string' && deliveryKey.startsWith('coord:') && !deliveryKey.startsWith('coord-direct:')))
@@ -4815,7 +4821,9 @@ export function install(rt) {
               const hasUnreadOutsideBatch = unreadInbox.some(row => (
                 hasKeyedRows
                   ? row.dshIdempotencyKey !== deliveryKey
-                  : (!consumesBatch || row.seq > batchBound)
+                  : (resolvedExactSeq !== null
+                      ? row.seq !== resolvedExactSeq
+                      : (!consumesBatch || row.seq > batchBound))
               ))
               const willSettleDone = effectiveStatus.yielded !== true && !openReqWaits && !revisionChanged && !hasUnreadOutsideBatch
               if (willSettleDone) {
@@ -4887,7 +4895,23 @@ export function install(rt) {
       }
 
       if (status?.consumed === true || status?.status === 'completed') {
-        markWorkDeliveredPairs(latest, latest.lastDeliveredSeq ?? latest.claimedInboxSeq ?? 0, querySid)
+        const activeDelivery = latest.meta?.activeDelivery && typeof latest.meta.activeDelivery === 'object'
+          && typeof latest.activeDeliveryKey === 'string' && latest.activeDeliveryKey !== ''
+          && latest.meta.activeDelivery.idempotencyKey === latest.activeDeliveryKey
+          ? latest.meta.activeDelivery
+          : undefined
+        const activeExactSeq = Number.isInteger(activeDelivery?.exactSeq) && activeDelivery.exactSeq > 0
+          ? activeDelivery.exactSeq
+          : null
+        markWorkDeliveredPairs(
+          latest,
+          activeExactSeq !== null ? 0 : (latest.lastDeliveredSeq ?? latest.claimedInboxSeq ?? 0),
+          querySid,
+          {
+            ...(activeDelivery?.consumesInbox !== undefined ? { consumesInbox: activeDelivery.consumesInbox === true } : {}),
+            ...(activeExactSeq !== null ? { exactSeq: activeExactSeq } : {}),
+          },
+        )
       }
       releaseAllWorkClaims(workId, currentSids)
 
@@ -5092,7 +5116,7 @@ export function install(rt) {
 
   // Reconciles durable pair-ledger `delivered` marks for inbox rows already committed to a
   // DSH Session (`turn/user-message`, `adoptActiveDelivery`, or post-crash D2 recovery).
-  const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId, { consumesInbox } = {}) => {
+  const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId, { consumesInbox, exactSeq } = {}) => {
     if (typeof rt.markPairExchangeDelivered !== 'function') return
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (!coordDb || coordDb.isClosed?.() || isStopped(coordDb)) return
@@ -5102,7 +5126,26 @@ export function install(rt) {
     const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
       ? work.meta.activeDelivery
       : undefined
-    if (activeDelivery?.idempotencyKey === work.activeDeliveryKey && activeDelivery.consumesInbox === false) return
+    const matchesActiveDelivery = typeof work.activeDeliveryKey === 'string'
+      && work.activeDeliveryKey !== ''
+      && activeDelivery?.idempotencyKey === work.activeDeliveryKey
+    if (matchesActiveDelivery && activeDelivery.consumesInbox === false) return
+    const resolvedExactSeq = Number.isInteger(exactSeq) && exactSeq > 0
+      ? exactSeq
+      : (exactSeq === undefined
+          && matchesActiveDelivery
+          && Number.isInteger(activeDelivery.exactSeq)
+          && activeDelivery.exactSeq > 0
+          ? activeDelivery.exactSeq
+          : null)
+    if (resolvedExactSeq !== null) {
+      try {
+        const rows = coordDb.listInbox(work.workId, { unreadOnly: false, includeNotes: false, limit: 500 })
+          .filter(row => row.seq === resolvedExactSeq)
+        markBatchPairExchangesDelivered(work, rows, sessionId ?? work.sessionId)
+      } catch { /* best-effort */ }
+      return
+    }
     const bound = Number.isInteger(throughSeq) && throughSeq > 0
       ? throughSeq
       : Math.max(work.lastDeliveredSeq ?? 0, work.claimedInboxSeq ?? 0)
@@ -5158,9 +5201,12 @@ export function install(rt) {
       ? partMessages[0].seq
       : null
 
+    // When delivering a single partitioned receipt ahead of mixed unread rows,
+    // read explicit session targeting strictly from `partMessages` so an
+    // unselected plain message's older `payload.sessionId` never misroutes it.
     const explicitSessionId = work.kind === 'foreground'
       ? (partMessages.find(m => typeof m.payload?.sessionId === 'string' && m.payload.sessionId !== '')?.payload?.sessionId
-        ?? unreadMessages.find(m => typeof m.payload?.sessionId === 'string' && m.payload.sessionId !== '')?.payload?.sessionId)
+        ?? (isPartialDelivery ? undefined : unreadMessages.find(m => typeof m.payload?.sessionId === 'string' && m.payload.sessionId !== '')?.payload?.sessionId))
       : undefined
     const sessionId = explicitSessionId ?? rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
     if (!sessionId) {
@@ -5658,6 +5704,7 @@ export function install(rt) {
         // Single-row exact direct-message ack (e.g. `deliverToTask` follow-up):
         // NEVER marks earlier unread `result`/`answer`/`note` messages read.
         try { coordDb.ackInboxSeq(src.coordWorkId, src.coordExactSeq, { turn: event.turn }) } catch {}
+        markWorkDeliveredPairs(src.coordWorkId, 0, sessionId, { exactSeq: src.coordExactSeq })
       }
       if (src?.coordWorkId && Number.isInteger(src.coordThroughSeq)) {
         const ackWork = coordDb.getWork(src.coordWorkId)
@@ -6429,7 +6476,7 @@ export function install(rt) {
     seedAdoptedLiveTurnEvidence(sessionId, work.activeDeliveryKey, deliveryStatus, work.activeTurn)
 
     if (deliveryStatus?.status !== 'queued') {
-      markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
+      markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox, exactSeq: claimRecord.exactSeq })
       return { adopted: true, woken: false }
     }
 
@@ -6461,7 +6508,7 @@ export function install(rt) {
           releaseClaimRecord(sessionId, claimRecord)
           return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
         }
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox, exactSeq: claimRecord.exactSeq })
         return { adopted: true, woken: false }
       }
 
@@ -6499,7 +6546,7 @@ export function install(rt) {
           releaseClaimRecord(sessionId, claimRecord)
           return { adopted: false, woken: false }
         }
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox, exactSeq: claimRecord.exactSeq })
         return { adopted: true, woken: true }
       }
 
@@ -6545,7 +6592,7 @@ export function install(rt) {
         return { adopted: false, woken: false, reconciled }
       }
       if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'completed') {
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox, exactSeq: claimRecord.exactSeq })
       }
       if (reconciled.action === 'adopt_live') {
         const occupying = pruneStaleActiveClaim(sessionId)
@@ -6576,7 +6623,7 @@ export function install(rt) {
         // The parked input has already been re-admitted to the live Agent. A flush
         // timeout is a durability signal, not a wake failure: the running turn keeps
         // the exact claim it needs for settlement instead of being paused blind.
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox, exactSeq: claimRecord.exactSeq })
         rt.warn?.('ds-bot: post-wake flush for adopted delivery %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
         return { adopted: true, woken: true, flushError: error }
       }

@@ -6112,4 +6112,121 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('partial foreground receipt delivery does not inherit payload.sessionId from unselected unread messages', async () => {
+    const home = makeHome()
+    const oldAgent = makeFakeAgent('sess-old-part')
+    const currentAgent = makeFakeAgent('sess-current-part')
+    const ctx = makeFakeCtx({
+      agentsMap: new Map([
+        ['sess-old-part', oldAgent],
+        ['sess-current-part', currentAgent],
+      ]),
+    })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: { botA: { id: 'botA', name: 'BotA', sessionId: 'sess-current-part' } }, rooms: {}, works: {} },
+      load: async () => {},
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveLogicalSession: address => (address === 'fg:botA' ? 'sess-current-part' : undefined),
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const fg = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-current-part' }).work
+    rt.coordDb.receiveMessage({
+      workId: fg.workId,
+      kind: 'request',
+      bodyPreview: 'plain message targeting old session',
+      payload: { role: 'request', text: 'plain message targeting old session', sessionId: 'sess-old-part' },
+      wake: true,
+    })
+    rt.coordDb.receiveMessage({
+      workId: fg.workId,
+      kind: 'request',
+      bodyPreview: 'secret card receipt without sessionId',
+      payload: { role: 'secret', callId: 'call-sec-partial', text: 'Saved API_KEY' },
+      wake: true,
+    })
+
+    await rt.kickScheduler()
+    assert.equal(currentAgent.followups.length, 1, 'foreground receipt must dispatch to current foreground session, not unselected message sessionId')
+    assert.equal(oldAgent.followups.length, 0, 'old session from unselected plain message must not receive the card receipt')
+    assert.equal(currentAgent.followups[0].msg.source.role, 'secret')
+    assert.equal(currentAgent.followups[0].msg.source.coordExactSeq, 2)
+    ctx.dispose()
+  })
+
+  it('markWorkDeliveredPairs in exactSeq mode marks only exactSeq and never falls back to lastDeliveredSeq', async () => {
+    const home = makeHome()
+    const agent = makeFakeAgent('sess-exact-pairs')
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-exact-pairs', agent]]) })
+    const marked = []
+    const rt = {
+      ctx,
+      home,
+      state: { bots: {}, rooms: {}, works: {} },
+      load: async () => {},
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async id => ctx.get('agents').get(id),
+      markPairExchangeDelivered: (entry) => { marked.push(entry) },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const work = rt.coordDb.createWork({ workId: 'w-exact-pairs', botId: 'botA', kind: 'task', sessionId: 'sess-exact-pairs' }).work
+    rt.coordDb.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      bodyPreview: 'plain 1',
+      payload: {
+        role: 'request',
+        text: 'plain 1',
+        pairExchange: { id: 'ex-plain-1', from: 'main', to: 'botA' },
+      },
+      wake: true,
+    })
+    // Push lastDeliveredSeq to 1 without consuming seq=1.
+    const claim1 = rt.coordDb.claimReady({ workId: work.workId })
+    rt.coordDb.beginDeliveryAttempt({ workId: work.workId, claimToken: claim1.claimToken, throughSeq: 1, sessionId: 'sess-exact-pairs' })
+    rt.coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: { status: 'not_found', consumed: false } })
+    assert.equal(rt.coordDb.getWork(work.workId).lastDeliveredSeq, 1)
+    assert.equal(rt.coordDb.getWork(work.workId).lastConsumedSeq, 0)
+
+    rt.coordDb.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      bodyPreview: 'secret receipt 2',
+      payload: {
+        role: 'secret',
+        callId: 'call-pair-2',
+        text: 'secret 2',
+        pairExchange: { id: 'ex-receipt-2', from: 'main', to: 'botA' },
+      },
+      wake: true,
+    })
+    const claim2 = rt.coordDb.claimReady({ workId: work.workId })
+    rt.coordDb.beginDeliveryAttempt({
+      workId: work.workId,
+      claimToken: claim2.claimToken,
+      throughSeq: 0,
+      exactSeq: 2,
+      sessionId: 'sess-exact-pairs',
+    })
+
+    const runningWork = rt.coordDb.getWork(work.workId)
+    await rt.adoptActiveDelivery(runningWork, 'sess-exact-pairs', { status: 'running', consumed: true, turn: 1 })
+    assert.equal(marked.some(e => e.id === 'ex-plain-1'), false, 'exactSeq delivery adoption must NOT mark undelivered seq=1 pair-exchange delivered')
+    assert.equal(marked.some(e => e.id === 'ex-receipt-2'), true, 'exactSeq delivery adoption must mark exactSeq=2 pair-exchange delivered')
+
+    marked.length = 0
+    rt.markWorkDeliveredPairs(runningWork, 0, 'sess-exact-pairs', { consumesInbox: true })
+    assert.equal(marked.some(e => e.id === 'ex-plain-1'), false, 'direct markWorkDeliveredPairs(throughSeq=0) must NOT fall back to lastDeliveredSeq=1 in exactSeq mode')
+    assert.equal(marked.some(e => e.id === 'ex-receipt-2'), true, 'direct markWorkDeliveredPairs must mark exactSeq=2')
+    ctx.dispose()
+  })
+
 })

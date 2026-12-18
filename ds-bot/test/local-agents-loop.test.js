@@ -2059,3 +2059,161 @@ test('local ACP Bot: a tools/call HTTP request started before stopTurn is refuse
   const addedCalls = live.events.slice(pushedBefore).filter(ev => ev?.type === 'call')
   assert.equal(addedCalls.length, 0, 'stale pre-cancel request must not emit a call event into the replacement turn')
 })
+
+test('local ACP Bot: late async stdin.write callback from a cancelled turn must not reopen loopback admission', async (t) => {
+  const { ctx, adapter } = await boot()
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const sid = SessionId('s-late-write-cb-gate')
+  const agent = await ctx.agentLoop.create(sid, { provider: 'local-acp-fake', model: 'default' })
+
+  send(agent, 'hello')
+  await waitForIdle(ctx, agent)
+  const live = adapter.live.get(String(sid))
+  assert.ok(live?.mcp, 'live session must have a LoopbackMcp server')
+  const peer = live.engineSession?._peer
+  assert.ok(peer, 'ACP session must expose its JsonRpcPeer')
+
+  const origWrite = peer.write
+  const heldWrite = Promise.withResolvers()
+  let flushWriteCb
+  peer.write = function interceptedWrite(line, onWritten) {
+    if (line?.method === 'session/prompt' && flushWriteCb === undefined) {
+      let realCb
+      origWrite.call(this, line, (err) => { realCb = () => onWritten?.(err) })
+      flushWriteCb = () => {
+        if (realCb !== undefined) realCb()
+        else onWritten?.(undefined)
+      }
+      heldWrite.resolve()
+      return
+    }
+    return origWrite.call(this, line, onWritten)
+  }
+  t.after(() => { peer.write = origWrite })
+
+  const ctrl = new AbortController()
+  adapter.startTurn(live, 'turn 1 prompt', ctrl.signal)
+  await heldWrite.promise
+
+  // Cancel Turn 1 BEFORE its async stdin.write callback fires.
+  adapter.stopTurn(live, 'interrupted by user')
+  ctrl.abort(new Error('interrupted by user'))
+  assert.ok(live.mcpGate !== undefined, 'stopTurn must set mcpGate')
+  assert.ok(live.mcp.admissionClosedReason !== undefined, 'stopTurn must close loopback admission')
+
+  // Now deliver the late async stdin.write callback from cancelled Turn 1.
+  await new Promise(resolve => setImmediate(resolve))
+  flushWriteCb()
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.ok(live.mcpGate !== undefined, 'late async stdin.write callback from cancelled turn must NOT clear mcpGate')
+  assert.ok(live.mcp.admissionClosedReason !== undefined, 'late async stdin.write callback from cancelled turn must NOT reopen admission')
+
+  // Verify a real POST /mcp call is still rejected by the closed gate.
+  const res = await fetch(live.mcp.url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${live.mcp.token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 902,
+      method: 'tools/call',
+      params: { name: 'message_bot', arguments: { to: 'other', message: 'should-be-blocked' } },
+    }),
+  })
+  const body = await res.text()
+  const dataLine = body.split('\n').find(line => line.startsWith('data: '))
+  assert.ok(dataLine, `expected SSE data line, got: ${body}`)
+  const payload = JSON.parse(dataLine.slice('data: '.length))
+  assert.equal(payload.result?.isError, true, 'tool call after cancelled turn late write callback must still be rejected')
+})
+
+test('local ACP Bot: replacement turn admits POST /mcp arriving before async stdin.write callback fires', async (t) => {
+  const { ctx, adapter } = await boot()
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const sid = SessionId('s-early-mcp-before-write-cb')
+  const agent = await ctx.agentLoop.create(sid, { provider: 'local-acp-fake', model: 'default' })
+
+  send(agent, 'hello')
+  await waitForIdle(ctx, agent)
+  const live = adapter.live.get(String(sid))
+  assert.ok(live?.mcp, 'live session must have a LoopbackMcp server')
+  const peer = live.engineSession?._peer
+  assert.ok(peer, 'ACP session must expose its JsonRpcPeer')
+
+  // Close admission just as a cancelled turn does.
+  adapter.stopTurn(live, 'interrupted by user')
+  assert.ok(live.mcpGate !== undefined)
+  assert.ok(live.mcp.admissionClosedReason !== undefined)
+
+  // Delay the replacement prompt's async stdin.write callback (simulating write backpressure).
+  const origWrite = peer.write
+  const writeStarted = Promise.withResolvers()
+  let flushWriteCb
+  peer.write = function interceptedWrite(line, onWritten) {
+    if (line?.method === 'session/prompt' && flushWriteCb === undefined) {
+      let settledErr
+      origWrite.call(this, line, (err) => { settledErr = err })
+      flushWriteCb = () => onWritten?.(settledErr)
+      writeStarted.resolve()
+      return
+    }
+    return origWrite.call(this, line, onWritten)
+  }
+  t.after(() => { peer.write = origWrite })
+
+  const pushedBefore = live.events.length
+  const dispatched = Promise.withResolvers()
+  adapter.startTurn(live, 'replacement prompt', undefined, undefined, { onDispatch: () => dispatched.resolve() })
+  await writeStarted.promise
+
+  // Before the async stdin.write callback fires, admission must already be open
+  // so a legitimate POST /mcp from the replacement turn is accepted.
+  assert.equal(live.dispatched, false, 'async stdin.write callback has not fired yet')
+  assert.equal(live.mcpGate, undefined, 'mcpGate must already be opened synchronously before stdin.write')
+  assert.equal(live.mcp.admissionClosedReason, undefined, 'loopback admission must already be open before stdin.write')
+
+  const mcpPromise = fetch(live.mcp.url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${live.mcp.token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 903,
+      method: 'tools/call',
+      params: { name: 'message_bot', arguments: { to: 'other', message: 'legit-replacement-call' } },
+    }),
+  }).then(r => r.text())
+
+  // Wait for the call event to land in live.pending (proving it was admitted, not rejected).
+  const deadline = Date.now() + 1500
+  while (live.pending.size === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(live.pending.size, 1, 'legitimate POST /mcp before stdin.write callback must be admitted into live.pending')
+  const addedCalls = live.events.slice(pushedBefore).filter(ev => ev?.type === 'call')
+  assert.equal(addedCalls.length, 1, 'legitimate POST /mcp must emit a call event for the replacement turn')
+
+  // Resolve the admitted call and release the held stdin.write callback for clean shutdown.
+  for (const pending of live.pending.values()) pending.resolve({ text: 'ok', isError: false })
+  live.pending.clear()
+  const body = await mcpPromise
+  const dataLine = body.split('\n').find(line => line.startsWith('data: '))
+  assert.ok(dataLine, `expected SSE data line, got: ${body}`)
+  const payload = JSON.parse(dataLine.slice('data: '.length))
+  assert.equal(payload.result?.isError, false, 'admitted tool call must return its real result')
+
+  flushWriteCb()
+  await dispatched.promise
+  assert.equal(live.dispatched, true)
+})

@@ -1503,6 +1503,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // the cancel-ack timeout recovery path (a fresh engine session) reopens
   // admission on a fresh epoch as well.
   gateLoopbackCalls(live, reason) {
+    live.activeTurnToken = undefined
     if (live.engineSession === undefined) return
     const text = String(reason ?? 'the turn was stopped')
     live.mcpGate = { session: live.engineSession, reason: text }
@@ -2835,20 +2836,35 @@ export class LocalAgentAdapter extends LlmAdapter {
     // The turn an engine names is the one this stream reads: a finished turn's late
     // events carry another id and are dropped instead of answering this one (#1513).
     live.turnTag = undefined
+    const turnToken = Symbol('turn')
+    live.activeTurnToken = turnToken
     try {
-      const markDispatched = () => {
-        live.dispatched = true
-        // The replacement prompt is on the wire: the cancelled prompt is
-        // confirmed over (the engine waits for it before sending), so loopback
-        // admission opens a fresh epoch for calls that now genuinely belong to
-        // this turn while keeping pre-cancel in-flight HTTP requests invalid.
+      const openBeforeSend = () => {
+        if (live.dead || live.stopped || signal?.aborted || live.activeTurnToken !== turnToken) return
+        // The cancelled prompt is confirmed over (the engine waited for it
+        // before sending) and we are synchronously about to write the
+        // replacement prompt to stdin, so open a fresh loopback admission epoch
+        // now — before stdin.write — so fast tool calls from this turn are
+        // admitted even before stdin.write's async callback fires, while
+        // pre-cancel in-flight HTTP requests stay invalid.
         this.openLoopbackCalls(live)
+      }
+      const markDispatched = () => {
+        if (live.dead || live.stopped || signal?.aborted || live.activeTurnToken !== turnToken) return
+        live.dispatched = true
         onDispatch?.()
       }
-      const promptOpts = { signal, effort, onProgress: live.scheduleIdle, onDispatch: markDispatched }
+      const promptOpts = {
+        signal,
+        effort,
+        onProgress: live.scheduleIdle,
+        onBeforeSend: openBeforeSend,
+        onDispatch: markDispatched,
+      }
       const started = Promise.resolve(live.engine.prompt(live.engineSession, blocks, promptOpts))
         .then((turnId) => {
           if (live.spec.kind === 'codex') {
+            if (live.dead || live.stopped || signal?.aborted || live.activeTurnToken !== turnToken) return
             const hadFlushed = live.flushedContext !== undefined
             live.turnConfirmed = true
             live.dispatched = true
