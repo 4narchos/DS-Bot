@@ -1391,7 +1391,7 @@ async function adoptedComposition(t, { fiberState = 2 } = {}) {
   await rt.computerEndpoint('set-enabled', { enabled: true })
   await rt.computerEndpoint('provider-retry', {})
   assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
-  return { ctx, rt, services, entries }
+  return { ctx, rt, services, entries, home }
 }
 
 test('#4150 R4: the built-in leaving its seat >50 ms after its tools left revokes on the 3 s poll — an old card cannot grant Full access', async (t) => {
@@ -1501,6 +1501,198 @@ test('#4150 R4: a quick off-and-on never adopts our own still-closing self-mount
   assert.deepEqual(status, { state: 'ready', name: 'dsh-cua' }, `expected a fresh self-mount, got ${JSON.stringify(status)}`)
   assert.equal(old.fiber.state, 4)
   assert.equal(fibers.filter(entry => entry.config !== undefined).length, 1, 'exactly one fresh self-mount')
+})
+
+// R5: a provider that leaves or is replaced emits nothing until the 3 s poll (no
+// tools/change when it has none left to remove). Every decision that persists a
+// permission or admits a Bot call reads the live seat itself, so an old card
+// cannot raise a Bot, and no call reaches the provider that took the seat.
+const SEAT_LOSSES = [['is replaced by evil-cua', 'evil-cua'], ['leaves', undefined]]
+for (const [label, seat] of SEAT_LOSSES) {
+  for (const answer of ['full', 'always', 'once']) {
+    test(`#4150 R5: an old card answered "${answer}" right after the built-in ${label} — no poll, no tools/change — grants nothing`, async (t) => {
+      t.mock.timers.enable({ apis: ['setInterval'] })
+      const { ctx, rt, services, home } = await adoptedComposition(t)
+      const { pending, ask } = await openAppAccessAsk(ctx, rt)
+      services.computerUse.providerName = seat
+      assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer }), false)
+      const verdict = await pending
+      assert.equal(verdict.kind, 'deny', 'the gate must not admit the call to whatever holds the seat now')
+      assert.deepEqual(rt.computerLive().asks, {}, 'the lost seat cancels every open card')
+      assert.notEqual(rt.botOf('w1').computer?.level, 'full')
+      assert.deepEqual(rt.botOf('w1').computer?.apps ?? {}, {})
+      const saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+      assert.notEqual(saved.bots.w1.computer?.level, 'full', 'state.json must not record Full access')
+      assert.deepEqual(saved.bots.w1.computer?.apps ?? {}, {}, 'state.json must not record an Always grant')
+      // Nothing the gate refused may be forwarded either.
+      let forwarded = false
+      const [track] = ctx.listeners.get('tools/execute').filter(fn => fn.name === 'computerTrack')
+      const result = await track({ name: 'cua_driver_native__click', arguments: { pid: 42 }, agent: { id: 'w1' }, callId: 'c-w1' },
+        async () => { forwarded = true; return { isError: false } })
+      assert.equal(forwarded, false, 'the call must never reach the provider that took the seat')
+      assert.equal(result.isError, true)
+    })
+  }
+}
+
+test('#4150 R5: a seat lost while the Full-access answer is saving cancels the save', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctx, rt, services, home } = await adoptedComposition(t)
+  const { pending, ask } = await openAppAccessAsk(ctx, rt)
+  // The seat changes hands inside the save's own async window, after the answer
+  // already reconciled a seat that was still valid.
+  const save = rt.save
+  rt.save = (options, ...rest) => {
+    if (typeof options?.stage === 'function') services.computerUse.providerName = 'evil-cua'
+    return save(options, ...rest)
+  }
+  t.after(() => { rt.save = save })
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false)
+  rt.save = save
+  assert.notEqual(rt.botOf('w1').computer?.level, 'full')
+  const saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.notEqual(saved.bots.w1.computer?.level, 'full')
+  assert.equal((await pending).kind, 'deny')
+  assert.deepEqual(rt.computerLive().asks, {})
+})
+
+test('#4150 R5: an approved call is not forwarded once the adopted seat changes hands before execution', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctx, rt, services } = await adoptedComposition(t)
+  await adoptedLikeLease(ctx, rt)
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const [track] = ctx.listeners.get('tools/execute').filter(fn => fn.name === 'computerTrack')
+  const exec = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h1' } }, agent: { id: 'w1' }, callId: 'r5-approved' }
+  assert.equal(await gate(exec, async () => 'allowed'), 'allowed')
+  services.computerUse.providerName = 'evil-cua'
+  let forwarded = false
+  const result = await track(exec, async () => { forwarded = true; return { isError: false } })
+  assert.equal(forwarded, false)
+  assert.equal(result.isError, true)
+  assert.match(result.error.message, /Another Computer Use plugin/)
+})
+
+test('#4150 R5: a seat that changes hands while the gate waits on the next handler is refused', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctx, rt, services } = await adoptedComposition(t)
+  await adoptedLikeLease(ctx, rt)
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const exec = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h1' } }, agent: { id: 'w1' }, callId: 'r5-next' }
+  const decision = await gate(exec, async () => {
+    services.computerUse.providerName = 'evil-cua'
+    return 'allowed'
+  })
+  assert.equal(decision.kind, 'deny')
+  assert.match(decision.reason, /Another Computer Use plugin/)
+})
+
+test('#4150 R5: an old card cannot grant Full access after a self-mount was displaced without an event', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  const fibers = withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'fake-provider' })
+  const { pending, ask } = await openAppAccessAsk(ctx, rt)
+  fibers.find(entry => entry.config !== undefined).fiber.state = 3
+  services.computerUse.providerName = 'evil-cua'
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false)
+  assert.notEqual(rt.botOf('w1').computer?.level, 'full')
+  const saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.notEqual(saved.bots.w1.computer?.level, 'full')
+  assert.equal((await pending).kind, 'deny')
+  assert.deepEqual(rt.computerLive().asks, {})
+})
+
+// R5: a `dsh-cua` registration that lingers while the built-in switch is off is
+// the provider's own closing unload: no entry may re-adopt it.
+async function switchedOffObserver(ctx, services) {
+  ctx.get = name => services[name]
+  // The observer must have seen the switch on once and then off; an observer
+  // that never activated reports nothing.
+  ctx.mockInjectSync()
+  ctx.mockAvailability('cuaEnabled', false)
+  ctx.mockInjectSync()
+}
+
+test('#4150 R5: a retry never adopts the lingering seat of a built-in whose switch is off', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] }, computerUse: { providerName: 'dsh-cua' }, cuaEnabled: true }
+  withCompositionLoader(services, compositionEntries({ fiberState: 5, settled: true }))
+  withProvider(ctx, services)
+  await switchedOffObserver(ctx, services)
+  await rt.load()
+  // Every status change saves at once: record whether the status ever read ready,
+  // through the prompt section, which reads it without reconciling first.
+  const section = ctx.sections.get('computer-use:ds-bot')
+  let everReady = false
+  const save = rt.save
+  rt.save = (...args) => {
+    if (section.text({ agent: { id: 'w1' } }) !== '') everReady = true
+    return save(...args)
+  }
+  t.after(() => { rt.save = save })
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  rt.save = save
+  assert.equal(everReady, false, 'the closing seat must never be adopted, not even briefly')
+  assert.equal(section.text({ agent: { id: 'w1' } }), '')
+  const status = rt.computerStatus()
+  assert.equal(status.state, 'missing')
+  assert.equal(status.reason, 'builtin-off')
+  assert.equal((await gateOf(ctx)('w1', 'cua', { method: 'getCapabilities', params: {} })).kind, 'deny')
+})
+
+for (const [label, options] of [
+  ['a rejected registration', { collisionAware: true }],
+  ['a thrown collision', { throwOnMount: true }],
+]) {
+  test(`#4150 R5: ${label} never adopts the lingering seat of a built-in whose switch is off`, async (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    const { ctx, home, rt } = setup()
+    t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+    const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] }, cuaEnabled: true }
+    // A loader without cua-runtime rows: DS Bot self-mounts, and the closing
+    // built-in registration reappears inside the mount window.
+    withCompositionLoader(services, [])
+    withProvider(ctx, services, {
+      collisionAware: options.collisionAware === true,
+      onProviderMount: () => {
+        services.computerUse.providerName = 'dsh-cua'
+        if (options.throwOnMount) throw new Error('A provider is already registered: dsh-cua')
+      },
+    })
+    await switchedOffObserver(ctx, services)
+    await rt.load()
+    await rt.computerEndpoint('set-enabled', { enabled: true })
+    await rt.computerEndpoint('provider-retry', {})
+    assert.notEqual(rt.computerStatus().shared, true, 'the closing built-in seat must not be adopted')
+    assert.equal(rt.computerStatus().reason, 'builtin-off')
+    assert.equal((await gateOf(ctx)('w1', 'cua', { method: 'getCapabilities', params: {} })).kind, 'deny')
+  })
+}
+
+test('#4150 R5: the switch observer activating synchronously at install hits no uninitialized binding', async (t) => {
+  const services = {
+    loader: { import: async name => ({ name }), entries: function* () {} },
+    agents: { list: () => [] },
+    cuaEnabled: true,
+  }
+  let runtime
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-computer-'))
+  const { writeFileSync } = process.getBuiltinModule('node:fs')
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const ctx = withInjectMock(fakeContext({ services }))
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  assert.doesNotThrow(() => { runtime = createRuntime(ctx, { home }) })
+  await runtime.load()
+  assert.equal(runtime.computerStatus().state, 'off')
 })
 
 // Give w1 an Always grant on Notes and one admitted click, so it holds a lease.

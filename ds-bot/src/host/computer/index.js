@@ -26,6 +26,7 @@ const PROVIDER_PACKAGES = {
 // providers register their own names ('cua-driver-native', …) and stay foreign:
 // a seat held by anything but this exact name is never adopted (#4150).
 const BUILTIN_PROVIDER_NAME = 'dsh-cua'
+const SEAT_OCCUPIED_REASON = 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.'
 // Packages DSH 0.3.0+ mounts itself inside the platform composition's `cua-runtime`
 // group (cua.patch.yml). On Linux there is no native provider, so only the
 // experimental driver can be composition-mounted there.
@@ -418,6 +419,39 @@ export function install(rt) {
     const seat = service('computerUse')?.providerName
     return seat !== undefined && seat === mountedSeatName
   }
+  // Whether the live seat can still serve DS Bot's Bots, read without changing
+  // anything: the reason it cannot, or undefined. The status snapshot alone goes
+  // stale the moment the provider changes hands (a provider leaving emits no
+  // event before the next poll), so every decision that admits a Bot call or
+  // persists a permission reads the live seat itself:
+  // - a foreign seat never serves DS Bot's Bots, whoever mounted it (a provider
+  //   DS Bot mounted itself can never be displaced, so this cannot false-fire);
+  // - a governance era that began by adopting the built-in ends the moment the
+  //   seat stops being `dsh-cua` (emptied or taken over), the built-in switch is
+  //   off (the seat may still read `dsh-cua` inside the provider's closing
+  //   unload), or the status no longer holds the shared seat. The era marker
+  //   outlives the first reconciliation, so this keeps failing closed after it;
+  // - a self-mount serves only while its live fiber verifiably owns the seat.
+  // Neither clause fires while the seat is merely unclaimed (`undefined`)
+  // outside an adopted era, which keeps consent/lease admission independent of
+  // any mounted provider.
+  function seatLostReason() {
+    const liveSeat = service('computerUse')?.providerName
+    if (!mountedByUs && liveSeat !== undefined && liveSeat !== BUILTIN_PROVIDER_NAME) return SEAT_OCCUPIED_REASON
+    // A built-in seat whose switch is off is the provider's own closing unload,
+    // adopted or not: it never serves Bots.
+    if (!mountedByUs && liveSeat === BUILTIN_PROVIDER_NAME && cuaEnabledOn === false) return 'DSH Computer Use is no longer running. The user can check Settings → Computer use.'
+    if (adoptedBuiltin && (
+      liveSeat !== BUILTIN_PROVIDER_NAME
+      || !(providerStatus.state === 'ready' && providerStatus.shared === true)
+    )) return 'DSH Computer Use is no longer running. The user can check Settings → Computer use.'
+    if (mountedByUs && !adoptedBuiltin && !selfMountOwnsSeat()) {
+      return liveSeat !== undefined && liveSeat !== mountedSeatName
+        ? SEAT_OCCUPIED_REASON
+        : 'Computer Use is no longer running. The user can check Settings → Computer use.'
+    }
+    return undefined
+  }
   // A self-mount that no longer verifiably owns its seat degrades synchronously:
   // the status tells the truth (occupied when a replacement is visible, error
   // when the provider simply died), Bot leases and in-flight work are revoked
@@ -472,38 +506,17 @@ export function install(rt) {
     degradeSelfMount()
     return true
   }
-
-  // Observe the built-in computer-use switch the way cordis actually resolves it:
-  // an injected child fiber activates exactly while `cuaEnabled`'s availability
-  // predicate is true and unloads when it turns false or the service leaves, so
-  // `cuaEnabledOn` tracks the real switch — including volatile runtime flips —
-  // instead of the always-true published value reflection would report. The same
-  // fiber optionally requires the loader: its activation is deferred until the
-  // loader's startup tasks settle, which makes the first evaluation of the
-  // composition seat classify a finished startup instead of a boot-time snapshot.
-  // Availability flips re-evaluate immediately, so a mid-session switch change or
-  // a startup failure converges without a manual retry.
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['cuaEnabled', 'loader'], () => {
-      cuaEnabledOn = true
-      reconcileBuiltinSeat()
-      return () => {
-        cuaEnabledOn = false
-        reconcileBuiltinSeat()
-      }
-    })
-  } else {
-    // Hosts without inject support fall back to presence semantics: reflection
-    // cannot see availability predicates, so a published value counts as on.
-    cuaEnabledOn = undefined
+  // Every reconciliation a status read runs, run synchronously at a decision
+  // point that cannot wait for the next event or poll: a seat already lost
+  // revokes (cancelling every open card) before the decision is taken.
+  function reconcileLiveSeat() {
+    const shared = reconcileSharedProvider()
+    // A mount in flight classifies its own fiber when it settles (see
+    // reconcileBuiltinSeat); degrading it here would drop the new fiber.
+    const self = ensuring === undefined && reconcileSelfMount()
+    const builtin = reconcileBuiltinSeat()
+    return shared || self || builtin
   }
-  // The composition seat is also re-evaluated on a slow interval: an import
-  // failure produces no event at all, and no listener may depend on the loader's
-  // internal notify plumbing. The timer is a cheap no-op in every terminal state.
-  const reconcileTimer = setInterval(() => {
-    try { reconcileBuiltinSeat() } catch {}
-  }, 3_000)
-  reconcileTimer.unref?.()
 
   const enabled = () => state.computer?.enabled === true
   const levelOf = bot => (LEVELS.includes(bot?.computer?.level) ? bot.computer.level : 'background')
@@ -904,6 +917,13 @@ export function install(rt) {
             // A lingering registration of our own dying fiber is not the
             // built-in: the disposal must settle before this seat means anything.
             if (ownSeatLingering()) return false
+            // A switch provably off means this `dsh-cua` registration is the
+            // built-in's own closing unload, never a provider that will serve:
+            // report the switch instead of adopting it (or mounting over it).
+            if (cuaEnabledOn === false) {
+              setProviderStatus(builtinAvailability(compositionProviderRows()))
+              return true
+            }
             // Drop any self-mount remnant first (a fiber that lost its registration
             // race must not linger next to the adopted built-in).
             adoptBuiltinSeat()
@@ -995,6 +1015,10 @@ export function install(rt) {
             discardFiber(fiber)
             if (seatNow !== undefined) {
               if (String(seatNow) === BUILTIN_PROVIDER_NAME) {
+                if (cuaEnabledOn === false) {
+                  setProviderStatus(builtinAvailability(compositionProviderRows()))
+                  return
+                }
                 adoptBuiltinSeat()
                 return
               }
@@ -1021,6 +1045,10 @@ export function install(rt) {
         // exactly what adoption exists for: re-classify instead of reporting a failure.
         if (adoptAfterCollision()) return
         await unmountProvider().catch(() => {})
+        if (cuaEnabledOn === false && service('computerUse')?.providerName === BUILTIN_PROVIDER_NAME) {
+          setProviderStatus(builtinAvailability(compositionProviderRows()))
+          return
+        }
         setProviderStatus(error?.code === 'bot/missing'
           ? { state: 'missing', message: error.message, install: error.install }
           : { state: 'error', message: rt.redactSecrets?.(String(error?.message ?? error)) ?? String(error) })
@@ -1130,7 +1158,7 @@ export function install(rt) {
     if (providerStatus.state === 'ready' && providerStatus.shared === true && seat === BUILTIN_PROVIDER_NAME) return revoked || degraded
     if (seat !== undefined) {
       if (seat === BUILTIN_PROVIDER_NAME) {
-        if (!ownSeatLingering() && !(providerStatus.state === 'ready' && providerStatus.shared === true)) adoptBuiltinSeat()
+        if (!ownSeatLingering() && cuaEnabledOn !== false && !(providerStatus.state === 'ready' && providerStatus.shared === true)) adoptBuiltinSeat()
         return true
       }
       if (providerStatus.state !== 'occupied' || providerStatus.name !== String(seat)) {
@@ -1225,9 +1253,12 @@ export function install(rt) {
   // After a failed mount attempt, a claimed `dsh-cua` seat means the built-in won
   // the race: adopt it instead of surfacing the collision. The duplicate fiber
   // whose registration was rejected is dropped for good, and the self-mount era
-  // facts reset with it — ownership must never sit in both states at once.
+  // facts reset with it — ownership must never sit in both states at once. A
+  // `dsh-cua` seat that is our own dying registration, or the closing unload of
+  // a built-in whose switch is off, is not a built-in to adopt.
   function adoptAfterCollision() {
     if (service('computerUse')?.providerName !== BUILTIN_PROVIDER_NAME) return false
+    if (cuaEnabledOn === false || ownSeatLingering()) return false
     adoptBuiltinSeat()
     return true
   }
@@ -2303,6 +2334,8 @@ export function install(rt) {
     if (consent.globalOffEpoch !== undefined && globalOffEpoch !== consent.globalOffEpoch) return 'Computer use was turned off before the consent could be used.'
     if (controlOf(botId).state === 'user' || (consent.takeoverEpoch !== undefined && botTakeoverEpochOf(botId) !== consent.takeoverEpoch)) return 'The user took over computer use before the consent could be used.'
     if (isAppRevoking(botId, app) || revokeEpochAdvanced(botId, app, consent.revoke)) return 'The computer-use consent was revoked or stopped before it could be used.'
+    const seatLost = seatLostReason()
+    if (seatLost !== undefined) return seatLost
     const levelReason = levelRefusalReason(botId, { kind, method }, fallbackName)
     if (levelReason !== undefined) return levelReason
     if (consent.offEpoch !== undefined && botOffEpochOf(botId) !== consent.offEpoch) return 'Computer use was turned off before the consent could be used.'
@@ -2398,8 +2431,19 @@ export function install(rt) {
   })
   const answerAppAccess = async (id, answer) => {
     const key = String(id ?? '')
+    // A card answers under the seat it was opened on. A provider that left or
+    // was replaced emits nothing until the next poll, so the seat is reconciled
+    // here first: a lost seat revokes, which cancels this card with every other.
+    reconcileLiveSeat()
     const entry = pendingAsks.get(key)
     if (entry === undefined || entry.settling) return false
+    {
+      const seatLost = seatLostReason()
+      if (seatLost !== undefined) {
+        revokeSeat(seatLost)
+        return false
+      }
+    }
     const normalized = ['full', 'always', 'once', 'deny'].includes(answer) ? answer : 'deny'
     if (normalized === 'full') {
       entry.settling = true
@@ -2412,6 +2456,9 @@ export function install(rt) {
       const validate = () => {
         if (!pendingAsks.has(key)) throw cancelled
         if (!enabled() || pendingGlobalDisableCount > 0 || globalOffEpoch !== answerGlobalOffEpoch) throw cancelled
+        // Read-only on purpose: this runs inside the save transaction, which a
+        // reconciliation (it saves the status) must never re-enter.
+        if (seatLostReason() !== undefined) throw cancelled
         const freshBot = rt.botOf(entry.botId)
         if (freshBot === undefined || levelOf(freshBot) === 'off' || botOffEpochOf(entry.botId) !== answerOffEpoch) throw cancelled
         if (controlOf(entry.botId).state === 'user' || botTakeoverEpochOf(entry.botId) !== answerTakeoverEpoch) throw cancelled
@@ -2434,7 +2481,16 @@ export function install(rt) {
             onCommit: settleCommitted,
           })
         } catch (error) {
-          if (error === cancelled || error === superseded) return false
+          if (error === cancelled || error === superseded) {
+            // The seat was lost while the save ran: now, outside the transaction,
+            // the revocation cancels this card and every other one.
+            const seatLost = seatLostReason()
+            if (seatLost !== undefined) {
+              reconcileLiveSeat()
+              if (pendingAsks.has(key)) revokeSeat(seatLost)
+            }
+            return false
+          }
           if (!committed) throw error
         }
         if (!committed) return false
@@ -2666,6 +2722,8 @@ export function install(rt) {
     }
     const levelReason = levelRefusalReason(botId, call, fallbackName)
     if (levelReason !== undefined) return { reason: levelReason }
+    const seatLost = seatLostReason()
+    if (seatLost !== undefined) return { reason: seatLost }
     const currentBot = rt.botOf(botId)
     if (call.provider === 'cua' && app !== undefined && app.tentative === true) {
       // Explicit bundle ID selectors only need to block on matching bundle ID revokes
@@ -2720,52 +2778,18 @@ export function install(rt) {
     if (!isBotAt(sessionId)) {
       return { kind: 'deny', reason: 'Only Bots on the team can use the computer.' }
     }
-    if (providerStatus.state === 'occupied') return { kind: 'deny', reason: 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.' }
+    if (providerStatus.state === 'occupied') return { kind: 'deny', reason: SEAT_OCCUPIED_REASON }
     if (reconcileSharedProvider()) {
       return {
         kind: 'deny',
         reason: providerStatus.state === 'occupied'
-          ? 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.'
+          ? SEAT_OCCUPIED_REASON
           : 'DSH Computer Use is no longer running. The user can check Settings → Computer use.',
       }
     }
-    // The live seat is the final authority, checked on every single call — the
-    // status snapshot alone goes stale the moment the provider changes hands:
-    // - a foreign seat never serves DS Bot's Bots, whoever mounted it (a provider
-    //   DS Bot mounted itself can never be displaced, so this cannot false-fire);
-    // - a governance era that began by adopting the built-in ends the moment the
-    //   seat stops being `dsh-cua`, whether the seat is now empty (the provider
-    //   died or was removed) or was taken over. This refusal persists past the
-    //   first reconciliation, which would otherwise consume the shared flag and
-    //   fail open on the next call.
-    // Neither clause fires while the seat is merely unclaimed (`undefined`)
-    // outside an adopted era, which keeps consent/lease admission independent of
-    // any mounted provider.
-    const liveSeat = service('computerUse')?.providerName
-    if (!mountedByUs && liveSeat !== undefined && liveSeat !== BUILTIN_PROVIDER_NAME) {
-      return { kind: 'deny', reason: 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.' }
-    }
-    if (adoptedBuiltin && liveSeat !== BUILTIN_PROVIDER_NAME) {
-      return { kind: 'deny', reason: 'DSH Computer Use is no longer running. The user can check Settings → Computer use.' }
-    }
-    // An adopted era serves only while the status still holds the shared seat:
-    // a built-in switch turned off leaves the seat reading `dsh-cua` inside the
-    // provider's closing unload, and that seat must not serve either.
-    if (adoptedBuiltin && !(providerStatus.state === 'ready' && providerStatus.shared === true)) {
-      return { kind: 'deny', reason: 'DSH Computer Use is no longer running. The user can check Settings → Computer use.' }
-    }
-    // Self-mounted providers get no blind exemption either: the boolean only
-    // records that a mount once happened. When the fiber died, or the seat no
-    // longer matches what the mount verifiably registered (displaced by a third
-    // party, or emptied), the call must not reach whatever now owns the seat.
-    if (mountedByUs && !adoptedBuiltin && !selfMountOwnsSeat()) {
-      return {
-        kind: 'deny',
-        reason: liveSeat !== undefined && liveSeat !== mountedSeatName
-          ? 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.'
-          : 'Computer Use is no longer running. The user can check Settings → Computer use.',
-      }
-    }
+    // The live seat is the final authority, checked on every single call.
+    const seatLost = seatLostReason()
+    if (seatLost !== undefined) return { kind: 'deny', reason: seatLost }
     const level = effectiveLevelOf(bot)
     normalizeCuaExecutionArguments(exec)
     const call = classify(exec.name, exec.arguments)
@@ -3043,6 +3067,10 @@ export function install(rt) {
     ) {
       return trackRefuse('The computer-use action was stopped or cancelled before execution.')
     }
+    // The gate admitted this call against the seat as it was then; a provider
+    // that left or was replaced since must not receive it.
+    const trackSeatLost = seatLostReason()
+    if (trackSeatLost !== undefined) return trackRefuse(trackSeatLost)
     const app = targetAppOf(exec, call)
     if (approved === undefined && exec.token === undefined) {
       const directLevelRefusal = levelRefusalReason(botId, call, rt.botOf(botId)?.name ?? 'Bot')
@@ -4034,6 +4062,43 @@ export function install(rt) {
       }
     })
     : undefined
+
+  // Observe the built-in computer-use switch the way cordis actually resolves it:
+  // an injected child fiber activates exactly while `cuaEnabled`'s availability
+  // predicate is true and unloads when it turns false or the service leaves, so
+  // `cuaEnabledOn` tracks the real switch — including volatile runtime flips —
+  // instead of the always-true published value reflection would report. The
+  // loader is a plain required dependency (no `await` intercept): activation is
+  // not deferred until its startup tasks settle, because that intercept could
+  // also unload the observer — reporting the switch off and revoking the seat —
+  // whenever a later loader task is pending during a re-check. Startup settling
+  // is read from the composition instead (cuaCompositionSettled), with the poll
+  // below covering the import failures that emit no event. Availability flips
+  // re-evaluate immediately, so a mid-session switch change converges without
+  // a retry.
+  // Installed after every binding it reaches: cordis may run the callback
+  // synchronously when both services are already available.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['cuaEnabled', 'loader'], () => {
+      cuaEnabledOn = true
+      reconcileBuiltinSeat()
+      return () => {
+        cuaEnabledOn = false
+        reconcileBuiltinSeat()
+      }
+    })
+  } else {
+    // Hosts without inject support fall back to presence semantics: reflection
+    // cannot see availability predicates, so a published value counts as on.
+    cuaEnabledOn = undefined
+  }
+  // The composition seat is also re-evaluated on a slow interval: an import
+  // failure produces no event at all, and no listener may depend on the loader's
+  // internal notify plumbing. The timer is a cheap no-op in every terminal state.
+  const reconcileTimer = setInterval(() => {
+    try { reconcileBuiltinSeat() } catch {}
+  }, 3_000)
+  reconcileTimer.unref?.()
 
   ctx.effect(() => () => {
     stopped = true
