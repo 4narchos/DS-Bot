@@ -2141,7 +2141,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           : undefined,
         system: live.spec.kind === 'claude' ? instructions : undefined,
       }), {
-        signal: options.signal,
+        signal: live.spec.kind === 'acp' && live.spec.sessionPerProcess === true ? options.signal : undefined,
         onOpenError: async (error) => {
           if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
         },
@@ -3741,6 +3741,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           }, () => {
             clearOpenPromise()
           })
+          if (!live.dead && live.engineSession === undefined) live.scheduleIdle?.()
           throw error
         }
         clearOpenPromise()
@@ -3999,7 +4000,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       probeDir = this.deps.probeCwd()
       session = await engine.open(sideId, {
         cwd: probeDir, mcp: undefined, mode: cliMode(spec.kind, 'read-only'), preset: 'read-only', model: record.model, ephemeral: true,
-        ...(spec.kind === 'acp' ? { signal: effectiveSignal } : {}),
+        ...(spec.kind === 'acp' && spec.sessionPerProcess === true ? { signal: effectiveSignal } : {}),
         instructions: spec.kind === 'codex' ? system : undefined,
         system: spec.kind === 'claude' ? system : undefined,
       }).catch((error) => {

@@ -545,7 +545,6 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
   ], { catalogRetryDelaysMs: [0, 5_000] })
   const streamAdapter = new LocalAgentAdapter({
     rt: { warn: () => {} },
-    customAgents: () => [{ id: 'catalog', name: 'Catalog ACP', command: 'fixture', args: [] }],
     findExecutable: path => path,
     spawnEngine: () => streamEngine,
     record: () => undefined,
@@ -562,7 +561,7 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
 
   const streamStop = new AbortController()
   const streaming = collect(streamAdapter.stream({
-    provider: 'local-acp-catalog',
+    provider: 'local-antigravity',
     model: catalogModel.id,
     sessionId: 's1',
     messages: [user('m1', 'hello')],
@@ -577,6 +576,7 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
   await assert.rejects(streaming, /user stopped stream/)
   await delay(50)
   assert.equal(streamPeers.length, 2, 'aborting during backoff must not spawn a third worker')
+  assert.ok(streamAdapter.live.get('s1')?.idle !== undefined, 'cancelled cold start must arm idle timer so live/MCP do not leak')
 
   const { engine: askEngine, peers: askPeers } = catalogWorkerEngine(t, [
     { name: 'ask-empty-1', advertisesModel: false, acceptsModel: false },
@@ -585,10 +585,9 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
   ], { catalogRetryDelaysMs: [0, 5_000] })
   const askAdapter = new LocalAgentAdapter({
     rt: { warn: () => {} },
-    customAgents: () => [{ id: 'catalog', name: 'Catalog ACP', command: 'fixture', args: [] }],
     findExecutable: path => path,
     spawnEngine: () => askEngine,
-    record: () => ({ route: 'local-acp-catalog', model: catalogModel.id }),
+    record: () => ({ route: 'local-antigravity', model: catalogModel.id }),
     saveRecord: () => {},
     presetFor: () => 'workspace-write',
     cwdFor: async () => dir,
@@ -602,7 +601,7 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
     system: 'sys',
     prompt: 'hi',
     signal: askStop.signal,
-    route: 'local-acp-catalog',
+    route: 'local-antigravity',
     model: catalogModel.id,
   })
   for (let i = 0; (askPeers.length < 2 || askPeers[1].closeError === undefined) && i < 200; i += 1) {

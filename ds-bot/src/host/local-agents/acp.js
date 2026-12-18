@@ -1163,23 +1163,35 @@ export class AcpEngine {
     try {
       if (!canRetry) return await this.openWorkerSession(dshSessionId, workerArgs, openToken, pinned)
       const retrySignal = signal === undefined ? openToken.signal : AbortSignal.any([signal, openToken.signal])
-      for (let attempt = 0; ; attempt += 1) {
-        retrySignal.throwIfAborted()
-        if (this.retired) throw openingClosed(this.engine.name)
-        try {
-          return await this.openWorkerSession(dshSessionId, workerArgs, openToken, pinned)
-        } catch (error) {
-          if (error?.[EMPTY_MODEL_CATALOG] !== true) throw error
-          // openWorkerSession already closed this worker. Drop its attach metadata
-          // before either waiting for a replacement or returning the final error.
-          if (attached) workerArgs.onAttach(undefined)
-          if (attempt >= this.catalogRetryDelaysMs.length) throw error
+      const abortDedicatedWorker = () => {
+        const dedicated = openToken.dedicatedWorker
+        if (dedicated !== undefined && !dedicated.retired) {
+          this.detachWorker(dedicated)
+          this.closeWorkerTracked(dedicated)
+        }
+      }
+      signal?.addEventListener('abort', abortDedicatedWorker, { once: true })
+      try {
+        for (let attempt = 0; ; attempt += 1) {
+          retrySignal.throwIfAborted()
+          if (this.retired) throw openingClosed(this.engine.name)
           try {
-            await delay(this.catalogRetryDelaysMs[attempt], undefined, { signal: retrySignal })
-          } finally {
-            retrySignal.throwIfAborted()
+            return await this.openWorkerSession(dshSessionId, workerArgs, openToken, pinned)
+          } catch (error) {
+            if (error?.[EMPTY_MODEL_CATALOG] !== true) throw error
+            // openWorkerSession already closed this worker. Drop its attach metadata
+            // before either waiting for a replacement or returning the final error.
+            if (attached) workerArgs.onAttach(undefined)
+            if (attempt >= this.catalogRetryDelaysMs.length) throw error
+            try {
+              await delay(this.catalogRetryDelaysMs[attempt], undefined, { signal: retrySignal })
+            } finally {
+              retrySignal.throwIfAborted()
+            }
           }
         }
+      } finally {
+        signal?.removeEventListener('abort', abortDedicatedWorker)
       }
     } finally {
       pending.delete(openToken)
@@ -1213,7 +1225,7 @@ export class AcpEngine {
     worker.inFlight += 1
     try {
       const session = await worker.open(dshSessionId, workerOpenArgs)
-      const openAborted = openToken?.signal?.aborted === true || openToken?.forgotten === true
+      const openAborted = openToken?.signal?.aborted === true || openToken?.forgotten === true || workerOpenArgs.signal?.aborted === true
       if (openAborted || worker.retired) {
         if (worker.sessions.get(dshSessionId) === session) worker.forget(dshSessionId)
         // Skip session/close if this worker will shut down right after in finally.
