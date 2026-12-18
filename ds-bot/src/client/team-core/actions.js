@@ -1043,14 +1043,15 @@ export function createBrowserController({
       const seq = pendingOpenSeq
       const uiAtRequest = ui.getSnapshot()
       const surfaceAtRequest = surface?.getSnapshot?.()?.mode
-      const shownAtRequest = shown?.getSnapshot?.()
+      const shownChat = (snap, sid) => chatOfSession(snap, sid)?.id ?? sid ?? null
+      const shownAtRequest = shown ? shownChat(roster.getSnapshot(), shown.getSnapshot?.()) : null
 
       const stillValid = () => {
         if (pendingOpenSeq !== seq || currentBrowsers !== inst) return false
         const snap = roster.getSnapshot()
         if (snap.browser === false) return false
         if (surface && surface.getSnapshot?.()?.mode !== surfaceAtRequest) return false
-        if (shown && shown.getSnapshot?.() !== shownAtRequest) return false
+        if (shown && shownChat(snap, shown.getSnapshot?.()) !== shownAtRequest) return false
         const currentTarget = ownerOf(id)
         if (!currentTarget || currentTarget.ownerId !== target.ownerId || currentTarget.isClassic !== target.isClassic) return false
         return true

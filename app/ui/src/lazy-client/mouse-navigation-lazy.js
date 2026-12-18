@@ -134,6 +134,7 @@ export function attachLazyMouseNavigation({
 
   const forwardMouseDown = (event) => {
     if (dispatcher !== null) {
+      if (swallowed && isSideButtonEvent(event) && swallowed.code === mouseButtonCodeOfEvent(event)) swallowed = null
       dispatcher.handleMouseDown(event)
       return
     }
@@ -142,7 +143,7 @@ export function attachLazyMouseNavigation({
     if (code && !inWebview(event)) coldMouseDown = { code, at: now() }
     if (swallowed && swallowed.code === code) swallowed = null
     preventIfBound(event)
-    if (interceptedAtArrival(event)) return
+    if (isRecording?.() === true || interceptedAtArrival(event)) return
     void ensureDispatcher().then((inst) => {
       if (!disposed && inst) inst.handleMouseDown(event)
     })
@@ -174,7 +175,7 @@ export function attachLazyMouseNavigation({
     }
     if (!isSideButtonEvent(event)) return
     preventIfBound(event)
-    if (interceptedAtArrival(event)) {
+    if (isRecording?.() === true || interceptedAtArrival(event)) {
       if (direction) {
         swallowed = { code, kind: method === 'handleMouseUp' ? 'mouseup' : 'auxclick', at: now() }
         pushPair(direction, 'dom')

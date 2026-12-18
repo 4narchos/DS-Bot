@@ -3412,3 +3412,125 @@ test('PR #4185 R3 P2-5: a same-Bot automatic segment switch does not cancel a pe
     delete globalThis.__TEST_DEFERRED_CLASSIC_LOAD_R3__
   }
 })
+
+test('PR #4185 R4 P1-1: newer retain() during cold init replay never lets stale ids forget a newly created Bot', async () => {
+  const realBrowsersMod = await import('../../ds-bot/src/client/bot-browsers.js')
+  const { createBotBrowsers } = await import('../ui/src/lazy-client/bot-browsers-lazy.js')
+  const { createSource } = await import('../../ds-bot/src/client/sources.js')
+  const { STORAGE } = await import('../../ds-bot/src/client/storage.js')
+
+  const mem = new Map([
+    [STORAGE.browsers, JSON.stringify({ b0: { ids: ['t0'], active: 't0', titles: {}, urls: {} } })],
+  ])
+  const storage = {
+    getItem: key => (mem.has(key) ? mem.get(key) : null),
+    setItem: (key, value) => { mem.set(key, String(value)) },
+    removeItem: key => { mem.delete(key) },
+  }
+  const forgotten = []
+  let releaseForgetB0
+  const forgetB0Started = new Promise((resolve) => {
+    globalThis.__TEST_FORGET_B0_START__ = resolve
+  })
+  const bridge = {
+    views: {
+      subscribe: () => () => {},
+      close: async () => {},
+      create: async () => ({ ok: true }),
+      setBounds: async () => {},
+      hide: async () => {},
+      navigate: async () => ({ ok: true }),
+      command: async () => {},
+      focus: async () => {},
+      execute: async () => ({ ok: true }),
+      setPreview: async () => {},
+    },
+    forget: async (partition) => {
+      forgotten.push(partition)
+      if (partition === 'bot:b0') {
+        globalThis.__TEST_FORGET_B0_START__?.()
+        await new Promise((resolve) => { releaseForgetB0 = resolve })
+      }
+    },
+  }
+  try {
+    const proxy = createBotBrowsers({
+      createSource,
+      storage,
+      bridge,
+      loadModule: async () => realBrowsersMod,
+    })
+    // Cold retain triggers ensureReal() because b0 is in saved storage.
+    await proxy.retain(['b1', 'classic'])
+    await forgetB0Started
+    // A new Bot b3 joins the team BEFORE the initial retain Promise settles.
+    await proxy.retain(['b1', 'b3', 'classic'])
+    releaseForgetB0?.()
+    await new Promise(r => setTimeout(r, 25))
+    assert.deepEqual(forgotten, ['bot:b0'], 'stale cold retain ids must never forget newly added b3')
+    proxy.dispose()
+  } finally {
+    delete globalThis.__TEST_FORGET_B0_START__
+  }
+})
+
+test('PR #4185 R4 P1-2: cold shortcut recording drops DOM side-button events and pairs delayed IPC echo', async () => {
+  const realNavMod = await import('../../ds-bot/src/client/mouse-navigation.js')
+  const { attachLazyMouseNavigation } = await import('../ui/src/lazy-client/mouse-navigation-lazy.js')
+
+  const map = new Map()
+  const target = {
+    addEventListener(type, fn, capture = false) {
+      const key = `${type}:${Boolean(capture)}`
+      map.set(key, [...(map.get(key) ?? []), fn])
+    },
+    removeEventListener(type, fn, capture = false) {
+      const key = `${type}:${Boolean(capture)}`
+      map.set(key, (map.get(key) ?? []).filter(item => item !== fn))
+    },
+    emit(type, event, capture = true) {
+      for (const fn of [...(map.get(`${type}:${Boolean(capture)}`) ?? [])]) fn(event)
+    },
+  }
+
+  let recording = true
+  let boundSettings = false
+  let ipcListener = null
+  const commands = []
+  let loadCalls = 0
+  const detach = attachLazyMouseNavigation({
+    target,
+    bridge: {
+      onNavigateHistory(fn) {
+        ipcListener = fn
+        return () => { ipcListener = null }
+      },
+    },
+    isRecording: () => recording,
+    resolveEvent: (ev) => {
+      const isShiftBack = (ev.button === 3 || ev.code === 'MouseBack') && ev.shiftKey === true
+      if (isShiftBack && boundSettings) return { id: 'settings', bound: true }
+      return { id: null, bound: false }
+    },
+    onCommand: id => commands.push(id),
+    loadModule: async () => {
+      loadCalls += 1
+      return realNavMod
+    },
+  })
+
+  // Record an unbound Shift+MouseBack while cold.
+  const downEv = { button: 3, shiftKey: true, preventDefault() {} }
+  const upEv = { button: 3, shiftKey: true, preventDefault() {} }
+  target.emit('mousedown', downEv, true)
+  target.emit('mouseup', upEv, true)
+  // Recorder synchronously saves the binding and stops recording on the same mouseup.
+  boundSettings = true
+  recording = false
+  // Delayed Windows app-command echo arrives right after recording stops.
+  ipcListener?.('back')
+  await new Promise(r => setTimeout(r, 25))
+  assert.equal(loadCalls, 0, 'recording a side-button combo while cold must not queue dispatcher load')
+  assert.deepEqual(commands, [], 'recorded combo and its delayed IPC echo must never immediately fire the new command')
+  detach()
+})

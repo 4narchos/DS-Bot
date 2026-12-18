@@ -63,6 +63,7 @@ export function createBotBrowsers(options) {
   let hasPendingHolds = false
   let pendingHolds = null
   let pendingRetainIds = null
+  let retainSeq = 0
   // Bots this window saw on the team while the real module was still cold. A deleted
   // Bot must lose its tabs and on-disk logins even when the browser feature is off and
   // nothing ever pulled the chunk in, so the cold proxy tracks them like the real one.
@@ -146,12 +147,14 @@ export function createBotBrowsers(options) {
           if (live() && pendingRetainIds !== null) {
             const ids = pendingRetainIds
             const seenCold = [...coldSeen]
+            const seq = retainSeq
             pendingRetainIds = null
             coldSeen.clear()
             // Seed the real module's own seen-set with every Bot the cold proxy saw, then
             // retain the live roster: Bots deleted while cold are forgotten exactly once.
+            // If a newer retain() landed before this settles, do not overwrite it with stale ids.
             void Promise.resolve(next.retain([...ids, ...seenCold]))
-              .then(() => (real === next ? next.retain(ids) : undefined))
+              .then(() => (real === next && retainSeq === seq ? next.retain(ids) : undefined))
               .catch(() => {})
           }
           while (pendingOps.length > 0 && live()) {
@@ -262,6 +265,7 @@ export function createBotBrowsers(options) {
       else holds.set(next && typeof next === 'object' ? next : {})
     },
     retain: (ids) => {
+      retainSeq += 1
       if (real !== null) return real.retain(ids)
       if (disposed) return Promise.resolve()
       pendingRetainIds = ids
