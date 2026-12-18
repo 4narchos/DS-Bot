@@ -3267,9 +3267,11 @@ test('33. #1406 cold-start stage-level startup telemetry records counts, timings
   }
 })
 
-test('34. #1406 foreground ensureCapabilities exposes tool=capabilities without hardcoded note, notifies live feed, skips zero-cap/warm/silent paths, and clears on settle', async (t) => {
-  const state = startupTeam({ worker: 'slow-fg' })
+test('34. #1406 ensureCapabilities requires explicit visible:true for preparing status, skips background/zero-cap/warm paths, notifies live feed, and clears on settle', async (t) => {
+  const state = startupTeam({ bgWorker: 'slow-bg', worker: 'slow-fg' })
   state.rooms = {}
+  const bgEntered = Promise.withResolvers()
+  const bgRelease = Promise.withResolvers()
   const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
   let liveNotifies = 0
@@ -3282,6 +3284,12 @@ test('34. #1406 foreground ensureCapabilities exposes tool=capabilities without 
         liveNotifies += 1
         origNotify?.()
       }
+      const bgWorker = testAgent('bgWorker', mounts, skills, {
+        awaitMount: async () => {
+          bgEntered.resolve()
+          await bgRelease.promise
+        },
+      })
       const worker = testAgent('worker', mounts, skills, {
         awaitMount: async () => {
           entered.resolve()
@@ -3289,18 +3297,28 @@ test('34. #1406 foreground ensureCapabilities exposes tool=capabilities without 
         },
       })
       const chief = testAgent('chief', mounts, skills)
-      rt.resolveAgent = async sid => (sid === 'worker' ? worker : chief)
+      rt.resolveAgent = async sid => (sid === 'bgWorker' ? bgWorker : sid === 'worker' ? worker : chief)
     },
   })
-  t.after(async () => { release.resolve(); await env.dispose() })
+  t.after(async () => { bgRelease.resolve(); release.resolve(); await env.dispose() })
 
-  // Zero-capability Bot (`chief`) must never trigger beginPreparing or notifyLive.
-  await env.rt.ensureCapabilities('chief')
+  // Zero-capability Bot (`chief`) must never trigger beginPreparing or notifyLive even with visible: true.
+  await env.rt.ensureCapabilities('chief', { visible: true })
   assert.equal(liveNotifies, 0, 'zero-capability Bot must not notify live feed')
   assert.equal(env.rt.workView().chief, undefined)
 
-  // Foreground mount on Bot with capability triggers workView + activityView + notifyLive.
-  const pending = env.rt.ensureCapabilities('worker')
+  // Default ensureCapabilities() without visible: true (e.g. script-schedules.js background check)
+  // must NOT show a fake preparing indicator or notify live feed.
+  const bgPending = env.rt.ensureCapabilities('bgWorker')
+  await withinBudget(bgEntered.promise, 1000, 'background mount never entered')
+  assert.equal(env.rt.workView().bgWorker, undefined, 'default ensureCapabilities must not expose fake DM preparing state')
+  assert.equal(env.rt.activityView().bgWorker, undefined)
+  assert.equal(liveNotifies, 0, 'default ensureCapabilities must not notify live feed')
+  bgRelease.resolve()
+  await withinBudget(bgPending, 1000, 'background ensureCapabilities never settled')
+
+  // Explicit visible: true foreground mount on Bot with capability triggers workView + activityView + notifyLive.
+  const pending = env.rt.ensureCapabilities('worker', { visible: true })
   await withinBudget(entered.promise, 1000, 'foreground mount never entered')
   assert.equal(env.rt.workView().worker?.tool, 'capabilities')
   assert.equal(env.rt.workView().worker?.note, undefined, 'host must omit hardcoded English note')
@@ -3314,7 +3332,7 @@ test('34. #1406 foreground ensureCapabilities exposes tool=capabilities without 
   assert.equal(liveNotifies, 2, 'endPreparing must notify live feed on settle')
 
   // Warm follow-up ensureCapabilities when all capabilities are already settled must not flash preparing.
-  await env.rt.ensureCapabilities('worker')
+  await env.rt.ensureCapabilities('worker', { visible: true })
   assert.equal(liveNotifies, 2, 'already-settled capabilities must not re-trigger beginPreparing')
 })
 

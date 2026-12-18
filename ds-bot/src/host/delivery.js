@@ -650,7 +650,7 @@ export function install(rt) {
             const ensureFn = typeof rt.ensureCapabilities === 'function' ? rt.ensureCapabilities : undefined
             if (ensureFn !== undefined) {
               const capStartedAt = performance.now()
-              const ensureOpts = wake === false ? { ...activationOpts, silent: true } : activationOpts
+              const ensureOpts = wake !== false ? { ...activationOpts, visible: true } : activationOpts
               try {
                 await ensureFn.call(rt, targetSessionId, ensureOpts)
               } finally {

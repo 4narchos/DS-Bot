@@ -1624,19 +1624,15 @@ export function install(rt) {
   // message injection). Reference-counted so concurrent waiters keep status visible
   // in existing work/activity views until the last one settles, pushing a live feed
   // update on state transitions because desktop clients do not poll live views.
-  /** @type {Map<string, {count:number, since:number, note?:string}>} */
+  /** @type {Map<string, {count:number, since:number}>} */
   const preparing = new Map()
-  const beginPreparing = (sessionId, note) => {
+  const beginPreparing = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return () => {}
     let entry = preparing.get(sessionId)
-    const hasNote = typeof note === 'string' && note !== ''
     let changed = false
     if (entry === undefined) {
-      entry = { count: 0, since: Date.now(), ...(hasNote ? { note } : {}) }
+      entry = { count: 0, since: Date.now() }
       preparing.set(sessionId, entry)
-      changed = true
-    } else if (hasNote && entry.note !== note) {
-      entry.note = note
       changed = true
     }
     entry.count += 1
@@ -2029,11 +2025,12 @@ export function install(rt) {
       if (rt.taskOwners?.has(id)) continue
       const owner = rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
-      if (botId === undefined || bots[botId] !== undefined) continue
+      if (botId === undefined) continue
+      const existing = bots[botId]
+      if (existing !== undefined && (owner !== undefined || existing.roomId === undefined)) continue
       bots[botId] = {
         since: prep.since,
         tool: 'capabilities',
-        ...(prep.note ? { note: prep.note } : {}),
         ...(owner ? { roomId: owner.roomId } : {}),
       }
     }

@@ -1865,7 +1865,7 @@ export function install(rt) {
   // A run that outlasts the limit goes on in the background, and later requests for the
   // same Agent and settings do not wait for it again. Concurrent callers for the same
   // Agent coalesce single-flight; startup work stays off the foreground concurrency pool.
-  const prepare = async (agent, sessionId, { signal, background = false, foreground = false, silent = false } = {}) => {
+  const prepare = async (agent, sessionId, { signal, background = false, foreground = false, visible = false } = {}) => {
     if (stopped || agents.get(sessionId)?.deref() !== agent) return
     signal?.throwIfAborted?.()
     safePruneAgent(agent)
@@ -1884,7 +1884,7 @@ export function install(rt) {
       const remainingMs = firstPass ? totalTimeoutMs : Math.max(0, deadline - Date.now())
       firstPass = false
       const key = preparationKeyFor(agent, sessionId)
-      const needsPreparing = !isStartup && !silent && hasPendingCapabilityWork(agent, sessionId)
+      const needsPreparing = visible === true && !isStartup && hasPendingCapabilityWork(agent, sessionId)
       let preparation = preparations.get(agent)
       const shouldPromoteQueued = !isStartup && preparation?.timedOut && !preparation.started && !preparation.retained
       // A request after a settings, secret, or pack change — or when any non-timed-out sibling
@@ -1969,10 +1969,10 @@ export function install(rt) {
     const bot = botOfSession(sessionId)
     if (!bot) return
     if ((bot.capabilities ?? []).length === 0 && !loaded.get(sessionId)?.size && !mounts.get(agents.get(sessionId)?.deref())?.size) return
-    const { silent, ...resolveOpts } = options ?? {}
+    const { visible, ...resolveOpts } = options ?? {}
     const agent = await resolveCapabilityAgent(sessionId, { options: resolveOpts, rethrowTimeouts: true })
     if (stopped || !agent) return
-    await prepare(agent, sessionId, { foreground: true, silent: silent === true })
+    await prepare(agent, sessionId, { foreground: true, visible: visible === true })
   }
   const effectRegistered = new WeakSet()
   const releaseTrackedSession = (sessionId, agent) => {
@@ -2134,7 +2134,7 @@ export function install(rt) {
       if (metrics.bots === 0) return
       const summary = formatStartupTelemetry(metrics)
       ctx.logger?.info?.('ds-bot: startup capabilities %s', summary)
-      if (metrics.degraded > 0 || metrics.timedOut > 0 || metrics.failed > 0) {
+      if (metrics.degraded > 0) {
         rt.noteFailure?.({
           level: 'warn',
           source: 'startup',

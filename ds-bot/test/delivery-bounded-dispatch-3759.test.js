@@ -316,8 +316,8 @@ test('Issue #3759 (no silent MCP degrade + visible status): delivery waits for M
   const hSilent = makeHarness('wake-false-no-flash', {
     withTurns: true,
     ensureCapabilities: async (sid, opts) => {
-      silentOptSeen = opts?.silent
-      const end = opts?.silent === true ? undefined : silentRtRef.beginPreparing?.(sid)
+      silentOptSeen = opts?.visible
+      const end = opts?.visible === true ? silentRtRef.beginPreparing?.(sid) : undefined
       try {
         silentEntered.resolve()
         await silentRelease.promise
@@ -340,7 +340,7 @@ test('Issue #3759 (no silent MCP degrade + visible status): delivery waits for M
     text: 'Silent context note',
   })
   await waitWithin(silentEntered.promise, 500, 'silent fallback ensureCapabilities started')
-  assert.equal(silentOptSeen, true, 'wake:false fallback must pass silent: true to ensureCapabilities')
+  assert.notEqual(silentOptSeen, true, 'wake:false fallback must NOT opt into visible preparing status')
   assert.equal(silentLiveNotifies, 0, 'wake:false must not notify live feed for preparing')
   assert.equal(hSilent.rt.activityView().b, undefined, 'wake:false must not mark Bot working')
   assert.equal(hSilent.rt.workView().b, undefined, 'wake:false must not show Preparing tools')
@@ -405,6 +405,18 @@ test('Issue #3759 (turns.beginPreparing live notifications): notifies live feed 
   assert.equal(rt.workView().b, undefined)
   endReleased()
   assert.equal(liveNotifies, 6, 'stale release after releaseBot must not double-notify')
+
+  // P2-A: DM preparation takes priority over a concurrent group room preparation on the same Bot.
+  const endGroupPrep = rt.beginPreparing('gb')
+  assert.equal(rt.workView().b?.roomId, 'r1')
+  assert.equal(rt.workView().b?.tool, 'capabilities')
+  const endDmPrep = rt.beginPreparing('dm-b')
+  assert.equal(rt.workView().b?.roomId, undefined, 'DM preparation must override group entry in workView')
+  assert.equal(rt.workView().b?.tool, 'capabilities')
+  endDmPrep()
+  assert.equal(rt.workView().b?.roomId, 'r1', 'releasing DM preparation restores remaining group entry')
+  endGroupPrep()
+  assert.equal(rt.workView().b, undefined)
 })
 
 test('Issue #3759 (single capabilities source of truth): real capabilities.js coalesces concurrent deliveries, isolates hung MCPs on their own timeout without skipping healthy MCPs, and clears Preparing tools', async () => {

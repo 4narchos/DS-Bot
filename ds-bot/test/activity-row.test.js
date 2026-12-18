@@ -809,6 +809,23 @@ test('ActivityIndicator renders localized DM Preparing tools before running beco
     tree = render(React.createElement(ActivityIndicator, makeProps()))
     tree = render(React.createElement(ActivityIndicator, makeProps()))
     assert.equal(findNode(tree, n => n.props?.className === 'bt-typing'), null, 'group preparation must not leak into 1:1 DM activity row')
+
+    // 5. Transition from DM preparing (running: false) directly into a live turn (running: true, prep cleared)
+    // switches immediately off "Preparing tools" and uses the live turn's own start time.
+    activeLocale = 'en'
+    state = { running: false, work: { turns: {}, steered: {}, bots: { b1: { since: prepSince, tool: 'capabilities' } } } }
+    tree = render(React.createElement(ActivityIndicator, makeProps()))
+    tree = render(React.createElement(ActivityIndicator, makeProps()))
+    assert.equal(textOf(findNode(tree, n => n.props?.className === 'bt-typing-label')), 'Preparing tools…')
+
+    const liveTurnStart = Date.now() - 12_000
+    state = { running: true, work: { turns: { 'b1-part-2': liveTurnStart }, steered: {}, bots: {} } }
+    tree = render(React.createElement(ActivityIndicator, makeProps()))
+    tree = render(React.createElement(ActivityIndicator, makeProps()))
+    const rowLive = findNode(tree, n => n.props?.className === 'bt-typing')
+    assert.ok(rowLive, 'ActivityIndicator stays visible when transitioning from prepare to live turn')
+    assert.notEqual(textOf(findNode(rowLive, n => n.props?.className === 'bt-typing-label')), 'Preparing tools…')
+    assert.match(textOf(findNode(rowLive, n => n.props?.className === 'bt-typing-time')), /^· (12|13)s$/, 'live turn keeps its own start time after prepare clears')
   } finally {
     offLocale()
     unmount()
