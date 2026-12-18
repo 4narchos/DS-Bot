@@ -522,25 +522,40 @@ function hostCookieDomainMatches(domain, hostName) {
   return domain.replace(/^\.+/, '').toLowerCase() === hostName
 }
 
-// The exact URL cookies.remove expects for one cookie of a host-only loopback jar: scheme
-// from its Secure flag, bare hostname (bracketed for IPv6), no port, and its own path —
-// Chromium keys jar entries by (name, domain, path), so the path must come along.
-function cookieRemovalUrl(cookie) {
-  const domain = typeof cookie?.domain === 'string' ? cookie.domain.replace(/^\.+/, '') : ''
-  if (domain === '') return null
-  const host = domain.includes(':') ? `[${domain}]` : domain
+// The exact details `cookies.set` expects to expire one jar entry by its (name, domain, path)
+// key. Electron's `cookies.remove(url, name)` is NOT keyed by exact path — Chromium matches
+// every cookie that would be sent to `url` (including prefix-matched paths and HttpOnly
+// entries), so `remove('http://127.0.0.1/api', name)` would also wipe the Host's `Path=/`
+// HttpOnly owner cookie of the same name. Expiring via `cookies.set` with `expirationDate: 1`
+// targets only the exact (name, domain, path) key and leaves the owner cookie untouched.
+function cookieExpiryDetails(cookie) {
+  const rawDomain = typeof cookie?.domain === 'string' ? cookie.domain : ''
+  const bareDomain = rawDomain.replace(/^\.+/, '')
+  if (bareDomain === '' || typeof cookie?.name !== 'string' || cookie.name === '') return null
+  const host = bareDomain.includes(':') ? `[${bareDomain}]` : bareDomain
   const path = typeof cookie.path === 'string' && cookie.path !== '' ? cookie.path : '/'
-  return `${cookie.secure === true ? 'https' : 'http'}://${host}${path}`
+  const secure = cookie.secure === true
+  const details = {
+    url: `${secure ? 'https' : 'http'}://${host}${path}`,
+    name: cookie.name,
+    value: '',
+    path,
+    expirationDate: 1,
+  }
+  if (secure) details.secure = true
+  if (cookie.hostOnly === false && rawDomain.startsWith('.')) details.domain = rawDomain
+  return details
 }
 
 /**
- * Removes one jar entry, silently: the eviction of a hostile cookie must never surface as
- * an unhandled rejection, and a double removal (overwrite races) is harmless.
+ * Expires one jar entry by exact (name, domain, path), silently: the eviction of a hostile
+ * cookie must never surface as an unhandled rejection, and double expiries (overwrite races)
+ * are harmless.
  */
 function removeHostCookie(cookies, cookie) {
-  const url = cookieRemovalUrl(cookie)
-  if (url === null || typeof cookie?.name !== 'string') return
-  cookies.remove(url, cookie.name).catch(() => {})
+  const details = cookieExpiryDetails(cookie)
+  if (details === null) return
+  cookies.set(details).catch(() => {})
 }
 
 /**
@@ -557,7 +572,7 @@ function installHostCookieWatcher(ses, readOrigin) {
   if (
     !cookies
     || typeof cookies.on !== 'function'
-    || typeof cookies.remove !== 'function'
+    || typeof cookies.set !== 'function'
   ) {
     return false
   }
@@ -582,7 +597,7 @@ function installHostCookieWatcher(ses, readOrigin) {
  */
 export async function sweepHostCookieJar(ses, hostOrigin) {
   const cookies = ses?.cookies
-  if (!cookies || typeof cookies.get !== 'function' || typeof cookies.remove !== 'function') return 0
+  if (!cookies || typeof cookies.get !== 'function' || typeof cookies.set !== 'function') return 0
   const hostName = hostHostnameOf(hostOrigin)
   if (hostName === null) return 0
   let entries

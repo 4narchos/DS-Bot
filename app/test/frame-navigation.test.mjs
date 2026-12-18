@@ -828,14 +828,18 @@ test('Host cookie watcher evicts renderer-written non-HttpOnly cookies of the Ho
   // such entries the moment they land, because webRequest never sees renderer-side writes.
   let currentOrigin = ORIGIN
   const jar = new EventEmitter()
-  const removedCalls = []
+  const expiredCalls = []
   const jarEntries = []
   Object.assign(jar, {
     get: async () => jarEntries.map(entry => ({ ...entry })),
-    remove: async (url, name) => {
-      removedCalls.push({ url, name })
-      const index = jarEntries.findIndex(entry => entry.name === name)
-      if (index !== -1) jarEntries.splice(index, 1)
+    set: async (details) => {
+      expiredCalls.push(details)
+      if (details.expirationDate <= 1) {
+        const index = jarEntries.findIndex(
+          entry => entry.name === details.name && (entry.path ?? '/') === (details.path ?? '/'),
+        )
+        if (index !== -1) jarEntries.splice(index, 1)
+      }
     },
   })
   const fakeSession = {
@@ -852,28 +856,35 @@ test('Host cookie watcher evicts renderer-written non-HttpOnly cookies of the Ho
     jar.emit('changed', {}, { ...cookie }, cause, removed)
   }
 
-  // The persistent poisoning variant of the review's P1: a preview script writes
-  // `<name>=junk; Path=/api` so every API call shadows the HttpOnly owner cookie first.
-  // Its removal URL must carry the cookie's own path — Chromium keys entries by
-  // (name, domain, path), so a pathless removal would miss it.
+  // The persistent poisoning variant: a preview script writes `<ownerName>=junk; Path=/api`
+  // alongside the Host's `Path=/` HttpOnly owner cookie of the SAME name. Expiring via
+  // `cookies.set` targets only the exact (name, domain, path) key so the owner cookie survives.
+  jarEntries.push({ name: 'dsh-auth-x', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true })
   emitChanged({ name: 'dsh-auth-x', value: 'junk', domain: '127.0.0.1', path: '/api', httpOnly: false })
-  assert.deepEqual(removedCalls, [{ url: 'http://127.0.0.1/api', name: 'dsh-auth-x' }])
-  assert.equal(jarEntries.some(entry => entry.name === 'dsh-auth-x'), false, 'the shadow cookie is gone')
+  assert.deepEqual(expiredCalls, [{
+    url: 'http://127.0.0.1/api',
+    name: 'dsh-auth-x',
+    value: '',
+    path: '/api',
+    expirationDate: 1,
+  }])
+  assert.equal(jarEntries.some(entry => entry.name === 'dsh-auth-x' && entry.path === '/api'), false, 'the shadow cookie is gone')
+  assert.equal(jarEntries.some(entry => entry.name === 'dsh-auth-x' && entry.path === '/' && entry.httpOnly === true), true, 'the same-name Path=/ HttpOnly owner cookie survives')
 
   // A Domain-attribute spelling (leading dot) and a missing path are evicted as well,
   // the latter through the default '/' path.
-  removedCalls.length = 0
-  emitChanged({ name: 'probe-a', value: '1', domain: '.127.0.0.1', path: '/', httpOnly: false })
+  expiredCalls.length = 0
+  emitChanged({ name: 'probe-a', value: '1', domain: '.127.0.0.1', path: '/', httpOnly: false, hostOnly: false })
   emitChanged({ name: 'probe-b', value: '1', domain: '127.0.0.1', httpOnly: false })
-  assert.deepEqual(removedCalls, [
-    { url: 'http://127.0.0.1/', name: 'probe-a' },
-    { url: 'http://127.0.0.1/', name: 'probe-b' },
+  assert.deepEqual(expiredCalls, [
+    { url: 'http://127.0.0.1/', name: 'probe-a', value: '', path: '/', expirationDate: 1, domain: '.127.0.0.1' },
+    { url: 'http://127.0.0.1/', name: 'probe-b', value: '', path: '/', expirationDate: 1 },
   ])
 
   // The Host's own HttpOnly session cookie is never touched, and neither are entries of
   // foreign cookie jars (localhost, [::1], 127.0.0.2, a trailing-dot or foreign host):
   // those can neither shadow the owner cookie nor be written into the Host jar.
-  removedCalls.length = 0
+  expiredCalls.length = 0
   const untouched = [
     { name: 'dsh-auth-x', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
     { name: 'dev-session', value: '1', domain: 'localhost', path: '/', httpOnly: false },
@@ -883,46 +894,45 @@ test('Host cookie watcher evicts renderer-written non-HttpOnly cookies of the Ho
     { name: 'foreign', value: '1', domain: 'example.test', path: '/', httpOnly: false },
   ]
   for (const cookie of untouched) emitChanged(cookie)
-  assert.deepEqual(removedCalls, [], 'HttpOnly and foreign-jar cookies are never evicted')
+  assert.deepEqual(expiredCalls, [], 'HttpOnly and foreign-jar cookies are never evicted')
 
   // Removal/expiry events are ignored, so the eviction itself cannot loop, and while the
   // Host origin is unknown nothing is touched either (a preview cannot exist before it).
-  removedCalls.length = 0
+  expiredCalls.length = 0
   jar.emit('changed', {}, { name: 'expired-x', value: '', domain: '127.0.0.1', path: '/' }, 'expired', true)
   jar.emit('changed', {}, { name: 'evicted-x', value: '', domain: '127.0.0.1', path: '/' }, 'evicted', true)
   currentOrigin = undefined
   emitChanged({ name: 'during-boot', value: '1', domain: '127.0.0.1', path: '/', httpOnly: false })
-  assert.deepEqual(removedCalls, [], 'removed events and unknown origins never trigger removal')
+  assert.deepEqual(expiredCalls, [], 'removed events and unknown origins never trigger removal')
 
   // Even when a hostile write lands before the origin getter first answers, the next write
   // once it does is evicted — and sweepHostCookieJar covers everything planted earlier.
   currentOrigin = ORIGIN
   emitChanged({ name: 'after-boot', value: '1', domain: '127.0.0.1', path: '/', httpOnly: false })
-  assert.deepEqual(removedCalls, [{ url: 'http://127.0.0.1/', name: 'after-boot' }])
+  assert.deepEqual(expiredCalls, [{ url: 'http://127.0.0.1/', name: 'after-boot', value: '', path: '/', expirationDate: 1 }])
 
-  // The startup sweep removes every pre-planted non-HttpOnly Host-jar entry — including the
-  // boot-time one above that the watcher could not attribute yet — while sparing the
-  // HttpOnly owner cookie and foreign jars.
+  // The startup sweep removes every pre-planted non-HttpOnly Host-jar entry — including a
+  // same-name Path=/api shadow — while sparing the HttpOnly owner cookie and foreign jars.
   jarEntries.length = 0
-  removedCalls.length = 0
+  expiredCalls.length = 0
   jarEntries.push(
     { name: 'dsh-auth-x', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
     { name: 'during-boot', value: '1', domain: '127.0.0.1', path: '/', httpOnly: false },
-    { name: 'shadow', value: 'junk', domain: '127.0.0.1', path: '/api', httpOnly: false },
+    { name: 'dsh-auth-x', value: 'junk', domain: '127.0.0.1', path: '/api', httpOnly: false },
     { name: 'dev-session', value: '1', domain: 'localhost', path: '/', httpOnly: false },
   )
   assert.equal(await sweepHostCookieJar(fakeSession, ORIGIN), 2)
-  assert.deepEqual(removedCalls, [
-    { url: 'http://127.0.0.1/', name: 'during-boot' },
-    { url: 'http://127.0.0.1/api', name: 'shadow' },
+  assert.deepEqual(expiredCalls, [
+    { url: 'http://127.0.0.1/', name: 'during-boot', value: '', path: '/', expirationDate: 1 },
+    { url: 'http://127.0.0.1/api', name: 'dsh-auth-x', value: '', path: '/api', expirationDate: 1 },
   ])
-  assert.deepEqual(jarEntries.map(entry => entry.name), ['dsh-auth-x', 'dev-session'], 'owner cookie and foreign jar survive the sweep')
+  assert.deepEqual(jarEntries.map(entry => `${entry.name}@${entry.path}`), ['dsh-auth-x@/', 'dev-session@/'], 'owner cookie and foreign jar survive the sweep')
 
   // Sweep edge cases: unknown origin, broken/missing jar surface — all silent no-ops.
   assert.equal(await sweepHostCookieJar(fakeSession, undefined), 0)
   assert.equal(await sweepHostCookieJar(fakeSession, 'not-a-url'), 0)
   assert.equal(await sweepHostCookieJar({}, ORIGIN), 0)
-  assert.equal(await sweepHostCookieJar({ cookies: { get: async () => { throw new Error('gone') }, remove: async () => {} } }, ORIGIN), 0)
+  assert.equal(await sweepHostCookieJar({ cookies: { get: async () => { throw new Error('gone') }, set: async () => {} } }, ORIGIN), 0)
 })
 
 test('windowOpenAction and isTrustedTopLevelFrame confine about:blank popups strictly by Host-origin referrer and opener re-verification (#4011)', () => {

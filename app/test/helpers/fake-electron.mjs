@@ -77,6 +77,12 @@ export const state = {
 // 'changed' event — with the host-only entries of state.cookies as its backing store.
 const cookieJar = new EventEmitter()
 const cookieDomainOf = (entry) => String(entry?.domain ?? '').replace(/^\.+/, '')
+const cookiePathMatchesUrl = (cookiePath, urlPath) => {
+  const normalized = cookiePath || '/'
+  if (normalized === '/' || urlPath === normalized) return true
+  if (normalized.endsWith('/')) return urlPath.startsWith(normalized)
+  return urlPath.startsWith(`${normalized}/`)
+}
 const cookieMatches = (entry, { hostname, path = undefined, name = undefined }) =>
   cookieDomainOf(entry) === hostname
   && (path === undefined || (entry.path ?? '/') === path)
@@ -87,24 +93,64 @@ Object.assign(cookieJar, {
     const wanted = new URL(url)
     return state.cookies.filter(entry => cookieMatches(entry, { hostname: wanted.hostname })).map(entry => ({ ...entry }))
   },
-  // Chromium keys jar entries by (name, domain, path): the removal URL supplies all three,
-  // and removing a name the jar does not hold is a silent no-op there too.
+  // Real Electron `cookies.remove(url, name)` matches Chromium's URL-send semantics: every
+  // cookie of `name` on that host whose path prefix-matches `url` is deleted — including
+  // HttpOnly entries on `/` when `url` is `/api`. Model that accurately so tests catch any
+  // regression back to `cookies.remove`.
   remove: async (url, name) => {
     const wanted = new URL(url)
     const removalPath = wanted.pathname === '' ? '/' : wanted.pathname
     const kept = []
-    let removed = null
+    const removed = []
     for (const entry of state.cookies) {
-      if (removed === null && cookieMatches(entry, { hostname: wanted.hostname, path: removalPath, name })) {
-        removed = entry
+      if (
+        entry.name === name
+        && cookieDomainOf(entry) === wanted.hostname.toLowerCase()
+        && cookiePathMatchesUrl(entry.path ?? '/', removalPath)
+      ) {
+        removed.push(entry)
         continue
       }
       kept.push(entry)
     }
-    if (removed === null) return
+    if (removed.length === 0) return
     state.cookies = kept
     state.cookieRemovals.push({ url, name })
-    cookieJar.emit('changed', {}, { ...removed }, 'explicit', true)
+    for (const entry of removed) {
+      cookieJar.emit('changed', {}, { ...entry }, 'explicit', true)
+    }
+  },
+  // Real Electron `cookies.set(details)` targets the exact (name, domain, path) key. An
+  // `expirationDate` in the past deletes only that exact entry without touching HttpOnly
+  // cookies of the same name at a shorter path such as `/`.
+  set: async (details) => {
+    const wanted = new URL(details.url)
+    const hostname = (details.domain ?? wanted.hostname).replace(/^\.+/, '').toLowerCase()
+    const path = details.path ?? (wanted.pathname === '' ? '/' : wanted.pathname)
+    const name = details.name
+    const expired = typeof details.expirationDate === 'number' && details.expirationDate <= Date.now() / 1000
+    const keyMatches = entry =>
+      entry.name === name
+      && cookieDomainOf(entry) === hostname
+      && (entry.path ?? '/') === path
+    const existing = state.cookies.find(keyMatches)
+    state.cookies = state.cookies.filter(entry => !keyMatches(entry))
+    if (expired) {
+      state.cookieRemovals.push({ url: details.url, name, path, expirationDate: details.expirationDate })
+      if (existing) cookieJar.emit('changed', {}, { ...existing }, 'expired', true)
+      return
+    }
+    const next = {
+      name,
+      value: details.value ?? '',
+      domain: details.domain ?? wanted.hostname,
+      path,
+      secure: details.secure === true,
+      httpOnly: details.httpOnly === true,
+      hostOnly: !details.domain,
+    }
+    state.cookies.push(next)
+    cookieJar.emit('changed', {}, { ...next }, 'explicit', false)
   },
   // The test's way of saying what a renderer's document.cookie or a Set-Cookie did, with
   // real jar semantics: the entry is in the jar (under its (name, domain, path) key, with

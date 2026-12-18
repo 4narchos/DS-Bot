@@ -241,31 +241,32 @@ test('defaultSession webRequest strips Cookie and Set-Cookie for non-Host loopba
 })
 
 test('defaultSession cookie watcher evicts renderer-written non-HttpOnly Host cookies and the boot sweep removes pre-planted ones (#4011)', async () => {
-  const origin = appOrigin()
-  const hostPort = new URL(origin).port
   const jar = session.defaultSession.cookies
-  assert.equal(typeof jar?.remove, 'function', 'cookies.remove must exist on defaultSession')
+  assert.equal(typeof jar?.set, 'function', 'cookies.set must exist on defaultSession')
   assert.equal(typeof jar?.on, 'function', 'cookies.on must exist on defaultSession')
   assert.ok(jar.listenerCount('changed') > 0, 'the Host cookie watcher must be wired on defaultSession')
 
   // What the webRequest hooks can never see: a preview script's document.cookie write of
-  // the exact Host cookie name on Path=/api — the persistent shadowing variant of the P1.
-  // The watcher evicts it immediately with the cookie's own (name, domain, path) key.
-  const ownerName = `dsh-auth-${hostPort}`
+  // the EXACT SAME NAME as the Host's HttpOnly owner cookie (`dsh-auth`) on `Path=/api`.
+  // Expiring via `cookies.set(..., expirationDate: 1)` must evict ONLY the `/api` shadow
+  // while keeping the `Path=/` HttpOnly owner cookie intact (Electron's `cookies.remove`
+  // prefix-matches and would wipe both).
+  const ownerName = 'dsh-auth'
+  assert.ok(
+    state.cookies.some(entry => entry.name === ownerName && (entry.path ?? '/') === '/' && entry.httpOnly === true),
+    'the launch flow planted the Path=/ HttpOnly owner cookie',
+  )
   const removalsBefore = state.cookieRemovals.length
   jar.emitChanged({ name: ownerName, value: 'junk', domain: '127.0.0.1', path: '/api', httpOnly: false })
-  await waitFor(() => state.cookieRemovals.length > removalsBefore, 'evict the document.cookie shadow')
+  await waitFor(() => state.cookieRemovals.length > removalsBefore, 'evict the same-name Path=/api shadow')
   assert.equal(state.cookieRemovals.at(-1).name, ownerName)
-  assert.ok(state.cookieRemovals.at(-1).url.includes('/api'), 'the removal URL carries the poisoned path')
+  assert.equal(state.cookieRemovals.at(-1).path, '/api')
+  assert.equal(state.cookieRemovals.at(-1).expirationDate, 1)
   assert.equal(state.cookies.some(entry => entry.name === ownerName && (entry.path ?? '/') === '/api'), false, 'the shadow cookie is gone')
-
-  // The Host's own HttpOnly owner cookie — written through the launch flow — is never
-  // evicted, no matter how many hostile writes surround it.
-  const ownerEntries = state.cookies.filter(entry => entry.httpOnly === true)
-  assert.ok(ownerEntries.length > 0, 'the launch flow planted the HttpOnly owner cookie')
-  jar.emitChanged({ name: ownerName, value: 'junk2', domain: '127.0.0.1', path: '/', httpOnly: false })
-  await waitFor(() => state.cookieRemovals.length > removalsBefore + 1, 'evict the root-path shadow')
-  assert.ok(state.cookies.some(entry => entry.name === 'dsh-auth' && entry.httpOnly === true), 'the HttpOnly owner cookie survives')
+  assert.ok(
+    state.cookies.some(entry => entry.name === ownerName && (entry.path ?? '/') === '/' && entry.httpOnly === true),
+    'evicting a same-name Path=/api shadow must NOT delete the Path=/ HttpOnly owner cookie',
+  )
 
   // Foreign cookie jars (localhost can never alias into the Host jar) are untouched.
   const removalsAfterHost = state.cookieRemovals.length
@@ -275,16 +276,16 @@ test('defaultSession cookie watcher evicts renderer-written non-HttpOnly Host co
   assert.equal(state.cookieRemovals.length, removalsAfterHost, 'HttpOnly Host entries are never evicted')
 
   // The boot sweep ran once the Host origin was resolved: the non-HttpOnly Host-jar cookie
-  // planted in before() — before the watcher existed — is gone (evicted through cookies.remove
-  // with its own poisoned path), while foreign-jar entries survive untouched.
+  // planted in before() — before the watcher existed — is gone (expired by exact key),
+  // while foreign-jar entries and the HttpOnly owner cookie survive untouched.
   assert.equal(
     state.cookies.some(entry => entry.name === 'dsh-auth-preplanted'),
     false,
     'the pre-planted hostile cookie did not survive the boot sweep',
   )
   assert.ok(
-    state.cookieRemovals.some(removal => removal.name === 'dsh-auth-preplanted' && removal.url.includes('/api')),
-    'the boot sweep removed the pre-planted cookie by its (name, domain, path) key',
+    state.cookieRemovals.some(removal => removal.name === 'dsh-auth-preplanted' && removal.path === '/api' && removal.expirationDate === 1),
+    'the boot sweep expired the pre-planted cookie by its exact (name, domain, path) key',
   )
   assert.ok(
     state.cookies.some(entry => entry.name === 'localhost-dev'),
