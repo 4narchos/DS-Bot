@@ -530,22 +530,84 @@ export function parseReview(text) {
 // source file:line pointers, commit SHAs, repo branch/worktree commands) that
 // belong in a project's AGENTS.md rather than global team memory shared across
 // unrelated projects. Never applied to explicit user writes or group/own memory.
-const REPO_PR_ISSUE_EXPLICIT_RE = /\b(?:PR|pull\s+request|issue|fix(?:es|ed)?|close[sd]?|merge[sd]?|revert(?:ed)?)\s*#\d+\b|(?:[\w.-]+\/[\w.-]+)#\d+\b/i
-const REPO_BARE_ISSUE_RE = /(?:^|[\s(（【[])#\d{4,5}\b(?![0-9a-fA-F])/
-const REPO_ISSUE_CONTEXT_RE = /\b(?:repo|repository|github|gitlab|branch|commit|milestone|release|ticket|bug|patch|changelog|review|backlog|sprint)\b|仓库|分支|提交|发版|工单|缺陷|里程碑/i
-const COLOR_CONTEXT_RE = /\b(?:colou?r|hex|rgb|rgba|accent|background|bg|border|tint|shade|palette|theme|css|fill|stroke|ink)\b|颜色|配色|色值/i
-const REPO_FILE_LINE_RE = /(?:^|[\s(`"'（【[])[\w./-]+\.(?:[cm]?js|[cm]?ts|tsx|jsx|py|go|rs|java|kt|swift|rb|php|css|scss|html|vue|svelte|json|ya?ml|toml|sql|sh):\d+\b/i
-const REPO_COMMIT_SHA_RE = /\b(?:commit|sha|rev|cherry-pick)\s+[0-9a-f]{7,40}\b/i
-const REPO_BRANCH_WORKTREE_RE = /\bgit\s+(?:worktree\s+(?:add|remove)\s+(?!<[^>]+>)(?:--force\s+)?(?:[~/]|\.\.?\/|[\w.-]+\/[\w./-]+)|cherry-pick\s+[0-9a-f]{7,40}\b|checkout\s+-[bB]\s+(?!<[^>]+>)[a-z0-9._/-]+)\b/i
+const REPO_PR_ISSUE_EXPLICIT_RE = /\b(?:PR|pull\s+request|issue|fix(?:es|ed)?|close[sd]?|merge[sd]?|revert(?:ed)?)\s*(#\d+)\b|(?:合并|合入|修复|关闭|解决|回滚|撤销|关联|工单|缺陷|提案)\s*(#\d+)\b|(#\d+)\s*(?:(?:to\s+)?(?:merge[sd]?|land(?:s|ed)?|close[sd]?)\b|合并|合入|修复|关闭|回滚|已合|待合)|(?:[\w.-]+\/[\w.-]+)(#\d+)\b/gi
+const REPO_BARE_ISSUE_RE = /(?:^|[\s(（【[])(#\d{4,5})\b(?![0-9a-fA-F])/g
+const REPO_ISSUE_CONTEXT_RE = /\b(?:repo|repository|github|gitlab|branch|commit|milestone|release|ticket|bug|patch|changelog|review|backlog|sprint)\b|仓库|分支|提交|发版|工单|缺陷|里程碑|合并|合入|修复|关闭|回滚/i
+const LOCAL_COLOR_CUE_RE = /(?:(?:\b(?:colou?r|hex|rgb|rgba|accent|background|bg|border|tint|shade|palette|fill|stroke|ink)\b|颜色|配色|色值)\s*(?:is|=|:|：|为|用|是)?\s*)$/i
+const REPO_FILE_LINE_RE = /(?:^|[\s(`"'（【[])([\w./-]+\.(?:[cm]?js|[cm]?ts|tsx|jsx|py|go|rs|java|kt|swift|rb|php|css|scss|html|vue|svelte|json|ya?ml|toml|sql|sh):\d+)\b/gi
+const REPO_COMMIT_SHA_RE = /\b(?:commit|sha|rev|cherry-pick)\s+([0-9a-f]{7,40})\b/gi
+const REPO_BRANCH_CREATE_RE = /\bgit\s+(?:checkout\s+-[bB]|switch\s+-[cC])\s+(?!<[^>]+>)([a-z0-9._/-]+)\b/gi
+const REPO_WORKTREE_CMD_RE = /\bgit\s+worktree\s+(add|remove)\s+([^\n;`"'()（）【】]+)/gi
+const WORKTREE_VALUE_FLAG_RE = /^-(?:b|B|orphan)$/
+const WORKTREE_BOOL_FLAG_RE = /^(?:--force|-f|--detach|--checkout|--no-checkout|--guess-remote|--no-guess-remote|--track|--no-track|--lock|--quiet|-q|--reason=.*)$/
+const CONCRETE_WORKTREE_PATH_RE = /^(?:[~/]|\.\.?\/|[\w.-]+\/[\w./-]+|[a-z0-9]+[-_.][a-z0-9._-]+|[a-z]+\d+[a-z0-9._-]*)$/i
 
-export function teamRepoNoiseProblem(text) {
+function extractTeamRepoNoise(text) {
   const value = String(text ?? '').trim()
-  if (value === '') return undefined
-  if (REPO_PR_ISSUE_EXPLICIT_RE.test(value) || (REPO_BARE_ISSUE_RE.test(value) && REPO_ISSUE_CONTEXT_RE.test(value) && !COLOR_CONTEXT_RE.test(value))) return 'contains a PR or issue number'
-  if (REPO_FILE_LINE_RE.test(value)) return 'contains a source file:line reference'
-  if (REPO_COMMIT_SHA_RE.test(value)) return 'contains a commit SHA reference'
-  if (REPO_BRANCH_WORKTREE_RE.test(value)) return 'contains a repo-specific branch or worktree command'
-  return undefined
+  if (value === '') return []
+  const hits = []
+  const seen = new Set()
+  const add = (key, reason) => {
+    if (seen.has(key)) return
+    seen.add(key)
+    hits.push({ key, reason })
+  }
+  for (const match of value.matchAll(REPO_PR_ISSUE_EXPLICIT_RE)) {
+    const num = match[1] ?? match[2] ?? match[3] ?? match[4]
+    if (num) add(`ref:${num}`, 'contains a PR or issue number')
+  }
+  if (REPO_ISSUE_CONTEXT_RE.test(value)) {
+    for (const match of value.matchAll(REPO_BARE_ISSUE_RE)) {
+      const num = match[1]
+      const hashIdx = (match.index ?? 0) + match[0].indexOf('#')
+      const prefix = value.slice(Math.max(0, hashIdx - 24), hashIdx)
+      if (!LOCAL_COLOR_CUE_RE.test(prefix)) add(`ref:${num}`, 'contains a PR or issue number')
+    }
+  }
+  for (const match of value.matchAll(REPO_FILE_LINE_RE)) {
+    add(`file:${match[1].toLowerCase()}`, 'contains a source file:line reference')
+  }
+  for (const match of value.matchAll(REPO_COMMIT_SHA_RE)) {
+    add(`sha:${match[1].toLowerCase().slice(0, 7)}`, 'contains a commit SHA reference')
+  }
+  for (const match of value.matchAll(REPO_BRANCH_CREATE_RE)) {
+    add(`branch:${match[1].toLowerCase()}`, 'contains a repo-specific branch or worktree command')
+  }
+  for (const match of value.matchAll(REPO_WORKTREE_CMD_RE)) {
+    const sub = match[1].toLowerCase()
+    const tokens = match[2].trim().split(/\s+/)
+    let idx = 0
+    while (idx < tokens.length) {
+      const tok = tokens[idx]
+      if (WORKTREE_VALUE_FLAG_RE.test(tok)) {
+        const val = tokens[idx + 1]
+        if (val && !/^<[^>]+>$/.test(val) && !val.startsWith('-')) {
+          add(`wt-branch:${val.toLowerCase()}`, 'contains a repo-specific branch or worktree command')
+        }
+        idx += 2
+        continue
+      }
+      if (WORKTREE_BOOL_FLAG_RE.test(tok) || tok.startsWith('--')) {
+        idx += 1
+        continue
+      }
+      const cleanTok = tok.replace(/[.,;:!?]+$/, '')
+      if (cleanTok && !/^<[^>]+>$/.test(cleanTok) && !cleanTok.startsWith('-') && CONCRETE_WORKTREE_PATH_RE.test(cleanTok)) {
+        add(`wt:${sub}:${cleanTok.toLowerCase()}`, 'contains a repo-specific branch or worktree command')
+      }
+      break
+    }
+  }
+  return hits
+}
+
+export function teamRepoNoiseProblem(text, existingTexts = []) {
+  const found = extractTeamRepoNoise(text)
+  if (found.length === 0) return undefined
+  if (!Array.isArray(existingTexts) || existingTexts.length === 0) return found[0].reason
+  const allowed = new Set(existingTexts.flatMap(entry => extractTeamRepoNoise(entry).map(item => item.key)))
+  const introduced = found.find(item => !allowed.has(item.key))
+  return introduced?.reason
 }
 
 const wellFormed = (change) => {

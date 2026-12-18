@@ -182,6 +182,8 @@ const EXIT_ORPHANED = Symbol('exit orphaned')
 const FAILOVER_ROUTE = Symbol('failover route')
 const FAILOVER_TRIED = Symbol('failover tried')
 const FAILOVER_IDENTITY_CHANGED = Symbol('failover identity changed')
+const FAILOVER_ORIGIN_EPOCH = Symbol('failover origin epoch')
+const FAILOVER_ORIGIN_GATED = Symbol('failover origin gated')
 const QUOTA_REPORTED = Symbol('quota reported')
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
 const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
@@ -3942,10 +3944,15 @@ export class LocalAgentAdapter extends LlmAdapter {
     return 'The local agent is out of quota'
   }
 
-  async ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags = 2, [FAILOVER_TRIED]: triedRoutes, [FAILOVER_ROUTE]: pinnedRoute, [FAILOVER_IDENTITY_CHANGED]: priorIdentityChanged = false } = {}) {
+  async ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags = 2, [FAILOVER_TRIED]: triedRoutes, [FAILOVER_ROUTE]: pinnedRoute, [FAILOVER_IDENTITY_CHANGED]: priorIdentityChanged = false, [FAILOVER_ORIGIN_EPOCH]: originEpoch, [FAILOVER_ORIGIN_GATED]: originGated = false } = {}) {
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     const record = named !== undefined ? { route: named, model: namedModel } : this.live.get(String(sessionId)) ?? this.deps.record(sessionId)
     const requestedRoute = record?.route
+    // Capture the requested route's identity epoch/gate ONCE at top-level ask()
+    // entry before quota routing can bypass a gated route or a CLI-flag retry can
+    // span an in-place account switch.
+    const initialOriginEpoch = originEpoch ?? (requestedRoute === undefined ? 0 : (this.routeIdentityEpochs.get(requestedRoute) ?? 0))
+    const initialOriginGated = originGated || (requestedRoute !== undefined && (this.hasRouteGate(requestedRoute) || this.closingRoutes.has(requestedRoute)))
     const tried = triedRoutes ?? new Set()
     let route = pinnedRoute ?? requestedRoute
     let resolution
@@ -3984,7 +3991,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const spec = route === undefined ? undefined : this.specOf(route)
     if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')
-    const identityChanged = priorIdentityChanged || hadGateOrClosing || (route !== undefined && (this.routeIdentityEpochs.get(route) ?? 0) !== identityEpochBefore)
+    const routeEpochNow = route === undefined ? 0 : (this.routeIdentityEpochs.get(route) ?? 0)
+    const originChanged = route === requestedRoute && (initialOriginGated || routeEpochNow !== initialOriginEpoch)
+    const identityChanged = priorIdentityChanged || hadGateOrClosing || originChanged || routeEpochNow !== identityEpochBefore
     // Resolve route-scoped prompt AFTER waiting behind any identity-change gate so
     // quota failover OR an in-place account switch on the same route name cannot
     // carry reference material authorized only for the prior account (or throw early
@@ -4072,9 +4081,20 @@ export class LocalAgentAdapter extends LlmAdapter {
         system, prompt, promptForRoute, signal, route: requestedRoute, model: record.model, kind, retryCliFlags,
         [FAILOVER_ROUTE]: failoverNext.route,
         [FAILOVER_TRIED]: failoverNext.tried,
+        [FAILOVER_ORIGIN_EPOCH]: initialOriginEpoch,
+        [FAILOVER_ORIGIN_GATED]: initialOriginGated,
       })
     }
-    if (retry) return await this.ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags: retryCliFlags - 1, [FAILOVER_ROUTE]: route, [FAILOVER_TRIED]: tried, [FAILOVER_IDENTITY_CHANGED]: identityChanged })
+    if (retry) {
+      return await this.ask(sessionId, {
+        system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags: retryCliFlags - 1,
+        [FAILOVER_ROUTE]: route,
+        [FAILOVER_TRIED]: tried,
+        [FAILOVER_IDENTITY_CHANGED]: identityChanged,
+        [FAILOVER_ORIGIN_EPOCH]: initialOriginEpoch,
+        [FAILOVER_ORIGIN_GATED]: initialOriginGated,
+      })
+    }
   }
 
   async dispose() {

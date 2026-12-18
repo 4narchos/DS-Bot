@@ -528,10 +528,9 @@ export function installReview(rt, memory) {
       // not repeated into the log.
       const badTopic = op === 'add' && rawTopic !== '' && topic === undefined
       const problem = op === 'add' || op === 'edit' ? entryProblem(text) : undefined
-      const teamNoise = scope.kind === 'team' && (
-        op === 'add'
-        || (op === 'edit' && target !== undefined && teamRepoNoiseProblem(target.text) === undefined)
-      ) ? teamRepoNoiseProblem(text) : undefined
+      const teamNoise = scope.kind === 'team' && (op === 'add' || (op === 'edit' && target !== undefined))
+        ? teamRepoNoiseProblem(text, op === 'edit' ? [target.text] : [])
+        : undefined
       const leftOut =
         op !== 'add' && target === undefined ? `it names entry ${change?.entry}, which is not listed` :
         op !== 'add' && isPinned(target) ? 'it changes an entry the user pinned' :
@@ -922,7 +921,9 @@ export function installReview(rt, memory) {
           const isColdArchivedSession = typeof sid === 'string' && sid !== ''
             && liveSession === undefined
             && (sid !== rt.chatOf?.(keeper.id) || rt.pastOwners?.has?.(sid) === true)
-          if (!isColdArchivedSession) {
+          const extraDirCount = rt.extraDirsOf?.({ botId: keeper.id })?.length ?? (Array.isArray(keeper.extraDirs) ? keeper.extraDirs.length : 0)
+          const isColdAmbiguousExtraDir = liveSession === undefined && extraDirCount > 0
+          if (!isColdArchivedSession && !isColdAmbiguousExtraDir) {
             const agentsCtx = await resolveBotAgentsContext(rt, keeper, {
               sessionId: sid,
               maxChars: 8_000,

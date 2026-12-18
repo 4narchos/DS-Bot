@@ -18,6 +18,7 @@ const EVERY_MS = 30 * 60_000
 const ENTRIES_MIN = 4
 const SHARE_MAX = 5
 const PROFILE_SHARE_MAX = 2
+const PROFILE_AUDIT_SKIP_MAX = 5_000
 const DRIFT_DAYS = 14
 const INSTRUCTIONS_CONTEXT_MAX = 2_000
 const TEAM_CORE_CONTEXT_MAX = 3_000
@@ -72,24 +73,31 @@ async function readTailBytesAsync(path, offset) {
 }
 
 // Prioritizes MEMORY.md first, then largest topics whole so duplicates and contradictions
-// within the same topic stay visible together inside the pass budget.
-function selectTidyEntries(open, budget) {
-  const main = []
-  const byTopic = new Map()
-  for (const entry of open) {
-    const topic = entry.file.topic
-    if (topic === undefined) main.push(entry)
-    else {
-      let bucket = byTopic.get(topic)
-      if (bucket === undefined) {
-        bucket = []
-        byTopic.set(topic, bucket)
+// within the same topic stay visible together inside the pass budget. When `skipIds` is
+// supplied (multi-pass profile audits), unseen entries are prioritized first so omitted
+// entries are guaranteed to be inspected on subsequent passes.
+function selectTidyEntries(open, budget, skipIds) {
+  const bucket = (list) => {
+    const main = []
+    const byTopic = new Map()
+    for (const entry of list) {
+      const topic = entry.file.topic
+      if (topic === undefined) main.push(entry)
+      else {
+        let group = byTopic.get(topic)
+        if (group === undefined) {
+          group = []
+          byTopic.set(topic, group)
+        }
+        group.push(entry)
       }
-      bucket.push(entry)
     }
+    const orderedTopics = [...byTopic.values()].sort((a, b) => b.length - a.length)
+    return [...main, ...orderedTopics.flat()]
   }
-  const orderedTopics = [...byTopic.values()].sort((a, b) => b.length - a.length)
-  const ordered = [...main, ...orderedTopics.flat()]
+  const ordered = skipIds && skipIds.size > 0
+    ? [...bucket(open.filter(entry => !skipIds.has(entryId(entry)))), ...bucket(open.filter(entry => skipIds.has(entryId(entry))))]
+    : bucket(open)
   const selected = []
   let used = 0
   for (const entry of ordered) {
@@ -225,14 +233,26 @@ export function installTidy(rt, memory) {
     const pinned = pinnedOf(job, files, day)
     const ended = offered.filter(entry => isExpired(entry, day))
     const open = offered.filter(entry => !isExpired(entry, day))
-    const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper))
     const profileEpoch = job.scope.kind === 'bot' ? (profileVersion.get(key) ?? 0) : 0
     const profileHash = job.scope.kind === 'bot' ? profileHashOf(job.keeper) : undefined
+    const hadPendingProfile = job.scope.kind === 'bot' && profileDirty.has(key)
+    const priorForSelection = job.scope.kind === 'bot' && profileChanged ? await doneOfAsync(job.scope) : undefined
+    const priorSkipIds = job.scope.kind === 'bot' && profileChanged
+      && priorForSelection?.profileAuditTarget === profileHash
+      && Array.isArray(priorForSelection?.profileAuditSkip)
+      ? new Set(priorForSelection.profileAuditSkip.filter(id => typeof id === 'string'))
+      : undefined
+    const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper), priorSkipIds)
     let profileAudited = false
     let teamCoreSnapshot = ''
     let usedLlm = false
+    let skippedCrossProvider = false
+    let parsedOk = false
     let changes = []
-    if (!expiredOnly && selected.length >= minEntries) {
+    if (job.scope.kind === 'bot' && profileChanged && open.length === 0) {
+      await rt.loadSecrets?.()
+      if (rt.groupVaultUnavailable?.() !== true) profileAudited = true
+    } else if (!expiredOnly && selected.length >= minEntries) {
       if (job.scope.kind === 'bot' && rt.botOf(job.keeper.id) === undefined) return
       const max = maxChangesFor(selected.length + ended.length, profileChanged)
       const tidyCacheKey = job.scope.kind === 'group'
@@ -285,7 +305,6 @@ export function installTidy(rt, memory) {
           }
       usedLlm = true
       let reply
-      let skippedCrossProvider = false
       try {
         reply = await botShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey }, shotOptions)
       } catch (error) {
@@ -325,6 +344,7 @@ export function installTidy(rt, memory) {
           // when no expired entries need retiring: let tick() back off and retry later.
           if (ended.length === 0) throw new Error('the memory tidy got no list of changes from the model')
         } else {
+          parsedOk = true
           changes = parsed
           if (job.scope.kind === 'bot' && !vaultUnavailable && !crossProviderUsed) profileAudited = true
         }
@@ -336,7 +356,7 @@ export function installTidy(rt, memory) {
       if (job.scope.kind !== 'bot') return false
       return (profileVersion.get(key) ?? 0) !== profileEpoch || profileHashOf(cur) !== profileHash
     }
-    let committed = false
+    let commitOutcome = { committed: false, profileAuditComplete: false }
     await queued(async () => {
       await recoverPending()
       if (isStaleNow()) return
@@ -350,15 +370,28 @@ export function installTidy(rt, memory) {
       }
       if (isStaleNow()) return
       writable(job.scope, USER)
-      committed = await applyTidy(job, key, day, changes, selected, ended, { profileChanged, profileHash, profileAudited, isStaleNow })
+      commitOutcome = await applyTidy(job, key, day, changes, selected, ended, {
+        expiredOnly,
+        usedLlm,
+        skippedCrossProvider,
+        parsedOk,
+        profileChanged,
+        hadPendingProfile,
+        profileHash,
+        profileAudited,
+        isStaleNow,
+      })
     })
-    // Consume profileDirty once a pass for this epoch completes (including a deferred
-    // cross-provider skip that preserved freshPrior.profileHash for tomorrow's retry),
-    // preventing same-day 30-minute tick loops.
-    if (committed && (profileVersion.get(key) ?? 0) === profileEpoch) profileDirty.delete(key)
+    // Consume profileDirty once a profile audit completes OR a profile pass ran/deferred
+    // for today (recorded in profileAttemptDay), preventing same-day 30-minute tick loops.
+    // Keep profileDirty intact when a regular/expired pass ran while the vault was locked
+    // so unlocking immediately triggers the pending profile audit.
+    if (commitOutcome.committed && (profileVersion.get(key) ?? 0) === profileEpoch && (commitOutcome.profileAuditComplete || profileChanged)) {
+      profileDirty.delete(key)
+    }
   }
 
-  async function applyTidy(job, key, day, changes, numbered, ended, { profileChanged = false, profileHash, profileAudited = false, isStaleNow } = {}) {
+  async function applyTidy(job, key, day, changes, numbered, ended, { expiredOnly = false, usedLlm = false, skippedCrossProvider = false, parsedOk = false, profileChanged = false, hadPendingProfile = false, profileHash, profileAudited = false, isStaleNow } = {}) {
     const freshPrior = await doneOfAsync(job.scope)
     const files = await readScope(job.scope)
     const offered = offeredOf(job, files)
@@ -381,6 +414,7 @@ export function installTidy(rt, memory) {
     }
     const pick = at => unchanged(numbered[Number(at) - 1])
     const used = new Set()
+    const removedIds = new Set()
 
     for (const expected of ended) {
       const entry = unchanged(expected)
@@ -388,6 +422,7 @@ export function installTidy(rt, memory) {
       take(entry)
       retire(entry, 'ended')
       used.add(entry)
+      removedIds.add(entryId(entry))
       counts.retired += 1
       items.push({ op: 'retired', text: entry.text })
     }
@@ -414,7 +449,7 @@ export function installTidy(rt, memory) {
         // A merge writes new text too: it may not silently re-add what memory
         // dropped within the guard window, or launder new repo noise into team memory.
         if (rawEntries.length < 2 || rawEntries.length > budget.left || entryProblem(text) !== undefined) continue
-        if (job.scope.kind === 'team' && rawEntries.every(entry => teamRepoNoiseProblem(entry.text) === undefined) && teamRepoNoiseProblem(text) !== undefined) continue
+        if (job.scope.kind === 'team' && teamRepoNoiseProblem(text, rawEntries.map(entry => entry.text)) !== undefined) continue
         if (await readdGuarded?.(job.scope, text, { liveInputs: rawEntries.map(entry => ({ id: entryId(entry), text: entry.text })) }) !== undefined) continue
         budget.left -= rawEntries.length
         // Keep the merged survivor in MEMORY.md when merging across MEMORY.md and a topic
@@ -431,7 +466,7 @@ export function installTidy(rt, memory) {
         const [first, ...rest] = entries
         const line = formatEntry(text, { ...first.meta, id: entryId(first), updated: day, merged: entries.map(entryId).join(' ') })
         draft.set(first.file.file, draft.get(first.file.file).map(item => (item === first.file.lines[first.line] ? line : item)))
-        rest.forEach(take)
+        rest.forEach(entry => { take(entry); removedIds.add(entryId(entry)) })
         entries.forEach(entry => { retire(entry, 'merged', { into: entryId(first) }); used.add(entry) })
         counts.merged += entries.length
         items.push({ op: 'merged', text })
@@ -446,6 +481,7 @@ export function installTidy(rt, memory) {
         const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
         retire(entry, (mask?.(reason) ?? reason).slice(0, NOTE_MAX) || 'retired')
         used.add(entry)
+        removedIds.add(entryId(entry))
         counts.retired += 1
         items.push({ op: 'retired', text: entry.text })
       } else if (op === 'move' && entry.file.topic === undefined) {
@@ -485,47 +521,110 @@ export function installTidy(rt, memory) {
     const mainItem = touched.find(item => item.file === MAIN)
     if (mainItem !== undefined) mainItem.after = mainNow
     else if (main.content !== mainNow && main.lines.length > 0) touched.push({ file: MAIN, before: main.content, after: mainNow })
-    const profilePassIncomplete = profileChanged && profileAudited && touched.length > 0 && budget.left === 0 && offered.length - counts.retired > 0
+
+    const remainingOpen = offered.filter(entry => !isExpired(entry, day) && !removedIds.has(entryId(entry)))
+    const remainingOpenIds = new Set(remainingOpen.map(entryId))
+    const auditingProfile = job.scope.kind === 'bot' && (
+      profileChanged
+      || freshPrior?.profileAuditPending === true
+      || (freshPrior?.profileHash !== undefined && freshPrior.profileHash !== profileHash)
+    )
+    const carrySkip = freshPrior?.profileAuditTarget === profileHash && Array.isArray(freshPrior?.profileAuditSkip)
+      ? freshPrior.profileAuditSkip.filter(id => typeof id === 'string')
+      : []
+    const nextSkipSet = new Set(carrySkip)
+    if (auditingProfile && profileAudited && budget.left > 0) {
+      for (const entry of numbered) nextSkipSet.add(entryId(entry))
+    }
+    const liveSkip = [...nextSkipSet].filter(id => remainingOpenIds.has(id)).slice(0, PROFILE_AUDIT_SKIP_MAX)
+    const hitCap = touched.length > 0 && budget.left === 0 && remainingOpen.length > 0
+    const unseenRemain = remainingOpenIds.size <= PROFILE_AUDIT_SKIP_MAX && remainingOpen.some(entry => !nextSkipSet.has(entryId(entry)))
+    const profilePassIncomplete = auditingProfile && profileAudited && (hitCap || (budget.left > 0 && unseenRemain))
     const profileAuditComplete = profileAudited && !profilePassIncomplete
     const stampedProfileHash = profileAuditComplete ? profileHash : freshPrior?.profileHash
-    const profileAuditPending = job.scope.kind === 'bot' && (!profileAuditComplete) && (profileChanged || freshPrior?.profileAuditPending === true)
-    const record = {
-      time,
-      day,
-      ...(freshPrior?.batch === undefined ? {} : { previous: freshPrior.batch }),
+    const profileAuditPending = job.scope.kind === 'bot'
+      && !profileAuditComplete
+      && (profileChanged || hadPendingProfile || freshPrior?.profileAuditPending === true)
+    const stampedProfileAttemptDay = profileAuditComplete
+      ? undefined
+      : profileChanged
+        ? day
+        : hadPendingProfile
+          ? undefined
+          : freshPrior?.profileAttemptDay
+    const stampedProfileTarget = !profileAuditPending
+      ? undefined
+      : auditingProfile && profileAudited && liveSkip.length > 0
+        ? profileHash
+        : freshPrior?.profileAuditTarget === profileHash
+          ? freshPrior.profileAuditTarget
+          : undefined
+    const stampedProfileSkip = stampedProfileTarget === undefined
+      ? []
+      : auditingProfile && profileAudited
+        ? liveSkip
+        : carrySkip.filter(id => remainingOpenIds.has(id)).slice(0, PROFILE_AUDIT_SKIP_MAX)
+
+    // Keep regular tidy baseline time/day orthogonal from zero-LLM skips (pure
+    // cross-provider profile skip or expired-only cleanup) so 14-day drift timers
+    // and same-day journal writes are never starved or swallowed.
+    const ranModelPass = usedLlm && !skippedCrossProvider && parsedOk
+    const advanceRegular = ranModelPass || (!usedLlm && !expiredOnly && !profileChanged)
+    const stampedTime = advanceRegular ? time : freshPrior?.time
+    const stampedDay = advanceRegular ? day : freshPrior?.day
+
+    const profileFields = {
       ...(stampedProfileHash === undefined ? {} : { profileHash: stampedProfileHash }),
       ...(profileAuditPending ? { profileAuditPending: true } : {}),
+      ...(stampedProfileAttemptDay === undefined ? {} : { profileAttemptDay: stampedProfileAttemptDay }),
+      ...(stampedProfileTarget === undefined ? {} : { profileAuditTarget: stampedProfileTarget }),
+      ...(stampedProfileSkip.length === 0 ? {} : { profileAuditSkip: stampedProfileSkip }),
+    }
+    const record = {
+      ...(stampedTime === undefined ? {} : { time: stampedTime }),
+      ...(stampedDay === undefined ? {} : { day: stampedDay }),
+      ...(freshPrior?.batch === undefined ? {} : { previous: freshPrior.batch }),
+      ...profileFields,
     }
     const stamp = { ...record, ...counts, ...(touched.length === 0 ? {} : { batch, batchTime: time, items: items.slice(0, ITEMS_SHOWN) }) }
     const assertFresh = () => {
       if (isStaleNow?.()) throw new StaleTidyError()
     }
-    if (isStaleNow?.()) return false
+    if (isStaleNow?.()) return { committed: false, profileAuditComplete: false }
     if (touched.length === 0) {
       if (rt.readOnly() === undefined) {
         // Preserve any currently-valid undoable batch (and its original batchTime so
         // no-op rechecks do not hide newer undo batches from other scopes).
         const keepBatch = typeof freshPrior?.batch === 'string' && freshPrior.batch !== ''
-        const { profileHash: _oldProfileHash, profileAuditPending: _oldProfileAuditPending, agentsHash: _oldAgentsHash, ...priorBase } = freshPrior ?? {}
+        const {
+          time: _oldTime,
+          day: _oldDay,
+          profileHash: _oldProfileHash,
+          profileAuditPending: _oldProfileAuditPending,
+          profileAttemptDay: _oldProfileAttemptDay,
+          profileAuditTarget: _oldProfileAuditTarget,
+          profileAuditSkip: _oldProfileAuditSkip,
+          agentsHash: _oldAgentsHash,
+          ...priorBase
+        } = freshPrior ?? {}
         const noopStamp = keepBatch
           ? {
               ...priorBase,
               batchTime: freshPrior.batchTime ?? freshPrior.time,
-              time,
-              day,
-              ...(stampedProfileHash === undefined ? {} : { profileHash: stampedProfileHash }),
-              ...(profileAuditPending ? { profileAuditPending: true } : {}),
+              ...(stampedTime === undefined ? {} : { time: stampedTime }),
+              ...(stampedDay === undefined ? {} : { day: stampedDay }),
+              ...profileFields,
             }
           : stamp
         try {
           await writeText(statePath(job.scope), JSON.stringify(noopStamp), assertFresh)
         } catch (error) {
-          if (error instanceof StaleTidyError) return false
+          if (error instanceof StaleTidyError) return { committed: false, profileAuditComplete: false }
           throw error
         }
         for (const oldPath of await staleBatchFilesAsync(job.scope, keepBatch ? freshPrior.batch : '')) await unlink(oldPath).catch(() => {})
       }
-      return true
+      return { committed: true, profileAuditComplete }
     }
     for (const item of touched) steps.push(item.after === null ? removeStep(join(dir, item.file)) : writeStep(join(dir, item.file), item.after))
     const retiredPath = join(dir, RETIRED)
@@ -537,14 +636,14 @@ export function installTidy(rt, memory) {
     for (const oldPath of await staleBatchFilesAsync(job.scope, batch)) steps.push(removeStep(oldPath))
     steps.push(writeStep(statePath(job.scope), JSON.stringify(stamp)))
     // Check staleness synchronously inside publish()'s atomic pending.json commit guard
-    // so concurrent profile/visibility edits during publish() pre-checks abort the commit.
+    // so concurrent profile edits during publish() pre-checks abort the commit.
     try {
       await publish({ op: 'tidy', scope: key, steps, row: { op: 'tidy', scope: key, batch, ...counts, actor: job.keeper.id, actorName: job.keeper.name, auto: true }, beforeCommit: assertFresh })
     } catch (error) {
-      if (error instanceof StaleTidyError) return false
+      if (error instanceof StaleTidyError) return { committed: false, profileAuditComplete: false }
       throw error
     }
-    return true
+    return { committed: true, profileAuditComplete }
   }
 
   // A batch comes back whole, or not at all: a file changed since is left as it reads.
@@ -582,12 +681,12 @@ export function installTidy(rt, memory) {
   }
 
   const tidyView = (scopes) => {
-    const latest = Object.entries(scopes).map(([tag, scope]) => ({ tag, ...doneOf(scope) })).filter(item => item.batch !== undefined).sort((a, b) => String(b.batchTime ?? b.time).localeCompare(String(a.batchTime ?? a.time)))[0]
+    const latest = Object.entries(scopes).map(([tag, scope]) => ({ tag, ...doneOf(scope) })).filter(item => item.batch !== undefined).sort((a, b) => String(b.batchTime ?? b.time ?? '').localeCompare(String(a.batchTime ?? a.time ?? '')))[0]
     return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.batchTime ?? latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
   }
   const tidyViewAsync = async (scopes) => {
     const items = await Promise.all(Object.entries(scopes).map(async ([tag, scope]) => ({ tag, ...(await doneOfAsync(scope)) })))
-    const latest = items.filter(item => item.batch !== undefined).sort((a, b) => String(b.batchTime ?? b.time).localeCompare(String(a.batchTime ?? a.time)))[0]
+    const latest = items.filter(item => item.batch !== undefined).sort((a, b) => String(b.batchTime ?? b.time ?? '').localeCompare(String(a.batchTime ?? a.time ?? '')))[0]
     return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.batchTime ?? latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
   }
 
@@ -620,8 +719,9 @@ export function installTidy(rt, memory) {
         || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper))
       // Live in-session profile edits bypass the same-day gate once; persisted
       // pending profile audits (including first-time cross-provider skips with no
-      // prior profileHash) retry at most once per day so a broken provider cannot loop.
-      if (dirty || (last?.day !== day && persistedPending)) {
+      // prior profileHash) retry at most once per day via orthogonal profileAttemptDay
+      // so regular tidy or expired-only runs never block or starve them.
+      if (dirty || (last?.profileAttemptDay !== day && persistedPending)) {
         const { open } = await scopeEntryCountsAsync(job, day)
         if (open > 0) return 'profile'
         profileDirty.delete(key)

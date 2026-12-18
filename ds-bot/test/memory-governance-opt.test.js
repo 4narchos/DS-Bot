@@ -966,9 +966,10 @@ test('team tidy blocks laundering new repo noise via merge/about and no-op reche
   const view = await env.call('memory-view', { botId: 'b2' })
   assert.equal(view.value.tidy?.batch, 'newer-team-batch', 'no-op recheck on older bot batch must not hide newer team undo batch')
 
-  // 2. Run team tidy directly via manual tidyNow (changed day forces team due).
+  // 2. Run team tidy directly via manual tidyNow('team') (changed day forces team due).
   writeFileSync(join(teamDir, 'tidied.json'), JSON.stringify({ time: '2026-04-01T00:00:00.000Z', day: '2026-04-01' }))
-  await env.rt.tidyMemoryNow()
+  await env.rt.tidyMemoryNow('team')
+  assert.equal(env.requests.length, 2, 'manual team tidy must actually invoke LLM')
   const sharedAfter = env.readMem('team', 'shared.md')
   assert.doesNotMatch(sharedAfter, /PR #4183/, 'team tidy merge must not launder new repo noise')
   assert.doesNotMatch(sharedAfter, /memory-tidy\.js:364/, 'team tidy about must not launder new repo noise')
@@ -1037,7 +1038,7 @@ test('teamCoreLinesAsync excludes expiring until entries, and first cross-provid
   await env2.rt.tidyMemoryTick()
   assert.equal(env2.requests.length, 0)
   // Next day with primary provider restored: retries profile audit and clears profileAuditPending!
-  writeFileSync(join(b2Dir2, 'tidied.json'), JSON.stringify({ ...stampedFirst, day: '2026-04-01' }))
+  writeFileSync(join(b2Dir2, 'tidied.json'), JSON.stringify({ ...stampedFirst, day: '2026-04-01', profileAttemptDay: '2026-04-01' }))
   env2.rt.desiredModel = origDesired2
   await env2.rt.tidyMemoryTick()
   assert.equal(env2.requests.length, 1, 'next day must retry persisted profileAuditPending even with no prior profileHash')
@@ -1251,7 +1252,7 @@ test('same-route account gate strips promptForRoute on switch, expiredOnly tidy 
   assert.match(envCap.requests[0].messages[0].content[0].text, /keep narrower Bot-specific overrides\/exceptions to team defaults/)
   const afterCap1 = JSON.parse(readFileSync(join(b2DirCap, 'tidied.json'), 'utf8'))
   assert.equal(afterCap1.profileAuditPending, true, 'capped profile audit with remaining entries must stay pending for next day')
-  writeFileSync(join(b2DirCap, 'tidied.json'), JSON.stringify({ ...afterCap1, day: '2026-04-01' }))
+  writeFileSync(join(b2DirCap, 'tidied.json'), JSON.stringify({ ...afterCap1, day: '2026-04-01', profileAttemptDay: '2026-04-01' }))
   await envCap.rt.tidyMemoryTick()
   assert.equal(envCap.requests.length, 2, 'next day must audit remaining entry from capped profile pass')
   const afterCap2 = JSON.parse(readFileSync(join(b2DirCap, 'tidied.json'), 'utf8'))
@@ -1294,4 +1295,294 @@ test('same-route account gate strips promptForRoute on switch, expiredOnly tidy 
   assert.equal(envCold.requests.length, 1, 'cold archived segment review must actually execute')
   const coldPrompt = envCold.requests[0].messages?.[0]?.content?.[0]?.text ?? ''
   assert.doesNotMatch(coldPrompt, /PROJ_B_RULE_MUST_NOT_LEAK_TO_OLD_PART/, 'cold archived segment must never receive newer Project B AGENTS.md')
+})
+
+test('deep review hardening: orthogonal profileAttemptDay preserves drift/same-day writes, locked-vault first profile audit survives, omitted entries rotate, CLI failover-back/retry tracks origin epoch, and teamRepoNoise handles CJK/local-color/worktree/delta', async (t) => {
+  // 1. teamRepoNoiseProblem: CJK verbs, local-only color exemption, git worktree flags / git switch -c, and edit/merge delta.
+  assert.ok(teamRepoNoiseProblem('合并 #88 后再同步主干'))
+  assert.ok(teamRepoNoiseProblem('修复 #4321 的回归'))
+  assert.ok(teamRepoNoiseProblem('#88 合并后验证'))
+  assert.ok(teamRepoNoiseProblem('沿用工单#42的处理结果'))
+  assert.ok(teamRepoNoiseProblem('Wait for #4183 to merge before tagging.'))
+  assert.ok(teamRepoNoiseProblem('The theme css color is fine but check repo bug #4127 first.'))
+  assert.equal(teamRepoNoiseProblem('Use accent color #1234 in this repo theme.'), undefined, 'local color cue right before #1234 stays allowed')
+  assert.equal(teamRepoNoiseProblem('会议室 #1203 在三楼'), undefined, 'non-repo room number stays allowed')
+  assert.ok(teamRepoNoiseProblem('Run git worktree add --detach ../wt-x'))
+  assert.ok(teamRepoNoiseProblem('Run git worktree add -b feat/x ../wt-x'))
+  assert.ok(teamRepoNoiseProblem('Run git worktree add migration-v2'))
+  assert.ok(teamRepoNoiseProblem('Run git switch -c feat/login'))
+  assert.equal(teamRepoNoiseProblem('Clean up with git worktree remove after merging.'), undefined, 'generic prose mentioning git worktree remove stays allowed')
+  assert.equal(teamRepoNoiseProblem('Use git worktree add <path> <branch> for isolation.'), undefined, 'placeholder template stays allowed')
+  assert.equal(teamRepoNoiseProblem('Use git switch -c <branch> when branching.'), undefined, 'switch placeholder template stays allowed')
+  // Delta check: keeping existing #123 is allowed; smuggling new #4183 or file:line is blocked!
+  assert.equal(teamRepoNoiseProblem('Issue #123 is now closed.', ['Issue #123 is open.']), undefined)
+  assert.ok(teamRepoNoiseProblem('Issue #123 is now closed; see PR #4183.', ['Issue #123 is open.']))
+  assert.ok(teamRepoNoiseProblem('Issue #123 fixed at src/host/memory.js:42.', ['Issue #123 is open.']))
+
+  // 2. Pure cross-provider skip & expiredOnly preserve tidied.json.time/day so 14-day drift is never starved
+  // and same-day journal writes before a skip are never swallowed!
+  const homeDrift = mkdtempSync(join(tmpdir(), 'ds-bot-mem-drift-starve-'))
+  const b2Drift = join(homeDrift, 'memory', 'bots', 'b2')
+  mkdirSync(b2Drift, { recursive: true })
+  writeFileSync(join(b2Drift, 'MEMORY.md'), [
+    '# Memory',
+    '- Drift item A. [id:dr01; added:2026-03-01]',
+    '- Drift item B. [id:dr02; added:2026-03-02]',
+    '- Drift item C. [id:dr03; added:2026-03-03]',
+    '- Drift item D. [id:dr04; added:2026-03-04]',
+    '- Expired item E. [id:dr05; added:2026-03-05; until:2020-01-01]',
+    '',
+  ].join('\n'))
+  const dayTenAgo = new Date(Date.now() - 10 * 86_400_000).toISOString()
+  const dayTenAgoStr = dayTenAgo.slice(0, 10)
+  writeFileSync(join(b2Drift, 'tidied.json'), JSON.stringify({
+    time: dayTenAgo,
+    day: dayTenAgoStr,
+    profileHash: 'baseline-hash',
+  }))
+  const envDrift = start({
+    home: homeDrift,
+    replies: [JSON.stringify({ changes: [] })],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+  })
+  t.after(() => envDrift.stop())
+  envDrift.rt.desiredModel = async () => 'other/fast'
+  await envDrift.call('state')
+  await envDrift.rt.updateBot('b2', { role: 'New Role Drift' }, 'm1')
+  await envDrift.rt.tidyMemoryTick()
+  assert.equal(envDrift.requests.length, 0, '10-day-old pure cross-provider skip must not call LLM yet')
+  const afterSkip = JSON.parse(readFileSync(join(b2Drift, 'tidied.json'), 'utf8'))
+  assert.equal(afterSkip.time, dayTenAgo, 'pure cross-provider skip must preserve prior time (never starve 14d drift)')
+  assert.equal(afterSkip.day, dayTenAgoStr, 'pure cross-provider skip must preserve prior regular day')
+  assert.equal(afterSkip.profileAuditPending, true)
+  assert.equal(afterSkip.profileAttemptDay, new Date().toISOString().slice(0, 10))
+  // Now simulate 15 days elapsed since original time (still cross-provider): drift fallback MUST fire!
+  const dayFifteenAgo = new Date(Date.now() - 15 * 86_400_000).toISOString()
+  writeFileSync(join(b2Drift, 'tidied.json'), JSON.stringify({
+    ...afterSkip,
+    time: dayFifteenAgo,
+    day: dayFifteenAgo.slice(0, 10),
+    profileAttemptDay: '2026-03-01',
+  }))
+  await envDrift.rt.tidyMemoryTick()
+  assert.equal(envDrift.requests.length, 1, '14d drift fallback must fire instead of being starved by daily skips')
+
+  // 3. First-time profile edit while vault is locked + regular changed pass must NOT swallow the profile audit!
+  const homeLock = mkdtempSync(join(tmpdir(), 'ds-bot-mem-lock-first-prof-'))
+  const b2Lock = join(homeLock, 'memory', 'bots', 'b2')
+  mkdirSync(b2Lock, { recursive: true })
+  writeFileSync(join(b2Lock, 'MEMORY.md'), [
+    '# Memory',
+    '- Note 1. [id:lk01; added:2026-04-01]',
+    '- Note 2. [id:lk02; added:2026-04-02]',
+    '- Note 3. [id:lk03; added:2026-04-03]',
+    '- Note 4. [id:lk04; added:2026-04-04]',
+    '',
+  ].join('\n'))
+  writeFileSync(join(homeLock, 'memory', 'journal.jsonl'), `${JSON.stringify({ id: 'j1', time: '2026-04-10T00:00:00.000Z', scope: 'bot:b2', op: 'add' })}\n`)
+  let lockedFirst = true
+  const envLock = start({
+    home: homeLock,
+    replies: [
+      JSON.stringify({ changes: [] }),
+      JSON.stringify({ changes: [] }),
+    ],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+  })
+  t.after(() => envLock.stop())
+  envLock.rt.groupVaultUnavailable = () => lockedFirst
+  await envLock.call('state')
+  await envLock.rt.updateBot('b2', { role: 'Brand New Unlocked Role', instructions: 'NEW_UNLOCKED_INSTR' }, 'm1')
+  // Locked tick runs regular changed pass (vault locked -> skips role/instructions).
+  await envLock.rt.tidyMemoryTick()
+  assert.equal(envLock.requests.length, 1)
+  const stampedLocked = JSON.parse(readFileSync(join(b2Lock, 'tidied.json'), 'utf8'))
+  assert.equal(stampedLocked.profileAuditPending, true, 'locked-vault regular pass must persist profileAuditPending for first-time profile edit')
+  assert.equal(stampedLocked.profileAttemptDay, undefined, 'locked-vault regular pass must not set profileAttemptDay')
+  // Unlock vault (even same day!): next tick immediately runs the deferred profile audit with the new role/instructions!
+  lockedFirst = false
+  await envLock.rt.tidyMemoryTick()
+  assert.equal(envLock.requests.length, 2, 'unlocking vault must run the pending first-time profile audit')
+  assert.match(envLock.requests[1].messages[0].content[0].text, /Brand New Unlocked Role/)
+  const stampedUnlocked = JSON.parse(readFileSync(join(b2Lock, 'tidied.json'), 'utf8'))
+  assert.equal(stampedUnlocked.profileAuditPending, undefined)
+  assert.ok(typeof stampedUnlocked.profileHash === 'string' && stampedUnlocked.profileHash.length > 0)
+
+  // 4. Omitted entries during profile audit: must NOT stamp profileHash early, and next pass rotates to cover omitted entries!
+  const homeOmit = mkdtempSync(join(tmpdir(), 'ds-bot-mem-omit-rotate-'))
+  const b2Omit = join(homeOmit, 'memory', 'bots', 'b2')
+  mkdirSync(b2Omit, { recursive: true })
+  const pad = 'x'.repeat(650)
+  const manyLines = Array.from({ length: 60 }, (_, idx) => `- Entry_${String(idx + 1).padStart(2, '0')} ${pad} [id:om${String(idx + 1).padStart(2, '0')}; added:2026-04-01]`)
+  writeFileSync(join(b2Omit, 'MEMORY.md'), `# Memory\n${manyLines.join('\n')}\n`)
+  const envOmit = start({
+    home: homeOmit,
+    replies: [
+      JSON.stringify({ changes: [] }),
+      JSON.stringify({ changes: [] }),
+    ],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+  })
+  t.after(() => envOmit.stop())
+  await envOmit.call('state')
+  await envOmit.rt.updateBot('b2', { role: 'Rotated Audit Role' }, 'm1')
+  await envOmit.rt.tidyMemoryTick()
+  assert.equal(envOmit.requests.length, 1)
+  const pass1Prompt = envOmit.requests[0].messages[0].content[0].text
+  assert.doesNotMatch(pass1Prompt, /Entry_60/, 'pass 1 must omit tail entries beyond TIDY_CHARS_DEFAULT')
+  const afterPass1 = JSON.parse(readFileSync(join(b2Omit, 'tidied.json'), 'utf8'))
+  assert.equal(afterPass1.profileAuditPending, true, 'omitted entries must keep profileAuditPending true')
+  assert.equal(afterPass1.profileHash, undefined, 'must not stamp profileHash while entries remain omitted')
+  assert.ok(Array.isArray(afterPass1.profileAuditSkip) && afterPass1.profileAuditSkip.length > 0)
+  // Next day pass 2 rotates unseen entries to the front and completes the audit!
+  writeFileSync(join(b2Omit, 'tidied.json'), JSON.stringify({ ...afterPass1, day: '2026-04-01', profileAttemptDay: '2026-04-01' }))
+  await envOmit.rt.tidyMemoryTick()
+  assert.equal(envOmit.requests.length, 2)
+  const pass2Prompt = envOmit.requests[1].messages[0].content[0].text
+  assert.match(pass2Prompt, /Entry_60/, 'pass 2 must prioritize previously omitted entries')
+  const afterPass2 = JSON.parse(readFileSync(join(b2Omit, 'tidied.json'), 'utf8'))
+  assert.equal(afterPass2.profileAuditPending, undefined, 'all entries covered -> profileAuditPending cleared')
+  assert.equal(afterPass2.profileAuditSkip, undefined, 'completed audit clears profileAuditSkip')
+  assert.ok(typeof afterPass2.profileHash === 'string' && afterPass2.profileHash.length > 0)
+
+  // 5. LocalAgentAdapter.ask tracks requestedRoute origin epoch across failover-back AND in-flight cliFlagUnsupported retry!
+  const probeRoot2 = mkdtempSync(join(tmpdir(), 'ds-bot-origin-epoch-'))
+  t.after(() => rmSync(probeRoot2, { recursive: true, force: true, maxRetries: 5 }))
+  // Path A: requestedRoute gated -> resolveQuotaRoute picks @work -> requestedRoute finishes switch -> @work hits quota -> failover back to requestedRoute!
+  const promptsPathA = []
+  let releaseOrigGate
+  const adapterA = new LocalAgentAdapter({
+    rt: { warn: () => {}, tagUsage: () => {}, ctx: { get: () => undefined } },
+    home: probeRoot2,
+    probeCwd: () => probeRoot2,
+    resolveQuotaRoute: (req, { exclude }) => {
+      if (!exclude?.has('local-codex@work') && adapterA.hasRouteGate(req)) return { route: 'local-codex@work' }
+      if (!exclude?.has(req)) return { route: req }
+      return { route: undefined, allExhausted: true }
+    },
+    spawnEngine: (_kind, route) => ({
+      open: async () => ({
+        next: async () => {
+          if (route === 'local-codex@work') {
+            releaseOrigGate?.()
+            const err = new Error('quota exceeded')
+            err.code = 'LOCAL_AGENT_QUOTA'
+            throw err
+          }
+          return { type: 'done', text: 'ok' }
+        },
+      }),
+      prompt: async (_sess, blocks) => { promptsPathA.push({ route, text: blocks[0].text }) },
+      closeSession: async () => {},
+      forget: () => {},
+      close: async () => {},
+    }),
+  })
+  adapterA.specOf = route => ({ kind: 'codex', route })
+  adapterA.collect = async (_side, pull) => ({ text: (await pull().event).text, usage: {} })
+  adapterA.meter = (_meta, res) => res
+  releaseOrigGate = adapterA.gateRoute('local-codex')
+  await adapterA.ask('b2', {
+    route: 'local-codex',
+    model: 'gpt-5',
+    system: 'sys',
+    prompt: 'FULL_CTX',
+    promptForRoute: actualRoute => (actualRoute === 'local-codex' ? 'FULL_CTX' : 'STRIPPED_CTX'),
+  })
+  assert.deepEqual(promptsPathA, [
+    { route: 'local-codex@work', text: 'STRIPPED_CTX' },
+    { route: 'local-codex', text: 'STRIPPED_CTX' },
+  ], 'failover back to originally-gated requestedRoute must strip promptForRoute')
+
+  // Path B: cliFlagUnsupported retry after an in-flight same-route account switch during closeSession!
+  const promptsPathB = []
+  let attemptB = 0
+  const adapterB = new LocalAgentAdapter({
+    rt: { warn: () => {}, tagUsage: () => {}, ctx: { get: () => undefined } },
+    home: probeRoot2,
+    probeCwd: () => probeRoot2,
+  })
+  const engineB = {
+    open: async () => {
+      attemptB += 1
+      return {
+        cliFlagUnsupported: attemptB === 1,
+        next: async () => {
+          if (attemptB === 1) throw new Error('unknown option --bad-flag')
+          return { type: 'done', text: 'ok' }
+        },
+      }
+    },
+    prompt: async (_sess, blocks) => { promptsPathB.push(blocks[0].text) },
+    closeSession: async () => {
+      if (attemptB === 1) {
+        const done = adapterB.gateRoute('local-claude')
+        done()
+      }
+    },
+    forget: () => {},
+    close: async () => {},
+  }
+  adapterB.specOf = route => ({ kind: 'claude', route })
+  adapterB.engine = () => engineB
+  adapterB.collect = async (_side, pull) => ({ text: (await pull().event).text, usage: {} })
+  adapterB.meter = (_meta, res) => res
+  await adapterB.ask('b2', {
+    route: 'local-claude',
+    model: 'sonnet',
+    system: 'sys',
+    prompt: 'FULL_CTX',
+    promptForRoute: actualRoute => (actualRoute === 'local-claude' ? 'FULL_CTX' : 'STRIPPED_AFTER_INFLIGHT_SWITCH'),
+  })
+  assert.deepEqual(promptsPathB, ['FULL_CTX', 'STRIPPED_AFTER_INFLIGHT_SWITCH'], 'cliFlagUnsupported retry after in-flight same-route switch must strip promptForRoute')
+
+  // 6. Empty or > 1 MiB child AGENTS.md falls through to ancestor `.git` root AGENTS.md!
+  const repoRoot = mkdtempSync(join(tmpdir(), 'ds-bot-agents-fallthrough-'))
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true, maxRetries: 5 }))
+  mkdirSync(join(repoRoot, '.git'), { recursive: true })
+  mkdirSync(join(repoRoot, 'packages', 'empty-pkg'), { recursive: true })
+  mkdirSync(join(repoRoot, 'packages', 'huge-pkg'), { recursive: true })
+  writeFileSync(join(repoRoot, 'AGENTS.md'), '# Root Rules\n- ROOT_FALLTHROUGH_RULE\n')
+  writeFileSync(join(repoRoot, 'packages', 'empty-pkg', 'AGENTS.md'), '   \n\t\n')
+  writeFileSync(join(repoRoot, 'packages', 'huge-pkg', 'AGENTS.md'), 'x'.repeat(1_048_577))
+  const fakeRt = { real: async p => realpathSync(p) }
+  const fromEmpty = await resolveBotAgentsContext(fakeRt, { id: 'b2', workDir: join(repoRoot, 'packages', 'empty-pkg') })
+  assert.equal(fromEmpty?.folder, realpathSync(repoRoot))
+  assert.match(fromEmpty?.text ?? '', /ROOT_FALLTHROUGH_RULE/)
+  const fromHuge = await resolveBotAgentsContext(fakeRt, { id: 'b2', workDir: join(repoRoot, 'packages', 'huge-pkg') })
+  assert.equal(fromHuge?.folder, realpathSync(repoRoot))
+  assert.match(fromHuge?.text ?? '', /ROOT_FALLTHROUGH_RULE/)
+
+  // 7. Cold DM review on a Bot with extraDirs omits AGENTS.md instead of guessing bot.workDir!
+  const workDirMain = mkdtempSync(join(tmpdir(), 'ds-bot-extra-main-'))
+  const extraDirAlt = mkdtempSync(join(tmpdir(), 'ds-bot-extra-alt-'))
+  t.after(() => rmSync(workDirMain, { recursive: true, force: true, maxRetries: 5 }))
+  t.after(() => rmSync(extraDirAlt, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(workDirMain, 'AGENTS.md'), '# Main WorkDir\n- MAIN_WORKDIR_RULE_MUST_NOT_LEAK_COLD_EXTRA\n')
+  const homeExtra = mkdtempSync(join(tmpdir(), 'ds-bot-mem-cold-extra-'))
+  const seedExtra = JSON.parse(JSON.stringify(BASE_TEAM))
+  seedExtra.bots.b2.workDir = workDirMain
+  seedExtra.bots.b2.extraDirs = [extraDirAlt]
+  const envExtra = start({
+    home: homeExtra,
+    seed: seedExtra,
+    history: {
+      b2: [
+        { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Remember this standing preference while in extra dir.' }] } } },
+        { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Noted.' }] } } } },
+      ],
+    },
+    replies: [JSON.stringify({ changes: [] })],
+    config: { memoryReview: true, memoryTidy: false, memoryReviewDelayMs: 40 },
+  })
+  t.after(() => envExtra.stop())
+  const origGetExtra = envExtra.ctx.get
+  envExtra.ctx.get = name => (name === 'sessions' ? new Map() : origGetExtra?.(name))
+  await envExtra.call('state')
+  const { agent: extraAgent } = await envExtra.ctx.sessionController.resolveAgent('b2')
+  envExtra.ctx.emit('agent/status', { agent: extraAgent, status: 'running' })
+  envExtra.ctx.emit('agent/status', { agent: extraAgent, status: 'idle' })
+  await until(() => envExtra.requests.length >= 1 && envExtra.rt.memoryReviews() === 0)
+  const extraPrompt = envExtra.requests[0].messages?.[0]?.content?.[0]?.text ?? ''
+  assert.doesNotMatch(extraPrompt, /MAIN_WORKDIR_RULE_MUST_NOT_LEAK_COLD_EXTRA/, 'cold DM review with extraDirs must omit bot.workDir AGENTS.md')
 })
