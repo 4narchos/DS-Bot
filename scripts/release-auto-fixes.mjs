@@ -312,15 +312,18 @@ export function analyzeGitReleaseRange({
     }
   }
 
-  // Effective-revert graph instead of parity toggles: a commit is effective only while every merge
-  // that brought it in is effective and no effective revert points at it. A revert is itself a
-  // commit, so it stops counting once it is effectively reverted; the original only comes back
-  // when every revert pointing at it has been undone (two branches reverting the same commit need
-  // two re-reverts). Reverters and containing merges always come later in topological order, so
-  // one newest-to-oldest pass settles every commit.
+  // Effective-revert graph instead of parity toggles: a commit is effective unless it is directly
+  // reverted by an active revert OR introduced by a merge that is itself directly reverted. We check
+  // `m.directlyReverted` (not `!m.active`) on containing merges so reverting an outer PR that
+  // back-merged `dev` never falsely deactivates commits (or reverts) that were already on `dev`
+  // before the outer PR (any commit genuinely introduced by the outer PR is directly in its own
+  // `M^1..M` sideCommits, so the outer merge is already in `c.containers`).
+  // Reverters and containing merges always come later in topological order, so one newest-to-oldest
+  // pass settles every commit.
   for (let idx = commits.length - 1; idx >= 0; idx -= 1) {
     const c = commits[idx]
-    c.active = c.containers.every((m) => m.active) && !c.reverters.some((r) => r.active)
+    c.directlyReverted = c.reverters.some((r) => r.active)
+    c.active = !c.directlyReverted && !c.containers.some((m) => m.directlyReverted)
   }
 
   // Effective merges whose introduced commits were reverted from outside their own branch (a
@@ -340,8 +343,10 @@ export function analyzeGitReleaseRange({
     if (!c.active) {
       revertedShas.add(c.sha)
       if (c.prNumber) revertedPrNumbers.add(c.prNumber)
-      // When a merge commit is reverted, exclude all side-branch commits introduced by it.
-      if (c.parents.length >= 2 && HEX_SHA_RE.test(c.parents[0])) {
+      // When a merge commit is itself directly reverted, exclude all side-branch commits introduced
+      // by it (do NOT expand nested back-merges that merely happened to sit inside a reverted outer
+      // PR, as their `BM^1..BM` sideCommits contain unrelated commits already on `dev`).
+      if (c.directlyReverted && c.parents.length >= 2 && HEX_SHA_RE.test(c.parents[0])) {
         const side = spawnSync('git', ['rev-list', `${c.parents[0]}..${c.sha}`, '--'], {
           cwd,
           encoding: 'utf8',

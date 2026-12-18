@@ -2029,4 +2029,77 @@ describe('release-auto-fixes', () => {
     assert.ok(withMilestone.includes('<pre>\n<!-- </pre> -->\n<!-- auto-fixes -->\nFixes #300\n<!-- /auto-fixes -->\n<!-- milestone-fixes -->\nFixes #301\n<!-- /milestone-fixes -->\n</pre>'))
     assert.match(withMilestone, /Human: Fixes #302\n\n<!-- milestone-fixes -->\nFixes #305\n<!-- \/milestone-fixes -->\n$/u)
   })
+
+  it('reverting an outer PR that back-merged dev does not undo earlier dev reverts or unrelated dev commits (R7)', async () => {
+    const { dir, git } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'base.txt'), 'base\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'chore: base'])
+      const baseSha = git(['rev-parse', 'HEAD'])
+
+      // Start feature branch `x` before PR #9 / PR #10 land on `dev`.
+      git(['checkout', '-b', 'feat-x'])
+      writeFileSync(join(dir, 'x.txt'), 'x1\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: x work'])
+
+      // Unrelated PR #9 (`Fixes #90`) merges to `dev`.
+      git(['checkout', 'main'])
+      git(['checkout', '-b', 'pr-9'])
+      writeFileSync(join(dir, 'p9.txt'), 'p9\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: pr 9\n\nFixes #90'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'pr-9', '-m', 'Merge pull request #9 from Fei-Craft/pr-9\n\nfix: pr 9\n\nFixes #90'])
+
+      // PR #10 (`Fixes #100`) merges to `dev`, then is reverted directly on `dev` by commit `R`.
+      git(['checkout', '-b', 'pr-10'])
+      writeFileSync(join(dir, 'p10.txt'), 'p10\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: pr 10\n\nFixes #100'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'pr-10', '-m', 'Merge pull request #10 from Fei-Craft/pr-10\n\nfix: pr 10\n\nFixes #100'])
+      const pr10MergeSha = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-edit', '-m', '1', pr10MergeSha])
+
+      // Feature branch `x` back-merges `main` (pulling in PR #9, PR #10, and `R`), then merges to
+      // `main` as PR #11 (`Fixes #110`), and PR #11 is later reverted on `main`.
+      git(['checkout', 'feat-x'])
+      git(['merge', '--no-ff', 'main', '-m', 'Merge branch \'main\' into feat-x'])
+      writeFileSync(join(dir, 'x2.txt'), 'x2\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: x follow-up'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'feat-x', '-m', 'Merge pull request #11 from Fei-Craft/feat-x\n\nfeat: x\n\nFixes #110'])
+      const pr11MergeSha = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-edit', '-m', '1', pr11MergeSha])
+      const headSha = git(['rev-parse', 'HEAD'])
+
+      const analysis = analyzeGitReleaseRange({ baseRef: baseSha, headRef: headSha, cwd: dir })
+      assert.equal(analysis.revertedPrNumbers.has(11), true, 'PR #11 was directly reverted')
+      assert.equal(analysis.revertedPrNumbers.has(10), true, 'PR #10 must remain reverted despite reverting PR #11')
+      assert.equal(analysis.revertedPrNumbers.has(9), false, 'unrelated PR #9 on main must stay active')
+
+      const mergedPrs = collectMergedPrNumbersFromGit({
+        baseRef: baseSha,
+        headRef: headSha,
+        commits: analysis.commits,
+        revertedShas: analysis.revertedShas,
+        revertedPrNumbers: analysis.revertedPrNumbers,
+        cwd: dir,
+      })
+      assert.deepEqual([...mergedPrs], [9])
+
+      const res = await collectClosingIssuesForRelease({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        cwd: dir,
+      })
+      assert.deepEqual(res.issues, [90])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
 })
