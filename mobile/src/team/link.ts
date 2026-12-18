@@ -278,6 +278,16 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           }
         }
         return answer.value
+      } catch (writeFailure) {
+        const code = (writeFailure as { code?: unknown } | null)?.code
+        if (code === 'bot/read-only' || code === 'READ_ONLY') {
+          // Record read-only BEFORE releasing the queue in `finally` so queued writes
+          // immediately abort without hitting the wire, and void older in-flight replies
+          // so a stale reply cannot clear read-only before a fresh full state arrives.
+          readOnly.current = true
+          rebuild()
+        }
+        throw writeFailure
       } finally {
         writes.current = writes.current.filter(entry => entry !== write)
         if (queueKey !== undefined && ownTail !== undefined && writeQueues.current.get(queueKey) === ownTail) {
@@ -374,6 +384,10 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       if (hostBoot.current === undefined && revision.current >= 0) bootUnknown.current = true
       if (writes.current.length > 0) {
         writes.current = []
+        if (confirmed.current !== null) {
+          const baseline = confirmed.current
+          setTeam(prev => fillPhotos(baseline, prev))
+        }
         requireFull()
       }
     }

@@ -311,23 +311,16 @@ const presetLabel = (value: string, options?: { value: string; name: string }[])
 // only a non-empty string means the group sets one preset for every member.
 const hasRoomPermission = (room: Room) => Boolean(room.permission)
 
-// Rooms whose optimistic `danger-full-access` write has not yet been confirmed by
-// the host: while in flight, turning off the shared-permission switch is disabled so
-// an unconfirmed Full access guess can never bypass the turn-off confirmation.
-const pendingFullAccessRooms = new Set<string>()
-
 // Full access asks once more before it is written (roles-and-permissions).
-// Turning off a restrictive group override also confirms, because it restores each
-// member's own permissions on the host (which may include Full access even if an
-// optimistic member change is still in flight or later rejected). Turning off an
-// override that is already host-confirmed Full access can never widen access and
-// writes at once.
-function pickPreset(permission: string | null, write: () => void, currentRoomPermission?: string | null) {
+// Turning off a shared group override also always confirms unconditionally, because
+// it restores each member's own permissions on the host (which may include Full access
+// regardless of what optimistic or pre-reconnect state the phone currently shows).
+function pickPreset(permission: string | null, write: () => void) {
   if (permission === 'danger-full-access') {
     confirmDanger(t('Use Full access?'), t('Full access'), write, t('Edit files and run commands without asking.'))
     return
   }
-  if (permission === null && Boolean(currentRoomPermission) && currentRoomPermission !== 'danger-full-access') {
+  if (permission === null) {
     confirmDanger(t('Turn off shared permissions?'), t('Turn off'), write, t('Members with Full access can edit files and run commands without asking.'))
     return
   }
@@ -684,7 +677,6 @@ export function GroupSettings({ route, navigation }: any) {
   const { team, hello } = useTeam()
   const { run, error } = useWrite(navigation)
   const [photoError, setPhotoError] = useState('')
-  const [fullAccessSaving, setFullAccessSaving] = useState(false)
   // The host can turn read-only while a photo picker or a delete confirm is open:
   // those check the latest state when they finish, not the one they opened with.
   const readOnlyNow = useRef(false)
@@ -697,7 +689,6 @@ export function GroupSettings({ route, navigation }: any) {
   const hasPermissionOptions = Boolean(permissionOptions && permissionOptions.length > 0)
   const sharedPermission = hasRoomPermission(room)
   const readOnly = Boolean(team?.readOnly)
-  const fullAccessPending = fullAccessSaving || pendingFullAccessRooms.has(room.id)
   const canSetAvatar = hello?.capabilities?.includes('room-avatars') === true
   const members = new Set(room.members ?? [])
   // The catalog passes its default preset through unchanged, so it can name one a
@@ -706,22 +697,7 @@ export function GroupSettings({ route, navigation }: any) {
   // A read-only host keeps every edit off, as the desktop group settings do.
   const update = (patch: Record<string, unknown>) => { if (!readOnlyNow.current) void run('update-room', { id: room.id, ...patch }) }
   const setPermission = (permission: string | null) => {
-    if (readOnlyNow.current) return
-    if (permission === null && pendingFullAccessRooms.has(room.id)) return
-    const currentConfirmed = pendingFullAccessRooms.has(room.id) ? undefined : room.permission
-    pickPreset(permission, () => {
-      if (readOnlyNow.current) return
-      if (permission === 'danger-full-access') {
-        pendingFullAccessRooms.add(room.id)
-        setFullAccessSaving(true)
-        void run('update-room', { id: room.id, permission }).finally(() => {
-          pendingFullAccessRooms.delete(room.id)
-          setFullAccessSaving(false)
-        })
-        return
-      }
-      update({ permission })
-    }, currentConfirmed)
+    if (!readOnlyNow.current) pickPreset(permission, () => update({ permission }))
   }
   const upload = async () => {
     if (!canSetAvatar) return
@@ -760,7 +736,7 @@ export function GroupSettings({ route, navigation }: any) {
         {hasPermissionOptions || sharedPermission ? (
           <Section label={t('Permissions')}>
             <SwitchRow label={t('Same for every member')} hint={t("Replaces each member's own permissions in this group.")}
-              on={sharedPermission} disabled={readOnly || fullAccessPending || (!sharedPermission && !hasPermissionOptions)}
+              on={sharedPermission} disabled={readOnly || (!sharedPermission && !hasPermissionOptions)}
               onChange={on => {
                 if (!on) { setPermission(null); return }
                 const next = defaultPreset ?? permissionOptions?.[0]?.value

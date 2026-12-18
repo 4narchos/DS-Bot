@@ -215,14 +215,25 @@ test('giving the group Full access asks once more, and only a confirm on a writa
   }
 })
 
-test('other presets and turning the switch off write at once without a confirm', () => {
+test('other presets write at once without a confirm, while turning the switch off always confirms', () => {
   const writes: unknown[] = []
   const prompts: string[] = []
-  const { render } = screen(settingsTeam({ permission: 'danger-full-access' }), async (name, body) => { writes.push([name, body]); return {} }, title => { prompts.push(title) })
+  let confirm!: () => void
+  const { render } = screen(
+    settingsTeam({ permission: 'danger-full-access' }),
+    async (name, body) => { writes.push([name, body]); return {} },
+    (title, _label, onConfirm) => { prompts.push(title); confirm = onConfirm },
+  )
   const tree = render('GroupSettings', groupProps)
   permissionRadios(tree).find(radio => radioLabel(radio) === 'Read only')!.props.onPress()
-  nodes(tree).find(node => node.props.accessibilityRole === 'switch')!.props.onPress()
   assert.deepEqual(prompts, [])
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [
+    ['update-room', { id: 'room-1', permission: 'read-only' }],
+  ])
+  nodes(tree).find(node => node.props.accessibilityRole === 'switch')!.props.onPress()
+  assert.deepEqual(prompts, ['Turn off shared permissions?'])
+  assert.equal(writes.length, 1)
+  confirm()
   assert.deepEqual(JSON.parse(JSON.stringify(writes)), [
     ['update-room', { id: 'room-1', permission: 'read-only' }],
     ['update-room', { id: 'room-1', permission: null }],
@@ -393,38 +404,21 @@ test('turning off a non-Full-access shared group permission always confirms, eve
   }
 })
 
-test('turning off shared permission is disabled while an unconfirmed Full access write is in flight', async () => {
-  const writes: unknown[] = []
-  let rejectFull!: (err: Error) => void
-  let confirm!: () => void
-  const team: Record<string, unknown> = settingsTeam({ permission: 'read-only' })
-  const { render } = screen(
-    team,
-    async (name, body) => {
-      writes.push([name, body])
-      if (body?.permission === 'danger-full-access') {
-        return new Promise((_resolve, reject) => { rejectFull = reject })
-      }
-      return {}
-    },
-    (_title, _label, onConfirm) => { confirm = onConfirm },
-  )
-  const first = render('GroupSettings', groupProps)
-  permissionRadios(first).find(radio => radioLabel(radio) === 'Full access')!.props.onPress()
-  // Confirm Full access; optimistically pretend team now reflects it while the write is still in flight.
-  confirm()
-  ;(team.rooms as any[])[0].permission = 'danger-full-access'
-  const whilePending = render('GroupSettings', groupProps)
-  const togglePending = nodes(whilePending).find(node => node.props.accessibilityRole === 'switch')!
-  assert.equal(togglePending.props.accessibilityState.disabled, true, 'switch is disabled until Full access settles')
-  togglePending.props.onPress()
-  assert.equal(writes.length, 1, 'cannot queue permission:null while Full access is still unconfirmed')
-
-  // Host rejects Full access and team snaps back to read-only.
-  rejectFull(new Error('rejected'))
-  await new Promise(resolve => setImmediate(resolve))
-  ;(team.rooms as any[])[0].permission = 'read-only'
-  const afterFail = render('GroupSettings', groupProps)
-  const toggleAfter = nodes(afterFail).find(node => node.props.accessibilityRole === 'switch')!
-  assert.equal(toggleAfter.props.accessibilityState.disabled, false)
+test('turning off shared group permission always confirms unconditionally, even when the displayed preset is Full access', () => {
+  for (const current of ['read-only', 'workspace-write', 'danger-full-access'] as const) {
+    const writes: unknown[] = []
+    const prompts: string[] = []
+    let confirm!: () => void
+    const { render } = screen(
+      settingsTeam({ permission: current }),
+      async (name, body) => { writes.push([name, body]); return {} },
+      (title, _label, onConfirm) => { prompts.push(title); confirm = onConfirm },
+    )
+    const tree = render('GroupSettings', groupProps)
+    nodes(tree).find(node => node.props.accessibilityRole === 'switch')!.props.onPress()
+    assert.deepEqual(prompts, ['Turn off shared permissions?'], `${current}: turning off always confirms`)
+    assert.deepEqual(writes, [])
+    confirm()
+    assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: null }]])
+  }
 })

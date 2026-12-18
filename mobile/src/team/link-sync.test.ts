@@ -1571,7 +1571,7 @@ test('a queued optimistic write aborts without sending an RPC once the phone lea
     bots: [{ id: 'b1', name: 'Chief' }],
     rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'read-only' }],
   }
-  const sent: unknown[] = []
+  const sent: Array<[string, unknown]> = []
   let releaseRename!: () => void
   const h = mountUseTeamLink({
     async onStateCall(payload) {
@@ -1612,6 +1612,66 @@ test('a queued optimistic write aborts without sending an RPC once the phone lea
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(sent.length, 1, 'only the first write went on the wire; the queued write aborted after readOnly')
   assert.equal(h.render().team?.rooms?.[0].permission, 'read-only')
+})
+
+test('a bot/read-only write refusal marks read-only before dequeuing the next write and blocks stale replies from clearing it', async (t) => {
+  const host: TeamState = {
+    revision: 5,
+    liveKey: 'lk',
+    readOnly: 'Opened in another window',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'read-only' }],
+  }
+  let writable = true
+  const sent: Array<[string, unknown]> = []
+  let releaseFirst!: () => void
+  let releaseStaleOther!: () => void
+  const h = mountUseTeamLink({
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      const current = writable ? { ...structuredClone(host), readOnly: undefined } : structuredClone(host)
+      return since === current.revision && writable
+        ? { revision: current.revision, unchanged: true, liveKey: 'lk' } as TeamState
+        : current
+    },
+    async onCallBotState(endpoint, payload) {
+      sent.push([endpoint, payload])
+      if (endpoint === 'mark-other') {
+        await new Promise<void>(resolve => { releaseStaleOther = resolve })
+        return { value: true, state: { ...structuredClone(host), readOnly: undefined } }
+      }
+      if ((payload as any)?.name === 'Renamed') {
+        await new Promise<void>(resolve => { releaseFirst = resolve })
+        writable = false
+        throw Object.assign(new Error('Read only'), { code: 'bot/read-only' })
+      }
+      return { value: true, state: structuredClone(host) }
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // An unrelated write leaves while the host still looked writable.
+  const other = h.render().call('mark-other', {})
+  await new Promise(resolve => setImmediate(resolve))
+  // First write on r1 is in flight; second write queues behind it.
+  const first = h.render().call('update-room', { id: 'r1', name: 'Renamed' })
+  await new Promise(resolve => setImmediate(resolve))
+  const second = h.render().call('update-room', { id: 'r1', permission: null })
+  await new Promise(resolve => setImmediate(resolve))
+
+  // First write fails with `bot/read-only`; queued second write must abort locally without hitting the wire.
+  releaseFirst()
+  await assert.rejects(first, (err: any) => err?.code === 'bot/read-only')
+  await assert.rejects(second, (err: any) => err?.code === 'READ_ONLY')
+  assert.equal(sent.filter(([ep]) => ep === 'update-room').length, 1, 'second queued write never hit the wire after bot/read-only')
+
+  // Stale write reply from before the refusal cannot clear read-only.
+  releaseStaleOther()
+  await other
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.readOnly, 'Opened in another window')
 })
 
 test('a guessed write still on the wire when the link drops makes the next link to that computer read the whole state', async (t) => {
