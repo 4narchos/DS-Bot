@@ -447,6 +447,32 @@ test('ComputerRunRow extracts confirmed website targets, ignores typed/failed UR
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(pendingCalls.some(([kind]) => kind === 'site'), false, 'pending -> rejected lifecycle must issue zero site icon requests')
 
+  // Collapsed historical rows never issue unsolicited remote site icon requests until the user expands them.
+  const histCalls = []
+  const histActions = { computerTargetIcon: async (kind, target) => { histCalls.push([kind, target]); return null } }
+  const histCall = { kind: 'tool-result', name: 'cua', callId: 'hist-1', argsRaw: '{"method":"openUrl","params":{"app":"Safari","url":"https://history-only.example.com"}}', content: [] }
+  const runHist = (defaultOpen) => {
+    current = { index: 0, slots: [], effects: [] }
+    const row = mod.ComputerRunRow({
+      sessionId: 's-w1',
+      calls: [histCall],
+      defaultOpen,
+      roster: { byId: { 's-w1': { id: 'w1', name: 'Chief' } } },
+      actions: histActions,
+      hooks: { useComputer: map => map({ bots: {} }) },
+    })
+    const marks = row.props.children[0].props.children[0]
+    current = { index: 0, slots: [], effects: [] }
+    marks.type(marks.props)
+    for (const fx of current.effects.splice(0)) fx()
+  }
+  runHist(false)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(histCalls.some(([kind]) => kind === 'site'), false, 'collapsed history must not fetch remote site favicons')
+  runHist(true)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(histCalls.some(([kind, target]) => kind === 'site' && target === 'https://history-only.example.com'), 'expanding row fetches site favicon on demand')
+
   // Switching the same mounted ComputerHeadMarks instance from loaded target A to pending target B clears A immediately.
   const HeadMarks = headMarksNode.type
   let resolveB

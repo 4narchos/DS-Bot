@@ -423,7 +423,7 @@ const cacheTargetIcon = (key, dataUrl) => {
   }
 }
 
-function useTargetIcon(kind, target, actions, hooks) {
+function useTargetIcon(kind, target, actions, hooks, allowRemote = true) {
   const liveFavicon = hooks?.useBrowserPages?.((map) => {
     if (kind !== 'site' || !target || !map || typeof map !== 'object') return null
     for (const page of Object.values(map)) {
@@ -443,6 +443,7 @@ function useTargetIcon(kind, target, actions, hooks) {
     if (!key) { setLoaded({ key: '', url: null }); return undefined }
     const hit = readCachedTargetIcon(key)
     if (hit !== undefined) { setLoaded({ key, url: hit }); return undefined }
+    if (kind === 'site' && !allowRemote) { setLoaded({ key, url: null }); return undefined }
     const fetchIcon = actions?.computerTargetIcon
     if (typeof fetchIcon !== 'function') { setLoaded({ key, url: null }); return undefined }
     let active = true
@@ -460,7 +461,7 @@ function useTargetIcon(kind, target, actions, hooks) {
     }
     void pending.then((url) => { if (active) setLoaded({ key, url }) })
     return () => { active = false }
-  }, [key, kind, target, liveFavicon, actions?.computerTargetIcon])
+  }, [key, kind, target, liveFavicon, allowRemote, actions?.computerTargetIcon])
 
   const asyncUrl = loaded.key === key ? loaded.url : null
   const src = liveFavicon ?? (cached !== undefined ? cached : asyncUrl)
@@ -468,13 +469,13 @@ function useTargetIcon(kind, target, actions, hooks) {
   return { src, onError: () => setFailedSrc(src) }
 }
 
-function ComputerHeadMarks({ targets, actions, hooks }) {
+function ComputerHeadMarks({ targets, actions, hooks, allowRemoteSite = false }) {
   const first = targets[0] ?? null
   const second = targets[1] ?? null
   const third = targets[2] ?? null
-  const icon0 = useTargetIcon(first?.kind ?? '', first?.target ?? '', actions, hooks)
-  const icon1 = useTargetIcon(second?.kind ?? '', second?.target ?? '', actions, hooks)
-  const icon2 = useTargetIcon(third?.kind ?? '', third?.target ?? '', actions, hooks)
+  const icon0 = useTargetIcon(first?.kind ?? '', first?.target ?? '', actions, hooks, first?.kind === 'site' ? allowRemoteSite : true)
+  const icon1 = useTargetIcon(second?.kind ?? '', second?.target ?? '', actions, hooks, second?.kind === 'site' ? allowRemoteSite : true)
+  const icon2 = useTargetIcon(third?.kind ?? '', third?.target ?? '', actions, hooks, third?.kind === 'site' ? allowRemoteSite : true)
   const resolved = []
   for (const [entry, icon] of [[first, icon0], [second, icon1], [third, icon2]]) {
     if (!entry) continue
@@ -607,7 +608,7 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
     onToggle: event => setOpen(event.currentTarget.open),
   },
   h('summary', { className: 'bt-crun-head', title: single?.errorHint || summaryTitle },
-    h(ComputerHeadMarks, { targets: headTargets, actions, hooks }),
+    h(ComputerHeadMarks, { targets: headTargets, actions, hooks, allowRemoteSite: open }),
     h('span', { className: 'bt-crun-label' }, pillLabel),
     pillCount !== '' ? h('span', { className: 'bt-crun-sep', 'aria-hidden': true }, '·') : null,
     pillCount !== '' ? h('span', { className: 'bt-crun-meta' }, pillCount) : null,

@@ -53125,7 +53125,7 @@ var cacheTargetIcon = (key, dataUrl) => {
     if (oldest !== void 0) TARGET_ICON_CACHE.delete(oldest);
   }
 };
-function useTargetIcon(kind, target, actions, hooks) {
+function useTargetIcon(kind, target, actions, hooks, allowRemote = true) {
   const liveFavicon = hooks?.useBrowserPages?.((map) => {
     if (kind !== "site" || !target || !map || typeof map !== "object") return null;
     for (const page of Object.values(map)) {
@@ -53156,6 +53156,10 @@ function useTargetIcon(kind, target, actions, hooks) {
       setLoaded({ key, url: hit });
       return void 0;
     }
+    if (kind === "site" && !allowRemote) {
+      setLoaded({ key, url: null });
+      return void 0;
+    }
     const fetchIcon = actions?.computerTargetIcon;
     if (typeof fetchIcon !== "function") {
       setLoaded({ key, url: null });
@@ -53178,19 +53182,19 @@ function useTargetIcon(kind, target, actions, hooks) {
     return () => {
       active = false;
     };
-  }, [key, kind, target, liveFavicon, actions?.computerTargetIcon]);
+  }, [key, kind, target, liveFavicon, allowRemote, actions?.computerTargetIcon]);
   const asyncUrl = loaded.key === key ? loaded.url : null;
   const src = liveFavicon ?? (cached !== void 0 ? cached : asyncUrl);
   if (!src || failedSrc === src) return { src: null, onError: null };
   return { src, onError: () => setFailedSrc(src) };
 }
-function ComputerHeadMarks({ targets, actions, hooks }) {
+function ComputerHeadMarks({ targets, actions, hooks, allowRemoteSite = false }) {
   const first = targets[0] ?? null;
   const second = targets[1] ?? null;
   const third = targets[2] ?? null;
-  const icon0 = useTargetIcon(first?.kind ?? "", first?.target ?? "", actions, hooks);
-  const icon1 = useTargetIcon(second?.kind ?? "", second?.target ?? "", actions, hooks);
-  const icon22 = useTargetIcon(third?.kind ?? "", third?.target ?? "", actions, hooks);
+  const icon0 = useTargetIcon(first?.kind ?? "", first?.target ?? "", actions, hooks, first?.kind === "site" ? allowRemoteSite : true);
+  const icon1 = useTargetIcon(second?.kind ?? "", second?.target ?? "", actions, hooks, second?.kind === "site" ? allowRemoteSite : true);
+  const icon22 = useTargetIcon(third?.kind ?? "", third?.target ?? "", actions, hooks, third?.kind === "site" ? allowRemoteSite : true);
   const resolved = [];
   for (const [entry, icon4] of [[first, icon0], [second, icon1], [third, icon22]]) {
     if (!entry) continue;
@@ -53322,7 +53326,7 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
     (0, import_react25.createElement)(
       "summary",
       { className: "bt-crun-head", title: single?.errorHint || summaryTitle },
-      (0, import_react25.createElement)(ComputerHeadMarks, { targets: headTargets, actions, hooks }),
+      (0, import_react25.createElement)(ComputerHeadMarks, { targets: headTargets, actions, hooks, allowRemoteSite: open }),
       (0, import_react25.createElement)("span", { className: "bt-crun-label" }, pillLabel),
       pillCount !== "" ? (0, import_react25.createElement)("span", { className: "bt-crun-sep", "aria-hidden": true }, "·") : null,
       pillCount !== "" ? (0, import_react25.createElement)("span", { className: "bt-crun-meta" }, pillCount) : null,
