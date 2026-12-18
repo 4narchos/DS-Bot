@@ -3202,3 +3202,99 @@ test('32. Canonical HTTP headers reuse reordered distinct headers but remount re
     ['X-Example', 'one'],
   ])
 })
+
+test('33. #1406 cold-start stage-level startup telemetry records counts, timings, and timeout/error breakdown without leaking secrets or paths', async (t) => {
+  const secretToken = 'sk-test-startup-telemetry-1406'
+  const privatePath = '/home/user/private-startup-path'
+  const state = startupTeam({ chief: 'hung', worker: 'broken', helper: 'cold-fast' })
+  state.rooms = {}
+  const infoLogs = []
+  const releaseHung = Promise.withResolvers()
+  const env = await setup({
+    state,
+    secret: { name: 'START_TOKEN', value: secretToken, purpose: '', scope: ['chief', 'worker'], requestedBy: null, createdAt: 1, updatedAt: 1 },
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      rt.warn = () => {}
+      rt.capabilityEnsureTimeoutMs = 120
+      ctx.logger.info = (...args) => infoLogs.push(format(...args))
+      const chief = testAgent('chief', mounts, skills, {
+        awaitMount: async () => { await releaseHung.promise },
+      })
+      const worker = testAgent('worker', mounts, skills, {
+        awaitMount: async () => { throw new Error(`boom ${secretToken} ${privatePath}`) },
+      })
+      const liveMap = new Map([['chief', chief], ['worker', worker]])
+      ctx.agents = { get: id => liveMap.get(id) }
+      rt.resolveAgent = async () => { throw new Error('cold session must not be force-resumed') }
+    },
+  })
+  t.after(async () => { releaseHung.resolve(); await env.dispose() })
+
+  // Wait for prewarmCapabilities() to settle past the 80ms timeout on chief.
+  const deadline = Date.now() + 2000
+  while (env.rt.capabilityStartupTelemetry() === null) {
+    if (Date.now() >= deadline) throw new Error('startup telemetry was never recorded')
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+
+  const telemetry = env.rt.capabilityStartupTelemetry()
+  assert.equal(telemetry.bots, 3)
+  assert.equal(telemetry.capBots, 3)
+  assert.equal(telemetry.warmSessions, 2)
+  assert.equal(telemetry.coldSessions, 1)
+  assert.equal(telemetry.timedOut, 1)
+  assert.equal(telemetry.failed, 1)
+  assert.equal(telemetry.degraded, 2)
+  assert.ok(Number.isFinite(telemetry.loadMs) && telemetry.loadMs >= 0)
+  assert.ok(Number.isFinite(telemetry.prepareMs) && telemetry.prepareMs >= 60, `expected prepareMs >= 60ms, got ${telemetry.prepareMs}`)
+  assert.ok(Number.isFinite(telemetry.mountMs) && telemetry.mountMs >= 40 && telemetry.mountMs <= telemetry.prepareMs + 2, `expected mountMs in [40, ${telemetry.prepareMs + 2}], got ${telemetry.mountMs}`)
+  assert.ok(Number.isFinite(telemetry.totalMs) && telemetry.totalMs >= telemetry.prepareMs)
+
+  const startupInfo = infoLogs.find(line => line.includes('startup capabilities'))
+  assert.ok(startupInfo, `expected structured ctx.logger.info startup line, got: ${JSON.stringify(infoLogs)}`)
+  for (const field of ['bots=3', 'capBots=3', 'warmSessions=2', 'coldSessions=1', 'prepareMs=', 'mountMs=', 'totalMs=', 'timedOut=1', 'failed=1', 'degraded=2']) {
+    assert.ok(startupInfo.includes(field), `expected ${field} in ${startupInfo}`)
+  }
+
+  const diagEntries = await env.rt.diagnostics.entries()
+  const startupDiag = diagEntries.find(entry => entry.source === 'startup' && entry.text.includes('startup capabilities'))
+  assert.ok(startupDiag, `expected startup telemetry in diagnostics entries, got: ${JSON.stringify(diagEntries)}`)
+  assert.equal(startupDiag.level, 'warn', 'degraded startup should record warn level in diagnostics')
+  for (const text of [startupInfo, startupDiag.text]) {
+    assert.equal(text.includes(secretToken), false, 'startup telemetry must never leak secrets')
+    assert.equal(text.includes(privatePath), false, 'startup telemetry must never leak paths')
+    assert.equal(text.includes('chief'), false, 'startup telemetry must not leak Bot ids/names')
+  }
+})
+
+test('34. #1406 foreground ensureCapabilities exposes Preparing tools via turns workView and clears on settle', async (t) => {
+  const state = startupTeam({ worker: 'slow-fg' })
+  state.rooms = {}
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      ctx.agents = { get: () => undefined }
+      const worker = testAgent('worker', mounts, skills, {
+        awaitMount: async () => {
+          entered.resolve()
+          await release.promise
+        },
+      })
+      rt.resolveAgent = async () => worker
+    },
+  })
+  t.after(async () => { release.resolve(); await env.dispose() })
+
+  const pending = env.rt.ensureCapabilities('worker')
+  await withinBudget(entered.promise, 1000, 'foreground mount never entered')
+  assert.equal(env.rt.workView().worker?.note, 'Preparing tools')
+  assert.equal(env.rt.workView().worker?.tool, 'capabilities')
+  assert.equal(env.rt.activityView().worker, 'working')
+
+  release.resolve()
+  await withinBudget(pending, 1000, 'foreground ensureCapabilities never settled')
+  assert.equal(env.rt.workView().worker, undefined)
+  assert.equal(env.rt.activityView().worker, undefined)
+})
