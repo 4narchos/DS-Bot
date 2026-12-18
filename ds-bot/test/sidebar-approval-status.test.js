@@ -939,3 +939,23 @@ test('DM capabilities preparation marks sidebar, header, and details avatars wor
   const [drawerMark] = walk(drawer, node => node.props?.['data-state'] !== undefined)
   assert.equal(drawerMark?.props?.['data-state'], 'working', 'details drawer avatar must reflect working during DM preparation')
 })
+
+test('a Bot row shows its role beside the name and in the accessible label, and a Bot without a role shows neither', () => {
+  const rowOf = bot => walk(renderSidebar({ bots: [bot] }), node => node.props?.['data-bot-id'] === bot.id && classes(node).includes('bt-row'))[0]
+  const tagsOf = row => walk(row, node => classes(node).includes('bt-tag'))
+
+  const withRole = rowOf({ id: 'writer', name: 'Writer', role: 'Researcher', createdAt: 1 })
+  assert.deepEqual(tagsOf(withRole).map(textOf), ['Researcher'])
+  assert.equal(withRole.props['aria-label'], 'Writer, Researcher')
+
+  const without = rowOf({ id: 'writer', name: 'Writer', createdAt: 1 })
+  assert.deepEqual(tagsOf(without), [])
+  assert.equal(without.props['aria-label'], 'Writer', 'an unset role leaves the label as it was')
+})
+
+test('the row keeps the engine badge next to the name and puts the role tag after it, as the settings page does', () => {
+  const row = walk(renderSidebar({ bots: [{ id: 'writer', name: 'Writer', role: 'Researcher', engine: 'local-codex-cli', createdAt: 1 }] }), node => node.props?.['data-bot-id'] === 'writer' && classes(node).includes('bt-row'))[0]
+  const [name] = walk(row, node => classes(node).includes('bt-row-name'))
+  const order = walk(name, node => ['bt-row-title', 'bt-agent-badge', 'bt-tag'].some(cls => classes(node).includes(cls))).map(node => node.props.className)
+  assert.deepEqual(order, ['bt-row-title', 'bt-agent-badge', 'bt-tag'])
+})
