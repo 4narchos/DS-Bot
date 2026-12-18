@@ -394,9 +394,11 @@ test('injected idleSessionCloseMs controls idle keepalive independently of runni
   assert.equal(live.state, 'idle')
 
   // Even after a failed turn, the idle session obeys idleSessionCloseMs (2000ms),
-  // not the shorter running-turn stall deadline (400ms).
+  // not the shorter running-turn stall deadline (400ms), and stray idle telemetry
+  // must not keep extending the deadline.
   clock.advance(400)
   assert.equal(live.dead, false)
+  live.push({ type: 'context', size: 1234 })
   clock.advance(1_599)
   assert.equal(live.dead, false)
   assert.equal(adapter.hasWarmSession('s1'), true)

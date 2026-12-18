@@ -834,6 +834,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const arm = (ms) => {
       const setClockTimeout = this.deps.setTimeout ?? setTimeout
       live.idle = setClockTimeout(() => {
+        live.idle = undefined
         if (live.dead) return
         quietMs += ms
         if (live.state === 'suspended') {
@@ -901,7 +902,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.observe(live, event)
       if (event?.type === 'models') return
       if (live.mute && live.state === 'idle' && (event?.type === 'text' || event?.type === 'thought' || event?.type === 'activity' || event?.type === 'status')) return
-      live.scheduleIdle()
+      if (live.state !== 'idle') live.scheduleIdle()
       const waiter = live.waiters.shift()
       if (waiter !== undefined) waiter(event)
       else live.events.push(event)

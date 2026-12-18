@@ -537,6 +537,25 @@ test('ACP repeated empty catalog reports a transient failure after default gradu
   assert.equal(peers.length, 3)
   assert.ok(peers.every(peer => peer.closeError !== undefined))
   assert.deepEqual(calls.map(requests => requests.filter(call => call.method === 'session/new').length), [1, 1, 1])
+
+  // A model-switch RPC timeout must surface as a timeout rather than triggering
+  // empty-catalog retries across extra workers.
+  const { engine: timeoutEngine, peers: timeoutPeers } = catalogWorkerEngine(t, [
+    { name: 'timeout-worker', advertisesModel: false, acceptsModel: false },
+    { name: 'unexpected-retry', advertisesModel: true, acceptsModel: true },
+  ], { catalogRetryDelaysMs: [0, 0] })
+  const origSpawn = timeoutEngine.spawnWorker.bind(timeoutEngine)
+  t.mock.method(timeoutEngine, 'spawnWorker', (...args) => {
+    const worker = origSpawn(...args)
+    const origSetOption = worker.setOption.bind(worker)
+    worker.setOption = async (session, category, value, opts) => {
+      if (category === 'model') throw new Error('ACP request session/set_config_option timed out after 15000ms')
+      return origSetOption(session, category, value, opts)
+    }
+    return worker
+  })
+  await assert.rejects(timeoutEngine.open('timeout-session', { cwd: tmpdir(), model: catalogModel.id }), /timed out/)
+  assert.equal(timeoutPeers.length, 1, 'model-switch timeout must not trigger empty-catalog worker retries')
 })
 
 function makeFakeClock() {
