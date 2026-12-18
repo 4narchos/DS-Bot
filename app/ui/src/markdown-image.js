@@ -195,6 +195,24 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     const controller = new AbortController()
     let release = () => {}
     const payload = { sessionId, path, ...(botId ? { botId } : {}) }
+    const bindResult = (result, evictOnInvalid) => {
+      const { mime, bytes, rev } = result ?? {}
+      if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
+        const url = previewImageCache.set(cacheKey, { ...buildImageUrl(mime, bytes, { blob: false }), rev })
+        if (evictOnInvalid) imageSizeCache.delete(cacheKey)
+        release()
+        release = previewImageCache.acquire(cacheKey, url)
+        setState({ status: 'ready', src: url })
+      } else {
+        if (evictOnInvalid) {
+          previewImageCache.delete(cacheKey)
+          imageSizeCache.delete(cacheKey)
+          release()
+          release = () => {}
+        }
+        setState({ status: 'error', src: undefined })
+      }
+    }
     if (attempt === 0) {
       const cached = previewImageCache.get(cacheKey)
       if (cached) {
@@ -203,32 +221,9 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
         const knownRev = previewImageCache.peekRev(cacheKey)
         if (knownRev) {
           void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
-            if (controller.signal.aborted || result?.unchanged === true) return
-            const { mime, bytes, rev } = result ?? {}
-            if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
-              const built = buildImageUrl(mime, bytes, { blob: false })
-              const url = previewImageCache.set(cacheKey, { ...built, rev })
-              imageSizeCache.delete(cacheKey)
-              release()
-              release = previewImageCache.acquire(cacheKey, url)
-              setState({ status: 'ready', src: url })
-            } else {
-              previewImageCache.delete(cacheKey)
-              imageSizeCache.delete(cacheKey)
-              release()
-              release = () => {}
-              setState({ status: 'error', src: undefined })
-            }
+            if (!controller.signal.aborted && result?.unchanged !== true) bindResult(result, true)
           }).catch((error) => {
-            if (controller.signal.aborted) return
-            if (isAccessRevokedError(error)) {
-              previewImageCache.delete(cacheKey)
-              imageSizeCache.delete(cacheKey)
-              release()
-              release = () => {}
-              setState({ status: 'error', src: undefined })
-            }
-            // Keep cached image on transient network/5xx revalidation failure.
+            if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true)
           })
         }
         return () => { controller.abort(); release() }
@@ -236,17 +231,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     }
     setState({ status: 'loading', src: undefined })
     void call('markdown-image', payload, controller.signal).then(result => {
-      if (controller.signal.aborted) return
-      const { mime, bytes, rev } = result ?? {}
-      if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
-        const built = buildImageUrl(mime, bytes, { blob: false })
-        const url = previewImageCache.set(cacheKey, { ...built, rev })
-        release()
-        release = previewImageCache.acquire(cacheKey, url)
-        setState({ status: 'ready', src: url })
-      } else {
-        setState({ status: 'error', src: undefined })
-      }
+      if (!controller.signal.aborted) bindResult(result, false)
     }).catch(() => {
       if (!controller.signal.aborted) setState({ status: 'error', src: undefined })
     })

@@ -227,12 +227,23 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const ref = useRef(null)
   const imgRef = useRef(null)
   const effectReleaseRef = useRef(() => {})
+  const pinnedRef = useRef({ key: null, src: null })
 
   // Pin any already-cached (or deferred) blob URL synchronously during commit before
   // paint and before any concurrent async image load can trigger byte-budget LRU eviction.
   useLayoutEffect(() => {
-    if (!cacheKey || !src) return undefined
-    return previewImageCache.acquire(cacheKey, src)
+    if (!cacheKey || !src) {
+      pinnedRef.current = { key: null, src: null }
+      return undefined
+    }
+    const release = previewImageCache.acquire(cacheKey, src)
+    pinnedRef.current = { key: cacheKey, src }
+    return () => {
+      if (pinnedRef.current.key === cacheKey && pinnedRef.current.src === src) {
+        pinnedRef.current = { key: null, src: null }
+      }
+      release()
+    }
   }, [cacheKey, src])
 
   useEffect(() => {
@@ -265,6 +276,18 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       setRelease(previewImageCache.acquire(cacheKey, cached))
       setSrc(cached)
       setLoadedSrc(cached)
+      setSettled(true)
+      return () => {
+        alive = false
+        setRelease(() => {})
+      }
+    }
+    // If `useLayoutEffect` already pinned a cache-hit blob URL that moved into `deferred`
+    // under byte-budget LRU pressure before this passive effect ran, keep using it.
+    if (pinnedRef.current.key === cacheKey && pinnedRef.current.src) {
+      const pinned = pinnedRef.current.src
+      setRelease(previewImageCache.acquire(cacheKey, pinned))
+      setLoadedSrc(pinned)
       setSettled(true)
       return () => {
         alive = false

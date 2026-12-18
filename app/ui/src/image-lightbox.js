@@ -587,7 +587,10 @@ export function ToolImageThumb({
           if (dimKey) imageSizeCache.set(dimKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
           setDecodedSrc(src)
         },
-        onError: () => { setFailedSrc(src) },
+        onError: () => {
+          if (dimKey) imageSizeCache.delete(dimKey)
+          setFailedSrc(src)
+        },
       }),
       label ? h('span', { className: 'dsb-timg-label' }, label) : null),
       showMeta && meta && !compact ? h('div', { className: 'dsb-timg-meta' }, meta) : null),

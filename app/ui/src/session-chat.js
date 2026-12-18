@@ -1952,41 +1952,36 @@ export function SessionTranscript({
   followingRef.current = following
   const isLiveFollowingRef = useRef(false)
   isLiveFollowingRef.current = following && rowParts.live.length > 0
+  const applyScrollDrift = useCallback((scroller, drift) => {
+    const beforeTop = scroller.scrollTop
+    scroller.scrollTop = beforeTop + drift
+    const applied = scroller.scrollTop - beforeTop
+    if (applied !== 0) {
+      noteScrollTop(scroller)
+      onProgrammaticScrollRef.current?.(applied)
+    }
+  }, [])
+  const isFollowingTail = (scroller) => (followRef
+    ? followRef.current === true
+    : (followingRef.current || scroller?.getAttribute?.('data-bt-following-tail') === 'true'))
   useEffect(() => {
     if (!canVirtualize) return undefined
     const scroller = scrollerRef?.current
     if (!scroller) return undefined
     const flow = scroller.querySelector('[data-bt-flow]')
     let rafId = 0
-    const isFollowingNow = () => (followRef
-      ? followRef.current === true
-      : (followingRef.current || scroller.getAttribute('data-bt-following-tail') === 'true'))
     const reconcileAnchorDrift = () => {
-      // Preserve viewport position if an already-mounted row (or image inside a tall row)
-      // changed height while native Scroll Anchoring is off. Consult `followRef` synchronously
-      // so break-follow compensates in the same frame before React commits `following: false`,
-      // and immediately yields to `pinTail` once the user rejoins the tail.
       const atEnd = Math.max(0, scroller.scrollHeight - scroller.clientHeight) - scroller.scrollTop <= 1
       const hasAnchor = anchorRef.current && (anchorRef.current.el?.isConnected || anchorRef.current.rowEl?.isConnected)
-      if (!isFollowingNow() && hasAnchor) {
+      if (!isFollowingTail(scroller) && hasAnchor) {
         const drift = computeAnchorDrift(anchorRef.current, scroller)
-        // If clamped to scrollEnd while not following, skip positive drift (don't fight the end)
-        // but still allow negative drift to compensate upward shrinkage above the viewport.
         if (Math.abs(drift) > 0.5 && (!atEnd || drift < -0.5)) {
-          const beforeTop = scroller.scrollTop
-          scroller.scrollTop = beforeTop + drift
-          const applied = scroller.scrollTop - beforeTop
-          if (applied !== 0) {
-            noteScrollTop(scroller)
-            onProgrammaticScrollRef.current?.(applied)
-          }
+          applyScrollDrift(scroller, drift)
           anchorRef.current = captureViewportAnchor(scroller, flow)
           return true
         }
         const curScrollHeight = scroller.scrollHeight || 0
         if (Number.isFinite(anchorRef.current.scrollHeight) && Math.abs(curScrollHeight - anchorRef.current.scrollHeight) > 1) {
-          // External scroll compensation (e.g. EarlierParts prepend) changed scrollHeight while
-          // keeping the anchor visually steady; refresh immediately so subsequent scrolls rebase cleanly.
           anchorRef.current = captureViewportAnchor(scroller, flow)
         }
       }
@@ -1994,19 +1989,17 @@ export function SessionTranscript({
     }
     const sync = () => {
       rafId = 0
-      // rAF callbacks run before ResizeObserver in the browser rendering pipeline;
-      // reconcile any pending layout drift before replacing `anchorRef` so an image
-      // or row expansion committed before this frame is never discarded.
       reconcileAnchorDrift()
       const nextHeight = scroller.clientHeight || 0
       const nextTop = scroller.scrollTop || 0
       const nextFlowTop = flow ? (flow.offsetTop || 0) : 0
       const bumpHeights = heightsDirtyRef.current
       heightsDirtyRef.current = false
-      if (!isFollowingNow()) anchorRef.current = captureViewportAnchor(scroller, flow)
+      const followingNow = isFollowingTail(scroller)
+      if (!followingNow) anchorRef.current = captureViewportAnchor(scroller, flow)
       setViewportMetrics((prev) => (
         prev.sessionId === sessionId
-          && (isFollowingNow() || Math.abs(prev.scrollTop - nextTop) < 80)
+          && (followingNow || Math.abs(prev.scrollTop - nextTop) < 80)
           && Math.abs(prev.height - nextHeight) < 16
           && Math.abs(prev.flowTop - nextFlowTop) < 16
           ? prev
@@ -2021,8 +2014,6 @@ export function SessionTranscript({
     scheduleSyncRef.current = schedule
     const onFlowResize = () => {
       reconcileAnchorDrift()
-      // Avoid forcing layout reads on all mounted committed rows every time a live
-      // streaming tail wraps a new line while pinned to the bottom.
       if (!isLiveFollowingRef.current) measureFlowRowsRef.current?.()
       schedule()
     }
@@ -2032,30 +2023,26 @@ export function SessionTranscript({
       const curEnd = Math.max(0, curScrollHeight - (scroller.clientHeight || 0))
       const anchor = anchorRef.current
       const hasAnchor = anchor && (anchor.el?.isConnected || anchor.rowEl?.isConnected)
-      if (isFollowingNow() && hasAnchor && curEnd - curTop <= 1 && curTop > anchor.scrollTop + 0.5) {
-        // Only drop a break-follow anchor if the scroller actively moved down past the
-        // anchor's own scrollTop back to the tail (never on a queued pre-capture pinTail scroll).
+      if (isFollowingTail(scroller) && hasAnchor && curEnd - curTop <= 1 && curTop > anchor.scrollTop + 0.5) {
         anchorRef.current = null
       } else if (hasAnchor) {
         if (!Number.isFinite(anchor.scrollHeight) || Math.abs(curScrollHeight - anchor.scrollHeight) <= 1) {
-          // Pure user scrolling (scrollHeight unchanged): rebase viewportTop even before
-          // `following: false` rebinds this effect so negative height deltas still compensate.
-          anchor.scrollTop = curTop
-          anchor.viewportTop = anchor.docTop - curTop
-          if (Number.isFinite(anchor.rowDocTop)) anchor.rowViewportTop = anchor.rowDocTop - curTop
+          if (Math.abs(curTop - anchor.scrollTop) > 0.5) {
+            const next = captureViewportAnchor(scroller, flow)
+            if (next) {
+              anchorRef.current = next
+            } else {
+              anchor.scrollTop = curTop
+              anchor.viewportTop = anchor.docTop - curTop
+              if (Number.isFinite(anchor.rowDocTop)) anchor.rowViewportTop = anchor.rowDocTop - curTop
+            }
+          }
         } else if (Math.abs(computeAnchorDrift(anchor, scroller)) <= 0.5) {
-          // External scroll compensation (e.g. EarlierParts prepend) held the anchor visually
-          // steady while changing scrollHeight: refresh the anchor now so subsequent scrolls
-          // before the next rAF rebase cleanly instead of snapping back.
           anchorRef.current = captureViewportAnchor(scroller, flow)
         }
       }
       schedule()
     }
-    // Single source of truth for break-follow anchor capture: Transcript invokes this ref
-    // synchronously on genuine `follow: true -> false` transitions (wheel/touch/keydown,
-    // scrollbar drag, and disclosure expand), so refresh unconditionally to avoid retaining
-    // a stale or disconnected anchor across batched follow toggles.
     const captureBreakAnchor = () => {
       anchorRef.current = captureViewportAnchor(scroller, flow)
     }
@@ -2075,7 +2062,7 @@ export function SessionTranscript({
       ro?.disconnect()
       if (rafId !== 0) cancelAnimationFrame(rafId)
     }
-  }, [canVirtualize, scrollerRef, sessionId, following, followRef, beforeBreakFollowRef])
+  }, [canVirtualize, scrollerRef, sessionId, following, followRef, beforeBreakFollowRef, applyScrollDrift])
 
   const virtualActive = canVirtualize && activeMetrics.height > 0
   useLayoutEffect(() => {
@@ -2178,31 +2165,21 @@ export function SessionTranscript({
       const prevTop = prevTopRef.current
       const topChanged = prevTop.sessionId === sessionId
         && (prevTop.start !== virtualLayout.start || Math.abs(prevTop.topPx - virtualLayout.topPx) > 0.5)
-      const followingNow = followRef
-        ? followRef.current === true
-        : (following || scroller?.getAttribute?.('data-bt-following-tail') === 'true')
+      const followingNow = isFollowingTail(scroller)
       const atEnd = !topChanged && scroller
         && Math.max(0, scroller.scrollHeight - scroller.clientHeight) - scroller.scrollTop <= 1
       const hasAnchor = anchorRef.current && (anchorRef.current.el?.isConnected || anchorRef.current.rowEl?.isConnected)
-      // Reconcile pending anchor drift even when `topChanged === false` (e.g. a new tail
-      // commit lands before ResizeObserver/rAF) so refreshing `anchorRef` never discards it.
       if (!keepRestored && !followingNow && scroller && hasAnchor) {
         const drift = computeAnchorDrift(anchorRef.current, scroller)
         if (Math.abs(drift) > 0.5 && (!atEnd || drift < -0.5)) {
-          const beforeTop = scroller.scrollTop
-          scroller.scrollTop = beforeTop + drift
-          const applied = scroller.scrollTop - beforeTop
-          if (applied !== 0) {
-            noteScrollTop(scroller)
-            onProgrammaticScrollRef.current?.(applied)
-          }
+          applyScrollDrift(scroller, drift)
         }
       }
       prevTopRef.current = { sessionId, start: virtualLayout.start, topPx: virtualLayout.topPx }
       measureMountedSlice()
       anchorRef.current = !followingNow && scroller && flow ? captureViewportAnchor(scroller, flow) : null
     }
-  }, [mountedCount, deferHead, onTailHydrated, virtualActive, following, followRef, scrollerRef, sessionId, totalCommitted, virtualLayout?.start, virtualLayout?.end, virtualLayout?.topPx, measureMountedSlice])
+  }, [mountedCount, deferHead, onTailHydrated, virtualActive, following, followRef, scrollerRef, sessionId, totalCommitted, virtualLayout?.start, virtualLayout?.end, virtualLayout?.topPx, measureMountedSlice, applyScrollDrift])
   useEffect(() => {
     if (hydrated && rawMountedCount !== Infinity) {
       setTailWindow({ sessionId, count: Infinity })

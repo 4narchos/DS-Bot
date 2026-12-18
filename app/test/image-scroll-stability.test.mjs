@@ -686,18 +686,20 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     }
     return Math.max(clientHeight, docY)
   }
+  const clampTop = (v) => Math.max(0, Math.min(v, Math.max(0, measureFlowHeight() - clientHeight)))
   elProto.getBoundingClientRect = function () {
     if (this === scroller) {
       return { top: 0, bottom: clientHeight, left: 0, right: 600, width: 600, height: clientHeight }
     }
     if (this.parentNode === flow) {
+      const curTop = clampTop(scrollTop)
       let docY = extraAboveOffset
       for (let child = flow.firstElementChild; child; child = child.nextElementSibling) {
         const key = child.getAttribute('data-bt-vrow')
         const rawH = child.style?.height || child.style?.getPropertyValue?.('height') || ''
         const hPx = key ? (rowHeights.get(key) ?? 80) : (Number.parseFloat(rawH) || 0)
         if (child === this) {
-          return { top: docY - scrollTop, bottom: docY + hPx - scrollTop, left: 0, right: 600, width: 600, height: hPx }
+          return { top: docY - curTop, bottom: docY + hPx - curTop, left: 0, right: 600, width: 600, height: hPx }
         }
         docY += hPx + (key ? 6 : 0)
       }
@@ -706,8 +708,8 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
   }
 
   Object.defineProperty(scroller, 'scrollTop', {
-    get: () => scrollTop,
-    set: (v) => { scrollTop = Math.max(0, v) },
+    get: () => clampTop(scrollTop),
+    set: (v) => { scrollTop = clampTop(v) },
     configurable: true,
   })
   Object.defineProperty(scroller, 'scrollHeight', { get: () => measureFlowHeight(), configurable: true })
@@ -806,6 +808,38 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     renderTranscript({ log, following: false })
     await flushPassive()
     assert.equal(scrollTop, scroller.scrollHeight - keepVal, 'onTailHydrated keep restore runs before anchor drift without double-writing scrollTop')
+
+    // Case 2c (Pure user scroll UP/DOWN re-anchors immediately in onScrollerScroll):
+    // Scrolling UP into a row re-anchors to that newly revealed row so expanding it does NOT
+    // yank it offscreen; scrolling DOWN past it re-anchors to the row below so expanding the
+    // scrolled-past row above DOES compensate +300px.
+    const allRowsBeforeUp = [...flow.querySelectorAll('[data-bt-vrow]')]
+    const visibleBeforeUp = allRowsBeforeUp
+      .filter(el => { const r = el.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < clientHeight })
+    assert.ok(visibleBeforeUp.length >= 2, 'at least two visible rows exist')
+    const prevRowEl = allRowsBeforeUp[allRowsBeforeUp.indexOf(visibleBeforeUp[0]) - 1]
+    const prevRowKey = prevRowEl?.getAttribute?.('data-bt-vrow')
+    assert.ok(prevRowKey, 'mounted row exists immediately above viewport top')
+    // Scroll UP 120px to reveal prevRowEl at viewport top.
+    scrollTop = Math.max(0, scroller.scrollTop - 120)
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    const topAfterReveal = scroller.scrollTop
+    // Expand the newly revealed row (prevRowKey) by +300px before rAF/sync: must NOT yank it offscreen.
+    rowHeights.set(prevRowKey, 380)
+    for (const cb of roCallbacks) cb()
+    assert.equal(scroller.scrollTop, topAfterReveal, 'scrolling UP re-anchors to newly revealed row so expanding it does not yank it offscreen')
+    // Now scroll DOWN 420px past prevRowEl (now 380px tall) so the next row is at viewport top.
+    scrollTop = scroller.scrollTop + 420
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    const topAfterScrollDown = scroller.scrollTop
+    // Expand prevRowKey (now ABOVE viewport) by another +300px before rAF/sync: MUST compensate +300px.
+    rowHeights.set(prevRowKey, 680)
+    for (const cb of roCallbacks) cb()
+    assert.equal(scroller.scrollTop - topAfterScrollDown, 300, 'scrolling DOWN re-anchors past scrolled-out row so expansion above compensates +300px')
+    // Restore prevRowKey height before subsequent cases.
+    rowHeights.delete(prevRowKey)
+    runRafs()
+    await flushPassive()
 
     // Case 3 (EarlierParts prepend + immediate pre-rAF momentum scroll up):
     // scrollHeight and scrollTop both grow +500px keeping anchor steady, then user scrolls up -60px

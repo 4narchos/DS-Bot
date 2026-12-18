@@ -786,6 +786,9 @@ export const Transcript = memo(function Transcript({
   const dmVisibleRef = useRef({ count: 0, hasEarlierBridge: false })
   const maybeAutoFillRef = useRef(null)
   const beforeBreakFollowRef = useRef(null)
+  const notifyBreakFollow = () => {
+    if (typeof beforeBreakFollowRef.current === 'function') beforeBreakFollowRef.current()
+  }
   const breakFollow = useCallback((target) => {
     const node = scrollerRef.current
     if (!node || (node.scrollHeight ?? 0) <= (node.clientHeight ?? 0) + 1) return
@@ -797,7 +800,7 @@ export const Transcript = memo(function Transcript({
       keep.current = node.scrollHeight - node.scrollTop
     }
     if (follow.current) {
-      if (typeof beforeBreakFollowRef.current === 'function') beforeBreakFollowRef.current()
+      notifyBreakFollow()
       follow.current = false
     }
     setFollowing(prev => (prev ? false : prev))
@@ -1013,12 +1016,12 @@ export const Transcript = memo(function Transcript({
               if (end > prevEnd && now < localDisclosureUntilRef.current) {
                 userBrokeFollowRef.current = true
                 if (deferHeadRef.current && keep.current === null) keep.current = node.scrollHeight - top
-                if (typeof beforeBreakFollowRef.current === 'function') beforeBreakFollowRef.current()
+                notifyBreakFollow()
                 follow.current = false
                 setFollowing(prev => (prev ? false : prev))
               } else if (dist >= FOLLOW_PX) {
                 if (deferHeadRef.current && keep.current === null) keep.current = node.scrollHeight - top
-                if (typeof beforeBreakFollowRef.current === 'function') beforeBreakFollowRef.current()
+                notifyBreakFollow()
                 follow.current = false
                 setFollowing(prev => (prev ? false : prev))
               }
@@ -1077,7 +1080,7 @@ export const Transcript = memo(function Transcript({
     }
     // Upward user scrolling via scrollbar drag or non-wheel gestures (when scrollEnd did
     // not shrink-clamp scrollTop) breaks tail following so async image loads never yank back.
-    if (delta < -1 && end >= prevEnd - 1 && dist > 1) {
+    if (delta < -0.5 && end >= prevEnd - 1 && dist > 1) {
       smoothScrollRef.current = null
       userBrokeFollowRef.current = true
     }
@@ -1098,9 +1101,7 @@ export const Transcript = memo(function Transcript({
         return
       }
     }
-    if (follow.current && !atBottom && typeof beforeBreakFollowRef.current === 'function') {
-      beforeBreakFollowRef.current()
-    }
+    if (follow.current && !atBottom) notifyBreakFollow()
     follow.current = atBottom
     setFollowing(prev => (prev === atBottom ? prev : atBottom))
     if (activeSessionId && pendingRestoreRef.current?.sessionId !== activeSessionId) {
