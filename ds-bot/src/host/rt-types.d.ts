@@ -406,6 +406,8 @@ export interface HostRuntime {
   corruptSessionOf: any
   /** @owner src/host/session-recovery.js */
   corruptSessions: any
+  /** @owner src/host/session-recovery.js */
+  corruptSessionsView: any
   /** @owner src/host/agents.js */
   createAgentSession: any
   /** @owner src/host/roster.js */
@@ -800,6 +802,8 @@ export interface HostRuntime {
   inScheduledCheck: any
   /** @owner src/host/bot-tasks.js */
   inspectBurnedPrompt: any
+  /** @owner src/host/session-recovery.js */
+  inspectCorruptSession: any
   /** @owner src/host/session-pool.js */
   inspectSession: any
   /** @owner index.js */
@@ -830,6 +834,8 @@ export interface HostRuntime {
   isComputerBusy: any
   /** @owner src/host/session-recovery.js */
   isCorruptSessionError: any
+  /** @owner src/host/deepseek-services.js */
+  isDeepseekAsrDisabled: any
   /** @owner src/host/bot-tasks.js */
   isDurableProofStillValid: any
   /** @owner src/host/folders.js */

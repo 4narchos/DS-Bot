@@ -34,6 +34,7 @@ const UNRECOVERABLE_SESSION_FAILURE_CODES = new Set([
   ...PAUSED_CODES,
   ...HOST_BLOCKING_CODES,
   'CONTEXT_WINDOW_EXCEEDED',
+  'IMAGE_REQUEST_TOO_LARGE',
   REQUEST_TOO_LARGE,
   TOOL_HISTORY_INVALID,
   INPUT_CONTENT_BLOCKED,
@@ -190,7 +191,7 @@ export const stripWrittenCalls = text => text
 
 // Under DSH's PTC presentation the model calls only this tool; the program's sub-calls
 // are the tools it really runs.
-const PROGRAM_TOOL = 'run_code'
+const PROGRAM_TOOLS = new Set(['run_code', 'cua_run_code'])
 // DSH's delegation tools, named by the tool instance: a spawn child and a fork.
 const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_fork'])
 // A settled child's closing text, or why it ended without one. A child that did
@@ -1335,7 +1336,7 @@ export function install(rt) {
             }
           } else if (ev?.type === 'tool/call') {
             const name = String(ev.data?.name ?? '')
-            if (name !== PROGRAM_TOOL) {
+            if (!PROGRAM_TOOLS.has(name)) {
               entry.toolCount = (entry.toolCount ?? 0) + 1
               if (name !== '') (entry.toolNames ??= []).push(name)
               if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
@@ -1765,7 +1766,7 @@ export function install(rt) {
   }
 
   const markExchangeTurn = (sessionId, turn) => {
-    const turns = state.exchangeTurns[sessionId] ??= []
+    const turns = (state.exchangeTurns ??= {})[sessionId] ??= []
     if (!turns.includes(turn)) {
       turns.push(turn)
       if (turns.length > 400) turns.splice(0, turns.length - 400)
@@ -1773,7 +1774,10 @@ export function install(rt) {
     }
   }
   const unmarkExchangeTurn = (sessionId, turn) => {
-    const turns = state.exchangeTurns[sessionId] ?? []
+    // `state.exchangeTurns` is absent on minimal/legacy states: an unguarded read here
+    // throws synchronously out of the user/message handler, dropping the rest of the
+    // message's bookkeeping (coordination continuation claims included) mid-turn.
+    const turns = (state.exchangeTurns ??= {})[sessionId] ?? []
     if (!turns.includes(turn)) return
     state.exchangeTurns[sessionId] = turns.filter(other => other !== turn)
     void rt.save().catch(() => {})
@@ -1783,6 +1787,7 @@ export function install(rt) {
   const expectsReply = info => info.role === 'request'
   const isHiddenBotWorkTurn = (botId, info) => info !== undefined
     && ((info.role === 'request' && info.audience !== 'user')
+      || info.role === 'room'
       || (rt.workOf?.(info) !== undefined && rt.ownsWork?.(botId, rt.workOf(info)) === true))
   const speaksInGroup = (id, info) => rt.groupOwners.has(id) && !(info !== undefined && expectsReply(info))
 
@@ -1869,6 +1874,9 @@ export function install(rt) {
           by: 'system',
           cascadeChildren: true,
           captureExecution: true,
+          // #3975-R3/P1-1: a deleted Bot's own works must never zombie-re-anchor reports onto
+          // its dead foreground row; per-bot granularity keeps foreign cascade victims intact.
+          deletingBotId: botId,
           summary: text,
           resultMeta: {
             role: 'reply',
@@ -1909,6 +1917,7 @@ export function install(rt) {
       if (info.role === 'room') roomWaiters.get(info.exchangeId)?.recordActivity?.(entry.turn)
       return
     }
+    if (entry.userInput === true) return
     const work = rt.workOf?.(info)
     const internalWork = !answersUser(info) && rt.ownsWork?.(rt.selfOf(sessionId), work)
       && rt.workAsker(work)?.senderSessionId !== undefined
@@ -2262,6 +2271,10 @@ export function install(rt) {
     'ABORTED_BEFORE_DISPATCH', // the call never started (cancelled / superseded)
     'CUA_USER_DENIED', // ComputerUseDenied: the user did not allow the app (computer/index.js)
     'CUA_SESSION_RESTARTED', // ComputerUseSessionRestarted: host restarted the driver session (computer/index.js)
+    'USER_ACTIVE', // DSH 0.3.0 CUA: user moved mouse / pressed key during system input
+    'SYSTEM_INPUT_DENIED', // DSH 0.3.0 CUA: user denied explicit system input
+    'SYSTEM_INPUT_APPROVAL_DENIED', // compatibility alias
+    'SYSTEM_INPUT_APPROVAL_CANCELLED', // DSH 0.3.0 CUA: system input approval card dismissed
   ])
   const isNonRunawayToolError = (info) => {
     const code = info?.code
@@ -2773,8 +2786,8 @@ export function install(rt) {
         const rawArgs = String(event.data?.arguments ?? '')
         startCall(id, entry, callId, name, rawArgs, event.seq)
         // A program is as quick as the tools it runs, so its sub-calls decide `worked`;
-        // still track `run_code` in `pendingArgs` so repeated failing programs pause.
-        if (name === PROGRAM_TOOL) {
+        // still track `run_code` / `cua_run_code` in `pendingArgs` so repeated failing programs pause.
+        if (PROGRAM_TOOLS.has(name)) {
           if (callId !== undefined) {
             guardOf(id).pendingArgs.set(callId, { name, sig: callSignatureOf(name, rawArgs), program: true })
           }
@@ -2924,7 +2937,7 @@ export function install(rt) {
         // A model that could not be applied before is tried again now that a turn has
         // proved its Session can be reached; the first try may have come too early (#1937).
         if (rt.readOnly?.() === undefined) void rt.retryModel?.(rt.selfOf?.(id))
-        const quietStart = entry.pending === undefined && entry.carry === undefined && hasQuietEngineSwitchFor(id)
+        const quietStart = entry.pending === undefined && entry.carry === undefined && entry.pendingUserInput !== true && hasQuietEngineSwitchFor(id)
         if (!quietStart) setActivity(id, 'thinking')
         entry.turn = event.data.turn
         bumpTurnGen(id)
@@ -2957,7 +2970,8 @@ export function install(rt) {
         entry.retrying = false
         entry.answers = false
         entry.opened = false
-        entry.userInput = false
+        entry.userInput = entry.pendingUserInput === true
+        entry.pendingUserInput = false
         entry.steeredAt = undefined
         entry.carried = false
         const claimedPending = entry.pending
@@ -2987,6 +3001,9 @@ export function install(rt) {
           entry.opened = true
           entry.carried = true
           entry.userInput = Boolean(entry.userInput || carry.userInput)
+          if (entry.userInput === true && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) {
+            unmarkExchangeTurn(id, entry.turn)
+          }
           if (carry.info !== undefined) claimTrigger(id, entry, carry.info)
           if (carry.info !== undefined && claimedPending !== undefined
             && claimedPending.exchangeId !== carry.info.exchangeId
@@ -3103,7 +3120,8 @@ export function install(rt) {
           entry.hadUserMessage = true
           entry.quietHandoffPending = false
         }
-        if (entry.turn !== undefined && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule' || source?.kind === SOURCE_KIND)) {
+        const isHumanUserInput = source?.kind === 'user' || source?.kind === REPLY_KIND
+        if (entry.turn !== undefined && (isHumanUserInput || source?.kind === 'schedule' || source?.kind === SOURCE_KIND)) {
           if (bare(source)) {
             if (entry.answers) break
             setActivity(id, undefined)
@@ -3112,9 +3130,13 @@ export function install(rt) {
             if (bare(entry.info)) {
               unmarkExchangeTurn(id, entry.turn)
               entry.info = undefined
+            } else if (isHumanUserInput && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) {
+              unmarkExchangeTurn(id, entry.turn)
             }
             if (activity[id] === undefined) setActivity(id, 'thinking')
           }
+        } else if (isHumanUserInput && Number.isInteger(event.data?.turn) && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) {
+          unmarkExchangeTurn(id, event.data.turn)
         }
         if (source?.kind === SOURCE_KIND && source.role === 'post' && rt.roomOf(id)) {
           const roomId = rt.roomOf(id).id
@@ -3264,7 +3286,11 @@ export function install(rt) {
           }
           const own = rt.chatOwners.get(id)
           if (own !== undefined && !rt.taskOwners?.has(id)) {
-            entry.userInput = true
+            // Input in the gap before this session's turn starts is claimed at
+            // turn/start (`pendingUserInput`); input inside a live turn unmarks it
+            // right away so a human line can never sit in a hidden turn.
+            if (entry.turn === undefined) entry.pendingUserInput = true
+            else entry.userInput = true
             if (Number.isInteger(entry.turn)) unmarkExchangeTurn(id, entry.turn)
             rt.userWrote(own)
             rt.resetBotLoops?.(own)
@@ -3499,7 +3525,7 @@ export function install(rt) {
           const explicitPassOnly = workToolCount === 0 && rawReply !== '' && (/^\s*[[【(（]\s*pass\s*[\]】)）]|^\s*pass\s*[.。!！]?\s*$/i.test(rawReply))
           if (groupOwner !== undefined && info?.resumed === true) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'restarted' }, since)
           else if (groupOwner !== undefined && !explicitPassOnly) rt.unblockTasks?.(groupOwner.roomId, groupOwner.botId)
-          if (owner !== undefined && !rt.taskOwners?.has(id) && (info === undefined || info.role === 'continue')) rt.userAnswered(owner)
+          if (owner !== undefined && !rt.taskOwners?.has(id) && (info === undefined || info.role === 'continue' || userInput)) rt.userAnswered(owner)
         } else {
           const guard = runawayGuards.get(id)
           if (guard !== undefined) {
@@ -4063,7 +4089,7 @@ export function install(rt) {
   const forgetSessionTurn = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     const entry = live.get(sessionId)
-    if (entry !== undefined && entry.turn === undefined && entry.carry === undefined && entry.pending === undefined) live.delete(sessionId)
+    if (entry !== undefined && entry.turn === undefined && entry.carry === undefined && entry.pending === undefined && entry.pendingUserInput !== true) live.delete(sessionId)
     latestTurns.delete(sessionId)
     dropLostUserPrompt(sessionId)
     lastRoomStreamTouch.delete(sessionId)
