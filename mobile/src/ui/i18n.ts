@@ -381,7 +381,7 @@ const MOBILE_ZH: Record<string, string> = {
   '{command} does not take arguments.': '{command} 不接受额外参数。',
   'Mention': '提及',
   'Commands': '命令',
-  'This side chat was closed. Your draft is kept; pick another side chat or start a new one.': '这个旁聊已关闭。草稿已保留，请另选一个旁聊或新建。',
+  'This side chat was closed. Your draft is kept; pick another side chat or start a new one.': '这个旁聊已关闭。已为你保留输入内容，请另选一个旁聊或新建。',
 }
 
 const systemZh = (): boolean => {
