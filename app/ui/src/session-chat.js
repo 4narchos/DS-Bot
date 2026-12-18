@@ -1775,6 +1775,33 @@ function sameMentionBotList(a, b) {
   return true
 }
 
+function pickInnerAnchor(row, scrollerTop, scrollerBottom) {
+  let container = row
+  let bestSpan = null
+  for (let depth = 0; depth < 8; depth += 1) {
+    let spanChild = null
+    let foundInside = null
+    for (let el = container.firstElementChild; el; el = el.nextElementSibling) {
+      if (typeof el.getBoundingClientRect !== 'function') continue
+      if (el.getAttribute?.('aria-hidden') === 'true') continue
+      const cls = typeof el.className === 'string' ? el.className : ''
+      if (cls.includes('bt-utools') || cls.includes('dsb-dsh-user-actions') || cls.includes('dsb-dsh-asst-actions')) continue
+      const r = el.getBoundingClientRect()
+      if (r.height <= 0 || r.bottom <= scrollerTop || r.top >= scrollerBottom) continue
+      if (r.top >= scrollerTop - 1) {
+        foundInside = { el, rect: r }
+        break
+      }
+      spanChild = { el, rect: r }
+    }
+    if (foundInside) return foundInside
+    if (!spanChild) break
+    bestSpan = spanChild
+    container = spanChild.el
+  }
+  return bestSpan
+}
+
 export function captureViewportAnchor(scroller, flow) {
   if (!scroller || !flow) return null
   const scrollerRect = scroller.getBoundingClientRect()
@@ -1785,8 +1812,20 @@ export function captureViewportAnchor(scroller, flow) {
     if (!child.hasAttribute('data-bt-vrow')) continue
     const rect = child.getBoundingClientRect()
     if (rect.height > 0 && rect.bottom > scrollerTop && rect.top < scrollerBottom) {
-      const viewportTop = rect.top - scrollerTop
-      return { el: child, docTop: scrollTop + viewportTop, viewportTop, scrollTop }
+      const rowViewportTop = rect.top - scrollerTop
+      // When a tall virtual row (e.g. multiple images or a long reply) starts above the
+      // viewport top, anchor to the first visible block inside it so intra-row image loads
+      // above the viewport compensate scrollTop instead of shifting visible content down.
+      const inner = rect.top < scrollerTop - 1 ? pickInnerAnchor(child, scrollerTop, scrollerBottom) : null
+      const el = inner ? inner.el : child
+      const viewportTop = inner ? (inner.rect.top - scrollerTop) : rowViewportTop
+      return {
+        el,
+        docTop: scrollTop + viewportTop,
+        viewportTop,
+        scrollTop,
+        ...(inner ? { rowEl: child, rowDocTop: scrollTop + rowViewportTop, rowViewportTop } : {}),
+      }
     }
   }
   return null
@@ -1797,13 +1836,19 @@ export function captureViewportAnchor(scroller, flow) {
 // native Scroll Anchoring, `EarlierParts`, or browser clamping already shifted `scrollTop`)
 // guarantees zero double-compensation and zero interference with manual scrolling.
 export function computeAnchorDrift(anchor, scroller) {
-  if (!anchor?.el?.isConnected || !scroller) return 0
+  if (!anchor || !scroller) return 0
+  const useEl = anchor.el?.isConnected
+    ? { el: anchor.el, docTop: anchor.docTop, viewportTop: anchor.viewportTop }
+    : (anchor.rowEl?.isConnected
+      ? { el: anchor.rowEl, docTop: anchor.rowDocTop, viewportTop: anchor.rowViewportTop }
+      : null)
+  if (!useEl) return 0
   const scrollerTop = scroller.getBoundingClientRect().top
-  const curViewportTop = anchor.el.getBoundingClientRect().top - scrollerTop
-  const docDrift = (scroller.scrollTop + curViewportTop) - anchor.docTop
+  const curViewportTop = useEl.el.getBoundingClientRect().top - scrollerTop
+  const docDrift = (scroller.scrollTop + curViewportTop) - useEl.docTop
   if (Math.abs(docDrift) <= 0.5) return 0
-  if (Number.isFinite(anchor.viewportTop)) {
-    const visualDrift = curViewportTop - anchor.viewportTop
+  if (Number.isFinite(useEl.viewportTop)) {
+    const visualDrift = curViewportTop - useEl.viewportTop
     if (Math.abs(visualDrift) <= 0.5 || Math.sign(visualDrift) !== Math.sign(docDrift)) return 0
     return Math.sign(docDrift) * Math.min(Math.abs(docDrift), Math.abs(visualDrift))
   }
@@ -1907,8 +1952,35 @@ export function SessionTranscript({
     if (!scroller) return undefined
     const flow = scroller.querySelector('[data-bt-flow]')
     let rafId = 0
+    const reconcileAnchorDrift = () => {
+      // Preserve viewport position if an already-mounted row (or image inside a tall row)
+      // changed height while native Scroll Anchoring is off. Skip if the scroller already
+      // rejoined the tail (parent ResizeObserver runs before this effect).
+      const atTail = scroller.getAttribute('data-bt-following-tail') === 'true'
+        || Math.max(0, scroller.scrollHeight - scroller.clientHeight) - scroller.scrollTop <= 1
+      const hasAnchor = anchorRef.current && (anchorRef.current.el?.isConnected || anchorRef.current.rowEl?.isConnected)
+      if (!following && !atTail && hasAnchor) {
+        const drift = computeAnchorDrift(anchorRef.current, scroller)
+        if (Math.abs(drift) > 0.5) {
+          const beforeTop = scroller.scrollTop
+          scroller.scrollTop = beforeTop + drift
+          const applied = scroller.scrollTop - beforeTop
+          if (applied !== 0) {
+            noteScrollTop(scroller)
+            onProgrammaticScrollRef.current?.(applied)
+          }
+          anchorRef.current = captureViewportAnchor(scroller, flow)
+          return true
+        }
+      }
+      return false
+    }
     const sync = () => {
       rafId = 0
+      // rAF callbacks run before ResizeObserver in the browser rendering pipeline;
+      // reconcile any pending layout drift before replacing `anchorRef` so an image
+      // or row expansion committed before this frame is never discarded.
+      reconcileAnchorDrift()
       const nextHeight = scroller.clientHeight || 0
       const nextTop = scroller.scrollTop || 0
       const nextFlowTop = flow ? flow.offsetTop : 0
@@ -1931,31 +2003,30 @@ export function SessionTranscript({
     }
     scheduleSyncRef.current = schedule
     const onFlowResize = () => {
-      // Preserve viewport position if an already-mounted row above the anchor changes height
-      // (e.g. async image load) while native Scroll Anchoring is off. Skip if the scroller
-      // already rejoined the tail (parent ResizeObserver runs before this effect).
-      const atTail = scroller.getAttribute('data-bt-following-tail') === 'true'
-        || Math.max(0, scroller.scrollHeight - scroller.clientHeight) - scroller.scrollTop <= 1
-      if (!following && !atTail && anchorRef.current?.el?.isConnected) {
-        const drift = computeAnchorDrift(anchorRef.current, scroller)
-        if (Math.abs(drift) > 0.5) {
-          const beforeTop = scroller.scrollTop
-          scroller.scrollTop = beforeTop + drift
-          const applied = scroller.scrollTop - beforeTop
-          if (applied !== 0) {
-            noteScrollTop(scroller)
-            onProgrammaticScrollRef.current?.(applied)
-          }
-          anchorRef.current = captureViewportAnchor(scroller, flow)
-        }
-      }
+      reconcileAnchorDrift()
       // Avoid forcing layout reads on all mounted committed rows every time a live
       // streaming tail wraps a new line while pinned to the bottom.
       if (!isLiveFollowingRef.current) measureFlowRowsRef.current?.()
       schedule()
     }
+    const onScrollerScroll = () => {
+      const anchor = anchorRef.current
+      if (!following && anchor && (anchor.el?.isConnected || anchor.rowEl?.isConnected)) {
+        const curTop = scroller.scrollTop || 0
+        anchor.scrollTop = curTop
+        anchor.viewportTop = anchor.docTop - curTop
+        if (Number.isFinite(anchor.rowDocTop)) anchor.rowViewportTop = anchor.rowDocTop - curTop
+      }
+      schedule()
+    }
+    const onWheelUpCapture = (event) => {
+      if (following && event.deltaY < 0) {
+        anchorRef.current = captureViewportAnchor(scroller, flow)
+      }
+    }
     sync()
-    scroller.addEventListener('scroll', schedule, { passive: true })
+    scroller.addEventListener('scroll', onScrollerScroll, { passive: true })
+    scroller.addEventListener('wheel', onWheelUpCapture, { passive: true, capture: true })
     let ro = null
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(onFlowResize)
@@ -1964,7 +2035,8 @@ export function SessionTranscript({
     }
     return () => {
       if (scheduleSyncRef.current === schedule) scheduleSyncRef.current = null
-      scroller.removeEventListener('scroll', schedule)
+      scroller.removeEventListener('scroll', onScrollerScroll)
+      scroller.removeEventListener('wheel', onWheelUpCapture, true)
       ro?.disconnect()
       if (rafId !== 0) cancelAnimationFrame(rafId)
     }
@@ -2044,6 +2116,11 @@ export function SessionTranscript({
       const hPx = el.getBoundingClientRect().height
       const nextH = hPx > 0 ? hPx + VIRTUAL_ROW_GAP_PX : 0
       const prevH = map.get(key)
+      // Do not overwrite a previously measured full height with a smaller loading-placeholder
+      // height while async images inside this remounted row are still loading.
+      if (prevH !== undefined && nextH < prevH && el.querySelector?.('[data-bt-img-pending]') !== null) {
+        continue
+      }
       if (prevH === undefined || Math.abs(prevH - nextH) > 2) {
         map.set(key, nextH)
         changed = true
@@ -2063,7 +2140,8 @@ export function SessionTranscript({
       const prevTop = prevTopRef.current
       const topChanged = prevTop.sessionId === sessionId
         && (prevTop.start !== virtualLayout.start || Math.abs(prevTop.topPx - virtualLayout.topPx) > 0.5)
-      if (!following && topChanged && scroller && anchorRef.current?.el?.isConnected) {
+      const hasAnchor = anchorRef.current && (anchorRef.current.el?.isConnected || anchorRef.current.rowEl?.isConnected)
+      if (!following && topChanged && scroller && hasAnchor) {
         const drift = computeAnchorDrift(anchorRef.current, scroller)
         if (Math.abs(drift) > 0.5) {
           const beforeTop = scroller.scrollTop

@@ -4,7 +4,7 @@ import { presentedFileTarget } from '../../../ds-bot/src/client/file-target.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ImageIcon } from '../../../ds-bot/src/client/icons.js'
 import { fileChunks } from '../../../ds-bot/src/shared/file-chunks.js'
-import { buildImageUrl, previewImageCache } from './image-cache.js'
+import { buildImageUrl, imageSizeCache, isInlineImageUrl, previewImageCache } from './image-cache.js'
 import { ImageContextMenu, ImageLightbox, defaultImageFilename } from './image-lightbox.js'
 
 const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/
@@ -97,6 +97,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
         },
       } : {}),
       className: 'bt-ufile', title: name,
+      'data-bt-img-pending': retryable ? '' : undefined,
     },
       h('span', { className: 'dsb-ufile-icon', 'aria-hidden': true }, h(ImageIcon)),
       h('span', { className: 'bt-ufile-text' }, h('span', { className: 'bt-ufile-name' }, name)))
@@ -105,6 +106,8 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     ? () => loadImage(sessionId, attachmentId, { parent, mode, ancestors, preview: false })
     : undefined
   const downloadName = defaultImageFilename(src, name, attachment?.name)
+  const dimKey = direct ? null : cacheKey
+  const savedDims = dimKey ? imageSizeCache.peek(dimKey) : null
   return h(Fragment, null,
     h('button', {
       type: 'button',
@@ -118,7 +121,13 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
         setCtxMenu({ x: event.clientX, y: event.clientY })
       },
     }, h('img', {
-      className: 'dsb-uimg', src, alt: name, loading: 'lazy',
+      className: 'dsb-uimg', src, alt: name,
+      loading: isInlineImageUrl(src) ? undefined : 'lazy',
+      width: savedDims?.width,
+      height: savedDims?.height,
+      onLoad: (event) => {
+        if (dimKey) imageSizeCache.set(dimKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+      },
       onError: () => {
         if (direct) { setDirectFailed(true); return }
         failedUrlRef.current = src
@@ -168,18 +177,44 @@ export function AssistantImages({ images, sessionId, parent, mode, ancestors, lo
   })))
 }
 
+const DELIVERED_IMAGE_ROOT_MARGIN = '900px 0px'
+
 export function DeliveredImage({ card, actionUrl, name, description }) {
-  const [src, setSrc] = useState(null)
-  const [loadedSrc, setLoadedSrc] = useState(null)
+  const initialTarget = presentedFileTarget(actionUrl)
+  const cacheKey = initialTarget ? `delivered:${initialTarget.sessionId}:${initialTarget.seq}:${initialTarget.index}` : null
+  const initialCached = cacheKey ? previewImageCache.peek(cacheKey) : null
+  const [src, setSrc] = useState(initialCached)
+  const [loadedSrc, setLoadedSrc] = useState(initialCached)
+  const [settled, setSettled] = useState(Boolean(initialCached || initialTarget === null))
   const [zoomed, setZoomed] = useState(false)
   const [ctxMenu, setCtxMenu] = useState(null)
   const ref = useRef(null)
 
   useEffect(() => {
     const target = presentedFileTarget(actionUrl)
-    if (target === null || !ref.current) return undefined
+    if (target === null || !cacheKey || !ref.current) {
+      setSrc(null)
+      setLoadedSrc(null)
+      setSettled(true)
+      return undefined
+    }
     const controller = new AbortController()
-    let url
+    let alive = true
+    let release = () => {}
+    const cached = previewImageCache.get(cacheKey)
+    if (cached) {
+      release = previewImageCache.acquire(cacheKey, cached)
+      setSrc(cached)
+      setLoadedSrc(cached)
+      setSettled(true)
+      return () => {
+        alive = false
+        release()
+      }
+    }
+    setSrc(null)
+    setLoadedSrc(null)
+    setSettled(false)
     const load = async () => {
       const parts = []
       let size = 0
@@ -187,35 +222,56 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       for await (const part of fileChunks((endpoint, body) => call(endpoint, body, controller.signal), target)) {
         size += part.data.byteLength
         if (controller.signal.aborted || !IMAGE_TYPE.test(part.mime)
-          || part.size > MAX_PREVIEW_BYTES || size > MAX_PREVIEW_BYTES) return
+          || part.size > MAX_PREVIEW_BYTES || size > MAX_PREVIEW_BYTES) {
+          if (alive && !controller.signal.aborted) setSettled(true)
+          return
+        }
         parts.push(part.data)
         mime = part.mime
       }
-      if (controller.signal.aborted || size === 0) return
-      url = URL.createObjectURL(new Blob(parts, { type: mime }))
+      if (controller.signal.aborted || !alive || size === 0) {
+        if (alive && !controller.signal.aborted) setSettled(true)
+        return
+      }
+      const existing = previewImageCache.get(cacheKey)
+      let url = existing
+      if (!url) {
+        const created = URL.createObjectURL(new Blob(parts, { type: mime }))
+        url = previewImageCache.set(cacheKey, { url: created, bytes: size, isBlob: true })
+      }
+      if (!alive || controller.signal.aborted) return
+      release()
+      release = previewImageCache.acquire(cacheKey, url)
       setSrc(url)
     }
-    const start = () => { void load().catch(() => {}) }
+    const start = () => {
+      void load().catch(() => {
+        if (alive && !controller.signal.aborted) setSettled(true)
+      })
+    }
     let observer
     if (typeof IntersectionObserver === 'function') {
       observer = new IntersectionObserver(entries => {
         if (!entries.some(entry => entry.isIntersecting)) return
         observer.disconnect()
         start()
-      }, { rootMargin: '150px' })
+      }, { rootMargin: DELIVERED_IMAGE_ROOT_MARGIN })
       observer.observe(ref.current)
     } else {
       start()
     }
     return () => {
+      alive = false
       observer?.disconnect()
       controller.abort()
-      if (url) URL.revokeObjectURL(url)
+      release()
     }
-  }, [actionUrl])
+  }, [actionUrl, cacheKey])
 
   const ready = src !== null && loadedSrc === src
-  return h('div', { ref },
+  const savedDims = cacheKey ? imageSizeCache.peek(cacheKey) : null
+  const pending = cacheKey !== null && !ready && !settled
+  return h('div', { ref, 'data-bt-img-pending': pending ? '' : undefined },
     src ? h(Fragment, null,
       h('button', {
         type: 'button',
@@ -231,8 +287,20 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         },
       }, h('img', {
         className: 'dsb-timg', src, alt: name, decoding: 'async',
-        onLoad: () => setLoadedSrc(src),
-        onError: () => { setSrc(null); setZoomed(false) },
+        width: savedDims?.width,
+        height: savedDims?.height,
+        onLoad: (event) => {
+          if (cacheKey) imageSizeCache.set(cacheKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+          setLoadedSrc(src)
+          setSettled(true)
+        },
+        onError: () => {
+          if (cacheKey) previewImageCache.delete(cacheKey)
+          setSrc(null)
+          setLoadedSrc(null)
+          setSettled(true)
+          setZoomed(false)
+        },
       })),
       h(ImageContextMenu, { menu: ctxMenu, src, filename: name, onClose: () => setCtxMenu(null) }),
       h(ImageLightbox, { open: ready && zoomed, src, alt: name, caption: description, downloadName: name, onClose: () => setZoomed(false) })) : null,

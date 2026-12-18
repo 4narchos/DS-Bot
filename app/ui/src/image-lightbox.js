@@ -7,7 +7,7 @@ import { createPortal } from 'react-dom'
 import { CheckIcon, CloseIcon, CopyIcon, DownloadIcon, ImageIcon } from '../../../ds-bot/src/client/icons.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ESCAPE_PRIORITY, useCloseLayer, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
-import { decodeBase64ToBytes, fileSizeText, previewImageCache, revokeBlobUrl } from './image-cache.js'
+import { decodeBase64ToBytes, fileSizeText, imageSizeCache, isInlineImageUrl, previewImageCache, revokeBlobUrl } from './image-cache.js'
 import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 import { LAYER } from '../../../ds-bot/src/client/ui/layers.js'
 
@@ -529,6 +529,7 @@ export function ToolImageThumb({
       className: compact ? 'dsb-timg-placeholder is-compact' : 'dsb-timg-placeholder',
       role: 'status',
       'aria-label': t('Loading image…'),
+      'data-bt-img-pending': '',
     },
     h('span', { className: 'dsb-timg-ph-ico', 'aria-hidden': true }, h(ImageIcon)),
     h('span', { className: 'dsb-timg-ph-text' }, t('Loading image…')))
@@ -541,6 +542,8 @@ export function ToolImageThumb({
       showMeta && meta ? h('span', { className: 'dsb-timg-ph-meta' }, meta) : null)
   }
 
+  const dimKey = attachmentId ? `tool-img:${attachmentId}` : null
+  const savedDims = !compact && dimKey ? imageSizeCache.peek(dimKey) : null
   return h(Fragment, null,
     h('div', { className: compact ? 'dsb-timg-wrap is-compact' : 'dsb-timg-wrap' },
       h('button', {
@@ -555,7 +558,17 @@ export function ToolImageThumb({
           setCtxMenu({ x: event.clientX, y: event.clientY })
         },
       },
-      h('img', { className: 'dsb-timg', src, alt: title, loading: 'lazy' }),
+      h('img', {
+        className: 'dsb-timg',
+        src,
+        alt: title,
+        loading: isInlineImageUrl(src) ? undefined : 'lazy',
+        width: savedDims?.width,
+        height: savedDims?.height,
+        onLoad: (event) => {
+          if (dimKey) imageSizeCache.set(dimKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+        },
+      }),
       label ? h('span', { className: 'dsb-timg-label' }, label) : null),
       showMeta && meta && !compact ? h('div', { className: 'dsb-timg-meta' }, meta) : null),
     h(ImageContextMenu, {

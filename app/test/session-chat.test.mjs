@@ -3877,6 +3877,40 @@ test('virtualized transcript anchoring ignores offscreen vrows and avoids double
   // 8. Disconnected anchor returns 0.
   visible.isConnected = false
   assert.equal(computeAnchorDrift(anchor, scroller), 0)
+
+  // 9. Tall row starting above scrollerTop (e.g. multiple images in one bubble/deliverables row)
+  // anchors to the first visible inner block so intra-row image loads above the viewport compensate.
+  const makeInner = (id, top, height) => ({
+    id,
+    isConnected: true,
+    nextElementSibling: null,
+    firstElementChild: null,
+    className: '',
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ top, bottom: top + height, height }),
+    _setTop(nextTop) { top = nextTop },
+  })
+  const tallImgAbove = makeInner('img-0', -360, 40)
+  const tallImgSpan = makeInner('img-1', -20, 320)
+  const tallImgVisible = makeInner('img-2', 310, 420)
+  tallImgAbove.nextElementSibling = tallImgSpan
+  tallImgSpan.nextElementSibling = tallImgVisible
+  const tallRow = makeRow('r-tall', -400, 1200)
+  tallRow.firstElementChild = tallImgAbove
+  const tallScroller = makeScroller(7500)
+  const tallAnchor = captureViewportAnchor(tallScroller, link([tallRow]))
+  assert.equal(tallAnchor?.el, tallImgVisible)
+  assert.equal(tallAnchor?.rowEl, tallRow)
+  assert.equal(tallAnchor?.viewportTop, 210)
+  assert.equal(tallAnchor?.docTop, 7710)
+  // Intra-row expansion above tallImgVisible (+422px) leaves tallRow.top unchanged (-400)
+  // while pushing tallImgVisible down by +422px -> computeAnchorDrift returns +422.
+  tallImgVisible._setTop(310 + 422)
+  assert.equal(computeAnchorDrift(tallAnchor, tallScroller), 422)
+  // If the inner element disconnects, computeAnchorDrift falls back cleanly to rowEl.
+  tallImgVisible.isConnected = false
+  tallRow._setTop(-400 + 180)
+  assert.equal(computeAnchorDrift(tallAnchor, tallScroller), 180)
 })
 
 test('Bot DM transcript hides [PASS] sentinel bubbles in streaming and committed rows, keeps human pass and Classic verbatim', async () => {

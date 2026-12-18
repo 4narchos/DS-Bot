@@ -170,6 +170,14 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       const entry = byUrl.get(url) ?? deferred.get(url)
       return entry ? acquireEntry(entry) : () => {}
     },
+    delete(key) {
+      const entry = entries.get(key)
+      if (!entry) return false
+      entries.delete(key)
+      totalBytes -= entry.bytes
+      retire(entry)
+      return true
+    },
     clear() {
       for (const entry of entries.values()) retire(entry)
       entries.clear()
@@ -179,6 +187,44 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
 }
 
 export const previewImageCache = createImageCache()
+
+const DEFAULT_IMAGE_SIZE_CACHE_MAX = 512
+
+/**
+ * Bounded LRU cache remembering intrinsic `{ width, height }` for loaded transcript images
+ * so virtualized remounts reserve the exact rendered box before decode completes.
+ */
+export function createImageSizeCache({ maxEntries = DEFAULT_IMAGE_SIZE_CACHE_MAX } = {}) {
+  const entries = new Map()
+  return {
+    get size() { return entries.size },
+    peek(key) { return key ? (entries.get(key) ?? null) : null },
+    get(key) {
+      if (!key) return null
+      const value = entries.get(key)
+      if (!value) return null
+      entries.delete(key)
+      entries.set(key, value)
+      return value
+    },
+    set(key, width, height) {
+      if (!key || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
+      const dims = { width: Math.round(width), height: Math.round(height) }
+      if (entries.has(key)) entries.delete(key)
+      entries.set(key, dims)
+      if (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value
+        if (oldest !== undefined) entries.delete(oldest)
+      }
+      return dims
+    },
+    clear() { entries.clear() },
+  }
+}
+
+export const imageSizeCache = createImageSizeCache()
+
+export const isInlineImageUrl = (url) => typeof url === 'string' && (url.startsWith('data:') || url.startsWith('blob:'))
 
 const SIZE_UNITS = ['B', 'KB', 'MB', 'GB']
 export function fileSizeText(bytes) {

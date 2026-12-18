@@ -1057,8 +1057,9 @@ export const Transcript = memo(function Transcript({
     if (!node || messageJump || stopJumpCentering.current) return
     const top = node.scrollTop ?? 0
     const delta = top - lastScrollTopRef.current
+    const prevEnd = lastScrollEndRef.current
     const end = scrollEnd(node)
-    const grew = end > lastScrollEndRef.current
+    const grew = end > prevEnd
     lastScrollTopRef.current = top
     lastScrollEndRef.current = end
     const dist = end - top
@@ -1067,6 +1068,12 @@ export const Transcript = memo(function Transcript({
     if (follow.current && keep.current === null && !localSuppress && grew && delta >= 0 && dist > 1) {
       pinTail(node, end)
       return
+    }
+    // Upward user scrolling via scrollbar drag or non-wheel gestures (when scrollEnd did
+    // not shrink-clamp scrollTop) breaks tail following so async image loads never yank back.
+    if (delta < -1 && end >= prevEnd - 1 && dist > 1) {
+      smoothScrollRef.current = null
+      userBrokeFollowRef.current = true
     }
     if (dist <= 1) suppressColumnPinRef.current = false
     // With a scroll range, a reader who scrolled away must travel back down to rejoin the tail.
