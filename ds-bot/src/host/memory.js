@@ -4001,6 +4001,10 @@ export function install(rt) {
     let used = 0
     for (const entry of parseMemory(teamMain.text).entries) {
       if (isExpired(entry, day)) continue
+      // Only permanent (non-expiring) team core entries can serve as authoritative
+      // dedup/retirement sources; a temporary `until` entry will expire and must
+      // never cause a Bot's permanent memory to be retired.
+      if (String(entry.meta?.until ?? '').trim() !== '') continue
       const cost = entry.text.length + 3
       if (used + cost > budget) break
       lines.push(entry.text)

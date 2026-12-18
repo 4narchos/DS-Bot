@@ -293,6 +293,27 @@ export function installTidy(rt, memory) {
         if (error?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED') {
           skippedCrossProvider = true
           profileAudited = false
+          // Do not let a deferred profile audit starve regular tidy indefinitely when
+          // the scope also has enough entries and regular tidy (changed/drift) is due:
+          // fall back to a profile-free pass while keeping profileAuditPending for retry.
+          if (profileChanged && selected.length >= entriesMinFor()) {
+            const prior = await doneOfAsync(job.scope)
+            const regularChanged = prior?.day !== day && await hasChangedSince(key, prior?.time)
+            const driftDays = driftDaysFor()
+            const lastMs = prior?.time === undefined ? Number.NaN : Date.parse(prior.time)
+            const regularDrift = prior?.day !== day && driftDays > 0 && Number.isFinite(lastMs) && Date.now() - lastMs >= driftDays * 86_400_000
+            if (regularChanged || regularDrift) {
+              const safeMax = maxChangesFor(selected.length + ended.length, false)
+              const safeReq = tidyRequest(baseTidyArgs)
+              reply = await botShot(
+                job.keeper,
+                tidySystem({ who: job.who, max: safeMax, scopeKind: job.scope.kind, profileChanged: false }),
+                mask?.(safeReq) ?? safeReq,
+                { sessionId: rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey },
+              )
+              skippedCrossProvider = false
+            }
+          }
         } else {
           throw error
         }
@@ -345,7 +366,7 @@ export function installTidy(rt, memory) {
     const byId = new Map(offered.map(entry => [entryId(entry), entry]))
     const draft = new Map(files.map(file => [file.file, [...file.lines]]))
     const main = files[0]
-    const budget = { left: maxChangesFor(Math.min(offered.length, numbered.length + ended.length), profileChanged) }
+    const budget = { left: maxChangesFor(Math.min(offered.length, numbered.length + ended.length), profileChanged && profileAudited) }
     const retired = []
     const items = []
     const counts = { merged: 0, moved: 0, retired: 0 }
@@ -466,11 +487,13 @@ export function installTidy(rt, memory) {
     if (mainItem !== undefined) mainItem.after = mainNow
     else if (main.content !== mainNow && main.lines.length > 0) touched.push({ file: MAIN, before: main.content, after: mainNow })
     const stampedProfileHash = profileAudited ? profileHash : freshPrior?.profileHash
+    const profileAuditPending = job.scope.kind === 'bot' && !profileAudited && (profileChanged || freshPrior?.profileAuditPending === true)
     const record = {
       time,
       day,
       ...(freshPrior?.batch === undefined ? {} : { previous: freshPrior.batch }),
       ...(stampedProfileHash === undefined ? {} : { profileHash: stampedProfileHash }),
+      ...(profileAuditPending ? { profileAuditPending: true } : {}),
     }
     const stamp = { ...record, ...counts, ...(touched.length === 0 ? {} : { batch, batchTime: time, items: items.slice(0, ITEMS_SHOWN) }) }
     const assertFresh = () => {
@@ -482,9 +505,16 @@ export function installTidy(rt, memory) {
         // Preserve any currently-valid undoable batch (and its original batchTime so
         // no-op rechecks do not hide newer undo batches from other scopes).
         const keepBatch = typeof freshPrior?.batch === 'string' && freshPrior.batch !== ''
-        const { profileHash: _oldProfileHash, agentsHash: _oldAgentsHash, ...priorBase } = freshPrior ?? {}
+        const { profileHash: _oldProfileHash, profileAuditPending: _oldProfileAuditPending, agentsHash: _oldAgentsHash, ...priorBase } = freshPrior ?? {}
         const noopStamp = keepBatch
-          ? { ...priorBase, batchTime: freshPrior.batchTime ?? freshPrior.time, time, day, ...(stampedProfileHash === undefined ? {} : { profileHash: stampedProfileHash }) }
+          ? {
+              ...priorBase,
+              batchTime: freshPrior.batchTime ?? freshPrior.time,
+              time,
+              day,
+              ...(stampedProfileHash === undefined ? {} : { profileHash: stampedProfileHash }),
+              ...(profileAuditPending ? { profileAuditPending: true } : {}),
+            }
           : stamp
         try {
           await writeText(statePath(job.scope), JSON.stringify(noopStamp), assertFresh)
@@ -585,10 +615,12 @@ export function installTidy(rt, memory) {
     const key = scopeKey(job.scope)
     if (job.scope.kind === 'bot' && rt.groupVaultUnavailable?.() !== true) {
       const dirty = profileDirty.has(key)
+      const persistedPending = last?.profileAuditPending === true
+        || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper))
       // Live in-session profile edits bypass the same-day gate once; persisted
-      // profileHash mismatches (e.g. after restart or a cross-provider skip) retry
-      // at most once per day so a broken provider can never trigger a 30-minute loop.
-      if (dirty || (last?.day !== day && last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper))) {
+      // pending profile audits (including first-time cross-provider skips with no
+      // prior profileHash) retry at most once per day so a broken provider cannot loop.
+      if (dirty || (last?.day !== day && persistedPending)) {
         const { open } = await scopeEntryCountsAsync(job, day)
         if (open > 0) return 'profile'
         profileDirty.delete(key)
@@ -685,7 +717,11 @@ export function installTidy(rt, memory) {
     const job = jobs({ includeHidden: true }).find(item => scopeKey(item.scope) === key)
     if (job === undefined) return
     const last = await doneOfAsync(job.scope)
-    const dirty = job.scope.kind === 'bot' && (profileDirty.has(key) || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper)))
+    const dirty = job.scope.kind === 'bot' && (
+      profileDirty.has(key)
+      || last?.profileAuditPending === true
+      || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper))
+    )
     if (dirty || last?.day !== today()) {
       await tidy(job, { reason: dirty ? 'profile' : 'changed', manual: true })
       failures.delete(key)

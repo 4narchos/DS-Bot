@@ -967,3 +967,108 @@ test('team tidy blocks laundering new repo noise via merge/about and no-op reche
   assert.doesNotMatch(sharedAfter, /memory-tidy\.js:364/, 'team tidy about must not launder new repo noise')
   assert.match(sharedAfter, /t001/, 'blocked merge must preserve original entries')
 })
+
+test('teamCoreLinesAsync excludes expiring until entries, and first cross-provider skip persists profileAuditPending without starving regular tidy', async (t) => {
+  const today = new Date().toISOString().slice(0, 10)
+  // 1. Expiring team core entry (with until) must NOT be passed into Bot tidy as authoritative dedup context,
+  // while permanent team core entries (no until) ARE passed.
+  const home1 = mkdtempSync(join(tmpdir(), 'ds-bot-mem-until-core-'))
+  const teamDir1 = join(home1, 'memory', 'team')
+  const b2Dir1 = join(home1, 'memory', 'bots', 'b2')
+  mkdirSync(teamDir1, { recursive: true })
+  mkdirSync(b2Dir1, { recursive: true })
+  writeFileSync(join(teamDir1, 'MEMORY.md'), [
+    '# Team Memory',
+    '- PERMANENT_TEAM_RULE_KEEP [id:tp01; added:2026-04-01]',
+    `- TEMPORARY_UNTIL_TEAM_RULE [id:tt01; added:2026-04-01; until:${today}]`,
+    '',
+  ].join('\n'))
+  writeFileSync(join(b2Dir1, 'MEMORY.md'), [
+    '# Memory',
+    '- TEMPORARY_UNTIL_TEAM_RULE [id:bp01; added:2026-04-01]',
+    '',
+  ].join('\n'))
+  const env1 = start({
+    home: home1,
+    replies: [JSON.stringify({ changes: [] })],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+  })
+  t.after(() => env1.stop())
+  await env1.call('state')
+  await env1.rt.updateBot('b2', { role: 'Updated Role' }, 'm1')
+  await env1.rt.tidyMemoryTick()
+  assert.equal(env1.requests.length, 1)
+  const tidyPrompt = env1.requests[0].messages[0].content[0].text
+  assert.match(tidyPrompt, /PERMANENT_TEAM_RULE_KEEP/, 'permanent team core entry must appear in Bot tidy reference')
+  assert.doesNotMatch(tidyPrompt, /Team core memory[\s\S]*TEMPORARY_UNTIL_TEAM_RULE/, 'temporary until team entry must never be used as Bot tidy dedup reference')
+
+  // 2. First-time cross-provider skip with NO prior tidied.json / profileHash persists profileAuditPending: true,
+  // does not loop same day, and retries the profile audit the next day once primary provider recovers!
+  const home2 = mkdtempSync(join(tmpdir(), 'ds-bot-mem-first-skip-'))
+  const b2Dir2 = join(home2, 'memory', 'bots', 'b2')
+  mkdirSync(b2Dir2, { recursive: true })
+  writeFileSync(join(b2Dir2, 'MEMORY.md'), [
+    '# Memory',
+    '- Legacy role note to audit once primary recovers. [id:fp01; added:2026-04-01]',
+    '',
+  ].join('\n'))
+  const env2 = start({
+    home: home2,
+    replies: [JSON.stringify({ changes: [] })],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+  })
+  t.after(() => env2.stop())
+  const origDesired2 = env2.rt.desiredModel
+  env2.rt.desiredModel = async () => 'other/fast'
+  await env2.call('state')
+  await env2.rt.updateBot('b2', { role: 'New Role A', instructions: 'SECRET_INSTR_DO_NOT_LEAK' }, 'm1')
+  await env2.rt.tidyMemoryTick()
+  assert.equal(env2.requests.length, 0, 'single-entry cross-provider profile skip must make 0 LLM calls')
+  const stampedFirst = JSON.parse(readFileSync(join(b2Dir2, 'tidied.json'), 'utf8'))
+  assert.equal(stampedFirst.profileAuditPending, true, 'first cross-provider skip with no prior profileHash must persist profileAuditPending')
+  // Second same-day tick does not loop.
+  await env2.rt.tidyMemoryTick()
+  assert.equal(env2.requests.length, 0)
+  // Next day with primary provider restored: retries profile audit and clears profileAuditPending!
+  writeFileSync(join(b2Dir2, 'tidied.json'), JSON.stringify({ ...stampedFirst, day: '2026-04-01' }))
+  env2.rt.desiredModel = origDesired2
+  await env2.rt.tidyMemoryTick()
+  assert.equal(env2.requests.length, 1, 'next day must retry persisted profileAuditPending even with no prior profileHash')
+  const stampedAfter = JSON.parse(readFileSync(join(b2Dir2, 'tidied.json'), 'utf8'))
+  assert.equal(stampedAfter.profileAuditPending, undefined, 'completed profile audit must clear profileAuditPending')
+  assert.ok(typeof stampedAfter.profileHash === 'string' && stampedAfter.profileHash.length > 0)
+
+  // 3. Cross-provider profile skip on a scope with >= 4 changed entries falls back to a profile-free regular tidy
+  // (never sending role/instructions) while keeping profileAuditPending: true for tomorrow!
+  const home3 = mkdtempSync(join(tmpdir(), 'ds-bot-mem-reg-fallback-'))
+  const b2Dir3 = join(home3, 'memory', 'bots', 'b2')
+  mkdirSync(b2Dir3, { recursive: true })
+  writeFileSync(join(b2Dir3, 'MEMORY.md'), [
+    '# Memory',
+    '- Duplicate rule part A. [id:rf01; added:2026-04-01]',
+    '- Duplicate rule part B. [id:rf02; added:2026-04-02]',
+    '- Independent preference C. [id:rf03; added:2026-04-03]',
+    '- Independent preference D. [id:rf04; added:2026-04-04]',
+    '',
+  ].join('\n'))
+  writeFileSync(join(home3, 'memory', 'journal.jsonl'), `${JSON.stringify({ id: 'c1', time: '2026-04-10T00:00:00.000Z', scope: 'bot:b2', op: 'add' })}\n`)
+  const env3 = start({
+    home: home3,
+    replies: [
+      JSON.stringify({ changes: [{ op: 'retire', entry: 1, why: 'Duplicate of entry 2.' }] }),
+    ],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+  })
+  t.after(() => env3.stop())
+  env3.rt.desiredModel = async () => 'other/fast'
+  await env3.call('state')
+  await env3.rt.updateBot('b2', { role: 'PRIVATE_ROLE_MARKER', instructions: 'PRIVATE_INSTR_MARKER' }, 'm1')
+  await env3.rt.tidyMemoryTick()
+  assert.equal(env3.requests.length, 1, 'regular tidy must still run on fallback model when >= 4 changed entries exist')
+  const fallbackPrompt = env3.requests[0].messages[0].content[0].text
+  assert.doesNotMatch(fallbackPrompt, /PRIVATE_ROLE_MARKER/, 'fallback regular tidy must not send Bot role cross-provider')
+  assert.doesNotMatch(fallbackPrompt, /PRIVATE_INSTR_MARKER/, 'fallback regular tidy must not send Bot instructions cross-provider')
+  assert.doesNotMatch(env3.readMem('bots/b2', 'MEMORY.md'), /Duplicate rule part A\./, 'fallback regular tidy must apply safe change')
+  const stampedFallback = JSON.parse(readFileSync(join(b2Dir3, 'tidied.json'), 'utf8'))
+  assert.equal(stampedFallback.profileAuditPending, true, 'fallback regular tidy must preserve profileAuditPending for primary provider recovery')
+})
