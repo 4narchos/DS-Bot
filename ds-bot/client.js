@@ -27681,13 +27681,23 @@ function hostText(message) {
   }
   return message;
 }
+function applyLocalAgentTemplate(message, pattern, template) {
+  return message.replace(pattern, (...args) => {
+    const captures = args.slice(1, -2);
+    return template.replace(/\$(\d+)(。(?=[请請]))?/g, (_match, idx, seam) => {
+      const value = captures[Number(idx) - 1] ?? "";
+      if (!seam) return value;
+      return `${value.replace(/[.。]+$/, "")}${seam}`;
+    });
+  });
+}
 function localAgentHostText(message) {
   if (typeof message !== "string" || message === "") return message;
   const lang = resolveLangKey(language());
   if (lang === "en") return message;
   const trimmed2 = message.trim();
   for (const [pattern, template] of LOCAL_AGENT_HOST_ERROR_TABLE[lang] ?? []) {
-    if (pattern.test(trimmed2)) return joinLocalizedSentence(trimmed2.replace(pattern, template));
+    if (pattern.test(trimmed2)) return applyLocalAgentTemplate(trimmed2, pattern, template);
   }
   return message;
 }
@@ -27707,7 +27717,7 @@ function mdLabels() {
   }
   return labels;
 }
-var NAMESPACE, LANGUAGES, DICTIONARY, HOST_ERROR_TABLE, LOCAL_AGENT_HOST_ERROR_TABLE, DSH_LOCALE_PACKS, SUPPORTED_LOCALES, DATE_LOCALES, DEFAULT_LOCALE_RETRIES, DEFAULT_LOCALE_RETRY_DELAY_MS, lastFailedChunkUrls, localeAttempts, localeTestHooks, LOCALE_LOADERS, loadedPacks, pendingLoads, activeSyncHooks, zhTwTools, fill, service, bound, joinLocalizedSentence, dateLocale, labels;
+var NAMESPACE, LANGUAGES, DICTIONARY, HOST_ERROR_TABLE, LOCAL_AGENT_HOST_ERROR_TABLE, DSH_LOCALE_PACKS, SUPPORTED_LOCALES, DATE_LOCALES, DEFAULT_LOCALE_RETRIES, DEFAULT_LOCALE_RETRY_DELAY_MS, lastFailedChunkUrls, localeAttempts, localeTestHooks, LOCALE_LOADERS, loadedPacks, pendingLoads, activeSyncHooks, zhTwTools, fill, service, bound, dateLocale, labels;
 var init_i18n = __esm({
   "src/client/i18n.js"() {
     NAMESPACE = "ds-bot";
@@ -27785,7 +27795,6 @@ var init_i18n = __esm({
     fill = (text, params) => params ? text.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match) : text;
     service = null;
     bound = null;
-    joinLocalizedSentence = (text) => text.replace(/[.。]+\s*(?=[请請])/g, "。").replace(/。。+/g, "。");
     dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? "en-US";
     labels = null;
   }
@@ -29689,6 +29698,7 @@ var dropHostGuidance = (text) => {
   }
   return text;
 };
+var RAW_JSON_PAYLOAD = /^(?:(?:HTTP\s*)?\d{3}(?::\s*|\s+))?(?:\{|\[(?:\s*\{|\s*"|\s*\]))/i;
 function extractLocalAgentDetail(message) {
   const stripped = message.trim();
   for (const pattern of LOCAL_AGENT_DETAIL_WRAPPERS) {
@@ -29697,12 +29707,11 @@ function extractLocalAgentDetail(message) {
     const [, prefix, inner] = match;
     let cleanedInner = dropHostGuidance(extractEmbeddedReason(inner) || inner.trim().replace(/\s+/g, " "));
     if (HTML_TAG.test(cleanedInner)) cleanedInner = stripHtmlTags(cleanedInner);
-    if (cleanedInner === "" || /^[{[]/.test(cleanedInner)) return prefix.replace(/:\s*$/, "").trim();
+    if (cleanedInner === "" || RAW_JSON_PAYLOAD.test(cleanedInner)) return prefix.replace(/:\s*$/, "").trim();
     return `${prefix}${cleanedInner}`.replace(/\s+/g, " ").trim();
   }
   return null;
 }
-var RAW_JSON_PAYLOAD = /^(?:(?:HTTP\s*)?\d{3}(?::\s*|\s+))?(?:\{|\[(?:\s*\{|\s*"))/i;
 var GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i;
 function extractFailureReason(raw, { code, max = PROVIDER_REASON_MAX } = {}) {
   if (typeof raw !== "string") return "";

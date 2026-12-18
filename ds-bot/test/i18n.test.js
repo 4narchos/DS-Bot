@@ -661,6 +661,8 @@ test('localAgentHostText never prints a doubled period before the Traditional Ch
     mock.setActive('zh')
     const simplified = localAgentHostText('Antigravity did not switch to the model gemini-4-neon: Model not supported.')
     assert.equal(simplified, 'Antigravity 无法切换模型 gemini-4-neon：Model not supported。请在 Bot 设置中更换模型')
+    const innerPunct = localAgentHostText('Codex did not switch to the model m: 失败. 请重试')
+    assert.equal(innerPunct, 'Codex 无法切换模型 m：失败. 请重试。请在 Bot 设置中更换模型')
   } finally {
     off()
   }

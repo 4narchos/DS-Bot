@@ -312,6 +312,10 @@ const dropHostGuidance = (text) => {
   return text
 }
 
+// Truncated or opaque JSON payload with no extractable message/msg/detail field
+// (e.g. `400 {"error":{"code":"bad_thing","extra":"...`): never dump raw JSON to UI.
+const RAW_JSON_PAYLOAD = /^(?:(?:HTTP\s*)?\d{3}(?::\s*|\s+))?(?:\{|\[(?:\s*\{|\s*"|\s*\]))/i
+
 // The reason inside one host-built local-agent failure message: the wrapper prefix
 // stays verbatim, only the embedded detail unwraps, and the host guidance tail drops
 // (the card's own fix carries it; localization re-adds its translated copy). Returns
@@ -326,18 +330,15 @@ export function extractLocalAgentDetail(message) {
     // Stray markup in a stderr tail reads as its text.
     if (HTML_TAG.test(cleanedInner)) cleanedInner = stripHtmlTags(cleanedInner)
     // A payload with nothing readable left (an opaque or cut JSON body) is junk on a
-    // card: the host summary alone stays, without its dangling colon.
-    if (cleanedInner === '' || /^[{[]/.test(cleanedInner)) return prefix.replace(/:\s*$/, '').trim()
+    // card: the host summary alone stays, without its dangling colon. Bracketed log
+    // prefixes like "[Errno 2] ..." or "[ERROR] ..." are plain text and stay intact.
+    if (cleanedInner === '' || RAW_JSON_PAYLOAD.test(cleanedInner)) return prefix.replace(/:\s*$/, '').trim()
     // The wrapper's trailing group only ever holds the host guidance tail, which drops
     // like everywhere else: the card's own fix carries it, and Chinese re-adds its copy.
     return `${prefix}${cleanedInner}`.replace(/\s+/g, ' ').trim()
   }
   return null
 }
-
-// Truncated or opaque JSON payload with no extractable message/msg/detail field
-// (e.g. `400 {"error":{"code":"bad_thing","extra":"...`): never dump raw JSON to UI.
-const RAW_JSON_PAYLOAD = /^(?:(?:HTTP\s*)?\d{3}(?::\s*|\s+))?(?:\{|\[(?:\s*\{|\s*"))/i
 
 // Generic noise words that explain nothing ("400 Bad Request", "Request failed").
 export const GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i

@@ -92,4 +92,22 @@ test('plain-text stderr keeps its source marker while structured payloads drop n
     extractProviderReason('OOM Killer: process terminated', 'LOCAL_AGENT_EXIT'),
     'OOM Killer: process terminated',
   )
+  // Bracketed CLI log prefixes (e.g. "[Errno 2]", "[ERROR]") are plain text, not JSON payloads.
+  assert.equal(
+    extractProviderReason("Antigravity did not switch to the model x: [Errno 2] No such file or directory. Pick another model in the Bot's settings.", 'LOCAL_AGENT_MODEL'),
+    'Antigravity did not switch to the model x: [Errno 2] No such file or directory',
+  )
+  assert.equal(
+    extractProviderReason('Codex could not start: [ERROR] binary missing', 'LOCAL_AGENT_EXIT'),
+    'Codex could not start: [ERROR] binary missing',
+  )
+  // Empty/opaque JSON payloads still drop cleanly without a dangling colon.
+  assert.equal(
+    extractProviderReason('Antigravity did not switch to the model x: {"status":500,"extra":{}}', 'LOCAL_AGENT_MODEL'),
+    'Antigravity did not switch to the model x',
+  )
+  assert.equal(
+    extractProviderReason('Antigravity did not switch to the model x: []', 'LOCAL_AGENT_MODEL'),
+    'Antigravity did not switch to the model x',
+  )
 })
