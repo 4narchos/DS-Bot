@@ -66,11 +66,23 @@ const margin = (side, width, style) => {
 
 let roomHold = 0
 let leftOwner = null
+const DEFAULT_HOLD_OWNER = Symbol('default-hold')
+const holdOwners = new Set()
 const canWriteLeft = owner => owner === undefined || (owner !== null && (leftOwner === null || leftOwner === owner))
 
-const clearColumnLeft = () => {
+const clearColumnLeft = (clearTransition = false) => {
   if (typeof document === 'undefined') return
-  for (const col of document.querySelectorAll('[data-bt-center]')) writeMargin('left', null, col.style)
+  for (const col of document.querySelectorAll('[data-bt-center]')) {
+    writeMargin('left', null, col.style)
+    if (clearTransition && holdOwners.size === 0) col.style.removeProperty('transition')
+  }
+}
+
+const clearRuleHoldIfIdle = () => {
+  if (holdOwners.size > 0 || typeof document === 'undefined') return
+  cancelAnimationFrame(roomHold)
+  roomHold = 0
+  roomRule().style.removeProperty('transition')
 }
 
 export const chatRoom = {
@@ -79,20 +91,31 @@ export const chatRoom = {
   /** Claim ownership of the left-column offset; supersedes any previous holder. */
   claimLeft(owner) {
     if (owner === undefined || owner === null) return
-    const superseded = leftOwner !== null && leftOwner !== owner
+    const prev = leftOwner
+    const superseded = prev !== null && prev !== owner
     leftOwner = owner
-    if (superseded) clearColumnLeft()
+    if (superseded) {
+      const hadHold = holdOwners.delete(prev)
+      clearColumnLeft(hadHold)
+      if (hadHold) clearRuleHoldIfIdle()
+    }
   },
   /** Whether `owner` currently holds the left-column offset. */
   isLeftOwner(owner) {
     return owner !== undefined && owner !== null && leftOwner === owner
   },
-  /** Release the left-column offset only while `owner` is still the active holder. */
+  /**
+   * Release the left-column offset while `owner` is the active holder,
+   * or unconditionally when `owner` is omitted (`undefined`, legacy unscoped reset).
+   */
   releaseLeft(owner) {
     if (owner === null || (owner !== undefined && leftOwner !== owner)) return false
+    const prev = leftOwner
     leftOwner = null
+    const hadHold = prev !== null && holdOwners.delete(prev)
     if (typeof document !== 'undefined') {
-      clearColumnLeft()
+      clearColumnLeft(hadHold)
+      if (hadHold) clearRuleHoldIfIdle()
       margin('left', null, roomRule().style)
       document.documentElement?.style?.setProperty('--bt-left-inset', '0px')
     }
@@ -117,11 +140,26 @@ export const chatRoom = {
     writeMargin('left', width, column.style)
   },
   /** While on, a margin change lands at once instead of gliding. */
-  hold(on) {
+  hold(on, owner = DEFAULT_HOLD_OWNER) {
+    if (owner === null) return
+    if (on) {
+      if (owner !== DEFAULT_HOLD_OWNER && !canWriteLeft(owner)) return
+      holdOwners.add(owner)
+      cancelAnimationFrame(roomHold)
+      roomHold = 0
+      if (typeof document !== 'undefined') roomRule().style.setProperty('transition', 'none', 'important')
+      return
+    }
+    holdOwners.delete(owner)
+    if (holdOwners.size > 0 || typeof document === 'undefined') return
     cancelAnimationFrame(roomHold)
-    if (on) { roomRule().style.setProperty('transition', 'none', 'important'); return }
     // Two frames, so the last held write is on screen before the glide comes back.
-    roomHold = requestAnimationFrame(() => { roomHold = requestAnimationFrame(() => roomRule().style.removeProperty('transition')) })
+    roomHold = requestAnimationFrame(() => {
+      roomHold = requestAnimationFrame(() => {
+        roomHold = 0
+        if (holdOwners.size === 0) roomRule().style.removeProperty('transition')
+      })
+    })
   },
   /** The columns themselves, for a drag's per-frame writes. */
   columns() {

@@ -1302,7 +1302,7 @@ export function TeamSidebar(props) {
     delete column.dataset.folding
     grip.setPointerCapture?.(event.pointerId)
     chatRoom.claimLeft(roomOwner.current)
-    chatRoom.hold(true)
+    chatRoom.hold(true, roomOwner.current)
     const columns = chatRoom.columns()
     for (const col of columns) col.style.setProperty('transition', 'none', 'important')
     const panes = [...document.querySelectorAll('.bt-pane')]
@@ -1384,7 +1384,7 @@ export function TeamSidebar(props) {
         }
         column.style.removeProperty('--bt-lc-w')
         delete column.dataset.folding
-        if (ownsLeft) chatRoom.hold(false)
+        chatRoom.hold(false, roomOwner.current)
       },
     }
     activeDrag.current = dragState

@@ -371,8 +371,8 @@ test('concurrent TeamSidebar remount prevents stale spring frames and unmount fr
 })
 
 test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset on move, end, or unmount', async (t) => {
-  await withDom(t, async ({ win, document, readMarginLeft, readLeftInset }) => {
-    const { TeamSidebar } = loadBundle()
+  await withDom(t, async ({ win, document, flushRaf, readMarginLeft, readLeftInset }) => {
+    const { TeamSidebar, chatRoom } = loadBundle()
     const center = document.querySelector('[data-bt-center]')
     const sharedPane = document.querySelector('.bt-pane')
     const root1 = createRoot(document.getElementById('m1'))
@@ -380,6 +380,14 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
     const frame = observable({ viewport: 1280, sidebarWidth: 280, collapsedWidth: 0, collapsed: true })
     const pref1 = observable('open')
     const pref2 = observable('open')
+
+    const readRoomTransition = () => {
+      for (const style of document.head.querySelectorAll('style')) {
+        const rule = style.sheet?.cssRules?.[0]
+        if (rule?.selectorText === '[data-bt-center]') return rule.style.getPropertyValue('transition')
+      }
+      return ''
+    }
 
     try {
       await act(async () => {
@@ -394,27 +402,51 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
         grip1.dispatchEvent(new win.MouseEvent('pointermove', { clientX: 340, bubbles: true }))
       })
       assert.equal(center.style.marginLeft, '340px')
+      assert.equal(center.style.transition, 'none')
       assert.equal(sharedPane.style.left, '340px')
+      assert.equal(readRoomTransition(), 'none')
 
       // Mount instance #2 while instance #1's drag is still live.
+      // Taking over left ownership must also release the superseded drag's hold & inline transition.
       await act(async () => {
         root2.render(h(TeamSidebar, makeSidebarProps(pref2, frame)))
       })
       sharedPane.style.left = '280px'
       assert.equal(center.style.marginLeft, '')
+      assert.equal(center.style.transition, '')
+      assert.equal(readRoomTransition(), '')
       assert.equal(readMarginLeft(), '280px')
       assert.equal(readLeftInset(), '280px')
 
-      // Subsequent drag moves, release, and unmount on stale instance #1 must not clobber instance #2.
+      // Subsequent drag moves, release, and unmount on stale instance #1 must not clobber instance #2
+      // or leave transition holds stuck.
       await act(async () => {
         grip1.dispatchEvent(new win.MouseEvent('pointermove', { clientX: 360, bubbles: true }))
         grip1.dispatchEvent(new win.MouseEvent('pointerup', { clientX: 360, bubbles: true }))
         root1.unmount()
       })
       assert.equal(center.style.marginLeft, '')
+      assert.equal(center.style.transition, '')
+      assert.equal(readRoomTransition(), '')
       assert.equal(readMarginLeft(), '280px')
       assert.equal(readLeftInset(), '280px')
       assert.equal(sharedPane.style.left, '280px')
+
+      // A concurrent unscoped hold (e.g. right-pane drag) must survive left-owner supersession.
+      const ownerX = Symbol('left-x')
+      const ownerY = Symbol('left-y')
+      chatRoom.claimLeft(ownerX)
+      chatRoom.hold(true) // unscoped right-pane hold
+      chatRoom.hold(true, ownerX)
+      center.style.setProperty('transition', 'none', 'important')
+      chatRoom.claimLeft(ownerY)
+      assert.equal(readRoomTransition(), 'none')
+      assert.equal(center.style.transition, 'none')
+      chatRoom.hold(false)
+      flushRaf(16)
+      flushRaf(32)
+      assert.equal(readRoomTransition(), '')
+      center.style.removeProperty('transition')
     } finally {
       await act(async () => {
         root1.unmount()
