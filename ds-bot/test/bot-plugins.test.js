@@ -2672,6 +2672,32 @@ test('toggling active Bot Browser or legacy builtin:refs off switches cleanly to
   assert.equal(disablePkgOnly.value.slots.browser.desired, 'builtin:readonly')
   assert.equal(disablePkgOnly.value.slots.browser.active, 'builtin:readonly')
   assert.equal(pkgBundle.enabled, false)
+
+  // Cold startup with saved builtin:readonly never mounts interactive Bot Browser, and an
+  // unloaded store (`hasLoaded() === false`) refuses synchronous mountBuiltinSlotSync.
+  const coldHome = mkdtempSync(join(tmpdir(), 'ds-bot-cold-premount-'))
+  t.after(() => rmSync(coldHome, { recursive: true, force: true }))
+  writeFileSync(join(coldHome, 'state.json'), JSON.stringify({
+    version: 1,
+    bots: {},
+    rooms: {},
+    plugins: { slots: { browser: 'builtin:readonly' } },
+  }))
+  const coldCtx = fakeContext()
+  const coldRt = createRuntime(coldCtx, { home: coldHome, pluginFetch: async () => { throw new Error('offline') } })
+  t.after(async () => { await coldCtx.dispose() })
+  assert.equal(coldRt.teamTools.some(tool => tool.name === 'browser_open'), false)
+  const realHasLoaded = coldRt.hasLoaded
+  coldRt.hasLoaded = () => false
+  try {
+    assert.equal(coldRt.plugins.mountBuiltinSlotSync('browser', 'builtin:bot-browser'), false)
+    assert.equal(coldRt.teamTools.some(tool => tool.name === 'browser_open'), false)
+  } finally {
+    coldRt.hasLoaded = realHasLoaded
+  }
+  await coldRt.load()
+  assert.equal(coldRt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
+  assert.equal(coldRt.teamTools.some(tool => tool.name === 'browser_open'), false)
 })
 
 test('stale disk catalog cache strips retired bundled MCP presets on upgrade while keeping live official entries and installed snapshots', async (t) => {

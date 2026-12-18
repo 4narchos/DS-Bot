@@ -50,11 +50,13 @@ function metadataBlockedError() {
 }
 
 async function resolvePinnedDirectAddresses(host, dnsLookup) {
-  const bare = stripBrackets(host).toLowerCase().replace(/\.$/u, '')
+  const lookupHost = String(host ?? '').trim().replace(/^\[|\]$/g, '')
+  const bare = lookupHost.toLowerCase().replace(/\.$/u, '')
   if (!bare || isMetadataHost(bare)) throw metadataBlockedError()
   const family = isIP(bare)
   if (family !== 0) return [{ address: bare, family }]
-  const records = await dnsLookup(bare, { all: true, verbatim: true })
+  // Pass `lookupHost` with any trailing dot intact so absolute FQDNs skip OS DNS search domains.
+  const records = await dnsLookup(lookupHost, { all: true, verbatim: true })
   const valid = Array.isArray(records) ? records.filter(r => typeof r?.address === 'string') : []
   if (valid.length === 0) throw Object.assign(new Error(`DNS lookup returned no records for ${bare}`), { code: 'ENOTFOUND' })
   if (valid.some(r => isMetadataHost(r.address))) throw metadataBlockedError()
@@ -887,6 +889,7 @@ export async function createProxyBridge({
       res.writeHead(400, { connection: 'close' }).end('Unsupported target protocol')
       return
     }
+    const rawTargetHost = target.hostname.replace(/^\[|\]$/g, '')
     const targetHost = stripBrackets(target.hostname)
     const targetPort = target.port ? Number(target.port) : (target.protocol === 'https:' ? 443 : 80)
     if (isMetadataHost(targetHost)) {
@@ -1134,7 +1137,7 @@ export async function createProxyBridge({
         if (closed || aborted || res.destroyed) return
         try {
           if (candidate.type === 'direct') {
-            const socket = await connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup, dialDirect)
+            const socket = await connectDirectPinned(rawTargetHost, targetPort, timeoutMs, dnsLookup, dialDirect)
             if (closed || aborted || res.destroyed) { detachPreHandoffGuard(socket); socket.destroy(); return }
             upstreamSocket = trackSocket(socket)
             assertPreHandoffHealthy(socket)
@@ -1387,6 +1390,8 @@ export async function createProxyBridge({
       clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
+    const rawConnectMatch = String(req.url ?? '').trim().match(/^(\[[^\]]+\]|[^:]+):\d+$/)
+    const rawConnectHost = rawConnectMatch ? rawConnectMatch[1].replace(/^\[|\]$/g, '') : authority.host
     if (isMetadataHost(authority.host)) {
       clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
@@ -1400,7 +1405,7 @@ export async function createProxyBridge({
       const candidates = await resolveCandidates(targetUrl, authority.host, authority.port, 'https:')
       let upstream
       try {
-        ;({ socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs, dnsLookup, dialDirect))
+        ;({ socket: upstream } = await dialWithFallback(candidates, rawConnectHost, authority.port, timeoutMs, dnsLookup, dialDirect))
       } catch (error) {
         invalidateSystemProxyCache(candidates._systemProxyCacheKey)
         throw error

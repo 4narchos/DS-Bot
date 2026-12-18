@@ -2408,6 +2408,7 @@ test('proxy bridge pins verified direct DNS IPs to defeat cloud metadata rebindi
   const originPort = await listen(origin)
 
   let lookupCount = 0
+  const seenLookupHosts = []
   let stalledDestroyed = false
   const bridge = await createProxyBridge({
     getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),
@@ -2433,6 +2434,8 @@ test('proxy bridge pins verified direct DNS IPs to defeat cloud metadata rebindi
     },
     dnsLookup: async (host) => {
       lookupCount += 1
+      seenLookupHosts.push(host)
+      if (host === 'reports.example.') return [{ address: '127.0.0.1', family: 4 }]
       if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
       if (host === 'rebind-ali.example') return [{ address: '100.100.100.200', family: 4 }]
       if (host === 'rebind-azure.example') return [{ address: '168.63.129.16', family: 4 }]
@@ -2519,6 +2522,11 @@ test('proxy bridge pins verified direct DNS IPs to defeat cloud metadata rebindi
     assert.deepEqual(stalledRes, { status: 200, body: `ok:stalled-dualstack.example:${String(originPort)}` })
     assert.equal(stalledDestroyed, true, 'losing stalled IPv6 attempt must be destroyed once IPv4 connects')
     assert.ok(Date.now() - tDual < 900, 'stalled first address must fall over via Happy Eyeballs well before full connect timeout')
+
+    // Trailing dot on an absolute FQDN must be preserved verbatim when calling dnsLookup.
+    const fqdnRes = await sendHttp(`http://reports.example.:${String(originPort)}/fqdn`, `reports.example.:${String(originPort)}`)
+    assert.deepEqual(fqdnRes, { status: 200, body: `ok:reports.example.:${String(originPort)}` })
+    assert.equal(seenLookupHosts.includes('reports.example.'), true, 'absolute FQDN trailing dot must reach dnsLookup intact')
   } finally {
     await bridge.close()
     await closeServer(origin)

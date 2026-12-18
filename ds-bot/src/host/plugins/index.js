@@ -1280,7 +1280,7 @@ function oversizedConsentMessage(hashError) {
   function mountBuiltinSlotSync(slot, targetId) {
     // A read-only host, an unloaded store, or Classic Agent suspension must not mount
     // synchronously: the async paths all check the same guards before mounting.
-    if (isReadOnly() || slotsSuspended()) return false
+    if (isReadOnly() || rt.hasLoaded?.() === false || slotsSuspended()) return false
     const desc = builtinPlugins.get(targetId)
     if (!desc) return false
     const mountKey = `slot:${slot}`

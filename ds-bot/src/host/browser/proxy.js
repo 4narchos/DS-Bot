@@ -111,7 +111,8 @@ function stripHopByHop(headers) {
  * connection (or IP-pinned upstream CONNECT tunneling), eliminating DNS-rebinding TOCTOU.
  */
 export async function resolvePinnedBrowserTarget(hostname, lookupFn = defaultDnsLookup) {
-  const bare = normalizeHost(hostname)
+  const lookupHost = String(hostname ?? '').trim().replace(/^\[|\]$/g, '')
+  const bare = lookupHost.toLowerCase().replace(/\.$/, '')
   if (!bare) return { ok: false, status: 400, reason: 'invalid host' }
   if (isMetadataBrowserHost(bare)) return { ok: false, status: 403, reason: 'metadata host blocked' }
   const ipFamily = isIP(bare)
@@ -122,7 +123,8 @@ export async function resolvePinnedBrowserTarget(hostname, lookupFn = defaultDns
   const isLocalhostName = bare === 'localhost' || bare.endsWith('.localhost')
   let records
   try {
-    records = await lookupFn(bare, { all: true, verbatim: true })
+    // Pass `lookupHost` with any trailing dot intact so absolute FQDNs skip OS DNS search domains.
+    records = await lookupFn(lookupHost, { all: true, verbatim: true })
   } catch (error) {
     if (isLocalhostName) {
       const loopback = [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]
