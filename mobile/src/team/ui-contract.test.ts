@@ -113,12 +113,12 @@ test('stripLongNote preserves leading indentation and relayReplyText decodes arc
   assert.equal(stripLongNote(indented), '    const x = 1')
 
   setLang('zh')
-  assert.equal(roundEventText('Beacon', 'done'), 'Beacon 做完了')
-  assert.equal(roundEventText('Beacon', 'stopped'), '你停下了 Beacon 的工作')
+  assert.equal(roundEventText('Beacon', 'done'), 'Beacon 已完成')
+  assert.equal(roundEventText('Beacon', 'stopped'), '已停止 Beacon 的任务')
   // Archived group-chat parts in ds-bot/src/host/parts.js emit { kind: 'relay', reply: { kind, ... } }
   assert.equal(relayReplyText({ kind: 'failed', name: 'Beacon', text: '额度用尽' }), 'Beacon 无法回答：额度用尽')
-  assert.equal(relayReplyText({ kind: 'admin-passed', name: 'Beacon' }), 'Beacon 没有回答，也没有给其他成员分配任务。用户可以用 @名字 指定由哪位成员回答。')
-  assert.equal(relayReplyText({ kind: 'paused', idle: true, name: 'Beacon', names: ['Coder'], count: 6 }), 'Beacon、Coder 来回 6 次没有进展，先停下了。你发言后继续')
+  assert.equal(relayReplyText({ kind: 'admin-passed', name: 'Beacon' }), 'Beacon 未回复，也未分配给其他成员。你可以 @名字 指定成员回复。')
+  assert.equal(relayReplyText({ kind: 'paused', idle: true, name: 'Beacon', names: ['Coder'], count: 6 }), 'Beacon、Coder 往返 6 次无进展，已自动暂停。发消息即可继续')
   assert.equal(cleanPreview('[Browser handoff] verification — 完成 GitHub 两步验证\nAnswer: done'), '需要验证 · 完成 GitHub 两步验证')
   assert.equal(cleanPreview('[Answer to question card] 从哪里开始?\nAnswer: 读 AGENTS.md'), '读 AGENTS.md')
 
