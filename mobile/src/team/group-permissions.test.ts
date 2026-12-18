@@ -185,6 +185,76 @@ test('a read-only host disables the permission controls and writes nothing', () 
   assert.equal(sw2.props.accessibilityState.disabled, true)
 })
 
+// Each way to give the group Full access: picking it, or turning the switch on when
+// the computer's default preset is Full access.
+const FULL_ACCESS_ENTRIES: [string, Record<string, unknown>, Record<string, unknown>, (tree: Node) => void][] = [
+  ['picking Full access', { permission: 'review' }, {}, tree => permissionRadios(tree).find(radio => radioLabel(radio) === 'Full access')!.props.onPress()],
+  ['turning the switch on with a Full access default', {}, { permissions: { options: OPTIONS, defaultPreset: 'danger-full-access' } },
+    tree => nodes(tree).find(node => node.props.accessibilityRole === 'switch')!.props.onPress()],
+]
+
+test('giving the group Full access asks once more, and only a confirm on a writable host writes it', () => {
+  for (const [entry, room, extra, press] of FULL_ACCESS_ENTRIES) {
+    for (const outcome of ['cancel', 'confirm', 'read-only'] as const) {
+      const writes: unknown[] = []
+      const prompts: string[] = []
+      const team: Record<string, unknown> = settingsTeam(room, extra)
+      let confirm: (() => void) | undefined
+      const { render } = screen(team, async (name, body) => { writes.push([name, body]); return {} }, (title, _label, onConfirm) => { prompts.push(title); confirm = onConfirm })
+      press(render('GroupSettings', groupProps))
+      assert.deepEqual(prompts, ['Use Full access?'], `${entry}: the confirm opens`)
+      assert.deepEqual(writes, [], `${entry}: nothing is written before the confirm`)
+      if (outcome === 'read-only') {
+        // The computer turns read-only while the confirm still shows.
+        team.readOnly = 'Opened in another window'
+        render('GroupSettings', groupProps)
+      }
+      if (outcome !== 'cancel') confirm!()
+      assert.deepEqual(JSON.parse(JSON.stringify(writes)), outcome === 'confirm' ? [['update-room', { id: 'room-1', permission: 'danger-full-access' }]] : [], `${entry}: ${outcome}`)
+    }
+  }
+})
+
+test('other presets and turning the switch off write at once without a confirm', () => {
+  const writes: unknown[] = []
+  const prompts: string[] = []
+  const { render } = screen(settingsTeam({ permission: 'danger-full-access' }), async (name, body) => { writes.push([name, body]); return {} }, title => { prompts.push(title) })
+  const tree = render('GroupSettings', groupProps)
+  permissionRadios(tree).find(radio => radioLabel(radio) === 'Read only')!.props.onPress()
+  nodes(tree).find(node => node.props.accessibilityRole === 'switch')!.props.onPress()
+  assert.deepEqual(prompts, [])
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [
+    ['update-room', { id: 'room-1', permission: 'read-only' }],
+    ['update-room', { id: 'room-1', permission: null }],
+  ])
+})
+
+test('giving a Bot Full access asks once more, and only a confirm on a writable host writes it', () => {
+  const props = { route: { params: { botId: 'b1' } }, navigation: { navigate: () => {}, goBack: () => {} } }
+  for (const outcome of ['cancel', 'confirm', 'read-only'] as const) {
+    const writes: unknown[] = []
+    const prompts: string[] = []
+    const team: Record<string, unknown> = settingsTeam({})
+    team.bots = [{ id: 'b1', name: 'Chief', permission: 'workspace-write', sessionId: 's-1' }]
+    let confirm: (() => void) | undefined
+    const { render } = screen(team, async (name, body) => { if (name === 'update-bot') writes.push([name, body]); return {} }, (title, _label, onConfirm) => { prompts.push(title); confirm = onConfirm })
+    const radios = (tree: Node) => nodes(tree).filter(node => node.props.accessibilityRole === 'radio')
+    const tree = render('BotDetails', props)
+    radios(tree).find(radio => radioLabel(radio) === 'Read only')!.props.onPress()
+    assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-bot', { id: 'b1', permission: 'read-only' }]], 'another preset writes at once')
+    writes.length = 0
+    radios(tree).find(radio => radioLabel(radio) === 'Full access')!.props.onPress()
+    assert.deepEqual(prompts, ['Use Full access?'])
+    assert.deepEqual(writes, [])
+    if (outcome === 'read-only') {
+      team.readOnly = 'Opened in another window'
+      render('BotDetails', props)
+    }
+    if (outcome !== 'cancel') confirm!()
+    assert.deepEqual(JSON.parse(JSON.stringify(writes)), outcome === 'confirm' ? [['update-bot', { id: 'b1', permission: 'danger-full-access' }]] : [], outcome)
+  }
+})
+
 test('a delete confirm left open when the host turns read-only deletes nothing', () => {
   for (const turnsReadOnly of [false, true]) {
     const writes: unknown[] = []

@@ -116,6 +116,9 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   // Answers to reads sent in a generation before this one are void: a whole state
   // took the phone back to a lower revision, so their revisions no longer compare.
   const baselineGen = useRef(0)
+  // The boot of the computer's DS Bot the phone last shook hands with. A new boot may
+  // have loaded a lower revision from disk than the one the phone took from memory.
+  const hostBoot = useRef<string | undefined>(undefined)
   const writes = useRef<Write[]>([])
   const liveKey = useRef<string | undefined>(undefined)
   const pollRef = useRef<() => void>(() => {})
@@ -129,6 +132,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     revision.current = -1
     forceFull.current = false
     forceFullGen.current += 1
+    hostBoot.current = undefined
     writes.current = []
     liveKey.current = undefined
     setTeam(null)
@@ -285,6 +289,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     revision.current = -1
     forceFull.current = false
     forceFullGen.current += 1
+    hostBoot.current = undefined
     writes.current = []
     liveKey.current = undefined
     clearAllImageCaches()
@@ -495,6 +500,16 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         hadLink = true
         failStreak = 0
         activeBoot = helloResult.boot
+        // The computer restarted: it serves what is on disk, which can be a lower
+        // revision than an unsaved one the phone took before. Void every answer from
+        // before and read the whole state, which may take the phone back down.
+        const restarted = hostBoot.current !== undefined && hostBoot.current !== helloResult.boot
+        hostBoot.current = helloResult.boot
+        if (restarted) {
+          requireFull()
+          baselineGen.current = forceFullGen.current
+          void poll()
+        }
         setHello(helloResult)
         if (Platform.OS === 'android' && !helloResult.capabilities.includes('stage-file')) {
           const connectedClient = client

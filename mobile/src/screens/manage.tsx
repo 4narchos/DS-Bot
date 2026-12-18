@@ -220,6 +220,9 @@ export function BotDetails({ route, navigation }: any) {
   const avatarBottom = useRef(0)
   const scrollY = useRef(0)
   const [avatarInView, setAvatarInView] = useState(true)
+  // A Full access confirm can stay open while the host turns read-only.
+  const readOnlyNow = useRef(false)
+  readOnlyNow.current = Boolean(team?.readOnly)
   const syncAvatarInView = () => setAvatarInView(isTopBlockInView(scrollY.current, avatarBottom.current))
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     scrollY.current = event.nativeEvent.contentOffset.y
@@ -262,7 +265,7 @@ export function BotDetails({ route, navigation }: any) {
         {permissions?.options && permissions.options.length > 0 ? (
           <>
             <DetailTitle text={t('Permissions')} />
-            <PermissionPicker options={permissions.options} saved={bot.permission ?? permissions.defaultPreset} disabled={Boolean(team?.readOnly)} onPick={permission => void run('update-bot', { id: bot.id, permission })} />
+            <PermissionPicker options={permissions.options} saved={bot.permission ?? permissions.defaultPreset} disabled={Boolean(team?.readOnly)} onPick={permission => { if (!readOnlyNow.current) pickPreset(permission, () => { if (!readOnlyNow.current) void run('update-bot', { id: bot.id, permission }) }) }} />
           </>
         ) : null}
         <DetailTitle text={t('Working folder')} />
@@ -307,6 +310,13 @@ const presetLabel = (value: string, options?: { value: string; name: string }[])
 // The computer reads `null` and `''` as "clear" and the state omits the key, so
 // only a non-empty string means the group sets one preset for every member.
 const hasRoomPermission = (room: Room) => Boolean(room.permission)
+
+// Full access asks once more before it is written (roles-and-permissions); every
+// other preset, and clearing one, writes at once. `write` re-checks the host state.
+function pickPreset(permission: string | null, write: () => void) {
+  if (permission !== 'danger-full-access') { write(); return }
+  confirmDanger(t('Use Full access?'), t('Full access'), write, t('Edit files and run commands without asking.'))
+}
 
 // The presets DeepSeek Harness offers, as one segmented choice (permission-picker.js).
 function PermissionPicker({ options, saved, disabled, onPick }: { options: { value: string; name: string }[]; saved?: string; disabled?: boolean; onPick: (value: string) => void }) {
@@ -676,6 +686,7 @@ export function GroupSettings({ route, navigation }: any) {
   const defaultPreset = permissionOptions?.some(option => option.value === permissions?.defaultPreset) ? permissions?.defaultPreset : undefined
   // A read-only host keeps every edit off, as the desktop group settings do.
   const update = (patch: Record<string, unknown>) => { if (!readOnlyNow.current) void run('update-room', { id: room.id, ...patch }) }
+  const setPermission = (permission: string | null) => { if (!readOnlyNow.current) pickPreset(permission, () => update({ permission })) }
   const upload = async () => {
     if (!canSetAvatar) return
     setPhotoError('')
@@ -714,11 +725,11 @@ export function GroupSettings({ route, navigation }: any) {
           <Section label={t('Permissions')}>
             <SwitchRow label={t('Same for every member')} hint={t("Replaces each member's own permissions in this group.")}
               on={sharedPermission} disabled={readOnly}
-              onChange={on => update({ permission: on ? defaultPreset ?? permissionOptions[0].value : null })} />
+              onChange={on => setPermission(on ? defaultPreset ?? permissionOptions[0].value : null)} />
             {sharedPermission ? (
               <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
                 <PermissionPicker options={permissionOptions} saved={room.permission} disabled={readOnly}
-                  onPick={permission => update({ permission })} />
+                  onPick={setPermission} />
               </View>
             ) : null}
           </Section>

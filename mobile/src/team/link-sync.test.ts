@@ -1161,6 +1161,77 @@ test('a refused write whose save failed lets the whole state rebuild at the lowe
   assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write')
 })
 
+for (const lateRead of [false, true]) test(`a computer that restarts at the lower revision on disk takes the phone back there${lateRead ? ' when the first read lands after the handshake' : ''}`, async (t) => {
+  // Revision 6 is on disk; the computer runs as boot-1.
+  const saved: TeamState = {
+    revision: 6,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'workspace-write' }],
+  }
+  let host = structuredClone(saved)
+  let boot = 'boot-1'
+  const asked: number[] = []
+  let opens = 0
+  let holdRead: Promise<void> | undefined
+  let releaseRead: (() => void) | undefined
+  let rejectWrite: (error: Error) => void = () => {}
+  const h = mountUseTeamLink({
+    onOpen(attempt) { opens = attempt },
+    onHelloCall: async () => ({ api: 1, capabilities: [], boot, seq: 0 }),
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      const reply = since === host.revision ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState : structuredClone(host)
+      const held = holdRead
+      holdRead = undefined
+      if (held) await held
+      return reply
+    },
+    async onCallBotState(endpoint) {
+      if (endpoint === 'update-room') return new Promise((_resolve, reject) => { rejectWrite = reject })
+      return { value: true, state: structuredClone(host) }
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.revision, 6)
+
+  // The computer takes a change in memory (revision 7) whose save then fails.
+  host = { ...structuredClone(saved), revision: 7, rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'danger-full-access' }] }
+  await h.render().call('mark-now', {})
+  assert.equal(h.render().team?.revision, 7)
+  // A write is refused; the computer keeps revision 7 in memory, so the re-read still answers 7.
+  const changing = h.render().call('update-room', { id: 'r1', permission: 'read-only' })
+  await new Promise(resolve => setImmediate(resolve))
+  const refused = assert.rejects(changing, /changed on disk/)
+  rejectWrite(new Error('The team file changed on disk'))
+  await refused
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), -1)
+  assert.equal(h.render().team?.revision, 7)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
+
+  // The computer restarts: a new boot loads revision 6 from disk.
+  host = structuredClone(saved)
+  boot = 'boot-2'
+  if (lateRead) holdRead = new Promise<void>(resolve => { releaseRead = resolve })
+  h.dropLink()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(opens, 2)
+  releaseRead?.()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), -1, 'a new boot makes the phone read the whole state')
+  assert.equal(h.render().team?.revision, 6, 'the phone goes back to the revision the restarted computer has')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write', 'the unsaved change is gone')
+
+  h.render().refresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), 6, 'after the rebuild, reads ask for changes since revision 6')
+  assert.equal(h.render().team?.revision, 6)
+})
+
 test('a guessed write still on the wire when the link drops makes the next link to that computer read the whole state', async (t) => {
   const host: TeamState = {
     revision: 5,
