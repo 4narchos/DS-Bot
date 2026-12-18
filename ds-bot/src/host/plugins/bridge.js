@@ -116,6 +116,12 @@ function formatApprovalCopy(bot, details) {
       }
       if (details.item.slot) {
         if (details.slotFallback) {
+          if (details.item.slot === 'browser' && details.slotFallback === 'builtin:readonly') {
+            return {
+              en: `Allow ${name} to disable plugin ${label} and switch the team "browser" slot to read-only (builtin:readonly)?`,
+              zh: `允许 ${name} 停用插件 ${label} 并将全团队的「browser」槽位切换为只读模式（builtin:readonly）吗？`,
+            }
+          }
           return {
             en: `Allow ${name} to disable plugin ${label} and reset the team "${details.item.slot}" slot to its default (${details.slotFallback})?`,
             zh: `允许 ${name} 停用插件 ${label} 并将全团队的「${details.item.slot}」槽位恢复默认（${details.slotFallback}）吗？`,
@@ -664,7 +670,9 @@ export function installPluginManagerBridge(rt, api) {
       if (!item.slot && !api.canToggleBundles()) {
         return failResult('operation-error', 'Plugin toggling is unavailable in this environment.')
       }
-      const slotFallback = !enabling && item.slot ? (api.slotDefaultFor?.(item.slot) ?? null) : null
+      const slotFallback = !enabling && item.slot
+        ? (item.slot === 'browser' ? 'builtin:readonly' : (api.slotDefaultFor?.(item.slot) ?? null))
+        : null
       try {
         await requestPluginApproval(exec, bot, {
           action,

@@ -474,11 +474,11 @@ test('plugin_manager set_bundle toggles bundles with slot disclosure and blocks 
   t.after(env.stop)
   await env.rt.load()
 
-  // Disabling active browser slot bundle discloses reset to builtin:bot-browser.
+  // Disabling active browser slot bundle fails closed to builtin:readonly and discloses it.
   const dis = await env.invokePluginManager({ action: 'set_bundle', target: 'dsh-ego-browser', enabled: false })
   assert.equal(dis.parsed.application, 'applied')
-  assert.equal(dis.parsed.slotActive, 'builtin:bot-browser')
-  assert.match(env.approvalRequests.at(-1).displayReason.en, /reset the team "browser" slot to its default \(builtin:bot-browser\)/)
+  assert.equal(dis.parsed.slotActive, 'builtin:readonly')
+  assert.match(env.approvalRequests.at(-1).displayReason.en, /switch the team "browser" slot to read-only \(builtin:readonly\)/)
 
   // Background task is refused before approval.
   env.rt.taskOwners.set('task-sess', { botId: 'chief', taskId: 't1' })
