@@ -318,27 +318,52 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
           headers: forwardHeaders,
         }
 
+    let cleaned = false
+    let activeUpstreamRes = null
+    let untrackReq = () => {}
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      untrackReq()
+      requestAgent.destroy()
+    }
+    const abortDownstream = () => {
+      tunnel?.socket?.destroy()
+      cleanup()
+      if (!res.headersSent) {
+        res.writeHead(502, { connection: 'close' })
+        res.end()
+      } else if (!res.writableEnded) {
+        res.destroy()
+      }
+    }
     const upstream = httpRequest(options, upstreamRes => {
+      activeUpstreamRes = upstreamRes
       res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
+      upstreamRes.on('error', abortDownstream)
+      upstreamRes.on('aborted', abortDownstream)
+      upstreamRes.on('close', () => {
+        if (!upstreamRes.complete) abortDownstream()
+      })
       upstreamRes.pipe(res)
     })
-    const untrackReq = trackInflight(() => {
+    untrackReq = trackInflight(() => {
+      activeUpstreamRes?.destroy()
       upstream.destroy()
       tunnel?.socket?.destroy()
       requestAgent.destroy()
     })
-    const cleanup = () => {
-      untrackReq()
-      requestAgent.destroy()
-    }
-    upstream.on('error', () => {
-      tunnel?.socket?.destroy()
+    upstream.on('error', abortDownstream)
+    res.once('close', () => {
+      if (!res.writableFinished) {
+        activeUpstreamRes?.destroy()
+        upstream.destroy()
+        tunnel?.socket?.destroy()
+      }
       cleanup()
-      if (!res.headersSent) res.writeHead(502, { connection: 'close' })
-      res.end()
     })
-    res.once('close', cleanup)
     req.on('aborted', () => {
+      activeUpstreamRes?.destroy()
       upstream.destroy()
       tunnel?.socket?.destroy()
       cleanup()

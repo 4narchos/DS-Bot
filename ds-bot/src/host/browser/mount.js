@@ -132,13 +132,13 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     lastUsed.set(botId, ++useSeq)
     if (!isBusy(botId)) scheduleIdle(botId)
   }
-  const enforceSessionCap = incomingBotId => {
-    if (connect || !maxSessions || maxSessions <= 0 || sessions.size < maxSessions) return
+  const enforceSessionCap = (protectBotId, targetSize = maxSessions - 1) => {
+    if (connect || !maxSessions || maxSessions <= 0 || sessions.size <= targetSize) return
     const victims = [...sessions.keys()]
-      .filter(id => id !== incomingBotId && !isBusy(id) && !isHeld(id))
+      .filter(id => id !== protectBotId && !isBusy(id) && !isHeld(id))
       .sort((a, b) => (lastUsed.get(a) ?? 0) - (lastUsed.get(b) ?? 0))
     for (const victimId of victims) {
-      if (sessions.size < maxSessions) break
+      if (sessions.size <= targetSize) break
       evictSession(victimId)
     }
   }
@@ -417,6 +417,9 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
             if (remaining <= 0) inFlight.delete(botId)
             else inFlight.set(botId, remaining)
             if (sessions.has(botId)) touch(botId)
+            if (!isBusy(botId) && sessions.size > maxSessions) {
+              enforceSessionCap(undefined, maxSessions)
+            }
           }
         },
       }))

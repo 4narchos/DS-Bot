@@ -1409,3 +1409,110 @@ test('mountBrowserPlugin waits for an evicted session to finish closing before r
   await api2.dispose()
   assert.deepEqual(events, ['open:1', 'close-start:1', 'close-end:1', 'open:2', 'close-start:2', 'close-end:2'])
 })
+
+test('browser guard proxy terminates downstream HTTP response when upstream disconnects mid-body', async (t) => {
+  const { createServer } = await import('node:http')
+  const { request: httpRequest } = await import('node:http')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '100' })
+    res.write('partial')
+    setTimeout(() => res.socket?.destroy(), 15)
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => upstream.close(resolve)))
+  const upstreamPort = upstream.address().port
+
+  const guard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  })
+  t.after(() => guard.close())
+  const guardPort = Number(new URL(guard.proxy.server).port)
+
+  const outcome = await new Promise((resolve) => {
+    let settled = false
+    const done = value => { if (!settled) { settled = true; resolve(value) } }
+    const timer = setTimeout(() => done('hung'), 2000)
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: guardPort,
+      method: 'GET',
+      path: `http://truncated.example:${upstreamPort}/half`,
+      headers: { host: `truncated.example:${upstreamPort}` },
+    }, res => {
+      res.on('error', () => { clearTimeout(timer); done('res-aborted') })
+      res.on('aborted', () => { clearTimeout(timer); done('res-aborted') })
+      res.on('close', () => { clearTimeout(timer); done(res.complete ? 'complete' : 'res-aborted') })
+      res.resume()
+    })
+    req.on('error', () => { clearTimeout(timer); done('req-error') })
+    req.end()
+  })
+  assert.notEqual(outcome, 'hung', 'downstream response must terminate promptly when upstream truncates mid-body')
+  assert.notEqual(outcome, 'complete', 'truncated upstream body must not appear complete')
+})
+
+test('mountBrowserPlugin reclaims excess idle sessions after concurrent multi-Bot launches exceed maxSessions', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-cap-reclaim-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const registered = new Map()
+  const api = {}
+  const opened = []
+  const closed = []
+  let releaseA
+  let releaseB
+
+  mountBrowserPlugin(fakeContext(), {
+    api,
+    toolDefs: [{
+      name: 'cap_probe',
+      description: 'Probe',
+      parameters: {},
+      needsBrowser: true,
+      async execute(_args, { botId }) {
+        await new Promise(resolve => {
+          if (botId === 'a') releaseA = resolve
+          else releaseB = resolve
+        })
+        return botId
+      },
+    }],
+    defineTool: spec => spec,
+    register: tool => registered.set(tool.name, tool),
+    keyOf: async exec => exec.botId,
+    profileRoot: dir,
+    headless: true,
+    maxSessions: 1,
+    idleTimeoutMs: 60_000,
+    async openSession({ botId }) {
+      opened.push(botId)
+      return {
+        signal: new AbortController().signal,
+        async close() { closed.push(botId) },
+      }
+    },
+  })
+  t.after(() => api.dispose())
+
+  const tool = registered.get('cap_probe')
+  const callA = tool.execute({}, { botId: 'a', signal: new AbortController().signal })
+  const callB = tool.execute({}, { botId: 'b', signal: new AbortController().signal })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.deepEqual(opened, ['a', 'b'])
+  assert.deepEqual(closed, [])
+
+  releaseA()
+  assert.equal(await callA, 'a')
+  await new Promise(resolve => setTimeout(resolve, 10))
+  // Bot A finished while Bot B is still running: idle excess Bot A is reclaimed immediately so live count returns to maxSessions (1).
+  assert.deepEqual(closed, ['a'])
+
+  releaseB()
+  assert.equal(await callB, 'b')
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(closed, ['a'], 'remaining single session stays within maxSessions')
+})
