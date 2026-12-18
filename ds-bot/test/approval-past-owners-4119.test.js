@@ -2335,3 +2335,223 @@ test('P1-3 (extra folders): a historical group segment never auto-approves a wri
   // Once the switch is over, the live group part writes into the group's own extra folder.
   assert.equal(await escalate('g-b1-cur', 'c-live', 'live.md'), 'allowed-once')
 })
+
+test('P1-1 (IM): a desktop turn on a historical group part never sends its approval to an IM Work\'s group chat', async (t) => {
+  const { rt, conn, sent, liveAgentOf, emitEvent, flush } = await imHarness(t, {
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Ops', sessionId: 'b1-cur', segments: [], createdAt: 1 },
+    },
+    rooms: {
+      r1: {
+        id: 'r1',
+        sessionId: 'r1-relay',
+        name: 'Ops Room',
+        members: ['b1'],
+        sessions: { b1: 'g-b1-cur' },
+        segments: { b1: [{ sessionId: 'g-b1-stale', endedAt: 100 }, { sessionId: 'g-b1-busy', endedAt: 105 }] },
+        log: [],
+      },
+    },
+  })
+  rt.state.im.connections[conn.id].chats['grp-r1'] = { key: 'grp-r1', kind: 'group', title: 'Ops Group', target: { roomId: 'r1' } }
+  await rt.save()
+  assert.equal(rt.pastOwners.get('g-b1-stale')?.roomId, 'r1')
+  assert.equal(rt.pastOwners.get('g-b1-busy')?.roomId, 'r1')
+  const imOrigin = { connId: conn.id, chatKey: 'grp-r1', senderId: 'u1', binding: 'room:r1' }
+  const openWaits = id => rt.coordDb.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${id}` })
+  const cardOf = sessionId => rt.approvalsView().find(entry => entry.sessionId === sessionId)
+
+  // 1. A Work the IM group started once still waits on the old part. The user then types
+  //    into that part on the desktop: the approval is not that Work's, and stays off IM.
+  rt.coordDb.createWork({ workId: 'w_stale', botId: 'b1', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b1:stale', status: 'waiting', title: 'Stale IM work', sessionId: 'g-b1-stale', imOrigin })
+  assert.equal(rt.coordDb.getWorkBySessionId('g-b1-stale')?.workId, 'w_stale', 'fixture: the Session lookup finds the waiting Work')
+  emitEvent('g-b1-stale', 'turn/start', { turn: 1 })
+  emitEvent('g-b1-stale', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'desktop turn' }] })
+  sent.length = 0
+  const pStale = rt.requestActionApproval({ agent: liveAgentOf('g-b1-stale'), toolName: 'bash', callId: 'desk-stale', reason: 'DESKTOP_STALE_REASON' })
+  await flush()
+  const stale = cardOf('g-b1-stale')
+  assert.ok(stale)
+  assert.deepEqual(openWaits(stale.id), [], 'a waiting Work does not run this turn and must not hold its approval')
+  assert.deepEqual(sent, [], 'the desktop approval must not reach the waiting Work\'s IM group')
+
+  // 2. A Work from the IM group still runs in the other old part when desktop input joins
+  //    that turn: the turn is no longer the IM chat's alone, so nothing goes to IM.
+  rt.coordDb.createWork({ workId: 'w_busy', botId: 'b1', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b1:busy', status: 'running', title: 'Running IM work', sessionId: 'g-b1-busy', imOrigin })
+  emitEvent('g-b1-busy', 'turn/start', { turn: 1 })
+  emitEvent('g-b1-busy', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'desktop joins' }] })
+  const pBusy = rt.requestActionApproval({ agent: liveAgentOf('g-b1-busy'), toolName: 'bash', callId: 'desk-busy', reason: 'DESKTOP_BUSY_REASON' })
+  await flush()
+  const busy = cardOf('g-b1-busy')
+  assert.ok(busy)
+  assert.equal(openWaits(busy.id).length, 1, 'the running Work still holds the approval of the turn it runs')
+  assert.deepEqual(sent, [], 'a non-IM turn never falls back to the Work\'s saved IM origin')
+
+  // Reconnect replay must withhold both.
+  await rt.imEndpoint('im-update', { id: conn.id, enabled: false })
+  await rt.imEndpoint('im-update', { id: conn.id, enabled: true })
+  await flush()
+  assert.deepEqual(sent, [])
+
+  // Control: once that turn ends, a turn the running IM Work drives still asks its IM group.
+  rt.answerApproval(busy.id, 'reject')
+  assert.equal(await pBusy, 'rejected')
+  emitEvent('g-b1-busy', 'turn/end', { turn: 1, reason: { kind: 'done' } })
+  emitEvent('g-b1-busy', 'turn/start', { turn: 2 })
+  const pIm = rt.requestActionApproval({ agent: liveAgentOf('g-b1-busy'), toolName: 'bash', callId: 'im-busy', reason: 'IM_WORK_REASON' })
+  await flush()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].chatKey, 'grp-r1')
+  assert.match(sent[0].text, /IM_WORK_REASON/)
+
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.deepEqual(await Promise.all([pStale, pIm]), ['rejected', 'rejected'])
+})
+
+test('P1-2 (extra folders): a write waiting on path checks is not auto-approved once the Session turns read-only or moves', async (t) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-4119-ro-')))
+  const home = join(root, 'home')
+  const dshHome = join(root, 'dsh')
+  const ws = join(root, 'chat-ws')
+  const otherWs = join(root, 'other-ws')
+  const botDir = join(root, 'bot-docs')
+  for (const dir of [home, dshHome, ws, otherWs, botDir]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Helper', role: 'Assistant', sessionId: 'b1-cur', segments: [], extraDirs: [botDir], createdAt: 1 },
+    },
+    rooms: {},
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    views: {},
+    switching: {},
+    prefs: {},
+  }))
+  const listeners = new Map()
+  const disposers = []
+  const runChain = (name, arg, terminal = async () => 'unavailable') => {
+    const list = listeners.get(name) ?? []
+    let idx = 0
+    const next = () => {
+      const fn = list[idx++]
+      return fn ? fn(arg, next) : terminal()
+    }
+    return Promise.resolve().then(next)
+  }
+  let policy = { mode: 'workspace-write', workspaceRoot: ws }
+  // Holds the path check open so the test can change the Session while it waits.
+  let gate
+  let resolving = 0
+  const services = {
+    sandboxPolicy: { resolve: () => policy },
+    fs: {
+      resolve: async (target) => {
+        resolving += 1
+        if (gate !== undefined) await gate.promise
+        return target
+      },
+      processPath: p => p,
+      processPathFromHostPath: p => p,
+    },
+    approval: { request: req => runChain('approval/request', req) },
+  }
+  const ctx = {
+    logger: { warn() {}, info() {} },
+    get: name => services[name],
+    reflect: { get: name => services[name] },
+    on(name, fn, opts) {
+      const prev = listeners.get(name) ?? []
+      listeners.set(name, opts?.prepend ? [fn, ...prev] : [...prev, fn])
+      return () => {}
+    },
+    effect(fn) { disposers.push(fn()) },
+    systemPrompt: { section: () => () => {} },
+    workspaceRegistry: { get: () => undefined },
+  }
+  const rt = {
+    ctx,
+    home,
+    dshHome,
+    statePath: join(home, 'state.json'),
+    config: {},
+    live: new Map(),
+    warn() {},
+    autoRoomName: () => 'Group',
+    retitleRoom: async () => {},
+    callDetail: () => ({}),
+    redactGroupVault: (_sid, value) => value,
+    sessionOfRoom: room => room?.sessionId ?? room?.id,
+    resolveAgent: async () => undefined,
+    privateClash: async () => false,
+  }
+  installStore(rt)
+  installFolders(rt)
+  installApprovals(rt)
+  installExtraFolders(rt)
+  await rt.load()
+  t.after(() => {
+    for (const fn of disposers) {
+      try { fn?.() } catch {}
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const agent = { id: 'b1-cur', session: { id: 'b1-cur', header: { id: 'b1-cur', cwd: ws } } }
+  const escalate = (callId, file) => {
+    const exec = { agent, callId, name: 'write', arguments: { file_path: join(botDir, file), content: 'x', sandbox_permissions: 'danger-full-access' } }
+    return runChain('tools/execute', exec, () => runChain('approval/request', {
+      agent,
+      toolName: 'write',
+      callId,
+      reason: `${ESCALATION} write ${file}`,
+    }))
+  }
+  const until = async (check) => {
+    for (let i = 0; i < 100; i += 1) {
+      const value = check()
+      if (value) return value
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return undefined
+  }
+  // Starts a write, changes the Session while its path check waits, then lets it finish.
+  const changeMidCheck = async (callId, change) => {
+    gate = Promise.withResolvers()
+    const before = resolving
+    const outcome = escalate(callId, `${callId}.md`)
+    assert.ok(await until(() => resolving > before), 'the path check must have started')
+    change()
+    gate.resolve()
+    gate = undefined
+    const card = await until(() => rt.approvalsView().find(entry => entry.callId === callId || entry.reason?.includes(`${callId}.md`)))
+    return { outcome, card }
+  }
+
+  // Control: the live chat writes into its extra folder without asking.
+  assert.equal(await escalate('c-ok', 'ok.md'), 'allowed-once')
+  assert.equal(rt.approvalsView().length, 0)
+
+  const cases = [
+    ['c-ro', () => { policy = { mode: 'read-only', workspaceRoot: ws } }, () => { policy = { mode: 'workspace-write', workspaceRoot: ws } }],
+    ['c-root', () => { policy = { mode: 'workspace-write', workspaceRoot: otherWs } }, () => { policy = { mode: 'workspace-write', workspaceRoot: ws } }],
+    ['c-cwd', () => { agent.session.header.cwd = otherWs }, () => { agent.session.header.cwd = ws }],
+    ['c-engine', () => { rt.engineOfBot = () => 'claude' }, () => { delete rt.engineOfBot }],
+  ]
+  for (const [callId, change, restore] of cases) {
+    const { outcome, card } = await changeMidCheck(callId, change)
+    assert.ok(card, `${callId}: the write must fall back to an approval card`)
+    rt.answerApproval(card.id, 'reject')
+    assert.equal(await outcome, 'rejected', `${callId}: the write must not be auto-approved`)
+    restore()
+  }
+
+  // With nothing changed, the same delayed check still allows the write.
+  const { outcome } = await changeMidCheck('c-same', () => {})
+  assert.equal(await outcome, 'allowed-once')
+})

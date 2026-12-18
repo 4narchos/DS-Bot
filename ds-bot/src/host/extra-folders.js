@@ -101,17 +101,22 @@ export function install(rt) {
     const fs = ctx.get?.('fs')
     if (extras.length === 0 || policy?.mode !== 'workspace-write' || base === undefined) return false
     if (typeof fs?.resolve !== 'function' || typeof fs.processPath !== 'function' || typeof fs.processPathFromHostPath !== 'function') return false
-    const dirs = [policy.workspaceRoot ?? call.session?.header?.cwd, ...extras].filter(Boolean)
+    const workspaceRoot = policy.workspaceRoot ?? call.session?.header?.cwd
+    const dirs = [workspaceRoot, ...extras].filter(Boolean)
     const roots = (await Promise.all(dirs.map(async dir => (await rt.isFolder(dir) ? rt.real(dir) : undefined)))).filter(Boolean)
     for (const target of call.targets) {
       // Resolve as the file tool does, including ~ and physical symlink/.. traversal.
       const path = fs.processPath(await fs.resolve(target, { cwd: base }))
       if (fs.processPathFromHostPath(path) !== path || !roots.some(root => within(path, root)) || await rt.guarded(path)) return false
     }
-    // The checks above wait on the disk: the segment may have rotated, or the folders
-    // changed, while they ran.
+    // The checks above wait on the disk: the segment may have rotated, the folders or the
+    // Bot's engine changed, or the Session turned read-only or moved while they ran.
     const latest = liveOwnerOf(sessionId)
-    return sameOwner(owner, latest) && JSON.stringify(extraDirsOf(latest)) === JSON.stringify(extras)
+    if (!sameOwner(owner, latest) || onLocalAgent(rt.botOf(latest.botId))) return false
+    if (JSON.stringify(extraDirsOf(latest)) !== JSON.stringify(extras)) return false
+    const latestPolicy = ctx.get?.('sandboxPolicy')?.resolve?.({ session: call.session })
+    if (latestPolicy?.mode !== 'workspace-write') return false
+    return (latestPolicy.workspaceRoot ?? call.session?.header?.cwd) === workspaceRoot && rt.sessionFolder(call.session) === base
   }
 
   // Ahead of approvals.js, which would show the user a card for it.

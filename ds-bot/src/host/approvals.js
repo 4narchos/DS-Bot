@@ -215,7 +215,13 @@ export function install(rt) {
       for (const sid of [owner.sessionId, owner.ownerSessionId, ...(owner.lineageSessionIds ?? [])]) {
         if (!sid) continue
         const bySid = db.getWorkBySessionId(sid)
-        if (bySid && !TERMINAL_WORK_STATUSES.has(bySid.status)) return bySid
+        if (!bySid || TERMINAL_WORK_STATUSES.has(bySid.status)) continue
+        // A retired or switching segment gets no new turn from the scheduler, so only a Work
+        // still running there owns this turn. A waiting or queued one left behind would take
+        // a later desktop turn's approval, and its saved IM origin with it. The foreground
+        // row does not follow its turns, so its status says nothing either way.
+        if (owner.archived === true && bySid.status !== 'running' && bySid.kind !== 'foreground') continue
+        return bySid
       }
       // Avoid attaching a retired/switching segment's wait to a newer active task, room, or
       // foreground work (which could yield it or pin a new foreground row to a retired id).
