@@ -374,4 +374,14 @@ describe('issue-housekeeping', () => {
     const patch = writes.find((w) => w.method === 'PATCH' && w.url.endsWith('/issues/30'))
     assert.deepEqual(patch?.body, { state: 'closed', state_reason: 'not_planned' })
   })
+
+  it('rejects empty or invalid CLI numeric arguments fail-closed', async () => {
+    const { spawnSync } = await import('node:child_process')
+    const { fileURLToPath } = await import('node:url')
+    const scriptPath = fileURLToPath(new URL('../../scripts/issue-housekeeping.mjs', import.meta.url))
+    for (const badArgs of [['--max-actions', ''], ['--max-actions', '-1'], ['--warn-days', '0'], ['--close-days', 'abc']]) {
+      const res = spawnSync(process.execPath, [scriptPath, ...badArgs], { encoding: 'utf8' })
+      assert.notEqual(res.status, 0, `${badArgs.join(' ')} must fail closed`)
+    }
+  })
 })

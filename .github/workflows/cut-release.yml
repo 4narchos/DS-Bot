@@ -372,13 +372,13 @@ jobs:
                   mRe.lastIndex = 0;
                   if (hasM) {
                     let rep = false;
-                    next = next.replace(mRe, () => (rep ? "" : (rep = true, mBlock))).replace(/\n{3,}/gu, "\n\n");
+                    next = next.replace(mRe, () => (rep ? "" : (rep = true, mBlock))).replace(/(?:\r?\n){3,}/gu, "\n\n");
                   } else {
                     next = `${next.trimEnd()}\n\n${mBlock}\n`;
                   }
                 } else if (mRe.test(next)) {
                   mRe.lastIndex = 0;
-                  next = next.replace(mRe, "").replace(/\n{3,}/gu, "\n\n").trimEnd() + "\n";
+                  next = next.replace(mRe, "").replace(/(?:\r?\n){3,}/gu, "\n\n").trimEnd() + "\n";
                 }
                 fs.writeFileSync(process.argv[2], next);
               ' "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/milestone-pr-body.md"

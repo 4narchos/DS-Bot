@@ -618,9 +618,9 @@ function parseCliArgs(argv) {
       if (!Number.isFinite(v) || v <= 0) throw new Error('Invalid --close-days: expected a positive number')
       opts.closeAfterWarnDays = v
     } else if (arg === '--max-actions') {
-      const v = Number(next())
-      if (!Number.isInteger(v) || v < 0) throw new Error('Invalid --max-actions: expected a non-negative integer')
-      opts.maxActions = v
+      const raw = next().trim()
+      if (!/^\d+$/u.test(raw)) throw new Error('Invalid --max-actions: expected a non-negative integer')
+      opts.maxActions = Number(raw)
     } else if (arg === '--json') opts.json = true
     else throw new Error(`Unknown argument: ${arg}`)
   }

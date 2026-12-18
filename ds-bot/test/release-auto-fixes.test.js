@@ -449,4 +449,46 @@ describe('release-auto-fixes', () => {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
   })
+
+  it('restores original fixes across Squash Revert PR + Reverts repo#N and Squash Reapply PR, and collapses CRLF blank lines', async () => {
+    const crlfBody = 'Header\r\n\r\n<!-- auto-fixes -->\r\nFixes #1\r\n<!-- /auto-fixes -->\r\n\r\nFooter\r\n'
+    assert.equal(reconcileAutoFixesBlock(crlfBody, []), 'Header\n\nFooter\n')
+
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      // Scenario 1: Squash PR #10 -> Squash Revert PR #11 -> Reverts repo#11 restores #1001
+      writeFileSync(join(dir, 'a.txt'), 'a\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: a (#10)\n\nFixes #1001'])
+      const sha10 = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-commit', sha10])
+      git(['commit', '-m', 'Revert "feat: a" (#11)\n\nReverts Fei-Craft/DS-Bot#10'])
+      const sha11 = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-commit', sha11])
+      git(['commit', '-m', 'Reapply "feat: a" (#12)\n\nReverts Fei-Craft/DS-Bot#11'])
+
+      // Scenario 2: Squash PR #20 -> Revert #21 -> Squash Reapply PR #22 (`This reverts commit <sha21>`) restores #2002
+      writeFileSync(join(dir, 'b.txt'), 'b\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: b (#20)\n\nFixes #2002'])
+      const sha20 = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-commit', sha20])
+      git(['commit', '-m', `Revert "feat: b"\n\nThis reverts commit ${sha20}.`])
+      const sha21 = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-commit', sha21])
+      git(['commit', '-m', `Reapply "feat: b" (#22)\n\nThis reverts commit ${sha21}.`])
+
+      const headSha = git(['rev-parse', 'HEAD'])
+      const collected = await collectClosingIssuesForRelease({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: '',
+        cwd: dir,
+      })
+      assert.deepEqual(collected.issues, [1001, 2002])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
 })

@@ -229,13 +229,12 @@ export function analyzeGitReleaseRange({
     }
 
     const mergeMatch = MERGE_PR_SUBJECT_RE.exec(subject)
-    const squashMatch = !mergeMatch && !PURE_REVERT_PREFIX_RE.test(subject)
-      ? SQUASH_PR_SUBJECT_RE.exec(subject)
-      : null
+    const rawSquashMatch = !mergeMatch ? SQUASH_PR_SUBJECT_RE.exec(subject) : null
+    const isRevertOrReapplySubject = REVERT_OR_REAPPLY_PREFIX_RE.test(subject)
 
-    // Only parse commit-level revert trailers on non-squash commits (squash PR bodies can
-    // contain historical `* Revert "wip"` / `This reverts commit <wip>` bullet lines).
-    if (!squashMatch) {
+    // Parse commit-level revert trailers on non-squash commits AND on Revert/Reapply squash PRs
+    // (ordinary squash feature PRs skip body trailers so branch-internal WIP reverts are ignored).
+    if (!rawSquashMatch || isRevertOrReapplySubject) {
       for (const m of body.matchAll(REVERT_COMMIT_LINE_RE)) {
         addTarget(m[1])
       }
@@ -257,10 +256,10 @@ export function analyzeGitReleaseRange({
     const bodyLines = body.split(/\r?\n/u).slice(1).map((l) => l.trim()).filter(Boolean)
     const isRevertCommit = PURE_REVERT_PREFIX_RE.test(subject)
       || (Boolean(mergeMatch) && bodyLines.length > 0 && PURE_REVERT_PREFIX_RE.test(bodyLines[0]))
-      || (!mergeMatch && !squashMatch && revertedTargets.length > 0)
+      || (!mergeMatch && !rawSquashMatch && !isRevertOrReapplySubject && revertedTargets.length > 0)
 
     const mergePrNumber = mergeMatch ? Number(mergeMatch[1]) : null
-    const prNumber = mergePrNumber || (squashMatch ? Number(squashMatch[1]) : null)
+    const prNumber = mergePrNumber || (rawSquashMatch ? Number(rawSquashMatch[1]) : null)
 
     const entry = {
       sha,
@@ -577,7 +576,7 @@ export function reconcileAutoFixesBlock(body = '', issueNumbers = [], repo = DEF
 
   if (uniqueNums.length === 0) {
     if (!hasBlock) return prev
-    const stripped = withoutBlock.replace(/\n{3,}/gu, '\n\n').trimEnd()
+    const stripped = withoutBlock.replace(/(?:\r?\n){3,}/gu, '\n\n').trimEnd()
     return stripped ? `${stripped}\n` : ''
   }
 
@@ -594,7 +593,7 @@ export function reconcileAutoFixesBlock(body = '', issueNumbers = [], repo = DEF
       replaced = true
       return block
     })
-    return next.replace(/\n{3,}/gu, '\n\n')
+    return next.replace(/(?:\r?\n){3,}/gu, '\n\n')
   }
   const trimmed = prev.trimEnd()
   return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`
