@@ -364,7 +364,8 @@ test('deleting a Bot removes its tail and orphan tmp files, blocks late rebuilds
   assert.ok(entry, 'chat-tails directory must be registered in STORAGE_MANIFEST')
   assert.equal(entry.hideFromBots, true)
   assert.equal(entry.privacyTier, 'host')
-  assert.equal(entry.privacyClass, 'unambiguous')
+  assert.equal(entry.privacyClass, 'home-generic')
+  assert.equal(entry.bareKnownHostDir, true)
   assert.equal(entry.rebuildable, true)
 
   const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
@@ -661,4 +662,80 @@ test('concurrent live user message during replaceStale refresh does not inherit 
   })
   await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).latestTurn === 3)
   assert.equal(JSON.parse(readFileSync(tailPath, 'utf8')).lastBotAt, 1500)
+})
+
+test('files-only [PASS] turn with deliverables/presented reconciles filename preview on turn/end and survives restart', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-presented-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const revisions = { s1: 'rev-1' }
+  const history = {
+    s1: [
+      { type: 'turn/start', seq: 1, time: 1000, data: { turn: 1 } },
+      userEvent(2, 'Send me the PDF', 1001, 1),
+    ],
+  }
+  const host1 = makeHost({ home, bots, history, revisions })
+  t.after(() => host1.dispose())
+
+  host1.rt.chatTail('s1')
+  await waitFor(() => host1.rt.chatTail('s1'))
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+  await waitFor(() => existsSync(tailPath))
+
+  const presentedEvent = {
+    type: 'deliverables/presented',
+    seq: 3,
+    time: 2000,
+    data: { turn: 1, files: [{ path: '/tmp/report.pdf' }] },
+  }
+  const passReply = botEvent(4, '[PASS]', 2005, 1)
+  const turnEnd = { type: 'turn/end', seq: 5, time: 2010, data: { turn: 1 } }
+  const session = { id: 's1' }
+  host1.ctx.sessions = {
+    async flush(target) {
+      if (target === session) {
+        history.s1 = [...history.s1, presentedEvent, passReply, turnEnd]
+        revisions.s1 = 'rev-2'
+      }
+      return true
+    },
+  }
+
+  for (const fn of host1.ctx.listeners.get('session/event') ?? []) fn(session, presentedEvent)
+  for (const fn of host1.ctx.listeners.get('session/event') ?? []) fn(session, passReply)
+  for (const fn of host1.ctx.listeners.get('session/event') ?? []) fn(session, turnEnd)
+
+  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).preview === 'report.pdf')
+  assert.equal(JSON.parse(readFileSync(tailPath, 'utf8')).revision, 'rev-2')
+  await host1.dispose()
+
+  const host2 = makeHost({ home, bots, history, revisions: { s1: 'rev-2' } })
+  t.after(() => host2.dispose())
+  assert.equal(host2.rt.chatTail('s1')?.preview, 'report.pdf')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(host2.pageCalls, 0)
+})
+
+test('safeTailFile ignores Windows-invalid and reserved Bot IDs without throwing', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-invalid-id-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bots = {
+    'CON': { id: 'CON', sessionId: 's-con', name: 'Con', segments: [] },
+    'bad:id': { id: 'bad:id', sessionId: 's-bad', name: 'Bad', segments: [] },
+  }
+  const history = {
+    's-con': [botEvent(1, 'Reserved device name', 1000, 1)],
+    's-bad': [botEvent(1, 'Colon id', 2000, 1)],
+  }
+  const host = makeHost({ home, bots, history })
+  t.after(() => host.dispose())
+
+  host.rt.chatTail('s-con')
+  host.rt.chatTail('s-bad')
+  await waitFor(() => host.rt.chatTail('s-con') && host.rt.chatTail('s-bad'))
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(existsSync(join(home, 'chat-tails')), false)
 })

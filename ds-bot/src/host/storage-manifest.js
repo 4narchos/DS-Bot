@@ -91,9 +91,10 @@ export const STORAGE_MANIFEST = Object.freeze([
     rebuildable: true,
     hideFromBots: true,
     moveWithData: true,
-    privacyClass: 'unambiguous',
+    privacyClass: 'home-generic',
     privacyTier: 'host',
     privacyShared: true,
+    bareKnownHostDir: true,
   }),
 
   // --- SQLite databases (transactional runtime vs mutable rebuildable index/aggregate) ---

@@ -7621,6 +7621,7 @@ export function install(rt) {
   const fillingTails = new Map()
   const staleLiveOverlays = new Map()
   const staleRefreshPending = new Set()
+  const pendingPresentedTail = new Set()
   const incompleteTails = new Set()
   const incompleteRetryAt = new Map()
   const cappedTails = new Set()
@@ -7633,11 +7634,14 @@ export function install(rt) {
   const pendingTailSnapshots = new Map()
   let tailsAcceptingWrites = true
   let tailsDisposed = false
+  const INVALID_TAIL_ID_CHARS = /[<>:"/\\|?*]/
+  const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
   const clearTailState = (sessionId) => {
     tails.delete(sessionId)
     fillingTails.delete(sessionId)
     staleLiveOverlays.delete(sessionId)
     staleRefreshPending.delete(sessionId)
+    pendingPresentedTail.delete(sessionId)
     incompleteTails.delete(sessionId)
     incompleteRetryAt.delete(sessionId)
     cappedTails.delete(sessionId)
@@ -7646,7 +7650,10 @@ export function install(rt) {
   }
   const safeTailFile = (botId) => {
     if (tailDir === undefined || typeof botId !== 'string' || botId === '' || botId === '.' || botId === '..') return undefined
-    if (botId.includes('/') || botId.includes('\\')) return undefined
+    if (INVALID_TAIL_ID_CHARS.test(botId) || botId.endsWith('.') || botId.endsWith(' ') || WINDOWS_RESERVED_NAME.test(botId)) return undefined
+    for (let i = 0; i < botId.length; i += 1) {
+      if (botId.charCodeAt(i) < 32) return undefined
+    }
     return join(tailDir, `${botId}.json`)
   }
   const ownChatBotOf = (sessionId) => {
@@ -7895,6 +7902,7 @@ export function install(rt) {
     fillingTails.clear()
     staleLiveOverlays.clear()
     staleRefreshPending.clear()
+    pendingPresentedTail.clear()
     incompleteTails.clear()
     incompleteRetryAt.clear()
     cappedTails.clear()
@@ -8139,13 +8147,15 @@ export function install(rt) {
       const eventTurn = positiveTurn(event?.data?.turn)
       const items = displayItems(session.id, [event], session).filter(item => PREVIEWABLE.has(item.kind))
       const isTurnEnd = event?.type === 'turn/end'
+      const isPresented = event?.type === 'deliverables/presented' && Array.isArray(event?.data?.files) && event.data.files.length > 0
       if (!tracked) {
-        if (eventTurn === undefined && items.length === 0 && !isTurnEnd) return
+        if (eventTurn === undefined && items.length === 0 && !isTurnEnd && !isPresented) return
         if (hydrateSavedTail(session.id) === undefined) {
           tails.set(session.id, null)
           void fillTail(session.id)
         }
       }
+      if (isPresented && items.length === 0) pendingPresentedTail.add(session.id)
       const overlay = staleLiveOverlays.get(session.id)
       let changed = false
       if (eventTurn !== undefined) {
@@ -8170,8 +8180,25 @@ export function install(rt) {
           if (itemTurn !== undefined) overlay.latestTurn = maxTurn(overlay.latestTurn, itemTurn)
         }
         applyTail(session.id, item)
-        if (isBotReplyItem(item)) cappedTails.delete(session.id)
+        if (isBotReplyItem(item)) {
+          cappedTails.delete(session.id)
+          pendingPresentedTail.delete(session.id)
+        }
         changed = true
+      }
+      // If the turn delivered files without a visible text reply (e.g. files-only `[PASS]`),
+      // live per-event displayItems cannot pair the delivery with the stripped reply; flush
+      // and reconcile from the session page on `turn/end` instead of pinning the old preview.
+      if (isTurnEnd && pendingPresentedTail.delete(session.id)) {
+        if (botId !== undefined && !deletingBots.has(botId)) {
+          void (async () => {
+            if (typeof ctx.sessions?.flush === 'function') await ctx.sessions.flush(session).catch(() => {})
+            if (tailsDisposed || disposed || deletingBots.has(botId) || rt.chatOf?.(botId) !== session.id) return
+            if (!tails.has(session.id)) tails.set(session.id, null)
+            await fillTail(session.id, { replaceStale: true })
+          })()
+        }
+        return
       }
       // On `turn/end`, refresh the persisted revision after the session log flushes so
       // non-previewable trailing events (`step/end`, `turn/end`) do not cause revision drift on restart.
