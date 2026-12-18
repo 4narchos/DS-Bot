@@ -198,7 +198,7 @@ export function install(rt) {
     const db = writableCoordDb()
     if (!db) return undefined
     try {
-      if (owner.taskId !== undefined) {
+      if (owner.taskId !== undefined && owner.archived !== true) {
         const byTask = db.getWork(`task:${owner.taskId}`) ?? db.getWork(owner.taskId)
         if (byTask && !TERMINAL_WORK_STATUSES.has(byTask.status)) return byTask
       }
@@ -207,7 +207,7 @@ export function install(rt) {
         const bySid = db.getWorkBySessionId(sid)
         if (bySid && !TERMINAL_WORK_STATUSES.has(bySid.status)) return bySid
       }
-      // Avoid attaching a retired/switching segment's wait to a newer active room or
+      // Avoid attaching a retired/switching segment's wait to a newer active task, room, or
       // foreground work (which could yield it or pin a new foreground row to a retired id).
       if (owner.archived === true) return undefined
       if (owner.roomId !== undefined && owner.botId !== undefined) {

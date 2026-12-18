@@ -774,3 +774,111 @@ test('live group API run ignores archived group segment approvals while still wa
   rt.answerApproval(archivedEntry.id, 'reject')
   assert.equal(await pendingArchived, 'rejected')
 })
+
+test('does not attach rotated or switching background task segment approvals to the new segment task coord work', async (t) => {
+  const { rt, ask } = makeHarness(t, {
+    withBotTasks: true,
+    team: {
+      bots: {
+        b1: {
+          id: 'b1',
+          sessionId: 'b1-cur',
+          name: 'Chief',
+          role: 'Ops',
+          instructions: '',
+          createdAt: 1,
+          tasks: [
+            {
+              id: 'task-rot',
+              title: 'Rotated sync',
+              sessionId: 'b1-task-new',
+              status: 'running',
+              segments: [{ sessionId: 'b1-task-old', endedAt: 100 }],
+            },
+            {
+              id: 'task-bound',
+              title: 'Bound old segment',
+              sessionId: 'b1-task-bound-new',
+              status: 'running',
+              segments: [{ sessionId: 'b1-task-bound-old', endedAt: 120 }],
+            },
+          ],
+        },
+      },
+      switching: {
+        'b1-task-sw': { botId: 'b1', taskId: 'task-rot', since: 110 },
+      },
+    },
+  })
+  await rt.load()
+
+  assert.equal(rt.taskOwners.get('b1-task-new')?.taskId, 'task-rot')
+  assert.equal(rt.taskOwners.has('b1-task-old'), false)
+  assert.equal(rt.pastOwners.get('b1-task-old')?.botId, 'b1')
+
+  const db = rt.coordDb
+  const activeTaskWork = db.createWork({
+    workId: 'task:task-rot',
+    botId: 'b1',
+    kind: 'task',
+    logicalAddress: 'task:task-rot',
+    status: 'running',
+    title: 'Rotated sync',
+    sessionId: 'b1-task-new',
+  }).work
+
+  // Archived prior segment, its subagent, and a switching segment must NOT attach waits to task:task-rot.
+  const oldSegPending = ask({ agent: agentOf('b1-task-old'), toolName: 'delegate_work', callId: 'c-old-seg', reason: 'Old task segment' })
+  const oldSubPending = ask({
+    agent: agentOf('sub-task-old', { origin: 'subagent', parentSession: 'b1-task-old' }),
+    toolName: 'delegate_work',
+    callId: 'c-old-sub',
+    reason: 'Subagent of old task segment',
+  })
+  const switchingPending = ask({ agent: agentOf('b1-task-sw'), toolName: 'delegate_work', callId: 'c-sw-seg', reason: 'Switching task segment' })
+  await ticks()
+
+  const archivedEntries = rt.approvalsView()
+  assert.equal(archivedEntries.length, 3)
+  for (const entry of archivedEntries) {
+    assert.equal(entry.botId, 'b1')
+    assert.equal(entry.taskId, 'task-rot')
+  }
+  assert.equal(archivedEntries.find(e => e.sessionId === 'b1-task-old')?.taskTitle, 'Rotated sync')
+  assert.equal(archivedEntries.find(e => e.sessionId === 'sub-task-old')?.ownerSessionId, 'b1-task-old')
+  assert.equal(db.listWaits({ workId: activeTaskWork.workId, kind: 'approval', status: 'open' }).length, 0)
+  assert.equal(db.getWork(activeTaskWork.workId)?.status, 'running')
+
+  for (const entry of archivedEntries) rt.answerApproval(entry.id, 'allow')
+  assert.deepEqual(await Promise.all([oldSegPending, oldSubPending, switchingPending]), ['allowed-once', 'allowed-once', 'allowed-once'])
+  assert.equal(db.listWaits({ workId: activeTaskWork.workId, kind: 'approval' }).length, 0)
+
+  // Live current segment of the same task MUST still attach and settle its wait on task:task-rot.
+  const livePending = ask({ agent: agentOf('b1-task-new'), toolName: 'delegate_work', callId: 'c-new-seg', reason: 'Live task segment' })
+  await ticks()
+  const [liveEntry] = rt.approvalsView()
+  assert.equal(liveEntry?.taskId, 'task-rot')
+  assert.equal(db.listWaits({ workId: activeTaskWork.workId, kind: 'approval', status: 'open' }).length, 1)
+  rt.answerApproval(liveEntry.id, 'allow')
+  assert.equal(await livePending, 'allowed-once')
+  assert.equal(db.listWaits({ workId: activeTaskWork.workId, kind: 'approval', status: 'open' }).length, 0)
+
+  // An archived task segment with a non-terminal coord work still directly bound to its own sessionId attaches to that work.
+  const boundOldWork = db.createWork({
+    workId: 'w_old_seg_bound',
+    botId: 'b1',
+    kind: 'task',
+    logicalAddress: 'task:task-bound-old',
+    status: 'running',
+    title: 'Bound old segment',
+    sessionId: 'b1-task-bound-old',
+  }).work
+  const boundPending = ask({ agent: agentOf('b1-task-bound-old'), toolName: 'delegate_work', callId: 'c-bound-old', reason: 'Bound old task segment' })
+  await ticks()
+  const [boundEntry] = rt.approvalsView()
+  assert.equal(boundEntry?.taskId, 'task-bound')
+  assert.equal(db.listWaits({ workId: boundOldWork.workId, kind: 'approval', status: 'open' }).length, 1)
+  rt.answerApproval(boundEntry.id, 'allow')
+  assert.equal(await boundPending, 'allowed-once')
+  assert.equal(db.listWaits({ workId: boundOldWork.workId, kind: 'approval', status: 'open' }).length, 0)
+})
