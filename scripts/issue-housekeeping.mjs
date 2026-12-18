@@ -3,11 +3,12 @@
 //   1. `duplicate` cleanup (runs first): closes open `duplicate`-labeled issues ONLY when an
 //      unambiguous canonical issue (from timeline `marked_as_duplicate` respecting unmarks, or
 //      from maintainer-authored comments without negation/questions) is already `closed` with
-//      `state_reason === 'completed'`, and the duplicate issue itself has NO open PRs referencing it.
+//      `state_reason === 'completed'`, the issue is not pinned on GitHub, and the duplicate issue
+//      itself has NO open PRs referencing it (including documented fix/feat branch names).
 //   2. `needs-info` lifecycle: warns inactive issues after 7 days and closes as `not_planned`
 //      7 days after warning. Strictly skips P0, release-blocker, maintainer, needs-decision,
-//      upstream, do-not-close, pinned, any issue referenced by an open PR, missing `labeled`
-//      events, or any issue where the author replied after `needs-info` was applied.
+//      upstream, do-not-close, pinned (label or GitHub pin), any issue referenced by an open PR,
+//      missing `labeled` events, or any issue where the author replied after `needs-info` / reopen.
 // Zero external dependencies (Node 24 ESM).
 //
 // Usage:
@@ -49,6 +50,7 @@ const INLINE_CODE_RE = /`[^`\r\n]*`/gu
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu
 const BLOCKQUOTE_LINE_RE = /^\s*>/u
 const ISSUE_REF_RE = /#(\d{1,6})\b/gu
+const BRANCH_ISSUE_RE = /^(?:fix|feat|feature|bug|bugfix|hotfix|docs|chore|refactor|perf|test|ci|issue|issues|wt|t3)\/(?:(?:hot|fix|feat|issue|gh|review|s\d+)[-_])?(\d{1,6})(?=[-_\/]|$)/iu
 const DAY_MS = 24 * 60 * 60 * 1000
 
 function lowerLabels(issue) {
@@ -102,15 +104,72 @@ function assertSameOrigin(urlStr, allowedOrigin) {
 }
 
 /**
- * Collect every `#N` and same-repo issue URL referenced in open PR titles, branch names,
- * or bodies so housekeeping never auto-closes an issue that has active work in flight.
+ * Extract an issue number from documented branch-name conventions such as
+ * `fix/123-timeout`, `feat/123-name`, `fix/s21-3965-name`, `fix/hot-123-name`,
+ * or `chore/123-task` without matching semver (`hotfix/0.4.2-x`) or timestamps.
+ */
+export function extractIssueNumbersFromBranchName(branchRef) {
+  const nums = new Set()
+  if (typeof branchRef !== 'string' || !branchRef.trim()) return nums
+  const match = BRANCH_ISSUE_RE.exec(branchRef.trim())
+  if (match) {
+    const n = Number(match[1])
+    if (Number.isSafeInteger(n) && n > 0) nums.add(n)
+  }
+  return nums
+}
+
+/**
+ * Determine whether an issue is currently pinned on GitHub based on its
+ * `pinned` / `unpinned` timeline or issue events. Fails closed when a `pinned`
+ * event has an unparseable timestamp and no subsequent valid unpin is proven.
+ */
+export function isIssuePinned(events = []) {
+  let latestPinMs = null
+  let latestUnpinMs = null
+  let lastStateByOrder = false
+  let sawPinEvent = false
+  let hasUnparseableTimestamp = false
+  for (const ev of events || []) {
+    if (ev?.event !== 'pinned' && ev?.event !== 'unpinned') continue
+    sawPinEvent = true
+    const isPin = ev.event === 'pinned'
+    lastStateByOrder = isPin
+    const t = parseMs(ev?.created_at)
+    if (t === null) {
+      hasUnparseableTimestamp = true
+      continue
+    }
+    if (isPin) {
+      if (latestPinMs === null || t > latestPinMs) latestPinMs = t
+    } else if (latestUnpinMs === null || t > latestUnpinMs) {
+      latestUnpinMs = t
+    }
+  }
+  if (!sawPinEvent) return false
+  if (hasUnparseableTimestamp) {
+    return lastStateByOrder || (latestPinMs !== null && (latestUnpinMs === null || latestPinMs >= latestUnpinMs))
+  }
+  if (latestPinMs === null) return false
+  if (latestUnpinMs === null) return true
+  if (latestPinMs === latestUnpinMs) return lastStateByOrder
+  return latestPinMs > latestUnpinMs
+}
+
+/**
+ * Collect every `#N`, same-repo issue URL, and documented branch-name issue number
+ * referenced by open PRs so housekeeping never auto-closes an issue with active work in flight.
  */
 export function collectOpenPrReferencedIssues(openPrs = [], repo = DEFAULT_REPO) {
   const referenced = new Set()
   const urlRe = new RegExp(`https?:\\/\\/github\\.com\\/${escapeRegExp(repo)}\\/issues\\/(\\d{1,6})\\b`, 'giu')
   for (const pr of openPrs) {
     if (!pr || typeof pr !== 'object') continue
-    const text = `${pr.title || ''}\n${pr.head?.ref || ''}\n${pr.body || ''}`
+    const branchRef = String(pr.head?.ref || '')
+    for (const n of extractIssueNumbersFromBranchName(branchRef)) {
+      if (n !== pr.number) referenced.add(n)
+    }
+    const text = `${pr.title || ''}\n${branchRef}\n${pr.body || ''}`
     for (const match of text.matchAll(ISSUE_REF_RE)) {
       const n = Number(match[1])
       if (Number.isSafeInteger(n) && n > 0 && n !== pr.number) referenced.add(n)
@@ -132,6 +191,7 @@ export function evaluateNeedsInfoIssue({
   events = [],
   comments = [],
   openPrReferencedIssues = new Set(),
+  isPinned = false,
   now = new Date(),
   warnAfterDays = 7,
   closeAfterWarnDays = 7,
@@ -148,6 +208,9 @@ export function evaluateNeedsInfoIssue({
       return { action: 'skip', reason: `protected-label:${protectedLabel}` }
     }
   }
+  if (isPinned || isIssuePinned(events)) {
+    return { action: 'skip', reason: 'pinned-issue' }
+  }
   if (openPrReferencedIssues.has(issue.number)) {
     return { action: 'skip', reason: 'has-open-pr' }
   }
@@ -158,10 +221,10 @@ export function evaluateNeedsInfoIssue({
   let latestReopenedMs = null
   for (const ev of events || []) {
     const t = parseMs(ev?.created_at)
-    if (t === null) continue
     if (ev?.event === 'labeled' && String(ev.label?.name || '').trim().toLowerCase() === 'needs-info') {
-      if (labeledAtMs === null || t > labeledAtMs) labeledAtMs = t
+      if (t !== null && (labeledAtMs === null || t > labeledAtMs)) labeledAtMs = t
     } else if (ev?.event === 'reopened') {
+      if (t === null) return { action: 'skip', reason: 'invalid-reopened-event' }
       if (latestReopenedMs === null || t > latestReopenedMs) latestReopenedMs = t
     }
   }
@@ -181,7 +244,8 @@ export function evaluateNeedsInfoIssue({
     const t = parseMs(c?.created_at)
     if (t === null) continue
     if (isTrustedWarningComment(c)) {
-      if (t >= cycleStartMs && (latestWarningMs === null || t > latestWarningMs)) {
+      const afterReopen = latestReopenedMs === null || t > latestReopenedMs
+      if (t >= labeledAtMs && afterReopen && (latestWarningMs === null || t > latestWarningMs)) {
         latestWarningMs = t
       }
       continue
@@ -263,9 +327,9 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
   for (const ev of timelineEvents || []) {
     const evMs = parseMs(ev?.created_at)
     if (ev?.event === 'reopened') {
-      if (evMs !== null && (latestReopenedMs === null || evMs > latestReopenedMs)) {
-        latestReopenedMs = evMs
-      }
+      latestReopenedMs = evMs !== null
+        ? Math.max(latestReopenedMs ?? 0, evMs)
+        : Number.POSITIVE_INFINITY
     } else if (ev?.event === 'marked_as_duplicate') {
       const target = Number(ev.duplicate?.number || ev.canonical?.number || ev.source?.issue?.number || 0)
       if (Number.isSafeInteger(target) && target > 0 && target !== selfNum) {
@@ -329,6 +393,8 @@ export function evaluateDuplicateIssue({
   canonicalNumbers = [],
   canonicalIssuesByNum = new Map(),
   openPrReferencedIssues = new Set(),
+  timelineEvents = [],
+  isPinned = false,
 } = {}) {
   if (!issue || issue.pull_request || issue.state !== 'open') {
     return { action: 'skip', reason: 'not-open-issue' }
@@ -341,6 +407,9 @@ export function evaluateDuplicateIssue({
     if (labels.has(protectedLabel)) {
       return { action: 'skip', reason: `protected-label:${protectedLabel}` }
     }
+  }
+  if (isPinned || isIssuePinned(timelineEvents)) {
+    return { action: 'skip', reason: 'pinned-issue' }
   }
   if (openPrReferencedIssues.has(issue.number)) {
     return { action: 'skip', reason: 'has-open-pr' }
@@ -421,7 +490,8 @@ async function githubJson(url, {
   if (text) {
     try {
       data = JSON.parse(text)
-    } catch {
+    } catch (err) {
+      if (res.ok) throw new Error(`Invalid JSON from GitHub API (${safeUrl})`, { cause: err })
       data = null
     }
   }
@@ -444,7 +514,10 @@ export async function paginate(url, opts = {}) {
     }
     pages += 1
     const { data, link } = await githubJson(nextUrl, { ...opts, allowedOrigin })
-    if (Array.isArray(data)) items.push(...data)
+    if (!Array.isArray(data)) {
+      throw new Error(`Expected array from GitHub API (${nextUrl}), got ${data === null ? 'null' : typeof data}`)
+    }
+    items.push(...data)
     const m = /<([^>]+)>;\s*rel="next"/u.exec(link)
     nextUrl = m ? assertSameOrigin(m[1], allowedOrigin) : ''
   }
@@ -502,6 +575,9 @@ export async function runIssueHousekeeping({
       if (canonicalCache.has(num)) continue
       try {
         const { data } = await githubJson(`${base}/repos/${repo}/issues/${String(num)}`, reqOpts)
+        if (!data || typeof data !== 'object') {
+          throw new Error(`Invalid canonical issue response from GitHub API for #${num}`)
+        }
         canonicalCache.set(num, data)
       } catch (err) {
         if (err?.status === 404 || err?.status === 410) canonicalCache.set(num, null)
@@ -513,6 +589,7 @@ export async function runIssueHousekeeping({
       canonicalNumbers,
       canonicalIssuesByNum: canonicalCache,
       openPrReferencedIssues,
+      timelineEvents,
     })
     if (verdict.action === 'close') {
       const acted = await takeAction({ kind: 'duplicate', action: 'close', issue: issue.number, ...verdict }, async () => {

@@ -10,6 +10,7 @@ import {
   collectMergedPrNumbersFromGit,
   extractEffectiveClosingIssueNumbers,
   reconcileAutoFixesBlock,
+  resolvePrTextAtMerge,
 } from '../../scripts/release-auto-fixes.mjs'
 
 function makeTempGitRepo() {
@@ -48,13 +49,97 @@ function jsonResponse(payload, status = 200) {
   }
 }
 
+/**
+ * Helper to build a realistic GitHub GraphQL pullRequest fixture node matching the
+ * live schema returned by `https://api.github.com/graphql`.
+ */
+function makeGraphqlPr({
+  number,
+  merged = true,
+  mergedAt = '2026-12-18T00:00:00Z',
+  mergeCommitSha,
+  repo = 'Fei-Craft/DS-Bot',
+  title = 'fix: sample',
+  body = '',
+  lastEditedAt = null,
+  timelineNodes = [],
+  timelineHasNextPage = false,
+  editPages = null,
+}) {
+  return {
+    number,
+    merged,
+    mergedAt,
+    baseRepository: { nameWithOwner: repo },
+    mergeCommit: mergeCommitSha ? { oid: mergeCommitSha } : null,
+    title,
+    body,
+    lastEditedAt,
+    timelineItems: {
+      pageInfo: { hasNextPage: timelineHasNextPage, endCursor: timelineHasNextPage ? 't-cursor-1' : null },
+      nodes: timelineNodes,
+    },
+    _editPages: editPages,
+  }
+}
+
+/**
+ * Mock GraphQL endpoint responding to both batched `pr_<N>: pullRequest(number: N)`
+ * queries and single-PR `userContentEdits` / `timelineItems` pagination queries.
+ */
+function handleGraphqlPrQuery(rawBody, prMap, { onBatchPrNumbers = null } = {}) {
+  const { query, variables } = JSON.parse(rawBody)
+  if (query.includes('userContentEdits')) {
+    const pr = prMap[variables.number]
+    const pages = pr?._editPages || [{ pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }]
+    const pageIdx = variables.after ? Number(String(variables.after).replace('e-cursor-', '')) : 0
+    const page = pages[pageIdx] || { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+    return jsonResponse({ data: { repository: { pullRequest: { userContentEdits: page } } } })
+  }
+  const repository = {}
+  const errors = []
+  const requested = []
+  for (const m of query.matchAll(/pr_(\d+):\s*pullRequest\(number:\s*(\d+)\)/gu)) {
+    const num = Number(m[2])
+    requested.push(num)
+    const alias = `pr_${m[1]}`
+    const fixture = prMap[num]
+    if (!fixture) {
+      repository[alias] = null
+      errors.push({
+        type: 'NOT_FOUND',
+        path: ['repository', alias],
+        message: `Could not resolve to a PullRequest with the number of ${num}.`,
+      })
+    } else {
+      const { _editPages, ...node } = fixture
+      repository[alias] = node
+    }
+  }
+  if (onBatchPrNumbers) onBatchPrNumbers(requested)
+  return jsonResponse(errors.length > 0 ? { data: { repository }, errors } : { data: { repository } })
+}
+
 describe('release-auto-fixes', () => {
-  it('filters negated phrases (EN/ZH), tilde/backtick code blocks, blockquotes, HTML comments, and truncated revert subjects', () => {
+  it('filters negated phrases (EN/ZH) including coordinated follow-up verbs while preserving separate positive directives, plus code/quotes/reverts', () => {
     const text = [
       'Closes #101',
       'Fixes #102',
       'Partial slice only, does not close #3156 and does not fully fix #3352.',
-      "Will not yet resolve #4000, doesn't close #4001. 暂不 close #4002，不 fix #4003。",
+      'This PR does not fix #3157 or close #3353.',
+      'Does not fix #3158, close #3354, or resolve #3355.',
+      'Does not fix #3159 or #3356 or auto-close #3357.',
+      'Neither fixes #3160 nor closes #3358.',
+      'Does not fix #3161 and resolve #3359.',
+      'Does not fix #3162, nor does it close #3360.',
+      'This PR does not fix #3163 or close #3361. Fixes #104.',
+      'Does not fix #3164, but fixes #105.',
+      'Does not fix #3165; resolves #106.',
+      'Does not fix #3166, and closes #107.',
+      'Does not fix #3167, fixes #108.',
+      'Does not fix #3168',
+      'Fixes #109',
+      "Will not yet resolve #4000, doesn't close #4001. 暂不 close #4002 或 fix #4003、resolve #4004，本次 Fixes #110。",
       'Example in inline code: `Fixes #5001`',
       '```md',
       'Fixes #5002',
@@ -74,7 +159,7 @@ describe('release-auto-fixes', () => {
 
     assert.deepEqual(
       [...extractEffectiveClosingIssueNumbers(text, 'Fei-Craft/DS-Bot')].sort((a, b) => a - b),
-      [101, 102, 103],
+      [101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
     )
   })
 
@@ -127,51 +212,42 @@ describe('release-auto-fixes', () => {
       )
 
       const prFixtures = {
-        3299: {
+        3299: makeGraphqlPr({
           number: 3299,
-          merged: true,
-          merged_at: '2026-12-06T00:00:00Z',
-          merge_commit_sha: pr3299Sha,
-          base: { repo: { full_name: 'Fei-Craft/DS-Bot' } },
+          mergedAt: '2026-12-06T00:00:00Z',
+          mergeCommitSha: pr3299Sha,
           title: 'fix: tighten peer range',
           body: 'Fixes #3246',
-        },
-        3801: {
+        }),
+        3801: makeGraphqlPr({
           number: 3801,
-          merged: true,
-          merged_at: '2026-12-12T00:00:00Z',
-          merge_commit_sha: pr3801Sha,
-          base: { repo: { full_name: 'Fei-Craft/DS-Bot' } },
+          mergedAt: '2026-12-12T00:00:00Z',
+          mergeCommitSha: pr3801Sha,
           title: 'fix(im): show_view tables',
-          body: 'Closes #3717\n\nNote: partial work, does not close #3156.',
-        },
-        3629: {
+          body: 'Closes #3717\n\nNote: partial work, does not close #3156 or fix #3157.',
+        }),
+        3629: makeGraphqlPr({
           number: 3629,
-          merged: true,
-          merged_at: '2026-12-10T00:00:00Z',
-          merge_commit_sha: pr3629MergeSha,
-          base: { repo: { full_name: 'Fei-Craft/DS-Bot' } },
+          mergedAt: '2026-12-10T00:00:00Z',
+          mergeCommitSha: pr3629MergeSha,
           title: 'feat: schedule im push',
           body: 'Fixes #3475',
-        },
-        9000: {
+        }),
+        9000: makeGraphqlPr({
           number: 9000,
-          merged: true,
-          merged_at: '2026-12-15T00:00:00Z',
-          merge_commit_sha: otherBranchSha,
-          base: { repo: { full_name: 'Fei-Craft/DS-Bot' } },
+          mergedAt: '2026-12-15T00:00:00Z',
+          mergeCommitSha: otherBranchSha,
           title: 'feat: other branch',
           body: 'Fixes #9001',
-        },
+        }),
       }
 
       const fetched = []
-      const fetchImpl = async (url) => {
-        const m = /\/pulls\/(\d+)$/u.exec(url)
-        assert.ok(m, `unexpected url: ${url}`)
-        const num = Number(m[1])
-        fetched.push(num)
-        return prFixtures[num] ? jsonResponse(prFixtures[num]) : jsonResponse({ message: 'Not Found' }, 404)
+      const fetchImpl = async (url, init = {}) => {
+        assert.ok(url.endsWith('/graphql'), `expected graphql url, got: ${url}`)
+        return handleGraphqlPrQuery(init.body, prFixtures, {
+          onBatchPrNumbers: (nums) => fetched.push(...nums),
+        })
       }
 
       const result = await collectClosingIssuesForRelease({
@@ -241,19 +317,20 @@ describe('release-auto-fixes', () => {
       assert.deepEqual(forcedRes.skipped, [{ reason: 'non-ancestor-base-ref' }])
 
       const calls = []
+      const prFixtures = {
+        4100: makeGraphqlPr({
+          number: 4100,
+          mergedAt: '2026-12-18T00:00:00Z',
+          mergeCommitSha: headSha,
+          title: 'fix: x',
+          body: 'Fixes #501\nFixes #502\nFixes #503',
+        }),
+      }
       const fetchImpl = async (url, init = {}) => {
         const method = init.method || 'GET'
         calls.push({ method, url, body: init.body ? JSON.parse(init.body) : null })
-        if (method === 'GET' && url.endsWith('/pulls/4100')) {
-          return jsonResponse({
-            number: 4100,
-            merged: true,
-            merged_at: '2026-12-18T00:00:00Z',
-            merge_commit_sha: headSha,
-            base: { repo: { full_name: 'Fei-Craft/DS-Bot' } },
-            title: 'fix: x',
-            body: 'Fixes #501\nFixes #502\nFixes #503',
-          })
+        if (url.endsWith('/graphql')) {
+          return handleGraphqlPrQuery(init.body, prFixtures)
         }
         if (method === 'GET' && url.endsWith('/issues/501')) return jsonResponse({ number: 501, state: 'open' })
         if (method === 'GET' && url.endsWith('/issues/502')) return jsonResponse({ number: 502, state: 'closed' })
@@ -395,12 +472,12 @@ describe('release-auto-fixes', () => {
 
       const headSha = git(['rev-parse', 'HEAD'])
 
-      let getAttempts = 0
+      let graphqlAttempts = 0
       let postAttempts = 0
       const prMap = {
-        4100: { number: 4100, merged: true, merged_at: '2026-12-18T00:00:00Z', merge_commit_sha: sha4100, base: { repo: { full_name: 'Fei-Craft/DS-Bot' } }, title: 'feat: fix leak', body: 'Fixes #801' },
-        4200: { number: 4200, merged: true, merged_at: '2026-12-18T00:00:00Z', merge_commit_sha: sha4200, base: { repo: { full_name: 'Fei-Craft/DS-Bot' } }, title: 'Reapply "feat: schedule push"', body: 'Fixes #802' },
-        4400: { number: 4400, merged: true, merged_at: '2026-12-18T00:00:00Z', merge_commit_sha: merge4400, base: { repo: { full_name: 'Fei-Craft/DS-Bot' } }, title: 'feat: m2', body: 'Fixes #804' },
+        4100: makeGraphqlPr({ number: 4100, mergedAt: '2026-12-18T00:00:00Z', mergeCommitSha: sha4100, title: 'feat: fix leak', body: 'Fixes #801' }),
+        4200: makeGraphqlPr({ number: 4200, mergedAt: '2026-12-18T00:00:00Z', mergeCommitSha: sha4200, title: 'Reapply "feat: schedule push"', body: 'Fixes #802' }),
+        4400: makeGraphqlPr({ number: 4400, mergedAt: '2026-12-18T00:00:00Z', mergeCommitSha: merge4400, title: 'feat: m2', body: 'Fixes #804' }),
       }
 
       const collected = await collectClosingIssuesForRelease({
@@ -409,17 +486,14 @@ describe('release-auto-fixes', () => {
         repo: 'Fei-Craft/DS-Bot',
         token: 'fake',
         cwd: dir,
-        fetchImpl: async (url) => {
-          const m = /\/pulls\/(\d+)$/u.exec(url)
-          const n = m ? Number(m[1]) : 0
-          if (n === 4100) {
-            getAttempts += 1
-            if (getAttempts === 1) return { ok: false, status: 502, text: async () => '<html>Bad Gateway</html>' }
-          }
-          return prMap[n] ? jsonResponse(prMap[n]) : jsonResponse({ message: 'Not Found' }, 404)
+        fetchImpl: async (url, init = {}) => {
+          assert.ok(url.endsWith('/graphql'))
+          graphqlAttempts += 1
+          if (graphqlAttempts === 1) return { ok: false, status: 502, text: async () => '<html>Bad Gateway</html>' }
+          return handleGraphqlPrQuery(init.body, prMap)
         },
       })
-      assert.equal(getAttempts, 2, 'GET 502 must retry once')
+      assert.equal(graphqlAttempts, 2, 'read-only GraphQL 502 must retry once')
       assert.deepEqual(collected.issues, [801, 802, 804])
 
       // Verify POST comment never retries on 502
@@ -432,8 +506,7 @@ describe('release-auto-fixes', () => {
           cwd: dir,
           fetchImpl: async (url, init = {}) => {
             const method = init.method || 'GET'
-            const m = /\/pulls\/(\d+)$/u.exec(url)
-            if (m) return prMap[Number(m[1])] ? jsonResponse(prMap[Number(m[1])]) : jsonResponse({ message: 'Not Found' }, 404)
+            if (url.endsWith('/graphql')) return handleGraphqlPrQuery(init.body, prMap)
             if (method === 'GET' && /\/issues\/\d+$/u.test(url)) return jsonResponse({ number: 801, state: 'open' })
             if (method === 'POST') {
               postAttempts += 1
@@ -445,6 +518,207 @@ describe('release-auto-fixes', () => {
         /502/u,
       )
       assert.equal(postAttempts, 1, 'non-idempotent POST comment must never retry on 5xx')
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('freezes merged PR title and body at mergedAt so unreviewed post-merge edits can never authorize issue closures (and fails closed on unverifiable history or malformed 200 JSON)', async () => {
+    // 1. Pure resolvePrTextAtMerge unit checks
+    const preMergeEdited = resolvePrTextAtMerge({
+      mergedAt: '2026-12-18T10:00:00Z',
+      lastEditedAt: '2026-12-18T09:30:00Z',
+      title: 'fix: safe',
+      body: 'Fixes #100',
+      timelineItems: { pageInfo: { hasNextPage: false }, nodes: [] },
+    })
+    assert.equal(preMergeEdited.titleOk, true)
+    assert.equal(preMergeEdited.bodyOk, true)
+    assert.equal(preMergeEdited.body, 'Fixes #100')
+
+    // Post-merge body edit injecting `Fixes #999` + post-merge title rename injecting `Fixes #998`
+    const postMergeTampered = resolvePrTextAtMerge({
+      mergedAt: '2026-12-18T10:00:00Z',
+      lastEditedAt: '2026-12-18T12:00:00Z',
+      title: 'fix: safe (Fixes #998)',
+      body: 'Fixes #100\nFixes #999',
+      timelineItems: {
+        pageInfo: { hasNextPage: false },
+        nodes: [
+          { createdAt: '2026-12-18T09:00:00Z', previousTitle: 'wip', currentTitle: 'fix: safe' },
+          { createdAt: '2026-12-18T11:00:00Z', previousTitle: 'fix: safe', currentTitle: 'fix: safe (Fixes #997)' },
+          { createdAt: '2026-12-18T12:00:00Z', previousTitle: 'fix: safe (Fixes #997)', currentTitle: 'fix: safe (Fixes #998)' },
+        ],
+      },
+      userContentEdits: {
+        pageInfo: { hasNextPage: false },
+        nodes: [
+          { editedAt: '2026-12-18T12:00:00Z', diff: 'Fixes #100\nFixes #999', deletedAt: null },
+          { editedAt: '2026-12-18T09:30:00Z', diff: 'Fixes #100', deletedAt: null },
+          { editedAt: '2026-12-18T09:00:00Z', diff: 'initial draft', deletedAt: null },
+        ],
+      },
+    })
+    assert.equal(postMergeTampered.titleOk, true)
+    assert.equal(postMergeTampered.title, 'fix: safe')
+    assert.equal(postMergeTampered.bodyOk, true)
+    assert.equal(postMergeTampered.body, 'Fixes #100')
+
+    // Deleted pre-merge revision fails closed
+    const deletedPreMerge = resolvePrTextAtMerge({
+      mergedAt: '2026-12-18T10:00:00Z',
+      lastEditedAt: '2026-12-18T12:00:00Z',
+      title: 'fix: safe',
+      body: 'Fixes #999',
+      timelineItems: { pageInfo: { hasNextPage: false }, nodes: [] },
+      userContentEdits: {
+        pageInfo: { hasNextPage: false },
+        nodes: [
+          { editedAt: '2026-12-18T12:00:00Z', diff: 'Fixes #999', deletedAt: null },
+          { editedAt: '2026-12-18T09:00:00Z', diff: null, deletedAt: '2026-12-18T12:05:00Z' },
+        ],
+      },
+    })
+    assert.equal(deletedPreMerge.bodyOk, false)
+    assert.equal(deletedPreMerge.bodyReason, 'pre-merge-body-deleted')
+
+    // Truncated edit history without pre-merge revision fails closed
+    const truncatedEdits = resolvePrTextAtMerge({
+      mergedAt: '2026-12-18T10:00:00Z',
+      lastEditedAt: '2026-12-18T12:00:00Z',
+      title: 'fix: safe',
+      body: 'Fixes #999',
+      timelineItems: { pageInfo: { hasNextPage: false }, nodes: [] },
+      userContentEdits: {
+        pageInfo: { hasNextPage: true },
+        nodes: [{ editedAt: '2026-12-18T12:00:00Z', diff: 'Fixes #999', deletedAt: null }],
+      },
+    })
+    assert.equal(truncatedEdits.bodyOk, false)
+    assert.equal(truncatedEdits.bodyReason, 'edit-history-truncated')
+
+    // Truncated title rename history fails closed
+    const truncatedTitle = resolvePrTextAtMerge({
+      mergedAt: '2026-12-18T10:00:00Z',
+      lastEditedAt: null,
+      title: 'fix: safe (Fixes #998)',
+      body: 'Fixes #100',
+      timelineItems: { pageInfo: { hasNextPage: true }, nodes: [] },
+    })
+    assert.equal(truncatedTitle.titleOk, false)
+    assert.equal(truncatedTitle.titleReason, 'title-history-truncated')
+
+    // 2. End-to-end closeMissedIssuesOnMain: post-merge body/title edits, post-merge renamed revert PR,
+    //    and multi-page userContentEdits pagination
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'p1.txt'), '1\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #5100 from Fei-Craft/fix/1101\n\nfix: real fix'])
+      const sha5100 = git(['rev-parse', 'HEAD'])
+
+      writeFileSync(join(dir, 'p2.txt'), '2\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #5101 from Fei-Craft/revert/old\n\nRevert old change'])
+      const sha5101 = git(['rev-parse', 'HEAD'])
+
+      writeFileSync(join(dir, 'p3.txt'), '3\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #5102 from Fei-Craft/fix/deleted\n\nfix: deleted history'])
+      const sha5102 = git(['rev-parse', 'HEAD'])
+
+      const headSha = git(['rev-parse', 'HEAD'])
+
+      const prMap = {
+        5100: makeGraphqlPr({
+          number: 5100,
+          mergedAt: '2026-12-18T10:00:00Z',
+          mergeCommitSha: sha5100,
+          title: 'fix: real fix (Fixes #9992)',
+          body: 'Fixes #1101\nFixes #9991',
+          lastEditedAt: '2026-12-18T14:00:00Z',
+          timelineNodes: [
+            { createdAt: '2026-12-18T13:00:00Z', previousTitle: 'fix: real fix', currentTitle: 'fix: real fix (Fixes #9992)' },
+          ],
+          editPages: [
+            {
+              pageInfo: { hasNextPage: true, endCursor: 'e-cursor-1' },
+              nodes: [{ editedAt: '2026-12-18T14:00:00Z', diff: 'Fixes #1101\nFixes #9991', deletedAt: null }],
+            },
+            {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [{ editedAt: '2026-12-18T09:00:00Z', diff: 'Fixes #1101', deletedAt: null }],
+            },
+          ],
+        }),
+        5101: makeGraphqlPr({
+          number: 5101,
+          mergedAt: '2026-12-18T10:05:00Z',
+          mergeCommitSha: sha5101,
+          title: 'feat: renamed (Fixes #9993)',
+          body: 'Fixes #9994',
+          lastEditedAt: null,
+          timelineNodes: [
+            { createdAt: '2026-12-18T15:00:00Z', previousTitle: 'Revert "feat: old"', currentTitle: 'feat: renamed (Fixes #9993)' },
+          ],
+        }),
+        5102: makeGraphqlPr({
+          number: 5102,
+          mergedAt: '2026-12-18T10:10:00Z',
+          mergeCommitSha: sha5102,
+          title: 'fix: deleted history',
+          body: 'Fixes #9995',
+          lastEditedAt: '2026-12-18T16:00:00Z',
+          editPages: [
+            {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                { editedAt: '2026-12-18T16:00:00Z', diff: 'Fixes #9995', deletedAt: null },
+                { editedAt: '2026-12-18T09:50:00Z', diff: null, deletedAt: '2026-12-18T16:01:00Z' },
+              ],
+            },
+          ],
+        }),
+      }
+
+      const closedTargets = []
+      const res = await closeMissedIssuesOnMain({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake',
+        cwd: dir,
+        fetchImpl: async (url, init = {}) => {
+          const method = init.method || 'GET'
+          if (url.endsWith('/graphql')) return handleGraphqlPrQuery(init.body, prMap)
+          if (method === 'GET' && /\/issues\/(\d+)$/u.test(url)) {
+            const num = Number(/\/issues\/(\d+)$/u.exec(url)[1])
+            return jsonResponse({ number: num, state: 'open' })
+          }
+          if (method === 'PATCH' && /\/issues\/(\d+)$/u.test(url)) {
+            closedTargets.push(Number(/\/issues\/(\d+)$/u.exec(url)[1]))
+          }
+          return jsonResponse({ ok: true })
+        },
+      })
+
+      assert.deepEqual(res.issues, [1101], 'only pre-merge approved #1101 may be collected; all post-merge injections must be ignored')
+      assert.deepEqual(closedTargets, [1101])
+      assert.ok(res.skippedPrs.some((s) => s.pr === 5101 && s.reason === 'revert-pr'))
+      assert.ok(res.skippedPrs.some((s) => s.pr === 5102 && s.reason === 'pre-merge-body-deleted'))
+
+      // Malformed HTTP 200 HTML response must throw instead of silently returning null
+      await assert.rejects(
+        () => collectClosingIssuesForRelease({
+          baseRef: baseSha,
+          headRef: headSha,
+          repo: 'Fei-Craft/DS-Bot',
+          token: 'fake',
+          cwd: dir,
+          fetchImpl: async () => ({ ok: true, status: 200, text: async () => '<html>Maintenance</html>' }),
+        }),
+        /Invalid JSON from GitHub API/u,
+      )
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }

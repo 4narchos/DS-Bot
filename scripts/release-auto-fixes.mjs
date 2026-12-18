@@ -37,8 +37,26 @@ const BLOCKQUOTE_LINE_RE = /^\s*>/u
 const FENCED_CODE_RE = /(?:```[\s\S]*?```|~~~[\s\S]*?~~~)/gu
 const INLINE_CODE_RE = /`[^`\r\n]*`/gu
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu
-const NEGATED_CLOSING_RE = /(?:(?:\b(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't|will\s+not|won't|not|never|cannot|can't)\s+(?:(?:fully|yet|completely|actually|auto)\s+)?(?:auto[- ]?)?)|(?:暂不|不会|并未|并不|不))\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+\b/giu
+const CLOSING_ISSUE_REF = '(?:[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?#\\d+\\b'
+const CLOSING_ADV = '(?:(?:fully|yet|completely|actually|auto|automatically|still)[ \\t]+)?(?:auto[- ])?'
+const ANY_CLOSING_VERB = '(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)'
+const BARE_CLOSING_VERB = '(?:close|fix|resolve)'
+const REF_SEP = '(?:[ \\t]*:[ \\t]*|[ \\t]+)'
+const NEGATED_CLOSING_START =
+  `(?:(?:\\b(?:does[ \\t]+not|doesn['’]t|do[ \\t]+not|don['’]t|did[ \\t]+not|didn['’]t|will[ \\t]+not|won['’]t|would[ \\t]+not|wouldn['’]t|should[ \\t]+not|shouldn['’]t|cannot|can['’]t|not|never|neither)[ \\t]+${CLOSING_ADV})|(?:暂不|不会|并未|并不|不是|并非|未|不)[ \\t]*)${ANY_CLOSING_VERB}${REF_SEP}${CLOSING_ISSUE_REF}`
+const NEGATED_CLOSING_CONT =
+  `(?:(?:(?:,[ \\t]*|[ \\t]+)(?:or|nor)(?:[ \\t]+(?:does|do|did|will)(?:[ \\t]+it)?)?[ \\t]+|[ \\t]*\\/[ \\t]*|[ \\t]*(?:或|或者)[ \\t]*|、[ \\t]*)(?:${CLOSING_ADV}${ANY_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF}` +
+  `|` +
+  `(?:,[ \\t]*(?:and[ \\t]+)?|[ \\t]+and[ \\t]+|，[ \\t]*(?:和|及|以及)?[ \\t]*|[ \\t]*(?:和|及|以及)[ \\t]*)(?:${CLOSING_ADV}${BARE_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF})`
+const NEGATED_CLOSING_RE = new RegExp(`${NEGATED_CLOSING_START}(?:${NEGATED_CLOSING_CONT})*`, 'giu')
 const BOUNDARY_SENTINEL = '\x1f'
+const GRAPHQL_PR_BATCH_SIZE = 15
+const MAX_HISTORY_PAGES = 10
+
+function parseMs(iso) {
+  const ms = Date.parse(String(iso ?? ''))
+  return Number.isFinite(ms) ? ms : null
+}
 
 function isShaInSet(sha, shaSet) {
   if (!sha || !shaSet || shaSet.size === 0) return false
@@ -348,7 +366,13 @@ export function collectMergedPrNumbersFromGit({
   return prNumbers
 }
 
-async function githubJson(url, { token = '', method = 'GET', body = null, fetchImpl = fetch } = {}) {
+async function githubJson(url, {
+  token = '',
+  method = 'GET',
+  body = null,
+  idempotent = method === 'GET' || method === 'PATCH',
+  fetchImpl = fetch,
+} = {}) {
   const headers = {
     Accept: 'application/vnd.github+json',
     'User-Agent': 'ds-bot-release-auto-fixes',
@@ -357,9 +381,9 @@ async function githubJson(url, { token = '', method = 'GET', body = null, fetchI
   if (token) headers.Authorization = `Bearer ${token}`
   if (body !== null) headers['Content-Type'] = 'application/json'
 
-  // Only retry idempotent methods (GET / PATCH) so POST comments can never duplicate on 5xx/EOF.
-  const canRetry = method === 'GET' || method === 'PATCH'
-  const maxAttempts = canRetry ? 2 : 1
+  // Only retry idempotent requests (GET / PATCH / read-only GraphQL) so POST comments
+  // can never duplicate on 5xx/EOF.
+  const maxAttempts = idempotent ? 2 : 1
   let lastErr = null
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
@@ -378,7 +402,8 @@ async function githubJson(url, { token = '', method = 'GET', body = null, fetchI
       if (text) {
         try {
           data = JSON.parse(text)
-        } catch {
+        } catch (err) {
+          if (res.ok) throw new Error(`Invalid JSON from GitHub API (${url})`, { cause: err })
           data = null
         }
       }
@@ -396,6 +421,289 @@ async function githubJson(url, { token = '', method = 'GET', body = null, fetchI
     }
   }
   throw lastErr
+}
+
+async function githubGraphql(apiBase, { query, variables = {}, token = '', fetchImpl = fetch } = {}) {
+  const base = apiBase.replace(/\/+$/u, '')
+  const data = await githubJson(`${base}/graphql`, {
+    token,
+    method: 'POST',
+    body: { query, variables },
+    idempotent: true,
+    fetchImpl,
+  })
+  if (!data || typeof data !== 'object') {
+    throw new Error(`Invalid GraphQL response from GitHub API (${base}/graphql)`)
+  }
+  return data
+}
+
+/**
+ * Resolve a merged PR's title and body strictly as they existed at `mergedAt`,
+ * ignoring all post-merge unreviewed edits to either the description or the title.
+ * Fails closed whenever edit/rename history is missing, deleted, truncated, or unparseable.
+ */
+export function resolvePrTextAtMerge(pr) {
+  const mergedAtMs = parseMs(pr?.mergedAt ?? pr?.merged_at)
+  if (mergedAtMs === null) {
+    return {
+      titleOk: false,
+      bodyOk: false,
+      title: '',
+      body: '',
+      titleReason: 'invalid-merged-at',
+      bodyReason: 'invalid-merged-at',
+    }
+  }
+
+  let titleOk = false
+  let title = ''
+  let titleReason = 'ok'
+  const timeline = pr?.timelineItems
+  if (!timeline || !Array.isArray(timeline.nodes)) {
+    titleReason = 'missing-title-history'
+  } else {
+    let invalidRenameTs = false
+    const postMergeRenames = []
+    for (const node of timeline.nodes) {
+      if (!node || typeof node !== 'object') continue
+      const t = parseMs(node.createdAt)
+      if (t === null) {
+        invalidRenameTs = true
+        break
+      }
+      if (t > mergedAtMs) {
+        postMergeRenames.push({ t, previousTitle: node.previousTitle })
+      }
+    }
+    if (invalidRenameTs) {
+      titleReason = 'invalid-rename-timestamp'
+    } else if (postMergeRenames.length > 0) {
+      postMergeRenames.sort((a, b) => a.t - b.t)
+      if (typeof postMergeRenames[0].previousTitle === 'string') {
+        title = postMergeRenames[0].previousTitle
+        titleOk = true
+      } else {
+        titleReason = 'missing-previous-title'
+      }
+    } else if (timeline.pageInfo?.hasNextPage) {
+      titleReason = 'title-history-truncated'
+    } else {
+      title = String(pr.title || '')
+      titleOk = true
+    }
+  }
+
+  let bodyOk = false
+  let body = ''
+  let bodyReason = 'ok'
+  const hasLastEdited = pr?.lastEditedAt !== null && pr?.lastEditedAt !== undefined && pr?.lastEditedAt !== ''
+  const lastEditedMs = hasLastEdited ? parseMs(pr.lastEditedAt) : null
+  const edits = pr?.userContentEdits
+  const hasPostMergeEditNode = Array.isArray(edits?.nodes) && edits.nodes.some((n) => {
+    const t = parseMs(n?.editedAt)
+    return t === null || t > mergedAtMs
+  })
+
+  if (!hasLastEdited && !hasPostMergeEditNode) {
+    body = String(pr?.body || '')
+    bodyOk = true
+  } else if (hasLastEdited && lastEditedMs !== null && lastEditedMs <= mergedAtMs && !hasPostMergeEditNode) {
+    body = String(pr?.body || '')
+    bodyOk = true
+  } else if (hasLastEdited && lastEditedMs === null) {
+    bodyReason = 'invalid-last-edited-at'
+  } else if (!edits || !Array.isArray(edits.nodes)) {
+    bodyReason = 'missing-edit-history'
+  } else {
+    let invalidEditTs = false
+    let latestPreMerge = null
+    for (const node of edits.nodes) {
+      if (!node || typeof node !== 'object') continue
+      const t = parseMs(node.editedAt)
+      if (t === null) {
+        invalidEditTs = true
+        break
+      }
+      if (t <= mergedAtMs && (latestPreMerge === null || t > latestPreMerge.t)) {
+        latestPreMerge = { t, diff: node.diff, deletedAt: node.deletedAt }
+      }
+    }
+    if (invalidEditTs) {
+      bodyReason = 'invalid-edit-timestamp'
+    } else if (latestPreMerge === null) {
+      bodyReason = edits.pageInfo?.hasNextPage ? 'edit-history-truncated' : 'no-pre-merge-body'
+    } else if (latestPreMerge.deletedAt || typeof latestPreMerge.diff !== 'string') {
+      bodyReason = 'pre-merge-body-deleted'
+    } else {
+      body = latestPreMerge.diff
+      bodyOk = true
+    }
+  }
+
+  return { titleOk, bodyOk, title, body, titleReason, bodyReason }
+}
+
+async function fetchPrUserContentEdits({ apiBase, owner, name, prNumber, mergedAtMs, token, fetchImpl }) {
+  const query = `
+    query($owner: String!, $name: String!, $number: Int!, $after: String) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          userContentEdits(first: 100, after: $after) {
+            pageInfo { hasNextPage endCursor }
+            nodes { editedAt diff deletedAt }
+          }
+        }
+      }
+    }
+  `
+  const nodes = []
+  let after = null
+  let hasNextPage = false
+  for (let page = 0; page < MAX_HISTORY_PAGES; page += 1) {
+    const resp = await githubGraphql(apiBase, {
+      query,
+      variables: { owner, name, number: prNumber, after },
+      token,
+      fetchImpl,
+    })
+    if (Array.isArray(resp.errors) && resp.errors.length > 0) {
+      throw new Error(`GraphQL userContentEdits error for PR #${prNumber}: ${resp.errors[0]?.message || 'unknown error'}`)
+    }
+    const conn = resp.data?.repository?.pullRequest?.userContentEdits
+    if (!conn || !Array.isArray(conn.nodes)) {
+      return { pageInfo: { hasNextPage: false }, nodes: null }
+    }
+    nodes.push(...conn.nodes)
+    hasNextPage = Boolean(conn.pageInfo?.hasNextPage)
+    after = conn.pageInfo?.endCursor || null
+
+    let sawPreMerge = false
+    let pageHasInvalidTs = false
+    for (const n of conn.nodes) {
+      const t = parseMs(n?.editedAt)
+      if (t === null) {
+        pageHasInvalidTs = true
+        break
+      }
+      if (t <= mergedAtMs) sawPreMerge = true
+    }
+    if (pageHasInvalidTs || sawPreMerge || !hasNextPage || !after) break
+  }
+  return { pageInfo: { hasNextPage }, nodes }
+}
+
+async function fetchPrTitleRenames({ apiBase, owner, name, prNumber, mergedAtMs, initialTimeline, token, fetchImpl }) {
+  const nodes = Array.isArray(initialTimeline?.nodes) ? [...initialTimeline.nodes] : []
+  let hasNextPage = Boolean(initialTimeline?.pageInfo?.hasNextPage)
+  let after = initialTimeline?.pageInfo?.endCursor || null
+
+  const alreadyHasPostMergeOrInvalid = () => nodes.some((n) => {
+    const t = parseMs(n?.createdAt)
+    return t === null || t > mergedAtMs
+  })
+
+  if (!hasNextPage || !after || alreadyHasPostMergeOrInvalid()) {
+    return { pageInfo: { hasNextPage }, nodes }
+  }
+
+  const query = `
+    query($owner: String!, $name: String!, $number: Int!, $after: String) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          timelineItems(first: 100, after: $after, itemTypes: [RENAMED_TITLE_EVENT]) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on RenamedTitleEvent {
+                createdAt
+                previousTitle
+                currentTitle
+              }
+            }
+          }
+        }
+      }
+    }
+  `
+  for (let page = 1; page < MAX_HISTORY_PAGES && hasNextPage && after; page += 1) {
+    const resp = await githubGraphql(apiBase, {
+      query,
+      variables: { owner, name, number: prNumber, after },
+      token,
+      fetchImpl,
+    })
+    if (Array.isArray(resp.errors) && resp.errors.length > 0) {
+      throw new Error(`GraphQL timelineItems error for PR #${prNumber}: ${resp.errors[0]?.message || 'unknown error'}`)
+    }
+    const conn = resp.data?.repository?.pullRequest?.timelineItems
+    if (!conn || !Array.isArray(conn.nodes)) {
+      return { pageInfo: { hasNextPage: true }, nodes }
+    }
+    nodes.push(...conn.nodes)
+    hasNextPage = Boolean(conn.pageInfo?.hasNextPage)
+    after = conn.pageInfo?.endCursor || null
+    if (alreadyHasPostMergeOrInvalid()) break
+  }
+  return { pageInfo: { hasNextPage }, nodes }
+}
+
+async function fetchMergedPrBatchViaGraphql({ apiBase, owner, name, prNumbers, token, fetchImpl }) {
+  const fields = prNumbers.map((num) => `
+    pr_${num}: pullRequest(number: ${num}) {
+      number
+      merged
+      mergedAt
+      baseRepository { nameWithOwner }
+      mergeCommit { oid }
+      title
+      body
+      lastEditedAt
+      timelineItems(first: 100, itemTypes: [RENAMED_TITLE_EVENT]) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          ... on RenamedTitleEvent {
+            createdAt
+            previousTitle
+            currentTitle
+          }
+        }
+      }
+    }
+  `).join('\n')
+  const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`
+  const resp = await githubGraphql(apiBase, {
+    query,
+    variables: { owner, name },
+    token,
+    fetchImpl,
+  })
+  const repoData = resp.data?.repository
+  const notFoundAliases = new Set()
+  const fatalErrors = []
+  for (const err of resp.errors || []) {
+    const alias = Array.isArray(err?.path) && err.path[0] === 'repository' && typeof err.path[1] === 'string'
+      ? err.path[1]
+      : null
+    if (err?.type === 'NOT_FOUND' && alias) {
+      notFoundAliases.add(alias)
+    } else {
+      fatalErrors.push(err)
+    }
+  }
+  if (!repoData || typeof repoData !== 'object' || fatalErrors.length > 0) {
+    const msg = fatalErrors[0]?.message || 'Missing repository data in GraphQL response'
+    throw new Error(`GitHub GraphQL PR query failed: ${msg}`)
+  }
+  const results = new Map()
+  for (const num of prNumbers) {
+    const alias = `pr_${num}`
+    if (notFoundAliases.has(alias) || repoData[alias] === null) {
+      results.set(num, null)
+    } else {
+      results.set(num, repoData[alias])
+    }
+  }
+  return results
 }
 
 async function runPool(items, concurrency, fn) {
@@ -470,53 +778,130 @@ export async function collectClosingIssuesForRelease({
   for (const n of commitIssues) addSource(n, 'commit')
 
   if (mergedPrNums.length > 0 && (token || fetchImpl !== fetch)) {
-    await runPool(mergedPrNums, concurrency, async (prNum) => {
+    const repoParts = String(repo || '').split('/')
+    if (repoParts.length !== 2 || !repoParts[0] || !repoParts[1]) {
+      throw new Error(`Invalid repository slug: ${String(repo)}`)
+    }
+    const [repoOwner, repoName] = repoParts
+    const batches = []
+    for (let i = 0; i < mergedPrNums.length; i += GRAPHQL_PR_BATCH_SIZE) {
+      batches.push(mergedPrNums.slice(i, i + GRAPHQL_PR_BATCH_SIZE))
+    }
+
+    await runPool(batches, Math.min(concurrency, 4), async (batch) => {
+      let batchMap
       try {
-        const pr = await githubJson(`${base}/repos/${repo}/pulls/${String(prNum)}`, {
+        batchMap = await fetchMergedPrBatchViaGraphql({
+          apiBase: base,
+          owner: repoOwner,
+          name: repoName,
+          prNumbers: batch,
           token,
           fetchImpl,
         })
-        if (!pr?.merged || !pr.merged_at) {
-          skippedPrs.push({ pr: prNum, reason: 'not-merged' })
-          return
-        }
-        const baseRepo = String(pr.base?.repo?.full_name || '').toLowerCase()
-        if (baseRepo && baseRepo !== repo.toLowerCase()) {
-          skippedPrs.push({ pr: prNum, reason: 'repo-mismatch' })
-          return
-        }
-        if (PURE_REVERT_PREFIX_RE.test(String(pr.title || '').trim())) {
-          skippedPrs.push({ pr: prNum, reason: 'revert-pr' })
-          return
-        }
-        const rawMergeSha = String(pr.merge_commit_sha || '').trim().toLowerCase()
-        const mergeSha = HEX_SHA_RE.test(rawMergeSha) ? rawMergeSha : ''
-        if (mergeSha && isShaInSet(mergeSha, revertedShas)) {
-          skippedPrs.push({ pr: prNum, reason: 'reverted' })
-          return
-        }
-        if (mergeSha && isCommitAncestor(mergeSha, baseRef, cwd)) {
-          skippedPrs.push({ pr: prNum, reason: 'already-in-base' })
-          return
-        }
-        if (mergeSha && headRefExistsLocally && !isCommitAncestor(mergeSha, headRef, cwd)) {
-          skippedPrs.push({ pr: prNum, reason: 'not-in-head' })
-          return
-        }
-        scannedPrs.push(prNum)
-        const extracted = extractEffectiveClosingIssueNumbers(`${pr.title || ''}\n${pr.body || ''}`, repo)
-        for (const num of extracted) {
-          if (num === prNum) continue
-          prIssues.add(num)
-          addSource(num, `PR #${prNum}`)
-        }
       } catch (err) {
-        if (err?.status === 404 || err?.status === 410) {
-          skippedPrs.push({ pr: prNum, reason: err.status === 410 ? 'gone' : 'not-found' })
-          return
+        for (const prNum of batch) {
+          errors.push({ pr: prNum, message: err?.message || String(err) })
         }
-        errors.push({ pr: prNum, message: err?.message || String(err) })
         if (!allowApiFailure) throw err
+        return
+      }
+
+      for (const prNum of batch) {
+        try {
+          const pr = batchMap.get(prNum)
+          if (!pr) {
+            skippedPrs.push({ pr: prNum, reason: 'not-found' })
+            continue
+          }
+          const mergedAt = pr.mergedAt ?? pr.merged_at
+          if (!pr.merged || !mergedAt) {
+            skippedPrs.push({ pr: prNum, reason: 'not-merged' })
+            continue
+          }
+          const baseRepo = String(pr.baseRepository?.nameWithOwner || pr.base?.repo?.full_name || '').toLowerCase()
+          if (baseRepo && baseRepo !== repo.toLowerCase()) {
+            skippedPrs.push({ pr: prNum, reason: 'repo-mismatch' })
+            continue
+          }
+          const rawMergeSha = String(pr.mergeCommit?.oid || pr.merge_commit_sha || '').trim().toLowerCase()
+          const mergeSha = HEX_SHA_RE.test(rawMergeSha) ? rawMergeSha : ''
+          if (mergeSha && isShaInSet(mergeSha, revertedShas)) {
+            skippedPrs.push({ pr: prNum, reason: 'reverted' })
+            continue
+          }
+          if (mergeSha && isCommitAncestor(mergeSha, baseRef, cwd)) {
+            skippedPrs.push({ pr: prNum, reason: 'already-in-base' })
+            continue
+          }
+          if (mergeSha && headRefExistsLocally && !isCommitAncestor(mergeSha, headRef, cwd)) {
+            skippedPrs.push({ pr: prNum, reason: 'not-in-head' })
+            continue
+          }
+
+          const mergedAtMs = parseMs(mergedAt)
+          if (mergedAtMs === null) {
+            skippedPrs.push({ pr: prNum, reason: 'invalid-merged-at' })
+            continue
+          }
+
+          let hydratedPr = pr
+          if (pr.timelineItems?.pageInfo?.hasNextPage) {
+            const fullTimeline = await fetchPrTitleRenames({
+              apiBase: base,
+              owner: repoOwner,
+              name: repoName,
+              prNumber: prNum,
+              mergedAtMs,
+              initialTimeline: pr.timelineItems,
+              token,
+              fetchImpl,
+            })
+            hydratedPr = { ...hydratedPr, timelineItems: fullTimeline }
+          }
+
+          const lastEditedMs = pr.lastEditedAt ? parseMs(pr.lastEditedAt) : null
+          const needsEditHistory = pr.lastEditedAt !== null && pr.lastEditedAt !== undefined && pr.lastEditedAt !== ''
+            && (lastEditedMs === null || lastEditedMs > mergedAtMs)
+            && !Array.isArray(pr.userContentEdits?.nodes)
+          if (needsEditHistory && lastEditedMs !== null) {
+            const edits = await fetchPrUserContentEdits({
+              apiBase: base,
+              owner: repoOwner,
+              name: repoName,
+              prNumber: prNum,
+              mergedAtMs,
+              token,
+              fetchImpl,
+            })
+            hydratedPr = { ...hydratedPr, userContentEdits: edits }
+          }
+
+          const resolved = resolvePrTextAtMerge(hydratedPr)
+          if (!resolved.titleOk) {
+            skippedPrs.push({ pr: prNum, reason: resolved.titleReason })
+            continue
+          }
+          if (PURE_REVERT_PREFIX_RE.test(resolved.title.trim())) {
+            skippedPrs.push({ pr: prNum, reason: 'revert-pr' })
+            continue
+          }
+          if (!resolved.bodyOk) {
+            skippedPrs.push({ pr: prNum, reason: resolved.bodyReason })
+            continue
+          }
+
+          scannedPrs.push(prNum)
+          const extracted = extractEffectiveClosingIssueNumbers(`${resolved.title}\n${resolved.body}`, repo)
+          for (const num of extracted) {
+            if (num === prNum) continue
+            prIssues.add(num)
+            addSource(num, `PR #${prNum}`)
+          }
+        } catch (err) {
+          errors.push({ pr: prNum, message: err?.message || String(err) })
+          if (!allowApiFailure) throw err
+        }
       }
     })
   }
@@ -669,7 +1054,10 @@ export async function closeMissedIssuesOnMain({
       }
       throw err
     }
-    if (issue?.pull_request) {
+    if (!issue || typeof issue !== 'object') {
+      throw new Error(`Invalid issue response from GitHub API for #${issueNum}`)
+    }
+    if (issue.pull_request) {
       skipped.push({ issue: issueNum, reason: 'is-pull-request' })
       continue
     }

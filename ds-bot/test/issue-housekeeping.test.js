@@ -6,6 +6,8 @@ import {
   evaluateDuplicateIssue,
   evaluateNeedsInfoIssue,
   extractCanonicalIssueNumbers,
+  extractIssueNumbersFromBranchName,
+  isIssuePinned,
   paginate,
   runIssueHousekeeping,
 } from '../../scripts/issue-housekeeping.mjs'
@@ -133,6 +135,211 @@ describe('issue-housekeeping', () => {
     })
     assert.equal(reopened.action, 'skip')
     assert.equal(reopened.reason, 'recently-active')
+
+    // Reopened 8 days ago with only the pre-close warning -> must re-warn, NOT immediately close!
+    const reopenedWarn = evaluateNeedsInfoIssue({
+      issue: baseIssue,
+      events: [
+        { event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) },
+        { event: 'reopened', created_at: daysAgo(8) },
+      ],
+      comments: [
+        {
+          created_at: daysAgo(20),
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: `${STALE_MARKER}\nold reminder before close`,
+        },
+      ],
+      now: NOW,
+    })
+    assert.equal(reopenedWarn.action, 'warn')
+    assert.equal(reopenedWarn.reason, 'inactive-needs-info')
+
+    // Reopened 16 days ago with a NEW trusted warning 8 days ago -> closes after the fresh grace period
+    const reopenedClose = evaluateNeedsInfoIssue({
+      issue: baseIssue,
+      events: [
+        { event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(40) },
+        { event: 'reopened', created_at: daysAgo(16) },
+      ],
+      comments: [
+        {
+          created_at: daysAgo(30),
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: `${STALE_MARKER}\nold reminder`,
+        },
+        {
+          created_at: daysAgo(8),
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: `${STALE_MARKER}\nnew reminder after reopen`,
+        },
+      ],
+      now: NOW,
+    })
+    assert.equal(reopenedClose.action, 'close')
+    assert.equal(reopenedClose.reason, 'expired-after-warning')
+
+    // Malformed reopened timestamp fails closed
+    const badReopen = evaluateNeedsInfoIssue({
+      issue: baseIssue,
+      events: [
+        { event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) },
+        { event: 'reopened', created_at: 'not-a-date' },
+      ],
+      now: NOW,
+    })
+    assert.equal(badReopen.action, 'skip')
+    assert.equal(badReopen.reason, 'invalid-reopened-event')
+  })
+
+  it('protects GitHub-pinned issues (without pinned label) and open PR fix/feat branches across both housekeeping paths', () => {
+    // Pin event helper edge cases
+    assert.equal(isIssuePinned([]), false)
+    assert.equal(isIssuePinned([{ event: 'pinned', created_at: daysAgo(5) }]), true)
+    assert.equal(isIssuePinned([
+      { event: 'pinned', created_at: daysAgo(10) },
+      { event: 'unpinned', created_at: daysAgo(5) },
+    ]), false)
+    assert.equal(isIssuePinned([
+      { event: 'pinned', created_at: daysAgo(10) },
+      { event: 'unpinned', created_at: daysAgo(5) },
+      { event: 'pinned', created_at: daysAgo(1) },
+    ]), true)
+    assert.equal(isIssuePinned([
+      { event: 'unpinned', created_at: daysAgo(5) },
+      { event: 'pinned', created_at: daysAgo(10) },
+    ]), false)
+    assert.equal(isIssuePinned([{ event: 'pinned' }]), true)
+
+    // Pinned needs-info issue (no `pinned` label!) must be skipped even after expired warning
+    const pinnedNeedsInfo = evaluateNeedsInfoIssue({
+      issue: {
+        number: 210,
+        state: 'open',
+        user: { login: 'reporter' },
+        created_at: daysAgo(30),
+        labels: [{ name: 'needs-info' }, { name: 'P2' }],
+      },
+      events: [
+        { event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(25) },
+        { event: 'pinned', created_at: daysAgo(20) },
+      ],
+      comments: [
+        {
+          created_at: daysAgo(10),
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: `${STALE_MARKER}\nreminder`,
+        },
+      ],
+      now: NOW,
+    })
+    assert.equal(pinnedNeedsInfo.action, 'skip')
+    assert.equal(pinnedNeedsInfo.reason, 'pinned-issue')
+
+    // Once unpinned, needs-info evaluation resumes normally
+    const unpinnedNeedsInfo = evaluateNeedsInfoIssue({
+      issue: {
+        number: 210,
+        state: 'open',
+        user: { login: 'reporter' },
+        created_at: daysAgo(30),
+        labels: [{ name: 'needs-info' }, { name: 'P2' }],
+      },
+      events: [
+        { event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(25) },
+        { event: 'pinned', created_at: daysAgo(20) },
+        { event: 'unpinned', created_at: daysAgo(15) },
+      ],
+      comments: [
+        {
+          created_at: daysAgo(10),
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: `${STALE_MARKER}\nreminder`,
+        },
+      ],
+      now: NOW,
+    })
+    assert.equal(unpinnedNeedsInfo.action, 'close')
+
+    // Pinned duplicate issue (no `pinned` label!) must be skipped even when canonical is completed
+    const pinnedDup = evaluateDuplicateIssue({
+      issue: { number: 211, state: 'open', labels: [{ name: 'duplicate' }] },
+      canonicalNumbers: [99],
+      canonicalIssuesByNum: new Map([[99, { number: 99, state: 'closed', state_reason: 'completed' }]]),
+      timelineEvents: [
+        { event: 'marked_as_duplicate', duplicate: { number: 99 }, created_at: daysAgo(10) },
+        { event: 'pinned', created_at: daysAgo(2) },
+      ],
+    })
+    assert.equal(pinnedDup.action, 'skip')
+    assert.equal(pinnedDup.reason, 'pinned-issue')
+
+    // Branch name issue extraction: matches documented patterns, ignores versions & timestamps
+    assert.deepEqual([...extractIssueNumbersFromBranchName('fix/123-timeout')], [123])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('feat/1446-group-diffs')], [1446])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('fix/s21-3965-report-back')], [3965])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('fix/hot-789-crash')], [789])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('chore/2321-ci-green')], [2321])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('fix/issue-321-check')], [321])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('fix/42')], [42])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('hotfix/0.4.2-mail-toggle')], [])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('chore/release-0.4.14')], [])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('devin/1796546226-android-attach')], [])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('perf/1350k-budget')], [])
+    assert.deepEqual([...extractIssueNumbersFromBranchName('fix/node22-win-ci')], [])
+
+    // Branch-only PR reference (no #N or URL in title/body) protects BOTH needs-info and duplicate
+    const branchOnlyRefs = collectOpenPrReferencedIssues([
+      {
+        number: 950,
+        title: 'Retry delivery on transient error',
+        head: { ref: 'fix/123-timeout' },
+        body: 'No hash reference or URL here.',
+      },
+      {
+        number: 951,
+        title: 'Group diff UI',
+        head: { ref: 'feat/124-group-diffs' },
+        body: '',
+      },
+    ], 'Fei-Craft/DS-Bot')
+    assert.equal(branchOnlyRefs.has(123), true)
+    assert.equal(branchOnlyRefs.has(124), true)
+
+    const needsInfoProtectedByBranch = evaluateNeedsInfoIssue({
+      issue: {
+        number: 123,
+        state: 'open',
+        user: { login: 'reporter' },
+        created_at: daysAgo(30),
+        labels: [{ name: 'needs-info' }],
+      },
+      events: [{ event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(25) }],
+      comments: [{
+        created_at: daysAgo(10),
+        user: { login: 'github-actions[bot]' },
+        author_association: 'NONE',
+        body: `${STALE_MARKER}\nreminder`,
+      }],
+      openPrReferencedIssues: branchOnlyRefs,
+      now: NOW,
+    })
+    assert.equal(needsInfoProtectedByBranch.action, 'skip')
+    assert.equal(needsInfoProtectedByBranch.reason, 'has-open-pr')
+
+    const dupProtectedByBranch = evaluateDuplicateIssue({
+      issue: { number: 124, state: 'open', labels: [{ name: 'duplicate' }] },
+      canonicalNumbers: [99],
+      canonicalIssuesByNum: new Map([[99, { number: 99, state: 'closed', state_reason: 'completed' }]]),
+      openPrReferencedIssues: branchOnlyRefs,
+    })
+    assert.equal(dupProtectedByBranch.action, 'skip')
+    assert.equal(dupProtectedByBranch.reason, 'has-open-pr')
   })
 
   it('protects P0, maintainer, needs-decision, upstream, and open-PR (both #N and full URL) issues', () => {
@@ -233,7 +440,24 @@ describe('issue-housekeeping', () => {
       [],
     )
 
-    // Reopened duplicate issue invalidates all prior marks & comments (prevents infinite re-close loop)
+    // A NEW maintainer comment posted AFTER an explicit undo IS accepted
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [
+          { event: 'marked_as_duplicate', duplicate: { number: 2647 }, created_at: daysAgo(10) },
+          { event: 'unmarked_as_duplicate', created_at: daysAgo(5) },
+        ],
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #2647', created_at: daysAgo(10) },
+          { author_association: 'OWNER', body: 'Actually duplicate of #2700', created_at: daysAgo(2) },
+        ],
+      }),
+      [2700],
+    )
+
+    // Reopened duplicate issue invalidates all prior marks & comments (prevents infinite re-close loop),
+    // including when reopened lacks a parseable timestamp (fail closed).
     assert.deepEqual(
       extractCanonicalIssueNumbers({
         issue: dupIssue,
@@ -243,6 +467,19 @@ describe('issue-housekeeping', () => {
         ],
         comments: [
           { author_association: 'OWNER', body: 'Duplicate of #2647', created_at: daysAgo(10) },
+        ],
+      }),
+      [],
+    )
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [
+          { event: 'marked_as_duplicate', duplicate: { number: 2647 }, created_at: daysAgo(10) },
+          { event: 'reopened' },
+        ],
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #2647', created_at: daysAgo(1) },
         ],
       }),
       [],
@@ -278,7 +515,7 @@ describe('issue-housekeeping', () => {
     )
   })
 
-  it('enforces same-origin and max-page guard in paginate()', async () => {
+  it('enforces same-origin, max-page, and valid-JSON array guards in paginate() and fails closed on unreadable 200 responses', async () => {
     await assert.rejects(
       () => paginate('https://api.github.com/repos/Fei-Craft/DS-Bot/issues', {
         fetchImpl: async () => jsonResp([], 200, { link: '<https://attacker.example/steal>; rel="next"' }),
@@ -292,6 +529,58 @@ describe('issue-housekeeping', () => {
       }),
       /Pagination limit/u,
     )
+
+    // HTTP 200 with malformed HTML body must throw rather than silently returning an empty page
+    await assert.rejects(
+      () => paginate('https://api.github.com/repos/Fei-Craft/DS-Bot/pulls?state=open', {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => '' },
+          text: async () => '<html>Maintenance</html>',
+        }),
+      }),
+      /Invalid JSON from GitHub API/u,
+    )
+
+    // HTTP 200 with non-array JSON (or empty body) must throw rather than silently dropping items
+    await assert.rejects(
+      () => paginate('https://api.github.com/repos/Fei-Craft/DS-Bot/pulls?state=open', {
+        fetchImpl: async () => jsonResp({ message: 'unexpected object' }, 200),
+      }),
+      /Expected array from GitHub API/u,
+    )
+    await assert.rejects(
+      () => paginate('https://api.github.com/repos/Fei-Craft/DS-Bot/pulls?state=open', {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => '' },
+          text: async () => '',
+        }),
+      }),
+      /Expected array from GitHub API/u,
+    )
+
+    // End-to-end: malformed 200 on open PRs aborts runIssueHousekeeping with zero writes
+    const writes = []
+    await assert.rejects(
+      () => runIssueHousekeeping({
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake',
+        dryRun: false,
+        now: NOW,
+        fetchImpl: async (url, init = {}) => {
+          if ((init.method || 'GET') !== 'GET') writes.push({ url, method: init.method })
+          if (url.includes('/pulls?state=open')) {
+            return { ok: true, status: 200, headers: { get: () => '' }, text: async () => '<html>200 Bad HTML</html>' }
+          }
+          return jsonResp([])
+        },
+      }),
+      /Invalid JSON from GitHub API/u,
+    )
+    assert.equal(writes.length, 0)
   })
 
   it('closes duplicate before needs-info so dual-labeled issues are never double-acted, and respects dryRun/maxActions', async () => {
@@ -383,5 +672,45 @@ describe('issue-housekeeping', () => {
       const res = spawnSync(process.execPath, [scriptPath, ...badArgs], { encoding: 'utf8' })
       assert.notEqual(res.status, 0, `${badArgs.join(' ')} must fail closed`)
     }
+  })
+
+  it('end-to-end runIssueHousekeeping protects GitHub-pinned issues via events/timeline even without a pinned label', async () => {
+    const writes = []
+    const pinnedDup = { number: 40, state: 'open', labels: [{ name: 'duplicate' }] }
+    const pinnedNeedsInfo = { number: 41, state: 'open', user: { login: 'rep' }, labels: [{ name: 'needs-info' }] }
+    const fetchImpl = async (url, init = {}) => {
+      if ((init.method || 'GET') !== 'GET') writes.push({ url, method: init.method })
+      if (url.includes('/pulls?state=open')) return jsonResp([])
+      if (url.includes('labels=duplicate')) return jsonResp([pinnedDup])
+      if (url.includes('labels=needs-info')) return jsonResp([pinnedNeedsInfo])
+      if (url.includes('/issues/40/timeline')) {
+        return jsonResp([
+          { event: 'marked_as_duplicate', duplicate: { number: 400 }, created_at: daysAgo(5) },
+          { event: 'pinned', created_at: daysAgo(2) },
+        ])
+      }
+      if (url.includes('/issues/400')) return jsonResp({ number: 400, state: 'closed', state_reason: 'completed' })
+      if (url.includes('/issues/41/events')) {
+        return jsonResp([
+          { event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(20) },
+          { event: 'pinned', created_at: daysAgo(1) },
+        ])
+      }
+      if (url.includes('/comments')) return jsonResp([])
+      return jsonResp({})
+    }
+
+    const res = await runIssueHousekeeping({
+      repo: 'Fei-Craft/DS-Bot',
+      token: 'fake',
+      dryRun: false,
+      now: NOW,
+      fetchImpl,
+    })
+
+    assert.equal(writes.length, 0)
+    assert.equal(res.actions.length, 0)
+    assert.ok(res.skipped.some((s) => s.kind === 'duplicate' && s.issue === 40 && s.reason === 'pinned-issue'))
+    assert.ok(res.skipped.some((s) => s.kind === 'needs-info' && s.issue === 41 && s.reason === 'pinned-issue'))
   })
 })
