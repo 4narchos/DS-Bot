@@ -382,8 +382,20 @@ export function install(rt) {
   // of colliding with a registration the dying fiber still reserves.
   function discardFiber(fiber) {
     if (!fiber) return
-    if (fiber.state === 4) return
-    const disposal = Promise.resolve().then(() => fiber.dispose()).catch(() => {})
+    if (fiber.state === 4 && !fiber.inertia) return
+    const disposal = Promise.resolve().then(async () => {
+      if (fiber.state !== 4) {
+        try { await fiber.dispose?.() } catch {}
+      }
+      // An externally disposed UNLOADING fiber may resolve dispose() at once
+      // while its real unload promise still lives on `fiber.inertia` and keeps
+      // its `'dsh-cua'` registration reserved until cleanup finishes.
+      let prev
+      while (fiber.inertia && fiber.inertia !== prev) {
+        prev = fiber.inertia
+        try { await prev } catch {}
+      }
+    })
     const chain = (selfMountDisposal ?? Promise.resolve()).then(() => disposal)
     selfMountDisposal = chain
     // The pending marker clears itself once the chain settles, so it only ever
@@ -1041,10 +1053,17 @@ export function install(rt) {
           return
         }
       } catch (error) {
+        if (stopped || !enabled()) {
+          const fiber = providerFiber
+          providerFiber = undefined
+          discardFiber(fiber)
+          return
+        }
         // A registration collision means someone else claimed the seat first — which is
         // exactly what adoption exists for: re-classify instead of reporting a failure.
         if (adoptAfterCollision()) return
         await unmountProvider().catch(() => {})
+        if (stopped || !enabled()) return
         if (cuaEnabledOn === false && service('computerUse')?.providerName === BUILTIN_PROVIDER_NAME) {
           setProviderStatus(builtinAvailability(compositionProviderRows()))
           return
@@ -1150,7 +1169,7 @@ export function install(rt) {
     // so an adopted ready seat leaves here too, revoking. A foreign provider on
     // the seat still classifies as occupied below — the built-in switch says
     // nothing about somebody else's computer use.
-    if (composition.present && cuaEnabledOn === false && (seat === undefined || seat === BUILTIN_PROVIDER_NAME)) {
+    if (cuaEnabledOn === false && ((composition.present && seat === undefined) || (seat === BUILTIN_PROVIDER_NAME && !ownSeatLingering()))) {
       const next = builtinAvailability(composition)
       if (next.state !== providerStatus.state || next.message !== providerStatus.message || next.reason !== providerStatus.reason) setProviderStatus(next)
       return true
@@ -1257,6 +1276,7 @@ export function install(rt) {
   // `dsh-cua` seat that is our own dying registration, or the closing unload of
   // a built-in whose switch is off, is not a built-in to adopt.
   function adoptAfterCollision() {
+    if (stopped || !enabled()) return false
     if (service('computerUse')?.providerName !== BUILTIN_PROVIDER_NAME) return false
     if (cuaEnabledOn === false || ownSeatLingering()) return false
     adoptBuiltinSeat()
@@ -2524,7 +2544,7 @@ export function install(rt) {
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (bot === undefined || !rt.isBotSession(sessionId)) return next()
     if (pointerQuestion !== undefined) {
-      const allowed = enabled() && pendingGlobalDisableCount === 0 && levelAllows(effectiveLevelOf(bot), 'foreground')
+      const allowed = enabled() && pendingGlobalDisableCount === 0 && seatLostReason() === undefined && levelAllows(effectiveLevelOf(bot), 'foreground')
       const choice = allowed ? (pointerQuestion.intent?.approve ?? ALLOW_LABEL) : (pointerQuestion.intent?.reject ?? DENY_LABEL)
       return { answers: [{ id: pointerQuestion.id, selected: [choice] }] }
     }
@@ -2544,6 +2564,8 @@ export function install(rt) {
     }
     if (!enabled()) return cancelConsent('Computer use is off.')
     if (pendingGlobalDisableCount > 0) return cancelConsent('Computer use was turned off before the consent could be used.')
+    const seatLost = seatLostReason()
+    if (seatLost !== undefined) return cancelConsent(seatLost)
     const subject = question.intent?.subject
     const app = legacy
       ? {

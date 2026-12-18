@@ -1695,6 +1695,231 @@ test('#4150 R5: the switch observer activating synchronously at install hits no 
   assert.equal(runtime.computerStatus().state, 'off')
 })
 
+// R6: closing the final blind-review boundary findings.
+test('#4150 R6 P1-1: a rejected mount after setEnabled(false) neither adopts dsh-cua nor clobbers off status', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  let rejectMount
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  const fibers = withProvider(ctx, services)
+  const basePlugin = ctx.plugin
+  let disposedUnmounted = false
+  ctx.plugin = (module, config) => {
+    const fiber = basePlugin(module, config)
+    if (config !== undefined) {
+      const origDispose = fiber.dispose
+      fiber.dispose = async () => {
+        disposedUnmounted = true
+        return origDispose()
+      }
+      fiber.await = () => new Promise((_, reject) => { rejectMount = reject })
+    }
+    return fiber
+  }
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  const retry = rt.computerEndpoint('provider-retry', {})
+  for (let i = 0; i < 20 && rejectMount === undefined; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.ok(rejectMount, 'provider mount must be awaiting')
+  await rt.computerEndpoint('set-enabled', { enabled: false })
+  assert.deepEqual(rt.computerStatus(), { state: 'off' })
+  // Simulate built-in claiming dsh-cua right as the cancelled mount rejects.
+  services.computerUse.providerName = 'dsh-cua'
+  rejectMount(new Error('A provider is already registered: dsh-cua'))
+  await retry
+  assert.equal(disposedUnmounted, true)
+  assert.deepEqual(rt.computerStatus(), { state: 'off' }, 'a rejected mount after disable must not adopt dsh-cua or overwrite off')
+  assert.equal(fibers.filter(entry => entry.config !== undefined).length, 0)
+})
+
+test('#4150 R6 P1-1: a missing/error rejection after setEnabled(false) or ctx.dispose() leaves off/stopped intact', async (t) => {
+  // Part A: setEnabled(false) while package import is in flight, then ERR_MODULE_NOT_FOUND rejects.
+  {
+    const { ctx, home, rt } = setup()
+    t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+    let rejectImport
+    const services = {
+      loader: {
+        import: (name) => {
+          if (name === '@deepseek-ai/dsh-cua') return Promise.resolve({ name })
+          return new Promise((_, reject) => { rejectImport = reject })
+        },
+      },
+      agents: { list: () => [] },
+    }
+    ctx.get = name => services[name]
+    withProvider(ctx, services)
+    await rt.load()
+    await rt.computerEndpoint('set-enabled', { enabled: true })
+    const retry = rt.computerEndpoint('provider-retry', {})
+    for (let i = 0; i < 20 && rejectImport === undefined; i += 1) await new Promise(resolve => setImmediate(resolve))
+    assert.ok(rejectImport, 'provider import must be pending')
+    await rt.computerEndpoint('set-enabled', { enabled: false })
+    assert.deepEqual(rt.computerStatus(), { state: 'off' })
+    rejectImport(Object.assign(new Error('Cannot find package'), { code: 'ERR_MODULE_NOT_FOUND' }))
+    await retry
+    assert.deepEqual(rt.computerStatus(), { state: 'off' }, 'missing rejection after disable must not clobber off')
+  }
+  // Part B: ctx.dispose() while mount is in flight, then collision rejects with dsh-cua present.
+  {
+    const { ctx, home, rt } = setup()
+    t.after(() => { rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+    let rejectMount
+    const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+    ctx.get = name => services[name]
+    withProvider(ctx, services)
+    const basePlugin = ctx.plugin
+    ctx.plugin = (module, config) => {
+      const fiber = basePlugin(module, config)
+      if (config !== undefined) fiber.await = () => new Promise((_, reject) => { rejectMount = reject })
+      return fiber
+    }
+    await rt.load()
+    await rt.computerEndpoint('set-enabled', { enabled: true })
+    const retry = rt.computerEndpoint('provider-retry', {})
+    for (let i = 0; i < 20 && rejectMount === undefined; i += 1) await new Promise(resolve => setImmediate(resolve))
+    assert.ok(rejectMount)
+    await ctx.dispose()
+    services.computerUse.providerName = 'dsh-cua'
+    rejectMount(new Error('A provider is already registered: dsh-cua'))
+    await retry
+    assert.notEqual(rt.computerStatus().state, 'ready', 'stopped runtime must never adopt dsh-cua on late rejection')
+    assert.notEqual(rt.computerStatus().state, 'error', 'stopped runtime must never report error on late rejection')
+  }
+})
+
+test('#4150 R6 P1-2: computerConsent refuses pointer and app-access fast paths (full/Always/once) when seat is lost', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctx, rt, services } = await adoptedComposition(t)
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  assert.ok(consent)
+  const appQuestion = {
+    id: 'cua-app-access',
+    intent: { subject: { name: 'Notes', id: 'com.apple.Notes', executablePath: '/System/Applications/Notes.app/Contents/MacOS/Notes' } },
+  }
+  const pointerQuestions = [
+    { id: 'cua-system-input', intent: { approve: 'Allow', reject: 'Deny' } },
+    { id: 'cua-mouse-control', intent: { approve: 'Allow', reject: 'Deny' } },
+  ]
+  // 1) Pointer fast path while healthy -> Allow; after seat displaced -> Deny.
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' })
+  for (const pq of pointerQuestions) {
+    const ok = await consent({ agent: { id: 'w1' }, questions: [pq] }, async () => assert.fail('must answer'))
+    assert.deepEqual(ok.answers[0].selected, ['Allow'])
+  }
+  services.computerUse.providerName = 'evil-cua'
+  for (const pq of pointerQuestions) {
+    const denied = await consent({ agent: { id: 'w1' }, questions: [pq] }, async () => assert.fail('must answer'))
+    assert.deepEqual(denied.answers[0].selected, ['Deny'], `${pq.id} must deny when seat is occupied by a third party`)
+  }
+  // 2) App-access fast path: full level -> Deny when seat is lost.
+  services.computerUse.providerName = 'dsh-cua'
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' })
+  services.computerUse.providerName = 'evil-cua'
+  const fullDenied = await consent({ agent: { id: 'w1' }, questions: [appQuestion] }, async () => assert.fail('must answer'))
+  assert.deepEqual(fullDenied.answers[0].selected, ['Deny'], 'full-level fast path must cancel when seat is lost')
+  // 3) App-access fast path: Always grant -> Deny when seat is empty.
+  services.computerUse.providerName = 'dsh-cua'
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  rt.botOf('w1').computer.apps = { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } }
+  services.computerUse.providerName = undefined
+  const alwaysDenied = await consent({ agent: { id: 'w1' }, questions: [appQuestion] }, async () => assert.fail('must answer'))
+  assert.deepEqual(alwaysDenied.answers[0].selected, ['Deny'], 'Always-grant fast path must cancel when seat is lost')
+  // 4) App-access fast path: cached once decision -> Deny when built-in switch turns off while dsh-cua lingers.
+  services.computerUse.providerName = 'dsh-cua'
+  rt.botOf('w1').computer.apps = {}
+  const firstAsk = consent({ agent: { id: 'w1' }, questions: [appQuestion] }, async () => assert.fail('must answer'))
+  let ask
+  for (let i = 0; i < 10 && ask === undefined; i += 1) {
+    await new Promise(resolve => setImmediate(resolve))
+    ask = Object.values(rt.computerLive().asks)[0]
+  }
+  assert.ok(ask)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' }), true)
+  assert.deepEqual((await firstAsk).answers[0].selected, ['Allow for this session'])
+  // Confirm once fast path works while healthy.
+  assert.deepEqual((await consent({ agent: { id: 'w1' }, questions: [appQuestion] }, async () => assert.fail('must answer'))).answers[0].selected, ['Allow for this session'])
+  // Now switch off built-in while seat still lingers as dsh-cua.
+  ctx.mockAvailability('cuaEnabled', false)
+  ctx.mockInjectSync()
+  assert.equal(services.computerUse.providerName, 'dsh-cua')
+  const onceDenied = await consent({ agent: { id: 'w1' }, questions: [appQuestion] }, async () => assert.fail('must answer'))
+  assert.deepEqual(onceDenied.answers[0].selected, ['Deny'], 'once fast path must cancel when built-in switch is off')
+})
+
+test('#4150 R6 P1-3: turning off built-in switch revokes adopted dsh-cua at once even without cua-runtime composition rows', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: 'dsh-cua' },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  // Loader has NO cua-runtime composition rows at all.
+  withCompositionLoader(services, [])
+  ctx.mockInjectSync()
+  withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  const { pending, ask } = await openAppAccessAsk(ctx, rt)
+  // Built-in switch turns off while dsh-cua still lingers on the seat during unload.
+  ctx.mockAvailability('cuaEnabled', false)
+  ctx.mockInjectSync()
+  assert.equal(services.computerUse.providerName, 'dsh-cua')
+  assert.equal(rt.computerStatus().state, 'missing')
+  assert.equal(rt.computerStatus().reason, 'builtin-off')
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false)
+  assert.notEqual(rt.botOf('w1').computer?.level, 'full')
+  assert.equal((await pending).kind, 'deny')
+  assert.deepEqual(rt.computerLive().asks, {})
+})
+
+test('#4150 R6 P2: discardFiber awaits fiber.inertia on an externally-disposed UNLOADING fiber before clearing ownSeatLingering', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  const fibers = withProvider(ctx, services, { providerName: 'dsh-cua' })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua' })
+  const old = fibers.find(entry => entry.config !== undefined)
+  // External dispose already moved the fiber into UNLOADING with an active inertia
+  // promise; calling fiber.dispose() again returns immediately while inertia still
+  // holds the `dsh-cua` seat reservation until cleanup completes.
+  let releaseInertia
+  old.fiber.state = 5
+  old.fiber.inertia = new Promise((resolve) => {
+    releaseInertia = () => {
+      services.computerUse.providerName = undefined
+      old.fiber.state = 4
+      old.fiber.inertia = undefined
+      const idx = fibers.indexOf(old)
+      if (idx >= 0) fibers.splice(idx, 1)
+      resolve()
+    }
+  })
+  old.fiber.dispose = async () => {}
+  // Degrade the self-mount; discardFiber runs and fiber.dispose() resolves at once,
+  // yet inertia is still open and the seat still reads `dsh-cua`.
+  ctx.emit('tools/change')
+  for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(services.computerUse.providerName, 'dsh-cua')
+  assert.notEqual(rt.computerStatus().shared, true, 'must not adopt our own still-unloading dsh-cua fiber while inertia is pending')
+  // Once inertia finishes releasing the seat, retry cleanly mounts a fresh self-mount.
+  releaseInertia()
+  for (let i = 0; i < 10; i += 1) await new Promise(resolve => setImmediate(resolve))
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua' })
+})
+
 // Give w1 an Always grant on Notes and one admitted click, so it holds a lease.
 // Shared by the self-mount revocation test; mirrors adoptedReadyBot without the
 // shared-provider preconditions.
