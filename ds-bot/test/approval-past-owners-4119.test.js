@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1614,4 +1615,273 @@ test('P1-4: Always allow refuses permanent extraDirs grant if segment rotates be
   rt.state.rooms.r1.sessions.b1 = 'g-b1-s3'
   await rt.save()
   assert.equal(prepared.verifySync(), false)
+})
+
+test('P1-1 (redaction): state.switching / pastOwners group approvals mask vault values with the real redactor before view, SQLite, events, and the External API', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-4119-vault-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Ops', sessionId: 'b1-cur', createdAt: 1 },
+    },
+    rooms: {
+      r1: {
+        id: 'r1',
+        sessionId: 'r1-relay',
+        name: 'Vault Room',
+        members: ['b1'],
+        sessions: { b1: 'g-b1-cur' },
+        segments: { b1: [{ sessionId: 'g-b1-old', endedAt: 100 }] },
+        log: [],
+      },
+    },
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    views: {},
+    switching: {
+      'g-b1-sw': { botId: 'b1', roomId: 'r1', since: 110 },
+    },
+    prefs: {},
+  }))
+
+  const ctx = fakeContext()
+  const fireApprovals = (request, next) => [...(ctx.listeners.get('approval/request') ?? [])]
+    .reduce((rest, listener) => () => listener(request, rest), next)().then(outcome => [outcome])
+  const baseGet = ctx.get
+  ctx.get = (name) => name === 'approval'
+    ? { request: async req => (await fireApprovals(req, () => new Promise(() => {})))[0] }
+    : baseGet(name)
+  ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
+  ctx.sessions = { flush: async () => {}, rename: async () => {} }
+  ctx.sessionController = {
+    resolveAgent: async sid => ({ agent: agentOf(sid) }),
+    page: async () => ({ records: [], hasMore: false }),
+    prompt: async () => ({ ok: true }),
+  }
+
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  await rt.load()
+  rt.state.switching['g-b1-sw'] = { botId: 'b1', roomId: 'r1', since: Date.now() }
+
+  const secret = { name: 'DEPLOY_TOKEN', purpose: 'private deploy purpose', value: `tok-${randomBytes(12).toString('hex')}` }
+  assert.equal((await rt.secretEndpoint('secret-set', { ...secret, scope: ['b1'] }))?.name, secret.name)
+  const leaks = text => [secret.value, secret.name, secret.purpose].filter(raw => String(text).includes(raw))
+
+  // The switching part is in no live/archived Session index: before the fix the vault
+  // treated it as a non-group Session and passed approval text through unmasked.
+  assert.equal(rt.groupOwners.has('g-b1-sw'), false)
+  assert.equal(rt.pastOwners.has('g-b1-sw'), false)
+  assert.equal(rt.selfOf('g-b1-sw'), undefined)
+  assert.equal(rt.redactGroupVault('g-b1-sw', `${secret.name}: ${secret.value}`), '[secret]: [secret]')
+  assert.equal(rt.redactGroupVaultScope({ sessionId: 'sub-unknown', botId: 'b1', roomId: 'r1' }, secret.value), '[secret]')
+  assert.equal(rt.redactGroupVaultScope({ sessionId: 'b1-cur', botId: 'b1' }, secret.value), secret.value)
+
+  // Real SQLite Works bound to the historical parts so openCoordWait persists their reasons.
+  const db = rt.coordDb
+  for (const sid of ['g-b1-sw', 'g-b1-old']) {
+    db.createWork({ workId: `w_${sid}`, botId: 'b1', roomId: 'r1', kind: 'room_work', logicalAddress: `room:r1:b1:${sid}`, status: 'running', title: sid, sessionId: sid })
+  }
+
+  const events = []
+  const offEvents = rt.onApproval((kind, data) => events.push({ kind, data: JSON.parse(JSON.stringify(data)) }))
+  t.after(() => offEvents())
+  rt.callDetail = (sessionId) => ({ path: '/work/deploy.env', content: `${secret.name}=${secret.value}`, session: sessionId })
+
+  const reason = `Write deploy.env with ${secret.name}=${secret.value} (${secret.purpose})`
+  const pending = [
+    rt.requestActionApproval({ agent: agentOf('g-b1-sw'), toolName: 'write', callId: 'w-sw', reason, displayReason: reason }),
+    rt.requestActionApproval({ agent: agentOf('sub-sw', { origin: 'subagent', parentSession: 'g-b1-sw' }), toolName: 'write', callId: 'w-sub', reason }),
+    rt.requestActionApproval({ agent: agentOf('g-b1-old'), toolName: 'write', callId: 'w-old', reason }),
+  ]
+  await ticks(12)
+
+  const list = rt.approvalsView()
+  assert.deepEqual(list.map(entry => entry.sessionId).sort(), ['g-b1-old', 'g-b1-sw', 'sub-sw'])
+  for (const entry of list) {
+    assert.equal(entry.roomId, 'r1')
+    assert.equal(entry.tool, 'write')
+    assert.deepEqual(leaks(JSON.stringify(entry)), [], `approval view for ${entry.sessionId} leaks vault text`)
+    assert.match(entry.reason, /\[secret\]/)
+    assert.match(String(entry.detail?.content), /\[secret\]/)
+    assert.equal(entry.detail?.path, '/work/deploy.env')
+  }
+  assert.ok(events.some(event => event.kind === 'open'))
+  for (const event of events) assert.deepEqual(leaks(JSON.stringify(event.data)), [], `${event.kind} event leaks vault text`)
+
+  // The switching part's subagent shares its parent's Work through the approval lineage.
+  for (const [sid, count] of [['g-b1-sw', 2], ['g-b1-old', 1]]) {
+    const waits = db.listWaits({ workId: `w_${sid}`, kind: 'approval', status: 'open' })
+    assert.equal(waits.length, count)
+    for (const wait of waits) {
+      assert.deepEqual(leaks(JSON.stringify(wait.meta)), [], `SQLite wait for ${sid} leaks vault text`)
+      assert.match(wait.meta.reason, /\[secret\]/)
+    }
+  }
+
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await rt.apiEndpoint('api-token-create', {
+    name: 'Bot + room token',
+    scopes: ['read'],
+    targetScope: 'selected',
+    botIds: ['b1'],
+    roomIds: ['r1'],
+  })
+  const res = await fetch(`${view.baseUrl}/v1/bots/b1`, { headers: { Authorization: `Bearer ${token}` } })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.deepEqual(body.pendingActions.map(action => action.sessionId).sort(), ['g-b1-old', 'g-b1-sw', 'sub-sw'])
+  for (const action of body.pendingActions) assert.match(action.summary, /^write: .*\[secret\]/)
+  assert.deepEqual(leaks(JSON.stringify(body)), [], 'External API pendingActions leak vault text')
+
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.deepEqual(await Promise.all(pending), ['rejected', 'rejected', 'rejected'])
+  for (const event of events) assert.deepEqual(leaks(JSON.stringify(event.data)), [])
+})
+
+test('P1-2 (settlement): historical-segment SQLite Works never wedge the live group Run, and closing a room approval re-checks settlement', async (t) => {
+  const { createRunCoordinator } = await import('../src/host/api/runs.js')
+  let sentRequestId
+  const { rt, listeners, ask } = makeHarness(t, {
+    team: {
+      bots: {
+        b1: {
+          id: 'b1',
+          sessionId: 'b1-cur',
+          name: 'Chief',
+          role: 'Ops',
+          instructions: '',
+          createdAt: 1,
+          tasks: [{ id: 'task-r', sessionId: 'b1-task-r', status: 'running', title: 'Room chore', roomId: 'r1' }],
+        },
+      },
+      rooms: {
+        r1: {
+          id: 'r1',
+          sessionId: 'r1-relay',
+          name: 'Ops Room',
+          members: ['b1'],
+          sessions: { b1: 'g-b1-live' },
+          segments: { b1: [{ sessionId: 'g-b1-old', endedAt: 100 }] },
+          log: [],
+        },
+      },
+      switching: {
+        'g-b1-switch': { botId: 'b1', roomId: 'r1', since: 110 },
+      },
+    },
+    extraRt: {
+      roomActive: () => false,
+      workingInRoom: () => [],
+      roomWorkView: () => ({}),
+      sendUser: async ({ requestId }) => { sentRequestId = requestId; return { ok: true } },
+      stopRoom: async () => {},
+      stopBot: async () => {},
+      roomWorkSnapshot: () => ({ state: 'idle', members: [] }),
+    },
+  })
+  await rt.load()
+  assert.equal(rt.taskOwners.get('b1-task-r')?.roomId, 'r1')
+
+  const auth = {
+    canAccessGroup: () => true,
+    hasScope: () => true,
+    audit: () => {},
+    acquireRunSlot: () => ({ ok: true, release: () => {} }),
+  }
+  const runs = createRunCoordinator(rt, auth)
+  runs.attachListeners()
+  t.after(() => runs.dispose())
+  const principal = {
+    keyId: 'k1',
+    name: 'test',
+    scopes: ['run', 'read', 'approval'],
+    hasScope: () => true,
+    assertRoomAccess: () => ({ ok: true }),
+    assertBotAccess: () => ({ ok: true }),
+    canAccessRoom: () => true,
+    canAccessBot: () => true,
+  }
+  const fire = (sid, type, data) => {
+    for (const fn of listeners.get('session/event') ?? []) fn({ id: sid }, { type, data })
+  }
+  const startRun = async (text, turn) => {
+    const started = await runs.startGroupRun({ principal, room: rt.roomOf('r1'), text })
+    const runId = started.run.runId
+    fire('r1-relay', 'turn/start', { turn })
+    fire('r1-relay', 'user/message', { source: { rpcId: sentRequestId } })
+    assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+    return runId
+  }
+  const finishRelayTurn = async (turn) => {
+    const callId = `relay-${turn}`
+    fire('r1-relay', 'tool/call', { name: 'group_relay', callId })
+    fire('r1-relay', 'tool/result', { name: 'group_relay', message: { toolCallId: callId } })
+    fire('r1-relay', 'turn/end', { turn, reason: { kind: 'done' } })
+    await ticks()
+  }
+  const statusOf = runId => runs.getRunForPrincipal(runId, principal).run
+
+  // Historical (pastOwners) and switching member parts keep non-terminal SQLite Works in
+  // the room, each blocked on its own open approval.
+  const db = rt.coordDb
+  db.createWork({ workId: 'w_old', botId: 'b1', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b1:old', status: 'running', title: 'Old part', sessionId: 'g-b1-old' })
+  db.createWork({ workId: 'w_switch', botId: 'b1', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b1:switch', status: 'running', title: 'Switching part', sessionId: 'g-b1-switch' })
+  // A Work of a historical part's subagent, parked waiting on that part's approval.
+  db.createWork({ workId: 'w_old_sub', botId: 'b1', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b1:old-sub', status: 'running', title: 'Old part subagent', sessionId: 'sub-old' })
+
+  const runA = await startRun('first', 1)
+  const pendingOld = ask({ agent: agentOf('g-b1-old'), toolName: 'write', callId: 'c-old', reason: 'Historical write' })
+  const pendingSwitch = ask({ agent: agentOf('g-b1-switch'), toolName: 'write', callId: 'c-sw', reason: 'Switching write' })
+  const pendingSub = ask({ agent: agentOf('sub-old', { origin: 'subagent', parentSession: 'g-b1-old' }), toolName: 'write', callId: 'c-sub', reason: 'Historical subagent write' })
+  await ticks()
+  db.parkWaiting('w_old_sub')
+  assert.equal(db.listWaits({ workId: 'w_old', kind: 'approval', status: 'open' }).length, 1)
+  assert.equal(db.listWaits({ workId: 'w_switch', kind: 'approval', status: 'open' }).length, 1)
+  assert.equal(db.listWaits({ workId: 'w_old_sub', kind: 'approval', status: 'open' }).length, 1)
+  assert.equal(db.getWork('w_old_sub').status, 'waiting')
+  assert.equal(statusOf(runA).status, 'running')
+  assert.equal(statusOf(runA).pendingAction, null)
+
+  // Current group output ends: the Run completes although historical approvals stay open.
+  await finishRelayTurn(1)
+  assert.equal(statusOf(runA).status, 'completed')
+  assert.equal(rt.approvalsView().length, 3)
+
+  // A later Run in the same room is not blocked by the still-open historical approvals.
+  const runB = await startRun('second', 2)
+  await finishRelayTurn(2)
+  assert.equal(statusOf(runB).status, 'completed')
+
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.deepEqual(await Promise.all([pendingOld, pendingSwitch, pendingSub]), ['rejected', 'rejected', 'rejected'])
+
+  // A Work that legitimately blocks the Run (a room task parked on its approval, which the
+  // Run never surfaces as its own pending action) releases its hold when the approval
+  // closes; that close alone must re-check settlement with no further room event.
+  const taskWork = db.createWork({ workId: 'task:task-r', botId: 'b1', roomId: 'r1', kind: 'task', logicalAddress: 'task:task-r', status: 'running', title: 'Room chore', sessionId: 'b1-task-r' }).work
+  const runC = await startRun('third', 3)
+  const pendingTask = ask({ agent: agentOf('b1-task-r'), toolName: 'write', callId: 'c-task', reason: 'Room task write' })
+  await ticks()
+  const [taskEntry] = rt.approvalsView()
+  assert.equal(taskEntry.taskId, 'task-r')
+  assert.equal(taskEntry.roomId, 'r1')
+  assert.equal(db.listWaits({ workId: taskWork.workId, kind: 'approval', status: 'open' }).length, 1)
+  db.parkWaiting(taskWork.workId)
+  await finishRelayTurn(3)
+  assert.equal(statusOf(runC).status, 'running')
+  assert.equal(statusOf(runC).pendingAction, null)
+
+  rt.answerApproval(taskEntry.id, 'allow')
+  assert.equal(await pendingTask, 'allowed-once')
+  await ticks()
+  assert.equal(db.getWork(taskWork.workId).status, 'idle')
+  assert.equal(statusOf(runC).status, 'completed')
 })

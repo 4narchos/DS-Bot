@@ -983,9 +983,18 @@ export function createApiRoutes(rt, { auth, runs, sseClients, sseLeases } = {}) 
         if (roomId !== undefined) return principal.canAccessRoom?.(roomId) === true
         return true
       })
+      const approvalSummary = (entry) => {
+        const roomId = approvalRoomId(entry)
+        const sessionId = entry.ownerSessionId ?? entry.sessionId
+        const reason = typeof entry.reason !== 'string' || entry.reason === '' ? entry.reason
+          : typeof rt.redactGroupVaultScope === 'function'
+            ? rt.redactGroupVaultScope({ sessionId, botId: entry.botId, roomId }, entry.reason)
+            : (rt.redactGroupVault?.(sessionId, entry.reason) ?? entry.reason)
+        return `${entry.tool}: ${reason}`
+      }
       const pendingActions = []
       for (const a of approvals) {
-        pendingActions.push({ kind: 'approval', actionId: a.id, sessionId: a.sessionId, summary: `${a.tool}: ${a.reason}` })
+        pendingActions.push({ kind: 'approval', actionId: a.id, sessionId: a.sessionId, summary: approvalSummary(a) })
       }
       if (sid && rt.own(state.questions, sid)) {
         const q = state.questions[sid]

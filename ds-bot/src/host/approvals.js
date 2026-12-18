@@ -192,6 +192,16 @@ export function install(rt) {
     }
   }
   const changed = entry => emit('updated', view(entry))
+  // Masks approval text by the owner's resolved Bot and room, not only its Session: a
+  // retired or switching part (and its subagents) may no longer map to the group in the
+  // vault's Session indexes, yet its reason and detail still belong to that room.
+  const redactForOwner = (owner, value) => {
+    if (value === undefined || value === null) return value
+    if (typeof rt.redactGroupVaultScope === 'function') {
+      return rt.redactGroupVaultScope({ sessionId: owner.ownerSessionId ?? owner.sessionId, botId: owner.botId, roomId: owner.roomId }, value)
+    }
+    return rt.redactGroupVault?.(owner.ownerSessionId ?? owner.sessionId, value) ?? value
+  }
 
   // Resolve the active coordination-db work that owns this approval request.
   const coordWorkOf = (owner) => {
@@ -551,7 +561,7 @@ export function install(rt) {
     const vaultShell = entry.roomId !== undefined && entry.tool === VAULT_SHELL_TOOL
     const item = {
       id: entry.id, botId: entry.botId, ...(entry.roomId ? { roomId: entry.roomId } : {}),
-      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean((vaultShell ? undefined : rt.redactGroupVault?.(entry.ownerSessionId, decision.reason) ?? decision.reason) ?? copyFor(decision.reasonCode)),
+      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean((vaultShell ? undefined : redactForOwner(entry, decision.reason)) ?? copyFor(decision.reasonCode)),
       ...(decision.reasonCode ? { reasonCode: decision.reasonCode } : {}),
       ...(decision.riskLevel ? { riskLevel: decision.riskLevel } : {}),
       ...(decision.authorization ? { authorization: decision.authorization } : {}),
@@ -595,7 +605,7 @@ export function install(rt) {
     const linked = new AbortController()
     const reviewer = new AbortController()
     const vaultShell = owner.roomId !== undefined && request.toolName === VAULT_SHELL_TOOL
-    const sanitize = value => rt.redactGroupVault?.(owner.ownerSessionId, value) ?? value
+    const sanitize = value => redactForOwner(owner, value)
     const displayReason = vaultShell ? undefined : cleanDisplayReason(sanitize(request.displayReason))
     const privacy = request.privacy === true || explicit?.kind === 'privacy'
     const localHumanOnly = directLocal || privacy || isMandatoryApproval(request, evidence)
@@ -680,7 +690,7 @@ export function install(rt) {
         // The signal can reach us before the teardown does, so its reason counts as well.
         if (!shuttingDown && !hostShutdownSignal(request.signal?.reason)) settleCoordWait(entry.coordWait, entry, outcome, reviewed)
         const settledTaskId = entry.taskId ?? rt.taskOwners?.get(owner.sessionId)?.taskId ?? rt.taskOwners?.get(owner.ownerSessionId)?.taskId
-        emit('settled', { id, outcome, ...(settledTaskId ? { taskId: settledTaskId } : {}) })
+        emit('settled', { id, outcome, ...(entry.roomId !== undefined ? { roomId: entry.roomId } : {}), ...(settledTaskId ? { taskId: settledTaskId } : {}) })
         return true
       }
       const complete = (outcome, reviewed = false) => {

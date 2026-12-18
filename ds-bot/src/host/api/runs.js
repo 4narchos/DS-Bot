@@ -974,14 +974,27 @@ export function createRunCoordinator(rt, auth) {
     emitRunEvent(tracker, 'run.resumed', { status: 'running' })
   }
 
+  // Approval text crossing the External API is re-masked by the approval's resolved
+  // Bot and room scope, not only by its Session, which may be a retired or switching
+  // part the vault no longer maps to a group.
+  function redactApprovalText(entry, value) {
+    if (typeof value !== 'string' || value === '') return value
+    const sessionId = entry?.ownerSessionId ?? entry?.sessionId
+    if (typeof rt.redactGroupVaultScope === 'function') {
+      return rt.redactGroupVaultScope({ sessionId, botId: entry?.botId, roomId: entry?.roomId }, value)
+    }
+    return rt.redactGroupVault?.(sessionId, value) ?? value
+  }
+
   function approvalActionOf(entry) {
     const isLocalOnly = rt.isPrivacyApproval?.(entry.id) === true || rt.isLocalOnlyApproval?.(entry.id) === true
+    const reason = redactApprovalText(entry, entry.reason)
     return {
       kind: 'approval',
       actionId: entry.id,
       botId: entry.botId,
       sessionId: entry.sessionId,
-      summary: `${entry.tool || 'tool'}${entry.reason ? `: ${entry.reason}` : ''}`,
+      summary: `${entry.tool || 'tool'}${reason ? `: ${reason}` : ''}`,
       options: ['allow', 'reject'],
       canRespondViaApi: entry.answerable === true && !isLocalOnly,
     }
@@ -992,19 +1005,53 @@ export function createRunCoordinator(rt, auth) {
     return rt.pastOwners?.has(sid) === true || rt.own?.(rt.state?.switching, sid) !== undefined
   }
 
+  // A retired (`pastOwners`) or in-flight switching part this group Run neither tracks
+  // nor speaks through as the room's current member Session.
+  function isHistoricalGroupSession(tracker, sid) {
+    if (typeof sid !== 'string' || sid === '') return false
+    if (tracker.sessions.has(sid) || tracker.run.sessionId === sid) return false
+    if (rt.groupOwners?.get(sid)?.roomId === tracker.run.target.id) return false
+    return isArchivedOrSwitchingSession(sid)
+  }
+
+  // An approval owned by a historical segment of the room. Shared by the pending-action
+  // filter and room settlement so a wait the Run never surfaces can never hold it open.
+  function isHistoricalGroupApproval(tracker, entry) {
+    if (!entry) return false
+    const approvalId = entry.id ?? entry.approvalId
+    if (entry.archived === true || (approvalId !== undefined && rt.approvalById?.(approvalId)?.archived === true)) return true
+    const ownerSid = entry.ownerSessionId ?? entry.sessionId
+    if (ownerSid === undefined) return false
+    if (tracker.sessions.has(ownerSid) || (entry.sessionId !== undefined && tracker.sessions.has(entry.sessionId))) return false
+    if (rt.groupOwners?.get(ownerSid)?.roomId === tracker.run.target.id) return false
+    return isHistoricalGroupSession(tracker, ownerSid) || isHistoricalGroupSession(tracker, entry.sessionId)
+  }
+
   function matchesGroupApproval(tracker, entry, { workId } = {}) {
     if (!entry || entry.roomId !== tracker.run.target.id) return false
     if (entry.taskId !== undefined || (typeof workId === 'string' && workId.startsWith('task:'))) return false
-    const approvalId = entry.id ?? entry.approvalId
-    if (entry.archived === true || (approvalId !== undefined && rt.approvalById?.(approvalId)?.archived === true)) {
-      return false
+    return !isHistoricalGroupApproval(tracker, entry)
+  }
+
+  // Projects an open SQLite approval wait onto the live approval it mirrors, so the
+  // ownership checks see the same owner, room, task, and archived flag as the live card.
+  function approvalWaitCandidate(wait) {
+    const meta = wait.meta ?? {}
+    const approvalId = String(meta.approvalId ?? (wait.targetId?.startsWith('approval:') ? wait.targetId.slice(9) : wait.waitId))
+    const liveEntry = rt.approvalById?.(approvalId)
+    const candidate = {
+      ...meta,
+      ...(liveEntry !== undefined ? {
+        id: liveEntry.id,
+        sessionId: liveEntry.sessionId ?? meta.sessionId,
+        ownerSessionId: liveEntry.ownerSessionId ?? meta.ownerSessionId,
+        botId: liveEntry.botId ?? meta.botId,
+        roomId: liveEntry.roomId ?? meta.roomId,
+        taskId: liveEntry.taskId ?? meta.taskId,
+      } : { id: approvalId }),
+      ...(liveEntry?.archived === true || meta.archived === true ? { archived: true } : {}),
     }
-    const ownerSid = entry.ownerSessionId ?? entry.sessionId
-    if (ownerSid === undefined) return true
-    if (tracker.sessions.has(ownerSid) || (entry.sessionId !== undefined && tracker.sessions.has(entry.sessionId))) return true
-    if (rt.groupOwners?.get(ownerSid)?.roomId === tracker.run.target.id) return true
-    if (isArchivedOrSwitchingSession(ownerSid) || isArchivedOrSwitchingSession(entry.sessionId)) return false
-    return true
+    return { approvalId, liveEntry, candidate }
   }
 
   function matchesRunApproval(tracker, entry, { workId, requireChatTurn = false } = {}) {
@@ -1124,26 +1171,13 @@ export function createRunCoordinator(rt, auth) {
           if (wait.kind !== 'approval' && wait.kind !== 'secret' && wait.kind !== 'user_question') continue
           const meta = wait.meta ?? {}
           if (wait.kind === 'approval') {
-            const approvalId = String(meta.approvalId ?? (wait.targetId.startsWith('approval:') ? wait.targetId.slice(9) : wait.waitId))
-            const liveEntry = rt.approvalById?.(approvalId)
-            const candidate = {
-              ...meta,
-              ...(liveEntry !== undefined ? {
-                id: liveEntry.id,
-                sessionId: liveEntry.sessionId ?? meta.sessionId,
-                ownerSessionId: liveEntry.ownerSessionId ?? meta.ownerSessionId,
-                botId: liveEntry.botId ?? meta.botId,
-                roomId: liveEntry.roomId ?? meta.roomId,
-                taskId: liveEntry.taskId ?? meta.taskId,
-              } : { id: approvalId }),
-              ...(liveEntry?.archived === true || meta.archived === true ? { archived: true } : {}),
-            }
+            const { approvalId, liveEntry, candidate } = approvalWaitCandidate(wait)
             if (!matchesRunApproval(tracker, candidate, { workId: wait.workId })) continue
             const isLocalOnly = meta.privacy === true
               || meta.localHumanOnly === true
               || rt.isPrivacyApproval?.(approvalId) === true
               || rt.isLocalOnlyApproval?.(approvalId) === true
-            const reason = rt.redactGroupVault?.(candidate.sessionId, meta.reason) ?? meta.reason
+            const reason = redactApprovalText(candidate, meta.reason)
             return {
               kind: 'approval',
               actionId: approvalId,
@@ -1249,12 +1283,18 @@ export function createRunCoordinator(rt, auth) {
         const activeRoomWorks = db.listWorks({ roomId, activeOnly: true, limit: 50 })
           .filter(w => w.apiRunId === null && w.originKind !== 'request_dedup' && w.status !== 'idle')
         const priorSecretIds = tracker?.priorGroupSecretIds
+        // Works bound to a retired or switching segment, and waiting Works held only by
+        // historical-segment approvals, use the same ownership rule as the pending-action
+        // filter: the Run never surfaces them, so they never hold it open either.
+        const ignorableWait = wait => (wait.kind === 'secret' && priorSecretIds?.has(wait.meta?.requestId) === true)
+          || (tracker !== undefined && wait.kind === 'approval'
+            && isHistoricalGroupApproval(tracker, approvalWaitCandidate(wait).candidate))
         for (const work of activeRoomWorks) {
-          if (work.status !== 'waiting' || !priorSecretIds?.size) return false
+          if (tracker !== undefined && isHistoricalGroupSession(tracker, work.sessionId)) continue
+          if (work.status !== 'waiting') return false
           const waits = db.listWaits({ workId: work.workId, status: 'open', limit: 200 })
           const required = waits.filter(wait => wait.required)
-          if (waits.length === 200 || required.length === 0
-            || required.some(wait => wait.kind !== 'secret' || !priorSecretIds.has(wait.meta?.requestId))) return false
+          if (waits.length === 200 || required.length === 0 || !required.every(ignorableWait)) return false
         }
       } catch { /* best-effort */ }
     }
@@ -1815,11 +1855,13 @@ export function createRunCoordinator(rt, auth) {
     for (const tracker of active.values()) {
       if (isTerminal(tracker.run.status)) continue
       if (kind === 'settled') {
-        // Settlement events carry `{ id, outcome, taskId? }` without roomId/sessionId,
-        // so clear `waiting_human` directly by the tracked approval id.
-        if (tracker.run.pendingAction?.kind === 'approval' && tracker.run.pendingAction.actionId === data?.id) {
-          clearWaitingHuman(tracker)
-          if (tracker.run.target.kind === 'group') scheduleGroupSettleCheck(tracker)
+        // Clear `waiting_human` by the tracked approval id; any closed approval in the
+        // Run's room may also release a SQLite Work hold, so re-check room settlement.
+        const tracked = tracker.run.pendingAction?.kind === 'approval' && tracker.run.pendingAction.actionId === data?.id
+        if (tracked) clearWaitingHuman(tracker)
+        if (tracker.run.target.kind === 'group'
+          && (tracked || (data?.roomId !== undefined && data.roomId === tracker.run.target.id && tracksGroupWork(tracker)))) {
+          scheduleGroupSettleCheck(tracker)
         }
         continue
       }
