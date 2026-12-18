@@ -428,3 +428,57 @@ test('#4057: a shape-rejected full-prefix note never asks for the unverifiable o
   assert.equal(sized.requests[1].reasoningEffort, 'off')
   assert.match(sized.packageText, /still-off/)
 })
+
+test('#4057 review: the confirmed-off recovery fires once outside the attempt budget, and only on switch-accusing evidence', async () => {
+  const refusal = { code: 'INVALID_REQUEST', status: 400, message: 'custom/m requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const info = { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } }
+  const route = { reasoningEffort: 'high' }
+
+  // The chain degrades first (an empty first answer drops tools and lowers effort,
+  // asking 'off'), and the refusal of 'off' lands on the LAST attempt — the shared
+  // compact retry cannot fire, yet the note is still owed its positive-level answer:
+  // the confirmed-off recovery costs no attempt (#4057 review).
+  const lastAttempt = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: '', kind: 'error', failure: refusal },
+      { text: note('recovered-positive') },
+    ],
+    info,
+    route,
+  })
+  assert.deepEqual(lastAttempt.requests.map(request => request.reasoningEffort), ['high', 'off', 'low'], 'the recovery retries once at a positive level past the budget')
+  assert.match(lastAttempt.packageText, /recovered-positive/)
+
+  // The same independence holds for a 413 retry: the size retry never skips 'off'
+  // (a size failure proves nothing about the level), so when THAT ask is refused for
+  // its thinking switch, the recovery still fires — independent of the size retry
+  // already spent.
+  const afterSize = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'REQUEST_TOO_LARGE', status: 413, message: 'request entity too large' } },
+      { text: '', kind: 'error', failure: refusal },
+      { text: note('recovered-after-size') },
+    ],
+    info,
+    route,
+  })
+  assert.deepEqual(afterSize.requests.map(request => request.reasoningEffort), ['high', 'off', 'low'], 'the off recovery does not spend or depend on the size retry')
+  assert.match(afterSize.packageText, /recovered-after-size/)
+
+  // A refusal that accuses nothing request-level — a bare bad-request shape — is the
+  // ask's own problem, not the level's: no recovery fires, and the note fails
+  // honestly after the attempts the budget allows.
+  const broad = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'request body malformed' } },
+      { text: note('never-asked') },
+    ],
+    info,
+    route,
+    oldNote: note('earlier'),
+  })
+  assert.deepEqual(broad.requests.map(request => request.reasoningEffort), ['high', 'off'], 'a bare 400 on the off ask earns no positive retry')
+  assert.equal(broad.requests.length, 2)
+})

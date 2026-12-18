@@ -3113,3 +3113,101 @@ test('#4057: a degraded checkpoint chain recovers when its first off ask is reje
   await rt.ctx.get('agents').get('m1').whenIdle()
   assert.deepEqual(checkpointEfforts, ['high', 'off', 'high'], 'the rejected off ask steps up to a positive level exactly once')
 })
+
+// -----------------------------------------------------------------------------
+// #4057 review: the wire-proven off refusal is durable per route — the desired-effort
+// resolution every fresh part and the startup sync go through must not hand `off`
+// back to the route that just refused it, until the user picks a level by hand again.
+// -----------------------------------------------------------------------------
+test('#4057 review: a proven off refusal suppresses the level durably until the user picks again', { timeout: 8_000 }, async (t) => {
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const { rt, agent } = await bootRealDshBot(t, {
+    withReasoning: true,
+    onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+  })
+  const route = { provider: 'mock', model: 'm' }
+  agent.model.select({ ...route, reasoningEffort: 'off' })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === 'high'), true, 'the recovery steps up')
+
+  // The durable record exists and names the adaptive evidence the refusal carried.
+  const record = rt.state.effortRefusals?.['mock/m']
+  assert.ok(record !== undefined, 'the route-level refusal is recorded durably')
+  assert.equal(record.adaptive, true)
+  assert.equal(typeof record.at, 'number')
+
+  // A Bot whose settings still say `off` never gets it handed back: desiredEffort —
+  // the resolver applyModel and every fresh part go through — substitutes the first
+  // positive level the model declares instead of writing the proven-dead one again.
+  const bot = { workDir: '/tmp', effort: 'off' }
+  assert.equal(await rt.desiredEffort(bot, 'mock/m'), 'high', 'the refused off level is suppressed in favor of the positive step-up')
+  // A level that was never refused is handed through untouched.
+  assert.equal(await rt.desiredEffort({ ...bot, effort: 'high' }, 'mock/m'), 'high')
+  // And an explicit user pick of any level retires the record: the level — even off
+  // itself — earns one fresh attempt, after which a genuine refusal re-records.
+  rt.noteUserEffortEdit('mock/m')
+  assert.equal(rt.state.effortRefusals?.['mock/m'], undefined, 'the user pick retires the durable record')
+  assert.equal(await rt.desiredEffort(bot, 'mock/m'), 'off', 'off is honored again after the user re-picks it')
+})
+
+// -----------------------------------------------------------------------------
+// #4057 review: the async step-up must not overwrite a selection the user made while
+// the recovery waited — including re-picking a level byte-identical to the cleared
+// default, which no equality check can see. The per-session write generation is the
+// only witness.
+// -----------------------------------------------------------------------------
+test('#4057 review: a user selection during the recovery wait suppresses the step-up', { timeout: 8_000 }, async (t) => {
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const efforts = []
+  const { root, rt, agent } = await bootRealDshBot(t, {
+    withReasoning: true,
+    effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+    onTurn: async (_step, req) => {
+      efforts.push(req.reasoningEffort)
+      return req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }
+    },
+  })
+  // The recovery's compat write is the await the user's pick lands inside of: the
+  // gate is real here because the endpoint demanded adaptive thinking.
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  rt.enableAdaptiveCompat = async () => { await gate; return true }
+  const route = { provider: 'mock', model: 'm' }
+  agent.model.select({ ...route, reasoningEffort: 'off' })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  // The refusal is already cleared, and the step-up is parked on the gated write.
+  assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === undefined), true, 'the refusal is cleared first')
+  // The user re-asserts a level of their own while the recovery waits — 'low', a
+  // pick the step-up would silently overwrite if it looked at values alone. The
+  // harness adapter's listModels omits the provider field the validation needs, so
+  // the write path is patched valid just for the pick itself and restored right
+  // after, keeping every other consumer of the harness untouched.
+  const originalListModels = root.llm.listModels
+  root.llm.listModels = async provider => (provider === 'mock' ? [{ provider: 'mock', id: 'm', name: 'm', inputModalities: ['text'] }] : originalListModels(provider))
+  try {
+    await rt.selectSessionModel('m1', { ...route, reasoningEffort: 'low' })
+  } finally {
+    root.llm.listModels = originalListModels
+  }
+  release()
+  await new Promise(resolve => setTimeout(resolve, 400))
+  assert.deepEqual(agent.model.current(), { ...route, reasoningEffort: 'low' }, 'the user pick owns the Session; the recovery must not step over it')
+
+  // Undisturbed, the same recovery does step up.
+  const { rt: rt2, agent: agent2 } = await bootRealDshBot(t, {
+    withReasoning: true,
+    effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+    onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+  })
+  let release2
+  rt2.enableAdaptiveCompat = async () => { await new Promise(resolve => { release2 = resolve }); return true }
+  agent2.model.select({ ...route, reasoningEffort: 'off' })
+  agent2.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+  await agent2.whenIdle()
+  assert.equal(await waitFor(() => agent2.model.current()?.reasoningEffort === undefined), true)
+  release2()
+  assert.equal(await waitFor(() => agent2.model.current()?.reasoningEffort === 'low'), true, 'undisturbed, the recovery steps up to the first positive level')
+  await rt2.ctx.fiber.dispose()
+})
