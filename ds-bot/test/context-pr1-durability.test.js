@@ -605,7 +605,7 @@ test('real DSH effortReplay cancelEffortReplay holds flush barrier across synchr
 })
 
 test('real DSH external member.cancel during effortReplay settles live room_call once without double-settlement', { timeout: 8_000 }, async (t) => {
-  const { root, rt, agent, agents } = await bootRealDshBot(t, {
+  const { rt, agent, agents } = await bootRealDshBot(t, {
     withReasoning: false,
     rooms: { room: { id: 'room', name: 'Team', members: ['m1'], sessions: { m1: 'member' }, log: [], seen: {}, seq: 0 } },
     onTurn: async () => ({ text: 'unexpected reply' }),
