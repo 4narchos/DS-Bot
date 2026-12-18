@@ -26,12 +26,16 @@ export function isAppHost(url, origin) {
 const credentialFree = url => url.username === '' && url.password === ''
 
 function isMetadataHost(hostname) {
-  const host = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
+  const host = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '').replace(/\.$/u, '')
   const mapped = host.match(/^(?:(?:0+:){5}|::)ffff:(?:(\d+)\.(\d+)\.(\d+)\.(\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/)
   const ipv4Host = mapped && mapped[1] !== undefined ? `${mapped[1]}.${mapped[2]}.${mapped[3]}.${mapped[4]}`
     : mapped ? [parseInt(mapped[5], 16) >> 8, parseInt(mapped[5], 16) & 0xff, parseInt(mapped[6], 16) >> 8, parseInt(mapped[6], 16) & 0xff].join('.')
     : host
-  return /^169\.254\.\d+\.\d+$/.test(ipv4Host) || host === 'fd00:ec2::254' || host === 'metadata.google.internal'
+  return /^169\.254\.\d+\.\d+$/.test(ipv4Host)
+    || ipv4Host === '168.63.129.16'
+    || /^fe[89ab][0-9a-f]:/.test(host)
+    || host === 'fd00:ec2::254'
+    || host === 'metadata.google.internal'
 }
 
 async function resolveMetadataVerdict(hostname, lookupImpl) {
@@ -80,16 +84,17 @@ export class BotBrowserGuests {
   #downloadHandlers = new Map()
 
   /**
-   * @param {{ session: any, origin: () => string | undefined, devTools: boolean, configureSession?: (storage: any) => void, onProxyLogin?: (authInfo: any) => { username: string, password: string } | null, lookup?: Function }} options - Electron's
+   * @param {{ session: any, origin: () => string | undefined, devTools: boolean, configureSession?: (storage: any) => void, onProxyLogin?: (authInfo: any) => { username: string, password: string } | null, lookup?: Function, dnsTimeoutMs?: number }} options - Electron's
    * `session` module, the Host's loopback origin, which guests cannot reach, and whether guests open DevTools.
    */
-  constructor({ session, origin, devTools, configureSession, onProxyLogin, lookup = dnsLookup }) {
+  constructor({ session, origin, devTools, configureSession, onProxyLogin, lookup = dnsLookup, dnsTimeoutMs = 1500 }) {
     this.session = session
     this.origin = origin
     this.devTools = devTools
     this.configureSession = configureSession
     this.onProxyLogin = onProxyLogin
     this.lookup = lookup
+    this.dnsTimeoutMs = dnsTimeoutMs
   }
 
   /** Re-apply proxy configuration to every already-configured Bot browser partition. */
@@ -250,15 +255,38 @@ export class BotBrowserGuests {
       }
       return pending
     }
+    const raceTimeout = (promise, ms) => new Promise(resolve => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        resolve('unresolved')
+      }, Math.max(1, ms))
+      timer.unref?.()
+      promise.then(value => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      }, () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve('unresolved')
+      })
+    })
     const checkDnsMetadata = async (hostname, url, isMain) => {
-      const verdict = await lookupVerdict(hostname, isMain)
+      const proxyPromise = typeof storage.resolveProxy === 'function'
+        ? storage.resolveProxy(url).catch(() => 'DIRECT')
+        : Promise.resolve('DIRECT')
+      const verdictPromise = lookupVerdict(hostname, isMain)
+      const proxyString = await proxyPromise
+      const proxied = isProxiedRoute(proxyString)
+      const waitMs = proxied ? Math.min(this.dnsTimeoutMs, 250) : this.dnsTimeoutMs
+      const verdict = await raceTimeout(verdictPromise, waitMs)
       if (verdict === 'blocked') return true
       if (verdict === 'allowed') return false
-      if (typeof storage.resolveProxy === 'function') {
-        const proxyString = await storage.resolveProxy(url).catch(() => 'DIRECT')
-        if (isProxiedRoute(proxyString)) return false
-      }
-      return true
+      return !proxied
     }
     storage.webRequest.onBeforeRequest((details, callback) => {
       if (!requestAllowed(details.url, this.origin())) {

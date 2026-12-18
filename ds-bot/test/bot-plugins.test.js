@@ -2647,6 +2647,31 @@ test('toggling active Bot Browser or legacy builtin:refs off switches cleanly to
   assert.equal(disableThirdParty.value.slots.browser.desired, 'builtin:readonly')
   assert.equal(disableThirdParty.value.slots.browser.active, 'builtin:readonly')
   assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), false)
+
+  // Package-only browser bundle assigned to the browser slot (with no catalog entry) must also
+  // switch the slot cleanly to builtin:readonly and disable its Engine bundle when toggled off.
+  const pkgBundle = { name: 'acme-pkg-only-browser', availability: 'profile', installed: true, enabled: true, version: '1.0.0' }
+  const pkgEnv = startRuntime({
+    services: {
+      pluginManager: {
+        async listBundles() { return [{ ...pkgBundle }] },
+        async setBundleEnabled(name, enabled) {
+          if (name === pkgBundle.name) pkgBundle.enabled = enabled
+          return { changed: true, application: 'applied', target: name, enabled }
+        },
+      },
+    },
+  })
+  t.after(pkgEnv.stop)
+  await pkgEnv.rt.load()
+  const pkgAct = await pkgEnv.call('plugins-slot-set', { slot: 'browser', id: 'dsh:acme-pkg-only-browser' })
+  assert.equal(pkgAct.ok, true)
+  assert.equal(pkgAct.value.slots.browser.desired, 'dsh:acme-pkg-only-browser')
+  const disablePkgOnly = await pkgEnv.call('plugins-toggle', { id: 'dsh:acme-pkg-only-browser', enabled: false })
+  assert.equal(disablePkgOnly.ok, true)
+  assert.equal(disablePkgOnly.value.slots.browser.desired, 'builtin:readonly')
+  assert.equal(disablePkgOnly.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(pkgBundle.enabled, false)
 })
 
 test('stale disk catalog cache strips retired bundled MCP presets on upgrade while keeping live official entries and installed snapshots', async (t) => {

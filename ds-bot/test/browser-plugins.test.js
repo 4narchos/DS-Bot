@@ -1561,6 +1561,8 @@ test('safeBrowserRequestUrl allows srcdoc/data/blob/PDF-viewer documents while b
   assert.equal(safeBrowserRequestUrl('chrome://settings', { navigation: true }), false)
   assert.equal(safeBrowserRequestUrl('http://user:pass@example.com/', { navigation: true }), false)
   assert.equal(safeBrowserRequestUrl('http://169.254.169.254/latest/meta-data/', { navigation: true }), false)
+  assert.equal(safeBrowserRequestUrl('http://168.63.129.16/', { navigation: true }), false)
+  assert.equal(safeBrowserRequestUrl('http://[fe80::1]/', { navigation: true }), false)
   assert.equal(safeBrowserRequestUrl('blob:http://169.254.169.254/uuid-meta', { navigation: true }), false)
 })
 
@@ -1932,4 +1934,52 @@ test('user takeover in visible standalone Chromium keeps the window open and reu
   assert.equal(await tool.execute({}, { signal: new AbortController().signal }), 'session:1')
   assert.equal(opens, 1, 'handback in visible standalone Chromium must reuse the existing live session')
   assert.equal(closes, 0)
+
+  // During user takeover, session page listeners must not auto-dismiss user dialogs or cancel user downloads;
+  // once control is handed back, Bot-mode dialog dismissal and unattended download cancellation resume.
+  let activeHold = { by: 'user', reason: 'takeover' }
+  const page = Object.assign(new EventEmitter(), {
+    url: () => 'https://example.com/',
+    isClosed: () => false,
+    setDefaultTimeout() {},
+    setDefaultNavigationTimeout() {},
+  })
+  const context = Object.assign(new EventEmitter(), {
+    pages: () => [page],
+    async cookies() { return [] },
+    async close() {},
+  })
+  const session = createSession({
+    context,
+    page,
+    botId: 'b1',
+    userDataDir: dir,
+    downloadDir: dir,
+    getHold: () => activeHold,
+  })
+  t.after(() => session.close())
+
+  let dismissed = 0
+  let canceled = 0
+  let deleted = 0
+  const makeDialog = () => ({ async dismiss() { dismissed += 1 } })
+  const makeDownload = () => ({
+    suggestedFilename: () => 'report.pdf',
+    async cancel() { canceled += 1 },
+    async delete() { deleted += 1 },
+  })
+  page.emit('dialog', makeDialog())
+  page.emit('download', makeDownload())
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(dismissed, 0, 'dialogs must stay open for the user during takeover')
+  assert.equal(canceled, 0, 'manual user downloads must not be canceled during takeover')
+  assert.equal(deleted, 0)
+
+  activeHold = null
+  page.emit('dialog', makeDialog())
+  page.emit('download', makeDownload())
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(dismissed, 1, 'Bot-mode dialogs resume auto-dismiss after handback')
+  assert.equal(canceled, 1, 'unattended Bot downloads resume cancellation after handback')
+  assert.equal(deleted, 1)
 })

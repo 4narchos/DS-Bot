@@ -653,7 +653,10 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       pages.add(target)
       target.setDefaultTimeout(actionTimeout)
       target.setDefaultNavigationTimeout(actionTimeout)
-      target.on('dialog', dialog => { dialog.dismiss().catch(() => {}) })
+      target.on('dialog', dialog => {
+        if (getHold?.()?.by === 'user') return
+        dialog.dismiss().catch(() => {})
+      })
       target.on('crash', () => crashedPages.add(target))
       target.on('popup', popup => {
         if (activeDownloads?.pages.has(target)) activeDownloads.pages.add(popup)
@@ -662,6 +665,8 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         if (!closed && activeDownloads?.pages.has(target)) {
           activeDownloads.items.push({ download, page: target })
           activeDownloads.notify?.()
+        } else if (getHold?.()?.by === 'user') {
+          // User has taken over the standalone window; let their manual download proceed.
         } else {
           const filename = download.suggestedFilename().replace(/\s+/g, ' ').slice(0, 80)
           const notices = downloadNotices.get(target) ?? []

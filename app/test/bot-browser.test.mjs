@@ -27,6 +27,8 @@ test('pages go anywhere on http(s) but the app’s own Host', () => {
     'not a url',
     'http://169.254.169.254/latest/meta-data/',
     'http://[::ffff:169.254.169.254]/latest/meta-data/',
+    'http://168.63.129.16/',
+    'http://[fe80::1]/',
     'http://[fd00:ec2::254]/',
     'http://metadata.google.internal/',
   ]) {
@@ -201,4 +203,24 @@ test('guest network guards block hostnames resolving to cloud metadata and conne
   assert.deepEqual(await askProxy({ url: 'https://direct-only.example/', resourceType: 'mainFrame' }), { cancel: true })
   assert.deepEqual(await askProxy({ url: 'https://rebind-meta.example/', resourceType: 'mainFrame' }), { cancel: true })
   assert.deepEqual(await askProxy({ url: 'http://169.254.169.254/latest/meta-data/', resourceType: 'mainFrame' }), { cancel: true })
+
+  // Slow/hanging local DNS must hit the bounded timeout: proxied routes proceed without hanging,
+  // while direct routes fail closed promptly.
+  const slowElectron = fakeElectron()
+  const hangingLookup = () => new Promise(() => {})
+  const slowGuests = new BotBrowserGuests({
+    session: slowElectron.session,
+    origin: () => ORIGIN,
+    devTools: false,
+    lookup: hangingLookup,
+    dnsTimeoutMs: 40,
+  })
+  const { partition: p4 } = slowGuests.acquire(slowElectron.owner, 'bot:d')
+  const slowStorage = slowElectron.sessions.get(p4)
+  slowStorage.resolveProxy = async (url) => (url.includes('direct-slow.example') ? 'DIRECT' : 'PROXY corp-proxy.local:8080')
+  const askSlow = details => new Promise(resolve => slowStorage.beforeRequest(details, resolve))
+  const started = Date.now()
+  assert.deepEqual(await askSlow({ url: 'https://proxy-slow.corp/', resourceType: 'mainFrame' }), { cancel: false })
+  assert.deepEqual(await askSlow({ url: 'https://direct-slow.example/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.ok(Date.now() - started < 500, 'bounded DNS timeout must prevent hanging on unreachable local DNS')
 })

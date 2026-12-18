@@ -3498,7 +3498,7 @@ function oversizedConsentMessage(hashError) {
       const store = pluginStore()
       const entry = findKnownEntry(targetId) ?? nativePlugins.get(targetId) ?? builtinPlugins.get(targetId)
       const togglePkg = entry?.install?.packageName ?? entry?.packageName ?? (targetId.startsWith('dsh:') ? targetId.slice('dsh:'.length) : null)
-      const toggleSlot = entry?.slot ?? findRetiredSlotBundle(togglePkg)?.slot ?? null
+      const toggleSlot = entry?.slot ?? findRetiredSlotBundle(togglePkg)?.slot ?? (store.slots.browser === targetId || desiredSlotTarget('browser') === targetId ? 'browser' : null)
 
       if (toggleSlot) {
         if (enabled) return setSlotInternal(toggleSlot, targetId)
