@@ -186,9 +186,9 @@ test('resumeBot re-delivers a lost pre-step user message and never double-sends 
 
   const lostReqId = `req-lost-${randomUUID()}`
   const lostQuestion = `What is the exact rollback command for staging? ${randomUUID()}`
-  const confirmedIds = []
+  const confirmedEvents = []
   const offFeed = host.rt.subscribeFeed((event, data) => {
-    if (event === 'send-confirmed' && typeof data?.requestId === 'string') confirmedIds.push(data.requestId)
+    if (event === 'send-confirmed' && typeof data?.requestId === 'string') confirmedEvents.push(data)
   })
   t.after(offFeed)
   const fail1 = await host.postBot('send', {
@@ -205,7 +205,9 @@ test('resumeBot re-delivers a lost pre-step user message and never double-sends 
   assert.deepEqual(resumed.body, { ok: true, value: true })
   await settle(() => seenStreams.length >= 1, 5000, 'resumeBot did not trigger a model stream')
   await waitAgentIdle(host, chief.sessionId)
-  assert.ok(confirmedIds.includes(lostReqId), 'resumeBot must emit send-confirmed for the original requestId')
+  const matchedConfirm = confirmedEvents.find(ev => ev.requestId === lostReqId)
+  assert.ok(matchedConfirm, 'resumeBot must emit send-confirmed for the original requestId')
+  assert.equal(matchedConfirm.recovered, true, 'resumeBot send-confirmed must mark recovered: true')
 
   const streamUserTexts = seenStreams[0]
   assert.ok(
@@ -866,4 +868,175 @@ test('resumeBot does not send a lost prompt dismissed while isAdmittedForSend is
 
   const events = await readAllHistoryEvents(host, chief.sessionId)
   assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === abandoned).length, 0)
+})
+
+test('im:, api:, handoff, and principal user prompts do not enter lostUserPrompts', async (t) => {
+  const seenStreams = []
+  const host = await createRealDshWebHost(t, {
+    onStream: async (options) => {
+      seenStreams.push(options.messages.filter(m => m.role === 'user').map(textOf))
+    },
+  })
+  const chief = await chiefOf(host)
+
+  let failPreStep = true
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (failPreStep && payload.messages?.some(msg => msg?.source?.kind === 'user')) {
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const cases = [
+    { label: 'im', source: { kind: 'user', rpcId: `im:req-${randomUUID()}` }, text: `IM-PROMPT-${randomUUID()}` },
+    { label: 'api', source: { kind: 'user', rpcId: `api:req-${randomUUID()}` }, text: `API-PROMPT-${randomUUID()}` },
+    { label: 'handoff', source: { kind: 'user', rpcId: `req-handoff-${randomUUID()}`, handoff: true }, text: `HANDOFF-PROMPT-${randomUUID()}` },
+    { label: 'principal', source: { kind: 'user', rpcId: `req-principal-${randomUUID()}`, principal: 'bot-other' }, text: `PRINCIPAL-PROMPT-${randomUUID()}` },
+  ]
+
+  const agent = await host.rt.resolveAgent(chief.sessionId)
+  for (const tc of cases) {
+    failPreStep = true
+    const streamsBefore = seenStreams.length
+    await Promise.resolve(agent.followup({
+      role: 'user',
+      content: [{ type: 'text', text: tc.text }],
+      source: tc.source,
+    }))
+    await settle(() => host.rt.botOf(chief.id)?.failures?.[chief.sessionId] !== undefined, 5000, `${tc.label}: turn did not record failure`)
+    await waitAgentIdle(host, chief.sessionId)
+
+    failPreStep = false
+    const resumed = await host.postBot('resume', { botId: chief.id })
+    assert.deepEqual(resumed.body, { ok: true, value: true })
+    await settle(() => seenStreams.length > streamsBefore, 5000, `${tc.label}: resume did not trigger stream`)
+    await waitAgentIdle(host, chief.sessionId)
+
+    const lastTexts = seenStreams.at(-1)
+    assert.ok(
+      lastTexts.some(text => text.includes("Answer the user's last unanswered message.")),
+      `${tc.label}: resume must use continue prompt instead of replaying excluded source, got ${JSON.stringify(lastTexts)}`,
+    )
+    assert.ok(
+      lastTexts.every(text => !text.includes(tc.text)),
+      `${tc.label}: excluded prompt must not be replayed with a bare UUID`,
+    )
+    const events = await readAllHistoryEvents(host, chief.sessionId)
+    assert.equal(
+      events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === tc.text).length,
+      0,
+      `${tc.label}: excluded prompt must never be persisted by resumeBot`,
+    )
+  }
+})
+
+test('resumeBot batch replay records partial progress and only restores unsent tail when a later followup throws', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+  const firstId = `req-partial-1-${randomUUID()}`
+  const firstText = `PARTIAL-FIRST-${randomUUID()}`
+  const secondId = `req-partial-2-${randomUUID()}`
+  const secondText = `PARTIAL-SECOND-${randomUUID()}`
+
+  let failUserPreStep = true
+  const off = host.root.on('agent/pre-step', async (payload, next) => {
+    if (failUserPreStep && payload.messages?.some(msg => msg?.source?.kind === 'user' && textOf(msg).includes(firstText))) {
+      const entry = host.rt.liveOf(chief.sessionId)
+      const list = entry.claimedUser ??= []
+      if (!list.some(item => item.rpcId === secondId)) {
+        list.push({ rpcId: secondId, content: [{ type: 'text', text: secondText }] })
+      }
+      await delay(20)
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const burned = await host.postBot('send', { sessionId: chief.id, requestId: firstId, text: firstText })
+  assert.equal(burned.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+  failUserPreStep = false
+
+  const agent = await host.rt.resolveAgent(chief.sessionId)
+  const origFollowup = agent.followup.bind(agent)
+  let followupCalls = 0
+  agent.followup = (msg) => {
+    followupCalls += 1
+    if (followupCalls === 2) throw new Error('second followup boom')
+    return origFollowup(msg)
+  }
+  t.after(() => { agent.followup = origFollowup })
+
+  await assert.rejects(
+    () => host.rt.resumeBot(host.rt.botOf(chief.id), { sessionId: chief.sessionId }),
+    /second followup boom/,
+  )
+  await waitAgentIdle(host, chief.sessionId)
+
+  // First item must already be recorded as admitted via immediate noteReissuedPrompt/noteSendPrompted.
+  assert.equal(
+    await host.rt.isAdmittedForSend({ ref: host.rt.botOf(chief.id), sessionId: chief.sessionId, requestId: firstId, callerSupplied: true }),
+    true,
+    'first item must be recorded as reissued/admitted immediately after its followup succeeds',
+  )
+  const eventsAfterPartial = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(eventsAfterPartial.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === firstText).length, 1)
+  assert.equal(eventsAfterPartial.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === secondText).length, 0)
+
+  // Restore followup and run resumeBot again: only the second item should be replayed, never the first.
+  agent.followup = origFollowup
+  const resumed2 = await host.postBot('resume', { botId: chief.id })
+  assert.deepEqual(resumed2.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+
+  const eventsAfterSecond = await readAllHistoryEvents(host, chief.sessionId)
+  assert.equal(
+    eventsAfterSecond.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === firstText).length,
+    1,
+    'first item must not be replayed a second time after partial batch failure',
+  )
+  assert.equal(
+    eventsAfterSecond.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === secondText).length,
+    1,
+    'unsent second item must be replayed on retry',
+  )
+})
+
+test('resumeBot waitForUserMessagePersisted returns immediately on synchronous pre-step failure without blocking 5s', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await chiefOf(host)
+  const originalId = `req-sync-fastfail-${randomUUID()}`
+  const question = `SYNC-FASTFAIL-${randomUUID()}`
+
+  const off = host.root.on('agent/pre-step', (payload, next) => {
+    if (payload.messages?.some(msg => msg?.source?.kind === 'user')) {
+      throw new LlmError(MODEL_SWITCH_MSG, 'MODEL_SWITCH_COMPACTION_FAILED')
+    }
+    return next()
+  })
+  t.after(off)
+
+  const burn = await host.postBot('send', { sessionId: chief.id, requestId: originalId, text: question })
+  assert.equal(burn.body.ok, false)
+  await waitAgentIdle(host, chief.sessionId)
+
+  const confirmedIds = []
+  const offFeed = host.rt.subscribeFeed((event, data) => {
+    if (event === 'send-confirmed' && typeof data?.requestId === 'string') confirmedIds.push(data.requestId)
+  })
+  t.after(offFeed)
+
+  const startedAt = performance.now()
+  const resumed = await host.postBot('resume', { botId: chief.id })
+  const elapsedMs = performance.now() - startedAt
+  assert.deepEqual(resumed.body, { ok: true, value: true })
+  await waitAgentIdle(host, chief.sessionId)
+
+  assert.ok(
+    elapsedMs < 1000,
+    `synchronous pre-step failure during resumeBot must return immediately (< 1000ms), took ${Math.round(elapsedMs)}ms`,
+  )
+  assert.equal(confirmedIds.includes(originalId), false)
 })

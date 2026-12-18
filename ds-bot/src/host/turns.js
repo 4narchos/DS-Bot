@@ -630,24 +630,36 @@ export function install(rt) {
 
   const MAX_LOST_USER_PROMPTS = 64
   const lostUserPrompts = new Map()
+  // Serializes a burned-prompt reissue in sendUser with resumeBot's replay of the
+  // same session, so the two entries cannot each mint a delivery.
+  const lostPromptRecovery = new Map()
   // Bumped whenever a lost prompt is cleared, dismissed, or persisted by another
-  // entry. resumeBot captures the number before it waits, and will not send if it moved.
+  // entry while a recovery is active. resumeBot captures the number before it waits,
+  // and will not send if it moved.
   const lostPromptEpoch = new Map()
   const bumpLostPromptEpoch = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
-    lostPromptEpoch.set(sessionId, (lostPromptEpoch.get(sessionId) ?? 0) + 1)
+    if (lostPromptRecovery.has(sessionId)) {
+      lostPromptEpoch.set(sessionId, (lostPromptEpoch.get(sessionId) ?? 0) + 1)
+    } else {
+      lostPromptEpoch.delete(sessionId)
+    }
+  }
+  // rpcIds minted by the in-flight lost-prompt replay (rpcId -> sessionId). Their
+  // user/message must not bump lostPromptEpoch or clear a partial-replay tail saved
+  // back to lostUserPrompts when a later item in the same batch throws.
+  const replayingLostRpcIds = new Map()
+  const clearReplayingLostRpcIds = (sessionId) => {
+    for (const [rpcId, sid] of replayingLostRpcIds) {
+      if (sid === sessionId) replayingLostRpcIds.delete(rpcId)
+    }
   }
   const dropLostUserPrompt = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     lostUserPrompts.delete(sessionId)
+    clearReplayingLostRpcIds(sessionId)
     bumpLostPromptEpoch(sessionId)
   }
-  // Serializes a burned-prompt reissue in sendUser with resumeBot's replay of the
-  // same session, so the two entries cannot each mint a delivery.
-  const lostPromptRecovery = new Map()
-  // rpcIds minted by the in-flight lost-prompt replay. Their user/message must not
-  // bump lostPromptEpoch, or the rest of the same batch would look cancelled.
-  const replayingLostRpcIds = new Set()
   const withLostPromptRecovery = async (sessionId, fn) => {
     const key = typeof sessionId === 'string' && sessionId !== '' ? sessionId : ''
     const previous = lostPromptRecovery.get(key) ?? Promise.resolve()
@@ -656,7 +668,10 @@ export function install(rt) {
     try {
       return await run
     } finally {
-      if (lostPromptRecovery.get(key) === run) lostPromptRecovery.delete(key)
+      if (lostPromptRecovery.get(key) === run) {
+        lostPromptRecovery.delete(key)
+        lostPromptEpoch.delete(key)
+      }
     }
   }
   const rememberLostUserPrompt = (sessionId, items) => {
@@ -2600,14 +2615,18 @@ export function install(rt) {
           && rt.botOf(bot.id) === bot
           && rt.chatOf(bot.id) === currentId
         const replayRpcIds = new Set()
+        const dispatchedReplayRpcIds = new Set()
+        let nextIndex = 0
+        let keptPartialTail = false
         try {
           await rt.ensureCapabilities?.(currentId)
           if (!stillHeld()) return
           const agent = await rt.resolveAgent(currentId)
           if (!stillHeld()) return
           const reissued = []
-          for (const item of lost) {
+          for (; nextIndex < lost.length; nextIndex += 1) {
             if (!stillHeld()) break
+            const item = lost[nextIndex]
             if (typeof item.rpcId === 'string' && item.rpcId !== '') {
               const admitted = await rt.isAdmittedForSend?.({ ref: bot, sessionId: currentId, requestId: item.rpcId, callerSupplied: true })
               if (!stillHeld()) break
@@ -2615,16 +2634,17 @@ export function install(rt) {
             }
             const freshRpcId = randomUUID()
             replayRpcIds.add(freshRpcId)
-            replayingLostRpcIds.add(freshRpcId)
+            replayingLostRpcIds.set(freshRpcId, currentId)
             await Promise.resolve(agent.followup(createUserMessage({
               content: item.content,
               source: { kind: 'user', rpcId: freshRpcId },
             })))
-            if (typeof item.rpcId === 'string' && item.rpcId !== '') reissued.push([item.rpcId, freshRpcId])
-          }
-          for (const [fromRpcId, toRpcId] of reissued) {
-            rt.noteReissuedPrompt?.(currentId, fromRpcId, toRpcId)
-            rt.noteSendPrompted?.(currentId, toRpcId)
+            dispatchedReplayRpcIds.add(freshRpcId)
+            if (typeof item.rpcId === 'string' && item.rpcId !== '') {
+              rt.noteReissuedPrompt?.(currentId, item.rpcId, freshRpcId)
+              rt.noteSendPrompted?.(currentId, freshRpcId)
+              reissued.push([item.rpcId, freshRpcId])
+            }
           }
           const confirmedIds = new Set()
           for (const [fromRpcId, toRpcId] of reissued) {
@@ -2639,14 +2659,21 @@ export function install(rt) {
                 requestId,
                 sessionId: currentId,
                 chatId: bot.id,
+                recovered: true,
               })
             }
           }
         } catch (error) {
-          if (!lostUserPrompts.has(currentId) && stillHeld()) rememberLostUserPrompt(currentId, lost)
+          const remaining = lost.slice(nextIndex)
+          if (remaining.length > 0 && !lostUserPrompts.has(currentId) && stillHeld()) {
+            rememberLostUserPrompt(currentId, remaining)
+            keptPartialTail = true
+          }
           throw error
         } finally {
-          for (const rpcId of replayRpcIds) replayingLostRpcIds.delete(rpcId)
+          for (const rpcId of replayRpcIds) {
+            if (!keptPartialTail || !dispatchedReplayRpcIds.has(rpcId)) replayingLostRpcIds.delete(rpcId)
+          }
         }
       })
       return
@@ -2693,9 +2720,14 @@ export function install(rt) {
     if (id === undefined || !rt.isBotSession(id)) return
     const source = message?.source
     if (source?.kind === 'user' && rt.chatOwners.has(id) && Array.isArray(message?.content) && message.content.length > 0) {
+      const rpcId = typeof source.rpcId === 'string' && source.rpcId !== '' ? source.rpcId : undefined
+      if (
+        source.handoff === true
+        || source.principal !== undefined
+        || (rpcId !== undefined && (rpcId.startsWith('im:') || rpcId.startsWith('api:')))
+      ) return
       const entry = liveOf(id)
       const list = entry.claimedUser ??= []
-      const rpcId = typeof source.rpcId === 'string' && source.rpcId !== '' ? source.rpcId : undefined
       if (rpcId === undefined || !list.some(item => item.rpcId === rpcId)) {
         list.push({
           rpcId,
@@ -2965,6 +2997,7 @@ export function install(rt) {
         entry.lastAskedBackWork = undefined
         entry.claimed = []
         entry.claimedUser = []
+        entry.replayingLostTurn = false
         entry.joined = []
         entry.later = []
         entry.retrying = false
@@ -3051,7 +3084,9 @@ export function install(rt) {
               ? entry.claimedUser.filter(item => item.rpcId !== source.rpcId)
               : entry.claimedUser.slice(1)
           }
-          if (typeof source.rpcId !== 'string' || source.rpcId === '' || !replayingLostRpcIds.has(source.rpcId)) {
+          if (typeof source.rpcId === 'string' && source.rpcId !== '' && replayingLostRpcIds.delete(source.rpcId)) {
+            entry.replayingLostTurn = true
+          } else {
             dropLostUserPrompt(id)
           }
         }
@@ -3391,6 +3426,7 @@ export function install(rt) {
         const later = entry.later ?? []
         const claimed = entry.claimed ?? []
         const claimedUser = entry.claimedUser ?? []
+        const replayingLostTurn = entry.replayingLostTurn === true
         const askedBackWork = entry.askedBackWork
         const texts = entry.texts.slice(entry.shown)
         const wroteText = entry.texts.length > 0
@@ -3435,6 +3471,7 @@ export function install(rt) {
         entry.lastAskedBackWork = askedBackWork
         entry.claimed = []
         entry.claimedUser = []
+        entry.replayingLostTurn = false
         entry.joined = []
         entry.later = []
         entry.since = undefined
@@ -3513,7 +3550,7 @@ export function install(rt) {
           if (blockBot(id, session, failure) && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
         } else if (!suppressed && (reason?.kind === 'completed' || reason?.kind === 'yielded')) {
-          dropLostUserPrompt(id)
+          if (!replayingLostTurn) dropLostUserPrompt(id)
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id, { turn, respectHandoffTurn: true })
           rt.clearToolHistoryRecovery?.(id, { turn, respectHandoffTurn: true })

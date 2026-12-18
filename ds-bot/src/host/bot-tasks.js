@@ -879,6 +879,7 @@ export function install(rt) {
       return holds()
     }
     if (holds()) return flushThenHolds()
+    if (!inFlight()) return false
     if (hostStopped() || signal?.aborted === true) return false
     if (typeof ctx.on !== 'function') return flushThenHolds()
     const landed = await new Promise((resolve) => {

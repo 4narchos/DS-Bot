@@ -38224,21 +38224,24 @@ function reconcileFailedSends(chatKey, freshUsers) {
   const next = Array.isArray(list) ? list.slice() : [];
   const removed = [];
   const confirmedIds = /* @__PURE__ */ new Set();
+  const recoveredIds = /* @__PURE__ */ new Set();
   for (const item of freshUsers) {
     if (!item || typeof item !== "object") continue;
     if (item.fromQueue === true || item.durable !== true) continue;
     const itemRequestId = extractItemRequestId(item);
     if (itemRequestId === "") continue;
+    const isRecovered = item.recovered === true;
     confirmedIds.add(itemRequestId);
+    if (isRecovered) recoveredIds.add(itemRequestId);
     recordConfirmedSend(chatKey, itemRequestId);
-    const at3 = next.findIndex((entry) => entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN && nonEmptyId(entry.requestId) === itemRequestId);
+    const at3 = next.findIndex((entry) => (entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN || isRecovered && entry?.phase === DELIVERY_PHASE.NOT_DELIVERED) && nonEmptyId(entry.requestId) === itemRequestId);
     if (at3 >= 0) removed.push(...next.splice(at3, 1));
   }
   let reconciledDraft = false;
   if (confirmedIds.size > 0) {
     for (const reconciler of Array.from(draftConfirmReconcilers)) {
       try {
-        if (reconciler(chatKey, confirmedIds) === true) reconciledDraft = true;
+        if (reconciler(chatKey, confirmedIds, { recoveredIds }) === true) reconciledDraft = true;
       } catch {
       }
     }
@@ -38516,7 +38519,11 @@ function createFeedController({
         const owner = r?.byId?.[data.sessionId]?.id ?? r?.roomsById?.[data.sessionId]?.id;
         if (owner) keys.add(owner);
       }
-      const receipt = [{ requestId: reqId, durable: true }];
+      const receipt = [{
+        requestId: reqId,
+        durable: true,
+        ...data.recovered === true ? { recovered: true } : {}
+      }];
       for (const key of keys) reconcileFailedSends(key, receipt);
     }
     chat.emit(event, data);
