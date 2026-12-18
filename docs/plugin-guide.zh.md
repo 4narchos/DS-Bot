@@ -251,7 +251,7 @@ export function apply(ctx) {
 
     React.useEffect(() => {
       if (!visible || !active) return undefined
-      // 仅在面板可见且本标签激活、且会话发生切换时拉取初始草稿，避免切回标签覆盖未保存输入
+      // 仅在面板可见且本标签激活、且会话发生切换时读取已保存备注，避免切回标签覆盖未保存输入
       const key = `session-inspector:${sessionId ?? 'none'}`
       if (loadedKeyRef.current === key) return undefined
       loadedKeyRef.current = key
