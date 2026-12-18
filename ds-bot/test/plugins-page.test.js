@@ -491,6 +491,30 @@ test('PluginsPage shows clean single Bot Browser stage with Switch when no third
   draw()
   await flush()
   assert.equal(listCalls, 2)
+
+  // When Bot Browser is unavailable (desired=true, active=false), the Switch still reflects
+  // desired=true so clicking it cleanly turns Bot Browser OFF (to internal read-only) instead
+  // of becoming a dead no-op switch.
+  const unavailableView = {
+    ...singleView,
+    slots: {
+      browser: { active: 'builtin:readonly', desired: 'builtin:bot-browser', status: 'unavailable', error: 'No Chromium found', restartReason: null },
+    },
+    plugins: singleView.plugins.map(p => (p.id === 'builtin:bot-browser'
+      ? { ...p, active: false, enabled: false, desired: true, status: 'unavailable', error: 'No Chromium found' }
+      : p)),
+  }
+  const unavail = mountPluginsPage({ view: unavailableView })
+  unavail.draw()
+  await flush()
+  const unavailTree = unavail.draw()
+  const unavailStage = findAll(unavailTree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
+  assert.equal(unavailStage.props['data-tone'], 'error')
+  const unavailSwitch = findAll(unavailStage, n => n.type === 'button' && n.props?.role === 'switch' && n.props['aria-label'] === 'Bot Browser')[0]
+  assert.equal(unavailSwitch.props['aria-checked'], true)
+  unavailSwitch.props.onClick()
+  await flush()
+  assert.deepEqual(unavail.calls[0], ['toggle', 'builtin:bot-browser', false])
 })
 
 test('PluginsPage allows disabling failed MCP plugins via desired state and disables Add form while view is pending', async () => {

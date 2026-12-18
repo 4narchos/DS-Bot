@@ -376,6 +376,9 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
           try {
             let session = sessions.get(botId)
             if (spec.needsBrowser && session === undefined) {
+              // Eagerly evict idle unheld LRU sessions before opening a new one to uphold
+              // maxSessions (perf-subsystems.test.js); concurrent-burst overflow is trimmed
+              // after `capReclaimDelayMs` so a just-finished Bot keeps its fresh snapshot.
               enforceSessionCap(botId)
               // Store the opening promise before resolving roots so concurrent calls share the launch.
               const opening = Promise.resolve().then(async () => {
@@ -403,6 +406,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
                   connect: connect ? id => connect(id, roots ?? []) : undefined,
                   getHold: getHold ? () => getHold(botId) : undefined,
                   onHold: hold => onHold?.(botId, hold),
+                  onActivity: () => { if (sessions.get(botId) === opening) touch(botId) },
                   uploadRoots: uploadRoots ? () => uploadRoots(botId) : undefined,
                 })
                 opened.signal?.throwIfAborted()
@@ -413,6 +417,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
                     openedSessions.delete(botId)
                     clearIdle(botId)
                     lastUsed.delete(botId)
+                    lastActiveAt.delete(botId)
                   }
                 }, { once: true })
                 return opened
@@ -424,6 +429,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
                   openedSessions.delete(botId)
                   clearIdle(botId)
                   lastUsed.delete(botId)
+                  lastActiveAt.delete(botId)
                 }
               })
               session = opening

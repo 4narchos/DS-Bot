@@ -2627,6 +2627,26 @@ test('toggling active Bot Browser or legacy builtin:refs off switches cleanly to
   assert.equal(offAgain.ok, true)
   assert.equal(offAgain.value.slots.browser.desired, 'builtin:readonly')
   assert.equal(offAgain.value.slots.browser.active, 'builtin:readonly')
+
+  // Explicitly disabling an active third-party browser provider must also fail closed to
+  // builtin:readonly instead of silently escalating to built-in Bot Browser.
+  rt.plugins.registerNative(defineBrowserProvider({
+    id: 'provider:custom-toggle-off',
+    name: 'Custom Toggle Off',
+    toolDefs: [{ name: 'custom_toggle_open', description: 'Open', inputSchema: { type: 'object', properties: {} }, run: async () => 'ok' }],
+    mount(host) {
+      host.registerTool({ name: 'custom_toggle_open', description: 'Open', parameters: {}, async execute() { return 'ok' } })
+      return { dispose() {} }
+    },
+  }))
+  const useThirdParty = await call('plugins-slot-set', { slot: 'browser', id: 'provider:custom-toggle-off' })
+  assert.equal(useThirdParty.ok, true)
+  assert.equal(useThirdParty.value.slots.browser.active, 'provider:custom-toggle-off')
+  const disableThirdParty = await call('plugins-toggle', { id: 'provider:custom-toggle-off', enabled: false })
+  assert.equal(disableThirdParty.ok, true)
+  assert.equal(disableThirdParty.value.slots.browser.desired, 'builtin:readonly')
+  assert.equal(disableThirdParty.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(rt.teamTools.some(tool => tool.name === 'browser_open'), false)
 })
 
 test('stale disk catalog cache strips retired bundled MCP presets on upgrade while keeping live official entries and installed snapshots', async (t) => {

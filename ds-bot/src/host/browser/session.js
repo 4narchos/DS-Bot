@@ -528,9 +528,9 @@ async function installNavigationGuard(context, dnsLookup) {
 }
 
 /**
- * @param {{ botId: string, profileRoot: string, headless?: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, downloadDir?: string | (() => Promise<string | undefined>), uploadRoots?: () => Promise<string[]>, connect?: (botId: string) => Promise<string>, getHold?: () => any, onHold?: (hold: any) => void, dnsLookup?: Function }} options
+ * @param {{ botId: string, profileRoot: string, headless?: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, downloadDir?: string | (() => Promise<string | undefined>), uploadRoots?: () => Promise<string[]>, connect?: (botId: string) => Promise<string>, getHold?: () => any, onHold?: (hold: any) => void, onActivity?: () => void, dnsLookup?: Function }} options
  */
-export async function openBotBrowser({ botId, profileRoot, downloadDir, headless = true, playwrightUrl, executablePath, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, connect, getHold, onHold, uploadRoots, dnsLookup }) {
+export async function openBotBrowser({ botId, profileRoot, downloadDir, headless = true, playwrightUrl, executablePath, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, connect, getHold, onHold, onActivity, uploadRoots, dnsLookup }) {
   const getDownloadDir = typeof downloadDir === 'function' ? downloadDir : async () => downloadDir
   const userDataDir = join(profileRoot, botId)
   const chromium = await loadChromium(playwrightUrl)
@@ -581,7 +581,7 @@ export async function openBotBrowser({ botId, profileRoot, downloadDir, headless
         if (Array.isArray(saved) && saved.length > 0) await context.addCookies(saved)
       } catch { /* no cookies yet */ }
     }
-    return createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir: getDownloadDir, actionTimeout, downloadGraceMs, getHold, onHold, uploadRoots, disposeGuard, dnsLookup })
+    return createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir: getDownloadDir, actionTimeout, downloadGraceMs, getHold, onHold, onActivity, uploadRoots, disposeGuard, dnsLookup })
   } catch (error) {
     await disposeGuard?.().catch(() => {})
     await guardProxy?.close().catch(() => {})
@@ -591,7 +591,7 @@ export async function openBotBrowser({ botId, profileRoot, downloadDir, headless
   }
 }
 
-export function createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, getHold, onHold, uploadRoots, disposeGuard, dnsLookup }) {
+export function createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, getHold, onHold, onActivity, uploadRoots, disposeGuard, dnsLookup }) {
   const pages = new Set()
   const unknownByOrigin = new Map()
   const unknownPageOrigins = new WeakMap()
@@ -655,7 +655,9 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       target.setDefaultNavigationTimeout(actionTimeout)
       target.on('dialog', dialog => { dialog.dismiss().catch(() => {}) })
       target.on('crash', () => crashedPages.add(target))
+      target.on('framenavigated', () => onActivity?.())
       target.on('popup', popup => {
+        onActivity?.()
         if (activeDownloads?.pages.has(target)) activeDownloads.pages.add(popup)
       })
       target.on('download', download => {
@@ -682,7 +684,10 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     if (activate) activateAfterLoad(target)
   }
 
-  const onPage = target => trackPage(target, true)
+  const onPage = target => {
+    onActivity?.()
+    trackPage(target, true)
+  }
   for (const target of context.pages()) trackPage(target)
   context.on('page', onPage)
 

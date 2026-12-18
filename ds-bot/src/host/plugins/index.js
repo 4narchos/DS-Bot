@@ -2540,7 +2540,7 @@ function oversizedConsentMessage(hashError) {
     const scopedDenied = new Set()
     const catalogEntries = peekCatalog().entries
     const activeBrowserMount = activeMounts.get('slot:browser')
-    const activeBrowserId = activeBrowserMount?.slotTargetId ?? defaultBrowserSlotId()
+    const activeBrowserId = activeBrowserMount?.slotTargetId ?? 'builtin:readonly'
 
     // 1. Hide `read_browser`/`open_browser` (Agent-scoped tools) when the active browser
     // backend runs in an external window rather than controlling DS Bot's sidebar pane
@@ -3512,8 +3512,9 @@ function oversizedConsentMessage(hashError) {
           return { view: await buildPluginsView(), result: { changed: false, application: 'applied' } }
         }
         const defaultTarget = slotDefaults.get(toggleSlot)
-        // Explicitly disabling the active default interactive browser switches to read-only.
-        const fallback = (toggleSlot === 'browser' && targetId === defaultTarget && builtinPlugins.has('builtin:readonly'))
+        // Explicitly disabling any interactive browser plugin fails closed to read-only
+        // instead of silently escalating into built-in Bot Browser.
+        const fallback = (toggleSlot === 'browser' && builtinPlugins.has('builtin:readonly'))
           ? 'builtin:readonly'
           : defaultTarget
         if (fallback && fallback !== targetId) return setSlotInternal(toggleSlot, fallback)

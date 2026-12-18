@@ -95276,7 +95276,7 @@ function BrowserStage({ plugin, slotStatus, isOff = false, onToggle = null, togg
         "div",
         { className: "bt-plg-stage-end" },
         onToggle ? (0, import_react93.createElement)(Switch, {
-          on: !isOff && statusTone === "ready",
+          on: !isOff,
           label: name,
           disabled: toggleDisabled,
           onChange: (next) => onToggle(plugin.id, next)
@@ -95329,7 +95329,7 @@ function PluginAction({ plugin, singleBrowser = false, managerAvailable, busyId,
   }
   if (singleBrowser && plugin.id === "builtin:bot-browser") {
     return (0, import_react93.createElement)(Switch, {
-      on: Boolean(plugin.active && plugin.desired !== false),
+      on: Boolean(plugin.desired ?? plugin.active),
       label: name,
       disabled,
       onChange: (next) => onToggle(plugin.id, next)

@@ -1668,3 +1668,44 @@ test('bot-initiated handoff hold persists across browser exit and reconnect unti
   assert.doesNotThrow(() => second.session.handoff('captcha', 'Solve captcha'))
   assert.equal(second.session.resume(), 'The browser is yours again.')
 })
+
+test('standalone session activity (page navigation / new tab) resets the idle eviction timer', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-activity-idle-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const registered = new Map()
+  const api = {}
+  let closed = 0
+  let notifyActivity = null
+
+  mountBrowserPlugin(fakeContext(), {
+    api,
+    toolDefs: [{ name: 'act_probe', description: 'Probe', parameters: {}, needsBrowser: true, async execute() { return 'ok' } }],
+    defineTool: spec => spec,
+    register: tool => registered.set(tool.name, tool),
+    keyOf: async () => 'b1',
+    profileRoot: dir,
+    headless: false,
+    idleTimeoutMs: 70,
+    async openSession({ onActivity }) {
+      notifyActivity = onActivity
+      return {
+        signal: new AbortController().signal,
+        async close() { closed += 1 },
+      }
+    },
+  })
+  t.after(() => api.dispose())
+
+  assert.equal(await registered.get('act_probe').execute({}, { signal: new AbortController().signal }), 'ok')
+  // Periodic user activity in the window keeps resetting the 70ms idle timer.
+  await new Promise(resolve => setTimeout(resolve, 45))
+  notifyActivity?.()
+  await new Promise(resolve => setTimeout(resolve, 45))
+  notifyActivity?.()
+  assert.equal(closed, 0, 'active user browsing in standalone window must not be evicted mid-use')
+
+  // Once activity stops, idle timeout reclaims the session cleanly.
+  await new Promise(resolve => setTimeout(resolve, 110))
+  assert.equal(closed, 1)
+})

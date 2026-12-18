@@ -225,7 +225,7 @@ function BrowserStage({ plugin, slotStatus, isOff = false, onToggle = null, togg
         meta.traits.map(tr => t(tr)).join(' · ')) : null)),
     h('div', { className: 'bt-plg-stage-end' },
       onToggle ? h(Switch, {
-        on: !isOff && statusTone === 'ready',
+        on: !isOff,
         label: name,
         disabled: toggleDisabled,
         onChange: next => onToggle(plugin.id, next),
@@ -278,7 +278,7 @@ function PluginAction({ plugin, singleBrowser = false, managerAvailable, busyId,
 
   if (singleBrowser && plugin.id === 'builtin:bot-browser') {
     return h(Switch, {
-      on: Boolean(plugin.active && plugin.desired !== false),
+      on: Boolean(plugin.desired ?? plugin.active),
       label: name,
       disabled,
       onChange: next => onToggle(plugin.id, next),
