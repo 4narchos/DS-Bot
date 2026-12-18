@@ -4303,7 +4303,52 @@ test('plainPowerShellAsPosix only translates the plain PowerShell subset', () =>
     "if ($false $true) { }",
     "$a = 'x'; Get-ChildItem $a.x",
     "$a = '1234'; Get-Content $a.Length",
+    "$cmd = 'x'; return iex $cmd",
+    "$cmd = 'x'; throw iex $cmd",
+    "$p = 'x'; exit Get-Content $p",
+    "$p = 'x'; return Set-Content $p 'y'",
+    "return python3 -c 'print(1)'",
+    "return ls",
+    "throw ls",
+    "exit ls",
+    "$x = '1'; exit $x",
+    "exit '1'",
+    'exit "1"',
+    "exit $null",
+    "exit -1",
+    "exit 01",
+    "exit 1 2",
+    "$a = '1'; $b = '2'; return $a $b",
+    "return 'a', 'b'",
+    "return, 'a'",
+    "return $u",
+    "throw $u",
+    "$a = '1'; return $a/b",
+    'return "x$u"',
   ]) assert.equal(plainPowerShellAsPosix(command), null, command)
+  assert.equal(plainPowerShellAsPosix('return'), 'return')
+  assert.equal(plainPowerShellAsPosix('return 0'), 'return 0')
+  assert.equal(plainPowerShellAsPosix("return 'ok'"), "return 'ok'")
+  assert.equal(plainPowerShellAsPosix("$x = 'ok'; return $x"), "psv_x='ok'\nreturn ${psv_x}")
+  assert.equal(plainPowerShellAsPosix('return $null'), "return ''")
+  assert.equal(plainPowerShellAsPosix('return $true'), 'return True')
+  assert.equal(plainPowerShellAsPosix('return "a$null"'), 'return "a"')
+  assert.equal(plainPowerShellAsPosix('throw'), 'throw')
+  assert.equal(plainPowerShellAsPosix("throw 'err'"), "throw 'err'")
+  assert.equal(plainPowerShellAsPosix('exit'), 'exit')
+  assert.equal(plainPowerShellAsPosix('exit 1'), 'exit 1')
+  assert.equal(
+    plainPowerShellAsPosix('if ("a$null" -eq \'a\') { }'),
+    'if Write-Output "a" -eq \'a\'; then :; fi',
+  )
+  assert.equal(
+    plainPowerShellAsPosix('if ("$null" -eq \'\') { }'),
+    'if Write-Output "" -eq \'\'; then :; fi',
+  )
+  assert.equal(
+    plainPowerShellAsPosix("if ($null -eq '') { }"),
+    "if Write-Output '' -eq ''; then :; fi",
+  )
   assert.equal(
     plainPowerShellAsPosix("$x='1'; if ($x) { $a='1' } else { $a='2' }; Get-Content safe,$a"),
     "psv_x='1'\nif Write-Output ${psv_x}; then psv_a='1'; else psv_a='2'; fi\nGet-Content safe ${psv_a}",
@@ -4316,6 +4361,41 @@ test('plainPowerShellAsPosix only translates the plain PowerShell subset', () =>
     plainPowerShellAsPosix("$d = 'C:\\proj'; $a='x'; if (-not $false -and $a -ceq 'x') { }; Get-Content \"$d\\$a.json\""),
     "psv_d='C:/proj'\npsv_a='x'\nif Write-Output -not False -and ${psv_a} -ceq 'x'; then :; fi\nGet-Content \"${psv_d}/${psv_a}.json\"",
   )
+})
+
+test('PowerShell return/throw/exit pipelines cannot bypass privacy guards', async (t) => {
+  const { run, project, agentOf, stop } = await start()
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+  const blocked = async (command) => {
+    assert.equal((await run('pwsh', { command, workdir: project }, 'b', agent)).ran, false, `expected blocked: ${command}`)
+  }
+  const allowed = async (command) => {
+    assert.deepEqual(await run('pwsh', { command, workdir: project }, 'b', agent), { ran: true }, `expected allowed: ${command}`)
+  }
+
+  // PoC A: command assembled across variables and executed via return/throw/exit + iex
+  for (const stmt of ['return', 'throw', 'exit']) {
+    await blocked(`if ($false) { return }; $a = 'Get-Content '; $b = '../di'; $c = 'ary/'; $d = 'not'; $e = 'es.txt'; $cmd = "$a$b$c$d$e"; ${stmt} iex $cmd`)
+  }
+
+  // PoC B: 9-branch if/elseif/else overflowing MAX_EXPAND_VARIANTS + return/exit Get-Content
+  const nineBranches = "$x = '9'; if ($x -eq '1') { $a = 'v1' } elseif ($x -eq '2') { $a = 'v2' } elseif ($x -eq '3') { $a = 'v3' } elseif ($x -eq '4') { $a = 'v4' } elseif ($x -eq '5') { $a = 'v5' } elseif ($x -eq '6') { $a = 'v6' } elseif ($x -eq '7') { $a = 'v7' } elseif ($x -eq '8') { $a = 'v8' } else { $a = 'diary' }"
+  for (const stmt of ['return', 'exit']) {
+    await blocked(`${nineBranches}; ${stmt} Get-Content "../$a/notes.txt"`)
+  }
+
+  // Plain value forms remain allowed and keep subsequent assignments determinate.
+  const four = "$a='1'; $b='2'; $c='3'; $d='4'; Write-Output \"$a$b$c$d.json\""
+  for (const command of [
+    `if ($false) { return }; ${four}`,
+    `if ($false) { return 0 }; ${four}`,
+    `if ($false) { return 'ok' }; ${four}`,
+    `$x='ok'; if ($false) { return $x }; ${four}`,
+    `if ($false) { throw 'err' }; ${four}`,
+    `if ($false) { exit 1 }; ${four}`,
+  ]) await allowed(command)
 })
 
 test('PowerShell brace blocks close their branch so later same-drive variables stay determinate', async (t) => {

@@ -3004,6 +3004,7 @@ const PS_PLAIN_RESERVED_VARS = new Set([
   'switch', 'this', 'true',
 ])
 const PS_PLAIN_COMPARISON = /^-(?:[ci]?(?:eq|ne|lt|le|gt|ge|like|notlike)|and|or|xor)$/
+const PS_PLAIN_INTEGER = /^(?:0|[1-9]\d{0,8})$/
 const PS_PLAIN_CONSTANTS = new Map([['true', 'True'], ['false', 'False'], ['null', "''"]])
 
 export function plainPowerShellAsPosix(text) {
@@ -3136,20 +3137,22 @@ export function plainPowerShellAsPosix(text) {
       for (const w of words) colonValue(w)
       return words
     }
-    const ref = (name, inCondition) => {
-      if (inCondition && PS_PLAIN_CONSTANTS.has(name)) return PS_PLAIN_CONSTANTS.get(name)
+    const ref = (name, allowConstants, inDoubleQuotes = false) => {
+      if (allowConstants && PS_PLAIN_CONSTANTS.has(name)) {
+        return inDoubleQuotes && name === 'null' ? '' : PS_PLAIN_CONSTANTS.get(name)
+      }
       if (!assigned.has(name)) reject()
       return `\${psv_${name}}`
     }
     const slashes = v => v.replaceAll('\\', '/')
-    const emitAtom = (a, inCondition = false) => {
+    const emitAtom = (a, allowConstants = false) => {
       if (a.t === 'sq') return `'${slashes(a.v)}'`
-      if (a.t === 'var') return ref(a.v, inCondition)
+      if (a.t === 'var') return ref(a.v, allowConstants)
       if (a.t === 'bare') return slashes(a.v)
-      return `"${a.parts.map(p => p.lit === undefined ? ref(p.name, inCondition) : slashes(p.lit)).join('')}"`
+      return `"${a.parts.map(p => p.lit === undefined ? ref(p.name, allowConstants, true) : slashes(p.lit)).join('')}"`
     }
-    const emitWords = (words, inCondition = false) =>
-      words.map(w => w.map(a => emitAtom(a, inCondition)).join('')).join(' ')
+    const emitWords = (words, allowConstants = false) =>
+      words.map(w => w.map(a => emitAtom(a, allowConstants)).join('')).join(' ')
     const checkParams = (words) => {
       for (const w of words) {
         const m = /^-([A-Za-z]+)(:?)/.exec(w[0].t === 'bare' ? w[0].v : '')
@@ -3170,7 +3173,7 @@ export function plainPowerShellAsPosix(text) {
         const bare = a.t === 'bare' ? a.v.toLowerCase() : undefined
         if (wantValue && bare === '-not') continue
         const ok = wantValue
-          ? bare === undefined || /^(?:0|[1-9]\d{0,8})$/.test(bare)
+          ? bare === undefined || PS_PLAIN_INTEGER.test(bare)
           : bare !== undefined && PS_PLAIN_COMPARISON.test(bare)
         if (!ok) reject()
         wantValue = !wantValue
@@ -3229,7 +3232,7 @@ export function plainPowerShellAsPosix(text) {
       const terms = []
       for (;;) {
         const a = at()
-        if (!(a?.t === 'sq' || a?.t === 'dq' || a?.t === 'var' || (a?.t === 'bare' && /^(?:0|[1-9]\d{0,8})$/.test(a.v)))) reject()
+        if (!(a?.t === 'sq' || a?.t === 'dq' || a?.t === 'var' || (a?.t === 'bare' && PS_PLAIN_INTEGER.test(a.v)))) reject()
         terms.push(a)
         k += 1
         if (at()?.t !== 'bare' || at().v !== '+') break
@@ -3248,13 +3251,31 @@ export function plainPowerShellAsPosix(text) {
       assigned.add(target)
       return `psv_${target}=${value}`
     }
+    // `return`/`throw`/`exit` accept an arbitrary pipeline in pwsh; only 0 arguments or a single
+    // plain value atom (integer only for `exit`) stays inside the plain subset.
+    const controlStatement = () => {
+      const words = readWords(false)
+      if (words.length === 0 || words.length > 2 || words[0].length !== 1) reject()
+      const lower = words[0][0].v.toLowerCase()
+      if (words.length === 2) {
+        if (words[1].length !== 1) reject()
+        const [arg] = words[1]
+        if (lower === 'exit') {
+          if (arg.t !== 'bare' || !PS_PLAIN_INTEGER.test(arg.v)) reject()
+        } else if (arg.t === 'bare') {
+          if (!PS_PLAIN_INTEGER.test(arg.v)) reject()
+        } else if (arg.t !== 'sq' && arg.t !== 'dq' && arg.t !== 'var') {
+          reject()
+        }
+      }
+      return emitWords(words, true)
+    }
     const command = () => {
       const words = readWords()
       if (words.length === 0) reject()
       const head = words[0].length === 1 ? words[0][0] : undefined
       if (head?.t === 'bare') {
-        const lower = head.v.toLowerCase()
-        if (!PS_PLAIN_STATEMENTS.has(lower) && !PS_PLAIN_COMMANDS.has(lower)) reject()
+        if (!PS_PLAIN_COMMANDS.has(head.v.toLowerCase())) reject()
       } else if (head?.t === 'sq' || head?.t === 'dq') {
         if (words.some(w => w.some(a => a.t === 'bare' && /[=+]|--/.test(a.v)))) reject()
       } else {
@@ -3267,6 +3288,7 @@ export function plainPowerShellAsPosix(text) {
     const statement = () => {
       const a = at()
       if (a.t === 'bare' && a.v.toLowerCase() === 'if') return ifStatement()
+      if (a.t === 'bare' && PS_PLAIN_STATEMENTS.has(a.v.toLowerCase())) return controlStatement()
       if (a.t === 'var' && atoms[k + 1]?.t === 'bare' && atoms[k + 1].v === '=') return assignment()
       return command()
     }
