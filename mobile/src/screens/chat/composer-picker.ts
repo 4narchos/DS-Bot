@@ -1,22 +1,15 @@
-import { mentionSpans } from '../../../../ds-bot/src/shared/mentions.js'
+import { literalSpans, mentionSpans } from '../../../../ds-bot/src/shared/mentions.js'
 import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 
 export const ROOM_ALL_WORDS = ['all', 'everyone', '所有人', '全体'] as const
 
 const TRAILING_ASCII_TOKEN_CHAR = /[A-Za-z0-9_-]/
-// Covers host `LITERAL` plus tilde fences, multi-backtick inline code, nested-bracket
-// links, and reference-style links so `@` never opens or rewrites inside literal text.
-const MENTION_LITERAL = /```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|(`+)[^\n]*?\1|\[(?:[^[\]\n]|\[[^[\]\n]*\])*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)|\[(?:[^[\]\n]|\[[^[\]\n]*\])*\]\[[^\]\n]*\]/g
 
-function insideMentionLiteral(text: string, index: number): boolean {
-  if (index < 0 || index >= text.length) return false
-  if (!text.includes('`') && !text.includes('~') && !text.includes(']')) return false
-  MENTION_LITERAL.lastIndex = 0
-  for (let match = MENTION_LITERAL.exec(text); match !== null; match = MENTION_LITERAL.exec(text)) {
-    if (index >= match.index && index < match.index + match[0].length) return true
-    if (match.index > index) break
-  }
-  return false
+function insideMentionLiteral(text: string, start: number, end = start + 1): boolean {
+  if (start < 0 || start >= text.length) return false
+  const rangeEnd = Math.max(start + 1, end)
+  const spans = literalSpans(text) as Array<{ start: number; end: number }>
+  return spans.some(span => start < span.end && span.start < rangeEnd)
 }
 
 export interface ComposerTrigger {
@@ -106,7 +99,7 @@ export function activeComposerTrigger(
     const spans = mentionSpans(text, mentionBots as Bot[]) as Array<{ start: number; end: number }>
     for (const span of spans) {
       if (pos <= span.start || pos > span.end) continue
-      if (insideMentionLiteral(text, span.start)) continue
+      if (insideMentionLiteral(text, span.start, span.end)) continue
       const charBefore = span.start === 0 ? '' : text[span.start - 1]
       if (span.start > 0 && !/\s/.test(charBefore)) continue
       // Exactly the host span, never more: the host accepts a mention even when CJK
@@ -118,7 +111,7 @@ export function activeComposerTrigger(
 
   const at = before.lastIndexOf('@')
   if (at >= 0) {
-    if (insideMentionLiteral(text, at)) return null
+    if (insideMentionLiteral(text, at, Math.max(at + 1, pos))) return null
     const charBefore = at === 0 ? '' : before[at - 1]
     if (at === 0 || /\s/.test(charBefore)) {
       const query = before.slice(at + 1)
@@ -187,7 +180,7 @@ export function applyMentionInsert(
 ): { text: string; caret: number } {
   const start = Math.max(0, Math.min(trigger.start, text.length))
   const end = Math.max(start, Math.min(trigger.end, text.length))
-  if (insideMentionLiteral(text, start)) return { text, caret: end }
+  if (insideMentionLiteral(text, start, Math.max(start + 1, end))) return { text, caret: end }
   const collapsed = applyTriggerText(text, { start, end }, insertText)
   const bots = (mentionBots ?? []) as Bot[]
   if (bots.length === 0) return collapsed

@@ -44,6 +44,12 @@ test('addresses, code and links never call', () => {
   assert.deepEqual(called('[read @Chief](https://example.com "docs") @K'), ['K'])
   assert.deepEqual(called("[read @Chief](https://example.com 'docs')"), [])
   assert.deepEqual(called('https://medium.com/@Chief'), [])
+  assert.deepEqual(called('~~~\n@Chief\n~~~\n@K'), ['K'])
+  assert.deepEqual(called('``a ` b @Chief`` @K'), ['K'])
+  assert.deepEqual(called('[说明 @Chief][ref]\n\n[ref]: https://example.com'), [])
+  assert.deepEqual(called('[outer [middle [inner] @Chief]](https://example.com) @K'), ['K'])
+  assert.deepEqual(called('[outer [middle [inner] @Chief]][ref] @K'), ['K'])
+  assert.deepEqual(called('[not a link] @K'), ['K'])
 })
 
 test('a file or folder reference that starts with a Bot name is not a call', () => {
