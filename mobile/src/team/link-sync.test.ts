@@ -1232,6 +1232,131 @@ for (const lateRead of [false, true]) test(`a computer that restarts at the lowe
   assert.equal(h.render().team?.revision, 6)
 })
 
+test('a link that drops before the first handshake says the boot still rebuilds when the computer restarted', async (t) => {
+  // Revision 6 is on disk; the running computer (boot-1) holds an unsaved revision 7.
+  const saved: TeamState = {
+    revision: 6,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'workspace-write' }],
+  }
+  let host: TeamState = { ...structuredClone(saved), revision: 7, rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'danger-full-access' }] }
+  const asked: number[] = []
+  let opens = 0
+  let hellos = 0
+  let failFirstHello: (error: Error) => void = () => {}
+  const h = mountUseTeamLink({
+    onOpen(attempt) { opens = attempt },
+    onHelloCall() {
+      hellos += 1
+      if (hellos === 1) return new Promise((_resolve, reject) => { failFirstHello = reject })
+      return Promise.resolve({ api: 1, capabilities: [], boot: 'boot-2', seq: 0 })
+    },
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      return since === host.revision ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState : structuredClone(host)
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // The first read lands before the handshake answers.
+  assert.equal(h.render().team?.revision, 7)
+  assert.equal(h.render().online, false)
+
+  // The link drops before the handshake names the boot; the computer restarts at revision 6.
+  host = structuredClone(saved)
+  h.dropLink()
+  h.appState('active')
+  failFirstHello(Object.assign(new Error('closed'), { code: 'TRANSPORT_CLOSED' }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(opens, 2)
+  assert.equal(h.render().online, true)
+  assert.equal(asked.at(-1), -1, 'the handshake cannot rule out a restart, so the phone reads the whole state')
+  assert.equal(h.render().team?.revision, 6, 'the phone goes back to the revision the restarted computer has')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write')
+
+  h.render().refresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), 6)
+  assert.equal(h.render().team?.revision, 6)
+})
+
+test('a first link whose state lands before the handshake does not read the whole state twice', async (t) => {
+  const asked: number[] = []
+  const h = mountUseTeamLink({
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      return since === 5 ? { revision: 5, unchanged: true, liveKey: 'lk' } as TeamState : { revision: 5, liveKey: 'lk', bots: [], rooms: [] } as TeamState
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(asked, [-1])
+})
+
+test('a revision event below the phone\'s revision from the same computer takes the phone back down', async (t) => {
+  // Revision 6 is on disk; the computer runs as boot-1 and never restarts.
+  const saved: TeamState = {
+    revision: 6,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'workspace-write' }],
+  }
+  let host = structuredClone(saved)
+  const asked: number[] = []
+  let releaseLate: (() => void) | undefined
+  const h = mountUseTeamLink({
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      return since === host.revision ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState : structuredClone(host)
+    },
+    async onCallBotState(endpoint) {
+      // 'mark-later' answers with the unsaved revision 7, but only after the computer went back.
+      const reply = { value: true, state: structuredClone(host) }
+      if (endpoint === 'mark-later') await new Promise<void>(resolve => { releaseLate = resolve })
+      return reply
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.revision, 6)
+
+  // A change made on the computer takes it to revision 7 in memory; the phone reads it.
+  host = { ...structuredClone(saved), revision: 7, rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'danger-full-access' }] }
+  h.emit('revision', { revision: 7 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.revision, 7)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
+  const late = h.render().call('mark-later', {})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(releaseLate)
+
+  // The team file is replaced on disk; the same process goes back to revision 6 and says so.
+  host = structuredClone(saved)
+  h.emit('revision', { revision: 6 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), -1, 'a lower revision makes the phone read the whole state')
+  assert.equal(h.render().team?.revision, 6, 'the phone goes back to the revision the computer has')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write')
+
+  // A reply carrying the unsaved revision 7, sent before the computer went back, loses.
+  releaseLate!()
+  await late
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.revision, 6, 'an answer from before the rebuild never brings revision 7 back')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write')
+
+  h.render().refresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), 6, 'after the rebuild, reads ask for changes since revision 6')
+})
+
 test('a guessed write still on the wire when the link drops makes the next link to that computer read the whole state', async (t) => {
   const host: TeamState = {
     revision: 5,

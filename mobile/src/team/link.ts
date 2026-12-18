@@ -119,6 +119,9 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   // The boot of the computer's DS Bot the phone last shook hands with. A new boot may
   // have loaded a lower revision from disk than the one the phone took from memory.
   const hostBoot = useRef<string | undefined>(undefined)
+  // Set when a link dropped after the phone took a state but before its handshake told
+  // which boot served it: the next handshake cannot tell a restart apart, so it rebuilds.
+  const bootUnknown = useRef(false)
   const writes = useRef<Write[]>([])
   const liveKey = useRef<string | undefined>(undefined)
   const pollRef = useRef<() => void>(() => {})
@@ -133,6 +136,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     forceFull.current = false
     forceFullGen.current += 1
     hostBoot.current = undefined
+    bootUnknown.current = false
     writes.current = []
     liveKey.current = undefined
     setTeam(null)
@@ -202,6 +206,12 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   const requireFull = () => {
     forceFull.current = true
     forceFullGen.current += 1
+  }
+  // The computer may now serve a lower revision than the phone took: void every answer
+  // to an older read and let the whole state take the phone back down.
+  const rebuild = () => {
+    requireFull()
+    baselineGen.current = forceFullGen.current
   }
 
   const call = useCallback(async (endpoint: string, payload: unknown = {}) => {
@@ -290,6 +300,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     forceFull.current = false
     forceFullGen.current += 1
     hostBoot.current = undefined
+    bootUnknown.current = false
     writes.current = []
     liveKey.current = undefined
     clearAllImageCaches()
@@ -309,6 +320,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     const detach = (client: RpcClient) => {
       if (clientRef.current !== client) return
       clientRef.current = undefined
+      if (hostBoot.current === undefined && revision.current >= 0) bootUnknown.current = true
       if (writes.current.length > 0) {
         writes.current = []
         requireFull()
@@ -450,6 +462,9 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
             emitNotice(activeBoot, data)
             return
           }
+          // The same computer went back to a lower revision (a save it refused, or the
+          // team file replaced on disk) without a restart.
+          if (event === 'revision' && typeof data?.revision === 'number' && data.revision < revision.current) rebuild()
           if (event === 'revision' || event === 'live') void poll()
           for (const handler of feedHandlers.current) handler(event, data)
         }
@@ -502,12 +517,13 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         activeBoot = helloResult.boot
         // The computer restarted: it serves what is on disk, which can be a lower
         // revision than an unsaved one the phone took before. Void every answer from
-        // before and read the whole state, which may take the phone back down.
-        const restarted = hostBoot.current !== undefined && hostBoot.current !== helloResult.boot
+        // before and read the whole state, which may take the phone back down. A state
+        // taken on an earlier link whose boot was never told counts as a restart too.
+        const restarted = hostBoot.current === undefined ? bootUnknown.current : hostBoot.current !== helloResult.boot
         hostBoot.current = helloResult.boot
+        bootUnknown.current = false
         if (restarted) {
-          requireFull()
-          baselineGen.current = forceFullGen.current
+          rebuild()
           void poll()
         }
         setHello(helloResult)
