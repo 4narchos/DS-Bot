@@ -612,6 +612,8 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   // answer what its cookies are. Its file on disk is the newest state there is, so the
   // teardown must never overwrite it — not even with the [] a dying answer can fake.
   let contextEndedExternally = false
+  let guardDisposed = null
+  const releaseGuard = () => (guardDisposed ??= Promise.resolve().then(() => disposeGuard?.()).catch(() => {}))
   const lifetime = new AbortController()
   const disconnect = () => {
     closed = true
@@ -621,6 +623,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   const noteExternalEnd = () => {
     contextEndedExternally = true
     disconnect()
+    void releaseGuard()
   }
   context.on('close', noteExternalEnd)
   browser?.on('disconnected', noteExternalEnd)
@@ -2060,6 +2063,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         try {
           if (browser) {
             await browser.close().catch(() => {})
+            await releaseGuard()
             return
           }
           // The file keeps the cookies unless the context stayed alive through the
@@ -2075,7 +2079,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
               await writeCookiesFile(cookieFile, kept).catch(() => {})
             }
           }
-          await disposeGuard?.().catch(() => {})
+          await releaseGuard()
           await context.close().catch(() => {})
         } finally {
           context.off?.('close', noteExternalEnd)

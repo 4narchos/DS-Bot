@@ -72,6 +72,7 @@ const DEFAULT_MAX_SESSIONS = 4
  */
 export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRoot, downloadRoot, downloadRoots, uploadRoots, headless, playwrightUrl, executablePath, actionTimeout, downloadGraceMs, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxSessions = DEFAULT_MAX_SESSIONS, authorize, completeFor, connect, getHold, onHold, subscribeHolds, onPreStep, openSession = openBotBrowser, api, register }) {
   const sessions = new Map()
+  const closingSessions = new Map()
   const openedSessions = new Map()
   const pendingCalls = new Map()
   const inFlight = new Map()
@@ -93,6 +94,16 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     for (const timer of idleTimers.values()) clearTimeout(timer)
     idleTimers.clear()
   }
+  const trackClosing = (botId, entry) => {
+    const prev = closingSessions.get(botId) ?? Promise.resolve()
+    const done = prev
+      .then(() => Promise.resolve(entry).then(s => s.close(), () => {}).catch(() => {}))
+      .finally(() => {
+        if (closingSessions.get(botId) === done) closingSessions.delete(botId)
+      })
+    closingSessions.set(botId, done)
+    return done
+  }
   const evictSession = botId => {
     clearIdle(botId)
     lastUsed.delete(botId)
@@ -100,7 +111,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     const entry = sessions.get(botId)
     if (entry === undefined) return
     sessions.delete(botId)
-    void Promise.resolve(entry).then(s => s.close(), () => {}).catch(() => {})
+    void trackClosing(botId, entry)
   }
   const scheduleIdle = botId => {
     clearIdle(botId)
@@ -278,9 +289,10 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     closing = (async () => {
       try { offPreStep?.() } catch { /* ignore */ }
       try { unsubscribeHolds?.() } catch { /* ignore */ }
-      const open = [...sessions.values()]
+      const open = [...sessions.entries()]
       sessions.clear()
-      await Promise.all(open.map(session => Promise.resolve(session).then(opened => opened.close(), () => {})))
+      const tracked = open.map(([botId, session]) => trackClosing(botId, session))
+      await Promise.all([...new Set([...closingSessions.values(), ...tracked])])
     })()
     return closing
   }
@@ -293,7 +305,8 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     openedSessions.delete(botId)
     const session = sessions.get(botId)
     sessions.delete(botId)
-    if (session !== undefined) await Promise.resolve(session).then(opened => opened.close(), () => {})
+    if (session !== undefined) await trackClosing(botId, session)
+    else if (closingSessions.has(botId)) await closingSessions.get(botId)
     await rm(join(profileRoot, botId), { recursive: true, force: true }).catch(() => {})
   }
 
@@ -320,7 +333,16 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
               enforceSessionCap(botId)
               // Store the opening promise before resolving roots so concurrent calls share the launch.
               const opening = Promise.resolve().then(async () => {
+                // Wait for any evicted Chromium on this Bot's profile to release its userDataDir lock.
+                // Check ownership before AND after each await so a concurrent drop/closeAll
+                // that chains this opening into `closingSessions` can never deadlock on itself.
+                while (closingSessions.has(botId)) {
+                  if (disposed || sessions.get(botId) !== opening) throw new Error('The browser session is closed.')
+                  await closingSessions.get(botId)
+                }
+                if (disposed || sessions.get(botId) !== opening) throw new Error('The browser session is closed.')
                 const roots = downloadRoots ? await downloadRoots(botId) : undefined
+                if (disposed || sessions.get(botId) !== opening) throw new Error('The browser session is closed.')
                 const opened = await openSession({
                   botId,
                   profileRoot,

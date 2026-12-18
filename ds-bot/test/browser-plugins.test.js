@@ -1254,3 +1254,158 @@ test('browser guard proxy pins verified IPs on upstream HTTP/CONNECT chains, pre
   assert.equal(captured?.proxy?.password, undefined)
   assert.equal(captured?.proxy?.bypass, '<-loopback>,localhost,127.0.0.1,[::1]')
 })
+
+test('external browser exit disposes the guard proxy idempotently without overwriting saved cookies', async (t) => {
+  const { readFileSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-ext-close-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cookieFile = join(dir, 'cookies.json')
+  const savedCookies = [{ name: 'sid', value: 'keep', domain: 'example.com', path: '/', expires: 9999999999 }]
+  writeFileSync(cookieFile, JSON.stringify(savedCookies))
+
+  const context = Object.assign(new EventEmitter(), {
+    pages: () => [page],
+    async cookies() { return [] },
+    async close() {},
+  })
+  const page = Object.assign(new EventEmitter(), {
+    url: () => 'https://example.com/',
+    isClosed: () => false,
+    setDefaultTimeout() {},
+    setDefaultNavigationTimeout() {},
+  })
+
+  let guardDisposals = 0
+  const session = createSession({
+    context,
+    page,
+    botId: 'b1',
+    userDataDir: dir,
+    cookieFile,
+    downloadDir: dir,
+    disposeGuard: async () => { guardDisposals += 1 },
+  })
+
+  // Simulate Chromium crash / user closing the window externally without calling session.close().
+  context.emit('close')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(session.signal.aborted, true)
+  assert.equal(guardDisposals, 1, 'external context close must release the guard proxy immediately')
+  assert.deepEqual(JSON.parse(readFileSync(cookieFile, 'utf8')), savedCookies)
+
+  // Calling session.close() later must stay idempotent and never overwrite cookies.json.
+  await session.close()
+  assert.equal(guardDisposals, 1, 'repeated close must not double-dispose the guard proxy')
+  assert.deepEqual(JSON.parse(readFileSync(cookieFile, 'utf8')), savedCookies)
+})
+
+test('mountBrowserPlugin waits for an evicted session to finish closing before reopening or dropping the same Bot profile', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-evict-wait-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const ctx = fakeContext()
+  const registered = new Map()
+  const api = {}
+  const events = []
+  let openCount = 0
+  let releaseFirstClose
+  let firstCloseStarted
+
+  mountBrowserPlugin(ctx, {
+    api,
+    toolDefs: [{
+      name: 'probe_open',
+      description: 'Probe',
+      parameters: {},
+      needsBrowser: true,
+      async execute(_args, { session }) { return `ok:${session.id}` },
+    }],
+    defineTool: spec => spec,
+    register: tool => registered.set(tool.name, tool),
+    keyOf: async () => 'b1',
+    profileRoot: dir,
+    headless: true,
+    idleTimeoutMs: 25,
+    async openSession() {
+      const id = ++openCount
+      events.push(`open:${id}`)
+      return {
+        id,
+        signal: new AbortController().signal,
+        async close() {
+          events.push(`close-start:${id}`)
+          if (id === 1) {
+            firstCloseStarted?.()
+            await new Promise(resolve => { releaseFirstClose = resolve })
+          }
+          events.push(`close-end:${id}`)
+        },
+      }
+    },
+  })
+
+  const firstClosePromise = new Promise(resolve => { firstCloseStarted = resolve })
+  const tool = registered.get('probe_open')
+  assert.equal(await tool.execute({}, { signal: new AbortController().signal }), 'ok:1')
+
+  // Wait for the idle timer to start closing session 1.
+  await firstClosePromise
+  assert.deepEqual(events, ['open:1', 'close-start:1'])
+
+  // Trigger a new call on the same Bot while session 1 is still closing: open:2 must wait for close-end:1.
+  const secondCall = tool.execute({}, { signal: new AbortController().signal })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.deepEqual(events, ['open:1', 'close-start:1'])
+
+  releaseFirstClose()
+  assert.equal(await secondCall, 'ok:2')
+  assert.deepEqual(events, ['open:1', 'close-start:1', 'close-end:1', 'open:2'])
+
+  // A concurrent drop() while a reopened session is waiting on an evicted close must not deadlock.
+  let releaseSecondClose
+  let secondCloseStarted
+  const secondClosePromise = new Promise(resolve => { secondCloseStarted = resolve })
+  const dir2 = mkdtempSync(join(tmpdir(), 'ds-bot-evict-drop-'))
+  t.after(() => rmSync(dir2, { recursive: true, force: true }))
+  const reg2 = new Map()
+  const api2 = {}
+  let open2Count = 0
+  mountBrowserPlugin(fakeContext(), {
+    api: api2,
+    toolDefs: [{ name: 'probe_drop', description: 'Probe', parameters: {}, needsBrowser: true, async execute(_a, { session }) { return session.id } }],
+    defineTool: spec => spec,
+    register: tSpec => reg2.set(tSpec.name, tSpec),
+    keyOf: async () => 'b1',
+    profileRoot: dir2,
+    headless: true,
+    idleTimeoutMs: 20,
+    async openSession() {
+      const id = ++open2Count
+      return {
+        id,
+        signal: new AbortController().signal,
+        async close() {
+          if (id === 1) {
+            secondCloseStarted?.()
+            await new Promise(resolve => { releaseSecondClose = resolve })
+          }
+        },
+      }
+    },
+  })
+  assert.equal(await reg2.get('probe_drop').execute({}, { signal: new AbortController().signal }), 1)
+  await secondClosePromise
+  const blockedOpen = reg2.get('probe_drop').execute({}, { signal: new AbortController().signal })
+  // Let `keyOf()` settle so `blockedOpen` enters `sessions` and waits on the evicted close.
+  await Promise.resolve()
+  await Promise.resolve()
+  const dropPending = api2.drop('b1')
+  releaseSecondClose()
+  await assert.rejects(blockedOpen, /browser session is closed/i)
+  await dropPending
+  assert.equal(open2Count, 1, 'dropped reopen must not launch a second Chromium')
+
+  await api.dispose()
+  await api2.dispose()
+  assert.deepEqual(events, ['open:1', 'close-start:1', 'close-end:1', 'open:2', 'close-start:2', 'close-end:2'])
+})
