@@ -1183,29 +1183,3 @@ test('team-core send resolves on host confirmation without waiting on a slow bac
   await assert.rejects(() => actions.send('bot-a', 'hello'), /offline/)
   assert.equal(pullCalls, 1)
 })
-
-test('team-core beginSectionRename opens the full sidebar from the rail and leaves other layouts alone', () => {
-  const storage = makeStorage()
-  const store = createTeamStore({ storage })
-  const call = async () => ({})
-  const after = p => p
-  const nav = createNavigationActions({ call, after, pull: async () => false, store, onRetry: () => {}, onRecovered: () => {}, onLand: () => {} })
-  const updateCtrl = createUpdateController({ call, update: store.update, getAppUpdates: () => null, getOwnAppUpdates: () => null })
-  const browserCtrl = createBrowserController({ call, store, bridge: null })
-  const actions = assembleTeamActions({ call, after, store, foldWrites: sectionFoldWrites(), panelFolded: () => false, nav, updateCtrl, browserCtrl })
-
-  store.setSidebarPref('rail')
-  actions.beginSectionRename('sec-1')
-  assert.equal(store.ui.getSnapshot().renameSection, 'sec-1')
-  assert.equal(store.sidebarPref.getSnapshot(), 'open')
-
-  // Open stays open, and a rename never turns a hidden sidebar into something else.
-  actions.endSectionRename()
-  actions.beginSectionRename('sec-2')
-  assert.equal(store.sidebarPref.getSnapshot(), 'open')
-  actions.endSectionRename()
-  store.setSidebarPref('hidden')
-  actions.beginSectionRename('sec-3')
-  assert.equal(store.ui.getSnapshot().renameSection, 'sec-3')
-  assert.equal(store.sidebarPref.getSnapshot(), 'hidden')
-})

@@ -14,19 +14,20 @@ const { outputFiles } = await build({
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
+let effects = null
 const react = {
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
   useCallback: fn => fn,
   useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: Symbol('Fragment'),
-  useEffect() {}, useLayoutEffect() {}, useState: initial => [initial, () => {}],
+  useEffect: effect => { effects?.push(effect) }, useLayoutEffect() {}, useState: initial => [initial, () => {}],
   useMemo: make => make(), useRef: current => ({ current }), useId: () => 'id',
 }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
-  module, exports: module.exports, window: { innerWidth: 1280 },
-  document: { body: {}, documentElement: { hasAttribute: () => false }, querySelector: () => null },
+  module, exports: module.exports, window: { innerWidth: 1280, addEventListener() {}, removeEventListener() {} }, setTimeout: () => 0, clearTimeout() {},
+  document: { body: {}, documentElement: { hasAttribute: () => false }, querySelector: () => null, addEventListener() {}, removeEventListener() {} },
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: child => child } : {}),
 })
 const { TeamSidebar } = module.exports
@@ -46,7 +47,7 @@ const walk = (node, match, out = []) => {
 }
 const named = name => node => String(node.props?.className ?? '').split(' ').includes(name)
 
-function renderRail({ bots, sections, saveSection }) {
+function renderRail({ bots, sections, saveSection, pref = 'rail', renameSection = null, setSidebarPref }) {
   const roster = {
     ready: true, bots, rooms: [], agents: [], sections,
     byId: Object.fromEntries(bots.map(bot => [bot.id, bot])), roomsById: {}, agentsById: {},
@@ -56,10 +57,10 @@ function renderRail({ bots, sections, saveSection }) {
   const actions = Object.fromEntries(['openSession', 'openMenu', 'openPalette', 'openNewChat', 'toggleSidebar', 'clearUnread', 'reportError'].map(name => [name, () => {}]))
   const empty = new Map()
   return expand(TeamSidebar({
-    actions: { ...actions, saveSection },
-    useSidebarPref: () => 'rail',
+    actions: { ...actions, saveSection, setSidebarPref },
+    useSidebarPref: () => pref,
     useRoster: pick => pick(roster),
-    useUi: pick => pick({ unread: {} }),
+    useUi: pick => pick({ unread: {}, renameSection }),
     useRegistry: pick => pick({}),
     useSessions: pick => pick({ ids: [], byId: {} }),
     useBotCompletions: pick => pick({}),
@@ -112,4 +113,19 @@ test('the rail marks no pin on a row', () => {
   })
   assert.equal(walk(tree, node => node.props?.['data-bot-id'] !== undefined).length, 2)
   assert.equal(walk(tree, named('bt-pin')).length, 0)
+})
+
+test('a rename asked for from the rail opens the full sidebar; the full sidebar is left alone', () => {
+  const opened = []
+  const render = (pref, renameSection) => {
+    effects = []
+    renderRail({ bots: [], sections: [{ id: 'sec-1', name: 'Writing' }], saveSection: () => {}, pref, renameSection, setSidebarPref: next => opened.push(next) })
+    for (const effect of effects) effect()
+    effects = null
+  }
+  render('rail', null)
+  render('open', 'sec-1')
+  assert.deepEqual(opened, [])
+  render('rail', 'sec-1')
+  assert.deepEqual(opened, ['open'])
 })

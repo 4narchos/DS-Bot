@@ -40880,11 +40880,6 @@ function assembleTeamActions({
       baseActions.closePanel();
       host.afterClosePanel?.();
     },
-    // The name field only exists in the full sidebar, so a rename asked for from the rail opens it first.
-    beginSectionRename: (id) => {
-      baseActions.beginSectionRename(id);
-      if (store.sidebarPref.getSnapshot() === "rail") store.setSidebarPref("open");
-    },
     closeOverlay: () => {
       if (ui.getSnapshot().groupActivity) {
         actions.closeGroupActivity();
@@ -81958,6 +81953,9 @@ function TeamSidebar(props) {
     [sections, order, wideContent]
   );
   useListGlide(listRef, wideContent, glideKey);
+  (0, import_react67.useEffect)(() => {
+    if (renameSection && !wideContent) actions.setSidebarPref?.("open");
+  }, [renameSection]);
   useLandOnMainBot(roster, useSessions, actions);
   useReportReady(roster.ready, roster);
   const dragItemRef = (0, import_react67.useRef)(null);
@@ -82437,6 +82435,7 @@ function TeamSidebar(props) {
       if (last.left === "rail") {
         actions.setLeftDrawer?.(false);
         actions.setSidebarPref?.("rail");
+        actions.endSectionRename?.();
       } else {
         actions.setSidebarWidth?.(last.width);
         actions.setSidebarPref?.("open");
