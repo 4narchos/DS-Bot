@@ -172,8 +172,13 @@ test('defaultSession webRequest strips Cookie and Set-Cookie for non-Host loopba
     return result
   }
 
-  // Exact Host origin HTTP and WebSocket keep their cookies and Set-Cookie responses.
+  // Exact Host origin HTTP and WebSocket keep confirmed HttpOnly cookies (without waiting
+  // for cookies.on('changed')) while stripping any forged/Partitioned same-name shadows.
   const hostPort = new URL(origin).port
+  assert.deepEqual(recvHeaders({
+    url: `${origin}/?token=launch`,
+    responseHeaders: { 'Set-Cookie': [`dsh-auth-${hostPort}=owner-secret; Path=/; HttpOnly; SameSite=Strict`] },
+  }), {})
   assert.deepEqual(sendHeaders({
     url: `${origin}/api/bot`,
     initiatorOrigin: origin,
@@ -184,10 +189,19 @@ test('defaultSession webRequest strips Cookie and Set-Cookie for non-Host loopba
     initiatorOrigin: origin,
     requestHeaders: { Cookie: `dsh-auth-${hostPort}=owner-secret` },
   }), {})
-  assert.deepEqual(recvHeaders({
-    url: `${origin}/?token=launch`,
-    responseHeaders: { 'Set-Cookie': [`dsh-auth-${hostPort}=owner-secret; HttpOnly; SameSite=Strict`] },
-  }), {})
+  assert.deepEqual(sendHeaders({
+    url: `${origin}/api/bot`,
+    initiatorOrigin: origin,
+    requestHeaders: {
+      Cookie: `dsh-auth-${hostPort}=forged-chips; forged-nameless; dsh-auth-${hostPort}=owner-secret; dsh-auth-${hostPort}=owner-secret`,
+      Accept: 'application/json',
+    },
+  }), {
+    requestHeaders: {
+      Cookie: `dsh-auth-${hostPort}=owner-secret`,
+      Accept: 'application/json',
+    },
+  })
 
   // First iframe request, subresources, WebSocket on another loopback port, and cross-port
   // same-site CSRF from a preview iframe against the Host all have Cookie stripped:
@@ -419,7 +433,8 @@ test('main window loopback preview guard enforces exact origin binding on 127.0.
     frame: previewMount,
     initiator: trustedInitiator,
   }), false)
-  // Same-origin redirect passes; same-port hostname switch to localhost is refused.
+  // Same-origin redirect passes; same-port hostname switch to localhost and pre-commit 302
+  // back into the app origin's Canvas wrapper or Deep View HTML frame are refused.
   assert.equal(emitNavigation('will-redirect', {
     url: `http://127.0.0.1:${previewPort}/ready`,
     frame: previewMount,
@@ -427,6 +442,16 @@ test('main window loopback preview guard enforces exact origin binding on 127.0.
   }), false)
   assert.equal(emitNavigation('will-redirect', {
     url: `http://localhost:${previewPort}/hijack`,
+    frame: previewMount,
+    initiator: trustedInitiator,
+  }), true)
+  assert.equal(emitNavigation('will-redirect', {
+    url: canvasPath(origin, T1, 'entry.html'),
+    frame: previewMount,
+    initiator: trustedInitiator,
+  }), true)
+  assert.equal(emitNavigation('will-redirect', {
+    url: `${origin}/api/bot/deep-view-html-frame.html`,
     frame: previewMount,
     initiator: trustedInitiator,
   }), true)

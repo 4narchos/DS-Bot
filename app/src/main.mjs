@@ -52,6 +52,7 @@ import { deferMaximizeOnShow, isAllowedWindowTitle, readWindowBounds, resolveRes
 import { pickPreferredLanguageTag } from './locale-match.mjs'
 import {
   createSubframeNavigationGuard,
+  hasHostCookie,
   installHostCookieIsolation,
   isTrustedTopLevelFrame,
   sweepHostCookieJar,
@@ -2902,12 +2903,12 @@ async function connectHost(win) {
   await win.loadURL(`${origin}/`)
 }
 
-// The Host's cookie: the launch URL trades its token for it. The app does not need to know
-// its name, only whether the browser holds one for the Host's address.
+// The Host's cookie: the launch URL trades its token for it. Only genuine HttpOnly Host
+// cookies count — non-HttpOnly or Partitioned (CHIPS) cookies planted by a loopback
+// preview iframe via `document.cookie` must never be mistaken for a Host session.
 async function hostCookie() {
   try {
-    const cookies = await session.defaultSession.cookies.get({ url: `${origin}/` })
-    return cookies.length > 0
+    return await hasHostCookie(session.defaultSession, origin)
   } catch (error) {
     console.error(error)
     return false

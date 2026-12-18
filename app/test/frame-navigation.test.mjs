@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   createSubframeNavigationGuard,
+  hasHostCookie,
   installHostCookieIsolation,
   isHostCookieRequestAllowed,
   isTrustedTopLevelFrame,
@@ -630,6 +631,12 @@ test('loopback preview guard blocks cross-origin and cross-port 302 redirects ev
   assert.equal(guard.allowRedirect('http://localhost:8734/login', initialFrame, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', initialFrame, trustedDetails), false)
   assert.equal(guard.allowRedirect(`${ORIGIN}/settings`, initialFrame, trustedDetails), false)
+  // P2-1: a pre-commit 302 from an approved loopback preview must NEVER pivot back into
+  // the app origin — including the Canvas wrapper route or Deep View HTML sandbox route —
+  // even though frameUrl is still '' and Chromium preserves trustedDetails.
+  assert.equal(guard.allowRedirect(canvasPath(T1, 'entry.html'), initialFrame, trustedDetails), false)
+  assert.equal(guard.allowRedirect(`${ORIGIN}/api/bot/deep-view-html-frame.html`, initialFrame, trustedDetails), false)
+  assert.equal(guard.allowRedirect('about:blank', initialFrame, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://evil.com/', initialFrame, trustedDetails), false)
 
   // 2. Separate JS wrapper objects sharing the same Electron `frameTreeNodeId` preserve
@@ -671,11 +678,17 @@ test('loopback preview guard blocks cross-origin and cross-port 302 redirects ev
   assert.equal(guard.allowRedirect('http://localhost:8734/b', untrackedCommitted, trustedDetails), false)
   assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', untrackedCommitted, trustedDetails), false)
 
-  // 6. Navigating to an inert/non-loopback URL clears the frame's approved loopback origin.
+  // 6. Navigating to an inert/non-loopback URL clears the frame's approved loopback origin,
+  //    so subsequent Canvas wrapper or Deep View HTML mounts on the frame still work.
   assert.equal(guard.allowNavigate('about:srcdoc', initialFrame, trustedDetails), true)
   assert.equal(guard.allowRedirect('http://127.0.0.1:8734/stale', initialFrame, trustedDetails), false)
   assert.equal(guard.allowNavigate('about:blank', committed, trustedDetails), true)
   assert.equal(guard.allowRedirect('http://127.0.0.1:9090/stale', committed, trustedDetails), false)
+  const canvasFrame = mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])
+  assert.equal(guard.allowNavigate(canvasPath(T1, 'entry.html'), canvasFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect(canvasPath(T1, 'entry.html') + '?r=1', canvasFrame, trustedDetails), true)
+  const dvFrame = mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])
+  assert.equal(guard.allowNavigate(`${ORIGIN}/api/bot/deep-view-html-frame.html#nonce=a`, dvFrame, trustedDetails), true)
 })
 
 test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS and strips Cookie/Set-Cookie on non-Host ports of the Host hostname (#4011)', () => {
@@ -740,15 +753,23 @@ test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS an
     return result
   }
 
-  // Host request keeps Cookie & Set-Cookie untouched.
+  // Host Set-Cookie with HttpOnly populates the whitelist synchronously (no race window
+  // before cookies.on('changed')), and subsequent Host requests carrying that confirmed
+  // HttpOnly cookie pass through untouched; unconfirmed cookies are stripped when the
+  // whitelist is empty.
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-auth-4321=forged-before-auth', Accept: 'application/json' },
+  }), { requestHeaders: { Accept: 'application/json' } })
+  assert.deepEqual(runHeadersReceived({
+    url: `${ORIGIN}/?token=one`,
+    responseHeaders: { 'Set-Cookie': ['dsh-auth-4321=secret; HttpOnly; SameSite=Strict'] },
+  }), {})
   assert.deepEqual(runBeforeSend({
     url: `${ORIGIN}/api/bot`,
     initiatorOrigin: ORIGIN,
     requestHeaders: { Cookie: 'dsh-auth-4321=secret', Accept: 'application/json' },
-  }), {})
-  assert.deepEqual(runHeadersReceived({
-    url: `${ORIGIN}/?token=one`,
-    responseHeaders: { 'Set-Cookie': ['dsh-auth-4321=secret; HttpOnly; SameSite=Strict'] },
   }), {})
 
   // Preview iframe initial load, subresource, and WebSocket have Cookie stripped.
@@ -933,6 +954,171 @@ test('Host cookie watcher evicts renderer-written non-HttpOnly cookies of the Ho
   assert.equal(await sweepHostCookieJar(fakeSession, 'not-a-url'), 0)
   assert.equal(await sweepHostCookieJar({}, ORIGIN), 0)
   assert.equal(await sweepHostCookieJar({ cookies: { get: async () => { throw new Error('gone') }, set: async () => {} } }, ORIGIN), 0)
+})
+
+test('Host cookie header whitelist strips Partitioned/Secure/nameless shadows and deduplicates by name without Set-Cookie race (#4011)', async () => {
+  let currentOrigin = ORIGIN
+  let beforeSend = null
+  let headersReceived = null
+  const jar = new EventEmitter()
+  const jarEntries = [
+    // Pre-existing HttpOnly owner cookie from a previous run, plus an un-evictable
+    // Partitioned non-HttpOnly shadow planted on Path=/api.
+    { name: 'dsh-auth-4321', value: 'boot-owner', domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'strict' },
+    { name: 'dsh-auth-4321', value: 'forged-chips', domain: '127.0.0.1', path: '/api', httpOnly: false, secure: true },
+  ]
+  Object.assign(jar, {
+    get: async () => jarEntries.map(entry => ({ ...entry })),
+    // Simulate Electron 44.7.0 failing to evict a Partitioned (CHIPS) cookie: cookies.set
+    // leaves the forged entry in the jar.
+    set: async () => {},
+  })
+  const fakeSession = {
+    cookies: jar,
+    webRequest: {
+      onBeforeSendHeaders(fn) { beforeSend = fn },
+      onHeadersReceived(fn) { headersReceived = fn },
+    },
+  }
+  assert.equal(installHostCookieIsolation(fakeSession, () => currentOrigin), true)
+  const runBeforeSend = (details) => {
+    let result
+    beforeSend(details, (res) => { result = res })
+    return result
+  }
+  const runHeadersReceived = (details) => {
+    let result
+    headersReceived(details, (res) => { result = res })
+    return result
+  }
+
+  // Hydrate pre-existing HttpOnly owner cookie through sweepHostCookieJar.
+  await sweepHostCookieJar(fakeSession, ORIGIN)
+
+  // Partitioned same-name Path=/api shadow + nameless + foreign name + duplicate owner are
+  // all filtered out; only the single confirmed HttpOnly owner cookie reaches the Host.
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: {
+      Cookie: 'dsh-auth-4321=forged-chips; forged-nameless; =empty-name; dsh-auth-4321=boot-owner; dsh-auth-4321=boot-owner; rogue=1',
+      Accept: 'application/json',
+    },
+  }), {
+    requestHeaders: {
+      Cookie: 'dsh-auth-4321=boot-owner',
+      Accept: 'application/json',
+    },
+  })
+
+  // Host rotates its HttpOnly cookie via Set-Cookie: the very next request (before
+  // cookies.on('changed') ever fires) immediately allows the new value and rejects the old.
+  assert.deepEqual(runHeadersReceived({
+    url: `${ORIGIN}/?token=rotate`,
+    responseHeaders: {
+      'Set-Cookie': [
+        'dsh-auth-4321=rotated-owner; Path=/; HttpOnly; SameSite=Strict',
+        'non-http-only=ignored; Path=/',
+      ],
+    },
+  }), {})
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: {
+      Cookie: 'dsh-auth-4321=forged-chips; dsh-auth-4321=boot-owner; dsh-auth-4321=rotated-owner; non-http-only=ignored',
+      Cookie2: 'legacy=1',
+    },
+  }), {
+    requestHeaders: {
+      Cookie: 'dsh-auth-4321=rotated-owner',
+    },
+  })
+  // Late overwrite removal event for the previous value must NOT wipe the rotated value.
+  jar.emit('changed', {}, { name: 'dsh-auth-4321', value: 'boot-owner', domain: '127.0.0.1', path: '/', httpOnly: true }, 'overwrite', true)
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-auth-4321=rotated-owner' },
+  }), {})
+
+  // Expiring the cookie via Set-Cookie Max-Age=0 removes it from the whitelist immediately:
+  // when nothing matches the whitelist, the Cookie header is deleted completely.
+  assert.deepEqual(runHeadersReceived({
+    url: `${ORIGIN}/logout`,
+    responseHeaders: { 'Set-Cookie': ['dsh-auth-4321=; Path=/; Max-Age=0; HttpOnly'] },
+  }), {})
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-auth-4321=rotated-owner; dsh-auth-4321=forged-chips', 'X-Keep': 'yes' },
+  }), {
+    requestHeaders: { 'X-Keep': 'yes' },
+  })
+
+  // Confirming an HttpOnly cookie via cookies.on('changed') populates the whitelist, and
+  // removed=true for that same value deletes it again.
+  jar.emit('changed', {}, { name: 'dsh-auth-4321', value: 'via-event', domain: '127.0.0.1', path: '/', httpOnly: true }, 'explicit', false)
+  assert.deepEqual(runBeforeSend({
+    url: `ws://127.0.0.1:4321/ws`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-auth-4321=forged-chips; dsh-auth-4321=via-event' },
+  }), {
+    requestHeaders: { Cookie: 'dsh-auth-4321=via-event' },
+  })
+  jar.emit('changed', {}, { name: 'dsh-auth-4321', value: 'via-event', domain: '127.0.0.1', path: '/', httpOnly: true }, 'explicit', true)
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-auth-4321=via-event' },
+  }), {
+    requestHeaders: {},
+  })
+
+  // Path scoping: an HttpOnly cookie scoped to Path=/api is only sent to /api and /api/*.
+  assert.deepEqual(runHeadersReceived({
+    url: `${ORIGIN}/api/session`,
+    responseHeaders: { 'Set-Cookie': ['dsh-api=scoped; Path=/api; HttpOnly'] },
+  }), {})
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-api=scoped' },
+  }), {})
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/other`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-api=scoped' },
+  }), { requestHeaders: {} })
+
+  // Unresolved origin still fails closed and strips every Cookie header.
+  currentOrigin = undefined
+  assert.deepEqual(runBeforeSend({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: ORIGIN,
+    requestHeaders: { Cookie: 'dsh-api=scoped', Accept: '*/*' },
+  }), { requestHeaders: { Accept: '*/*' } })
+})
+
+test('hasHostCookie counts only genuine named HttpOnly Host cookies and ignores non-HttpOnly or Partitioned junk (#4011)', async () => {
+  const sesWith = (entries) => ({ cookies: { get: async () => entries } })
+  assert.equal(await hasHostCookie(sesWith([]), ORIGIN), false)
+  // Non-HttpOnly / Partitioned / nameless / foreign-domain cookies must never count.
+  assert.equal(await hasHostCookie(sesWith([
+    { name: 'dsh-auth-4321', value: 'forged', domain: '127.0.0.1', path: '/', httpOnly: false, secure: true },
+    { name: '', value: 'nameless', domain: '127.0.0.1', path: '/', httpOnly: true },
+    { name: 'dev', value: '1', domain: 'localhost', path: '/', httpOnly: true },
+    { name: 'expired', value: '1', domain: '127.0.0.1', path: '/', httpOnly: true, expirationDate: 1 },
+  ]), ORIGIN), false)
+  // Genuine HttpOnly Host cookie counts.
+  assert.equal(await hasHostCookie(sesWith([
+    { name: 'dsh-auth-4321', value: 'forged', domain: '127.0.0.1', path: '/api', httpOnly: false, secure: true },
+    { name: 'dsh-auth-4321', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
+  ]), ORIGIN), true)
+  // Fail closed on missing/broken session or invalid origin.
+  assert.equal(await hasHostCookie(null, ORIGIN), false)
+  assert.equal(await hasHostCookie(sesWith([]), undefined), false)
+  assert.equal(await hasHostCookie({ cookies: { get: async () => { throw new Error('boom') } } }, ORIGIN), false)
 })
 
 test('windowOpenAction and isTrustedTopLevelFrame confine about:blank popups strictly by Host-origin referrer and opener re-verification (#4011)', () => {

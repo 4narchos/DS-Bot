@@ -241,7 +241,7 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     const mountedLoopback = loopbackPreviewOf(frameUrl, origin)
       ?? chain.map(entry => loopbackPreviewOf(entry.url, origin)).find(Boolean)
     if (mountedLoopback !== undefined) {
-      if (inertAboutUrl(url)) return true
+      if (!isRedirect && inertAboutUrl(url)) return true
       const targetLoopback = loopbackPreviewOf(url, origin)
       if (targetLoopback === undefined) return false
       if (isRedirect) {
@@ -255,6 +255,22 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
       }
       if (targetLoopback.origin === mountedLoopback.origin) return true
       return chain.length === 1
+        && typeof origin === 'string' && origin !== ''
+        && chain[0].origin === origin
+        && initiatorOrigin === origin
+    }
+
+    // Pre-commit server redirect on a frame already bound to an approved loopback preview
+    // origin (#4011): once `will-frame-navigate` approved a loopback target, any 302
+    // redirect before commit MUST stay on that exact approved loopback origin — never
+    // pivot back into the app origin (including `/api/bot-canvas/<ticket>/...` or
+    // `/api/bot/deep-view-html-frame.html`), another loopback host/port, or anything else.
+    if (isRedirect && approvedLoopbackOrigin !== undefined) {
+      const targetLoopback = loopbackPreviewOf(url, origin)
+      return targetLoopback !== undefined
+        && targetLoopback.origin === approvedLoopbackOrigin
+        && (frameUrl === '' || frameUrl === 'about:blank')
+        && chain.length === 1
         && typeof origin === 'string' && origin !== ''
         && chain[0].origin === origin
         && initiatorOrigin === origin
@@ -355,7 +371,8 @@ const MAX_TRACKED_FRAME_NODES = 512
  * Stateful per-WebContents subframe guard pairing `will-frame-navigate` and `will-redirect`.
  * Records the canonical loopback preview origin approved by `will-frame-navigate` for each
  * frame so `will-redirect` can permit same-origin dev-server redirects before commit while
- * blocking cross-port and cross-hostname (e.g. `127.0.0.1` -> `localhost`) 302 pivots that
+ * blocking cross-port, cross-hostname (`127.0.0.1` -> `localhost`), and back-to-app-origin
+ * (including `/api/bot-canvas/<ticket>/...` and Deep View HTML routes) 302 pivots that
  * inherit the app's trusted `initiator.origin`.
  */
 export function createSubframeNavigationGuard(origin) {
@@ -448,14 +465,19 @@ function stripHeaders(headers, blocked) {
  * canonical hostname + effective port) and a browser- or Host-origin initiator also blocks
  * cross-port same-site CSRF from preview iframes against the Host.
  *
- * This is only the request-level half of the isolation: webRequest never sees what a
- * preview script writes with `document.cookie` (no network is involved), so renderer-side
- * writes are evicted by the `cookies.on('changed')` watcher in installHostCookieIsolation
- * instead. One residual risk is accepted and documented: Chromium evicts the least
- * recently used cookies of a host once its jar passes the per-host cap (~180 entries),
- * so a preview flooding `document.cookie` can push even the `HttpOnly` owner cookie out
- * of the jar (losing the session until the next restart re-authenticates through the
- * launch token); it cannot, however, shadow the owner value in requests anymore.
+ * Renderer-side `document.cookie` writes bypass webRequest on write, AND in Electron 44.7.0
+ * `Cookies::Set` always passes `std::nullopt` as the partition key — so Partitioned (CHIPS)
+ * cookies (`Secure; Partitioned; Path=/api`), Secure-overlay races, and nameless cookies
+ * cannot be reliably evicted from the jar by `cookies.set`. `installHostCookieIsolation`
+ * therefore pairs a best-effort jar cleanup layer (`changed` watcher + `sweepHostCookieJar`)
+ * with an authoritative Header-level HttpOnly whitelist in `onBeforeSendHeaders` that
+ * strips every cookie pair not matching a main-process-confirmed HttpOnly Host cookie
+ * before the request leaves Electron. One residual risk is accepted and documented:
+ * Chromium evicts the least recently used cookies of a host once its jar passes the
+ * per-host cap (~180 entries), so a preview flooding `document.cookie` can push even the
+ * `HttpOnly` owner cookie out of the jar (losing the session until the next restart
+ * re-authenticates through the launch token); it can never shadow the owner value in
+ * outbound Host requests.
  */
 export function isHostCookieRequestAllowed(rawUrl, hostOrigin, initiatorOrigin = undefined) {
   if (typeof rawUrl !== 'string' || rawUrl === '' || typeof hostOrigin !== 'string' || hostOrigin === '') {
@@ -522,12 +544,270 @@ function hostCookieDomainMatches(domain, hostName) {
   return domain.replace(/^\.+/, '').toLowerCase() === hostName
 }
 
+// RFC 6265 Section 5.1.4 path-match semantics for matching confirmed HttpOnly Host cookies
+// against an outbound Host request URL.
+function cookiePathMatchesUrl(cookiePath, urlPath) {
+  const normalized = typeof cookiePath === 'string' && cookiePath !== '' ? cookiePath : '/'
+  const reqPath = typeof urlPath === 'string' && urlPath !== '' ? urlPath : '/'
+  if (normalized === '/' || reqPath === normalized) return true
+  if (normalized.endsWith('/')) return reqPath.startsWith(normalized)
+  return reqPath.startsWith(`${normalized}/`)
+}
+
+// RFC 6265 Section 5.1.4 default-path algorithm when a Host `Set-Cookie` omits `Path`.
+function defaultCookiePathOf(rawUrl) {
+  let pathname = ''
+  try {
+    pathname = new URL(rawUrl).pathname
+  } catch {
+    return '/'
+  }
+  if (!pathname || !pathname.startsWith('/')) return '/'
+  const lastSlash = pathname.lastIndexOf('/')
+  if (lastSlash <= 0) return '/'
+  return pathname.slice(0, lastSlash)
+}
+
+// Parses a single `Set-Cookie` header value from an allowed exact-Host response so the
+// main process records confirmed HttpOnly cookies synchronously in `onHeadersReceived`
+// (closing the race window before `ses.cookies.on('changed')` fires) and removes expired
+// ones immediately. Nameless cookies and foreign domains are ignored.
+function parseSetCookieHeader(rawHeader, requestUrl, hostName) {
+  if (typeof rawHeader !== 'string' || rawHeader === '') return null
+  const parts = rawHeader.split(';')
+  const first = parts[0] ?? ''
+  const eqIdx = first.indexOf('=')
+  if (eqIdx <= 0) return null
+  const name = first.slice(0, eqIdx).trim()
+  const value = first.slice(eqIdx + 1).trim()
+  if (name === '') return null
+
+  let httpOnly = false
+  let path = ''
+  let domain = ''
+  let hasMaxAge = false
+  let maxAge = 0
+  let hasExpires = false
+  let expiresMs = Number.NaN
+
+  for (let i = 1; i < parts.length; i += 1) {
+    const attr = parts[i].trim()
+    if (attr === '') continue
+    const attrEq = attr.indexOf('=')
+    const attrName = (attrEq === -1 ? attr : attr.slice(0, attrEq)).trim().toLowerCase()
+    const attrVal = attrEq === -1 ? '' : attr.slice(attrEq + 1).trim()
+    if (attrName === 'httponly') {
+      httpOnly = true
+    } else if (attrName === 'path') {
+      if (attrVal.startsWith('/')) path = attrVal
+    } else if (attrName === 'domain') {
+      if (attrVal !== '') domain = attrVal
+    } else if (attrName === 'max-age') {
+      if (/^-?\d+$/.test(attrVal)) {
+        hasMaxAge = true
+        maxAge = Number(attrVal)
+      }
+    } else if (attrName === 'expires') {
+      const parsedMs = Date.parse(attrVal)
+      if (!Number.isNaN(parsedMs)) {
+        hasExpires = true
+        expiresMs = parsedMs
+      }
+    }
+  }
+
+  if (domain !== '' && !hostCookieDomainMatches(domain, hostName)) return null
+  const effectivePath = path !== '' ? path : defaultCookiePathOf(requestUrl)
+  const nowMs = Date.now()
+  let expired = false
+  let expirationDate = null
+  if (hasMaxAge) {
+    if (maxAge <= 0) {
+      expired = true
+    } else {
+      expirationDate = nowMs / 1000 + maxAge
+    }
+  } else if (hasExpires) {
+    if (expiresMs <= nowMs) {
+      expired = true
+    } else {
+      expirationDate = expiresMs / 1000
+    }
+  }
+
+  return { domain: hostName, path: effectivePath, name, value, httpOnly, expired, expirationDate }
+}
+
+// Per-session snapshot of main-process-confirmed HttpOnly cookies, keyed by normalized
+// `(bareDomain, path, name)`. Populated from startup `cookies.get` / `sweepHostCookieJar`,
+// `cookies.on('changed')` (`cookie.httpOnly === true`), and `onHeadersReceived` Host
+// `Set-Cookie` headers with `HttpOnly`. A monotonic sequence number per key ensures an
+// older async `cookies.get` snapshot never clobbers a newer live `Set-Cookie`/`changed`.
+const hostCookieStores = new WeakMap()
+
+function createHttpOnlyHostCookieStore() {
+  const entries = new Map()
+  const keySeq = new Map()
+  let seq = 0
+
+  const entryKey = (domain, path, name) => `${domain}\0${path}\0${name}`
+
+  const setEntry = (domain, path, name, value, expirationDate = null, fromSnapshotSeq = null) => {
+    const bareDomain = typeof domain === 'string' ? domain.replace(/^\.+/, '').toLowerCase() : ''
+    const normPath = typeof path === 'string' && path !== '' ? path : '/'
+    if (bareDomain === '' || typeof name !== 'string' || name === '') return
+    const key = entryKey(bareDomain, normPath, name)
+    if (fromSnapshotSeq !== null) {
+      if ((keySeq.get(key) ?? 0) > fromSnapshotSeq) return
+    } else {
+      seq += 1
+      keySeq.set(key, seq)
+    }
+    if (typeof expirationDate === 'number' && expirationDate <= Date.now() / 1000) {
+      if (fromSnapshotSeq === null) entries.delete(key)
+      return
+    }
+    entries.set(key, {
+      domain: bareDomain,
+      path: normPath,
+      name,
+      value: typeof value === 'string' ? value : '',
+      expirationDate: typeof expirationDate === 'number' ? expirationDate : null,
+    })
+  }
+
+  const deleteEntry = (domain, path, name, expectedValue = undefined) => {
+    const bareDomain = typeof domain === 'string' ? domain.replace(/^\.+/, '').toLowerCase() : ''
+    const normPath = typeof path === 'string' && path !== '' ? path : '/'
+    if (bareDomain === '' || typeof name !== 'string' || name === '') return
+    const key = entryKey(bareDomain, normPath, name)
+    if (expectedValue !== undefined) {
+      const existing = entries.get(key)
+      if (!existing || existing.value !== expectedValue) return
+    }
+    seq += 1
+    keySeq.set(key, seq)
+    entries.delete(key)
+  }
+
+  return {
+    snapshotSeq() {
+      return seq
+    },
+    recordCookie(cookie, removed = false, fromSnapshotSeq = null) {
+      if (cookie == null || cookie.httpOnly !== true) return
+      if (typeof cookie.name !== 'string' || cookie.name === '') return
+      const value = typeof cookie.value === 'string' ? cookie.value : ''
+      if (removed === true) {
+        deleteEntry(cookie.domain, cookie.path, cookie.name, value)
+        return
+      }
+      const expirationDate = typeof cookie.expirationDate === 'number' ? cookie.expirationDate : null
+      setEntry(cookie.domain, cookie.path, cookie.name, value, expirationDate, fromSnapshotSeq)
+    },
+    recordResponseHeaders(responseHeaders, requestUrl, hostName) {
+      if (!responseHeaders || typeof responseHeaders !== 'object' || hostName === null) return
+      for (const [headerKey, headerVal] of Object.entries(responseHeaders)) {
+        if (headerKey.toLowerCase() !== 'set-cookie') continue
+        const values = Array.isArray(headerVal) ? headerVal : [headerVal]
+        for (const rawHeader of values) {
+          const parsed = parseSetCookieHeader(rawHeader, requestUrl, hostName)
+          if (parsed === null) continue
+          if (parsed.expired) {
+            deleteEntry(parsed.domain, parsed.path, parsed.name)
+          } else if (parsed.httpOnly) {
+            setEntry(parsed.domain, parsed.path, parsed.name, parsed.value, parsed.expirationDate)
+          }
+        }
+      }
+    },
+    matches(hostName, requestPath, name, value, nowSec) {
+      for (const [key, entry] of entries) {
+        if (entry.expirationDate !== null && entry.expirationDate <= nowSec) {
+          entries.delete(key)
+          continue
+        }
+        if (
+          entry.domain === hostName
+          && entry.name === name
+          && entry.value === value
+          && cookiePathMatchesUrl(entry.path, requestPath)
+        ) {
+          return true
+        }
+      }
+      return false
+    },
+  }
+}
+
+// Filters outbound `Cookie` headers on allowed exact-Host requests against the
+// main-process-confirmed HttpOnly whitelist: keeps only exact matching `name=value` pairs
+// (deduplicated by name), drops Partitioned (CHIPS) / Secure-overlay / nameless / foreign
+// shadows, always drops `Cookie2`, and removes `Cookie` completely when nothing survives.
+function filterHostCookieHeaders(headers, rawUrl, hostOrigin, store) {
+  if (!headers || typeof headers !== 'object') return null
+  const hostName = hostHostnameOf(hostOrigin)
+  let requestPath
+  try {
+    requestPath = new URL(rawUrl).pathname || '/'
+  } catch {
+    return stripHeaders(headers, REQUEST_COOKIE_HEADERS)
+  }
+  if (hostName === null) return stripHeaders(headers, REQUEST_COOKIE_HEADERS)
+
+  let changed = false
+  const next = {}
+  const seenNames = new Set()
+  const nowSec = Date.now() / 1000
+
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase()
+    if (lower === 'cookie2') {
+      changed = true
+      continue
+    }
+    if (lower !== 'cookie') {
+      next[key] = value
+      continue
+    }
+    const rawText = Array.isArray(value) ? value.join('; ') : String(value ?? '')
+    const kept = []
+    if (rawText !== '') {
+      for (const segment of rawText.split(';')) {
+        const trimmed = segment.trim()
+        if (trimmed === '') continue
+        const eqIdx = trimmed.indexOf('=')
+        if (eqIdx <= 0) continue
+        const name = trimmed.slice(0, eqIdx).trim()
+        const cookieVal = trimmed.slice(eqIdx + 1).trim()
+        if (name === '' || seenNames.has(name)) continue
+        if (!store.matches(hostName, requestPath, name, cookieVal, nowSec)) continue
+        seenNames.add(name)
+        kept.push(`${name}=${cookieVal}`)
+      }
+    }
+    if (kept.length === 0) {
+      changed = true
+      continue
+    }
+    const nextValue = kept.join('; ')
+    if (nextValue !== rawText || Array.isArray(value)) changed = true
+    next[key] = nextValue
+  }
+
+  return changed ? next : null
+}
+
 // The exact details `cookies.set` expects to expire one jar entry by its (name, domain, path)
 // key. Electron's `cookies.remove(url, name)` is NOT keyed by exact path — Chromium matches
 // every cookie that would be sent to `url` (including prefix-matched paths and HttpOnly
 // entries), so `remove('http://127.0.0.1/api', name)` would also wipe the Host's `Path=/`
 // HttpOnly owner cookie of the same name. Expiring via `cookies.set` with `expirationDate: 1`
 // targets only the exact (name, domain, path) key and leaves the owner cookie untouched.
+// Note: Electron 44.7.0's `Cookies::Set` always passes `std::nullopt` as the partition key,
+// so Partitioned (CHIPS) cookies cannot be evicted from the jar here; the Header-level
+// HttpOnly whitelist in `onBeforeSendHeaders` guarantees they never reach the Host.
 function cookieExpiryDetails(cookie) {
   const rawDomain = typeof cookie?.domain === 'string' ? cookie.domain : ''
   const bareDomain = rawDomain.replace(/^\.+/, '')
@@ -559,26 +839,28 @@ function removeHostCookie(cookies, cookie) {
 }
 
 /**
- * Evicts renderer-written cookies out of the Host's jar. The Host's owner cookie is
- * `HttpOnly` (which `document.cookie` can never produce) and the Host UI never writes
- * cookies of its own, so every non-HttpOnly entry on the Host's hostname is hostile by
- * construction: at best a preview's own session state it has no business keeping in the
- * shared jar, at worst a `Path=/api` shadow of the owner cookie that survives restarts.
- * `document.cookie` writes bypass webRequest entirely, so this `changed` subscription is
- * the only line of defense against them.
+ * Tracks HttpOnly cookie lifecycle events for the header-level whitelist AND best-effort
+ * evicts renderer-written non-HttpOnly cookies out of the Host's jar. The Host's owner
+ * cookie is `HttpOnly` (which `document.cookie` can never produce) and the Host UI never
+ * writes cookies of its own, so every non-HttpOnly entry on the Host's hostname is hostile
+ * by construction: this watcher expires evictable entries from the jar while the
+ * `onBeforeSendHeaders` HttpOnly whitelist backstops un-evictable Partitioned (CHIPS),
+ * Secure-overlay, and nameless cookies.
  */
-function installHostCookieWatcher(ses, readOrigin) {
+function installHostCookieWatcher(ses, readOrigin, store) {
   const cookies = ses?.cookies
-  if (
-    !cookies
-    || typeof cookies.on !== 'function'
-    || typeof cookies.set !== 'function'
-  ) {
+  if (!cookies || typeof cookies.on !== 'function') {
     return false
   }
+  const canSet = typeof cookies.set === 'function'
   cookies.on('changed', (_event, cookie, _cause, removed) => {
     try {
-      if (removed === true || cookie == null || cookie.httpOnly === true) return
+      if (cookie == null) return
+      if (cookie.httpOnly === true) {
+        store.recordCookie(cookie, removed === true)
+        return
+      }
+      if (removed === true || !canSet) return
       const hostName = hostHostnameOf(readOrigin())
       if (hostName === null || !hostCookieDomainMatches(cookie.domain, hostName)) return
       removeHostCookie(cookies, cookie)
@@ -590,16 +872,54 @@ function installHostCookieWatcher(ses, readOrigin) {
 }
 
 /**
- * Removes every already-planted non-HttpOnly cookie of the Host's jar. Called once the
- * Host origin is first known: the `changed` watcher only sees writes that happen after
- * install, so without this sweep a poisoned jar written before the guard was wired (or
- * by a build predating it) would persist forever.
+ * Whether `ses` holds at least one genuine, unexpired, named HttpOnly cookie for
+ * `hostOrigin`. Ignores non-HttpOnly (including Partitioned/CHIPS) and nameless cookies
+ * that a loopback preview iframe can plant via `document.cookie`, so boot/reconnect never
+ * mistakes hostile jar junk for an authenticated Host session.
+ */
+export async function hasHostCookie(ses, hostOrigin) {
+  const cookies = ses?.cookies
+  if (!cookies || typeof cookies.get !== 'function') return false
+  const hostName = hostHostnameOf(hostOrigin)
+  if (hostName === null) return false
+  let originUrl
+  try {
+    originUrl = `${new URL(hostOrigin).origin}/`
+  } catch {
+    return false
+  }
+  let entries
+  try {
+    entries = await cookies.get({ url: originUrl })
+  } catch {
+    return false
+  }
+  if (!Array.isArray(entries)) return false
+  const nowSec = Date.now() / 1000
+  return entries.some(cookie =>
+    cookie != null
+    && cookie.httpOnly === true
+    && typeof cookie.name === 'string'
+    && cookie.name !== ''
+    && hostCookieDomainMatches(cookie.domain, hostName)
+    && (typeof cookie.expirationDate !== 'number' || cookie.expirationDate > nowSec),
+  )
+}
+
+/**
+ * Hydrates the session's HttpOnly Host cookie snapshot from pre-existing jar entries and
+ * best-effort removes every already-planted non-HttpOnly cookie of the Host's jar. Called
+ * once the Host origin is first known: the `changed` watcher only sees writes that happen
+ * after install, so this sweep both cleans evictable pre-existing jar junk and ensures
+ * persistent HttpOnly owner cookies from prior runs are registered before requests flow.
  */
 export async function sweepHostCookieJar(ses, hostOrigin) {
   const cookies = ses?.cookies
   if (!cookies || typeof cookies.get !== 'function' || typeof cookies.set !== 'function') return 0
   const hostName = hostHostnameOf(hostOrigin)
   if (hostName === null) return 0
+  const store = hostCookieStores.get(ses)
+  const snapshotSeq = store ? store.snapshotSeq() : null
   let entries
   try {
     entries = await cookies.get({})
@@ -609,7 +929,11 @@ export async function sweepHostCookieJar(ses, hostOrigin) {
   if (!Array.isArray(entries)) return 0
   let swept = 0
   for (const cookie of entries) {
-    if (cookie == null || cookie.httpOnly === true) continue
+    if (cookie == null) continue
+    if (cookie.httpOnly === true) {
+      if (store) store.recordCookie(cookie, false, snapshotSeq)
+      continue
+    }
     if (!hostCookieDomainMatches(cookie.domain, hostName)) continue
     removeHostCookie(cookies, cookie)
     swept += 1
@@ -622,8 +946,14 @@ export async function sweepHostCookieJar(ses, hostOrigin) {
  * - webRequest hooks strip `Cookie` on outbound requests and `Set-Cookie` on responses for
  *   every request that shares the Host's cookie jar (same hostname at any port) but is not
  *   the Host's exact origin + port initiated by the browser or the Host page itself;
- * - a `cookies.on('changed')` watcher evicts non-HttpOnly entries of the Host's jar, the
- *   only artifacts `document.cookie` can plant there (see installHostCookieWatcher).
+ * - an authoritative Header-level HttpOnly whitelist filters `Cookie` headers on allowed
+ *   exact-Host requests, keeping only exact `name=value` pairs confirmed by the main
+ *   process (`cookies.get` / `sweepHostCookieJar`, `cookies.on('changed')`, and Host
+ *   `onHeadersReceived` `Set-Cookie; HttpOnly` responses) and deduplicating by name so
+ *   un-evictable Partitioned (CHIPS), Secure-overlay, and nameless cookies can never
+ *   shadow the Host session cookie;
+ * - a `cookies.on('changed')` watcher pairs with `sweepHostCookieJar` as a best-effort
+ *   jar cleanup layer for evictable non-HttpOnly entries planted via `document.cookie`.
  */
 export function installHostCookieIsolation(ses, getOrigin) {
   const webRequest = ses?.webRequest
@@ -634,7 +964,33 @@ export function installHostCookieIsolation(ses, getOrigin) {
   ) {
     return false
   }
-  const readOrigin = typeof getOrigin === 'function' ? getOrigin : () => getOrigin
+  const rawReadOrigin = typeof getOrigin === 'function' ? getOrigin : () => getOrigin
+  const readOrigin = () => {
+    try {
+      return rawReadOrigin()
+    } catch {
+      return undefined
+    }
+  }
+  const store = createHttpOnlyHostCookieStore()
+  hostCookieStores.set(ses, store)
+
+  // Eagerly hydrate any pre-existing HttpOnly cookies from the session jar without
+  // clobbering live Set-Cookie / changed updates that arrive before `cookies.get` resolves.
+  if (typeof ses?.cookies?.get === 'function') {
+    const snapshotSeq = store.snapshotSeq()
+    Promise.resolve()
+      .then(() => ses.cookies.get({}))
+      .then((entries) => {
+        if (!Array.isArray(entries)) return
+        for (const cookie of entries) {
+          if (cookie != null && cookie.httpOnly === true) {
+            store.recordCookie(cookie, false, snapshotSeq)
+          }
+        }
+      })
+      .catch(() => {})
+  }
 
   // Cookie/Set-Cookie stripping applies only where a leak or a poisoning is possible at
   // all: a request target that shares the Host's host-scoped cookie jar. Other hostnames
@@ -653,8 +1009,18 @@ export function installHostCookieIsolation(ses, getOrigin) {
   }
 
   webRequest.onBeforeSendHeaders((details, callback) => {
-    if (mustStrip(details?.url, readOrigin(), details?.initiatorOrigin)) {
+    const hostOrigin = readOrigin()
+    if (mustStrip(details?.url, hostOrigin, details?.initiatorOrigin)) {
       const requestHeaders = stripHeaders(details?.requestHeaders, REQUEST_COOKIE_HEADERS)
+      if (requestHeaders !== null) {
+        callback({ requestHeaders })
+        return
+      }
+      callback({})
+      return
+    }
+    if (sharesHostCookieJar(details?.url, hostOrigin)) {
+      const requestHeaders = filterHostCookieHeaders(details?.requestHeaders, details?.url, hostOrigin, store)
       if (requestHeaders !== null) {
         callback({ requestHeaders })
         return
@@ -664,17 +1030,24 @@ export function installHostCookieIsolation(ses, getOrigin) {
   })
 
   webRequest.onHeadersReceived((details, callback) => {
-    if (mustStrip(details?.url, readOrigin(), details?.initiatorOrigin)) {
+    const hostOrigin = readOrigin()
+    if (mustStrip(details?.url, hostOrigin, details?.initiatorOrigin)) {
       const responseHeaders = stripHeaders(details?.responseHeaders, RESPONSE_COOKIE_HEADERS)
       if (responseHeaders !== null) {
         callback({ responseHeaders })
         return
       }
+      callback({})
+      return
+    }
+    const hostName = hostHostnameOf(hostOrigin)
+    if (hostName !== null && sharesHostCookieJar(details?.url, hostOrigin)) {
+      store.recordResponseHeaders(details?.responseHeaders, details?.url, hostName)
     }
     callback({})
   })
 
-  installHostCookieWatcher(ses, readOrigin)
+  installHostCookieWatcher(ses, readOrigin, store)
 
   return true
 }

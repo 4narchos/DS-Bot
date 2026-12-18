@@ -51,8 +51,17 @@ test('failed reload on an already-connected team window enters viewFailed via di
   if (!start.webContents.mainFrame.url && start.loaded[0]) start.webContents.mainFrame.url = start.loaded[0]
   const win = window()
   await waitFor(() => startState()?.view === 'viewFailed', 'wait for viewFailed before establishing host cookie')
-  // Establish an authenticated Host cookie so connectHost marks hostReady = true and loads ${origin}/.
+  // A non-HttpOnly (or Partitioned) cookie planted by a loopback preview iframe must NOT
+  // fool hostCookie() into marking hostReady = true.
   const originUrl = `${win.loaded[0].split('?')[0]}`
+  state.cookies.push({ name: 'dsh-auth', value: 'forged-chips', domain: '127.0.0.1', path: '/', httpOnly: false, secure: true })
+  const loadsBeforeForged = win.loaded.length
+  await startAct('reloadView')
+  await waitFor(() => win.loaded.length > loadsBeforeForged, 'connectHost ignores non-HttpOnly cookie')
+  await waitFor(() => startState()?.view === 'viewFailed', 'stay in viewFailed when only non-HttpOnly cookie exists')
+  assert.equal(win.webContents.reloads, 0)
+
+  // Establish an authenticated Host cookie so connectHost marks hostReady = true and loads ${origin}/.
   state.cookies.push({ name: 'dsh-auth', value: 'cookie', domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'strict' })
   const loadsBeforeCookie = win.loaded.length
   await startAct('reloadView')
