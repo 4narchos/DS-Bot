@@ -1,6 +1,7 @@
 // Desktop-only lazy proxy for `ds-bot/src/client/bot-browsers.js` so Bot browser
 // webview plumbing stays out of the cold-start eager JS bundle and loads on demand
 // after roster hydration or on the first user/host browser action.
+import { STORAGE } from '../../../../ds-bot/src/client/storage.js'
 import { createChunkLoader } from '../retryable-lazy.js'
 
 const SEARCH_URL = 'https://www.bing.com/search?q='
@@ -62,6 +63,20 @@ export function createBotBrowsers(options) {
   let hasPendingHolds = false
   let pendingHolds = null
   let pendingRetainIds = null
+  // Bots this window saw on the team while the real module was still cold. A deleted
+  // Bot must lose its tabs and on-disk logins even when the browser feature is off and
+  // nothing ever pulled the chunk in, so the cold proxy tracks them like the real one.
+  const coldSeen = new Set()
+  const storage = options?.storage === undefined ? globalThis.localStorage : options.storage
+  // Bot ids with a saved tab strip (the real module's persisted `STORAGE.browsers` map).
+  const savedBotIds = () => {
+    try {
+      const value = JSON.parse(storage?.getItem(STORAGE.browsers) ?? '{}')
+      return value !== null && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value) : []
+    } catch {
+      return []
+    }
+  }
   const pendingOps = []
   const preViewBuffer = []
   const readyListeners = new Set()
@@ -116,6 +131,7 @@ export function createBotBrowsers(options) {
             : options
           const next = mod.createBotBrowsers(realOptions)
           real = next
+          const live = () => !disposed && real === next
           if (hasPendingHolds) next.setHolds(pendingHolds)
           tabs.set(next.tabs.getSnapshot())
           pages.set(next.pages.getSnapshot())
@@ -124,18 +140,29 @@ export function createBotBrowsers(options) {
           const offPages = next.pages.subscribe(() => { if (real === next) pages.set(next.pages.getSnapshot()) })
           const offHolds = next.holds.subscribe(() => { if (real === next) holds.set(next.holds.getSnapshot()) })
           detachMirrors = () => { offTabs(); offPages(); offHolds() }
-          notifyReady()
+          // Native events buffered during cold start go first, so nothing that runs
+          // later (retain, deferred ops, onReady listeners) sees a pre-replay state.
           deferredReplay?.()
-          if (pendingRetainIds !== null) {
+          if (live() && pendingRetainIds !== null) {
             const ids = pendingRetainIds
+            const seenCold = [...coldSeen]
             pendingRetainIds = null
-            void Promise.resolve(next.retain(ids)).catch(() => {})
+            coldSeen.clear()
+            // Seed the real module's own seen-set with every Bot the cold proxy saw, then
+            // retain the live roster: Bots deleted while cold are forgotten exactly once.
+            void Promise.resolve(next.retain([...ids, ...seenCold]))
+              .then(() => (real === next ? next.retain(ids) : undefined))
+              .catch(() => {})
           }
-          while (pendingOps.length > 0 && !disposed && real === next) {
+          while (pendingOps.length > 0 && live()) {
             const op = pendingOps.shift()
             try { op.fn(next) } catch { /* best-effort deferred op */ }
           }
-          return next
+          // dispose() ran during init (from a replayed event or a deferred op) and already
+          // tore this instance down: never hand it out or announce it.
+          if (!live()) return null
+          notifyReady()
+          return live() ? next : null
         })
         .catch((err) => {
           const failed = pendingOps.splice(0, pendingOps.length)
@@ -146,7 +173,8 @@ export function createBotBrowsers(options) {
           throw err
         })
     }
-    return initPromise
+    // A caller resuming after the load must not get an instance disposed meanwhile.
+    return initPromise.then(inst => (inst !== null && !disposed && real === inst ? inst : null))
   }
 
   // Subscribe immediately at proxy creation so native browser view events fired
@@ -234,8 +262,15 @@ export function createBotBrowsers(options) {
       else holds.set(next && typeof next === 'object' ? next : {})
     },
     retain: (ids) => {
-      pendingRetainIds = ids
       if (real !== null) return real.retain(ids)
+      if (disposed) return Promise.resolve()
+      pendingRetainIds = ids
+      const keep = new Set(ids)
+      const known = new Set([...coldSeen, ...savedBotIds()])
+      for (const botId of keep) coldSeen.add(botId)
+      // A Bot gone from the team that this window saw, or that left a saved strip from an
+      // earlier run, needs the real module to close its tabs and drop its logins.
+      if ([...known].some(botId => !keep.has(botId))) void ensureReal().catch(() => {})
       return Promise.resolve()
     },
     dispose: () => {
@@ -250,6 +285,7 @@ export function createBotBrowsers(options) {
         try { op.onError?.(new Error('Disposed')) } catch { /* ignore */ }
       }
       pendingRetainIds = null
+      coldSeen.clear()
       detachMirrors?.()
       detachMirrors = null
       const current = real

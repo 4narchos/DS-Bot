@@ -2525,10 +2525,80 @@ test('PR #4185 R2 P2-2: serveBrowserReads re-arms host polling when the browsers
   }
 })
 
+// The settings entry reaches `ds-bot/src/client/ui/dialog.js`, which imports `react`
+// from `ds-bot/`; CI's Desktop app profile only installs `app/` dependencies, so the
+// entry is only ever evaluated through this esbuild bundle that takes React from `app/`.
+async function buildSettingsEntryBundle() {
+  const React = await import('react')
+  const ReactDom = await import('react-dom')
+  const { outputFiles } = await build({
+    stdin: {
+      contents: [
+        "export { SettingsDialog, reactivateErroredEngineSettingsPlugin } from './ui/src/settings-entry-lazy.js'",
+        "export { pluginRuntime } from './ui/src/plugin-runtime.js'",
+      ].join('\n'),
+      resolveDir: appDir,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    write: false,
+    logLevel: 'silent',
+    nodePaths: [`${appDir}/node_modules`],
+    external: ['react', 'react-dom'],
+    plugins: [{
+      name: 'stub-settings-chunks',
+      setup(bundler) {
+        // The idle-preload chain into settings-pages-lazy.js drags the entire DSH
+        // primitives pipeline into the test bundle; it is irrelevant for this wiring test.
+        bundler.onResolve({ filter: /settings-pages-lazy\.js$/ }, () => ({ path: 'settings-pages-stub', namespace: 'stub' }))
+        bundler.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export default null', loader: 'js' }))
+        bundler.onLoad({ filter: /settings-entry-lazy\.js$/ }, (args) => {
+          const src = readFileSync(args.path, 'utf8')
+          let patched = src.replace(
+            "() => import('../../../ds-bot/src/client/settings.js')",
+            '() => globalThis.__TEST_LOAD_SETTINGS_CHUNK__()',
+          )
+          patched = patched.replace(
+            "() => import('./engine-settings-bridge.js')",
+            '() => globalThis.__TEST_LOAD_BRIDGE_CHUNK__()',
+          )
+          assert.notEqual(patched, src, 'expected dynamic imports in settings-entry-lazy.js')
+          return { contents: patched, loader: 'js' }
+        })
+      },
+    }],
+  })
+  const modExports = {}
+  const mod = { exports: modExports }
+  new Function('require', 'module', 'exports', outputFiles[0].text)(
+    (id) => {
+      if (id === 'react') return React
+      if (id === 'react-dom') return ReactDom
+      throw new Error(`Unexpected require: ${id}`)
+    },
+    mod,
+    modExports,
+  )
+  return mod.exports
+}
+
+test('PR #4185 R3 P1-1: the settings entry test never resolves packages from ds-bot/node_modules', () => {
+  const testSrc = readFileSync(fileURLToPath(import.meta.url), 'utf8')
+  const forbidden = ['../ui/src/settings', '-entry-lazy.js'].join('')
+  assert.doesNotMatch(
+    testSrc,
+    new RegExp(`await import\\(['"]${forbidden.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}['"]\\)`),
+    'a bare import() of the settings entry resolves react from ds-bot/ and fails in the app-only CI profile',
+  )
+})
+
 test('PR #4185 R2 P2-3: settings entry recovery re-activates the error-state ds-bot.engine-settings plugin', async () => {
   const { createPluginRuntime } = await import('../ui/src/plugin-runtime.js')
   const { createSlotRegistry } = await import('../ui/src/slots.js')
-  const { reactivateErroredEngineSettingsPlugin } = await import('../ui/src/settings-entry-lazy.js')
+  const entryBundle = await buildSettingsEntryBundle()
+  const { reactivateErroredEngineSettingsPlugin } = entryBundle
 
   const origErr = console.error
   console.error = () => {}
@@ -2569,7 +2639,6 @@ test('PR #4185 R2 P2-3: settings entry recovery re-activates the error-state ds-
   assert.match(mainSrc, /id:\s*['"]ds-bot\.engine-settings['"][\s\S]*loadEngineSettingsBridgeChunk\(attempt\)/, 'plugin load path must share the bridge chunk loader')
 
   const React = await import('react')
-  const ReactDom = await import('react-dom')
   const { createRoot } = await import('react-dom/client')
   const { installMiniDom } = await import('./mini-dom.mjs')
   installMiniDom()
@@ -2577,57 +2646,7 @@ test('PR #4185 R2 P2-3: settings entry recovery re-activates the error-state ds-
   const origErr2 = console.error
   console.error = () => {}
   try {
-    const { outputFiles } = await build({
-      stdin: {
-        contents: [
-          "export { SettingsDialog } from './ui/src/settings-entry-lazy.js'",
-          "export { pluginRuntime } from './ui/src/plugin-runtime.js'",
-        ].join('\n'),
-        resolveDir: appDir,
-        loader: 'js',
-      },
-      bundle: true,
-      format: 'cjs',
-      platform: 'browser',
-      write: false,
-      logLevel: 'silent',
-      nodePaths: [`${appDir}/node_modules`],
-      external: ['react', 'react-dom'],
-      plugins: [{
-        name: 'stub-settings-chunks',
-        setup(bundler) {
-          // The idle-preload chain into settings-pages-lazy.js drags the entire DSH
-          // primitives pipeline into the test bundle; it is irrelevant for this wiring test.
-          bundler.onResolve({ filter: /settings-pages-lazy\.js$/ }, () => ({ path: 'settings-pages-stub', namespace: 'stub' }))
-          bundler.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export default null', loader: 'js' }))
-          bundler.onLoad({ filter: /settings-entry-lazy\.js$/ }, (args) => {
-            const src = readFileSync(args.path, 'utf8')
-            let patched = src.replace(
-              "() => import('../../../ds-bot/src/client/settings.js')",
-              '() => globalThis.__TEST_LOAD_SETTINGS_CHUNK__()',
-            )
-            patched = patched.replace(
-              "() => import('./engine-settings-bridge.js')",
-              '() => globalThis.__TEST_LOAD_BRIDGE_CHUNK__()',
-            )
-            assert.notEqual(patched, src, 'expected dynamic imports in settings-entry-lazy.js')
-            return { contents: patched, loader: 'js' }
-          })
-        },
-      }],
-    })
-    const modExports = {}
-    const mod = { exports: modExports }
-    new Function('require', 'module', 'exports', outputFiles[0].text)(
-      (id) => {
-        if (id === 'react') return React
-        if (id === 'react-dom') return ReactDom
-        throw new Error(`Unexpected require: ${id}`)
-      },
-      mod,
-      modExports,
-    )
-    const { SettingsDialog, pluginRuntime } = mod.exports
+    const { SettingsDialog, pluginRuntime } = entryBundle
     assert.equal(typeof SettingsDialog, 'function')
     assert.ok(pluginRuntime && typeof pluginRuntime.use === 'function')
 
@@ -2807,5 +2826,589 @@ test('PR #4185 R2 P2-4: attachLazyMouseNavigation drops events intercepted by a 
     await new Promise(r => setTimeout(r, 20))
     assert.deepEqual(commands, ['history-back'])
     detach()
+  }
+})
+
+// Bundles `bot-browsers-lazy.js` on its own with the real-module dynamic import swapped
+// for a deferred, test-controlled load, so every bundle evaluation is a fresh cold proxy.
+async function loadDeferredBotBrowsersLazy() {
+  const React = await import('react')
+  const { outputFiles } = await build({
+    entryPoints: ['app/ui/src/lazy-client/bot-browsers-lazy.js'],
+    absWorkingDir: repoDir,
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    write: false,
+    logLevel: 'silent',
+    nodePaths: [`${appDir}/node_modules`],
+    external: ['react', 'react-dom'],
+    plugins: [{
+      name: 'defer-bot-browsers-chunk-r3',
+      setup(bundler) {
+        bundler.onLoad({ filter: /bot-browsers-lazy\.js$/ }, (args) => {
+          const src = readFileSync(args.path, 'utf8')
+          const patched = src.replace(
+            "() => import('../../../../ds-bot/src/client/bot-browsers.js')",
+            '() => globalThis.__TEST_LOAD_BB_R3__()',
+          )
+          assert.notEqual(patched, src, 'expected dynamic import in bot-browsers-lazy.js')
+          return { contents: patched, loader: 'js' }
+        })
+      },
+    }],
+  })
+  const loads = []
+  globalThis.__TEST_LOAD_BB_R3__ = () => new Promise((resolve, reject) => { loads.push({ resolve, reject }) })
+  const mod = { exports: {} }
+  new Function('require', 'module', 'exports', outputFiles[0].text)(
+    (id) => { if (id === 'react') return React; throw new Error(`unexpected require: ${id}`) },
+    mod,
+    mod.exports,
+  )
+  return { lazy: mod.exports, loads }
+}
+
+function makeBrowserBridgeAndStorage() {
+  const listeners = new Set()
+  const forgotten = []
+  const bridge = {
+    acquire: async key => ({ partition: `persist:${key}` }),
+    forget: async (key) => { forgotten.push(key) },
+    views: {
+      create: async () => 'ok',
+      sync: async () => [],
+      place: async () => {},
+      navigate: async () => true,
+      command: async () => {},
+      focus: async () => {},
+      read: async () => '',
+      close: async () => {},
+      hold: async () => {},
+      subscribe(fn) {
+        listeners.add(fn)
+        return () => { listeners.delete(fn) }
+      },
+    },
+  }
+  const storageMap = new Map()
+  const storage = {
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)) },
+    removeItem: (k) => { storageMap.delete(k) },
+  }
+  const doc = { body: { append() {} }, createElement: () => ({ style: {}, dataset: {}, setAttribute() {}, remove() {} }) }
+  return {
+    bridge,
+    storage,
+    storageMap,
+    doc,
+    forgotten,
+    emitNative: (change) => { for (const fn of [...listeners]) fn(change) },
+    seed: (key, value) => { storageMap.set(key, JSON.stringify(value)) },
+  }
+}
+
+test('PR #4185 R3 P1-2: deleting a Bot still clears its browser data while the browser feature is off and the chunk never loaded', async () => {
+  const realMod = await import('../../ds-bot/src/client/bot-browsers.js')
+  const { createSource } = await import('../../ds-bot/src/client/sources.js')
+  const { STORAGE } = await import('../../ds-bot/src/client/storage.js')
+
+  // 1. A deleted Bot with a saved tab strip from an earlier run: the first cold retain
+  // that leaves it out must load the real module and forget it (tabs + on-disk logins).
+  {
+    const { lazy, loads } = await loadDeferredBotBrowsersLazy()
+    const env = makeBrowserBridgeAndStorage()
+    env.seed(STORAGE.browsers, {
+      'bot-gone': { active: 'g1', tabs: [{ id: 'g1', url: 'https://gone.example.com/', title: 'Gone' }] },
+      'bot-a': { active: 'a1', tabs: [{ id: 'a1', url: 'https://a.example.com/', title: 'A' }] },
+    })
+    const inst = lazy.createBotBrowsers({ bridge: env.bridge, createSource, storage: env.storage, document: env.doc })
+    await inst.retain(['bot-a'])
+    await new Promise(r => setTimeout(r, 5))
+    assert.equal(loads.length, 1, 'a saved strip of a Bot that is no longer on the team must pull the real module in')
+    loads[0].resolve(realMod)
+    await inst.ready()
+    await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual(env.forgotten, ['bot:bot-gone'], 'the deleted Bot loses its logins on disk, the kept Bot does not')
+    const strip = JSON.parse(env.storageMap.get(STORAGE.browsers) ?? '{}')
+    assert.equal(strip['bot-gone'], undefined, 'the deleted Bot loses its saved strip')
+    assert.ok(strip['bot-a'], 'the kept Bot keeps its saved strip')
+    inst.dispose()
+  }
+
+  // 2. A Bot seen on the team in this window but never given a tab: an unchanged roster
+  // keeps the chunk cold, and deleting the Bot later loads it and forgets that Bot.
+  {
+    const { lazy, loads } = await loadDeferredBotBrowsersLazy()
+    const env = makeBrowserBridgeAndStorage()
+    const inst = lazy.createBotBrowsers({ bridge: env.bridge, createSource, storage: env.storage, document: env.doc })
+    await inst.retain(['bot-a', 'bot-b'])
+    await inst.retain(['bot-a', 'bot-b'])
+    await new Promise(r => setTimeout(r, 5))
+    assert.equal(loads.length, 0, 'a steady roster must keep the browser chunk out of cold start')
+    void inst.retain(['bot-a'])
+    await new Promise(r => setTimeout(r, 5))
+    assert.equal(loads.length, 1, 'removing a seen Bot must load the real module to clean it up')
+    loads[0].resolve(realMod)
+    await inst.ready()
+    await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual(env.forgotten, ['bot:bot-b'])
+    inst.dispose()
+  }
+
+  delete globalThis.__TEST_LOAD_BB_R3__
+})
+
+test('PR #4185 R3 P2-6: bot-browsers-lazy replays buffered native events before onReady, and ready() never yields an instance disposed during init', async () => {
+  const realMod = await import('../../ds-bot/src/client/bot-browsers.js')
+  const { createSource } = await import('../../ds-bot/src/client/sources.js')
+  const { STORAGE } = await import('../../ds-bot/src/client/storage.js')
+
+  // 1. onReady subscribers observe the state after the cold-start buffer was replayed.
+  {
+    const { lazy, loads } = await loadDeferredBotBrowsersLazy()
+    const env = makeBrowserBridgeAndStorage()
+    env.seed(STORAGE.browsers, {
+      'bot-a': {
+        active: 's1',
+        tabs: [
+          { id: 's1', url: 'https://one.example.com/', title: 'One' },
+          { id: 's2', url: 'https://two.example.com/', title: 'Two' },
+        ],
+      },
+    })
+    const inst = lazy.createBotBrowsers({ bridge: env.bridge, createSource, storage: env.storage, document: env.doc })
+    let stripAtReady = null
+    inst.onReady(() => {
+      stripAtReady = JSON.parse(env.storageMap.get(STORAGE.browsers) ?? '{}')
+    })
+    env.emitNative({ type: 'closed', botId: 'bot-a', tabId: 's1' })
+    await new Promise(r => setTimeout(r, 5))
+    assert.equal(loads.length, 1)
+    loads[0].resolve(realMod)
+    await inst.ready()
+    assert.ok(stripAtReady, 'onReady must fire once the real module is usable')
+    assert.deepEqual(stripAtReady['bot-a']?.tabs?.map(entry => entry.id), ['s2'],
+      'buffered native events must be replayed before onReady listeners run')
+    inst.dispose()
+  }
+
+  // 2. A deferred op that disposes the proxy mid-init: ready() resolves null, and the
+  // real instance it created is disposed rather than handed out.
+  {
+    const { lazy, loads } = await loadDeferredBotBrowsersLazy()
+    const env = makeBrowserBridgeAndStorage()
+    const inst = lazy.createBotBrowsers({ bridge: env.bridge, createSource, storage: env.storage, document: env.doc })
+    let realSeen = null
+    let readyFired = false
+    inst.onReady(() => { readyFired = true })
+    inst.whenReady((real) => {
+      realSeen = real
+      inst.dispose()
+    })
+    const pending = inst.ready()
+    await new Promise(r => setTimeout(r, 5))
+    loads[0].resolve(realMod)
+    const got = await pending
+    assert.ok(realSeen, 'the deferred op runs against the new real instance')
+    assert.equal(got, null, 'ready() must never resolve to an instance disposed during init')
+    assert.equal(readyFired, false, 'onReady must not announce an instance disposed during init')
+    assert.equal(await inst.ready(), null)
+  }
+
+  delete globalThis.__TEST_LOAD_BB_R3__
+})
+
+test('PR #4185 R3 P1-3: a cold preview link re-validates the Bot after the browser chunk loads and only switches the panel while that intent holds', async () => {
+  const React = await import('react')
+  const realBrowsersMod = await import('../../ds-bot/src/client/bot-browsers.js')
+  const { createSource } = await import('../../ds-bot/src/client/sources.js')
+  const { outputFiles } = await build({
+    stdin: {
+      contents: [
+        "export { createBrowserController } from './ds-bot/src/client/team-core/actions.js'",
+        "export { createTeamStore } from './ds-bot/src/client/team-core/store.js'",
+      ].join('\n'),
+      resolveDir: repoDir,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    write: false,
+    logLevel: 'silent',
+    nodePaths: [`${appDir}/node_modules`],
+    external: ['react', 'react-dom'],
+    plugins: [{
+      name: 'lazy-bot-browsers-deferred-r3',
+      setup(bundler) {
+        bundler.onResolve({ filter: /^\.\.\/bot-browsers\.js$/ }, () => ({
+          path: `${repoDir}/app/ui/src/lazy-client/bot-browsers-lazy.js`,
+        }))
+        bundler.onLoad({ filter: /bot-browsers-lazy\.js$/ }, (args) => {
+          const src = readFileSync(args.path, 'utf8')
+          return {
+            contents: src.replace(
+              "() => import('../../../../ds-bot/src/client/bot-browsers.js')",
+              '() => globalThis.__TEST_DEFERRED_BROWSERS_LOAD_R3__()',
+            ),
+            loader: 'js',
+          }
+        })
+      },
+    }],
+  })
+
+  const makeHarness = () => {
+    let resolveLoad = null
+    globalThis.__TEST_DEFERRED_BROWSERS_LOAD_R3__ = () => new Promise((resolve) => { resolveLoad = resolve })
+    const mod = { exports: {} }
+    new Function('require', 'module', 'exports', outputFiles[0].text)(
+      (id) => { if (id === 'react') return React; throw new Error(`unexpected require: ${id}`) },
+      mod,
+      mod.exports,
+    )
+    const store = mod.exports.createTeamStore()
+    store.roster.set({
+      ready: true,
+      browser: true,
+      bots: [{ id: 'bot-a', name: 'A' }, { id: 'bot-b', name: 'B' }],
+      rooms: [],
+      byId: { 'bot-a': { id: 'bot-a', name: 'A' }, 'bot-b': { id: 'bot-b', name: 'B' } },
+      roomsById: {},
+    })
+    const shown = createSource('bot-a')
+    const navigated = []
+    const bridge = {
+      acquire: async key => ({ partition: `persist:${key}` }),
+      forget: async () => {},
+      views: {
+        create: async () => 'ok',
+        sync: async () => [],
+        place: async () => {},
+        navigate: async (tabId, url) => { navigated.push([tabId, url]); return true },
+        command: async () => {},
+        focus: async () => {},
+        read: async () => '',
+        close: async () => {},
+        hold: async () => {},
+        subscribe: () => () => {},
+      },
+    }
+    const browserCtrl = mod.exports.createBrowserController({ call: async () => ({}), store, shown, bridge })
+    return {
+      store,
+      shown,
+      browserCtrl,
+      navigated,
+      dropBotA: () => {
+        store.roster.set(snap => ({
+          ...snap,
+          bots: snap.bots.filter(bot => bot.id !== 'bot-a'),
+          byId: { 'bot-b': snap.byId['bot-b'] },
+        }))
+      },
+      finishLoad: async () => {
+        await Promise.resolve()
+        resolveLoad(realBrowsersMod)
+        await new Promise(r => setTimeout(r, 20))
+      },
+    }
+  }
+
+  try {
+    // 1. The Bot is deleted (and the user moved to another chat) while the chunk loads:
+    // no native tab is created for it and the right panel is never pulled back to it.
+    {
+      const h = makeHarness()
+      const pending = h.browserCtrl.actions.browserOpenUrl('bot-a', 'https://example.com/')
+      h.shown.set('bot-b')
+      h.dropBotA()
+      await h.finishLoad()
+      assert.equal(await pending, false, 'a deleted Bot must not get a fresh browser tab')
+      assert.equal(h.browserCtrl.browserTabs.getSnapshot()['bot-a']?.ids?.length ?? 0, 0)
+      assert.deepEqual(h.navigated, [], 'no page may load for a deleted Bot')
+      assert.notEqual(h.store.ui.getSnapshot().details, 'bot-a')
+      assert.notEqual(h.store.ui.getSnapshot().view, 'browser')
+      h.browserCtrl.browsers?.dispose()
+    }
+
+    // 2. The user only moved to another chat: the page still opens for the Bot, but the
+    // right panel stays where the user went instead of jumping back.
+    {
+      const h = makeHarness()
+      const pending = h.browserCtrl.actions.browserOpenUrl('bot-a', 'https://example.com/')
+      h.shown.set('bot-b')
+      await h.finishLoad()
+      assert.equal(await pending, true, 'the page still opens for the Bot that asked for it')
+      assert.equal(h.browserCtrl.browserTabs.getSnapshot()['bot-a']?.ids?.length, 1)
+      assert.notEqual(h.store.ui.getSnapshot().view, 'browser', 'a stale panel intent must not switch the right panel')
+      assert.notEqual(h.store.ui.getSnapshot().details, 'bot-a')
+      h.browserCtrl.browsers?.dispose()
+    }
+
+    // 3. Nothing changed during the load: the page opens and the panel switches as before.
+    {
+      const h = makeHarness()
+      const pending = h.browserCtrl.actions.browserOpenUrl('bot-a', 'https://example.com/')
+      await h.finishLoad()
+      assert.equal(await pending, true)
+      assert.equal(h.store.ui.getSnapshot().view, 'browser')
+      assert.equal(h.store.ui.getSnapshot().details, 'bot-a')
+      h.browserCtrl.browsers?.dispose()
+    }
+  } finally {
+    delete globalThis.__TEST_DEFERRED_BROWSERS_LOAD_R3__
+  }
+})
+
+test('PR #4185 R3 P2-4: cold mouse navigation keeps DOM/IPC pairing for intercepted clicks and still records an IPC-only MouseBack', async () => {
+  const realNavMod = await import('../../ds-bot/src/client/mouse-navigation.js')
+  const { setShortcutRecording, setShortcutMouseRecorder, isShortcutRecording } = await import('../../ds-bot/src/client/shortcuts-model.js')
+  const { attachLazyMouseNavigation } = await import('../ui/src/lazy-client/mouse-navigation-lazy.js')
+
+  const makeTarget = () => {
+    const map = new Map()
+    return {
+      addEventListener(type, fn, capture = false) {
+        const key = `${type}:${Boolean(capture)}`
+        map.set(key, [...(map.get(key) ?? []), fn])
+      },
+      removeEventListener(type, fn, capture = false) {
+        const key = `${type}:${Boolean(capture)}`
+        map.set(key, (map.get(key) ?? []).filter(item => item !== fn))
+      },
+      emit(type, event, capture = true) {
+        for (const fn of [...(map.get(`${type}:${Boolean(capture)}`) ?? [])]) fn(event)
+      },
+    }
+  }
+  const makeEnv = (state) => {
+    const commands = []
+    const target = makeTarget()
+    let ipc = null
+    const loads = []
+    const detach = attachLazyMouseNavigation({
+      target,
+      bridge: { onNavigateHistory(fn) { ipc = fn; return () => { ipc = null } } },
+      resolveEvent: (ev) => {
+        const back = ev.button === 3 || ev.code === 'MouseBack'
+        const forward = ev.button === 4 || ev.code === 'MouseForward'
+        if (!back && !forward) return { id: null, bound: false }
+        const matchedId = back ? 'history-back' : 'history-forward'
+        if (isShortcutRecording() || state.modalOpen) return { id: null, matchedId, bound: true }
+        return { id: matchedId, bound: true }
+      },
+      onCommand: id => commands.push(id),
+      loadModule: () => new Promise((resolve) => { loads.push(resolve) }),
+    })
+    return { commands, target, loads, ipc: dir => ipc?.(dir), detach }
+  }
+
+  // 1. Windows: DOM mouseup (+ auxclick twin) blocked by a modal, the modal closes, then
+  // the late `app-command` echo of the same physical click arrives: it must not navigate.
+  {
+    const state = { modalOpen: true }
+    const env = makeEnv(state)
+    env.target.emit('mouseup', { button: 3, preventDefault() {} })
+    env.target.emit('auxclick', { button: 3, preventDefault() {} })
+    state.modalOpen = false
+    env.ipc('back')
+    for (const resolve of env.loads) resolve(realNavMod)
+    await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual(env.commands, [], 'the late app-command echo of an intercepted click must stay paired and never navigate')
+    // A fresh physical click afterwards still works.
+    env.target.emit('mouseup', { button: 3, preventDefault() {} })
+    for (const resolve of env.loads) resolve(realNavMod)
+    await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual(env.commands, ['history-back'])
+    env.detach()
+  }
+
+  // 2. The reverse order: the IPC echo is blocked first, the modal closes, then the DOM
+  // release of the same click arrives.
+  {
+    const state = { modalOpen: true }
+    const env = makeEnv(state)
+    env.ipc('back')
+    state.modalOpen = false
+    let prevented = false
+    env.target.emit('mouseup', { button: 3, preventDefault() { prevented = true } })
+    for (const resolve of env.loads) resolve(realNavMod)
+    await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual(env.commands, [], 'the DOM twin of an intercepted app-command must not navigate')
+    assert.equal(prevented, true, 'a swallowed bound release still prevents the browser default')
+    env.detach()
+  }
+
+  // 3. Recording a shortcut while the chunk is cold: an IPC-only MouseBack (no DOM event,
+  // e.g. a Windows mouse driver that only sends app-command) reaches the recorder.
+  {
+    const recorded = []
+    const offRecorder = setShortcutMouseRecorder((binding) => { recorded.push(binding); return true })
+    setShortcutRecording(true)
+    try {
+      const env = makeEnv({ modalOpen: false })
+      env.ipc('back')
+      for (const resolve of env.loads) resolve(realNavMod)
+      await new Promise(r => setTimeout(r, 20))
+      assert.equal(recorded.length, 1, 'an IPC-only MouseBack must be delivered to the shortcut recorder')
+      assert.equal(recorded[0].code, 'MouseBack')
+      assert.deepEqual(env.commands, [], 'recording never navigates')
+      env.detach()
+    } finally {
+      setShortcutRecording(false)
+      offRecorder()
+    }
+  }
+
+  // 4. A legitimate cold click arriving on both channels still executes exactly once.
+  {
+    const env = makeEnv({ modalOpen: false })
+    env.target.emit('mouseup', { button: 3, preventDefault() {} })
+    env.ipc('back')
+    for (const resolve of env.loads) resolve(realNavMod)
+    await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual(env.commands, ['history-back'])
+    env.detach()
+  }
+})
+
+test('PR #4185 R3 P2-5: a same-Bot automatic segment switch does not cancel a pending switch to Classic mode', async () => {
+  const React = await import('react')
+  const ReactDom = await import('react-dom')
+  const { createSource } = await import('../../ds-bot/src/client/sources.js')
+  const { outputFiles } = await build({
+    stdin: {
+      contents: [
+        "export { createClassicAdapter } from './ui/src/lazy-client/classic-adapter-lazy.js'",
+        "export * as RealClassicAdapter from './ui/src/classic-adapter.js'",
+      ].join('\n'),
+      resolveDir: appDir,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    write: false,
+    logLevel: 'silent',
+    nodePaths: [`${appDir}/node_modules`],
+    external: ['react', 'react-dom'],
+    plugins: [{
+      name: 'defer-classic-adapter-chunk-r3',
+      setup(bundler) {
+        bundler.onLoad({ filter: /classic-adapter-lazy\.js$/ }, (args) => {
+          const src = readFileSync(args.path, 'utf8')
+          const patched = src.replace(
+            "() => import('../classic-adapter.js')",
+            '() => globalThis.__TEST_DEFERRED_CLASSIC_LOAD_R3__()',
+          )
+          assert.notEqual(patched, src, 'expected dynamic import in classic-adapter-lazy.js')
+          return { contents: patched, loader: 'js' }
+        })
+      },
+    }],
+  })
+
+  const makeAdapter = () => {
+    let resolveLoad = null
+    globalThis.__TEST_DEFERRED_CLASSIC_LOAD_R3__ = () => new Promise((resolve) => { resolveLoad = resolve })
+    const mod = { exports: {} }
+    new Function('require', 'module', 'exports', outputFiles[0].text)(
+      (id) => {
+        if (id === 'react') return React
+        if (id === 'react-dom') return ReactDom
+        throw new Error(`unexpected require: ${id}`)
+      },
+      mod,
+      mod.exports,
+    )
+    const calls = []
+    let seq = 0
+    const nav = { bumpNavSeq: () => { seq += 1; return seq }, navSeq: () => seq }
+    const botA = { id: 'bot-a', sessionId: 'a-s1', parts: ['a-s1'] }
+    const botB = { id: 'bot-b', sessionId: 'b-s1', parts: ['b-s1'] }
+    const roster = createSource({
+      ready: true,
+      bots: [botA, botB],
+      rooms: [],
+      byId: { 'bot-a': botA, 'bot-b': botB },
+      roomsById: {},
+      agents: [],
+      agentsById: {},
+      agentOf: {},
+    })
+    const ui = createSource({ inbox: false })
+    const surface = createSource({ mode: 'bot' })
+    const sessions = createSource({ ids: [], byId: {} })
+    const shown = createSource('a-s1')
+    const adapter = mod.exports.createClassicAdapter({
+      call: async (name, body) => { calls.push([name, body]); return {} },
+      after: p => p,
+      pull: async () => {},
+      store: { roster, ui, surface, questionDrafts: new Map() },
+      sessionStore: {
+        sessions,
+        shown,
+        editRow: () => {},
+        clearShown: () => shown.set(null),
+        show: id => shown.set(id),
+      },
+      nav,
+      hasBrowser: false,
+      browserTabs: createSource({}),
+      classicBrowserOwner: 'classic',
+      switchWorkspaceForSession: () => null,
+      pruneFailedSends: () => {},
+      getActions: () => ({
+        openSession: (id) => { nav.bumpNavSeq(); adapter.noteTeamSession(id); shown.set(id) },
+        openAgentSession: id => adapter.openAgentSession(id),
+        addAgent: (...args) => adapter.agent.addAgent(...args),
+        newAgentSession: (...args) => adapter.agent.newAgentSession(...args),
+      }),
+    })
+    return {
+      adapter,
+      calls,
+      nav,
+      roster,
+      surface,
+      shown,
+      resolve: async () => {
+        await Promise.resolve()
+        resolveLoad(mod.exports.RealClassicAdapter)
+      },
+    }
+  }
+
+  try {
+    // 1. The roster moves bot-a to a fresh segment while the Classic chunk loads; the main
+    // view follows (a-s1 -> a-s2) without any user navigation: the switch still happens.
+    {
+      const h = makeAdapter()
+      const pendingSwitch = h.adapter.setSurface('agent')
+      h.roster.set((snap) => {
+        const next = { ...snap.byId['bot-a'], sessionId: 'a-s2', parts: ['a-s1', 'a-s2'] }
+        return { ...snap, bots: [next, snap.byId['bot-b']], byId: { ...snap.byId, 'bot-a': next } }
+      })
+      h.shown.set('a-s2')
+      await h.resolve()
+      await pendingSwitch
+      assert.equal(h.surface.getSnapshot().mode, 'agent', 'a same-Bot segment switch must not cancel the Classic switch')
+    }
+
+    // 2. A real move to another Bot's chat (even without a nav-seq bump) still cancels it.
+    {
+      const h = makeAdapter()
+      const pendingSwitch = h.adapter.setSurface('agent')
+      h.shown.set('b-s1')
+      await h.resolve()
+      await pendingSwitch
+      assert.equal(h.surface.getSnapshot().mode, 'bot', 'moving to another Bot still cancels the stale Classic switch')
+      assert.deepEqual(h.calls, [])
+    }
+  } finally {
+    delete globalThis.__TEST_DEFERRED_CLASSIC_LOAD_R3__
   }
 })

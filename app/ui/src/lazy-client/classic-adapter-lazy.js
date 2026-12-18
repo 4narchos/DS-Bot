@@ -1,5 +1,6 @@
 // Desktop-only lazy proxy for `app/ui/src/classic-adapter.js` so Classic Agent CRUD
 // and session-control RPC orchestration stay out of the Bot-mode cold-start bundle.
+import { chatOfSession } from '../../../../ds-bot/src/client/draft-keep.js'
 import { activityTime } from '../../../../ds-bot/src/shared/conversation-order.js'
 import { createChunkLoader } from '../retryable-lazy.js'
 
@@ -83,19 +84,24 @@ export function createClassicAdapter(options) {
       : (typeof nav?.actions?.navSeq === 'function' ? nav.actions.navSeq() : null)
   )
 
+  // The chat a shown Session belongs to (a Bot, a room, or a plain Session). The roster
+  // moves a Bot to a fresh segment on its own, which changes the shown Session id but is
+  // not a navigation, so staleness is judged on this stable owner plus the nav sequence.
+  const shownChat = (snap, id) => (id === null || id === undefined ? null : (chatOfSession(snap, id)?.id ?? id))
+
   const beginPendingNav = () => {
     const bumped = typeof nav?.bumpNavSeq === 'function' ? nav.bumpNavSeq() : undefined
     const navSeq = typeof bumped === 'number' ? bumped : readNavSeq()
     const epoch = ++navEpoch
     const surfaceMode = surface?.getSnapshot?.()?.mode
-    const shownId = shown?.getSnapshot?.()
+    const chatAtRequest = shownChat(roster.getSnapshot(), shown?.getSnapshot?.())
     const inboxOpen = ui?.getSnapshot?.()?.inbox === true
     return () => {
       if (epoch !== navEpoch) return false
       const currentNavSeq = readNavSeq()
       if (navSeq !== null && currentNavSeq !== null && currentNavSeq !== navSeq) return false
       if (surface && surface.getSnapshot?.()?.mode !== surfaceMode) return false
-      if (shown && shownId !== null && shownId !== undefined && shown.getSnapshot?.() !== shownId) return false
+      if (shown && chatAtRequest !== null && shownChat(roster.getSnapshot(), shown.getSnapshot?.()) !== chatAtRequest) return false
       if (!inboxOpen && ui?.getSnapshot?.()?.inbox === true) return false
       return true
     }

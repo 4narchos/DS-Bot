@@ -1238,12 +1238,29 @@ export function createBrowserController({
     const inst = ensureBrowsers()
     if (!inst || typeof botId !== 'string' || botId === '') return { ok: false, error: 'This Bot has no browser panel here.' }
     // Callers may hold a Session id (a chat row) rather than the Bot id.
-    const target = ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id)
+    const resolveTarget = () => ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id)
+    const target = resolveTarget()
     if (!target) return { ok: false, error: 'This Bot has no browser panel here.' }
     const resolved = browserAddress(url)
     if (resolved === null || blockedAddress(resolved)) {
       return { ok: false, error: resolved === null ? 'Only http and https addresses open here.' : 'Cloud metadata addresses do not open here.' }
     }
+    const surfaceAtRequest = surface?.getSnapshot?.()?.mode
+    // The chat the user looks at, not its Session id: an automatic segment switch of the
+    // same Bot keeps the request current.
+    const shownChat = (snap, id) => chatOfSession(snap, id)?.id ?? id ?? null
+    const shownAtRequest = shown ? shownChat(roster.getSnapshot(), shown.getSnapshot?.()) : null
+    // Loading the browser chunk or the page takes time: the Bot may be deleted and the
+    // controller stopped meanwhile, which must neither open a tab nor pull the panel back.
+    const targetHolds = () => {
+      if (currentBrowsers !== inst) return false
+      const now = resolveTarget()
+      return Boolean(now && now.ownerId === target.ownerId && now.isClassic === target.isClassic)
+    }
+    // The right panel only follows while the user still looks where the request came from.
+    const panelIntentHolds = () => targetHolds()
+      && (!surface || surface.getSnapshot?.()?.mode === surfaceAtRequest)
+      && (!shown || shownChat(roster.getSnapshot(), shown.getSnapshot?.()) === shownAtRequest)
     let browsers = inst
     if (typeof inst.ready === 'function') {
       try {
@@ -1252,7 +1269,7 @@ export function createBrowserController({
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
     }
-    if (!browsers) return { ok: false, error: 'This Bot has no browser panel here.' }
+    if (!browsers || !targetHolds()) return { ok: false, error: 'This Bot has no browser panel here.' }
     browsers.ensureTabs(target.ownerId)
     const prevActive = browsers.tabs.getSnapshot()[target.ownerId]?.active ?? null
     const tabId = browsers.openTab(target.ownerId)
@@ -1272,6 +1289,8 @@ export function createBrowserController({
       }
       return { ok: false, error: navError || 'Could not open that page.' }
     }
+    if (!targetHolds()) return { ok: false, error: 'This Bot has no browser panel here.' }
+    if (!panelIntentHolds()) return { ok: true }
     clearPendingOpen()
     ui.set(state => ({
       ...state,

@@ -40767,12 +40767,22 @@ function createBrowserController({
   async function openBrowserUrlResult(botId, url) {
     const inst = ensureBrowsers();
     if (!inst || typeof botId !== "string" || botId === "") return { ok: false, error: "This Bot has no browser panel here." };
-    const target = ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id);
+    const resolveTarget = () => ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id);
+    const target = resolveTarget();
     if (!target) return { ok: false, error: "This Bot has no browser panel here." };
     const resolved = browserAddress(url);
     if (resolved === null || blockedAddress(resolved)) {
       return { ok: false, error: resolved === null ? "Only http and https addresses open here." : "Cloud metadata addresses do not open here." };
     }
+    const surfaceAtRequest = surface?.getSnapshot?.()?.mode;
+    const shownChat = (snap, id) => chatOfSession(snap, id)?.id ?? id ?? null;
+    const shownAtRequest = shown ? shownChat(roster.getSnapshot(), shown.getSnapshot?.()) : null;
+    const targetHolds = () => {
+      if (currentBrowsers !== inst) return false;
+      const now3 = resolveTarget();
+      return Boolean(now3 && now3.ownerId === target.ownerId && now3.isClassic === target.isClassic);
+    };
+    const panelIntentHolds = () => targetHolds() && (!surface || surface.getSnapshot?.()?.mode === surfaceAtRequest) && (!shown || shownChat(roster.getSnapshot(), shown.getSnapshot?.()) === shownAtRequest);
     let browsers = inst;
     if (typeof inst.ready === "function") {
       try {
@@ -40781,7 +40791,7 @@ function createBrowserController({
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
     }
-    if (!browsers) return { ok: false, error: "This Bot has no browser panel here." };
+    if (!browsers || !targetHolds()) return { ok: false, error: "This Bot has no browser panel here." };
     browsers.ensureTabs(target.ownerId);
     const prevActive = browsers.tabs.getSnapshot()[target.ownerId]?.active ?? null;
     const tabId = browsers.openTab(target.ownerId);
@@ -40802,6 +40812,8 @@ function createBrowserController({
       }
       return { ok: false, error: navError || "Could not open that page." };
     }
+    if (!targetHolds()) return { ok: false, error: "This Bot has no browser panel here." };
+    if (!panelIntentHolds()) return { ok: true };
     clearPendingOpen();
     ui.set((state) => ({
       ...state,
