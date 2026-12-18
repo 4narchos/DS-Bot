@@ -81765,9 +81765,14 @@ function topInList(row, list) {
   return node === list ? top : row.offsetTop;
 }
 function useOpenForRename(renameSection, wide, actions) {
+  const wasWide = (0, import_react67.useRef)(wide);
   (0, import_react67.useEffect)(() => {
     if (renameSection && !wide) actions.setSidebarPref?.("open");
   }, [renameSection]);
+  (0, import_react67.useEffect)(() => {
+    if (wasWide.current && !wide && renameSection) actions.endSectionRename?.();
+    wasWide.current = wide;
+  }, [wide]);
 }
 function useListGlide(listRef, layout, key) {
   const tops = (0, import_react67.useRef)({ layout, map: /* @__PURE__ */ new Map() });

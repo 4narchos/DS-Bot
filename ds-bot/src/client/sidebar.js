@@ -670,9 +670,16 @@ function topInList(row, list) {
 // The rail has no name field, so a rename that starts there (a section menu, or a
 // new section from the palette) opens the full sidebar, where SectionBlock draws it.
 export function useOpenForRename(renameSection, wide, actions) {
+  const wasWide = useRef(wide)
   useEffect(() => {
     if (renameSection && !wide) actions.setSidebarPref?.('open')
   }, [renameSection])
+  // Going back to the rail takes the field away, so the rename ends with it; left
+  // set, the next request for the same section would change nothing and so do nothing.
+  useEffect(() => {
+    if (wasWide.current && !wide && renameSection) actions.endSectionRename?.()
+    wasWide.current = wide
+  }, [wide])
 }
 
 function useListGlide(listRef, layout, key) {
