@@ -1876,7 +1876,7 @@ export function SessionTranscript({
   useUi, useRoster, useWork, useTurnClock, useHeldCards,
   useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer,
   thinkingAt, hasMore = false, quietSeq = -1, reloadEpoch = 0, forceFullMount = false,
-  scrollerRef, following = true, followRef, beforeBreakFollowRef,
+  scrollerRef, following = true, followRef, beforeBreakFollowRef, reconcileAnchorRef,
   onDeferState, onTailHydrated, onProgrammaticScroll, registry = defaultSlots,
 }) {
   // The memoized rows read `t()` at render time, so the language travels as a prop:
@@ -1970,10 +1970,10 @@ export function SessionTranscript({
     if (!scroller) return undefined
     const flow = scroller.querySelector('[data-bt-flow]')
     let rafId = 0
+    const anchorAlive = (a) => Boolean(a && (a.el?.isConnected || a.rowEl?.isConnected))
     const reconcileAnchorDrift = () => {
       const atEnd = Math.max(0, scroller.scrollHeight - scroller.clientHeight) - scroller.scrollTop <= 1
-      const hasAnchor = anchorRef.current && (anchorRef.current.el?.isConnected || anchorRef.current.rowEl?.isConnected)
-      if (!isFollowingTail(scroller) && hasAnchor) {
+      if (!isFollowingTail(scroller) && anchorAlive(anchorRef.current)) {
         const drift = computeAnchorDrift(anchorRef.current, scroller)
         if (Math.abs(drift) > 0.5 && (!atEnd || drift < -0.5)) {
           applyScrollDrift(scroller, drift)
@@ -2022,10 +2022,9 @@ export function SessionTranscript({
       const curTop = scroller.scrollTop || 0
       const curEnd = Math.max(0, curScrollHeight - (scroller.clientHeight || 0))
       const anchor = anchorRef.current
-      const hasAnchor = anchor && (anchor.el?.isConnected || anchor.rowEl?.isConnected)
-      if (isFollowingTail(scroller) && hasAnchor && curEnd - curTop <= 1 && curTop > anchor.scrollTop + 0.5) {
+      if (isFollowingTail(scroller) && anchorAlive(anchor) && curEnd - curTop <= 1 && curTop > anchor.scrollTop + 0.5) {
         anchorRef.current = null
-      } else if (hasAnchor) {
+      } else if (anchorAlive(anchor)) {
         if (!Number.isFinite(anchor.scrollHeight) || Math.abs(curScrollHeight - anchor.scrollHeight) <= 1) {
           if (Math.abs(curTop - anchor.scrollTop) > 0.5) {
             const next = captureViewportAnchor(scroller, flow)
@@ -2047,6 +2046,7 @@ export function SessionTranscript({
       anchorRef.current = captureViewportAnchor(scroller, flow)
     }
     if (beforeBreakFollowRef) beforeBreakFollowRef.current = captureBreakAnchor
+    if (reconcileAnchorRef) reconcileAnchorRef.current = reconcileAnchorDrift
     sync()
     scroller.addEventListener('scroll', onScrollerScroll, { passive: true })
     let ro = null
@@ -2058,11 +2058,12 @@ export function SessionTranscript({
     return () => {
       if (scheduleSyncRef.current === schedule) scheduleSyncRef.current = null
       if (beforeBreakFollowRef?.current === captureBreakAnchor) beforeBreakFollowRef.current = null
+      if (reconcileAnchorRef?.current === reconcileAnchorDrift) reconcileAnchorRef.current = null
       scroller.removeEventListener('scroll', onScrollerScroll)
       ro?.disconnect()
       if (rafId !== 0) cancelAnimationFrame(rafId)
     }
-  }, [canVirtualize, scrollerRef, sessionId, following, followRef, beforeBreakFollowRef, applyScrollDrift])
+  }, [canVirtualize, scrollerRef, sessionId, following, followRef, beforeBreakFollowRef, reconcileAnchorRef, applyScrollDrift])
 
   const virtualActive = canVirtualize && activeMetrics.height > 0
   useLayoutEffect(() => {

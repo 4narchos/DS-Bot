@@ -63,6 +63,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
   const deferred = new Map()
   let totalBytes = 0
 
+  const touch = (k, e) => { entries.delete(k); entries.set(k, e) }
   const revokeEntry = (entry) => {
     if (entry.isBlob) revokeBlobUrl(entry.url, revokeObjectURL)
   }
@@ -99,7 +100,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       released = true
       entry.refs = Math.max(0, entry.refs - 1)
       if (entry.evicted && entry.refs === 0) {
-        deferred.delete(entry.url)
+        if (deferred.get(entry.url) === entry) deferred.delete(entry.url)
         revokeEntry(entry)
       }
     }
@@ -115,8 +116,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     get(key) {
       const entry = entries.get(key)
       if (!entry) return null
-      entries.delete(key)
-      entries.set(key, entry)
+      touch(key, entry)
       return entry.url
     },
     set(key, { url, bytes, isBlob = false, rev = null }) {
@@ -124,14 +124,13 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
       const existing = entries.get(key)
       if (existing && existing.url === url) {
-        entries.delete(key)
         totalBytes += cost - existing.bytes
         existing.bytes = cost
         existing.isBlob = isBlob
         existing.rev = nextRev
         existing.evicted = false
-        deferred.delete(url)
-        entries.set(key, existing)
+        if (deferred.get(url) === existing) deferred.delete(url)
+        touch(key, existing)
         byUrl.set(url, existing)
         evictIfNeeded(key)
         return existing.url
@@ -143,7 +142,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       }
       const revived = deferred.get(url)
       let entry
-      if (revived) {
+      if (revived && revived.key === key) {
         deferred.delete(url)
         revived.key = key
         revived.bytes = cost
@@ -164,8 +163,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       if (!key || typeof url !== 'string' || url === '') return null
       const entry = entries.get(key)
       if (entry && entry.url === url) {
-        entries.delete(key)
-        entries.set(key, entry)
+        touch(key, entry)
         return acquireEntry(entry)
       }
       const pending = deferred.get(url)
@@ -198,6 +196,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
 export const previewImageCache = createImageCache()
 
 const DEFAULT_IMAGE_SIZE_CACHE_MAX = 512
+const validDims = (w, h) => Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0
 
 /**
  * Bounded LRU cache remembering intrinsic `{ width, height }` for loaded transcript images
@@ -217,7 +216,7 @@ export function createImageSizeCache({ maxEntries = DEFAULT_IMAGE_SIZE_CACHE_MAX
       return value
     },
     set(key, width, height) {
-      if (!key || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
+      if (!key || !validDims(width, height)) return null
       const dims = { width: Math.round(width), height: Math.round(height) }
       if (entries.has(key)) entries.delete(key)
       entries.set(key, dims)
@@ -243,9 +242,7 @@ export const isInlineImageUrl = (url) => typeof url === 'string' && (url.startsW
  * definite intrinsic width; responsive clamping comes from author `max-width`.
  */
 export function reservedImageStyle(dims, maxHeightCss, maxWidthCss) {
-  if (!dims || !Number.isFinite(dims.width) || !Number.isFinite(dims.height) || dims.width <= 0 || dims.height <= 0) {
-    return undefined
-  }
+  if (!dims || !validDims(dims.width, dims.height)) return undefined
   const ratio = dims.width / dims.height
   const limits = [`${dims.width}px`]
   if (maxWidthCss) limits.push(maxWidthCss)

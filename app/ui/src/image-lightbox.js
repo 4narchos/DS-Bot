@@ -488,12 +488,12 @@ export function ToolImageThumb({
 
   useEffect(() => {
     if (direct) {
-      setSrcState({ id: attachmentId, url: direct })
+      setSrcState(prev => (prev.id === attachmentId && prev.url === direct ? prev : { id: attachmentId, url: direct }))
       setState('ready')
       return undefined
     }
     if (!attachmentId) {
-      setSrcState({ id: attachmentId, url: null })
+      setSrcState(prev => (prev.id === attachmentId && prev.url === null ? prev : { id: attachmentId, url: null }))
       setState('empty')
       return undefined
     }

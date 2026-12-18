@@ -11,6 +11,7 @@ const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/
 const INLINE_IMAGE_MIME_RE = /^image\/[a-z\d.+-]+$/i
 const MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 const IMG_RETRY_DELAYS = [400, 1200, 3000]
+const nextKeyedUrl = (key, url) => (prev) => (prev.key === key && prev.url === url ? prev : { key, url })
 
 export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment, loadImage }) {
   const name = attachment?.name || t('Image')
@@ -49,7 +50,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const delayLoadRef = useRef(0)
   useEffect(() => {
     const peeked = !direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null
-    setLoadedState({ key: cacheKey, url: peeked })
+    setLoadedState(nextKeyedUrl(cacheKey, peeked))
     setPendingLoad(Boolean(!direct && !peeked && sessionId && attachmentId && typeof loadImage === 'function'))
     setDirectFailed(false)
     setCycle(0)
@@ -70,7 +71,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     const bind = (url) => {
       release()
       release = previewImageCache.acquire(cacheKey, url)
-      setLoadedState({ key: cacheKey, url })
+      setLoadedState(nextKeyedUrl(cacheKey, url))
       setPendingLoad(false)
     }
     const fresh = freshLoadRef.current
@@ -266,7 +267,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   useEffect(() => {
     const target = presentedFileTarget(actionUrl)
     if (target === null || !cacheKey || !ref.current) {
-      setSrcState({ key: cacheKey, url: null })
+      setSrcState(nextKeyedUrl(cacheKey, null))
       setLoadedSrc(null)
       setSettled(true)
       return undefined
@@ -280,7 +281,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
     const cached = previewImageCache.get(cacheKey)
     if (cached) {
       setRelease(previewImageCache.acquire(cacheKey, cached))
-      setSrcState({ key: cacheKey, url: cached })
+      setSrcState(nextKeyedUrl(cacheKey, cached))
       setLoadedSrc(cached)
       setSettled(true)
       return () => {
@@ -303,7 +304,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         }
       }
     }
-    setSrcState({ key: cacheKey, url: null })
+    setSrcState(nextKeyedUrl(cacheKey, null))
     setLoadedSrc(null)
     setSettled(false)
     const load = async () => {

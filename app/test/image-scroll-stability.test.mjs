@@ -185,6 +185,21 @@ test('createImageSizeCache, createImageCache LRU rev eviction, isInlineImageUrl,
   relK2()
   assert.equal(cache.tryAcquire('k2', 'data:image/png;base64,B'), null, 'tryAcquire returns null after deferred entry is retired')
 
+  // Distinct keys sharing an identical data: URL must keep independent deferred ownership.
+  const sharedUrl = 'data:image/png;base64,SHARED'
+  const sharedCache = createImageCache({ maxBytes: 1000 })
+  sharedCache.set('dup-1', { url: sharedUrl, bytes: 10, isBlob: false })
+  sharedCache.set('dup-2', { url: sharedUrl, bytes: 10, isBlob: false })
+  const relDup1 = sharedCache.tryAcquire('dup-1', sharedUrl)
+  const relDup2 = sharedCache.tryAcquire('dup-2', sharedUrl)
+  sharedCache.delete('dup-1')
+  sharedCache.delete('dup-2')
+  relDup1()
+  assert.equal(typeof sharedCache.tryAcquire('dup-2', sharedUrl), 'function', 'releasing dup-1 must not erase dup-2 from deferred')
+  sharedCache.set('dup-3', { url: sharedUrl, bytes: 10, isBlob: false })
+  assert.equal(typeof sharedCache.tryAcquire('dup-2', sharedUrl), 'function', 'set(dup-3) with same URL must not steal dup-2 deferred entry')
+  relDup2()
+
   assert.equal(isInlineImageUrl('data:image/png;base64,AA=='), true)
   assert.equal(isInlineImageUrl('blob:http://127.0.0.1/abc'), true)
   assert.equal(isInlineImageUrl('https://example.com/a.png'), false)
@@ -457,6 +472,27 @@ test('WorkspaceImage and ZoomableImage cache images, revalidate rev, and avoid e
     assert.ok(r5.host.querySelector('.dsb-md-img-fallback'), 'bot/forbidden degrades to unavailable fallback')
     assert.equal(previewImageCache.peek('md-img:s-md-rev:b1:chart.png'), null, 'bot/forbidden evicts previewImageCache entry')
     r5.unmount()
+
+    // Access revocation (bot/forbidden) MUST still degrade & clear size cache even when
+    // the previewImageCache entry was LRU-evicted while the knownRev RPC was in flight.
+    const revKey = 'md-img:s-md-rev:b1:chart.png'
+    previewImageCache.set(revKey, { url: `data:image/gif;base64,${PNG_B64_V2}`, bytes: 68, isBlob: false, rev: 'rev-3' })
+    imageSizeCache.set(revKey, 420, 315)
+    let rejectInFlight
+    globalThis.__imgScrollCall = () => new Promise((_, reject) => { rejectInFlight = reject })
+    const r6 = mount(revEl())
+    assert.equal(r6.host.querySelector('img')?.getAttribute('src'), `data:image/gif;base64,${PNG_B64_V2}`)
+    previewImageCache.delete(revKey)
+    assert.equal(previewImageCache.has(revKey), false, 'simulated LRU eviction removes key while knownRev RPC is in flight')
+    await act(async () => {
+      rejectInFlight(Object.assign(new Error('Image outside workspace'), { code: 'bot/forbidden', transport: false }))
+      await Promise.resolve()
+    })
+    await flush()
+    assert.equal(r6.host.querySelector('img'), null, 'LRU-evicted knownRev bot/forbidden still revokes mounted image display')
+    assert.ok(r6.host.querySelector('.dsb-md-img-fallback'), 'LRU-evicted knownRev bot/forbidden degrades to unavailable fallback')
+    assert.equal(imageSizeCache.peek(revKey), null, 'LRU-evicted knownRev bot/forbidden clears cached dimensions')
+    r6.unmount()
   } finally {
     previewImageCache.clear()
     imageSizeCache.clear()
@@ -1009,5 +1045,291 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     globalThis.requestAnimationFrame = prevRaf
     globalThis.cancelAnimationFrame = prevCancelRaf
     globalThis.ResizeObserver = prevRO
+  }
+})
+
+test('Transcript + SessionTranscript combined ResizeObserver order reconciles above-viewport shrink near bottom without spuriously resuming tail follow', async () => {
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCancelRaf = globalThis.cancelAnimationFrame
+  const prevRO = globalThis.ResizeObserver
+  const prevFetch = globalThis.fetch
+  const rafQueue = new Map()
+  let nextRafId = 1
+  const roInstances = []
+  globalThis.IS_REACT_ACT_ENVIRONMENT = false
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++
+    rafQueue.set(id, cb)
+    return id
+  }
+  globalThis.cancelAnimationFrame = (id) => { rafQueue.delete(id) }
+  globalThis.ResizeObserver = class OrderedRO {
+    constructor(cb) {
+      this.cb = cb
+      this.targets = new Set()
+      this.active = true
+      roInstances.push(this)
+    }
+    observe(el) { this.targets.add(el) }
+    disconnect() { this.active = false; this.targets.clear() }
+  }
+  const flushPassive = () => new Promise(resolve => setTimeout(resolve, 0))
+  const runRafs = () => {
+    const pending = [...rafQueue.values()]
+    rafQueue.clear()
+    for (const cb of pending) flushSync(() => { cb(0) })
+  }
+  const fireROs = () => {
+    // Fire strictly in DOM observer registration order (Transcript layout RO before SessionTranscript passive RO).
+    for (const inst of roInstances.slice()) {
+      if (!inst.active) continue
+      const entries = [...inst.targets].map(target => ({ target }))
+      flushSync(() => { inst.cb(entries) })
+    }
+  }
+
+  const records = []
+  for (let i = 1; i <= 75; i++) {
+    records.push({
+      type: 'event',
+      event: {
+        seq: i,
+        time: i * 1000,
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: `Row ${i}` }] },
+      },
+    })
+  }
+  const snapshotFrame = { type: 'snapshot', header: { id: 's-ro-race', cwd: '/repo' }, cursor: records.length, records, hasMore: false }
+  globalThis.fetch = async () => ({
+    ok: true,
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`event: frame\ndata: ${JSON.stringify(snapshotFrame)}\n\n`))
+      },
+    }),
+  })
+  globalThis.__imgScrollCall = async () => ({ items: [], hasMore: false, cursor: 0 })
+
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const scrollerRef = { current: null }
+  const clientHeight = 800
+  let scrollTop = 0
+  const rowHeights = new Map()
+  let extraAboveOffset = 500
+  let tailExtraHeight = 0
+
+  const elProto = Object.getPrototypeOf(host)
+  const origGetBCR = elProto.getBoundingClientRect
+  const origQuerySelector = elProto.querySelector
+  const hadFirstElementChild = Boolean(Object.getOwnPropertyDescriptor(elProto, 'firstElementChild'))
+  const hadNextElementSibling = Boolean(Object.getOwnPropertyDescriptor(elProto, 'nextElementSibling'))
+  const hadIsConnected = Boolean(Object.getOwnPropertyDescriptor(elProto, 'isConnected'))
+  elProto.querySelector = function (selector) {
+    if (selector === ':scope > .dsb-column') {
+      return this.childNodes?.find(n => n.nodeType === 1 && String(n.className ?? '').split(/\s+/).includes('dsb-column')) ?? null
+    }
+    return origQuerySelector.call(this, selector)
+  }
+  if (!hadFirstElementChild) {
+    Object.defineProperty(elProto, 'firstElementChild', {
+      get() { return this.childNodes?.find(n => n.nodeType === 1) ?? null },
+      configurable: true,
+    })
+  }
+  if (!hadNextElementSibling) {
+    Object.defineProperty(elProto, 'nextElementSibling', {
+      get() {
+        const siblings = this.parentNode?.childNodes
+        if (!siblings) return null
+        const idx = siblings.indexOf(this)
+        if (idx < 0) return null
+        for (let i = idx + 1; i < siblings.length; i += 1) {
+          if (siblings[i].nodeType === 1) return siblings[i]
+        }
+        return null
+      },
+      configurable: true,
+    })
+  }
+  if (!hadIsConnected) {
+    Object.defineProperty(elProto, 'isConnected', {
+      get() {
+        let cur = this
+        while (cur) {
+          if (cur === document.body) return true
+          cur = cur.parentNode
+        }
+        return false
+      },
+      configurable: true,
+    })
+  }
+
+  const computeLayout = (flowEl) => {
+    let y = extraAboveOffset
+    const rects = new Map()
+    for (let child = flowEl.firstElementChild; child; child = child.nextElementSibling) {
+      const key = child.getAttribute?.('data-bt-vrow')
+      const rawH = child.style?.height || child.style?.getPropertyValue?.('height') || ''
+      const hPx = key
+        ? (rowHeights.get(key) ?? 100)
+        : (child.hasAttribute?.('data-bt-running') ? tailExtraHeight : (Number.parseFloat(rawH) || 0))
+      rects.set(child, { top: y, height: hPx })
+      y += hPx
+    }
+    return { totalHeight: Math.max(clientHeight, y), rects }
+  }
+
+  let flow = null
+  let scroller = null
+  elProto.getBoundingClientRect = function () {
+    if (this === scroller) return { top: 0, bottom: clientHeight, left: 0, right: 800, width: 800, height: clientHeight }
+    if (flow) {
+      const { rects } = computeLayout(flow)
+      if (rects.has(this)) {
+        const r = rects.get(this)
+        return { top: r.top - scrollTop, bottom: r.top + r.height - scrollTop, left: 0, right: 800, width: 800, height: r.height }
+      }
+      let cur = this.parentNode
+      while (cur && cur !== flow) {
+        if (rects.has(cur)) {
+          const r = rects.get(cur)
+          return { top: r.top - scrollTop, bottom: r.top + r.height - scrollTop, left: 0, right: 800, width: 800, height: r.height }
+        }
+        cur = cur.parentNode
+      }
+    }
+    return origGetBCR.call(this)
+  }
+
+  try {
+    const bot = { id: 'b1', name: 'Bot' }
+    const rosterState = { bots: [bot], byId: { b1: bot }, rooms: [], roomsById: {}, prefs: {} }
+    const hooks = {
+      useRoster: (sel) => sel(rosterState),
+      useUi: (sel) => sel({}),
+      useSessionStatus: (sel) => sel(new Map()),
+      useSessions: (sel) => sel({ byId: {} }),
+      useWork: (sel) => sel({}),
+      useHeldCards: (sel) => sel({}),
+      useComputer: (sel) => sel({}),
+      useBrowserHolds: (sel) => sel({}),
+      useBrowserTabs: (sel) => sel({}),
+      useBrowserPages: (sel) => sel({}),
+      useConnection: (sel) => sel({ status: 'connected' }),
+    }
+    flushSync(() => {
+      root.render(h(Transcript, {
+        sessionId: 's-ro-race',
+        activeSessionId: 's-ro-race',
+        viewedSessionId: 's-ro-race',
+        isRoom: false,
+        bot,
+        name: 'Bot',
+        scrollerRef,
+        actions: { openSession() {}, noteTurnTime() {}, loadImage: async () => null },
+        hooks,
+        feed: { on: () => () => {}, subscribe: () => () => {} },
+      }))
+    })
+    await flushPassive()
+    await flushPassive()
+    scroller = scrollerRef.current ?? host.querySelector('[data-bt-scroll]')
+    flow = scroller.querySelector('[data-bt-flow]')
+    assert.ok(scroller && flow, 'Transcript renders scroller + flow for DM SessionTranscript')
+    Object.defineProperty(scroller, 'clientHeight', { get: () => clientHeight, configurable: true })
+    Object.defineProperty(scroller, 'scrollHeight', { get: () => computeLayout(flow).totalHeight, configurable: true })
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => scrollTop,
+      set: (v) => {
+        const max = Math.max(0, computeLayout(flow).totalHeight - clientHeight)
+        scrollTop = Math.max(0, Math.min(Number(v) || 0, max))
+      },
+      configurable: true,
+    })
+
+    // Activate virtualization, measure tail rows, and settle at bottom while following tail.
+    for (let i = 0; i < 3; i++) {
+      fireROs()
+      runRafs()
+      await flushPassive()
+      scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
+      flushSync(() => { scroller.dispatchEvent({ type: 'scroll', bubbles: false }) })
+    }
+    assert.ok(scroller.hasAttribute('data-bt-virtual'), 'SessionTranscript is virtualized inside Transcript')
+    assert.equal(scroller.getAttribute('data-bt-following-tail'), 'true')
+
+    // User scrolls up 150px from bottom (dist = 150, non-following).
+    const endBefore = scroller.scrollHeight - clientHeight
+    scrollTop = endBefore - 150
+    flushSync(() => { scroller.dispatchEvent({ type: 'scroll', bubbles: false }) })
+    fireROs()
+    runRafs()
+    await flushPassive()
+    // Re-position cleanly at dist = 150 after window measurement settles.
+    const settledEnd = scroller.scrollHeight - clientHeight
+    scrollTop = settledEnd - 150
+    flushSync(() => { scroller.dispatchEvent({ type: 'scroll', bubbles: false }) })
+    runRafs()
+    await flushPassive()
+    assert.equal(scroller.getAttribute('data-bt-following-tail'), 'false', 'user broke tail follow at dist=150')
+    assert.equal(scroller.scrollHeight - clientHeight - scrollTop, 150, 'settled at dist = 150 before shrink')
+
+    const visibleAnchor = [...flow.querySelectorAll('[data-bt-vrow]')]
+      .find(el => { const r = el.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < clientHeight })
+    assert.ok(visibleAnchor, 'found visible anchor row near bottom')
+    const anchorTopBefore = visibleAnchor.getBoundingClientRect().top
+
+    // Above-viewport memoized row shrinks -260px (NO React commit, ResizeObserver only):
+    // browser clamps scrollTop to the new end (dist = 0, end < prevEnd).
+    extraAboveOffset -= 260
+    const endAfterShrink = Math.max(0, scroller.scrollHeight - clientHeight)
+    scrollTop = Math.min(scrollTop, endAfterShrink)
+    assert.equal(endAfterShrink - scrollTop, 0, 'browser clamped scrollTop to end (dist === 0)')
+
+    // Fire ROs in DOM registration order: Transcript layout RO runs FIRST.
+    const activeROs = roInstances.filter(r => r.active)
+    assert.ok(activeROs.length >= 2, 'both Transcript layout RO and SessionTranscript passive RO are active')
+    assert.ok([...activeROs[0].targets].some(t => String(t.className ?? '').includes('dsb-column')),
+      'Transcript layout ResizeObserver is registered ahead of SessionTranscript ResizeObserver')
+    // Transcript must invoke reconcileAnchorRef BEFORE checking (dist <= 1 && end < prevEnd).
+    fireROs()
+    assert.equal(scroller.getAttribute('data-bt-following-tail'), 'false', 'above-viewport shrink near bottom must not spuriously resume tail follow')
+    assert.equal(Math.round(visibleAnchor.getBoundingClientRect().top), Math.round(anchorTopBefore),
+      'visible anchor stays visually pinned with 0px jump when above-viewport row shrinks near bottom')
+
+    // Contrast: shrinking content BELOW the viewport (docDrift === 0) clamping scrollTop to end
+    // SHOULD still legitimately resume tail following.
+    tailExtraHeight = 200
+    runRafs()
+    await flushPassive()
+    const endWithTail = scroller.scrollHeight - clientHeight
+    scrollTop = endWithTail - 100
+    flushSync(() => { scroller.dispatchEvent({ type: 'scroll', bubbles: false }) })
+    runRafs()
+    await flushPassive()
+    assert.equal(scroller.getAttribute('data-bt-following-tail'), 'false')
+    tailExtraHeight = 0
+    const endWithoutTail = scroller.scrollHeight - clientHeight
+    scrollTop = Math.min(scrollTop, endWithoutTail)
+    fireROs()
+    assert.equal(scroller.getAttribute('data-bt-following-tail'), 'true', 'below-viewport shrink clamping scrollTop to end still resumes tail follow')
+  } finally {
+    elProto.getBoundingClientRect = origGetBCR
+    elProto.querySelector = origQuerySelector
+    if (!hadFirstElementChild) delete elProto.firstElementChild
+    if (!hadNextElementSibling) delete elProto.nextElementSibling
+    if (!hadIsConnected) delete elProto.isConnected
+    flushSync(() => { root.unmount() })
+    host.remove()
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancelRaf
+    globalThis.ResizeObserver = prevRO
+    globalThis.fetch = prevFetch
   }
 })

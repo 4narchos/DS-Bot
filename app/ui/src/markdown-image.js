@@ -208,21 +208,24 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
         release()
         release = previewImageCache.acquire(cacheKey, url)
         setState({ status: 'ready', src: url })
-      } else if (!expectedRev || previewImageCache.peekRev(cacheKey) === expectedRev) {
-        if (evictOnInvalid) {
-          previewImageCache.delete(cacheKey)
-          imageSizeCache.delete(cacheKey)
-          release()
-          release = () => {}
+      } else {
+        const sameRev = previewImageCache.peekRev(cacheKey) === expectedRev
+        if (!expectedRev || sameRev || !previewImageCache.has(cacheKey)) {
+          if (evictOnInvalid) {
+            if (sameRev) previewImageCache.delete(cacheKey)
+            imageSizeCache.delete(cacheKey)
+            release()
+            release = () => {}
+          }
+          setState({ status: 'error', src: undefined })
         }
-        setState({ status: 'error', src: undefined })
       }
     }
     if (attempt === 0) {
       const cached = previewImageCache.get(cacheKey)
       if (cached) {
         release = previewImageCache.acquire(cacheKey, cached)
-        setState({ status: 'ready', src: cached })
+        setState(prev => (prev.status === 'ready' && prev.src === cached ? prev : { status: 'ready', src: cached }))
         const knownRev = previewImageCache.peekRev(cacheKey)
         if (knownRev) {
           void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
