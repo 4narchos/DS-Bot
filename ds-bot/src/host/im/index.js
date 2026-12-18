@@ -12,6 +12,7 @@ import { viewCardImText } from '../parts.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
 import { inlineUntrusted } from '../../shared/quoted-text-fence.js'
 import { REPLY_KIND, shouldHideSilentText, SOURCE_KIND } from '../constants.js'
+import { TERMINAL_WORK_STATUSES } from '../coordination-db.js'
 import { IM_CHANNEL_SOURCE_KIND, isContextOnlySource } from '../context-messages.js'
 import { normalizeImOrigin, sameImChat, sameImOrigin } from './origin.js'
 import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
@@ -1327,45 +1328,35 @@ export function install(rt) {
   }
 
   // Historical (`pastOwners`) and switching (`state.switching`) segment approvals may only
-  // route to a verified IM origin belonging to that exact request's own Session or coord Work,
-  // never falling back to the Bot's or group's current segment IM chat.
+  // route to the live IM origin of this turn, or to the single pure IM origin of the
+  // non-terminal Work that holds this approval's own open wait. They never guess a Work by
+  // Session id: a finished Work's old chat must not receive a later desktop turn's card.
   const archivedApprovalOrigin = (entry) => {
     const raw = entry.id === undefined ? undefined : rt.approvalById?.(entry.id)
     const ownerSid = entry.ownerSessionId ?? raw?.ownerSessionId ?? entry.sessionId
     const sessionIds = [...new Set([entry.sessionId, ownerSid, ...(raw?.lineageSessionIds ?? [])].filter(sid => typeof sid === 'string' && sid !== ''))]
-    if (sessionIds.some(sid => mixed.has(sid))) return undefined
-    for (const sid of sessionIds) {
+    if (sessionIds.some(sid => mixed.has(sid) || apiOrigins.has(sid))) return undefined
+    const liveTurn = sessionIds.filter(sid => !nonImTurn.has(sid))
+    for (const sid of liveTurn) {
       const live = verifiedApprovalOrigin(entry, originOf(sid))
       if (live !== undefined) return live
     }
+    if (entry.id === undefined) return undefined
     const db = readableCoordDb()
     if (!db) return undefined
     try {
-      const seenWorkIds = new Set()
-      const works = []
-      const addWork = (work) => {
-        if (!work || seenWorkIds.has(work.workId)) return
-        if (work.kind === 'foreground' && !sessionIds.includes(work.sessionId)) return
-        seenWorkIds.add(work.workId)
-        works.push(work)
-      }
-      if (raw?.coordWait?.workId) addWork(db.getWork(raw.coordWait.workId))
-      if (entry.id !== undefined) {
-        const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${entry.id}`, limit: 1 })[0]
-        if (wait?.workId) addWork(db.getWork(wait.workId))
-      }
-      for (const sid of sessionIds) {
-        addWork(db.getWorkBySessionId(sid))
-      }
-      let picked
-      for (const work of works) {
-        const saved = extractWorkImOrigin(work)
-        if (saved?.mixed === true) return undefined
-        if (saved === undefined) continue
-        if (picked === undefined) picked = saved
-        else if (!sameImChat(picked, saved)) return undefined
-      }
-      return picked === undefined ? undefined : verifiedApprovalOrigin(entry, originFromSaved(picked))
+      const waits = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${entry.id}`, limit: 2 })
+        .filter(wait => wait?.meta?.approvalId === entry.id && typeof wait.workId === 'string')
+      if (waits.length !== 1) return undefined
+      const [wait] = waits
+      if (raw?.coordWait?.workId !== undefined && raw.coordWait.workId !== wait.workId) return undefined
+      const work = db.getWork(wait.workId)
+      if (!work || TERMINAL_WORK_STATUSES.has(work.status)) return undefined
+      if (work.apiRunId) return undefined
+      if (work.kind === 'foreground' && !sessionIds.includes(work.sessionId)) return undefined
+      const saved = extractWorkImOrigin(work)
+      if (saved === undefined || saved.mixed === true) return undefined
+      return verifiedApprovalOrigin(entry, originFromSaved(saved))
     } catch {
       return undefined
     }

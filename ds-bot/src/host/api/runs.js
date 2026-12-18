@@ -11,9 +11,12 @@ import { validateViewAnswer } from '../../deep-view/core.js'
 import { HANDOFF_ACK, REPLY_KIND } from '../constants.js'
 import { viewReply } from '../parts.js'
 import { textOf } from '../text.js'
+import { resolveLogicalSession } from '../threads.js'
 import { turnFailure } from '../turns.js'
 import { usageChunk } from '../usage.js'
 import { sanitizeRunError } from './routes.js'
+
+const EXECUTING_WORK_STATUSES = new Set(['running', 'stopping'])
 
 const EVENT_BUFFER_MAX = 400
 const IDEMPOTENCY_MAX_LEN = 200
@@ -1014,6 +1017,19 @@ export function createRunCoordinator(rt, auth) {
     return isArchivedOrSwitchingSession(sid)
   }
 
+  // The segment a room Work belongs to. A Work that is executing stays in the Session it
+  // was claimed into. A Work that is not executing (queued, waiting, paused) is delivered
+  // again through its logical address, like the dispatcher does, so a row still carrying
+  // a retired Session id but re-bound to the member's current part is not historical.
+  function workSegmentOf(work) {
+    if (EXECUTING_WORK_STATUSES.has(work.status)) return work.sessionId
+    const resolve = typeof rt.resolveLogicalSession === 'function'
+      ? rt.resolveLogicalSession
+      : address => resolveLogicalSession(rt, address)
+    const rebound = typeof work.logicalAddress === 'string' ? resolve(work.logicalAddress) : undefined
+    return typeof rebound === 'string' && rebound !== '' ? rebound : work.sessionId
+  }
+
   // An approval owned by a historical segment of the room. Shared by the pending-action
   // filter and room settlement so a wait the Run never surfaces can never hold it open.
   function isHistoricalGroupApproval(tracker, entry) {
@@ -1285,16 +1301,16 @@ export function createRunCoordinator(rt, auth) {
         const activeRoomWorks = db.listWorks({ roomId, activeOnly: true, limit: null })
           .filter(w => w.apiRunId === null && w.originKind !== 'request_dedup' && w.status !== 'idle')
         const priorSecretIds = tracker?.priorGroupSecretIds
-        // Works bound to a retired or switching segment, and waiting Works held only by
+        // Works running in a retired or switching segment, and waiting Works held only by
         // historical-segment approvals, use the same ownership rule as the pending-action
         // filter: the Run never surfaces them, so they never hold it open either.
         const ignorableWait = wait => (wait.kind === 'secret' && priorSecretIds?.has(wait.meta?.requestId) === true)
           || (tracker !== undefined && wait.kind === 'approval'
             && isHistoricalGroupApproval(tracker, approvalWaitCandidate(wait).candidate))
-        // A Work is excluded when it is bound to a historical segment, or when it only
-        // waits and every open required wait is ignorable or a call whose target Work is
-        // itself excluded. Follows `call.targetWorkId` edges; a revisited Work (a cycle)
-        // counts as a real hold.
+        // A Work is excluded when it runs in a historical segment, or when it only waits
+        // and every open required wait is ignorable or a call whose target Work is itself
+        // excluded. Follows `call.targetWorkId` edges; a revisited Work (a cycle) counts
+        // as a real hold.
         const excluded = new Map()
         const visiting = new Set()
         const isExcludedWork = (work) => {
@@ -1302,7 +1318,7 @@ export function createRunCoordinator(rt, auth) {
           if (visiting.has(work.workId)) return false
           visiting.add(work.workId)
           let result = false
-          if (tracker !== undefined && isHistoricalGroupSession(tracker, work.sessionId)) {
+          if (tracker !== undefined && isHistoricalGroupSession(tracker, workSegmentOf(work))) {
             result = true
           } else if (work.status === 'waiting') {
             const required = db.listWaits({ workId: work.workId, status: 'open', limit: null }).filter(wait => wait.required)

@@ -37,6 +37,19 @@ export function install(rt) {
     if (botId === undefined) return []
     return extraDirsOf({ botId, roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId })
   }
+  // The Bot and group a Session works for now. An archived segment or a part being
+  // switched has no live owner: its group may no longer be in the live indexes, so its
+  // folders could resolve to the Bot's own chat folders instead of the group's.
+  const liveOwnerOf = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    if (rt.pastOwners?.has(sessionId) === true) return undefined
+    if (rt.state?.switching && Object.hasOwn(rt.state.switching, sessionId)) return undefined
+    const group = rt.groupOwners?.get(sessionId)
+    const botId = rt.chatOwners?.get(sessionId) ?? group?.botId
+    if (botId === undefined) return undefined
+    return { botId, roomId: group?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }
+  }
+  const sameOwner = (a, b) => a !== undefined && b !== undefined && a.botId === b.botId && a.roomId === b.roomId
 
   // Saved as real paths, in the order given, without repeats. The team workspace may be one.
   async function cleanExtraDirs(input) {
@@ -80,9 +93,9 @@ export function install(rt) {
   // Whether every path the call changes lies in the Session's own folder or in one of its
   // extra folders. Only a Session that may write its own folder writes the others too.
   async function covered(call, sessionId) {
-    const botId = sessionId === undefined ? undefined : rt.selfOf(sessionId)
-    if (botId !== undefined && onLocalAgent(rt.botOf(botId))) return false
-    const extras = extraDirsOfSession(sessionId)
+    const owner = liveOwnerOf(sessionId)
+    if (owner === undefined || onLocalAgent(rt.botOf(owner.botId))) return false
+    const extras = extraDirsOf(owner)
     const policy = ctx.get?.('sandboxPolicy')?.resolve?.({ session: call.session })
     const base = rt.sessionFolder(call.session)
     const fs = ctx.get?.('fs')
@@ -95,7 +108,10 @@ export function install(rt) {
       const path = fs.processPath(await fs.resolve(target, { cwd: base }))
       if (fs.processPathFromHostPath(path) !== path || !roots.some(root => within(path, root)) || await rt.guarded(path)) return false
     }
-    return true
+    // The checks above wait on the disk: the segment may have rotated, or the folders
+    // changed, while they ran.
+    const latest = liveOwnerOf(sessionId)
+    return sameOwner(owner, latest) && JSON.stringify(extraDirsOf(latest)) === JSON.stringify(extras)
   }
 
   // Ahead of approvals.js, which would show the user a card for it.
@@ -104,6 +120,7 @@ export function install(rt) {
     const call = request.callId === undefined ? undefined : escalating.get(callKey(sessionId, request.callId))
     if (call === undefined || !String(request.reason ?? '').startsWith(ESCALATION)) return next()
     await rt.load()
+    if (liveOwnerOf(sessionId) === undefined) return next()
     return (await covered(call, sessionId)) ? 'allowed-once' : next()
   }, { prepend: true })
 
