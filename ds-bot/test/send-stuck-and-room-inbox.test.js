@@ -184,14 +184,21 @@ test('room-chat projects pending room inbox user messages immediately, emits roo
   await settle(() => roomFeedEvents.length > 0, 5000, 'room feed signal not published on pending inbox splice')
 
   // 2) Incremental room-chat refresh (`after: initialPage.tip`) MUST NOT short-circuit to empty;
-  //    it must fall through and project the pending inbox user item (live: true, not durable).
+  //    it must fall through and expose the pending inbox user item in top-level `pendingInbox`
+  //    (NOT mixed into paginated `items[]` so Mobile outbox reconciliation and rollover backfill
+  //    never treat uncommitted inbox rows as durable/archived history).
   const whileQueued = (await host.postBot('room-chat', {
     roomId: room.id,
     after: initialPage.tip,
   })).body.value
   assert.notEqual(whileQueued.incremental, true, 'pending inbox change must fall through to full newest page')
-  const queuedMatches = whileQueued.items.filter(item => item.kind === 'user' && item.requestId === rid)
-  assert.equal(queuedMatches.length, 1, 'pending inbox user message must appear in room-chat immediately')
+  assert.equal(
+    whileQueued.items.filter(item => item.kind === 'user' && item.requestId === rid).length,
+    0,
+    'uncommitted inbox message must stay out of paginated items[]',
+  )
+  const queuedMatches = (whileQueued.pendingInbox ?? []).filter(item => item.kind === 'user' && item.requestId === rid)
+  assert.equal(queuedMatches.length, 1, 'pending inbox user message must appear in room-chat pendingInbox immediately')
   assert.equal(queuedMatches[0].text, text)
   assert.equal(queuedMatches[0].live, true)
   assert.equal(queuedMatches[0].durable, undefined, 'uncommitted inbox projection must not claim durable:true')
@@ -202,13 +209,14 @@ test('room-chat projects pending room inbox user messages immediately, emits roo
   await maintPromise
   await settle(() => roomAgent.status === 'idle' && !host.rt.roomActive(room.id), 10000, 'room turn did not settle')
 
-  // 4) Incremental refresh from `whileQueued.tip` (which had pendingInboxSig) must fall through
-  //    and replace the inbox row with strictly one committed durable user item (no duplicates).
+  // 4) Incremental refresh from `whileQueued.tip` (which had pendingInboxSig) must fall through,
+  //    clear `pendingInbox`, and expose strictly one committed durable user item in `items[]`.
   const afterCommit = (await host.postBot('room-chat', {
     roomId: room.id,
     after: whileQueued.tip,
   })).body.value
   assert.notEqual(afterCommit.incremental, true, 'leaving pending inbox state must fall through to full newest page')
+  assert.deepEqual(afterCommit.pendingInbox, [], 'committed room-chat must clear pendingInbox')
   const committedMatches = afterCommit.items.filter(item => item.kind === 'user' && item.requestId === rid)
   assert.equal(committedMatches.length, 1, 'committed room-chat must have strictly one row for the message')
   assert.equal(committedMatches[0].text, text)

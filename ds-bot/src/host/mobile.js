@@ -865,6 +865,7 @@ export function install(rt) {
           return {
             roomId: room.id,
             items: [],
+            pendingInbox: [],
             incremental: true,
             tip: makeTip(nextOpenCounts),
             running: running.length > 0,
@@ -906,6 +907,7 @@ export function install(rt) {
               return {
                 roomId: room.id,
                 items: dedupeRoomUserItems(deltaItems),
+                pendingInbox: [],
                 incremental: true,
                 tip: makeTip(nextOpenCounts),
                 running: running.length > 0,
@@ -1020,14 +1022,26 @@ export function install(rt) {
       curBeforeSeq = nextCursor.beforeSeq
     }
 
-    if (pendingInboxItems.length > 0) {
-      items = [...items, ...pendingInboxItems]
+    const dedupedItems = dedupeRoomUserItems(items)
+    let remainingPendingInbox = []
+    if (cursor === undefined && pendingInboxItems.length > 0) {
+      const committedRequestIds = new Set()
+      for (const item of dedupedItems) {
+        if (item?.kind === 'user' && typeof item.requestId === 'string' && item.requestId.trim() !== '') {
+          committedRequestIds.add(item.requestId.trim())
+        }
+      }
+      remainingPendingInbox = pendingInboxItems.filter(item => !(
+        typeof item.requestId === 'string'
+        && item.requestId.trim() !== ''
+        && committedRequestIds.has(item.requestId.trim())
+      ))
     }
 
     return {
       roomId: room.id,
-      ...(cursor === undefined ? { tip: makeTip(collectOpenCounts(running)) } : {}),
-      items: dedupeRoomUserItems(items),
+      ...(cursor === undefined ? { tip: makeTip(collectOpenCounts(running)), pendingInbox: remainingPendingInbox } : {}),
+      items: dedupedItems,
       cursor: nextCursor,
       running: running.length > 0,
       speaking,

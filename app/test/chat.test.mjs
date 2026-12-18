@@ -2735,3 +2735,86 @@ test('Chat preserves in-flight Sending… bubble across chat switches, removes i
     sandbox.__testCall = origCall
   }
 })
+
+test('room chat renders pendingInbox separately from paginated items so rolled-over empty parts never duplicate on commit', async () => {
+  const feedListeners = new Set()
+  const sharedFeed = {
+    on(fn) {
+      feedListeners.add(fn)
+      return () => feedListeners.delete(fn)
+    },
+  }
+  const roster = {
+    ready: true,
+    prefs: { enterToSend: true },
+    bots: [{ id: 'chief', sessionId: 'chief', name: 'Chief', color: 'blue' }],
+    byId: { chief: { id: 'chief', sessionId: 'chief', name: 'Chief', color: 'blue' } },
+    rooms: [{ id: 'r-roll', sessionId: 'r-roll-p2', name: 'Rollover Group', members: ['chief'] }],
+    roomsById: { 'r-roll': { id: 'r-roll', sessionId: 'r-roll-p2', name: 'Rollover Group', members: ['chief'] } },
+    questions: {},
+  }
+  let pageResponse = {
+    roomId: 'r-roll',
+    // Part 2 is empty -> host backfilled Part 1 in `items`, and put Part 2's queued user message in `pendingInbox`.
+    items: [{ id: '1', sessionId: 'r-roll-p1', kind: 'user', text: 'Set up the project.', time: 1000 }],
+    pendingInbox: [{ id: 'inbox:m2', sessionId: 'r-roll-p2', kind: 'user', text: 'Run tests.', requestId: 'req-roll-2', live: true, time: 2000 }],
+    cursor: null,
+    tip: { boot: 'b', sessionId: 'r-roll-p2', part: 1, seq: -1, roomSeq: 1, ledgerGen: 0, openCounts: {}, pendingInboxSig: 'inbox:m2:req-roll-2' },
+  }
+  const origCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint) => {
+    if (endpoint === 'room-chat') return pageResponse
+    return {}
+  }
+  const team = {
+    actions: {
+      noteSent: () => () => {},
+      send: async () => true,
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      canReferenceChat: () => false,
+    },
+    hooks: {
+      useRoster: s => s(roster),
+      useUi: s => s({}),
+      useTurnClock: s => s({}),
+      useSessionStatus: s => s(new Map()),
+      useSessions: s => s({ ids: ['r-roll'], byId: { 'r-roll': { id: 'r-roll' } } }),
+    },
+    chat: sharedFeed,
+  }
+  const renderedRoomTexts = (tree) => {
+    const rows = all(tree, n => n.type === 'chat-rows')[0]
+    return Array.from(rows?.props?.items ?? [], item => item.text)
+  }
+  const inst = mount({ sessionId: 'r-roll', team })
+  try {
+    inst.render()
+    await tick()
+    await tick()
+    let tree = inst.render()
+    assert.deepEqual(renderedRoomTexts(tree), ['Set up the project.', 'Run tests.'])
+
+    // Part 2 commits 'Run tests.' with bare cursor `{ part: 0 }` and clears `pendingInbox`.
+    pageResponse = {
+      roomId: 'r-roll',
+      items: [{ id: '1', sessionId: 'r-roll-p2', kind: 'user', text: 'Run tests.', requestId: 'req-roll-2', durable: true, time: 2000 }],
+      pendingInbox: [],
+      cursor: { part: 0 },
+      tip: { boot: 'b', sessionId: 'r-roll-p2', part: 1, seq: 1, roomSeq: 1, ledgerGen: 0, openCounts: {} },
+    }
+    for (const fn of feedListeners) fn('room', { roomId: 'r-roll' })
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(
+      renderedRoomTexts(tree),
+      ['Set up the project.', 'Run tests.'],
+      'committing first message on rolled-over part must not leave a duplicate queued inbox copy',
+    )
+  } finally {
+    inst.unmount()
+    sandbox.__testCall = origCall
+  }
+})
