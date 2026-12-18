@@ -224,8 +224,11 @@ test('content-mode ResizeObserver fuse stops 100vh growth loops until a real int
     await new Promise(resolve => page.window.setTimeout(resolve, 10))
     assert.ok(reports.length <= 4, `expected fuse after 3 monotonic steps, got ${reports.length} reports`)
     assert.ok(reports.at(-1).height < 600)
+    // Once fused, html and body become scrollable instead of permanently clipping content.
+    assert.equal(page.window.document.documentElement.style.overflowY, 'auto')
+    assert.equal(page.window.document.body.style.overflowY, 'auto')
 
-    // A genuine interaction resets the epoch so legitimate growth resumes.
+    // A genuine interaction resets the epoch so legitimate growth resumes and restores hidden overflow when under max height.
     const beforeInteraction = reports.length
     page.window.document.body.dispatchEvent(new page.window.Event('pointerdown', { bubbles: true }))
     mockHeight = 640
@@ -233,6 +236,8 @@ test('content-mode ResizeObserver fuse stops 100vh growth loops until a real int
     await new Promise(resolve => page.window.setTimeout(resolve, 10))
     assert.ok(reports.length > beforeInteraction)
     assert.equal(reports.at(-1).height, 640)
+    assert.equal(page.window.document.documentElement.style.overflowY, 'hidden')
+    assert.equal(page.window.document.body.style.overflowY, 'hidden')
 
     // Overflow transitions sync both html and body overflowY and report overflow.
     page.window.document.body.dispatchEvent(new page.window.Event('keydown', { bubbles: true }))
@@ -408,7 +413,9 @@ test('dynamic and static sandbox documents share the same hardened capture and s
       "ensureStorage('localStorage');ensureStorage('sessionStorage');",
       'history[fn]=function(state,title,url)',
       'function bumpEpoch(){domEpoch++;runawaySteps=0}',
-      'if(runawaySteps>=3)return;',
+      'function hasRunningAnimation(){',
+      'if(runawaySteps>=3){syncOverflow(true);return;}',
+      'function findBodyTag(html){',
       'function extractBodyShell(html){',
       'function syncRootShell(shell){',
       'function scrub(node,final){',
@@ -506,6 +513,140 @@ test('memory Storage fallback supports the `in` operator consistently with nativ
     assert.equal(r.hasMethod, true)
     assert.equal(r.hasLength, true)
     assert.equal(r.afterRemove, false)
+  } finally {
+    page.window.close()
+  }
+})
+
+test('content-mode ResizeObserver allows multi-frame CSS transitions, animations, and async resource loads without tripping the fuse', async () => {
+  let roCallback
+  let mockHeight = 120
+  let animations = []
+  let resolveFontsReady
+  const fontsReady = new Promise((resolve) => { resolveFontsReady = resolve })
+  const script = createCaptureScript('nonce-anim', { sizing: 'content' })
+  const page = new JSDOM(`<!doctype html><html><head>${script}</head><body><div id="panel">hi</div><img id="pic"></body></html>`, {
+    url: 'https://canvas.test/anim',
+    runScripts: 'dangerously',
+    virtualConsole: new VirtualConsole(),
+    beforeParse(win) {
+      win.ResizeObserver = class {
+        constructor(cb) { roCallback = cb }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+      win.document.getAnimations = () => animations
+      Object.defineProperty(win.document, 'fonts', {
+        configurable: true,
+        value: { ready: fontsReady },
+      })
+    },
+  })
+  try {
+    const reports = []
+    page.window.addEventListener('message', (ev) => {
+      const report = canvasResizeReportOf(ev.data, 'nonce-anim')
+      if (report) reports.push(report)
+    })
+    Object.defineProperty(page.window.document.body, 'scrollHeight', { configurable: true, get: () => mockHeight })
+    assert.equal(typeof roCallback, 'function')
+    await new Promise(resolve => page.window.setTimeout(resolve, 65))
+
+    // Simulate a 15-frame CSS transition / @keyframes expansion with no DOM mutations.
+    animations = [{ playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } }]
+    for (let step = 1; step <= 15; step++) {
+      mockHeight = 120 + step * 40
+      roCallback()
+      await Promise.resolve()
+    }
+    animations = []
+    mockHeight = 760
+    page.window.document.getElementById('panel').dispatchEvent(new page.window.Event('transitionend', { bubbles: true }))
+    await new Promise(resolve => page.window.setTimeout(resolve, 15))
+    assert.equal(reports.at(-1).height, 760)
+    assert.equal(page.window.document.documentElement.style.overflowY, 'hidden')
+    assert.equal(page.window.document.body.style.overflowY, 'hidden')
+
+    // An infinite background spinner does not mask a real 100vh runaway loop.
+    animations = [{ playState: 'running', effect: { getTiming: () => ({ iterations: Infinity }) } }]
+    const beforeRunaway = reports.length
+    for (let step = 0; step < 8; step++) {
+      mockHeight += 40
+      roCallback()
+      await Promise.resolve()
+    }
+    await new Promise(resolve => page.window.setTimeout(resolve, 15))
+    assert.ok(reports.length - beforeRunaway <= 3, `expected infinite spinner not to disable runaway fuse, got ${reports.length - beforeRunaway} reports`)
+    assert.equal(page.window.document.documentElement.style.overflowY, 'auto')
+    assert.equal(page.window.document.body.style.overflowY, 'auto')
+
+    // Capture-phase <img> load and document.fonts.ready recover cleanly with updated height.
+    animations = []
+    mockHeight = 980
+    page.window.document.getElementById('pic').dispatchEvent(new page.window.Event('load', { bubbles: false }))
+    await new Promise(resolve => page.window.setTimeout(resolve, 15))
+    assert.equal(reports.at(-1).height, 980)
+    assert.equal(page.window.document.documentElement.style.overflowY, 'hidden')
+
+    mockHeight = 1040
+    resolveFontsReady()
+    await new Promise(resolve => page.window.setTimeout(resolve, 15))
+    assert.equal(reports.at(-1).height, 1040)
+  } finally {
+    page.window.close()
+  }
+})
+
+test('stream runtime skips repeated DOMParser calls and root attribute writes when <body> shell is unchanged', async () => {
+  const page = openStreamPage()
+  try {
+    const root = rootOf(page)
+    let parseCount = 0
+    const OrigDOMParser = page.window.DOMParser
+    page.window.DOMParser = class extends OrigDOMParser {
+      parseFromString(str, type) {
+        parseCount++
+        return super.parseFromString(str, type)
+      }
+    }
+    let setCalls = 0
+    let removeCalls = 0
+    const origSet = root.setAttribute.bind(root)
+    const origRemove = root.removeAttribute.bind(root)
+    root.setAttribute = (name, value) => {
+      if (name === 'class' || name === 'style') setCalls++
+      return origSet(name, value)
+    }
+    root.removeAttribute = (name) => {
+      if (name === 'class' || name === 'style') removeCalls++
+      return origRemove(name)
+    }
+
+    // Frame 1 introduces <body class/style>: parses once and writes class + style once.
+    feed(page, '<!doctype html><html><body class="shell-a" style="padding: 10px"><div id="n1">1</div>', false)
+    await waitFor(page, () => root.querySelector('#n1') !== null)
+    assert.equal(parseCount, 1)
+    assert.equal(setCalls, 2)
+    assert.equal(removeCalls, 0)
+
+    // Subsequent streaming frames with identical <body> skip DOMParser and attribute writes.
+    feed(page, '<!doctype html><html><body class="shell-a" style="padding: 10px"><div id="n1">1</div><div id="n2">2</div>', false)
+    await waitFor(page, () => root.querySelector('#n2') !== null)
+    feed(page, '<!doctype html><html><body class="shell-a" style="padding: 10px"><div id="n1">1</div><div id="n2">2</div><div id="n3">3</div>', false)
+    await waitFor(page, () => root.querySelector('#n3') !== null)
+    assert.equal(parseCount, 1)
+    assert.equal(setCalls, 2)
+    assert.equal(removeCalls, 0)
+
+    // Final frame with same <body> verifies once via DOMParser but avoids redundant attribute writes.
+    feed(page, '<!doctype html><html><body class="shell-a" style="padding: 10px"><div id="n1">1</div><div id="n2">2</div><div id="n3">3</div><div id="n4">4</div></body></html>', true)
+    await waitFor(page, () => root.querySelector('#n4') !== null)
+    assert.equal(parseCount, 2)
+    assert.equal(setCalls, 2)
+    assert.equal(removeCalls, 0)
+    assert.equal(root.getAttribute('class'), 'shell-a')
+    assert.equal(root.style.padding, '10px')
   } finally {
     page.window.close()
   }
