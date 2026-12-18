@@ -13,11 +13,30 @@ import { t } from './i18n.js'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon } from './icons.js'
 import { DeepView, DeepViewActions, DeepViewCode } from './ui/deep-view.js'
 
+function fallbackCopyText(text) {
+  if (typeof document === 'undefined' || !document.body) return false
+  const area = document.createElement('textarea')
+  area.value = String(text ?? '')
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.top = '-9999px'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  const previous = document.activeElement
+  area.focus()
+  area.select()
+  let ok = false
+  try { ok = document.execCommand('copy') } catch { ok = false }
+  area.remove()
+  if (previous && typeof previous.focus === 'function') previous.focus()
+  return ok
+}
+
 const defaultCopyText = (text) => {
   if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-    return navigator.clipboard.writeText(text).then(() => true, () => false)
+    return navigator.clipboard.writeText(text).then(() => true, () => fallbackCopyText(text))
   }
-  return Promise.resolve(false)
+  return Promise.resolve(fallbackCopyText(text))
 }
 
 export const SESSION_RECOVERY_CSS = `

@@ -113246,11 +113246,33 @@ function buildSessionRecoveryCommands(logPath, { platform = "posix" } = {}) {
 // src/client/session-recovery-card.js
 var import_react120 = require("react");
 init_i18n();
+function fallbackCopyText(text) {
+  if (typeof document === "undefined" || !document.body) return false;
+  const area = document.createElement("textarea");
+  area.value = String(text ?? "");
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.top = "-9999px";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  const previous = document.activeElement;
+  area.focus();
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  area.remove();
+  if (previous && typeof previous.focus === "function") previous.focus();
+  return ok;
+}
 var defaultCopyText2 = (text) => {
   if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
-    return navigator.clipboard.writeText(text).then(() => true, () => false);
+    return navigator.clipboard.writeText(text).then(() => true, () => fallbackCopyText(text));
   }
-  return Promise.resolve(false);
+  return Promise.resolve(fallbackCopyText(text));
 };
 var SESSION_RECOVERY_CSS = `
 .bt-sr-toggle{display:inline-flex;align-items:center;gap:4px;padding:6px 10px;margin-left:-10px;border:0;border-radius:8px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:13px;line-height:18px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
