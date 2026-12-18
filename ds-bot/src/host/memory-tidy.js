@@ -211,11 +211,11 @@ export function installTidy(rt, memory) {
 
   const maxChangesFor = (total, profileChanged) => (
     profileChanged
-      ? Math.min(total, Math.max(3, Math.floor(total / PROFILE_SHARE_MAX)))
+      ? Math.max(1, Math.floor(total / PROFILE_SHARE_MAX))
       : Math.max(1, Math.floor(total / SHARE_MAX))
   )
 
-  async function tidy(job, { expiredOnly = false, reason = 'changed' } = {}) {
+  async function tidy(job, { expiredOnly = false, reason = 'changed', manual = false } = {}) {
     const key = scopeKey(job.scope)
     const prior = await doneOfAsync(job.scope)
     const day = today()
@@ -235,8 +235,11 @@ export function installTidy(rt, memory) {
       agentsCtx = await resolveBotAgentsContext(rt, job.keeper, { maxChars: AGENTS_CONTEXT_MAX }).catch(() => undefined)
     }
     const agentsHash = job.scope.kind === 'bot' ? (agentsCtx?.hash ?? '') : ''
+    let teamCoreSnapshot = ''
+    let usedLlm = false
     let changes = []
     if (!expiredOnly && selected.length >= minEntries) {
+      if (job.scope.kind === 'bot' && !manual && rt.botOf(job.keeper.id)?.hidden === true) return
       const max = maxChangesFor(selected.length + ended.length, profileChanged)
       const tidyCacheKey = job.scope.kind === 'group'
         ? `mem-tidy:group:${job.scope.roomId}`
@@ -253,10 +256,12 @@ export function installTidy(rt, memory) {
       const teamCore = job.scope.kind === 'bot' && typeof teamCoreLinesAsync === 'function'
         ? await teamCoreLinesAsync(TEAM_CORE_CONTEXT_MAX).catch(() => [])
         : []
+      teamCoreSnapshot = teamCore.join('\n')
       const request = tidyRequest({ entries: selected, pinned: selectPinnedContext(pinned), topics: existingTopics, omitted, today: day, language: languageNow(), role, instructions, agentsMd: agentsCtx?.text, teamCore })
       if (job.scope.kind === 'group') await rt.loadSecrets?.()
       if (job.scope.kind === 'group' && rt.groupVaultUnavailable?.()) return
       const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
+      usedLlm = true
       const reply = await botShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey })
       const parsed = parseTidy(reply)
       if (parsed === undefined) {
@@ -273,10 +278,23 @@ export function installTidy(rt, memory) {
       await recoverPending()
       const liveBot = rt.botOf(job.keeper.id)
       if (liveBot === undefined) return
-      // Discard stale LLM results if the Bot's role/instructions/workDir changed
-      // while the model request was in flight, preserving the newer dirty marker.
-      if (job.scope.kind === 'bot' && ((profileVersion.get(key) ?? 0) !== profileEpoch || profileHashOf(liveBot) !== profileHash)) {
-        return
+      if (job.scope.kind === 'bot') {
+        if (!manual && liveBot.hidden === true) return
+        // Discard stale LLM results if the Bot's profile changed while in flight.
+        if ((profileVersion.get(key) ?? 0) !== profileEpoch || profileHashOf(liveBot) !== profileHash) return
+        // Re-verify reference context (AGENTS.md + team core) when the model proposed changes,
+        // so branch switches or team-core edits mid-flight cannot retire the last copy of a rule.
+        if (usedLlm && changes.length > 0) {
+          const liveFolder = await resolveBotAgentsFolder(rt, liveBot).catch(() => undefined)
+          const liveAgentsHash = liveFolder === undefined
+            ? ''
+            : await hashAgentsFile(liveFolder, { rt, botId: liveBot.id }).catch(() => undefined)
+          if (liveAgentsHash === undefined || liveAgentsHash !== agentsHash) return
+          if (typeof teamCoreLinesAsync === 'function') {
+            const liveTeamCore = await teamCoreLinesAsync(TEAM_CORE_CONTEXT_MAX).catch(() => undefined)
+            if (liveTeamCore === undefined || liveTeamCore.join('\n') !== teamCoreSnapshot) return
+          }
+        }
       }
       writable(job.scope, USER)
       await applyTidy(job, key, day, changes, selected, ended, prior, { profileChanged, profileHash, agentsHash })
@@ -420,8 +438,15 @@ export function installTidy(rt, memory) {
     const stamp = { ...record, ...counts, ...(touched.length === 0 ? {} : { batch, items: items.slice(0, ITEMS_SHOWN) }) }
     if (touched.length === 0) {
       if (rt.readOnly() === undefined) {
-        await writeText(statePath(job.scope), JSON.stringify(stamp))
-        for (const oldPath of await staleBatchFilesAsync(job.scope, '')) await unlink(oldPath).catch(() => {})
+        // Preserve any prior undoable batch metadata and batch file on a no-op re-check
+        // (e.g. a same-day profile/drift check that made zero changes).
+        const keepBatch = typeof prior?.batch === 'string' && prior.batch !== ''
+        const { agentsHash: _oldAgentsHash, ...priorBase } = prior ?? {}
+        const noopStamp = keepBatch
+          ? { ...priorBase, time, day, ...(profileHash === undefined ? {} : { profileHash }), ...(agentsHash === '' ? {} : { agentsHash }) }
+          : stamp
+        await writeText(statePath(job.scope), JSON.stringify(noopStamp))
+        for (const oldPath of await staleBatchFilesAsync(job.scope, keepBatch ? prior.batch : '')) await unlink(oldPath).catch(() => {})
       }
       return
     }
@@ -613,7 +638,7 @@ export function installTidy(rt, memory) {
     const last = await doneOfAsync(job.scope)
     const dirty = job.scope.kind === 'bot' && (profileDirty.has(key) || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper)))
     if (dirty || last?.day !== today()) {
-      await tidy(job, { reason: dirty ? 'profile' : 'changed' })
+      await tidy(job, { reason: dirty ? 'profile' : 'changed', manual: true })
       failures.delete(key)
     }
   }

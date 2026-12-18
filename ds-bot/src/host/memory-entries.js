@@ -533,7 +533,7 @@ export function parseReview(text) {
 const REPO_PR_ISSUE_RE = /\b(?:PR|pull\s+request|issue)\s*#\d+\b|(?:^|[\s(（【[])#\d{4,5}\b(?![0-9a-fA-F])/i
 const REPO_FILE_LINE_RE = /(?:^|[\s(`"'（【[])[\w./-]+\.(?:[cm]?js|[cm]?ts|tsx|jsx|py|go|rs|java|kt|swift|rb|php|css|scss|html|vue|svelte|json|ya?ml|toml|sql|sh):\d+\b/i
 const REPO_COMMIT_SHA_RE = /\b(?:commit|sha|rev|cherry-pick)\s+[0-9a-f]{7,40}\b/i
-const REPO_BRANCH_WORKTREE_RE = /\b(?:origin\/(?:dev|main|master)|git\s+(?:worktree|cherry-pick|checkout\s+-[bB]))\b/i
+const REPO_BRANCH_WORKTREE_RE = /\bgit\s+(?:worktree|cherry-pick|checkout\s+-[bB])\b/i
 
 export function teamRepoNoiseProblem(text) {
   const value = String(text ?? '').trim()

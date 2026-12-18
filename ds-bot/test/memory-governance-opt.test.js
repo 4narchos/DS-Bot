@@ -152,6 +152,7 @@ test('teamRepoNoiseProblem rejects single-repo volatile details while sparing st
 
   // Standing cross-project constraints and normal facts must pass cleanly.
   assert.equal(teamRepoNoiseProblem('Never force-push main.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Never push directly to origin/main.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never run git push --force without approval.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never touch ~/app-data/prod/.'), undefined)
   assert.equal(teamRepoNoiseProblem('Team release freeze is 13:00-15:00 CST.'), undefined)
@@ -574,4 +575,82 @@ test('team memory auto-review allows editing pre-existing repo-ref team entry wh
   const shared = env.readMem('team', 'shared.md')
   assert.match(shared, /Pre-existing note referencing issue #1234 resolved/)
   assert.doesNotMatch(shared, /PR #5678/)
+})
+
+test('tidy discards stale results when AGENTS.md changes mid-flight, aborts if Bot is hidden mid-flight, and preserves undo batch on same-day no-op', async (t) => {
+  const projDir = mkdtempSync(join(tmpdir(), 'ds-bot-tidy-race-'))
+  t.after(() => rmSync(projDir, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(projDir, 'AGENTS.md'), '# Branch A\n- Use strict linting.\n')
+
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tidy-race-home-'))
+  const b2Dir = join(home, 'memory', 'bots', 'b2')
+  mkdirSync(b2Dir, { recursive: true })
+  writeFileSync(join(b2Dir, 'MEMORY.md'), [
+    '# Memory',
+    '',
+    '- Project rule: use strict linting [id: k001; added: 2026-10-01]',
+    '- Active note 2 [id: k002; added: 2026-10-01]',
+    '- Active note 3 [id: k003; added: 2026-10-01]',
+    '- Active note 4 [id: k004; added: 2026-10-01]',
+    '',
+    '## Index',
+  ].join('\n') + '\n')
+  writeFileSync(join(home, 'memory', 'journal.jsonl'), `${JSON.stringify({ id: 'j1', time: '2026-12-01T00:00:00.000Z', op: 'add', scope: 'bot:b2', file: 'MEMORY.md', after: '- Active note 4' })}\n`)
+
+  const seed = JSON.parse(JSON.stringify(BASE_TEAM))
+  seed.bots.b2.workDir = projDir
+
+  let step = 0
+  let env
+  env = start({
+    seed,
+    home,
+    replies: async () => {
+      step += 1
+      if (step === 1) {
+        // Branch switch removes the rule from AGENTS.md while LLM is in flight!
+        writeFileSync(join(projDir, 'AGENTS.md'), '# Branch B\n- Different branch rules.\n')
+        return JSON.stringify({ changes: [{ op: 'retire', entry: 1, why: 'duplicated in Branch A AGENTS.md' }] })
+      }
+      if (step === 2) {
+        // Real retire creates an undoable batch.
+        return JSON.stringify({ changes: [{ op: 'retire', entry: 4, why: 'stale' }] })
+      }
+      if (step === 3) {
+        // Same-day profile re-tidy returns empty changes -> must preserve prior undoable batch!
+        return JSON.stringify({ changes: [] })
+      }
+      // Step 4: Bot is hidden mid-flight -> background retire must be aborted!
+      await env.rt.setFlags('b2', { hidden: true })
+      return JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'hidden mid-flight' }] })
+    },
+    config: { memoryTidy: false },
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+
+  // 1. Mid-flight AGENTS.md change discards stale retire and keeps k001 intact.
+  await env.rt.tidyMemoryTick()
+  assert.equal(step, 1)
+  assert.match(env.readMem('bots', 'b2', 'MEMORY.md'), /k001/, 'mid-flight AGENTS.md change must discard stale retire')
+
+  // 2. Clean retire creates an undoable batch in tidied.json.
+  await env.rt.tidyMemoryTick()
+  assert.equal(step, 2)
+  assert.doesNotMatch(env.readMem('bots', 'b2', 'MEMORY.md'), /k004/)
+  const afterRetire = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
+  assert.ok(typeof afterRetire.batch === 'string' && afterRetire.batch.length > 0)
+
+  // 3. Same-day no-op profile re-tidy must preserve afterRetire.batch so undo still works!
+  await env.rt.updateBot('b2', { role: 'Reviewer' }, 'm1')
+  await env.rt.tidyMemoryTick()
+  assert.equal(step, 3)
+  const afterNoop = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
+  assert.equal(afterNoop.batch, afterRetire.batch, 'same-day no-op re-check must preserve prior undoable batch')
+
+  // 4. Hiding Bot mid-flight discards background retire.
+  await env.rt.updateBot('b2', { role: 'QA' }, 'm1')
+  await env.rt.tidyMemoryTick()
+  assert.equal(step, 4)
+  assert.match(env.readMem('bots', 'b2', 'MEMORY.md'), /k002/, 'hiding Bot mid-flight must discard background retire')
 })
