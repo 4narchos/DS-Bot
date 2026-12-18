@@ -1966,6 +1966,7 @@ export const KO = {
   'Unknown group member': '알 수 없는 그룹 멤버입니다',
   'This group has no members': '이 그룹에는 멤버가 없습니다',
   'Wait for the current turn to finish before starting a new part': '현재 응답이 끝난 뒤 새 파트를 시작해 주세요',
+  'Wait for the delegated work to finish before starting a new part': '위임한 작업이 끝난 뒤 새 파트를 시작해 주세요',
   'Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.': '연속으로 {count}회 실패했습니다. 빈 파트를 새로 시작하면 막힌 컨텍스트나 업스트림 차단을 해소할 수 있습니다.',
   'Starting a new part…': '새 파트로 전환 중…',
   'The model service refused the request': '모델 서비스가 요청을 거부했습니다',

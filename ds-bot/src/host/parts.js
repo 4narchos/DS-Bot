@@ -2373,6 +2373,7 @@ export function install(rt) {
     const id = agent.id
     const reasons = []
     let hasLiveActivity = false
+    let hasDelegatedWorkWait = false
     if ((rt.runningJobs?.(id)?.length ?? 0) > 0) {
       reasons.push('running-jobs')
       hasLiveActivity = true
@@ -2418,7 +2419,10 @@ export function install(rt) {
             if (openRequired.length > 0) {
               if (!reasons.includes('waiting-work')) reasons.push('waiting-work')
               hasLiveActivity = true
-              break
+              if (openRequired.some(wait => wait.kind === 'call')) {
+                hasDelegatedWorkWait = true
+                break
+              }
             }
           }
         }
@@ -2448,7 +2452,7 @@ export function install(rt) {
     }
     const room = place?.roomId === undefined ? undefined : rt.roomOf(place.roomId)
     if (room?.goal?.status === 'active' || room?.goal?.status === 'drafting') reasons.push('active-goal')
-    return { reasons, hasLiveActivity }
+    return { reasons, hasLiveActivity, hasDelegatedWorkWait }
   }
 
   // What the steward decides. Active structured work short-circuits to compact;
@@ -9501,12 +9505,17 @@ export function install(rt) {
     const hasQueuedGroupInput = place.roomId !== undefined
       && !samePartStalled
       && ((agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0)
-    if (manualClean && (
-      activeWorkSignals(agent).hasLiveActivity
-      || (place.roomId !== undefined && rt.isRoomMemberActive?.(place.roomId, bot.id) === true)
-      || hasQueuedGroupInput
-    )) {
-      throw new Error('Wait for the current turn to finish before starting a new part')
+    if (manualClean) {
+      const signals = activeWorkSignals(agent)
+      if (manualAllowed && place.roomId === undefined && signals.hasDelegatedWorkWait
+        && signals.reasons.length === 1 && signals.reasons[0] === 'waiting-work') {
+        throw new Error('Wait for the delegated work to finish before starting a new part')
+      }
+      if (signals.hasLiveActivity
+        || (place.roomId !== undefined && rt.isRoomMemberActive?.(place.roomId, bot.id) === true)
+        || hasQueuedGroupInput) {
+        throw new Error('Wait for the current turn to finish before starting a new part')
+      }
     }
     const hadStalledSwitch = isStalledSwitchingEntry(targetId)
     const moved = manualClean

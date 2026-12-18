@@ -1938,6 +1938,7 @@ export const JA = {
   "Unknown group member": "グループメンバーが見つかりません",
   "This group has no members": "このグループにはメンバーがいません",
   "Wait for the current turn to finish before starting a new part": "現在の応答が終わってから新しいパートを開始してください",
+  "Wait for the delegated work to finish before starting a new part": "委任したタスクが完了してから新しいパートを開始してください",
   "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "{count} 回連続で失敗しました。新しい空のパートを開始すると、詰まったコンテキストや上流のブロックを解消できる場合があります。",
   "Starting a new part…": "新しいパートに切り替え中…",
   "The model service refused the request": "モデルサービスがリクエストを拒否しました",
