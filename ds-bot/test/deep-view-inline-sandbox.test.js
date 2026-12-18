@@ -273,7 +273,7 @@ test('content-mode ResizeObserver fuse stops 100vh growth loops until a real int
   }
 })
 
-test('stream runtime strips inline handlers and unsafe markup while streaming, then restores legitimate handlers after scripts run', async () => {
+test('stream runtime strips inline handlers and unsafe markup while streaming, then restores legitimate handlers before scripts run', async () => {
   const page = openStreamPage()
   try {
     const streamingBody = [
@@ -449,6 +449,63 @@ test('dynamic and static sandbox documents share the same hardened capture and s
     assert.equal(rootOf(page).querySelector('#forged').hasAttribute('data-dvui-handlers'), false)
     rootOf(page).querySelector('#go').dispatchEvent(new page.window.Event('click', { bubbles: true }))
     assert.equal(page.window.__go, 1)
+  } finally {
+    page.window.close()
+  }
+})
+
+test('finalization restores inline handlers before scripts run so init scripts can synchronously click or override handlers', async () => {
+  const page = openStreamPage()
+  try {
+    const html = [
+      '<button id="auto" onclick="window.__autoClicks=(window.__autoClicks||0)+1">auto</button>',
+      '<button id="override" onclick="window.__overrideSource=\'inline\'">override</button>',
+      '<script>',
+      '  document.getElementById("auto").click();',
+      '  document.getElementById("override").onclick = function () { window.__overrideSource = "script"; };',
+      '</script>',
+    ].join('')
+    feed(page, html, true)
+    await waitFor(page, () => page.window.__autoClicks === 1 && typeof rootOf(page)?.querySelector('#override')?.onclick === 'function')
+    assert.equal(page.window.__autoClicks, 1)
+    rootOf(page).querySelector('#override').click()
+    assert.equal(page.window.__overrideSource, 'script')
+  } finally {
+    page.window.close()
+  }
+})
+
+test('memory Storage fallback supports the `in` operator consistently with native Storage', () => {
+  const script = createCaptureScript('nonce-storage-has', { sizing: 'content' })
+  const html = `<!doctype html><html><head>${script}</head><body><script>
+    const beforeSet = 'theme' in localStorage;
+    localStorage.setItem('theme', 'dark');
+    const afterSet = 'theme' in localStorage;
+    const missing = 'missing-key' in localStorage;
+    const hasMethod = 'getItem' in localStorage;
+    const hasLength = 'length' in localStorage;
+    localStorage.removeItem('theme');
+    const afterRemove = 'theme' in localStorage;
+    window.__hasResult = { beforeSet, afterSet, missing, hasMethod, hasLength, afterRemove };
+  </script></body></html>`
+  const page = new JSDOM(html, {
+    url: 'https://canvas.test/opaque-has',
+    runScripts: 'dangerously',
+    virtualConsole: new VirtualConsole(),
+    beforeParse(win) {
+      const deny = () => { throw new win.DOMException('Storage disabled in opaque origin', 'SecurityError') }
+      Object.defineProperty(win, 'localStorage', { configurable: true, get: deny })
+    },
+  })
+  try {
+    const r = page.window.__hasResult
+    assert.ok(r)
+    assert.equal(r.beforeSet, false)
+    assert.equal(r.afterSet, true)
+    assert.equal(r.missing, false)
+    assert.equal(r.hasMethod, true)
+    assert.equal(r.hasLength, true)
+    assert.equal(r.afterRemove, false)
   } finally {
     page.window.close()
   }

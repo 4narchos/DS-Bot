@@ -45,6 +45,7 @@ function createCaptureCode(nonce, options) {
     "get:function(t,p){if(typeof p==='string'&&!(p in t)&&Object.prototype.hasOwnProperty.call(map,p))return map[p];var v=t[p];return typeof v==='function'?v.bind(t):v},",
     "set:function(t,p,v){if(typeof p==='string'&&!(p in t)){map[p]=String(v);return true}t[p]=v;return true},",
     "deleteProperty:function(t,p){if(typeof p==='string'&&Object.prototype.hasOwnProperty.call(map,p)){delete map[p];return true}return true},",
+    "has:function(t,p){return(typeof p==='string'&&Object.prototype.hasOwnProperty.call(map,p))||(p in t)},",
     "ownKeys:function(){return Object.keys(map)},",
     "getOwnPropertyDescriptor:function(t,p){if(typeof p==='string'&&Object.prototype.hasOwnProperty.call(map,p))return{value:map[p],writable:true,enumerable:true,configurable:true};return Object.getOwnPropertyDescriptor(t,p)}",
     "});",

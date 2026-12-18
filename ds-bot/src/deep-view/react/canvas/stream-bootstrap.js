@@ -190,7 +190,7 @@ function streamRuntime(nonce, hostNonce, rawNonceExpr = false) {
     "}",
     "return true;",
     "}});",
-    "if(final){finalized=true;runScripts();restoreHandlers();}",
+    "if(final){finalized=true;restoreHandlers();runScripts();}",
     "}",
     "function schedule(html,final){",
     "if(finalized)return;",
