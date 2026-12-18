@@ -64,8 +64,15 @@ export function createBotBrowsers(options) {
   let pendingRetainIds = null
   const pendingOps = []
   const preViewBuffer = []
+  const readyListeners = new Set()
   let activeViewListener = null
   let offPreViews = null
+
+  const notifyReady = () => {
+    for (const listener of [...readyListeners]) {
+      try { listener() } catch { /* listener failure */ }
+    }
+  }
 
   const ensureReal = () => {
     if (disposed) return Promise.resolve(null)
@@ -75,11 +82,16 @@ export function createBotBrowsers(options) {
         .then((mod) => {
           if (disposed) return null
           let deferredReplay = null
+          // Plain two-level copies, never prototype-chain writes: the real Electron
+          // contextBridge deeply freezes `bridge` and `bridge.views`, and assigning a
+          // `subscribe` own property through an inherited read-only one throws TypeError.
           const realOptions = offPreViews !== null && options?.bridge?.views
             ? {
                 ...options,
-                bridge: Object.assign(Object.create(options.bridge), {
-                  views: Object.assign(Object.create(options.bridge.views), {
+                bridge: {
+                  ...options.bridge,
+                  views: {
+                    ...options.bridge.views,
                     subscribe(listener) {
                       if (typeof listener !== 'function') return () => {}
                       let unsubscribed = false
@@ -98,8 +110,8 @@ export function createBotBrowsers(options) {
                         offPreViews = null
                       }
                     },
-                  }),
-                }),
+                  },
+                },
               }
             : options
           const next = mod.createBotBrowsers(realOptions)
@@ -112,6 +124,7 @@ export function createBotBrowsers(options) {
           const offPages = next.pages.subscribe(() => { if (real === next) pages.set(next.pages.getSnapshot()) })
           const offHolds = next.holds.subscribe(() => { if (real === next) holds.set(next.holds.getSnapshot()) })
           detachMirrors = () => { offTabs(); offPages(); offHolds() }
+          notifyReady()
           deferredReplay?.()
           if (pendingRetainIds !== null) {
             const ids = pendingRetainIds
@@ -147,14 +160,14 @@ export function createBotBrowsers(options) {
         return
       }
       if (change?.type === 'closed' && change.tabId) {
-        let hadCreated = false
+        // Compress intermediate events of the same tab away, but always keep the final
+        // `closed` event: the real module must see it so the tab is also removed from
+        // the persisted strip entries that have not been restored into live state yet
+        // (otherwise a tab closed during cold start comes back on the next restore).
         for (let i = preViewBuffer.length - 1; i >= 0; i -= 1) {
-          if (preViewBuffer[i]?.tabId === change.tabId) {
-            if (preViewBuffer[i].type === 'created') hadCreated = true
-            preViewBuffer.splice(i, 1)
-          }
+          if (preViewBuffer[i]?.tabId === change.tabId) preViewBuffer.splice(i, 1)
         }
-        if (!hadCreated) preViewBuffer.push(change)
+        preViewBuffer.push(change)
       } else {
         preViewBuffer.push(change)
       }
@@ -189,6 +202,13 @@ export function createBotBrowsers(options) {
     ready: ensureReal,
     whenReady,
     ensureReal,
+    // Fires each time the real module instance becomes usable, including the recovery
+    // after a failed first load: serveBrowserReads re-arms its host poll from this.
+    onReady: (listener) => {
+      if (typeof listener !== 'function' || disposed) return () => {}
+      readyListeners.add(listener)
+      return () => { readyListeners.delete(listener) }
+    },
     ensureTabs: (botId) => { runVoid(inst => inst.ensureTabs(botId)) },
     openTab: (botId) => {
       if (real !== null) return real.openTab(botId)
@@ -222,6 +242,7 @@ export function createBotBrowsers(options) {
       disposed = true
       preViewBuffer.length = 0
       activeViewListener = null
+      readyListeners.clear()
       offPreViews?.()
       offPreViews = null
       const cancelled = pendingOps.splice(0, pendingOps.length)
@@ -238,19 +259,63 @@ export function createBotBrowsers(options) {
   }
 }
 
-export function serveBrowserReads({ browsers, post, ...rest }) {
+export function serveBrowserReads({ browsers, post, loadModule = loadBotBrowsersModule, retryMs = 1000, ...rest }) {
   let stopped = false
   let stopReal = null
-  void Promise.all([
-    loadBotBrowsersModule(),
-    typeof browsers?.ensureReal === 'function' ? browsers.ensureReal() : Promise.resolve(browsers),
-  ]).then(([mod, real]) => {
-    if (stopped || !real) return
-    const target = browsers?.openUrl !== undefined ? { ...real, openUrl: browsers.openUrl } : real
-    stopReal = mod.serveBrowserReads({ ...rest, browsers: target, post })
-  }).catch(() => {})
+  let arming = false
+  let retryTimer = null
+  let failures = 0
+  // A failed first module/ensureReal load must not silence host polling for the rest
+  // of the session: re-arm when the browsers proxy later recovers (any user or host
+  // action that pulls the chunk in), and back off on a timer so a cold start with a
+  // transient chunk failure heals without any interaction at all.
+  const offReady = typeof browsers?.onReady === 'function'
+    ? browsers.onReady(() => {
+      if (stopped || stopReal !== null || arming) return
+      arm()
+    })
+    : null
+  const scheduleRetry = () => {
+    if (stopped || retryTimer !== null) return
+    failures += 1
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (!stopped && stopReal === null && !arming) arm()
+    }, Math.min(15_000, retryMs * 2 ** Math.min(failures, 4)))
+    retryTimer.unref?.()
+  }
+  function arm() {
+    if (stopped || arming || stopReal !== null) return
+    arming = true
+    void Promise.all([
+      loadModule(),
+      typeof browsers?.ensureReal === 'function' ? browsers.ensureReal() : Promise.resolve(browsers),
+    ]).then(([mod, real]) => {
+      if (stopped || !real) return
+      if (stopReal !== null) return
+      const target = browsers?.openUrl !== undefined ? { ...real, openUrl: browsers.openUrl } : real
+      failures = 0
+      const stopper = mod.serveBrowserReads({ ...rest, browsers: target, post })
+      if (stopped) {
+        // stop() ran while this arm was settling: never leak a live host poll.
+        stopper?.()
+        return
+      }
+      stopReal = stopper
+    }).catch(() => {
+      scheduleRetry()
+    }).finally(() => {
+      arming = false
+    })
+  }
+  arm()
   return () => {
     stopped = true
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+    offReady?.()
     stopReal?.()
     stopReal = null
   }

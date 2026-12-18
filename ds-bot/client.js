@@ -38793,6 +38793,7 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
       entry2?.stop();
       views.delete(tabId);
       owner.delete(tabId);
+      const hadLiveStrip = tabs.getSnapshot()[botId] !== void 0;
       tabs.set((snapshot) => {
         const current2 = snapshot[botId];
         if (!current2) return snapshot;
@@ -38808,7 +38809,18 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
         const { [tabId]: _, ...rest } = snapshot;
         return rest;
       });
-      persist(botId);
+      if (hadLiveStrip) {
+        persist(botId);
+      } else if (saved[botId]?.tabs?.some((item) => item.id === tabId)) {
+        const strip = saved[botId];
+        const at3 = strip.tabs.findIndex((item) => item.id === tabId);
+        const rest = strip.tabs.filter((item) => item.id !== tabId);
+        save(botId, rest.length === 0 ? void 0 : {
+          ...strip,
+          tabs: rest,
+          active: strip.active === tabId ? rest[Math.min(at3, rest.length - 1)]?.id ?? null : strip.active
+        });
+      }
       return;
     }
     if (!owner.has(tabId)) owner.set(tabId, botId);
