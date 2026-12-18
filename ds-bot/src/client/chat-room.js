@@ -61,17 +61,57 @@ const margin = (side, width, style) => {
 }
 
 let roomHold = 0
+let leftOwner = null
+const canWriteLeft = owner => owner === undefined || (owner !== null && (leftOwner === null || leftOwner === owner))
+
+const clearColumnLeft = () => {
+  if (typeof document === 'undefined') return
+  for (const col of document.querySelectorAll('[data-bt-center]')) writeMargin('left', null, col.style)
+}
+
 export const chatRoom = {
   /** The margin the Bot panel takes on the right, in px, or null for the shell's own. */
   setRight(width) { margin('right', width, roomRule().style) },
+  /** Claim ownership of the left-column offset; supersedes any previous holder. */
+  claimLeft(owner) {
+    if (owner === undefined || owner === null) return
+    const superseded = leftOwner !== null && leftOwner !== owner
+    leftOwner = owner
+    if (superseded) clearColumnLeft()
+  },
+  /** Whether `owner` currently holds the left-column offset. */
+  isLeftOwner(owner) {
+    return owner !== undefined && owner !== null && leftOwner === owner
+  },
+  /** Release the left-column offset only while `owner` is still the active holder. */
+  releaseLeft(owner) {
+    if (owner === null || (owner !== undefined && leftOwner !== owner)) return false
+    leftOwner = null
+    if (typeof document !== 'undefined') {
+      clearColumnLeft()
+      margin('left', null, roomRule().style)
+      document.documentElement?.style?.setProperty('--bt-left-inset', '0px')
+    }
+    return true
+  },
   /** The margin our own left column takes while the shell sidebar is collapsed. */
-  setLeft(width) { margin('left', width, roomRule().style) },
+  setLeft(width, owner) {
+    if (!canWriteLeft(owner)) return
+    if (owner !== undefined && owner !== null) leftOwner = owner
+    else if (width === null) leftOwner = null
+    margin('left', width, roomRule().style)
+  },
   /** The width full-width host rows must leave clear for our docked left column. */
-  setLeftInset(width) {
+  setLeftInset(width, owner) {
+    if (!canWriteLeft(owner)) return
+    if (owner !== undefined && owner !== null) leftOwner = owner
     if (typeof document === 'undefined') return
     document.documentElement?.style?.setProperty('--bt-left-inset', `${Math.max(0, Math.round(width))}px`)
   },
-  setColumnLeft(column, width) { writeMargin('left', width, column.style) },
+  setColumnLeft(column, width, owner) {
+    if (!canWriteLeft(owner)) return
+    writeMargin('left', width, column.style)
+  },
   /** While on, a margin change lands at once instead of gliding. */
   hold(on) {
     cancelAnimationFrame(roomHold)

@@ -1051,6 +1051,8 @@ export function TeamSidebar(props) {
   const settleTimer = useRef(0)
   const springTimer = useRef(0)
   const activeDrag = useRef(null)
+  const roomOwner = useRef(null)
+  if (roomOwner.current === null) roomOwner.current = {}
   const dragRef = useRef(drag)
   dragRef.current = drag
   const collapsedWidthRef = useRef(collapsedWidth)
@@ -1063,7 +1065,7 @@ export function TeamSidebar(props) {
   const correctRoom = () => {
     const m = modeRef.current
     const state = slideRef.current
-    if (typeof document === 'undefined' || (m !== 'open' && m !== 'rail') || activeDrag.current || state?.springs?.isRunning()) return
+    if (typeof document === 'undefined' || !chatRoom.isLeftOwner(roomOwner.current) || (m !== 'open' && m !== 'rail') || activeDrag.current || state?.springs?.isRunning()) return
     const panel = document.querySelector?.('.bt-leftcol')
     const column = document.querySelector?.('[data-bt-center]')
     if (!panel || !column) return
@@ -1071,7 +1073,7 @@ export function TeamSidebar(props) {
     const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current)
     if (next - current < 0.5) return
     if (state) state.finalMargin = next
-    chatRoom.setLeft(next)
+    chatRoom.setLeft(next, roomOwner.current)
   }
   // One critically damped spring drives .bt-leftcol's transform, _centerCol's
   // left margin, and any open .bt-pane in the exact same animation frame commit.
@@ -1098,16 +1100,18 @@ export function TeamSidebar(props) {
       activePanes: [],
       snapPx,
       clearInline(restorePanes) {
-        for (const col of state.activeCols) chatRoom.setColumnLeft(col, null)
+        for (const col of state.activeCols) chatRoom.setColumnLeft(col, null, roomOwner.current)
         state.activeCols = []
-        for (const pane of state.activePanes) {
-          if (restorePanes && pane.isConnected) pane.style.left = `${state.finalPushed}px`
+        if (restorePanes && chatRoom.isLeftOwner(roomOwner.current)) {
+          for (const pane of state.activePanes) {
+            if (pane.isConnected) pane.style.left = `${state.finalPushed}px`
+          }
         }
         state.activePanes = []
       },
       settle() {
         state.springs.stop()
-        if (typeof document !== 'undefined') chatRoom.setLeft(state.finalMargin)
+        if (typeof document !== 'undefined') chatRoom.setLeft(state.finalMargin, roomOwner.current)
         state.clearInline(true)
         const col = leftColRef.current
         if (col) {
@@ -1148,14 +1152,16 @@ export function TeamSidebar(props) {
           col.style.transform = `translate3d(${Math.min(0, slide - width)}px,0,0)`
         }
         if (state.activeCols.length > 0) {
-          for (const center of state.activeCols) chatRoom.setColumnLeft(center, margin)
+          for (const center of state.activeCols) chatRoom.setColumnLeft(center, margin, roomOwner.current)
         } else if (typeof document !== 'undefined') {
-          chatRoom.setLeft(margin)
+          chatRoom.setLeft(margin, roomOwner.current)
         }
-        for (const pane of state.activePanes) pane.style.left = `${paneLeft}px`
+        if (chatRoom.isLeftOwner(roomOwner.current)) {
+          for (const pane of state.activePanes) pane.style.left = `${paneLeft}px`
+        }
         return
       }
-      if (typeof document !== 'undefined') chatRoom.setLeft(state.finalMargin)
+      if (typeof document !== 'undefined') chatRoom.setLeft(state.finalMargin, roomOwner.current)
       state.clearInline(true)
       if (col) {
         delete col.dataset.sliding
@@ -1168,6 +1174,9 @@ export function TeamSidebar(props) {
     slideRef.current = state
   }
   useLayoutEffect(() => {
+    if (typeof document !== 'undefined') chatRoom.claimLeft(roomOwner.current)
+  }, [])
+  useLayoutEffect(() => {
     if (typeof document === 'undefined') return
     const state = slideRef.current
     const current = activeDrag.current
@@ -1178,7 +1187,7 @@ export function TeamSidebar(props) {
     }
     if (mode !== 'hidden') setHeldMode(mode)
     const docked = shown !== 'drawer'
-    chatRoom.setLeftInset(mode === 'hidden' ? 0 : pushed)
+    chatRoom.setLeftInset(mode === 'hidden' ? 0 : pushed, roomOwner.current)
     if (activeDrag.current !== null) {
       state.springs.seed({ slide: targetSlide, margin: targetMargin, pane: pushed })
       state.docked = docked
@@ -1188,7 +1197,7 @@ export function TeamSidebar(props) {
       state.finalPushed = pushed
       state.prevHidden = mode === 'hidden'
       state.prevViewport = frameSnap.viewport
-      chatRoom.setLeft(targetMargin)
+      chatRoom.setLeft(targetMargin, roomOwner.current)
       return
     }
     const isHidden = mode === 'hidden'
@@ -1231,14 +1240,14 @@ export function TeamSidebar(props) {
       const startPushed = docked ? ourWidth : RAIL_WIDTH
       const startMargin = Math.max(0, startPushed - collapsedWidth)
       state.springs.seed({ slide: ourWidth, margin: startMargin, pane: startPushed })
-      chatRoom.setLeft(startMargin)
+      chatRoom.setLeft(startMargin, roomOwner.current)
     }
     state.activeCols = chatRoom.columns()
     state.activePanes = [...document.querySelectorAll('.bt-pane')]
     // Keep open panes pinned at the spring's current edge before first paint, since
     // Overlays already updated their React `left` prop to the final target in this commit.
     const liveNow = state.springs.current()
-    if (liveNow !== null && state.activePanes.length > 0) {
+    if (liveNow !== null && state.activePanes.length > 0 && chatRoom.isLeftOwner(roomOwner.current)) {
       const paneNow = docked
         ? Math.max(0, Math.min(ourWidth, state.snapPx(liveNow.slide)))
         : Math.max(0, state.snapPx(liveNow.pane))
@@ -1267,12 +1276,11 @@ export function TeamSidebar(props) {
   }, [mode, shown, pushed, ourWidth, frameSnap.viewport])
 
   useEffect(() => () => {
+    const owner = roomOwner.current
+    const ownsLeft = chatRoom.isLeftOwner(owner)
     activeDrag.current?.cancel(false)
-    slideRef.current?.stop(true)
-    if (typeof document !== 'undefined') {
-      chatRoom.setLeft(null)
-      chatRoom.setLeftInset(0)
-    }
+    slideRef.current?.stop(ownsLeft)
+    if (typeof document !== 'undefined') chatRoom.releaseLeft(owner)
   }, [])
 
   // The edge drag: live while the pointer moves, the column's new state on release.
@@ -1293,6 +1301,7 @@ export function TeamSidebar(props) {
     // the column from here, so its fold state starts clean.
     delete column.dataset.folding
     grip.setPointerCapture?.(event.pointerId)
+    chatRoom.claimLeft(roomOwner.current)
     chatRoom.hold(true)
     const columns = chatRoom.columns()
     for (const col of columns) col.style.setProperty('transition', 'none', 'important')
@@ -1306,8 +1315,10 @@ export function TeamSidebar(props) {
       column.style.setProperty('--bt-lc-w', `${width}px`)
       const occupied = at.left === 'open' ? width : RAIL_WIDTH
       const push = Math.max(0, occupied - collapsedWidthRef.current)
-      for (const col of columns) chatRoom.setColumnLeft(col, push)
-      for (const pane of panes) pane.style.left = `${occupied}px`
+      for (const col of columns) chatRoom.setColumnLeft(col, push, roomOwner.current)
+      if (chatRoom.isLeftOwner(roomOwner.current)) {
+        for (const pane of panes) pane.style.left = `${occupied}px`
+      }
     }
     // A snap crossing arms the spring for the switch's glide; the timer takes it
     // back off once the switch has had its duration, or immediately if the pointer
@@ -1317,11 +1328,15 @@ export function TeamSidebar(props) {
       if (springTimer.current) { clearTimeout(springTimer.current); springTimer.current = 0 }
       springUntil = 0
       delete column.dataset.folding
-      for (const col of columns) col.style.setProperty('transition', 'none', 'important')
+      if (chatRoom.isLeftOwner(roomOwner.current)) {
+        for (const col of columns) col.style.setProperty('transition', 'none', 'important')
+      }
     }
     const springOn = () => {
       column.dataset.folding = ''
-      for (const col of columns) col.style.setProperty('transition', `margin-left ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}`, 'important')
+      if (chatRoom.isLeftOwner(roomOwner.current)) {
+        for (const col of columns) col.style.setProperty('transition', `margin-left ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}`, 'important')
+      }
       springUntil = performance.now() + SPRING_SLIDE.duration
       if (springTimer.current) clearTimeout(springTimer.current)
       springTimer.current = setTimeout(springOff, SPRING_SLIDE.duration)
@@ -1359,13 +1374,17 @@ export function TeamSidebar(props) {
         if (settleTimer.current) { clearTimeout(settleTimer.current); settleTimer.current = 0 }
         if (springTimer.current) { clearTimeout(springTimer.current); springTimer.current = 0 }
         if (activeDrag.current === dragState) activeDrag.current = null
-        if (commitLanded && column.isConnected && !column.hasAttribute('data-leaving') && modeRef.current !== 'hidden' && dragState.landedPushed !== null) {
-          chatRoom.setLeft(Math.max(0, dragState.landedPushed - collapsedWidthRef.current))
+        const ownsLeft = chatRoom.isLeftOwner(roomOwner.current)
+        if (commitLanded && ownsLeft && column.isConnected && !column.hasAttribute('data-leaving') && modeRef.current !== 'hidden' && dragState.landedPushed !== null) {
+          chatRoom.setLeft(Math.max(0, dragState.landedPushed - collapsedWidthRef.current), roomOwner.current)
         }
-        for (const col of columns) { chatRoom.setColumnLeft(col, null); col.style.removeProperty('transition') }
+        for (const col of columns) {
+          chatRoom.setColumnLeft(col, null, roomOwner.current)
+          if (ownsLeft) col.style.removeProperty('transition')
+        }
         column.style.removeProperty('--bt-lc-w')
         delete column.dataset.folding
-        chatRoom.hold(false)
+        if (ownsLeft) chatRoom.hold(false)
       },
     }
     activeDrag.current = dragState

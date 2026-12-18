@@ -729,6 +729,7 @@ export function apply(ctx) {
         ui.set(state => (state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.groupActivity || state.inbox || state.inboxTarget
           ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? target : null }
           : state))
+        if (ctx.layout.panelInfo?.getSnapshot?.().activePanelId) ctx.layout.selectPanel?.(null)
         setPlain(false)
         show(target)
         const jump = messageJumpTarget(id, message)
@@ -757,6 +758,7 @@ export function apply(ctx) {
         clearEarlierJump()
         const fromInbox = ui.getSnapshot().inbox === true
         ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
+        if (ctx.layout.panelInfo?.getSnapshot?.().activePanelId) ctx.layout.selectPanel?.(null)
         setPlain(true)
         show(sessionId)
       },

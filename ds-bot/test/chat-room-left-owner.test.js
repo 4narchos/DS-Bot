@@ -1,0 +1,441 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
+import React, { act, createElement as h, useSyncExternalStore } from 'react'
+import ReactDOM from 'react-dom'
+import { createRoot } from 'react-dom/client'
+import { build } from 'esbuild'
+
+const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
+const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, 'dev', 'harness'), 'package.json'))('jsdom')
+
+const bundled = (await build({
+  stdin: {
+    contents: [
+      "export { chatRoom } from './src/client/chat-room.js'",
+      "export { TeamSidebar } from './src/client/sidebar.js'",
+    ].join('\n'),
+    resolveDir: PLUGIN,
+  },
+  bundle: true,
+  format: 'cjs',
+  platform: 'browser',
+  write: false,
+  logLevel: 'silent',
+  external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+})).outputFiles[0].text
+
+function loadBundle() {
+  const Icon = props => h('svg', { 'data-icon': true, ...props })
+  const primitives = {
+    FishLogo: Icon,
+    Button: ({ children, ...props }) => h('button', { type: 'button', ...props }, children),
+    ConnectionIndicator: () => null,
+    Modal: ({ open, children }) => (open === false ? null : h('div', { role: 'dialog' }, children)),
+    Tooltip: ({ children }) => children ?? null,
+    IconAgentPresetOutlineMedium: Icon,
+    IconArchiveOutlineMedium: Icon,
+    IconDownloadOutlineRegular: Icon,
+    IconLoadingOutlineRegular: Icon,
+    IconPersonalizationOutlineMedium: Icon,
+    IconSettingsOutlineMedium: Icon,
+    IconUserOutlineMedium: Icon,
+  }
+  const module = { exports: {} }
+  runInNewContext(bundled, {
+    module,
+    exports: module.exports,
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: globalThis.navigator,
+    Element: globalThis.Element,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    CSS: { escape: value => String(value) },
+    ResizeObserver: globalThis.ResizeObserver,
+    getComputedStyle: (...args) => globalThis.getComputedStyle(...args),
+    requestAnimationFrame: (...args) => globalThis.requestAnimationFrame(...args),
+    cancelAnimationFrame: (...args) => globalThis.cancelAnimationFrame(...args),
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    queueMicrotask,
+    performance,
+    Promise,
+    console,
+    require: (id) => {
+      if (id === 'react') return React
+      if (id === 'react-dom') return ReactDOM
+      if (id === '@deepseek-ai/dsh-client-ui-primitives') return primitives
+      throw new Error(`unexpected module: ${id}`)
+    },
+  })
+  return module.exports
+}
+
+function observable(initial) {
+  let value = initial
+  const listeners = new Set()
+  return {
+    getSnapshot: () => value,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    set: (next) => {
+      value = typeof next === 'function' ? next(value) : next
+      for (const listener of Array.from(listeners)) listener()
+    },
+  }
+}
+
+function makeSelectorHook(source) {
+  return (pick = value => value) => useSyncExternalStore(
+    source.subscribe,
+    () => pick(source.getSnapshot()),
+  )
+}
+
+function withDom(t, run) {
+  const dom = new JSDOM('<!doctype html><html><body><div data-bt-center></div><div class="bt-pane" style="left:280px"></div><div id="m1"></div><div id="m2"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window
+  const rafQueue = new Map()
+  let nextRaf = 1
+  const fakeRaf = (cb) => {
+    const id = nextRaf++
+    rafQueue.set(id, cb)
+    return id
+  }
+  const fakeCancelRaf = (id) => { rafQueue.delete(id) }
+  const flushRaf = (ts) => {
+    const pending = [...rafQueue.entries()]
+    rafQueue.clear()
+    for (const [, cb] of pending) cb(ts)
+  }
+
+  win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  win.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
+  win.requestAnimationFrame = fakeRaf
+  win.cancelAnimationFrame = fakeCancelRaf
+  Object.defineProperty(win, 'innerWidth', { configurable: true, writable: true, value: 1280 })
+
+  const keys = [
+    'window', 'document', 'navigator', 'Element', 'HTMLElement', 'SVGElement', 'Node',
+    'Event', 'MouseEvent', 'KeyboardEvent', 'ResizeObserver', 'getComputedStyle',
+    'requestAnimationFrame', 'cancelAnimationFrame', 'IS_REACT_ACT_ENVIRONMENT',
+  ]
+  const saved = new Map(keys.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
+  const values = {
+    window: win,
+    document: win.document,
+    navigator: win.navigator,
+    Element: win.Element,
+    HTMLElement: win.HTMLElement,
+    SVGElement: win.SVGElement,
+    Node: win.Node,
+    Event: win.Event,
+    MouseEvent: win.MouseEvent,
+    KeyboardEvent: win.KeyboardEvent,
+    ResizeObserver: win.ResizeObserver,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    requestAnimationFrame: fakeRaf,
+    cancelAnimationFrame: fakeCancelRaf,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  for (const [k, value] of Object.entries(values)) {
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value })
+  }
+  t.after(() => {
+    for (const [k, desc] of saved) {
+      if (desc === undefined) delete globalThis[k]
+      else Object.defineProperty(globalThis, k, desc)
+    }
+    dom.window.close()
+  })
+
+  const readMarginLeft = () => {
+    for (const style of win.document.head.querySelectorAll('style')) {
+      const rule = style.sheet?.cssRules?.[0]
+      if (rule?.selectorText === '[data-bt-center]') return rule.style.marginLeft
+    }
+    return ''
+  }
+  const readLeftInset = () => win.document.documentElement.style.getPropertyValue('--bt-left-inset')
+
+  return run({ dom, win, document: win.document, rafQueue, flushRaf, readMarginLeft, readLeftInset })
+}
+
+function makeSidebarProps(prefSource, frameSource) {
+  const main = { id: 'bot-main', name: 'Chief', sessionId: 'bot-main', createdAt: 1 }
+  const roster = observable({
+    ready: true,
+    mainBotId: 'bot-main',
+    mainBotIds: ['bot-main'],
+    bots: [main],
+    byId: { 'bot-main': main },
+    rooms: [],
+    roomsById: {},
+    agents: [],
+    agentsById: {},
+    agentOf: {},
+    exchangeTurns: {},
+    sections: [],
+    prefs: {},
+  })
+  const ui = observable({
+    unread: {},
+    leftDrawer: false,
+    details: null,
+    view: 'details',
+    panelYield: false,
+    bootFailed: false,
+    renameSection: null,
+    inbox: false,
+    sectionFolds: {},
+  })
+  const sessions = observable({ ids: [], byId: {} })
+  return {
+    wide: prefSource.getSnapshot() === 'open',
+    actions: {
+      toggleSidebar() {},
+      toggleLeftHidden() {},
+      setLeftDrawer() {},
+      setPanelYield() {},
+      setSidebarWidth() {},
+      setSidebarPref() {},
+      openSession() {},
+    },
+    useRoster: makeSelectorHook(roster),
+    useUi: makeSelectorHook(ui),
+    useRegistry: () => 0,
+    useSessions: makeSelectorHook(sessions),
+    useSessionStatus: pick => pick(new Map()),
+    useSessionRetainInfo: (_part, pick) => pick({ retainedBy: { mainView: 0 } }),
+    useActivity: pick => pick({}),
+    useWork: pick => pick({ waiting: {}, rooms: {}, approvals: [] }),
+    useUpdate: pick => pick({ phase: 'idle' }),
+    useBotCompletions: pick => pick({}),
+    useFrame: makeSelectorHook(frameSource),
+    useSidebarPref: makeSelectorHook(prefSource),
+  }
+}
+
+test('chatRoom guards left offset by owner token while staying backward compatible without owner', async (t) => {
+  await withDom(t, ({ document, readMarginLeft, readLeftInset }) => {
+    const { chatRoom } = loadBundle()
+    const center = document.querySelector('[data-bt-center]')
+    const ownerA = {}
+    const ownerB = {}
+
+    // Null/undefined sentinels never claim, match, or release ownership.
+    assert.equal(chatRoom.isLeftOwner(null), false)
+    assert.equal(chatRoom.isLeftOwner(undefined), false)
+    assert.equal(chatRoom.releaseLeft(null), false)
+    assert.equal(chatRoom.releaseLeft(ownerA), false)
+
+    // Backward-compatible unowned calls work as before.
+    chatRoom.setLeft(240)
+    chatRoom.setLeftInset(240)
+    chatRoom.setColumnLeft(center, 180)
+    assert.equal(readMarginLeft(), '240px')
+    assert.equal(readLeftInset(), '240px')
+    assert.equal(center.style.marginLeft, '180px')
+    assert.equal(chatRoom.releaseLeft(), true)
+    assert.equal(readMarginLeft(), '')
+    assert.equal(readLeftInset(), '0px')
+    assert.equal(center.style.marginLeft, '')
+
+    // Owner A writes and holds ownership; null token cannot disturb it.
+    chatRoom.setLeft(88, ownerA)
+    chatRoom.setLeftInset(88, ownerA)
+    assert.equal(chatRoom.isLeftOwner(ownerA), true)
+    chatRoom.claimLeft(null)
+    chatRoom.claimLeft(undefined)
+    chatRoom.setLeft(0, null)
+    chatRoom.setLeftInset(0, null)
+    chatRoom.setColumnLeft(center, 0, null)
+    assert.equal(chatRoom.isLeftOwner(ownerA), true)
+    assert.equal(readMarginLeft(), '88px')
+    assert.equal(readLeftInset(), '88px')
+
+    // Superseding with owner B clears owner A's leftover inline column left margin (preserving margin-right).
+    center.style.setProperty('margin-right', '320px', 'important')
+    chatRoom.setColumnLeft(center, 72, ownerA)
+    assert.equal(center.style.marginLeft, '72px')
+    chatRoom.claimLeft(ownerB)
+    assert.equal(chatRoom.isLeftOwner(ownerA), false)
+    assert.equal(chatRoom.isLeftOwner(ownerB), true)
+    assert.equal(center.style.marginLeft, '', 'claiming left over a previous owner clears stale inline column left')
+    assert.equal(center.style.marginRight, '320px', 'claiming left must not touch right margin')
+
+    // Stale owner A writes and releaseLeft are rejected.
+    chatRoom.setLeft(280, ownerB)
+    chatRoom.setLeftInset(280, ownerB)
+    chatRoom.setLeft(0, ownerA)
+    chatRoom.setLeftInset(0, ownerA)
+    chatRoom.setColumnLeft(center, 12, ownerA)
+    assert.equal(chatRoom.releaseLeft(ownerA), false)
+    assert.equal(readMarginLeft(), '280px')
+    assert.equal(readLeftInset(), '280px')
+    assert.equal(center.style.marginLeft, '')
+
+    // Active owner writing null keeps ownership until releaseLeft(ownerB).
+    chatRoom.setLeft(null, ownerB)
+    chatRoom.setLeft(200, ownerA)
+    assert.equal(readMarginLeft(), '')
+    assert.equal(chatRoom.isLeftOwner(ownerB), true)
+    assert.equal(chatRoom.releaseLeft(ownerB), true)
+    assert.equal(chatRoom.releaseLeft(ownerB), false)
+    assert.equal(chatRoom.isLeftOwner(ownerB), false)
+    assert.equal(chatRoom.isLeftOwner(null), false)
+  })
+})
+
+test('concurrent TeamSidebar remount prevents stale spring frames and unmount from clearing active offset', async (t) => {
+  await withDom(t, async ({ document, rafQueue, flushRaf, readMarginLeft, readLeftInset }) => {
+    const { TeamSidebar } = loadBundle()
+    const center = document.querySelector('[data-bt-center]')
+    const sharedPane = document.querySelector('.bt-pane')
+    const root1 = createRoot(document.getElementById('m1'))
+    const root2 = createRoot(document.getElementById('m2'))
+    const frame = observable({ viewport: 1280, sidebarWidth: 280, collapsedWidth: 0, collapsed: true })
+    const pref1 = observable('rail')
+    const pref2 = observable('open')
+
+    try {
+      // 1. Mount instance #1 in rail mode (88px) and start sliding to hidden.
+      await act(async () => {
+        root1.render(h(TeamSidebar, makeSidebarProps(pref1, frame)))
+      })
+      assert.equal(readMarginLeft(), '88px')
+      assert.equal(readLeftInset(), '88px')
+
+      await act(async () => {
+        pref1.set('hidden')
+      })
+      assert.ok(rafQueue.size > 0, 'hiding instance #1 queues a spring frame')
+
+      // Advance one frame while instance #1 still owns the room so it writes inline margin-left.
+      const t0 = performance.now()
+      await act(async () => {
+        flushRaf(t0 + 16)
+      })
+      assert.notEqual(center.style.marginLeft, '', 'active spring writes inline column margin-left')
+
+      // 2. Mount instance #2 in open mode (280px) before instance #1 settles or unmounts.
+      await act(async () => {
+        root2.render(h(TeamSidebar, makeSidebarProps(pref2, frame)))
+      })
+      assert.equal(center.style.marginLeft, '', 'instance #2 clears superseded inline margin-left')
+      assert.equal(readMarginLeft(), '280px')
+      assert.equal(readLeftInset(), '280px')
+      sharedPane.style.left = '280px'
+
+      // 3. Remaining stale spring frames (moving + settle) must not clobber instance #2.
+      await act(async () => {
+        flushRaf(t0 + 48)
+        flushRaf(t0 + 96)
+        flushRaf(t0 + 2000)
+      })
+      assert.equal(center.style.marginLeft, '')
+      assert.equal(readMarginLeft(), '280px')
+      assert.equal(readLeftInset(), '280px')
+      assert.equal(sharedPane.style.left, '280px')
+
+      // 4. Unmounting stale instance #1 must not clear instance #2's margin or inset.
+      await act(async () => {
+        root1.unmount()
+      })
+      assert.equal(readMarginLeft(), '280px')
+      assert.equal(readLeftInset(), '280px')
+      assert.equal(sharedPane.style.left, '280px')
+
+      // 5. Unmounting active instance #2 releases both margin and --bt-left-inset.
+      await act(async () => {
+        root2.unmount()
+      })
+      assert.equal(readMarginLeft(), '')
+      assert.equal(readLeftInset(), '0px')
+    } finally {
+      await act(async () => {
+        root1.unmount()
+        root2.unmount()
+      })
+    }
+  })
+})
+
+test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset on move, end, or unmount', async (t) => {
+  await withDom(t, async ({ win, document, readMarginLeft, readLeftInset }) => {
+    const { TeamSidebar } = loadBundle()
+    const center = document.querySelector('[data-bt-center]')
+    const sharedPane = document.querySelector('.bt-pane')
+    const root1 = createRoot(document.getElementById('m1'))
+    const root2 = createRoot(document.getElementById('m2'))
+    const frame = observable({ viewport: 1280, sidebarWidth: 280, collapsedWidth: 0, collapsed: true })
+    const pref1 = observable('open')
+    const pref2 = observable('open')
+
+    try {
+      await act(async () => {
+        root1.render(h(TeamSidebar, makeSidebarProps(pref1, frame)))
+      })
+      const grip1 = document.querySelector('.bt-leftcol-grip')
+      assert.ok(grip1)
+
+      // Start dragging instance #1 and move to 340px.
+      await act(async () => {
+        grip1.dispatchEvent(new win.MouseEvent('pointerdown', { button: 0, clientX: 280, bubbles: true }))
+        grip1.dispatchEvent(new win.MouseEvent('pointermove', { clientX: 340, bubbles: true }))
+      })
+      assert.equal(center.style.marginLeft, '340px')
+      assert.equal(sharedPane.style.left, '340px')
+
+      // Mount instance #2 while instance #1's drag is still live.
+      await act(async () => {
+        root2.render(h(TeamSidebar, makeSidebarProps(pref2, frame)))
+      })
+      sharedPane.style.left = '280px'
+      assert.equal(center.style.marginLeft, '')
+      assert.equal(readMarginLeft(), '280px')
+      assert.equal(readLeftInset(), '280px')
+
+      // Subsequent drag moves, release, and unmount on stale instance #1 must not clobber instance #2.
+      await act(async () => {
+        grip1.dispatchEvent(new win.MouseEvent('pointermove', { clientX: 360, bubbles: true }))
+        grip1.dispatchEvent(new win.MouseEvent('pointerup', { clientX: 360, bubbles: true }))
+        root1.unmount()
+      })
+      assert.equal(center.style.marginLeft, '')
+      assert.equal(readMarginLeft(), '280px')
+      assert.equal(readLeftInset(), '280px')
+      assert.equal(sharedPane.style.left, '280px')
+    } finally {
+      await act(async () => {
+        root1.unmount()
+        root2.unmount()
+      })
+    }
+  })
+})
+
+test('opening a Bot or Agent session dismisses an active shell panel before show()', () => {
+  const source = readFileSync(new URL('../src/client/index.js', import.meta.url), 'utf8')
+  for (const [label, startMarker, endMarker] of [
+    ['openTeamSession', 'openTeamSession: ({ id, target, fromInbox, message }) => {', 'openAgentSession: (sessionId) => {'],
+    ['openAgentSession', 'openAgentSession: (sessionId) => {', 'setSurface: (mode) => {'],
+  ]) {
+    const start = source.indexOf(startMarker)
+    const end = source.indexOf(endMarker, start)
+    assert.ok(start !== -1 && end > start, `${label} block exists`)
+    const body = source.slice(start, end)
+    const close = body.indexOf('if (ctx.layout.panelInfo?.getSnapshot?.().activePanelId) ctx.layout.selectPanel?.(null)')
+    const show = body.indexOf('show(')
+    assert.ok(close !== -1 && show !== -1 && close < show, `${label} clears activePanelId before show()`)
+  }
+})
