@@ -50,6 +50,16 @@ test('addresses, code and links never call', () => {
   assert.deepEqual(called('[outer [middle [inner] @Chief]](https://example.com) @K'), ['K'])
   assert.deepEqual(called('[outer [middle [inner] @Chief]][ref] @K'), ['K'])
   assert.deepEqual(called('[not a link] @K'), ['K'])
+  // Inline backticks inside a fenced block must not close the fence prematurely.
+  assert.deepEqual(called('```js\nconst s = "```"\n@Chief\n```\n@K'), ['K'])
+  assert.deepEqual(called('```\nfoo ``` bar\n@Chief\n```\n@K'), ['K'])
+  // Unclosed inline 3-backtick run on a line must not swallow later mentions.
+  assert.deepEqual(called('use ``` to fence, @Chief'), ['Chief'])
+  assert.deepEqual(called('```inline @Chief``` @K'), ['K'])
+  // Adversarial unclosed brackets must stay linear-time (no quadratic blowup).
+  const t0 = Date.now()
+  assert.deepEqual(called(`${'['.repeat(50000)}](x) @K`), ['K'])
+  assert.ok(Date.now() - t0 < 500, 'literalSpans must stay linear on 50k unclosed brackets')
 })
 
 test('a file or folder reference that starts with a Bot name is not a call', () => {

@@ -27620,212 +27620,166 @@ function literalSpans(text) {
   if (value.indexOf("`") === -1 && value.indexOf("~") === -1 && !hasLink) return [];
   const spans = [];
   const len2 = value.length;
-  let i = 0;
-  while (i < len2) {
-    const ch = value.charCodeAt(i);
-    if (ch === 96) {
-      let run2 = 1;
-      while (i + run2 < len2 && value.charCodeAt(i + run2) === 96) run2 += 1;
-      if (run2 >= 3) {
-        let j2 = i + run2;
-        let closeEnd2 = len2;
-        while (j2 < len2) {
-          if (value.charCodeAt(j2) === 96) {
-            let closeRun = 1;
-            while (j2 + closeRun < len2 && value.charCodeAt(j2 + closeRun) === 96) closeRun += 1;
-            if (closeRun >= run2) {
-              closeEnd2 = j2 + closeRun;
-              break;
-            }
-            j2 += closeRun;
-          } else {
-            j2 += 1;
-          }
-        }
-        spans.push({ start: i, end: closeEnd2 });
-        i = closeEnd2;
-        continue;
-      }
-      let j = i + run2;
-      let closeEnd = -1;
-      while (j < len2) {
-        const c = value.charCodeAt(j);
-        if (c === 10 || c === 13) break;
-        if (c === 96) {
-          let closeRun = 1;
-          while (j + closeRun < len2 && value.charCodeAt(j + closeRun) === 96) closeRun += 1;
-          if (closeRun === run2) {
-            closeEnd = j + closeRun;
-            break;
-          }
-          j += closeRun;
-        } else {
-          j += 1;
+  const matchFenceAt = (pos, fenceChar) => {
+    let ls = pos;
+    while (ls > 0 && value.charCodeAt(ls - 1) === 32 && pos - ls < 3) ls -= 1;
+    if (ls > 0 && value.charCodeAt(ls - 1) !== 10 && value.charCodeAt(ls - 1) !== 13) return -1;
+    let run2 = 0;
+    while (pos + run2 < len2 && value.charCodeAt(pos + run2) === fenceChar) run2 += 1;
+    if (run2 < 3) return -1;
+    let j = pos + run2;
+    while (j < len2 && value.charCodeAt(j) !== 10) {
+      if (fenceChar === 96 && value.charCodeAt(j) === 96) return -1;
+      j += 1;
+    }
+    let closeEnd = len2;
+    while (j < len2) {
+      if (value.charCodeAt(j) === 10) j += 1;
+      let s = j;
+      while (s < len2 && value.charCodeAt(s) === 32 && s - j < 3) s += 1;
+      let closeRun = 0;
+      while (s + closeRun < len2 && value.charCodeAt(s + closeRun) === fenceChar) closeRun += 1;
+      if (closeRun >= run2) {
+        let k = s + closeRun;
+        while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1;
+        if (k === len2 || value.charCodeAt(k) === 10) {
+          closeEnd = k;
+          break;
         }
       }
-      if (closeEnd !== -1) {
-        spans.push({ start: i, end: closeEnd });
-        i = closeEnd;
+      while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
+    }
+    return closeEnd;
+  };
+  const matchInlineCodeAt = (pos, lineEnd2) => {
+    let run2 = 0;
+    while (pos + run2 < lineEnd2 && value.charCodeAt(pos + run2) === 96) run2 += 1;
+    let j = pos + run2;
+    while (j < lineEnd2) {
+      if (value.charCodeAt(j) === 96) {
+        let closeRun = 1;
+        while (j + closeRun < lineEnd2 && value.charCodeAt(j + closeRun) === 96) closeRun += 1;
+        if (closeRun === run2) return j + closeRun;
+        j += closeRun;
       } else {
-        i += run2;
-      }
-      continue;
-    }
-    if (ch === 126) {
-      let run2 = 1;
-      while (i + run2 < len2 && value.charCodeAt(i + run2) === 126) run2 += 1;
-      if (run2 >= 3) {
-        let ls = i;
-        while (ls > 0 && value.charCodeAt(ls - 1) === 32 && i - ls < 3) ls -= 1;
-        const atLineStart = ls === 0 || value.charCodeAt(ls - 1) === 10 || value.charCodeAt(ls - 1) === 13;
-        if (atLineStart) {
-          let j = i + run2;
-          while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
-          let closeEnd = len2;
-          while (j < len2) {
-            if (value.charCodeAt(j) === 10) j += 1;
-            let s = j;
-            while (s < len2 && value.charCodeAt(s) === 32 && s - j < 3) s += 1;
-            let closeRun = 0;
-            while (s + closeRun < len2 && value.charCodeAt(s + closeRun) === 126) closeRun += 1;
-            if (closeRun >= run2) {
-              let k = s + closeRun;
-              while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1;
-              if (k === len2 || value.charCodeAt(k) === 10) {
-                closeEnd = k;
-                break;
-              }
-            }
-            while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
-          }
-          spans.push({ start: i, end: closeEnd });
-          i = closeEnd;
-          continue;
-        }
-      }
-      i += run2;
-      continue;
-    }
-    if (ch === 91 && hasLink) {
-      let depth = 1;
-      let j = i + 1;
-      while (j < len2 && depth > 0) {
-        const c = value.charCodeAt(j);
-        if (c === 10 || c === 13) break;
-        if (c === 92 && j + 1 < len2) {
-          j += 2;
-          continue;
-        }
-        if (c === 96) {
-          let run2 = 1;
-          while (j + run2 < len2 && value.charCodeAt(j + run2) === 96) run2 += 1;
-          let k = j + run2;
-          let closed = -1;
-          while (k < len2 && value.charCodeAt(k) !== 10 && value.charCodeAt(k) !== 13) {
-            if (value.charCodeAt(k) === 96) {
-              let cr2 = 1;
-              while (k + cr2 < len2 && value.charCodeAt(k + cr2) === 96) cr2 += 1;
-              if (cr2 === run2) {
-                closed = k + cr2;
-                break;
-              }
-              k += cr2;
-            } else {
-              k += 1;
-            }
-          }
-          j = closed !== -1 ? closed : j + run2;
-          continue;
-        }
-        if (c === 91) depth += 1;
-        else if (c === 93) depth -= 1;
         j += 1;
       }
-      if (depth === 0 && j < len2) {
-        const next = value.charCodeAt(j);
-        if (next === 40) {
-          let k = j + 1;
-          let pDepth = 1;
-          let valid = true;
-          while (k < len2 && pDepth > 0) {
-            const c = value.charCodeAt(k);
-            if (c === 10 || c === 13) {
-              valid = false;
-              break;
-            }
-            if (c === 92 && k + 1 < len2) {
-              k += 2;
-              continue;
-            }
-            if (c === 32 || c === 9) {
-              while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
-              if (k >= len2) {
-                valid = false;
-                break;
-              }
-              const q2 = value.charCodeAt(k);
-              if (q2 === 41 && pDepth === 1) {
-                pDepth = 0;
-                k += 1;
-                break;
-              }
-              if (q2 === 34 || q2 === 39) {
-                k += 1;
-                while (k < len2 && value.charCodeAt(k) !== q2 && value.charCodeAt(k) !== 10 && value.charCodeAt(k) !== 13) {
-                  if (value.charCodeAt(k) === 92 && k + 1 < len2) k += 2;
-                  else k += 1;
-                }
-                if (k >= len2 || value.charCodeAt(k) !== q2) {
-                  valid = false;
-                  break;
-                }
-                k += 1;
-                while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
-                if (k < len2 && value.charCodeAt(k) === 41 && pDepth === 1) {
-                  pDepth = 0;
-                  k += 1;
-                  break;
-                }
-                valid = false;
-                break;
-              }
-              valid = false;
-              break;
-            }
-            if (c === 40) pDepth += 1;
-            else if (c === 41) pDepth -= 1;
+    }
+    return -1;
+  };
+  const matchLinkDestAfter = (pos, lineEnd2) => {
+    if (pos >= lineEnd2) return -1;
+    const next = value.charCodeAt(pos);
+    if (next === 40) {
+      let k = pos + 1;
+      let pDepth = 1;
+      while (k < lineEnd2 && pDepth > 0) {
+        const c = value.charCodeAt(k);
+        if (c === 92 && k + 1 < lineEnd2) {
+          k += 2;
+          continue;
+        }
+        if (c === 32 || c === 9) {
+          while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+          if (k >= lineEnd2) return -1;
+          const q2 = value.charCodeAt(k);
+          if (q2 === 41 && pDepth === 1) return k + 1;
+          if (q2 === 34 || q2 === 39) {
             k += 1;
-          }
-          if (valid && pDepth === 0) {
-            spans.push({ start: i, end: k });
-            i = k;
-            continue;
-          }
-        } else if (next === 91) {
-          let k = j + 1;
-          let valid = true;
-          while (k < len2) {
-            const c = value.charCodeAt(k);
-            if (c === 10 || c === 13 || c === 91) {
-              valid = false;
-              break;
+            while (k < lineEnd2 && value.charCodeAt(k) !== q2) {
+              if (value.charCodeAt(k) === 92 && k + 1 < lineEnd2) k += 2;
+              else k += 1;
             }
-            if (c === 92 && k + 1 < len2) {
-              k += 2;
-              continue;
-            }
-            if (c === 93) break;
+            if (k >= lineEnd2 || value.charCodeAt(k) !== q2) return -1;
             k += 1;
+            while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+            return k < lineEnd2 && value.charCodeAt(k) === 41 && pDepth === 1 ? k + 1 : -1;
           }
-          if (valid && k < len2 && value.charCodeAt(k) === 93) {
-            spans.push({ start: i, end: k + 1 });
-            i = k + 1;
-            continue;
-          }
+          return -1;
+        }
+        if (c === 40) pDepth += 1;
+        else if (c === 41) pDepth -= 1;
+        k += 1;
+      }
+      return pDepth === 0 ? k : -1;
+    }
+    if (next === 91) {
+      let k = pos + 1;
+      while (k < lineEnd2) {
+        const c = value.charCodeAt(k);
+        if (c === 91) return -1;
+        if (c === 92 && k + 1 < lineEnd2) {
+          k += 2;
+          continue;
+        }
+        if (c === 93) return k + 1;
+        k += 1;
+      }
+      return -1;
+    }
+    return -1;
+  };
+  const pushSpan = (start, end) => {
+    while (spans.length > 0 && spans[spans.length - 1].start >= start) spans.pop();
+    spans.push({ start, end });
+  };
+  let i = 0;
+  while (i < len2) {
+    let s = i;
+    while (s < len2 && value.charCodeAt(s) === 32 && s - i < 3) s += 1;
+    if (s < len2) {
+      const lead = value.charCodeAt(s);
+      if (lead === 96 || lead === 126) {
+        const fenceEnd = matchFenceAt(s, lead);
+        if (fenceEnd !== -1) {
+          pushSpan(s, fenceEnd);
+          i = fenceEnd < len2 && value.charCodeAt(fenceEnd) === 10 ? fenceEnd + 1 : fenceEnd;
+          continue;
         }
       }
     }
-    i += 1;
+    let lineEnd2 = value.indexOf("\n", i);
+    if (lineEnd2 === -1) lineEnd2 = len2;
+    const contentEnd = lineEnd2 > i && value.charCodeAt(lineEnd2 - 1) === 13 ? lineEnd2 - 1 : lineEnd2;
+    const bracketStack = [];
+    let p = i;
+    while (p < contentEnd) {
+      const c = value.charCodeAt(p);
+      if (c === 92 && p + 1 < contentEnd) {
+        p += 2;
+        continue;
+      }
+      if (c === 96) {
+        const closeEnd = matchInlineCodeAt(p, contentEnd);
+        if (closeEnd !== -1) {
+          if (bracketStack.length === 0) pushSpan(p, closeEnd);
+          p = closeEnd;
+          continue;
+        }
+        while (p < contentEnd && value.charCodeAt(p) === 96) p += 1;
+        continue;
+      }
+      if (hasLink) {
+        if (c === 91) {
+          bracketStack.push(p);
+          p += 1;
+          continue;
+        }
+        if (c === 93 && bracketStack.length > 0) {
+          const open = bracketStack.pop();
+          const linkEnd = matchLinkDestAfter(p + 1, contentEnd);
+          if (linkEnd !== -1) {
+            pushSpan(open, linkEnd);
+            p = linkEnd;
+            continue;
+          }
+          p += 1;
+          continue;
+        }
+      }
+      p += 1;
+    }
+    i = lineEnd2 < len2 ? lineEnd2 + 1 : len2;
   }
   return spans;
 }
