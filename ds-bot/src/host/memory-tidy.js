@@ -9,12 +9,19 @@ import { open as openFile, readdir, readFile, stat, unlink } from 'node:fs/promi
 import { join } from 'node:path'
 import { HEADING, MAIN, MEMORY_LIMITS, addLink, cleanEntry, cleanTopic, entryId, extractJsonCandidates, formatEntry, insertEntry, isExpired, isPinned, joinLines, parseMemory, removeLink, topicAbout } from './memory-entries.js'
 import { tidyRequest, tidySystem } from './memory-copy.js'
+import { hashAgentsFile, resolveBotAgentsContext, resolveBotAgentsFolder } from './agents-context.js'
 import { inlineUntrusted } from '../shared/quoted-text-fence.js'
 
 const EVERY_MS = 30 * 60_000
-// Below this there is nothing a tidy would be worth a model call for.
-const ENTRIES_MIN = 8
+// Below this there is nothing a normal tidy would be worth a model call for
+// (profile-change audits override this down to 1 entry).
+const ENTRIES_MIN = 4
 const SHARE_MAX = 5
+const PROFILE_SHARE_MAX = 2
+const DRIFT_DAYS = 14
+const INSTRUCTIONS_CONTEXT_MAX = 2_000
+const AGENTS_CONTEXT_MAX = 10_000
+const TEAM_CORE_CONTEXT_MAX = 3_000
 const RETIRED = 'retired.jsonl'
 const NOTE_MAX = 120
 const ITEMS_SHOWN = 20
@@ -138,10 +145,15 @@ export function parseTidy(text) {
 
 export function installTidy(rt, memory) {
   const { ctx, config, state } = rt
-  const { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, changedSince, changedSinceAsync, noteWindow, windowUsable, USER, readdGuarded } = memory
+  const { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, changedSince, changedSinceAsync, noteWindow, windowUsable, USER, readdGuarded, teamCoreLinesAsync } = memory
   const readScope = loadScopeAsync ?? (async scope => loadScope(scope))
   const readSearchEntries = searchEntriesAsync ?? (async scope => searchEntries(scope))
   const hasChangedSince = changedSinceAsync ?? (async (key, time) => changedSince(key, time))
+  const entriesMinFor = () => (Number.isInteger(config.memoryTidyEntriesMin) && config.memoryTidyEntriesMin > 0 ? config.memoryTidyEntriesMin : ENTRIES_MIN)
+  const driftDaysFor = () => (typeof config.memoryTidyDriftDays === 'number' && Number.isFinite(config.memoryTidyDriftDays) && config.memoryTidyDriftDays >= 0 ? config.memoryTidyDriftDays : DRIFT_DAYS)
+  const profileHashOf = bot => sha256(`${bot?.role ?? ''}\n${bot?.instructions ?? ''}\n${bot?.workDir ?? ''}`).slice(0, 16)
+  /** @type {Set<string>} Bot scope keys whose role/instructions/workDir changed since their last tidy. */
+  const profileDirty = new Set()
   // All of it sits in the memory's own folder: a private Bot's words stay in its own,
   // and an archive of a deleted Bot or group takes them along.
   const statePath = scope => join(dirOf(scope), 'tidied.json')
@@ -172,15 +184,18 @@ export function installTidy(rt, memory) {
     }
   }
 
-  // Every memory with someone to read it for: a team tidy offers only its topics, since
-  // what every Bot always reads is the user's to change.
-  function jobs() {
-    const bots = Object.values(state.bots).map(bot => ({ scope: ownScope(bot.id), keeper: bot, who: `one Bot, ${inlineUntrusted(bot.name)}` }))
+  // Every active memory with someone to read it for: hidden/retired Bots are skipped,
+  // and a team tidy offers only its topics since what every Bot always reads is the user's to change.
+  function jobs({ includeHidden = false } = {}) {
+    const allBots = Object.values(state.bots)
+    const bots = allBots
+      .filter(bot => includeHidden || bot.hidden !== true)
+      .map(bot => ({ scope: ownScope(bot.id), keeper: bot, who: `one Bot, ${inlineUntrusted(bot.name)}` }))
     const rooms = Object.values(state.rooms).flatMap((room) => {
       const keeper = keeperOf(room)
       return keeper === undefined ? [] : [{ scope: groupScope(room.id), keeper, who: `one group chat, "${inlineUntrusted(room.name)}"` }]
     })
-    const main = Object.values(state.bots).find(bot => rt.isMain(bot.id))
+    const main = allBots.find(bot => bot.hidden !== true && rt.isMain(bot.id)) ?? allBots.find(bot => rt.isMain(bot.id))
     return [...bots, ...rooms, ...(main === undefined ? [] : [{ scope: TEAM, keeper: main, who: 'the notes a team of Bots shares' }])]
   }
   const scopeEntries = (job, files) => allEntries(job.scope.kind === 'team' ? files.slice(1) : files)
@@ -192,10 +207,18 @@ export function installTidy(rt, memory) {
     return Math.min(TIDY_CHARS_MAX, Math.max(TIDY_CHARS_MIN, Math.floor(usable * 0.25)))
   }
 
-  async function tidy(job, { expiredOnly = false } = {}) {
+  const maxChangesFor = (total, profileChanged) => (
+    profileChanged
+      ? Math.min(total, Math.max(3, Math.floor(total / PROFILE_SHARE_MAX)))
+      : Math.max(1, Math.floor(total / SHARE_MAX))
+  )
+
+  async function tidy(job, { expiredOnly = false, reason = 'changed' } = {}) {
     const key = scopeKey(job.scope)
     const prior = await doneOfAsync(job.scope)
     const day = today()
+    const profileChanged = reason === 'profile'
+    const minEntries = profileChanged ? 1 : entriesMinFor()
     if (!expiredOnly) await noteWindow?.(job.keeper)?.catch?.(() => {})
     const files = await settled(() => readScope(job.scope))
     const offered = offeredOf(job, files)
@@ -203,9 +226,15 @@ export function installTidy(rt, memory) {
     const ended = offered.filter(entry => isExpired(entry, day))
     const open = offered.filter(entry => !isExpired(entry, day))
     const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper))
+    const profileHash = job.scope.kind === 'bot' ? profileHashOf(job.keeper) : undefined
+    let agentsCtx
+    if (job.scope.kind === 'bot' || job.scope.kind === 'team') {
+      agentsCtx = await resolveBotAgentsContext(rt, job.keeper, { maxChars: AGENTS_CONTEXT_MAX }).catch(() => undefined)
+    }
+    const agentsHash = agentsCtx?.hash ?? ''
     let changes = []
-    if (!expiredOnly && selected.length >= ENTRIES_MIN) {
-      const max = Math.max(1, Math.floor((selected.length + ended.length) / SHARE_MAX))
+    if (!expiredOnly && selected.length >= minEntries) {
+      const max = maxChangesFor(selected.length + ended.length, profileChanged)
       const tidyCacheKey = job.scope.kind === 'group'
         ? `mem-tidy:group:${job.scope.roomId}`
         : job.scope.kind === 'team'
@@ -214,11 +243,18 @@ export function installTidy(rt, memory) {
       const existingTopics = files.slice(1)
         .filter(file => file.topic !== undefined && !isEmptyTopicLines(file.lines))
         .map(file => ({ name: file.topic, about: topicAbout(file) }))
-      const request = tidyRequest({ entries: selected, pinned: selectPinnedContext(pinned), topics: existingTopics, omitted, today: day, language: languageNow() })
+      const rawInstructions = job.scope.kind === 'bot' && typeof job.keeper.instructions === 'string' ? job.keeper.instructions.trim() : ''
+      const instructions = rawInstructions === '' ? undefined : rawInstructions.length > INSTRUCTIONS_CONTEXT_MAX ? `${rawInstructions.slice(0, INSTRUCTIONS_CONTEXT_MAX)} […]` : rawInstructions
+      const role = job.scope.kind === 'bot' ? job.keeper.role : undefined
+      // Only pass team core memory into per-Bot tidy, never into team tidy itself.
+      const teamCore = job.scope.kind === 'bot' && typeof teamCoreLinesAsync === 'function'
+        ? await teamCoreLinesAsync(TEAM_CORE_CONTEXT_MAX).catch(() => [])
+        : []
+      const request = tidyRequest({ entries: selected, pinned: selectPinnedContext(pinned), topics: existingTopics, omitted, today: day, language: languageNow(), role, instructions, agentsMd: agentsCtx?.text, teamCore })
       if (job.scope.kind === 'group') await rt.loadSecrets?.()
       if (job.scope.kind === 'group' && rt.groupVaultUnavailable?.()) return
       const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
-      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey })
+      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey })
       const parsed = parseTidy(reply)
       if (parsed === undefined) {
         rt.warn('ds-bot: the memory tidy of %s got no list of changes from the model', key)
@@ -233,17 +269,18 @@ export function installTidy(rt, memory) {
       await recoverPending()
       if (rt.botOf(job.keeper.id) === undefined) return
       writable(job.scope, USER)
-      await applyTidy(job, key, day, changes, selected, ended, prior)
+      await applyTidy(job, key, day, changes, selected, ended, prior, { profileChanged, profileHash, agentsHash })
     })
+    profileDirty.delete(key)
   }
 
-  async function applyTidy(job, key, day, changes, numbered, ended, prior) {
+  async function applyTidy(job, key, day, changes, numbered, ended, prior, { profileChanged = false, profileHash, agentsHash = '' } = {}) {
     const files = await readScope(job.scope)
     const offered = offeredOf(job, files)
     const byId = new Map(offered.map(entry => [entryId(entry), entry]))
     const draft = new Map(files.map(file => [file.file, [...file.lines]]))
     const main = files[0]
-    const budget = { left: Math.max(1, Math.floor(Math.min(offered.length, numbered.length + ended.length) / SHARE_MAX)) }
+    const budget = { left: maxChangesFor(Math.min(offered.length, numbered.length + ended.length), profileChanged) }
     const retired = []
     const items = []
     const counts = { merged: 0, moved: 0, retired: 0 }
@@ -362,7 +399,13 @@ export function installTidy(rt, memory) {
     const mainItem = touched.find(item => item.file === MAIN)
     if (mainItem !== undefined) mainItem.after = mainNow
     else if (main.content !== mainNow && main.lines.length > 0) touched.push({ file: MAIN, before: main.content, after: mainNow })
-    const record = { time, day, ...(prior?.batch === undefined ? {} : { previous: prior.batch }) }
+    const record = {
+      time,
+      day,
+      ...(prior?.batch === undefined ? {} : { previous: prior.batch }),
+      ...(profileHash === undefined ? {} : { profileHash }),
+      ...(agentsHash === '' ? {} : { agentsHash }),
+    }
     const stamp = { ...record, ...counts, ...(touched.length === 0 ? {} : { batch, items: items.slice(0, ITEMS_SHOWN) }) }
     if (touched.length === 0) {
       if (rt.readOnly() === undefined) {
@@ -427,22 +470,53 @@ export function installTidy(rt, memory) {
     return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
   }
 
-  const hasExpiredAsync = async (job, day) => {
+  const scopeEntryCountsAsync = async (job, day) => {
     try {
-      return (await readSearchEntries(job.scope)).some(entry => (job.scope.kind !== 'team' || entry.file.topic !== undefined) && !isPinned(entry) && isExpired(entry, day))
+      const list = (await readSearchEntries(job.scope))
+        .filter(entry => (job.scope.kind !== 'team' || entry.file.topic !== undefined) && !isPinned(entry))
+      let open = 0
+      let expired = false
+      for (const entry of list) {
+        if (isExpired(entry, day)) expired = true
+        else open += 1
+      }
+      return { open, expired }
     } catch {
-      return false
+      return { open: 0, expired: false }
     }
   }
 
-  // One memory at a time, and only one that changed since its last tidy (or holds expired
-  // entries waiting to retire), on a new day.
+  // One memory at a time: due when a Bot's profile changed, when entries changed
+  // since the last tidy, when AGENTS.md or staleness drift is overdue, or when
+  // expired entries wait to retire.
   const dueReasonAsync = async (job) => {
     const last = await doneOfAsync(job.scope)
     const day = today()
+    const key = scopeKey(job.scope)
+    if (job.scope.kind === 'bot') {
+      const dirty = profileDirty.has(key) || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper))
+      if (dirty) {
+        const { open } = await scopeEntryCountsAsync(job, day)
+        if (open > 0) return 'profile'
+        profileDirty.delete(key)
+      }
+    }
     if (last?.day === day) return undefined
-    if (await hasChangedSince(scopeKey(job.scope), last?.time)) return 'changed'
-    return (await hasExpiredAsync(job, day)) ? 'expired' : undefined
+    if (await hasChangedSince(key, last?.time)) return 'changed'
+    const { open, expired } = await scopeEntryCountsAsync(job, day)
+    if (open >= entriesMinFor()) {
+      if (last !== undefined && (job.scope.kind === 'bot' || job.scope.kind === 'team')) {
+        const folder = await resolveBotAgentsFolder(rt, job.keeper).catch(() => undefined)
+        const currentAgentsHash = folder === undefined ? '' : await hashAgentsFile(folder).catch(() => '')
+        if (currentAgentsHash !== '' && last.agentsHash !== currentAgentsHash) return 'drift'
+      }
+      const driftDays = driftDaysFor()
+      if (driftDays > 0 && last?.time !== undefined) {
+        const lastMs = Date.parse(last.time)
+        if (Number.isFinite(lastMs) && Date.now() - lastMs >= driftDays * 86_400_000) return 'drift'
+      }
+    }
+    return expired ? 'expired' : undefined
   }
   /** @type {Map<string, {count: number, until: number}>} */
   const failures = new Map()
@@ -476,7 +550,7 @@ export function installTidy(rt, memory) {
       if (picked === undefined) return
       nextJobIndex = (picked.idx + 1) % list.length
       try {
-        await tidy(picked.job, { expiredOnly: picked.reason === 'expired' })
+        await tidy(picked.job, { expiredOnly: picked.reason === 'expired', reason: picked.reason })
         failures.delete(picked.key)
       } catch (error) {
         const count = (failures.get(picked.key)?.count ?? 0) + 1
@@ -490,24 +564,49 @@ export function installTidy(rt, memory) {
     }
   }
 
+  const offBotUpdate = rt.onBotUpdate?.(({ bot, prev }) => {
+    if (!bot) return
+    const key = scopeKey(ownScope(bot.id))
+    if (bot.hidden === true) {
+      failures.delete(key)
+      profileDirty.delete(key)
+      return
+    }
+    if (bot.role !== prev?.role || bot.instructions !== prev?.instructions || bot.workDir !== prev?.workDir) {
+      failures.delete(key)
+      profileDirty.add(key)
+    }
+  })
+
   if (config.memoryTidy !== false) {
     ctx.effect(() => {
       const timer = setInterval(() => void tick(), config.memoryTidyEveryMs ?? EVERY_MS)
       timer.unref?.()
-      return () => clearInterval(timer)
+      return () => {
+        clearInterval(timer)
+        offBotUpdate?.()
+      }
     }, 'ds-bot: memory tidy')
+  } else if (typeof offBotUpdate === 'function') {
+    ctx.effect(() => () => offBotUpdate(), 'ds-bot: memory tidy hooks')
   }
 
   const tidyNow = async (key) => {
     await rt.load()
-    const job = jobs().find(item => scopeKey(item.scope) === key)
-    if (job !== undefined && (await doneOfAsync(job.scope))?.day !== today()) {
-      await tidy(job)
+    const job = jobs({ includeHidden: true }).find(item => scopeKey(item.scope) === key)
+    if (job === undefined) return
+    const last = await doneOfAsync(job.scope)
+    const dirty = job.scope.kind === 'bot' && (profileDirty.has(key) || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper)))
+    if (dirty || last?.day !== today()) {
+      await tidy(job, { reason: dirty ? 'profile' : 'changed' })
       failures.delete(key)
     }
   }
   const forgetScope = (key) => {
-    if (typeof key === 'string') failures.delete(key)
+    if (typeof key === 'string') {
+      failures.delete(key)
+      profileDirty.delete(key)
+    }
   }
   return { tidyView, tidyViewAsync, undoTidy, tidyNow, tidyTick: tick, forgetScope }
 }

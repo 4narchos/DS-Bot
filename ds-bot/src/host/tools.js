@@ -21,7 +21,7 @@ import {
 import { within } from './folders.js'
 import { missingFileRefs } from './claims.js'
 import { absoluteLinks } from './links.js'
-import { splitProfileRoute } from './local-agents/engines.js'
+import { isLocalAgentRoute, splitProfileRoute } from './local-agents/engines.js'
 import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
 import { splitRef, unquote } from './text.js'
@@ -1426,7 +1426,7 @@ export function install(rt) {
     parameters: {
       name: { type: 'string', required: true, description: 'Short display name, e.g. "Researcher" or "Editor"' },
       role: { type: 'string', required: true, description: `Short role label shown under the name; at most ${ROLE_MAX} characters` },
-      instructions: { type: 'string', required: true, description: 'What this Bot is responsible for and how it should work' },
+      instructions: { type: 'string', required: true, description: 'What this Bot is responsible for and its unique boundaries; keep concise and do not repeat project rules already in AGENTS.md' },
       brief: { type: 'string', description: 'Why the user wants it, passed to the new Bot as its first context' },
       model: { type: 'string', description: 'Model the Bot runs on, as provider/model or a model id. Only when the user names one; otherwise the team default model from DS Bot settings, or the model you run on.' },
       effort: { type: 'string', description: 'Thinking level for the model, as list_bot_models shows it. Only when the user names one.' },
@@ -1462,7 +1462,7 @@ export function install(rt) {
       bot: { type: 'string', description: 'Current name of the Bot to change; leave out to change yourself' },
       name: { type: 'string', description: 'New name' },
       role: { type: 'string', description: `New role label; at most ${ROLE_MAX} characters` },
-      instructions: { type: 'string', description: 'Replacement instructions' },
+      instructions: { type: 'string', description: 'Replacement instructions; keep concise and focused on role boundaries instead of duplicating project rules in AGENTS.md' },
       color: { type: 'string', description: `One of ${[...COLORS, ...EXTRA_COLORS].join(', ')}` },
       avatar: { ...AVATAR_PARAM, description: `${AVATAR_PARAM.description} An empty string removes the photo and shows the Bot's character again.` },
       model: { type: 'string', description: 'Move the Bot to another model, as provider/model or a model id. It stays on what it runs on: only the user moves a Bot between DS Bot models and a local agent CLI, or between two CLIs, in its settings.' },
@@ -1494,12 +1494,30 @@ export function install(rt) {
         if (moving && workDir !== bot.workDir) await rt.approveFolder(exec, { path: workDir, botId: bot.id, who: { en: bot.name, zh: ` ${bot.name} ` } })
         const extraDirs = args.extra_dirs === undefined ? undefined : await rt.cleanExtraDirs(args.extra_dirs)
         if (extraDirs !== undefined) await rt.approveExtraDirs(exec, { paths: extraDirs, before: bot.extraDirs, botId: bot.id, extra: true, who: { en: bot.name, zh: ` ${bot.name} ` } })
+        const roleBefore = bot.role
+        const instructionsBefore = bot.instructions
+        const workDirBefore = bot.workDir
         const avatar = image === undefined ? undefined : { ...rt.botOf(bot.id)?.avatar, image }
         const next = await rt.updateBot(bot.id, { name: newName, role, instructions, color, ...(avatar !== undefined ? { avatar } : {}), ...(model ? { model } : {}), ...(effort === undefined ? {} : { effort }), ...(section === undefined ? {} : { section }), ...(moving ? { workDir: workDir ?? '' } : {}), ...(extraDirs === undefined ? {} : { extraDirs }) }, self, exec.agent?.id)
         const extras = extraDirs === undefined ? '' : extraDirs.length === 0 ? (bot.id === caller.id ? ' You have no extra folders now.' : ' It has no extra folders now.') : ` ${bot.id === caller.id ? 'You' : 'It'} also work${bot.id === caller.id ? '' : 's'} in ${extraDirs.join(', ')}.`
-        if (!moving) return `Updated ${next.name}.${extras}`
+        let hygieneNote = ''
+        if (next.role !== roleBefore || next.workDir !== workDirBefore || next.instructions !== instructionsBefore) {
+          const canSeeMem = next.id === caller.id || next.private !== true
+          const memCount = canSeeMem && typeof rt.botMemoryEntryCount === 'function'
+            ? await rt.botMemoryEntryCount(next.id).catch(() => 0)
+            : 0
+          const skillCount = [...new Set([...(next.capabilities ?? []), ...(next.packs ?? [])])]
+            .filter(capName => rt.own(state.capabilities?.items, capName)?.kind === 'skill').length
+          const hints = []
+          if (memCount > 0) hints.push(`${memCount} saved memory ${memCount === 1 ? 'entry' : 'entries'}`)
+          if (skillCount > 0) hints.push(`${skillCount} attached ${skillCount === 1 ? 'skill' : 'skills'}`)
+          if (hints.length > 0) {
+            hygieneNote = ` Note: ${next.name} still has ${hints.join(' and ')} from before this change; review or detach any that no longer fit.`
+          }
+        }
+        if (!moving) return `Updated ${next.name}.${extras}${hygieneNote}`
         const folder = workDir ?? 'the team workspace'
-        return bot.id === caller.id ? `Updated ${next.name}. From your next step on, you work in ${folder}.${extras}` : `Updated ${next.name}. It now works in ${folder}.${extras}`
+        return bot.id === caller.id ? `Updated ${next.name}. From your next step on, you work in ${folder}.${extras}${hygieneNote}` : `Updated ${next.name}. It now works in ${folder}.${extras}${hygieneNote}`
       } catch (error) {
         return `Could not update the Bot: ${error.message}`
       }
@@ -3787,7 +3805,17 @@ export function install(rt) {
               : ''
             return `Detached ${args.name} ${whom}. Changes apply from ${result.bot}'s next message.${inheritedMounted}${inheritedCatalog}`
           }
-          return `${verb} ${args.name} ${args.bot ? `to ${result.bot}` : 'to yourself'}. Changes apply from ${result.bot}'s next message.${approvals}`
+          const targetBot = args.bot ? rt.findBot(args.bot) : rt.botOf(self)
+          const hasSkillMember = members.some(item => item.kind === 'skill')
+          const localProvider = splitRef(targetBot?.model || targetBot?.appliedModel)?.provider
+          const isLocalTarget = targetBot !== undefined && (
+            rt.localAgentOf?.(targetBot) !== undefined
+            || (localProvider !== undefined && (rt.isLocalAgentRoute?.(localProvider) === true || isLocalAgentRoute(localProvider)))
+          )
+          const localSkillNote = hasSkillMember && isLocalTarget
+            ? ` Note: ${result.bot} runs on a local agent CLI, which does not load DS Bot runtime skills; keep project rules in AGENTS.md or the CLI's native skills instead.`
+            : ''
+          return `${verb} ${args.name} ${args.bot ? `to ${result.bot}` : 'to yourself'}. Changes apply from ${result.bot}'s next message.${approvals}${localSkillNote}`
         } catch (error) { return error.message }
       },
     }))

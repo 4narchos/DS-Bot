@@ -15,7 +15,8 @@
 import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { GONE, REVIEW_MEMORY_MAX, ROUTED, TEAM_SHARED, bodySize, cleanDay, cleanEntry, cleanTopic, entryId, isEmptyTopic, isPinned, parseReview, reviewEntries, topicAbout } from './memory-entries.js'
+import { GONE, REVIEW_MEMORY_MAX, ROUTED, TEAM_SHARED, bodySize, cleanDay, cleanEntry, cleanTopic, entryId, isEmptyTopic, isPinned, parseReview, reviewEntries, teamRepoNoiseProblem, topicAbout } from './memory-entries.js'
+import { resolveBotAgentsContext } from './agents-context.js'
 import { REVIEW_CHANGES_MAX, reviewRequest, reviewSystem, writtenIn } from './memory-copy.js'
 import { speakerOf } from '../shared/mentions.js'
 import { HANDOFF_ACK, HISTORY_PAGE } from './constants.js'
@@ -526,6 +527,7 @@ export function installReview(rt, memory) {
       // not repeated into the log.
       const badTopic = op === 'add' && rawTopic !== '' && topic === undefined
       const problem = op === 'add' || op === 'edit' ? entryProblem(text) : undefined
+      const teamNoise = (op === 'add' || op === 'edit') && scope.kind === 'team' ? teamRepoNoiseProblem(text) : undefined
       const leftOut =
         op !== 'add' && target === undefined ? `it names entry ${change?.entry}, which is not listed` :
         op !== 'add' && isPinned(target) ? 'it changes an entry the user pinned' :
@@ -534,6 +536,7 @@ export function installReview(rt, memory) {
         scope.kind === 'team' && !team ? 'it is for the team memory, which the review may not write' :
         badTopic ? `it names the topic "${clip(String(change.topic), 60)}", which cannot be a topic name` :
         op === 'add' && scope.kind === 'team' && topic === undefined ? 'it writes to what every Bot always reads, which only the user does' :
+        teamNoise !== undefined ? `it holds single-project repo details (${teamNoise}), which belong in AGENTS.md rather than global team memory` :
         problem !== undefined ? (secretEntry(text) ? 'the entry looks like a key, token, password, or ID number, which memory never keeps' : `the entry "${clip(text, 160)}": ${problem}`) :
         undefined
       if (leftOut !== undefined) {
@@ -892,7 +895,16 @@ export function installReview(rt, memory) {
       const existingTopics = homeFiles.slice(1)
         .filter(file => file.topic !== undefined && !isEmptyTopic(file.lines))
         .map(file => ({ name: file.topic, about: topicAbout(file) }))
-      const request = reviewRequest({ who, tag: tagged, teamWrites: teamWrites(), numbered, left, topics: existingTopics, sizes, today: today(), where: batch.where, earlier: fencedEarlier, fresh: fencedFresh, more, language })
+      let instructions
+      let agentsMd
+      if (!group) {
+        const rawInstructions = typeof keeper.instructions === 'string' ? keeper.instructions.trim() : ''
+        if (rawInstructions !== '') instructions = clip(rawInstructions, 2_000)
+        const agentsCtx = await resolveBotAgentsContext(rt, keeper, { sessionId: retrySeen?.sessionId, maxChars: 8_000 })
+        if (interrupted() || !alive()) return
+        agentsMd = agentsCtx?.text
+      }
+      const request = reviewRequest({ who, tag: tagged, teamWrites: teamWrites(), numbered, left, topics: existingTopics, sizes, today: today(), where: batch.where, earlier: fencedEarlier, fresh: fencedFresh, more, language, instructions, agentsMd })
       if (group) await rt.loadSecrets?.()
       if (group && rt.groupVaultUnavailable?.()) return
       const mask = group ? memory.groupMemoryMask(home.roomId) : undefined
@@ -1197,6 +1209,7 @@ export function installReview(rt, memory) {
       let probed = 0
       for (const bot of Object.values(rt.state.bots)) {
         if (signal.aborted || !reviewOn()) return
+        if (bot.hidden === true) continue
         const currentSid = rt.chatOf(bot.id)
         const candidates = [currentSid]
         const prevSeg = bot.segments?.at(-1)?.sessionId

@@ -136,6 +136,7 @@ export function install(rt) {
       memoryNews: () => ({}),
       memoryReviews: () => 0,
       learningMemoryLines: async () => [],
+      botMemoryEntryCount: async () => 0,
     })
     return
   }
@@ -3946,7 +3947,31 @@ export function install(rt) {
 
   const { memoryReviews, memoryReviewChanged, forgetBotReview, forgetGroupReview } = installReview(rt, { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, reviewShot, languageNow, taskOwnerOf, groupMemoryMask })
 
-  const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, groupMemoryMask, readdGuarded: readdGuardedAsync })
+  async function teamCoreLinesAsync(budget = 3_000) {
+    if (budget <= 0) return []
+    const day = today()
+    const teamMain = await sectionReadAsync(join(dirOf(TEAM), MAIN))
+    if (teamMain.failed !== undefined || teamMain.text === '') return []
+    const lines = []
+    let used = 0
+    for (const entry of parseMemory(teamMain.text).entries) {
+      if (isExpired(entry, day)) continue
+      const cost = entry.text.length + 3
+      if (used + cost > budget) break
+      lines.push(entry.text)
+      used += cost
+    }
+    return lines
+  }
+
+  async function botMemoryEntryCount(botId) {
+    if (rt.botOf(botId) === undefined) return 0
+    const day = today()
+    const entries = await searchEntriesAsync(ownScope(botId)).catch(() => [])
+    return entries.filter(entry => !isExpired(entry, day)).length
+  }
+
+  const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, groupMemoryMask, readdGuarded: readdGuardedAsync, teamCoreLinesAsync })
 
   async function memoryTidyUndo(body) {
     const panel = panelOf(body)
@@ -4020,7 +4045,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryReviews, learningMemoryLines,
+    memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryReviews, learningMemoryLines, botMemoryEntryCount,
     memoryEdit: body => withMemoryProjection(body, () => memoryEdit(body)),
     memoryAdd: body => withMemoryProjection(body, () => memoryAdd(body)),
     hasGroupMemory: roomId => existsSync(dirOf(groupScope(roomId))) || existsSync(summaryPath(roomId)),

@@ -68,3 +68,4 @@
 
 - 2026-11-22：群持久日志的代码入口改为现行账本与群引擎，对照 dev 代码校正。
 - 2026-11-24：Bot/群达 40 主题上限后，新建或拆分的主题溢流至 `earlier`（及 `earlier-N`）而非回落常驻 `MEMORY.md`；`bot_forget` 对团队常驻 `team/MEMORY.md` 对齐 `bot_remember(replace)`，须显式传 `always: true`。
+- 2026-12-18：跨源去重与记忆生命周期治理加固：① 自动记忆复盘（`memory-review`）与定期整理（`memory-tidy`）注入当前 Bot 的 `instructions` 与工作区结构化 `AGENTS.md` 预览（单 Bot 整理同时传入只读团队核心记忆），避免重复记录并自动退场与现行规则冲突或重复的旧条目；② 自动写入团队记忆新增确定性仓库噪点拦截（`PR/Issue #N`、`file:line`、`commit SHA`、`origin/dev` 或 `git worktree` 等单仓瞬态细节归口 `AGENTS.md`，不拦截用户手动写入与通用红线）；③ 定期整理门槛降至 4 条，新增 Bot 设定/目录变更（`onBotUpdate`）即刻重审（低至 1 条）及 `AGENTS.md` 变更/14 天低频漂移体检，隐藏停用 Bot 默认退出后台巡检与启动补录。

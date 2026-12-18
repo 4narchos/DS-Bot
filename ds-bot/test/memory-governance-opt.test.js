@@ -1,0 +1,348 @@
+// Contract tests for PR1 memory governance, cross-source AGENTS.md/instructions
+// deduplication, team auto-review repo-noise gate, profile/drift tidy triggers,
+// hidden-bot exclusion, and update_bot / attach_capability hygiene notices.
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { format } from 'node:util'
+import { createRuntime } from '../index.js'
+import { clipAgentsMarkdown, readAgentsContext } from '../src/host/agents-context.js'
+import { teamRepoNoiseProblem } from '../src/host/memory-entries.js'
+import { fakeContext } from './fake-ctx.js'
+
+const BASE_TEAM = {
+  version: 1,
+  mainBotIds: ['m1'],
+  revision: 1,
+  whaleStored: true,
+  bots: {
+    m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Lead', model: 'deepseek/v4', instructions: '', capabilities: [], createdAt: 1 },
+    b2: { id: 'b2', sessionId: 'b2', name: 'Coder', role: 'Backend Engineer', model: 'deepseek/v4', instructions: 'Focus on host reliability.', capabilities: [], createdAt: 2 },
+    b3: { id: 'b3', sessionId: 'b3', name: 'Retired', role: 'Old Role', model: 'deepseek/v4', instructions: '', hidden: true, capabilities: [], createdAt: 3 },
+    p4: { id: 'p4', sessionId: 'p4', name: 'Vault', role: 'Private Notes', model: 'deepseek/v4', instructions: '', private: true, capabilities: [], createdAt: 4 },
+  },
+  rooms: {},
+  capabilities: { items: {} },
+  exchanges: [],
+  exchangeTurns: {},
+  questions: {},
+}
+
+function start({ seed = BASE_TEAM, home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-gov-')), replies = [], history = {}, config = {} } = {}) {
+  writeFileSync(join(home, 'state.json'), JSON.stringify(JSON.parse(JSON.stringify(seed))))
+  const ctx = fakeContext()
+  const warnings = []
+  ctx.logger.warn = (...args) => warnings.push(format(...args))
+  const requests = []
+  Object.assign(ctx, {
+    llm: {
+      listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+      listModels: async () => [{ id: 'v4' }],
+      resolveModelInfo: async () => ({}),
+      async* stream(request) {
+        requests.push(request)
+        const next = typeof replies === 'function' ? await replies(request) : await replies.shift()
+        if (next instanceof Error) throw next
+        const out = typeof next === 'object' && next !== null ? next : { text: next ?? '' }
+        yield { type: 'text-delta', index: 0, text: out.text ?? '' }
+        yield { type: 'finish', reason: { kind: out.finish ?? 'stop' } }
+      },
+    },
+    sessionController: {
+      resolveAgent: async sessionId => ({
+        agent: {
+          id: sessionId,
+          session: {
+            id: sessionId,
+            seq: (history[sessionId]?.at(-1)?.event?.seq ?? 11) + 1,
+          },
+        },
+      }),
+      selectModel: async () => {},
+      page: async ({ address, beforeSeq, maxMessages }) => {
+        const all = (history[address.sessionId] ?? []).filter(r => beforeSeq === undefined || r.event.seq < beforeSeq)
+        const records = maxMessages === undefined ? all : all.slice(-maxMessages)
+        return { records, hasMore: records.length < all.length }
+      },
+    },
+    sessions: { messageProjections: [] },
+    workspaceRegistry: { archiveSession: async () => {} },
+  })
+  let route
+  const register = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (options) => {
+    route = options
+    return register(options)
+  }
+  const rt = createRuntime(ctx, { home, memoryReview: false, memoryTidy: false, ...config })
+  const call = async (endpoint, payload = {}) => {
+    const response = await route.fetch(new Request('http://localhost/api/bot', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint, payload }),
+    }))
+    return response.json()
+  }
+  const tool = (name, args, sessionId = 'm1') => rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId } })
+  const readMem = (...parts) => readFileSync(join(home, 'memory', ...parts), 'utf8')
+  const stop = async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  }
+  return { ctx, home, rt, call, tool, readMem, requests, warnings, stop }
+}
+
+const settle = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms))
+
+async function until(check, message = 'condition timed out') {
+  for (let i = 0; i < 200; i += 1) {
+    if (await check()) return
+    await settle(20)
+  }
+  assert.fail(message)
+}
+
+test('clipAgentsMarkdown and readAgentsContext preserve full headings and tail rules on large AGENTS.md', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-agents-ctx-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const shortDoc = '# Project\n- Keep PRs small.\n'
+  assert.equal(clipAgentsMarkdown(shortDoc, 2_000), shortDoc.trim())
+
+  const largeDoc = [
+    '# Project Guide',
+    '## Section One',
+    '- Rule at the top of the file.',
+    'Filler line '.repeat(400),
+    '## Section Middle',
+    '- Critical middle section heading rule.',
+    'More filler '.repeat(400),
+    '## Local Environment & CI',
+    '- Always offload multi-file tests to the CI runner.',
+    '- Never touch ~/app-data/prod/.',
+  ].join('\n')
+  writeFileSync(join(dir, 'AGENTS.md'), largeDoc)
+
+  const clipped = await readAgentsContext(dir, { maxChars: 1_500 })
+  assert.ok(clipped !== undefined)
+  assert.ok(clipped.length <= 1_500, `clipped length ${clipped.length} must fit budget 1500`)
+  assert.match(clipped, /\[AGENTS\.md outline\]/)
+  assert.match(clipped, /## Section Middle/)
+  assert.match(clipped, /## Local Environment & CI/)
+  assert.match(clipped, /Rule at the top of the file\./)
+  assert.match(clipped, /Always offload multi-file tests to the CI runner\./)
+  assert.equal(await readAgentsContext(join(dir, 'missing')), undefined)
+})
+
+test('teamRepoNoiseProblem rejects single-repo volatile details while sparing standing rules', () => {
+  assert.ok(teamRepoNoiseProblem('PR #3975 fixed the timeout in dev'))
+  assert.ok(teamRepoNoiseProblem('See issue #4127 for details'))
+  assert.ok(teamRepoNoiseProblem('Tracked under #1234 in the repo'))
+  assert.ok(teamRepoNoiseProblem('Root cause is in src/host/memory.js:1907'))
+  assert.ok(teamRepoNoiseProblem('Regressed in commit 6abe99c52'))
+  assert.ok(teamRepoNoiseProblem('Always branch from origin/dev using git worktree add'))
+  assert.ok(teamRepoNoiseProblem('Run git checkout -b fix/foo before editing'))
+
+  // Standing cross-project constraints and normal facts must pass cleanly.
+  assert.equal(teamRepoNoiseProblem('Never force-push main.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Never run git push --force without approval.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Never touch ~/app-data/prod/.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Team release freeze is 13:00-15:00 CST.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Always reply in concise Chinese with short sentences.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Meeting room #12 is reserved for Friday demos.'), undefined)
+})
+
+test('memory-review injects Bot instructions and AGENTS.md, gates team repo noise, and skips hidden Bots on catch-up', async (t) => {
+  const project = mkdtempSync(join(tmpdir(), 'ds-bot-proj-rev-'))
+  t.after(() => rmSync(project, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(project, 'AGENTS.md'), '# Project Rules\n- Never commit build artifacts.\n')
+
+  const seed = JSON.parse(JSON.stringify(BASE_TEAM))
+  seed.bots.m1.workDir = project
+  seed.bots.m1.instructions = 'Coordinate the team cleanly.'
+
+  const history = {
+    m1: [
+      { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Remember to keep replies short, and fix src/host/memory.js:42 on origin/dev.' }] } } },
+      { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Got it.' }] } } } },
+    ],
+    b3: [
+      { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Old hidden bot chat' }] } } },
+      { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Old reply' }] } } } },
+    ],
+  }
+
+  const replies = [
+    JSON.stringify({
+      changes: [
+        { op: 'add', text: 'Fix timeout in src/host/memory.js:42 on origin/dev', team: true },
+        { op: 'add', text: 'Always keep status replies under three short sentences.', team: true },
+      ],
+    }),
+  ]
+
+  const env = start({
+    seed,
+    history,
+    replies,
+    config: { memoryReview: true, memoryReviewDelayMs: 5, memoryReviewCatchupDelayMs: 10, memoryReviewCatchupSpacingMs: 0 },
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+
+  await until(() => env.requests.length >= 1 && env.rt.memoryReviews() === 0)
+  await settle(60)
+
+  // Only m1 (active with messages) was reviewed; hidden b3 was skipped by catchUp.
+  assert.equal(env.requests.length, 1)
+  const prompt = env.requests[0].messages[0].content[0].text
+  assert.match(prompt, /Bot's current instructions[\s\S]*Coordinate the team cleanly\./)
+  assert.match(prompt, /Project AGENTS\.md[\s\S]*Never commit build artifacts\./)
+
+  // Repo-volatile team entry was rejected while valid cross-project team entry landed.
+  const shared = env.readMem('team', 'shared.md')
+  assert.match(shared, /Always keep status replies under three short sentences\./)
+  assert.doesNotMatch(shared, /memory\.js:42/)
+  assert.ok(env.warnings.some(w => /single-project repo details/.test(w)), 'should log diagnostic warning for dropped team repo noise')
+
+  // Explicit user manual write via bot_remember is NOT blocked by the auto-review gate.
+  const manualRes = await env.tool('bot_remember', { text: 'Manual note referencing PR #9999', scope: 'team' }, 'm1')
+  assert.match(manualRes, /Saved/)
+})
+
+test('memory-tidy lowers threshold to 4, passes cross-source context, triggers on profile/AGENTS drift, and skips hidden Bots', async (t) => {
+  const project = mkdtempSync(join(tmpdir(), 'ds-bot-proj-tidy-'))
+  t.after(() => rmSync(project, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(project, 'AGENTS.md'), '# Repo Policy\n- Use thin Bot instructions.\n')
+
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-tidy-gov-'))
+  const b2Dir = join(home, 'memory', 'bots', 'b2')
+  const b3Dir = join(home, 'memory', 'bots', 'b3')
+  const teamDir = join(home, 'memory', 'team')
+  mkdirSync(b2Dir, { recursive: true })
+  mkdirSync(b3Dir, { recursive: true })
+  mkdirSync(teamDir, { recursive: true })
+
+  // b2 has only 4 entries (previously below ENTRIES_MIN=8 so never tidied).
+  writeFileSync(join(b2Dir, 'MEMORY.md'), [
+    '# Memory',
+    '',
+    '- Entry one about user preference [id: e001; added: 2026-10-01]',
+    '- Entry two duplicating AGENTS.md thin instructions [id: e002; added: 2026-10-01]',
+    '- Entry three from old persona [id: e003; added: 2026-10-01]',
+    '- Entry four lasting note [id: e004; added: 2026-10-01]',
+    '',
+    '## Index',
+  ].join('\n') + '\n')
+  // Hidden b3 also has 10 entries + journal change, yet must be skipped by tidyMemoryTick.
+  writeFileSync(join(b3Dir, 'MEMORY.md'), `# Memory\n\n${Array.from({ length: 10 }, (_, i) => `- Hidden note ${i} [id: h00${i}; added: 2026-10-01]`).join('\n')}\n\n## Index\n`)
+  writeFileSync(join(teamDir, 'MEMORY.md'), '# Memory\n\n- Global Chinese short replies [id: t001; added: 2026-10-01]\n\n## Index\n')
+  writeFileSync(join(home, 'memory', 'journal.jsonl'), [
+    JSON.stringify({ id: 'j1', time: '2026-12-01T00:00:00.000Z', op: 'add', scope: 'bot:b2', file: 'MEMORY.md', after: '- Entry four' }),
+    JSON.stringify({ id: 'j2', time: '2026-12-01T00:00:00.000Z', op: 'add', scope: 'bot:b3', file: 'MEMORY.md', after: '- Hidden note 0' }),
+  ].join('\n') + '\n')
+
+  const seed = JSON.parse(JSON.stringify(BASE_TEAM))
+  seed.bots.b2.workDir = project
+
+  const replies = [
+    JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'already in AGENTS.md' }] }),
+    JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'superseded by new read-only role' }] }),
+  ]
+
+  const env = start({ seed, home, replies, config: { memoryTidy: false } })
+  t.after(() => env.stop())
+  await env.call('state')
+
+  // Tick 1: b2 runs (4 entries >= new ENTRIES_MIN 4) with role + instructions + AGENTS.md + teamCore.
+  await env.rt.tidyMemoryTick()
+  assert.equal(env.requests.length, 1)
+  const firstPrompt = env.requests[0].messages[0].content[0].text
+  assert.match(firstPrompt, /Role: Backend Engineer/)
+  assert.match(firstPrompt, /Focus on host reliability\./)
+  assert.match(firstPrompt, /Use thin Bot instructions\./)
+  assert.match(firstPrompt, /Global Chinese short replies/)
+  assert.doesNotMatch(env.readMem('bots', 'b2', 'MEMORY.md'), /Entry two duplicating/)
+
+  // tidied.json recorded profileHash + agentsHash.
+  const tidied = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
+  assert.ok(typeof tidied.profileHash === 'string' && tidied.profileHash.length === 16)
+  assert.ok(typeof tidied.agentsHash === 'string' && tidied.agentsHash.length === 16)
+
+  // Tick 2: hidden b3 is NOT tidied at all (0 extra LLM calls).
+  await env.rt.tidyMemoryTick()
+  assert.equal(env.requests.length, 1)
+
+  // Repurposing b2's role via updateBot marks profile dirty -> immediate same-day profile tidy
+  // runs even though b2 now has only 3 entries (< ENTRIES_MIN 4)!
+  await env.rt.updateBot('b2', { role: 'Read-only Triage', instructions: 'Triage issues only.' }, 'm1')
+  await env.rt.tidyMemoryTick()
+  assert.equal(env.requests.length, 2)
+  assert.match(env.requests[1].system, /recently changed/)
+  assert.match(env.requests[1].messages[0].content[0].text, /Role: Read-only Triage/)
+  assert.doesNotMatch(env.readMem('bots', 'b2', 'MEMORY.md'), /Entry three from old persona/)
+
+  // Simulate yesterday + edited AGENTS.md + >= 4 entries -> drift tidy triggers without journal writes.
+  writeFileSync(join(b2Dir, 'MEMORY.md'), [
+    '# Memory',
+    '',
+    '- Active A [id: d001; added: 2026-10-01]',
+    '- Active B [id: d002; added: 2026-10-01]',
+    '- Active C [id: d003; added: 2026-10-01]',
+    '- Active D [id: d004; added: 2026-10-01]',
+    '',
+    '## Index',
+  ].join('\n') + '\n')
+  const updatedTidied = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
+  writeFileSync(join(b2Dir, 'tidied.json'), JSON.stringify({ ...updatedTidied, day: '2026-10-01', time: '2026-10-01T00:00:00.000Z' }))
+  writeFileSync(join(project, 'AGENTS.md'), '# Repo Policy\n- Updated policy v2.\n')
+  replies.push(JSON.stringify({ changes: [] }))
+  await env.rt.tidyMemoryTick()
+  assert.equal(env.requests.length, 3)
+  assert.match(env.requests[2].messages[0].content[0].text, /Updated policy v2\./)
+})
+
+test('update_bot discloses leftover memory/skills without leaking private Bots, and attach_capability warns on local-agent skills', async (t) => {
+  const vaultDir = mkdtempSync(join(tmpdir(), 'ds-bot-vault-dir-'))
+  t.after(() => rmSync(vaultDir, { recursive: true, force: true, maxRetries: 5 }))
+  const seed = JSON.parse(JSON.stringify(BASE_TEAM))
+  seed.bots.p4.workDir = vaultDir
+  seed.bots.b5 = { id: 'b5', sessionId: 'b5', name: 'LocalCli', role: 'CLI Worker', model: 'local-claude-code/sonnet', instructions: '', capabilities: [], createdAt: 5 }
+  seed.capabilities = {
+    items: {
+      'old-skill': { name: 'old-skill', kind: 'skill', description: 'Old workflow', content: 'Do old steps.' },
+      'demo-mcp': { name: 'demo-mcp', kind: 'mcp', transport: 'streamable-http', url: 'http://127.0.0.1:9999/mcp', description: 'MCP' },
+    },
+  }
+  seed.bots.b2.capabilities = ['old-skill']
+
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tools-hyg-'))
+  mkdirSync(join(home, 'memory', 'bots', 'b2'), { recursive: true })
+  mkdirSync(join(home, 'memory', 'bots', 'p4'), { recursive: true })
+  writeFileSync(join(home, 'memory', 'bots', 'b2', 'MEMORY.md'), '# Memory\n\n- Old fact [id: x001; added: 2026-10-01]\n\n## Index\n')
+  writeFileSync(join(home, 'memory', 'bots', 'p4', 'MEMORY.md'), '# Memory\n\n- Private secret note [id: p001; added: 2026-10-01]\n\n## Index\n')
+
+  const env = start({ seed, home })
+  t.after(() => env.stop())
+  await env.call('state')
+
+  // Public Bot role change discloses leftover saved memory & attached skill.
+  const pubRes = await env.tool('update_bot', { bot: 'Coder', role: 'Reviewer' }, 'm1')
+  assert.match(pubRes, /Updated Coder\./)
+  assert.match(pubRes, /1 saved memory entry and 1 attached skill/)
+
+  // Main Bot cannot alter a private Bot's settings (and must not leak its memory count);
+  // a private Bot updating itself still receives its own hygiene note.
+  const privByMain = await env.tool('update_bot', { bot: 'Vault', role: 'Archive' }, 'm1')
+  assert.match(privByMain, /private Bot/)
+  assert.doesNotMatch(privByMain, /saved memory/)
+  const privSelf = await env.tool('update_bot', { role: 'Archive' }, 'p4')
+  assert.match(privSelf, /Updated Vault\. Note: Vault still has 1 saved memory entry/)
+
+  // Attaching a runtime skill to a local-agent Bot appends a clear warning; MCP does not.
+  const skillAttach = await env.tool('attach_capability', { name: 'old-skill', bot: 'LocalCli' }, 'm1')
+  assert.match(skillAttach, /local agent CLI, which does not load DS Bot runtime skills/)
+  const mcpAttach = await env.tool('attach_capability', { name: 'demo-mcp', bot: 'LocalCli' }, 'm1')
+  assert.doesNotMatch(mcpAttach, /does not load DS Bot runtime skills/)
+})
