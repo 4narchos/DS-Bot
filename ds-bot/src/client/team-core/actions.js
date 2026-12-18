@@ -1443,6 +1443,11 @@ export function assembleTeamActions({
       baseActions.closePanel()
       host.afterClosePanel?.()
     },
+    // The name field only exists in the full sidebar, so a rename asked for from the rail opens it first.
+    beginSectionRename: (id) => {
+      baseActions.beginSectionRename(id)
+      if (store.sidebarPref.getSnapshot() === 'rail') store.setSidebarPref('open')
+    },
     closeOverlay: () => {
       if (ui.getSnapshot().groupActivity) {
         actions.closeGroupActivity()

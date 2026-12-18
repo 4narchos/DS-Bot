@@ -10,19 +10,18 @@ const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 // The sidebar's components run as plain functions over a minimal React stand-in,
 // as in sidebar-switch.test.js.
 const { outputFiles } = await build({
-  stdin: { contents: "export { TeamSidebar, useOpenForRename } from './src/client/sidebar.js'", resolveDir: PLUGIN },
+  stdin: { contents: "export { TeamSidebar } from './src/client/sidebar.js'", resolveDir: PLUGIN },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
-let hookRun = null
 const react = {
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
   useCallback: fn => fn,
   useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: Symbol('Fragment'),
-  useEffect: (effect, deps) => { hookRun?.effects.push({ effect, deps }) }, useLayoutEffect() {}, useState: initial => [initial, () => {}],
-  useMemo: make => make(), useRef: current => (hookRun ? hookRun.ref(current) : { current }), useId: () => 'id',
+  useEffect() {}, useLayoutEffect() {}, useState: initial => [initial, () => {}],
+  useMemo: make => make(), useRef: current => ({ current }), useId: () => 'id',
 }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
@@ -30,7 +29,7 @@ runInNewContext(outputFiles[0].text, {
   document: { body: {}, documentElement: { hasAttribute: () => false }, querySelector: () => null },
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: child => child } : {}),
 })
-const { TeamSidebar, useOpenForRename } = module.exports
+const { TeamSidebar } = module.exports
 
 const expand = (node) => {
   if (Array.isArray(node)) return node.map(expand)
@@ -113,40 +112,4 @@ test('the rail marks no pin on a row', () => {
   })
   assert.equal(walk(tree, node => node.props?.['data-bot-id'] !== undefined).length, 2)
   assert.equal(walk(tree, named('bt-pin')).length, 0)
-})
-
-// A small stand-in for React's bookkeeping, for one hook: refs live across renders,
-// and an effect runs on the first render and whenever its dependency list changed.
-function hookHarness(hook) {
-  const seen = []
-  const refs = []
-  return (...args) => {
-    const effects = []
-    let at = 0
-    hookRun = { effects, ref: (initial) => { const i = at++; refs[i] ??= { current: initial }; return refs[i] } }
-    hook(...args)
-    hookRun = null
-    effects.forEach(({ effect, deps }, i) => {
-      const before = seen[i]
-      seen[i] = deps
-      if (!before || !deps || deps.some((dep, j) => !Object.is(dep, before[j]))) effect()
-    })
-  }
-}
-
-test('a rename that starts in the rail opens the full sidebar, and going back to the rail ends it', () => {
-  const calls = []
-  const actions = { setSidebarPref: pref => calls.push(`pref:${pref}`), endSectionRename: () => calls.push('end') }
-  const render = hookHarness(useOpenForRename)
-  render(null, false, actions)
-  assert.deepEqual(calls, [])
-  render('sec-1', false, actions)
-  assert.deepEqual(calls, ['pref:open'])
-  render('sec-1', true, actions)
-  assert.deepEqual(calls, ['pref:open'])
-  render('sec-1', false, actions)
-  assert.deepEqual(calls, ['pref:open', 'end'])
-  render(null, false, actions)
-  render('sec-1', false, actions)
-  assert.deepEqual(calls, ['pref:open', 'end', 'pref:open'])
 })
