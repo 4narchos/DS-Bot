@@ -27734,19 +27734,37 @@ function literalSpans(text) {
     }
     return { start: s, end: closeEnd };
   };
-  const matchInlineCodeAt = (pos, lineEnd2) => {
-    let run2 = 0;
-    while (pos + run2 < lineEnd2 && value.charCodeAt(pos + run2) === 96) run2 += 1;
-    let j = pos + run2;
+  const indexBacktickRuns = (lineStart, lineEnd2) => {
+    const runs = /* @__PURE__ */ new Map();
+    let j = lineStart;
     while (j < lineEnd2) {
       if (value.charCodeAt(j) === 96) {
-        let closeRun = 1;
-        while (j + closeRun < lineEnd2 && value.charCodeAt(j + closeRun) === 96) closeRun += 1;
-        if (closeRun === run2) return j + closeRun;
-        j += closeRun;
+        const start = j;
+        while (j < lineEnd2 && value.charCodeAt(j) === 96) j += 1;
+        const runLen = j - start;
+        let entry = runs.get(runLen);
+        if (!entry) {
+          entry = { starts: [], cursor: 0 };
+          runs.set(runLen, entry);
+        }
+        entry.starts.push(start);
       } else {
         j += 1;
       }
+    }
+    return runs;
+  };
+  const matchInlineCodeAt = (pos, lineEnd2, btRuns) => {
+    let run2 = 0;
+    while (pos + run2 < lineEnd2 && value.charCodeAt(pos + run2) === 96) run2 += 1;
+    const entry = btRuns.get(run2);
+    if (!entry) return -1;
+    const afterOpen = pos + run2;
+    while (entry.cursor < entry.starts.length && entry.starts[entry.cursor] < afterOpen) {
+      entry.cursor += 1;
+    }
+    if (entry.cursor < entry.starts.length) {
+      return entry.starts[entry.cursor] + run2;
     }
     return -1;
   };
@@ -27757,7 +27775,6 @@ function literalSpans(text) {
       if (lastCloseParen < pos) return -1;
       let k = pos + 1;
       while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
-      let pDepth = 1;
       if (k < lineEnd2 && value.charCodeAt(k) === 60) {
         k += 1;
         while (k < lineEnd2 && value.charCodeAt(k) !== 62) {
@@ -27771,7 +27788,25 @@ function literalSpans(text) {
         }
         if (k >= lineEnd2 || value.charCodeAt(k) !== 62) return -1;
         k += 1;
+        const hadSpace = k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9);
+        while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+        if (k >= lineEnd2) return -1;
+        const q2 = value.charCodeAt(k);
+        if (q2 === 41) return k + 1;
+        if (hadSpace && (q2 === 34 || q2 === 39)) {
+          k += 1;
+          while (k < lineEnd2 && value.charCodeAt(k) !== q2) {
+            if (value.charCodeAt(k) === 92 && k + 1 < lineEnd2) k += 2;
+            else k += 1;
+          }
+          if (k >= lineEnd2 || value.charCodeAt(k) !== q2) return -1;
+          k += 1;
+          while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+          return k < lineEnd2 && value.charCodeAt(k) === 41 ? k + 1 : -1;
+        }
+        return -1;
       }
+      let pDepth = 1;
       while (k < lineEnd2 && pDepth > 0) {
         const c = value.charCodeAt(k);
         if (c === 92 && k + 1 < lineEnd2) {
@@ -27838,6 +27873,7 @@ function literalSpans(text) {
       continue;
     }
     const bracketStack = [];
+    let btRuns = null;
     let lastCloseParen = -2;
     let p = i;
     while (p < contentEnd) {
@@ -27847,7 +27883,8 @@ function literalSpans(text) {
         continue;
       }
       if (c === 96) {
-        const closeEnd = matchInlineCodeAt(p, contentEnd);
+        if (btRuns === null) btRuns = indexBacktickRuns(p, contentEnd);
+        const closeEnd = matchInlineCodeAt(p, contentEnd, btRuns);
         if (closeEnd !== -1) {
           pushSpan(p, closeEnd);
           p = closeEnd;
@@ -27865,8 +27902,9 @@ function literalSpans(text) {
         if (c === 93 && bracketStack.length > 0) {
           const open = bracketStack.pop();
           if (lastCloseParen === -2 && p + 1 < contentEnd && value.charCodeAt(p + 1) === 40) {
-            lastCloseParen = value.lastIndexOf(")", contentEnd - 1);
-            if (lastCloseParen < i) lastCloseParen = -1;
+            let q2 = contentEnd - 1;
+            while (q2 >= i && value.charCodeAt(q2) !== 41) q2 -= 1;
+            lastCloseParen = q2 >= i ? q2 : -1;
           }
           const linkEnd = matchLinkDestAfter(p + 1, contentEnd, lastCloseParen);
           if (linkEnd !== -1) {

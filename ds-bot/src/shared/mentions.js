@@ -132,19 +132,41 @@ export function literalSpans(text) {
     }
     return { start: s, end: closeEnd }
   }
-  const matchInlineCodeAt = (pos, lineEnd) => {
-    let run = 0
-    while (pos + run < lineEnd && value.charCodeAt(pos + run) === 96) run += 1
-    let j = pos + run
+  // Single-pass per-line backtick run index (lazy: allocated only on lines containing `` ` ``).
+  // Maps run length -> sorted start offsets of maximal backtick runs on the current line,
+  // with a monotonic cursor per length so backtick runs of increasing lengths (1, 2, 3..k)
+  // stay strictly O(lineLen) instead of O(n^1.5).
+  const indexBacktickRuns = (lineStart, lineEnd) => {
+    const runs = new Map()
+    let j = lineStart
     while (j < lineEnd) {
       if (value.charCodeAt(j) === 96) {
-        let closeRun = 1
-        while (j + closeRun < lineEnd && value.charCodeAt(j + closeRun) === 96) closeRun += 1
-        if (closeRun === run) return j + closeRun
-        j += closeRun
+        const start = j
+        while (j < lineEnd && value.charCodeAt(j) === 96) j += 1
+        const runLen = j - start
+        let entry = runs.get(runLen)
+        if (!entry) {
+          entry = { starts: [], cursor: 0 }
+          runs.set(runLen, entry)
+        }
+        entry.starts.push(start)
       } else {
         j += 1
       }
+    }
+    return runs
+  }
+  const matchInlineCodeAt = (pos, lineEnd, btRuns) => {
+    let run = 0
+    while (pos + run < lineEnd && value.charCodeAt(pos + run) === 96) run += 1
+    const entry = btRuns.get(run)
+    if (!entry) return -1
+    const afterOpen = pos + run
+    while (entry.cursor < entry.starts.length && entry.starts[entry.cursor] < afterOpen) {
+      entry.cursor += 1
+    }
+    if (entry.cursor < entry.starts.length) {
+      return entry.starts[entry.cursor] + run
     }
     return -1
   }
@@ -155,7 +177,6 @@ export function literalSpans(text) {
       if (lastCloseParen < pos) return -1
       let k = pos + 1
       while (k < lineEnd && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1
-      let pDepth = 1
       if (k < lineEnd && value.charCodeAt(k) === 60 /* < */) {
         k += 1
         while (k < lineEnd && value.charCodeAt(k) !== 62 /* > */) {
@@ -166,7 +187,27 @@ export function literalSpans(text) {
         }
         if (k >= lineEnd || value.charCodeAt(k) !== 62) return -1
         k += 1
+        // After `<dest>`, only optional whitespace + optional quoted title + `)` is valid;
+        // never fall through to the bare-URL paren loop.
+        const hadSpace = k < lineEnd && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)
+        while (k < lineEnd && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1
+        if (k >= lineEnd) return -1
+        const q = value.charCodeAt(k)
+        if (q === 41 /* ) */) return k + 1
+        if (hadSpace && (q === 34 || q === 39)) {
+          k += 1
+          while (k < lineEnd && value.charCodeAt(k) !== q) {
+            if (value.charCodeAt(k) === 92 && k + 1 < lineEnd) k += 2
+            else k += 1
+          }
+          if (k >= lineEnd || value.charCodeAt(k) !== q) return -1
+          k += 1
+          while (k < lineEnd && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1
+          return k < lineEnd && value.charCodeAt(k) === 41 ? k + 1 : -1
+        }
+        return -1
       }
+      let pDepth = 1
       while (k < lineEnd && pDepth > 0) {
         const c = value.charCodeAt(k)
         if (c === 92 && k + 1 < lineEnd) { k += 2; continue }
@@ -230,13 +271,15 @@ export function literalSpans(text) {
     }
     // Single-pass linear scan of this line for inline code spans and balanced [...] links.
     const bracketStack = []
+    let btRuns = null
     let lastCloseParen = -2
     let p = i
     while (p < contentEnd) {
       const c = value.charCodeAt(p)
       if (c === 92 /* \ */ && p + 1 < contentEnd) { p += 2; continue }
       if (c === 96 /* ` */) {
-        const closeEnd = matchInlineCodeAt(p, contentEnd)
+        if (btRuns === null) btRuns = indexBacktickRuns(p, contentEnd)
+        const closeEnd = matchInlineCodeAt(p, contentEnd, btRuns)
         if (closeEnd !== -1) {
           // Always record inline code; if an enclosing `[` closes into a link later,
           // pushSpan pops any inner spans covered by that outer link.
@@ -256,8 +299,9 @@ export function literalSpans(text) {
         if (c === 93 /* ] */ && bracketStack.length > 0) {
           const open = bracketStack.pop()
           if (lastCloseParen === -2 && p + 1 < contentEnd && value.charCodeAt(p + 1) === 40) {
-            lastCloseParen = value.lastIndexOf(')', contentEnd - 1)
-            if (lastCloseParen < i) lastCloseParen = -1
+            let q = contentEnd - 1
+            while (q >= i && value.charCodeAt(q) !== 41) q -= 1
+            lastCloseParen = q >= i ? q : -1
           }
           const linkEnd = matchLinkDestAfter(p + 1, contentEnd, lastCloseParen)
           if (linkEnd !== -1) {
