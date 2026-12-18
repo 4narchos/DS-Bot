@@ -1108,6 +1108,7 @@ export class AcpEngine {
           } else {
             session.configOptions = update.configOptions
             session.ownConfigOptions = []
+            session.configGeneration = (session.configGeneration ?? 0) + 1
             session.modes = update.modes?.availableModes ?? session.modes
           }
         }
