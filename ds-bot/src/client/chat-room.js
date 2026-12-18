@@ -68,14 +68,25 @@ let roomHold = 0
 let leftOwner = null
 const DEFAULT_HOLD_OWNER = Symbol('default-hold')
 const holdOwners = new Set()
+const inlineTransitionOwners = new Set()
+const touchedPanes = new Map()
 const canWriteLeft = owner => owner === undefined || (owner !== null && (leftOwner === null || leftOwner === owner))
 
 const clearColumnLeft = (clearTransition = false) => {
   if (typeof document === 'undefined') return
   for (const col of document.querySelectorAll('[data-bt-center]')) {
     writeMargin('left', null, col.style)
-    if (clearTransition && holdOwners.size === 0) col.style.removeProperty('transition')
+    if (clearTransition && inlineTransitionOwners.size === 0) col.style.removeProperty('transition')
   }
+}
+
+const restoreTrackedPanes = () => {
+  for (const [pane, entry] of touchedPanes) {
+    if (pane.isConnected && pane.style.left === entry.written) {
+      pane.style.left = entry.saved
+    }
+  }
+  touchedPanes.clear()
 }
 
 const clearRuleHoldIfIdle = () => {
@@ -95,9 +106,11 @@ export const chatRoom = {
     const superseded = prev !== null && prev !== owner
     leftOwner = owner
     if (superseded) {
-      const hadHold = holdOwners.delete(prev)
-      clearColumnLeft(hadHold)
-      if (hadHold) clearRuleHoldIfIdle()
+      const hadRuleHold = holdOwners.delete(prev)
+      const hadInlineTransition = inlineTransitionOwners.delete(prev)
+      clearColumnLeft(hadInlineTransition)
+      restoreTrackedPanes()
+      if (hadRuleHold) clearRuleHoldIfIdle()
     }
   },
   /** Whether `owner` currently holds the left-column offset. */
@@ -112,10 +125,12 @@ export const chatRoom = {
     if (owner === null || (owner !== undefined && leftOwner !== owner)) return false
     const prev = leftOwner
     leftOwner = null
-    const hadHold = prev !== null && holdOwners.delete(prev)
+    const hadRuleHold = prev !== null && holdOwners.delete(prev)
+    const hadInlineTransition = prev !== null && inlineTransitionOwners.delete(prev)
     if (typeof document !== 'undefined') {
-      clearColumnLeft(hadHold)
-      if (hadHold) clearRuleHoldIfIdle()
+      clearColumnLeft(hadInlineTransition)
+      restoreTrackedPanes()
+      if (hadRuleHold) clearRuleHoldIfIdle()
       margin('left', null, roomRule().style)
       document.documentElement?.style?.setProperty('--bt-left-inset', '0px')
     }
@@ -138,6 +153,36 @@ export const chatRoom = {
   setColumnLeft(column, width, owner) {
     if (!canWriteLeft(owner)) return
     writeMargin('left', width, column.style)
+  },
+  /** Write an inline transition on a center column, tracked separately from rule-level holds. */
+  setColumnTransition(column, value, owner = DEFAULT_HOLD_OWNER) {
+    if (owner === null) return
+    if (owner !== DEFAULT_HOLD_OWNER && !canWriteLeft(owner)) return
+    inlineTransitionOwners.add(owner)
+    column.style.setProperty('transition', value, 'important')
+  },
+  /** Release an owner's inline transition claim and remove the inline property when no owner remains. */
+  clearColumnTransitions(columns, owner = DEFAULT_HOLD_OWNER) {
+    if (owner === null) return
+    const hadOwner = inlineTransitionOwners.delete(owner)
+    if (owner !== DEFAULT_HOLD_OWNER && !canWriteLeft(owner) && !hadOwner) return
+    if (inlineTransitionOwners.size > 0) return
+    for (const column of columns) column.style.removeProperty('transition')
+  },
+  /** Write a pane's inline `left` during left-column drag/spring while recording its pre-drag baseline. */
+  setPaneLeft(pane, leftPx, owner) {
+    if (!canWriteLeft(owner)) return
+    const next = `${leftPx}px`
+    const existing = touchedPanes.get(pane)
+    if (existing === undefined) touchedPanes.set(pane, { saved: pane.style.left, written: next })
+    else existing.written = next
+    pane.style.left = next
+  },
+  /** Restore any panes still holding this owner's transient inline `left`, or drop tracking when landed. */
+  finishPanes(owner, { restore = false } = {}) {
+    if (!canWriteLeft(owner)) return
+    if (restore) restoreTrackedPanes()
+    else touchedPanes.clear()
   },
   /** While on, a margin change lands at once instead of gliding. */
   hold(on, owner = DEFAULT_HOLD_OWNER) {

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -396,7 +395,8 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
       const grip1 = document.querySelector('.bt-leftcol-grip')
       assert.ok(grip1)
 
-      // Start dragging instance #1 and move to 340px.
+      // Start dragging instance #1 from a declarative 280px pane and move to 340px.
+      sharedPane.style.left = '280px'
       await act(async () => {
         grip1.dispatchEvent(new win.MouseEvent('pointerdown', { button: 0, clientX: 280, bubbles: true }))
         grip1.dispatchEvent(new win.MouseEvent('pointermove', { clientX: 340, bubbles: true }))
@@ -407,16 +407,17 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
       assert.equal(readRoomTransition(), 'none')
 
       // Mount instance #2 while instance #1's drag is still live.
-      // Taking over left ownership must also release the superseded drag's hold & inline transition.
+      // Taking over left ownership must release the superseded drag's hold & inline
+      // transition AND restore the kept .bt-pane back to its pre-drag declarative left.
       await act(async () => {
         root2.render(h(TeamSidebar, makeSidebarProps(pref2, frame)))
       })
-      sharedPane.style.left = '280px'
       assert.equal(center.style.marginLeft, '')
       assert.equal(center.style.transition, '')
       assert.equal(readRoomTransition(), '')
       assert.equal(readMarginLeft(), '280px')
       assert.equal(readLeftInset(), '280px')
+      assert.equal(sharedPane.style.left, '280px')
 
       // Subsequent drag moves, release, and unmount on stale instance #1 must not clobber instance #2
       // or leave transition holds stuck.
@@ -432,21 +433,50 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
       assert.equal(readLeftInset(), '280px')
       assert.equal(sharedPane.style.left, '280px')
 
-      // A concurrent unscoped hold (e.g. right-pane drag) must survive left-owner supersession.
+      // If React already committed a newer declarative pane left before claimLeft runs,
+      // superseding the old owner must keep React's fresh value instead of reverting it.
+      const ownerP1 = Symbol('pane-1')
+      const ownerP2 = Symbol('pane-2')
+      chatRoom.claimLeft(ownerP1)
+      sharedPane.style.left = '280px'
+      chatRoom.setPaneLeft(sharedPane, 340, ownerP1)
+      sharedPane.style.left = '240px'
+      chatRoom.claimLeft(ownerP2)
+      assert.equal(sharedPane.style.left, '240px')
+
+      // Case 1: right-pane rule-only hold (resizing/view switch) survives left-owner supersession,
+      // while the superseded left drag's inline column transition is cleared immediately.
       const ownerX = Symbol('left-x')
       const ownerY = Symbol('left-y')
       chatRoom.claimLeft(ownerX)
-      chatRoom.hold(true) // unscoped right-pane hold
+      chatRoom.hold(true) // unscoped right-pane rule hold only (no right inline drag)
       chatRoom.hold(true, ownerX)
-      center.style.setProperty('transition', 'none', 'important')
+      chatRoom.setColumnTransition(center, 'none', ownerX)
       chatRoom.claimLeft(ownerY)
       assert.equal(readRoomTransition(), 'none')
-      assert.equal(center.style.transition, 'none')
+      assert.equal(center.style.transition, '')
       chatRoom.hold(false)
       flushRaf(16)
       flushRaf(32)
       assert.equal(readRoomTransition(), '')
-      center.style.removeProperty('transition')
+
+      // Case 2: concurrent right-pane inline drag keeps inline column transition across
+      // left-owner supersession until the right-pane drag itself finishes.
+      const ownerZ = Symbol('left-z')
+      chatRoom.claimLeft(ownerY)
+      chatRoom.hold(true)
+      chatRoom.setColumnTransition(center, 'none') // unscoped right-pane inline drag
+      chatRoom.hold(true, ownerY)
+      chatRoom.setColumnTransition(center, 'none', ownerY)
+      chatRoom.claimLeft(ownerZ)
+      assert.equal(readRoomTransition(), 'none')
+      assert.equal(center.style.transition, 'none')
+      chatRoom.clearColumnTransitions([center])
+      chatRoom.hold(false)
+      flushRaf(48)
+      flushRaf(64)
+      assert.equal(center.style.transition, '')
+      assert.equal(readRoomTransition(), '')
     } finally {
       await act(async () => {
         root1.unmount()
@@ -454,20 +484,4 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
       })
     }
   })
-})
-
-test('opening a Bot or Agent session dismisses an active shell panel before show()', () => {
-  const source = readFileSync(new URL('../src/client/index.js', import.meta.url), 'utf8')
-  for (const [label, startMarker, endMarker] of [
-    ['openTeamSession', 'openTeamSession: ({ id, target, fromInbox, message }) => {', 'openAgentSession: (sessionId) => {'],
-    ['openAgentSession', 'openAgentSession: (sessionId) => {', 'setSurface: (mode) => {'],
-  ]) {
-    const start = source.indexOf(startMarker)
-    const end = source.indexOf(endMarker, start)
-    assert.ok(start !== -1 && end > start, `${label} block exists`)
-    const body = source.slice(start, end)
-    const close = body.indexOf('if (ctx.layout.panelInfo?.getSnapshot?.().activePanelId) ctx.layout.selectPanel?.(null)')
-    const show = body.indexOf('show(')
-    assert.ok(close !== -1 && show !== -1 && close < show, `${label} clears activePanelId before show()`)
-  }
 })

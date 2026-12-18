@@ -49912,13 +49912,23 @@ var roomHold = 0;
 var leftOwner = null;
 var DEFAULT_HOLD_OWNER = /* @__PURE__ */ Symbol("default-hold");
 var holdOwners = /* @__PURE__ */ new Set();
+var inlineTransitionOwners = /* @__PURE__ */ new Set();
+var touchedPanes = /* @__PURE__ */ new Map();
 var canWriteLeft = (owner) => owner === void 0 || owner !== null && (leftOwner === null || leftOwner === owner);
 var clearColumnLeft = (clearTransition = false) => {
   if (typeof document === "undefined") return;
   for (const col of document.querySelectorAll("[data-bt-center]")) {
     writeMargin("left", null, col.style);
-    if (clearTransition && holdOwners.size === 0) col.style.removeProperty("transition");
+    if (clearTransition && inlineTransitionOwners.size === 0) col.style.removeProperty("transition");
   }
+};
+var restoreTrackedPanes = () => {
+  for (const [pane, entry] of touchedPanes) {
+    if (pane.isConnected && pane.style.left === entry.written) {
+      pane.style.left = entry.saved;
+    }
+  }
+  touchedPanes.clear();
 };
 var clearRuleHoldIfIdle = () => {
   if (holdOwners.size > 0 || typeof document === "undefined") return;
@@ -49938,9 +49948,11 @@ var chatRoom = {
     const superseded = prev !== null && prev !== owner;
     leftOwner = owner;
     if (superseded) {
-      const hadHold = holdOwners.delete(prev);
-      clearColumnLeft(hadHold);
-      if (hadHold) clearRuleHoldIfIdle();
+      const hadRuleHold = holdOwners.delete(prev);
+      const hadInlineTransition = inlineTransitionOwners.delete(prev);
+      clearColumnLeft(hadInlineTransition);
+      restoreTrackedPanes();
+      if (hadRuleHold) clearRuleHoldIfIdle();
     }
   },
   /** Whether `owner` currently holds the left-column offset. */
@@ -49955,10 +49967,12 @@ var chatRoom = {
     if (owner === null || owner !== void 0 && leftOwner !== owner) return false;
     const prev = leftOwner;
     leftOwner = null;
-    const hadHold = prev !== null && holdOwners.delete(prev);
+    const hadRuleHold = prev !== null && holdOwners.delete(prev);
+    const hadInlineTransition = prev !== null && inlineTransitionOwners.delete(prev);
     if (typeof document !== "undefined") {
-      clearColumnLeft(hadHold);
-      if (hadHold) clearRuleHoldIfIdle();
+      clearColumnLeft(hadInlineTransition);
+      restoreTrackedPanes();
+      if (hadRuleHold) clearRuleHoldIfIdle();
       margin("left", null, roomRule().style);
       document.documentElement?.style?.setProperty("--bt-left-inset", "0px");
     }
@@ -49981,6 +49995,36 @@ var chatRoom = {
   setColumnLeft(column, width, owner) {
     if (!canWriteLeft(owner)) return;
     writeMargin("left", width, column.style);
+  },
+  /** Write an inline transition on a center column, tracked separately from rule-level holds. */
+  setColumnTransition(column, value, owner = DEFAULT_HOLD_OWNER) {
+    if (owner === null) return;
+    if (owner !== DEFAULT_HOLD_OWNER && !canWriteLeft(owner)) return;
+    inlineTransitionOwners.add(owner);
+    column.style.setProperty("transition", value, "important");
+  },
+  /** Release an owner's inline transition claim and remove the inline property when no owner remains. */
+  clearColumnTransitions(columns2, owner = DEFAULT_HOLD_OWNER) {
+    if (owner === null) return;
+    const hadOwner = inlineTransitionOwners.delete(owner);
+    if (owner !== DEFAULT_HOLD_OWNER && !canWriteLeft(owner) && !hadOwner) return;
+    if (inlineTransitionOwners.size > 0) return;
+    for (const column of columns2) column.style.removeProperty("transition");
+  },
+  /** Write a pane's inline `left` during left-column drag/spring while recording its pre-drag baseline. */
+  setPaneLeft(pane, leftPx, owner) {
+    if (!canWriteLeft(owner)) return;
+    const next = `${leftPx}px`;
+    const existing = touchedPanes.get(pane);
+    if (existing === void 0) touchedPanes.set(pane, { saved: pane.style.left, written: next });
+    else existing.written = next;
+    pane.style.left = next;
+  },
+  /** Restore any panes still holding this owner's transient inline `left`, or drop tracking when landed. */
+  finishPanes(owner, { restore = false } = {}) {
+    if (!canWriteLeft(owner)) return;
+    if (restore) restoreTrackedPanes();
+    else touchedPanes.clear();
   },
   /** While on, a margin change lands at once instead of gliding. */
   hold(on2, owner = DEFAULT_HOLD_OWNER) {
@@ -82935,6 +82979,9 @@ function TeamSidebar(props) {
           for (const pane of state.activePanes) {
             if (pane.isConnected) pane.style.left = `${state.finalPushed}px`;
           }
+          chatRoom.finishPanes(roomOwner.current, { restore: false });
+        } else if (chatRoom.isLeftOwner(roomOwner.current)) {
+          chatRoom.finishPanes(roomOwner.current, { restore: true });
         }
         state.activePanes = [];
       },
@@ -82981,9 +83028,7 @@ function TeamSidebar(props) {
         } else if (typeof document !== "undefined") {
           chatRoom.setLeft(margin2, roomOwner.current);
         }
-        if (chatRoom.isLeftOwner(roomOwner.current)) {
-          for (const pane of state.activePanes) pane.style.left = `${paneLeft}px`;
-        }
+        for (const pane of state.activePanes) chatRoom.setPaneLeft(pane, paneLeft, roomOwner.current);
         return;
       }
       if (typeof document !== "undefined") chatRoom.setLeft(state.finalMargin, roomOwner.current);
@@ -83068,7 +83113,7 @@ function TeamSidebar(props) {
     const liveNow = state.springs.current();
     if (liveNow !== null && state.activePanes.length > 0 && chatRoom.isLeftOwner(roomOwner.current)) {
       const paneNow = docked ? Math.max(0, Math.min(ourWidth, state.snapPx(liveNow.slide))) : Math.max(0, state.snapPx(liveNow.pane));
-      for (const pane of state.activePanes) pane.style.left = `${paneNow}px`;
+      for (const pane of state.activePanes) chatRoom.setPaneLeft(pane, paneNow, roomOwner.current);
     }
     if (!isHidden && !inFlight && col) {
       col.dataset.sliding = "";
@@ -83106,7 +83151,7 @@ function TeamSidebar(props) {
     chatRoom.claimLeft(roomOwner.current);
     chatRoom.hold(true, roomOwner.current);
     const columns2 = chatRoom.columns();
-    for (const col of columns2) col.style.setProperty("transition", "none", "important");
+    for (const col of columns2) chatRoom.setColumnTransition(col, "none", roomOwner.current);
     const panes = [...document.querySelectorAll(".bt-pane")];
     let last = null;
     let liveLeft = mode;
@@ -83118,9 +83163,7 @@ function TeamSidebar(props) {
       const occupied = at3.left === "open" ? width : RAIL_WIDTH;
       const push = Math.max(0, occupied - collapsedWidthRef.current);
       for (const col of columns2) chatRoom.setColumnLeft(col, push, roomOwner.current);
-      if (chatRoom.isLeftOwner(roomOwner.current)) {
-        for (const pane of panes) pane.style.left = `${occupied}px`;
-      }
+      for (const pane of panes) chatRoom.setPaneLeft(pane, occupied, roomOwner.current);
     };
     let springUntil = 0;
     const springOff = () => {
@@ -83130,15 +83173,11 @@ function TeamSidebar(props) {
       }
       springUntil = 0;
       delete column.dataset.folding;
-      if (chatRoom.isLeftOwner(roomOwner.current)) {
-        for (const col of columns2) col.style.setProperty("transition", "none", "important");
-      }
+      for (const col of columns2) chatRoom.setColumnTransition(col, "none", roomOwner.current);
     };
     const springOn = () => {
       column.dataset.folding = "";
-      if (chatRoom.isLeftOwner(roomOwner.current)) {
-        for (const col of columns2) col.style.setProperty("transition", `margin-left ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}`, "important");
-      }
+      for (const col of columns2) chatRoom.setColumnTransition(col, `margin-left ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}`, roomOwner.current);
       springUntil = performance.now() + SPRING_SLIDE.duration;
       if (springTimer.current) clearTimeout(springTimer.current);
       springTimer.current = setTimeout(springOff, SPRING_SLIDE.duration);
@@ -83183,8 +83222,9 @@ function TeamSidebar(props) {
         }
         for (const col of columns2) {
           chatRoom.setColumnLeft(col, null, roomOwner.current);
-          if (ownsLeft) col.style.removeProperty("transition");
         }
+        chatRoom.clearColumnTransitions(columns2, roomOwner.current);
+        chatRoom.finishPanes(roomOwner.current, { restore: !commitLanded });
         column.style.removeProperty("--bt-lc-w");
         delete column.dataset.folding;
         chatRoom.hold(false, roomOwner.current);
@@ -121522,7 +121562,7 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
     setSettling(false);
     chatRoom.hold(true);
     const columns2 = chatRoom.columns();
-    for (const column of columns2) column.style.setProperty("transition", "none", "important");
+    for (const column of columns2) chatRoom.setColumnTransition(column, "none");
     const onMove = (move) => {
       next = fitWidth(from.width + from.x - move.clientX, range);
       panel.style.width = `${next}px`;
@@ -121534,10 +121574,8 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
       dragCleanup.current = null;
       grip.removeEventListener("pointermove", onMove);
       for (const name of ends) grip.removeEventListener(name, onEnd);
-      for (const column of columns2) {
-        column.style.removeProperty("margin-right");
-        column.style.removeProperty("transition");
-      }
+      for (const column of columns2) column.style.removeProperty("margin-right");
+      chatRoom.clearColumnTransitions(columns2);
       panel?.style.removeProperty("width");
     };
     const onEnd = (end) => {
@@ -125001,7 +125039,6 @@ ${rules.join("\n")}` : rules.join("\n");
       isAgentSession: (id) => isAgentSessionId(id),
       openTeamSession: ({ id, target, fromInbox, message }) => {
         ui.set((state) => state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.groupActivity || state.inbox || state.inboxTarget ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? target : null } : state);
-        if (ctx.layout.panelInfo?.getSnapshot?.().activePanelId) ctx.layout.selectPanel?.(null);
         setPlain(false);
         show2(target);
         const jump = messageJumpTarget(id, message);
@@ -125027,7 +125064,6 @@ ${rules.join("\n")}` : rules.join("\n");
         clearEarlierJump();
         const fromInbox = ui.getSnapshot().inbox === true;
         ui.set((state) => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: "details", renaming: false, tab: null, task: null, taskDeck: null }));
-        if (ctx.layout.panelInfo?.getSnapshot?.().activePanelId) ctx.layout.selectPanel?.(null);
         setPlain(true);
         show2(sessionId);
       },

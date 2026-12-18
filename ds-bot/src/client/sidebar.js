@@ -1106,6 +1106,9 @@ export function TeamSidebar(props) {
           for (const pane of state.activePanes) {
             if (pane.isConnected) pane.style.left = `${state.finalPushed}px`
           }
+          chatRoom.finishPanes(roomOwner.current, { restore: false })
+        } else if (chatRoom.isLeftOwner(roomOwner.current)) {
+          chatRoom.finishPanes(roomOwner.current, { restore: true })
         }
         state.activePanes = []
       },
@@ -1156,9 +1159,7 @@ export function TeamSidebar(props) {
         } else if (typeof document !== 'undefined') {
           chatRoom.setLeft(margin, roomOwner.current)
         }
-        if (chatRoom.isLeftOwner(roomOwner.current)) {
-          for (const pane of state.activePanes) pane.style.left = `${paneLeft}px`
-        }
+        for (const pane of state.activePanes) chatRoom.setPaneLeft(pane, paneLeft, roomOwner.current)
         return
       }
       if (typeof document !== 'undefined') chatRoom.setLeft(state.finalMargin, roomOwner.current)
@@ -1251,7 +1252,7 @@ export function TeamSidebar(props) {
       const paneNow = docked
         ? Math.max(0, Math.min(ourWidth, state.snapPx(liveNow.slide)))
         : Math.max(0, state.snapPx(liveNow.pane))
-      for (const pane of state.activePanes) pane.style.left = `${paneNow}px`
+      for (const pane of state.activePanes) chatRoom.setPaneLeft(pane, paneNow, roomOwner.current)
     }
     if (!isHidden && !inFlight && col) {
       col.dataset.sliding = ''
@@ -1304,7 +1305,7 @@ export function TeamSidebar(props) {
     chatRoom.claimLeft(roomOwner.current)
     chatRoom.hold(true, roomOwner.current)
     const columns = chatRoom.columns()
-    for (const col of columns) col.style.setProperty('transition', 'none', 'important')
+    for (const col of columns) chatRoom.setColumnTransition(col, 'none', roomOwner.current)
     const panes = [...document.querySelectorAll('.bt-pane')]
     let last = null
     let liveLeft = mode
@@ -1316,9 +1317,7 @@ export function TeamSidebar(props) {
       const occupied = at.left === 'open' ? width : RAIL_WIDTH
       const push = Math.max(0, occupied - collapsedWidthRef.current)
       for (const col of columns) chatRoom.setColumnLeft(col, push, roomOwner.current)
-      if (chatRoom.isLeftOwner(roomOwner.current)) {
-        for (const pane of panes) pane.style.left = `${occupied}px`
-      }
+      for (const pane of panes) chatRoom.setPaneLeft(pane, occupied, roomOwner.current)
     }
     // A snap crossing arms the spring for the switch's glide; the timer takes it
     // back off once the switch has had its duration, or immediately if the pointer
@@ -1328,15 +1327,11 @@ export function TeamSidebar(props) {
       if (springTimer.current) { clearTimeout(springTimer.current); springTimer.current = 0 }
       springUntil = 0
       delete column.dataset.folding
-      if (chatRoom.isLeftOwner(roomOwner.current)) {
-        for (const col of columns) col.style.setProperty('transition', 'none', 'important')
-      }
+      for (const col of columns) chatRoom.setColumnTransition(col, 'none', roomOwner.current)
     }
     const springOn = () => {
       column.dataset.folding = ''
-      if (chatRoom.isLeftOwner(roomOwner.current)) {
-        for (const col of columns) col.style.setProperty('transition', `margin-left ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}`, 'important')
-      }
+      for (const col of columns) chatRoom.setColumnTransition(col, `margin-left ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}`, roomOwner.current)
       springUntil = performance.now() + SPRING_SLIDE.duration
       if (springTimer.current) clearTimeout(springTimer.current)
       springTimer.current = setTimeout(springOff, SPRING_SLIDE.duration)
@@ -1380,8 +1375,9 @@ export function TeamSidebar(props) {
         }
         for (const col of columns) {
           chatRoom.setColumnLeft(col, null, roomOwner.current)
-          if (ownsLeft) col.style.removeProperty('transition')
         }
+        chatRoom.clearColumnTransitions(columns, roomOwner.current)
+        chatRoom.finishPanes(roomOwner.current, { restore: !commitLanded })
         column.style.removeProperty('--bt-lc-w')
         delete column.dataset.folding
         chatRoom.hold(false, roomOwner.current)
