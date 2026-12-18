@@ -9,7 +9,8 @@
 // DSH's `@deepseek-ai/dsh-mcp-client`, and every tool call runs inside DSH's `tools/execute`
 // waterfall. That waterfall is where this log listens: it sees catalog MCP plugins, saved
 // MCP capabilities and remote connectors alike, and its timing excludes the approval wait,
-// which DSH resolves before the waterfall starts.
+// which DSH resolves before the waterfall starts. The listener is registered outside the
+// secrets wrapper, so the sizes are those of what the model is given, after redaction.
 const MCP_TOOL = /^mcp__([A-Za-z0-9_-]{1,32})__(.+)$/
 const SAFE_KEY = /^[A-Za-z0-9_.-]{1,64}$/
 const SAFE_NAME = /^[A-Za-z][A-Za-z0-9]{0,63}$/
