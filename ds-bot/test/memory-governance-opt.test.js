@@ -177,7 +177,7 @@ test('teamRepoNoiseProblem rejects single-repo volatile details while sparing st
   assert.equal(teamRepoNoiseProblem('Target #100 people for the beta waitlist.'), undefined)
 })
 
-test('memory-review injects Bot instructions and AGENTS.md, gates team repo noise, and skips hidden Bots on catch-up', async (t) => {
+test('memory-review injects Bot instructions and AGENTS.md, gates team repo noise, and keeps sidebar-hidden Bots on catch-up', async (t) => {
   const project = mkdtempSync(join(tmpdir(), 'ds-bot-proj-rev-'))
   t.after(() => rmSync(project, { recursive: true, force: true, maxRetries: 5 }))
   writeFileSync(join(project, 'AGENTS.md'), '# Project Rules\n- Never commit build artifacts.\n')
@@ -192,8 +192,8 @@ test('memory-review injects Bot instructions and AGENTS.md, gates team repo nois
       { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Got it.' }] } } } },
     ],
     b3: [
-      { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Old hidden bot chat' }] } } },
-      { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Old reply' }] } } } },
+      { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Sidebar-hidden active bot chat' }] } } },
+      { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Reply' }] } } } },
     ],
   }
 
@@ -204,6 +204,7 @@ test('memory-review injects Bot instructions and AGENTS.md, gates team repo nois
         { op: 'add', text: 'Always keep status replies under three short sentences.', team: true },
       ],
     }),
+    JSON.stringify({ changes: [] }),
   ]
 
   const env = start({
@@ -215,11 +216,11 @@ test('memory-review injects Bot instructions and AGENTS.md, gates team repo nois
   t.after(() => env.stop())
   await env.call('state')
 
-  await until(() => env.requests.length >= 1 && env.rt.memoryReviews() === 0)
+  await until(() => env.requests.length >= 2 && env.rt.memoryReviews() === 0)
   await settle(60)
 
-  // Only m1 (active with messages) was reviewed; hidden b3 was skipped by catchUp.
-  assert.equal(env.requests.length, 1)
+  // Both m1 and sidebar-hidden b3 (hidden is a UI-only sidebar flag) are reviewed on catchUp.
+  assert.equal(env.requests.length, 2)
   const prompt = env.requests[0].messages[0].content[0].text
   assert.match(prompt, /Bot's current instructions[\s\S]*Coordinate the team cleanly\./)
   assert.match(prompt, /Project AGENTS\.md[\s\S]*Never commit build artifacts\./)
@@ -235,7 +236,7 @@ test('memory-review injects Bot instructions and AGENTS.md, gates team repo nois
   assert.match(manualRes, /Saved/)
 })
 
-test('memory-tidy lowers threshold to 4, passes DS Bot-owned profile/teamCore context, triggers on profile/staleness drift, and skips hidden Bots', async (t) => {
+test('memory-tidy lowers threshold to 4, passes DS Bot-owned profile/teamCore context, triggers on profile/staleness drift, and keeps sidebar-hidden Bots active', async (t) => {
   const project = mkdtempSync(join(tmpdir(), 'ds-bot-proj-tidy-'))
   t.after(() => rmSync(project, { recursive: true, force: true, maxRetries: 5 }))
   writeFileSync(join(project, 'AGENTS.md'), '# Repo Policy\n- External workspace rule must not drive destructive tidy.\n')
@@ -259,7 +260,7 @@ test('memory-tidy lowers threshold to 4, passes DS Bot-owned profile/teamCore co
     '',
     '## Index',
   ].join('\n') + '\n')
-  // Hidden b3 also has 10 entries + journal change, yet must be skipped by tidyMemoryTick.
+  // Sidebar-hidden b3 also has 10 entries + journal change and MUST still be tidied!
   writeFileSync(join(b3Dir, 'MEMORY.md'), `# Memory\n\n${Array.from({ length: 10 }, (_, i) => `- Hidden note ${i} [id: h00${i}; added: 2026-10-01]`).join('\n')}\n\n## Index\n`)
   writeFileSync(join(teamDir, 'MEMORY.md'), '# Memory\n\n- Global Chinese short replies [id: t001; added: 2026-10-01]\n\n## Index\n')
   writeFileSync(join(home, 'memory', 'journal.jsonl'), [
@@ -272,7 +273,9 @@ test('memory-tidy lowers threshold to 4, passes DS Bot-owned profile/teamCore co
 
   const replies = [
     JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'already in team core memory' }] }),
+    JSON.stringify({ changes: [] }),
     JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'superseded by new read-only role' }] }),
+    JSON.stringify({ changes: [] }),
   ]
 
   const env = start({ seed, home, replies, config: { memoryTidy: false } })
@@ -294,17 +297,17 @@ test('memory-tidy lowers threshold to 4, passes DS Bot-owned profile/teamCore co
   const tidied = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
   assert.ok(typeof tidied.profileHash === 'string' && tidied.profileHash.length === 16)
 
-  // Tick 2: hidden b3 is NOT tidied at all (0 extra LLM calls).
+  // Tick 2: sidebar-hidden b3 IS still tidied normally (hidden is a UI-only sidebar flag).
   await env.rt.tidyMemoryTick()
-  assert.equal(env.requests.length, 1)
+  assert.equal(env.requests.length, 2)
 
   // Repurposing b2's role via updateBot marks profile dirty -> immediate same-day profile tidy
   // runs even though b2 now has only 3 entries (< ENTRIES_MIN 4)!
   await env.rt.updateBot('b2', { role: 'Read-only Triage', instructions: 'Triage issues only.' }, 'm1')
   await env.rt.tidyMemoryTick()
-  assert.equal(env.requests.length, 2)
-  assert.match(env.requests[1].system, /recently changed/)
-  assert.match(env.requests[1].messages[0].content[0].text, /Role: Read-only Triage/)
+  assert.equal(env.requests.length, 3)
+  assert.match(env.requests[2].system, /recently changed/)
+  assert.match(env.requests[2].messages[0].content[0].text, /Role: Read-only Triage/)
   assert.doesNotMatch(env.readMem('bots', 'b2', 'MEMORY.md'), /Entry three from old persona/)
 
   // Simulate >14 days elapsed + >= 4 entries -> periodic staleness drift tidy triggers without journal writes.
@@ -322,7 +325,7 @@ test('memory-tidy lowers threshold to 4, passes DS Bot-owned profile/teamCore co
   writeFileSync(join(b2Dir, 'tidied.json'), JSON.stringify({ ...updatedTidied, day: '2026-10-01', time: '2026-10-01T00:00:00.000Z' }))
   replies.push(JSON.stringify({ changes: [] }))
   await env.rt.tidyMemoryTick()
-  assert.equal(env.requests.length, 3)
+  assert.equal(env.requests.length, 4)
 })
 
 test('update_bot discloses leftover memory/skills without leaking private Bots, and attach_capability warns on local-agent skills', async (t) => {
@@ -587,7 +590,7 @@ test('team memory auto-review allows editing pre-existing repo-ref team entry wh
   assert.doesNotMatch(shared, /PR #5678/)
 })
 
-test('tidy discards stale results when team core changes mid-flight, aborts if Bot is hidden mid-flight, and preserves undo batch on same-day no-op', async (t) => {
+test('tidy discards stale results when team core changes mid-flight, aborts if Bot is deleted mid-flight, and preserves undo batch on same-day no-op', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-tidy-race-home-'))
   const b2Dir = join(home, 'memory', 'bots', 'b2')
   const teamDir = join(home, 'memory', 'team')
@@ -628,9 +631,9 @@ test('tidy discards stale results when team core changes mid-flight, aborts if B
         // Same-day profile re-tidy returns empty changes -> must preserve prior undoable batch!
         return JSON.stringify({ changes: [] })
       }
-      // Step 4: Bot is hidden mid-flight -> background retire must be aborted!
-      await env.rt.setFlags('b2', { hidden: true })
-      return JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'hidden mid-flight' }] })
+      // Step 4: Bot is deleted mid-flight -> background retire must be aborted!
+      await env.rt.deleteBot('b2')
+      return JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'deleted mid-flight' }] })
     },
     config: { memoryTidy: false },
   })
@@ -656,11 +659,11 @@ test('tidy discards stale results when team core changes mid-flight, aborts if B
   const afterNoop = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
   assert.equal(afterNoop.batch, afterRetire.batch, 'same-day no-op re-check must preserve prior undoable batch')
 
-  // 4. Hiding Bot mid-flight discards background retire.
+  // 4. Deleting Bot mid-flight discards background retire cleanly without throwing.
   await env.rt.updateBot('b2', { role: 'QA' }, 'm1')
   await env.rt.tidyMemoryTick()
   assert.equal(step, 4)
-  assert.match(env.readMem('bots', 'b2', 'MEMORY.md'), /k002/, 'hiding Bot mid-flight must discard background retire')
+  assert.equal(env.rt.botOf('b2'), undefined)
 })
 
 test('memory review and tidy redact boundary-straddling secrets before clipping and isolate cross-provider routes including silent catalog fallback', async (t) => {

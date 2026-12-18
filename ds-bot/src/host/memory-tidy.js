@@ -186,18 +186,17 @@ export function installTidy(rt, memory) {
     }
   }
 
-  // Every active memory with someone to read it for: hidden/retired Bots are skipped,
-  // and a team tidy offers only its topics since what every Bot always reads is the user's to change.
-  function jobs({ includeHidden = false } = {}) {
+  // Every active memory with someone to read it for: a team tidy offers only
+  // its topics since what every Bot always reads is the user's to change.
+  function jobs() {
     const allBots = Object.values(state.bots)
     const bots = allBots
-      .filter(bot => includeHidden || bot.hidden !== true)
       .map(bot => ({ scope: ownScope(bot.id), keeper: bot, who: `one Bot, ${inlineUntrusted(bot.name)}` }))
     const rooms = Object.values(state.rooms).flatMap((room) => {
       const keeper = keeperOf(room)
       return keeper === undefined ? [] : [{ scope: groupScope(room.id), keeper, who: `one group chat, "${inlineUntrusted(room.name)}"` }]
     })
-    const main = allBots.find(bot => bot.hidden !== true && rt.isMain(bot.id)) ?? allBots.find(bot => rt.isMain(bot.id))
+    const main = allBots.find(bot => rt.isMain(bot.id))
     return [...bots, ...rooms, ...(main === undefined ? [] : [{ scope: TEAM, keeper: main, who: 'the notes a team of Bots shares' }])]
   }
   const scopeEntries = (job, files) => allEntries(job.scope.kind === 'team' ? files.slice(1) : files)
@@ -215,7 +214,7 @@ export function installTidy(rt, memory) {
       : Math.max(1, Math.floor(total / SHARE_MAX))
   )
 
-  async function tidy(job, { expiredOnly = false, reason = 'changed', manual = false } = {}) {
+  async function tidy(job, { expiredOnly = false, reason = 'changed' } = {}) {
     const key = scopeKey(job.scope)
     const day = today()
     const profileChanged = reason === 'profile'
@@ -234,7 +233,7 @@ export function installTidy(rt, memory) {
     let usedLlm = false
     let changes = []
     if (!expiredOnly && selected.length >= minEntries) {
-      if (job.scope.kind === 'bot' && !manual && rt.botOf(job.keeper.id)?.hidden === true) return
+      if (job.scope.kind === 'bot' && rt.botOf(job.keeper.id) === undefined) return
       const max = maxChangesFor(selected.length + ended.length, profileChanged)
       const tidyCacheKey = job.scope.kind === 'group'
         ? `mem-tidy:group:${job.scope.roomId}`
@@ -335,7 +334,6 @@ export function installTidy(rt, memory) {
       const cur = rt.botOf(job.keeper.id)
       if (cur === undefined) return true
       if (job.scope.kind !== 'bot') return false
-      if (!manual && cur.hidden === true) return true
       return (profileVersion.get(key) ?? 0) !== profileEpoch || profileHashOf(cur) !== profileHash
     }
     let committed = false
@@ -690,11 +688,6 @@ export function installTidy(rt, memory) {
   const offBotUpdate = rt.onBotUpdate?.(({ bot, prev }) => {
     if (!bot) return
     const key = scopeKey(ownScope(bot.id))
-    if (bot.hidden === true) {
-      failures.delete(key)
-      profileDirty.delete(key)
-      return
-    }
     if (bot.role !== prev?.role || bot.instructions !== prev?.instructions || bot.workDir !== prev?.workDir) {
       failures.delete(key)
       profileVersion.set(key, (profileVersion.get(key) ?? 0) + 1)
@@ -717,7 +710,7 @@ export function installTidy(rt, memory) {
 
   const tidyNow = async (key) => {
     await rt.load()
-    const job = jobs({ includeHidden: true }).find(item => scopeKey(item.scope) === key)
+    const job = jobs().find(item => scopeKey(item.scope) === key)
     if (job === undefined) return
     const last = await doneOfAsync(job.scope)
     const dirty = job.scope.kind === 'bot' && (
@@ -726,7 +719,7 @@ export function installTidy(rt, memory) {
       || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper))
     )
     if (dirty || last?.day !== today()) {
-      await tidy(job, { reason: dirty ? 'profile' : 'changed', manual: true })
+      await tidy(job, { reason: dirty ? 'profile' : 'changed' })
       failures.delete(key)
     }
   }

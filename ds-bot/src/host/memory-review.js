@@ -1243,7 +1243,6 @@ export function installReview(rt, memory) {
       let probed = 0
       for (const bot of Object.values(rt.state.bots)) {
         if (signal.aborted || !reviewOn()) return
-        if (bot.hidden === true) continue
         const currentSid = rt.chatOf(bot.id)
         const candidates = [currentSid]
         const prevSeg = bot.segments?.at(-1)?.sessionId
