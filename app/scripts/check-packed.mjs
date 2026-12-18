@@ -319,7 +319,7 @@ const PRIMARY_RUNTIME_SEAL_IMPORTS = [
   'actual_prefix = os.path.realpath(sys.prefix)',
   'if not (actual_prefix == expected_root or actual_prefix.startswith(expected_root + os.sep)):',
   '  raise RuntimeError(f"unexpected sys.prefix={actual_prefix} outside {expected_root}")',
-  'import json, csv, hashlib, docx, pptx, openpyxl, pandas, lxml, PIL',
+  'import json, csv, hashlib, docx, pptx, openpyxl, pandas, lxml, PIL, xlsxwriter, dateutil, six, et_xmlfile, typing_extensions',
 ].join('\n')
 
 function snapshotPrimaryRuntime(rootDir) {
@@ -359,6 +359,9 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
     const missing = !existsSync(runtimeRoot) ? runtimeRoot : pythonPath
     throw new Error(`primary-runtime seal check failed: missing ${missing}`)
   }
+  if (lstatSync(runtimeRoot).isSymbolicLink()) {
+    throw new Error(`primary-runtime seal check failed: runtime root must not be a symlink (${runtimeRoot})`)
+  }
   // Run the write-enabled Python probe against a disposable copy of primary-runtime
   // so a failing check never mutates an installed signed app bundle in place.
   const probeTmp = mkdtempSync(join(tmpdir(), 'ds-bot-runtime-seal-'))
@@ -367,9 +370,15 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
   let checkedEntries = 0
   try {
     cpSync(runtimeRoot, probeRoot, { recursive: true, verbatimSymlinks: true })
-    // Verify the probe interpreter stays strictly inside the disposable copy so an
-    // absolute symlink can never escape to mutate the signed bundle or probe host Python.
+    // Verify BOTH the disposable root (inside probeTmp) and the probe interpreter
+    // (inside probeRoot) stay strictly contained so symlinks can never escape to
+    // mutate the signed bundle or probe host Python.
+    const realProbeTmp = realpathSync(probeTmp)
     const realProbeRoot = realpathSync(probeRoot)
+    const relRoot = relative(realProbeTmp, realProbeRoot)
+    if (relRoot === '' || relRoot.startsWith('..') || isAbsolute(relRoot)) {
+      throw new Error(`primary-runtime seal check failed: disposable copy resolves outside temp dir (${realProbeRoot})`)
+    }
     const realProbePython = realpathSync(probePython)
     const relPython = relative(realProbeRoot, realProbePython)
     if (relPython === '' || relPython.startsWith('..') || isAbsolute(relPython)) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -560,6 +560,24 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
   )
   const skipped = verifyPrimaryRuntimeSeal(emptyExe, { platform: 'darwin', cwd: work, allowMissing: true, log() {} })
   assert.equal(skipped.skipped, true)
+
+  // Rejects symlinked primary-runtime root before copying or spawning Python.
+  const symApp = join(work, 'Sym.app', 'Contents', 'MacOS', 'DS Bot')
+  const symRes = join(work, 'Sym.app', 'Contents', 'Resources')
+  mkdirSync(dirname(symApp), { recursive: true })
+  mkdirSync(symRes, { recursive: true })
+  symlinkSync(runtimeRoot, join(symRes, 'primary-runtime'), process.platform === 'win32' ? 'junction' : 'dir')
+  let spawnedOnSymlink = 0
+  assert.throws(
+    () => verifyPrimaryRuntimeSeal(symApp, {
+      platform: 'darwin',
+      cwd: work,
+      log() {},
+      spawnSyncImpl: () => { spawnedOnSymlink += 1; return { status: 0, signal: null, stdout: '', stderr: '' } },
+    }),
+    /runtime root must not be a symlink/u,
+  )
+  assert.equal(spawnedOnSymlink, 0, 'must never spawn Python against a symlinked runtime root')
 })
 
 test('verifyPrimaryRuntimeSeal runs real macOS codesign --verify --deep --strict on a signed bundle (#2352)', { skip: process.platform !== 'darwin' }, (t) => {

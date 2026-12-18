@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { parsePrimaryRuntime, workspaceDependencyPaths } from '@deepseek-ai/dsh-tool-workspace-dependencies'
-import { canRunPrimaryRuntime, downloadArchive, precompilePrimaryRuntimePython, PRIMARY_RUNTIME_COMPILEALL_EXCLUDE, PRIMARY_RUNTIME_PRECOMPILED_MARKER, primaryRuntimeManifest, runtimeReusable, runtimeTarget } from '../scripts/prepare-runtime.mjs'
+import { canRunPrimaryRuntime, compileallExcludePattern, downloadArchive, precompilePrimaryRuntimePython, PRIMARY_RUNTIME_PRECOMPILED_MARKER, primaryRuntimeManifest, runtimeReusable, runtimeTarget } from '../scripts/prepare-runtime.mjs'
 
 /** An answer the download can read, standing in for fetch's Response. */
 function answer(status, body = '') {
@@ -194,10 +194,14 @@ describe('precompilePrimaryRuntimePython', () => {
         '-I', '-B', '-m', 'compileall', '-q', '-f',
         '-o', '0', '-o', '1', '-o', '2',
         '--invalidation-mode=checked-hash',
-        '-x', PRIMARY_RUNTIME_COMPILEALL_EXCLUDE,
+        '-x', compileallExcludePattern(dirname(entries.pythonPackages)),
         '-s', root,
         dirname(entries.pythonPackages),
       ])
+      // Anchored exclude regex must NOT match a parent build path containing /test/badsyntax-build/.
+      const anchoredRe = new RegExp(compileallExcludePattern('/tmp/test/badsyntax-build/payload/lib/python3.12'))
+      assert.equal(anchoredRe.test('/tmp/test/badsyntax-build/payload/lib/python3.12/json/__init__.py'), false)
+      assert.equal(anchoredRe.test('/tmp/test/badsyntax-build/payload/lib/python3.12/test/badsyntax_3131.py'), true)
       assert.equal(calls[0].options.stdio, 'inherit')
       assert.ok(calls[0].options.timeout >= 120_000)
       assert.equal(existsSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER)), true)

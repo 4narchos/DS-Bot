@@ -191,9 +191,12 @@ export function primaryRuntimeManifest(target, version) {
 }
 
 export const PRIMARY_RUNTIME_PRECOMPILED_MARKER = '.pyc-precompiled'
-// Standard CPython Makefile exclusions scoped to stdlib test fixtures so a parent
-// build/temp directory name (e.g. /tmp/badsyntax-build) can never exclude real modules.
-export const PRIMARY_RUNTIME_COMPILEALL_EXCLUDE = '(?:^|[\\\\/])test[\\\\/](?:bad_coding|badsyntax|test_lib2to3[\\\\/]data)'
+// Standard CPython Makefile exclusions anchored to stdlibDir/test/ so parent
+// build/temp directory names (e.g. /tmp/test/badsyntax-build) never exclude real modules.
+export function compileallExcludePattern(stdlibDir) {
+  const escaped = stdlibDir.replaceAll(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  return `^${escaped}[\\\\/]test[\\\\/](?:bad_coding[^\\\\/]*\\.py|badsyntax[^\\\\/]*\\.py|test_lib2to3[\\\\/]data[\\\\/])`
+}
 
 function precompiledMarkerMatches(root, manifest) {
   const markerPath = join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER)
@@ -326,7 +329,7 @@ export function precompilePrimaryRuntimePython(root, manifest, options = {}) {
         ...(force ? ['-f'] : []),
         '-o', '0', '-o', '1', '-o', '2',
         '--invalidation-mode=checked-hash',
-        '-x', PRIMARY_RUNTIME_COMPILEALL_EXCLUDE,
+        '-x', compileallExcludePattern(stdlibDir),
         '-s', root, ...targets,
       ],
       { stdio: 'inherit', timeout: 600_000 },
