@@ -1796,7 +1796,9 @@ test('local ACP Bot under a real PtcExecutor: a card answer folds by rootCallId 
   await ctx.plugin(FsLocal)
   await ctx.plugin(SubprocessLocal)
   await ctx.plugin(SandboxLocal)
-  await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
+  // Use danger-full-access in this PTC folding test so Linux CI runners without
+  // unprivileged bwrap userns can still spawn the real NodePtcRuntime worker.
+  await ctx.plugin(SandboxPolicy, { mode: 'danger-full-access' })
   await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call', timeoutMs: 30_000 })
   provideWorkingDirectoryFixture(ctx, dir)
   const adapter = makeAdapter(ctx, {}, {
