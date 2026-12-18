@@ -582,7 +582,7 @@ export function ToolImageThumb({
         loading: isInlineImageUrl(src) ? undefined : 'lazy',
         width: savedDims?.width,
         height: savedDims?.height,
-        style: reservedImageStyle(savedDims, '220px'),
+        style: reservedImageStyle(savedDims, '220px', '360px'),
         onLoad: (event) => {
           if (dimKey) imageSizeCache.set(dimKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
           setDecodedSrc(src)

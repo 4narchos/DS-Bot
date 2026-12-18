@@ -1876,7 +1876,7 @@ export function SessionTranscript({
   useUi, useRoster, useWork, useTurnClock, useHeldCards,
   useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer,
   thinkingAt, hasMore = false, quietSeq = -1, reloadEpoch = 0, forceFullMount = false,
-  scrollerRef, following = true,
+  scrollerRef, following = true, beforeBreakFollowRef,
   onDeferState, onTailHydrated, onProgrammaticScroll, registry = defaultSlots,
 }) {
   // The memoized rows read `t()` at render time, so the language travels as a prop:
@@ -1950,10 +1950,6 @@ export function SessionTranscript({
   const wasFollowingRef = useRef(following)
   const followingRef = useRef(following)
   followingRef.current = following
-  const lastScrollRef = useRef({ sessionId: null, top: 0, end: 0 })
-  if (lastScrollRef.current.sessionId !== sessionId) {
-    lastScrollRef.current = { sessionId, top: 0, end: 0 }
-  }
   const isLiveFollowingRef = useRef(false)
   isLiveFollowingRef.current = following && rowParts.live.length > 0
   useEffect(() => {
@@ -1962,13 +1958,6 @@ export function SessionTranscript({
     if (!scroller) return undefined
     const flow = scroller.querySelector('[data-bt-flow]')
     let rafId = 0
-    const noteScrollPos = () => {
-      lastScrollRef.current = {
-        sessionId,
-        top: scroller.scrollTop || 0,
-        end: Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0)),
-      }
-    }
     const reconcileAnchorDrift = () => {
       // Preserve viewport position if an already-mounted row (or image inside a tall row)
       // changed height while native Scroll Anchoring is off. Skip if the scroller already
@@ -1986,9 +1975,14 @@ export function SessionTranscript({
             noteScrollTop(scroller)
             onProgrammaticScrollRef.current?.(applied)
           }
-          noteScrollPos()
           anchorRef.current = captureViewportAnchor(scroller, flow)
           return true
+        }
+        const curScrollHeight = scroller.scrollHeight || 0
+        if (Number.isFinite(anchorRef.current.scrollHeight) && Math.abs(curScrollHeight - anchorRef.current.scrollHeight) > 1) {
+          // External scroll compensation (e.g. EarlierParts prepend) changed scrollHeight while
+          // keeping the anchor visually steady; refresh immediately so subsequent scrolls rebase cleanly.
+          anchorRef.current = captureViewportAnchor(scroller, flow)
         }
       }
       return false
@@ -2002,7 +1996,6 @@ export function SessionTranscript({
       const nextHeight = scroller.clientHeight || 0
       const nextTop = scroller.scrollTop || 0
       const nextFlowTop = flow ? (flow.offsetTop || 0) : 0
-      noteScrollPos()
       const bumpHeights = heightsDirtyRef.current
       heightsDirtyRef.current = false
       if (!followingRef.current) anchorRef.current = captureViewportAnchor(scroller, flow)
@@ -2032,65 +2025,40 @@ export function SessionTranscript({
       const curScrollHeight = scroller.scrollHeight || 0
       const curTop = scroller.scrollTop || 0
       const curEnd = Math.max(0, curScrollHeight - (scroller.clientHeight || 0))
-      const prev = lastScrollRef.current
       const anchor = anchorRef.current
-      if (followingRef.current && curEnd - curTop <= 1 && curTop > prev.top + 0.5) {
+      const hasAnchor = anchor && (anchor.el?.isConnected || anchor.rowEl?.isConnected)
+      if (followingRef.current && hasAnchor && curEnd - curTop <= 1 && curTop > anchor.scrollTop + 0.5) {
+        // Only drop a break-follow anchor if the scroller actively moved down past the
+        // anchor's own scrollTop back to the tail (never on a queued pre-capture pinTail scroll).
         anchorRef.current = null
-      } else if (anchor && (anchor.el?.isConnected || anchor.rowEl?.isConnected)) {
-        // Only rebase viewportTop for pure user scrolling (scrollHeight unchanged).
-        // Rebase unconditionally once an anchor exists (even before `following: false`
-        // rebinds this effect) so wheel/key break-follow scroll events keep viewportTop exact;
-        // programmatic scrollTop adjustments after EarlierParts/page prepends grow
-        // scrollHeight and skip rebasing to avoid double-compensation.
+      } else if (hasAnchor) {
         if (!Number.isFinite(anchor.scrollHeight) || Math.abs(curScrollHeight - anchor.scrollHeight) <= 1) {
+          // Pure user scrolling (scrollHeight unchanged): rebase viewportTop even before
+          // `following: false` rebinds this effect so negative height deltas still compensate.
           anchor.scrollTop = curTop
           anchor.viewportTop = anchor.docTop - curTop
           if (Number.isFinite(anchor.rowDocTop)) anchor.rowViewportTop = anchor.rowDocTop - curTop
+        } else if (Math.abs(computeAnchorDrift(anchor, scroller)) <= 0.5) {
+          // External scroll compensation (e.g. EarlierParts prepend) held the anchor visually
+          // steady while changing scrollHeight: refresh the anchor now so subsequent scrolls
+          // before the next rAF rebase cleanly instead of snapping back.
+          anchorRef.current = captureViewportAnchor(scroller, flow)
         }
-      } else if (
-        curEnd - curTop > 1
-        && (!followingRef.current || (curTop < prev.top - 1 && curEnd >= prev.end - 1))
-      ) {
-        // Capture an anchor immediately when non-wheel upward scrolling (e.g. scrollbar drag)
-        // breaks tail-following, before React commits `following: false` and shifts the window.
-        anchorRef.current = captureViewportAnchor(scroller, flow)
       }
-      lastScrollRef.current = { sessionId, top: curTop, end: curEnd }
       schedule()
     }
-    let touchStartY = null
+    // Single source of truth for break-follow anchor capture: Transcript invokes this ref
+    // synchronously inside `breakFollow()` (wheel/touch/keydown after nested-scroller &
+    // bubble-phase defaultPrevented checks) and inside `onScroll()` (scrollbar drag using
+    // Transcript's pinTail-synchronized `lastScrollTopRef`).
     const captureBreakAnchor = () => {
-      if (followingRef.current && !anchorRef.current) {
+      if (!anchorRef.current) {
         anchorRef.current = captureViewportAnchor(scroller, flow)
       }
     }
-    const onWheelUpCapture = (event) => {
-      if (event.deltaY < 0) captureBreakAnchor()
-    }
-    const onTouchStartCapture = (event) => {
-      touchStartY = event.touches?.[0]?.clientY ?? null
-    }
-    const onTouchMoveCapture = (event) => {
-      const y = event.touches?.[0]?.clientY
-      if (touchStartY !== null && typeof y === 'number' && y - touchStartY > 4) {
-        captureBreakAnchor()
-      }
-    }
-    const onTouchEndCapture = () => { touchStartY = null }
-    const onKeyDownCapture = (event) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
-      if (event.key !== 'PageUp' && event.key !== 'Home' && event.key !== 'ArrowUp') return
-      const tag = String(event.target?.tagName ?? '').toUpperCase()
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) return
-      captureBreakAnchor()
-    }
+    if (beforeBreakFollowRef) beforeBreakFollowRef.current = captureBreakAnchor
     sync()
     scroller.addEventListener('scroll', onScrollerScroll, { passive: true })
-    scroller.addEventListener('wheel', onWheelUpCapture, { passive: true, capture: true })
-    scroller.addEventListener('touchstart', onTouchStartCapture, { passive: true, capture: true })
-    scroller.addEventListener('touchmove', onTouchMoveCapture, { passive: true, capture: true })
-    scroller.addEventListener('touchend', onTouchEndCapture, { passive: true, capture: true })
-    scroller.addEventListener('keydown', onKeyDownCapture, true)
     let ro = null
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(onFlowResize)
@@ -2099,16 +2067,12 @@ export function SessionTranscript({
     }
     return () => {
       if (scheduleSyncRef.current === schedule) scheduleSyncRef.current = null
+      if (beforeBreakFollowRef?.current === captureBreakAnchor) beforeBreakFollowRef.current = null
       scroller.removeEventListener('scroll', onScrollerScroll)
-      scroller.removeEventListener('wheel', onWheelUpCapture, true)
-      scroller.removeEventListener('touchstart', onTouchStartCapture, true)
-      scroller.removeEventListener('touchmove', onTouchMoveCapture, true)
-      scroller.removeEventListener('touchend', onTouchEndCapture, true)
-      scroller.removeEventListener('keydown', onKeyDownCapture, true)
       ro?.disconnect()
       if (rafId !== 0) cancelAnimationFrame(rafId)
     }
-  }, [canVirtualize, scrollerRef, sessionId, following])
+  }, [canVirtualize, scrollerRef, sessionId, following, beforeBreakFollowRef])
 
   const virtualActive = canVirtualize && activeMetrics.height > 0
   useLayoutEffect(() => {
@@ -2229,13 +2193,6 @@ export function SessionTranscript({
       }
       prevTopRef.current = { sessionId, start: virtualLayout.start, topPx: virtualLayout.topPx }
       measureMountedSlice()
-      if (scroller) {
-        lastScrollRef.current = {
-          sessionId,
-          top: scroller.scrollTop || 0,
-          end: Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0)),
-        }
-      }
       anchorRef.current = !following && scroller && flow ? captureViewportAnchor(scroller, flow) : null
     }
     if (typeof onTailHydrated === 'function') onTailHydrated()

@@ -1,4 +1,4 @@
-import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { presentedFileTarget } from '../../../ds-bot/src/client/file-target.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
@@ -130,7 +130,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     : undefined
   const downloadName = defaultImageFilename(src, name, attachment?.name)
   const savedDims = dimKey ? imageSizeCache.peek(dimKey) : null
-  const imgStyle = reservedImageStyle(savedDims, '220px')
+  const imgStyle = reservedImageStyle(savedDims, '220px', '240px')
   const imgPending = !savedDims && decodedSrc !== src
   return h(Fragment, null,
     h('button', {
@@ -222,6 +222,15 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const [ctxMenu, setCtxMenu] = useState(null)
   const ref = useRef(null)
   const imgRef = useRef(null)
+
+  // Pin any already-cached blob URL synchronously during commit (before paint and before
+  // any concurrent async image load can trigger byte-budget LRU eviction).
+  useLayoutEffect(() => {
+    if (!cacheKey || !src) return undefined
+    const hit = previewImageCache.get(cacheKey)
+    if (hit === src) return previewImageCache.acquire(cacheKey, src)
+    return undefined
+  }, [cacheKey, src])
 
   useEffect(() => {
     const img = imgRef.current

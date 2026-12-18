@@ -785,6 +785,7 @@ export const Transcript = memo(function Transcript({
   const deferHeadRef = useRef(false)
   const dmVisibleRef = useRef({ count: 0, hasEarlierBridge: false })
   const maybeAutoFillRef = useRef(null)
+  const beforeBreakFollowRef = useRef(null)
   const breakFollow = useCallback((target) => {
     const node = scrollerRef.current
     if (!node || (node.scrollHeight ?? 0) <= (node.clientHeight ?? 0) + 1) return
@@ -795,7 +796,10 @@ export const Transcript = memo(function Transcript({
     if (deferHeadRef.current && keep.current === null) {
       keep.current = node.scrollHeight - node.scrollTop
     }
-    if (follow.current) follow.current = false
+    if (follow.current) {
+      if (typeof beforeBreakFollowRef.current === 'function') beforeBreakFollowRef.current()
+      follow.current = false
+    }
     setFollowing(prev => (prev ? false : prev))
   }, [scrollerRef])
 
@@ -1091,6 +1095,9 @@ export const Transcript = memo(function Transcript({
         smoothScrollRef.current.lastTop = top
         return
       }
+    }
+    if (follow.current && !atBottom && typeof beforeBreakFollowRef.current === 'function') {
+      beforeBreakFollowRef.current()
     }
     follow.current = atBottom
     setFollowing(prev => (prev === atBottom ? prev : atBottom))
@@ -1635,6 +1642,7 @@ export const Transcript = memo(function Transcript({
               forceFullMount: Boolean(messageJump) || jumpPinned,
               scrollerRef,
               following,
+              beforeBreakFollowRef,
               onDeferState: onDmDeferState,
               onTailHydrated: syncScrollAfterHydration,
               onProgrammaticScroll,

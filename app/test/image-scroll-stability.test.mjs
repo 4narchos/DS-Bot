@@ -180,6 +180,9 @@ test('createImageSizeCache, createImageCache LRU rev eviction, isInlineImageUrl,
   assert.equal(style?.aspectRatio, '800 / 600')
   assert.match(style?.width ?? '', /^min\(800px, calc\(\(min\(460px, 60vh\)\) \* 1\.333/)
   assert.doesNotMatch(style?.width ?? '', /%/, 'reservedImageStyle width must not embed % so shrink-to-fit button/flex parents do not collapse pre-decode')
+  const cappedStyle = reservedImageStyle({ width: 1000, height: 500 }, '220px', '240px')
+  assert.equal(cappedStyle?.aspectRatio, '1000 / 500')
+  assert.equal(cappedStyle?.width, 'min(1000px, 240px, calc((220px) * 2))')
   assert.deepEqual(reservedImageStyle({ width: 320, height: 240 }), { width: '320px', aspectRatio: '320 / 240' })
 })
 
@@ -240,11 +243,20 @@ test('DeliveredImage uses [data-bt-scroll] IntersectionObserver root, caches blo
     assert.equal(img2.getAttribute('src'), 'blob:test-delivered-1')
     assert.equal(img2.getAttribute('width'), '800')
     assert.equal(img2.getAttribute('height'), '600')
+    assert.equal(img2.style.aspectRatio, '800 / 600', 'remounted DeliveredImage applies reservedImageStyle aspectRatio')
+    assert.match(img2.style.width ?? '', /^min\(800px, calc\(\(min\(460px, 60vh\)\) \* 1\.333/, 'remounted DeliveredImage applies percentage-free reservedImageStyle width')
     assert.equal(second.host.querySelector('[data-bt-img-pending]'), null)
     assert.equal(second.host.querySelector('.dsb-deliverable'), null, 'remounted cached image does not flash file card')
+    // Deleting from cache while mounted must defer revocation because useLayoutEffect acquired a ref synchronously.
+    previewImageCache.delete('delivered:s-deliv:10:0')
+    assert.equal(revoked.length, 0, 'useLayoutEffect ref pins cached blob URL against premature revocation while mounted')
     await flush()
     assert.equal(downloadCalls, 1, 'remounting cached DeliveredImage issues zero duplicate file-download RPCs')
     second.unmount()
+    assert.deepEqual(revoked, ['blob:test-delivered-1'], 'deferred blob URL revokes cleanly once last mounted holder unmounts')
+
+    // Re-populate cache so the evicted-dims test below verifies cache-hit without savedDims.
+    previewImageCache.set('delivered:s-deliv:10:0', { url: 'blob:test-delivered-1', bytes: 68, isBlob: true })
 
     // Remounting when previewImageCache hits but imageSizeCache evicted keeps data-bt-img-pending until decode.
     imageSizeCache.clear()
@@ -425,6 +437,8 @@ test('UserImageThumb and ToolImageThumb track pending decode, retry exhaustion, 
     const uImg2 = u2.host.querySelector('img')
     assert.equal(uImg2?.getAttribute('width'), '480')
     assert.equal(uImg2?.getAttribute('height'), '360')
+    assert.equal(uImg2?.style.aspectRatio, '480 / 360', 'remounted UserImageThumb applies reservedImageStyle aspectRatio')
+    assert.match(uImg2?.style.width ?? '', /^min\(480px, 240px, calc\(\(220px\) \* 1\.333/, 'remounted UserImageThumb caps reservedImageStyle width at 240px without %')
     assert.equal(u2.host.querySelector('[data-bt-img-pending]'), null, 'remount with savedDims omits pending marker')
     u2.unmount()
 
@@ -455,6 +469,8 @@ test('UserImageThumb and ToolImageThumb track pending decode, retry exhaustion, 
     const tImg2 = t2.host.querySelector('img')
     assert.equal(tImg2?.getAttribute('width'), '600')
     assert.equal(tImg2?.getAttribute('height'), '400')
+    assert.equal(tImg2?.style.aspectRatio, '600 / 400', 'remounted non-compact ToolImageThumb applies reservedImageStyle aspectRatio')
+    assert.equal(tImg2?.style.width, 'min(600px, 360px, calc((220px) * 1.5))', 'remounted non-compact ToolImageThumb caps reservedImageStyle width at 360px without %')
     assert.equal(t2.host.querySelector('[data-bt-img-pending]'), null)
     t2.unmount()
 
@@ -464,6 +480,7 @@ test('UserImageThumb and ToolImageThumb track pending decode, retry exhaustion, 
     }))
     const tCompactImg = tCompact.host.querySelector('img')
     assert.equal(tCompactImg?.getAttribute('width'), null, 'compact ToolImageThumb omits dynamic reserved width')
+    assert.equal(tCompactImg?.style.width, undefined, 'compact ToolImageThumb omits inline reservedImageStyle width')
     assert.equal(tCompact.host.querySelector('[data-bt-img-pending]'), null, 'compact ToolImageThumb omits pending marker')
     tCompact.unmount()
   } finally {
@@ -679,6 +696,7 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
   Object.defineProperty(scroller, 'clientHeight', { get: () => clientHeight, configurable: true })
 
   const root = createRoot(flow)
+  const beforeBreakFollowRef = { current: null }
   const renderTranscript = ({ log, following }) => {
     flushSync(() => {
       root.render(h(SessionTranscript, {
@@ -689,6 +707,7 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
         actions: { openSession() {}, noteTurnTime() {} },
         scrollerRef,
         following,
+        beforeBreakFollowRef,
         onProgrammaticScroll: (delta) => programmaticDeltas.push(delta),
       }))
     })
@@ -705,20 +724,22 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     runRafs()
     await flushPassive()
     assert.ok(scroller.hasAttribute('data-bt-virtual'), 'SessionTranscript activated virtualization')
-    // Sync lastScrollRef at bottom (scrollTop = scrollHeight - clientHeight).
+    assert.equal(typeof beforeBreakFollowRef.current, 'function', 'SessionTranscript registers break-follow anchor hook')
+    // Sync at bottom (scrollTop = scrollHeight - clientHeight).
     scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
     scroller.setAttribute('data-bt-following-tail', 'true')
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
     runRafs()
     await flushPassive()
 
-    // Case 1 (Scrollbar drag breaking tail-follow): no wheel event fires; native scroll moves
-    // scrollTop up while following is still true, capturing an anchor before `following: false` commits.
+    // Case 1 (Scrollbar drag + pinTail queued scroll race):
+    // Transcript invokes beforeBreakFollowRef synchronously right when breaking follow; a queued
+    // scroll event at the same scrollTop (from an earlier pinTail) must NOT wipe the anchor.
     const bottomTop = scrollTop
     scrollTop = bottomTop - 220
     scroller.setAttribute('data-bt-following-tail', 'false')
+    beforeBreakFollowRef.current?.()
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
-    // Verify the first visible row stays visually fixed after `following: false` expands the virtual window above.
     const firstVisibleBeforeDrag = [...flow.querySelectorAll('[data-bt-vrow]')]
       .find(el => { const r = el.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < clientHeight })
     assert.ok(firstVisibleBeforeDrag, 'visible row exists before scrollbar-drag break')
@@ -727,7 +748,7 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     renderTranscript({ log, following: false })
     await flushPassive()
     assert.equal(Math.round(firstVisibleBeforeDrag.getBoundingClientRect().top), Math.round(visualTopBeforeDrag),
-      'scrollbar-drag break captures anchor before following=false and holds visible row visually steady')
+      'scrollbar-drag break captures anchor via beforeBreakFollowRef and holds visible row visually steady')
 
     // Case 2 (useLayoutEffect with topChanged=false): while !following, an image above the viewport
     // expands +300px before ResizeObserver/rAF runs, and a new tail message commits (totalCommitted 80 -> 81).
@@ -738,19 +759,23 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     await flushPassive()
     assert.equal(scrollTop - beforeTailCommit, 300, 'useLayoutEffect reconciles +300px upward drift even when topChanged=false')
 
-    // Case 3 (EarlierParts prepend scrollHeight guard): scrollHeight and scrollTop both grow +500px
-    // keeping the anchor visually steady; onScrollerScroll must NOT rebase viewportTop, so ResizeObserver applies 0px.
+    // Case 3 (EarlierParts prepend + immediate pre-rAF momentum scroll up):
+    // scrollHeight and scrollTop both grow +500px keeping anchor steady, then user scrolls up -60px
+    // BEFORE rAF runs; neither ResizeObserver nor rAF may double-compensate or snap back the -60px.
     extraAboveOffset += 500
     scrollTop += 500
-    const beforeEarlierRO = scrollTop
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    scrollTop -= 60
+    const afterMomentumUp = scrollTop
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
     for (const cb of roCallbacks) cb()
     runRafs()
     await flushPassive()
-    assert.equal(scrollTop, beforeEarlierRO, 'EarlierParts prepend produces zero double-compensation')
+    assert.equal(scrollTop, afterMomentumUp, 'EarlierParts prepend followed by pre-rAF momentum scroll up produces zero double-compensation or snapback')
 
-    // Case 4 (Wheel up + native scroll before effect rebind + negative height delta):
-    // Rejoin tail, wheel up, scroll up before `following: false` commits, then top rows measure shorter.
+    // Case 4 (Queued pinTail scroll right after breakFollow capture + negative height delta):
+    // Rejoin tail, pinTail moves to bottom, beforeBreakFollowRef captures at bottom, queued pinTail
+    // scroll arrives at same scrollTop (must NOT drop anchor), then user scrolls up and top rows shrink.
     scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
     scroller.setAttribute('data-bt-following-tail', 'true')
     renderTranscript({ log, following: true })
@@ -758,22 +783,20 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     runRafs()
     await flushPassive()
     scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
+    beforeBreakFollowRef.current?.()
+    // Queued pinTail scroll event arrives at bottom (same scrollTop as anchor): must preserve anchor.
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
-    runRafs()
-    await flushPassive()
-    scroller.dispatchEvent({ type: 'wheel', deltaY: -120, bubbles: true })
     scrollTop -= 200
     scroller.setAttribute('data-bt-following-tail', 'false')
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
     const firstVisibleBeforeNeg = [...flow.querySelectorAll('[data-bt-vrow]')]
       .find(el => { const r = el.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < clientHeight })
     const visualTopBeforeNeg = firstVisibleBeforeNeg.getBoundingClientRect().top
-    // Negative docDrift (-240px) larger than any top-spacer estimate growth -> total docDrift < 0.
     extraAboveOffset -= 240
     renderTranscript({ log, following: false })
     await flushPassive()
     assert.equal(Math.round(firstVisibleBeforeNeg.getBoundingClientRect().top), Math.round(visualTopBeforeNeg),
-      'rebased wheel-up anchor compensates negative height delta and holds visible row steady')
+      'queued pinTail scroll preserves break-follow anchor and compensates negative height delta cleanly')
 
     // Case 5 (Pending image shrink guard in measureMountedSlice):
     // A row previously measured at 320px temporarily shrinks to 60px while holding [data-bt-img-pending].
@@ -826,7 +849,8 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
 
     const appCss = readFileSync(join(appDir, 'ui', 'src', 'app.css'), 'utf8')
     assert.match(appCss, /\.md_markdown img\{max-width:100%;height:auto;border-radius:6px\}/)
-    assert.match(appCss, /\.dsb-uimg-btn\{[^}]*max-width:min\(240px,100%\)/)
+    assert.match(appCss, /\.dsb-uimg-btn\{[^}]*max-width:240px/)
+    assert.match(appCss, /\.dsb-uimg\{[^}]*max-width:100%/)
   } finally {
     elProto.getBoundingClientRect = origGetBCR
     if (!hadFirstElementChild) delete elProto.firstElementChild
