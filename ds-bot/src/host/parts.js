@@ -8430,9 +8430,8 @@ export function install(rt) {
     const isLocal = capabilities.isLocal
     // Capture the parent session's last event seq before async creation/routing so a
     // non-forked inherited ref stays pinned strictly to branch time.
-    const sourceSessionAtBranch = ctx.get?.('agents')?.get(fromSessionId)?.session
-      ?? ctx.get?.('sessions')?.get(fromSessionId)
-      ?? ctx.sessions?.get?.(fromSessionId)
+    const sourceSessionAtBranch = serviceOf(ctx, 'agents')?.get?.(fromSessionId)?.session
+      ?? serviceOf(ctx, 'sessions')?.get?.(fromSessionId)
     const branchThroughSeq = Number.isInteger(throughSeq) ? throughSeq : (() => {
       if (sourceSessionAtBranch === undefined || sourceSessionAtBranch === null) return undefined
       const seq = sourceSessionAtBranch.seq

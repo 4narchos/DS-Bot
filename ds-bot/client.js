@@ -3716,6 +3716,7 @@ var init_zh = __esm({
       "Loading the provider…": "正在加载提供方…",
       "Could not load the provider": "提供方加载失败",
       "The provider package is not installed": "提供方包未安装",
+      "Built-in computer use is turned off": "内置电脑操控已关闭",
       "Install it in this DSH": "在这个 DSH 里安装",
       "Run {command}, then restart DSH.": "运行 {command}，然后重启 DSH。",
       "Copy command": "复制命令",
@@ -6725,6 +6726,7 @@ var init_ja = __esm({
       "Loading the provider…": "プロバイダーを読み込み中…",
       "Could not load the provider": "プロバイダーを読み込めませんでした",
       "The provider package is not installed": "プロバイダーパッケージがインストールされていません",
+      "Built-in computer use is turned off": "内蔵のコンピュータ操作はオフです",
       "Install it in this DSH": "この DSH にインストール",
       "Run {command}, then restart DSH.": "{command} を実行してから DSH を再起動してください。",
       "Copy command": "コマンドをコピー",
@@ -11375,6 +11377,7 @@ var init_ko = __esm({
       "Loading the provider…": "제공자 불러오는 중…",
       "Could not load the provider": "제공자를 불러오지 못했습니다",
       "The provider package is not installed": "제공자 패키지가 설치되지 않았습니다",
+      "Built-in computer use is turned off": "내장 컴퓨터 제어가 꺼져 있습니다",
       "Install it in this DSH": "이 DSH에 설치",
       "Run {command}, then restart DSH.": "{command} 명령을 실행한 후 DSH를 재시작하세요.",
       "Copy command": "명령어 복사",
@@ -16026,6 +16029,7 @@ var init_es = __esm({
       "Loading the provider…": "Cargando el proveedor…",
       "Could not load the provider": "No se pudo cargar el proveedor",
       "The provider package is not installed": "El paquete del proveedor no está instalado",
+      "Built-in computer use is turned off": "El uso del ordenador integrado está desactivado",
       "Install it in this DSH": "Instalarlo en este DSH",
       "Run {command}, then restart DSH.": "Ejecuta {command} y luego reinicia DSH.",
       "Copy command": "Copiar comando",
@@ -20633,6 +20637,7 @@ var init_fr = __esm({
       "Loading the provider…": "Chargement du fournisseur…",
       "Could not load the provider": "Impossible de charger le fournisseur",
       "The provider package is not installed": "Le paquet du fournisseur n’est pas installé",
+      "Built-in computer use is turned off": "Le contrôle de l’ordinateur intégré est désactivé",
       "Install it in this DSH": "L’installer dans ce DSH",
       "Run {command}, then restart DSH.": "Exécutez {command}, puis redémarrez DSH.",
       "Copy command": "Copier la commande",
@@ -25283,6 +25288,7 @@ var init_de = __esm({
       "Loading the provider…": "Anbieter wird geladen…",
       "Could not load the provider": "Anbieter konnte nicht geladen werden",
       "The provider package is not installed": "Das Anbieterpaket ist nicht installiert",
+      "Built-in computer use is turned off": "Die integrierte Computersteuerung ist ausgeschaltet",
       "Install it in this DSH": "In diesem DSH installieren",
       "Run {command}, then restart DSH.": "Führe {command} aus und starte danach DSH neu.",
       "Copy command": "Befehl kopieren",
@@ -38224,21 +38230,24 @@ function reconcileFailedSends(chatKey, freshUsers) {
   const next = Array.isArray(list) ? list.slice() : [];
   const removed = [];
   const confirmedIds = /* @__PURE__ */ new Set();
+  const recoveredIds = /* @__PURE__ */ new Set();
   for (const item of freshUsers) {
     if (!item || typeof item !== "object") continue;
     if (item.fromQueue === true || item.durable !== true) continue;
     const itemRequestId = extractItemRequestId(item);
     if (itemRequestId === "") continue;
+    const isRecovered = item.recovered === true;
     confirmedIds.add(itemRequestId);
+    if (isRecovered) recoveredIds.add(itemRequestId);
     recordConfirmedSend(chatKey, itemRequestId);
-    const at3 = next.findIndex((entry) => entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN && nonEmptyId(entry.requestId) === itemRequestId);
+    const at3 = next.findIndex((entry) => (entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN || isRecovered && entry?.phase === DELIVERY_PHASE.NOT_DELIVERED) && nonEmptyId(entry.requestId) === itemRequestId);
     if (at3 >= 0) removed.push(...next.splice(at3, 1));
   }
   let reconciledDraft = false;
   if (confirmedIds.size > 0) {
     for (const reconciler of Array.from(draftConfirmReconcilers)) {
       try {
-        if (reconciler(chatKey, confirmedIds) === true) reconciledDraft = true;
+        if (reconciler(chatKey, confirmedIds, { recoveredIds }) === true) reconciledDraft = true;
       } catch {
       }
     }
@@ -38516,7 +38525,11 @@ function createFeedController({
         const owner = r?.byId?.[data.sessionId]?.id ?? r?.roomsById?.[data.sessionId]?.id;
         if (owner) keys.add(owner);
       }
-      const receipt = [{ requestId: reqId, durable: true }];
+      const receipt = [{
+        requestId: reqId,
+        durable: true,
+        ...data.recovered === true ? { recovered: true } : {}
+      }];
       for (const key of keys) reconcileFailedSends(key, receipt);
     }
     chat.emit(event, data);
@@ -52076,6 +52089,7 @@ var PROVIDER_TEXT = {
   occupied: ["Another computer-use provider is running", "error"],
   unsupported: ["Computer use is not available on this platform", "error"]
 };
+var providerTitle = (provider) => provider.state === "missing" && provider.reason === "builtin-off" ? "Built-in computer use is turned off" : PROVIDER_TEXT[provider.state]?.[0] ?? PROVIDER_TEXT.error[0];
 function InstallRow({ install, Row: Row4 }) {
   const [copied, setCopied] = (0, import_react25.useState)(false);
   const copy2 = () => {
@@ -52134,7 +52148,7 @@ function ComputerPage({ roster, actions, run: run2, Section: Section2, Row: Row4
       { key: "provider", title: t("Computer provider") },
       (0, import_react25.createElement)(
         Row4,
-        { label: t(PROVIDER_TEXT[provider.state]?.[0] ?? PROVIDER_TEXT.error[0]), hint: provider.message },
+        { label: t(providerTitle(provider)), hint: provider.message },
         ["error", "missing", "occupied"].includes(provider.state) && actions.computerProviderRetry ? (0, import_react25.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => {
           if (!readOnly) void run2(actions.computerProviderRetry());
         } }, t("Retry")) : null
@@ -61794,10 +61808,11 @@ function ComposerDraftChoice(props) {
 }
 
 // src/deep-view/react/canvas/design-system.js
+var SANDBOX_SANS_FONT_STACK = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 var SANDBOX_DESIGN_SYSTEM_CSS = `
 .dvui-root {
   color: var(--dsw-alias-label-primary);
-  font-family: inherit;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   font-size: 14px;
   line-height: 22px;
   min-width: 0;
@@ -62044,9 +62059,44 @@ function createCaptureCode(nonce, options) {
   const rawNonceExpr = options?.rawNonceExpr === true;
   const nonceExpr = rawNonceExpr ? nonce : JSON.stringify(nonce);
   const hostNonceExpr = rawNonceExpr ? hostNonce : JSON.stringify(hostNonce);
-  const sizingCss = 'html[data-card-sizing="viewport"],html[data-card-sizing="viewport"]>body{height:100%;margin:0}html[data-card-sizing="content"]{height:auto}html[data-card-sizing="content"]>body{height:auto;min-height:0;margin:0;overflow-y:hidden}';
+  const sizingCss = "html{font-family:" + SANDBOX_SANS_FONT_STACK + ';font-size:14px;line-height:1.5;color:var(--dsw-alias-label-primary);-webkit-text-size-adjust:100%}html :where(*,*::before,*::after){box-sizing:border-box}html[data-card-sizing="viewport"],html[data-card-sizing="viewport"]>body{height:100%;margin:0}html[data-card-sizing="content"]{height:auto;overflow-y:hidden}html[data-card-sizing="content"]>body{height:auto;min-height:0;margin:0;overflow-y:hidden}html:where([data-card-sizing="content"])>:where(body){padding:12px}';
   return [
     "(function(nonce,sizing,initTheme,sizingCss,designCss,hostNonce){",
+    "function makeMemStorage(){",
+    "var map=Object.create(null);",
+    "var api={",
+    "getItem:function(k){var s=String(k);return Object.prototype.hasOwnProperty.call(map,s)?map[s]:null},",
+    "setItem:function(k,v){map[String(k)]=String(v)},",
+    "removeItem:function(k){delete map[String(k)]},",
+    "clear:function(){map=Object.create(null)},",
+    "key:function(i){var keys=Object.keys(map);var n=Number(i)||0;return n>=0&&n<keys.length?keys[n]:null}",
+    "};",
+    "Object.defineProperty(api,'length',{configurable:true,enumerable:false,get:function(){return Object.keys(map).length}});",
+    "if(typeof Proxy==='function'){",
+    "return new Proxy(api,{",
+    "get:function(t,p){if(typeof p==='string'&&!(p in t)&&Object.prototype.hasOwnProperty.call(map,p))return map[p];var v=t[p];return typeof v==='function'?v.bind(t):v},",
+    "set:function(t,p,v){if(typeof p==='string'&&!(p in t)){map[p]=String(v);return true}t[p]=v;return true},",
+    "deleteProperty:function(t,p){if(typeof p==='string'&&Object.prototype.hasOwnProperty.call(map,p)){delete map[p];return true}return true},",
+    "has:function(t,p){return(typeof p==='string'&&Object.prototype.hasOwnProperty.call(map,p))||(p in t)},",
+    "ownKeys:function(){return Object.keys(map)},",
+    "getOwnPropertyDescriptor:function(t,p){if(typeof p==='string'&&Object.prototype.hasOwnProperty.call(map,p))return{value:map[p],writable:true,enumerable:true,configurable:true};return Object.getOwnPropertyDescriptor(t,p)}",
+    "});",
+    "}",
+    "return api;",
+    "}",
+    "function ensureStorage(prop){",
+    "try{var cur=window[prop];if(cur&&typeof cur.getItem==='function')return}catch(e){}",
+    "try{Object.defineProperty(window,prop,{configurable:true,enumerable:true,value:makeMemStorage()})}catch(e){}",
+    "}",
+    "ensureStorage('localStorage');ensureStorage('sessionStorage');",
+    "if(typeof history==='object'&&history){",
+    "['pushState','replaceState'].forEach(function(fn){",
+    "var origFn=history[fn];",
+    "if(typeof origFn==='function'){",
+    "try{history[fn]=function(state,title,url){try{return origFn.call(this,state,title,url)}catch(e){if(e&&e.name==='SecurityError')return;throw e}}}catch(e){}",
+    "}",
+    "});",
+    "}",
     "var rootEl=document.documentElement;",
     "if(rootEl)rootEl.setAttribute('data-card-sizing',sizing);",
     "function mountStyle(id,cssText){",
@@ -62119,7 +62169,31 @@ function createCaptureCode(nonce, options) {
     "send('console',parts.join(' '));",
     "return orig.apply(this,arguments);",
     "};",
-    "var lastHeight=0,lastOverflow=false;",
+    "var lastHeight=0,lastOverflow=false,overflowSynced=false,appliedOverflow=false,mo=null,domEpoch=1,lastResizeEpoch=0,runawaySteps=0;",
+    "function bumpEpoch(){domEpoch++;runawaySteps=0}",
+    "function hasRunningAnimation(){",
+    "if(typeof document.getAnimations!=='function')return false;",
+    "try{",
+    "var anims=document.getAnimations();",
+    "for(var i=0;i<anims.length;i++){",
+    "var a=anims[i];",
+    "if(!a||a.playState!=='running')continue;",
+    "var t=a.effect&&typeof a.effect.getTiming==='function'?a.effect.getTiming():null;",
+    "if(t&&t.iterations===Infinity)continue;",
+    "return true;",
+    "}",
+    "}catch(e){}",
+    "return false;",
+    "}",
+    "function syncOverflow(wantAuto){",
+    "if(overflowSynced&&appliedOverflow===wantAuto)return;",
+    "overflowSynced=true;",
+    "appliedOverflow=wantAuto;",
+    "var r=document.documentElement,b=document.body;",
+    "if(r)r.style.overflowY=wantAuto?'auto':'hidden';",
+    "if(b)b.style.overflowY=wantAuto?'auto':'hidden';",
+    "if(mo)mo.takeRecords();",
+    "}",
     "function emitResize(){",
     "if(sizing!=='content')return;",
     "var b=document.body,r=document.documentElement;",
@@ -62127,19 +62201,39 @@ function createCaptureCode(nonce, options) {
     "var raw=Math.ceil(Math.max(b?b.scrollHeight:0,b&&!quirks?b.offsetHeight:0,r&&!quirks?r.offsetHeight:0));",
     "if(raw<=0)return;",
     "var over=raw>" + CANVAS_INLINE_MAX_HEIGHT + ";",
-    "if(b)b.style.overflowY=over?'auto':'hidden';",
     "var clamped=Math.min(" + CANVAS_INLINE_MAX_HEIGHT + ",Math.max(" + CANVAS_INLINE_MIN_HEIGHT + ",raw));",
     "if(Math.abs(clamped-lastHeight)<1&&over===lastOverflow)return;",
-    "lastHeight=clamped;lastOverflow=over;",
+    "if(hasRunningAnimation()){",
+    "runawaySteps=0;",
+    "}else if(lastHeight>0&&clamped>lastHeight&&domEpoch===lastResizeEpoch){",
+    "runawaySteps++;",
+    "if(runawaySteps>=3){syncOverflow(true);return;}",
+    "}else{runawaySteps=0}",
+    "syncOverflow(over);",
+    "lastHeight=clamped;lastOverflow=over;lastResizeEpoch=domEpoch;",
     "var msg={type:" + JSON.stringify(CANVAS_RESIZE_EVENT) + ",nonce:nonce,height:clamped,overflow:over};",
     "try{parent.postMessage(msg,'*')}catch(e){}",
     "}",
+    "function bumpAndResize(){bumpEpoch();emitResize()}",
     "if(sizing==='content'){",
-    "addEventListener('load',emitResize);",
+    "addEventListener('load',bumpAndResize);",
+    "document.addEventListener('load',bumpAndResize,true);",
+    "addEventListener('transitionend',bumpAndResize,true);",
+    "addEventListener('animationend',bumpAndResize,true);",
+    "if(document.fonts){",
+    "if(document.fonts.ready&&typeof document.fonts.ready.then==='function')document.fonts.ready.then(bumpAndResize,function(){});",
+    "if(typeof document.fonts.addEventListener==='function')document.fonts.addEventListener('loadingdone',bumpAndResize);",
+    "}",
+    "['pointerdown','click','keydown','input','change'].forEach(function(ev){addEventListener(ev,bumpEpoch,true)});",
+    "if(typeof MutationObserver==='function'&&rootEl){",
+    "mo=new MutationObserver(bumpEpoch);",
+    "mo.observe(rootEl,{childList:true,subtree:true,attributes:true,characterData:true});",
+    "}",
     "if(typeof ResizeObserver==='function'){",
     "var ro=new ResizeObserver(function(){emitResize()});",
     "if(rootEl)ro.observe(rootEl);",
-    "addEventListener('DOMContentLoaded',function(){if(document.body)ro.observe(document.body);emitResize()},{once:true});",
+    "if(document.body)ro.observe(document.body);",
+    "addEventListener('DOMContentLoaded',function(){bumpEpoch();if(document.body)ro.observe(document.body);emitResize()},{once:true});",
     "}",
     "}",
     "var readySent=false;",
@@ -63233,7 +63327,33 @@ function streamRuntime(nonce, hostNonce, rawNonceExpr = false) {
     "}",
     "return false;",
     "}",
-    "function scrub(node){",
+    'var lastBodyTag="";',
+    "function findBodyTag(html){",
+    'var re=/<body(?:\\s|>|\\/|$)/ig,m,out="";',
+    "while((m=re.exec(html))){",
+    "var i=m.index+5,q=0,len=html.length;",
+    "while(i<len){var ch=html.charCodeAt(i);if(q){if(ch===q)q=0;}else if(ch===34||ch===39){q=ch;}else if(ch===62){i++;break;}i++;}",
+    'out+=html.slice(m.index,i)+"\\u0000";',
+    "}",
+    "return out;",
+    "}",
+    "function extractBodyShell(html){",
+    'if(!/<body(?:\\s|>|\\/|$)/i.test(html)||typeof DOMParser!=="function")return{cls:"",style:""};',
+    "try{",
+    'var doc=new DOMParser().parseFromString(html,"text/html");',
+    "var b=doc&&doc.body;",
+    'return{cls:(b&&b.getAttribute("class"))||"",style:(b&&b.getAttribute("style"))||""};',
+    '}catch(e){return{cls:"",style:""};}',
+    "}",
+    "function syncRootShell(shell){",
+    'var nextCls=shell.cls||"";',
+    'if(nextCls){if(root.getAttribute("class")!==nextCls)root.setAttribute("class",nextCls);}',
+    'else if(root.hasAttribute("class"))root.removeAttribute("class");',
+    'var nextStyle=shell.style||"";',
+    'if(nextStyle){if(root.getAttribute("style")!==nextStyle)root.setAttribute("style",nextStyle);}',
+    'else if(root.hasAttribute("style"))root.removeAttribute("style");',
+    "}",
+    "function scrub(node,final){",
     'var all=node.querySelectorAll("*");',
     "for(var i=0;i<all.length;i++){",
     "var el=all[i];",
@@ -63242,11 +63362,31 @@ function streamRuntime(nonce, hostNonce, rawNonceExpr = false) {
     "if(SMIL_TAGS.indexOf(tag)!==-1&&isUnsafeSmil(el)){if(el.parentNode)el.parentNode.removeChild(el);continue;}",
     'if(tag==="META"&&/^\\s*refresh\\s*$/i.test(el.getAttribute("http-equiv")||"")){if(el.parentNode)el.parentNode.removeChild(el);continue;}',
     "var attrs=el.attributes;",
+    "var heldHandlers=null;",
     "for(var a=attrs.length-1;a>=0;a--){",
     "var at=attrs[a];",
     'var name=(at.name||"").toLowerCase();',
-    'if(name==="srcdoc"||name.indexOf("on")===0||isScriptUrl(name,at.value))el.removeAttribute(at.name);',
+    'if(name==="data-dvui-handlers"){el.removeAttribute(at.name);continue;}',
+    'if(name==="srcdoc"||isScriptUrl(name,at.value)){el.removeAttribute(at.name);continue;}',
+    'if(name.indexOf("on")===0){',
+    "if(final){if(!heldHandlers)heldHandlers=[];heldHandlers.push([name,at.value]);}",
+    "el.removeAttribute(at.name);",
     "}",
+    "}",
+    'if(heldHandlers)el.setAttribute("data-dvui-handlers",JSON.stringify(heldHandlers));',
+    "}",
+    "}",
+    "function restoreHandlers(){",
+    'var list=root.querySelectorAll("[data-dvui-handlers]");',
+    "for(var i=0;i<list.length;i++){",
+    "var el=list[i];",
+    'var raw=el.getAttribute("data-dvui-handlers");',
+    'el.removeAttribute("data-dvui-handlers");',
+    "if(!raw)continue;",
+    "try{",
+    "var pairs=JSON.parse(raw);",
+    'if(Array.isArray(pairs)){for(var j=0;j<pairs.length;j++){var p=pairs[j];if(Array.isArray(p)&&typeof p[0]==="string"&&p[0].indexOf("on")===0&&typeof p[1]==="string")el.setAttribute(p[0],p[1]);}}',
+    "}catch(e){}",
     "}",
     "}",
     "function hold(node,attr,held){if(node.hasAttribute(attr)){node.setAttribute(held,node.getAttribute(attr));node.removeAttribute(attr);}}",
@@ -63270,10 +63410,12 @@ function streamRuntime(nonce, hostNonce, rawNonceExpr = false) {
     "}",
     "}",
     "function parse(html,final){",
+    "var bodyTag=findBodyTag(html);",
+    "if(final||bodyTag!==lastBodyTag){lastBodyTag=bodyTag;syncRootShell(extractBodyShell(html));}",
     'var tpl=document.createElement("template");',
     "tpl.innerHTML=html;",
     "neutralize(tpl.content);",
-    "scrub(tpl.content);",
+    "scrub(tpl.content,final);",
     "if(!final)deferLoads(tpl.content);",
     'var holder=document.createElement("div");',
     "holder.appendChild(tpl.content);",
@@ -63294,11 +63436,14 @@ function streamRuntime(nonce, hostNonce, rawNonceExpr = false) {
     "var finalized=false,pending=null,scheduled=false;",
     "function apply(html,final){",
     "var holder=parse(html,final);",
-    "morphdom(root,holder,{childrenOnly:true,onBeforeElUpdated:function(fromEl){",
-    "if(isControl(fromEl)&&(touched.indexOf(fromEl)!==-1||fromEl===document.activeElement))return false;",
+    "morphdom(root,holder,{childrenOnly:true,onBeforeElUpdated:function(fromEl,toEl){",
+    "if(isControl(fromEl)&&(touched.indexOf(fromEl)!==-1||fromEl===document.activeElement)){",
+    'if(final&&toEl&&toEl.hasAttribute("data-dvui-handlers"))fromEl.setAttribute("data-dvui-handlers",toEl.getAttribute("data-dvui-handlers"));',
+    "return false;",
+    "}",
     "return true;",
     "}});",
-    "if(final){finalized=true;runScripts();}",
+    "if(final){finalized=true;restoreHandlers();runScripts();}",
     "}",
     "function schedule(html,final){",
     "if(finalized)return;",
