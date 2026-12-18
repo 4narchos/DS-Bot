@@ -3134,7 +3134,7 @@ export function install(rt) {
     const issuePrompt = async () => {
     // resumeBot may have delivered this prompt while capabilities were loading.
     if (canReissueBurned) {
-      const admittedAgain = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
+      const admittedAgain = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied, freshAttempt })
       if (admittedAgain?.admitted === true) {
         await reconcileCommittedRoomRetry(admittedAgain.sessionId ?? sessionId)
         return {
