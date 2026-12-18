@@ -183,4 +183,22 @@ test('guest network guards block hostnames resolving to cloud metadata and conne
   assert.equal(count, 2, 'subsequent subresources re-verify DNS fresh instead of reusing a stale cache')
   assert.deepEqual(await askBefore2({ url: 'https://broken-dns.example/', resourceType: 'mainFrame' }), { cancel: true })
   assert.deepEqual(await askBefore2({ url: 'https://broken-dns.example/a.js', resourceType: 'script' }), { cancel: true })
+
+  // When Electron routes a URL through a configured proxy, proxy-only hostnames that local DNS
+  // cannot resolve are allowed while literal metadata targets and local metadata resolutions stay blocked.
+  const proxyElectron = fakeElectron()
+  const proxyLookup = async (host) => {
+    if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
+    throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })
+  }
+  const proxyGuests = new BotBrowserGuests({ session: proxyElectron.session, origin: () => ORIGIN, devTools: false, lookup: proxyLookup })
+  const { partition: p3 } = proxyGuests.acquire(proxyElectron.owner, 'bot:c')
+  const proxyStorage = proxyElectron.sessions.get(p3)
+  proxyStorage.resolveProxy = async (url) => (url.includes('direct-only.example') ? 'DIRECT' : 'PROXY corp-proxy.local:8080')
+  const askProxy = details => new Promise(resolve => proxyStorage.beforeRequest(details, resolve))
+  assert.deepEqual(await askProxy({ url: 'https://intranet.corp/dashboard', resourceType: 'mainFrame' }), { cancel: false })
+  assert.deepEqual(await askProxy({ url: 'https://intranet.corp/app.js', resourceType: 'script' }), { cancel: false })
+  assert.deepEqual(await askProxy({ url: 'https://direct-only.example/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.deepEqual(await askProxy({ url: 'https://rebind-meta.example/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.deepEqual(await askProxy({ url: 'http://169.254.169.254/latest/meta-data/', resourceType: 'mainFrame' }), { cancel: true })
 })

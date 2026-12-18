@@ -325,7 +325,14 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     }, { prepend: true })
   const unsubscribeHolds = subscribeHolds?.((botId, hold) => {
     if (hold?.by === 'user') {
-      evictSession(botId)
+      // CDP relay detaches Playwright while leaving the desktop webview open, and headless
+      // sessions have no user-visible window; a visible standalone Chromium window must stay
+      // open so the user can finish interacting until they hand control back.
+      if (connect || headless !== false) {
+        evictSession(botId)
+      } else {
+        clearIdle(botId)
+      }
       return
     }
     if (hold == null && sessions.has(botId) && !isBusy(botId)) scheduleIdle(botId)

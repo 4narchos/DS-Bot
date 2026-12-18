@@ -34,19 +34,23 @@ function isMetadataHost(hostname) {
   return /^169\.254\.\d+\.\d+$/.test(ipv4Host) || host === 'fd00:ec2::254' || host === 'metadata.google.internal'
 }
 
-async function resolvesToMetadataOrFails(hostname, lookupImpl) {
+async function resolveMetadataVerdict(hostname, lookupImpl) {
   const bare = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
-  if (!bare) return true
-  if (isMetadataHost(bare)) return true
-  if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return false
+  if (!bare) return 'blocked'
+  if (isMetadataHost(bare)) return 'blocked'
+  if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return 'allowed'
   try {
     const records = await lookupImpl(bare, { all: true, verbatim: true })
-    if (!Array.isArray(records) || records.length === 0) return true
-    return records.some(r => typeof r?.address === 'string' && isMetadataHost(r.address))
+    if (!Array.isArray(records) || records.length === 0) return 'unresolved'
+    return records.some(r => typeof r?.address === 'string' && isMetadataHost(r.address)) ? 'blocked' : 'allowed'
   } catch {
-    // Fail closed so split-horizon / DoH / transient DNS errors cannot bypass metadata blocking.
-    return true
+    return 'unresolved'
   }
+}
+
+function isProxiedRoute(proxyString) {
+  const firstHop = String(proxyString ?? '').split(';')[0]?.trim().toUpperCase() ?? ''
+  return firstHop.length > 0 && firstHop !== 'DIRECT'
 }
 
 /** Where a page may go, or open a new tab to: http(s) without credentials, never the app's Host or cloud metadata. */
@@ -229,18 +233,32 @@ export class BotBrowserGuests {
     })
     // Deduplicate only concurrently in-flight DNS checks per hostname (never cache positive
     // verdicts across requests so DNS-rebinding subresources are checked fresh each time).
+    // On direct routes, local DNS errors fail closed; when Electron routes a URL through a
+    // configured proxy (`resolveProxy` != DIRECT), proxy-only hostnames that local DNS cannot
+    // resolve are delegated to the proxy while literal metadata hosts and connected metadata
+    // IPs (`onHeadersReceived`) remain blocked.
     const inflightDns = new Map()
-    const checkDnsMetadata = (hostname, isMain) => {
+    const lookupVerdict = (hostname, isMain) => {
       const key = String(hostname ?? '').toLowerCase()
-      if (isMain) return resolvesToMetadataOrFails(hostname, this.lookup)
+      if (isMain) return resolveMetadataVerdict(hostname, this.lookup)
       let pending = inflightDns.get(key)
       if (pending === undefined) {
-        pending = resolvesToMetadataOrFails(hostname, this.lookup).finally(() => {
+        pending = resolveMetadataVerdict(hostname, this.lookup).finally(() => {
           if (inflightDns.get(key) === pending) inflightDns.delete(key)
         })
         inflightDns.set(key, pending)
       }
       return pending
+    }
+    const checkDnsMetadata = async (hostname, url, isMain) => {
+      const verdict = await lookupVerdict(hostname, isMain)
+      if (verdict === 'blocked') return true
+      if (verdict === 'allowed') return false
+      if (typeof storage.resolveProxy === 'function') {
+        const proxyString = await storage.resolveProxy(url).catch(() => 'DIRECT')
+        if (isProxiedRoute(proxyString)) return false
+      }
+      return true
     }
     storage.webRequest.onBeforeRequest((details, callback) => {
       if (!requestAllowed(details.url, this.origin())) {
@@ -253,7 +271,7 @@ export class BotBrowserGuests {
         && isIP(bare) === 0
         && bare !== 'localhost'
         && !bare.endsWith('.localhost')) {
-        void checkDnsMetadata(parsed.hostname, details.resourceType === 'mainFrame')
+        void checkDnsMetadata(parsed.hostname, details.url, details.resourceType === 'mainFrame')
           .then(blocked => callback({ cancel: blocked }), () => callback({ cancel: true }))
         return
       }

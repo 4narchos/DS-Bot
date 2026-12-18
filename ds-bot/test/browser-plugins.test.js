@@ -1867,3 +1867,69 @@ test('browser guard proxy handles *.localhost RFC 6761 fallback and Happy Eyebal
   assert.equal(dialCount, 2)
   assert.equal(stalledDestroyed, true, 'losing stalled socket must be destroyed once fallback connects')
 })
+
+test('user takeover in visible standalone Chromium keeps the window open and reuses the same session after handback', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-headed-takeover-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const registered = new Map()
+  const api = {}
+  let hold = null
+  let notifyHold
+  let opens = 0
+  let closes = 0
+
+  mountBrowserPlugin(fakeContext(), {
+    api,
+    toolDefs: [{
+      name: 'headed_probe',
+      description: 'Probe',
+      parameters: {},
+      needsBrowser: true,
+      async execute(_args, { session }) { return `session:${session.id}` },
+    }],
+    defineTool: spec => spec,
+    register: tool => registered.set(tool.name, tool),
+    keyOf: async () => 'b1',
+    profileRoot: dir,
+    headless: false,
+    idleTimeoutMs: 50,
+    getHold: () => hold,
+    subscribeHolds: listener => {
+      notifyHold = listener
+      return () => { notifyHold = undefined }
+    },
+    async openSession() {
+      const id = ++opens
+      return {
+        id,
+        signal: new AbortController().signal,
+        async close() { closes += 1 },
+      }
+    },
+  })
+  t.after(() => api.dispose())
+
+  const tool = registered.get('headed_probe')
+  assert.equal(await tool.execute({}, { signal: new AbortController().signal }), 'session:1')
+  assert.equal(opens, 1)
+  assert.equal(closes, 0)
+
+  // User takes over visible standalone Chromium: window stays open (not closed), idle eviction pauses,
+  // and Bot tool calls are rejected while held.
+  hold = { by: 'user', reason: 'takeover', note: '' }
+  notifyHold?.('b1', hold)
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(closes, 0, 'visible standalone Chromium must remain open during user takeover')
+  await assert.rejects(
+    tool.execute({}, { signal: new AbortController().signal }),
+    /The user has taken over this browser/,
+  )
+
+  // User hands browser back: Bot resumes directly on the existing live session without relaunching Chromium.
+  hold = null
+  notifyHold?.('b1', null)
+  assert.equal(await tool.execute({}, { signal: new AbortController().signal }), 'session:1')
+  assert.equal(opens, 1, 'handback in visible standalone Chromium must reuse the existing live session')
+  assert.equal(closes, 0)
+})
