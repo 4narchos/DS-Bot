@@ -33,6 +33,14 @@ test('the failure card reason unwraps host JSON payloads and localizes in Chines
     'Claude Code 意外退出（退出码 1）：CUDA: out of memory',
   )
   assert.equal(failureReasonText('Upstream worker is closed.', 'SERVER'), 'Upstream worker is closed.')
+  assert.equal(
+    failureReasonText('502 {"error":{"message":"Upstream gateway overloaded","detail":"trunc', 'SERVER'),
+    'Upstream gateway overloaded',
+  )
+  assert.equal(
+    failureReasonText('502 {"error":{"message":"Upstream gateway timed ou', 'SERVER'),
+    'Upstream gateway timed ou…',
+  )
   assert.equal(failureReasonText(undefined, 'LOCAL_AGENT_EXIT'), '本地 Agent 意外退出')
   assert.equal(failureReasonText(undefined, 'SERVER'), 'SERVER')
   setLang('en')

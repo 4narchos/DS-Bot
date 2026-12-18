@@ -432,14 +432,14 @@ export const isAuthLikeFailure = (code: string | undefined, status?: number): bo
   || ((status === 401 || status === 403) && code !== 'CONTENT_POLICY' && code !== 'CONTENT_REFUSED')
 
 // The reason a group round or a chat failure names, decoded for the caption/card line:
-// only failures the host itself constructed (local-agent codes) unwrap their embedded
-// JSON payload and translate their wrapper in Chinese — the phone must neither misread
-// an external service's error as a local-agent death ("Upstream worker is closed.")
-// nor dump a raw JSON-RPC body. Everything else stays verbatim.
+// non-auth errors unwrap embedded JSON/HTML payloads through the shared extractor first,
+// and only host-constructed local-agent codes translate their wrapper in Chinese — the
+// phone must neither misread an external service's error as a local-agent death nor dump
+// a raw/truncated JSON payload.
 export function failureReasonText(text: string | undefined, code: string | undefined, status?: number): string {
   if (text !== undefined && text.trim() !== '') {
     if (isAuthLikeFailure(code, status)) return ''
-    if (!isLocalAgentFailureCode(code)) return text.trim().replace(/\s+/g, ' ')
+    if (!isLocalAgentFailureCode(code)) return extractFailureReason(text, { code }) || text.trim().replace(/\s+/g, ' ')
     if (!isZh()) return extractFailureReason(text, { code }) || text.trim().replace(/\s+/g, ' ')
     const extracted = extractFailureReason(text, { code, max: false })
     const localized = localAgentHostText(extracted || text.trim().replace(/\s+/g, ' '))
