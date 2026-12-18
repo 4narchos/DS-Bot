@@ -384,7 +384,7 @@ test('injected idleSessionCloseMs controls idle keepalive independently of runni
 
   const { pending } = await startHangingTurn(adapter, { dir })
   const live = adapter.live.get('s1')
-  const { _peer: peer, acpSessionId } = live.engineSession
+  const { _peer: peer } = live.engineSession
   const promptId = peer.nextId
   peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id: promptId, error: { code: -32000, message: 'temporary turn failure' } }))
   const outcome = await pending
