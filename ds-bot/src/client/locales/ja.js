@@ -3871,6 +3871,8 @@ export const HOST_ERRORS_JA = [
   [/^Plugin disabled by the kill list: (.+)$/, "プラグインはセキュリティキルリストによって無効化されました：$1"],
   [/^Plugin disabled by the kill list\.$/, "プラグインはセキュリティキルリストによって無効化されました。"],
   [/^This plugin changed since it was approved \(capabilities, execution tier, executable entry, content, or placement\)\. It needs explicit approval before it can run again\.$/, "このプラグインは承認後に変更されました（機能、実行ティア、実行エントリ、コンテンツ、または配置）。明示的な承認なしには再実行できません。"],
+  [/^Plugin files cannot be verified \((.+)\)\. It cannot run until its directory is safe to read\. Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/, "プラグインファイルを検証できません（$1）。ディレクトリが安全に読み取れるまで実行できません。DS Bot を再起動してからもう一度お試しください。解決しない場合は、デスクトップアプリを更新するか再インストールしてください。"],
+  [/^Plugin files cannot be verified \((.+)\)\. It cannot be approved until its directory is safe to read\. Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/, "プラグインファイルを検証できません（$1）。ディレクトリが安全に読み取れるまで承認できません。DS Bot を再起動してからもう一度お試しください。解決しない場合は、デスクトップアプリを更新するか再インストールしてください。"],
   [/^Plugin files cannot be verified \((.+)\)\. It cannot run until its directory is safe to read\..*$/, "プラグインファイルを検証できません（$1）。ディレクトリが安全に読み取れるまで実行できません。解決しない場合は削除して再インストールしてください。"],
   [/^Plugin files cannot be verified \((.+)\)\. It cannot be approved until its directory is safe to read\..*$/, "プラグインファイルを検証できません（$1）。ディレクトリが安全に読み取れるまで承認できません。解決しない場合は削除して再インストールしてください。"],
   [/^Plugin files exceed the content hash limit \((.+)\)\. Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin\.$/, "プラグインファイルがコンテンツハッシュの上限を超えています（$1）。ファイルはハッシュ化されていません。このまま実行するには「設定 → プラグイン」で承認するか、プラグインを削除して再インストールしてください。"],

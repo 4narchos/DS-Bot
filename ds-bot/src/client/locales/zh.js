@@ -3382,6 +3382,8 @@ export const HOST_ERRORS = [
   [/^Plugin disabled by the kill list: (.+)$/, '插件已被安全拦截列表停用：$1'],
   [/^Plugin disabled by the kill list\.$/, '插件已被安全拦截列表停用。'],
   [/^This plugin changed since it was approved \(capabilities, execution tier, executable entry, content, or placement\)\. It needs explicit approval before it can run again\.$/, '这个插件在批准后发生了变化（能力、执行层级、可执行入口、内容或位置）。需要明确批准后才能重新运行。'],
+  [/^Plugin files cannot be verified \((.+)\)\. It cannot run until its directory is safe to read\. Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/, '插件文件无法验证（$1）。目录可安全读取前它不能运行；请重启 DS Bot 再试，问题依旧的话更新或重装桌面端。'],
+  [/^Plugin files cannot be verified \((.+)\)\. It cannot be approved until its directory is safe to read\. Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/, '插件文件无法验证（$1）。目录可安全读取前无法批准；请重启 DS Bot 再试，问题依旧的话更新或重装桌面端。'],
   [/^Plugin files cannot be verified \((.+)\)\. It cannot run until its directory is safe to read\..*$/, '插件文件无法验证（$1）。目录可安全读取前它不能运行；问题依旧的话，移除后重新安装。'],
   [/^Plugin files cannot be verified \((.+)\)\. It cannot be approved until its directory is safe to read\..*$/, '插件文件无法验证（$1）。目录可安全读取前无法批准；问题依旧的话，移除后重新安装。'],
   [/^Plugin files exceed the content hash limit \((.+)\)\. Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin\.$/, '插件文件超过内容哈希上限（$1），未能完成文件校验。如仍需运行，请在「设置 → 插件」中明确批准，或移除后重新安装。'],

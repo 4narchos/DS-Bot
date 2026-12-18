@@ -294,6 +294,38 @@ test('HOST_ERRORS and DSH_LOCALE_PACKS stay aligned across all locales', () => {
   }
 })
 
+test('an unverifiable shipped bundle asks for a restart or app update in every locale', async () => {
+  // Every locale must be resident on its own: the assertions below walk all of them,
+  // and a single-locale run must not depend on an earlier test's loading side effect.
+  await loadAllLocales()
+  const shipped = 'Plugin files cannot be verified (ENOENT: no such file or directory). It cannot run until its directory is safe to read. Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app.'
+  const profile = 'Plugin files cannot be verified (ENOENT: no such file or directory). It cannot run until its directory is safe to read. Remove and reinstall the plugin if the problem persists.'
+  const mock = fakeLocale('zh')
+  const off = installLocale(mock)
+  try {
+    const zh = hostText(shipped)
+    assert.equal(zh, '插件文件无法验证（ENOENT: no such file or directory）。目录可安全读取前它不能运行；请重启 DS Bot 再试，问题依旧的话更新或重装桌面端。')
+    // The profile-installed copy keeps its own, still-executable sentence.
+    assert.equal(hostText(profile), '插件文件无法验证（ENOENT: no such file or directory）。目录可安全读取前它不能运行；问题依旧的话，移除后重新安装。')
+
+    mock.setActive('zh-TW')
+    const tw = hostText(shipped)
+    assert.notEqual(tw, zh)
+    assert.match(tw, /重啟 DS Bot/)
+    assert.doesNotMatch(tw, /Remove and reinstall the plugin/)
+
+    for (const loc of ['ja', 'ko', 'es', 'fr', 'de']) {
+      mock.setActive(loc)
+      const text = hostText(shipped)
+      assert.doesNotMatch(text, /Restart DS Bot and try again/, `${loc} fell back to English`)
+      assert.doesNotMatch(text, /Remove and reinstall the plugin/, `${loc} used the profile copy`)
+      assert.match(text, /DS Bot/, `${loc} dropped the product name`)
+    }
+  } finally {
+    off()
+  }
+})
+
 test('user-facing host errors translate across all non-English locales', () => {
   const samples = [
     // shared/appearance.js: a theme file whose theme is broken
