@@ -45,6 +45,8 @@ export function failureText(code: string, name: string, provider: string, status
     case 'LOCAL_AGENT_ERROR': return t('The local agent ran into an error.')
     case 'LOCAL_AGENT_MODEL': return t('The local agent could not switch to that model. Pick another model.')
     case 'LOCAL_AGENT_MODE': return t('The local agent could not switch to the selected permission mode.')
+    case 'LOCAL_AGENT_SESSION_LOST': return t('The local agent session could not be resumed')
+    case 'NO_ADAPTER': return t('The model service this Bot is set to no longer exists')
     case 'MODEL_SWITCH_COMPACTION_FAILED': return t('The conversation could not be compacted for this model. Try again or choose another model.')
     case 'TURN_PAUSED_LOOP': return canContinue
       ? t('{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.', { name })

@@ -1,5 +1,5 @@
 import { LOCAL_AGENT_HOST_ERRORS as DESKTOP_LOCAL_AGENT_HOST_ERRORS, ZH as DESKTOP_ZH } from '../../../ds-bot/src/client/locales/zh.js'
-import { extractFailureReason, LOCAL_AGENT_FAILURE_CODES, PROVIDER_REASON_MAX } from '../../../ds-bot/src/shared/failure-reason.js'
+import { extractFailureReason, LOCAL_AGENT_FAILURE_CODES, LOCAL_AGENT_HOST_REASON_CODES, PROVIDER_REASON_MAX } from '../../../ds-bot/src/shared/failure-reason.js'
 
 // Phone copy shares the desktop dictionary. Mobile-only strings have their own
 // Chinese entries here; the English source stays the key, as on the desktop.
@@ -440,10 +440,11 @@ export const isAuthLikeFailure = (code: string | undefined, status?: number): bo
 export function failureReasonText(text: string | undefined, code: string | undefined, status?: number): string {
   if (text !== undefined && text.trim() !== '') {
     if (isAuthLikeFailure(code, status)) return ''
-    if (!isLocalAgentFailureCode(code)) return extractFailureReason(text, { code })
-    if (!isZh()) return extractFailureReason(text, { code }) || text.trim().replace(/\s+/g, ' ')
     const extracted = extractFailureReason(text, { code, max: false })
-    const localized = localAgentHostText(extracted || text.trim().replace(/\s+/g, ' '))
+    if (extracted === '') return ''
+    const localized = isZh() && typeof code === 'string' && LOCAL_AGENT_HOST_REASON_CODES.has(code)
+      ? localAgentHostText(extracted)
+      : extracted
     return localized.length > PROVIDER_REASON_MAX ? `${localized.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : localized
   }
   if (code !== undefined) {

@@ -14,6 +14,8 @@ test('failureText names the local-agent failure in Chinese instead of the generi
   assert.equal(failureText('LOCAL_AGENT_MODEL', 'Beacon', ''), '本地 Agent 无法切换该模型，请换个模型试试。')
   assert.equal(failureText('LOCAL_AGENT_MODE', 'Beacon', ''), '本地 Agent 无法切换到所选权限模式。')
   assert.equal(failureText('LOCAL_AGENT_MISSING', 'Beacon', ''), '本地 Agent 不可用，请检查安装状态或换个模型。')
+  assert.equal(failureText('LOCAL_AGENT_SESSION_LOST', 'Beacon', ''), '本地 Agent 会话无法恢复')
+  assert.equal(failureText('NO_ADAPTER', 'Beacon', ''), '这个 Bot 使用的模型服务已不存在')
   assert.equal(failureText('SOMETHING_UNKNOWN', 'Beacon', ''), '本轮执行失败。')
   setLang('en')
   assert.equal(failureText('LOCAL_AGENT_EXIT', 'Beacon', ''), 'The local agent closed unexpectedly. Try again.')
@@ -42,11 +44,21 @@ test('the failure card reason unwraps host JSON payloads and localizes in Chines
     failureReasonText('502 {"error":{"message":"Upstream gateway timed ou', 'SERVER'),
     'Upstream gateway timed ou…',
   )
-  // Generic noise inside truncated JSON drops cleanly instead of echoing 500 chars of raw JSON.
+  // Generic noise inside truncated JSON drops cleanly for BOTH external and local-agent codes,
+  // and external upstream text under LOCAL_AGENT_ERROR is never mis-localized as a host wrapper.
   assert.equal(
     failureReasonText(`400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'INVALID_REQUEST'),
     '',
   )
+  assert.equal(
+    failureReasonText(`400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'LOCAL_AGENT_EXIT'),
+    '',
+  )
+  assert.equal(
+    failureReasonText('Upstream worker is closed.', 'LOCAL_AGENT_ERROR'),
+    'Upstream worker is closed.',
+  )
+  assert.equal(roundEventText('Beacon', 'failed', `400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'LOCAL_AGENT_EXIT'), 'Beacon 无法回答')
   // Group round event omits the dangling colon when failureReasonText drops noise/auth details.
   assert.equal(roundEventText('Beacon', 'failed', '400 Bad Request', 'INVALID_REQUEST'), 'Beacon 无法回答')
   assert.equal(roundEventText('Beacon', 'failed', 'Invalid api_key sk-secret', 'AUTH'), 'Beacon 无法回答')
