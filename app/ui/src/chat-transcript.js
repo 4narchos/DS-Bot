@@ -1379,13 +1379,14 @@ export const Transcript = memo(function Transcript({
 
   const syncScrollAfterHydration = useCallback(() => {
     const node = scrollerRef.current
-    if (!node || messageJump || stopJumpCentering.current) return
+    if (!node || messageJump || stopJumpCentering.current) return false
     if (keep.current !== null) {
       node.scrollTop = node.scrollHeight - keep.current
       noteScrollTop(node)
       lastScrollEndRef.current = scrollEnd(node)
       lastScrollTopRef.current = node.scrollTop
       keep.current = null
+      return true
     } else if (follow.current) {
       if (suppressColumnPinRef.current || Date.now() < localInteractUntilRef.current) {
         const end = scrollEnd(node)
@@ -1401,6 +1402,7 @@ export const Transcript = memo(function Transcript({
       }
       if (!deferHeadRef.current) maybeAutoFillRef.current?.()
     }
+    return false
   }, [scrollerRef, messageJump, pinTail])
   const onProgrammaticScroll = useCallback((delta) => {
     const node = scrollerRef.current
@@ -1644,6 +1646,7 @@ export const Transcript = memo(function Transcript({
               forceFullMount: Boolean(messageJump) || jumpPinned,
               scrollerRef,
               following,
+              followRef: follow,
               beforeBreakFollowRef,
               onDeferState: onDmDeferState,
               onTailHydrated: syncScrollAfterHydration,

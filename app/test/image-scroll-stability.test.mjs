@@ -454,6 +454,10 @@ test('UserImageThumb and ToolImageThumb track pending decode, retry exhaustion, 
     assert.equal(u2.host.querySelector('[data-bt-img-pending]'), null, 'remount with savedDims omits pending marker')
     await flush()
     assert.equal(u2Loads, 0, 'cached UserImageThumb issues zero duplicate loadImage calls')
+    // Decode error on cached UserImageThumb evicts both previewImageCache and imageSizeCache.
+    act(() => { uImg2.dispatchEvent({ type: 'error', bubbles: false }) })
+    assert.equal(previewImageCache.peek(uCacheKey), null, 'UserImageThumb decode error evicts broken previewImageCache entry')
+    assert.equal(imageSizeCache.peek(uCacheKey), null, 'UserImageThumb decode error evicts stale imageSizeCache entry')
     u2.unmount()
 
     // ToolImageThumb: non-compact tracks pending until onLoad/onError and applies savedDims on remount; compact skips both.
@@ -710,8 +714,19 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
   Object.defineProperty(scroller, 'clientHeight', { get: () => clientHeight, configurable: true })
 
   const root = createRoot(flow)
+  const followRef = { current: true }
   const beforeBreakFollowRef = { current: null }
+  let pendingKeep = null
+  const onTailHydrated = () => {
+    if (pendingKeep !== null) {
+      scrollTop = Math.max(0, scroller.scrollHeight - pendingKeep)
+      pendingKeep = null
+      return true
+    }
+    return false
+  }
   const renderTranscript = ({ log, following }) => {
+    followRef.current = following
     flushSync(() => {
       root.render(h(SessionTranscript, {
         log,
@@ -721,7 +736,9 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
         actions: { openSession() {}, noteTurnTime() {} },
         scrollerRef,
         following,
+        followRef,
         beforeBreakFollowRef,
+        onTailHydrated,
         onProgrammaticScroll: (delta) => programmaticDeltas.push(delta),
       }))
     })
@@ -746,23 +763,30 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     runRafs()
     await flushPassive()
 
-    // Case 1 (Scrollbar drag + pinTail queued scroll race):
-    // Transcript invokes beforeBreakFollowRef synchronously right when breaking follow; a queued
-    // scroll event at the same scrollTop (from an earlier pinTail) must NOT wipe the anchor.
+    // Case 1 (Pre-commit break-follow via followRef + ResizeObserver before React commits following=false):
+    // Transcript flips `followRef.current = false` and invokes `beforeBreakFollowRef.current()`
+    // while React's `following` prop and `data-bt-following-tail` are still `true`; ResizeObserver
+    // must immediately compensate +180px upward image expansion on the same frame with zero flash.
     const bottomTop = scrollTop
     scrollTop = bottomTop - 220
-    scroller.setAttribute('data-bt-following-tail', 'false')
     beforeBreakFollowRef.current?.()
+    followRef.current = false
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
-    const firstVisibleBeforeDrag = [...flow.querySelectorAll('[data-bt-vrow]')]
+    const firstVisibleBeforePreCommit = [...flow.querySelectorAll('[data-bt-vrow]')]
       .find(el => { const r = el.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < clientHeight })
-    assert.ok(firstVisibleBeforeDrag, 'visible row exists before scrollbar-drag break')
-    const visualTopBeforeDrag = firstVisibleBeforeDrag.getBoundingClientRect().top
+    assert.ok(firstVisibleBeforePreCommit, 'visible row exists before pre-commit break')
+    const visualTopBeforePreCommit = firstVisibleBeforePreCommit.getBoundingClientRect().top
+    extraAboveOffset += 180
+    for (const cb of roCallbacks) cb()
+    assert.equal(Math.round(firstVisibleBeforePreCommit.getBoundingClientRect().top), Math.round(visualTopBeforePreCommit),
+      'pre-commit ResizeObserver compensates +180px drift immediately via followRef before following=false commits')
+    // Then committing `following: false` with an additional +140px window shift also stays visually steady.
     extraAboveOffset += 140
+    scroller.setAttribute('data-bt-following-tail', 'false')
     renderTranscript({ log, following: false })
     await flushPassive()
-    assert.equal(Math.round(firstVisibleBeforeDrag.getBoundingClientRect().top), Math.round(visualTopBeforeDrag),
-      'scrollbar-drag break captures anchor via beforeBreakFollowRef and holds visible row visually steady')
+    assert.equal(Math.round(firstVisibleBeforePreCommit.getBoundingClientRect().top), Math.round(visualTopBeforePreCommit),
+      'scrollbar-drag break commits following=false and holds visible row visually steady')
 
     // Case 2 (useLayoutEffect with topChanged=false): while !following, an image above the viewport
     // expands +300px before ResizeObserver/rAF runs, and a new tail message commits (totalCommitted 80 -> 81).
@@ -772,6 +796,16 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     renderTranscript({ log, following: false })
     await flushPassive()
     assert.equal(scrollTop - beforeTailCommit, 300, 'useLayoutEffect reconciles +300px upward drift even when topChanged=false')
+
+    // Case 2b (dmChat.loadEarlier keep restore runs BEFORE computeAnchorDrift and captureViewportAnchor):
+    // When onTailHydrated restores `keep`, SessionTranscript must NOT double-compensate scrollTop.
+    const keepVal = scroller.scrollHeight - scrollTop
+    pendingKeep = keepVal
+    extraAboveOffset += 400
+    log = makeLog(82)
+    renderTranscript({ log, following: false })
+    await flushPassive()
+    assert.equal(scrollTop, scroller.scrollHeight - keepVal, 'onTailHydrated keep restore runs before anchor drift without double-writing scrollTop')
 
     // Case 3 (EarlierParts prepend + immediate pre-rAF momentum scroll up):
     // scrollHeight and scrollTop both grow +500px keeping anchor steady, then user scrolls up -60px
@@ -838,9 +872,9 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     for (const cb of roCallbacks) cb()
     runRafs()
     await flushPassive()
-    // Scroll far enough down that row 0 unmounts into the top spacer; total virtual height
-    // (topSpacer + mounted rows + bottomSpacer) must retain row 0's 320px measurement.
-    scrollTop = 4500
+    // Scroll far enough down that row 0 unmounts into the top spacer (and end === totalCommitted);
+    // total virtual height must retain row 0's 320px measurement.
+    scrollTop = 6000
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
     runRafs()
     await flushPassive()
@@ -858,7 +892,7 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     for (const cb of roCallbacks) cb()
     runRafs()
     await flushPassive()
-    scrollTop = 4500
+    scrollTop = 6000
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
     runRafs()
     await flushPassive()

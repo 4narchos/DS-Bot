@@ -158,6 +158,10 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       },
       onError: () => {
         if (direct) { setDirectFailed(true); return }
+        if (previewImageCache.peek(cacheKey) === src) {
+          previewImageCache.delete(cacheKey)
+          imageSizeCache.delete(dimKey)
+        }
         failedUrlRef.current = src
         setLoaded(null)
         const n = retryCountRef.current
@@ -224,13 +228,11 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const imgRef = useRef(null)
   const effectReleaseRef = useRef(() => {})
 
-  // Pin any already-cached blob URL synchronously during commit (before paint and before
-  // any concurrent async image load can trigger byte-budget LRU eviction).
+  // Pin any already-cached (or deferred) blob URL synchronously during commit before
+  // paint and before any concurrent async image load can trigger byte-budget LRU eviction.
   useLayoutEffect(() => {
     if (!cacheKey || !src) return undefined
-    const hit = previewImageCache.get(cacheKey)
-    if (hit === src) return previewImageCache.acquire(cacheKey, src)
-    return undefined
+    return previewImageCache.acquire(cacheKey, src)
   }, [cacheKey, src])
 
   useEffect(() => {
