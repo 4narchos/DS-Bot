@@ -302,6 +302,7 @@ export function canRunPrimaryRuntime(manifest, host = process) {
 export function precompilePrimaryRuntimePython(root, manifest, options = {}) {
   const host = options.host ?? process
   const warn = options.warn ?? console.warn
+  const force = options.force !== false
   if (!canRunPrimaryRuntime(manifest, host)) {
     warn(`primary-runtime: skipping Python .pyc precompilation for ${manifest.platform}-${manifest.arch} on ${host.platform}-${host.arch} host`)
     return false
@@ -321,13 +322,14 @@ export function precompilePrimaryRuntimePython(root, manifest, options = {}) {
     exec(
       entries.python,
       [
-        '-I', '-B', '-m', 'compileall', '-q', '-f',
+        '-I', '-B', '-m', 'compileall', '-q',
+        ...(force ? ['-f'] : []),
         '-o', '0', '-o', '1', '-o', '2',
         '--invalidation-mode=checked-hash',
         '-x', PRIMARY_RUNTIME_COMPILEALL_EXCLUDE,
         '-s', root, ...targets,
       ],
-      { stdio: 'inherit', timeout: 300_000 },
+      { stdio: 'inherit', timeout: 600_000 },
     )
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
@@ -367,6 +369,9 @@ export async function preparePrimaryRuntime(options) {
   mkdirSync(paths.downloads, { recursive: true })
   if (runtimeReusable(paths.runtime, manifest)) {
     console.log(`primary-runtime: payload in ${paths.runtime} is current (digest ${manifest.payloadDigest.slice(0, 12)}…)`)
+    // Fast incremental verify/heal pass (without -f) on native hosts fills in any
+    // missing checked-hash bytecode if a cached payload was partially pruned (#2352).
+    precompilePrimaryRuntimePython(join(paths.runtime, 'primary-runtime'), manifest, { force: false })
   } else {
     const staging = mkdtempSync(join(tmpdir(), 'ds-bot-primary-'))
     try {

@@ -692,4 +692,23 @@ test('real python3 compileall -o 0 -o 1 -o 2 --invalidation-mode=checked-hash pr
     })
     assert.notEqual(isolated.status, 0, '-I must ignore host user-site packages')
   }
+
+  // 5. Verify the sys.prefix containment guard raises RuntimeError (not stripped by -O / -OO).
+  const prefixGuard = [
+    'import os, sys',
+    'expected_root = os.path.realpath(sys.argv[1])',
+    'actual_prefix = os.path.realpath(sys.prefix)',
+    'if not (actual_prefix == expected_root or actual_prefix.startswith(expected_root + os.sep)):',
+    '  raise RuntimeError(f"unexpected sys.prefix={actual_prefix} outside {expected_root}")',
+  ].join('\n')
+  const unrelatedRoot = join(work, 'unrelated-prefix-root')
+  mkdirSync(unrelatedRoot, { recursive: true })
+  for (const flags of [['-I'], ['-I', '-O'], ['-I', '-OO']]) {
+    const mismatch = spawnSync('python3', [...flags, '-c', prefixGuard, unrelatedRoot], {
+      env: cleanEnv,
+      encoding: 'utf8',
+    })
+    assert.notEqual(mismatch.status, 0, `${flags.join(' ')} must fail when sys.prefix is outside expected_root`)
+    assert.match(mismatch.stderr, /unexpected sys\.prefix=/u)
+  }
 })

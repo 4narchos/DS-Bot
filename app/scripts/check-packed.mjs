@@ -317,7 +317,8 @@ const PRIMARY_RUNTIME_SEAL_IMPORTS = [
   'import os, sys',
   'expected_root = os.path.realpath(sys.argv[1])',
   'actual_prefix = os.path.realpath(sys.prefix)',
-  'assert actual_prefix == expected_root or actual_prefix.startswith(expected_root + os.sep), f"unexpected sys.prefix={actual_prefix} outside {expected_root}"',
+  'if not (actual_prefix == expected_root or actual_prefix.startswith(expected_root + os.sep)):',
+  '  raise RuntimeError(f"unexpected sys.prefix={actual_prefix} outside {expected_root}")',
   'import json, csv, hashlib, docx, pptx, openpyxl, pandas, lxml, PIL',
 ].join('\n')
 
