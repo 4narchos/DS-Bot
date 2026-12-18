@@ -27,7 +27,7 @@ function harness({ config = {}, selfOf } = {}) {
     }
     return calls
   }
-  return { rt, fire, read: body => rt.mcpCalls.read(body) }
+  return { rt, listeners, fire, read: body => rt.mcpCalls.read(body) }
 }
 
 const exec = (name, args = {}, extra = {}) => ({ name, arguments: args, agent: { id: 's1' }, ...extra })
@@ -52,6 +52,22 @@ test('only MCP tool calls are logged, split into server and tool', async () => {
   assert.equal(entries[0].nested, undefined)
   assert.equal(typeof entries[0].startedAt, 'number')
   assert.equal(typeof entries[0].durationMs, 'number')
+})
+
+test('the server ends at the first __, so a tool name may contain __', async () => {
+  const { fire, read } = harness()
+  await fire(exec('mcp__github__sub__action'), ok({}))
+  await fire(exec('mcp__my_server__do_it'), ok({}))
+  await fire(exec('mcp__a__b__c__d'), ok({}))
+  await fire(exec(`mcp__${'x'.repeat(40)}__tool`), ok({}))
+
+  const { entries, recorded } = read()
+  assert.equal(recorded, 3)
+  assert.deepEqual(entries.map(entry => [entry.server, entry.tool]), [
+    ['a', 'b__c__d'],
+    ['my_server', 'do_it'],
+    ['github', 'sub__action'],
+  ])
 })
 
 test('an entry carries sizes and argument names, never values, content or error text', async () => {
@@ -97,6 +113,29 @@ test('a call that throws is logged as failed and the failure still reaches the c
   assert.equal(entry.errorName, 'SocketError')
   assert.equal(entry.errorCode, 'ECONNRESET')
   assert.equal(JSON.stringify(entry).includes('sk-live-do-not-log'), false)
+})
+
+test('a slow call that finishes after a fast one keeps the true time extremes and is reachable by id', async () => {
+  let clock = 1_000
+  const { rt, listeners } = harness({ config: { mcpCallNow: () => clock } })
+  const [listener] = listeners
+  let finishSlow
+  const slowFinished = new Promise(resolve => { finishSlow = resolve })
+  const slow = listener(exec('mcp__slow__crawl'), async () => { await slowFinished; return ok({}) })
+  clock = 5_000
+  const fast = listener(exec('mcp__fast__ping'), async () => ok({}))
+  await fast
+  assert.deepEqual(rt.mcpCalls.read().entries.map(entry => entry.server), ['fast'])
+
+  finishSlow()
+  await slow
+  const all = rt.mcpCalls.read()
+  assert.deepEqual(all.entries.map(entry => [entry.id, entry.server, entry.startedAt]), [[2, 'slow', 1_000], [1, 'fast', 5_000]])
+  assert.equal(all.oldestAt, 1_000)
+  assert.equal(all.newestAt, 5_000)
+  // The start-time cursor has moved past the slow call; the id cursor has not.
+  assert.deepEqual(rt.mcpCalls.read({ since: 5_000 }).entries.map(entry => entry.server), ['fast'])
+  assert.deepEqual(rt.mcpCalls.read({ afterId: 1 }).entries.map(entry => entry.server), ['slow'])
 })
 
 test('unsafe error identities and oversized names are left out', async () => {
@@ -148,6 +187,35 @@ test('the log keeps the newest entries and answers newest first', () => {
   assert.deepEqual(log.read({ errorsOnly: true }).entries.map(entry => entry.id), [4])
   assert.equal(log.read({ since: 9000 }).matched, 0)
   assert.deepEqual(log.read({ limit: 99 }).entries.length, 3)
+})
+
+test('afterId keeps the entries recorded after that id, alone or with the other filters', () => {
+  const log = createMcpCallLog({ capacity: 10 })
+  for (let id = 1; id <= 5; id += 1) {
+    log.record({ server: id % 2 === 0 ? 'even' : 'odd', tool: 't', startedAt: id * 1_000, durationMs: 1, status: id === 4 ? 'tool-error' : 'ok', argKeys: [] })
+  }
+  const ids = options => log.read(options).entries.map(entry => entry.id)
+  assert.deepEqual(ids({ afterId: 3 }), [5, 4])
+  assert.deepEqual(ids({ afterId: 5 }), [])
+  assert.deepEqual(ids({ afterId: 0 }), [5, 4, 3, 2, 1])
+  assert.deepEqual(ids({ afterId: 'x' }), [5, 4, 3, 2, 1])
+  assert.deepEqual(ids({ afterId: 1.5 }), [5, 4, 3, 2, 1])
+  assert.deepEqual(ids({ afterId: 3, server: 'odd' }), [5])
+  assert.deepEqual(ids({ afterId: 3, errorsOnly: true }), [4])
+  assert.deepEqual(ids({ afterId: 3, since: 4_000 }), [5, 4])
+  assert.equal(log.read({ afterId: 3 }).matched, 2)
+  assert.equal(log.read({ afterId: 3 }).recorded, 5)
+})
+
+test('the time extremes are the true ones however the calls finished', () => {
+  const log = createMcpCallLog()
+  assert.equal(log.read().oldestAt, null)
+  assert.equal(log.read().newestAt, null)
+  log.record({ server: 's', tool: 'late', startedAt: 9_000, durationMs: 1, status: 'ok', argKeys: [] })
+  log.record({ server: 's', tool: 'early', startedAt: 1_000, durationMs: 1, status: 'ok', argKeys: [] })
+  const { oldestAt, newestAt } = log.read()
+  assert.equal(oldestAt, 1_000)
+  assert.equal(newestAt, 9_000)
 })
 
 test('an unusable capacity falls back to the default', () => {

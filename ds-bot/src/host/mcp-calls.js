@@ -11,7 +11,9 @@
 // MCP capabilities and remote connectors alike, and its timing excludes the approval wait,
 // which DSH resolves before the waterfall starts. The listener is registered outside the
 // secrets wrapper, so the sizes are those of what the model is given, after redaction.
-const MCP_TOOL = /^mcp__([A-Za-z0-9_-]{1,32})__(.+)$/
+// The server ends at the first `__`, the way the rest of the host splits
+// `mcp__<server>__<tool>`; a tool name may contain `__` itself.
+const MCP_TOOL = /^mcp__((?:[A-Za-z0-9-]|_(?!_)){1,32})__(.+)$/
 const SAFE_KEY = /^[A-Za-z0-9_.-]{1,64}$/
 const SAFE_NAME = /^[A-Za-z][A-Za-z0-9]{0,63}$/
 const SAFE_CODE = /^[A-Za-z0-9_./:-]{1,64}$/
@@ -60,8 +62,9 @@ function argKeysOf(args) {
 
 /**
  * The size of what a call returned, and how much of it was inline binary.
- * A tool's canonical `value` is what the MCP server sent (the content array, base64 and
- * all); a failed call has none, so its rendered error content is measured instead.
+ * The listener sits outside the secrets wrapper, so a tool's canonical `value` here is what
+ * the model is given: the content array the server sent, known secret values already
+ * redacted. A failed call has no `value`, so its rendered error content is measured instead.
  */
 function measureResult(result) {
   if (!isRecord(result)) return {}
@@ -100,9 +103,16 @@ export function createMcpCallLog({ capacity = MAX_ENTRIES } = {}) {
     return recorded
   }
 
-  /** Newest first, at most `limit` entries that started at or after `since` (epoch ms). */
-  function read({ since, server, errorsOnly, limit } = {}) {
+  /**
+   * Newest first, at most `limit` entries that match the filters. `since` keeps the calls
+   * that started at or after that epoch ms; `afterId` keeps the calls recorded after that
+   * id. Ids are assigned when a call finishes, so `afterId` is the cursor that never misses
+   * a slow call that started before `since` and finished after it. `recorded` is the newest
+   * id, and `oldestAt` and `newestAt` are the true extremes of the start times in the log.
+   */
+  function read({ since, afterId, server, errorsOnly, limit } = {}) {
     const from = Number.isFinite(since) && since > 0 ? since : 0
+    const after = Number.isInteger(afterId) && afterId > 0 ? afterId : 0
     const wanted = typeof server === 'string' && server !== '' ? server : undefined
     const onlyErrors = errorsOnly === true
     const cap = Number.isInteger(limit) && limit > 0 ? Math.min(limit, max) : Math.min(DEFAULT_LIMIT, max)
@@ -111,20 +121,20 @@ export function createMcpCallLog({ capacity = MAX_ENTRIES } = {}) {
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       const entry = entries[index]
       if (entry.startedAt < from) continue
+      if (entry.id <= after) continue
       if (wanted !== undefined && entry.server !== wanted) continue
       if (onlyErrors && entry.status === 'ok') continue
       matched += 1
       if (picked.length < cap) picked.push(entry)
     }
-    return {
-      capacity: max,
-      recorded,
-      dropped,
-      matched,
-      oldestAt: entries.length > 0 ? entries[0].startedAt : null,
-      newestAt: entries.length > 0 ? entries[entries.length - 1].startedAt : null,
-      entries: picked,
+    // Calls finish out of start order, so the first and last entries are not the extremes.
+    let oldestAt = null
+    let newestAt = null
+    for (const entry of entries) {
+      if (oldestAt === null || entry.startedAt < oldestAt) oldestAt = entry.startedAt
+      if (newestAt === null || entry.startedAt > newestAt) newestAt = entry.startedAt
     }
+    return { capacity: max, recorded, dropped, matched, oldestAt, newestAt, entries: picked }
   }
 
   return { record, read }
@@ -132,6 +142,7 @@ export function createMcpCallLog({ capacity = MAX_ENTRIES } = {}) {
 
 export function install(rt) {
   const log = createMcpCallLog({ capacity: rt.config?.mcpCallLogSize })
+  const now = typeof rt.config?.mcpCallNow === 'function' ? rt.config.mcpCallNow : Date.now
 
   const botOf = (sessionId) => {
     try {
@@ -148,7 +159,7 @@ export function install(rt) {
     const sessionId = typeof exec.agent?.id === 'string' && exec.agent.id.length <= MAX_ID_LENGTH ? exec.agent.id : undefined
     const botId = sessionId === undefined ? undefined : botOf(sessionId)
     const argBytes = jsonBytes(exec.arguments)
-    const startedAt = Date.now()
+    const startedAt = now()
     const started = performance.now()
     const base = {
       server: target[1],
