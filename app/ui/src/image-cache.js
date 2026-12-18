@@ -111,6 +111,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     get size() { return entries.size },
     has(key) { return entries.has(key) },
     peek(key) { return entries.get(key)?.url ?? null },
+    peekRev(key) { return entries.get(key)?.rev ?? null },
     get(key) {
       const entry = entries.get(key)
       if (!entry) return null
@@ -118,14 +119,16 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       entries.set(key, entry)
       return entry.url
     },
-    set(key, { url, bytes, isBlob = false }) {
+    set(key, { url, bytes, isBlob = false, rev = null }) {
       const cost = Math.max(1, Number.isFinite(bytes) ? bytes : 1)
+      const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
       const existing = entries.get(key)
       if (existing && existing.url === url) {
         entries.delete(key)
         totalBytes += cost - existing.bytes
         existing.bytes = cost
         existing.isBlob = isBlob
+        existing.rev = nextRev
         existing.evicted = false
         deferred.delete(url)
         entries.set(key, existing)
@@ -144,10 +147,11 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         deferred.delete(url)
         revived.bytes = cost
         revived.isBlob = isBlob
+        revived.rev = nextRev
         revived.evicted = false
         entry = revived
       } else {
-        entry = { url, bytes: cost, isBlob, refs: 0, evicted: false }
+        entry = { url, bytes: cost, isBlob, rev: nextRev, refs: 0, evicted: false }
       }
       entries.set(key, entry)
       byUrl.set(url, entry)

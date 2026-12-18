@@ -268,11 +268,12 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
     }
     let observer
     if (typeof IntersectionObserver === 'function') {
+      const scrollRoot = typeof ref.current.closest === 'function' ? ref.current.closest('[data-bt-scroll]') : null
       observer = new IntersectionObserver(entries => {
         if (!entries.some(entry => entry.isIntersecting)) return
         observer.disconnect()
         start()
-      }, { rootMargin: DELIVERED_IMAGE_ROOT_MARGIN })
+      }, { root: scrollRoot, rootMargin: DELIVERED_IMAGE_ROOT_MARGIN })
       observer.observe(ref.current)
     } else {
       start()

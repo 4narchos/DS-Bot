@@ -158,8 +158,6 @@ function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError
     h(ImageLightbox, { open, src, alt: alt || t('Image'), downloadName: saveName, onClose: () => setOpen(false) }))
 }
 
-const WORKSPACE_IMAGE_REV_MAX = 512
-const workspaceImageRevs = new Map()
 const ACCESS_REVOKED_CODES = new Set([
   'bot/forbidden',
   'bot/not-found',
@@ -173,24 +171,6 @@ function isAccessRevokedError(error) {
   if (!error || error.transport === true) return false
   if (typeof error.code === 'string' && ACCESS_REVOKED_CODES.has(error.code)) return true
   return error.status === 403 || error.status === 404
-}
-
-function readWorkspaceImageRev(key) {
-  if (!key || !workspaceImageRevs.has(key)) return null
-  const rev = workspaceImageRevs.get(key)
-  workspaceImageRevs.delete(key)
-  workspaceImageRevs.set(key, rev)
-  return rev
-}
-
-function writeWorkspaceImageRev(key, rev) {
-  if (!key || typeof rev !== 'string' || rev === '') return
-  if (workspaceImageRevs.has(key)) workspaceImageRevs.delete(key)
-  workspaceImageRevs.set(key, rev)
-  if (workspaceImageRevs.size > WORKSPACE_IMAGE_REV_MAX) {
-    const oldest = workspaceImageRevs.keys().next().value
-    if (oldest !== undefined) workspaceImageRevs.delete(oldest)
-  }
 }
 
 function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props }) {
@@ -209,21 +189,19 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       if (cached) {
         release = previewImageCache.acquire(cacheKey, cached)
         setState({ status: 'ready', src: cached })
-        const knownRev = readWorkspaceImageRev(cacheKey)
+        const knownRev = previewImageCache.peekRev(cacheKey)
         if (knownRev) {
           void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
             if (controller.signal.aborted || result?.unchanged === true) return
             const { mime, bytes, rev } = result ?? {}
             if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
               const built = buildImageUrl(mime, bytes, { blob: false })
-              const url = previewImageCache.set(cacheKey, built)
-              writeWorkspaceImageRev(cacheKey, rev)
+              const url = previewImageCache.set(cacheKey, { ...built, rev })
               release()
               release = previewImageCache.acquire(cacheKey, url)
               setState({ status: 'ready', src: url })
             } else {
               previewImageCache.delete(cacheKey)
-              workspaceImageRevs.delete(cacheKey)
               release()
               release = () => {}
               setState({ status: 'error', src: undefined })
@@ -232,7 +210,6 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
             if (controller.signal.aborted) return
             if (isAccessRevokedError(error)) {
               previewImageCache.delete(cacheKey)
-              workspaceImageRevs.delete(cacheKey)
               release()
               release = () => {}
               setState({ status: 'error', src: undefined })
@@ -249,8 +226,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       const { mime, bytes, rev } = result ?? {}
       if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
         const built = buildImageUrl(mime, bytes, { blob: false })
-        const url = previewImageCache.set(cacheKey, built)
-        writeWorkspaceImageRev(cacheKey, rev)
+        const url = previewImageCache.set(cacheKey, { ...built, rev })
         release()
         release = previewImageCache.acquire(cacheKey, url)
         setState({ status: 'ready', src: url })
@@ -278,7 +254,6 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     src: state.src,
     onError: (event) => {
       previewImageCache.delete(cacheKey)
-      workspaceImageRevs.delete(cacheKey)
       props.onError?.(event)
     },
   })
