@@ -815,10 +815,23 @@ test('exact primary slash skill names outrank built-in command aliases', () => {
 test('activeComposerTrigger and applyMentionInsert skip inline code, fenced code, and Markdown links', () => {
   const bots: Bot[] = [{ id: 'bot-alice', name: 'Alice', role: 'Lead' }]
   assert.equal(activeComposerTrigger('`ask @Al`', 8, { mentionBots: bots }), null)
+  assert.equal(activeComposerTrigger('``a ` b @Al``', 11, { mentionBots: bots }), null)
   assert.equal(activeComposerTrigger('```\n@Al\n```', 7, { mentionBots: bots }), null)
+  assert.equal(activeComposerTrigger('~~~\n@Al\n~~~', 7, { mentionBots: bots }), null)
+  assert.equal(activeComposerTrigger('~~~\n@Alice\n~~~', 10, { mentionBots: bots }), null)
   assert.equal(activeComposerTrigger('[ask @Al](https://example.com)', 8, { mentionBots: bots }), null)
+  assert.equal(activeComposerTrigger('[see [detail] @Al](https://example.com)', 17, { mentionBots: bots }), null)
+  assert.equal(activeComposerTrigger('[see @Al][ref]', 8, { mentionBots: bots }), null)
   // Outside inline code, mention picker still opens normally.
   assert.deepEqual(activeComposerTrigger('`code` @Al', 10, { mentionBots: bots }), { kind: 'mention', start: 7, end: 10, query: 'Al' })
   // Even if called directly on a literal range, applyMentionInsert leaves the text untouched.
   assert.deepEqual(applyMentionInsert('`ask @Al`', { start: 5, end: 8 }, '@Alice ', bots), { text: '`ask @Al`', caret: 8 })
+  assert.deepEqual(applyMentionInsert('~~~\n@Al\n~~~', { start: 4, end: 7 }, '@Alice ', bots), { text: '~~~\n@Al\n~~~', caret: 7 })
+})
+
+test('completing a slash command never eats adjacent CJK prose after the caret', () => {
+  const text = '/side请检查迁移脚本'
+  const trigger = activeComposerTrigger(text, 3)!
+  assert.deepEqual(trigger, { kind: 'command', start: 0, end: 5, query: 'si' })
+  assert.deepEqual(applyTriggerText(text, trigger, '/side '), { text: '/side 请检查迁移脚本', caret: 6 })
 })

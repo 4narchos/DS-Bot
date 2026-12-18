@@ -67,7 +67,7 @@ export function Side({ bot, sessionId, initialChatId, navigation }: { bot: Bot; 
     if (!running) return
     const askedFor = openId
     const syncFresh = () => {
-      void call('state', { since: -1 }).then(fresh => {
+      void call('state', { since: -1, avatars: 'ref' }).then(fresh => {
         if (askedFor === null || openIdRef.current !== askedFor) return
         if (sideChatGone({ openId: askedFor, chats: [], seen: new Set(), botId: bot.id, fresh })) setGoneId(askedFor)
       }).catch(() => {})

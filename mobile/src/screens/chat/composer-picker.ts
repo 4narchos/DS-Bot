@@ -3,15 +3,14 @@ import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 
 export const ROOM_ALL_WORDS = ['all', 'everyone', '所有人', '全体'] as const
 
-const TRAILING_TOKEN_CHAR = /[\p{L}\p{N}_-]/u
 const TRAILING_ASCII_TOKEN_CHAR = /[A-Za-z0-9_-]/
-// Mirrors `LITERAL` in ds-bot/src/shared/mentions.js: fenced/inline code and
-// Markdown links are literal text where the host ignores `@` mentions.
-const MENTION_LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g
+// Covers host `LITERAL` plus tilde fences, multi-backtick inline code, nested-bracket
+// links, and reference-style links so `@` never opens or rewrites inside literal text.
+const MENTION_LITERAL = /```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|(`+)[^\n]*?\1|\[(?:[^[\]\n]|\[[^[\]\n]*\])*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)|\[(?:[^[\]\n]|\[[^[\]\n]*\])*\]\[[^\]\n]*\]/g
 
 function insideMentionLiteral(text: string, index: number): boolean {
   if (index < 0 || index >= text.length) return false
-  if (!text.includes('`') && !text.includes('](')) return false
+  if (!text.includes('`') && !text.includes('~') && !text.includes(']')) return false
   MENTION_LITERAL.lastIndex = 0
   for (let match = MENTION_LITERAL.exec(text); match !== null; match = MENTION_LITERAL.exec(text)) {
     if (index >= match.index && index < match.index + match[0].length) return true
@@ -94,7 +93,7 @@ export function activeComposerTrigger(
     const query = before.slice(1)
     if (!/\s/.test(query)) {
       let end = pos
-      while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
+      while (end < text.length && TRAILING_ASCII_TOKEN_CHAR.test(text[end])) end += 1
       return { kind: 'command', start: 0, end, query }
     }
   }
@@ -107,6 +106,7 @@ export function activeComposerTrigger(
     const spans = mentionSpans(text, mentionBots as Bot[]) as Array<{ start: number; end: number }>
     for (const span of spans) {
       if (pos <= span.start || pos > span.end) continue
+      if (insideMentionLiteral(text, span.start)) continue
       const charBefore = span.start === 0 ? '' : text[span.start - 1]
       if (span.start > 0 && !/\s/.test(charBefore)) continue
       // Exactly the host span, never more: the host accepts a mention even when CJK

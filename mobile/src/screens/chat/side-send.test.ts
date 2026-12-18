@@ -45,5 +45,6 @@ test('the Side screen sends through sideSendPlan, guards concurrent draft edits,
   assert.match(side, /if \(draftVersionRef\.current === submittedVersion\) setDraft\(''\)/)
   assert.match(side, /onChangeText=\{updateDraft\}/)
   assert.match(side, /if \(plan\.kind === 'loading'\) syncFresh\(\)/)
+  assert.match(side, /call\('state', \{ since: -1, avatars: 'ref' \}\)/)
   assert.doesNotMatch(side, /if \(chat === undefined\) \{\s*const created = await call\('side-new'/, 'a missing open chat no longer silently creates another one')
 })
