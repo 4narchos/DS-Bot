@@ -866,6 +866,72 @@ test('Issue #3759 (shouldEnqueue guard): cancelled delivery after capabilities p
   assert.deepEqual(unhandled, [])
 })
 
+test('Issue #3759 (delivery visible registration): wake:true registers beginVisibleCapabilities before resolveAgent, wake:false skips it, and activation timeout releases it', async () => {
+  const unhandled = trackUnhandledRejections()
+  const events = []
+  const h1 = makeHarness('visible-ordering', {
+    resolveAgent: async (sid) => {
+      events.push(`resolveAgent:${sid}`)
+      return makeFakeAgent(sid)
+    },
+    ensureCapabilities: async (sid, opts) => {
+      events.push(`ensureCapabilities:${sid}:visible=${Boolean(opts?.visible)}`)
+    },
+    rt: {
+      beginVisibleCapabilities: (sid) => {
+        events.push(`beginVisible:${sid}`)
+        return () => { events.push(`endVisible:${sid}`) }
+      },
+    },
+  })
+
+  await h1.rt.deliver({
+    fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'request', exchangeId: 'ex-vis-wake', text: 'wake',
+  })
+  assert.deepEqual(events, [
+    'beginVisible:dm-b',
+    'resolveAgent:dm-b',
+    'ensureCapabilities:dm-b:visible=true',
+    'endVisible:dm-b',
+  ])
+
+  events.length = 0
+  await h1.rt.deliver({
+    fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'note', wake: false, exchangeId: 'ex-vis-silent', text: 'silent',
+  })
+  assert.deepEqual(events, [
+    'resolveAgent:dm-b',
+    'ensureCapabilities:dm-b:visible=false',
+  ])
+
+  const timeoutEvents = []
+  const late = Promise.withResolvers()
+  const h2 = makeHarness('visible-timeout-release', {
+    resolveAgent: async (sid) => {
+      timeoutEvents.push(`resolveAgent:${sid}`)
+      await late.promise
+      return makeFakeAgent(sid)
+    },
+    rt: {
+      dispatchActivationTimeoutMs: 35,
+      beginVisibleCapabilities: (sid) => {
+        timeoutEvents.push(`beginVisible:${sid}`)
+        return () => { timeoutEvents.push(`endVisible:${sid}`) }
+      },
+    },
+  })
+  await assert.rejects(
+    () => h2.rt.deliver({
+      fromId: 'a', toId: 'b', sessionId: 'dm-b', role: 'request', exchangeId: 'ex-vis-to', text: 'timeout',
+    }),
+    err => err?.code === 'coordination/dispatch-timeout' && err?.stage === 'session activation',
+  )
+  assert.deepEqual(timeoutEvents, ['beginVisible:dm-b', 'resolveAgent:dm-b', 'endVisible:dm-b'])
+  late.resolve()
+  await delay(20)
+  assert.deepEqual(unhandled, [])
+})
+
 test('Issue #3759 (real session-pool lease): real withSessionLease releases activeLeases cleanly after slow capabilities and strict timeouts', async () => {
   const unhandled = trackUnhandledRejections()
   const home = makeHome('real-session-pool')

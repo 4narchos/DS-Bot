@@ -1939,6 +1939,11 @@ export function install(rt) {
   const activityView = () => {
     const merged = {}
     const dmActive = new Set()
+    for (const [id, entry] of live) {
+      if (entry.turn === undefined || rt.groupOwners.has(id) || rt.taskOwners?.has(id) || isQuietHandoff(entry)) continue
+      const botId = rt.chatOwners.get(id) ?? id
+      dmActive.add(botId)
+    }
     for (const [id, value] of Object.entries(activity)) {
       if (isQuietHandoff(live.get(id))) continue
       if (!rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) {
