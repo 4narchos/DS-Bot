@@ -4013,7 +4013,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         instructions: spec.kind === 'codex' ? system : undefined,
         system: spec.kind === 'claude' ? system : undefined,
       }).catch((error) => {
-        if (effectiveSignal.aborted) throw error
+        effectiveSignal.throwIfAborted()
         throw toLlmError(error, { spec, route })
       })
       effectiveSignal.throwIfAborted()

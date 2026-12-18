@@ -654,6 +654,41 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
   await assert.rejects(asking, /user stopped ask/)
   await delay(50)
   assert.equal(askPeers.length, 2, 'aborting ask() during backoff must not spawn a third worker')
+
+  // Aborting ask() while session/new is still in flight must close the worker
+  // and surface the caller's abort reason rather than a generic worker close error.
+  const holdAskOpen = Promise.withResolvers()
+  const { engine: inflightAskEngine, peers: inflightAskPeers } = catalogWorkerEngine(t, [
+    { name: 'ask-inflight', advertisesModel: true, acceptsModel: true, holdNewSession: holdAskOpen.promise },
+  ])
+  const inflightAskAdapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    findExecutable: path => path,
+    spawnEngine: () => inflightAskEngine,
+    record: () => ({ route: 'local-antigravity', model: catalogModel.id }),
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => dir,
+    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-abort-ask-inflight-')),
+    toolsFor: () => [],
+  })
+  t.after(async () => {
+    holdAskOpen.resolve()
+    await inflightAskAdapter.dispose()
+  })
+
+  const inflightStop = new AbortController()
+  const inflightAsking = inflightAskAdapter.ask('s3', {
+    system: 'sys',
+    prompt: 'hi',
+    signal: inflightStop.signal,
+    route: 'local-antigravity',
+    model: catalogModel.id,
+  })
+  for (let i = 0; inflightAskPeers.length < 1 && i < 200; i += 1) await delay(10)
+  inflightStop.abort(new Error('caller timeout reason'))
+  await assert.rejects(inflightAsking, /caller timeout reason/)
+  assert.ok(inflightAskPeers[0].closeError, 'in-flight ask worker should be closed on abort')
 })
 
 test('stale idle timer after cancelled cold start does not kill a subsequent pending open, and exhausted retries reclaim MCP', async (t) => {
