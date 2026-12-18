@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
@@ -433,21 +433,26 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
   assert.equal(passed.skipped, false)
   assert.ok(passed.checkedEntries > 0)
   assert.equal(passed.codesignVerified, true)
-  assert.equal(calls.length, 2)
+  assert.equal(calls.length, 4)
   assert.notEqual(calls[0].cmd, pyBin, 'probe runs on a disposable copy, never directly inside the supplied bundle')
   assert.match(calls[0].cmd, /primary-runtime\/dependencies\/python\/bin\/python3$/u)
-  assert.equal(calls[0].args.includes('-B'), false, 'must not pass -B so real runtime bytecode behavior is tested')
-  assert.equal(calls[0].args[0], '-I', 'must pass -I so host user-site packages cannot mask missing bundled packages')
-  assert.equal(calls[0].args[1], '-c')
-  assert.match(calls[0].args[2], /\bjson\b.*\bcsv\b.*\bhashlib\b/u)
-  assert.equal('PYTHONDONTWRITEBYTECODE' in calls[0].opts.env, false)
-  assert.equal('pythondontwritebytecode' in calls[0].opts.env, false)
-  assert.equal('PYTHONPYCACHEPREFIX' in calls[0].opts.env, false)
-  assert.equal('PYTHONHOME' in calls[0].opts.env, false)
-  assert.equal('PYTHONPATH' in calls[0].opts.env, false)
-  assert.equal(calls[0].opts.cwd, work)
-  assert.equal(calls[1].cmd, 'codesign')
-  assert.deepEqual(plain(calls[1].args), ['--verify', '--deep', '--strict', appPath])
+  assert.deepEqual(
+    plain(calls.slice(0, 3).map(call => call.args.slice(0, -1))),
+    [['-I', '-c'], ['-I', '-O', '-c'], ['-I', '-OO', '-c']],
+    'must test isolated mode across opt levels 0, 1 (-O), and 2 (-OO) without -B',
+  )
+  for (const pyCall of calls.slice(0, 3)) {
+    assert.equal(pyCall.args.includes('-B'), false, 'must not pass -B so real runtime bytecode behavior is tested')
+    assert.match(pyCall.args.at(-1), /\bjson\b.*\bcsv\b.*\bhashlib\b/u)
+    assert.equal('PYTHONDONTWRITEBYTECODE' in pyCall.opts.env, false)
+    assert.equal('pythondontwritebytecode' in pyCall.opts.env, false)
+    assert.equal('PYTHONPYCACHEPREFIX' in pyCall.opts.env, false)
+    assert.equal('PYTHONHOME' in pyCall.opts.env, false)
+    assert.equal('PYTHONPATH' in pyCall.opts.env, false)
+    assert.equal(pyCall.opts.cwd, work)
+  }
+  assert.equal(calls[3].cmd, 'codesign')
+  assert.deepEqual(plain(calls[3].args), ['--verify', '--deep', '--strict', appPath])
 
   // Fails when python creates a new .pyc inside primary-runtime, and leaves the supplied bundle untouched.
   const origCacheDir = join(dirname(pyMod), '__pycache__')
@@ -497,7 +502,7 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
       spawnSyncImpl: (cmd) => {
         if (cmd !== 'codesign') {
           const probeMod = join(probeRootOf(cmd), 'dependencies', 'python', 'lib', 'python3.12', 'sample.py')
-          rmSync(probeMod)
+          rmSync(probeMod, { force: true })
         }
         return { status: 0, signal: null, stdout: '', stderr: '' }
       },
@@ -590,4 +595,77 @@ test('verifyPrimaryRuntimeSeal runs real macOS codesign --verify --deep --strict
     () => verifyPrimaryRuntimeSeal(mainExe, { platform: 'darwin', cwd: work, log() {} }),
     /a sealed resource is missing or invalid/u,
   )
+})
+
+test('real python3 compileall -o 0 -o 1 -o 2 --invalidation-mode=checked-hash prevents writes across -I / -I -O / -I -OO even after mtime change (#2352)', (t) => {
+  const probe = spawnSync('python3', ['--version'], { encoding: 'utf8' })
+  if (probe.error || probe.status !== 0) {
+    t.skip('host python3 unavailable')
+    return
+  }
+  const work = mkdtempSync(join(tmpdir(), 'dsb-real-py-seal-'))
+  t.after(() => rmSync(work, { recursive: true, force: true, maxRetries: 5 }))
+
+  const pkgDir = join(work, 'pkg')
+  mkdirSync(pkgDir, { recursive: true })
+  const modFile = join(pkgDir, 'seal_demo.py')
+  writeFileSync(modFile, 'def answer():\n    """doc"""\n    assert True\n    return 42\n')
+
+  // 1. Precompile opt levels 0, 1, 2 with PEP 552 checked-hash invalidation.
+  const compiled = spawnSync(
+    'python3',
+    ['-I', '-B', '-m', 'compileall', '-q', '-f', '-o', '0', '-o', '1', '-o', '2', '--invalidation-mode=checked-hash', '-s', work, pkgDir],
+    { encoding: 'utf8' },
+  )
+  assert.equal(compiled.status, 0, compiled.stderr)
+
+  // 2. Shift source mtime forward (simulating copy/archive extraction without preserving mtime).
+  const future = new Date(Date.now() + 60_000)
+  utimesSync(modFile, future, future)
+
+  const snapshot = (dir) => {
+    const out = new Map()
+    const walk = (cur) => {
+      for (const entry of readdirSync(cur, { withFileTypes: true })) {
+        const full = join(cur, entry.name)
+        const stat = lstatSync(full)
+        out.set(relative(dir, full), `${stat.size}:${Math.trunc(stat.mtimeMs)}`)
+        if (entry.isDirectory()) walk(full)
+      }
+    }
+    walk(dir)
+    return out
+  }
+  const before = snapshot(pkgDir)
+
+  // 3. Import across -I, -I -O, and -I -OO WITHOUT -B and without PYTHONDONTWRITEBYTECODE.
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !/^(?:PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX|PYTHONHOME|PYTHONPATH)$/iu.test(k)),
+  )
+  for (const flags of [['-I'], ['-I', '-O'], ['-I', '-OO']]) {
+    const run = spawnSync(
+      'python3',
+      [...flags, '-c', `import sys; sys.path.insert(0, ${JSON.stringify(pkgDir)}); import seal_demo; assert seal_demo.answer() == 42`],
+      { env: cleanEnv, encoding: 'utf8' },
+    )
+    assert.equal(run.status, 0, `${flags.join(' ')} failed: ${run.stderr}`)
+  }
+  assert.deepEqual(snapshot(pkgDir), before, 'checked-hash opt=0,1,2 .pyc prevents any writes across -I / -I -O / -I -OO after mtime drift')
+
+  // 4. Verify -I ignores user-site packages (shadowing protection).
+  const userBase = join(work, 'userbase')
+  const userSiteOut = spawnSync('python3', ['-c', 'import site; print(site.getusersitepackages())'], {
+    env: { ...cleanEnv, PYTHONUSERBASE: userBase },
+    encoding: 'utf8',
+  })
+  if (userSiteOut.status === 0 && userSiteOut.stdout.trim()) {
+    const userSite = userSiteOut.stdout.trim()
+    mkdirSync(userSite, { recursive: true })
+    writeFileSync(join(userSite, 'shadow_user_only_pkg.py'), 'VALUE = 1\n')
+    const isolated = spawnSync('python3', ['-I', '-c', 'import shadow_user_only_pkg'], {
+      env: { ...cleanEnv, PYTHONUSERBASE: userBase },
+      encoding: 'utf8',
+    })
+    assert.notEqual(isolated.status, 0, '-I must ignore host user-site packages')
+  }
 })

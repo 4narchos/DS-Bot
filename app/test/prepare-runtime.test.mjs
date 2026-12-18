@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { parsePrimaryRuntime, workspaceDependencyPaths } from '@deepseek-ai/dsh-tool-workspace-dependencies'
-import { canRunPrimaryRuntime, downloadArchive, precompilePrimaryRuntimePython, primaryRuntimeManifest, runtimeReusable, runtimeTarget } from '../scripts/prepare-runtime.mjs'
+import { canRunPrimaryRuntime, downloadArchive, precompilePrimaryRuntimePython, PRIMARY_RUNTIME_PRECOMPILED_MARKER, primaryRuntimeManifest, runtimeReusable, runtimeTarget } from '../scripts/prepare-runtime.mjs'
 
 /** An answer the download can read, standing in for fetch's Response. */
 function answer(status, body = '') {
@@ -142,8 +142,10 @@ describe('runtimeReusable', () => {
   })
   after(() => { rmSync(output, { recursive: true, force: true }) })
 
-  test('is false without a payload, true with a complete one, false on a digest change', () => {
-    assert.equal(runtimeReusable(output, manifest), false)
+  test('is false without a payload, enforces precompiled marker on native hosts, and false on a digest change', () => {
+    const nativeHost = { platform: manifest.platform, arch: manifest.arch }
+    const foreignHost = { platform: 'linux', arch: 'x64' }
+    assert.equal(runtimeReusable(output, manifest, nativeHost), false)
     const entries = workspaceDependencyPaths(root, manifest)
     for (const path of [entries.python, entries.node]) {
       mkdirSync(dirname(path), { recursive: true })
@@ -151,9 +153,14 @@ describe('runtimeReusable', () => {
     }
     mkdirSync(entries.pythonPackages, { recursive: true })
     writeFileSync(join(root, 'runtime.json'), JSON.stringify(manifest))
-    assert.equal(runtimeReusable(output, manifest), true)
+    // Cross-platform staged payload without .pyc-precompiled marker is reusable on a foreign host
+    // but NOT on a native host, so native builds never skip precompiling bytecode (#2352).
+    assert.equal(runtimeReusable(output, manifest, foreignHost), true)
+    assert.equal(runtimeReusable(output, manifest, nativeHost), false)
+    writeFileSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER), 'opt=0,1,2\n')
+    assert.equal(runtimeReusable(output, manifest, nativeHost), true)
     writeFileSync(join(root, 'runtime.json'), JSON.stringify({ ...manifest, payloadDigest: '0'.repeat(64) }))
-    assert.equal(runtimeReusable(output, manifest), false)
+    assert.equal(runtimeReusable(output, manifest, nativeHost), false)
   })
 })
 
@@ -164,45 +171,57 @@ describe('precompilePrimaryRuntimePython', () => {
     assert.equal(canRunPrimaryRuntime({ platform: 'linux', arch: 'arm64' }, { platform: 'darwin', arch: 'arm64' }), false)
   })
 
-  test('compiles stdlib and site-packages with checked-hash invalidation when target matches host', () => {
+  test('compiles opt levels 0, 1, 2 with checked-hash invalidation and writes marker when target matches host', () => {
     const posixManifest = primaryRuntimeManifest('mac-arm64', '1.0.0')
-    const root = join('/tmp', 'staging', 'payload')
-    const calls = []
-    const ran = precompilePrimaryRuntimePython(root, posixManifest, {
-      host: { platform: 'darwin', arch: 'arm64' },
-      execFileSyncImpl: (file, args, options) => { calls.push({ file, args, options }) },
-    })
-    assert.equal(ran, true)
-    assert.equal(calls.length, 1)
-    const entries = workspaceDependencyPaths(root, posixManifest)
-    assert.equal(calls[0].file, entries.python)
-    assert.deepEqual(calls[0].args, [
-      '-I', '-B', '-m', 'compileall', '-q', '-f',
-      '--invalidation-mode=checked-hash', '-s', root,
-      dirname(entries.pythonPackages),
-    ])
-    assert.equal(calls[0].options.stdio, 'inherit')
-    assert.ok(calls[0].options.timeout >= 120_000)
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-precompile-posix-'))
+    const winRoot = mkdtempSync(join(tmpdir(), 'ds-bot-precompile-win-'))
+    try {
+      const calls = []
+      const ran = precompilePrimaryRuntimePython(root, posixManifest, {
+        host: { platform: 'darwin', arch: 'arm64' },
+        execFileSyncImpl: (file, args, options) => { calls.push({ file, args, options }) },
+      })
+      assert.equal(ran, true)
+      assert.equal(calls.length, 1)
+      const entries = workspaceDependencyPaths(root, posixManifest)
+      assert.equal(calls[0].file, entries.python)
+      assert.deepEqual(calls[0].args, [
+        '-I', '-B', '-m', 'compileall', '-q', '-f',
+        '-o', '0', '-o', '1', '-o', '2',
+        '--invalidation-mode=checked-hash', '-s', root,
+        dirname(entries.pythonPackages),
+      ])
+      assert.equal(calls[0].options.stdio, 'inherit')
+      assert.ok(calls[0].options.timeout >= 120_000)
+      assert.equal(existsSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER)), true)
 
-    const winManifest = primaryRuntimeManifest('win-x64', '1.0.0')
-    const winCalls = []
-    const winRan = precompilePrimaryRuntimePython(root, winManifest, {
-      host: { platform: 'win32', arch: 'x64' },
-      execFileSyncImpl: (file, args, options) => { winCalls.push({ file, args, options }) },
-    })
-    assert.equal(winRan, true)
-    const winEntries = workspaceDependencyPaths(root, winManifest)
-    assert.equal(winCalls[0].file, winEntries.python)
-    assert.equal(winCalls[0].args.at(-1), dirname(winEntries.pythonPackages))
+      const winManifest = primaryRuntimeManifest('win-x64', '1.0.0')
+      const winCalls = []
+      const winRan = precompilePrimaryRuntimePython(winRoot, winManifest, {
+        host: { platform: 'win32', arch: 'x64' },
+        execFileSyncImpl: (file, args, options) => { winCalls.push({ file, args, options }) },
+      })
+      assert.equal(winRan, true)
+      const winEntries = workspaceDependencyPaths(winRoot, winManifest)
+      assert.equal(winCalls[0].file, winEntries.python)
+      assert.equal(winCalls[0].args.at(-1), dirname(winEntries.pythonPackages))
+      assert.equal(existsSync(join(winRoot, PRIMARY_RUNTIME_PRECOMPILED_MARKER)), true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(winRoot, { recursive: true, force: true })
+    }
   })
 
-  test('skips precompilation without executing target python on cross-arch or cross-platform builds', () => {
+  test('skips precompilation with warning without executing target python on cross-arch or cross-platform builds', () => {
     const calls = []
+    const warnings = []
     const execFileSyncImpl = (...args) => { calls.push(args) }
+    const warn = msg => { warnings.push(String(msg)) }
     assert.equal(
       precompilePrimaryRuntimePython('/tmp/payload', primaryRuntimeManifest('mac-x64', '1.0.0'), {
         host: { platform: 'darwin', arch: 'arm64' },
         execFileSyncImpl,
+        warn,
       }),
       false,
     )
@@ -210,10 +229,13 @@ describe('precompilePrimaryRuntimePython', () => {
       precompilePrimaryRuntimePython('/tmp/payload', primaryRuntimeManifest('linux-x64', '1.0.0'), {
         host: { platform: 'darwin', arch: 'arm64' },
         execFileSyncImpl,
+        warn,
       }),
       false,
     )
     assert.deepEqual(calls, [])
+    assert.equal(warnings.length, 2)
+    assert.match(warnings[0], /skipping Python \.pyc precompilation/u)
   })
 
   test('wraps compileall failures with context and preserves the underlying cause', () => {

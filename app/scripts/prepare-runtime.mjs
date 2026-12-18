@@ -190,17 +190,23 @@ export function primaryRuntimeManifest(target, version) {
   }
 }
 
+export const PRIMARY_RUNTIME_PRECOMPILED_MARKER = '.pyc-precompiled'
+
 /**
  * Whether an output directory already holds a complete payload for the manifest.
+ * On native hosts, a payload staged cross-platform without precompiled bytecode
+ * is not reused so native packaging always precompiles .pyc before codesign (#2352).
  * @param {string} output - Directory receiving primary-runtime/.
  * @param {object} manifest - The manifest the payload must match.
+ * @param {{ platform?: string, arch?: string }} [host]
  * @returns {boolean}
  */
-export function runtimeReusable(output, manifest) {
+export function runtimeReusable(output, manifest, host = process) {
   const root = join(output, 'primary-runtime')
   let existing
   try { existing = parsePrimaryRuntime(JSON.parse(readFileSync(join(root, 'runtime.json'), 'utf8'))) } catch { return false }
   if (existing.payloadDigest !== manifest.payloadDigest) return false
+  if (canRunPrimaryRuntime(manifest, host) && !existsSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER))) return false
   const entries = workspaceDependencyPaths(root, manifest)
   return [entries.python, entries.node].every(path => existsSync(path)) && existsSync(entries.pythonPackages)
 }
@@ -279,7 +285,11 @@ export function canRunPrimaryRuntime(manifest, host = process) {
  */
 export function precompilePrimaryRuntimePython(root, manifest, options = {}) {
   const host = options.host ?? process
-  if (!canRunPrimaryRuntime(manifest, host)) return false
+  const warn = options.warn ?? console.warn
+  if (!canRunPrimaryRuntime(manifest, host)) {
+    warn(`primary-runtime: skipping Python .pyc precompilation for ${manifest.platform}-${manifest.arch} on ${host.platform}-${host.arch} host`)
+    return false
+  }
   const exec = options.execFileSyncImpl ?? execFileSync
   const entries = workspaceDependencyPaths(root, manifest)
   const stdlibDir = dirname(entries.pythonPackages)
@@ -289,15 +299,19 @@ export function precompilePrimaryRuntimePython(root, manifest, options = {}) {
     targets.push(entries.pythonPackages)
   }
   try {
+    // Compile optimization levels 0, 1 (-O), and 2 (-OO) with PEP 552 checked-hash
+    // invalidation so even isolated `python -I -O` / `-I -OO` runs never write new
+    // .pyc files into the sealed macOS bundle (#2352).
     exec(
       entries.python,
-      ['-I', '-B', '-m', 'compileall', '-q', '-f', '--invalidation-mode=checked-hash', '-s', root, ...targets],
+      ['-I', '-B', '-m', 'compileall', '-q', '-f', '-o', '0', '-o', '1', '-o', '2', '--invalidation-mode=checked-hash', '-s', root, ...targets],
       { stdio: 'inherit', timeout: 300_000 },
     )
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     throw new Error(`primary runtime: failed to precompile Python bytecode in ${stdlibDir}: ${detail}`, { cause: error })
   }
+  writeFileSync(join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER), 'opt=0,1,2\n')
   return true
 }
 

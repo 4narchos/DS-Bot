@@ -363,16 +363,19 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
       Object.entries(env).filter(([key]) => !/^(?:PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX|PYTHONHOME|PYTHONPATH)$/iu.test(key)),
     )
     // Pass `-I` (isolated mode: ignores user site-packages and PYTHON* env vars)
-    // WITHOUT `-B`, so Python still tries to write `.pyc` if any bundled bytecode
-    // is missing or stale and cannot be masked by host user-site packages.
-    const pythonResult = spawnSyncImpl(probePython, ['-I', '-c', imports], {
-      cwd,
-      env: cleanEnv,
-      encoding: 'utf8',
-      timeout: 120_000,
-    })
-    if (pythonResult.error || pythonResult.status !== 0) {
-      throw new Error(`bundled Python import check failed (exit ${String(pythonResult.status)}, signal ${String(pythonResult.signal)}): ${pythonResult.error?.message ?? ''}\n${pythonResult.stderr ?? ''}`)
+    // WITHOUT `-B` across optimization levels 0, 1 (-O), and 2 (-OO), so Python
+    // still tries to write `.pyc` / `.opt-1.pyc` / `.opt-2.pyc` if any bundled
+    // bytecode is missing or stale and cannot be masked by host user-site packages.
+    for (const flags of [['-I'], ['-I', '-O'], ['-I', '-OO']]) {
+      const pythonResult = spawnSyncImpl(probePython, [...flags, '-c', imports], {
+        cwd,
+        env: cleanEnv,
+        encoding: 'utf8',
+        timeout: 120_000,
+      })
+      if (pythonResult.error || pythonResult.status !== 0) {
+        throw new Error(`bundled Python import check (${flags.join(' ')}) failed (exit ${String(pythonResult.status)}, signal ${String(pythonResult.signal)}): ${pythonResult.error?.message ?? ''}\n${pythonResult.stderr ?? ''}`)
+      }
     }
     const after = snapshotPrimaryRuntime(probeRoot)
     const added = [...after.keys()].filter(path => !before.has(path)).sort()
