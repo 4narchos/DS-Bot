@@ -3139,18 +3139,22 @@ export function install(rt) {
   }))
 
   // A Bot's memory calls run on what the Bot runs on: a local agent Bot's on its own
-  // CLI and model (see botShot). Also returns `botPrimary` so callers can omit
-  // workspace-derived context when a review override or fallback switches providers.
+  // CLI and model (see botShot). Also returns `authorizedProvider` derived from the
+  // Bot's own configured model (before any silent catalog fallback in `desiredModel`)
+  // so callers omit newly-added workspace/profile references whenever a review override
+  // or fallback routes to a different provider.
   async function resolveShotRoute(bot, reviewRoute) {
+    const configured = splitRef(bot?.model) ?? splitRef(bot?.appliedModel)
     const own = splitRef(await rt.desiredModel(bot))
     const localOwn = rt.isLocalAgentRoute?.(own?.provider) === true
     if (reviewRoute !== undefined && !localOwn) {
-      const botPrimary = own ?? splitRef(await rt.defaultModel())
-      return { route: reviewRoute, botPrimary }
+      const authorizedProvider = configured?.provider ?? splitRef(await rt.defaultModel())?.provider
+      return { route: reviewRoute, authorizedProvider }
     }
     const route = own ?? splitRef(await rt.defaultModel())
     if (route === undefined) throw new Error('No model is available. Add one in Settings > Models.')
-    return { route, botPrimary: route }
+    const authorizedProvider = configured?.provider ?? route.provider
+    return { route, authorizedProvider }
   }
   const modelFor = async (bot, reviewRoute) => (await resolveShotRoute(bot, reviewRoute)).route
   const modelTimeoutMs = config.memoryModelTimeoutMs ?? MODEL_TIMEOUT_MS
@@ -3236,10 +3240,10 @@ export function install(rt) {
   // desiredModel only falls back for models that are not served; so a failed call
   // is tried once more on the profile default.
   async function botShot(bot, system, text, tag, { reviewRoute, signal, crossProviderText, onCrossProvider } = {}) {
-    const { route, botPrimary } = await resolveShotRoute(bot, reviewRoute)
+    const { route, authorizedProvider } = await resolveShotRoute(bot, reviewRoute)
     signal?.throwIfAborted()
     const payloadFor = (target) => {
-      if (crossProviderText !== undefined && (botPrimary?.provider === undefined || target?.provider !== botPrimary.provider)) {
+      if (crossProviderText !== undefined && (authorizedProvider === undefined || target?.provider !== authorizedProvider)) {
         onCrossProvider?.()
         return crossProviderText
       }

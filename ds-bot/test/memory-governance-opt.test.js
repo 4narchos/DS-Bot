@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { format } from 'node:util'
 import { createRuntime } from '../index.js'
-import { clipAgentsMarkdown, readAgentsContext, resolveBotAgentsBudget, resolveBotAgentsContext, resolveBotAgentsFolder } from '../src/host/agents-context.js'
+import { clipAgentsMarkdown, readAgentsContext, resolveBotAgentsContext, resolveBotAgentsFolder } from '../src/host/agents-context.js'
 import { tidyRequest } from '../src/host/memory-copy.js'
 import { teamRepoNoiseProblem } from '../src/host/memory-entries.js'
 import { fakeContext } from './fake-ctx.js'
@@ -163,6 +163,7 @@ test('teamRepoNoiseProblem rejects single-repo volatile details while sparing st
   assert.equal(teamRepoNoiseProblem('Never force-push main.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never push directly to origin/main.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never run git worktree without my approval.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Brand accent color is #1234 in dark theme.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never run git push --force without approval.'), undefined)
   assert.equal(teamRepoNoiseProblem('Never touch ~/app-data/prod/.'), undefined)
   assert.equal(teamRepoNoiseProblem('Team release freeze is 13:00-15:00 CST.'), undefined)
@@ -229,10 +230,10 @@ test('memory-review injects Bot instructions and AGENTS.md, gates team repo nois
   assert.match(manualRes, /Saved/)
 })
 
-test('memory-tidy lowers threshold to 4, passes cross-source context, triggers on profile/AGENTS drift, and skips hidden Bots', async (t) => {
+test('memory-tidy lowers threshold to 4, passes DS Bot-owned profile/teamCore context, triggers on profile/staleness drift, and skips hidden Bots', async (t) => {
   const project = mkdtempSync(join(tmpdir(), 'ds-bot-proj-tidy-'))
   t.after(() => rmSync(project, { recursive: true, force: true, maxRetries: 5 }))
-  writeFileSync(join(project, 'AGENTS.md'), '# Repo Policy\n- Use thin Bot instructions.\n')
+  writeFileSync(join(project, 'AGENTS.md'), '# Repo Policy\n- External workspace rule must not drive destructive tidy.\n')
 
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-tidy-gov-'))
   const b2Dir = join(home, 'memory', 'bots', 'b2')
@@ -247,7 +248,7 @@ test('memory-tidy lowers threshold to 4, passes cross-source context, triggers o
     '# Memory',
     '',
     '- Entry one about user preference [id: e001; added: 2026-10-01]',
-    '- Entry two duplicating AGENTS.md thin instructions [id: e002; added: 2026-10-01]',
+    '- Entry two duplicating team core Chinese short replies [id: e002; added: 2026-10-01]',
     '- Entry three from old persona [id: e003; added: 2026-10-01]',
     '- Entry four lasting note [id: e004; added: 2026-10-01]',
     '',
@@ -265,7 +266,7 @@ test('memory-tidy lowers threshold to 4, passes cross-source context, triggers o
   seed.bots.b2.workDir = project
 
   const replies = [
-    JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'already in AGENTS.md' }] }),
+    JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'already in team core memory' }] }),
     JSON.stringify({ changes: [{ op: 'retire', entry: 2, why: 'superseded by new read-only role' }] }),
   ]
 
@@ -273,20 +274,20 @@ test('memory-tidy lowers threshold to 4, passes cross-source context, triggers o
   t.after(() => env.stop())
   await env.call('state')
 
-  // Tick 1: b2 runs (4 entries >= new ENTRIES_MIN 4) with role + instructions + AGENTS.md + teamCore.
+  // Tick 1: b2 runs (4 entries >= new ENTRIES_MIN 4) with role + instructions + teamCore,
+  // and does NOT inject external workspace AGENTS.md into destructive tidy.
   await env.rt.tidyMemoryTick()
   assert.equal(env.requests.length, 1)
   const firstPrompt = env.requests[0].messages[0].content[0].text
   assert.match(firstPrompt, /Role: Backend Engineer/)
   assert.match(firstPrompt, /Focus on host reliability\./)
-  assert.match(firstPrompt, /Use thin Bot instructions\./)
+  assert.doesNotMatch(firstPrompt, /External workspace rule must not drive destructive tidy/)
   assert.match(firstPrompt, /Global Chinese short replies/)
   assert.doesNotMatch(env.readMem('bots', 'b2', 'MEMORY.md'), /Entry two duplicating/)
 
-  // tidied.json recorded profileHash + agentsHash.
+  // tidied.json recorded profileHash.
   const tidied = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
   assert.ok(typeof tidied.profileHash === 'string' && tidied.profileHash.length === 16)
-  assert.ok(typeof tidied.agentsHash === 'string' && tidied.agentsHash.length === 16)
 
   // Tick 2: hidden b3 is NOT tidied at all (0 extra LLM calls).
   await env.rt.tidyMemoryTick()
@@ -301,7 +302,7 @@ test('memory-tidy lowers threshold to 4, passes cross-source context, triggers o
   assert.match(env.requests[1].messages[0].content[0].text, /Role: Read-only Triage/)
   assert.doesNotMatch(env.readMem('bots', 'b2', 'MEMORY.md'), /Entry three from old persona/)
 
-  // Simulate yesterday + edited AGENTS.md + >= 4 entries -> drift tidy triggers without journal writes.
+  // Simulate >14 days elapsed + >= 4 entries -> periodic staleness drift tidy triggers without journal writes.
   writeFileSync(join(b2Dir, 'MEMORY.md'), [
     '# Memory',
     '',
@@ -314,11 +315,9 @@ test('memory-tidy lowers threshold to 4, passes cross-source context, triggers o
   ].join('\n') + '\n')
   const updatedTidied = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
   writeFileSync(join(b2Dir, 'tidied.json'), JSON.stringify({ ...updatedTidied, day: '2026-10-01', time: '2026-10-01T00:00:00.000Z' }))
-  writeFileSync(join(project, 'AGENTS.md'), '# Repo Policy\n- Updated policy v2.\n')
   replies.push(JSON.stringify({ changes: [] }))
   await env.rt.tidyMemoryTick()
   assert.equal(env.requests.length, 3)
-  assert.match(env.requests[2].messages[0].content[0].text, /Updated policy v2\./)
 })
 
 test('update_bot discloses leftover memory/skills without leaking private Bots, and attach_capability warns on local-agent skills', async (t) => {
@@ -470,7 +469,7 @@ test('update_bot counts skills inherited via packs and built-in catalog skills',
   assert.match(res, /2 attached skills/)
 })
 
-test('agents-context rejects paths blocked by private Bot isolation and tidy discards stale profile results + triggers drift on AGENTS.md deletion', async (t) => {
+test('agents-context rejects paths blocked by private Bot isolation and tidy discards stale profile results + defers profile audit while vault locked', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'ds-bot-priv-agents-'))
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
 
@@ -492,12 +491,6 @@ test('agents-context rejects paths blocked by private Bot isolation and tidy dis
   assert.ok(blockedIds.includes('b2'))
   assert.match((await resolveBotAgentsContext(fakeRt, { id: 'p4', workDir: privDir }))?.text ?? '', /DO_NOT_LEAK_PRIVATE/)
 
-  // Stale profile tidy result discarded when Bot profile changes mid-flight, AND
-  // deleting AGENTS.md triggers drift tidy on the next day.
-  const projDir = join(root, 'proj')
-  mkdirSync(projDir, { recursive: true })
-  writeFileSync(join(projDir, 'AGENTS.md'), '# Project\n- Keep builds green.\n')
-
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-stale-prof-'))
   const b2Dir = join(home, 'memory', 'bots', 'b2')
   mkdirSync(b2Dir, { recursive: true })
@@ -512,7 +505,6 @@ test('agents-context rejects paths blocked by private Bot isolation and tidy dis
     '## Index',
   ].join('\n') + '\n')
   const seed = JSON.parse(JSON.stringify(BASE_TEAM))
-  seed.bots.b2.workDir = projDir
 
   let callCount = 0
   let env
@@ -542,14 +534,18 @@ test('agents-context rejects paths blocked by private Bot isolation and tidy dis
   // Dirty marker stayed set for the reverted profile -> next tick runs fresh tidy and commits cleanly.
   await env.rt.tidyMemoryTick()
   assert.equal(callCount, 2)
-  const tidiedBeforeDelete = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
-  assert.ok(tidiedBeforeDelete.agentsHash && tidiedBeforeDelete.agentsHash.length === 16)
 
-  // Delete AGENTS.md and advance day -> drift tidy must trigger even though current hash is now empty!
-  rmSync(join(projDir, 'AGENTS.md'))
-  writeFileSync(join(b2Dir, 'tidied.json'), JSON.stringify({ ...tidiedBeforeDelete, day: '2026-10-01', time: '2026-10-01T00:00:00.000Z' }))
+  // Profile change while secret vault is locked defers without clearing profileDirty or stamping profileHash!
+  let locked = true
+  env.rt.groupVaultUnavailable = () => locked
+  await env.rt.updateBot('b2', { role: 'Security Auditor', instructions: 'Audit carefully.' }, 'm1')
   await env.rt.tidyMemoryTick()
-  assert.equal(callCount, 3, 'deleting AGENTS.md must trigger drift tidy')
+  assert.equal(callCount, 2, 'profile tidy must wait while secret vault is locked')
+  // Once vault unlocks, the deferred profile audit runs immediately.
+  locked = false
+  await env.rt.tidyMemoryTick()
+  assert.equal(callCount, 3, 'deferred profile tidy must run once vault unlocks')
+  assert.match(env.requests.at(-1).messages[0].content[0].text, /Role: Security Auditor/)
 })
 
 test('team memory auto-review allows editing pre-existing repo-ref team entry while still blocking new repo noise', async (t) => {
@@ -587,14 +583,13 @@ test('team memory auto-review allows editing pre-existing repo-ref team entry wh
   assert.doesNotMatch(shared, /PR #5678/)
 })
 
-test('tidy discards stale results when AGENTS.md changes mid-flight, aborts if Bot is hidden mid-flight, and preserves undo batch on same-day no-op', async (t) => {
-  const projDir = mkdtempSync(join(tmpdir(), 'ds-bot-tidy-race-'))
-  t.after(() => rmSync(projDir, { recursive: true, force: true, maxRetries: 5 }))
-  writeFileSync(join(projDir, 'AGENTS.md'), '# Branch A\n- Use strict linting.\n')
-
+test('tidy discards stale results when team core changes mid-flight, aborts if Bot is hidden mid-flight, and preserves undo batch on same-day no-op', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-tidy-race-home-'))
   const b2Dir = join(home, 'memory', 'bots', 'b2')
+  const teamDir = join(home, 'memory', 'team')
   mkdirSync(b2Dir, { recursive: true })
+  mkdirSync(teamDir, { recursive: true })
+  writeFileSync(join(teamDir, 'MEMORY.md'), '# Memory\n\n- Team standing rule: strict lint [id: t001; added: 2026-10-01]\n\n## Index\n')
   writeFileSync(join(b2Dir, 'MEMORY.md'), [
     '# Memory',
     '',
@@ -608,7 +603,6 @@ test('tidy discards stale results when AGENTS.md changes mid-flight, aborts if B
   writeFileSync(join(home, 'memory', 'journal.jsonl'), `${JSON.stringify({ id: 'j1', time: '2026-12-01T00:00:00.000Z', op: 'add', scope: 'bot:b2', file: 'MEMORY.md', after: '- Active note 4' })}\n`)
 
   const seed = JSON.parse(JSON.stringify(BASE_TEAM))
-  seed.bots.b2.workDir = projDir
 
   let step = 0
   let env
@@ -618,9 +612,9 @@ test('tidy discards stale results when AGENTS.md changes mid-flight, aborts if B
     replies: async () => {
       step += 1
       if (step === 1) {
-        // Branch switch removes the rule from AGENTS.md while LLM is in flight!
-        writeFileSync(join(projDir, 'AGENTS.md'), '# Branch B\n- Different branch rules.\n')
-        return JSON.stringify({ changes: [{ op: 'retire', entry: 1, why: 'duplicated in Branch A AGENTS.md' }] })
+        // Team core rule is edited mid-flight while tidy LLM is running!
+        writeFileSync(join(teamDir, 'MEMORY.md'), '# Memory\n\n- Different team rule [id: t002; added: 2026-10-02]\n\n## Index\n')
+        return JSON.stringify({ changes: [{ op: 'retire', entry: 1, why: 'duplicated in team core' }] })
       }
       if (step === 2) {
         // Real retire creates an undoable batch.
@@ -639,10 +633,10 @@ test('tidy discards stale results when AGENTS.md changes mid-flight, aborts if B
   t.after(() => env.stop())
   await env.call('state')
 
-  // 1. Mid-flight AGENTS.md change discards stale retire and keeps k001 intact.
+  // 1. Mid-flight team-core change discards stale retire and keeps k001 intact.
   await env.rt.tidyMemoryTick()
   assert.equal(step, 1)
-  assert.match(env.readMem('bots', 'b2', 'MEMORY.md'), /k001/, 'mid-flight AGENTS.md change must discard stale retire')
+  assert.match(env.readMem('bots', 'b2', 'MEMORY.md'), /k001/, 'mid-flight team-core change must discard stale retire')
 
   // 2. Clean retire creates an undoable batch in tidied.json.
   await env.rt.tidyMemoryTick()
@@ -665,16 +659,20 @@ test('tidy discards stale results when AGENTS.md changes mid-flight, aborts if B
   assert.match(env.readMem('bots', 'b2', 'MEMORY.md'), /k002/, 'hiding Bot mid-flight must discard background retire')
 })
 
-test('memory review and tidy redact secrets in instructions/AGENTS.md and omit AGENTS.md on cross-provider routes', async (t) => {
+test('memory review and tidy redact boundary-straddling secrets before clipping and isolate cross-provider routes including silent catalog fallback', async (t) => {
   const projDir = mkdtempSync(join(tmpdir(), 'ds-bot-mem-redact-'))
   t.after(() => rmSync(projDir, { recursive: true, force: true, maxRetries: 5 }))
   const vaultSecret = 'super-secret-vault-token-987654321'
   const patternSecret = ['sk', '1234567890abcdef1234567890abcdef'].join('-')
-  writeFileSync(join(projDir, 'AGENTS.md'), `# Project\n- Use vault key ${vaultSecret} and backup ${patternSecret}.\n- Keep deploys clean.\n`)
+  // Place vaultSecret across the 63,488-byte AGENTS.md prefix boundary AND at the top,
+  // and across the 2,000-char Bot instructions clip boundary.
+  const padToBoundary = `${'a'.repeat(1_990)}`
+  const bigAgents = `# Project\n- Use backup ${patternSecret}.\n${'p'.repeat(63_400)}${vaultSecret} tail\n`
+  writeFileSync(join(projDir, 'AGENTS.md'), bigAgents)
 
   const seed = JSON.parse(JSON.stringify(BASE_TEAM))
   seed.bots.b2.workDir = projDir
-  seed.bots.b2.instructions = `Deploy with ${vaultSecret} and stay concise.`
+  seed.bots.b2.instructions = `${padToBoundary}${vaultSecret} trailing`
   const history = {
     b2: [
       { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Keep replies concise and structured.' }] } } },
@@ -701,7 +699,8 @@ test('memory review and tidy redact secrets in instructions/AGENTS.md and omit A
       JSON.stringify({ changes: [] }),
       JSON.stringify({ changes: [] }),
       JSON.stringify({ changes: [] }),
-      // Tidy call 1 fails on primary provider `deepseek`, falling back to `other` provider.
+      JSON.stringify({ changes: [] }),
+      // Tidy fallback call: primary provider fails, falls back to `other` provider.
       new Error('primary down'),
       JSON.stringify({ changes: [] }),
     ],
@@ -713,17 +712,17 @@ test('memory review and tidy redact secrets in instructions/AGENTS.md and omit A
   env.rt.redactSecrets = text => String(text ?? '').replaceAll(vaultSecret, '[secret:API_KEY]')
   await env.call('state')
 
-  // 1. Same-provider review: includes AGENTS.md, but BOTH vault secret and sk-... token are redacted.
+  // 1. Same-provider review: BOTH boundary-straddling vault secret and pattern secret are redacted BEFORE clipping!
   await until(() => env.requests.length >= 1 && env.rt.memoryReviews() === 0)
   assert.equal(env.requests.length, 1)
   const sameProviderReq = env.requests[0].messages[0].content[0].text
   assert.match(sameProviderReq, /Project AGENTS\.md/)
-  assert.doesNotMatch(sameProviderReq, new RegExp(vaultSecret))
+  assert.doesNotMatch(sameProviderReq, /super-secret-vault-token/, 'boundary-straddling vault secret must be redacted before clipping')
   assert.doesNotMatch(sameProviderReq, new RegExp(patternSecret))
   assert.match(sameProviderReq, /\[secret:API_KEY\]/)
   assert.match(sameProviderReq, /sk-\[hidden\]/)
 
-  // 2. Cross-provider review override (`other/fast` != Bot's `deepseek/v4`): omits AGENTS.md completely.
+  // 2. Cross-provider review override (`other/fast` != Bot's `deepseek/v4`): omits BOTH AGENTS.md and instructions.
   assert.equal((await env.call('set-prefs', { memoryReviewModel: 'other/fast' })).ok, true)
   history.b2.push(
     { event: { seq: 12, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Always reply in short bullets.' }] } } },
@@ -737,79 +736,64 @@ test('memory review and tidy redact secrets in instructions/AGENTS.md and omit A
   assert.equal(env.requests[1].provider, 'other')
   const crossProviderReq = env.requests[1].messages[0].content[0].text
   assert.doesNotMatch(crossProviderReq, /Project AGENTS\.md/, 'separate review provider must not receive workspace AGENTS.md')
-  assert.doesNotMatch(crossProviderReq, new RegExp(vaultSecret))
+  assert.doesNotMatch(crossProviderReq, /Bot's current instructions/, 'separate review provider must not receive new Bot instructions')
 
-  // 3. Same-provider tidy: includes redacted AGENTS.md and redacted instructions.
+  // 3. Silent catalog fallback in desiredModel (Bot configured for `deepseek`, desiredModel falls back to `other/fast`):
+  // must STILL treat `other` as cross-provider and omit AGENTS.md + instructions!
+  assert.equal((await env.call('set-prefs', { memoryReviewModel: null })).ok, true)
+  const origDesired = env.rt.desiredModel
+  env.rt.desiredModel = async () => 'other/fast'
+  history.b2.push(
+    { event: { seq: 14, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Prefer numbered lists.' }] } } },
+    { event: { seq: 15, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Okay.' }] } } } },
+  )
+  env.ctx.emit('agent/status', { agent: b2Agent, status: 'running' })
+  env.ctx.emit('agent/status', { agent: b2Agent, status: 'idle' })
+  await until(() => env.requests.length >= 3 && env.rt.memoryReviews() === 0)
+  assert.equal(env.requests.length, 3)
+  assert.equal(env.requests[2].provider, 'other')
+  assert.doesNotMatch(env.requests[2].messages[0].content[0].text, /Project AGENTS\.md/, 'silent desiredModel fallback to another provider must omit AGENTS.md')
+  assert.doesNotMatch(env.requests[2].messages[0].content[0].text, /Bot's current instructions/)
+  env.rt.desiredModel = origDesired
+
+  // 4. Same-provider tidy: redacts boundary-straddling instructions BEFORE clipping and never sends AGENTS.md.
   await env.rt.updateBot('b2', { role: 'Senior Backend Engineer' }, 'm1')
   await env.rt.tidyMemoryTick()
-  assert.equal(env.requests.length, 3)
-  const tidySameReq = env.requests[2].messages[0].content[0].text
-  assert.match(tidySameReq, /Project AGENTS\.md/)
-  assert.doesNotMatch(tidySameReq, new RegExp(vaultSecret))
-  assert.doesNotMatch(tidySameReq, new RegExp(patternSecret))
+  assert.equal(env.requests.length, 4)
+  const tidySameReq = env.requests[3].messages[0].content[0].text
+  assert.doesNotMatch(tidySameReq, /super-secret-vault-token/, 'tidy must redact full instructions before clipping')
+  assert.match(tidySameReq, /\[secret:AP/)
+  assert.doesNotMatch(tidySameReq, /Project AGENTS\.md/)
 
-  // 4. Cross-provider fallback during tidy omits AGENTS.md and preserves prior agentsHash.
+  // 5. Cross-provider fallback during tidy omits profile references and preserves prior profileHash.
   const beforeFallback = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
-  writeFileSync(join(projDir, 'AGENTS.md'), '# Project\n- Updated rule for fallback test.\n')
   env.rt.defaultModel = async () => 'other/fast'
   await env.rt.updateBot('b2', { role: 'Staff Engineer' }, 'm1')
   await env.rt.tidyMemoryTick()
-  assert.equal(env.requests.length, 5)
-  assert.equal(env.requests[4].provider, 'other')
-  assert.doesNotMatch(env.requests[4].messages[0].content[0].text, /Project AGENTS\.md/, 'cross-provider fallback must omit workspace AGENTS.md')
+  assert.equal(env.requests.length, 6)
+  assert.equal(env.requests[5].provider, 'other')
+  assert.doesNotMatch(env.requests[5].messages[0].content[0].text, /Current Bot profile/, 'cross-provider fallback must omit Bot profile reference')
   const afterFallback = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
-  assert.equal(afterFallback.agentsHash, beforeFallback.agentsHash, 'cross-provider fallback must not falsely mark updated AGENTS.md as audited')
+  assert.equal(afterFallback.profileHash, beforeFallback.profileHash, 'cross-provider fallback must not mark profile as audited')
 })
 
-test('memory-tidy aligns AGENTS.md retirement safety with DSH 64 KiB budget, sibling overlays, local CLIs, and preset config', async (t) => {
+test('non-destructive AGENTS.md preview caps strictly within DSH 64 KiB rendered budget', async (t) => {
   const bigDir = mkdtempSync(join(tmpdir(), 'ds-bot-mem-64k-'))
-  const sibDir = mkdtempSync(join(tmpdir(), 'ds-bot-mem-sib-'))
-  t.after(() => {
-    rmSync(bigDir, { recursive: true, force: true, maxRetries: 5 })
-    rmSync(sibDir, { recursive: true, force: true, maxRetries: 5 })
-  })
+  t.after(() => rmSync(bigDir, { recursive: true, force: true, maxRetries: 5 }))
   // 70 KiB AGENTS.md with a rule at the tail that DSH's 65,536-byte budget truncates away.
   const head = '# Project\n- Head rule inside DSH 64 KiB budget.\n'
   const padding = `${'x'.repeat(99)}\n`.repeat(700)
   const tail = '\n## Tail\n- TAIL_RULE_TRUNCATED_BY_DSH\n'
   writeFileSync(join(bigDir, 'AGENTS.md'), `${head}${padding}${tail}`)
 
-  // 20 KiB AGENTS.md + 50 KiB AGENTS.local.md -> combined exceeds 64 KiB so DSH omits AGENTS.md.
-  writeFileSync(join(sibDir, 'AGENTS.md'), `# Project\n${'a'.repeat(20_000)}\n`)
-  writeFileSync(join(sibDir, 'AGENTS.local.md'), `# Local\n${'b'.repeat(50_000)}\n`)
-
   const env = start({ config: { memoryTidy: false } })
   t.after(() => env.stop())
   await env.call('state')
 
-  // Non-destructive review read caps at DSH safe prefix (never reads byte 70,000 tail).
   const reviewCtx = await resolveBotAgentsContext(env.rt, { id: 'b2', model: 'deepseek/v4', workDir: bigDir })
   assert.ok(reviewCtx !== undefined)
   assert.match(reviewCtx.text, /Head rule inside DSH 64 KiB budget/)
   assert.doesNotMatch(reviewCtx.text, /TAIL_RULE_TRUNCATED_BY_DSH/, 'preview must never read tail rules beyond DSH 64 KiB render budget')
-
-  // Destructive tidy requireWholeFile rejects >64 KiB AGENTS.md and sibling-crowded AGENTS.md.
-  assert.equal(await resolveBotAgentsContext(env.rt, { id: 'b2', model: 'deepseek/v4', workDir: bigDir }, { requireWholeFile: true }), undefined)
-  assert.equal(await resolveBotAgentsContext(env.rt, { id: 'b2', model: 'deepseek/v4', workDir: sibDir }, { requireWholeFile: true }), undefined)
-
-  // Local agent CLI Bot (local-claude-code) does not run DSH agent-instructions -> budget 0 for tidy.
-  assert.equal(await resolveBotAgentsBudget(env.rt, { id: 'b2', model: 'local-claude-code/sonnet' }, { allowLocalAgent: false }), 0)
-
-  // Custom agentPresets disabling agent-instructions or shrinking maxBytes is honored.
-  const mockRt = {
-    ctx: {
-      get: (name) => name === 'agentPresets' ? {
-        resolve: async () => ({ id: 'custom' }),
-        readDocument: async (id) => ({
-          content: id === 'disabled-preset'
-            ? '- id: agent-instructions\n  name: "@deepseek-ai/dsh-agent-instructions"\n  disabled: true\n'
-            : '- id: agent-instructions\n  name: "@deepseek-ai/dsh-agent-instructions"\n  config:\n    maxBytes: 8192\n',
-        }),
-      } : undefined,
-    },
-  }
-  assert.equal(await resolveBotAgentsBudget(mockRt, { id: 'b2', model: 'deepseek/v4', agentPreset: 'disabled-preset' }), 0)
-  assert.equal(await resolveBotAgentsBudget(mockRt, { id: 'b2', model: 'deepseek/v4', agentPreset: 'small-preset' }), 8192 - 2048)
 })
 
 test('team tidy blocks laundering new repo noise via merge/about and no-op recheck keeps original batchTime', async (t) => {

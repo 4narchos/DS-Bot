@@ -906,21 +906,29 @@ export function installReview(rt, memory) {
         if (interrupted() || !alive()) return
         const vaultUnavailable = rt.groupVaultUnavailable?.() === true
         const scrubReference = (text) => {
-          if (typeof text !== 'string' || text === '') return undefined
-          const scrubbed = redactSecretsForLog(rt.redactSecrets?.(text) ?? text)
-          return scrubbed === '' ? undefined : scrubbed
+          if (typeof text !== 'string' || text === '') return ''
+          return redactSecretsForLog(rt.redactSecrets?.(text) ?? text)
         }
         if (!vaultUnavailable) {
+          // Redact full unclipped reference sources BEFORE any character/byte slicing
+          // so saved secrets straddling a clip boundary are never split past the matcher.
           const rawInstructions = typeof keeper.instructions === 'string' ? keeper.instructions.trim() : ''
-          if (rawInstructions !== '') instructions = scrubReference(clip(rawInstructions, 2_000))
-          const agentsCtx = await resolveBotAgentsContext(rt, keeper, { sessionId: retrySeen?.sessionId, maxChars: 8_000 })
+          const scrubbedInstructions = scrubReference(rawInstructions).trim()
+          if (scrubbedInstructions !== '') instructions = clip(scrubbedInstructions, 2_000)
+          const agentsCtx = await resolveBotAgentsContext(rt, keeper, {
+            sessionId: retrySeen?.sessionId,
+            maxChars: 8_000,
+            scrub: scrubReference,
+          })
           if (interrupted() || !alive()) return
-          agentsMd = scrubReference(agentsCtx?.text)
+          agentsMd = agentsCtx?.text
         }
       }
-      const baseRequestArgs = { who, tag: tagged, teamWrites: teamWrites(), numbered, left, topics: existingTopics, sizes, today: today(), where: batch.where, earlier: fencedEarlier, fresh: fencedFresh, more, language, instructions }
-      const request = reviewRequest({ ...baseRequestArgs, agentsMd })
-      const crossProviderRequest = agentsMd === undefined ? undefined : reviewRequest(baseRequestArgs)
+      const baseRequestArgs = { who, tag: tagged, teamWrites: teamWrites(), numbered, left, topics: existingTopics, sizes, today: today(), where: batch.where, earlier: fencedEarlier, fresh: fencedFresh, more, language }
+      const request = reviewRequest({ ...baseRequestArgs, instructions, agentsMd })
+      // Omit newly-added profile/workspace reference blocks whenever review runs on
+      // a different provider than the Bot's own configured provider.
+      const crossProviderRequest = instructions === undefined && agentsMd === undefined ? undefined : reviewRequest(baseRequestArgs)
       if (group) await rt.loadSecrets?.()
       if (group && rt.groupVaultUnavailable?.()) return
       const mask = group ? memory.groupMemoryMask(home.roomId) : undefined
