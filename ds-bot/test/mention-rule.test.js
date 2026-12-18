@@ -61,6 +61,8 @@ test('addresses, code and links never call', () => {
   assert.deepEqual(called('> ~~~\n> @Chief\n> ~~~\n\n@K'), ['K'])
   assert.deepEqual(called('- ```\n  @Chief\n  ```\n\n@K'), ['K'])
   assert.deepEqual(called('> ```\n> @Chief\n> ```\n\n@K'), ['K'])
+  assert.deepEqual(called('~~~\n> ~~~\n    ~~~\n@Chief\n~~~\n@K'), ['K'])
+  assert.deepEqual(called('    ~~~\n    example\n\n@K'), ['K'])
   assert.deepEqual(called('[read @Chief](<https://example.com/a(b>) @K'), ['K'])
   assert.deepEqual(called('[read @Chief](<https://example.com/a(b> "docs") @K'), ['K'])
   // Adversarial unclosed brackets must stay linear-time (no quadratic blowup).

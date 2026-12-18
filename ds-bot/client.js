@@ -27630,7 +27630,8 @@ function literalSpans(text) {
     if (s >= contentEnd) return null;
     const fenceChar = value.charCodeAt(s);
     if (s + 2 >= contentEnd || value.charCodeAt(s + 1) !== fenceChar || value.charCodeAt(s + 2) !== fenceChar) return null;
-    if (!FENCE_LEAD.test(value.slice(lineStart, s))) return null;
+    const lead = value.slice(lineStart, s);
+    if (!FENCE_LEAD.test(lead)) return null;
     let run2 = 3;
     while (s + run2 < contentEnd && value.charCodeAt(s + run2) === fenceChar) run2 += 1;
     if (fenceChar === 96) {
@@ -27638,21 +27639,53 @@ function literalSpans(text) {
         if (value.charCodeAt(j2) === 96) return null;
       }
     }
+    let openQuotes = 0;
+    let afterLastQuote = 0;
+    for (let q2 = 0; q2 < lead.length; q2 += 1) {
+      if (lead.charCodeAt(q2) === 62) {
+        openQuotes += 1;
+        afterLastQuote = q2 + 1;
+      }
+    }
+    const tailLead = lead.slice(afterLastQuote);
+    const hasListMarker = /[-*+]|\d+[.)]/.test(tailLead);
+    const maxCloseSpaces = hasListMarker ? tailLead.length + 3 : 3;
     let j = contentEnd;
     while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
     let closeEnd = len2;
     while (j < len2) {
       if (value.charCodeAt(j) === 10) j += 1;
       let cPos = j;
-      while (cPos < len2 && (value.charCodeAt(cPos) === 32 || value.charCodeAt(cPos) === 9 || value.charCodeAt(cPos) === 62)) cPos += 1;
-      let closeRun = 0;
-      while (cPos + closeRun < len2 && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1;
-      if (closeRun >= run2) {
-        let k = cPos + closeRun;
-        while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1;
-        if (k === len2 || value.charCodeAt(k) === 10) {
-          closeEnd = k;
+      let matchedQuotes = 0;
+      while (matchedQuotes < openQuotes) {
+        let sp = 0;
+        while (cPos < len2 && value.charCodeAt(cPos) === 32 && sp < 3) {
+          cPos += 1;
+          sp += 1;
+        }
+        if (cPos < len2 && value.charCodeAt(cPos) === 62) {
+          cPos += 1;
+          if (cPos < len2 && value.charCodeAt(cPos) === 32) cPos += 1;
+          matchedQuotes += 1;
+        } else {
           break;
+        }
+      }
+      if (matchedQuotes === openQuotes) {
+        let sp = 0;
+        while (cPos < len2 && value.charCodeAt(cPos) === 32 && sp < maxCloseSpaces) {
+          cPos += 1;
+          sp += 1;
+        }
+        let closeRun = 0;
+        while (cPos + closeRun < len2 && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1;
+        if (closeRun >= run2) {
+          let k = cPos + closeRun;
+          while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1;
+          if (k === len2 || value.charCodeAt(k) === 10) {
+            closeEnd = k;
+            break;
+          }
         }
       }
       while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
@@ -27929,7 +27962,7 @@ var init_mentions = __esm({
       return false;
     };
     isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
-    FENCE_LEAD = /^(?:[ \t]*|[ \t]*(?:>|[-*+]|\d+[.)])(?:[ \t]+(?:>|[-*+]|\d+[.)]))*[ \t]+)$/;
+    FENCE_LEAD = /^ {0,3}(?:(?:> ?|(?:[-*+]|\d+[.)]) +) {0,3})*$/;
     ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
     asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
     fitsAtLower = (text, at3, lower, len2, first) => {
