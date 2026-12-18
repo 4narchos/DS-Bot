@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Conservative daily issue housekeeping for DS Bot:
-//   1. `needs-info` lifecycle: warn after 7 days of inactivity, close as `not_planned` 7 days after warning.
-//      Strictly skips P0, release-blocker, maintainer, needs-decision, upstream, do-not-close, pinned,
-//      and any issue referenced by an open PR.
-//   2. `duplicate` cleanup: closes open `duplicate`-labeled issues ONLY when an unambiguous canonical
-//      issue is found and that canonical issue is already `closed` with `state_reason === 'completed'`,
-//      and the duplicate issue itself has NO open PRs referencing it.
+//   1. `duplicate` cleanup (runs first): closes open `duplicate`-labeled issues ONLY when an
+//      unambiguous canonical issue (from timeline `marked_as_duplicate` respecting unmarks, or
+//      from maintainer-authored comments without negation/questions) is already `closed` with
+//      `state_reason === 'completed'`, and the duplicate issue itself has NO open PRs referencing it.
+//   2. `needs-info` lifecycle: warns inactive issues after 7 days and closes as `not_planned`
+//      7 days after warning. Strictly skips P0, release-blocker, maintainer, needs-decision,
+//      upstream, do-not-close, pinned, any issue referenced by an open PR, missing `labeled`
+//      events, or any issue where the author replied after `needs-info` was applied.
 // Zero external dependencies (Node 24 ESM).
 //
 // Usage:
@@ -16,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { DEFAULT_API_BASE, DEFAULT_REPO } from './check-release-milestone.mjs'
 
 export const STALE_MARKER = '<!-- dsbot-stale-needs-info:v1 -->'
+export const MAX_PAGINATION_PAGES = 50
 export const NEEDS_INFO_PROTECTED_LABELS = Object.freeze(new Set([
   'p0',
   'release-blocker',
@@ -30,8 +33,21 @@ export const DUPLICATE_PROTECTED_LABELS = Object.freeze(new Set([
   'do-not-close',
   'pinned',
 ]))
+export const TRUSTED_ASSOCIATIONS = Object.freeze(new Set([
+  'OWNER',
+  'MEMBER',
+  'COLLABORATOR',
+]))
+export const TRUSTED_BOT_LOGINS = Object.freeze(new Set([
+  'github-actions[bot]',
+]))
 
 const DUPLICATE_REF_RE = /(?:duplicate\s+of|duplicates?|dup\s+of|重复(?:单)?(?:[:：]\s*原单)?|原单(?:为|是)?)\s*#(\d+)\b/giu
+const DUPLICATE_NEG_OR_QUESTION_RE = /(?:\b(?:not|isn't|aren't|wasn't|weren't|no|never|neither|whether|maybe|possibly|probably)\b|不是|并非|非重复|不同根|根因不同|不同问题|[?？])/iu
+const FENCED_CODE_RE = /(?:```[\s\S]*?```|~~~[\s\S]*?~~~)/gu
+const INLINE_CODE_RE = /`[^`\r\n]*`/gu
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu
+const BLOCKQUOTE_LINE_RE = /^\s*>/u
 const ISSUE_REF_RE = /#(\d{1,6})\b/gu
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -49,16 +65,57 @@ function parseMs(iso) {
   return Number.isFinite(ms) ? ms : null
 }
 
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function isTrustedWarningComment(comment) {
+  if (!comment || typeof comment !== 'object') return false
+  const body = String(comment.body || '')
+  if (!body.trimStart().startsWith(STALE_MARKER)) return false
+  const login = String(comment.user?.login || '').trim().toLowerCase()
+  const assoc = String(comment.author_association || '').trim().toUpperCase()
+  return TRUSTED_BOT_LOGINS.has(login) || TRUSTED_ASSOCIATIONS.has(assoc)
+}
+
+function isMaintainerComment(comment) {
+  if (!comment || typeof comment !== 'object') return false
+  const assoc = String(comment.author_association || '').trim().toUpperCase()
+  return TRUSTED_ASSOCIATIONS.has(assoc)
+}
+
+function isBotLogin(login) {
+  return String(login || '').trim().toLowerCase().endsWith('[bot]')
+}
+
+function assertSameOrigin(urlStr, allowedOrigin) {
+  let parsed
+  try {
+    parsed = new URL(urlStr)
+  } catch {
+    throw new Error(`Invalid pagination URL: ${String(urlStr)}`)
+  }
+  if (parsed.origin !== allowedOrigin) {
+    throw new Error(`Refusing cross-origin pagination URL (${parsed.origin} !== ${allowedOrigin})`)
+  }
+  return parsed.toString()
+}
+
 /**
- * Collect every `#N` referenced in open PR titles, branch names, or bodies so housekeeping
- * never auto-closes an issue that currently has active work in flight.
+ * Collect every `#N` and same-repo issue URL referenced in open PR titles, branch names,
+ * or bodies so housekeeping never auto-closes an issue that has active work in flight.
  */
-export function collectOpenPrReferencedIssues(openPrs = []) {
+export function collectOpenPrReferencedIssues(openPrs = [], repo = DEFAULT_REPO) {
   const referenced = new Set()
+  const urlRe = new RegExp(`https?:\\/\\/github\\.com\\/${escapeRegExp(repo)}\\/issues\\/(\\d{1,6})\\b`, 'giu')
   for (const pr of openPrs) {
     if (!pr || typeof pr !== 'object') continue
     const text = `${pr.title || ''}\n${pr.head?.ref || ''}\n${pr.body || ''}`
     for (const match of text.matchAll(ISSUE_REF_RE)) {
+      const n = Number(match[1])
+      if (Number.isSafeInteger(n) && n > 0 && n !== pr.number) referenced.add(n)
+    }
+    for (const match of text.matchAll(urlRe)) {
       const n = Number(match[1])
       if (Number.isSafeInteger(n) && n > 0 && n !== pr.number) referenced.add(n)
     }
@@ -104,30 +161,42 @@ export function evaluateNeedsInfoIssue({
       if (t !== null && (labeledAtMs === null || t > labeledAtMs)) labeledAtMs = t
     }
   }
+  // Fail closed when the `labeled(needs-info)` timestamp cannot be established.
   if (labeledAtMs === null) {
-    labeledAtMs = parseMs(issue.created_at)
-  }
-  if (labeledAtMs === null) {
-    return { action: 'skip', reason: 'missing-timestamp' }
+    return { action: 'skip', reason: 'missing-labeled-event' }
   }
 
+  const issueAuthor = String(issue.user?.login || '').trim().toLowerCase()
   let latestWarningMs = null
-  let latestNonWarningCommentMs = null
+  let latestHumanCommentMs = null
+  let authorRepliedAfterLabel = false
+
   for (const c of comments || []) {
     const t = parseMs(c?.created_at)
     if (t === null) continue
-    const body = String(c?.body || '')
-    if (body.includes(STALE_MARKER)) {
+    if (isTrustedWarningComment(c)) {
       if (t >= labeledAtMs && (latestWarningMs === null || t > latestWarningMs)) {
         latestWarningMs = t
       }
-    } else if (latestNonWarningCommentMs === null || t > latestNonWarningCommentMs) {
-      latestNonWarningCommentMs = t
+      continue
+    }
+    const commenter = String(c?.user?.login || '').trim().toLowerCase()
+    if (isBotLogin(commenter)) continue
+    if (latestHumanCommentMs === null || t > latestHumanCommentMs) {
+      latestHumanCommentMs = t
+    }
+    if (issueAuthor && commenter === issueAuthor && t > labeledAtMs) {
+      authorRepliedAfterLabel = true
     }
   }
 
-  // If a warning was already posted after `needs-info` was applied, and nobody commented since:
-  if (latestWarningMs !== null && (latestNonWarningCommentMs === null || latestNonWarningCommentMs <= latestWarningMs)) {
+  // Once the reporter has replied after `needs-info` was applied, hand back to maintainers
+  // instead of warning or auto-closing while triage catches up.
+  if (authorRepliedAfterLabel) {
+    return { action: 'skip', reason: 'author-replied-awaiting-triage' }
+  }
+
+  if (latestWarningMs !== null && (latestHumanCommentMs === null || latestHumanCommentMs <= latestWarningMs)) {
     const daysSinceWarn = (nowMs - latestWarningMs) / DAY_MS
     if (daysSinceWarn >= closeAfterWarnDays) {
       return {
@@ -143,8 +212,7 @@ export function evaluateNeedsInfoIssue({
     }
   }
 
-  // Otherwise check inactivity since max(labeledAt, latestNonWarningCommentAt).
-  const lastActivityMs = Math.max(labeledAtMs, latestNonWarningCommentMs ?? 0)
+  const lastActivityMs = Math.max(labeledAtMs, latestHumanCommentMs ?? 0)
   const idleDays = (nowMs - lastActivityMs) / DAY_MS
   if (idleDays >= warnAfterDays) {
     return {
@@ -160,9 +228,24 @@ export function evaluateNeedsInfoIssue({
   }
 }
 
+function sanitizeDuplicateText(text) {
+  if (typeof text !== 'string' || text === '') return ''
+  return text
+    .replace(FENCED_CODE_RE, '\n')
+    .replace(HTML_COMMENT_RE, '\n')
+    .replace(INLINE_CODE_RE, ' ')
+    .split(/\r?\n/u)
+    .filter((line) => !BLOCKQUOTE_LINE_RE.test(line))
+    .filter((line) => !DUPLICATE_NEG_OR_QUESTION_RE.test(line))
+    .join('\n')
+}
+
 /**
- * Extract canonical issue numbers from timeline `marked_as_duplicate` events and explicit
- * duplicate references in issue body / comments. Fail-closed when ambiguous.
+ * Extract canonical issue numbers from:
+ *   1. GitHub timeline `marked_as_duplicate` events (honoring `unmarked_as_duplicate`).
+ *   2. Maintainer-authored (`OWNER` / `MEMBER` / `COLLABORATOR`) comments after stripping
+ *      code blocks, HTML comments, blockquotes, and lines containing negation or questions.
+ * External comments and untrusted bodies are never trusted to close issues.
  */
 export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comments = [] } = {}) {
   const selfNum = Number(issue?.number || 0)
@@ -173,19 +256,27 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
       if (Number.isSafeInteger(target) && target > 0 && target !== selfNum) {
         fromTimeline.add(target)
       }
+    } else if (ev?.event === 'unmarked_as_duplicate') {
+      const target = Number(ev.duplicate?.number || ev.canonical?.number || ev.source?.issue?.number || 0)
+      if (Number.isSafeInteger(target) && target > 0) {
+        fromTimeline.delete(target)
+      } else {
+        fromTimeline.clear()
+      }
     }
   }
   if (fromTimeline.size > 0) return [...fromTimeline].sort((a, b) => a - b)
 
-  const fromText = new Set()
-  const sources = [String(issue?.body || ''), ...(comments || []).map((c) => String(c?.body || ''))]
-  for (const text of sources) {
-    for (const match of text.matchAll(DUPLICATE_REF_RE)) {
+  const fromMaintainerText = new Set()
+  for (const comment of comments || []) {
+    if (!isMaintainerComment(comment)) continue
+    const clean = sanitizeDuplicateText(String(comment.body || ''))
+    for (const match of clean.matchAll(DUPLICATE_REF_RE)) {
       const n = Number(match[1])
-      if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) fromText.add(n)
+      if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) fromMaintainerText.add(n)
     }
   }
-  return [...fromText].sort((a, b) => a - b)
+  return [...fromMaintainerText].sort((a, b) => a - b)
 }
 
 /**
@@ -262,7 +353,15 @@ export function buildDuplicateCloseComment(canonicalNumbers = []) {
   ].join('\n')
 }
 
-async function githubJson(url, { token = '', method = 'GET', body = null, accept = 'application/vnd.github+json', fetchImpl = fetch } = {}) {
+async function githubJson(url, {
+  token = '',
+  method = 'GET',
+  body = null,
+  accept = 'application/vnd.github+json',
+  allowedOrigin = '',
+  fetchImpl = fetch,
+} = {}) {
+  const safeUrl = allowedOrigin ? assertSameOrigin(url, allowedOrigin) : url
   const headers = {
     Accept: accept,
     'User-Agent': 'ds-bot-issue-housekeeping',
@@ -271,7 +370,7 @@ async function githubJson(url, { token = '', method = 'GET', body = null, accept
   if (token) headers.Authorization = `Bearer ${token}`
   if (body !== null) headers['Content-Type'] = 'application/json'
 
-  const res = await fetchImpl(url, {
+  const res = await fetchImpl(safeUrl, {
     method,
     headers,
     ...(body !== null ? { body: JSON.stringify(body) } : {}),
@@ -279,21 +378,27 @@ async function githubJson(url, { token = '', method = 'GET', body = null, accept
   const text = await res.text()
   const data = text ? JSON.parse(text) : null
   if (!res.ok) {
-    const err = new Error(`GitHub API ${res.status} (${url}): ${data?.message || text}`)
+    const err = new Error(`GitHub API ${res.status} (${safeUrl}): ${data?.message || text}`)
     err.status = res.status
     throw err
   }
   return { data, link: res.headers?.get?.('link') || '' }
 }
 
-async function paginate(url, opts) {
+export async function paginate(url, opts = {}) {
+  const allowedOrigin = opts.allowedOrigin || new URL(url).origin
   const items = []
-  let nextUrl = url
+  let nextUrl = assertSameOrigin(url, allowedOrigin)
+  let pages = 0
   while (nextUrl) {
-    const { data, link } = await githubJson(nextUrl, opts)
+    if (pages >= MAX_PAGINATION_PAGES) {
+      throw new Error(`Pagination limit (${MAX_PAGINATION_PAGES}) exceeded for ${url}`)
+    }
+    pages += 1
+    const { data, link } = await githubJson(nextUrl, { ...opts, allowedOrigin })
     if (Array.isArray(data)) items.push(...data)
     const m = /<([^>]+)>;\s*rel="next"/u.exec(link)
-    nextUrl = m ? m[1] : ''
+    nextUrl = m ? assertSameOrigin(m[1], allowedOrigin) : ''
   }
   return items
 }
@@ -310,30 +415,83 @@ export async function runIssueHousekeeping({
   fetchImpl = fetch,
 } = {}) {
   const base = apiBase.replace(/\/+$/u, '')
-  const reqOpts = { token, fetchImpl }
+  const allowedOrigin = new URL(base).origin
+  const reqOpts = { token, allowedOrigin, fetchImpl }
 
   const openPrs = await paginate(`${base}/repos/${repo}/pulls?state=open&per_page=100`, reqOpts)
-  const openPrReferencedIssues = collectOpenPrReferencedIssues(openPrs)
+  const openPrReferencedIssues = collectOpenPrReferencedIssues(openPrs, repo)
 
-  const needsInfoIssues = await paginate(`${base}/repos/${repo}/issues?state=open&labels=needs-info&per_page=100`, reqOpts)
   const duplicateIssues = await paginate(`${base}/repos/${repo}/issues?state=open&labels=duplicate&per_page=100`, reqOpts)
+  const needsInfoIssues = await paginate(`${base}/repos/${repo}/issues?state=open&labels=needs-info&per_page=100`, reqOpts)
 
   const actions = []
   const skipped = []
+  const closedIssues = new Set()
   let remainingBudget = Math.max(0, Number(maxActions) || 0)
 
   const takeAction = async (entry, execFn) => {
     if (remainingBudget <= 0) {
       skipped.push({ issue: entry.issue, kind: entry.kind, reason: 'max-actions-reached' })
-      return
+      return false
     }
     remainingBudget -= 1
     if (!dryRun) await execFn()
     actions.push({ ...entry, dryRun })
+    return true
   }
 
+  // 1. Run `duplicate` cleanup first so issues carrying both `duplicate` and `needs-info`
+  //    are never double-acted upon in the same run.
+  const canonicalCache = new Map()
+  for (const issue of duplicateIssues) {
+    if (issue.pull_request) continue
+    const [timelineEvents, comments] = await Promise.all([
+      paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/timeline?per_page=100`, reqOpts),
+      paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/comments?per_page=100`, reqOpts),
+    ])
+    const canonicalNumbers = extractCanonicalIssueNumbers({ issue, timelineEvents, comments })
+    for (const num of canonicalNumbers) {
+      if (canonicalCache.has(num)) continue
+      try {
+        const { data } = await githubJson(`${base}/repos/${repo}/issues/${String(num)}`, reqOpts)
+        canonicalCache.set(num, data)
+      } catch (err) {
+        if (err?.status === 404) canonicalCache.set(num, null)
+        else throw err
+      }
+    }
+    const verdict = evaluateDuplicateIssue({
+      issue,
+      canonicalNumbers,
+      canonicalIssuesByNum: canonicalCache,
+      openPrReferencedIssues,
+    })
+    if (verdict.action === 'close') {
+      const acted = await takeAction({ kind: 'duplicate', action: 'close', issue: issue.number, ...verdict }, async () => {
+        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
+          ...reqOpts,
+          method: 'POST',
+          body: { body: buildDuplicateCloseComment(verdict.canonicalNumbers) },
+        })
+        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}`, {
+          ...reqOpts,
+          method: 'PATCH',
+          body: { state: 'closed', state_reason: 'not_planned' },
+        })
+      })
+      if (acted) closedIssues.add(issue.number)
+    } else {
+      skipped.push({ kind: 'duplicate', issue: issue.number, reason: verdict.reason })
+    }
+  }
+
+  // 2. Run `needs-info` lifecycle checks, skipping any issue already closed above.
   for (const issue of needsInfoIssues) {
     if (issue.pull_request) continue
+    if (closedIssues.has(issue.number)) {
+      skipped.push({ kind: 'needs-info', issue: issue.number, reason: 'already-closed-as-duplicate' })
+      continue
+    }
     const [events, comments] = await Promise.all([
       paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/events?per_page=100`, reqOpts),
       paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/comments?per_page=100`, reqOpts),
@@ -370,51 +528,6 @@ export async function runIssueHousekeeping({
       })
     } else {
       skipped.push({ kind: 'needs-info', issue: issue.number, reason: verdict.reason })
-    }
-  }
-
-  const canonicalCache = new Map()
-  for (const issue of duplicateIssues) {
-    if (issue.pull_request) continue
-    const [timelineEvents, comments] = await Promise.all([
-      paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/timeline?per_page=100`, {
-        ...reqOpts,
-        accept: 'application/vnd.github+json',
-      }),
-      paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/comments?per_page=100`, reqOpts),
-    ])
-    const canonicalNumbers = extractCanonicalIssueNumbers({ issue, timelineEvents, comments })
-    for (const num of canonicalNumbers) {
-      if (canonicalCache.has(num)) continue
-      try {
-        const { data } = await githubJson(`${base}/repos/${repo}/issues/${String(num)}`, reqOpts)
-        canonicalCache.set(num, data)
-      } catch (err) {
-        if (err?.status === 404) canonicalCache.set(num, null)
-        else throw err
-      }
-    }
-    const verdict = evaluateDuplicateIssue({
-      issue,
-      canonicalNumbers,
-      canonicalIssuesByNum: canonicalCache,
-      openPrReferencedIssues,
-    })
-    if (verdict.action === 'close') {
-      await takeAction({ kind: 'duplicate', action: 'close', issue: issue.number, ...verdict }, async () => {
-        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
-          ...reqOpts,
-          method: 'POST',
-          body: { body: buildDuplicateCloseComment(verdict.canonicalNumbers) },
-        })
-        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}`, {
-          ...reqOpts,
-          method: 'PATCH',
-          body: { state: 'closed', state_reason: 'not_planned' },
-        })
-      })
-    } else {
-      skipped.push({ kind: 'duplicate', issue: issue.number, reason: verdict.reason })
     }
   }
 

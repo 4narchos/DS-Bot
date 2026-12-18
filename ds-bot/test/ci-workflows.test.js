@@ -1047,6 +1047,7 @@ describe('CI workflow separation and path classification', () => {
     assert.equal(autoFixesWf.jobs['reconcile-pr'].permissions?.['pull-requests'], 'write')
     assert.match(String(autoFixesWf.jobs['close-on-main'].if || ''), /refs\/heads\/main/u)
     assert.match(String(autoFixesWf.jobs['close-on-main'].if || ''), /Fei-Craft\/DS-Bot/u)
+    assert.match(String(autoFixesWf.jobs['close-on-main'].if || ''), /github\.event\.forced != true/u)
     assert.equal(autoFixesWf.jobs['close-on-main'].permissions?.issues, 'write')
     assert.ok(!autoFixesWf.on.pull_request.types.includes('edited'), 'reconcile-pr must not trigger on edited to avoid edit loops')
 

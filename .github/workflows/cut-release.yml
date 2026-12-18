@@ -372,11 +372,19 @@ jobs:
                 } else {
                   next = next.replace(/\n*<!-- daily-train -->\n*/gu, "\n\n");
                 }
-                const re = /<!-- auto-fixes -->[\s\S]*?<!-- \/auto-fixes -->/u;
+                const re = /^[ \t]*<!-- auto-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/auto-fixes -->[ \t]*$/gmu;
                 if (nums.length > 0) {
                   const block = ["<!-- auto-fixes -->", ...nums.map(n => `Fixes #${n}`), "<!-- /auto-fixes -->"].join("\n");
-                  next = re.test(next) ? next.replace(re, block) : `${next.trimEnd()}\n\n${block}\n`;
+                  const hasBlock = re.test(next);
+                  re.lastIndex = 0;
+                  if (hasBlock) {
+                    let replaced = false;
+                    next = next.replace(re, () => (replaced ? "" : (replaced = true, block))).replace(/\n{3,}/gu, "\n\n");
+                  } else {
+                    next = `${next.trimEnd()}\n\n${block}\n`;
+                  }
                 } else if (re.test(next)) {
+                  re.lastIndex = 0;
                   next = next.replace(re, "").replace(/\n{3,}/gu, "\n\n").trimEnd() + "\n";
                 }
                 fs.writeFileSync(process.argv[2], next);

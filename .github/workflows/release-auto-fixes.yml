@@ -51,13 +51,19 @@ jobs:
         run: |
           set -euo pipefail
           git fetch origin main --no-tags
+          # Collect first (slow API scan), then read the latest PR body immediately before editing
+          # to minimize TOCTOU overwrites if a maintainer or cut-release updates the PR concurrently.
+          collected="$(node scripts/release-auto-fixes.mjs \
+            --mode collect \
+            --base-ref origin/main \
+            --head-ref HEAD \
+            --repo "$GH_REPO")"
           gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body --jq .body > "$RUNNER_TEMP/pr-body-in.md"
           out="$(node scripts/release-auto-fixes.mjs \
             --mode reconcile-body \
             --body-file "$RUNNER_TEMP/pr-body-in.md" \
             --out-file "$RUNNER_TEMP/pr-body-out.md" \
-            --base-ref origin/main \
-            --head-ref HEAD \
+            --issues "$collected" \
             --repo "$GH_REPO" \
             --json)"
           echo "$out"
@@ -72,6 +78,7 @@ jobs:
       github.event_name == 'push'
       && github.ref == 'refs/heads/main'
       && github.repository == 'Fei-Craft/DS-Bot'
+      && github.event.forced != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -96,6 +103,10 @@ jobs:
           set -euo pipefail
           if [ -z "$BEFORE_SHA" ] || [[ "$BEFORE_SHA" =~ ^0+$ ]]; then
             echo "Skipping: no prior commit SHA on main."
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$BEFORE_SHA" "$AFTER_SHA"; then
+            echo "Skipping: BEFORE_SHA ($BEFORE_SHA) is not an ancestor of AFTER_SHA ($AFTER_SHA)."
             exit 0
           fi
           node scripts/release-auto-fixes.mjs \
