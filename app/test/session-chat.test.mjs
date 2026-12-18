@@ -638,7 +638,7 @@ test('openSessionFollow handles split CRLF frames, reader cancel on end, backoff
     fetchCtrl.latest().close()
     await tick()
     await tick()
-    assert.equal(recordedTimers[0], 500)
+    assert.deepEqual(recordedTimers.filter(ms => ms <= 5_000), [500])
 
     // Wait for backoff to trigger attempt 3 -> another `bot/internal` without frame must back off to 1000ms (not reset to 500ms!).
     await new Promise(resolve => setTimeout(resolve, 540))
@@ -647,7 +647,7 @@ test('openSessionFollow handles split CRLF frames, reader cancel on end, backoff
     fetchCtrl.latest().close()
     await tick()
     await tick()
-    assert.equal(recordedTimers[1], 1000, 'non-terminal SSE error must keep escalating backoff')
+    assert.deepEqual(recordedTimers.filter(ms => ms <= 5_000), [500, 1000], 'non-terminal SSE error must keep escalating backoff')
 
     // Next attempt returns HTTP 400 / terminal bot/not-found; callback calls reopen() synchronously once,
     // which must trigger attempt 5 instead of being swallowed, then attempt 5 stops terminally.
@@ -951,7 +951,7 @@ test('openSessionFollow stops reconnecting and surfaces a terminal error when a 
     await tick()
     await tick()
     assert.equal(cancelled, true)
-    assert.equal(recordedTimers.length, 0, 'oversized session SSE frame must not schedule a retry')
+    assert.deepEqual(recordedTimers.filter(ms => ms <= 5_000), [], 'oversized session SSE frame must not schedule a retry')
     assert.equal(events.some(([ev, data]) => ev === 'error' && data?.code === 'bot/stream-overflow'), true)
   } finally {
     handle.close()
@@ -993,7 +993,7 @@ test('openSessionFollow treats bot/session-corrupt as terminal (stops auto-recon
     await tick()
     await tick()
     assert.equal(fetchCalls, 1)
-    assert.equal(recordedTimers.length, 0, 'bot/session-corrupt must not schedule auto-reconnect timers')
+    assert.deepEqual(recordedTimers.filter(ms => ms <= 5_000), [], 'bot/session-corrupt must not schedule auto-reconnect timers')
     assert.equal(events.some(([ev, data]) => ev === 'error' && data?.code === 'bot/session-corrupt'), true)
     assert.equal(events.some(([ev]) => ev === 'lost'), false, 'terminal bot/session-corrupt must not emit lost')
 
@@ -1001,6 +1001,74 @@ test('openSessionFollow treats bot/session-corrupt as terminal (stops auto-recon
     await tick()
     await tick()
     assert.equal(fetchCalls, 2, 'explicit reopen() must reconnect after terminal bot/session-corrupt')
+  } finally {
+    handle.close()
+    fetchCtrl.reset()
+  }
+})
+
+test('openSessionFollow aborts a stalled opening SSE stream after openingTimeoutMs, emits lost, and auto-recovers on retry', async () => {
+  fetchCtrl.reset()
+  recordedTimers.length = 0
+  const events = []
+  let attempt = 0
+  let firstCancelled = false
+  fetchCtrl.setImpl(async () => {
+    attempt += 1
+    if (attempt === 1) {
+      // Simulate HTTP 200 SSE that emits keepalive comments without ever delivering the opening snapshot.
+      let keepaliveSent = false
+      let releaseRead = null
+      return {
+        ok: true,
+        body: {
+          getReader: () => ({
+            read() {
+              if (!keepaliveSent) {
+                keepaliveSent = true
+                return Promise.resolve({ value: new TextEncoder().encode(': keepalive\n\n'), done: false })
+              }
+              return new Promise((resolve) => { releaseRead = resolve })
+            },
+            async cancel() {
+              firstCancelled = true
+              releaseRead?.({ value: undefined, done: true })
+            },
+          }),
+        },
+      }
+    }
+    const payload = 'event: frame\ndata: {"type":"snapshot","header":{"id":"b1"},"cursor":1,"records":[],"hasMore":false}\n\n'
+    let sent = false
+    let releaseSecond = null
+    return {
+      ok: true,
+      body: {
+        getReader: () => ({
+          read() {
+            if (!sent) {
+              sent = true
+              return Promise.resolve({ value: new TextEncoder().encode(payload), done: false })
+            }
+            return new Promise((resolve) => { releaseSecond = resolve })
+          },
+          async cancel() {
+            releaseSecond?.({ value: undefined, done: true })
+          },
+        }),
+      },
+    }
+  })
+  const handle = openSessionFollow({ sessionId: 'b1', openingTimeoutMs: 40 }, (event, data) => events.push([event, data]))
+  try {
+    await new Promise(resolve => setTimeout(resolve, 90))
+    assert.equal(firstCancelled, true, 'stalled opening SSE reader must be cancelled on timeout')
+    assert.equal(events.some(([ev]) => ev === 'lost'), true, 'stalled opening SSE must emit lost so UI exits blank loading state')
+
+    // Backoff reconnect (500ms) recovers automatically with the opening snapshot.
+    await new Promise(resolve => setTimeout(resolve, 560))
+    assert.equal(attempt, 2, 'openSessionFollow must automatically reconnect after opening-snapshot timeout')
+    assert.equal(events.some(([ev, data]) => ev === 'frame' && data?.type === 'snapshot'), true)
   } finally {
     handle.close()
     fetchCtrl.reset()
