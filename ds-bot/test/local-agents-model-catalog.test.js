@@ -433,19 +433,23 @@ const catalogModel = { id: 'alpha', name: 'Alpha' }
 const catalogModeOption = { id: 'mode', category: 'mode', currentValue: 'ask', options: [{ value: 'ask' }] }
 const catalogModelOption = { id: 'model', category: 'model', currentValue: catalogModel.id, options: [{ value: catalogModel.id, name: catalogModel.name }] }
 
-function wireCatalogPeer(engine, { name, advertisesModel, acceptsModel }, calls) {
+function wireCatalogPeer(engine, { name, advertisesModel, modelConfigOption, acceptsModel }, calls) {
   let sessions = 0
   const peer = new JsonRpcPeer(({ id, method, params }) => {
     calls.push({ method, params })
     const respond = response => peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id, ...response }))
     switch (method) {
-      case 'session/new':
+      case 'session/new': {
+        const configOptions = [catalogModeOption]
+        if (modelConfigOption !== undefined) configOptions.push(modelConfigOption)
+        else if (advertisesModel) configOptions.push(catalogModelOption)
         respond({ result: {
           sessionId: `${name}-${++sessions}`,
-          configOptions: advertisesModel ? [catalogModeOption, catalogModelOption] : [catalogModeOption],
+          configOptions,
           models: { availableModels: advertisesModel ? [{ modelId: catalogModel.id, name: catalogModel.name }] : [] },
         } })
         break
+      }
       case 'session/set_config_option':
       case 'session/set_model':
         respond(acceptsModel
@@ -465,8 +469,8 @@ function wireCatalogPeer(engine, { name, advertisesModel, acceptsModel }, calls)
   return peer
 }
 
-function catalogWorkerEngine(t, replies) {
-  const engine = new AcpEngine('local-acp-catalog', { name: 'Catalog ACP', sessionPerProcess: true })
+function catalogWorkerEngine(t, replies, engineOptions) {
+  const engine = new AcpEngine('local-acp-catalog', { name: 'Catalog ACP', sessionPerProcess: true }, engineOptions)
   const peers = []
   const calls = replies.map(() => [])
   const spawnWorker = engine.spawnWorker.bind(engine)
@@ -485,7 +489,7 @@ test('ACP empty catalog retries on a fresh worker and replaces the failed attach
   const { engine, peers } = catalogWorkerEngine(t, [
     { name: 'empty', advertisesModel: false, acceptsModel: false },
     { name: 'recovered', advertisesModel: true, acceptsModel: true },
-  ])
+  ], { catalogRetryDelaysMs: [0, 0] })
   const attachments = []
   const mcp = { url: 'http://127.0.0.1:1/mcp', token: 'fixture' }
   let session
@@ -500,19 +504,65 @@ test('ACP empty catalog retries on a fresh worker and replaces the failed attach
   assert.equal(attachments.at(-1)?.cliSessionId, session.acpSessionId)
 })
 
-test('ACP repeated empty catalog reports a transient failure after one retry', async (t) => {
+test('ACP empty catalog recovers on the second graduated retry after two consecutive empty catalogs', async (t) => {
+  const { engine, peers } = catalogWorkerEngine(t, [
+    { name: 'empty-1', advertisesModel: false, acceptsModel: false },
+    { name: 'empty-2', advertisesModel: false, acceptsModel: false },
+    { name: 'recovered', advertisesModel: true, acceptsModel: true },
+  ], { catalogRetryDelaysMs: [0, 0] })
+  const attachments = []
+  const mcp = { url: 'http://127.0.0.1:1/mcp', token: 'fixture' }
+  const session = await engine.open('session', { cwd: tmpdir(), model: catalogModel.id, mcp, onAttach: meta => attachments.push(meta) })
+  assert.equal(peers.length, 3)
+  assert.ok(peers[0].closeError, 'first failed worker should be closed')
+  assert.ok(peers[1].closeError, 'second failed worker should be closed')
+  assert.equal(peers[2].closeError, undefined)
+  assert.deepEqual(attachments.map(meta => meta?.peer), [peers[0], undefined, peers[1], undefined, peers[2]])
+  assert.equal(session.acpSessionId, 'recovered-1')
+})
+
+test('ACP repeated empty catalog reports a transient failure after default graduated retries', async (t) => {
   const { engine, peers, calls } = catalogWorkerEngine(t, [
     { name: 'empty-first', advertisesModel: false, acceptsModel: false },
     { name: 'empty-second', advertisesModel: false, acceptsModel: false },
+    { name: 'empty-third', advertisesModel: false, acceptsModel: false },
   ])
+  assert.deepEqual(engine.catalogRetryDelaysMs, [500, 1_500])
+  engine.catalogRetryDelaysMs = [0, 0]
   await assert.rejects(engine.open('session', { cwd: tmpdir(), model: catalogModel.id }), error => {
     assert.equal(error.code, 'LOCAL_AGENT_BUSY')
     assert.doesNotMatch(error.message, /pick another model|settings/i)
     return true
   })
-  assert.equal(peers.length, 2)
+  assert.equal(peers.length, 3)
   assert.ok(peers.every(peer => peer.closeError !== undefined))
-  assert.deepEqual(calls.map(requests => requests.filter(call => call.method === 'session/new').length), [1, 1])
+  assert.deepEqual(calls.map(requests => requests.filter(call => call.method === 'session/new').length), [1, 1, 1])
+})
+
+test('ACP empty model configOption arrays trigger empty-catalog retry while non-empty grouped options stay LOCAL_AGENT_MODEL', async (t) => {
+  for (const emptyModelOption of [
+    { id: 'model', category: 'model', options: [] },
+    { id: 'model', category: 'model', options: [{ group: 'default', options: [] }] },
+  ]) {
+    const { engine, peers } = catalogWorkerEngine(t, [
+      { name: 'empty-opt', advertisesModel: false, modelConfigOption: emptyModelOption, acceptsModel: false },
+      { name: 'recovered', advertisesModel: true, acceptsModel: true },
+    ], { catalogRetryDelaysMs: [0] })
+    const session = await engine.open('session', { cwd: tmpdir(), model: catalogModel.id })
+    assert.equal(peers.length, 2)
+    assert.equal(session.acpSessionId, 'recovered-1')
+  }
+
+  const { engine, peers } = catalogWorkerEngine(t, [
+    {
+      name: 'grouped',
+      advertisesModel: false,
+      modelConfigOption: { id: 'model', category: 'model', options: [{ group: 'default', options: [{ value: 'beta', name: 'Beta' }] }] },
+      acceptsModel: false,
+    },
+  ], { catalogRetryDelaysMs: [0] })
+  await assert.rejects(engine.open('session', { cwd: tmpdir(), model: catalogModel.id }), { code: 'LOCAL_AGENT_MODEL' })
+  assert.equal(peers.length, 1)
 })
 
 test('ACP shared peer reports an empty catalog as transient and keeps other sessions usable', async (t) => {

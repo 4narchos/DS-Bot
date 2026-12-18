@@ -19,10 +19,33 @@ const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|auth
 const AUTH_CODE = /^(?:auth[-_]failed|unauthorized|unauthenticated|authentication[-_]failed|not[-_]logged[-_]in|local[-_]agent[-_]signin)$/i
 const TIMEOUT_ERROR = /timed out|timeout/i
 const EMPTY_MODEL_CATALOG = Symbol('empty model catalog')
+const DEFAULT_CATALOG_RETRY_DELAYS_MS = [500, 1_500]
 
 function isModelAuthError(error) {
   const upstream = [error, error?.data, error?.data?.error]
   return upstream.some(info => AUTH_ERROR.test(String(info?.message ?? info?.detail ?? '')) || AUTH_CODE.test(info?.code ?? ''))
+}
+
+function normalizeCatalogRetryDelays(catalogRetryDelaysMs, catalogRetryDelayMs) {
+  if (Array.isArray(catalogRetryDelaysMs)) {
+    return catalogRetryDelaysMs.map(ms => (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : 0))
+  }
+  if (catalogRetryDelayMs !== undefined) {
+    return [typeof catalogRetryDelayMs === 'number' && Number.isFinite(catalogRetryDelayMs) && catalogRetryDelayMs >= 0 ? catalogRetryDelayMs : 0]
+  }
+  return [...DEFAULT_CATALOG_RETRY_DELAYS_MS]
+}
+
+function configOptionHasEntries(option) {
+  if (option === undefined || option === null) return false
+  if (!Array.isArray(option.options)) return scalarValueOf(option.currentValue).trim() !== ''
+  return option.options.some(entry => (Array.isArray(entry?.options) ? entry.options.length > 0 : true))
+}
+
+function replyHasNoModels(reply) {
+  const modelOption = configOptionsOf(reply?.configOptions ?? [], 'model')
+  const available = reply?.models?.availableModels
+  return !configOptionHasEntries(modelOption) && (!Array.isArray(available) || available.length === 0)
 }
 // One switch in the per-model walk gets a bounded share of the walk's total
 // budget, so a single slow answer cannot starve the models behind it (#2564).
@@ -102,7 +125,7 @@ const modeRefused = (name, preset) => Object.assign(new Error(`${name} did not s
 const openingClosed = name => Object.assign(new Error(`${name} session closed while opening`), { code: 'LOCAL_AGENT_EXIT' })
 
 export class AcpEngine {
-  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, closeTimeoutMs = 15_000, unloadWaitTimeoutMs = 30_000, catalogRetryDelayMs = 500, onListedUpdate, catalog, secretEnv, secretIsolated = false } = {}) {
+  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, closeTimeoutMs = 15_000, unloadWaitTimeoutMs = 30_000, catalogRetryDelayMs, catalogRetryDelaysMs, onListedUpdate, catalog, secretEnv, secretIsolated = false } = {}) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
@@ -112,7 +135,7 @@ export class AcpEngine {
     this.cancelAckTimeoutMs = cancelAckTimeoutMs
     this.closeTimeoutMs = closeTimeoutMs
     this.unloadWaitTimeoutMs = unloadWaitTimeoutMs
-    this.catalogRetryDelayMs = catalogRetryDelayMs
+    this.catalogRetryDelaysMs = normalizeCatalogRetryDelays(catalogRetryDelaysMs, catalogRetryDelayMs)
     this.onListedUpdate = onListedUpdate
     this.child = undefined
     this.peer = undefined
@@ -1162,9 +1185,9 @@ export class AcpEngine {
           // openWorkerSession already closed this worker. Drop its attach metadata
           // before either waiting for a replacement or returning the final error.
           if (attached) workerArgs.onAttach(undefined)
-          if (attempt > 0) throw error
+          if (attempt >= this.catalogRetryDelaysMs.length) throw error
           try {
-            await delay(this.catalogRetryDelayMs, undefined, { signal: retrySignal })
+            await delay(this.catalogRetryDelaysMs[attempt], undefined, { signal: retrySignal })
           } finally {
             retrySignal.throwIfAborted()
           }
@@ -1496,7 +1519,7 @@ export class AcpEngine {
         modelReply = await this.setOption(session, 'model', modelKey, { signal }).catch((error) => {
           if (signal?.aborted || peer.closeError !== undefined || this.peer === undefined || error?.code === 'LOCAL_AGENT_EXIT') throw error
           if (isModelAuthError(error)) throw error
-          if (configOptionsOf(reply?.configOptions ?? [], 'model') === undefined && (reply?.models?.availableModels?.length ?? 0) === 0) {
+          if (replyHasNoModels(reply)) {
             throw Object.assign(new Error(`${this.engine.name} model catalog is temporarily unavailable.`), { code: 'LOCAL_AGENT_BUSY', [EMPTY_MODEL_CATALOG]: true })
           }
           throw Object.assign(new Error(`${this.engine.name} did not switch to the model ${modelKey}: ${error?.message ?? error}. Pick another model in the Bot's settings.`), { code: 'LOCAL_AGENT_MODEL' })

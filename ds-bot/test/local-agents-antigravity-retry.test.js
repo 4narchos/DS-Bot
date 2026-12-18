@@ -20,10 +20,11 @@ const user = (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }
 
 // An adapter wired to the fake ACP CLI, minimal edition of the one in
 // local-agents.test.js: every engine route spawns `node fake-acp.mjs`.
-function makeAdapter({ idleCloseMs, activeToolCloseMs, turnIdleGraceMs, acpArgs = [], cwdFor, setTimeout, clearTimeout } = {}) {
+function makeAdapter({ idleCloseMs, idleSessionCloseMs, activeToolCloseMs, turnIdleGraceMs, acpArgs = [], cwdFor, setTimeout, clearTimeout } = {}) {
   const adapter = new LocalAgentAdapter({
     rt: { warn: () => {} },
     idleCloseMs,
+    idleSessionCloseMs,
     activeToolCloseMs,
     turnIdleGraceMs,
     setTimeout,
@@ -136,6 +137,7 @@ const options = (sessionId, messages, extra = {}) => ({ provider: 'local-antigra
 const MIN = 60_000
 // The production deadlines the adapter falls back to when no test injects them.
 const IDLE_CLOSE_MS = 10 * MIN
+const IDLE_SESSION_CLOSE_MS = 45 * MIN
 const GRACE_MS = 2 * MIN
 
 // Start a turn whose CLI goes silent ('hang' never answers the prompt until
@@ -188,12 +190,15 @@ for (const recovers of [true, false]) {
       const outcome = await pending
       assert.equal(outcome.text, 'recovered')
       assert.equal(outcome.finish?.kind, 'stop')
-      // The session is idle again: it closes at the plain idle deadline,
-      // not at idle deadline + grace.
-      clock.advance(IDLE_CLOSE_MS - 1)
+      // The session is idle again: it stays warm past the 10m running-turn
+      // stall deadline (and grace) and closes at the 45m idle-session deadline,
+      // not at idle-session deadline + grace.
+      clock.advance(IDLE_CLOSE_MS + GRACE_MS)
+      assert.equal(live.dead, false, 'a finished idle session must stay warm past the 10m running-turn stall deadline')
+      clock.advance(IDLE_SESSION_CLOSE_MS - IDLE_CLOSE_MS - GRACE_MS - 1)
       assert.equal(live.dead, false, 'an idle session must not close early')
       clock.advance(1)
-      assert.equal(live.dead, true, 'a finished session still closes at the usual idle deadline')
+      assert.equal(live.dead, true, 'a finished session closes at the 45m idle-session deadline')
     } else {
       // The retry never speaks: the remaining grace runs out and the turn fails.
       clock.advance(GRACE_MS - 20_000 - 1)
@@ -327,4 +332,71 @@ test('an injected turnIdleGraceMs of zero disables the grace at the production i
   const outcome = await pending
   assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
   assert.match(outcome.error?.message ?? '', /stalled/)
+})
+
+test('idle warm session survives past 10 minutes and re-arms the 10m stall deadline on the next turn', async (t) => {
+  const { clock, dir, adapter } = wireAdapter(t)
+  const { pending: turn1 } = await startHangingTurn(adapter, { dir })
+  const live = adapter.live.get('s1')
+  const { _peer: peer, acpSessionId } = live.engineSession
+  const prompt1Id = peer.nextId
+  peer.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: acpSessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first' } } } }))
+  peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id: prompt1Id, result: { stopReason: 'end_turn' } }))
+  const firstOutcome = await turn1
+  assert.equal(firstOutcome.text, 'first')
+
+  // Twenty-five minutes between turns: past 10m stall deadline, well under 45m
+  // idle-session keepalive. The warm ACP process stays alive and is reused.
+  clock.advance(25 * MIN)
+  assert.equal(live.dead, false)
+  assert.equal(adapter.live.get('s1'), live)
+  const recordPath = join(dir, 'requests.jsonl')
+  const prompts = () => readFileSync(recordPath, 'utf8').split('\n').filter(Boolean)
+    .map(JSON.parse).filter(entry => entry.method === 'session/prompt')
+  const turn2 = collect(adapter.stream(options('s1', [user('m1', 'hang'), user('m2', 'hang')]))).catch(error => ({ error }))
+  for (let attempt = 0; prompts().length < 2 && attempt < 300; attempt++) await delay(10)
+  assert.equal(prompts().length, 2, 'the second turn reuses the warm session without restarting')
+  assert.equal(adapter.live.get('s1')?.engineSession?.acpSessionId, acpSessionId)
+
+  // Starting the next turn must restore the shorter running-turn stall deadline
+  // (10m + 2m grace for Antigravity), not keep the 45m idle keepalive.
+  clock.advance(IDLE_CLOSE_MS + GRACE_MS - 1)
+  assert.equal(live.dead, false)
+  clock.advance(1)
+  const secondOutcome = await turn2
+  assert.equal(secondOutcome.error?.code, 'LOCAL_AGENT_EXIT')
+  assert.match(secondOutcome.error?.message ?? '', /stalled/)
+})
+
+test('injected idleSessionCloseMs controls idle keepalive independently of running-turn idleCloseMs', async (t) => {
+  const clock = makeFakeClock()
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-stream-retry-'))
+  const adapter = makeAdapter({
+    idleCloseMs: 400,
+    idleSessionCloseMs: 2_000,
+    activeToolCloseMs: 3_000,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    acpArgs: ['--record', join(dir, 'requests.jsonl')],
+    cwdFor: async () => dir,
+  })
+  t.after(() => teardown(() => adapter.dispose(), dir))
+
+  const { pending } = await startHangingTurn(adapter, { dir })
+  const live = adapter.live.get('s1')
+  const { _peer: peer, acpSessionId } = live.engineSession
+  const promptId = peer.nextId
+  peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id: promptId, error: { code: -32000, message: 'temporary turn failure' } }))
+  const outcome = await pending
+  assert.ok(outcome.error)
+  assert.equal(live.state, 'idle')
+
+  // Even after a failed turn, the idle session obeys idleSessionCloseMs (2000ms),
+  // not the shorter running-turn stall deadline (400ms).
+  clock.advance(400)
+  assert.equal(live.dead, false)
+  clock.advance(1_599)
+  assert.equal(live.dead, false)
+  clock.advance(1)
+  assert.equal(live.dead, true)
 })

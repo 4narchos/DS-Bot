@@ -46,7 +46,11 @@ const MEMORY_UPDATE_REPLAY_BYTES = 8 * 1024
 // `session/prompt` is sent or trail a finished turn and must not suppress unread rollback.
 const TURN_CONFIRMING_EVENTS = new Set(['text', 'thought', 'activity', 'call', 'permission', 'usage', 'done'])
 
+// A running prompt with no active tool stalls after 10 minutes of silence; a
+// finished, idle CLI session stays warm for 45 minutes between turns so normal
+// breaks during real tasks do not trigger unnecessary cold starts.
 const IDLE_CLOSE_MS = 10 * 60_000
+const IDLE_SESSION_CLOSE_MS = 45 * 60_000
 // A turn whose CLI reports a tool call still running (a long build or test run)
 // is not idle; only one silent this long is treated as stalled.
 const ACTIVE_TOOL_CLOSE_MS = 60 * 60_000
@@ -813,6 +817,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       mute: false,
     }
     const idleCloseMs = this.deps.idleCloseMs ?? IDLE_CLOSE_MS
+    const idleSessionCloseMs = this.deps.idleSessionCloseMs ?? this.deps.idleCloseMs ?? IDLE_SESSION_CLOSE_MS
     const activeToolCloseMs = Math.max(idleCloseMs, this.deps.activeToolCloseMs ?? ACTIVE_TOOL_CLOSE_MS)
     // An engine whose CLI retries a dead model stream quietly (Antigravity waits
     // out its own ten-minute timeout, then backs off and retries without an ACP
@@ -836,23 +841,31 @@ export class LocalAgentAdapter extends LlmAdapter {
           return
         }
         const running = live.state === 'running'
-        const toolRunning = running && live.engine.toolRunning?.(live.engineSession) === true
+        if (!running) {
+          if (!(idleSessionCloseMs > 0)) return
+          if (quietMs < idleSessionCloseMs) {
+            arm(idleSessionCloseMs - quietMs)
+            return
+          }
+          void this.closeLive(live, { idle: true })
+          return
+        }
+        if (!(idleCloseMs > 0)) return
+        const toolRunning = live.engine.toolRunning?.(live.engineSession) === true
         if (toolRunning && quietMs < activeToolCloseMs) {
           toolWasRunning = true
           arm(Math.min(idleCloseMs, activeToolCloseMs - quietMs))
           return
         }
-        if (running && !toolRunning && toolWasRunning) {
+        if (!toolRunning && toolWasRunning) {
           live.scheduleIdle()
           return
         }
-        if (running && !toolRunning && quietMs < turnIdleMs) {
+        if (!toolRunning && quietMs < turnIdleMs) {
           arm(Math.min(idleCloseMs, turnIdleMs - quietMs))
           return
         }
-        const error = running
-          ? new LlmError(`${live.spec.name} stalled: no activity before the local-agent idle timeout.`, 'LOCAL_AGENT_EXIT')
-          : undefined
+        const error = new LlmError(`${live.spec.name} stalled: no activity before the local-agent idle timeout.`, 'LOCAL_AGENT_EXIT')
         void this.closeLive(live, { idle: true, error })
       }, ms)
       live.idle.unref?.()
@@ -862,8 +875,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       clearClockTimeout(live.idle)
       quietMs = 0
       toolWasRunning = false
-      if (live.dead || !(idleCloseMs > 0)) return
-      arm(idleCloseMs)
+      const deadlineMs = live.state === 'idle' ? idleSessionCloseMs : idleCloseMs
+      if (live.dead || !(deadlineMs > 0)) return
+      arm(deadlineMs)
     }
     live.push = (event) => {
       if (live.dead) return
@@ -3281,6 +3295,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             }
             break
           }
+          live.scheduleIdle?.()
           yield { type: 'finish', reason: { kind: 'stop' } }
           return
         }
@@ -3302,6 +3317,8 @@ export class LocalAgentAdapter extends LlmAdapter {
               this.stopTurn(live, 'secret access changed for this conversation')
             }
             await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+          } else {
+            live.scheduleIdle?.()
           }
           throw llmError
         }
@@ -3855,6 +3872,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         signal?.throwIfAborted()
         if (ended && (!compaction || condensed)) {
           live.state = 'idle'
+          live.scheduleIdle?.()
           this.flushContext(live)
           return { text, usage }
         }
@@ -3888,6 +3906,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             break
           case 'quiet':
             live.state = 'idle'
+            live.scheduleIdle?.()
             this.flushContext(live)
             return { text, usage }
           case 'usage': add(event.usage); break
@@ -3898,6 +3917,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             break
           case 'error': {
             live.state = 'idle'
+            live.scheduleIdle?.()
             const llmError = toLlmError(event.error, live)
             if (llmError.code === 'LOCAL_AGENT_QUOTA' && llmError[QUOTA_REPORTED] !== true) {
               llmError[QUOTA_REPORTED] = true
