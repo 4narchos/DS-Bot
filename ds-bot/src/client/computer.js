@@ -334,8 +334,8 @@ const joinStringItems = (list, sep) => {
 }
 const stepDetail = (method, params, app) => {
   if (!params) return ''
-  if (typeof params.text === 'string' && params.text.trim() !== '') return `“${compactStepText(params.text)}”`
-  if (typeof params.value === 'string' && params.value.trim() !== '') return `“${compactStepText(params.value)}”`
+  // Never surface raw typed text or field values in collapsed/expanded transcript chrome
+  // because computer-use input may contain passwords, OTPs, or other sensitive content.
   const keysText = joinStringItems(params.keys, '+')
   if (keysText) return keysText
   if (typeof params.key === 'string' && params.key.trim() !== '') return compactStepText(params.key)
@@ -392,6 +392,7 @@ const describeComputerCall = (call, stepMap) => {
     site,
     action,
     detail,
+    collapsedSummary: [app ?? site?.host, action].filter(Boolean).join(' · '),
     summary: [app ?? site?.host, action, detail].filter(Boolean).join(' · '),
     running: !settled,
     failed,
@@ -604,7 +605,7 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
   const pillLabel = running
     ? (primarySubject ? `${primarySubject} · ${t('Using the computer')}` : t('Using the computer'))
     : (single
-      ? (single.summary || t('Used the computer'))
+      ? (single.collapsedSummary || t('Used the computer'))
       : (primarySubject || t('Used the computer')))
   const pillCount = items.length > 1 ? t('{count} steps', { count: items.length }) : ''
   const shotBadge = shots.length > 0
@@ -643,6 +644,7 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
         return h('div', {
           key: item.key,
           className: 'bt-crun-step',
+          'data-bt-call-id': typeof item.key === 'string' ? item.key : undefined,
           'data-state': item.failed ? 'error' : (item.running ? 'running' : 'done'),
           title: item.errorHint || item.summary || undefined,
         },

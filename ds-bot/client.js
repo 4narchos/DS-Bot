@@ -53049,8 +53049,6 @@ var joinStringItems = (list, sep) => {
 };
 var stepDetail = (method, params, app) => {
   if (!params) return "";
-  if (typeof params.text === "string" && params.text.trim() !== "") return `“${compactStepText(params.text)}”`;
-  if (typeof params.value === "string" && params.value.trim() !== "") return `“${compactStepText(params.value)}”`;
   const keysText = joinStringItems(params.keys, "+");
   if (keysText) return keysText;
   if (typeof params.key === "string" && params.key.trim() !== "") return compactStepText(params.key);
@@ -53096,6 +53094,7 @@ var describeComputerCall = (call2, stepMap) => {
     site,
     action,
     detail,
+    collapsedSummary: [app ?? site?.host, action].filter(Boolean).join(" · "),
     summary: [app ?? site?.host, action, detail].filter(Boolean).join(" · "),
     running: !settled,
     failed,
@@ -53322,7 +53321,7 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
   }
   const single = items.length === 1 ? items[0] : null;
   const primarySubject = primarySite ? primarySite.host : primaryApp;
-  const pillLabel = running ? primarySubject ? `${primarySubject} · ${t("Using the computer")}` : t("Using the computer") : single ? single.summary || t("Used the computer") : primarySubject || t("Used the computer");
+  const pillLabel = running ? primarySubject ? `${primarySubject} · ${t("Using the computer")}` : t("Using the computer") : single ? single.collapsedSummary || t("Used the computer") : primarySubject || t("Used the computer");
   const pillCount = items.length > 1 ? t("{count} steps", { count: items.length }) : "";
   const shotBadge = shots.length > 0 ? shots.length === 1 ? t("1 screenshot") : t("{count} screenshots", { count: shots.length }) : "";
   const failBadge = failedCount > 0 ? single ? t("failed") : t("{count} failed", { count: failedCount }) : "";
@@ -53366,6 +53365,7 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
             {
               key: item.key,
               className: "bt-crun-step",
+              "data-bt-call-id": typeof item.key === "string" ? item.key : void 0,
               "data-state": item.failed ? "error" : item.running ? "running" : "done",
               title: item.errorHint || item.summary || void 0
             },

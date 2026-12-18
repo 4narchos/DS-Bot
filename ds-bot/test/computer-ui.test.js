@@ -255,18 +255,23 @@ test('a computer call row names the app and the action', () => {
   })
   // arguments may arrive as a JSON string; the app comes from the step record
   const row = render('ComputerCallRow', props({ name: 'cua', callId: 'c1', argsRaw: '{"method":"click","params":{"appHandle":"h1","x":120,"y":88}}', content: [] }))
-  assert.equal(texts(row)[0], 'Notes · Click · (120, 88)')
+  assert.equal(texts(row)[0], 'Notes · Click')
+  const rowOpen = render('ComputerCallRow', props({ name: 'cua', callId: 'c1', argsRaw: '{"method":"click","params":{"appHandle":"h1","x":120,"y":88}}', content: [] }, live, {}, { defaultOpen: true }))
+  assert.ok(texts(rowOpen).includes('(120, 88)'))
   // getApp names its target by the selector, before any step record exists
   const getApp = render('ComputerCallRow', props({ name: 'cua', callId: 'c2', argsRaw: '{"method":"getApp","params":{"selector":"TextEdit"}}', content: [] }, { bots: {} }))
   assert.equal(texts(getApp)[0], 'TextEdit · Select app')
   // no app yet: just the action
   const caps = render('ComputerCallRow', props({ name: 'cua', callId: 'c3', argsRaw: '{"method":"getCapabilities","params":{}}', content: [] }, { bots: {} }))
   assert.equal(texts(caps)[0], 'Capabilities')
-  // cua-driver: the tool suffix is the action, and top-level params carry app + detail when no live step exists
+  // cua-driver: the tool suffix is the action, and top-level params carry app; raw typed text/value is never exposed
   const driver = render('ComputerCallRow', props({ name: '', callId: 'c1', call: { name: 'cua_driver_native__screenshot', argsRaw: '{}' }, content: [] }))
   assert.equal(texts(driver)[0], 'Notes · Screenshot')
-  const driverTop = render('ComputerCallRow', props({ name: 'cua_driver_native__type_text', callId: 'c1b', argsRaw: '{"app":"Notepad","text":"hello"}', content: [] }, { bots: {} }))
-  assert.equal(texts(driverTop)[0], 'Notepad · Type text · “hello”')
+  const driverTop = render('ComputerCallRow', props({ name: 'cua_driver_native__type_text', callId: 'c1b', argsRaw: '{"app":"Notepad","text":"s3cr3t-password-999"}', content: [] }, { bots: {} }))
+  assert.equal(texts(driverTop)[0], 'Notepad · Type text')
+  assert.equal(texts(driverTop).join(' ').includes('s3cr3t-password-999'), false, 'collapsed row must never expose typed text')
+  const driverTopOpen = render('ComputerCallRow', props({ name: 'cua_driver_native__type_text', callId: 'c1b', argsRaw: '{"app":"Notepad","text":"s3cr3t-password-999"}', content: [] }, { bots: {} }, {}, { defaultOpen: true }))
+  assert.equal(texts(driverTopOpen).join(' ').includes('s3cr3t-password-999'), false, 'expanded row must never expose sensitive typed text')
 
   // Prototype property names (e.g. "toString") never resolve to Object.prototype functions.
   const protoMethod = render('ComputerCallRow', props({ name: 'cua', callId: 'c3b', argsRaw: '{"method":"toString","params":{}}', content: [] }, { bots: {} }))
@@ -274,11 +279,12 @@ test('a computer call row names the app and the action', () => {
 
   // DSH PartialArguments contract: value('method') returns undefined for strings, text('method') returns the method.
   const partialReader = {
-    text: key => (key === 'method' ? 'typeText' : key === 'params' ? '{"app":"Safari","text":"hello world"}' : undefined),
+    text: key => (key === 'method' ? 'typeText' : key === 'params' ? '{"app":"Safari","text":"otp-482910"}' : undefined),
     value: () => undefined,
   }
   const fromPartial = render('ComputerCallRow', props({ name: 'cua', callId: 'c4', args: partialReader, argsRaw: '', content: [] }, { bots: {} }))
-  assert.equal(texts(fromPartial)[0], 'Safari · Type text · “hello world”')
+  assert.equal(texts(fromPartial)[0], 'Safari · Type text')
+  assert.equal(texts(fromPartial).join(' ').includes('otp-482910'), false)
   assert.ok(!texts(fromPartial).join(' ').includes('Cua'))
 
   // Streaming / missing method on `cua` falls back to a readable label instead of raw "Cua".
@@ -291,8 +297,9 @@ test('a computer call row names the app and the action', () => {
     callId: 'c5b',
     args: { text: key => (key === 'method' ? 'hotkey' : undefined), value: key => (key === 'params' ? { keys: [Object.create(null), 'Cmd', 'K'] } : undefined) },
     content: [],
-  }, { bots: {} }))
-  assert.equal(texts(malformedKeys)[0], 'Hotkey · Cmd+K')
+  }, { bots: {} }, {}, { defaultOpen: true }))
+  assert.equal(texts(malformedKeys)[0], 'Hotkey')
+  assert.ok(texts(malformedKeys).includes('Cmd+K'))
 
   // Multi-step ComputerRunRow collapses into a single hairline pill by default and expands into a timeline.
   const calls = [
