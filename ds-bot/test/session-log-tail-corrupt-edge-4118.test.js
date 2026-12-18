@@ -13,6 +13,7 @@ import { releasedV4SessionFormatCodec } from '@deepseek-ai/dsh-session-format-v3
 import { decompressZstdFrames, findMalformedToolHistory, inspectSessionLogFile, parseSessionLogBuffer, planSessionLogRepair } from '../src/host/session-log-repair.js'
 import { checkSessionLog, repairSessionDetailed } from '../bin/repair-session.mjs'
 import { install as installRecovery } from '../src/host/session-recovery.js'
+import { buildSessionRecoveryCommands } from '../src/shared/session-corruption.js'
 
 function zstdFrame(text) {
   return zstdCompressSync(Buffer.from(text, 'utf8'), {
@@ -280,7 +281,13 @@ test('session-recovery quarantines tail damage as repairable with the offline re
   assert.equal(record.repairable, true)
   assert.equal(record.logPath, path)
   assert.ok(record.violations.some(v => v.code === 'zstd-tail-corrupt'))
-  assert.ok(record.guidance.includes(`ds-bot repair-session "${path}" "${path}.repaired"`))
+  const expectedCommands = buildSessionRecoveryCommands(path, { platform: process.platform })
+  assert.equal(record.checkCommand, expectedCommands.checkCommand)
+  assert.equal(record.repairCommand, expectedCommands.repairCommand)
+  assert.equal(record.recoveryCommand, expectedCommands.recoveryCommand)
+  assert.ok(record.guidance.includes(expectedCommands.repairCommand))
+  assert.ok(record.guidance.includes(expectedCommands.checkCommand))
+  assert.match(record.guidance, /ds-bot repair-session --in-place/)
   assert.match(record.guidance, /ds-bot repair-session --check/)
   assert.doesNotMatch(record.guidance, /unrepairable/i)
   assert.equal(warnings.length, 1)
