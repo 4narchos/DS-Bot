@@ -1,4 +1,4 @@
-import { createContext, createElement as h, Fragment, useContext, useEffect, useState } from 'react'
+import { createContext, createElement as h, Fragment, useContext, useEffect, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ImageIcon } from '../../../ds-bot/src/client/icons.js'
@@ -110,15 +110,25 @@ function ImageFallback({ alt, path, loading = false, inLink = false, onRetry }) 
 // Inside a link the link keeps the click, so the image stays plain.
 function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError, onLoad, ...props }) {
   const [open, setOpen] = useState(false)
-  const [failed, setFailed] = useState(false)
-  const [loaded, setLoaded] = useState(false)
+  const [failedSrc, setFailedSrc] = useState(null)
+  const [loadedSrc, setLoadedSrc] = useState(null)
   const [ctxMenu, setCtxMenu] = useState(null)
+  const imgRef = useRef(null)
   const sizeKey = dimKey || (typeof src === 'string' && !src.startsWith('data:') ? `md-url:${src}` : null)
   const savedDims = sizeKey ? imageSizeCache.peek(sizeKey) : null
-  useEffect(() => { setFailed(false); setLoaded(false) }, [src])
-  const fail = (event) => { setFailed(true); onError?.(event) }
+  const failed = Boolean(src) && failedSrc === src
+  const loaded = Boolean(src) && loadedSrc === src
+  useEffect(() => {
+    const img = imgRef.current
+    if (!src || !img) return
+    if (img.complete && img.naturalWidth > 0) {
+      if (sizeKey) imageSizeCache.set(sizeKey, img.naturalWidth, img.naturalHeight)
+      setLoadedSrc(src)
+    }
+  }, [src, sizeKey])
+  const fail = (event) => { setFailedSrc(src); onError?.(event) }
   const handleLoad = (event) => {
-    setLoaded(true)
+    setLoadedSrc(src)
     if (sizeKey) imageSizeCache.set(sizeKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
     onLoad?.(event)
   }
@@ -127,6 +137,7 @@ function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError
   const saveName = defaultImageFilename(src, alt, downloadName)
   const imgProps = {
     ...props,
+    ref: imgRef,
     alt,
     src,
     width: props.width ?? savedDims?.width,

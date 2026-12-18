@@ -14,16 +14,67 @@ const appDir = fileURLToPath(new URL('..', import.meta.url))
 const reactEntry = fileURLToPath(import.meta.resolve('react'))
 const reactDomEntry = fileURLToPath(import.meta.resolve('react-dom'))
 const reactDomClientEntry = fileURLToPath(import.meta.resolve('react-dom/client'))
+const assistantStream = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream'))
+const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))
 
 const dir = mkdtempSync(join(tmpdir(), 'dsb-img-scroll-'))
 after(() => { rmSync(dir, { recursive: true, force: true }) })
 
+const scrollStubs = {
+  'cells.js': `
+    import { createElement as h } from 'react'
+    export const Bubbles = ({ texts }) => h('div', { className: 'bt-bubbles' }, texts?.join(' ') ?? '')
+    export const ThinkingRow = () => null
+    export const AgentActivityRow = () => null
+    export const EarlierParts = () => null
+    export const PartLine = () => null
+    export const NewDivider = () => null
+    export const unseenSince = () => false
+    export const ChatRows = () => null
+    export const Shimmer = ({ children }) => h('span', null, children)
+    export const Elapsed = () => null
+    export const workPhrase = () => ''
+    export const isBotTool = () => false
+    export const ToolCell = () => null
+  `,
+  'widget-cell.js': `
+    export const WidgetCell = () => null
+    export const ViewTail = () => null
+    export const AnsweredReply = () => null
+    export const ViewCard = () => null
+  `,
+  'model-menu.js': `
+    export const ModelChoiceTail = () => null
+    export const ModelKeyCard = () => null
+    export const ModelMenu = () => null
+    export const Caret = () => null
+    export const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })
+    export const modelOf = () => null
+    export const manageModels = () => undefined
+  `,
+  'api.js': 'export const call = (...args) => globalThis.__imgScrollCall(...args)\n',
+  'primitives.js': `
+    import { createElement as h } from 'react'
+    export const FishLogo = () => null
+    export const MarkdownText = ({ text }) => h('div', { className: 'md_markdown' }, text)
+    export const JsonBlock = () => null
+    export const writeClipboard = async () => true
+    export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
+    export const fileSizeText = bytes => (Number.isFinite(bytes) ? bytes + ' B' : '')
+  `,
+}
+
 const entryCode = `
   export { createElement, act } from 'react'
+  export { flushSync } from 'react-dom'
   export { createRoot } from 'react-dom/client'
-  export { createImageSizeCache, imageSizeCache, isInlineImageUrl, previewImageCache, reservedImageStyle } from './ui/src/image-cache.js'
+  export { createImageCache, createImageSizeCache, imageSizeCache, isInlineImageUrl, previewImageCache, reservedImageStyle } from './ui/src/image-cache.js'
   export { DeliveredImage, UserImageThumb } from './ui/src/delivered-image.js'
+  export { ToolImageThumb } from './ui/src/image-lightbox.js'
   export { MarkdownImage, MarkdownImageSession } from './ui/src/markdown-image.js'
+  export { SessionTranscript } from './ui/src/session-chat.js'
+  export { Transcript } from './ui/src/chat-transcript.js'
+  export { applyFrame, emptyLog } from '../ds-bot/src/client/session-log.js'
 `
 
 const { outputFiles } = await build({
@@ -41,11 +92,17 @@ const { outputFiles } = await build({
       bundler.onResolve({ filter: /^react$/ }, () => ({ path: reactEntry }))
       bundler.onResolve({ filter: /^react-dom$/ }, () => ({ path: reactDomEntry }))
       bundler.onResolve({ filter: /^react-dom\/client$/ }, () => ({ path: reactDomClientEntry }))
-      bundler.onResolve({ filter: /ds-bot\/src\/client\/api\.js$/ }, () => ({ path: 'api.js', namespace: 'img-stub' }))
-      bundler.onLoad({ filter: /^api\.js$/, namespace: 'img-stub' }, () => ({
-        contents: 'export const call = (...args) => globalThis.__imgScrollCall(...args)\n',
-        loader: 'js',
-      }))
+      bundler.onResolve({ filter: /^@deepseek-ai\/dsh-llm\/assistant-stream$/ }, () => ({ path: assistantStream }))
+      bundler.onResolve({ filter: /^@deepseek-ai\/dsh-util-values$/ }, () => ({ path: utilValues }))
+      bundler.onResolve({ filter: /(src\/client\/(cells|widget-cell|model-menu|api|dsh-primitives)|ui\/src\/primitives)\.js$|^\.\/(dsh-)?primitives\.js$/ }, (args) => {
+        const name = args.path.split('/').pop()
+        return { path: name === 'dsh-primitives.js' ? 'primitives.js' : name, namespace: 'img-stub' }
+      })
+      bundler.onResolve({ filter: /^\.\/(cells|widget-cell|model-menu|api)\.js$/ }, (args) => {
+        if (!args.resolveDir.replace(/\\/g, '/').endsWith('/ds-bot/src/client')) return null
+        return { path: args.path.slice(2), namespace: 'img-stub' }
+      })
+      bundler.onLoad({ filter: /.*/, namespace: 'img-stub' }, args => ({ contents: scrollStubs[args.path], loader: 'js' }))
     },
   }],
 })
@@ -55,7 +112,9 @@ writeFileSync(bundlePath, outputFiles[0].text)
 const {
   createElement: h,
   act,
+  flushSync,
   createRoot,
+  createImageCache,
   createImageSizeCache,
   imageSizeCache,
   isInlineImageUrl,
@@ -63,8 +122,13 @@ const {
   reservedImageStyle,
   DeliveredImage,
   UserImageThumb,
+  ToolImageThumb,
   MarkdownImage,
   MarkdownImageSession,
+  SessionTranscript,
+  Transcript,
+  applyFrame,
+  emptyLog,
 } = await import(pathToFileURL(bundlePath).href)
 
 const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='
@@ -82,11 +146,12 @@ function mount(element) {
   act(() => root.render(element))
   return {
     host,
+    rerender(next) { act(() => root.render(next)) },
     unmount() { act(() => root.unmount()); host.remove() },
   }
 }
 
-test('createImageSizeCache tracks bounded LRU dimensions and isInlineImageUrl detects data/blob URLs', () => {
+test('createImageSizeCache, createImageCache LRU rev eviction, isInlineImageUrl, and percentage-free reservedImageStyle', () => {
   const sizes = createImageSizeCache({ maxEntries: 2 })
   assert.equal(sizes.set('bad', 0, 100), null)
   assert.equal(sizes.set('a', 800.4, 600.6)?.width, 800)
@@ -98,6 +163,13 @@ test('createImageSizeCache tracks bounded LRU dimensions and isInlineImageUrl de
   assert.deepEqual(sizes.peek('a'), { width: 800, height: 601 })
   assert.deepEqual(sizes.peek('c'), { width: 500, height: 500 })
 
+  const cache = createImageCache({ maxBytes: 100 })
+  cache.set('k1', { url: 'data:image/png;base64,A', bytes: 60, isBlob: false, rev: 'r1' })
+  cache.set('k2', { url: 'data:image/png;base64,B', bytes: 60, isBlob: false, rev: 'r2' })
+  assert.equal(cache.peek('k1'), null, 'byte-budget LRU evicts oldest cache entry')
+  assert.equal(cache.peekRev('k1'), null, 'co-located rev is dropped automatically when cache entry evicts')
+  assert.equal(cache.peekRev('k2'), 'r2')
+
   assert.equal(isInlineImageUrl('data:image/png;base64,AA=='), true)
   assert.equal(isInlineImageUrl('blob:http://127.0.0.1/abc'), true)
   assert.equal(isInlineImageUrl('https://example.com/a.png'), false)
@@ -106,18 +178,34 @@ test('createImageSizeCache tracks bounded LRU dimensions and isInlineImageUrl de
   assert.equal(reservedImageStyle(null, '220px'), undefined)
   const style = reservedImageStyle({ width: 800, height: 600 }, 'min(460px, 60vh)')
   assert.equal(style?.aspectRatio, '800 / 600')
-  assert.match(style?.width ?? '', /^min\(100%, 800px, calc\(\(min\(460px, 60vh\)\) \* 1\.333/)
+  assert.match(style?.width ?? '', /^min\(800px, calc\(\(min\(460px, 60vh\)\) \* 1\.333/)
+  assert.doesNotMatch(style?.width ?? '', /%/, 'reservedImageStyle width must not embed % so shrink-to-fit button/flex parents do not collapse pre-decode')
+  assert.deepEqual(reservedImageStyle({ width: 320, height: 240 }), { width: '320px', aspectRatio: '320 / 240' })
 })
 
-test('DeliveredImage caches blob URLs and natural dimensions across virtual unmount/remount', async () => {
+test('DeliveredImage uses [data-bt-scroll] IntersectionObserver root, caches blobs/dims, and guards uncached-dims decode', async () => {
   previewImageCache.clear()
   imageSizeCache.clear()
   const prevCreate = URL.createObjectURL
   const prevRevoke = URL.revokeObjectURL
+  const prevIO = globalThis.IntersectionObserver
   let createdCount = 0
   const revoked = []
+  const observerRecords = []
   URL.createObjectURL = () => `blob:test-delivered-${++createdCount}`
   URL.revokeObjectURL = (u) => revoked.push(u)
+  globalThis.IntersectionObserver = class FakeIO {
+    constructor(cb, opts) {
+      this.cb = cb
+      this.opts = opts
+      observerRecords.push(this)
+    }
+    observe(target) {
+      this.target = target
+      this.cb([{ isIntersecting: true, target }])
+    }
+    disconnect() { this.disconnected = true }
+  }
   let downloadCalls = 0
   globalThis.__imgScrollCall = async (endpoint) => {
     assert.equal(endpoint, 'file-download')
@@ -127,7 +215,12 @@ test('DeliveredImage caches blob URLs and natural dimensions across virtual unmo
   try {
     const card = h('div', { className: 'dsb-deliverable' }, 'chart.png')
     const actionUrl = 'present://file?sessionId=s-deliv&seq=10&index=0'
-    const first = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
+    const wrapInScroller = (child) => h('div', { 'data-bt-scroll': '' }, child)
+    const first = mount(wrapInScroller(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' })))
+    const scrollerEl = first.host.querySelector('[data-bt-scroll]')
+    assert.equal(observerRecords.length, 1)
+    assert.equal(observerRecords[0].opts.root, scrollerEl, 'IntersectionObserver binds to nearest [data-bt-scroll] container')
+    assert.equal(observerRecords[0].opts.rootMargin, '900px 0px')
     assert.ok(first.host.querySelector('[data-bt-img-pending]'), 'pending attribute is present while image loads')
     await flush()
     const img1 = first.host.querySelector('img')
@@ -140,8 +233,8 @@ test('DeliveredImage caches blob URLs and natural dimensions across virtual unmo
     first.unmount()
     assert.equal(revoked.length, 0, 'unmounting a virtualized DeliveredImage must not revoke its cached blob URL')
 
-    // Remounting the same image renders immediately on frame 1 with cached URL and saved width/height.
-    const second = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
+    // Remounting with both previewImageCache and imageSizeCache hot renders ready with zero pending marker.
+    const second = mount(wrapInScroller(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' })))
     const img2 = second.host.querySelector('img')
     assert.ok(img2, 'remounted DeliveredImage renders synchronously from previewImageCache')
     assert.equal(img2.getAttribute('src'), 'blob:test-delivered-1')
@@ -153,26 +246,39 @@ test('DeliveredImage caches blob URLs and natural dimensions across virtual unmo
     assert.equal(downloadCalls, 1, 'remounting cached DeliveredImage issues zero duplicate file-download RPCs')
     second.unmount()
 
+    // Remounting when previewImageCache hits but imageSizeCache evicted keeps data-bt-img-pending until decode.
+    imageSizeCache.clear()
+    const third = mount(wrapInScroller(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' })))
+    const img3 = third.host.querySelector('img')
+    assert.ok(img3)
+    assert.ok(third.host.querySelector('[data-bt-img-pending]'), 'cache hit without savedDims keeps pending marker until img decodes')
+    Object.defineProperty(img3, 'naturalWidth', { value: 800, configurable: true })
+    Object.defineProperty(img3, 'naturalHeight', { value: 600, configurable: true })
+    act(() => { img3.dispatchEvent({ type: 'load', bubbles: false }) })
+    assert.equal(third.host.querySelector('[data-bt-img-pending]'), null, 'pending clears after async decode completes')
+    third.unmount()
+
     // Failed download clears data-bt-img-pending so the row height is not frozen forever.
     globalThis.__imgScrollCall = async () => { throw new Error('missing file') }
-    const failed = mount(h(DeliveredImage, {
+    const failed = mount(wrapInScroller(h(DeliveredImage, {
       card,
       actionUrl: 'present://file?sessionId=s-deliv&seq=11&index=0',
       name: 'missing.png',
       description: '',
-    }))
+    })))
     await flush()
     assert.equal(failed.host.querySelector('[data-bt-img-pending]'), null, 'failed DeliveredImage clears pending marker')
     failed.unmount()
   } finally {
     URL.createObjectURL = prevCreate
     URL.revokeObjectURL = prevRevoke
+    globalThis.IntersectionObserver = prevIO
     previewImageCache.clear()
     imageSizeCache.clear()
   }
 })
 
-test('WorkspaceImage caches local Markdown images and dimensions across virtual unmount/remount', async () => {
+test('WorkspaceImage and ZoomableImage cache images, revalidate rev, and avoid effect-reset pending races', async () => {
   previewImageCache.clear()
   imageSizeCache.clear()
   let calls = 0
@@ -182,6 +288,16 @@ test('WorkspaceImage caches local Markdown images and dimensions across virtual 
     return { mime: 'image/png', bytes: PNG_B64 }
   }
   try {
+    // Inline data: Markdown image (no sizeKey) clears pending on load and stays cleared across effects.
+    const inlineDataUrl = `data:image/png;base64,${PNG_B64}`
+    const inlineView = mount(h(MarkdownImage, { src: inlineDataUrl, alt: 'Inline' }))
+    const inlineImg = inlineView.host.querySelector('img')
+    assert.ok(inlineView.host.querySelector('[data-bt-img-pending]'), 'undecoded inline data image starts pending')
+    act(() => { inlineImg.dispatchEvent({ type: 'load', bubbles: false }) })
+    await flush()
+    assert.equal(inlineView.host.querySelector('[data-bt-img-pending]'), null, 'initial effect does not clobber loaded state back to pending')
+    inlineView.unmount()
+
     const el = () => h(MarkdownImageSession.Provider, { value: { sessionId: 's-md', botId: 'b1' } },
       h(MarkdownImage, { src: 'plot.png', alt: 'Plot' }))
     const first = mount(el())
@@ -265,7 +381,7 @@ test('WorkspaceImage caches local Markdown images and dimensions across virtual 
   }
 })
 
-test('UserImageThumb clears data-bt-img-pending once retry budget is exhausted', async () => {
+test('UserImageThumb and ToolImageThumb track pending decode, retry exhaustion, compact mode, and reservedImageStyle', async () => {
   previewImageCache.clear()
   imageSizeCache.clear()
   const realSetTimeout = globalThis.setTimeout
@@ -281,6 +397,75 @@ test('UserImageThumb clears data-bt-img-pending once retry budget is exhausted',
     await flush(24)
     assert.equal(view.host.querySelector('[data-bt-img-pending]'), null, 'exhausted UserImageThumb clears pending marker')
     view.unmount()
+
+    // Attachment-backed UserImageThumb stays pending until <img> decodes, then caches dims for remount.
+    const dataUrl = `data:image/png;base64,${PNG_B64}`
+    const u1 = mount(h(UserImageThumb, {
+      sessionId: 's-uimg',
+      attachment: { attachmentId: 'att-ok', name: 'photo.png' },
+      loadImage: async () => dataUrl,
+    }))
+    await flush()
+    const uImg1 = u1.host.querySelector('img')
+    assert.ok(uImg1)
+    assert.equal(uImg1.getAttribute('loading'), null, 'inline data: UserImageThumb omits loading="lazy"')
+    assert.ok(u1.host.querySelector('[data-bt-img-pending]'), 'undecoded UserImageThumb keeps pending marker until onLoad')
+    Object.defineProperty(uImg1, 'naturalWidth', { value: 480, configurable: true })
+    Object.defineProperty(uImg1, 'naturalHeight', { value: 360, configurable: true })
+    act(() => { uImg1.dispatchEvent({ type: 'load', bubbles: false }) })
+    assert.equal(u1.host.querySelector('[data-bt-img-pending]'), null, 'decoded UserImageThumb clears pending marker')
+    u1.unmount()
+
+    const u2 = mount(h(UserImageThumb, {
+      sessionId: 's-uimg',
+      attachment: { attachmentId: 'att-ok', name: 'photo.png' },
+      loadImage: async () => dataUrl,
+    }))
+    await flush()
+    const uImg2 = u2.host.querySelector('img')
+    assert.equal(uImg2?.getAttribute('width'), '480')
+    assert.equal(uImg2?.getAttribute('height'), '360')
+    assert.equal(u2.host.querySelector('[data-bt-img-pending]'), null, 'remount with savedDims omits pending marker')
+    u2.unmount()
+
+    // ToolImageThumb: non-compact tracks pending until onLoad/onError and applies savedDims on remount; compact skips both.
+    let resolveTool
+    const t1 = mount(h(ToolImageThumb, {
+      attachment: { attachmentId: 'tool-att-1', name: 'shot.png' },
+      loadImage: () => new Promise(r => { resolveTool = r }),
+    }))
+    assert.ok(t1.host.querySelector('[data-bt-img-pending]'), 'loading ToolImageThumb placeholder sets pending marker')
+    await act(async () => { resolveTool(dataUrl); await Promise.resolve() })
+    await flush()
+    const tImg1 = t1.host.querySelector('img')
+    assert.ok(tImg1)
+    assert.equal(tImg1.getAttribute('loading'), null, 'inline data: ToolImageThumb omits loading="lazy"')
+    assert.ok(t1.host.querySelector('[data-bt-img-pending]'), 'non-compact undecoded ToolImageThumb keeps pending marker until decode')
+    Object.defineProperty(tImg1, 'naturalWidth', { value: 600, configurable: true })
+    Object.defineProperty(tImg1, 'naturalHeight', { value: 400, configurable: true })
+    act(() => { tImg1.dispatchEvent({ type: 'load', bubbles: false }) })
+    assert.equal(t1.host.querySelector('[data-bt-img-pending]'), null, 'decoded ToolImageThumb clears pending marker')
+    t1.unmount()
+
+    const t2 = mount(h(ToolImageThumb, {
+      attachment: { attachmentId: 'tool-att-1', name: 'shot.png' },
+      loadImage: async () => dataUrl,
+    }))
+    await flush()
+    const tImg2 = t2.host.querySelector('img')
+    assert.equal(tImg2?.getAttribute('width'), '600')
+    assert.equal(tImg2?.getAttribute('height'), '400')
+    assert.equal(t2.host.querySelector('[data-bt-img-pending]'), null)
+    t2.unmount()
+
+    const tCompact = mount(h(ToolImageThumb, {
+      compact: true,
+      attachment: { attachmentId: 'tool-att-1', name: 'page1.png', previewUrl: dataUrl },
+    }))
+    const tCompactImg = tCompact.host.querySelector('img')
+    assert.equal(tCompactImg?.getAttribute('width'), null, 'compact ToolImageThumb omits dynamic reserved width')
+    assert.equal(tCompact.host.querySelector('[data-bt-img-pending]'), null, 'compact ToolImageThumb omits pending marker')
+    tCompact.unmount()
   } finally {
     globalThis.setTimeout = realSetTimeout
     globalThis.clearTimeout = realClearTimeout
@@ -289,14 +474,369 @@ test('UserImageThumb clears data-bt-img-pending once retry budget is exhausted',
   }
 })
 
-test('SessionTranscript and Transcript guard pending image measurements, pre-sync anchor drift, EarlierParts scrollHeight guard, and upward scrollbar drag', () => {
-  const sessionChat = readFileSync(join(appDir, 'ui', 'src', 'session-chat.js'), 'utf8')
-  const transcript = readFileSync(join(appDir, 'ui', 'src', 'chat-transcript.js'), 'utf8')
-  const appCss = readFileSync(join(appDir, 'ui', 'src', 'app.css'), 'utf8')
-  assert.match(sessionChat, /el\.querySelector\?\.\('\[data-bt-img-pending\]'\)\s*!==\s*null/)
-  assert.match(sessionChat, /reconcileAnchorDrift\(\)/)
-  assert.match(sessionChat, /pickInnerAnchor\(child, scrollerTop, scrollerBottom\)/)
-  assert.match(sessionChat, /Math\.abs\(curScrollHeight - anchor\.scrollHeight\)\s*<=\s*1/)
-  assert.match(transcript, /delta < -1 && end >= prevEnd - 1 && dist > 1/)
-  assert.match(appCss, /\.md_markdown img\{max-width:100%;height:auto;border-radius:6px\}/)
+test('Transcript onScroll breaks tail-following on upward scrollbar drag without breaking on bottom content shrink', async () => {
+  const scrollMetrics = { scrollTop: 1200, scrollHeight: 2000, clientHeight: 800 }
+  const scrollerRef = { current: null }
+  const room = { id: 'r1', name: 'Room', members: ['b1'] }
+  const rosterState = { bots: [{ id: 'b1', name: 'Bot' }], byId: { b1: { id: 'b1', name: 'Bot' } }, rooms: [room], roomsById: { r1: room }, prefs: {} }
+  const hooks = {
+    useRoster: (sel) => sel(rosterState),
+    useUi: (sel) => sel({}),
+    useSessionStatus: (sel) => sel(new Map()),
+    useSessions: (sel) => sel({ byId: {} }),
+    useWork: (sel) => sel({}),
+    useHeldCards: (sel) => sel({}),
+    useComputer: (sel) => sel({}),
+    useBrowserHolds: (sel) => sel({}),
+    useBrowserTabs: (sel) => sel({}),
+    useBrowserPages: (sel) => sel({}),
+    useConnection: (sel) => sel({ status: 'connected' }),
+  }
+  globalThis.__imgScrollCall = async () => ({ items: [], hasMore: false, cursor: 0 })
+  const view = mount(h(Transcript, {
+    sessionId: 'r1',
+    activeSessionId: 'r1',
+    viewedSessionId: 'r1',
+    isRoom: true,
+    room: rosterState.rooms[0],
+    name: 'Room',
+    scrollerRef,
+    actions: { openSession() {}, noteTurnTime() {}, loadImage: async () => null },
+    hooks,
+    feed: { on: () => () => {}, subscribe: () => () => {} },
+  }))
+  await flush()
+  const scroller = scrollerRef.current ?? view.host.querySelector('[data-bt-scroll]')
+  assert.ok(scroller, 'Transcript renders [data-bt-scroll] container')
+  Object.defineProperty(scroller, 'scrollTop', {
+    get: () => scrollMetrics.scrollTop,
+    set: (v) => { scrollMetrics.scrollTop = Math.max(0, Math.min(v, Math.max(0, scrollMetrics.scrollHeight - scrollMetrics.clientHeight))) },
+    configurable: true,
+  })
+  Object.defineProperty(scroller, 'scrollHeight', { get: () => scrollMetrics.scrollHeight, configurable: true })
+  Object.defineProperty(scroller, 'clientHeight', { get: () => scrollMetrics.clientHeight, configurable: true })
+  assert.equal(scroller.getAttribute('data-bt-following-tail'), 'true')
+
+  // First scroll at bottom syncs lastScrollTopRef / lastScrollEndRef = 1200.
+  act(() => { scroller.dispatchEvent({ type: 'scroll', bubbles: false }) })
+  assert.equal(scroller.getAttribute('data-bt-following-tail'), 'true')
+
+  // Bottom content shrinkage reduces scrollEnd (1200 -> 1000) and clamps scrollTop (1200 -> 1000): must keep following.
+  scrollMetrics.scrollHeight = 1800
+  scrollMetrics.scrollTop = 1000
+  act(() => { scroller.dispatchEvent({ type: 'scroll', bubbles: false }) })
+  assert.equal(scroller.getAttribute('data-bt-following-tail'), 'true', 'content shrinkage must not break tail following')
+
+  // Genuine upward scrollbar drag reduces scrollTop (1000 -> 960, still inside 80px FOLLOW_PX) while scrollEnd stays 1000: must break following.
+  scrollMetrics.scrollTop = 960
+  act(() => { scroller.dispatchEvent({ type: 'scroll', bubbles: false }) })
+  assert.equal(scroller.getAttribute('data-bt-following-tail'), 'false', 'upward scrollbar drag must break tail following even within FOLLOW_PX')
+  view.unmount()
+})
+
+test('SessionTranscript runtime virtualization reconciles drift on topChanged=false, scrollbar drag, wheel-up pre-rebind, EarlierParts, and pending shrink guard', async () => {
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCancelRaf = globalThis.cancelAnimationFrame
+  const prevRO = globalThis.ResizeObserver
+  const rafQueue = new Map()
+  let nextRafId = 1
+  const roCallbacks = []
+  globalThis.IS_REACT_ACT_ENVIRONMENT = false
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++
+    rafQueue.set(id, cb)
+    return id
+  }
+  globalThis.cancelAnimationFrame = (id) => { rafQueue.delete(id) }
+  globalThis.ResizeObserver = class FakeRO {
+    constructor(cb) { this.cb = cb; roCallbacks.push(cb) }
+    observe() {}
+    disconnect() {}
+  }
+  const flushPassive = () => new Promise(resolve => setTimeout(resolve, 0))
+  const runRafs = () => {
+    const pending = [...rafQueue.values()]
+    rafQueue.clear()
+    for (const cb of pending) flushSync(() => { cb(0) })
+  }
+
+  const makeLog = (count) => {
+    const records = []
+    for (let i = 1; i <= count; i += 1) {
+      records.push({
+        type: 'event',
+        event: {
+          seq: i,
+          time: i * 1000,
+          type: 'user/message',
+          data: {
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: `Row ${i}` }],
+          },
+        },
+      })
+    }
+    return applyFrame(emptyLog(), {
+      type: 'snapshot',
+      header: { id: 'b1', cwd: '/repo' },
+      cursor: count,
+      hasMore: false,
+      records,
+    }).log
+  }
+
+  const roster = { bots: [{ id: 'b1', name: 'Bot' }], byId: { b1: { id: 'b1', name: 'Bot' } }, rooms: [], roomsById: {}, prefs: {} }
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const scroller = document.createElement('div')
+  scroller.setAttribute('data-bt-scroll', '')
+  const flow = document.createElement('div')
+  flow.setAttribute('data-bt-flow', '')
+  flow.offsetTop = 0
+  scroller.appendChild(flow)
+  host.appendChild(scroller)
+
+  // Dynamic live layout model for mounted virtual rows inside `flow` (mirrors browser layout).
+  const rowHeights = new Map()
+  let extraAboveOffset = 0
+  let scrollTop = 0
+  const clientHeight = 800
+  const scrollerRef = { current: scroller }
+  const programmaticDeltas = []
+
+  const elProto = Object.getPrototypeOf(flow)
+  const hadFirstElementChild = Boolean(Object.getOwnPropertyDescriptor(elProto, 'firstElementChild'))
+  const hadNextElementSibling = Boolean(Object.getOwnPropertyDescriptor(elProto, 'nextElementSibling'))
+  const hadIsConnected = Boolean(Object.getOwnPropertyDescriptor(elProto, 'isConnected'))
+  const origGetBCR = elProto.getBoundingClientRect
+  if (!hadFirstElementChild) {
+    Object.defineProperty(elProto, 'firstElementChild', {
+      get() { return this.childNodes?.find(n => n.nodeType === 1) ?? null },
+      configurable: true,
+    })
+  }
+  if (!hadNextElementSibling) {
+    Object.defineProperty(elProto, 'nextElementSibling', {
+      get() {
+        const siblings = this.parentNode?.childNodes
+        if (!siblings) return null
+        const idx = siblings.indexOf(this)
+        if (idx < 0) return null
+        for (let i = idx + 1; i < siblings.length; i += 1) {
+          if (siblings[i].nodeType === 1) return siblings[i]
+        }
+        return null
+      },
+      configurable: true,
+    })
+  }
+  if (!hadIsConnected) {
+    Object.defineProperty(elProto, 'isConnected', {
+      get() {
+        let n = this
+        while (n.parentNode) n = n.parentNode
+        return n === document || n === document.documentElement || n === document.body
+      },
+      configurable: true,
+    })
+  }
+  const measureFlowHeight = () => {
+    let docY = extraAboveOffset
+    for (let child = flow.firstElementChild; child; child = child.nextElementSibling) {
+      const key = child.getAttribute('data-bt-vrow')
+      const rawH = child.style?.height || child.style?.getPropertyValue?.('height') || ''
+      const hPx = key ? (rowHeights.get(key) ?? 80) : (Number.parseFloat(rawH) || 0)
+      docY += hPx + (key ? 6 : 0)
+    }
+    return Math.max(clientHeight, docY)
+  }
+  elProto.getBoundingClientRect = function () {
+    if (this === scroller) {
+      return { top: 0, bottom: clientHeight, left: 0, right: 600, width: 600, height: clientHeight }
+    }
+    if (this.parentNode === flow) {
+      let docY = extraAboveOffset
+      for (let child = flow.firstElementChild; child; child = child.nextElementSibling) {
+        const key = child.getAttribute('data-bt-vrow')
+        const rawH = child.style?.height || child.style?.getPropertyValue?.('height') || ''
+        const hPx = key ? (rowHeights.get(key) ?? 80) : (Number.parseFloat(rawH) || 0)
+        if (child === this) {
+          return { top: docY - scrollTop, bottom: docY + hPx - scrollTop, left: 0, right: 600, width: 600, height: hPx }
+        }
+        docY += hPx + (key ? 6 : 0)
+      }
+    }
+    return origGetBCR.call(this)
+  }
+
+  Object.defineProperty(scroller, 'scrollTop', {
+    get: () => scrollTop,
+    set: (v) => { scrollTop = Math.max(0, v) },
+    configurable: true,
+  })
+  Object.defineProperty(scroller, 'scrollHeight', { get: () => measureFlowHeight(), configurable: true })
+  Object.defineProperty(scroller, 'clientHeight', { get: () => clientHeight, configurable: true })
+
+  const root = createRoot(flow)
+  const renderTranscript = ({ log, following }) => {
+    flushSync(() => {
+      root.render(h(SessionTranscript, {
+        log,
+        sessionId: 's-virt',
+        bot: roster.bots[0],
+        roster,
+        actions: { openSession() {}, noteTurnTime() {} },
+        scrollerRef,
+        following,
+        onProgrammaticScroll: (delta) => programmaticDeltas.push(delta),
+      }))
+    })
+  }
+
+  try {
+    let log = makeLog(80)
+    // Initial render while following at bottom; flush passive effects so virtualization mounts and measures real row heights.
+    renderTranscript({ log, following: true })
+    await flushPassive()
+    runRafs()
+    await flushPassive()
+    for (const cb of roCallbacks) cb()
+    runRafs()
+    await flushPassive()
+    assert.ok(scroller.hasAttribute('data-bt-virtual'), 'SessionTranscript activated virtualization')
+    // Sync lastScrollRef at bottom (scrollTop = scrollHeight - clientHeight).
+    scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
+    scroller.setAttribute('data-bt-following-tail', 'true')
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    runRafs()
+    await flushPassive()
+
+    // Case 1 (Scrollbar drag breaking tail-follow): no wheel event fires; native scroll moves
+    // scrollTop up while following is still true, capturing an anchor before `following: false` commits.
+    const bottomTop = scrollTop
+    scrollTop = bottomTop - 220
+    scroller.setAttribute('data-bt-following-tail', 'false')
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    // Verify the first visible row stays visually fixed after `following: false` expands the virtual window above.
+    const firstVisibleBeforeDrag = [...flow.querySelectorAll('[data-bt-vrow]')]
+      .find(el => { const r = el.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < clientHeight })
+    assert.ok(firstVisibleBeforeDrag, 'visible row exists before scrollbar-drag break')
+    const visualTopBeforeDrag = firstVisibleBeforeDrag.getBoundingClientRect().top
+    extraAboveOffset += 140
+    renderTranscript({ log, following: false })
+    await flushPassive()
+    assert.equal(Math.round(firstVisibleBeforeDrag.getBoundingClientRect().top), Math.round(visualTopBeforeDrag),
+      'scrollbar-drag break captures anchor before following=false and holds visible row visually steady')
+
+    // Case 2 (useLayoutEffect with topChanged=false): while !following, an image above the viewport
+    // expands +300px before ResizeObserver/rAF runs, and a new tail message commits (totalCommitted 80 -> 81).
+    extraAboveOffset += 300
+    const beforeTailCommit = scrollTop
+    log = makeLog(81)
+    renderTranscript({ log, following: false })
+    await flushPassive()
+    assert.equal(scrollTop - beforeTailCommit, 300, 'useLayoutEffect reconciles +300px upward drift even when topChanged=false')
+
+    // Case 3 (EarlierParts prepend scrollHeight guard): scrollHeight and scrollTop both grow +500px
+    // keeping the anchor visually steady; onScrollerScroll must NOT rebase viewportTop, so ResizeObserver applies 0px.
+    extraAboveOffset += 500
+    scrollTop += 500
+    const beforeEarlierRO = scrollTop
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    for (const cb of roCallbacks) cb()
+    runRafs()
+    await flushPassive()
+    assert.equal(scrollTop, beforeEarlierRO, 'EarlierParts prepend produces zero double-compensation')
+
+    // Case 4 (Wheel up + native scroll before effect rebind + negative height delta):
+    // Rejoin tail, wheel up, scroll up before `following: false` commits, then top rows measure shorter.
+    scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
+    scroller.setAttribute('data-bt-following-tail', 'true')
+    renderTranscript({ log, following: true })
+    await flushPassive()
+    runRafs()
+    await flushPassive()
+    scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    runRafs()
+    await flushPassive()
+    scroller.dispatchEvent({ type: 'wheel', deltaY: -120, bubbles: true })
+    scrollTop -= 200
+    scroller.setAttribute('data-bt-following-tail', 'false')
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    const firstVisibleBeforeNeg = [...flow.querySelectorAll('[data-bt-vrow]')]
+      .find(el => { const r = el.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < clientHeight })
+    const visualTopBeforeNeg = firstVisibleBeforeNeg.getBoundingClientRect().top
+    // Negative docDrift (-240px) larger than any top-spacer estimate growth -> total docDrift < 0.
+    extraAboveOffset -= 240
+    renderTranscript({ log, following: false })
+    await flushPassive()
+    assert.equal(Math.round(firstVisibleBeforeNeg.getBoundingClientRect().top), Math.round(visualTopBeforeNeg),
+      'rebased wheel-up anchor compensates negative height delta and holds visible row steady')
+
+    // Case 5 (Pending image shrink guard in measureMountedSlice):
+    // A row previously measured at 320px temporarily shrinks to 60px while holding [data-bt-img-pending].
+    // Scroll down past it and verify the top virtual spacer retains the 320px height until the pending marker clears.
+    extraAboveOffset = 0
+    scrollTop = 0
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    runRafs()
+    await flushPassive()
+    const firstRow = flow.querySelector('[data-bt-vrow]')
+    assert.ok(firstRow, 'mounted virtual row exists')
+    const firstKey = firstRow.getAttribute('data-bt-vrow')
+    rowHeights.set(firstKey, 320)
+    for (const cb of roCallbacks) cb()
+    runRafs()
+    await flushPassive()
+    const marker = document.createElement('span')
+    marker.setAttribute('data-bt-img-pending', '')
+    firstRow.appendChild(marker)
+    rowHeights.set(firstKey, 60)
+    for (const cb of roCallbacks) cb()
+    runRafs()
+    await flushPassive()
+    // Scroll far enough down that row 0 unmounts into the top spacer; total virtual height
+    // (topSpacer + mounted rows + bottomSpacer) must retain row 0's 320px measurement.
+    scrollTop = 4500
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    runRafs()
+    await flushPassive()
+    assert.equal(flow.querySelector(`[data-bt-vrow="${firstKey}"]`), null, 'row 0 virtualized into top spacer')
+    const totalHeightWithPending = scroller.scrollHeight
+
+    // Scroll back to top, measure row 0 at 60px WITHOUT [data-bt-img-pending], and scroll back down:
+    // total virtual height must now shrink by 260px (320 -> 60).
+    scrollTop = 0
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    runRafs()
+    await flushPassive()
+    assert.equal(flow.querySelector('[data-bt-img-pending]'), null, 'remounted row 0 has no pending marker')
+    rowHeights.set(firstKey, 60)
+    for (const cb of roCallbacks) cb()
+    runRafs()
+    await flushPassive()
+    scrollTop = 4500
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    runRafs()
+    await flushPassive()
+    const totalHeightAfterClear = scroller.scrollHeight
+    assert.equal(totalHeightWithPending - totalHeightAfterClear, 260, 'measureMountedSlice refuses to overwrite 320px with 60px while [data-bt-img-pending] is present, and updates once cleared')
+
+    const appCss = readFileSync(join(appDir, 'ui', 'src', 'app.css'), 'utf8')
+    assert.match(appCss, /\.md_markdown img\{max-width:100%;height:auto;border-radius:6px\}/)
+    assert.match(appCss, /\.dsb-uimg-btn\{[^}]*max-width:min\(240px,100%\)/)
+  } finally {
+    elProto.getBoundingClientRect = origGetBCR
+    if (!hadFirstElementChild) delete elProto.firstElementChild
+    if (!hadNextElementSibling) delete elProto.nextElementSibling
+    if (!hadIsConnected) delete elProto.isConnected
+    flushSync(() => { root.unmount() })
+    host.remove()
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancelRaf
+    globalThis.ResizeObserver = prevRO
+  }
 })

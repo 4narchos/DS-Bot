@@ -233,6 +233,8 @@ export const isInlineImageUrl = (url) => typeof url === 'string' && (url.startsW
 /**
  * Computes an inline `{ width, aspectRatio }` style that reserves an image's exact
  * rendered box before decode even when author CSS specifies `width: auto; height: auto`.
+ * Avoids `%` inside `width` so shrink-to-fit `<button>` / flex parents resolve a
+ * definite intrinsic width; responsive clamping comes from author `max-width: 100%`.
  */
 export function reservedImageStyle(dims, maxHeightCss) {
   if (!dims || !Number.isFinite(dims.width) || !Number.isFinite(dims.height) || dims.width <= 0 || dims.height <= 0) {
@@ -240,8 +242,8 @@ export function reservedImageStyle(dims, maxHeightCss) {
   }
   const ratio = dims.width / dims.height
   const width = maxHeightCss
-    ? `min(100%, ${dims.width}px, calc((${maxHeightCss}) * ${ratio}))`
-    : `min(100%, ${dims.width}px)`
+    ? `min(${dims.width}px, calc((${maxHeightCss}) * ${ratio}))`
+    : `${dims.width}px`
   return { width, aspectRatio: `${dims.width} / ${dims.height}` }
 }
 

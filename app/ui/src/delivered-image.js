@@ -26,7 +26,18 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const [cycle, setCycle] = useState(0)
   const [zoomed, setZoomed] = useState(false)
   const [ctxMenu, setCtxMenu] = useState(null)
+  const [decodedSrc, setDecodedSrc] = useState(null)
+  const imgRef = useRef(null)
   const src = direct ? (directFailed ? null : direct) : loaded
+  const dimKey = direct ? null : cacheKey
+  useEffect(() => {
+    const img = imgRef.current
+    if (!src || !img) return
+    if (img.complete && img.naturalWidth > 0) {
+      if (dimKey) imageSizeCache.set(dimKey, img.naturalWidth, img.naturalHeight)
+      setDecodedSrc(src)
+    }
+  }, [src, dimKey])
 
   // A reused row (same domKey/key) must not keep a dead preview: a new cacheKey
   // resets to its own cached URL, and failed loads or <img> decode errors share
@@ -118,15 +129,16 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     ? () => loadImage(sessionId, attachmentId, { parent, mode, ancestors, preview: false })
     : undefined
   const downloadName = defaultImageFilename(src, name, attachment?.name)
-  const dimKey = direct ? null : cacheKey
   const savedDims = dimKey ? imageSizeCache.peek(dimKey) : null
   const imgStyle = reservedImageStyle(savedDims, '220px')
+  const imgPending = !savedDims && decodedSrc !== src
   return h(Fragment, null,
     h('button', {
       type: 'button',
       className: 'dsb-uimg-btn',
       title: name,
       'aria-label': name,
+      'data-bt-img-pending': imgPending ? '' : undefined,
       onClick: () => setZoomed(true),
       onContextMenu: (event) => {
         event.preventDefault()
@@ -134,6 +146,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
         setCtxMenu({ x: event.clientX, y: event.clientY })
       },
     }, h('img', {
+      ref: imgRef,
       className: 'dsb-uimg', src, alt: name,
       loading: isInlineImageUrl(src) ? undefined : 'lazy',
       width: savedDims?.width,
@@ -141,6 +154,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       style: imgStyle,
       onLoad: (event) => {
         if (dimKey) imageSizeCache.set(dimKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+        setDecodedSrc(src)
       },
       onError: () => {
         if (direct) { setDirectFailed(true); return }
@@ -202,10 +216,23 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const initialCached = cacheKey ? previewImageCache.peek(cacheKey) : null
   const [src, setSrc] = useState(initialCached)
   const [loadedSrc, setLoadedSrc] = useState(initialCached)
+  const [decodedSrc, setDecodedSrc] = useState(null)
   const [settled, setSettled] = useState(Boolean(initialCached || initialTarget === null))
   const [zoomed, setZoomed] = useState(false)
   const [ctxMenu, setCtxMenu] = useState(null)
   const ref = useRef(null)
+  const imgRef = useRef(null)
+
+  useEffect(() => {
+    const img = imgRef.current
+    if (!src || !img) return
+    if (img.complete && img.naturalWidth > 0) {
+      if (cacheKey) imageSizeCache.set(cacheKey, img.naturalWidth, img.naturalHeight)
+      setLoadedSrc(src)
+      setDecodedSrc(src)
+      setSettled(true)
+    }
+  }, [src, cacheKey])
 
   useEffect(() => {
     const target = presentedFileTarget(actionUrl)
@@ -287,8 +314,9 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   }, [actionUrl, cacheKey])
 
   const ready = src !== null && loadedSrc === src
+  const decoded = src !== null && decodedSrc === src
   const savedDims = cacheKey ? imageSizeCache.peek(cacheKey) : null
-  const pending = cacheKey !== null && !ready && !settled
+  const pending = cacheKey !== null && ((!ready && !settled) || (ready && !decoded && !savedDims))
   return h('div', { ref, 'data-bt-img-pending': pending ? '' : undefined },
     src ? h(Fragment, null,
       h('button', {
@@ -304,6 +332,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
           setCtxMenu({ x: event.clientX, y: event.clientY })
         },
       }, h('img', {
+        ref: imgRef,
         className: 'dsb-timg', src, alt: name, decoding: 'async',
         width: savedDims?.width,
         height: savedDims?.height,
@@ -311,12 +340,14 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         onLoad: (event) => {
           if (cacheKey) imageSizeCache.set(cacheKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
           setLoadedSrc(src)
+          setDecodedSrc(src)
           setSettled(true)
         },
         onError: () => {
           if (cacheKey) previewImageCache.delete(cacheKey)
           setSrc(null)
           setLoadedSrc(null)
+          setDecodedSrc(null)
           setSettled(true)
           setZoomed(false)
         },

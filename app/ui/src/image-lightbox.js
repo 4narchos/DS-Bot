@@ -469,8 +469,21 @@ export function ToolImageThumb({
   const direct = typeof attachment?.previewUrl === 'string' && attachment.previewUrl !== '' ? attachment.previewUrl : null
   const [src, setSrc] = useState(direct)
   const [state, setState] = useState(direct ? 'ready' : (attachmentId ? 'loading' : 'empty'))
+  const [decodedSrc, setDecodedSrc] = useState(null)
+  const [failedSrc, setFailedSrc] = useState(null)
   const [zoomed, setZoomed] = useState(false)
   const [ctxMenu, setCtxMenu] = useState(null)
+  const imgRef = useRef(null)
+  const dimKey = attachmentId ? `tool-img:${attachmentId}` : null
+
+  useEffect(() => {
+    const img = imgRef.current
+    if (!src || !img) return
+    if (img.complete && img.naturalWidth > 0) {
+      if (dimKey) imageSizeCache.set(dimKey, img.naturalWidth, img.naturalHeight)
+      setDecodedSrc(src)
+    }
+  }, [src, dimKey])
 
   useEffect(() => {
     if (direct) {
@@ -542,10 +555,13 @@ export function ToolImageThumb({
       showMeta && meta ? h('span', { className: 'dsb-timg-ph-meta' }, meta) : null)
   }
 
-  const dimKey = attachmentId ? `tool-img:${attachmentId}` : null
   const savedDims = !compact && dimKey ? imageSizeCache.peek(dimKey) : null
+  const imgPending = !compact && !savedDims && decodedSrc !== src && failedSrc !== src
   return h(Fragment, null,
-    h('div', { className: compact ? 'dsb-timg-wrap is-compact' : 'dsb-timg-wrap' },
+    h('div', {
+      className: compact ? 'dsb-timg-wrap is-compact' : 'dsb-timg-wrap',
+      'data-bt-img-pending': imgPending ? '' : undefined,
+    },
       h('button', {
         type: 'button',
         className: 'dsb-timg-btn',
@@ -559,6 +575,7 @@ export function ToolImageThumb({
         },
       },
       h('img', {
+        ref: imgRef,
         className: 'dsb-timg',
         src,
         alt: title,
@@ -568,7 +585,9 @@ export function ToolImageThumb({
         style: reservedImageStyle(savedDims, '220px'),
         onLoad: (event) => {
           if (dimKey) imageSizeCache.set(dimKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+          setDecodedSrc(src)
         },
+        onError: () => { setFailedSrc(src) },
       }),
       label ? h('span', { className: 'dsb-timg-label' }, label) : null),
       showMeta && meta && !compact ? h('div', { className: 'dsb-timg-meta' }, meta) : null),
