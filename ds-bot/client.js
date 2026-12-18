@@ -43507,12 +43507,18 @@ html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-le
 .bt-rail .bt-agent-ava{width:44px;height:44px}
 /* Icon rows breathe the way the open column's rows do: 8px of gap puts ~20px
    between avatar edges, the open list's 19px (8px padding + 3px gap + 8px). */
+/* No scrollbar on the rail: its gutter pushed every avatar off the axis the
+   buttons above and below sit on. */
 .bt-rail .bt-list{align-self:stretch;align-items:center;gap:8px;scrollbar-width:none}
 .bt-rail .bt-list::-webkit-scrollbar{display:none}
 /* The rail's list spans the whole column: the badges and dots that sit on a row's
    edge need room beside the 56px rows, or the list scrolls sideways. */
 .bt-leftcol[data-left=rail]{padding:calc(var(--bt-lc-clear) + 8px) 0 8px}
 .bt-leftcol-foot-rail{flex-direction:column;gap:8px}
+/* One quiet style for every rail button: the avatars are the rail's subject. */
+.bt-rail-top>.bt-round,.bt-leftcol-foot-rail>:is(.bt-round,.bt-account){border:0;background:transparent;color:var(--bt-ink-2)}
+.bt-rail-top>.bt-round:hover,.bt-leftcol-foot-rail>.bt-round:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-leftcol-foot-rail .bt-you{background:transparent;box-shadow:none}
 /* A drag that crosses the rail's snap line rides the spring to its target: the
    content is pinned at the target size so only the column's edge moves. */
 .bt-leftcol[data-folding]{overflow:hidden;transition:width ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}}
@@ -81229,7 +81235,6 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
       onContextMenu
     },
     (0, import_react67.createElement)(BotAvatar, { bot, size: wide ? 36 : 44, state, main }),
-    pinned && !wide ? (0, import_react67.createElement)(PinMark) : null,
     wide ? (0, import_react67.createElement)(
       "span",
       { className: "bt-row-body" },
@@ -81283,7 +81288,6 @@ var RoomRow = memo(function RoomRow2({ room: room2, roster, actions, useSessions
       }
     },
     (0, import_react67.createElement)(RoomAvatar, { room: room2, roster, size: wide ? 36 : 44 }),
-    pinned && !wide ? (0, import_react67.createElement)(PinMark) : null,
     wide ? (0, import_react67.createElement)(
       "span",
       { className: "bt-row-body" },
@@ -81506,7 +81510,7 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries3, row
       restoreHeadFocus.current = false;
       head.current?.focus();
     }
-  }, [renaming]);
+  }, [renaming, wide]);
   const visibleEntries = entries3.filter((entry) => !entry.item.hidden || entry.kind === "bot" && isMainOf(roster, entry.item.id));
   const botsInSec = (0, import_react67.useMemo)(() => {
     const seen = /* @__PURE__ */ new Set();
@@ -81565,29 +81569,36 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries3, row
   };
   const openSecMenu = (kind, x, y) => actions.openMenu({ kind, id: section.id, x, y });
   if (!wide) {
+    const tray = {
+      className: "bt-rail-sec",
+      "data-sec-id": section.id,
+      "data-color": section.color || void 0,
+      style: section.color ? { "--bt-sec-tint": inkFill(section.color) } : void 0
+    };
+    const onContextMenu = (event) => {
+      event.preventDefault();
+      openSecMenu("section", event.clientX, event.clientY);
+    };
+    const onClick = (event) => {
+      if (event?.detail > 0) event.currentTarget.blur?.();
+      toggle();
+    };
     if (section.collapsed) {
       const folderRoom = { id: section.id, name: section.name, members: botsInSec.map((bot) => bot.id) };
       return (0, import_react67.createElement)(
         "div",
-        { className: "bt-rail-sec", "data-sec-id": section.id },
-        (0, import_react67.createElement)(
-          "div",
-          { className: "bt-rail-sec-div", title: section.name, onClick: toggle },
-          (0, import_react67.createElement)("span", { className: "bt-rail-sec-pill", style: section.color ? { background: inkFill(section.color) } : void 0 })
-        ),
+        tray,
         (0, import_react67.createElement)(
           "button",
           {
             type: "button",
             className: "bt-rail-folder",
             "aria-label": section.name,
+            "aria-expanded": false,
             title: `${section.name} (${visibleEntries.length})`,
             "aria-current": activeEntry ? "page" : void 0,
-            onClick: toggle,
-            onContextMenu: (event) => {
-              event.preventDefault();
-              openSecMenu("section", event.clientX, event.clientY);
-            }
+            onClick,
+            onContextMenu
           },
           botsInSec.length > 0 ? (0, import_react67.createElement)(RoomAvatar, { room: folderRoom, roster, size: 38 }) : (0, import_react67.createElement)(FolderIcon),
           statusKind ? (0, import_react67.createElement)("span", { className: `bt-dot${statusKind === "alert" ? " bt-dot-wait" : ""}`, style: statusKind === "working" ? { background: "var(--bt-green)" } : void 0, "aria-hidden": true }) : null
@@ -81595,13 +81606,17 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries3, row
       );
     }
     return (0, import_react67.createElement)(
-      import_react67.Fragment,
-      null,
-      (0, import_react67.createElement)(
-        "div",
-        { className: "bt-rail-sec-div", "data-sec-id": section.id, title: section.name, onClick: toggle },
-        (0, import_react67.createElement)("span", { className: "bt-rail-sec-pill", style: section.color ? { background: inkFill(section.color) } : void 0 })
-      ),
+      "div",
+      { ...tray, "data-open": true },
+      (0, import_react67.createElement)("button", {
+        type: "button",
+        className: "bt-rail-sec-fold",
+        "aria-label": section.name,
+        "aria-expanded": true,
+        title: section.name,
+        onClick,
+        onContextMenu
+      }, (0, import_react67.createElement)(ChevronDownIcon)),
       entries3.map((entry) => renderSidebarEntry(entry, rowProps, markedUnread))
     );
   }
@@ -81938,6 +81953,12 @@ function TeamSidebar(props) {
     [sections, order, wideContent]
   );
   useListGlide(listRef, wideContent, glideKey);
+  (0, import_react67.useEffect)(() => {
+    if (renameSection && !wideContent) actions.setSidebarPref?.("open");
+  }, [renameSection]);
+  (0, import_react67.useEffect)(() => {
+    if (!wideContent && !drag) actions.endSectionRename?.();
+  }, [wideContent, drag]);
   useLandOnMainBot(roster, useSessions, actions);
   useReportReady(roster.ready, roster);
   const dragItemRef = (0, import_react67.useRef)(null);
@@ -83155,7 +83176,6 @@ var SIDEBAR_CSS = `
 .bt-brand .bt-mark{flex:none}
 .bt-pin{flex:none;display:inline-flex;color:var(--bt-ink-3)}
 .bt-rail .bt-row{position:relative}
-.bt-rail .bt-pin{position:absolute;top:1px;left:calc(50% + 14px)}
 .bt-side .bt-read-only{margin:4px 8px 6px;padding:8px 10px;border-radius:10px;background:var(--bt-hover);font-size:12px;line-height:1.45;text-align:left}
 
 /* The update cloud springs in when a newer DS Bot shows up; its arrow drops in a
@@ -83263,11 +83283,21 @@ var SIDEBAR_CSS = `
 .bt-sec[data-collapsed=true] .bt-sec-body-in{opacity:0;transition-duration:.1s}
 .bt-sec-body-in>:first-child{margin-top:2px}
 .bt-sec[data-collapsed=false]:hover .bt-sec-body-in::before{content:'';position:absolute;left:3px;top:6px;bottom:6px;width:1.5px;border-radius:999px;background:var(--bt-line-2);opacity:.55;pointer-events:none}
-.bt-rail-sec{display:flex;flex-direction:column;align-items:center;gap:4px;width:100%}
-.bt-rail-sec-div{display:flex;align-items:center;justify-content:center;width:100%;padding:5px 0 2px;cursor:pointer}
-.bt-rail-sec-pill{width:22px;height:3px;border-radius:999px;background:var(--bt-line-2);transition:width .14s ease,background-color .14s ease}
-.bt-rail-sec-div:hover .bt-rail-sec-pill{width:30px;background:var(--bt-ink-3)}
-.bt-rail-folder{position:relative;display:flex;align-items:center;justify-content:center;width:56px;height:56px;padding:0;border:0;border-radius:16px;background:color-mix(in srgb,var(--bt-ink) 5%,transparent);color:var(--bt-ink-2);box-shadow:inset 0 0 0 .5px var(--bt-line-2);cursor:pointer;transition:background-color .12s ease,transform ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
+.bt-rail-sec{--bt-sec-tint:var(--bt-ink);--bt-sec-bg:5%;--bt-sec-hi:6%;display:flex;flex-direction:column;align-items:center;min-width:56px;flex:none;border-radius:16px;background:color-mix(in srgb,var(--bt-sec-tint) var(--bt-sec-bg),transparent)}
+.bt-rail-sec[data-color]{--bt-sec-bg:13%;--bt-sec-hi:13%}
+.bt-rail-sec[data-open]{padding-bottom:2px}
+.bt-rail-sec-fold{display:flex;align-items:center;justify-content:center;width:100%;height:24px;flex:none;padding:0;border:0;border-radius:16px 16px 12px 12px;background:none;color:var(--bt-ink-3);cursor:pointer;transition:color .12s ease}
+.bt-rail-sec[data-color]>.bt-rail-sec-fold{color:var(--bt-sec-tint)}
+.bt-rail-sec>.bt-rail-sec-fold:hover{color:var(--bt-ink)}
+.bt-rail-sec-fold:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
+/* A row inside a tray takes the tray's whole width and sits flush on the next, so
+   no click lands in a margin. Its highlight is a tint of the tray's own color,
+   painted 4px in from the edge. */
+.bt-rail .bt-rail-sec>.bt-row,.bt-rail .bt-rail-sec>.bt-row:hover,.bt-rail .bt-rail-sec>.bt-row:active,.bt-rail .bt-rail-sec>.bt-row[aria-current=page]{width:56px;height:52px;min-height:52px;border-radius:16px;background:none;isolation:isolate}
+.bt-rail .bt-rail-sec>.bt-row::before{content:'';position:absolute;inset:2px 4px;z-index:-1;border-radius:12px;background:color-mix(in srgb,var(--bt-sec-tint) var(--bt-sec-hi),transparent);opacity:0;transition:opacity .12s ease}
+.bt-rail .bt-rail-sec>.bt-row:hover::before{opacity:.55}
+.bt-rail .bt-rail-sec>.bt-row:active::before,.bt-rail .bt-rail-sec>.bt-row[aria-current=page]::before{opacity:1}
+.bt-rail-folder{position:relative;display:flex;align-items:center;justify-content:center;width:56px;height:56px;flex:none;padding:0;border:0;border-radius:16px;background:none;color:var(--bt-ink-2);cursor:pointer;transition:background-color .12s ease,transform ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
 .bt-rail-folder:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-rail-folder:active{transform:scale(.95)}
 .bt-rail-folder:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
