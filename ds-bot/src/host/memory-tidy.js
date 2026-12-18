@@ -228,10 +228,10 @@ export function installTidy(rt, memory) {
     const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper))
     const profileHash = job.scope.kind === 'bot' ? profileHashOf(job.keeper) : undefined
     let agentsCtx
-    if (job.scope.kind === 'bot' || job.scope.kind === 'team') {
+    if (job.scope.kind === 'bot') {
       agentsCtx = await resolveBotAgentsContext(rt, job.keeper, { maxChars: AGENTS_CONTEXT_MAX }).catch(() => undefined)
     }
-    const agentsHash = agentsCtx?.hash ?? ''
+    const agentsHash = job.scope.kind === 'bot' ? (agentsCtx?.hash ?? '') : ''
     let changes = []
     if (!expiredOnly && selected.length >= minEntries) {
       const max = maxChangesFor(selected.length + ended.length, profileChanged)
@@ -505,9 +505,9 @@ export function installTidy(rt, memory) {
     if (await hasChangedSince(key, last?.time)) return 'changed'
     const { open, expired } = await scopeEntryCountsAsync(job, day)
     if (open >= entriesMinFor()) {
-      if (last !== undefined && (job.scope.kind === 'bot' || job.scope.kind === 'team')) {
+      if (last !== undefined && job.scope.kind === 'bot') {
         const folder = await resolveBotAgentsFolder(rt, job.keeper).catch(() => undefined)
-        const currentAgentsHash = folder === undefined ? '' : await hashAgentsFile(folder).catch(() => '')
+        const currentAgentsHash = folder === undefined ? '' : await hashAgentsFile(folder, { rt }).catch(() => '')
         if (currentAgentsHash !== '' && last.agentsHash !== currentAgentsHash) return 'drift'
       }
       const driftDays = driftDaysFor()

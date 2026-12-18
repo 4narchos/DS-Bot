@@ -32,6 +32,7 @@ import { inlineToolSchemaRefs, plainToolSchema } from './tool-schema.js'
 import { resolveViewInput, showViewDescription, showViewParameters, viewCardText } from '../deep-view/core.js'
 import { viewCardImText } from '../deep-view/im-format.js'
 import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.js'
+import { mergeCapabilityLibrary } from './capabilities.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
@@ -1506,8 +1507,20 @@ export function install(rt) {
           const memCount = canSeeMem && typeof rt.botMemoryEntryCount === 'function'
             ? await rt.botMemoryEntryCount(next.id).catch(() => 0)
             : 0
-          const skillCount = [...new Set([...(next.capabilities ?? []), ...(next.packs ?? [])])]
-            .filter(capName => rt.own(state.capabilities?.items, capName)?.kind === 'skill').length
+          const library = mergeCapabilityLibrary(state.capabilities?.items)
+          const skillNames = new Set()
+          for (const capName of [...(next.capabilities ?? []), ...(next.packs ?? [])]) {
+            const item = Object.hasOwn(library, capName) ? library[capName] : undefined
+            if (!item) continue
+            if (item.kind === 'skill') skillNames.add(capName)
+            else if (item.kind === 'pack') {
+              for (const childName of item.items ?? []) {
+                const child = Object.hasOwn(library, childName) ? library[childName] : undefined
+                if (child?.kind === 'skill') skillNames.add(childName)
+              }
+            }
+          }
+          const skillCount = skillNames.size
           const hints = []
           if (memCount > 0) hints.push(`${memCount} saved memory ${memCount === 1 ? 'entry' : 'entries'}`)
           if (skillCount > 0) hints.push(`${skillCount} attached ${skillCount === 1 ? 'skill' : 'skills'}`)
@@ -3773,9 +3786,10 @@ export function install(rt) {
         if (!rt.botOf(self)) return `Only Bots on the team can use ${name}.`
         try {
           const result = await rt.changeCapabilityAttachment(endpoint, args, self)
-          const attached = rt.own(state.capabilities.items, args.name)
+          const library = mergeCapabilityLibrary(state.capabilities?.items)
+          const attached = Object.hasOwn(library, args.name) ? library[args.name] : undefined
           const members = attached?.kind === 'pack'
-            ? (attached.items ?? []).map(child => rt.own(state.capabilities.items, child)).filter(Boolean)
+            ? (attached.items ?? []).map(child => (Object.hasOwn(library, child) ? library[child] : undefined)).filter(Boolean)
             : attached ? [attached] : []
           const approvals = members
             .filter(item => item.kind === 'mcp' && item.transport === 'stdio' && item.approved !== true)
