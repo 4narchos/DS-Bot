@@ -4,6 +4,21 @@ import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 export const ROOM_ALL_WORDS = ['all', 'everyone', '所有人', '全体'] as const
 
 const TRAILING_TOKEN_CHAR = /[\p{L}\p{N}_-]/u
+const TRAILING_ASCII_TOKEN_CHAR = /[A-Za-z0-9_-]/
+// Mirrors `LITERAL` in ds-bot/src/shared/mentions.js: fenced/inline code and
+// Markdown links are literal text where the host ignores `@` mentions.
+const MENTION_LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g
+
+function insideMentionLiteral(text: string, index: number): boolean {
+  if (index < 0 || index >= text.length) return false
+  if (!text.includes('`') && !text.includes('](')) return false
+  MENTION_LITERAL.lastIndex = 0
+  for (let match = MENTION_LITERAL.exec(text); match !== null; match = MENTION_LITERAL.exec(text)) {
+    if (index >= match.index && index < match.index + match[0].length) return true
+    if (match.index > index) break
+  }
+  return false
+}
 
 export interface ComposerTrigger {
   kind: 'mention' | 'command'
@@ -103,13 +118,22 @@ export function activeComposerTrigger(
 
   const at = before.lastIndexOf('@')
   if (at >= 0) {
+    if (insideMentionLiteral(text, at)) return null
     const charBefore = at === 0 ? '' : before[at - 1]
     if (at === 0 || /\s/.test(charBefore)) {
       const query = before.slice(at + 1)
-      if (!/[\s@]/.test(query)) {
+      // When the Bot list is known and the host parser did not recognize a full mention
+      // span covering `pos`, never pull characters to the right of the caret into the
+      // replacement (`@小王请|检查` or `@Alice Smit|你好` must keep the trailing prose).
+      // Without a Bot list, limit right-side completion to ASCII identifier chars only.
+      const fallbackEnd = () => {
+        if (mentionBots !== undefined) return pos
         let end = pos
-        while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
-        return { kind: 'mention', start: at, end, query }
+        while (end < text.length && TRAILING_ASCII_TOKEN_CHAR.test(text[end])) end += 1
+        return end
+      }
+      if (!/[\s@]/.test(query)) {
+        return { kind: 'mention', start: at, end: fallbackEnd(), query }
       }
       if (
         mentionBots !== undefined
@@ -120,9 +144,7 @@ export function activeComposerTrigger(
       ) {
         const lowerQuery = query.toLowerCase()
         if (mentionBots.some(entry => entry.name.toLowerCase().startsWith(lowerQuery))) {
-          let end = pos
-          while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
-          return { kind: 'mention', start: at, end, query }
+          return { kind: 'mention', start: at, end: pos, query }
         }
       }
     }
@@ -161,13 +183,20 @@ export function applyMentionInsert(
 ): { text: string; caret: number } {
   const start = Math.max(0, Math.min(trigger.start, text.length))
   const end = Math.max(start, Math.min(trigger.end, text.length))
+  if (insideMentionLiteral(text, start)) return { text, caret: end }
   const collapsed = applyTriggerText(text, { start, end }, insertText)
   const bots = (mentionBots ?? []) as Bot[]
   if (bots.length === 0) return collapsed
   const nameEnd = start + insertText.trimEnd().length
+  const pickedName = insertText.trimEnd().replace(/^@/, '').toLowerCase()
+  const expectHostSpan = pickedName !== '' && (
+    (ROOM_ALL_WORDS as readonly string[]).includes(pickedName)
+    || bots.some(entry => entry.name.toLowerCase() === pickedName)
+  )
   const resolvesToPick = (value: string) => {
     const span = (mentionSpans(value, bots) as Array<{ start: number; end: number }>).find(entry => entry.start === start)
-    return span === undefined || span.end <= nameEnd
+    if (span === undefined) return !expectHostSpan
+    return span.end <= nameEnd
   }
   if (resolvesToPick(collapsed.text)) return collapsed
   const head = text.slice(0, start) + insertText
@@ -434,15 +463,19 @@ export function buildSlashItems({
 
   const needle = query.trim().toLowerCase()
   if (needle === '') return all
-  // Enter takes the top row, so a command whose name matches outranks one that only
-  // matches through its description (`/ask` before `/side` "Ask without interrupting").
+  // Enter takes the top row, so an exact primary command name outranks an alias
+  // (`/cron` skill before `/scheduled-task` alias `cron`), and name matches outrank
+  // description matches (`/ask` before `/side` "Ask without interrupting").
   const rankOf = (item: SlashPickerItem): number => {
-    const names = [item.command.slice(1), ...(item.aliases ?? [])].map(name => name.toLowerCase())
-    if (names.some(name => name === needle)) return 0
-    if (names.some(name => name.startsWith(needle))) return 1
-    if (names.some(name => name.includes(needle))) return 2
-    if (item.label.toLowerCase().includes(needle)) return 3
-    if (item.description.toLowerCase().includes(needle)) return 4
+    const primary = item.command.slice(1).toLowerCase()
+    const aliases = (item.aliases ?? []).map(name => name.toLowerCase())
+    if (primary === needle) return 0
+    if (aliases.some(name => name === needle)) return 1
+    if (primary.startsWith(needle)) return 2
+    if (aliases.some(name => name.startsWith(needle))) return 3
+    if (primary.includes(needle) || aliases.some(name => name.includes(needle))) return 4
+    if (item.label.toLowerCase().includes(needle)) return 5
+    if (item.description.toLowerCase().includes(needle)) return 6
     return -1
   }
   return all

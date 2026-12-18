@@ -170,7 +170,12 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     try {
       await ensureUnlock(endpoint)
       if (clientRef.current !== client) throw offline()
-      if (endpoint === 'state' || endpoint === 'hello' || endpoint === 'notices' || endpoint === 'push-register' || endpoint === 'push-unregister'
+      if (endpoint === 'state') {
+        const next = await callBot<TeamState>(client, endpoint, payload)
+        if (clientRef.current === client && next && typeof next.revision === 'number') apply(next)
+        return next
+      }
+      if (endpoint === 'hello' || endpoint === 'notices' || endpoint === 'push-register' || endpoint === 'push-unregister'
         || endpoint.startsWith('stage-upload-')) {
         return await callBot(client, endpoint, payload)
       }

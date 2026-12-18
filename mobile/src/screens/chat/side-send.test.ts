@@ -36,10 +36,14 @@ test('sideChatGone confirms removal only from evidence, never from a list that h
   assert.equal(sideChatGone({ openId: 'sc-new', chats: CHATS, seen, botId: 'b', fresh: null }), false)
 })
 
-test('the Side screen sends through sideSendPlan and keeps the draft when the chat is gone', () => {
+test('the Side screen sends through sideSendPlan, guards concurrent draft edits, and keeps the draft when the chat is gone', () => {
   const side = readFileSync(new URL('../side.tsx', import.meta.url), 'utf8')
   assert.match(side, /sideSendPlan\(\{ openId, chats, gone \}\)/)
   assert.match(side, /plan\.kind === 'new'/)
   assert.match(side, /sideChatGone\(/)
+  assert.match(side, /const submittedVersion = draftVersionRef\.current/)
+  assert.match(side, /if \(draftVersionRef\.current === submittedVersion\) setDraft\(''\)/)
+  assert.match(side, /onChangeText=\{updateDraft\}/)
+  assert.match(side, /if \(plan\.kind === 'loading'\) syncFresh\(\)/)
   assert.doesNotMatch(side, /if \(chat === undefined\) \{\s*const created = await call\('side-new'/, 'a missing open chat no longer silently creates another one')
 })

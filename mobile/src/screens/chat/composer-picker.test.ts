@@ -741,3 +741,55 @@ test('Composer and ChatView wire synchronous refs and async /side guards', () =>
   const chat = readFileSync(new URL('../Chat.tsx', import.meta.url), 'utf8')
   assert.match(chat, /shouldOpenSideAfterSubmit\(/)
 })
+
+test('unmatched @ prefixes never eat trailing CJK prose after the caret', () => {
+  const cjkBots: Bot[] = [
+    { id: 'bot-xw', name: '小王', role: 'Ops' },
+    { id: 'bot-xwqs', name: '小王请示', role: 'Docs' },
+  ]
+  const text1 = '@小王请检查'
+  const trigger1 = activeComposerTrigger(text1, 4, { mentionBots: cjkBots })!
+  assert.deepEqual(trigger1, { kind: 'mention', start: 0, end: 4, query: '小王请' })
+  assert.equal(applyMentionInsert(text1, trigger1, '@小王请示 ', cjkBots).text, '@小王请示 检查')
+
+  const enBots: Bot[] = [
+    { id: 'bot-alice', name: 'Alice', role: 'Lead' },
+    { id: 'bot-alice-smith', name: 'Alice Smith', role: 'Security' },
+  ]
+  const text2 = '@Alice Smit你好'
+  const trigger2 = activeComposerTrigger(text2, 11, { mentionBots: enBots })!
+  assert.deepEqual(trigger2, { kind: 'mention', start: 0, end: 11, query: 'Alice Smit' })
+  assert.equal(applyMentionInsert(text2, trigger2, '@Alice Smith ', enBots).text, '@Alice Smith 你好')
+})
+
+test('exact primary slash skill names outrank built-in command aliases', () => {
+  const caps: CapabilityItem[] = [
+    { name: 'cron', kind: 'skill', description: 'Run cron helper', approved: true },
+    { name: 'info', kind: 'skill', description: 'Show info skill', approved: true },
+  ]
+  const bot: Bot = { id: 'bot-a', name: 'Nova', capabilities: ['cron', 'info'] }
+  const cronItems = buildSlashItems({
+    chatKind: 'bot', bot, capabilities: caps, query: 'cron',
+    canSide: true, canSchedules: true, canMemory: true, labels: LABELS,
+  })
+  assert.equal(cronItems[0]?.command, '/cron')
+  assert.equal(cronItems[1]?.command, '/scheduled-task')
+
+  const infoItems = buildSlashItems({
+    chatKind: 'bot', bot, capabilities: caps, query: 'info',
+    canSide: true, canSchedules: true, canDetails: true, canMemory: true, labels: LABELS,
+  })
+  assert.equal(infoItems[0]?.command, '/info')
+  assert.equal(infoItems[1]?.command, '/details')
+})
+
+test('activeComposerTrigger and applyMentionInsert skip inline code, fenced code, and Markdown links', () => {
+  const bots: Bot[] = [{ id: 'bot-alice', name: 'Alice', role: 'Lead' }]
+  assert.equal(activeComposerTrigger('`ask @Al`', 8, { mentionBots: bots }), null)
+  assert.equal(activeComposerTrigger('```\n@Al\n```', 7, { mentionBots: bots }), null)
+  assert.equal(activeComposerTrigger('[ask @Al](https://example.com)', 8, { mentionBots: bots }), null)
+  // Outside inline code, mention picker still opens normally.
+  assert.deepEqual(activeComposerTrigger('`code` @Al', 10, { mentionBots: bots }), { kind: 'mention', start: 7, end: 10, query: 'Al' })
+  // Even if called directly on a literal range, applyMentionInsert leaves the text untouched.
+  assert.deepEqual(applyMentionInsert('`ask @Al`', { start: 5, end: 8 }, '@Alice ', bots), { text: '`ask @Al`', caret: 8 })
+})

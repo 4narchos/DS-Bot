@@ -19,6 +19,11 @@ export function Side({ bot, sessionId, initialChatId, navigation }: { bot: Bot; 
   const { team, call } = useTeam()
   const [openId, setOpenId] = useState<string | null>(initialChatId ?? null)
   const [draft, setDraft] = useState('')
+  const draftVersionRef = useRef(0)
+  const updateDraft = (next: string) => {
+    draftVersionRef.current += 1
+    setDraft(next)
+  }
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const chats = ((team as { sideChats?: Record<string, SideChat[]> } | null)?.sideChats?.[bot.id] ?? [])
@@ -40,6 +45,7 @@ export function Side({ bot, sessionId, initialChatId, navigation }: { bot: Bot; 
   const send = async () => {
     const text = draft.trim()
     if (text === '' || busy || blocked) return
+    const submittedVersion = draftVersionRef.current
     setBusy(true)
     try {
       if (plan.kind === 'new') {
@@ -49,24 +55,27 @@ export function Side({ bot, sessionId, initialChatId, navigation }: { bot: Bot; 
       } else if (plan.kind === 'ask') {
         await call('side-ask', { sessionId, chatId: plan.chatId, recent: true, text })
       }
-      setDraft('')
+      if (draftVersionRef.current === submittedVersion) setDraft('')
       setError(null)
     } catch (f) { setError((f as Error)?.message ?? String(f)) } finally { setBusy(false) }
   }
   // While an answer streams or the open chat has not arrived, keep asking for fresh
-  // state; the link's own poll refreshes team on revision, this just shortens the gap.
-  // A full state that still lacks the open chat proves it was closed.
+  // state; `call('state', ...)` merges the returned TeamState through `link.ts`, so a
+  // newly created side chat unlocks sending as soon as it arrives, while a full state
+  // that still lacks the open chat proves it was closed.
   useEffect(() => {
     if (!running) return
     const askedFor = openId
-    const timer = setInterval(() => {
+    const syncFresh = () => {
       void call('state', { since: -1 }).then(fresh => {
         if (askedFor === null || openIdRef.current !== askedFor) return
         if (sideChatGone({ openId: askedFor, chats: [], seen: new Set(), botId: bot.id, fresh })) setGoneId(askedFor)
       }).catch(() => {})
-    }, 1500)
+    }
+    if (plan.kind === 'loading') syncFresh()
+    const timer = setInterval(syncFresh, 1500)
     return () => clearInterval(timer)
-  }, [running, call, openId, bot.id])
+  }, [running, plan.kind, call, openId, bot.id])
   const startNew = () => {
     setOpenId(null)
     setGoneId(null)
@@ -140,7 +149,7 @@ export function Side({ bot, sessionId, initialChatId, navigation }: { bot: Bot; 
         {error ? <Text style={[typeScale.small, { color: p.danger, marginTop: 8 }]}>{error}</Text> : null}
       </ScrollView>
       <View style={[styles.composer, { borderTopColor: p.line, backgroundColor: p.main, paddingBottom: insets.bottom + 8 }]}>
-        <TextInput style={[styles.input, { color: p.ink, borderColor: p.line }]} value={draft} onChangeText={setDraft}
+        <TextInput style={[styles.input, { color: p.ink, borderColor: p.line }]} value={draft} onChangeText={updateDraft}
           placeholder={t('Ask about the work so far')} placeholderTextColor={p.ink3} multiline />
         <Pressable accessibilityRole="button" disabled={draft.trim() === '' || busy || blocked} onPress={() => void send()}
           style={[styles.send, { backgroundColor: p.accent, opacity: draft.trim() === '' || busy || blocked ? 0.4 : 1 }]}>
