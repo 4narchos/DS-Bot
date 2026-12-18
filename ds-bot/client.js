@@ -40327,6 +40327,7 @@ function createNavigationActions({
   };
   return {
     bumpNavSeq,
+    navSeq: () => seq,
     actions: {
       navSeq: () => seq,
       retryOpening: (target) => {
@@ -40502,6 +40503,7 @@ function createUpdateController({
 function createBrowserController({
   call: call2,
   store,
+  shown = null,
   bridge: bridge3 = (globalThis.dshDesktop?.protocolVersion === 1 ? globalThis.dshDesktop.browser : globalThis.dsBotApp?.browser) ?? null,
   resolveOwner = null,
   extraRetainIds = () => [],
@@ -40510,7 +40512,7 @@ function createBrowserController({
   reconcileUi = null,
   onClosePanel = null
 }) {
-  const { roster, ui } = store;
+  const { roster, ui, surface } = store;
   const hasBrowser = Boolean(bridge3);
   const browserHolds = createSource({});
   const browserPages = createSource({});
@@ -40519,6 +40521,16 @@ function createBrowserController({
   let detachMirrors = null;
   let activeRun = 0;
   let activeStop = null;
+  let pendingOpenSeq = 0;
+  let pendingOpen = null;
+  const clearPendingOpen = () => {
+    pendingOpenSeq += 1;
+    if (pendingOpen !== null) {
+      const cleanup = pendingOpen.cleanup;
+      pendingOpen = null;
+      cleanup?.();
+    }
+  };
   const detachCurrent = () => {
     detachMirrors?.();
     detachMirrors = null;
@@ -40557,76 +40569,132 @@ function createBrowserController({
   const ownerOf = resolveOwner ?? defaultResolveOwner;
   const actions = {};
   if (hasBrowser) {
-    Object.assign(actions, {
-      openBrowser: (id) => {
-        const target = ownerOf(id);
-        const inst = ensureBrowsers();
-        if (!target || !inst) return;
-        const ensureOpen = (browsers) => {
-          browsers.ensureTabs(target.ownerId);
-          if (browsers.tabs.getSnapshot()[target.ownerId]?.active == null) browsers.openTab(target.ownerId);
-        };
-        if (typeof inst.whenReady === "function") inst.whenReady(ensureOpen);
-        else ensureOpen(inst);
+    const openBrowserWhenReady = (id, prepareTabs) => {
+      const target = ownerOf(id);
+      const inst = ensureBrowsers();
+      if (!target || !inst) return null;
+      clearPendingOpen();
+      const seq = pendingOpenSeq;
+      const uiAtRequest = ui.getSnapshot();
+      const surfaceAtRequest = surface?.getSnapshot?.()?.mode;
+      const shownAtRequest = shown?.getSnapshot?.();
+      const stillValid = () => {
+        if (pendingOpenSeq !== seq || currentBrowsers !== inst) return false;
+        const snap = roster.getSnapshot();
+        if (snap.browser === false) return false;
+        if (surface && surface.getSnapshot?.()?.mode !== surfaceAtRequest) return false;
+        if (shown && shown.getSnapshot?.() !== shownAtRequest) return false;
+        const currentTarget = ownerOf(id);
+        if (!currentTarget || currentTarget.ownerId !== target.ownerId || currentTarget.isClassic !== target.isClassic) return false;
+        return true;
+      };
+      const commit = (browsers) => {
+        if (!stillValid()) return null;
+        const result = prepareTabs(browsers);
+        const tabState = browsers.tabs.getSnapshot()[target.ownerId];
+        const hasActiveTab = Boolean(tabState && tabState.active != null && tabState.ids.includes(tabState.active));
+        clearPendingOpen();
+        if (!hasActiveTab) return result;
+        const currentTarget = ownerOf(id) ?? target;
         ui.set((state) => ({
           ...state,
           inbox: false,
-          details: target.detailsId,
+          details: currentTarget.detailsId,
           view: "browser",
           renaming: false,
           tab: null,
           panelYield: yieldBrowser(state)
         }));
+        return result;
+      };
+      if (typeof inst.whenReady === "function") {
+        let syncSettled = false;
+        let syncResult = null;
+        let cleanup = null;
+        pendingOpen = {
+          seq,
+          ownerId: target.ownerId,
+          detailsId: target.detailsId,
+          isClassic: target.isClassic,
+          cleanup: () => {
+            cleanup?.();
+          }
+        };
+        inst.whenReady(
+          (browsers) => {
+            syncResult = commit(browsers);
+            syncSettled = true;
+          },
+          () => {
+            if (pendingOpen?.seq === seq) clearPendingOpen();
+          }
+        );
+        if (!syncSettled && pendingOpen?.seq === seq) {
+          const offs = [
+            ui.subscribe(() => {
+              const nextUi = ui.getSnapshot();
+              if (nextUi.details !== uiAtRequest.details || nextUi.view !== uiAtRequest.view || nextUi.inbox !== uiAtRequest.inbox || nextUi.settings !== uiAtRequest.settings || nextUi.rightPanel !== uiAtRequest.rightPanel || nextUi.side !== uiAtRequest.side || nextUi.task !== uiAtRequest.task || nextUi.fileTab !== uiAtRequest.fileTab || nextUi.tab !== uiAtRequest.tab || nextUi.memory !== uiAtRequest.memory) {
+                clearPendingOpen();
+              }
+            })
+          ];
+          if (typeof surface?.subscribe === "function") {
+            offs.push(surface.subscribe(() => {
+              if (surface.getSnapshot?.()?.mode !== surfaceAtRequest) clearPendingOpen();
+            }));
+          }
+          if (typeof shown?.subscribe === "function") {
+            offs.push(shown.subscribe(() => {
+              if (shown.getSnapshot?.() !== shownAtRequest) clearPendingOpen();
+            }));
+          }
+          cleanup = () => {
+            for (const off of offs) off();
+          };
+        }
+        return syncResult;
+      }
+      return commit(inst);
+    };
+    Object.assign(actions, {
+      openBrowser: (id) => {
+        openBrowserWhenReady(id, (browsers) => {
+          const target = ownerOf(id);
+          if (!target) return;
+          browsers.ensureTabs(target.ownerId);
+          if (browsers.tabs.getSnapshot()[target.ownerId]?.active == null) browsers.openTab(target.ownerId);
+        });
       },
       toggleBrowser: (id) => {
         const snap = roster.getSnapshot();
         if (snap.browser === false) return;
         const target = ownerOf(id);
         if (!target) return;
+        if (pendingOpen !== null && pendingOpen.ownerId === target.ownerId && pendingOpen.isClassic === target.isClassic) {
+          clearPendingOpen();
+          return;
+        }
         const state = ui.getSnapshot();
         const sameOwner = target.isClassic ? !snap.byId?.[state.details] && !snap.roomsById?.[state.details] : (snap.byId?.[state.details]?.id ?? state.details) === target.ownerId;
         if (state.details && state.view === "browser" && sameOwner) {
+          clearPendingOpen();
           onClosePanel?.();
           return;
         }
         actions.openBrowser(target.toggleId ?? target.ownerId);
       },
-      browserNewTab: (id) => {
+      browserNewTab: (id) => openBrowserWhenReady(id, (browsers) => {
         const target = ownerOf(id);
-        const inst = ensureBrowsers();
-        if (!target || !inst) return null;
-        let tabId = null;
-        const openNew = (browsers) => {
-          browsers.ensureTabs(target.ownerId);
-          tabId = browsers.openTab(target.ownerId);
-        };
-        if (typeof inst.whenReady === "function") inst.whenReady(openNew);
-        else openNew(inst);
-        ui.set((state) => ({
-          ...state,
-          inbox: false,
-          details: target.detailsId,
-          view: "browser",
-          renaming: false,
-          tab: null,
-          panelYield: yieldBrowser(state)
-        }));
-        return tabId;
-      },
+        if (!target) return null;
+        browsers.ensureTabs(target.ownerId);
+        return browsers.openTab(target.ownerId);
+      }),
       browserPick: (id, tabId) => {
-        const target = ownerOf(id);
-        const inst = ensureBrowsers();
-        if (!target || !inst) return;
-        inst.activate(target.ownerId, tabId);
-        ui.set((state) => ({
-          ...state,
-          inbox: false,
-          details: target.detailsId,
-          view: "browser",
-          renaming: false,
-          tab: null,
-          panelYield: yieldBrowser(state)
-        }));
+        openBrowserWhenReady(id, (browsers) => {
+          const target = ownerOf(id);
+          if (!target) return;
+          browsers.activate(target.ownerId, tabId);
+        });
       },
       browserEnsure: (botId) => ensureBrowsers()?.ensureTabs(botId),
       browserCloseTab: onTabsEmptied ? async (botId, tabId) => {
@@ -40722,6 +40790,7 @@ function createBrowserController({
       }
       return { ok: false, error: navError || "Could not open that page." };
     }
+    clearPendingOpen();
     ui.set((state) => ({
       ...state,
       inbox: false,
@@ -40765,6 +40834,7 @@ function createBrowserController({
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      clearPendingOpen();
       offRoster();
       stopReads?.();
       stopReads = null;
@@ -40788,6 +40858,7 @@ function createBrowserController({
     browserHolds,
     browserPages,
     browserTabs,
+    cancelPendingOpen: clearPendingOpen,
     actions,
     start
   };
@@ -41032,10 +41103,12 @@ function assembleTeamActions({
     ...updateCtrl.actions,
     ...browserCtrl.actions,
     closePanel: () => {
+      browserCtrl.cancelPendingOpen?.();
       baseActions.closePanel();
       host.afterClosePanel?.();
     },
     closeOverlay: () => {
+      browserCtrl.cancelPendingOpen?.();
       if (ui.getSnapshot().groupActivity) {
         actions.closeGroupActivity();
         return;
@@ -41045,8 +41118,13 @@ function assembleTeamActions({
       if (!hadDialog) host.afterCloseOverlay?.();
     },
     toggleDetails: (id, force) => {
+      browserCtrl.cancelPendingOpen?.();
       baseActions.toggleDetails(id, force);
       host.afterToggleDetails?.();
+    },
+    setPanelView: (view) => {
+      browserCtrl.cancelPendingOpen?.();
+      baseActions.setPanelView(view);
     },
     ...typeof host.afterPluginsChange === "function" ? Object.fromEntries(
       ["pluginsInstall", "pluginsToggle", "pluginsRemove", "pluginsUpdate", "pluginsConsent", "pluginsRetry"].map((key) => [key, async (...args) => {
@@ -41090,14 +41168,21 @@ function assembleTeamActions({
     },
     isAgentSession: (id) => Boolean(host.isAgentSession?.(id)),
     openSession: (id, message) => {
+      browserCtrl.cancelPendingOpen?.();
       if (host.isAgentSession?.(id)) return actions.openAgentSession(id);
       nav.bumpNavSeq();
       const target = partFor(id);
       const fromInbox = ui.getSnapshot().inbox === true;
       return host.openTeamSession?.({ id, target, fromInbox, message, actions });
     },
-    openAgentSession: (sessionId) => host.openAgentSession?.(sessionId, { nav, actions }),
-    setSurface: (mode) => host.setSurface?.(mode, { actions }),
+    openAgentSession: (sessionId) => {
+      browserCtrl.cancelPendingOpen?.();
+      return host.openAgentSession?.(sessionId, { nav, actions });
+    },
+    setSurface: (mode) => {
+      browserCtrl.cancelPendingOpen?.();
+      return host.setSurface?.(mode, { actions });
+    },
     addAgent: (...args) => host.agent?.addAgent?.(...args),
     openAgent: (...args) => host.agent?.openAgent?.(...args),
     newAgentSession: (...args) => host.agent?.newAgentSession?.(...args),

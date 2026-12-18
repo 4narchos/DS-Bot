@@ -28,6 +28,7 @@ import { Chat } from './chat.js'
 import { ClassicGoalIslandPod } from './classic-goal-island.js'
 import { AgentEmptyHero, ClassicHeader, ClassicSidebar } from './classic-sidebar.js'
 import { ChatErrorBoundary } from './error-boundary.js'
+import { attachLazyMouseNavigation } from './lazy-client/mouse-navigation-lazy.js'
 import { getAppLocale } from './locale.js'
 import { pluginRuntime, usePluginPage } from './plugin-runtime.js'
 import { buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel-tabs.js'
@@ -922,34 +923,21 @@ export function App({ initialTeam } = {}) {
     }
   }, [team, activeModalOf, capabilitiesOf, browserEnabled, hasSurfaceCap, hasInboxCap, inClassicMode])
 
-  useEffect(() => {
-    let disposed = false
-    let detach = null
-    void import('../../../ds-bot/src/client/mouse-navigation.js')
-      .then(({ attachMouseNavigation }) => {
-        if (disposed) return
-        detach = attachMouseNavigation({
-          target: typeof window === 'undefined' ? null : window,
-          bridge: globalThis.dsBotApp,
-          resolveEvent: (event) => {
-            const uiSnap = team.snapshots?.ui?.() ?? {}
-            const rosterSnap = team.snapshots?.roster?.() ?? {}
-            const mode = team.snapshots?.surface?.()?.mode ?? 'bot'
-            return resolveMouseShortcutEvent(event, {
-              settingsOpen: Boolean(uiSnap.settings),
-              modal: activeModalOf(uiSnap),
-              capabilities: capabilitiesOf(rosterSnap, mode),
-            })
-          },
-          onCommand: (id) => { runShortcutRef.current(id) },
-        })
+  useEffect(() => attachLazyMouseNavigation({
+    target: typeof window === 'undefined' ? null : window,
+    bridge: globalThis.dsBotApp,
+    resolveEvent: (event) => {
+      const uiSnap = team.snapshots?.ui?.() ?? {}
+      const rosterSnap = team.snapshots?.roster?.() ?? {}
+      const mode = team.snapshots?.surface?.()?.mode ?? 'bot'
+      return resolveMouseShortcutEvent(event, {
+        settingsOpen: Boolean(uiSnap.settings),
+        modal: activeModalOf(uiSnap),
+        capabilities: capabilitiesOf(rosterSnap, mode),
       })
-      .catch(() => {})
-    return () => {
-      disposed = true
-      detach?.()
-    }
-  }, [team, activeModalOf, capabilitiesOf])
+    },
+    onCommand: (id) => { runShortcutRef.current(id) },
+  }), [team, activeModalOf, capabilitiesOf])
   const prefs = hooks.useRoster(value => value.prefs)
   const bots = hooks.useRoster(value => value.bots)
   // The open chat's own background, over the team's.

@@ -12,6 +12,7 @@ import { ChatErrorBoundary } from './error-boundary.js'
 import { registerMathStyleLoader } from './math-render.js'
 import { paintMode } from './mode.js'
 import { pluginRuntime, setExternalServicePreparer } from './plugin-runtime.js'
+import { loadEngineSettingsBridgeChunk } from './settings-entry-lazy.js'
 import { slots } from './slots.js'
 import { createTeam } from './team.js'
 import './app.css'
@@ -80,8 +81,8 @@ pluginRuntime.use({
   id: 'ds-bot.engine-settings',
   name: 'Engine settings',
   pages: ['settings'],
-  load: async () => {
-    const mod = await import('./engine-settings-bridge.js')
+  load: async ({ attempt = 0 } = {}) => {
+    const mod = await loadEngineSettingsBridgeChunk(attempt)
     return { apply: ctx => mod.applyEngineSettingsPlugin(ctx) }
   },
 })

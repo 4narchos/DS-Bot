@@ -10,15 +10,21 @@ const loadClassicAdapterChunk = createChunkLoader(
 
 let cachedModule = null
 let inflightModule = null
+let loadAttempt = 0
 
 function loadClassicAdapterModule() {
   if (cachedModule !== null) return Promise.resolve(cachedModule)
   if (inflightModule === null) {
-    inflightModule = loadClassicAdapterChunk(0)
-      .catch(() => loadClassicAdapterChunk(1))
+    const attempt = loadAttempt
+    inflightModule = loadClassicAdapterChunk(attempt)
+      .catch(() => loadClassicAdapterChunk(attempt + 1))
       .then((mod) => {
         cachedModule = mod
         return mod
+      })
+      .catch((err) => {
+        loadAttempt = attempt + 2
+        throw err
       })
       .finally(() => {
         inflightModule = null
@@ -61,14 +67,39 @@ const EXTRA_METHODS = [
 ]
 
 export function createClassicAdapter(options) {
-  const { store, sessionStore } = options
-  const { roster } = store
-  const { sessions } = sessionStore
+  const { store, sessionStore, nav } = options
+  const { roster, ui, surface } = store
+  const { sessions, shown } = sessionStore
 
   let lastTeamSession = null
   let lastAgentSession = null
   let real = null
   let initPromise = null
+  let navEpoch = 0
+
+  const readNavSeq = () => (
+    typeof nav?.navSeq === 'function'
+      ? nav.navSeq()
+      : (typeof nav?.actions?.navSeq === 'function' ? nav.actions.navSeq() : null)
+  )
+
+  const beginPendingNav = () => {
+    const bumped = typeof nav?.bumpNavSeq === 'function' ? nav.bumpNavSeq() : undefined
+    const navSeq = typeof bumped === 'number' ? bumped : readNavSeq()
+    const epoch = ++navEpoch
+    const surfaceMode = surface?.getSnapshot?.()?.mode
+    const shownId = shown?.getSnapshot?.()
+    const inboxOpen = ui?.getSnapshot?.()?.inbox === true
+    return () => {
+      if (epoch !== navEpoch) return false
+      const currentNavSeq = readNavSeq()
+      if (navSeq !== null && currentNavSeq !== null && currentNavSeq !== navSeq) return false
+      if (surface && surface.getSnapshot?.()?.mode !== surfaceMode) return false
+      if (shown && shownId !== null && shownId !== undefined && shown.getSnapshot?.() !== shownId) return false
+      if (!inboxOpen && ui?.getSnapshot?.()?.inbox === true) return false
+      return true
+    }
+  }
 
   const ensureReal = () => {
     if (real !== null) return Promise.resolve(real)
@@ -110,11 +141,13 @@ export function createClassicAdapter(options) {
   }
 
   const noteTeamSession = (id) => {
+    navEpoch += 1
     lastTeamSession = id
     real?.noteTeamSession(id)
   }
 
   const noteAgentSession = (id) => {
+    navEpoch += 1
     lastAgentSession = id
     real?.noteAgentSession(id)
   }
@@ -140,17 +173,31 @@ export function createClassicAdapter(options) {
 
   const openAgentSession = (sessionId) => {
     if (!sessionId) return
-    lastAgentSession = sessionId
     if (real !== null) {
+      navEpoch += 1
+      lastAgentSession = sessionId
       real.openAgentSession(sessionId)
       return
     }
-    void ensureReal().then(inst => inst.openAgentSession(sessionId)).catch(() => {})
+    const isCurrent = beginPendingNav()
+    void ensureReal().then((inst) => {
+      if (!isCurrent()) return
+      lastAgentSession = sessionId
+      inst.openAgentSession(sessionId)
+    }).catch(() => {})
   }
 
-  const setSurface = mode => (real !== null
-    ? real.setSurface(mode)
-    : ensureReal().then(inst => inst.setSurface(mode)))
+  const setSurface = (mode) => {
+    if (real !== null) {
+      navEpoch += 1
+      return real.setSurface(mode)
+    }
+    const isCurrent = beginPendingNav()
+    return ensureReal().then((inst) => {
+      if (!isCurrent()) return undefined
+      return inst.setSurface(mode)
+    })
+  }
 
   const refreshClassicSessions = () => (real !== null
     ? real.refreshClassicSessions()
@@ -158,6 +205,20 @@ export function createClassicAdapter(options) {
 
   const agent = {}
   for (const name of AGENT_METHODS) {
+    if (name === 'openAgent') {
+      agent[name] = (...args) => {
+        if (real !== null) {
+          navEpoch += 1
+          return real.agent[name](...args)
+        }
+        const isCurrent = beginPendingNav()
+        return ensureReal().then((inst) => {
+          if (!isCurrent()) return undefined
+          return inst.agent[name](...args)
+        })
+      }
+      continue
+    }
     agent[name] = (...args) => (real !== null
       ? real.agent[name](...args)
       : ensureReal().then(inst => inst.agent[name](...args)))
@@ -165,6 +226,20 @@ export function createClassicAdapter(options) {
 
   const extraActions = {}
   for (const name of EXTRA_METHODS) {
+    if (name === 'startPresetCreator') {
+      extraActions[name] = (...args) => {
+        if (real !== null) {
+          navEpoch += 1
+          return real.extraActions[name](...args)
+        }
+        const isCurrent = beginPendingNav()
+        return ensureReal().then((inst) => {
+          if (!isCurrent()) return undefined
+          return inst.extraActions[name](...args)
+        })
+      }
+      continue
+    }
     extraActions[name] = (...args) => (real !== null
       ? real.extraActions[name](...args)
       : ensureReal().then(inst => inst.extraActions[name](...args)))

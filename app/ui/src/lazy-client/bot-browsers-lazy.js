@@ -27,15 +27,21 @@ const loadBotBrowsersChunk = createChunkLoader(
 
 let cachedModule = null
 let inflightModule = null
+let loadAttempt = 0
 
 function loadBotBrowsersModule() {
   if (cachedModule !== null) return Promise.resolve(cachedModule)
   if (inflightModule === null) {
-    inflightModule = loadBotBrowsersChunk(0)
-      .catch(() => loadBotBrowsersChunk(1))
+    const attempt = loadAttempt
+    inflightModule = loadBotBrowsersChunk(attempt)
+      .catch(() => loadBotBrowsersChunk(attempt + 1))
       .then((mod) => {
         cachedModule = mod
         return mod
+      })
+      .catch((err) => {
+        loadAttempt = attempt + 2
+        throw err
       })
       .finally(() => {
         inflightModule = null
@@ -57,6 +63,9 @@ export function createBotBrowsers(options) {
   let pendingHolds = null
   let pendingRetainIds = null
   const pendingOps = []
+  const preViewBuffer = []
+  let activeViewListener = null
+  let offPreViews = null
 
   const ensureReal = () => {
     if (disposed) return Promise.resolve(null)
@@ -65,7 +74,35 @@ export function createBotBrowsers(options) {
       initPromise = loadBotBrowsersModule()
         .then((mod) => {
           if (disposed) return null
-          const next = mod.createBotBrowsers(options)
+          let deferredReplay = null
+          const realOptions = offPreViews !== null && options?.bridge?.views
+            ? {
+                ...options,
+                bridge: Object.assign(Object.create(options.bridge), {
+                  views: Object.assign(Object.create(options.bridge.views), {
+                    subscribe(listener) {
+                      if (typeof listener !== 'function') return () => {}
+                      let unsubscribed = false
+                      deferredReplay = () => {
+                        if (disposed || unsubscribed) return
+                        activeViewListener = listener
+                        while (preViewBuffer.length > 0 && !disposed && activeViewListener === listener) {
+                          const change = preViewBuffer.shift()
+                          try { listener(change) } catch (error) { console.error('DS Bot: a browser view listener failed', error) }
+                        }
+                      }
+                      return () => {
+                        unsubscribed = true
+                        if (activeViewListener === listener) activeViewListener = null
+                        offPreViews?.()
+                        offPreViews = null
+                      }
+                    },
+                  }),
+                }),
+              }
+            : options
+          const next = mod.createBotBrowsers(realOptions)
           real = next
           if (hasPendingHolds) next.setHolds(pendingHolds)
           tabs.set(next.tabs.getSnapshot())
@@ -75,6 +112,7 @@ export function createBotBrowsers(options) {
           const offPages = next.pages.subscribe(() => { if (real === next) pages.set(next.pages.getSnapshot()) })
           const offHolds = next.holds.subscribe(() => { if (real === next) holds.set(next.holds.getSnapshot()) })
           detachMirrors = () => { offTabs(); offPages(); offHolds() }
+          deferredReplay?.()
           if (pendingRetainIds !== null) {
             const ids = pendingRetainIds
             pendingRetainIds = null
@@ -82,11 +120,15 @@ export function createBotBrowsers(options) {
           }
           while (pendingOps.length > 0 && !disposed && real === next) {
             const op = pendingOps.shift()
-            try { op(next) } catch { /* best-effort deferred op */ }
+            try { op.fn(next) } catch { /* best-effort deferred op */ }
           }
           return next
         })
         .catch((err) => {
+          const failed = pendingOps.splice(0, pendingOps.length)
+          for (const op of failed) {
+            try { op.onError?.(err) } catch { /* ignore */ }
+          }
           initPromise = null
           throw err
         })
@@ -94,13 +136,39 @@ export function createBotBrowsers(options) {
     return initPromise
   }
 
-  const whenReady = (fn) => {
+  // Subscribe immediately at proxy creation so native browser view events fired
+  // during cold start (preload does not replay past events) are buffered in order
+  // and handed off cleanly once the real bot-browsers module initializes.
+  if (typeof options?.bridge?.views?.subscribe === 'function') {
+    offPreViews = options.bridge.views.subscribe((change) => {
+      if (disposed) return
+      if (activeViewListener !== null) {
+        try { activeViewListener(change) } catch (error) { console.error('DS Bot: a browser view listener failed', error) }
+        return
+      }
+      if (change?.type === 'closed' && change.tabId) {
+        let hadCreated = false
+        for (let i = preViewBuffer.length - 1; i >= 0; i -= 1) {
+          if (preViewBuffer[i]?.tabId === change.tabId) {
+            if (preViewBuffer[i].type === 'created') hadCreated = true
+            preViewBuffer.splice(i, 1)
+          }
+        }
+        if (!hadCreated) preViewBuffer.push(change)
+      } else {
+        preViewBuffer.push(change)
+      }
+      void ensureReal().catch(() => {})
+    })
+  }
+
+  const whenReady = (fn, onError = null) => {
     if (disposed) return
     if (real !== null) {
       fn(real)
       return
     }
-    pendingOps.push(fn)
+    pendingOps.push({ fn, onError })
     void ensureReal().catch(() => {})
   }
 
@@ -110,7 +178,7 @@ export function createBotBrowsers(options) {
       fn(real)
       return
     }
-    pendingOps.push(fn)
+    pendingOps.push({ fn, onError: null })
     void ensureReal().catch(() => {})
   }
 
@@ -152,7 +220,14 @@ export function createBotBrowsers(options) {
     },
     dispose: () => {
       disposed = true
-      pendingOps.length = 0
+      preViewBuffer.length = 0
+      activeViewListener = null
+      offPreViews?.()
+      offPreViews = null
+      const cancelled = pendingOps.splice(0, pendingOps.length)
+      for (const op of cancelled) {
+        try { op.onError?.(new Error('Disposed')) } catch { /* ignore */ }
+      }
       pendingRetainIds = null
       detachMirrors?.()
       detachMirrors = null

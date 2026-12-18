@@ -11,10 +11,18 @@ const loadSettingsChunk = createChunkLoader(
   () => import('../../../ds-bot/src/client/settings.js'),
   /\/settings(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
-const loadEngineSettingsBridgeChunk = createChunkLoader(
+const loadEngineSettingsBridgeRaw = createChunkLoader(
   () => import('./engine-settings-bridge.js'),
   /\/engine-settings-bridge(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
+let cachedEngineSettingsBridge = null
+export function loadEngineSettingsBridgeChunk(attempt = 0) {
+  if (cachedEngineSettingsBridge !== null) return Promise.resolve(cachedEngineSettingsBridge)
+  return loadEngineSettingsBridgeRaw(attempt).then((mod) => {
+    cachedEngineSettingsBridge = mod
+    return mod
+  })
+}
 
 const LazySettingsDialog = createRetryableLazy(
   async (attempt) => {
