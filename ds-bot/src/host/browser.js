@@ -335,7 +335,6 @@ export function install(rt) {
       from: { type: 'integer', description: 'Where to continue a long page, as the previous result says; omit for the start' },
     },
     output,
-    isConcurrencySafe: () => true,
     async execute(args, exec) {
       await rt.load()
       const botId = rt.selfOf(exec.agent?.id)

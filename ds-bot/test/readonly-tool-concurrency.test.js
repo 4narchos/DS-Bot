@@ -11,7 +11,7 @@ import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 
-const SAFE_TOOLS = ['list_capabilities', 'read_browser']
+const SAFE_TOOLS = ['list_capabilities']
 const CONDITIONAL_TOOLS = ['group_task', 'group_todo', 'group_goal']
 const READ_ONLY_ACTIONS = {
   group_task: [{ action: 'show' }],
@@ -193,32 +193,43 @@ test('two concurrency-safe reads overlap and still commit in model order', async
   assert.equal(result.concluded, false)
 })
 
-test('two read_browser calls keep independent request ids and match out-of-order replies', async (t) => {
+test('read_browser stays exclusive and runs serially', async (t) => {
+  // read_browser is kept exclusive in Phase 1: waking a dormant Electron BotView tab
+  // triggers network load, state persistence, view eviction, and concurrent read races;
+  // hardening that path is deferred to a later phase.
   const env = await start(t)
+  const readBrowser = env.tool('read_browser')
+  assert.equal(readBrowser.isConcurrencySafe, undefined, 'read_browser must not be marked concurrency-safe')
   const channel = env.rt.browserChannel
   const open = { b: { url: 'https://example.com/', title: 'Example' } }
+  const log = []
+  const pipeline = makePipeline(env.rt, {
+    read_browser: gated(readBrowser, log),
+  })
+  assert.equal(pipeline.executionMode({ name: 'read_browser', arguments: {} }).kind, 'exclusive')
   const firstPoll = channel.wait('window-1', open)
-  const batch = runBatch(makePipeline(env.rt), [
+  const batch = runBatch(pipeline, [
     call('r1', 'read_browser', {}),
     call('r2', 'read_browser', { from: 0 }),
   ], 'gb', 2)
   const [first] = await within(2000, firstPoll, 'the first read_browser request never reached the window')
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(log, ['enter:r1'], 'the second read_browser call must wait until the first completes')
   const secondPoll = channel.wait('window-1', open)
-  const [second] = await within(2000, secondPoll, 'the second read_browser request was not queued')
+  assert.equal(channel.result({ id: first.id, ok: true, page: { url: 'https://example.com/one', title: 'First', text: 'first page' } }), true)
+  const [second] = await within(2000, secondPoll, 'the second read_browser request never started after the first finished')
   assert.notEqual(first.id, second.id)
   assert.deepEqual([first.botId, second.botId], ['b', 'b'])
-  // Answer the later request first, then the earlier one.
+  assert.equal(log.indexOf('exit:r1') < log.indexOf('enter:r2'), true, 'the first read_browser call must exit before the second enters')
   assert.equal(channel.result({ id: second.id, ok: true, page: { url: 'https://example.com/two', title: 'Second', text: 'second page' } }), true)
-  assert.equal(channel.result({ id: first.id, ok: true, page: { url: 'https://example.com/one', title: 'First', text: 'first page' } }), true)
-  // A repeated answer for a settled id is ignored and never reaches the other call.
-  assert.equal(channel.result({ id: first.id, ok: true, page: { url: 'https://example.com/late', title: 'Late', text: 'late page' } }), false)
   const result = await within(2000, batch, 'the read_browser batch did not settle')
+  assert.deepEqual(log, ['enter:r1', 'exit:r1', 'enter:r2', 'exit:r2'])
   assert.deepEqual(result.results.map(entry => entry.callId), ['r1', 'r2'])
   assert.ok(result.results.every(entry => entry.result.isError === false))
   const [r1, r2] = result.results.map(entry => textOf(entry.result))
   assert.match(r1, /Title: First/)
   assert.match(r1, /first page/)
-  assert.doesNotMatch(r1, /Second|second page|Late/)
+  assert.doesNotMatch(r1, /Second|second page/)
   assert.match(r2, /Title: Second/)
   assert.match(r2, /second page/)
   assert.doesNotMatch(r2, /First|first page/)
@@ -326,10 +337,14 @@ test('conditional classifiers accept only the read-only actions and valid argume
     ['group_todo', { group: 'Ops' }],
     ['group_goal', { action: 'bogus' }],
     ['group_goal', {}],
-    ['read_browser', { from: 'not-an-integer' }],
   ]) {
     assert.equal(mode(name, args), 'exclusive', `${name} ${JSON.stringify(args)}`)
   }
+  // read_browser stays exclusive in Phase 1: reviving a dormant Electron BotView tab
+  // causes network load, state persistence, view eviction, and concurrent read races.
+  assert.equal(mode('read_browser', {}), 'exclusive')
+  assert.equal(mode('read_browser', { from: 0 }), 'exclusive')
+  assert.equal(mode('read_browser', { from: 'not-an-integer' }), 'exclusive')
   // list_bots was withdrawn: loading the team or reading status can open the
   // coordination database and stop stale invites on cold start or a new lease.
   assert.equal(mode('list_bots', {}), 'exclusive')
@@ -420,7 +435,7 @@ test('safe reads leave state untouched and model schemas hide the classifier', a
   }
 })
 
-test('only the five verified tools carry a classifier; all other tools stay exclusive', async (t) => {
+test('only the four verified tools carry a classifier; all other tools stay exclusive', async (t) => {
   const env = await start(t)
   const pipeline = makePipeline(env.rt)
   const classified = new Set([...SAFE_TOOLS, ...CONDITIONAL_TOOLS])
@@ -429,6 +444,8 @@ test('only the five verified tools carry a classifier; all other tools stay excl
     else assert.equal(tool.isConcurrencySafe, undefined, `${tool.name} must keep the default exclusive mode`)
   }
   const excluded = [
+    ['read_browser', {}],
+    ['read_browser', { from: 0 }],
     ['list_bots', {}],
     ['list_bot_models', {}],
     ['bot_recall', {}],
