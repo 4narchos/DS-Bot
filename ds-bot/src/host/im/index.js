@@ -789,6 +789,14 @@ export function install(rt) {
   // Sessions whose current turn began with non-IM input; async dispatch/task returns
   // coalesced into the same turn must not retroactively claim IM delivery for it.
   const nonImTurn = new Set()
+  // Sessions whose current turn took any non-IM user input, even one joining an IM turn.
+  // A live chat keeps answering the IM chat that opened the turn, but a switching or
+  // archived part's approval is no longer that chat's alone.
+  const nonImInput = new Set()
+  // Group member Session → the IM group origin of the pure IM round its current turn took
+  // (`{ mixed: true }` once any other input joined). The origin stays on the group relay,
+  // so a member whose part starts switching mid-round reads it from here.
+  const memberRoundOrigins = new Map()
   // Groups that started a live non-IM (Web/Desktop) round in this process; cleared once
   // the room becomes idle or an IM chat claims it.
   const roomWebRounds = new Set()
@@ -1134,6 +1142,8 @@ export function install(rt) {
     origins.delete(sessionId)
     mixed.delete(sessionId)
     nonImTurn.delete(sessionId)
+    nonImInput.delete(sessionId)
+    memberRoundOrigins.delete(sessionId)
     withheldOrigins.delete(sessionId)
   }
   const warnWithheldOrigin = (sessionId, turn) => {
@@ -1335,10 +1345,21 @@ export function install(rt) {
     const raw = entry.id === undefined ? undefined : rt.approvalById?.(entry.id)
     const ownerSid = entry.ownerSessionId ?? raw?.ownerSessionId ?? entry.sessionId
     const sessionIds = [...new Set([entry.sessionId, ownerSid, ...(raw?.lineageSessionIds ?? [])].filter(sid => typeof sid === 'string' && sid !== ''))]
-    if (sessionIds.some(sid => mixed.has(sid) || apiOrigins.has(sid) || nonImTurn.has(sid))) return undefined
+    if (sessionIds.some(sid => mixed.has(sid) || apiOrigins.has(sid) || nonImTurn.has(sid) || nonImInput.has(sid))) return undefined
     for (const sid of sessionIds) {
       const live = verifiedApprovalOrigin(entry, originOf(sid))
       if (live !== undefined) return live
+    }
+    for (const sid of sessionIds) {
+      const round = memberRoundOrigins.get(sid)
+      if (round === undefined) continue
+      if (round.mixed === true || entry.roomId === undefined || round.roomId !== entry.roomId) return undefined
+      const room = rt.roomOf(round.roomId)
+      const roomSid = room === undefined ? undefined : rt.sessionOfRoom(room)
+      if (roomSid === undefined || mixed.has(roomSid) || apiOrigins.has(roomSid) || nonImTurn.has(roomSid) || roomWebRounds.has(room.id)) return undefined
+      const relay = origins.get(roomSid)
+      if (relay !== undefined && !sameImChat(relay, round.origin)) return undefined
+      return verifiedApprovalOrigin(entry, originFromSaved(round.origin))
     }
     if (entry.id === undefined) return undefined
     const db = readableCoordDb()
@@ -4554,6 +4575,8 @@ export function install(rt) {
     if (event.type === 'turn/start') {
       turnWork.set(session.id, { turn: event.data?.turn, jobs: new Map(), children: new Map() })
       nonImTurn.delete(session.id)
+      nonImInput.delete(session.id)
+      memberRoundOrigins.delete(session.id)
       const room = rt.roomOf(session.id)
       if (room === undefined) {
         resetOrigin(session.id)
@@ -4680,14 +4703,22 @@ export function install(rt) {
               const memberRoomSid = memberRoom === undefined ? undefined : rt.sessionOfRoom(memberRoom)
               const imGroupCall = source?.kind === SOURCE_KIND && source.role === 'room'
                 && memberRoomSid !== undefined && origins.has(memberRoomSid) && !mixed.has(memberRoomSid)
-              if (!imGroupCall) {
+              if (imGroupCall) {
+                const roomOrigin = origins.get(memberRoomSid)
+                const round = memberRoundOrigins.get(session.id)
+                const clean = !nonImTurn.has(session.id) && !nonImInput.has(session.id)
+                  && (round === undefined || (round.mixed !== true && round.roomId === memberRoom.id && sameImChat(round.origin, roomOrigin)))
+                memberRoundOrigins.set(session.id, clean ? { roomId: memberRoom.id, origin: { ...roomOrigin } } : { mixed: true })
+              } else {
+                memberRoundOrigins.set(session.id, { mixed: true })
                 nonImTurn.add(session.id)
                 if (memberRoom !== undefined && (memberRoomSid === undefined || !origins.has(memberRoomSid))) {
                   roomWebRounds.add(memberRoom.id)
                 }
               }
-            } else if (!origins.has(session.id)) {
-              nonImTurn.add(session.id)
+            } else {
+              if (!origins.has(session.id)) nonImTurn.add(session.id)
+              nonImInput.add(session.id)
             }
           }
         }
@@ -4724,6 +4755,8 @@ export function install(rt) {
       }
       turnWork.delete(session.id)
       nonImTurn.delete(session.id)
+      nonImInput.delete(session.id)
+      memberRoundOrigins.delete(session.id)
       // A group's own Session ends its relay turn at once while its members keep
       // working and post later; only a Bot's turn ending ends the chat's claim. A
       // pending reset means the turn never got a message to classify, so apply it now.

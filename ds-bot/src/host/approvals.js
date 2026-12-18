@@ -774,15 +774,19 @@ export function install(rt) {
         && entry.reason.startsWith(ESCALATION)
         && execution?.arguments
         && typeof rt.resolvableExtraDirs === 'function') {
+        const grantSession = request.agent?.session
+        const grantContext = rt.grantContextOf?.(grantSession, owner.botId)
+        const grantStillValid = () => isActiveOwner(owner)
+          && (typeof rt.sameGrantContext !== 'function' || (grantContext !== undefined && rt.sameGrantContext(grantContext, grantSession, owner.botId)))
         void rt.resolvableExtraDirs({
-          session: request.agent?.session,
+          session: grantSession,
           botId: owner.botId,
           roomId: owner.roomId,
           name: entry.tool,
           args: execution.arguments,
         }).then((dirs) => {
           if (!pending.has(id) || entry.answering || !Array.isArray(dirs) || dirs.length === 0) return
-          if (!isActiveOwner(owner)) return
+          if (!grantStillValid()) return
           const scopeRoom = owner.roomId ? rt.roomOf(owner.roomId) : undefined
           const groupScoped = scopeRoom?.workDir !== undefined
           const scope = groupScoped ? 'group' : 'bot'
@@ -792,7 +796,7 @@ export function install(rt) {
             scope,
             ...(groupScoped && scopeRoom?.name ? { scopeName: scopeRoom.name } : {}),
           }
-          entry.isActiveOwner = () => isActiveOwner(owner)
+          entry.isActiveOwner = grantStillValid
           entry.prepareAlways = () => rt.prepareGrantExtraDirs({
             botId: owner.botId,
             roomId: owner.roomId,
@@ -800,6 +804,8 @@ export function install(rt) {
             scope,
             sessionId: owner.ownerSessionId,
             taskId: owner.taskId,
+            session: grantSession,
+            context: grantContext,
           })
           changed(entry)
         }).catch(() => {})

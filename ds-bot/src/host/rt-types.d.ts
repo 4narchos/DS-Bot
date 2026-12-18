@@ -661,6 +661,8 @@ export interface HostRuntime {
   /** @owner src/host/goals.js */
   goalUserStopped: any
   /** @owner src/host/extra-folders.js */
+  grantContextOf: any
+  /** @owner src/host/extra-folders.js */
   grantExtraDirs: any
   /** @owner src/host/roster.js */
   greetingOut: any
@@ -1534,6 +1536,8 @@ export interface HostRuntime {
   routeRefused: any
   /** @owner src/host/steer.js */
   runningJobs: any
+  /** @owner src/host/extra-folders.js */
+  sameGrantContext: any
   /** @owner src/host/handoffs.js */
   sameWork: any
   /** @owner src/host/store.js */

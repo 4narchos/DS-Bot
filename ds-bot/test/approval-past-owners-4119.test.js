@@ -1199,11 +1199,14 @@ test('P1-2: historical and switching segment approvals never leak to current seg
     chat: { key: 'grp-r1', kind: 'group', title: 'Ops Group' },
     sender: { id: 'u1', name: 'U1' },
     text: 'hello group',
+    mentioned: true,
   })
   const grpReqId = prompts.at(-1)?.requestId
+  assert.notEqual(grpReqId, dmReqId, 'fixture: the mentioned group message must reach the group relay')
   emitEvent('r1-relay', 'turn/start', { turn: 1 })
   emitEvent('r1-relay', 'user/message', { source: { kind: 'user', rpcId: grpReqId }, content: [{ type: 'text', text: 'hello group' }] })
   await flush()
+  assert.equal(rt.roomHasImOrigin('r1'), true, 'fixture: the group relay holds the IM group origin')
 
   // Also attach a verified IM origin on the CURRENT group member's coord work to prove
   // historical member segments do NOT borrow the room's current coord work IM origin.
@@ -2076,6 +2079,7 @@ async function imHarness(t, state) {
   const origTelegram = adapters.telegram
   adapters.telegram = fakeAdapter
   const ctx = fakeContext()
+  const prompts = []
   const agents = new Map()
   const liveAgentOf = (id) => {
     if (!agents.has(id)) {
@@ -2103,7 +2107,7 @@ async function imHarness(t, state) {
     llm: { listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
-      prompt: async () => ({ ok: true }),
+      prompt: async (request) => { prompts.push(request); return { ok: true } },
       resolveAgent: async sid => ({ agent: liveAgentOf(sid) }),
       selectModel: async () => {},
     },
@@ -2126,7 +2130,7 @@ async function imHarness(t, state) {
     }
   }
   const flush = () => new Promise(resolve => setTimeout(resolve, 30))
-  return { rt, conn, sent, liveAgentOf, emitEvent, flush }
+  return { rt, conn, sent, prompts, fakeAdapter, liveAgentOf, emitEvent, flush }
 }
 
 test('P1-1 (IM): a historical-segment approval never borrows a finished Work\'s IM chat by Session id', async (t) => {
@@ -2554,4 +2558,311 @@ test('P1-2 (extra folders): a write waiting on path checks is not auto-approved 
   // With nothing changed, the same delayed check still allows the write.
   const { outcome } = await changeMidCheck('c-same', () => {})
   assert.equal(await outcome, 'allowed-once')
+})
+
+test('P1-1 (IM, mixed switching DM): desktop input joining a switching IM turn keeps its approval off IM on open and reconnect replay', async (t) => {
+  const { rt, conn, sent, prompts, fakeAdapter, liveAgentOf, emitEvent, flush } = await imHarness(t, {
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Ops', sessionId: 'b1-cur', segments: [], createdAt: 1 },
+    },
+    rooms: {},
+  })
+  const imTurn = async (turn, text) => {
+    await fakeAdapter.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'U1' }, sender: { id: 'u1', name: 'U1' }, text })
+    const rpcId = prompts.at(-1)?.requestId
+    assert.match(String(rpcId), /^im:/, 'fixture: the DM message reaches the Bot chat')
+    emitEvent('b1-cur', 'turn/start', { turn })
+    emitEvent('b1-cur', 'user/message', { source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] })
+  }
+
+  // Control: a pure IM turn whose part is being switched still asks its own DM.
+  await imTurn(1, 'hello dm')
+  rt.state.switching['b1-cur'] = { botId: 'b1', since: Date.now() }
+  sent.length = 0
+  const pPure = rt.requestActionApproval({ agent: liveAgentOf('b1-cur'), toolName: 'bash', callId: 'im-pure', reason: 'PURE_IM_REASON' })
+  await flush()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].chatKey, 'dm-u1')
+  assert.match(sent[0].text, /PURE_IM_REASON/)
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.equal(await pPure, 'rejected')
+  emitEvent('b1-cur', 'turn/end', { turn: 1, reason: { kind: 'done' } })
+  delete rt.state.switching['b1-cur']
+
+  // An IM turn opens, its part starts switching, then desktop input joins the same turn.
+  await imTurn(2, 'second dm')
+  rt.state.switching['b1-cur'] = { botId: 'b1', since: Date.now() }
+  emitEvent('b1-cur', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'desktop joins' }] })
+  sent.length = 0
+  const pMixed = rt.requestActionApproval({ agent: liveAgentOf('b1-cur'), toolName: 'bash', callId: 'mixed-sw', reason: 'MIXED_DESKTOP_REASON' })
+  await flush()
+  assert.equal(rt.approvalsView().length, 1, 'the approval stays answerable on the desktop')
+  assert.deepEqual(sent, [], 'a switching turn with desktop input must not send its approval to IM')
+
+  await rt.imEndpoint('im-update', { id: conn.id, enabled: false })
+  await rt.imEndpoint('im-update', { id: conn.id, enabled: true })
+  await flush()
+  assert.deepEqual(sent, [], 'reconnect replay must withhold it too')
+
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.equal(await pMixed, 'rejected')
+})
+
+test('P1-2 (Always allow): a sandbox, workspace, cwd, or engine change revokes the permanent grant and keeps the approval open', async (t) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-4119-ctx-')))
+  const home = join(root, 'home')
+  const dshHome = join(root, 'dsh')
+  const ws = join(root, 'workspace')
+  const otherWs = join(root, 'other-ws')
+  const extraDir = join(root, 'external-docs')
+  for (const dir of [home, dshHome, ws, otherWs, extraDir]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Helper', role: 'Assistant', sessionId: 'b1-s1', segments: [], createdAt: 1 },
+    },
+    rooms: {},
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    views: {},
+    switching: {},
+    prefs: {},
+  }))
+  let clashGate = null
+  let policy = { mode: 'workspace-write', workspaceRoot: ws }
+  const listeners = new Map()
+  const disposers = []
+  const runChain = (name, arg, terminal = async () => 'unavailable') => {
+    const list = listeners.get(name) ?? []
+    let idx = 0
+    const next = () => {
+      const fn = list[idx++]
+      return fn ? fn(arg, next) : terminal()
+    }
+    return Promise.resolve().then(next)
+  }
+  const services = {
+    sandboxPolicy: { resolve: () => policy },
+    fs: { resolve: async target => target, processPath: p => p, processPathFromHostPath: p => p },
+    approval: { request: req => runChain('approval/request', req) },
+  }
+  const ctx = {
+    logger: { warn() {}, info() {} },
+    get: name => services[name],
+    reflect: { get: name => services[name] },
+    on(name, fn, opts) {
+      const prev = listeners.get(name) ?? []
+      listeners.set(name, opts?.prepend ? [fn, ...prev] : [...prev, fn])
+      return () => {}
+    },
+    effect(fn) { disposers.push(fn()) },
+    systemPrompt: { section: () => () => {} },
+    workspaceRegistry: { get: () => undefined },
+  }
+  const rt = {
+    ctx,
+    home,
+    dshHome,
+    statePath: join(home, 'state.json'),
+    config: {},
+    live: new Map(),
+    warn() {},
+    autoRoomName: () => 'Group',
+    retitleRoom: async () => {},
+    callDetail: () => ({}),
+    redactGroupVault: (_sid, value) => value,
+    sessionOfRoom: room => room?.sessionId ?? room?.id,
+    resolveAgent: async () => undefined,
+    privateClash: async () => {
+      if (clashGate !== null) await clashGate
+      return false
+    },
+  }
+  installStore(rt)
+  installFolders(rt)
+  installExtraFolders(rt)
+  installApprovals(rt)
+  await rt.load()
+  t.after(() => {
+    for (const fn of disposers) {
+      try { fn?.() } catch {}
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const waitFor = async (fn, ms = 1000) => {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      const val = fn()
+      if (val) return val
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return fn()
+  }
+  const agent = { id: 'b1-s1', session: { id: 'b1-s1', header: { id: 'b1-s1', cwd: ws } } }
+  const open = async (callId) => {
+    await runChain('tools/pre-execute', {
+      agent,
+      callId,
+      name: 'write',
+      arguments: { file_path: join(extraDir, `${callId}.md`), content: 'x', sandbox_permissions: 'danger-full-access' },
+    })
+    let settled = false
+    const pending = runChain('approval/request', { agent, toolName: 'write', callId, reason: `${ESCALATION} write ${callId}` })
+      .then((res) => { settled = true; return res })
+    const card = await waitFor(() => rt.approvalsView().find(entry => entry.reason.includes(callId)))
+    assert.ok(card, `${callId}: the write raises a card`)
+    return { pending, id: card.id, settled: () => settled }
+  }
+  const cardOf = id => rt.approvalsView().find(entry => entry.id === id)
+  const cases = [
+    ['ro', () => { policy = { mode: 'read-only', workspaceRoot: ws } }, () => { policy = { mode: 'workspace-write', workspaceRoot: ws } }],
+    ['root', () => { policy = { mode: 'workspace-write', workspaceRoot: otherWs } }, () => { policy = { mode: 'workspace-write', workspaceRoot: ws } }],
+    ['cwd', () => { policy = { mode: 'workspace-write' }; agent.session.header.cwd = otherWs }, () => { policy = { mode: 'workspace-write', workspaceRoot: ws }; agent.session.header.cwd = ws }],
+    ['engine', () => { rt.engineOfBot = () => 'claude' }, () => { delete rt.engineOfBot }],
+  ]
+
+  for (const [name, change, restore] of cases) {
+    // 1. Changed while the folder checks behind the click wait on the disk.
+    {
+      const card = await open(`c-${name}-mid`)
+      assert.ok(await waitFor(() => cardOf(card.id)?.alwaysAllow), `${name}: Always allow is offered first`)
+      let release
+      clashGate = new Promise((resolve) => { release = resolve })
+      const always = Promise.resolve().then(() => rt.answerApproval(card.id, 'always'))
+      await new Promise(resolve => setTimeout(resolve, 25))
+      change()
+      clashGate = null
+      release()
+      await assert.rejects(() => always, { code: 'bot/refused' }, `${name}: the mid-check grant must be refused`)
+      await ticks()
+      assert.equal(card.settled(), false, `${name}: the refused grant must not settle the approval`)
+      assert.equal(rt.state.bots.b1.extraDirs, undefined, `${name}: no permanent folder is saved`)
+      assert.equal(cardOf(card.id)?.alwaysAllow, undefined, `${name}: Always allow is withdrawn`)
+      rt.answerApproval(card.id, 'reject')
+      assert.equal(await card.pending, 'rejected')
+      restore()
+    }
+    // 2. Changed after the card offered Always allow but before the click.
+    {
+      const card = await open(`c-${name}-pre`)
+      assert.ok(await waitFor(() => cardOf(card.id)?.alwaysAllow))
+      change()
+      await assert.rejects(async () => rt.answerApproval(card.id, 'always'), { code: 'bot/refused' }, `${name}: the stale grant must be refused`)
+      assert.equal(card.settled(), false)
+      assert.equal(rt.state.bots.b1.extraDirs, undefined)
+      assert.equal(cardOf(card.id)?.alwaysAllow, undefined)
+      rt.answerApproval(card.id, 'reject')
+      assert.equal(await card.pending, 'rejected')
+      restore()
+    }
+  }
+
+  // 3. Changed while the card was still working out whether to offer Always allow.
+  {
+    let release
+    clashGate = new Promise((resolve) => { release = resolve })
+    const card = await open('c-offer')
+    policy = { mode: 'read-only', workspaceRoot: ws }
+    clashGate = null
+    release()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(cardOf(card.id)?.alwaysAllow, undefined, 'a grant computed for a writable sandbox is never offered once it is read-only')
+    rt.answerApproval(card.id, 'reject')
+    assert.equal(await card.pending, 'rejected')
+    policy = { mode: 'workspace-write', workspaceRoot: ws }
+  }
+
+  // Control: with nothing changed, Always allow still saves the folder.
+  {
+    const card = await open('c-ok')
+    assert.ok(await waitFor(() => cardOf(card.id)?.alwaysAllow))
+    assert.deepEqual(await rt.answerApproval(card.id, 'always'), [extraDir])
+    assert.equal(await card.pending, 'allowed-once')
+  }
+})
+
+test('P2 (IM group): a pure IM group round keeps sending a switching member\'s approval to its group, and desktop input still cuts it off', async (t) => {
+  const { rt, conn, sent, prompts, fakeAdapter, liveAgentOf, emitEvent, flush } = await imHarness(t, {
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Ops', sessionId: 'b1-cur', segments: [], createdAt: 1 },
+    },
+    rooms: {
+      r1: { id: 'r1', sessionId: 'r1-relay', name: 'Ops Room', members: ['b1'], sessions: { b1: 'g-b1-cur' }, segments: { b1: [] }, log: [] },
+    },
+  })
+  rt.state.im.connections[conn.id].chats['grp-r1'] = { key: 'grp-r1', kind: 'group', title: 'Ops Group', target: { roomId: 'r1' } }
+  await rt.save()
+  const groupMessage = async (text) => {
+    await fakeAdapter.handlers.onMessage({ chat: { key: 'grp-r1', kind: 'group', title: 'Ops Group' }, sender: { id: 'u1', name: 'U1' }, text, mentioned: true })
+    const rpcId = prompts.at(-1)?.requestId
+    assert.match(String(rpcId), /^im:/, 'fixture: the mentioned group message reaches the relay')
+    return rpcId
+  }
+  const memberRound = (turn, exchangeId) => {
+    emitEvent('g-b1-cur', 'turn/start', { turn })
+    emitEvent('g-b1-cur', 'user/message', { source: { kind: 'bot', role: 'room', roomId: 'r1', exchangeId }, content: [{ type: 'text', text: 'group asks' }] })
+  }
+  const switching = () => { rt.state.switching['g-b1-cur'] = { botId: 'b1', roomId: 'r1', since: Date.now() } }
+  const endSwitch = () => { delete rt.state.switching['g-b1-cur'] }
+  const reconnect = async () => {
+    await rt.imEndpoint('im-update', { id: conn.id, enabled: false })
+    await rt.imEndpoint('im-update', { id: conn.id, enabled: true })
+    await flush()
+  }
+
+  const rpcId = await groupMessage('hello group')
+  emitEvent('r1-relay', 'turn/start', { turn: 1 })
+  emitEvent('r1-relay', 'user/message', { source: { kind: 'user', rpcId }, content: [{ type: 'text', text: 'hello group' }] })
+  await flush()
+  assert.equal(rt.roomHasImOrigin('r1'), true, 'fixture: the group relay holds the IM group origin')
+
+  // 1. A pure IM group round reaches the member, whose part then starts switching.
+  memberRound(1, 'ex-1')
+  switching()
+  sent.length = 0
+  const pPure = rt.requestActionApproval({ agent: liveAgentOf('g-b1-cur'), toolName: 'bash', callId: 'grp-pure', reason: 'PURE_GROUP_REASON' })
+  await flush()
+  assert.equal(rt.approvalsView()[0]?.roomId, 'r1')
+  assert.equal(sent.length, 1, 'the switching member still asks the IM group its round came from')
+  assert.equal(sent[0].chatKey, 'grp-r1')
+  assert.match(sent[0].text, /PURE_GROUP_REASON/)
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.equal(await pPure, 'rejected')
+  emitEvent('g-b1-cur', 'turn/end', { turn: 1, reason: { kind: 'done' } })
+  endSwitch()
+
+  // 2. Desktop input joins the member's IM round before it switches: nothing goes to IM.
+  memberRound(2, 'ex-2')
+  emitEvent('g-b1-cur', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'desktop joins' }] })
+  switching()
+  sent.length = 0
+  const pDesk = rt.requestActionApproval({ agent: liveAgentOf('g-b1-cur'), toolName: 'bash', callId: 'grp-desk', reason: 'DESKTOP_GROUP_REASON' })
+  await flush()
+  assert.equal(rt.approvalsView().length, 1)
+  assert.deepEqual(sent, [], 'a member round with desktop input must not send its approval to IM')
+  await reconnect()
+  assert.deepEqual(sent, [], 'reconnect replay must withhold it too')
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.equal(await pDesk, 'rejected')
+  emitEvent('g-b1-cur', 'turn/end', { turn: 2, reason: { kind: 'done' } })
+  endSwitch()
+
+  // 3. Desktop input reaches the group itself during the member's IM round: nothing goes to IM.
+  memberRound(3, 'ex-3')
+  emitEvent('r1-relay', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'desktop posts to group' }] })
+  switching()
+  sent.length = 0
+  const pRoomDesk = rt.requestActionApproval({ agent: liveAgentOf('g-b1-cur'), toolName: 'bash', callId: 'grp-room-desk', reason: 'ROOM_DESKTOP_REASON' })
+  await flush()
+  assert.deepEqual(sent, [], 'a group round with desktop input must not send a switching member approval to IM')
+  await reconnect()
+  assert.deepEqual(sent, [])
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.equal(await pRoomDesk, 'rejected')
 })

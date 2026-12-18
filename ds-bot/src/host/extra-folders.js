@@ -232,6 +232,26 @@ export function install(rt) {
 
   const refused = () => Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
 
+  // What an "Always allow" offer was worked out against: a writable sandbox, its workspace
+  // root, the Session's folder, and a model-backed engine. A grant made after any of them
+  // changed would save a folder for a Session that may no longer write there.
+  const grantContextOf = (session, botId) => {
+    const bot = rt.botOf(botId)
+    if (bot === undefined || onLocalAgent(bot)) return undefined
+    const policy = ctx.get?.('sandboxPolicy')?.resolve?.({ session })
+    if (policy?.mode !== 'workspace-write') return undefined
+    const cwd = session?.header?.cwd
+    const base = rt.sessionFolder(session)
+    if (base === undefined) return undefined
+    return { mode: policy.mode, workspaceRoot: policy.workspaceRoot ?? cwd, cwd, base, engine: rt.engineOfBot?.(bot) }
+  }
+  const sameGrantContext = (expected, session, botId) => {
+    if (expected === undefined) return true
+    const latest = grantContextOf(session, botId)
+    return latest !== undefined && latest.mode === expected.mode && latest.workspaceRoot === expected.workspaceRoot
+      && latest.cwd === expected.cwd && latest.base === expected.base && latest.engine === expected.engine
+  }
+
   const isSessionActiveForGrant = ({ sessionId, botId, roomId, taskId }) => {
     if (sessionId === undefined) return true
     if (typeof sessionId !== 'string' || sessionId === '') return false
@@ -268,9 +288,10 @@ export function install(rt) {
   // the approval was open), incoming & existing folders, MAX_EXTRA_DIRS, root/home/ancestor
   // guards, and privacy clashes without mutating `holder.extraDirs` or saving state. Call
   // `verifySync()` + `commit()` only after settling.
-  async function prepareGrantExtraDirs({ botId, roomId, dirs, scope, sessionId, taskId } = {}) {
+  async function prepareGrantExtraDirs({ botId, roomId, dirs, scope, sessionId, taskId, session, context } = {}) {
     await rt.load()
     if (!isSessionActiveForGrant({ sessionId, botId, roomId, taskId })) throw refused()
+    if (!sameGrantContext(context, session, botId)) throw refused()
     const bot = rt.botOf(botId)
     if (bot === undefined || bot.private === true || onLocalAgent(bot)) throw refused()
     const room = rt.roomOf(roomId)
@@ -295,6 +316,7 @@ export function install(rt) {
     const snapshot = JSON.stringify(current)
     const verifySync = () => {
       if (!isSessionActiveForGrant({ sessionId, botId, roomId, taskId })) return false
+      if (!sameGrantContext(context, session, botId)) return false
       const latestBot = rt.botOf(botId)
       if (latestBot === undefined || latestBot.private === true || onLocalAgent(latestBot)) return false
       const latestRoom = rt.roomOf(roomId)
@@ -327,5 +349,5 @@ export function install(rt) {
     return prepared.commit()
   }
 
-  Object.assign(rt, { extraDirsOf, extraDirsOfSession, cleanExtraDirs, approveExtraDirs, onLocalAgent, resolvableExtraDirs, prepareGrantExtraDirs, grantExtraDirs })
+  Object.assign(rt, { extraDirsOf, extraDirsOfSession, cleanExtraDirs, approveExtraDirs, onLocalAgent, resolvableExtraDirs, grantContextOf, sameGrantContext, prepareGrantExtraDirs, grantExtraDirs })
 }
