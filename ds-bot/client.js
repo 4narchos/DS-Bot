@@ -27739,6 +27739,315 @@ var init_i18n = __esm({
 });
 
 // src/shared/mentions.js
+function parseFenceLead(value, lineStart, fencePos) {
+  let i = lineStart;
+  let openQuotes = 0;
+  let afterLastQuote = lineStart;
+  let hasListMarker = false;
+  let sp = 0;
+  while (i < fencePos && value.charCodeAt(i) === 32 && sp < 3) {
+    i += 1;
+    sp += 1;
+  }
+  while (i < fencePos) {
+    const c = value.charCodeAt(i);
+    if (c === 62) {
+      openQuotes += 1;
+      i += 1;
+      if (i < fencePos && value.charCodeAt(i) === 32) i += 1;
+      afterLastQuote = i;
+      hasListMarker = false;
+    } else if (c === 45 || c === 42 || c === 43) {
+      i += 1;
+      if (i >= fencePos || value.charCodeAt(i) !== 32) return null;
+      while (i < fencePos && value.charCodeAt(i) === 32) i += 1;
+      hasListMarker = true;
+      continue;
+    } else if (c >= 48 && c <= 57) {
+      let d = 0;
+      while (i < fencePos && value.charCodeAt(i) >= 48 && value.charCodeAt(i) <= 57 && d < 9) {
+        i += 1;
+        d += 1;
+      }
+      if (i >= fencePos || value.charCodeAt(i) !== 46 && value.charCodeAt(i) !== 41) return null;
+      i += 1;
+      if (i >= fencePos || value.charCodeAt(i) !== 32) return null;
+      while (i < fencePos && value.charCodeAt(i) === 32) i += 1;
+      hasListMarker = true;
+      continue;
+    } else {
+      return null;
+    }
+    let leadSp = 0;
+    while (i < fencePos && value.charCodeAt(i) === 32 && leadSp < 3) {
+      i += 1;
+      leadSp += 1;
+    }
+  }
+  const maxCloseSpaces = hasListMarker ? fencePos - afterLastQuote + 3 : 3;
+  return { openQuotes, maxCloseSpaces };
+}
+function literalSpans(text) {
+  const value = String(text ?? "");
+  if (value === "") return [];
+  const hasLink = value.indexOf("](") !== -1 || value.indexOf("][") !== -1;
+  if (value.indexOf("`") === -1 && value.indexOf("~") === -1 && !hasLink) return [];
+  const spans = [];
+  const len2 = value.length;
+  const matchFenceLine = (lineStart, contentEnd) => {
+    let s = lineStart;
+    while (s < contentEnd) {
+      const c = value.charCodeAt(s);
+      if (c === 96 || c === 126) break;
+      s += 1;
+    }
+    if (s >= contentEnd) return null;
+    const fenceChar = value.charCodeAt(s);
+    if (s + 2 >= contentEnd || value.charCodeAt(s + 1) !== fenceChar || value.charCodeAt(s + 2) !== fenceChar) return null;
+    const leadInfo = parseFenceLead(value, lineStart, s);
+    if (leadInfo === null) return null;
+    let run2 = 3;
+    while (s + run2 < contentEnd && value.charCodeAt(s + run2) === fenceChar) run2 += 1;
+    if (fenceChar === 96) {
+      for (let j2 = s + run2; j2 < contentEnd; j2 += 1) {
+        if (value.charCodeAt(j2) === 96) return null;
+      }
+    }
+    const { openQuotes, maxCloseSpaces } = leadInfo;
+    let j = contentEnd;
+    while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
+    let prevLineEnd = contentEnd;
+    let closeEnd = len2;
+    while (j < len2) {
+      if (value.charCodeAt(j) === 10) j += 1;
+      let cPos = j;
+      let matchedQuotes = 0;
+      while (matchedQuotes < openQuotes) {
+        let sp2 = 0;
+        while (cPos < len2 && value.charCodeAt(cPos) === 32 && sp2 < 3) {
+          cPos += 1;
+          sp2 += 1;
+        }
+        if (cPos < len2 && value.charCodeAt(cPos) === 62) {
+          cPos += 1;
+          if (cPos < len2 && value.charCodeAt(cPos) === 32) cPos += 1;
+          matchedQuotes += 1;
+        } else {
+          break;
+        }
+      }
+      if (matchedQuotes < openQuotes) {
+        closeEnd = prevLineEnd;
+        break;
+      }
+      let sp = 0;
+      while (cPos < len2 && value.charCodeAt(cPos) === 32 && sp < maxCloseSpaces) {
+        cPos += 1;
+        sp += 1;
+      }
+      let closeRun = 0;
+      while (cPos + closeRun < len2 && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1;
+      if (closeRun >= run2) {
+        let k = cPos + closeRun;
+        while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1;
+        if (k === len2 || value.charCodeAt(k) === 10) {
+          closeEnd = k;
+          break;
+        }
+      }
+      while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
+      prevLineEnd = j > 0 && value.charCodeAt(j - 1) === 13 ? j - 1 : j;
+    }
+    return { start: s, end: closeEnd };
+  };
+  const indexBacktickRuns = (lineStart, lineEnd2) => {
+    const runs = /* @__PURE__ */ new Map();
+    let j = lineStart;
+    while (j < lineEnd2) {
+      if (value.charCodeAt(j) === 96) {
+        const start = j;
+        while (j < lineEnd2 && value.charCodeAt(j) === 96) j += 1;
+        const runLen = j - start;
+        let entry = runs.get(runLen);
+        if (!entry) {
+          entry = { starts: [], cursor: 0 };
+          runs.set(runLen, entry);
+        }
+        entry.starts.push(start);
+      } else {
+        j += 1;
+      }
+    }
+    return runs;
+  };
+  const matchInlineCodeAt = (pos, lineEnd2, btRuns) => {
+    let run2 = 0;
+    while (pos + run2 < lineEnd2 && value.charCodeAt(pos + run2) === 96) run2 += 1;
+    const entry = btRuns.get(run2);
+    if (!entry) return -1;
+    const afterOpen = pos + run2;
+    while (entry.cursor < entry.starts.length && entry.starts[entry.cursor] < afterOpen) {
+      entry.cursor += 1;
+    }
+    if (entry.cursor < entry.starts.length) {
+      return entry.starts[entry.cursor] + run2;
+    }
+    return -1;
+  };
+  const matchLinkDestAfter = (pos, lineEnd2, lastCloseParen) => {
+    if (pos >= lineEnd2) return -1;
+    const next = value.charCodeAt(pos);
+    if (next === 40) {
+      if (lastCloseParen < pos) return -1;
+      let k = pos + 1;
+      while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+      if (k < lineEnd2 && value.charCodeAt(k) === 60) {
+        k += 1;
+        while (k < lineEnd2 && value.charCodeAt(k) !== 62) {
+          const c = value.charCodeAt(k);
+          if (c === 60) return -1;
+          if (c === 92 && k + 1 < lineEnd2) {
+            k += 2;
+            continue;
+          }
+          k += 1;
+        }
+        if (k >= lineEnd2 || value.charCodeAt(k) !== 62) return -1;
+        k += 1;
+        const hadSpace = k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9);
+        while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+        if (k >= lineEnd2) return -1;
+        const q2 = value.charCodeAt(k);
+        if (q2 === 41) return k + 1;
+        if (hadSpace && (q2 === 34 || q2 === 39)) {
+          k += 1;
+          while (k < lineEnd2 && value.charCodeAt(k) !== q2) {
+            if (value.charCodeAt(k) === 92 && k + 1 < lineEnd2) k += 2;
+            else k += 1;
+          }
+          if (k >= lineEnd2 || value.charCodeAt(k) !== q2) return -1;
+          k += 1;
+          while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+          return k < lineEnd2 && value.charCodeAt(k) === 41 ? k + 1 : -1;
+        }
+        return -1;
+      }
+      let pDepth = 1;
+      while (k < lineEnd2 && pDepth > 0) {
+        const c = value.charCodeAt(k);
+        if (c === 92 && k + 1 < lineEnd2) {
+          k += 2;
+          continue;
+        }
+        if (c === 32 || c === 9) {
+          while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+          if (k >= lineEnd2) return -1;
+          const q2 = value.charCodeAt(k);
+          if (q2 === 41 && pDepth === 1) return k + 1;
+          if (q2 === 34 || q2 === 39) {
+            k += 1;
+            while (k < lineEnd2 && value.charCodeAt(k) !== q2) {
+              if (value.charCodeAt(k) === 92 && k + 1 < lineEnd2) k += 2;
+              else k += 1;
+            }
+            if (k >= lineEnd2 || value.charCodeAt(k) !== q2) return -1;
+            k += 1;
+            while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
+            return k < lineEnd2 && value.charCodeAt(k) === 41 && pDepth === 1 ? k + 1 : -1;
+          }
+          return -1;
+        }
+        if (c === 40) {
+          pDepth += 1;
+          if (pDepth > 33) return -1;
+        } else if (c === 41) {
+          pDepth -= 1;
+        }
+        k += 1;
+      }
+      return pDepth === 0 ? k : -1;
+    }
+    if (next === 91) {
+      let k = pos + 1;
+      while (k < lineEnd2) {
+        const c = value.charCodeAt(k);
+        if (c === 91) return -1;
+        if (c === 92 && k + 1 < lineEnd2) {
+          k += 2;
+          continue;
+        }
+        if (c === 93) return k + 1;
+        k += 1;
+      }
+      return -1;
+    }
+    return -1;
+  };
+  const pushSpan = (start, end) => {
+    while (spans.length > 0 && spans[spans.length - 1].start >= start) spans.pop();
+    spans.push({ start, end });
+  };
+  let i = 0;
+  while (i < len2) {
+    let lineEnd2 = value.indexOf("\n", i);
+    if (lineEnd2 === -1) lineEnd2 = len2;
+    const contentEnd = lineEnd2 > i && value.charCodeAt(lineEnd2 - 1) === 13 ? lineEnd2 - 1 : lineEnd2;
+    const fence = matchFenceLine(i, contentEnd);
+    if (fence !== null) {
+      pushSpan(fence.start, fence.end);
+      i = fence.end < len2 && value.charCodeAt(fence.end) === 10 ? fence.end + 1 : fence.end;
+      continue;
+    }
+    const bracketStack = [];
+    let btRuns = null;
+    let lastCloseParen = -2;
+    let p = i;
+    while (p < contentEnd) {
+      const c = value.charCodeAt(p);
+      if (c === 92 && p + 1 < contentEnd) {
+        p += 2;
+        continue;
+      }
+      if (c === 96) {
+        if (btRuns === null) btRuns = indexBacktickRuns(p, contentEnd);
+        const closeEnd = matchInlineCodeAt(p, contentEnd, btRuns);
+        if (closeEnd !== -1) {
+          pushSpan(p, closeEnd);
+          p = closeEnd;
+          continue;
+        }
+        while (p < contentEnd && value.charCodeAt(p) === 96) p += 1;
+        continue;
+      }
+      if (hasLink) {
+        if (c === 91) {
+          bracketStack.push(p);
+          p += 1;
+          continue;
+        }
+        if (c === 93 && bracketStack.length > 0) {
+          const open = bracketStack.pop();
+          if (lastCloseParen === -2 && p + 1 < contentEnd && value.charCodeAt(p + 1) === 40) {
+            let q2 = contentEnd - 1;
+            while (q2 >= i && value.charCodeAt(q2) !== 41) q2 -= 1;
+            lastCloseParen = q2 >= i ? q2 : -1;
+          }
+          const linkEnd = matchLinkDestAfter(p + 1, contentEnd, lastCloseParen);
+          if (linkEnd !== -1) {
+            pushSpan(open, linkEnd);
+            p = linkEnd;
+            continue;
+          }
+          p += 1;
+          continue;
+        }
+      }
+      p += 1;
+    }
+    i = lineEnd2 < len2 ? lineEnd2 + 1 : len2;
+  }
+  return spans;
+}
 function sortedBotEntries(bots) {
   if (!Array.isArray(bots) || bots.length === 0) return [];
   const cached = sortedBotsCache.get(bots);
@@ -27794,13 +28103,7 @@ function mentionSpans(text, bots, { references = [] } = {}) {
   const value = String(text ?? "");
   let at3 = value.indexOf("@");
   if (at3 === -1) return [];
-  const skip = [];
-  if (value.indexOf("`") !== -1 || value.indexOf("](") !== -1) {
-    LITERAL.lastIndex = 0;
-    for (let match = LITERAL.exec(value); match !== null; match = LITERAL.exec(value)) {
-      skip.push({ start: match.index, end: match.index + match[0].length });
-    }
-  }
+  const skip = literalSpans(value);
   if (references.length > 0) {
     const refs = referenceSpans(value, references);
     for (let i = 0; i < refs.length; i += 1) skip.push(refs[i]);
@@ -27860,7 +28163,7 @@ function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) 
     return bot ? [{ start, end, bot, renamed: true }] : [];
   });
 }
-var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, LITERAL, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
+var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
 var init_mentions = __esm({
   "src/shared/mentions.js"() {
     ALL_WORDS = ["all", "everyone", "所有人", "全体"];
@@ -27875,7 +28178,6 @@ var init_mentions = __esm({
       return false;
     };
     isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
-    LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
     ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
     asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
     fitsAtLower = (text, at3, lower, len2, first) => {

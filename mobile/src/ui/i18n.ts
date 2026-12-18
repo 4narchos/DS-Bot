@@ -371,12 +371,23 @@ const MOBILE_ZH: Record<string, string> = {
   'Could not finish signing in. Please try again.': '未能完成登录，请重试。',
   'Could not reach the sign-in server. Check your network and try again.': '无法连接登录服务器，请检查网络后重试。',
   'Could not open this link.': '无法打开该链接。',
+  'Open the scheduled tasks of this chat': '打开当前对话的定时任务',
+  'View and edit saved memories': '查看和编辑已保存的记忆',
+  "Side chat is only available in a Bot's private chat.": '旁聊仅支持在 Bot 私聊中使用。',
+  '/side does not take attachments.': '/side 不支持发送附件。',
+  'Write a question after /side.': '请在 /side 后面输入问题。',
+  '{command} is not available in this chat.': '{command} 在当前对话中不可用。',
+  '{command} does not take attachments.': '{command} 不支持发送附件。',
+  '{command} does not take arguments.': '{command} 不接受额外参数。',
+  'Mention': '提及',
+  'Commands': '命令',
+  'This side chat was closed. Your draft is kept; pick another side chat or start a new one.': '这个旁聊已关闭。已为你保留输入内容，请另选一个旁聊或新建。',
 }
 
 const systemZh = (): boolean => {
   try { return Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase().startsWith('zh') } catch { return false }
 }
-const isZh = (): boolean => langOverride === 'zh' || (langOverride === 'system' && systemZh())
+export const isZh = (): boolean => langOverride === 'zh' || (langOverride === 'system' && systemZh())
 
 const fill = (text: string, params?: Record<string, string | number>) =>
   params === undefined ? text : text.replace(/\{(\w+)\}/g, (match, name: string) => (params[name] === undefined ? match : String(params[name])))

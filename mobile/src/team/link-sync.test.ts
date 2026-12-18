@@ -1958,3 +1958,29 @@ test('useTeamLink does not retry a bounded dial that failed because the account 
   assert.equal(opens, 2, 'a signed-out bounded dial must not be retried at once')
   assert.ok(scheduled.some(entry => entry.ms === authRetryMs && !timers.get(entry.id)?.cleared), 'the auth backoff takes over')
 })
+
+test('direct call("state", { since: -1 }) merges fresh sideChats into team immediately', async (t) => {
+  let stateCalls = 0
+  const h = mountUseTeamLink({
+    async onStateCall() {
+      stateCalls += 1
+      if (stateCalls === 1) {
+        return { revision: 3, liveKey: 'lk-1', bots: [{ id: 'b1', name: 'Chief', sessionId: 's1' }], sideChats: { b1: [] } } as TeamState
+      }
+      return {
+        revision: 3,
+        liveKey: 'lk-2',
+        bots: [{ id: 'b1', name: 'Chief', sessionId: 's1' }],
+        sideChats: { b1: [{ chatId: 'sc-new', entries: [] }] },
+      } as TeamState
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual((h.render().team as any)?.sideChats?.b1, [])
+
+  await h.render().call('state', { since: -1 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual((h.render().team as any)?.sideChats?.b1, [{ chatId: 'sc-new', entries: [] }])
+})
