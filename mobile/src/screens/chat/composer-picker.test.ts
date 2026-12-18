@@ -124,7 +124,7 @@ test('buildMentionItems lists room members + Everyone in group chats and filters
     everyoneLabel: 'Everyone',
     membersLabel: n => `${n} members`,
   })
-  assert.deepEqual(allWithSally.map(i => i.insertText), ['@everyone ', '@Sally '])
+  assert.deepEqual(allWithSally.map(i => i.insertText), ['@Everyone ', '@Sally '])
 })
 
 test('buildMentionItems lists other visible bots in a Bot private chat without Everyone', () => {
