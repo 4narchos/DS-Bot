@@ -32,6 +32,70 @@ const REPO_ROOT = join(PLUGIN_ROOT, '..')
 const MILESTONE_SCRIPT = join(REPO_ROOT, 'scripts', 'check-release-milestone.mjs')
 const SHARD_SCRIPT = join(PLUGIN_ROOT, 'scripts', 'run-tests-shard.mjs')
 
+function makeMockGraphqlPr({
+  number,
+  repo = 'acme/ds-bot',
+  merged = true,
+  mergedAt = '2026-11-27T10:00:00Z',
+  baseRefName = 'dev',
+  mergeCommitSha = null,
+  title = 'fix: sample',
+  body = '',
+  lastEditedAt = null,
+  timelineNodes = [],
+  editPages = null,
+}) {
+  return {
+    number,
+    merged,
+    mergedAt,
+    baseRefName,
+    baseRepository: { nameWithOwner: repo },
+    mergeCommit: mergeCommitSha ? { oid: mergeCommitSha } : null,
+    title,
+    body,
+    lastEditedAt,
+    timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: timelineNodes },
+    _editPages: editPages,
+  }
+}
+
+function respondGraphqlPrs(rawBody, prsByRepo) {
+  const { query, variables } = JSON.parse(rawBody)
+  const slug = `${variables.owner}/${variables.name}`.toLowerCase()
+  const prMap = prsByRepo[slug] || {}
+  if (query.includes('userContentEdits')) {
+    const pr = prMap[variables.number]
+    const pages = pr?._editPages || [{ pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }]
+    const pageIdx = variables.after ? Number(String(variables.after).replace('e-cursor-', '')) : 0
+    const page = pages[pageIdx] || { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+    return { data: { repository: { pullRequest: { userContentEdits: page } } } }
+  }
+  const repository = {}
+  const errors = []
+  for (const m of query.matchAll(/pr_(\d+):\s*pullRequest\(number:\s*(\d+)\)/gu)) {
+    const num = Number(m[2])
+    const alias = `pr_${m[1]}`
+    const fixture = prMap[num]
+    if (!fixture) {
+      repository[alias] = null
+      errors.push({ type: 'NOT_FOUND', path: ['repository', alias], message: `PR #${num} not found` })
+    } else {
+      const { _editPages, ...node } = fixture
+      repository[alias] = node
+    }
+  }
+  return errors.length > 0 ? { data: { repository }, errors } : { data: { repository } }
+}
+
+function readReqBody(req) {
+  return new Promise((resolve) => {
+    let data = ''
+    req.on('data', (chunk) => { data += chunk.toString('utf8') })
+    req.on('end', () => resolve(data))
+  })
+}
+
 describe('release milestone gate', () => {
   it('parses and compares semver versions numerically including v0.4.2 vs v0.4.10 and prereleases', () => {
     assert.equal(parseSemver('v0.4.2').version, '0.4.2')
@@ -544,9 +608,38 @@ describe('release milestone gate', () => {
 
     assert.deepEqual([...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', cwd: gitDir })], [201])
 
-    const server = createServer((req, res) => {
+    const serverPrs = {
+      'acme/reopened': {
+        400: makeMockGraphqlPr({
+          number: 400,
+          repo: 'acme/reopened',
+          mergedAt: '2026-11-01T10:00:00Z',
+          mergeCommitSha: oldMainPrSha,
+          title: 'fix: earlier fix already shipped in main',
+          body: 'Fixes #203',
+        }),
+      },
+      'acme/ds-bot': {
+        500: makeMockGraphqlPr({
+          number: 500,
+          repo: 'acme/ds-bot',
+          mergedAt: '2026-11-27T10:00:00Z',
+          mergeCommitSha: mergedPrSha,
+          title: 'fix: resolve 202',
+          body: 'Fixes #202',
+        }),
+      },
+    }
+
+    const server = createServer(async (req, res) => {
       res.setHeader('connection', 'close')
       const url = new URL(req.url, 'http://127.0.0.1')
+      if (req.method === 'POST' && url.pathname === '/graphql') {
+        const body = await readReqBody(req)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(respondGraphqlPrs(body, serverPrs)))
+        return
+      }
       if (url.pathname === '/repos/acme/reopened/milestones') {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify([{ number: 7, title: 'v0.4.2', state: 'open', open_issues: 1, closed_issues: 0 }]))
@@ -875,9 +968,26 @@ describe('release milestone gate', () => {
 
     // HTTP + CLI integration check with mock GitHub API
     let blockerList = [{ number: 3001, title: 'Critical blocker', state: 'open', labels: [{ name: 'release-blocker' }] }]
-    const server = createServer((req, res) => {
+    const dailyPrs = {
+      'acme/daily': {
+        2555: makeMockGraphqlPr({
+          number: 2555,
+          repo: 'acme/daily',
+          mergedAt: '2026-11-29T00:00:00Z',
+          mergeCommitSha: 'deadbeef',
+          title: 'feat: finish tracking item',
+          body: 'Fixes #2432',
+        }),
+      },
+    }
+    const server = createServer(async (req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1')
       res.setHeader('content-type', 'application/json')
+      if (req.method === 'POST' && url.pathname === '/graphql') {
+        const body = await readReqBody(req)
+        res.end(JSON.stringify(respondGraphqlPrs(body, dailyPrs)))
+        return
+      }
       if (url.pathname === '/repos/acme/daily/milestones') {
         res.end(JSON.stringify([{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }]))
         return
@@ -1005,9 +1115,35 @@ describe('release milestone gate', () => {
     assert.deepEqual([...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })], [])
 
     let replacementPr = null
-    const server = createServer((req, res) => {
+    const server = createServer(async (req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1')
       res.setHeader('content-type', 'application/json')
+      if (req.method === 'POST' && url.pathname === '/graphql') {
+        const body = await readReqBody(req)
+        const revPrs = {
+          'acme/rev': {
+            2555: makeMockGraphqlPr({
+              number: 2555,
+              repo: 'acme/rev',
+              mergedAt: '2026-11-29T00:00:00Z',
+              mergeCommitSha: pr2555Sha,
+              title: 'feat: tracking item (Fixes #2432)',
+              body: 'Fixes #2432',
+            }),
+            2557: makeMockGraphqlPr({
+              number: 2557,
+              repo: 'acme/rev',
+              mergedAt: '2026-11-29T01:00:00Z',
+              mergeCommitSha: revert2555Sha,
+              title: 'Revert "feat: tracking item (Fixes #2432)"',
+              body: `Reverts acme/rev#2555\n\n* Revert "feat: tracking item (Fixes #2432)"\n\nThis reverts commit ${pr2555Sha}.`,
+            }),
+            ...(replacementPr ? { [replacementPr.number]: replacementPr } : {}),
+          },
+        }
+        res.end(JSON.stringify(respondGraphqlPrs(body, revPrs)))
+        return
+      }
       if (url.pathname === '/repos/acme/rev/milestones') {
         res.end(JSON.stringify([{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }]))
         return
@@ -1102,15 +1238,14 @@ describe('release milestone gate', () => {
     g(['commit', '-m', 'Merge pull request #2556 from acme/feat-2432-v2'])
     const pr2556Sha = g(['rev-parse', 'HEAD'])
     g(['update-ref', 'refs/remotes/origin/dev', pr2556Sha])
-    replacementPr = {
+    replacementPr = makeMockGraphqlPr({
       number: 2556,
-      merged: true,
-      merged_at: '2026-11-30T00:00:00Z',
-      base: { ref: 'dev' },
+      repo: 'acme/rev',
+      mergedAt: '2026-11-30T00:00:00Z',
+      mergeCommitSha: pr2556Sha,
       title: 'feat: tracking item v2',
       body: 'Fixes #2432',
-      merge_commit_sha: pr2556Sha,
-    }
+    })
 
     const restoredRes = await runReleaseMilestoneCheck({
       version: 'v0.4.3',
@@ -1437,8 +1572,23 @@ describe('release milestone gate', () => {
     const revertMergeSha = g(['rev-parse', 'HEAD'])
     g(['update-ref', 'refs/remotes/origin/dev', revertMergeSha])
 
-    const fakeFetch = async (url) => {
+    const fakeFetch = async (url, init = {}) => {
       const u = String(url)
+      if (u.endsWith('/graphql')) {
+        const data = respondGraphqlPrs(init.body, {
+          'fei-craft/ds-bot': {
+            555: makeMockGraphqlPr({
+              number: 555,
+              repo: 'Fei-Craft/DS-Bot',
+              mergedAt: '2026-12-01T00:00:00Z',
+              mergeCommitSha: revertMergeSha,
+              title: 'Revert "fix: allow empty alt="" (Fixes #42)" (roll back)',
+              body: `This reverts commit ${origSha}.`,
+            }),
+          },
+        })
+        return new Response(JSON.stringify(data), { status: 200 })
+      }
       if (u.includes('/milestones')) {
         return new Response(JSON.stringify([{ number: 1, title: 'v0.4.6', state: 'open' }]), { status: 200 })
       }
@@ -1453,14 +1603,7 @@ describe('release milestone gate', () => {
         ]), { status: 200 })
       }
       if (u.includes('/pulls/555')) {
-        return new Response(JSON.stringify({
-          number: 555,
-          merged: true,
-          merged_at: '2026-12-01T00:00:00Z',
-          merge_commit_sha: revertMergeSha,
-          title: 'Revert "fix: allow empty alt="" (Fixes #42)" (roll back)',
-          body: `This reverts commit ${origSha}.`,
-        }), { status: 200 })
+        throw new Error('Milestone check must verify PRs via GraphQL merge snapshot, never raw REST pulls/{num}')
       }
       return new Response(JSON.stringify([]), { status: 200 })
     }
@@ -1475,6 +1618,120 @@ describe('release milestone gate', () => {
       fetchImpl: fakeFetch,
     })
     assert.equal(result.ok, false, 'revert PR quoting inner-quoted original PR title must NOT exempt blocker #42')
+  })
+
+  it('rejects post-merge PR edits, same-second ambiguous edits, negated phrases, and code blocks in Milestone exemption and verifiedClosingIssues (P1-2)', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-snapshot-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args) => {
+      const res = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: gitEnv })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', baseSha])
+
+    // Commit 1: negated & code-block-only mentions of #801 must NEVER exempt #801
+    writeFileSync(join(dir, 'file.txt'), 'v1\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'docs: notes\n\nDoes not close #801.\n\n    Fixes #801\n\n````md\n```\nFixes #801\n```\n````'])
+
+    // Commit 2: merged PR #700 whose body was edited POST-MERGE to smuggle `Fixes #802`
+    writeFileSync(join(dir, 'file.txt'), 'v2\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #700 from acme/snap/fix-safe\n\nfix: unrelated'])
+    const sha700 = g(['rev-parse', 'HEAD'])
+
+    // Commit 3: merged PR #701 with genuine pre-merge `Fixes #803` (and negated #804)
+    writeFileSync(join(dir, 'file.txt'), 'v3\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #701 from acme/snap/fix-803\n\nfix: real 803'])
+    const sha701 = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', sha701])
+
+    const prFixtures = {
+      'acme/snap': {
+        700: makeMockGraphqlPr({
+          number: 700,
+          repo: 'acme/snap',
+          mergedAt: '2026-12-10T10:00:00Z',
+          mergeCommitSha: sha700,
+          title: 'fix: unrelated (Fixes #802)',
+          body: 'Unrelated change\nFixes #802',
+          lastEditedAt: '2026-12-10T12:00:00Z',
+          timelineNodes: [
+            { __typename: 'MergedEvent', createdAt: '2026-12-10T10:00:00Z' },
+            { __typename: 'RenamedTitleEvent', createdAt: '2026-12-10T11:00:00Z', previousTitle: 'fix: unrelated', currentTitle: 'fix: unrelated (Fixes #802)' },
+          ],
+          editPages: [{
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              { editedAt: '2026-12-10T12:00:00Z', diff: 'Unrelated change\nFixes #802', deletedAt: null },
+              { editedAt: '2026-12-10T09:00:00Z', diff: 'Unrelated change', deletedAt: null },
+            ],
+          }],
+        }),
+        701: makeMockGraphqlPr({
+          number: 701,
+          repo: 'acme/snap',
+          mergedAt: '2026-12-11T10:00:00Z',
+          mergeCommitSha: sha701,
+          title: 'fix: real 803',
+          body: 'Fixes #803\nDoes not close #804.\n```md\nFixes #805',
+          timelineNodes: [{ __typename: 'MergedEvent', createdAt: '2026-12-11T10:00:00Z' }],
+        }),
+      },
+    }
+
+    const fakeFetch = async (url, init = {}) => {
+      const u = String(url)
+      if (u.endsWith('/graphql')) {
+        return new Response(JSON.stringify(respondGraphqlPrs(init.body, prFixtures)), { status: 200 })
+      }
+      if (u.includes('/milestones')) {
+        return new Response(JSON.stringify([{ number: 9, title: 'v0.4.14', state: 'open', open_issues: 5 }]), { status: 200 })
+      }
+      if (u.includes('/issues?milestone=9')) {
+        return new Response(JSON.stringify([
+          { number: 801, title: 'Code-block only mention', state: 'open' },
+          { number: 802, title: 'Post-merge edited PR smuggling', state: 'open' },
+          { number: 803, title: 'Genuinely fixed pre-merge', state: 'open' },
+          { number: 804, title: 'Negated in PR body', state: 'open' },
+          { number: 805, title: 'Inside unclosed fence in PR body', state: 'open' },
+        ]), { status: 200 })
+      }
+      if (u.includes('/issues/802/timeline')) {
+        return new Response(JSON.stringify([
+          { event: 'cross-referenced', source: { issue: { number: 700, state: 'closed', pull_request: {}, repository: { full_name: 'acme/snap' } } } },
+        ]), { status: 200 })
+      }
+      if (u.includes('/pulls/')) {
+        throw new Error('Must never call unverified REST /pulls/{num} endpoint during milestone check')
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    }
+
+    const result = await runReleaseMilestoneCheck({
+      version: 'v0.4.14',
+      repo: 'acme/snap',
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      token: 'test-token',
+      fetchImpl: fakeFetch,
+    })
+
+    assert.equal(result.ok, false)
+    assert.deepEqual(result.verifiedClosingIssues, [803])
+    assert.deepEqual(result.resolvedPendingMain.map((i) => i.number), [803])
+    assert.deepEqual(result.blockingItems.map((i) => i.number).sort((a, b) => a - b), [801, 802, 804, 805])
   })
 })
 

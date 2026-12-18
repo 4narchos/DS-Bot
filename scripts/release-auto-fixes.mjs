@@ -10,14 +10,23 @@
 //   node scripts/release-auto-fixes.mjs --mode close-on-main --base-ref <before-sha> --head-ref <after-sha> [--repo ...] [--dry-run] [--json]
 
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_API_BASE,
   DEFAULT_REPO,
   extractClosingIssueNumbers,
+  extractEffectiveClosingIssueNumbers,
+  sanitizeClosingText,
+  stripMarkdownCode,
 } from './check-release-milestone.mjs'
+
+export {
+  extractEffectiveClosingIssueNumbers,
+  sanitizeClosingText,
+  stripMarkdownCode,
+}
 
 export const AUTO_FIXES_START = '<!-- auto-fixes -->'
 export const AUTO_FIXES_END = '<!-- /auto-fixes -->'
@@ -32,24 +41,6 @@ const REVERT_MERGE_PR_RE = /^Revert\s+"Merge pull request #(\d+)\b/u
 const REVERT_PR_LINE_RE = /^\s*Reverts?\s+(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/gimu
 const SAFE_GIT_REF_RE = /^(?!-)[A-Za-z0-9._/~^@{}:\-]+$/u
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/iu
-const THIS_REVERTS_LINE_RE = /^\s*(?:This\s+)?reverts?\s+commit\s+[^\r\n]*$/iu
-const BLOCKQUOTE_LINE_RE = /^\s*>/u
-const FENCED_CODE_RE = /(?:```[\s\S]*?```|~~~[\s\S]*?~~~)/gu
-const INLINE_CODE_RE = /`[^`\r\n]*`/gu
-const HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu
-const CLOSING_ISSUE_REF = '(?:[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?#\\d+\\b'
-const CLOSING_ADV = '(?:(?:fully|yet|completely|actually|auto|automatically|still)[ \\t]+)?(?:auto[- ])?'
-const ANY_CLOSING_VERB = '(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)'
-const BARE_CLOSING_VERB = '(?:close|fix|resolve)'
-const REF_SEP = '(?:[ \\t]*:[ \\t]*|[ \\t]+)'
-const NEGATED_CLOSING_START =
-  `(?:(?:\\b(?:does[ \\t]+not|doesn['’]t|do[ \\t]+not|don['’]t|did[ \\t]+not|didn['’]t|will[ \\t]+not|won['’]t|would[ \\t]+not|wouldn['’]t|should[ \\t]+not|shouldn['’]t|cannot|can['’]t|not|never|neither)[ \\t]+${CLOSING_ADV})|(?:暂不|不会|并未|并不|不是|并非|未|不)[ \\t]*)${ANY_CLOSING_VERB}${REF_SEP}${CLOSING_ISSUE_REF}`
-const NEGATED_CLOSING_CONT =
-  `(?:(?:(?:,[ \\t]*|[ \\t]+)(?:or|nor)(?:[ \\t]+(?:does|do|did|will)(?:[ \\t]+it)?)?[ \\t]+|[ \\t]*\\/[ \\t]*|[ \\t]*(?:或|或者)[ \\t]*|、[ \\t]*)(?:${CLOSING_ADV}${ANY_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF}` +
-  `|` +
-  `(?:,[ \\t]*(?:and[ \\t]+)?|[ \\t]+and[ \\t]+|，[ \\t]*(?:和|及|以及)?[ \\t]*|[ \\t]*(?:和|及|以及)[ \\t]*)(?:${CLOSING_ADV}${BARE_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF})`
-const NEGATED_CLOSING_RE = new RegExp(`${NEGATED_CLOSING_START}(?:${NEGATED_CLOSING_CONT})*`, 'giu')
-const BOUNDARY_SENTINEL = '\x1f'
 const GRAPHQL_PR_BATCH_SIZE = 15
 const MAX_HISTORY_PAGES = 10
 
@@ -88,55 +79,6 @@ function isCommitAncestor(commitSha, targetRef, cwd = process.cwd()) {
   if (exists.status !== 0) return false
   const res = spawnSync('git', ['merge-base', '--is-ancestor', left, right], { cwd, encoding: 'utf8' })
   return res.status === 0
-}
-
-function stripRevertPrefixSpan(line) {
-  let cursor = line.replace(/^\s*(?:[-*]\s+)?/u, '')
-  let openQuotes = 0
-  while (true) {
-    const m = REVERT_OR_REAPPLY_PREFIX_RE.exec(cursor)
-    if (!m) break
-    cursor = cursor.slice(m[0].length)
-    openQuotes += 1
-  }
-  if (openQuotes === 0) return line
-  // Consume through the rightmost closing quote AFTER the opening `Revert "` prefix(es).
-  // Fail-closed when truncated (no closing quote in `cursor`).
-  const lastQuote = cursor.lastIndexOf('"')
-  if (lastQuote === -1) return BOUNDARY_SENTINEL
-  const remainder = cursor.slice(lastQuote + 1)
-  if (/^(?:\s*\(#\d+\))?[^\S\r\n]*$/u.test(remainder)) return BOUNDARY_SENTINEL
-  return remainder
-}
-
-/**
- * Strip fenced/inline code, HTML comments, Markdown blockquotes, revert boilerplate,
- * and negated phrases (`does not close #N`, `暂不 close #N`) before extracting closing
- * keywords so partial PR descriptions and doc examples never cause false auto-closes.
- */
-export function sanitizeClosingText(text) {
-  if (typeof text !== 'string' || text === '') return ''
-  let cleaned = text
-    .replace(FENCED_CODE_RE, BOUNDARY_SENTINEL)
-    .replace(HTML_COMMENT_RE, BOUNDARY_SENTINEL)
-    .replace(INLINE_CODE_RE, BOUNDARY_SENTINEL)
-    .replace(NEGATED_CLOSING_RE, BOUNDARY_SENTINEL)
-
-  cleaned = cleaned
-    .split(/\r?\n/u)
-    .map((line) => {
-      if (THIS_REVERTS_LINE_RE.test(line) || BLOCKQUOTE_LINE_RE.test(line)) {
-        return BOUNDARY_SENTINEL
-      }
-      return stripRevertPrefixSpan(line)
-    })
-    .join('\n')
-
-  return cleaned
-}
-
-export function extractEffectiveClosingIssueNumbers(text, repo = DEFAULT_REPO) {
-  return extractClosingIssueNumbers(sanitizeClosingText(text), repo)
 }
 
 /**
@@ -438,9 +380,25 @@ async function githubGraphql(apiBase, { query, variables = {}, token = '', fetch
   return data
 }
 
+function classifyTimelineNode(node) {
+  if (!node || typeof node !== 'object') return null
+  if (node.__typename === 'MergedEvent' || node.event === 'merged') return 'merged'
+  if (
+    node.__typename === 'RenamedTitleEvent'
+    || 'previousTitle' in node
+    || 'currentTitle' in node
+  ) {
+    return 'renamed'
+  }
+  return null
+}
+
 /**
  * Resolve a merged PR's title and body strictly as they existed at `mergedAt`,
  * ignoring all post-merge unreviewed edits to either the description or the title.
+ * Because GitHub timestamps have 1-second resolution, edits with `editAt === mergedAt`
+ * are accepted ONLY when timeline event ordering explicitly proves the edit occurred
+ * strictly before `MERGED_EVENT`; otherwise the affected field fails closed.
  * Fails closed whenever edit/rename history is missing, deleted, truncated, or unparseable.
  */
 export function resolvePrTextAtMerge(pr) {
@@ -464,22 +422,51 @@ export function resolvePrTextAtMerge(pr) {
     titleReason = 'missing-title-history'
   } else {
     let invalidRenameTs = false
-    const postMergeRenames = []
-    for (const node of timeline.nodes) {
-      if (!node || typeof node !== 'object') continue
+    let ambiguousMergedEvent = false
+    let mergedIdx = -1
+    const renameEvents = []
+    for (let idx = 0; idx < timeline.nodes.length; idx += 1) {
+      const node = timeline.nodes[idx]
+      const kind = classifyTimelineNode(node)
+      if (!kind) continue
       const t = parseMs(node.createdAt)
       if (t === null) {
         invalidRenameTs = true
         break
       }
-      if (t > mergedAtMs) {
-        postMergeRenames.push({ t, previousTitle: node.previousTitle })
+      if (kind === 'merged') {
+        if (mergedIdx !== -1) {
+          ambiguousMergedEvent = true
+          break
+        }
+        mergedIdx = idx
+      } else if (kind === 'renamed') {
+        renameEvents.push({ idx, t, previousTitle: node.previousTitle })
       }
     }
+
+    let ambiguousSameSecondRename = false
+    const postMergeRenames = []
+    if (!invalidRenameTs && !ambiguousMergedEvent) {
+      for (const ev of renameEvents) {
+        if (ev.t === mergedAtMs && mergedIdx === -1) {
+          ambiguousSameSecondRename = true
+          break
+        }
+        if (ev.t > mergedAtMs || (mergedIdx !== -1 && ev.idx > mergedIdx)) {
+          postMergeRenames.push(ev)
+        }
+      }
+    }
+
     if (invalidRenameTs) {
       titleReason = 'invalid-rename-timestamp'
+    } else if (ambiguousMergedEvent) {
+      titleReason = 'ambiguous-merged-event'
+    } else if (ambiguousSameSecondRename) {
+      titleReason = 'same-second-title-rename-ambiguous'
     } else if (postMergeRenames.length > 0) {
-      postMergeRenames.sort((a, b) => a.t - b.t)
+      postMergeRenames.sort((a, b) => a.t - b.t || a.idx - b.idx)
       if (typeof postMergeRenames[0].previousTitle === 'string') {
         title = postMergeRenames[0].previousTitle
         titleOk = true
@@ -500,38 +487,49 @@ export function resolvePrTextAtMerge(pr) {
   const hasLastEdited = pr?.lastEditedAt !== null && pr?.lastEditedAt !== undefined && pr?.lastEditedAt !== ''
   const lastEditedMs = hasLastEdited ? parseMs(pr.lastEditedAt) : null
   const edits = pr?.userContentEdits
-  const hasPostMergeEditNode = Array.isArray(edits?.nodes) && edits.nodes.some((n) => {
-    const t = parseMs(n?.editedAt)
-    return t === null || t > mergedAtMs
-  })
+  const hasEditNodes = Array.isArray(edits?.nodes)
+  let editNodesInvalidTs = false
+  let editNodesSameSecond = false
+  let editNodesPostMerge = false
+  if (hasEditNodes) {
+    for (const n of edits.nodes) {
+      if (!n || typeof n !== 'object') continue
+      const t = parseMs(n.editedAt)
+      if (t === null) {
+        editNodesInvalidTs = true
+        break
+      }
+      if (t === mergedAtMs) editNodesSameSecond = true
+      else if (t > mergedAtMs) editNodesPostMerge = true
+    }
+  }
 
-  if (!hasLastEdited && !hasPostMergeEditNode) {
-    body = String(pr?.body || '')
-    bodyOk = true
-  } else if (hasLastEdited && lastEditedMs !== null && lastEditedMs <= mergedAtMs && !hasPostMergeEditNode) {
-    body = String(pr?.body || '')
-    bodyOk = true
-  } else if (hasLastEdited && lastEditedMs === null) {
+  if (hasLastEdited && lastEditedMs === null) {
     bodyReason = 'invalid-last-edited-at'
-  } else if (!edits || !Array.isArray(edits.nodes)) {
+  } else if (editNodesInvalidTs) {
+    bodyReason = 'invalid-edit-timestamp'
+  } else if ((hasLastEdited && lastEditedMs === mergedAtMs) || editNodesSameSecond) {
+    // GitHub body edits have 1-second timestamps and no timeline ordering relative to
+    // MERGED_EVENT, so a same-second body edit cannot be proven pre-merge.
+    bodyReason = 'same-second-body-edit-ambiguous'
+  } else if (!hasLastEdited && !editNodesPostMerge) {
+    body = String(pr?.body || '')
+    bodyOk = true
+  } else if (hasLastEdited && lastEditedMs < mergedAtMs && !editNodesPostMerge) {
+    body = String(pr?.body || '')
+    bodyOk = true
+  } else if (!hasEditNodes) {
     bodyReason = 'missing-edit-history'
   } else {
-    let invalidEditTs = false
     let latestPreMerge = null
     for (const node of edits.nodes) {
       if (!node || typeof node !== 'object') continue
       const t = parseMs(node.editedAt)
-      if (t === null) {
-        invalidEditTs = true
-        break
-      }
-      if (t <= mergedAtMs && (latestPreMerge === null || t > latestPreMerge.t)) {
+      if (t !== null && t < mergedAtMs && (latestPreMerge === null || t > latestPreMerge.t)) {
         latestPreMerge = { t, diff: node.diff, deletedAt: node.deletedAt }
       }
     }
-    if (invalidEditTs) {
-      bodyReason = 'invalid-edit-timestamp'
-    } else if (latestPreMerge === null) {
+    if (latestPreMerge === null) {
       bodyReason = edits.pageInfo?.hasNextPage ? 'edit-history-truncated' : 'no-pre-merge-body'
     } else if (latestPreMerge.deletedAt || typeof latestPreMerge.diff !== 'string') {
       bodyReason = 'pre-merge-body-deleted'
@@ -579,6 +577,7 @@ async function fetchPrUserContentEdits({ apiBase, owner, name, prNumber, mergedA
     after = conn.pageInfo?.endCursor || null
 
     let sawPreMerge = false
+    let sawSameSecond = false
     let pageHasInvalidTs = false
     for (const n of conn.nodes) {
       const t = parseMs(n?.editedAt)
@@ -586,9 +585,10 @@ async function fetchPrUserContentEdits({ apiBase, owner, name, prNumber, mergedA
         pageHasInvalidTs = true
         break
       }
-      if (t <= mergedAtMs) sawPreMerge = true
+      if (t === mergedAtMs) sawSameSecond = true
+      else if (t < mergedAtMs) sawPreMerge = true
     }
-    if (pageHasInvalidTs || sawPreMerge || !hasNextPage || !after) break
+    if (pageHasInvalidTs || sawSameSecond || sawPreMerge || !hasNextPage || !after) break
   }
   return { pageInfo: { hasNextPage }, nodes }
 }
@@ -598,10 +598,21 @@ async function fetchPrTitleRenames({ apiBase, owner, name, prNumber, mergedAtMs,
   let hasNextPage = Boolean(initialTimeline?.pageInfo?.hasNextPage)
   let after = initialTimeline?.pageInfo?.endCursor || null
 
-  const alreadyHasPostMergeOrInvalid = () => nodes.some((n) => {
-    const t = parseMs(n?.createdAt)
-    return t === null || t > mergedAtMs
-  })
+  const alreadyHasPostMergeOrInvalid = () => {
+    let seenMerged = false
+    for (const n of nodes) {
+      const kind = classifyTimelineNode(n)
+      if (!kind) continue
+      const t = parseMs(n.createdAt)
+      if (t === null) return true
+      if (kind === 'merged') {
+        seenMerged = true
+      } else if (kind === 'renamed') {
+        if (t > mergedAtMs || seenMerged) return true
+      }
+    }
+    return false
+  }
 
   if (!hasNextPage || !after || alreadyHasPostMergeOrInvalid()) {
     return { pageInfo: { hasNextPage }, nodes }
@@ -611,9 +622,13 @@ async function fetchPrTitleRenames({ apiBase, owner, name, prNumber, mergedAtMs,
     query($owner: String!, $name: String!, $number: Int!, $after: String) {
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) {
-          timelineItems(first: 100, after: $after, itemTypes: [RENAMED_TITLE_EVENT]) {
+          timelineItems(first: 100, after: $after, itemTypes: [RENAMED_TITLE_EVENT, MERGED_EVENT]) {
             pageInfo { hasNextPage endCursor }
             nodes {
+              __typename
+              ... on MergedEvent {
+                createdAt
+              }
               ... on RenamedTitleEvent {
                 createdAt
                 previousTitle
@@ -653,14 +668,19 @@ async function fetchMergedPrBatchViaGraphql({ apiBase, owner, name, prNumbers, t
       number
       merged
       mergedAt
+      baseRefName
       baseRepository { nameWithOwner }
       mergeCommit { oid }
       title
       body
       lastEditedAt
-      timelineItems(first: 100, itemTypes: [RENAMED_TITLE_EVENT]) {
+      timelineItems(first: 100, itemTypes: [RENAMED_TITLE_EVENT, MERGED_EVENT]) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          __typename
+          ... on MergedEvent {
+            createdAt
+          }
           ... on RenamedTitleEvent {
             createdAt
             previousTitle
@@ -724,6 +744,203 @@ async function runPool(items, concurrency, fn) {
 }
 
 /**
+ * Verify a list of candidate merged PR numbers strictly at their `mergedAt` snapshot via GraphQL,
+ * enforcing repo match, merge-commit ancestry / revert exclusion, same-second edit fail-closed
+ * protection, and Markdown code/negation/revert sanitization.
+ * Shared by both `collectClosingIssuesForRelease` and `check-release-milestone.mjs`.
+ */
+export async function verifyMergedPrsAtMerge({
+  prNumbers = [],
+  repo = DEFAULT_REPO,
+  token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '',
+  apiBase = DEFAULT_API_BASE,
+  baseRef = 'origin/main',
+  headRef = 'HEAD',
+  cwd = process.cwd(),
+  revertedShas = new Set(),
+  headRefExistsLocally = null,
+  requireDevBaseWhenNoLocalHead = false,
+  fetchImpl = fetch,
+  allowApiFailure = false,
+  concurrency = 6,
+} = {}) {
+  const uniquePrNums = [...new Set(
+    (prNumbers || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0),
+  )].sort((a, b) => a - b)
+
+  const prIssues = new Set()
+  const issuesByPr = new Map()
+  const scannedPrs = []
+  const skippedPrs = []
+  const errors = []
+
+  const canQueryApi = Boolean(token || fetchImpl !== fetch || apiBase !== DEFAULT_API_BASE)
+  if (uniquePrNums.length === 0 || !canQueryApi) {
+    return { prIssues, issuesByPr, scannedPrs, skippedPrs, errors }
+  }
+
+  const repoParts = String(repo || '').split('/')
+  if (repoParts.length !== 2 || !repoParts[0] || !repoParts[1]) {
+    throw new Error(`Invalid repository slug: ${String(repo)}`)
+  }
+  const [repoOwner, repoName] = repoParts
+  const base = apiBase.replace(/\/+$/u, '')
+
+  let hasLocalHead = headRefExistsLocally
+  if (hasLocalHead === null) {
+    const safeHead = headRef ? assertSafeGitRef(headRef, 'headRef') : ''
+    hasLocalHead = Boolean(safeHead) && spawnSync('git', ['rev-parse', '--verify', `${safeHead}^{commit}`], {
+      cwd,
+      encoding: 'utf8',
+    }).status === 0
+  }
+
+  const batches = []
+  for (let i = 0; i < uniquePrNums.length; i += GRAPHQL_PR_BATCH_SIZE) {
+    batches.push(uniquePrNums.slice(i, i + GRAPHQL_PR_BATCH_SIZE))
+  }
+
+  await runPool(batches, Math.min(concurrency, 4), async (batch) => {
+    let batchMap
+    try {
+      batchMap = await fetchMergedPrBatchViaGraphql({
+        apiBase: base,
+        owner: repoOwner,
+        name: repoName,
+        prNumbers: batch,
+        token,
+        fetchImpl,
+      })
+    } catch (err) {
+      for (const prNum of batch) {
+        errors.push({ pr: prNum, message: err?.message || String(err) })
+      }
+      if (!allowApiFailure) throw err
+      return
+    }
+
+    for (const prNum of batch) {
+      try {
+        const pr = batchMap.get(prNum)
+        if (!pr) {
+          skippedPrs.push({ pr: prNum, reason: 'not-found' })
+          continue
+        }
+        const mergedAt = pr.mergedAt ?? pr.merged_at
+        if (!pr.merged || !mergedAt) {
+          skippedPrs.push({ pr: prNum, reason: 'not-merged' })
+          continue
+        }
+        const baseRepo = String(pr.baseRepository?.nameWithOwner || pr.base?.repo?.full_name || '').toLowerCase()
+        if (baseRepo && baseRepo !== repo.toLowerCase()) {
+          skippedPrs.push({ pr: prNum, reason: 'repo-mismatch' })
+          continue
+        }
+        const rawMergeSha = String(pr.mergeCommit?.oid || pr.merge_commit_sha || '').trim().toLowerCase()
+        const mergeSha = HEX_SHA_RE.test(rawMergeSha) ? rawMergeSha : ''
+        if (mergeSha && isShaInSet(mergeSha, revertedShas)) {
+          skippedPrs.push({ pr: prNum, reason: 'reverted' })
+          continue
+        }
+        if (hasLocalHead) {
+          if (mergeSha && baseRef && isCommitAncestor(mergeSha, baseRef, cwd)) {
+            skippedPrs.push({ pr: prNum, reason: 'already-in-base' })
+            continue
+          }
+          if (mergeSha && !isCommitAncestor(mergeSha, headRef, cwd)) {
+            skippedPrs.push({ pr: prNum, reason: 'not-in-head' })
+            continue
+          }
+          if (!mergeSha && requireDevBaseWhenNoLocalHead) {
+            skippedPrs.push({ pr: prNum, reason: 'missing-merge-commit' })
+            continue
+          }
+        } else if (requireDevBaseWhenNoLocalHead) {
+          const baseRefName = String(pr.baseRefName || pr.base?.ref || '')
+          if (baseRefName !== 'dev') {
+            skippedPrs.push({ pr: prNum, reason: 'base-not-dev' })
+            continue
+          }
+        }
+
+        const mergedAtMs = parseMs(mergedAt)
+        if (mergedAtMs === null) {
+          skippedPrs.push({ pr: prNum, reason: 'invalid-merged-at' })
+          continue
+        }
+
+        let hydratedPr = pr
+        if (pr.timelineItems?.pageInfo?.hasNextPage) {
+          const fullTimeline = await fetchPrTitleRenames({
+            apiBase: base,
+            owner: repoOwner,
+            name: repoName,
+            prNumber: prNum,
+            mergedAtMs,
+            initialTimeline: pr.timelineItems,
+            token,
+            fetchImpl,
+          })
+          hydratedPr = { ...hydratedPr, timelineItems: fullTimeline }
+        }
+
+        const lastEditedMs = pr.lastEditedAt ? parseMs(pr.lastEditedAt) : null
+        const needsEditHistory = pr.lastEditedAt !== null && pr.lastEditedAt !== undefined && pr.lastEditedAt !== ''
+          && (lastEditedMs === null || lastEditedMs > mergedAtMs)
+          && !Array.isArray(pr.userContentEdits?.nodes)
+        if (needsEditHistory && lastEditedMs !== null) {
+          const edits = await fetchPrUserContentEdits({
+            apiBase: base,
+            owner: repoOwner,
+            name: repoName,
+            prNumber: prNum,
+            mergedAtMs,
+            token,
+            fetchImpl,
+          })
+          hydratedPr = { ...hydratedPr, userContentEdits: edits }
+        }
+
+        const resolved = resolvePrTextAtMerge(hydratedPr)
+        if (!resolved.titleOk) {
+          skippedPrs.push({ pr: prNum, reason: resolved.titleReason })
+          continue
+        }
+        if (PURE_REVERT_PREFIX_RE.test(resolved.title.trim())) {
+          skippedPrs.push({ pr: prNum, reason: 'revert-pr' })
+          continue
+        }
+        if (!resolved.bodyOk) {
+          skippedPrs.push({ pr: prNum, reason: resolved.bodyReason })
+          continue
+        }
+
+        scannedPrs.push(prNum)
+        const extracted = extractEffectiveClosingIssueNumbers(`${resolved.title}\n${resolved.body}`, repo)
+        const closedForPr = new Set()
+        for (const num of extracted) {
+          if (num === prNum) continue
+          prIssues.add(num)
+          closedForPr.add(num)
+        }
+        issuesByPr.set(prNum, closedForPr)
+      } catch (err) {
+        errors.push({ pr: prNum, message: err?.message || String(err) })
+        if (!allowApiFailure) throw err
+      }
+    }
+  })
+
+  return {
+    prIssues,
+    issuesByPr,
+    scannedPrs: scannedPrs.sort((a, b) => a - b),
+    skippedPrs,
+    errors,
+  }
+}
+
+/**
  * Collect all effective closing issue numbers for `baseRef..headRef` from:
  *   1. Active (non-reverted) commit messages (including side-branch revert exclusion)
  *   2. Merged PR titles & bodies referenced by active merge/squash commits in the range
@@ -740,8 +957,9 @@ export async function collectClosingIssuesForRelease({
   fetchImpl = fetch,
   allowApiFailure = false,
   concurrency = 6,
+  range = null,
 } = {}) {
-  const { commits, revertedShas, revertedPrNumbers } = analyzeGitReleaseRange({
+  const { commits, revertedShas, revertedPrNumbers } = range || analyzeGitReleaseRange({
     baseRef,
     headRef,
     repo,
@@ -765,146 +983,32 @@ export async function collectClosingIssuesForRelease({
     encoding: 'utf8',
   }).status === 0
 
-  const base = apiBase.replace(/\/+$/u, '')
-  const prIssues = new Set()
   const issueSources = new Map()
-  const scannedPrs = []
-  const skippedPrs = []
-  const errors = []
-
   const addSource = (issueNum, label) => {
     if (!issueSources.has(issueNum)) issueSources.set(issueNum, new Set())
     issueSources.get(issueNum).add(label)
   }
   for (const n of commitIssues) addSource(n, 'commit')
 
-  if (mergedPrNums.length > 0 && (token || fetchImpl !== fetch)) {
-    const repoParts = String(repo || '').split('/')
-    if (repoParts.length !== 2 || !repoParts[0] || !repoParts[1]) {
-      throw new Error(`Invalid repository slug: ${String(repo)}`)
+  const verified = await verifyMergedPrsAtMerge({
+    prNumbers: mergedPrNums,
+    repo,
+    token,
+    apiBase,
+    baseRef,
+    headRef,
+    cwd,
+    revertedShas,
+    headRefExistsLocally,
+    fetchImpl,
+    allowApiFailure,
+    concurrency,
+  })
+  const { prIssues, issuesByPr, scannedPrs, skippedPrs, errors } = verified
+  for (const [prNum, closedSet] of issuesByPr.entries()) {
+    for (const num of closedSet) {
+      addSource(num, `PR #${prNum}`)
     }
-    const [repoOwner, repoName] = repoParts
-    const batches = []
-    for (let i = 0; i < mergedPrNums.length; i += GRAPHQL_PR_BATCH_SIZE) {
-      batches.push(mergedPrNums.slice(i, i + GRAPHQL_PR_BATCH_SIZE))
-    }
-
-    await runPool(batches, Math.min(concurrency, 4), async (batch) => {
-      let batchMap
-      try {
-        batchMap = await fetchMergedPrBatchViaGraphql({
-          apiBase: base,
-          owner: repoOwner,
-          name: repoName,
-          prNumbers: batch,
-          token,
-          fetchImpl,
-        })
-      } catch (err) {
-        for (const prNum of batch) {
-          errors.push({ pr: prNum, message: err?.message || String(err) })
-        }
-        if (!allowApiFailure) throw err
-        return
-      }
-
-      for (const prNum of batch) {
-        try {
-          const pr = batchMap.get(prNum)
-          if (!pr) {
-            skippedPrs.push({ pr: prNum, reason: 'not-found' })
-            continue
-          }
-          const mergedAt = pr.mergedAt ?? pr.merged_at
-          if (!pr.merged || !mergedAt) {
-            skippedPrs.push({ pr: prNum, reason: 'not-merged' })
-            continue
-          }
-          const baseRepo = String(pr.baseRepository?.nameWithOwner || pr.base?.repo?.full_name || '').toLowerCase()
-          if (baseRepo && baseRepo !== repo.toLowerCase()) {
-            skippedPrs.push({ pr: prNum, reason: 'repo-mismatch' })
-            continue
-          }
-          const rawMergeSha = String(pr.mergeCommit?.oid || pr.merge_commit_sha || '').trim().toLowerCase()
-          const mergeSha = HEX_SHA_RE.test(rawMergeSha) ? rawMergeSha : ''
-          if (mergeSha && isShaInSet(mergeSha, revertedShas)) {
-            skippedPrs.push({ pr: prNum, reason: 'reverted' })
-            continue
-          }
-          if (mergeSha && isCommitAncestor(mergeSha, baseRef, cwd)) {
-            skippedPrs.push({ pr: prNum, reason: 'already-in-base' })
-            continue
-          }
-          if (mergeSha && headRefExistsLocally && !isCommitAncestor(mergeSha, headRef, cwd)) {
-            skippedPrs.push({ pr: prNum, reason: 'not-in-head' })
-            continue
-          }
-
-          const mergedAtMs = parseMs(mergedAt)
-          if (mergedAtMs === null) {
-            skippedPrs.push({ pr: prNum, reason: 'invalid-merged-at' })
-            continue
-          }
-
-          let hydratedPr = pr
-          if (pr.timelineItems?.pageInfo?.hasNextPage) {
-            const fullTimeline = await fetchPrTitleRenames({
-              apiBase: base,
-              owner: repoOwner,
-              name: repoName,
-              prNumber: prNum,
-              mergedAtMs,
-              initialTimeline: pr.timelineItems,
-              token,
-              fetchImpl,
-            })
-            hydratedPr = { ...hydratedPr, timelineItems: fullTimeline }
-          }
-
-          const lastEditedMs = pr.lastEditedAt ? parseMs(pr.lastEditedAt) : null
-          const needsEditHistory = pr.lastEditedAt !== null && pr.lastEditedAt !== undefined && pr.lastEditedAt !== ''
-            && (lastEditedMs === null || lastEditedMs > mergedAtMs)
-            && !Array.isArray(pr.userContentEdits?.nodes)
-          if (needsEditHistory && lastEditedMs !== null) {
-            const edits = await fetchPrUserContentEdits({
-              apiBase: base,
-              owner: repoOwner,
-              name: repoName,
-              prNumber: prNum,
-              mergedAtMs,
-              token,
-              fetchImpl,
-            })
-            hydratedPr = { ...hydratedPr, userContentEdits: edits }
-          }
-
-          const resolved = resolvePrTextAtMerge(hydratedPr)
-          if (!resolved.titleOk) {
-            skippedPrs.push({ pr: prNum, reason: resolved.titleReason })
-            continue
-          }
-          if (PURE_REVERT_PREFIX_RE.test(resolved.title.trim())) {
-            skippedPrs.push({ pr: prNum, reason: 'revert-pr' })
-            continue
-          }
-          if (!resolved.bodyOk) {
-            skippedPrs.push({ pr: prNum, reason: resolved.bodyReason })
-            continue
-          }
-
-          scannedPrs.push(prNum)
-          const extracted = extractEffectiveClosingIssueNumbers(`${resolved.title}\n${resolved.body}`, repo)
-          for (const num of extracted) {
-            if (num === prNum) continue
-            prIssues.add(num)
-            addSource(num, `PR #${prNum}`)
-          }
-        } catch (err) {
-          errors.push({ pr: prNum, message: err?.message || String(err) })
-          if (!allowApiFailure) throw err
-        }
-      }
-    })
   }
 
   const confirmedMergedPrSet = new Set(scannedPrs)
@@ -936,7 +1040,7 @@ export async function collectClosingIssuesForRelease({
       mergedPrs: [...prIssues].sort((a, b) => a - b),
     },
     sourcesByIssue,
-    scannedPrs: scannedPrs.sort((a, b) => a - b),
+    scannedPrs,
     skippedPrs,
     revertedCount: revertedShas.size,
     errors,
@@ -1200,8 +1304,19 @@ async function main() {
   throw new Error(`Unsupported --mode: ${opts.mode}`)
 }
 
-const isCli = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-if (isCli) {
+function isExecutedAsCli(metaUrl) {
+  if (!process.argv[1]) return false
+  const entry = resolve(process.argv[1])
+  const self = fileURLToPath(metaUrl)
+  if (entry === self) return true
+  try {
+    return realpathSync(entry) === realpathSync(self)
+  } catch {
+    return false
+  }
+}
+
+if (isExecutedAsCli(import.meta.url)) {
   main().catch((err) => {
     process.stderr.write(`${err?.stack || err?.message || String(err)}\n`)
     process.exit(1)

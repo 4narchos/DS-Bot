@@ -14,9 +14,10 @@
 // Usage:
 //   node scripts/issue-housekeeping.mjs [--repo Fei-Craft/DS-Bot] [--dry-run] [--warn-days 7] [--close-days 7] [--max-actions 20] [--json]
 
+import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_API_BASE, DEFAULT_REPO } from './check-release-milestone.mjs'
+import { DEFAULT_API_BASE, DEFAULT_REPO, stripMarkdownCode } from './check-release-milestone.mjs'
 
 export const STALE_MARKER = '<!-- dsbot-stale-needs-info:v1 -->'
 export const MAX_PAGINATION_PAGES = 50
@@ -44,11 +45,9 @@ export const TRUSTED_BOT_LOGINS = Object.freeze(new Set([
 ]))
 
 const DUPLICATE_REF_RE = /(?:duplicate\s+of|duplicates?|dup\s+of|重复(?:单)?(?:[:：]\s*原单)?|原单(?:为|是)?)\s*#(\d+)\b/giu
-const DUPLICATE_NEG_OR_QUESTION_RE = /(?:\b(?:not|isn't|aren't|wasn't|weren't|no|never|neither|whether|maybe|possibly|probably)\b|不是|并非|非重复|不同根|根因不同|不同问题|[?？])/iu
-const FENCED_CODE_RE = /(?:```[\s\S]*?```|~~~[\s\S]*?~~~)/gu
-const INLINE_CODE_RE = /`[^`\r\n]*`/gu
-const HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu
-const BLOCKQUOTE_LINE_RE = /^\s*>/u
+const DUPLICATE_NEG_RE = /(?:\b(?:not|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|no\s+longer|never|neither|no\s+(?:a\s+)?(?:duplicates?|dup)|different\s+(?:root\s+cause|issue|bug|problem))\b|不是|并非|非重复|不同根|根因不同|不同问题)/iu
+const DUPLICATE_UNCERTAIN_RE = /(?:\b(?:whether|maybe|possibly|probably)\b|[?？])/iu
+const DUPLICATE_TOPIC_RE = /(?:\b(?:duplicates?|dup|different\s+(?:root\s+cause|issue|bug|problem))\b|重复|原单|不同根|根因不同|不同问题)/iu
 const ISSUE_REF_RE = /#(\d{1,6})\b/gu
 const BRANCH_ISSUE_RE = /^(?:fix|feat|feature|bug|bugfix|hotfix|docs|chore|refactor|perf|test|ci|issue|issues|wt|t3)\/(?:(?:hot|fix|feat|issue|gh|review|s\d+)[-_])?(\d{1,6})(?=[-_\/]|$)/iu
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -191,6 +190,7 @@ export function evaluateNeedsInfoIssue({
   events = [],
   comments = [],
   openPrReferencedIssues = new Set(),
+  nativeLinkedOpenPrCheck = null,
   isPinned = false,
   now = new Date(),
   warnAfterDays = 7,
@@ -213,6 +213,14 @@ export function evaluateNeedsInfoIssue({
   }
   if (openPrReferencedIssues.has(issue.number)) {
     return { action: 'skip', reason: 'has-open-pr' }
+  }
+  if (nativeLinkedOpenPrCheck) {
+    if (nativeLinkedOpenPrCheck.hasOpenLinkedPr) {
+      return { action: 'skip', reason: 'has-open-linked-pr' }
+    }
+    if (!nativeLinkedOpenPrCheck.complete) {
+      return { action: 'skip', reason: nativeLinkedOpenPrCheck.reason || 'linked-pr-check-incomplete' }
+    }
   }
 
   const nowMs = now instanceof Date ? now.getTime() : Number(now)
@@ -299,23 +307,82 @@ export function evaluateNeedsInfoIssue({
   }
 }
 
-function sanitizeDuplicateText(text) {
-  if (typeof text !== 'string' || text === '') return ''
-  return text
-    .replace(FENCED_CODE_RE, '\n')
-    .replace(HTML_COMMENT_RE, '\n')
-    .replace(INLINE_CODE_RE, ' ')
-    .split(/\r?\n/u)
-    .filter((line) => !BLOCKQUOTE_LINE_RE.test(line))
-    .filter((line) => !DUPLICATE_NEG_OR_QUESTION_RE.test(line))
-    .join('\n')
+function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
+  const claims = new Set()
+  const retracts = new Set()
+  let retractAll = false
+  if (typeof text !== 'string' || text === '') return { claims, retracts, retractAll }
+
+  const stripped = stripMarkdownCode(text, { stripBlockquotes: true, sentinel: '\x1f' })
+  for (const rawLine of stripped.split(/\r?\n/u)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    // Questions / speculative comments never authorize closing or count as firm assertions.
+    if (DUPLICATE_UNCERTAIN_RE.test(line)) continue
+
+    let prevClauseNegatedDup = false
+    const clauses = line.split(/[.,;。，；]+/u).map((c) => c.trim()).filter(Boolean)
+    for (const clause of clauses) {
+      const refsInClause = []
+      for (const m of clause.matchAll(ISSUE_REF_RE)) {
+        const n = Number(m[1])
+        if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) refsInClause.push(n)
+      }
+
+      const hasNeg = DUPLICATE_NEG_RE.test(clause)
+      const hasTopic = DUPLICATE_TOPIC_RE.test(clause)
+      if (hasNeg && hasTopic) {
+        prevClauseNegatedDup = true
+        if (refsInClause.length > 0) {
+          for (const n of refsInClause) retracts.add(n)
+        } else {
+          retractAll = true
+        }
+        continue
+      }
+
+      // Negation referencing specific issue(s) after a duplicate context (e.g. `Duplicate of #99, not #100`
+      // or continuation `Not a duplicate of #99, #100`).
+      if (hasNeg && refsInClause.length > 0) {
+        prevClauseNegatedDup = true
+        for (const n of refsInClause) retracts.add(n)
+        continue
+      }
+
+      const positiveMatches = []
+      for (const m of clause.matchAll(DUPLICATE_REF_RE)) {
+        const n = Number(m[1])
+        if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) positiveMatches.push(n)
+      }
+      if (positiveMatches.length > 0) {
+        prevClauseNegatedDup = false
+        for (const n of positiveMatches) claims.add(n)
+        continue
+      }
+
+      if (prevClauseNegatedDup && refsInClause.length > 0) {
+        for (const n of refsInClause) retracts.add(n)
+        continue
+      }
+      prevClauseNegatedDup = false
+    }
+  }
+
+  // If the same comment both claims and retracts the same target, fail closed (retraction wins).
+  for (const n of retracts) claims.delete(n)
+  if (retractAll) claims.clear()
+
+  return { claims, retracts, retractAll }
 }
 
 /**
- * Extract canonical issue numbers from:
- *   1. GitHub timeline `marked_as_duplicate` events (honoring `unmarked_as_duplicate`).
+ * Extract an unambiguous canonical issue number from:
+ *   1. GitHub timeline `marked_as_duplicate` / `unmarked_as_duplicate` events.
  *   2. Maintainer-authored (`OWNER` / `MEMBER` / `COLLABORATOR`) comments after stripping
- *      code blocks, HTML comments, blockquotes, and lines containing negation or questions.
+ *      Markdown code blocks, HTML comments, blockquotes, and questions.
+ * Replays timeline events and maintainer comments chronologically so subsequent maintainer
+ * retractions (`Not a duplicate of #99`, `不是重复单`) invalidate earlier marks/comments,
+ * and conflicting targets fail closed (return `[]`) instead of auto-closing on ambiguity.
  * External comments and untrusted bodies are never trusted to close issues.
  */
 function extractDuplicateEventTarget(ev, selfNum) {
@@ -331,69 +398,128 @@ function extractDuplicateEventTarget(ev, selfNum) {
 
 export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comments = [] } = {}) {
   const selfNum = Number(issue?.number || 0)
-  const markedEvents = []
-  const unmarkedTargets = new Map()
-  let globalUnmarkedAtMs = null
   let latestReopenedMs = null
+  const stream = []
+  let seq = 0
 
   for (const ev of timelineEvents || []) {
     const evMs = parseMs(ev?.created_at)
     if (ev?.event === 'reopened') {
-      latestReopenedMs = evMs !== null
-        ? Math.max(latestReopenedMs ?? 0, evMs)
-        : Number.POSITIVE_INFINITY
+      if (evMs === null) return []
+      latestReopenedMs = Math.max(latestReopenedMs ?? 0, evMs)
     } else if (ev?.event === 'marked_as_duplicate') {
       const target = extractDuplicateEventTarget(ev, selfNum)
       if (target > 0) {
-        markedEvents.push({ target, ms: evMs })
+        stream.push({ kind: 'mark', target, ms: evMs, tiePriority: 0, seq: seq++ })
       }
     } else if (ev?.event === 'unmarked_as_duplicate') {
       const target = extractDuplicateEventTarget(ev, selfNum)
       if (target > 0) {
-        const prev = unmarkedTargets.get(target)
-        unmarkedTargets.set(target, evMs !== null ? Math.max(prev ?? 0, evMs) : Number.POSITIVE_INFINITY)
+        stream.push({ kind: 'unmark', target, ms: evMs, tiePriority: 2, seq: seq++ })
       } else if (!ev?.canonical?.number || Number(ev.canonical.number) !== selfNum) {
-        globalUnmarkedAtMs = evMs !== null
-          ? Math.max(globalUnmarkedAtMs ?? 0, evMs)
-          : Number.POSITIVE_INFINITY
+        stream.push({ kind: 'unmark_all', ms: evMs, tiePriority: 2, seq: seq++ })
       }
     }
   }
 
-  // Reopening an auto-closed duplicate invalidates all prior duplicate marks/comments so it can
-  // never enter an infinite re-close loop unless re-marked after the reopen.
-  const activeTimeline = new Set()
-  for (const { target, ms } of markedEvents) {
-    if (latestReopenedMs !== null && (ms === null || ms <= latestReopenedMs)) continue
-    if (globalUnmarkedAtMs !== null && (ms === null || ms <= globalUnmarkedAtMs)) continue
-    const unmarkedMs = unmarkedTargets.get(target)
-    if (unmarkedMs !== undefined && (ms === null || ms <= unmarkedMs)) continue
-    activeTimeline.add(target)
-  }
-  if (activeTimeline.size > 0) return [...activeTimeline].sort((a, b) => a - b)
-
-  const fromMaintainerText = new Set()
   for (const comment of comments || []) {
     if (!isMaintainerComment(comment)) continue
     const commentMs = parseMs(comment.created_at)
-    if (latestReopenedMs !== null && (commentMs === null || commentMs <= latestReopenedMs)) {
+    const parsed = analyzeMaintainerDuplicateComment(String(comment.body || ''), selfNum)
+    if (parsed.claims.size === 0 && parsed.retracts.size === 0 && !parsed.retractAll) continue
+    const hasRetract = parsed.retractAll || parsed.retracts.size > 0
+    stream.push({
+      kind: 'comment',
+      claims: parsed.claims,
+      retracts: parsed.retracts,
+      retractAll: parsed.retractAll,
+      ms: commentMs,
+      // On exact same-second ties, retractions run after positive claims so retractions win fail-closed.
+      tiePriority: hasRetract && parsed.claims.size === 0 ? 2 : 1,
+      seq: seq++,
+    })
+  }
+
+  // Reopening an auto-closed duplicate invalidates all prior marks/comments (and any
+  // dateless entries) so it can never enter an infinite re-close loop.
+  const postReopen = stream.filter((item) => {
+    if (latestReopenedMs === null) return true
+    return item.ms !== null && item.ms > latestReopenedMs
+  })
+  if (postReopen.length === 0) return []
+
+  // When both dated and dateless items exist, place dateless retractions/unmarks at the end
+  // (fail-closed so an undated retraction always invalidates) and dateless claims at the start.
+  const hasDated = postReopen.some((item) => item.ms !== null)
+  const effectiveMs = (item) => {
+    if (item.ms !== null) return item.ms
+    if (!hasDated) return 0
+    const isNegative = item.kind === 'unmark' || item.kind === 'unmark_all'
+      || (item.kind === 'comment' && (item.retractAll || item.retracts.size > 0))
+    return isNegative ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY
+  }
+
+  postReopen.sort((a, b) => {
+    const ma = effectiveMs(a)
+    const mb = effectiveMs(b)
+    if (ma !== mb) return ma - mb
+    if (a.tiePriority !== b.tiePriority) return a.tiePriority - b.tiePriority
+    return a.seq - b.seq
+  })
+
+  const activeTargets = new Set()
+  let ambiguous = false
+
+  const applyPositiveTarget = (target) => {
+    if (ambiguous) return
+    if (activeTargets.size > 0 && !activeTargets.has(target)) {
+      activeTargets.clear()
+      ambiguous = true
+      return
+    }
+    activeTargets.add(target)
+  }
+
+  for (const item of postReopen) {
+    if (item.kind === 'unmark_all') {
+      activeTargets.clear()
+      ambiguous = false
       continue
     }
-    if (globalUnmarkedAtMs !== null && (commentMs === null || commentMs <= globalUnmarkedAtMs)) {
+    if (item.kind === 'unmark') {
+      activeTargets.delete(item.target)
+      if (activeTargets.size === 0) ambiguous = false
       continue
     }
-    const clean = sanitizeDuplicateText(String(comment.body || ''))
-    for (const match of clean.matchAll(DUPLICATE_REF_RE)) {
-      const n = Number(match[1])
-      if (!Number.isSafeInteger(n) || n <= 0 || n === selfNum) continue
-      const unmarkedMs = unmarkedTargets.get(n)
-      if (unmarkedMs !== undefined && (commentMs === null || commentMs <= unmarkedMs)) {
+    if (item.kind === 'mark') {
+      applyPositiveTarget(item.target)
+      continue
+    }
+    if (item.kind === 'comment') {
+      if (item.retractAll) {
+        activeTargets.clear()
+        ambiguous = false
         continue
       }
-      fromMaintainerText.add(n)
+      for (const n of item.retracts) {
+        activeTargets.delete(n)
+      }
+      if (item.retracts.size > 0 && activeTargets.size === 0) {
+        ambiguous = false
+      }
+      if (item.claims.size > 1) {
+        activeTargets.clear()
+        ambiguous = true
+        continue
+      }
+      for (const n of item.claims) {
+        applyPositiveTarget(n)
+      }
     }
   }
-  return [...fromMaintainerText].sort((a, b) => a - b)
+
+  if (ambiguous || activeTargets.size !== 1) return []
+  return [...activeTargets].sort((a, b) => a - b)
 }
 
 /**
@@ -405,6 +531,7 @@ export function evaluateDuplicateIssue({
   canonicalNumbers = [],
   canonicalIssuesByNum = new Map(),
   openPrReferencedIssues = new Set(),
+  nativeLinkedOpenPrCheck = null,
   timelineEvents = [],
   isPinned = false,
 } = {}) {
@@ -425,6 +552,14 @@ export function evaluateDuplicateIssue({
   }
   if (openPrReferencedIssues.has(issue.number)) {
     return { action: 'skip', reason: 'has-open-pr' }
+  }
+  if (nativeLinkedOpenPrCheck) {
+    if (nativeLinkedOpenPrCheck.hasOpenLinkedPr) {
+      return { action: 'skip', reason: 'has-open-linked-pr' }
+    }
+    if (!nativeLinkedOpenPrCheck.complete) {
+      return { action: 'skip', reason: nativeLinkedOpenPrCheck.reason || 'linked-pr-check-incomplete' }
+    }
   }
   if (!Array.isArray(canonicalNumbers) || canonicalNumbers.length === 0) {
     return { action: 'skip', reason: 'no-canonical-ref' }
@@ -481,6 +616,7 @@ async function githubJson(url, {
   body = null,
   accept = 'application/vnd.github+json',
   allowedOrigin = '',
+  idempotent = method === 'GET' || method === 'PATCH',
   fetchImpl = fetch,
 } = {}) {
   const safeUrl = allowedOrigin ? assertSameOrigin(url, allowedOrigin) : url
@@ -492,27 +628,49 @@ async function githubJson(url, {
   if (token) headers.Authorization = `Bearer ${token}`
   if (body !== null) headers['Content-Type'] = 'application/json'
 
-  const res = await fetchImpl(safeUrl, {
-    method,
-    headers,
-    ...(body !== null ? { body: JSON.stringify(body) } : {}),
-  })
-  const text = await res.text()
-  let data = null
-  if (text) {
+  // Only retry idempotent requests (GET / PATCH / read-only GraphQL) on transient
+  // network resets or 5xx so POST comments can never duplicate.
+  const maxAttempts = idempotent ? 2 : 1
+  let lastErr = null
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      data = JSON.parse(text)
+      const res = await fetchImpl(safeUrl, {
+        method,
+        headers,
+        ...(body !== null ? { body: JSON.stringify(body) } : {}),
+      })
+      if (res.status >= 500 && attempt + 1 < maxAttempts) {
+        lastErr = new Error(`GitHub API ${res.status} (${safeUrl})`)
+        lastErr.status = res.status
+        continue
+      }
+      const text = await res.text()
+      let data = null
+      if (text) {
+        try {
+          data = JSON.parse(text)
+        } catch (err) {
+          if (res.ok) {
+            const parseErr = new Error(`Invalid JSON from GitHub API (${safeUrl})`, { cause: err })
+            parseErr.status = res.status
+            throw parseErr
+          }
+          data = null
+        }
+      }
+      if (!res.ok) {
+        const err = new Error(`GitHub API ${res.status} (${safeUrl}): ${data?.message || text.slice(0, 200) || `HTTP ${res.status}`}`)
+        err.status = res.status
+        throw err
+      }
+      return { data, link: res.headers?.get?.('link') || '' }
     } catch (err) {
-      if (res.ok) throw new Error(`Invalid JSON from GitHub API (${safeUrl})`, { cause: err })
-      data = null
+      lastErr = err
+      if (attempt + 1 < maxAttempts && (!err.status || err.status >= 500)) continue
+      throw err
     }
   }
-  if (!res.ok) {
-    const err = new Error(`GitHub API ${res.status} (${safeUrl}): ${data?.message || text.slice(0, 200) || `HTTP ${res.status}`}`)
-    err.status = res.status
-    throw err
-  }
-  return { data, link: res.headers?.get?.('link') || '' }
+  throw lastErr
 }
 
 export async function paginate(url, opts = {}) {
@@ -534,6 +692,290 @@ export async function paginate(url, opts = {}) {
     nextUrl = m ? assertSameOrigin(m[1], allowedOrigin) : ''
   }
   return items
+}
+
+async function githubGraphql(apiBase, { query, variables = {}, token = '', allowedOrigin = '', fetchImpl = fetch } = {}) {
+  const base = apiBase.replace(/\/+$/u, '')
+  const { data } = await githubJson(`${base}/graphql`, {
+    token,
+    method: 'POST',
+    body: { query, variables },
+    allowedOrigin,
+    idempotent: true,
+    fetchImpl,
+  })
+  if (!data || typeof data !== 'object') {
+    throw new Error(`Invalid GraphQL response from GitHub API (${base}/graphql)`)
+  }
+  return data
+}
+
+/**
+ * Paginate GitHub GraphQL for native Development-sidebar PR links (`closedByPullRequestsReferences`
+ * and `CONNECTED_EVENT` / `DISCONNECTED_EVENT` timeline items) on `issueNumber`.
+ * Fails closed (`complete: false`) whenever the query errors, returns redacted/null nodes,
+ * lacks cursors, or hits the pagination cap before exhausting pages.
+ */
+export async function fetchIssueNativeLinkedOpenPrs({
+  apiBase = DEFAULT_API_BASE,
+  repo = DEFAULT_REPO,
+  issueNumber,
+  token = '',
+  allowedOrigin = '',
+  maxPages = MAX_PAGINATION_PAGES,
+  fetchImpl = fetch,
+} = {}) {
+  const repoParts = String(repo || '').split('/')
+  if (repoParts.length !== 2 || !repoParts[0] || !repoParts[1]) {
+    return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+  }
+  const [owner, name] = repoParts
+  const origin = allowedOrigin || new URL(apiBase).origin
+
+  const initialQuery = `
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        issue(number: $number) {
+          closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              number
+              state
+              repository { nameWithOwner }
+            }
+          }
+          timelineItems(first: 100, itemTypes: [CONNECTED_EVENT, DISCONNECTED_EVENT]) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on ConnectedEvent {
+                createdAt
+                subject {
+                  __typename
+                  ... on PullRequest {
+                    number
+                    state
+                    repository { nameWithOwner }
+                  }
+                }
+              }
+              ... on DisconnectedEvent {
+                createdAt
+                subject {
+                  __typename
+                  ... on PullRequest {
+                    number
+                    state
+                    repository { nameWithOwner }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `
+
+  const refsPageQuery = `
+    query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+      repository(owner: $owner, name: $name) {
+        issue(number: $number) {
+          closedByPullRequestsReferences(first: 100, after: $after, includeClosedPrs: false) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              number
+              state
+              repository { nameWithOwner }
+            }
+          }
+        }
+      }
+    }
+  `
+
+  const timelinePageQuery = `
+    query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+      repository(owner: $owner, name: $name) {
+        issue(number: $number) {
+          timelineItems(first: 100, after: $after, itemTypes: [CONNECTED_EVENT, DISCONNECTED_EVENT]) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on ConnectedEvent {
+                createdAt
+                subject {
+                  __typename
+                  ... on PullRequest {
+                    number
+                    state
+                    repository { nameWithOwner }
+                  }
+                }
+              }
+              ... on DisconnectedEvent {
+                createdAt
+                subject {
+                  __typename
+                  ... on PullRequest {
+                    number
+                    state
+                    repository { nameWithOwner }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `
+
+  try {
+    const resp = await githubGraphql(apiBase, {
+      query: initialQuery,
+      variables: { owner, name, number: Number(issueNumber) },
+      token,
+      allowedOrigin: origin,
+      fetchImpl,
+    })
+    if (Array.isArray(resp.errors) && resp.errors.length > 0) {
+      return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+    }
+    const issueData = resp.data?.repository?.issue
+    const refsConn = issueData?.closedByPullRequestsReferences
+    const tlConn = issueData?.timelineItems
+    if (!refsConn || !Array.isArray(refsConn.nodes) || !tlConn || !Array.isArray(tlConn.nodes)) {
+      return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+    }
+
+    const openPrSet = new Set()
+    const inspectRefNodes = (nodes) => {
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object') return { ok: false }
+        if (typeof node.state !== 'string' || !node.state) return { ok: false }
+        if (node.state.toUpperCase() === 'OPEN') {
+          const n = Number(node.number)
+          if (Number.isSafeInteger(n) && n > 0) openPrSet.add(n)
+          else return { ok: false }
+        }
+      }
+      return { ok: true }
+    }
+
+    // 1. Inspect and paginate `closedByPullRequestsReferences`
+    let refInspect = inspectRefNodes(refsConn.nodes)
+    if (!refInspect.ok) {
+      return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+    }
+    if (openPrSet.size > 0) {
+      return { hasOpenLinkedPr: true, complete: true, reason: 'has-open-linked-pr', openPrNumbers: [...openPrSet].sort((a, b) => a - b) }
+    }
+    let refHasNext = Boolean(refsConn.pageInfo?.hasNextPage)
+    let refAfter = refsConn.pageInfo?.endCursor || null
+    for (let page = 1; refHasNext; page += 1) {
+      if (page >= maxPages || !refAfter) {
+        return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+      }
+      const nextResp = await githubGraphql(apiBase, {
+        query: refsPageQuery,
+        variables: { owner, name, number: Number(issueNumber), after: refAfter },
+        token,
+        allowedOrigin: origin,
+        fetchImpl,
+      })
+      if (Array.isArray(nextResp.errors) && nextResp.errors.length > 0) {
+        return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+      }
+      const nextConn = nextResp.data?.repository?.issue?.closedByPullRequestsReferences
+      if (!nextConn || !Array.isArray(nextConn.nodes)) {
+        return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+      }
+      refInspect = inspectRefNodes(nextConn.nodes)
+      if (!refInspect.ok) {
+        return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+      }
+      if (openPrSet.size > 0) {
+        return { hasOpenLinkedPr: true, complete: true, reason: 'has-open-linked-pr', openPrNumbers: [...openPrSet].sort((a, b) => a - b) }
+      }
+      refHasNext = Boolean(nextConn.pageInfo?.hasNextPage)
+      refAfter = nextConn.pageInfo?.endCursor || null
+    }
+
+    // 2. Inspect and paginate `CONNECTED_EVENT` / `DISCONNECTED_EVENT` timeline items
+    const connectedPrs = new Map()
+    const applyTimelineNodes = (nodes) => {
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object') return { ok: false }
+        const type = node.__typename
+        if (type === 'ConnectedEvent') {
+          const subj = node.subject
+          if (!subj || typeof subj !== 'object') return { ok: false }
+          const isPr = subj.__typename === 'PullRequest' || (subj.__typename === undefined && 'state' in subj)
+          if (!isPr) continue
+          const num = Number(subj.number)
+          if (!Number.isSafeInteger(num) || num <= 0 || typeof subj.state !== 'string' || !subj.state) {
+            return { ok: false }
+          }
+          const key = `${String(subj.repository?.nameWithOwner || repo).toLowerCase()}#${num}`
+          connectedPrs.set(key, { number: num, state: subj.state.toUpperCase() })
+        } else if (type === 'DisconnectedEvent') {
+          const subj = node.subject
+          if (!subj || typeof subj !== 'object') continue
+          const isPr = subj.__typename === 'PullRequest' || (subj.__typename === undefined && 'state' in subj)
+          if (!isPr) continue
+          const num = Number(subj.number)
+          if (Number.isSafeInteger(num) && num > 0) {
+            const key = `${String(subj.repository?.nameWithOwner || repo).toLowerCase()}#${num}`
+            connectedPrs.delete(key)
+          }
+        }
+      }
+      return { ok: true }
+    }
+
+    let tlApply = applyTimelineNodes(tlConn.nodes)
+    if (!tlApply.ok) {
+      return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+    }
+    let tlHasNext = Boolean(tlConn.pageInfo?.hasNextPage)
+    let tlAfter = tlConn.pageInfo?.endCursor || null
+    for (let page = 1; tlHasNext; page += 1) {
+      if (page >= maxPages || !tlAfter) {
+        return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+      }
+      const nextResp = await githubGraphql(apiBase, {
+        query: timelinePageQuery,
+        variables: { owner, name, number: Number(issueNumber), after: tlAfter },
+        token,
+        allowedOrigin: origin,
+        fetchImpl,
+      })
+      if (Array.isArray(nextResp.errors) && nextResp.errors.length > 0) {
+        return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+      }
+      const nextConn = nextResp.data?.repository?.issue?.timelineItems
+      if (!nextConn || !Array.isArray(nextConn.nodes)) {
+        return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+      }
+      tlApply = applyTimelineNodes(nextConn.nodes)
+      if (!tlApply.ok) {
+        return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+      }
+      tlHasNext = Boolean(nextConn.pageInfo?.hasNextPage)
+      tlAfter = nextConn.pageInfo?.endCursor || null
+    }
+
+    for (const entry of connectedPrs.values()) {
+      if (entry.state === 'OPEN') openPrSet.add(entry.number)
+    }
+    if (openPrSet.size > 0) {
+      return { hasOpenLinkedPr: true, complete: true, reason: 'has-open-linked-pr', openPrNumbers: [...openPrSet].sort((a, b) => a - b) }
+    }
+    return { hasOpenLinkedPr: false, complete: true, reason: 'ok', openPrNumbers: [] }
+  } catch {
+    return { hasOpenLinkedPr: false, complete: false, reason: 'linked-pr-check-incomplete', openPrNumbers: [] }
+  }
 }
 
 export async function runIssueHousekeeping({
@@ -560,7 +1002,22 @@ export async function runIssueHousekeeping({
   const actions = []
   const skipped = []
   const closedIssues = new Set()
+  const linkedPrCache = new Map()
   let remainingBudget = Math.max(0, Number(maxActions) || 0)
+
+  const getNativeLinkedOpenPrCheck = async (issueNumber) => {
+    if (linkedPrCache.has(issueNumber)) return linkedPrCache.get(issueNumber)
+    const check = await fetchIssueNativeLinkedOpenPrs({
+      apiBase: base,
+      repo,
+      issueNumber,
+      token,
+      allowedOrigin,
+      fetchImpl,
+    })
+    linkedPrCache.set(issueNumber, check)
+    return check
+  }
 
   const takeAction = async (entry, execFn) => {
     if (remainingBudget <= 0) {
@@ -596,13 +1053,24 @@ export async function runIssueHousekeeping({
         else throw err
       }
     }
-    const verdict = evaluateDuplicateIssue({
+    let verdict = evaluateDuplicateIssue({
       issue,
       canonicalNumbers,
       canonicalIssuesByNum: canonicalCache,
       openPrReferencedIssues,
       timelineEvents,
     })
+    if (verdict.action === 'close') {
+      const nativeLinkedOpenPrCheck = await getNativeLinkedOpenPrCheck(issue.number)
+      verdict = evaluateDuplicateIssue({
+        issue,
+        canonicalNumbers,
+        canonicalIssuesByNum: canonicalCache,
+        openPrReferencedIssues,
+        nativeLinkedOpenPrCheck,
+        timelineEvents,
+      })
+    }
     if (verdict.action === 'close') {
       const acted = await takeAction({ kind: 'duplicate', action: 'close', issue: issue.number, ...verdict }, async () => {
         await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
@@ -633,7 +1101,7 @@ export async function runIssueHousekeeping({
       paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/events?per_page=100`, reqOpts),
       paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/comments?per_page=100`, reqOpts),
     ])
-    const verdict = evaluateNeedsInfoIssue({
+    let verdict = evaluateNeedsInfoIssue({
       issue,
       events,
       comments,
@@ -642,6 +1110,19 @@ export async function runIssueHousekeeping({
       warnAfterDays,
       closeAfterWarnDays,
     })
+    if (verdict.action === 'warn' || verdict.action === 'close') {
+      const nativeLinkedOpenPrCheck = await getNativeLinkedOpenPrCheck(issue.number)
+      verdict = evaluateNeedsInfoIssue({
+        issue,
+        events,
+        comments,
+        openPrReferencedIssues,
+        nativeLinkedOpenPrCheck,
+        now,
+        warnAfterDays,
+        closeAfterWarnDays,
+      })
+    }
     if (verdict.action === 'warn') {
       await takeAction({ kind: 'needs-info', action: 'warn', issue: issue.number, ...verdict }, async () => {
         await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
@@ -728,8 +1209,19 @@ async function main() {
   }
 }
 
-const isCli = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-if (isCli) {
+function isExecutedAsCli(metaUrl) {
+  if (!process.argv[1]) return false
+  const entry = resolve(process.argv[1])
+  const self = fileURLToPath(metaUrl)
+  if (entry === self) return true
+  try {
+    return realpathSync(entry) === realpathSync(self)
+  } catch {
+    return false
+  }
+}
+
+if (isExecutedAsCli(import.meta.url)) {
   main().catch((err) => {
     process.stderr.write(`${err?.stack || err?.message || String(err)}\n`)
     process.exit(1)

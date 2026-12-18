@@ -7,6 +7,7 @@ import {
   evaluateNeedsInfoIssue,
   extractCanonicalIssueNumbers,
   extractIssueNumbersFromBranchName,
+  fetchIssueNativeLinkedOpenPrs,
   isIssuePinned,
   paginate,
   runIssueHousekeeping,
@@ -648,6 +649,18 @@ describe('issue-housekeeping', () => {
     }
     const fetchImpl = async (url, init = {}) => {
       const method = init.method || 'GET'
+      if (url.endsWith('/graphql')) {
+        return jsonResp({
+          data: {
+            repository: {
+              issue: {
+                closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              },
+            },
+          },
+        })
+      }
       if (method !== 'GET') writes.push({ method, url })
       if (url.includes('/pulls?state=open')) return jsonResp([])
       if (url.includes('labels=duplicate')) return jsonResp([dualIssue])
@@ -682,6 +695,18 @@ describe('issue-housekeeping', () => {
     const dupGone = { number: 31, state: 'open', labels: [{ name: 'duplicate' }] }
     const fetchImpl = async (url, init = {}) => {
       const method = init.method || 'GET'
+      if (url.endsWith('/graphql')) {
+        return jsonResp({
+          data: {
+            repository: {
+              issue: {
+                closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              },
+            },
+          },
+        })
+      }
       if (method !== 'GET') writes.push({ method, url, body: init.body ? JSON.parse(init.body) : null })
       if (url.includes('/pulls?state=open')) return jsonResp([])
       if (url.includes('labels=duplicate')) return jsonResp([dupCompleted, dupGone])
@@ -759,5 +784,361 @@ describe('issue-housekeeping', () => {
     assert.equal(res.actions.length, 0)
     assert.ok(res.skipped.some((s) => s.kind === 'duplicate' && s.issue === 40 && s.reason === 'pinned-issue'))
     assert.ok(res.skipped.some((s) => s.kind === 'needs-info' && s.issue === 41 && s.reason === 'pinned-issue'))
+  })
+
+  it('protects issues linked to open PRs via GitHub Development sidebar (GraphQL pagination) and fails closed on incomplete/error queries (P1-3)', async () => {
+    // 1. Multi-page closedByPullRequestsReferences finds open PR on page 2
+    let refPageCalls = 0
+    const pagedRef = await fetchIssueNativeLinkedOpenPrs({
+      repo: 'Fei-Craft/DS-Bot',
+      issueNumber: 500,
+      token: 'fake',
+      fetchImpl: async (url, init = {}) => {
+        const { variables } = JSON.parse(init.body)
+        refPageCalls += 1
+        if (!variables.after) {
+          return jsonResp({
+            data: {
+              repository: {
+                issue: {
+                  closedByPullRequestsReferences: {
+                    pageInfo: { hasNextPage: true, endCursor: 'r-p2' },
+                    nodes: [{ number: 1001, state: 'CLOSED', repository: { nameWithOwner: 'Fei-Craft/DS-Bot' } }],
+                  },
+                  timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                },
+              },
+            },
+          })
+        }
+        return jsonResp({
+          data: {
+            repository: {
+              issue: {
+                closedByPullRequestsReferences: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [{ number: 1002, state: 'OPEN', repository: { nameWithOwner: 'Fei-Craft/DS-Bot' } }],
+                },
+              },
+            },
+          },
+        })
+      },
+    })
+    assert.equal(refPageCalls, 2)
+    assert.equal(pagedRef.complete, true)
+    assert.equal(pagedRef.hasOpenLinkedPr, true)
+    assert.deepEqual(pagedRef.openPrNumbers, [1002])
+
+    // 2. ConnectedEvent followed by DisconnectedEvent on page 2 -> no longer open-linked
+    const disconnectedCheck = await fetchIssueNativeLinkedOpenPrs({
+      repo: 'Fei-Craft/DS-Bot',
+      issueNumber: 501,
+      token: 'fake',
+      fetchImpl: async (url, init = {}) => {
+        const { variables } = JSON.parse(init.body)
+        if (!variables.after) {
+          return jsonResp({
+            data: {
+              repository: {
+                issue: {
+                  closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                  timelineItems: {
+                    pageInfo: { hasNextPage: true, endCursor: 'tl-p2' },
+                    nodes: [{
+                      __typename: 'ConnectedEvent',
+                      createdAt: daysAgo(5),
+                      subject: { __typename: 'PullRequest', number: 1003, state: 'OPEN', repository: { nameWithOwner: 'Fei-Craft/DS-Bot' } },
+                    }],
+                  },
+                },
+              },
+            },
+          })
+        }
+        return jsonResp({
+          data: {
+            repository: {
+              issue: {
+                timelineItems: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [{
+                    __typename: 'DisconnectedEvent',
+                    createdAt: daysAgo(2),
+                    subject: { __typename: 'PullRequest', number: 1003, state: 'OPEN', repository: { nameWithOwner: 'Fei-Craft/DS-Bot' } },
+                  }],
+                },
+              },
+            },
+          },
+        })
+      },
+    })
+    assert.equal(disconnectedCheck.complete, true)
+    assert.equal(disconnectedCheck.hasOpenLinkedPr, false)
+
+    // 3. Incomplete pagination (hasNextPage without cursor, maxPages cap, GraphQL errors, redacted null node) all fail closed
+    for (const badResponse of [
+      () => jsonResp({ errors: [{ message: 'Rate limit exceeded' }] }),
+      () => jsonResp({
+        data: {
+          repository: {
+            issue: {
+              closedByPullRequestsReferences: { pageInfo: { hasNextPage: true, endCursor: null }, nodes: [] },
+              timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            },
+          },
+        },
+      }),
+      () => jsonResp({
+        data: {
+          repository: {
+            issue: {
+              closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [null] },
+              timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            },
+          },
+        },
+      }),
+      () => jsonResp({
+        data: {
+          repository: {
+            issue: {
+              closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              timelineItems: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{ __typename: 'ConnectedEvent', createdAt: daysAgo(1), subject: null }],
+              },
+            },
+          },
+        },
+      }),
+    ]) {
+      const incomplete = await fetchIssueNativeLinkedOpenPrs({
+        repo: 'Fei-Craft/DS-Bot',
+        issueNumber: 502,
+        token: 'fake',
+        fetchImpl: async () => badResponse(),
+      })
+      assert.equal(incomplete.complete, false)
+      assert.equal(incomplete.reason, 'linked-pr-check-incomplete')
+    }
+
+    // 4. End-to-end runIssueHousekeeping: PR with NO #N/URL/branch ref (Development sidebar only)
+    //    blocks duplicate close (#60) and needs-info close (#61), while incomplete GraphQL skips (#62) with 0 writes.
+    const writes = []
+    const dupSidebar = { number: 60, state: 'open', labels: [{ name: 'duplicate' }] }
+    const needsInfoSidebar = { number: 61, state: 'open', user: { login: 'rep' }, labels: [{ name: 'needs-info' }] }
+    const needsInfoIncomplete = { number: 62, state: 'open', user: { login: 'rep2' }, labels: [{ name: 'needs-info' }] }
+    const fetchImpl = async (url, init = {}) => {
+      const method = init.method || 'GET'
+      if (url.endsWith('/graphql')) {
+        const { variables } = JSON.parse(init.body)
+        if (variables.number === 60) {
+          return jsonResp({
+            data: {
+              repository: {
+                issue: {
+                  closedByPullRequestsReferences: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [{ number: 7001, state: 'OPEN', repository: { nameWithOwner: 'Fei-Craft/DS-Bot' } }],
+                  },
+                  timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                },
+              },
+            },
+          })
+        }
+        if (variables.number === 61) {
+          return jsonResp({
+            data: {
+              repository: {
+                issue: {
+                  closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                  timelineItems: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [{
+                      __typename: 'ConnectedEvent',
+                      createdAt: daysAgo(1),
+                      subject: { __typename: 'PullRequest', number: 7002, state: 'OPEN', repository: { nameWithOwner: 'Fei-Craft/DS-Bot' } },
+                    }],
+                  },
+                },
+              },
+            },
+          })
+        }
+        // Issue #62: simulate GraphQL 500 error -> fail closed
+        return { ok: false, status: 500, headers: { get: () => '' }, text: async () => 'Server Error' }
+      }
+      if (method !== 'GET') writes.push({ method, url })
+      if (url.includes('/pulls?state=open')) {
+        // Open PR has zero textual mention of #60 or #61
+        return jsonResp([{ number: 7001, title: 'Fix timeout', head: { ref: 'fix/timeout' }, body: 'No issue number here' }])
+      }
+      if (url.includes('labels=duplicate')) return jsonResp([dupSidebar])
+      if (url.includes('labels=needs-info')) return jsonResp([needsInfoSidebar, needsInfoIncomplete])
+      if (url.includes('/issues/60/timeline')) return jsonResp([{ event: 'marked_as_duplicate', canonical: { number: 600 }, created_at: daysAgo(5) }])
+      if (url.includes('/issues/600')) return jsonResp({ number: 600, state: 'closed', state_reason: 'completed' })
+      if (url.includes('/events')) return jsonResp([{ event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(20) }])
+      if (url.includes('/issues/61/comments') || url.includes('/issues/62/comments')) {
+        return jsonResp([{
+          created_at: daysAgo(10),
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: `${STALE_MARKER}\nreminder`,
+        }])
+      }
+      if (url.includes('/comments')) return jsonResp([])
+      return jsonResp({})
+    }
+
+    const res = await runIssueHousekeeping({
+      repo: 'Fei-Craft/DS-Bot',
+      token: 'fake',
+      dryRun: false,
+      now: NOW,
+      fetchImpl,
+    })
+
+    assert.equal(writes.length, 0)
+    assert.equal(res.actions.length, 0)
+    assert.ok(res.skipped.some((s) => s.kind === 'duplicate' && s.issue === 60 && s.reason === 'has-open-linked-pr'))
+    assert.ok(res.skipped.some((s) => s.kind === 'needs-info' && s.issue === 61 && s.reason === 'has-open-linked-pr'))
+    assert.ok(res.skipped.some((s) => s.kind === 'needs-info' && s.issue === 62 && s.reason === 'linked-pr-check-incomplete'))
+  })
+
+  it('invalidates prior duplicate targets when a maintainer later retracts or points to a conflicting target, and skips ambiguous evidence (P2-2)', () => {
+    const dupIssue = { number: 800, state: 'open', labels: [{ name: 'duplicate' }] }
+
+    // 1. Maintainer posts `Duplicate of #99`, then later `Not a duplicate of #99` -> invalidated
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(5) },
+          { author_association: 'MEMBER', body: 'Not a duplicate of #99', created_at: daysAgo(2) },
+        ],
+      }),
+      [],
+    )
+
+    // 2. Maintainer posts targetless retraction (`Not a duplicate` / `这不是重复单`) -> invalidates prior target
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(5) },
+          { author_association: 'OWNER', body: 'Actually this is not a duplicate after checking logs.', created_at: daysAgo(1) },
+        ],
+      }),
+      [],
+    )
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: '重复单 #99', created_at: daysAgo(5) },
+          { author_association: 'COLLABORATOR', body: '复核后确认这不是重复单，根因不同。', created_at: daysAgo(1) },
+        ],
+      }),
+      [],
+    )
+
+    // 3. Timeline `marked_as_duplicate` #99 invalidated by later maintainer retraction comment
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [
+          { event: 'marked_as_duplicate', canonical: { number: 99 }, created_at: daysAgo(5) },
+        ],
+        comments: [
+          { author_association: 'OWNER', body: 'Not a duplicate of #99, keeping separate.', created_at: daysAgo(2) },
+        ],
+      }),
+      [],
+    )
+
+    // 4. Conflicting targets across comments without explicit retraction -> ambiguous -> skip
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(5) },
+          { author_association: 'MEMBER', body: 'Duplicate of #100', created_at: daysAgo(2) },
+        ],
+      }),
+      [],
+    )
+
+    // 5. Conflicting targets in a single comment or between timeline mark and maintainer comment -> skip
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99 and duplicate of #100', created_at: daysAgo(2) },
+        ],
+      }),
+      [],
+    )
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [
+          { event: 'marked_as_duplicate', canonical: { number: 99 }, created_at: daysAgo(5) },
+        ],
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #100', created_at: daysAgo(2) },
+        ],
+      }),
+      [],
+    )
+
+    // 6. Explicit targeted retraction followed by replacement target -> replacement is unambiguous
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(5) },
+          { author_association: 'OWNER', body: 'Not a duplicate of #99, actually duplicate of #100.', created_at: daysAgo(2) },
+        ],
+      }),
+      [100],
+    )
+
+    // 7. Re-confirmation after retraction works cleanly
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(6) },
+          { author_association: 'OWNER', body: 'Not a duplicate of #99', created_at: daysAgo(4) },
+          { author_association: 'OWNER', body: 'Confirmed again: duplicate of #99', created_at: daysAgo(1) },
+        ],
+      }),
+      [99],
+    )
+
+    // 8. Code blocks (4-space indented, 4-backtick fence, unclosed fence) inside maintainer comments are ignored
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [{
+          author_association: 'OWNER',
+          body: [
+            '    Duplicate of #901',
+            '````md',
+            '```',
+            'Duplicate of #902',
+            '```',
+            '````',
+            '```md',
+            'Duplicate of #903',
+          ].join('\n'),
+          created_at: daysAgo(1),
+        }],
+      }),
+      [],
+    )
   })
 })

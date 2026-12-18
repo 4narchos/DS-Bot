@@ -1062,5 +1062,75 @@ describe('CI workflow separation and path classification', () => {
     const cutAllRuns = Object.values(cutReleaseWf.jobs).flatMap((j) => (j.steps || []).map((s) => s.run || '')).join('\n')
     assert.match(cutAllRuns, /scripts\/release-auto-fixes\.mjs/u)
     assert.match(cutAllRuns, /<!-- milestone-fixes -->/u)
+    assert.match(cutAllRuns, /verifiedClosingIssues/u, 'cut-release.yml must share verified closing evidence across milestone-fixes and auto-fixes')
+    assert.doesNotMatch(cutAllRuns, /--allow-api-failure/u, 'cut-release.yml must not bypass GraphQL verification with --allow-api-failure')
+
+    // P1-4: scripts must be staged into $RUNNER_TEMP/release-tools BEFORE checkout of an older
+    // source_ref / release branch, and subsequent steps must invoke $RELEASE_TOOLS_DIR/...
+    const metaStep = cutReleaseWf.jobs['cut-release'].steps.find((s) => s.id === 'meta')
+    const milestoneStep = cutReleaseWf.jobs['cut-release'].steps.find((s) => s.id === 'milestone')
+    const prStep = cutReleaseWf.jobs['cut-release'].steps.find((s) => s.id === 'pr')
+    assert.match(String(metaStep?.run || ''), /cp scripts\/check-release-milestone\.mjs scripts\/release-auto-fixes\.mjs "\$release_tools_dir\/"/u)
+    assert.match(String(milestoneStep?.run || ''), /node "\$RELEASE_TOOLS_DIR\/check-release-milestone\.mjs"/u)
+    assert.doesNotMatch(String(milestoneStep?.run || ''), /node scripts\/(?:check-release-milestone|release-auto-fixes)\.mjs/u)
+    assert.match(String(prStep?.run || ''), /node "\$RELEASE_TOOLS_DIR\/release-auto-fixes\.mjs"/u)
+    assert.doesNotMatch(String(prStep?.run || ''), /node scripts\/release-auto-fixes\.mjs/u)
+
+    // Real temp-repo verification of P1-4: stage scripts into $RUNNER_TEMP/release-tools, then
+    // checkout an older source_ref commit that lacks scripts/release-auto-fixes.mjs and verify
+    // reconciling the PR body from $RELEASE_TOOLS_DIR succeeds without MODULE_NOT_FOUND.
+    const stageDir = mkdtempSync(join(tmpdir(), 'dsb-cut-stage-'))
+    const runnerTemp = join(stageDir, 'runner-temp')
+    const repoDir = join(stageDir, 'repo')
+    try {
+      mkdirSync(runnerTemp, { recursive: true })
+      mkdirSync(join(repoDir, 'scripts'), { recursive: true })
+      const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+      const g = (args) => {
+        const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: repoDir, encoding: 'utf8', env: gitEnv })
+        assert.equal(r.status, 0, r.stderr)
+        return r.stdout.trim()
+      }
+      g(['init', '-b', 'dev'])
+      g(['config', 'user.email', 'test@example.com'])
+      g(['config', 'user.name', 'Test'])
+      writeFileSync(join(repoDir, 'README.md'), 'old source_ref without release-auto-fixes\n')
+      g(['add', '.'])
+      g(['commit', '-m', 'chore: old commit without release-auto-fixes'])
+      const oldSourceRef = g(['rev-parse', 'HEAD'])
+
+      writeFileSync(
+        join(repoDir, 'scripts', 'check-release-milestone.mjs'),
+        readFileSync(join(REPO_ROOT, 'scripts', 'check-release-milestone.mjs'), 'utf8'),
+      )
+      writeFileSync(
+        join(repoDir, 'scripts', 'release-auto-fixes.mjs'),
+        readFileSync(join(REPO_ROOT, 'scripts', 'release-auto-fixes.mjs'), 'utf8'),
+      )
+      g(['add', '.'])
+      g(['commit', '-m', 'feat: add release-auto-fixes'])
+
+      // Stage scripts before checking out older source_ref, then switch to older commit
+      const stageCmd = [
+        'set -euo pipefail',
+        'release_tools_dir="$RUNNER_TEMP/release-tools"',
+        'mkdir -p "$release_tools_dir"',
+        'cp scripts/check-release-milestone.mjs scripts/release-auto-fixes.mjs "$release_tools_dir/"',
+        `git checkout -B chore/release-old "${oldSourceRef}"`,
+        'test ! -e scripts/release-auto-fixes.mjs',
+        'printf "## Release v0.4.14\\n" > "$RUNNER_TEMP/in.md"',
+        'node "$release_tools_dir/release-auto-fixes.mjs" --mode reconcile-body --body-file "$RUNNER_TEMP/in.md" --out-file "$RUNNER_TEMP/out.md" --issues "101 202" --repo Fei-Craft/DS-Bot',
+      ].join('\n')
+      const res = spawnSync(BASH_EXE, ['-c', stageCmd], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: { ...gitEnv, RUNNER_TEMP: runnerTemp },
+      })
+      assert.equal(res.status, 0, `staged script must run after old source_ref checkout: ${res.stderr}`)
+      const outBody = readFileSync(join(runnerTemp, 'out.md'), 'utf8')
+      assert.match(outBody, /<!-- auto-fixes -->\nFixes #101\nFixes #202\n<!-- \/auto-fixes -->/u)
+    } finally {
+      rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
   })
 })

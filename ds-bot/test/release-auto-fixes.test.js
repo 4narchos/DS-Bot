@@ -57,6 +57,7 @@ function makeGraphqlPr({
   number,
   merged = true,
   mergedAt = '2026-12-18T00:00:00Z',
+  baseRefName = 'dev',
   mergeCommitSha,
   repo = 'Fei-Craft/DS-Bot',
   title = 'fix: sample',
@@ -64,21 +65,26 @@ function makeGraphqlPr({
   lastEditedAt = null,
   timelineNodes = [],
   timelineHasNextPage = false,
+  timelinePages = null,
   editPages = null,
 }) {
   return {
     number,
     merged,
     mergedAt,
+    baseRefName,
     baseRepository: { nameWithOwner: repo },
     mergeCommit: mergeCommitSha ? { oid: mergeCommitSha } : null,
     title,
     body,
     lastEditedAt,
-    timelineItems: {
-      pageInfo: { hasNextPage: timelineHasNextPage, endCursor: timelineHasNextPage ? 't-cursor-1' : null },
-      nodes: timelineNodes,
-    },
+    timelineItems: timelinePages
+      ? timelinePages[0]
+      : {
+        pageInfo: { hasNextPage: timelineHasNextPage, endCursor: timelineHasNextPage ? 't-cursor-1' : null },
+        nodes: timelineNodes,
+      },
+    _timelinePages: timelinePages,
     _editPages: editPages,
   }
 }
@@ -96,6 +102,13 @@ function handleGraphqlPrQuery(rawBody, prMap, { onBatchPrNumbers = null } = {}) 
     const page = pages[pageIdx] || { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
     return jsonResponse({ data: { repository: { pullRequest: { userContentEdits: page } } } })
   }
+  if (!query.includes('pr_') && query.includes('timelineItems')) {
+    const pr = prMap[variables.number]
+    const pages = pr?._timelinePages || [{ pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }]
+    const pageIdx = variables.after ? Number(String(variables.after).replace('t-cursor-', '')) : 0
+    const page = pages[pageIdx] || { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+    return jsonResponse({ data: { repository: { pullRequest: { timelineItems: page } } } })
+  }
   const repository = {}
   const errors = []
   const requested = []
@@ -112,7 +125,7 @@ function handleGraphqlPrQuery(rawBody, prMap, { onBatchPrNumbers = null } = {}) 
         message: `Could not resolve to a PullRequest with the number of ${num}.`,
       })
     } else {
-      const { _editPages, ...node } = fixture
+      const { _editPages, _timelinePages, ...node } = fixture
       repository[alias] = node
     }
   }
@@ -764,5 +777,218 @@ describe('release-auto-fixes', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
+  })
+
+  it('handles same-second PR title/body edits fail-closed unless timeline order explicitly proves pre-merge before MERGED_EVENT (P1-1)', async () => {
+    const ts = '2026-12-18T10:00:00Z'
+
+    // 1. Same-second title rename proven BEFORE MergedEvent -> adopted
+    const renameBeforeMerge = resolvePrTextAtMerge({
+      mergedAt: ts,
+      lastEditedAt: null,
+      title: 'fix: approved title (Fixes #201)',
+      body: 'Body ok',
+      timelineItems: {
+        pageInfo: { hasNextPage: false },
+        nodes: [
+          { __typename: 'RenamedTitleEvent', createdAt: ts, previousTitle: 'wip', currentTitle: 'fix: approved title (Fixes #201)' },
+          { __typename: 'MergedEvent', createdAt: ts },
+        ],
+      },
+    })
+    assert.equal(renameBeforeMerge.titleOk, true)
+    assert.equal(renameBeforeMerge.title, 'fix: approved title (Fixes #201)')
+    assert.equal(renameBeforeMerge.bodyOk, true)
+
+    // 2. Same-second title rename proven AFTER MergedEvent -> reverts to previousTitle (blocks #999 injection)
+    const renameAfterMerge = resolvePrTextAtMerge({
+      mergedAt: ts,
+      lastEditedAt: null,
+      title: 'fix: approved title (Fixes #999)',
+      body: 'Body ok',
+      timelineItems: {
+        pageInfo: { hasNextPage: false },
+        nodes: [
+          { __typename: 'MergedEvent', createdAt: ts },
+          { __typename: 'RenamedTitleEvent', createdAt: ts, previousTitle: 'fix: approved title (Fixes #202)', currentTitle: 'fix: approved title (Fixes #999)' },
+        ],
+      },
+    })
+    assert.equal(renameAfterMerge.titleOk, true)
+    assert.equal(renameAfterMerge.title, 'fix: approved title (Fixes #202)')
+
+    // 3. Same-second title rename WITHOUT MergedEvent -> cannot prove order -> fail-closed
+    const renameAmbiguous = resolvePrTextAtMerge({
+      mergedAt: ts,
+      lastEditedAt: null,
+      title: 'fix: ambiguous (Fixes #998)',
+      body: 'Body ok',
+      timelineItems: {
+        pageInfo: { hasNextPage: false },
+        nodes: [
+          { __typename: 'RenamedTitleEvent', createdAt: ts, previousTitle: 'wip', currentTitle: 'fix: ambiguous (Fixes #998)' },
+        ],
+      },
+    })
+    assert.equal(renameAmbiguous.titleOk, false)
+    assert.equal(renameAmbiguous.titleReason, 'same-second-title-rename-ambiguous')
+    assert.equal(renameAmbiguous.title, '')
+
+    // 4. Same-second body edit (lastEditedAt === mergedAt) -> no timeline ordering for body edits -> fail-closed
+    const sameSecBody = resolvePrTextAtMerge({
+      mergedAt: ts,
+      lastEditedAt: ts,
+      title: 'fix: safe',
+      body: 'Fixes #997',
+      timelineItems: {
+        pageInfo: { hasNextPage: false },
+        nodes: [{ __typename: 'MergedEvent', createdAt: ts }],
+      },
+    })
+    assert.equal(sameSecBody.titleOk, true)
+    assert.equal(sameSecBody.bodyOk, false)
+    assert.equal(sameSecBody.bodyReason, 'same-second-body-edit-ambiguous')
+    assert.equal(sameSecBody.body, '')
+
+    // 5. Post-merge edit with an intermediate same-second edit node must ALSO fail closed (never fall back to older revision)
+    const sameSecEditNode = resolvePrTextAtMerge({
+      mergedAt: ts,
+      lastEditedAt: '2026-12-18T12:00:00Z',
+      title: 'fix: safe',
+      body: 'Fixes #996',
+      timelineItems: {
+        pageInfo: { hasNextPage: false },
+        nodes: [{ __typename: 'MergedEvent', createdAt: ts }],
+      },
+      userContentEdits: {
+        pageInfo: { hasNextPage: false },
+        nodes: [
+          { editedAt: '2026-12-18T12:00:00Z', diff: 'Fixes #996', deletedAt: null },
+          { editedAt: ts, diff: 'removed Fixes #203 right before or after merge', deletedAt: null },
+          { editedAt: '2026-12-18T09:00:00Z', diff: 'Fixes #203', deletedAt: null },
+        ],
+      },
+    })
+    assert.equal(sameSecEditNode.bodyOk, false)
+    assert.equal(sameSecEditNode.bodyReason, 'same-second-body-edit-ambiguous')
+
+    // 6. End-to-end: multi-page timeline proves same-second rename was pre-merge, while same-second
+    //    body edit and unprovable same-second rename fail closed without closing injected issues.
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'a.txt'), 'a\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #6100 from Fei-Craft/fix/a\n\nfix: a'])
+      const sha6100 = git(['rev-parse', 'HEAD'])
+
+      writeFileSync(join(dir, 'b.txt'), 'b\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #6101 from Fei-Craft/fix/b\n\nfix: b'])
+      const sha6101 = git(['rev-parse', 'HEAD'])
+
+      writeFileSync(join(dir, 'c.txt'), 'c\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #6102 from Fei-Craft/fix/c\n\nfix: c'])
+      const sha6102 = git(['rev-parse', 'HEAD'])
+
+      const headSha = git(['rev-parse', 'HEAD'])
+      const prMap = {
+        6100: makeGraphqlPr({
+          number: 6100,
+          mergedAt: ts,
+          mergeCommitSha: sha6100,
+          title: 'fix: paginated pre-merge (Fixes #601)',
+          body: 'Safe body',
+          timelinePages: [
+            {
+              pageInfo: { hasNextPage: true, endCursor: 't-cursor-1' },
+              nodes: [{ __typename: 'RenamedTitleEvent', createdAt: ts, previousTitle: 'wip', currentTitle: 'fix: paginated pre-merge (Fixes #601)' }],
+            },
+            {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [{ __typename: 'MergedEvent', createdAt: ts }],
+            },
+          ],
+        }),
+        6101: makeGraphqlPr({
+          number: 6101,
+          mergedAt: ts,
+          mergeCommitSha: sha6101,
+          title: 'fix: same-second body edit',
+          body: 'Fixes #602',
+          lastEditedAt: ts,
+          timelineNodes: [{ __typename: 'MergedEvent', createdAt: ts }],
+        }),
+        6102: makeGraphqlPr({
+          number: 6102,
+          mergedAt: ts,
+          mergeCommitSha: sha6102,
+          title: 'fix: same-second post-merge rename (Fixes #603)',
+          body: 'Fixes #604',
+          timelineNodes: [
+            { __typename: 'MergedEvent', createdAt: ts },
+            { __typename: 'RenamedTitleEvent', createdAt: ts, previousTitle: 'fix: original title', currentTitle: 'fix: same-second post-merge rename (Fixes #603)' },
+          ],
+        }),
+      }
+
+      const collected = await collectClosingIssuesForRelease({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake',
+        cwd: dir,
+        fetchImpl: async (url, init = {}) => handleGraphqlPrQuery(init.body, prMap),
+      })
+      assert.deepEqual(collected.issues, [601, 604])
+      assert.ok(collected.skippedPrs.some((s) => s.pr === 6101 && s.reason === 'same-second-body-edit-ambiguous'))
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('strips 4-space/tab indented code blocks, unclosed fences, 4-backtick/tilde long fences containing inner fences, and multi-backtick inline code (P2-1)', () => {
+    const text = [
+      'Fixes #701',
+      '',
+      'Indented example:',
+      '',
+      '    Fixes #7101',
+      '\tCloses #7102',
+      '',
+      'Long backtick fence containing triple backticks:',
+      '````markdown',
+      '```',
+      'Fixes #7103',
+      '```',
+      'Resolves #7104',
+      '````',
+      '',
+      'Long tilde fence containing triple tildes and triple backticks:',
+      '~~~~md',
+      '```',
+      'Fixes #7105',
+      '```',
+      '~~~',
+      'Closes #7106',
+      '~~~~',
+      '',
+      'Multi-backtick inline code: ``Fixes #7107`` and `` `Closes #7108` `` and ```Resolves #7109```.',
+      'Closes #702',
+      '',
+      'Unclosed fence at EOF:',
+      '```md',
+      'Fixes #7110',
+      'Closes #7111',
+    ].join('\n')
+
+    assert.deepEqual(
+      [...extractEffectiveClosingIssueNumbers(text, 'Fei-Craft/DS-Bot')].sort((a, b) => a - b),
+      [701, 702],
+    )
+
+    // Unclosed tilde fence at EOF also fails closed
+    const unclosedTilde = 'Fixes #703\n~~~txt\nFixes #7112\n'
+    assert.deepEqual([...extractEffectiveClosingIssueNumbers(unclosedTilde, 'Fei-Craft/DS-Bot')], [703])
   })
 })
