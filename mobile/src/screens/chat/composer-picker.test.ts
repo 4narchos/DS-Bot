@@ -117,6 +117,20 @@ test('activeComposerTrigger replaces full multi-word @ mention spans (Alice vs A
     caret: 5,
   })
 
+  // Caret after a shorter CJK Bot name inside an unfinished longer CJK Bot mention extends to cover
+  // the matching Bot-name prefix without eating non-matching trailing CJK draft text.
+  const unfinishedCjkBots: Bot[] = [
+    { id: 'bot-xm', name: '小明', role: 'Lead' },
+    { id: 'bot-xmtx', name: '小明同学', role: 'Docs' },
+  ]
+  const unfinishedCjkText = '@小明同你好'
+  const unfinishedCjkTrigger = activeComposerTrigger(unfinishedCjkText, 3, { mentionBots: unfinishedCjkBots })!
+  assert.deepEqual(unfinishedCjkTrigger, { kind: 'mention', start: 0, end: 4, query: '小明' })
+  assert.deepEqual(applyTriggerText(unfinishedCjkText, unfinishedCjkTrigger, '@小明同学 '), {
+    text: '@小明同学 你好',
+    caret: 6,
+  })
+
   // Caret right after the trailing space of a completed `@Alice ` or `@Alice Smith ` closes the picker.
   assert.equal(activeComposerTrigger('hi @Alice ', 10, { mentionBots }), null)
   assert.equal(activeComposerTrigger('hi @Alice Smith ', 16, { mentionBots }), null)

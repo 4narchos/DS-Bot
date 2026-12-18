@@ -94,7 +94,13 @@ export function activeComposerTrigger(
       if (pos <= span.start || pos > span.end) continue
       const charBefore = span.start === 0 ? '' : text[span.start - 1]
       if (span.start > 0 && !/\s/.test(charBefore)) continue
-      return { kind: 'mention', start: span.start, end: span.end, query: text.slice(span.start + 1, pos) }
+      let end = span.end
+      while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) {
+        const candidate = text.slice(span.start + 1, end + 1).toLowerCase()
+        if (!mentionBots.some(entry => entry.name.toLowerCase().startsWith(candidate))) break
+        end += 1
+      }
+      return { kind: 'mention', start: span.start, end, query: text.slice(span.start + 1, pos) }
     }
   }
 
