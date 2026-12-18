@@ -311,10 +311,20 @@ const presetLabel = (value: string, options?: { value: string; name: string }[])
 // only a non-empty string means the group sets one preset for every member.
 const hasRoomPermission = (room: Room) => Boolean(room.permission)
 
+// Turning off a non-Full-access group override restores each member's own preset
+// (or the host default preset when the member has none). Ask once more if that
+// grants any member Full access.
+function clearingRestoresFullAccess(room: Room, bots: Bot[], defaultPreset?: string): boolean {
+  if (room.permission === 'danger-full-access') return false
+  const members = new Set(room.members ?? [])
+  return bots.some(bot => members.has(bot.id) && (bot.permission || defaultPreset) === 'danger-full-access')
+}
+
 // Full access asks once more before it is written (roles-and-permissions); every
-// other preset, and clearing one, writes at once. `write` re-checks the host state.
-function pickPreset(permission: string | null, write: () => void) {
-  if (permission !== 'danger-full-access') { write(); return }
+// other preset, and clearing one that cannot restore Full access, writes at once.
+// `write` re-checks the host state.
+function pickPreset(permission: string | null, write: () => void, confirmClearFullAccess = false) {
+  if (permission !== 'danger-full-access' && !(permission === null && confirmClearFullAccess)) { write(); return }
   confirmDanger(t('Use Full access?'), t('Full access'), write, t('Edit files and run commands without asking.'))
 }
 
@@ -687,7 +697,11 @@ export function GroupSettings({ route, navigation }: any) {
   const defaultPreset = permissionOptions?.some(option => option.value === permissions?.defaultPreset) ? permissions?.defaultPreset : undefined
   // A read-only host keeps every edit off, as the desktop group settings do.
   const update = (patch: Record<string, unknown>) => { if (!readOnlyNow.current) void run('update-room', { id: room.id, ...patch }) }
-  const setPermission = (permission: string | null) => { if (!readOnlyNow.current) pickPreset(permission, () => update({ permission })) }
+  const setPermission = (permission: string | null) => {
+    if (!readOnlyNow.current) {
+      pickPreset(permission, () => update({ permission }), clearingRestoresFullAccess(room, bots, permissions?.defaultPreset))
+    }
+  }
   const upload = async () => {
     if (!canSetAvatar) return
     setPhotoError('')

@@ -354,3 +354,39 @@ test('group settings still lets the user clear a saved permission when the host 
   const emptyTree = screen(settingsTeam({}, { permissions: null })).render('GroupSettings', groupProps)
   assert.equal(nodes(emptyTree).find(node => node.props.accessibilityRole === 'switch'), undefined)
 })
+
+test('turning off shared group permission confirms when a member would regain Full access (directly or via host default)', () => {
+  for (const scenario of ['member-full', 'default-full', 'member-safe'] as const) {
+    const writes: unknown[] = []
+    const prompts: string[] = []
+    let confirm: (() => void) | undefined
+    const team: Record<string, unknown> = settingsTeam(
+      { permission: 'read-only', members: ['b1'] },
+      scenario === 'default-full'
+        ? { permissions: { options: OPTIONS, defaultPreset: 'danger-full-access' } }
+        : undefined,
+    )
+    team.bots = [{
+      id: 'b1',
+      name: 'Chief',
+      ...(scenario === 'member-full' ? { permission: 'danger-full-access' } : scenario === 'member-safe' ? { permission: 'workspace-write' } : {}),
+    }]
+    const { render } = screen(
+      team,
+      async (name, body) => { writes.push([name, body]); return {} },
+      (title, _label, onConfirm) => { prompts.push(title); confirm = onConfirm },
+    )
+    const tree = render('GroupSettings', groupProps)
+    const toggle = nodes(tree).find(node => node.props.accessibilityRole === 'switch')!
+    toggle.props.onPress()
+    if (scenario === 'member-safe') {
+      assert.deepEqual(prompts, [], 'no confirm when no member regains Full access')
+      assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: null }]])
+    } else {
+      assert.deepEqual(prompts, ['Use Full access?'], `${scenario}: must confirm before restoring Full access`)
+      assert.deepEqual(writes, [], `${scenario}: does not write before confirm`)
+      confirm!()
+      assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: null }]])
+    }
+  }
+})

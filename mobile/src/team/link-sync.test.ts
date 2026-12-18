@@ -1428,6 +1428,97 @@ test('a same-boot host that rolled back while disconnected makes the reconnected
   assert.equal(asked.at(-1), 6, 'subsequent reads resume incremental sync from revision 6')
 })
 
+test('concurrent optimistic room permission writes serialize and reconcile when a host reply omits state', async (t) => {
+  const host: TeamState = {
+    revision: 5,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'workspace-write' }],
+  }
+  const asked: number[] = []
+  const sentOrder: string[] = []
+  let releaseFirst: (() => void) | undefined
+  const h = mountUseTeamLink({
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      return since === host.revision
+        ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState
+        : structuredClone(host)
+    },
+    async onCallBotState(endpoint, payload) {
+      if (endpoint !== 'update-room') return { value: true }
+      const perm = String((payload as { permission?: unknown }).permission ?? '')
+      sentOrder.push(perm)
+      if (sentOrder.length === 1) {
+        await new Promise<void>(resolve => { releaseFirst = resolve })
+        host.revision += 1
+        host.rooms![0].permission = perm
+        // Host may omit state on a successful write reply (phone.js).
+        return { value: true }
+      }
+      host.revision += 1
+      host.rooms![0].permission = perm
+      return { value: true, state: structuredClone(host) }
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write')
+
+  // User picks Read only, then immediately picks Full access while Read only is still on the wire.
+  const first = h.render().call('update-room', { id: 'r1', permission: 'read-only' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.render().team?.rooms?.[0].permission, 'read-only')
+
+  const second = h.render().call('update-room', { id: 'r1', permission: 'danger-full-access' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
+  assert.deepEqual(sentOrder, ['read-only'], 'second write waits for the first write to the same room')
+
+  // Release the first write: second write now runs after it and wins on both host and phone.
+  releaseFirst!()
+  await Promise.all([first, second])
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(sentOrder, ['read-only', 'danger-full-access'])
+  assert.equal(host.rooms![0].permission, 'danger-full-access')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
+})
+
+test('a same-revision event from the computer rebuilds full state instead of staying unchanged', async (t) => {
+  let host: TeamState = {
+    revision: 5,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'read-only' }],
+  }
+  const asked: number[] = []
+  const h = mountUseTeamLink({
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      return since === host.revision
+        ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState
+        : structuredClone(host)
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.rooms?.[0].permission, 'read-only')
+
+  // Host adopts a disk snapshot with the same revision 5 but different group permission.
+  host = {
+    ...structuredClone(host),
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'danger-full-access' }],
+  }
+  h.emit('revision', { revision: 5 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), -1, 'a same-revision event asks for the whole state')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
+})
+
 test('a guessed write still on the wire when the link drops makes the next link to that computer read the whole state', async (t) => {
   const host: TeamState = {
     revision: 5,

@@ -123,6 +123,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   // which boot served it: the next handshake cannot tell a restart apart, so it rebuilds.
   const bootUnknown = useRef(false)
   const writes = useRef<Write[]>([])
+  const writeQueues = useRef<Map<string, Promise<void>>>(new Map())
   const liveKey = useRef<string | undefined>(undefined)
   const pollRef = useRef<() => void>(() => {})
   const feedHandlers = useRef(new Set<FeedHandler>())
@@ -138,6 +139,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     hostBoot.current = undefined
     bootUnknown.current = false
     writes.current = []
+    writeQueues.current.clear()
     liveKey.current = undefined
     setTeam(null)
     setOnline(false)
@@ -174,18 +176,18 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
 
   // One place every state answer goes through. An older in-flight poll must
   // not overwrite a newer write reply. `asked` is what the read asked for when it left.
-  const apply = useCallback((next: TeamState, asked: Asked) => {
+  const apply = useCallback((next: TeamState, asked: Asked): boolean => {
     if (asked.gen < baselineGen.current) {
       // Asked before the rebuild: read again against the new revision instead.
       pollRef.current()
-      return
+      return false
     }
     const freshFull = forceFull.current && next.unchanged !== true && asked.since === -1 && asked.gen === forceFullGen.current
     if (next.revision < revision.current) {
       // The computer went back to a lower revision (a save it refused restores what is
       // on disk). Only the first whole answer to a read sent after the refusal may
       // take the phone there, and it voids every answer to an older read.
-      if (!freshFull) return
+      if (!freshFull) return false
       forceFullGen.current += 1
       baselineGen.current = forceFullGen.current
     }
@@ -196,6 +198,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       const merged = mergeTeamState(prev, next)
       return fillPhotos(withWrites(merged, writes.current), prev)
     })
+    return true
   }, [])
 
   // The revision a read asks changes since (-1 asks for the whole state), and the
@@ -227,20 +230,49 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         return await callBot(client, endpoint, payload)
       }
       // Show the write's effect at once; the reply's state (or a full reload
-      // on failure) puts the computer's truth back over it.
+      // on failure or omitted state) puts the computer's truth back over it.
+      // Optimistic writes to the same target serialize so an earlier slow write
+      // cannot overtake or overwrite a newer confirmed write.
+      const isOptimistic = OPTIMISTIC.has(endpoint)
       const write: Write = { endpoint, payload: payload as Record<string, unknown> }
-      if (OPTIMISTIC.has(endpoint)) writes.current.push(write)
+      if (isOptimistic) writes.current.push(write)
       guessed = true
       setTeam(prev => optimistic(prev, endpoint, write.payload))
+      const targetId = typeof write.payload?.id === 'string' && write.payload.id !== '' ? write.payload.id : undefined
+      const queueKey = isOptimistic ? (targetId !== undefined ? `${endpoint}:${targetId}` : endpoint) : undefined
+      let releaseQueue: (() => void) | undefined
+      let ownTail: Promise<void> | undefined
+      if (queueKey !== undefined) {
+        const prev = writeQueues.current.get(queueKey)
+        ownTail = new Promise<void>(resolve => { releaseQueue = resolve })
+        writeQueues.current.set(queueKey, ownTail)
+        if (prev !== undefined) await prev
+      }
       try {
+        if (clientRef.current !== client) throw offline()
         const asked = ask()
         const answer = await callBotState<unknown>(client, endpoint, payload, { since: asked.since, avatars: 'ref', live: liveKey.current })
         writes.current = writes.current.filter(entry => entry !== write)
-        if (answer.state !== undefined && clientRef.current === client) apply(answer.state, asked)
-        else if (PENDING_MUTATING.has(endpoint) && clientRef.current === client) pollRef.current()
+        if (clientRef.current === client) {
+          if (answer.state !== undefined) {
+            if (!apply(answer.state, asked) && isOptimistic) {
+              requireFull()
+              pollRef.current()
+            }
+          } else if (isOptimistic) {
+            requireFull()
+            pollRef.current()
+          } else if (PENDING_MUTATING.has(endpoint)) {
+            pollRef.current()
+          }
+        }
         return answer.value
       } finally {
         writes.current = writes.current.filter(entry => entry !== write)
+        if (queueKey !== undefined && ownTail !== undefined && writeQueues.current.get(queueKey) === ownTail) {
+          writeQueues.current.delete(queueKey)
+        }
+        releaseQueue?.()
       }
     } catch (failure) {
       // Snap back to the computer's truth. When the link dropped first, dropping
@@ -302,6 +334,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     hostBoot.current = undefined
     bootUnknown.current = false
     writes.current = []
+    writeQueues.current.clear()
     liveKey.current = undefined
     clearAllImageCaches()
     const noticeCursor = createNoticeCursor()
@@ -462,9 +495,10 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
             emitNotice(activeBoot, data)
             return
           }
-          // The same computer went back to a lower revision (a save it refused, or the
-          // team file replaced on disk) without a restart.
-          if (event === 'revision' && typeof data?.revision === 'number' && data.revision < revision.current) rebuild()
+          // The same computer went back to a lower revision (a save it refused) or adopted
+          // a disk snapshot at the same/lower revision without a restart. Normal saves
+          // strictly advance `revision`, so `<=` never triggers extra full reads on them.
+          if (event === 'revision' && typeof data?.revision === 'number' && data.revision <= revision.current) rebuild()
           if (event === 'revision' || event === 'live') void poll()
           for (const handler of feedHandlers.current) handler(event, data)
         }
