@@ -299,7 +299,8 @@ const parseWebTarget = (raw, allowBareDomain = false) => {
     return null
   }
 }
-const extractCallSite = (params, call) => {
+const SITE_RESULT_METHODS = new Set(['getState', 'getWindowState', 'get_window_state', 'openUrl', 'navigate', 'getApp', 'launchApp', 'launch_app', 'activate', 'bringToFront'])
+const extractCallSite = (method, params, call) => {
   if (params) {
     for (const key of ['url', 'href', 'uri', 'origin']) {
       const hit = parseWebTarget(params[key], false)
@@ -310,6 +311,7 @@ const extractCallSite = (params, call) => {
       if (hit) return hit
     }
   }
+  if (!SITE_RESULT_METHODS.has(method)) return null
   const rawResult = contentText(call?.content).trim()
   if (rawResult.startsWith('{') && rawResult.length <= 16_384) {
     try {
@@ -380,9 +382,11 @@ const describeComputerCall = (call, stepMap) => {
   const detail = stepDetail(method, params, app)
   const settled = call?.kind === 'tool-result' || call?.phase === 'result'
   const failed = settled && call?.isError === true
-  const site = settled && !failed ? extractCallSite(params, call) : null
+  const site = settled && !failed ? extractCallSite(method, params, call) : null
   const errorHint = failed ? stepErrorSummary(call) : ''
-  const shot = (call?.content ?? []).find(block => (block?.type === 'image' || block?.type === 'file') && block.attachment !== undefined)?.attachment
+  const shots = (call?.content ?? [])
+    .filter(block => (block?.type === 'image' || block?.type === 'file') && block.attachment?.attachmentId !== undefined)
+    .map(block => block.attachment)
   return {
     app,
     site,
@@ -392,7 +396,7 @@ const describeComputerCall = (call, stepMap) => {
     running: !settled,
     failed,
     errorHint,
-    shot,
+    shots,
   }
 }
 
@@ -550,7 +554,15 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
   const items = list.map((call, index) => ({ key: call.callId ?? index, ...describeComputerCall(call, stepMap) }))
   const running = Boolean(forceRunning) || items.some(item => item.running)
   const failedCount = items.filter(item => item.failed).length
-  const shots = items.filter(item => item.shot?.attachmentId !== undefined)
+  const seenShotIds = new Set()
+  const shots = []
+  for (const item of items) {
+    for (const shot of item.shots) {
+      if (seenShotIds.has(shot.attachmentId)) continue
+      seenShotIds.add(shot.attachmentId)
+      shots.push({ shot, app: item.app, action: item.action })
+    }
+  }
 
   // Pick the primary app & primary website (most frequent, first appearance on ties)
   // so the pill stays compact and shows real app/site icons without truncating text.

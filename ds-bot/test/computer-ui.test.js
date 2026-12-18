@@ -358,7 +358,7 @@ test('ComputerRunRow extracts confirmed website targets, ignores typed/failed UR
   const calls = [
     { kind: 'tool-result', name: 'cua', callId: 'w1', argsRaw: '{"method":"getApp","params":{"selector":"Google Chrome"}}', content: [] },
     { kind: 'tool-result', name: 'cua', callId: 'w2', argsRaw: '{"method":"openUrl","params":{"app":"Google Chrome","url":"https://docs.google.com/forms/d/e/abc/viewform"}}', content: [] },
-    { kind: 'tool-result', name: 'cua', callId: 'w3', argsRaw: '{"method":"click","params":{"app":"Google Chrome","x":200,"y":120}}', content: [{ type: 'text', text: '{"url":"https://docs.google.com/forms/d/e/abc/viewform"}' }] },
+    { kind: 'tool-result', name: 'cua', callId: 'w3', argsRaw: '{"method":"getState","params":{"app":"Google Chrome"}}', content: [{ type: 'text', text: '{"url":"https://docs.google.com/forms/d/e/abc/viewform"}' }] },
   ]
   const liveFavicon = 'data:image/png;base64,FAVICON'
   const tree = render('ComputerRunRow', {
@@ -547,6 +547,29 @@ test('ComputerRunRow extracts confirmed website targets, ignores typed/failed UR
   } finally {
     void origDate
   }
+
+  // A single computer call returning multiple screenshot attachments displays all of them.
+  const multiShot = render('ComputerRunRow', {
+    sessionId: 's-w1',
+    defaultOpen: true,
+    calls: [{
+      kind: 'tool-result',
+      name: 'cua',
+      callId: 'ms-1',
+      argsRaw: '{"method":"screenshot","params":{"app":"Safari"}}',
+      content: [
+        { type: 'image', attachment: { attachmentId: 'shot-a' } },
+        { type: 'image', attachment: { attachmentId: 'shot-b' } },
+      ],
+    }],
+    roster: { byId: { 's-w1': { id: 'w1', name: 'Chief' } } },
+    actions: {},
+    hooks: { useComputer: map => map({ bots: {} }) },
+  })
+  assert.ok(texts(multiShot).includes('2 screenshots'))
+  const shotsWrap = multiShot.props.children[1].props.children[1]
+  assert.equal(shotsWrap.props.children.length, 2)
+  assert.deepEqual([...shotsWrap.props.children].map(node => node.props.shot.attachmentId), ['shot-a', 'shot-b'])
 })
 
 test('ComputerView formats recent step actions into human labels', () => {

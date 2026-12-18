@@ -53016,7 +53016,8 @@ var parseWebTarget = (raw, allowBareDomain = false) => {
     return null;
   }
 };
-var extractCallSite = (params, call2) => {
+var SITE_RESULT_METHODS = /* @__PURE__ */ new Set(["getState", "getWindowState", "get_window_state", "openUrl", "navigate", "getApp", "launchApp", "launch_app", "activate", "bringToFront"]);
+var extractCallSite = (method, params, call2) => {
   if (params) {
     for (const key of ["url", "href", "uri", "origin"]) {
       const hit = parseWebTarget(params[key], false);
@@ -53027,6 +53028,7 @@ var extractCallSite = (params, call2) => {
       if (hit) return hit;
     }
   }
+  if (!SITE_RESULT_METHODS.has(method)) return null;
   const rawResult = contentText(call2?.content).trim();
   if (rawResult.startsWith("{") && rawResult.length <= 16384) {
     try {
@@ -53086,9 +53088,9 @@ var describeComputerCall = (call2, stepMap) => {
   const detail = stepDetail(method, params, app);
   const settled = call2?.kind === "tool-result" || call2?.phase === "result";
   const failed = settled && call2?.isError === true;
-  const site = settled && !failed ? extractCallSite(params, call2) : null;
+  const site = settled && !failed ? extractCallSite(method, params, call2) : null;
   const errorHint = failed ? stepErrorSummary(call2) : "";
-  const shot = (call2?.content ?? []).find((block) => (block?.type === "image" || block?.type === "file") && block.attachment !== void 0)?.attachment;
+  const shots = (call2?.content ?? []).filter((block) => (block?.type === "image" || block?.type === "file") && block.attachment?.attachmentId !== void 0).map((block) => block.attachment);
   return {
     app,
     site,
@@ -53098,7 +53100,7 @@ var describeComputerCall = (call2, stepMap) => {
     running: !settled,
     failed,
     errorHint,
-    shot
+    shots
   };
 };
 var TARGET_ICON_CACHE = /* @__PURE__ */ new Map();
@@ -53279,7 +53281,15 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
   const items = list.map((call2, index) => ({ key: call2.callId ?? index, ...describeComputerCall(call2, stepMap) }));
   const running = Boolean(forceRunning) || items.some((item) => item.running);
   const failedCount = items.filter((item) => item.failed).length;
-  const shots = items.filter((item) => item.shot?.attachmentId !== void 0);
+  const seenShotIds = /* @__PURE__ */ new Set();
+  const shots = [];
+  for (const item of items) {
+    for (const shot of item.shots) {
+      if (seenShotIds.has(shot.attachmentId)) continue;
+      seenShotIds.add(shot.attachmentId);
+      shots.push({ shot, app: item.app, action: item.action });
+    }
+  }
   const appCounts = /* @__PURE__ */ new Map();
   const siteCounts = /* @__PURE__ */ new Map();
   const siteByOrigin = /* @__PURE__ */ new Map();

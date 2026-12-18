@@ -215,6 +215,36 @@ test('createTargetIconResolver caches hits, deduplicates concurrent calls, and u
   assert.equal(execCalls, 1)
 })
 
+test('createTargetIconResolver bounds concurrent extractions and drops queue overflow without poisoning cache', async () => {
+  let active = 0
+  let peakActive = 0
+  let started = 0
+  const resolver = createTargetIconResolver({
+    platform: 'darwin',
+    maxConcurrent: 2,
+    maxQueued: 2,
+    run: async () => {
+      active += 1
+      started += 1
+      if (active > peakActive) peakActive = active
+      await new Promise(resolve => setTimeout(resolve, 25))
+      active -= 1
+      return { stdout: TINY_PNG.toString('base64') }
+    },
+  })
+
+  // 6 distinct apps simultaneously with maxConcurrent=2 + maxQueued=2 -> 4 run (2 active + 2 queued), 2 drop cleanly.
+  const results = await Promise.all(['App1', 'App2', 'App3', 'App4', 'App5', 'App6'].map(name => resolver.resolve('app', name)))
+  assert.equal(peakActive, 2, 'active concurrency must never exceed maxConcurrent')
+  assert.equal(started, 4, 'only active + maxQueued requests should start')
+  assert.equal(results.filter(r => r !== null).length, 4)
+  assert.equal(results.filter(r => r === null).length, 2)
+
+  // Dropped apps were NOT negatively cached and succeed once capacity frees up.
+  const retry = await resolver.resolve('app', 'App6')
+  assert.ok(retry?.dataUrl?.startsWith('data:image/png;base64,'), 'overflow-dropped target retries cleanly')
+})
+
 test('real macOS app icon extraction returns a crisp PNG data URL for Finder', { skip: process.platform !== 'darwin' }, async () => {
   const resolver = createTargetIconResolver()
   const hit = await resolver.resolve('app', 'Finder')

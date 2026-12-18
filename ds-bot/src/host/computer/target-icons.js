@@ -12,6 +12,8 @@ import { promisify } from 'node:util'
 const runFile = promisify(execFile)
 
 const MAX_CACHE = 128
+const MAX_CONCURRENT_RESOLVES = 3
+const MAX_QUEUED_RESOLVES = 24
 const MAX_ICON_BYTES = 64 * 1024
 const MAX_HTML_BYTES = 32 * 1024
 const NEGATIVE_APP_TTL_MS = 60_000
@@ -565,11 +567,40 @@ export function createTargetIconResolver({
   requestImpl = null,
   lookup = dnsLookup,
   now = () => Date.now(),
+  maxConcurrent = MAX_CONCURRENT_RESOLVES,
+  maxQueued = MAX_QUEUED_RESOLVES,
 } = {}) {
   /** @type {Map<string, { value: { dataUrl: string } | null, expiresAt: number }>} */
   const cache = new Map()
   /** @type {Map<string, Promise<{ dataUrl: string } | null>>} */
   const inFlight = new Map()
+  let activeCount = 0
+  /** @type {Array<() => void>} */
+  const queue = []
+
+  const runBounded = (work) => new Promise((resolve) => {
+    const start = () => {
+      activeCount += 1
+      Promise.resolve()
+        .then(work)
+        .catch(() => null)
+        .then((value) => { resolve({ dropped: false, value }) })
+        .finally(() => {
+          activeCount -= 1
+          const next = queue.shift()
+          if (next) next()
+        })
+    }
+    if (activeCount < maxConcurrent) {
+      start()
+      return
+    }
+    if (queue.length >= maxQueued) {
+      resolve({ dropped: true, value: null })
+      return
+    }
+    queue.push(start)
+  })
 
   const getCached = (key) => {
     const hit = cache.get(key)
@@ -598,10 +629,9 @@ export function createTargetIconResolver({
     if (hit !== undefined) return Promise.resolve(hit)
     const pending = inFlight.get(key)
     if (pending) return pending
-    const promise = Promise.resolve()
-      .then(work)
-      .catch(() => null)
-      .then((value) => {
+    const promise = runBounded(work)
+      .then(({ dropped, value }) => {
+        if (dropped) return null
         const clean = value && typeof value.dataUrl === 'string' && value.dataUrl.startsWith('data:image/') ? value : null
         setCached(key, clean, ttlMs)
         return clean
