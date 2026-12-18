@@ -115,19 +115,15 @@ export function activeComposerTrigger(
     const charBefore = at === 0 ? '' : before[at - 1]
     if (at === 0 || /\s/.test(charBefore)) {
       const query = before.slice(at + 1)
-      // Never pull CJK prose or unrelated existing ASCII words right of the caret into
-      // an unmatched `@` replacement (`@|please`, `@Al|please`, `@小王请|检查`), while
-      // still replacing the rest of an ASCII token when it continues a known mention
-      // prefix (`@Al|ic please`, `@Alice Sm|it please`).
+      // When the Bot list is known and the host parser did not recognize a full mention
+      // span covering `pos`, keep `end` at `pos`: `applyMentionInsert` extends through
+      // trailing ASCII chars only if they match the actually picked Bot, so unrelated
+      // prose (`@re|view` + Reese, `@|please`, `@小王请|检查`) is never deleted.
       const fallbackEnd = () => {
-        if (query === '') return pos
+        if (mentionBots !== undefined) return pos
         let end = pos
         while (end < text.length && TRAILING_ASCII_TOKEN_CHAR.test(text[end])) end += 1
-        if (end === pos || mentionBots === undefined) return end
-        const fullToken = text.slice(at + 1, end).toLowerCase()
-        const matchesKnown = mentionBots.some(entry => entry.name.toLowerCase().includes(fullToken))
-          || (ROOM_ALL_WORDS as readonly string[]).some(word => word.includes(fullToken))
-        return matchesKnown ? end : pos
+        return end
       }
       if (!/[\s@]/.test(query)) {
         return { kind: 'mention', start: at, end: fallbackEnd(), query }
@@ -179,13 +175,22 @@ export function applyMentionInsert(
   mentionBots?: readonly Pick<Bot, 'name'>[],
 ): { text: string; caret: number } {
   const start = Math.max(0, Math.min(trigger.start, text.length))
-  const end = Math.max(start, Math.min(trigger.end, text.length))
+  let end = Math.max(start, Math.min(trigger.end, text.length))
   if (insideMentionLiteral(text, start, Math.max(start + 1, end))) return { text, caret: end }
+  const pickedName = insertText.trimEnd().replace(/^@/, '').toLowerCase()
+  if (pickedName !== '' && end > start + 1 && end < text.length && TRAILING_ASCII_TOKEN_CHAR.test(text[end])) {
+    let ext = end
+    while (ext < text.length && TRAILING_ASCII_TOKEN_CHAR.test(text[ext])) ext += 1
+    const fullToken = text.slice(start + 1, ext).toLowerCase()
+    const matchesPick = pickedName.includes(fullToken)
+      || ((ROOM_ALL_WORDS as readonly string[]).includes(pickedName)
+        && (ROOM_ALL_WORDS as readonly string[]).some(word => word.includes(fullToken)))
+    if (matchesPick) end = ext
+  }
   const collapsed = applyTriggerText(text, { start, end }, insertText)
   const bots = (mentionBots ?? []) as Bot[]
   if (bots.length === 0) return collapsed
   const nameEnd = start + insertText.trimEnd().length
-  const pickedName = insertText.trimEnd().replace(/^@/, '').toLowerCase()
   const expectHostSpan = pickedName !== '' && (
     (ROOM_ALL_WORDS as readonly string[]).includes(pickedName)
     || bots.some(entry => entry.name.toLowerCase() === pickedName)

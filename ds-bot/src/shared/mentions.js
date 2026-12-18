@@ -22,9 +22,10 @@ const isGoesOnAt = (text, pos) => {
   return false
 }
 const isAddressBefore = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 47
-// Code spans, fenced code blocks (``` / ~~~), and Markdown links ([...](...) / [...][ref])
-// are literal text; exported so both host routing and mobile composer pickers use one rule.
-// Runs in O(n) time even on adversarial unclosed-bracket lines.
+const FENCE_LEAD = /^(?:[ \t]*|[ \t]*(?:>|[-*+]|\d+[.)])(?:[ \t]+(?:>|[-*+]|\d+[.)]))*[ \t]+)$/
+// Code spans, fenced code blocks (``` / ~~~, including inside lists/quotes), and Markdown
+// links ([...](...) / [...][ref]) are literal text; exported so both host routing and mobile
+// composer pickers use one O(n) rule.
 export function literalSpans(text) {
   const value = String(text ?? '')
   if (value === '') return []
@@ -32,35 +33,43 @@ export function literalSpans(text) {
   if (value.indexOf('`') === -1 && value.indexOf('~') === -1 && !hasLink) return []
   const spans = []
   const len = value.length
-  const matchFenceAt = (pos, fenceChar) => {
-    let ls = pos
-    while (ls > 0 && value.charCodeAt(ls - 1) === 32 && pos - ls < 3) ls -= 1
-    if (ls > 0 && value.charCodeAt(ls - 1) !== 10 && value.charCodeAt(ls - 1) !== 13) return -1
-    let run = 0
-    while (pos + run < len && value.charCodeAt(pos + run) === fenceChar) run += 1
-    if (run < 3) return -1
-    // CommonMark backtick info strings cannot contain backticks; a line like
-    // "```code```" on one line is an inline code span, not a fenced block.
-    let j = pos + run
-    while (j < len && value.charCodeAt(j) !== 10) {
-      if (fenceChar === 96 && value.charCodeAt(j) === 96) return -1
-      j += 1
+  const matchFenceLine = (lineStart, contentEnd) => {
+    // Find the first ` or ~ after optional list/quote markers (`FENCE_LEAD`).
+    let s = lineStart
+    while (s < contentEnd) {
+      const c = value.charCodeAt(s)
+      if (c === 96 || c === 126) break
+      s += 1
     }
+    if (s >= contentEnd) return null
+    const fenceChar = value.charCodeAt(s)
+    if (s + 2 >= contentEnd || value.charCodeAt(s + 1) !== fenceChar || value.charCodeAt(s + 2) !== fenceChar) return null
+    if (!FENCE_LEAD.test(value.slice(lineStart, s))) return null
+    let run = 3
+    while (s + run < contentEnd && value.charCodeAt(s + run) === fenceChar) run += 1
+    // CommonMark backtick info strings cannot contain backticks; "```code```" on one line is inline code.
+    if (fenceChar === 96) {
+      for (let j = s + run; j < contentEnd; j += 1) {
+        if (value.charCodeAt(j) === 96) return null
+      }
+    }
+    let j = contentEnd
+    while (j < len && value.charCodeAt(j) !== 10) j += 1
     let closeEnd = len
     while (j < len) {
       if (value.charCodeAt(j) === 10) j += 1
-      let s = j
-      while (s < len && value.charCodeAt(s) === 32 && s - j < 3) s += 1
+      let cPos = j
+      while (cPos < len && (value.charCodeAt(cPos) === 32 || value.charCodeAt(cPos) === 9 || value.charCodeAt(cPos) === 62)) cPos += 1
       let closeRun = 0
-      while (s + closeRun < len && value.charCodeAt(s + closeRun) === fenceChar) closeRun += 1
+      while (cPos + closeRun < len && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1
       if (closeRun >= run) {
-        let k = s + closeRun
+        let k = cPos + closeRun
         while (k < len && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1
         if (k === len || value.charCodeAt(k) === 10) { closeEnd = k; break }
       }
       while (j < len && value.charCodeAt(j) !== 10) j += 1
     }
-    return closeEnd
+    return { start: s, end: closeEnd }
   }
   const matchInlineCodeAt = (pos, lineEnd) => {
     let run = 0
@@ -83,7 +92,19 @@ export function literalSpans(text) {
     const next = value.charCodeAt(pos)
     if (next === 40 /* ( */) {
       let k = pos + 1
+      while (k < lineEnd && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1
       let pDepth = 1
+      if (k < lineEnd && value.charCodeAt(k) === 60 /* < */) {
+        k += 1
+        while (k < lineEnd && value.charCodeAt(k) !== 62 /* > */) {
+          const c = value.charCodeAt(k)
+          if (c === 60) return -1
+          if (c === 92 && k + 1 < lineEnd) { k += 2; continue }
+          k += 1
+        }
+        if (k >= lineEnd || value.charCodeAt(k) !== 62) return -1
+        k += 1
+      }
       while (k < lineEnd && pDepth > 0) {
         const c = value.charCodeAt(k)
         if (c === 92 && k + 1 < lineEnd) { k += 2; continue }
@@ -130,24 +151,16 @@ export function literalSpans(text) {
   }
   let i = 0
   while (i < len) {
-    // Check for line-start fenced code blocks (``` or ~~~) before scanning the line.
-    let s = i
-    while (s < len && value.charCodeAt(s) === 32 && s - i < 3) s += 1
-    if (s < len) {
-      const lead = value.charCodeAt(s)
-      if (lead === 96 || lead === 126) {
-        const fenceEnd = matchFenceAt(s, lead)
-        if (fenceEnd !== -1) {
-          pushSpan(s, fenceEnd)
-          i = fenceEnd < len && value.charCodeAt(fenceEnd) === 10 ? fenceEnd + 1 : fenceEnd
-          continue
-        }
-      }
-    }
-    // Single-pass linear scan of this line for inline code spans and balanced [...] links.
     let lineEnd = value.indexOf('\n', i)
     if (lineEnd === -1) lineEnd = len
     const contentEnd = lineEnd > i && value.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd
+    const fence = matchFenceLine(i, contentEnd)
+    if (fence !== null) {
+      pushSpan(fence.start, fence.end)
+      i = fence.end < len && value.charCodeAt(fence.end) === 10 ? fence.end + 1 : fence.end
+      continue
+    }
+    // Single-pass linear scan of this line for inline code spans and balanced [...] links.
     const bracketStack = []
     let p = i
     while (p < contentEnd) {

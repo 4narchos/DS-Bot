@@ -56,6 +56,13 @@ test('addresses, code and links never call', () => {
   // Unclosed inline 3-backtick run on a line must not swallow later mentions.
   assert.deepEqual(called('use ``` to fence, @Chief'), ['Chief'])
   assert.deepEqual(called('```inline @Chief``` @K'), ['K'])
+  // List/quote fences and angle-bracket link destinations.
+  assert.deepEqual(called('- ~~~\n  @Chief\n  ~~~\n\n@K'), ['K'])
+  assert.deepEqual(called('> ~~~\n> @Chief\n> ~~~\n\n@K'), ['K'])
+  assert.deepEqual(called('- ```\n  @Chief\n  ```\n\n@K'), ['K'])
+  assert.deepEqual(called('> ```\n> @Chief\n> ```\n\n@K'), ['K'])
+  assert.deepEqual(called('[read @Chief](<https://example.com/a(b>) @K'), ['K'])
+  assert.deepEqual(called('[read @Chief](<https://example.com/a(b> "docs") @K'), ['K'])
   // Adversarial unclosed brackets must stay linear-time (no quadratic blowup).
   const t0 = Date.now()
   assert.deepEqual(called(`${'['.repeat(50000)}](x) @K`), ['K'])

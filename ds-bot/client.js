@@ -27620,27 +27620,35 @@ function literalSpans(text) {
   if (value.indexOf("`") === -1 && value.indexOf("~") === -1 && !hasLink) return [];
   const spans = [];
   const len2 = value.length;
-  const matchFenceAt = (pos, fenceChar) => {
-    let ls = pos;
-    while (ls > 0 && value.charCodeAt(ls - 1) === 32 && pos - ls < 3) ls -= 1;
-    if (ls > 0 && value.charCodeAt(ls - 1) !== 10 && value.charCodeAt(ls - 1) !== 13) return -1;
-    let run2 = 0;
-    while (pos + run2 < len2 && value.charCodeAt(pos + run2) === fenceChar) run2 += 1;
-    if (run2 < 3) return -1;
-    let j = pos + run2;
-    while (j < len2 && value.charCodeAt(j) !== 10) {
-      if (fenceChar === 96 && value.charCodeAt(j) === 96) return -1;
-      j += 1;
+  const matchFenceLine = (lineStart, contentEnd) => {
+    let s = lineStart;
+    while (s < contentEnd) {
+      const c = value.charCodeAt(s);
+      if (c === 96 || c === 126) break;
+      s += 1;
     }
+    if (s >= contentEnd) return null;
+    const fenceChar = value.charCodeAt(s);
+    if (s + 2 >= contentEnd || value.charCodeAt(s + 1) !== fenceChar || value.charCodeAt(s + 2) !== fenceChar) return null;
+    if (!FENCE_LEAD.test(value.slice(lineStart, s))) return null;
+    let run2 = 3;
+    while (s + run2 < contentEnd && value.charCodeAt(s + run2) === fenceChar) run2 += 1;
+    if (fenceChar === 96) {
+      for (let j2 = s + run2; j2 < contentEnd; j2 += 1) {
+        if (value.charCodeAt(j2) === 96) return null;
+      }
+    }
+    let j = contentEnd;
+    while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
     let closeEnd = len2;
     while (j < len2) {
       if (value.charCodeAt(j) === 10) j += 1;
-      let s = j;
-      while (s < len2 && value.charCodeAt(s) === 32 && s - j < 3) s += 1;
+      let cPos = j;
+      while (cPos < len2 && (value.charCodeAt(cPos) === 32 || value.charCodeAt(cPos) === 9 || value.charCodeAt(cPos) === 62)) cPos += 1;
       let closeRun = 0;
-      while (s + closeRun < len2 && value.charCodeAt(s + closeRun) === fenceChar) closeRun += 1;
+      while (cPos + closeRun < len2 && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1;
       if (closeRun >= run2) {
-        let k = s + closeRun;
+        let k = cPos + closeRun;
         while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1;
         if (k === len2 || value.charCodeAt(k) === 10) {
           closeEnd = k;
@@ -27649,7 +27657,7 @@ function literalSpans(text) {
       }
       while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
     }
-    return closeEnd;
+    return { start: s, end: closeEnd };
   };
   const matchInlineCodeAt = (pos, lineEnd2) => {
     let run2 = 0;
@@ -27672,7 +27680,22 @@ function literalSpans(text) {
     const next = value.charCodeAt(pos);
     if (next === 40) {
       let k = pos + 1;
+      while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
       let pDepth = 1;
+      if (k < lineEnd2 && value.charCodeAt(k) === 60) {
+        k += 1;
+        while (k < lineEnd2 && value.charCodeAt(k) !== 62) {
+          const c = value.charCodeAt(k);
+          if (c === 60) return -1;
+          if (c === 92 && k + 1 < lineEnd2) {
+            k += 2;
+            continue;
+          }
+          k += 1;
+        }
+        if (k >= lineEnd2 || value.charCodeAt(k) !== 62) return -1;
+        k += 1;
+      }
       while (k < lineEnd2 && pDepth > 0) {
         const c = value.charCodeAt(k);
         if (c === 92 && k + 1 < lineEnd2) {
@@ -27725,22 +27748,15 @@ function literalSpans(text) {
   };
   let i = 0;
   while (i < len2) {
-    let s = i;
-    while (s < len2 && value.charCodeAt(s) === 32 && s - i < 3) s += 1;
-    if (s < len2) {
-      const lead = value.charCodeAt(s);
-      if (lead === 96 || lead === 126) {
-        const fenceEnd = matchFenceAt(s, lead);
-        if (fenceEnd !== -1) {
-          pushSpan(s, fenceEnd);
-          i = fenceEnd < len2 && value.charCodeAt(fenceEnd) === 10 ? fenceEnd + 1 : fenceEnd;
-          continue;
-        }
-      }
-    }
     let lineEnd2 = value.indexOf("\n", i);
     if (lineEnd2 === -1) lineEnd2 = len2;
     const contentEnd = lineEnd2 > i && value.charCodeAt(lineEnd2 - 1) === 13 ? lineEnd2 - 1 : lineEnd2;
+    const fence = matchFenceLine(i, contentEnd);
+    if (fence !== null) {
+      pushSpan(fence.start, fence.end);
+      i = fence.end < len2 && value.charCodeAt(fence.end) === 10 ? fence.end + 1 : fence.end;
+      continue;
+    }
     const bracketStack = [];
     let p = i;
     while (p < contentEnd) {
@@ -27898,7 +27914,7 @@ function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) 
     return bot ? [{ start, end, bot, renamed: true }] : [];
   });
 }
-var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
+var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, FENCE_LEAD, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
 var init_mentions = __esm({
   "src/shared/mentions.js"() {
     ALL_WORDS = ["all", "everyone", "所有人", "全体"];
@@ -27913,6 +27929,7 @@ var init_mentions = __esm({
       return false;
     };
     isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
+    FENCE_LEAD = /^(?:[ \t]*|[ \t]*(?:>|[-*+]|\d+[.)])(?:[ \t]+(?:>|[-*+]|\d+[.)]))*[ \t]+)$/;
     ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
     asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
     fitsAtLower = (text, at3, lower, len2, first) => {
