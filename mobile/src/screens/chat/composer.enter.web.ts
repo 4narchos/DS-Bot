@@ -8,11 +8,23 @@ export const submitProps = (_sends: boolean): Record<string, never> => ({})
 
 // Enter sends and never inserts a newline; Shift+Enter keeps the newline. A CJK IME
 // ends a composition with Enter and reports keyCode 229, which must not send.
-export function enterHandler(sends: boolean, send: () => void): ((event: TextInputKeyPressEvent) => void) | undefined {
-  if (!sends) return undefined
+// When the mention/command picker is open, plain Enter accepts the top candidate
+// instead of sending an incomplete trigger token.
+export function enterHandler(
+  sends: boolean,
+  send: () => void,
+  onPickerEnter?: () => void,
+): ((event: TextInputKeyPressEvent) => void) | undefined {
+  if (!sends && onPickerEnter === undefined) return undefined
   return event => {
     const native = event.nativeEvent as typeof event.nativeEvent & { isComposing?: boolean; keyCode?: number; shiftKey?: boolean }
     if (native.key !== 'Enter' || native.shiftKey || native.isComposing || native.keyCode === 229) return
+    if (onPickerEnter !== undefined) {
+      event.preventDefault()
+      onPickerEnter()
+      return
+    }
+    if (!sends) return
     event.preventDefault()
     send()
   }

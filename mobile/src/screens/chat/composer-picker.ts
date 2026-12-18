@@ -36,7 +36,7 @@ export type ComposerPickerItem = MentionPickerItem | SlashPickerItem
 
 export type LocalSlashAction =
   | { kind: 'side'; text: string }
-  | { kind: 'side-error'; message: string }
+  | { kind: 'error'; message: string }
   | { kind: 'schedules' }
   | { kind: 'details' }
   | { kind: 'memory' }
@@ -271,17 +271,14 @@ export function buildSlashItems({
     }
 
     const enabledSkillNames = new Set<string>()
-    let filterByBotSkills = false
-    if (chatKind === 'bot' && bot !== undefined && Array.isArray(bot.capabilities)) {
-      filterByBotSkills = true
-      expandNames(bot.capabilities, enabledSkillNames)
+    if (chatKind === 'bot' && bot !== undefined) {
+      expandNames(Array.isArray(bot.capabilities) ? bot.capabilities : [], enabledSkillNames)
     } else if (chatKind === 'room' && room !== undefined && Array.isArray(bots)) {
       const byId = new Map(bots.map(entry => [entry.id, entry]))
       for (const memberId of room.members ?? []) {
         const member = byId.get(memberId)
-        if (member !== undefined && Array.isArray(member.capabilities)) {
-          filterByBotSkills = true
-          expandNames(member.capabilities, enabledSkillNames)
+        if (member !== undefined) {
+          expandNames(Array.isArray(member.capabilities) ? member.capabilities : [], enabledSkillNames)
         }
       }
     }
@@ -290,7 +287,7 @@ export function buildSlashItems({
     for (const cap of capabilities) {
       if (cap.kind !== 'skill' || !cap.name) continue
       if (cap.approved === false || cap.status === 'needs-approval') continue
-      if (filterByBotSkills && !enabledSkillNames.has(cap.name)) continue
+      if (!enabledSkillNames.has(cap.name)) continue
       const command = `/${cap.name}`
       if (seenCommands.has(command.toLowerCase())) continue
       seenCommands.add(command.toLowerCase())
@@ -335,6 +332,9 @@ export function parseLocalSlashSubmit(
       sidePrivateOnly: string
       sideNoAttachments: string
       sideNeedsQuestion: string
+      commandUnavailable: (command: string) => string
+      commandNoAttachments: (command: string) => string
+      commandNoArgs: (command: string) => string
     }
   },
 ): LocalSlashAction | null {
@@ -343,17 +343,77 @@ export function parseLocalSlashSubmit(
 
   const sideMatch = trimmed.match(/^\/side(?:\s+([\s\S]*))?$/i)
   if (sideMatch !== null) {
-    if (hasAttachments) return { kind: 'side-error', message: errors.sideNoAttachments }
-    if (chatKind !== 'bot' || !canSide) return { kind: 'side-error', message: errors.sidePrivateOnly }
+    if (chatKind !== 'bot' || !canSide) return { kind: 'error', message: errors.sidePrivateOnly }
+    if (hasAttachments) return { kind: 'error', message: errors.sideNoAttachments }
     const question = (sideMatch[1] ?? '').trim()
-    if (question === '') return { kind: 'side-error', message: errors.sideNeedsQuestion }
+    if (question === '') return { kind: 'error', message: errors.sideNeedsQuestion }
     return { kind: 'side', text: question }
   }
 
-  if (hasAttachments) return null
-  const lower = trimmed.toLowerCase()
-  if (lower === '/scheduled-task' && chatKind === 'bot' && canSchedules) return { kind: 'schedules' }
-  if (lower === '/details' && (chatKind === 'bot' || chatKind === 'room') && canDetails) return { kind: 'details' }
-  if (lower === '/memory' && (chatKind === 'bot' || chatKind === 'room') && canMemory) return { kind: 'memory' }
-  return null
+  if (chatKind === 'agent') return null
+
+  const localMatch = trimmed.match(/^\/(scheduled-task|details|memory)(?:\s+([\s\S]*))?$/i)
+  if (localMatch === null) return null
+
+  const cmd = localMatch[1].toLowerCase() as 'scheduled-task' | 'details' | 'memory'
+  const slashCmd = `/${cmd}`
+  const available = cmd === 'scheduled-task'
+    ? chatKind === 'bot' && canSchedules
+    : cmd === 'details'
+      ? (chatKind === 'bot' || chatKind === 'room') && canDetails
+      : (chatKind === 'bot' || chatKind === 'room') && canMemory
+  if (!available) return { kind: 'error', message: errors.commandUnavailable(slashCmd) }
+  if (hasAttachments) return { kind: 'error', message: errors.commandNoAttachments(slashCmd) }
+  if ((localMatch[2] ?? '').trim() !== '') return { kind: 'error', message: errors.commandNoArgs(slashCmd) }
+  if (cmd === 'scheduled-task') return { kind: 'schedules' }
+  if (cmd === 'details') return { kind: 'details' }
+  return { kind: 'memory' }
+}
+
+/**
+ * Reconciles the composer draft after an async local slash action (like `/side`) resolves:
+ * only clears the live input if untouched since submit, and cleans up the persisted draft
+ * cache if the composer unmounted during the chat switch without subsequent edits.
+ */
+export function reconcileSubmittedSlashDraft({
+  mounted,
+  submitted,
+  currentText,
+  storedDraft,
+  clearMounted,
+  clearStored,
+}: {
+  mounted: boolean
+  submitted: string
+  currentText: string
+  storedDraft: string
+  clearMounted: () => void
+  clearStored: () => void
+}): 'cleared-mounted' | 'cleared-stored' | 'kept' {
+  if (mounted) {
+    if (currentText === submitted) {
+      clearMounted()
+      return 'cleared-mounted'
+    }
+    return 'kept'
+  }
+  if (storedDraft === submitted) {
+    clearStored()
+    return 'cleared-stored'
+  }
+  return 'kept'
+}
+
+export function shouldOpenSideAfterSubmit({
+  mounted,
+  focused,
+  activeKey,
+  latestKey,
+}: {
+  mounted: boolean
+  focused: boolean
+  activeKey: string
+  latestKey: string
+}): boolean {
+  return mounted && focused && latestKey === activeKey
 }

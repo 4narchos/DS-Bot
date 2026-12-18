@@ -62,6 +62,23 @@ test('the browser build handles Enter itself, since react-native-web ignores sub
   assert.deepEqual(sent, ['send'], 'only the plain Enter sent')
   assert.equal(webEnter(false, () => sent.push('no')), undefined, 'newline mode leaves the key alone')
   assert.equal(press({}, false), false)
+
+  const picked: string[] = []
+  const pressWithPicker = (over: Record<string, unknown> = {}, sends = true) => {
+    let kept = false
+    webEnter(sends, () => sent.push('send-while-open'), () => picked.push('pick'))?.({
+      preventDefault: () => { kept = true },
+      nativeEvent: { key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13, ...over },
+    } as never)
+    return kept
+  }
+  assert.equal(pressWithPicker({}, true), true, 'plain Enter accepts the top picker candidate instead of sending')
+  assert.equal(pressWithPicker({}, false), true, 'plain Enter accepts the top picker candidate even in newline mode')
+  assert.equal(pressWithPicker({ shiftKey: true }, true), false, 'Shift+Enter keeps newline while picker is open')
+  assert.equal(pressWithPicker({ isComposing: true }, true), false, 'IME composition does not accept picker')
+  assert.equal(pressWithPicker({ isComposing: false, keyCode: 229 }, true), false, 'CJK IME closing Enter does not accept picker')
+  assert.deepEqual(picked, ['pick', 'pick'])
+  assert.deepEqual(sent, ['send'], 'picker Enter never sent the partial trigger')
 })
 
 test('the composer takes its Enter behavior from the stored mode and the computer', () => {
@@ -70,7 +87,7 @@ test('the composer takes its Enter behavior from the stored mode and the compute
     assert.match(source, /from '\.\/composer\.enter'\r?\n/, 'the import omits the extension so Metro picks the platform copy, with either line ending')
   }
   assert.match(composer, /submitProps\(sends\)/)
-  assert.match(composer, /enterHandler\(sends, send\)/)
+  assert.match(composer, /enterHandler\(sends, send, pickerOpen \? \(\) => pickCandidate\(pickerItems\[0\]\) : undefined\)/)
   assert.match(composer, /onSubmitEditing=\{sends \? send : undefined\}/, 'newline mode cannot submit')
   const chat = readFileSync(new URL('../Chat.tsx', import.meta.url), 'utf8')
   assert.match(chat, /useState\(peekPrefs\)/, 'the first render uses the phone preferences already in memory')

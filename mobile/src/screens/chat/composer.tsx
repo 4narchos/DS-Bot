@@ -19,6 +19,7 @@ import {
   buildSlashItems,
   estimateCaretAfterEdit,
   parseLocalSlashSubmit,
+  reconcileSubmittedSlashDraft,
   type ComposerPickerItem,
   type LocalSlashAction,
 } from './composer-picker.ts'
@@ -98,7 +99,7 @@ export function Composer({
   maxFileBytes?: number
   sends: boolean
   onSend: (text: string, attachments: DraftAttachment[]) => Promise<void>
-  onSlashAction?: (action: Exclude<LocalSlashAction, { kind: 'side-error' }>) => Promise<void> | void
+  onSlashAction?: (action: Exclude<LocalSlashAction, { kind: 'error' }>) => Promise<void> | void
   onStop: () => void
   p: Palette
   dark?: boolean
@@ -106,6 +107,8 @@ export function Composer({
   const { call, callBinary } = useTeam()
   const [text, setText] = useState(() => draftTextOf(chatKey))
   const [caret, setCaret] = useState(() => draftTextOf(chatKey).length)
+  const textRef = useRef(text)
+  const caretRef = useRef(caret)
   const [pendingSelection, setPendingSelection] = useState<{ start: number; end: number } | undefined>(undefined)
   const [attachments, setAttachments] = useState<DraftAttachment[]>([])
   const [preparing, setPreparing] = useState(false)
@@ -322,9 +325,15 @@ export function Composer({
   }, [canAttach, canAttachFiles, enqueueItems])
 
   const changeText = (value: string, nextCaret?: number) => {
+    const prevText = textRef.current
+    const nextPos = nextCaret !== undefined
+      ? nextCaret
+      : estimateCaretAfterEdit(prevText, value, caretRef.current)
+    textRef.current = value
+    caretRef.current = nextPos
     keepDraftText(chatKey, value)
     setText(value)
-    setCaret(prev => (nextCaret !== undefined ? nextCaret : estimateCaretAfterEdit(text, value, prev)))
+    setCaret(nextPos)
   }
 
   const trigger = useMemo(() => activeComposerTrigger(text, caret), [text, caret])
@@ -368,9 +377,11 @@ export function Composer({
   const pickerOpen = pickerItems.length > 0
 
   const pickCandidate = (item: ComposerPickerItem) => {
-    if (trigger === null) return
+    const currentText = textRef.current
+    const active = activeComposerTrigger(currentText, caretRef.current)
+    if (active === null) return
     void Haptics.selectionAsync()
-    const applied = applyTriggerText(text, trigger, item.insertText)
+    const applied = applyTriggerText(currentText, active, item.insertText)
     setPickError(null)
     changeText(applied.text, applied.caret)
     if (applied.caret !== applied.text.length) {
@@ -406,10 +417,12 @@ export function Composer({
 
   // The message shows in the chat at once; the composer is free for the next one.
   const send = () => {
-    if (!ready) return
+    const currentText = textRef.current
+    const currentDraft = currentText.trim()
     const sending = attachmentsRef.current
+    if ((currentDraft === '' && sending.length === 0) || preparing) return
     if (onSlashAction !== undefined) {
-      const slash = parseLocalSlashSubmit(draft, {
+      const slash = parseLocalSlashSubmit(currentDraft, {
         chatKind,
         hasAttachments: sending.length > 0,
         canSide,
@@ -420,10 +433,13 @@ export function Composer({
           sidePrivateOnly: t("Side chat is only available in a Bot's private chat."),
           sideNoAttachments: t('/side does not take attachments.'),
           sideNeedsQuestion: t('Write a question after /side.'),
+          commandUnavailable: command => t('{command} is not available in this chat.', { command }),
+          commandNoAttachments: command => t('{command} does not take attachments.', { command }),
+          commandNoArgs: command => t('{command} does not take arguments.', { command }),
         },
       })
       if (slash !== null) {
-        if (slash.kind === 'side-error') {
+        if (slash.kind === 'error') {
           setPickError(slash.message)
           return
         }
@@ -437,9 +453,17 @@ export function Composer({
           return
         }
         submittingSlashRef.current = true
+        const submitted = currentText
         void Promise.resolve(onSlashAction(slash))
           .then(() => {
-            if (mountedRef.current) changeText('', 0)
+            reconcileSubmittedSlashDraft({
+              mounted: mountedRef.current,
+              submitted,
+              currentText: textRef.current,
+              storedDraft: draftTextOf(chatKey),
+              clearMounted: () => changeText('', 0),
+              clearStored: () => keepDraftText(chatKey, ''),
+            })
           }, failure => {
             if (mountedRef.current) setPickError(t(failure instanceof Error ? failure.message : String(failure)))
           })
@@ -456,7 +480,7 @@ export function Composer({
     setMenuOpen(false)
     changeText('', 0)
     commitAttachments([])
-    void onSend(draft, sending)
+    void onSend(currentDraft, sending)
   }
 
   const runPick = async (kind: 'images' | 'files') => {
@@ -652,6 +676,7 @@ export function Composer({
             onChangeText={next => { noteInput(); changeText(next) }}
             onSelectionChange={event => {
               const end = event.nativeEvent.selection.end
+              caretRef.current = end
               setCaret(end)
               if (pendingSelection !== undefined && end === pendingSelection.end) setPendingSelection(undefined)
             }}
@@ -660,7 +685,7 @@ export function Composer({
             placeholderTextColor={p.ink3}
             multiline
             {...submitProps(sends)}
-            onKeyPress={enterHandler(sends, send)}
+            onKeyPress={enterHandler(sends, send, pickerOpen ? () => pickCandidate(pickerItems[0]) : undefined)}
             onSubmitEditing={sends ? send : undefined}
             style={[styles.input, { color: p.ink, paddingLeft: canAttach ? 2 : 6 }]}
             accessibilityLabel={t('Message {name}', { name })}

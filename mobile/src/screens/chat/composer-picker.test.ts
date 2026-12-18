@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 import {
@@ -8,6 +9,8 @@ import {
   buildSlashItems,
   estimateCaretAfterEdit,
   parseLocalSlashSubmit,
+  reconcileSubmittedSlashDraft,
+  shouldOpenSideAfterSubmit,
 } from './composer-picker.ts'
 
 const BOTS: Bot[] = [
@@ -199,11 +202,59 @@ test('buildSlashItems lists mobile-safe commands and approved skills and filters
   assert.deepEqual(agentCommands, [])
 })
 
-test('parseLocalSlashSubmit intercepts local slash commands and validates /side', () => {
+test('buildSlashItems treats missing capabilities as empty instead of exposing all team skills', () => {
+  const botWithoutCaps = buildSlashItems({
+    chatKind: 'bot',
+    bot: BOTS[2],
+    capabilities: CAPS,
+    canSide: false,
+    canSchedules: false,
+    canDetails: true,
+    canMemory: false,
+    query: '',
+    labels: LABELS,
+  })
+  assert.deepEqual(botWithoutCaps.map(i => i.command), ['/details'])
+
+  const roomWithoutCaps: Room = { id: 'room-no-caps', name: 'Quiet Room', members: ['bot-c'] }
+  const roomCommands = buildSlashItems({
+    chatKind: 'room',
+    room: roomWithoutCaps,
+    bots: BOTS,
+    capabilities: CAPS,
+    canSide: false,
+    canSchedules: false,
+    canDetails: true,
+    canMemory: true,
+    query: '',
+    labels: LABELS,
+  })
+  assert.deepEqual(roomCommands.map(i => i.command), ['/details', '/memory'])
+
+  const mixedRoom: Room = { id: 'room-mixed', name: 'Mixed Room', members: ['bot-c', 'bot-b'] }
+  const mixedCommands = buildSlashItems({
+    chatKind: 'room',
+    room: mixedRoom,
+    bots: BOTS,
+    capabilities: CAPS,
+    canSide: false,
+    canSchedules: false,
+    canDetails: false,
+    canMemory: false,
+    query: '',
+    labels: LABELS,
+  })
+  assert.deepEqual(mixedCommands.map(i => i.command), ['/design-audit'])
+})
+
+test('parseLocalSlashSubmit intercepts local slash commands and returns errors instead of falling back', () => {
   const errors = {
     sidePrivateOnly: 'private only',
     sideNoAttachments: 'no attachments',
     sideNeedsQuestion: 'needs question',
+    commandUnavailable: (command: string) => `${command} unavailable`,
+    commandNoAttachments: (command: string) => `${command} no attachments`,
+    commandNoArgs: (command: string) => `${command} no args`,
   }
   assert.deepEqual(
     parseLocalSlashSubmit('/side quick check', {
@@ -215,16 +266,22 @@ test('parseLocalSlashSubmit intercepts local slash commands and validates /side'
     parseLocalSlashSubmit('/side', {
       chatKind: 'bot', hasAttachments: false, canSide: true, canSchedules: true, canDetails: true, canMemory: true, errors,
     }),
-    { kind: 'side-error', message: 'needs question' },
+    { kind: 'error', message: 'needs question' },
   )
   assert.deepEqual(
     parseLocalSlashSubmit('/side hi', {
       chatKind: 'room', hasAttachments: false, canSide: false, canSchedules: false, canDetails: true, canMemory: true, errors,
     }),
-    { kind: 'side-error', message: 'private only' },
+    { kind: 'error', message: 'private only' },
   )
   assert.deepEqual(
-    parseLocalSlashSubmit('/details', {
+    parseLocalSlashSubmit('/side hi', {
+      chatKind: 'bot', hasAttachments: true, canSide: true, canSchedules: true, canDetails: true, canMemory: true, errors,
+    }),
+    { kind: 'error', message: 'no attachments' },
+  )
+  assert.deepEqual(
+    parseLocalSlashSubmit('/details   ', {
       chatKind: 'room', hasAttachments: false, canSide: false, canSchedules: false, canDetails: true, canMemory: true, errors,
     }),
     { kind: 'details' },
@@ -235,10 +292,132 @@ test('parseLocalSlashSubmit intercepts local slash commands and validates /side'
     }),
     { kind: 'schedules' },
   )
+  assert.deepEqual(
+    parseLocalSlashSubmit('/memory', {
+      chatKind: 'bot', hasAttachments: false, canSide: true, canSchedules: true, canDetails: true, canMemory: true, errors,
+    }),
+    { kind: 'memory' },
+  )
+  // Refused local commands return inline errors instead of leaking literal slash text to the model.
+  assert.deepEqual(
+    parseLocalSlashSubmit('/details foo', {
+      chatKind: 'bot', hasAttachments: false, canSide: true, canSchedules: true, canDetails: true, canMemory: true, errors,
+    }),
+    { kind: 'error', message: '/details no args' },
+  )
+  assert.deepEqual(
+    parseLocalSlashSubmit('/memory', {
+      chatKind: 'bot', hasAttachments: true, canSide: true, canSchedules: true, canDetails: true, canMemory: true, errors,
+    }),
+    { kind: 'error', message: '/memory no attachments' },
+  )
+  assert.deepEqual(
+    parseLocalSlashSubmit('/scheduled-task', {
+      chatKind: 'room', hasAttachments: false, canSide: false, canSchedules: false, canDetails: true, canMemory: true, errors,
+    }),
+    { kind: 'error', message: '/scheduled-task unavailable' },
+  )
+  assert.deepEqual(
+    parseLocalSlashSubmit('/memory', {
+      chatKind: 'room', hasAttachments: false, canSide: false, canSchedules: false, canDetails: true, canMemory: false, errors,
+    }),
+    { kind: 'error', message: '/memory unavailable' },
+  )
+  // Agent chats do not intercept DS Bot local page commands; skills and lookalikes pass through.
+  assert.equal(
+    parseLocalSlashSubmit('/details', {
+      chatKind: 'agent', hasAttachments: false, canSide: false, canSchedules: false, canDetails: false, canMemory: false, errors,
+    }),
+    null,
+  )
+  assert.equal(
+    parseLocalSlashSubmit('/details-more', {
+      chatKind: 'bot', hasAttachments: false, canSide: true, canSchedules: true, canDetails: true, canMemory: true, errors,
+    }),
+    null,
+  )
   assert.equal(
     parseLocalSlashSubmit('/review src/app.ts', {
       chatKind: 'bot', hasAttachments: false, canSide: true, canSchedules: true, canDetails: true, canMemory: true, errors,
     }),
     null,
   )
+})
+
+test('reconcileSubmittedSlashDraft preserves new edits and cleans up unmounted stale drafts', () => {
+  let mountedCleared = 0
+  let storedCleared = 0
+
+  assert.equal(
+    reconcileSubmittedSlashDraft({
+      mounted: true,
+      submitted: '/side hello',
+      currentText: '/side hello',
+      storedDraft: '/side hello',
+      clearMounted: () => { mountedCleared += 1 },
+      clearStored: () => { storedCleared += 1 },
+    }),
+    'cleared-mounted',
+  )
+  assert.equal(mountedCleared, 1)
+  assert.equal(storedCleared, 0)
+
+  assert.equal(
+    reconcileSubmittedSlashDraft({
+      mounted: true,
+      submitted: '/side hello',
+      currentText: 'new draft typed while waiting',
+      storedDraft: 'new draft typed while waiting',
+      clearMounted: () => { mountedCleared += 1 },
+      clearStored: () => { storedCleared += 1 },
+    }),
+    'kept',
+  )
+  assert.equal(mountedCleared, 1)
+  assert.equal(storedCleared, 0)
+
+  assert.equal(
+    reconcileSubmittedSlashDraft({
+      mounted: false,
+      submitted: '/side hello',
+      currentText: '/side hello',
+      storedDraft: '/side hello',
+      clearMounted: () => { mountedCleared += 1 },
+      clearStored: () => { storedCleared += 1 },
+    }),
+    'cleared-stored',
+  )
+  assert.equal(mountedCleared, 1)
+  assert.equal(storedCleared, 1)
+
+  assert.equal(
+    reconcileSubmittedSlashDraft({
+      mounted: false,
+      submitted: '/side hello',
+      currentText: '/side hello',
+      storedDraft: 'edited after returning',
+      clearMounted: () => { mountedCleared += 1 },
+      clearStored: () => { storedCleared += 1 },
+    }),
+    'kept',
+  )
+  assert.equal(mountedCleared, 1)
+  assert.equal(storedCleared, 1)
+})
+
+test('shouldOpenSideAfterSubmit blocks navigation after chat switch, unmount, or blur', () => {
+  assert.equal(shouldOpenSideAfterSubmit({ mounted: true, focused: true, activeKey: 'h:bot:a', latestKey: 'h:bot:a' }), true)
+  assert.equal(shouldOpenSideAfterSubmit({ mounted: false, focused: true, activeKey: 'h:bot:a', latestKey: 'h:bot:a' }), false)
+  assert.equal(shouldOpenSideAfterSubmit({ mounted: true, focused: false, activeKey: 'h:bot:a', latestKey: 'h:bot:a' }), false)
+  assert.equal(shouldOpenSideAfterSubmit({ mounted: true, focused: true, activeKey: 'h:bot:a', latestKey: 'h:bot:b' }), false)
+})
+
+test('Composer and ChatView wire synchronous refs and async /side guards', () => {
+  const composer = readFileSync(new URL('./composer.tsx', import.meta.url), 'utf8')
+  assert.match(composer, /textRef\.current = value/)
+  assert.match(composer, /estimateCaretAfterEdit\(prevText, value, caretRef\.current\)/)
+  assert.match(composer, /reconcileSubmittedSlashDraft\(/)
+
+  const chat = readFileSync(new URL('../Chat.tsx', import.meta.url), 'utf8')
+  assert.match(chat, /shouldOpenSideAfterSubmit\(/)
 })

@@ -376,6 +376,9 @@ const MOBILE_ZH: Record<string, string> = {
   "Side chat is only available in a Bot's private chat.": '侧边对话仅支持在 Bot 私聊中使用。',
   '/side does not take attachments.': '/side 不支持发送附件。',
   'Write a question after /side.': '请在 /side 后面输入问题。',
+  '{command} is not available in this chat.': '{command} 在当前对话中不可用。',
+  '{command} does not take attachments.': '{command} 不支持发送附件。',
+  '{command} does not take arguments.': '{command} 不接受额外参数。',
   'Mention': '提及',
   'Commands': '命令',
 }

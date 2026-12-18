@@ -32,7 +32,7 @@ import { DraftProvider, keepDrafts, type Drafts } from './chat/draft-state.ts'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type DraftAttachment } from './chat/composer.tsx'
-import type { LocalSlashAction } from './chat/composer-picker.ts'
+import { shouldOpenSideAfterSubmit, type LocalSlashAction } from './chat/composer-picker.ts'
 import { abortStagedAttachment, uploadAttachment } from '../team/upload.ts'
 import { queueStagedSend } from './chat/staged-send.ts'
 import { createOutboxHistory, keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
@@ -690,6 +690,11 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   }, [call, callBinary, canChunkUpload, hostId, kind, id])
   const latestKey = useRef(chatKey)
   latestKey.current = chatKey
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const send = async (text: string, attachments: DraftAttachment[]) => {
     const localId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
     const localImages = attachments.filter(a => a.item.kind === 'image' && a.item.previewUri !== undefined).map(a => a.item.previewUri!)
@@ -742,7 +747,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const canSchedules = kind === 'bot' && bot !== undefined
   const canDetails = (kind === 'bot' && bot !== undefined) || (kind === 'room' && room !== undefined)
   const canMemory = team?.memory !== false && ((kind === 'bot' && bot !== undefined) || (kind === 'room' && room !== undefined))
-  const handleSlashAction = useCallback(async (action: Exclude<LocalSlashAction, { kind: 'side-error' }>) => {
+  const handleSlashAction = useCallback(async (action: Exclude<LocalSlashAction, { kind: 'error' }>) => {
     if (action.kind === 'schedules') {
       if (bot !== undefined) navigation.navigate('Schedules', { botId: bot.id, name: bot.name, sessionId: bot.sessionId })
       return
@@ -758,10 +763,17 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       return
     }
     if (action.kind === 'side' && bot !== undefined && sessionId !== undefined) {
+      const activeKey = chatKey
       const res = await call('side-ask', { sessionId, recent: true, text: action.text }) as { chatId?: string } | undefined
+      if (!shouldOpenSideAfterSubmit({
+        mounted: mountedRef.current,
+        focused: focusedRef.current,
+        activeKey,
+        latestKey: latestKey.current,
+      })) return
       navigation.navigate('Side', { bot, sessionId, chatId: res?.chatId })
     }
-  }, [bot, room, sessionId, call, navigation])
+  }, [bot, room, sessionId, chatKey, call, navigation])
 
   // Chronological rows (oldest first) with stable keys and the desktop's time stamps.
   const items = useMemo(() => [...older, ...(page?.items ?? [])], [page, older])
