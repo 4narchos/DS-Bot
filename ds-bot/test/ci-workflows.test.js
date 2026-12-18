@@ -1050,12 +1050,17 @@ describe('CI workflow separation and path classification', () => {
     assert.match(String(autoFixesWf.jobs['close-on-main'].if || ''), /github\.event\.forced != true/u)
     assert.equal(autoFixesWf.jobs['close-on-main'].permissions?.issues, 'write')
     assert.ok(!autoFixesWf.on.pull_request.types.includes('edited'), 'reconcile-pr must not trigger on edited to avoid edit loops')
+    const closeMainRun = (autoFixesWf.jobs['close-on-main'].steps || []).map((s) => s.run || '').join('\n')
+    assert.match(closeMainRun, /git merge-base --is-ancestor "\$BEFORE_SHA" "\$AFTER_SHA"/u)
 
     assert.match(String(housekeepingWf.jobs.housekeeping.if || ''), /Fei-Craft\/DS-Bot/u)
     assert.equal(housekeepingWf.on.workflow_dispatch.inputs.dry_run.default, true)
     assert.equal(housekeepingWf.jobs.housekeeping.permissions?.issues, 'write')
+    const hkRun = (housekeepingWf.jobs.housekeeping.steps || []).map((s) => s.run || '').join('\n')
+    assert.match(hkRun, /Invalid max_actions/u)
 
     const cutAllRuns = Object.values(cutReleaseWf.jobs).flatMap((j) => (j.steps || []).map((s) => s.run || '')).join('\n')
     assert.match(cutAllRuns, /scripts\/release-auto-fixes\.mjs/u)
+    assert.match(cutAllRuns, /<!-- milestone-fixes -->/u)
   })
 })

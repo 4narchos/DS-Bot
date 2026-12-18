@@ -25,10 +25,13 @@ export const AUTO_FIXES_END = '<!-- /auto-fixes -->'
 const AUTO_FIXES_BLOCK_RE = /^[ \t]*<!-- auto-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/auto-fixes -->[ \t]*$/gmu
 const MERGE_PR_SUBJECT_RE = /^Merge pull request #(\d+)\b/u
 const SQUASH_PR_SUBJECT_RE = /\(#(\d+)\)\s*$/u
-const REVERT_PREFIX_RE = /^(?:Revert|Reapply)\s+"/u
+const PURE_REVERT_PREFIX_RE = /^Revert\s+"/u
+const REVERT_OR_REAPPLY_PREFIX_RE = /^(?:Revert|Reapply)\s+"/u
 const REVERT_COMMIT_LINE_RE = /^\s*(?:This\s+)?reverts?\s+commit\s+([0-9a-f]{7,40})\b/gimu
 const REVERT_MERGE_PR_RE = /^Revert\s+"Merge pull request #(\d+)\b/u
 const REVERT_PR_LINE_RE = /^\s*Reverts?\s+(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/gimu
+const SAFE_GIT_REF_RE = /^(?!-)[A-Za-z0-9._/~^@{}:\-]+$/u
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/iu
 const THIS_REVERTS_LINE_RE = /^\s*(?:This\s+)?reverts?\s+commit\s+[^\r\n]*$/iu
 const BLOCKQUOTE_LINE_RE = /^\s*>/u
 const FENCED_CODE_RE = /(?:```[\s\S]*?```|~~~[\s\S]*?~~~)/gu
@@ -48,11 +51,24 @@ function isShaInSet(sha, shaSet) {
   return false
 }
 
+function assertSafeGitRef(ref, label = 'ref') {
+  const s = String(ref || '').trim()
+  if (!s || !SAFE_GIT_REF_RE.test(s) || s.includes('..')) {
+    throw new Error(`Invalid git ${label}: ${String(ref)}`)
+  }
+  return s
+}
+
 function isCommitAncestor(commitSha, targetRef, cwd = process.cwd()) {
   if (!commitSha || !targetRef) return false
-  const exists = spawnSync('git', ['cat-file', '-e', `${commitSha}^{commit}`], { cwd, encoding: 'utf8' })
+  const left = String(commitSha).trim()
+  const right = String(targetRef).trim()
+  if (!SAFE_GIT_REF_RE.test(left) || !SAFE_GIT_REF_RE.test(right) || left.includes('..') || right.includes('..')) {
+    return false
+  }
+  const exists = spawnSync('git', ['cat-file', '-e', `${left}^{commit}`], { cwd, encoding: 'utf8' })
   if (exists.status !== 0) return false
-  const res = spawnSync('git', ['merge-base', '--is-ancestor', commitSha, targetRef], { cwd, encoding: 'utf8' })
+  const res = spawnSync('git', ['merge-base', '--is-ancestor', left, right], { cwd, encoding: 'utf8' })
   return res.status === 0
 }
 
@@ -60,7 +76,7 @@ function stripRevertPrefixSpan(line) {
   let cursor = line.replace(/^\s*(?:[-*]\s+)?/u, '')
   let openQuotes = 0
   while (true) {
-    const m = REVERT_PREFIX_RE.exec(cursor)
+    const m = REVERT_OR_REAPPLY_PREFIX_RE.exec(cursor)
     if (!m) break
     cursor = cursor.slice(m[0].length)
     openQuotes += 1
@@ -122,9 +138,11 @@ export function analyzeGitReleaseRange({
 } = {}) {
   const empty = { commits: [], revertedShas: new Set(), revertedPrNumbers: new Set() }
   if (!baseRef || !headRef) return empty
+  const safeBase = assertSafeGitRef(baseRef, 'baseRef')
+  const safeHead = assertSafeGitRef(headRef, 'headRef')
   const res = spawnSync(
     'git',
-    ['log', '--reverse', '--topo-order', '--format=%H%x1f%P%x1f%s%x1f%B%x1e', `${baseRef}..${headRef}`],
+    ['log', '--reverse', '--topo-order', '--format=%H%x1f%P%x1f%s%x1f%B%x1e', `${safeBase}..${safeHead}`, '--'],
     { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
   )
   if (res.status !== 0 || !res.stdout) return empty
@@ -150,7 +168,7 @@ export function analyzeGitReleaseRange({
 
   const normalizeTargetSha = (refSha) => {
     const lower = String(refSha || '').trim().toLowerCase()
-    if (!/^[0-9a-f]{7,40}$/u.test(lower)) return ''
+    if (!HEX_SHA_RE.test(lower)) return ''
     return findCommit(lower)?.sha || lower
   }
 
@@ -163,6 +181,9 @@ export function analyzeGitReleaseRange({
       target.active = !target.active
       for (const nested of target.revertedTargets) {
         toggleTarget(nested, visited)
+      }
+      for (const sideTarget of target.sideRevertTargets) {
+        toggleTarget(sideTarget, visited)
       }
       return
     }
@@ -177,39 +198,67 @@ export function analyzeGitReleaseRange({
     const parents = parts[1].trim() ? parts[1].trim().toLowerCase().split(/\s+/u) : []
     const subject = parts[2].trim()
     const body = parts.slice(3).join('\x1f')
-    if (!/^[0-9a-f]{7,40}$/u.test(sha)) continue
+    if (!HEX_SHA_RE.test(sha)) continue
 
-    // Normalize and deduplicate reverted targets per commit so short SHA +
-    // `Revert "Merge pull request #N"` (or duplicate trailer lines) never double-toggle.
+    // For a 2-parent merge commit, inspect side-branch commits already processed in this range
+    // so (1) a merge commit repeating a side-branch revert trailer never double-toggles the target,
+    // and (2) re-reverting this merge revert PR later cascades to the side-branch revert targets.
+    const sideRevertTargetSet = new Set()
+    if (parents.length >= 2 && HEX_SHA_RE.test(parents[0])) {
+      const side = spawnSync('git', ['rev-list', `${parents[0]}..${sha}`, '--'], {
+        cwd,
+        encoding: 'utf8',
+        maxBuffer: 8 * 1024 * 1024,
+      })
+      if (side.status === 0 && side.stdout) {
+        for (const line of side.stdout.split(/\r?\n/u)) {
+          const s = line.trim().toLowerCase()
+          if (s === sha) continue
+          const sideCommit = bySha.get(s)
+          if (!sideCommit) continue
+          for (const t of sideCommit.revertedTargets) sideRevertTargetSet.add(t)
+          for (const t of sideCommit.sideRevertTargets) sideRevertTargetSet.add(t)
+        }
+      }
+    }
+
     const revertedTargetSet = new Set()
     const addTarget = (refSha) => {
       const norm = normalizeTargetSha(refSha)
-      if (norm) revertedTargetSet.add(norm)
+      if (norm && !sideRevertTargetSet.has(norm)) revertedTargetSet.add(norm)
     }
-
-    for (const m of body.matchAll(REVERT_COMMIT_LINE_RE)) {
-      addTarget(m[1])
-    }
-    const revPrMatch = REVERT_MERGE_PR_RE.exec(subject)
-    if (revPrMatch) {
-      const targetCommit = byPrNumber.get(Number(revPrMatch[1]))
-      if (targetCommit) addTarget(targetCommit.sha)
-    }
-    for (const m of body.matchAll(REVERT_PR_LINE_RE)) {
-      const explicitRepo = m[1] ? m[1].toLowerCase() : ''
-      if (explicitRepo && targetRepoLower && explicitRepo !== targetRepoLower) continue
-      const targetCommit = byPrNumber.get(Number(m[2]))
-      if (targetCommit) addTarget(targetCommit.sha)
-    }
-    const revertedTargets = [...revertedTargetSet]
-
-    const bodyLines = body.split(/\r?\n/u).slice(1).map((l) => l.trim()).filter(Boolean)
-    const isRevertCommit = REVERT_PREFIX_RE.test(subject)
-      || revertedTargets.length > 0
-      || bodyLines.some((l) => REVERT_PREFIX_RE.test(l))
 
     const mergeMatch = MERGE_PR_SUBJECT_RE.exec(subject)
-    const squashMatch = !mergeMatch && !isRevertCommit ? SQUASH_PR_SUBJECT_RE.exec(subject) : null
+    const squashMatch = !mergeMatch && !PURE_REVERT_PREFIX_RE.test(subject)
+      ? SQUASH_PR_SUBJECT_RE.exec(subject)
+      : null
+
+    // Only parse commit-level revert trailers on non-squash commits (squash PR bodies can
+    // contain historical `* Revert "wip"` / `This reverts commit <wip>` bullet lines).
+    if (!squashMatch) {
+      for (const m of body.matchAll(REVERT_COMMIT_LINE_RE)) {
+        addTarget(m[1])
+      }
+      const revPrMatch = REVERT_MERGE_PR_RE.exec(subject)
+      if (revPrMatch) {
+        const targetCommit = byPrNumber.get(Number(revPrMatch[1]))
+        if (targetCommit) addTarget(targetCommit.sha)
+      }
+      for (const m of body.matchAll(REVERT_PR_LINE_RE)) {
+        const explicitRepo = m[1] ? m[1].toLowerCase() : ''
+        if (explicitRepo && targetRepoLower && explicitRepo !== targetRepoLower) continue
+        const targetCommit = byPrNumber.get(Number(m[2]))
+        if (targetCommit) addTarget(targetCommit.sha)
+      }
+    }
+    const revertedTargets = [...revertedTargetSet]
+    const sideRevertTargets = [...sideRevertTargetSet]
+
+    const bodyLines = body.split(/\r?\n/u).slice(1).map((l) => l.trim()).filter(Boolean)
+    const isRevertCommit = PURE_REVERT_PREFIX_RE.test(subject)
+      || (Boolean(mergeMatch) && bodyLines.length > 0 && PURE_REVERT_PREFIX_RE.test(bodyLines[0]))
+      || (!mergeMatch && !squashMatch && revertedTargets.length > 0)
+
     const mergePrNumber = mergeMatch ? Number(mergeMatch[1]) : null
     const prNumber = mergePrNumber || (squashMatch ? Number(squashMatch[1]) : null)
 
@@ -219,6 +268,7 @@ export function analyzeGitReleaseRange({
       subject,
       body,
       revertedTargets,
+      sideRevertTargets,
       isRevertCommit,
       mergePrNumber,
       prNumber,
@@ -226,7 +276,8 @@ export function analyzeGitReleaseRange({
     }
     commits.push(entry)
     bySha.set(sha, entry)
-    if (prNumber && !isRevertCommit) byPrNumber.set(prNumber, entry)
+    // Index all PR merge/squash commits (including merge revert PRs) so re-reverts by PR number resolve cleanly.
+    if (prNumber) byPrNumber.set(prNumber, entry)
 
     const commitVisited = new Set()
     for (const targetSha of revertedTargets) {
@@ -241,8 +292,8 @@ export function analyzeGitReleaseRange({
       revertedShas.add(c.sha)
       if (c.prNumber) revertedPrNumbers.add(c.prNumber)
       // When a merge commit is reverted, exclude all side-branch commits introduced by it.
-      if (c.parents.length >= 2) {
-        const side = spawnSync('git', ['rev-list', `${c.parents[0]}..${c.sha}`], {
+      if (c.parents.length >= 2 && HEX_SHA_RE.test(c.parents[0])) {
+        const side = spawnSync('git', ['rev-list', `${c.parents[0]}..${c.sha}`, '--'], {
           cwd,
           encoding: 'utf8',
           maxBuffer: 8 * 1024 * 1024,
@@ -250,7 +301,7 @@ export function analyzeGitReleaseRange({
         if (side.status === 0 && side.stdout) {
           for (const line of side.stdout.split(/\r?\n/u)) {
             const s = line.trim().toLowerCase()
-            if (/^[0-9a-f]{7,40}$/u.test(s)) revertedShas.add(s)
+            if (HEX_SHA_RE.test(s)) revertedShas.add(s)
           }
         }
       }
@@ -435,11 +486,12 @@ export async function collectClosingIssuesForRelease({
           skippedPrs.push({ pr: prNum, reason: 'repo-mismatch' })
           return
         }
-        if (REVERT_PREFIX_RE.test(String(pr.title || '').trim())) {
+        if (PURE_REVERT_PREFIX_RE.test(String(pr.title || '').trim())) {
           skippedPrs.push({ pr: prNum, reason: 'revert-pr' })
           return
         }
-        const mergeSha = String(pr.merge_commit_sha || '').toLowerCase()
+        const rawMergeSha = String(pr.merge_commit_sha || '').trim().toLowerCase()
+        const mergeSha = HEX_SHA_RE.test(rawMergeSha) ? rawMergeSha : ''
         if (mergeSha && isShaInSet(mergeSha, revertedShas)) {
           skippedPrs.push({ pr: prNum, reason: 'reverted' })
           return
@@ -676,8 +728,8 @@ function parseCliArgs(argv) {
       return argv[i]
     }
     if (arg === '--mode') opts.mode = next()
-    else if (arg === '--base-ref') opts.baseRef = next()
-    else if (arg === '--head-ref') opts.headRef = next()
+    else if (arg === '--base-ref') opts.baseRef = assertSafeGitRef(next(), 'base-ref')
+    else if (arg === '--head-ref') opts.headRef = assertSafeGitRef(next(), 'head-ref')
     else if (arg === '--repo') opts.repo = next()
     else if (arg === '--body-file') opts.bodyFile = next()
     else if (arg === '--out-file') opts.outFile = next()

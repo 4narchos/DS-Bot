@@ -179,14 +179,12 @@ jobs:
             }
             fs.writeFileSync(process.argv[2], [...nums].sort((a, b) => a - b).join(" "));
           ' "$RUNNER_TEMP/milestone-check.json" "$RUNNER_TEMP/resolved-issues.txt"
-          resolved_issues="$(cat "$RUNNER_TEMP/resolved-issues.txt")"
+          milestone_issues="$(cat "$RUNNER_TEMP/resolved-issues.txt")"
+          resolved_issues="$milestone_issues"
           if [ "$status" -eq 0 ] && [ "$MODE" != "hotfix" ]; then
-            collect_args=(--mode collect --base-ref origin/main --head-ref "$BASE_REF" --repo "$GITHUB_REPOSITORY" --allow-api-failure)
-            if [ -n "$resolved_issues" ]; then
-              collect_args+=(--extra-issues "$resolved_issues")
-            fi
-            resolved_issues="$(node scripts/release-auto-fixes.mjs "${collect_args[@]}")"
+            resolved_issues="$(node scripts/release-auto-fixes.mjs --mode collect --base-ref origin/main --head-ref "$BASE_REF" --repo "$GITHUB_REPOSITORY" --allow-api-failure)"
           fi
+          echo "milestone_issues=$milestone_issues" >> "$GITHUB_OUTPUT"
           echo "resolved_issues=$resolved_issues" >> "$GITHUB_OUTPUT"
           exit "$status"
 
@@ -320,6 +318,7 @@ jobs:
           TARGET_TAG: ${{ steps.meta.outputs.tag }}
           TARGET_BRANCH: ${{ steps.meta.outputs.branch }}
           BASE_SHA: ${{ steps.meta.outputs.base_sha }}
+          MILESTONE_ISSUES: ${{ steps.milestone.outputs.milestone_issues }}
           RESOLVED_ISSUES: ${{ steps.milestone.outputs.resolved_issues }}
         run: |
           set -euo pipefail
@@ -355,11 +354,10 @@ jobs:
             # stable/daily release PRs without touching maintainer-authored text.
             if [ "$MODE" != "hotfix" ]; then
               gh pr view "$pr_num" --json body --jq .body > "$RUNNER_TEMP/existing-pr-body.md"
-              RESOLVED_ISSUES="$RESOLVED_ISSUES" MODE="$MODE" node -e '
+              MILESTONE_ISSUES="$MILESTONE_ISSUES" MODE="$MODE" node -e '
                 const fs = require("node:fs");
-                const nums = (process.env.RESOLVED_ISSUES || "").trim().split(/\s+/).filter(Boolean);
-                const prev = fs.readFileSync(process.argv[1], "utf8");
-                let next = prev;
+                const mNums = [...new Set((process.env.MILESTONE_ISSUES || "").trim().split(/\s+/).filter(Boolean))].sort((a, b) => Number(a) - Number(b));
+                let next = fs.readFileSync(process.argv[1], "utf8");
                 if (process.env.MODE === "daily") {
                   if (!next.includes("<!-- daily-train -->")) {
                     next = `${next.trimEnd()}\n\n<!-- daily-train -->\n`;
@@ -367,23 +365,29 @@ jobs:
                 } else {
                   next = next.replace(/\n*<!-- daily-train -->\n*/gu, "\n\n");
                 }
-                const re = /^[ \t]*<!-- auto-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/auto-fixes -->[ \t]*$/gmu;
-                if (nums.length > 0) {
-                  const block = ["<!-- auto-fixes -->", ...nums.map(n => `Fixes #${n}`), "<!-- /auto-fixes -->"].join("\n");
-                  const hasBlock = re.test(next);
-                  re.lastIndex = 0;
-                  if (hasBlock) {
-                    let replaced = false;
-                    next = next.replace(re, () => (replaced ? "" : (replaced = true, block))).replace(/\n{3,}/gu, "\n\n");
+                const mRe = /^[ \t]*<!-- milestone-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/milestone-fixes -->[ \t]*$/gmu;
+                if (mNums.length > 0) {
+                  const mBlock = ["<!-- milestone-fixes -->", ...mNums.map(n => `Fixes #${n}`), "<!-- /milestone-fixes -->"].join("\n");
+                  const hasM = mRe.test(next);
+                  mRe.lastIndex = 0;
+                  if (hasM) {
+                    let rep = false;
+                    next = next.replace(mRe, () => (rep ? "" : (rep = true, mBlock))).replace(/\n{3,}/gu, "\n\n");
                   } else {
-                    next = `${next.trimEnd()}\n\n${block}\n`;
+                    next = `${next.trimEnd()}\n\n${mBlock}\n`;
                   }
-                } else if (re.test(next)) {
-                  re.lastIndex = 0;
-                  next = next.replace(re, "").replace(/\n{3,}/gu, "\n\n").trimEnd() + "\n";
+                } else if (mRe.test(next)) {
+                  mRe.lastIndex = 0;
+                  next = next.replace(mRe, "").replace(/\n{3,}/gu, "\n\n").trimEnd() + "\n";
                 }
                 fs.writeFileSync(process.argv[2], next);
-              ' "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/updated-pr-body.md"
+              ' "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/milestone-pr-body.md"
+              node scripts/release-auto-fixes.mjs \
+                --mode reconcile-body \
+                --body-file "$RUNNER_TEMP/milestone-pr-body.md" \
+                --out-file "$RUNNER_TEMP/updated-pr-body.md" \
+                --issues "$RESOLVED_ISSUES" \
+                --repo "$GITHUB_REPOSITORY"
               gh pr edit "$pr_num" --body-file "$RUNNER_TEMP/updated-pr-body.md"
             fi
           else
@@ -399,26 +403,35 @@ jobs:
                 echo "- Mode: **daily** (daily release train; verified 0 open \`release-blocker\` / target \`P0\` issues)."
                 echo ""
                 echo "<!-- daily-train -->"
-                if [ -n "$RESOLVED_ISSUES" ]; then
+                if [ -n "$MILESTONE_ISSUES" ]; then
                   echo ""
-                  echo "<!-- auto-fixes -->"
-                  for issue_num in $RESOLVED_ISSUES; do
+                  echo "<!-- milestone-fixes -->"
+                  for issue_num in $MILESTONE_ISSUES; do
                     echo "Fixes #$issue_num"
                   done
-                  echo "<!-- /auto-fixes -->"
+                  echo "<!-- /milestone-fixes -->"
                 fi
               else
                 echo "- Mode: **stable** (Milestone \`$TARGET_TAG\` verified at 0 blocking open items)."
-                if [ -n "$RESOLVED_ISSUES" ]; then
+                if [ -n "$MILESTONE_ISSUES" ]; then
                   echo ""
-                  echo "<!-- auto-fixes -->"
-                  for issue_num in $RESOLVED_ISSUES; do
+                  echo "<!-- milestone-fixes -->"
+                  for issue_num in $MILESTONE_ISSUES; do
                     echo "Fixes #$issue_num"
                   done
-                  echo "<!-- /auto-fixes -->"
+                  echo "<!-- /milestone-fixes -->"
                 fi
               fi
             } > "$body_file"
+            if [ "$MODE" != "hotfix" ]; then
+              node scripts/release-auto-fixes.mjs \
+                --mode reconcile-body \
+                --body-file "$body_file" \
+                --out-file "$RUNNER_TEMP/pr-body-final.md" \
+                --issues "$RESOLVED_ISSUES" \
+                --repo "$GITHUB_REPOSITORY"
+              mv "$RUNNER_TEMP/pr-body-final.md" "$body_file"
+            fi
 
             create_args=(pr create --base main --head "$TARGET_BRANCH" --title "release: $TARGET_TAG" --body-file "$body_file")
             if [ "$MODE" = "hotfix" ]; then

@@ -255,38 +255,54 @@ function sanitizeDuplicateText(text) {
  */
 export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comments = [] } = {}) {
   const selfNum = Number(issue?.number || 0)
-  const fromTimeline = new Set()
+  const markedEvents = []
   const unmarkedTargets = new Map()
   let globalUnmarkedAtMs = null
+  let latestReopenedMs = null
 
   for (const ev of timelineEvents || []) {
     const evMs = parseMs(ev?.created_at)
-    if (ev?.event === 'marked_as_duplicate') {
+    if (ev?.event === 'reopened') {
+      if (evMs !== null && (latestReopenedMs === null || evMs > latestReopenedMs)) {
+        latestReopenedMs = evMs
+      }
+    } else if (ev?.event === 'marked_as_duplicate') {
       const target = Number(ev.duplicate?.number || ev.canonical?.number || ev.source?.issue?.number || 0)
       if (Number.isSafeInteger(target) && target > 0 && target !== selfNum) {
-        fromTimeline.add(target)
-        unmarkedTargets.delete(target)
+        markedEvents.push({ target, ms: evMs })
       }
     } else if (ev?.event === 'unmarked_as_duplicate') {
       const target = Number(ev.duplicate?.number || ev.canonical?.number || ev.source?.issue?.number || 0)
       if (Number.isSafeInteger(target) && target > 0) {
-        fromTimeline.delete(target)
         const prev = unmarkedTargets.get(target)
         unmarkedTargets.set(target, evMs !== null ? Math.max(prev ?? 0, evMs) : Number.POSITIVE_INFINITY)
       } else {
-        fromTimeline.clear()
         globalUnmarkedAtMs = evMs !== null
           ? Math.max(globalUnmarkedAtMs ?? 0, evMs)
           : Number.POSITIVE_INFINITY
       }
     }
   }
-  if (fromTimeline.size > 0) return [...fromTimeline].sort((a, b) => a - b)
+
+  // Reopening an auto-closed duplicate invalidates all prior duplicate marks/comments so it can
+  // never enter an infinite re-close loop unless re-marked after the reopen.
+  const activeTimeline = new Set()
+  for (const { target, ms } of markedEvents) {
+    if (latestReopenedMs !== null && (ms === null || ms <= latestReopenedMs)) continue
+    if (globalUnmarkedAtMs !== null && (ms === null || ms <= globalUnmarkedAtMs)) continue
+    const unmarkedMs = unmarkedTargets.get(target)
+    if (unmarkedMs !== undefined && (ms === null || ms <= unmarkedMs)) continue
+    activeTimeline.add(target)
+  }
+  if (activeTimeline.size > 0) return [...activeTimeline].sort((a, b) => a - b)
 
   const fromMaintainerText = new Set()
   for (const comment of comments || []) {
     if (!isMaintainerComment(comment)) continue
     const commentMs = parseMs(comment.created_at)
+    if (latestReopenedMs !== null && (commentMs === null || commentMs <= latestReopenedMs)) {
+      continue
+    }
     if (globalUnmarkedAtMs !== null && (commentMs === null || commentMs <= globalUnmarkedAtMs)) {
       continue
     }
@@ -352,12 +368,12 @@ export function evaluateDuplicateIssue({
   }
 }
 
-export function buildNeedsInfoWarnComment(closeAfterWarnDays = 7) {
+export function buildNeedsInfoWarnComment(closeAfterWarnDays = 7, warnAfterDays = 7) {
   return [
     STALE_MARKER,
-    `本 Issue 当前标记为 \`needs-info\` 且已超过 7 天未收到新回复。请补充复现步骤、DS Bot / DSH 版本号或诊断日志；如未来 **${closeAfterWarnDays} 天**内仍无更新，将自动关闭（后续随时可补充信息重新打开）。`,
+    `本 Issue 当前标记为 \`needs-info\` 且已超过 ${warnAfterDays} 天未收到新回复。请补充复现步骤、DS Bot / DSH 版本号或诊断日志；如未来 **${closeAfterWarnDays} 天**内仍无更新，将自动关闭（后续随时可补充信息重新打开）。`,
     '',
-    `This issue is labeled \`needs-info\` and has had no new activity for 7+ days. Please share reproduction steps, DS Bot / DSH versions, or diagnostic logs. It will be automatically closed after **${closeAfterWarnDays} more days** without a reply (and can be reopened anytime).`,
+    `This issue is labeled \`needs-info\` and has had no new activity for ${warnAfterDays}+ days. Please share reproduction steps, DS Bot / DSH versions, or diagnostic logs. It will be automatically closed after **${closeAfterWarnDays} more days** without a reply (and can be reopened anytime).`,
   ].join('\n')
 }
 
@@ -542,7 +558,7 @@ export async function runIssueHousekeeping({
         await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
           ...reqOpts,
           method: 'POST',
-          body: { body: buildNeedsInfoWarnComment(closeAfterWarnDays) },
+          body: { body: buildNeedsInfoWarnComment(closeAfterWarnDays, warnAfterDays) },
         })
       })
     } else if (verdict.action === 'close') {
@@ -593,10 +609,19 @@ function parseCliArgs(argv) {
     }
     if (arg === '--repo') opts.repo = next()
     else if (arg === '--dry-run') opts.dryRun = true
-    else if (arg === '--warn-days') opts.warnAfterDays = Number(next())
-    else if (arg === '--close-days') opts.closeAfterWarnDays = Number(next())
-    else if (arg === '--max-actions') opts.maxActions = Number(next())
-    else if (arg === '--json') opts.json = true
+    else if (arg === '--warn-days') {
+      const v = Number(next())
+      if (!Number.isFinite(v) || v <= 0) throw new Error('Invalid --warn-days: expected a positive number')
+      opts.warnAfterDays = v
+    } else if (arg === '--close-days') {
+      const v = Number(next())
+      if (!Number.isFinite(v) || v <= 0) throw new Error('Invalid --close-days: expected a positive number')
+      opts.closeAfterWarnDays = v
+    } else if (arg === '--max-actions') {
+      const v = Number(next())
+      if (!Number.isInteger(v) || v < 0) throw new Error('Invalid --max-actions: expected a non-negative integer')
+      opts.maxActions = v
+    } else if (arg === '--json') opts.json = true
     else throw new Error(`Unknown argument: ${arg}`)
   }
   return opts

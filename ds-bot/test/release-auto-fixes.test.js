@@ -343,4 +343,110 @@ describe('release-auto-fixes', () => {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
   })
+
+  it('keeps squash feature PRs with internal WIP reverts and Reapply PRs, prevents cross-commit merge revert double-toggle, cascades re-revert of merge revert PR, and never retries POST', async () => {
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      // 1. Squash feature PR #4100 whose body includes a branch-internal `* Revert "wip"` bullet
+      writeFileSync(join(dir, 'wip.txt'), 'ok\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: fix leak (#4100)\n\n* feat: try 1\n* Revert "wip: bad attempt"\n\nThis reverts commit deadbeef1234.'])
+      const sha4100 = git(['rev-parse', 'HEAD'])
+
+      // 2. Reapply PR #4200 must NOT be skipped as a revert PR
+      writeFileSync(join(dir, 'reapply.txt'), 'ok\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #4200 from Fei-Craft/reapply/x\n\nReapply "feat: schedule push"'])
+      const sha4200 = git(['rev-parse', 'HEAD'])
+
+      // 3. Cross-commit double-toggle: side branch commit R1 reverts M1, AND merge commit M2 repeats `Reverts #4300` -> M1 must STAY reverted!
+      git(['checkout', '-b', 'feat/4300'])
+      writeFileSync(join(dir, 'm1.txt'), 'm1\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: m1\n\nFixes #803'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'feat/4300', '-m', 'Merge pull request #4300 from Fei-Craft/feat/4300\n\nfeat: m1'])
+      const merge4300 = git(['rev-parse', 'HEAD'])
+
+      git(['checkout', '-b', 'revert/4300'])
+      git(['revert', '-m', '1', '--no-commit', merge4300])
+      git(['commit', '-m', `Revert "Merge pull request #4300"\n\nThis reverts commit ${merge4300}.`])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'revert/4300', '-m', 'Merge pull request #4301 from Fei-Craft/revert/4300\n\nRevert "Merge pull request #4300"\n\nReverts Fei-Craft/DS-Bot#4300'])
+
+      // 4. Re-revert a merge revert PR (#4401 reverting #4400) via #4402 -> #4400 becomes active again!
+      git(['checkout', '-b', 'feat/4400'])
+      writeFileSync(join(dir, 'm2.txt'), 'm2\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: m2\n\nFixes #804'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'feat/4400', '-m', 'Merge pull request #4400 from Fei-Craft/feat/4400\n\nfeat: m2'])
+      const merge4400 = git(['rev-parse', 'HEAD'])
+
+      git(['checkout', '-b', 'revert/4400'])
+      git(['revert', '-m', '1', '--no-commit', merge4400])
+      git(['commit', '-m', `Revert "Merge pull request #4400"\n\nThis reverts commit ${merge4400}.`])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'revert/4400', '-m', 'Merge pull request #4401 from Fei-Craft/revert/4400\n\nRevert "Merge pull request #4400"'])
+      const merge4401 = git(['rev-parse', 'HEAD'])
+
+      git(['revert', '-m', '1', '--no-commit', merge4401])
+      git(['commit', '-m', 'Revert "Merge pull request #4401"\n\nReverts Fei-Craft/DS-Bot#4401'])
+
+      const headSha = git(['rev-parse', 'HEAD'])
+
+      let getAttempts = 0
+      let postAttempts = 0
+      const prMap = {
+        4100: { number: 4100, merged: true, merged_at: '2026-12-18T00:00:00Z', merge_commit_sha: sha4100, base: { repo: { full_name: 'Fei-Craft/DS-Bot' } }, title: 'feat: fix leak', body: 'Fixes #801' },
+        4200: { number: 4200, merged: true, merged_at: '2026-12-18T00:00:00Z', merge_commit_sha: sha4200, base: { repo: { full_name: 'Fei-Craft/DS-Bot' } }, title: 'Reapply "feat: schedule push"', body: 'Fixes #802' },
+        4400: { number: 4400, merged: true, merged_at: '2026-12-18T00:00:00Z', merge_commit_sha: merge4400, base: { repo: { full_name: 'Fei-Craft/DS-Bot' } }, title: 'feat: m2', body: 'Fixes #804' },
+      }
+
+      const collected = await collectClosingIssuesForRelease({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake',
+        cwd: dir,
+        fetchImpl: async (url) => {
+          const m = /\/pulls\/(\d+)$/u.exec(url)
+          const n = m ? Number(m[1]) : 0
+          if (n === 4100) {
+            getAttempts += 1
+            if (getAttempts === 1) return { ok: false, status: 502, text: async () => '<html>Bad Gateway</html>' }
+          }
+          return prMap[n] ? jsonResponse(prMap[n]) : jsonResponse({ message: 'Not Found' }, 404)
+        },
+      })
+      assert.equal(getAttempts, 2, 'GET 502 must retry once')
+      assert.deepEqual(collected.issues, [801, 802, 804])
+
+      // Verify POST comment never retries on 502
+      await assert.rejects(
+        () => closeMissedIssuesOnMain({
+          baseRef: baseSha,
+          headRef: headSha,
+          repo: 'Fei-Craft/DS-Bot',
+          token: 'fake',
+          cwd: dir,
+          fetchImpl: async (url, init = {}) => {
+            const method = init.method || 'GET'
+            const m = /\/pulls\/(\d+)$/u.exec(url)
+            if (m) return prMap[Number(m[1])] ? jsonResponse(prMap[Number(m[1])]) : jsonResponse({ message: 'Not Found' }, 404)
+            if (method === 'GET' && /\/issues\/\d+$/u.test(url)) return jsonResponse({ number: 801, state: 'open' })
+            if (method === 'POST') {
+              postAttempts += 1
+              return { ok: false, status: 502, text: async () => '<html>Bad Gateway</html>' }
+            }
+            return jsonResponse({ ok: true })
+          },
+        }),
+        /502/u,
+      )
+      assert.equal(postAttempts, 1, 'non-idempotent POST comment must never retry on 5xx')
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
 })

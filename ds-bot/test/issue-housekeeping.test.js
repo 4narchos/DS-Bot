@@ -205,13 +205,41 @@ describe('issue-housekeeping', () => {
       [],
     )
 
-    // Timeline marked then unmarked must NOT close even when historical maintainer comment remains
+    // Timeline marked then unmarked (both targeted and targetless GitHub REST shape) must NOT close
     assert.deepEqual(
       extractCanonicalIssueNumbers({
         issue: dupIssue,
         timelineEvents: [
           { event: 'marked_as_duplicate', duplicate: { number: 2647 }, created_at: daysAgo(10) },
           { event: 'unmarked_as_duplicate', duplicate: { number: 2647 }, created_at: daysAgo(5) },
+        ],
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #2647', created_at: daysAgo(10) },
+        ],
+      }),
+      [],
+    )
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [
+          { event: 'marked_as_duplicate', duplicate: { number: 2647 }, created_at: daysAgo(10) },
+          { event: 'unmarked_as_duplicate', created_at: daysAgo(5) },
+        ],
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #2647', created_at: daysAgo(10) },
+        ],
+      }),
+      [],
+    )
+
+    // Reopened duplicate issue invalidates all prior marks & comments (prevents infinite re-close loop)
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [
+          { event: 'marked_as_duplicate', duplicate: { number: 2647 }, created_at: daysAgo(10) },
+          { event: 'reopened', created_at: daysAgo(2) },
         ],
         comments: [
           { author_association: 'OWNER', body: 'Duplicate of #2647', created_at: daysAgo(10) },
