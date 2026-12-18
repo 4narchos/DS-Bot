@@ -41,6 +41,11 @@ test('the failure card reason unwraps host JSON payloads and localizes in Chines
     failureReasonText('502 {"error":{"message":"Upstream gateway timed ou', 'SERVER'),
     'Upstream gateway timed ou…',
   )
+  // Generic noise inside truncated JSON drops cleanly instead of echoing 500 chars of raw JSON.
+  assert.equal(
+    failureReasonText(`400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'INVALID_REQUEST'),
+    '',
+  )
   assert.equal(failureReasonText(undefined, 'LOCAL_AGENT_EXIT'), '本地 Agent 意外退出')
   assert.equal(failureReasonText(undefined, 'SERVER'), 'SERVER')
   setLang('en')

@@ -439,7 +439,7 @@ export const isAuthLikeFailure = (code: string | undefined, status?: number): bo
 export function failureReasonText(text: string | undefined, code: string | undefined, status?: number): string {
   if (text !== undefined && text.trim() !== '') {
     if (isAuthLikeFailure(code, status)) return ''
-    if (!isLocalAgentFailureCode(code)) return extractFailureReason(text, { code }) || text.trim().replace(/\s+/g, ' ')
+    if (!isLocalAgentFailureCode(code)) return extractFailureReason(text, { code })
     if (!isZh()) return extractFailureReason(text, { code }) || text.trim().replace(/\s+/g, ' ')
     const extracted = extractFailureReason(text, { code, max: false })
     const localized = localAgentHostText(extracted || text.trim().replace(/\s+/g, ' '))
