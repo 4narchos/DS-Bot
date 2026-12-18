@@ -40,6 +40,7 @@ import { extractClaimKeys, mergeDuplicateRevision, normalizeGoalKey, stripLeadin
 import { parseBook } from './ledger.js'
 import {
   addressedMembers,
+  buildRelayRunCode,
   classifyBotGroupSpeech,
   explicitCallees,
   isCallRoute,
@@ -55,7 +56,7 @@ import {
 import { createRoomReports } from './room-reports.js'
 import { isScheduleChangeNotice } from './schedules.js'
 import { redactDeep } from './secrets.js'
-import { ensureSessionInboxFlushed, markSessionInboxDirty } from './services.js'
+import { ensureSessionInboxFlushed, markSessionInboxDirty, serviceOf } from './services.js'
 import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, stripReasoning, textOf } from './text.js'
 import { foregroundAddress, roomMemberAddress } from './threads.js'
 import { GROUP_REF, output } from './tools.js'
@@ -13492,8 +13493,12 @@ export function install(rt) {
       }
       const id = `toolu_relay_${randomUUID().replace(/-/g, '')}`
       const roundId = `${Date.now()}-${randomUUID()}`
+      const liveAgentCtx = serviceOf(ctx, 'agents')?.get?.(options.sessionId)?.ctx
+      const ptcRuntime = (liveAgentCtx ? serviceOf(liveAgentCtx, 'ptcRuntime') : undefined) ?? serviceOf(ctx, 'ptcRuntime')
+      const ptcFormat = ptcRuntime?.programFormat ?? 'function-body'
+      const relayCode = buildRelayRunCode(roundId, ptcFormat)
       const [name, args] = declared.has('run_code') && !declared.has('group_relay')
-        ? ['run_code', JSON.stringify({ description: `Relay the group chat to its Bots (${roundId})`, code: `return await tools.group_relay({ roundId: ${JSON.stringify(roundId)} })`, timeoutMs: 600_000 })]
+        ? ['run_code', JSON.stringify({ description: `Relay the group chat to its Bots (${roundId})`, code: relayCode, timeoutMs: 600_000 })]
         : ['group_relay', JSON.stringify({ roundId })]
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
       yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
