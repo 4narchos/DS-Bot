@@ -70,7 +70,8 @@ const DEFAULT_HOLD_OWNER = Symbol('default-hold')
 const holdOwners = new Set()
 const inlineTransitionOwners = new Set()
 const touchedPanes = new Map()
-const canWriteLeft = owner => owner === undefined || (owner !== null && (leftOwner === null || leftOwner === owner))
+const supersededOwners = new WeakSet()
+const canWriteLeft = owner => owner === undefined || (owner !== null && !supersededOwners.has(owner) && (leftOwner === null || leftOwner === owner))
 
 const clearColumnLeft = (clearTransition = false) => {
   if (typeof document === 'undefined') return
@@ -101,17 +102,20 @@ export const chatRoom = {
   setRight(width) { margin('right', width, roomRule().style) },
   /** Claim ownership of the left-column offset; supersedes any previous holder. */
   claimLeft(owner) {
-    if (owner === undefined || owner === null) return
+    if (owner === undefined || owner === null) return false
+    if (typeof owner === 'object' && supersededOwners.has(owner)) return false
     const prev = leftOwner
     const superseded = prev !== null && prev !== owner
     leftOwner = owner
     if (superseded) {
+      if (typeof prev === 'object') supersededOwners.add(prev)
       const hadRuleHold = holdOwners.delete(prev)
       const hadInlineTransition = inlineTransitionOwners.delete(prev)
       clearColumnLeft(hadInlineTransition)
       restoreTrackedPanes()
       if (hadRuleHold) clearRuleHoldIfIdle()
     }
+    return true
   },
   /** Whether `owner` currently holds the left-column offset. */
   isLeftOwner(owner) {

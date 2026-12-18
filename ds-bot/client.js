@@ -50059,7 +50059,8 @@ var DEFAULT_HOLD_OWNER = /* @__PURE__ */ Symbol("default-hold");
 var holdOwners = /* @__PURE__ */ new Set();
 var inlineTransitionOwners = /* @__PURE__ */ new Set();
 var touchedPanes = /* @__PURE__ */ new Map();
-var canWriteLeft = (owner) => owner === void 0 || owner !== null && (leftOwner === null || leftOwner === owner);
+var supersededOwners = /* @__PURE__ */ new WeakSet();
+var canWriteLeft = (owner) => owner === void 0 || owner !== null && !supersededOwners.has(owner) && (leftOwner === null || leftOwner === owner);
 var clearColumnLeft = (clearTransition = false) => {
   if (typeof document === "undefined") return;
   for (const col of document.querySelectorAll("[data-bt-center]")) {
@@ -50088,17 +50089,20 @@ var chatRoom = {
   },
   /** Claim ownership of the left-column offset; supersedes any previous holder. */
   claimLeft(owner) {
-    if (owner === void 0 || owner === null) return;
+    if (owner === void 0 || owner === null) return false;
+    if (typeof owner === "object" && supersededOwners.has(owner)) return false;
     const prev = leftOwner;
     const superseded = prev !== null && prev !== owner;
     leftOwner = owner;
     if (superseded) {
+      if (typeof prev === "object") supersededOwners.add(prev);
       const hadRuleHold = holdOwners.delete(prev);
       const hadInlineTransition = inlineTransitionOwners.delete(prev);
       clearColumnLeft(hadInlineTransition);
       restoreTrackedPanes();
       if (hadRuleHold) clearRuleHoldIfIdle();
     }
+    return true;
   },
   /** Whether `owner` currently holds the left-column offset. */
   isLeftOwner(owner) {
@@ -83320,12 +83324,16 @@ function TeamSidebar(props) {
     slideRef.current = state;
   }
   (0, import_react69.useLayoutEffect)(() => {
-    if (typeof document !== "undefined") chatRoom.claimLeft(roomOwner.current);
+    if (typeof document !== "undefined" && modeRef.current !== "hidden") chatRoom.claimLeft(roomOwner.current);
   }, []);
   (0, import_react69.useLayoutEffect)(() => {
     if (typeof document === "undefined") return;
+    if (mode !== "hidden") chatRoom.claimLeft(roomOwner.current);
     const state = slideRef.current;
     const current2 = activeDrag.current;
+    if (state.initialized && state.finalPushed !== pushed) {
+      chatRoom.finishPanes(roomOwner.current, { restore: false });
+    }
     let abortedDrag = false;
     if (current2 !== null && (mode === "hidden" || current2.settling && (mode !== current2.landedMode || pushed !== current2.landedPushed))) {
       current2.cancel(false);
@@ -83417,7 +83425,7 @@ function TeamSidebar(props) {
     if (typeof document !== "undefined") chatRoom.releaseLeft(owner);
   }, []);
   const startDrag = (event) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || !chatRoom.isLeftOwner(roomOwner.current)) return;
     event.preventDefault();
     slideRef.current?.settle();
     activeDrag.current?.cancel(false);
@@ -83425,7 +83433,6 @@ function TeamSidebar(props) {
     const column = grip.parentElement;
     delete column.dataset.folding;
     grip.setPointerCapture?.(event.pointerId);
-    chatRoom.claimLeft(roomOwner.current);
     chatRoom.hold(true, roomOwner.current);
     const columns2 = chatRoom.columns();
     for (const col of columns2) chatRoom.setColumnTransition(col, "none", roomOwner.current);
@@ -83519,6 +83526,7 @@ function TeamSidebar(props) {
         dragState.cancel(false);
         return;
       }
+      chatRoom.finishPanes(roomOwner.current, { restore: false });
       actions.setPanelYield?.(false);
       if (last.left === "rail") {
         actions.setLeftDrawer?.(false);

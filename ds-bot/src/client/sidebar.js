@@ -1175,12 +1175,18 @@ export function TeamSidebar(props) {
     slideRef.current = state
   }
   useLayoutEffect(() => {
-    if (typeof document !== 'undefined') chatRoom.claimLeft(roomOwner.current)
+    if (typeof document !== 'undefined' && modeRef.current !== 'hidden') chatRoom.claimLeft(roomOwner.current)
   }, [])
   useLayoutEffect(() => {
     if (typeof document === 'undefined') return
+    if (mode !== 'hidden') chatRoom.claimLeft(roomOwner.current)
     const state = slideRef.current
     const current = activeDrag.current
+    if (state.initialized && state.finalPushed !== pushed) {
+      // React just committed a new declarative column width; drop any prior
+      // transient drag baseline so a later cancel/supersession cannot revert it.
+      chatRoom.finishPanes(roomOwner.current, { restore: false })
+    }
     let abortedDrag = false
     if (current !== null && (mode === 'hidden' || (current.settling && (mode !== current.landedMode || pushed !== current.landedPushed)))) {
       current.cancel(false)
@@ -1292,7 +1298,7 @@ export function TeamSidebar(props) {
   // rides that switch alone: it comes off when the switch settles, so a drag that
   // keeps going afterwards follows the cursor frame by frame again.
   const startDrag = (event) => {
-    if (event.button !== 0) return
+    if (event.button !== 0 || !chatRoom.isLeftOwner(roomOwner.current)) return
     event.preventDefault()
     slideRef.current?.settle()
     activeDrag.current?.cancel(false)
@@ -1302,7 +1308,6 @@ export function TeamSidebar(props) {
     // the column from here, so its fold state starts clean.
     delete column.dataset.folding
     grip.setPointerCapture?.(event.pointerId)
-    chatRoom.claimLeft(roomOwner.current)
     chatRoom.hold(true, roomOwner.current)
     const columns = chatRoom.columns()
     for (const col of columns) chatRoom.setColumnTransition(col, 'none', roomOwner.current)
@@ -1393,6 +1398,9 @@ export function TeamSidebar(props) {
       setDrag(null)
       if (last === null || !chatRoom.isLeftOwner(roomOwner.current)) { dragState.cancel(false); return }
       // The drag is the latest explicit gesture: it takes back a yielded panel's room.
+      // Clear transient pane rollback tracking as soon as the drag commits so a
+      // remount during the settle animation cannot revert React's committed left.
+      chatRoom.finishPanes(roomOwner.current, { restore: false })
       actions.setPanelYield?.(false)
       if (last.left === 'rail') { actions.setLeftDrawer?.(false); actions.setSidebarPref?.('rail') }
       else {

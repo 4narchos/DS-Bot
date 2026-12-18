@@ -525,3 +525,80 @@ test('superseded TeamSidebar edge drag cannot overwrite a newer instance offset 
     }
   })
 })
+
+test('committed drag pane left survives settle-window remount, superseded pointerdown cannot steal, and hidden sibling cannot clobber open owner', async (t) => {
+  await withDom(t, async ({ win, document, readMarginLeft, readLeftInset }) => {
+    const { TeamSidebar } = loadBundle()
+    const sharedPane = document.querySelector('.bt-pane')
+    const root1 = createRoot(document.getElementById('m1'))
+    const root2 = createRoot(document.getElementById('m2'))
+    const frame = observable({ viewport: 1280, sidebarWidth: 280, collapsedWidth: 0, collapsed: true })
+    const sharedPref = observable('open')
+    const makeProps = (pref = sharedPref) => {
+      const base = makeSidebarProps(pref, frame)
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          setSidebarWidth(w) { frame.set({ ...frame.getSnapshot(), sidebarWidth: w }) },
+          setSidebarPref(v) { pref.set(v) },
+        },
+      }
+    }
+
+    try {
+      // 1. Committed open -> rail drag clears transient pane rollback immediately so remounting during settle keeps React's committed 88px.
+      await act(async () => {
+        root1.render(h(TeamSidebar, makeProps()))
+      })
+      const grip1 = document.querySelector('.bt-leftcol-grip')
+      sharedPane.style.left = '280px'
+      await act(async () => {
+        grip1.dispatchEvent(new win.MouseEvent('pointerdown', { button: 0, clientX: 280, bubbles: true }))
+        grip1.dispatchEvent(new win.MouseEvent('pointermove', { clientX: 100, bubbles: true }))
+        grip1.dispatchEvent(new win.MouseEvent('pointerup', { clientX: 100, bubbles: true }))
+      })
+      assert.equal(sharedPref.getSnapshot(), 'rail')
+      sharedPane.style.left = '88px' // React's committed declarative pane left
+      await act(async () => {
+        root2.render(h(TeamSidebar, makeProps()))
+      })
+      assert.equal(sharedPane.style.left, '88px', 'remount during settle window must not revert React committed 88px back to 280px')
+
+      // 2. Superseded instance #1 cannot re-claim leftOwner via a fresh grip pointerdown.
+      await act(async () => {
+        grip1.dispatchEvent(new win.MouseEvent('pointerdown', { button: 0, clientX: 88, bubbles: true }))
+        grip1.dispatchEvent(new win.MouseEvent('pointermove', { clientX: 320, bubbles: true }))
+        grip1.dispatchEvent(new win.MouseEvent('pointerup', { clientX: 320, bubbles: true }))
+      })
+      assert.equal(sharedPref.getSnapshot(), 'rail', 'superseded pointerdown must not hijack ownership or mutate shared store')
+      assert.equal(readMarginLeft(), '88px')
+      assert.equal(readLeftInset(), '88px')
+
+      // 3. A hidden sibling instance mounting alongside an active visible owner must not steal ownership or zero its margin.
+      await act(async () => {
+        root1.unmount()
+        sharedPref.set('open')
+        root2.render(h(TeamSidebar, makeProps()))
+      })
+      assert.equal(readMarginLeft(), '280px')
+      assert.equal(readLeftInset(), '280px')
+      const hiddenPref = observable('hidden')
+      const hiddenRoot = createRoot(document.getElementById('m1'))
+      try {
+        await act(async () => {
+          hiddenRoot.render(h(TeamSidebar, makeProps(hiddenPref)))
+        })
+        assert.equal(readMarginLeft(), '280px', 'hidden sibling must not zero active open owner margin')
+        assert.equal(readLeftInset(), '280px', 'hidden sibling must not zero active open owner inset')
+      } finally {
+        await act(async () => { hiddenRoot.unmount() })
+      }
+    } finally {
+      await act(async () => {
+        root1.unmount()
+        root2.unmount()
+      })
+    }
+  })
+})
