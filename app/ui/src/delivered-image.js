@@ -20,7 +20,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const cacheKey = `${sessionId}:${parent ?? ''}:${mode ?? ''}:${ancKey}:${attachmentId}:p`
   const cached = !direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null
   const canLoad = !direct && Boolean(sessionId && attachmentId && typeof loadImage === 'function')
-  const [loaded, setLoaded] = useState(cached)
+  const [loadedState, setLoadedState] = useState(() => ({ key: cacheKey, url: cached }))
   const [pendingLoad, setPendingLoad] = useState(() => canLoad && !cached)
   const [directFailed, setDirectFailed] = useState(false)
   const [cycle, setCycle] = useState(0)
@@ -28,6 +28,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const [ctxMenu, setCtxMenu] = useState(null)
   const [decodedSrc, setDecodedSrc] = useState(null)
   const imgRef = useRef(null)
+  const loaded = loadedState.key === cacheKey ? loadedState.url : cached
   const src = direct ? (directFailed ? null : direct) : loaded
   const dimKey = direct ? null : cacheKey
   useEffect(() => {
@@ -48,7 +49,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const delayLoadRef = useRef(0)
   useEffect(() => {
     const peeked = !direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null
-    setLoaded(peeked)
+    setLoadedState({ key: cacheKey, url: peeked })
     setPendingLoad(Boolean(!direct && !peeked && sessionId && attachmentId && typeof loadImage === 'function'))
     setDirectFailed(false)
     setCycle(0)
@@ -69,7 +70,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     const bind = (url) => {
       release()
       release = previewImageCache.acquire(cacheKey, url)
-      setLoaded(url)
+      setLoadedState({ key: cacheKey, url })
       setPendingLoad(false)
     }
     const fresh = freshLoadRef.current
@@ -158,12 +159,11 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       },
       onError: () => {
         if (direct) { setDirectFailed(true); return }
-        if (previewImageCache.peek(cacheKey) === src) {
-          previewImageCache.delete(cacheKey)
-          imageSizeCache.delete(dimKey)
-        }
+        const cur = previewImageCache.peek(cacheKey)
+        if (cur === src) previewImageCache.delete(cacheKey)
+        if (cur === src || cur === null) imageSizeCache.delete(dimKey)
         failedUrlRef.current = src
-        setLoaded(null)
+        setLoadedState({ key: cacheKey, url: null })
         const n = retryCountRef.current
         if (n < IMG_RETRY_DELAYS.length) {
           retryCountRef.current = n + 1
@@ -218,7 +218,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const initialTarget = presentedFileTarget(actionUrl)
   const cacheKey = initialTarget ? `delivered:${initialTarget.sessionId}:${initialTarget.seq}:${initialTarget.index}` : null
   const initialCached = cacheKey ? previewImageCache.peek(cacheKey) : null
-  const [src, setSrc] = useState(initialCached)
+  const [srcState, setSrcState] = useState(() => ({ key: cacheKey, url: initialCached }))
   const [loadedSrc, setLoadedSrc] = useState(initialCached)
   const [decodedSrc, setDecodedSrc] = useState(null)
   const [settled, setSettled] = useState(Boolean(initialCached || initialTarget === null))
@@ -228,15 +228,21 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const imgRef = useRef(null)
   const effectReleaseRef = useRef(() => {})
   const pinnedRef = useRef({ key: null, src: null })
+  const src = srcState.key === cacheKey ? srcState.url : null
 
-  // Pin any already-cached (or deferred) blob URL synchronously during commit before
-  // paint and before any concurrent async image load can trigger byte-budget LRU eviction.
+  // Pin any live/deferred blob URL for this exact cacheKey during commit; if the entry
+  // was already evicted and revoked before commit, tryAcquire returns null so useEffect
+  // re-downloads instead of rendering a dead blob URL.
   useLayoutEffect(() => {
     if (!cacheKey || !src) {
       pinnedRef.current = { key: null, src: null }
       return undefined
     }
-    const release = previewImageCache.acquire(cacheKey, src)
+    const release = previewImageCache.tryAcquire(cacheKey, src)
+    if (!release) {
+      pinnedRef.current = { key: null, src: null }
+      return undefined
+    }
     pinnedRef.current = { key: cacheKey, src }
     return () => {
       if (pinnedRef.current.key === cacheKey && pinnedRef.current.src === src) {
@@ -260,7 +266,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   useEffect(() => {
     const target = presentedFileTarget(actionUrl)
     if (target === null || !cacheKey || !ref.current) {
-      setSrc(null)
+      setSrcState({ key: cacheKey, url: null })
       setLoadedSrc(null)
       setSettled(true)
       return undefined
@@ -274,7 +280,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
     const cached = previewImageCache.get(cacheKey)
     if (cached) {
       setRelease(previewImageCache.acquire(cacheKey, cached))
-      setSrc(cached)
+      setSrcState({ key: cacheKey, url: cached })
       setLoadedSrc(cached)
       setSettled(true)
       return () => {
@@ -282,19 +288,22 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         setRelease(() => {})
       }
     }
-    // If `useLayoutEffect` already pinned a cache-hit blob URL that moved into `deferred`
-    // under byte-budget LRU pressure before this passive effect ran, keep using it.
+    // If `useLayoutEffect` pinned a live blob URL for this cacheKey that subsequently moved
+    // into `deferred` under LRU pressure before this passive effect ran, keep using it.
     if (pinnedRef.current.key === cacheKey && pinnedRef.current.src) {
       const pinned = pinnedRef.current.src
-      setRelease(previewImageCache.acquire(cacheKey, pinned))
-      setLoadedSrc(pinned)
-      setSettled(true)
-      return () => {
-        alive = false
-        setRelease(() => {})
+      const pinnedRelease = previewImageCache.tryAcquire(cacheKey, pinned)
+      if (pinnedRelease) {
+        setRelease(pinnedRelease)
+        setLoadedSrc(pinned)
+        setSettled(true)
+        return () => {
+          alive = false
+          setRelease(() => {})
+        }
       }
     }
-    setSrc(null)
+    setSrcState({ key: cacheKey, url: null })
     setLoadedSrc(null)
     setSettled(false)
     const load = async () => {
@@ -323,7 +332,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       }
       if (!alive || controller.signal.aborted) return
       setRelease(previewImageCache.acquire(cacheKey, url))
-      setSrc(url)
+      setSrcState({ key: cacheKey, url })
     }
     const start = () => {
       void load().catch(() => {
@@ -381,14 +390,15 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
           setSettled(true)
         },
         onError: () => {
-          if (cacheKey && previewImageCache.peek(cacheKey) === src) {
-            previewImageCache.delete(cacheKey)
-            imageSizeCache.delete(cacheKey)
+          if (cacheKey) {
+            const cur = previewImageCache.peek(cacheKey)
+            if (cur === src) previewImageCache.delete(cacheKey)
+            if (cur === src || cur === null) imageSizeCache.delete(cacheKey)
           }
           const release = effectReleaseRef.current
           effectReleaseRef.current = () => {}
           release()
-          setSrc(null)
+          setSrcState({ key: cacheKey, url: null })
           setLoadedSrc(null)
           setDecodedSrc(null)
           setSettled(true)

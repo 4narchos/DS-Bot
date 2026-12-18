@@ -65,7 +65,7 @@ const scrollStubs = {
 }
 
 const entryCode = `
-  export { createElement, act } from 'react'
+  export { createElement, act, useLayoutEffect } from 'react'
   export { flushSync } from 'react-dom'
   export { createRoot } from 'react-dom/client'
   export { createImageCache, createImageSizeCache, imageSizeCache, isInlineImageUrl, previewImageCache, reservedImageStyle } from './ui/src/image-cache.js'
@@ -112,6 +112,7 @@ writeFileSync(bundlePath, outputFiles[0].text)
 const {
   createElement: h,
   act,
+  useLayoutEffect,
   flushSync,
   createRoot,
   createImageCache,
@@ -171,6 +172,18 @@ test('createImageSizeCache, createImageCache LRU rev eviction, isInlineImageUrl,
   assert.equal(cache.peek('k1'), null, 'byte-budget LRU evicts oldest cache entry')
   assert.equal(cache.peekRev('k1'), null, 'co-located rev is dropped automatically when cache entry evicts')
   assert.equal(cache.peekRev('k2'), 'r2')
+  // tryAcquire strictly matches (key, url) in live entries or deferred, never cross-key or revoked.
+  assert.equal(cache.tryAcquire('k1', 'data:image/png;base64,A'), null, 'tryAcquire returns null for already-evicted entry')
+  assert.equal(cache.tryAcquire('other-key', 'data:image/png;base64,B'), null, 'tryAcquire rejects cross-key URL match')
+  const relK2 = cache.tryAcquire('k2', 'data:image/png;base64,B')
+  assert.equal(typeof relK2, 'function', 'tryAcquire pins live matching entry')
+  cache.delete('k2')
+  const relDeferred = cache.tryAcquire('k2', 'data:image/png;base64,B')
+  assert.equal(typeof relDeferred, 'function', 'tryAcquire pins deferred entry still alive under same key')
+  assert.equal(cache.tryAcquire('other-key', 'data:image/png;base64,B'), null, 'tryAcquire rejects cross-key deferred entry')
+  relDeferred()
+  relK2()
+  assert.equal(cache.tryAcquire('k2', 'data:image/png;base64,B'), null, 'tryAcquire returns null after deferred entry is retired')
 
   assert.equal(isInlineImageUrl('data:image/png;base64,AA=='), true)
   assert.equal(isInlineImageUrl('blob:http://127.0.0.1/abc'), true)
@@ -238,8 +251,31 @@ test('DeliveredImage uses [data-bt-scroll] IntersectionObserver root, caches blo
     first.unmount()
     assert.equal(revoked.length, 0, 'unmounting a virtualized DeliveredImage must not revoke its cached blob URL')
 
-    // Remounting with both previewImageCache and imageSizeCache hot renders ready with zero pending marker.
-    const second = mount(wrapInScroller(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' })))
+    // Remounting with both previewImageCache and imageSizeCache hot: use a sibling Probe
+    // component to intercept exact React lifecycle phases (after DeliveredImage's useLayoutEffect
+    // and BEFORE its passive useEffect, plus during render BEFORE its useLayoutEffect):
+    // (a) Evicting in Probe's useLayoutEffect proves DeliveredImage's useLayoutEffect pinned
+    //     the blob before passive useEffect ran, and passive useEffect reuses pinnedRef with 0 RPCs;
+    // (b) Switching actionUrl on the same mounted instance fetches the new key without cross-key pinning;
+    // (c) Evicting & revoking during render (after peek, before useLayoutEffect) causes tryAcquire
+    //     to return null so passive useEffect re-downloads cleanly instead of sticking on a dead blob.
+    let layoutEvicted = false
+    function LayoutEvictProbe({ onLayout }) {
+      useLayoutEffect(() => { onLayout() }, [onLayout])
+      return null
+    }
+    const second = mount(wrapInScroller(h('div', null,
+      h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }),
+      h(LayoutEvictProbe, {
+        onLayout: () => {
+          if (layoutEvicted) return
+          layoutEvicted = true
+          // Runs strictly after DeliveredImage's useLayoutEffect and BEFORE its passive useEffect.
+          previewImageCache.delete('delivered:s-deliv:10:0')
+          assert.equal(revoked.length, 0, 'useLayoutEffect ref pins cached blob URL against revocation prior to useEffect')
+        },
+      }),
+    )))
     const img2 = second.host.querySelector('img')
     assert.ok(img2, 'remounted DeliveredImage renders synchronously from previewImageCache')
     assert.equal(img2.getAttribute('src'), 'blob:test-delivered-1')
@@ -249,13 +285,38 @@ test('DeliveredImage uses [data-bt-scroll] IntersectionObserver root, caches blo
     assert.match(img2.style.width ?? '', /^min\(800px, calc\(\(min\(460px, 60vh\)\) \* 1\.333/, 'remounted DeliveredImage applies percentage-free reservedImageStyle width')
     assert.equal(second.host.querySelector('[data-bt-img-pending]'), null)
     assert.equal(second.host.querySelector('.dsb-deliverable'), null, 'remounted cached image does not flash file card')
-    // Deleting from cache while mounted must defer revocation because useLayoutEffect acquired a ref synchronously.
-    previewImageCache.delete('delivered:s-deliv:10:0')
-    assert.equal(revoked.length, 0, 'useLayoutEffect ref pins cached blob URL against premature revocation while mounted')
     await flush()
-    assert.equal(downloadCalls, 1, 'remounting cached DeliveredImage issues zero duplicate file-download RPCs')
+    assert.equal(downloadCalls, 1, 'passive useEffect reuses pinned deferred blob via pinnedRef with zero duplicate RPCs')
+    assert.equal(revoked.length, 0)
+
+    // Switching actionUrl on the same mounted instance must fetch the new key, not lock the old blob.
+    const actionUrl2 = 'present://file?sessionId=s-deliv&seq=12&index=0'
+    second.rerender(wrapInScroller(h(DeliveredImage, { card, actionUrl: actionUrl2, name: 'chart2.png', description: '' })))
+    assert.deepEqual(revoked, ['blob:test-delivered-1'], 'leaving old deferred cacheKey revokes old blob cleanly')
+    await flush()
+    assert.equal(downloadCalls, 2, 'switching actionUrl fetches the new image instead of short-circuiting on old pinnedRef')
+    assert.equal(second.host.querySelector('img')?.getAttribute('src'), 'blob:test-delivered-2')
     second.unmount()
-    assert.deepEqual(revoked, ['blob:test-delivered-1'], 'deferred blob URL revokes cleanly once last mounted holder unmounts')
+
+    // Evicting & revoking AFTER render peek and BEFORE useLayoutEffect commit:
+    // tryAcquire returns null, leaving pinnedRef empty so passive useEffect re-downloads cleanly.
+    let renderEvicted = false
+    function RenderEvictProbe() {
+      if (!renderEvicted) {
+        renderEvicted = true
+        previewImageCache.delete('delivered:s-deliv:12:0')
+      }
+      return null
+    }
+    const revokedBeforeCommit = mount(wrapInScroller(h('div', null,
+      h(DeliveredImage, { card, actionUrl: actionUrl2, name: 'chart2.png', description: '' }),
+      h(RenderEvictProbe),
+    )))
+    assert.deepEqual(revoked, ['blob:test-delivered-1', 'blob:test-delivered-2'], 'eviction between peek and commit revokes unpinned blob')
+    await flush()
+    assert.equal(downloadCalls, 3, 'failed tryAcquire does not set pinnedRef, allowing passive useEffect to re-download')
+    assert.equal(revokedBeforeCommit.host.querySelector('img')?.getAttribute('src'), 'blob:test-delivered-3')
+    revokedBeforeCommit.unmount()
 
     // Re-populate cache so the evicted-dims test below verifies cache-hit without savedDims.
     previewImageCache.set('delivered:s-deliv:10:0', { url: 'blob:test-delivered-1', bytes: 68, isBlob: true })

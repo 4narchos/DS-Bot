@@ -126,7 +126,11 @@ function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError
       setLoadedSrc(src)
     }
   }, [src, sizeKey])
-  const fail = (event) => { setFailedSrc(src); onError?.(event) }
+  const fail = (event) => {
+    if (!dimKey && sizeKey) imageSizeCache.delete(sizeKey)
+    setFailedSrc(src)
+    onError?.(event)
+  }
   const handleLoad = (event) => {
     setLoadedSrc(src)
     if (sizeKey) imageSizeCache.set(sizeKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
@@ -135,13 +139,14 @@ function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError
   if (!src) return h('img', { ...props, alt, onError, src: undefined })
   if (failed) return h(ImageFallback, { alt, path: src, inLink })
   const saveName = defaultImageFilename(src, alt, downloadName)
+  const useSavedDims = props.width == null && props.height == null
   const imgProps = {
     ...props,
     ref: imgRef,
     alt,
     src,
-    width: props.width ?? savedDims?.width,
-    height: props.height ?? savedDims?.height,
+    width: useSavedDims ? savedDims?.width : props.width,
+    height: useSavedDims ? savedDims?.height : props.height,
     'data-bt-img-pending': !loaded && !savedDims ? '' : undefined,
     onLoad: handleLoad,
     onError: fail,
@@ -195,7 +200,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     const controller = new AbortController()
     let release = () => {}
     const payload = { sessionId, path, ...(botId ? { botId } : {}) }
-    const bindResult = (result, evictOnInvalid) => {
+    const bindResult = (result, evictOnInvalid, expectedRev) => {
       const { mime, bytes, rev } = result ?? {}
       if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
         const url = previewImageCache.set(cacheKey, { ...buildImageUrl(mime, bytes, { blob: false }), rev })
@@ -203,7 +208,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
         release()
         release = previewImageCache.acquire(cacheKey, url)
         setState({ status: 'ready', src: url })
-      } else {
+      } else if (!expectedRev || previewImageCache.peekRev(cacheKey) === expectedRev) {
         if (evictOnInvalid) {
           previewImageCache.delete(cacheKey)
           imageSizeCache.delete(cacheKey)
@@ -221,9 +226,9 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
         const knownRev = previewImageCache.peekRev(cacheKey)
         if (knownRev) {
           void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
-            if (!controller.signal.aborted && result?.unchanged !== true) bindResult(result, true)
+            if (!controller.signal.aborted && result?.unchanged !== true) bindResult(result, true, knownRev)
           }).catch((error) => {
-            if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true)
+            if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true, knownRev)
           })
         }
         return () => { controller.abort(); release() }
@@ -252,10 +257,9 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     inLink,
     src: state.src,
     onError: (event) => {
-      if (previewImageCache.peek(cacheKey) === state.src) {
-        previewImageCache.delete(cacheKey)
-        imageSizeCache.delete(cacheKey)
-      }
+      const cur = previewImageCache.peek(cacheKey)
+      if (cur === state.src) previewImageCache.delete(cacheKey)
+      if (cur === state.src || cur === null) imageSizeCache.delete(cacheKey)
       props.onError?.(event)
     },
   })

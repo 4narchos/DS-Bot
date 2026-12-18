@@ -145,13 +145,14 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       let entry
       if (revived) {
         deferred.delete(url)
+        revived.key = key
         revived.bytes = cost
         revived.isBlob = isBlob
         revived.rev = nextRev
         revived.evicted = false
         entry = revived
       } else {
-        entry = { url, bytes: cost, isBlob, rev: nextRev, refs: 0, evicted: false }
+        entry = { key, url, bytes: cost, isBlob, rev: nextRev, refs: 0, evicted: false }
       }
       entries.set(key, entry)
       byUrl.set(url, entry)
@@ -159,15 +160,19 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       evictIfNeeded(key)
       return entry.url
     },
-    acquire(key, url) {
+    tryAcquire(key, url) {
+      if (!key || typeof url !== 'string' || url === '') return null
       const entry = entries.get(key)
       if (entry && entry.url === url) {
         entries.delete(key)
         entries.set(key, entry)
         return acquireEntry(entry)
       }
-      const byValue = byUrl.get(url) ?? deferred.get(url)
-      return byValue ? acquireEntry(byValue) : () => {}
+      const pending = deferred.get(url)
+      return pending && pending.key === key ? acquireEntry(pending) : null
+    },
+    acquire(key, url) {
+      return this.tryAcquire(key, url) ?? this.acquireUrl(url)
     },
     acquireUrl(url) {
       if (typeof url !== 'string' || url === '') return () => {}

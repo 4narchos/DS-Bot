@@ -467,7 +467,7 @@ export function ToolImageThumb({
 }) {
   const attachmentId = attachment?.attachmentId
   const direct = typeof attachment?.previewUrl === 'string' && attachment.previewUrl !== '' ? attachment.previewUrl : null
-  const [src, setSrc] = useState(direct)
+  const [srcState, setSrcState] = useState(() => ({ id: attachmentId, url: direct }))
   const [state, setState] = useState(direct ? 'ready' : (attachmentId ? 'loading' : 'empty'))
   const [decodedSrc, setDecodedSrc] = useState(null)
   const [failedSrc, setFailedSrc] = useState(null)
@@ -475,6 +475,7 @@ export function ToolImageThumb({
   const [ctxMenu, setCtxMenu] = useState(null)
   const imgRef = useRef(null)
   const dimKey = attachmentId ? `tool-img:${attachmentId}` : null
+  const src = direct ?? (srcState.id === attachmentId ? srcState.url : null)
 
   useEffect(() => {
     const img = imgRef.current
@@ -487,12 +488,12 @@ export function ToolImageThumb({
 
   useEffect(() => {
     if (direct) {
-      setSrc(direct)
+      setSrcState({ id: attachmentId, url: direct })
       setState('ready')
       return undefined
     }
     if (!attachmentId) {
-      setSrc(null)
+      setSrcState({ id: attachmentId, url: null })
       setState('empty')
       return undefined
     }
@@ -516,10 +517,10 @@ export function ToolImageThumb({
       if (!alive) return
       if (resolved) {
         releasePreview = previewImageCache.acquireUrl(resolved)
-        setSrc(resolved)
+        setSrcState({ id: attachmentId, url: resolved })
         setState('ready')
       } else {
-        setSrc(null)
+        setSrcState({ id: attachmentId, url: null })
         setState('error')
       }
     }
