@@ -222,6 +222,7 @@ export function createImageSizeCache({ maxEntries = DEFAULT_IMAGE_SIZE_CACHE_MAX
       }
       return dims
     },
+    delete(key) { if (key) entries.delete(key) },
     clear() { entries.clear() },
   }
 }

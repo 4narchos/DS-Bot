@@ -1812,7 +1812,7 @@ export function captureViewportAnchor(scroller, flow) {
   const scrollerBottom = scrollerRect.bottom
   const scrollTop = scroller.scrollTop
   for (let child = flow.firstElementChild; child; child = child.nextElementSibling) {
-    if (!child.hasAttribute('data-bt-vrow')) continue
+    if (!child.hasAttribute('data-bt-vrow') && !child.classList?.contains('dsb-vrow') && !child.classList?.contains('bt-earlier')) continue
     const rect = child.getBoundingClientRect()
     if (rect.height > 0 && rect.bottom > scrollerTop && rect.top < scrollerBottom) {
       const rowViewportTop = rect.top - scrollerTop
@@ -2048,13 +2048,11 @@ export function SessionTranscript({
       schedule()
     }
     // Single source of truth for break-follow anchor capture: Transcript invokes this ref
-    // synchronously inside `breakFollow()` (wheel/touch/keydown after nested-scroller &
-    // bubble-phase defaultPrevented checks) and inside `onScroll()` (scrollbar drag using
-    // Transcript's pinTail-synchronized `lastScrollTopRef`).
+    // synchronously on genuine `follow: true -> false` transitions (wheel/touch/keydown,
+    // scrollbar drag, and disclosure expand), so refresh unconditionally to avoid retaining
+    // a stale or disconnected anchor across batched follow toggles.
     const captureBreakAnchor = () => {
-      if (!anchorRef.current) {
-        anchorRef.current = captureViewportAnchor(scroller, flow)
-      }
+      anchorRef.current = captureViewportAnchor(scroller, flow)
     }
     if (beforeBreakFollowRef) beforeBreakFollowRef.current = captureBreakAnchor
     sync()

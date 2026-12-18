@@ -3924,6 +3924,24 @@ test('virtualized transcript anchoring ignores offscreen vrows and avoids double
   tallReadingSpan.isConnected = false
   tallRow._setTop(-400 + 180)
   assert.equal(computeAnchorDrift(tallAnchor, tallScroller), 180)
+
+  // 10. Anchor also covers `.bt-earlier` (showTopEarlierParts) and live `.dsb-vrow` rows without data-bt-vrow.
+  const makeClassRow = (id, cls, top, height) => ({
+    id,
+    isConnected: true,
+    nextElementSibling: null,
+    firstElementChild: null,
+    classList: { contains: (name) => name === cls },
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({ top, bottom: top + height, height }),
+    _setTop(nextTop) { top = nextTop },
+  })
+  const earlierBlock = makeClassRow('earlier', 'bt-earlier', 120, 400)
+  const earlierAnchor = captureViewportAnchor(makeScroller(50), link([earlierBlock]))
+  assert.equal(earlierAnchor?.el, earlierBlock)
+  const liveRow = makeClassRow('live-0', 'dsb-vrow', 140, 300)
+  const liveAnchor = captureViewportAnchor(makeScroller(9000), link([liveRow]))
+  assert.equal(liveAnchor?.el, liveRow)
 })
 
 test('Bot DM transcript hides [PASS] sentinel bubbles in streaming and committed rows, keeps human pass and Classic verbatim', async () => {

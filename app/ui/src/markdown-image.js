@@ -208,11 +208,13 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
             if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
               const built = buildImageUrl(mime, bytes, { blob: false })
               const url = previewImageCache.set(cacheKey, { ...built, rev })
+              imageSizeCache.delete(cacheKey)
               release()
               release = previewImageCache.acquire(cacheKey, url)
               setState({ status: 'ready', src: url })
             } else {
               previewImageCache.delete(cacheKey)
+              imageSizeCache.delete(cacheKey)
               release()
               release = () => {}
               setState({ status: 'error', src: undefined })
@@ -221,6 +223,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
             if (controller.signal.aborted) return
             if (isAccessRevokedError(error)) {
               previewImageCache.delete(cacheKey)
+              imageSizeCache.delete(cacheKey)
               release()
               release = () => {}
               setState({ status: 'error', src: undefined })
@@ -264,7 +267,10 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     inLink,
     src: state.src,
     onError: (event) => {
-      previewImageCache.delete(cacheKey)
+      if (previewImageCache.peek(cacheKey) === state.src) {
+        previewImageCache.delete(cacheKey)
+        imageSizeCache.delete(cacheKey)
+      }
       props.onError?.(event)
     },
   })

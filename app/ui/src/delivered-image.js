@@ -222,6 +222,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const [ctxMenu, setCtxMenu] = useState(null)
   const ref = useRef(null)
   const imgRef = useRef(null)
+  const effectReleaseRef = useRef(() => {})
 
   // Pin any already-cached blob URL synchronously during commit (before paint and before
   // any concurrent async image load can trigger byte-budget LRU eviction).
@@ -253,16 +254,19 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
     }
     const controller = new AbortController()
     let alive = true
-    let release = () => {}
+    const setRelease = (fn) => {
+      effectReleaseRef.current()
+      effectReleaseRef.current = fn
+    }
     const cached = previewImageCache.get(cacheKey)
     if (cached) {
-      release = previewImageCache.acquire(cacheKey, cached)
+      setRelease(previewImageCache.acquire(cacheKey, cached))
       setSrc(cached)
       setLoadedSrc(cached)
       setSettled(true)
       return () => {
         alive = false
-        release()
+        setRelease(() => {})
       }
     }
     setSrc(null)
@@ -293,8 +297,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         url = previewImageCache.set(cacheKey, { url: created, bytes: size, isBlob: true })
       }
       if (!alive || controller.signal.aborted) return
-      release()
-      release = previewImageCache.acquire(cacheKey, url)
+      setRelease(previewImageCache.acquire(cacheKey, url))
       setSrc(url)
     }
     const start = () => {
@@ -318,7 +321,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       alive = false
       observer?.disconnect()
       controller.abort()
-      release()
+      setRelease(() => {})
     }
   }, [actionUrl, cacheKey])
 
@@ -353,7 +356,13 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
           setSettled(true)
         },
         onError: () => {
-          if (cacheKey) previewImageCache.delete(cacheKey)
+          if (cacheKey && previewImageCache.peek(cacheKey) === src) {
+            previewImageCache.delete(cacheKey)
+            imageSizeCache.delete(cacheKey)
+          }
+          const release = effectReleaseRef.current
+          effectReleaseRef.current = () => {}
+          release()
           setSrc(null)
           setLoadedSrc(null)
           setDecodedSrc(null)

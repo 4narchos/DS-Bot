@@ -162,6 +162,8 @@ test('createImageSizeCache, createImageCache LRU rev eviction, isInlineImageUrl,
   assert.equal(sizes.peek('b'), null, 'LRU evicts least recently used entry')
   assert.deepEqual(sizes.peek('a'), { width: 800, height: 601 })
   assert.deepEqual(sizes.peek('c'), { width: 500, height: 500 })
+  sizes.delete('a')
+  assert.equal(sizes.peek('a'), null, 'delete removes stale cached dimensions')
 
   const cache = createImageCache({ maxBytes: 100 })
   cache.set('k1', { url: 'data:image/png;base64,A', bytes: 60, isBlob: false, rev: 'r1' })
@@ -348,7 +350,11 @@ test('WorkspaceImage and ZoomableImage cache images, revalidate rev, and avoid e
       h(MarkdownImage, { src: 'chart.png', alt: 'Chart' }))
     const r1 = mount(revEl())
     await flush()
-    assert.equal(r1.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${PNG_B64}`)
+    const r1Img = r1.host.querySelector('img')
+    assert.equal(r1Img?.getAttribute('src'), `data:image/png;base64,${PNG_B64}`)
+    Object.defineProperty(r1Img, 'naturalWidth', { value: 900, configurable: true })
+    Object.defineProperty(r1Img, 'naturalHeight', { value: 300, configurable: true })
+    act(() => { r1Img.dispatchEvent({ type: 'load', bubbles: false }) })
     r1.unmount()
 
     mode = 'unchanged'
@@ -365,7 +371,10 @@ test('WorkspaceImage and ZoomableImage cache images, revalidate rev, and avoid e
     assert.equal(r3.host.querySelector('.dsb-md-img-fallback'), null)
     await flush()
     assert.equal(payloads.at(-1)?.knownRev, 'rev-1')
-    assert.equal(r3.host.querySelector('img')?.getAttribute('src'), `data:image/gif;base64,${PNG_B64_V2}`, 'replaced workspace image updates in place')
+    const r3Img = r3.host.querySelector('img')
+    assert.equal(r3Img?.getAttribute('src'), `data:image/gif;base64,${PNG_B64_V2}`, 'replaced workspace image updates in place')
+    assert.equal(imageSizeCache.peek('md-img:s-md-rev:b1:chart.png'), null, 'knownRev replacement clears stale cached dimensions until v2 decodes')
+    assert.ok(r3.host.querySelector('[data-bt-img-pending]'), 'replaced v2 image marks pending while decoding new dimensions')
     r3.unmount()
 
     // Transient network error on revalidation keeps cached bytes; explicit host refusal
@@ -410,12 +419,13 @@ test('UserImageThumb and ToolImageThumb track pending decode, retry exhaustion, 
     assert.equal(view.host.querySelector('[data-bt-img-pending]'), null, 'exhausted UserImageThumb clears pending marker')
     view.unmount()
 
-    // Attachment-backed UserImageThumb stays pending until <img> decodes, then caches dims for remount.
+    // Attachment-backed UserImageThumb stays pending until <img> decodes, then caches dims + preview for synchronous remount.
     const dataUrl = `data:image/png;base64,${PNG_B64}`
+    const uCacheKey = 's-uimg::::att-ok:p'
     const u1 = mount(h(UserImageThumb, {
       sessionId: 's-uimg',
       attachment: { attachmentId: 'att-ok', name: 'photo.png' },
-      loadImage: async () => dataUrl,
+      loadImage: async () => previewImageCache.set(uCacheKey, { url: dataUrl, bytes: 68, isBlob: false }),
     }))
     await flush()
     const uImg1 = u1.host.querySelector('img')
@@ -428,18 +438,22 @@ test('UserImageThumb and ToolImageThumb track pending decode, retry exhaustion, 
     assert.equal(u1.host.querySelector('[data-bt-img-pending]'), null, 'decoded UserImageThumb clears pending marker')
     u1.unmount()
 
+    let u2Loads = 0
     const u2 = mount(h(UserImageThumb, {
       sessionId: 's-uimg',
       attachment: { attachmentId: 'att-ok', name: 'photo.png' },
-      loadImage: async () => dataUrl,
+      loadImage: async () => { u2Loads += 1; return dataUrl },
     }))
-    await flush()
+    // Assert synchronous frame-1 paint BEFORE flush() when previewImageCache + imageSizeCache are hot.
     const uImg2 = u2.host.querySelector('img')
-    assert.equal(uImg2?.getAttribute('width'), '480')
-    assert.equal(uImg2?.getAttribute('height'), '360')
-    assert.equal(uImg2?.style.aspectRatio, '480 / 360', 'remounted UserImageThumb applies reservedImageStyle aspectRatio')
-    assert.match(uImg2?.style.width ?? '', /^min\(480px, 240px, calc\(\(220px\) \* 1\.333/, 'remounted UserImageThumb caps reservedImageStyle width at 240px without %')
+    assert.ok(uImg2, 'remounted UserImageThumb renders synchronously on frame 1 from previewImageCache')
+    assert.equal(uImg2.getAttribute('width'), '480')
+    assert.equal(uImg2.getAttribute('height'), '360')
+    assert.equal(uImg2.style.aspectRatio, '480 / 360', 'remounted UserImageThumb applies reservedImageStyle aspectRatio')
+    assert.match(uImg2.style.width ?? '', /^min\(480px, 240px, calc\(\(220px\) \* 1\.333/, 'remounted UserImageThumb caps reservedImageStyle width at 240px without %')
     assert.equal(u2.host.querySelector('[data-bt-img-pending]'), null, 'remount with savedDims omits pending marker')
+    await flush()
+    assert.equal(u2Loads, 0, 'cached UserImageThumb issues zero duplicate loadImage calls')
     u2.unmount()
 
     // ToolImageThumb: non-compact tracks pending until onLoad/onError and applies savedDims on remount; compact skips both.
@@ -773,18 +787,22 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     await flushPassive()
     assert.equal(scrollTop, afterMomentumUp, 'EarlierParts prepend followed by pre-rAF momentum scroll up produces zero double-compensation or snapback')
 
-    // Case 4 (Queued pinTail scroll right after breakFollow capture + negative height delta):
-    // Rejoin tail, pinTail moves to bottom, beforeBreakFollowRef captures at bottom, queued pinTail
-    // scroll arrives at same scrollTop (must NOT drop anchor), then user scrolls up and top rows shrink.
+    // Case 4 (Queued pinTail scroll + batched break-follow refresh + negative height delta):
+    // Rejoin tail, capture once at an earlier offset, then capture again at the new bottom before
+    // `following: false` commits (verifying unconditional anchor refresh), receive a queued pinTail
+    // scroll at the same scrollTop, then scroll up and compensate negative top-row height delta.
     scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
     scroller.setAttribute('data-bt-following-tail', 'true')
     renderTranscript({ log, following: true })
     await flushPassive()
     runRafs()
     await flushPassive()
+    // Simulate a stale earlier anchor at a higher offset that gets superseded by a fresh break-follow capture.
+    scrollTop = Math.max(0, scroller.scrollHeight - clientHeight - 400)
+    beforeBreakFollowRef.current?.()
     scrollTop = Math.max(0, scroller.scrollHeight - clientHeight)
     beforeBreakFollowRef.current?.()
-    // Queued pinTail scroll event arrives at bottom (same scrollTop as anchor): must preserve anchor.
+    // Queued pinTail scroll event arrives at bottom (same scrollTop as fresh anchor): must preserve anchor.
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
     scrollTop -= 200
     scroller.setAttribute('data-bt-following-tail', 'false')
@@ -796,7 +814,7 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     renderTranscript({ log, following: false })
     await flushPassive()
     assert.equal(Math.round(firstVisibleBeforeNeg.getBoundingClientRect().top), Math.round(visualTopBeforeNeg),
-      'queued pinTail scroll preserves break-follow anchor and compensates negative height delta cleanly')
+      'unconditional break-follow refresh + queued pinTail scroll compensates negative height delta cleanly')
 
     // Case 5 (Pending image shrink guard in measureMountedSlice):
     // A row previously measured at 320px temporarily shrinks to 60px while holding [data-bt-img-pending].

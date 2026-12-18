@@ -1013,10 +1013,12 @@ export const Transcript = memo(function Transcript({
               if (end > prevEnd && now < localDisclosureUntilRef.current) {
                 userBrokeFollowRef.current = true
                 if (deferHeadRef.current && keep.current === null) keep.current = node.scrollHeight - top
+                if (typeof beforeBreakFollowRef.current === 'function') beforeBreakFollowRef.current()
                 follow.current = false
                 setFollowing(prev => (prev ? false : prev))
               } else if (dist >= FOLLOW_PX) {
                 if (deferHeadRef.current && keep.current === null) keep.current = node.scrollHeight - top
+                if (typeof beforeBreakFollowRef.current === 'function') beforeBreakFollowRef.current()
                 follow.current = false
                 setFollowing(prev => (prev ? false : prev))
               }
