@@ -882,7 +882,7 @@ export function install(rt) {
     return undefined
   }
 
-  const findAdmittedForSend = async ({ ref, refs, sessionId, requestId, callerSupplied = true, targetOnly = false } = {}) => {
+  const findAdmittedForSend = async ({ ref, refs, sessionId, requestId, callerSupplied = true, freshAttempt = false, targetOnly = false } = {}) => {
     if (requestId === undefined) return { admitted: false }
     const owner = logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref)
     const ownerKey = ownerKeyOf(owner)
@@ -1009,13 +1009,12 @@ export function install(rt) {
           addCandidate(typeof part === 'string' ? part : part?.sessionId, true, scoped)
         }
       }
-      if (room?.segments !== null && typeof room?.segments === 'object') {
-        const segLists = Array.isArray(room.segments) ? [room.segments] : Object.values(room.segments)
-        for (const list of segLists) {
-          if (!Array.isArray(list)) continue
-          for (const seg of [...list].reverse().slice(0, 4)) {
-            addCandidate(seg?.sessionId, true, scoped)
-          }
+      // `room.segments` is keyed by member botId (`{ [botId]: Segment[] }`) and stores each
+      // member's private group-working segments, never room-level user `source.rpcId`s.
+      // Only include `room.segments` if a legacy/synthetic caller supplies a flat array of room parts.
+      if (Array.isArray(room?.segments)) {
+        for (const seg of [...room.segments].reverse().slice(0, 4)) {
+          addCandidate(seg?.sessionId, true, scoped)
         }
       }
     }
@@ -1100,7 +1099,9 @@ export function install(rt) {
       }
       coldCandidates.push([sid, meta])
     }
-    if (!callerSupplied || coldCandidates.length === 0) return pendingLedgerHit ?? { admitted: false }
+    const isApiRequest = typeof requestId === 'string' && requestId.startsWith('api:')
+    const skipColdScan = !callerSupplied || (freshAttempt === true && !isImRequest && !isApiRequest)
+    if (skipColdScan || coldCandidates.length === 0) return pendingLedgerHit ?? { admitted: false }
     let readFailure
     // Persisted evidence on a retired past part proves durability only when it is
     // an append-only `user/message`: a turn that started there is part of the
