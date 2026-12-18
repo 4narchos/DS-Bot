@@ -1509,7 +1509,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   hasWarmSession(sessionId) {
     const live = this.live.get(String(sessionId))
-    return live !== undefined && !live.dead && live.engineSession !== undefined && live.idle !== undefined
+    return live !== undefined && !live.dead && live.state === 'idle' && live.engineSession !== undefined && live.idle !== undefined
   }
 
   isForkUnsupported(route) {

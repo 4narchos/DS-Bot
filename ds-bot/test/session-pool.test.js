@@ -20,6 +20,7 @@ import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 
 const SessionPersistence = typeof Jsonl.apply === 'function' ? Jsonl : Jsonl.default
 
@@ -2079,37 +2080,111 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
   assert.ok(reopened.root.agents.get(oldPartId) === undefined, 'handoff must leave the archived source cold')
 })
 
-test('real DSH SessionPool respects warm local-agent CLI keepalive during periodic idle sweeps while still allowing force and post-expiry unload', async (t) => {
+test('real DSH SessionPool respects warm idle local-agent CLI keepalive, never pins suspended sessions, and unloads on force or post-expiry', async (t) => {
   const { root, rt, seenPrompts } = await createRealDshHost(t, {
     idleUnloadMs: 120,
-    sessionIdleSweepMs: 40,
+    sessionIdleSweepMs: 60_000,
   })
   await rt.load()
 
+  let clockNow = 0
+  const pendingTimers = new Map()
+  const clock = {
+    setTimeout: (fn, ms) => {
+      const handle = {}
+      pendingTimers.set(handle, { at: clockNow + ms, fn })
+      return handle
+    },
+    clearTimeout: (handle) => { pendingTimers.delete(handle) },
+    advance(ms) {
+      const target = clockNow + ms
+      for (;;) {
+        let due
+        for (const [handle, entry] of pendingTimers) {
+          if (entry.at <= target && (due === undefined || entry.at < pendingTimers.get(due).at)) due = handle
+        }
+        if (due === undefined) break
+        const entry = pendingTimers.get(due)
+        pendingTimers.delete(due)
+        clockNow = Math.max(clockNow, entry.at)
+        entry.fn()
+      }
+      clockNow = target
+    },
+  }
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    idleCloseMs: 10 * 60_000,
+    idleSessionCloseMs: 45 * 60_000,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    spawnEngine: () => ({
+      async closeSession() {},
+      forget() {},
+      async close() {},
+    }),
+  })
+  t.after(() => adapter.dispose())
+
+  const seedLive = (sid, state) => {
+    const live = adapter.createLive({
+      sessionId: sid,
+      route: 'local-antigravity',
+      spec: { name: 'Antigravity', kind: 'acp', sessionPerProcess: true },
+      engine: { async closeSession() {}, forget() {}, async close() {} },
+      model: 'default',
+      effectivePreset: 'workspace-write',
+    })
+    live.engineSession = { acpSessionId: `acp-${sid}` }
+    live.state = state
+    adapter.live.set(sid, live)
+    live.scheduleIdle()
+    return live
+  }
+
   const warmBot = await rt.createBot({ name: 'WarmCli', role: 'Worker', model: 'pool-test/m1' })
   const forceBot = await rt.createBot({ name: 'ForceCli', role: 'Worker', model: 'pool-test/m1' })
+  const suspendedBot = await rt.createBot({ name: 'SuspendedCli', role: 'Worker', model: 'pool-test/m1' })
   const sidWarm = rt.chatOf(warmBot.id)
   const sidForce = rt.chatOf(forceBot.id)
-  await waitKickoffs(root, rt, seenPrompts, [sidWarm, sidForce])
+  const sidSuspended = rt.chatOf(suspendedBot.id)
+  await waitKickoffs(root, rt, seenPrompts, [sidWarm, sidForce, sidSuspended])
 
-  const warmSessions = new Set([sidWarm, sidForce])
-  rt.hasWarmLocalAgentSession = id => warmSessions.has(id)
+  const warmLive = seedLive(sidWarm, 'idle')
+  seedLive(sidForce, 'idle')
+  seedLive(sidSuspended, 'suspended')
+  rt.hasWarmLocalAgentSession = id => adapter.hasWarmSession(id)
 
-  // Periodic sweeps past idleUnloadMs must keep warm local-agent sessions alive.
-  await delay(260)
-  const skipped = await rt.evictIdleSessions()
-  assert.deepEqual(skipped.evicted, [], 'warm local-agent sessions must not be idle-unloaded during CLI keepalive')
+  assert.equal(adapter.hasWarmSession(sidWarm), true, 'idle live with armed 45m timer reports warm')
+  assert.equal(adapter.hasWarmSession(sidForce), true)
+  assert.equal(adapter.hasWarmSession(sidSuspended), false, 'suspended live must NOT be treated as bounded warm keepalive')
+
+  // Periodic sweeps past idleUnloadMs keep warm idle CLI sessions alive,
+  // while an abandoned suspended CLI session with idle DSH Agent is evicted normally.
+  await delay(180)
+  const swept = await rt.evictIdleSessions()
+  assert.deepEqual(swept.evicted, [sidSuspended], 'periodic sweep skips warm idle sessions but evicts suspended session')
   assert.ok(root.agents.get(sidWarm) !== undefined)
   assert.ok(root.agents.get(sidForce) !== undefined)
+  assert.equal(root.agents.get(sidSuspended), undefined)
 
   // Explicit forceIds eviction still unloads immediately even while warm.
   const forced = await rt.evictIdleSessions({ forceIds: [sidForce] })
   assert.deepEqual(forced.evicted, [sidForce])
   assert.equal(root.agents.get(sidForce), undefined)
 
-  // Once the adapter's own 45m keepalive ends and closes the CLI live,
-  // periodic idle unload evicts the Session normally.
-  warmSessions.delete(sidWarm)
+  // Advancing past 10m still keeps the warm CLI session alive (45m keepalive).
+  clock.advance(25 * 60_000)
+  assert.equal(warmLive.dead, false)
+  assert.equal(adapter.hasWarmSession(sidWarm), true)
+  assert.deepEqual((await rt.evictIdleSessions()).evicted, [])
+
+  // Once the adapter's own 45m keepalive expires and closes the CLI live,
+  // hasWarmSession flips to false and periodic idle unload evicts the Session.
+  clock.advance(20 * 60_000)
+  await delay(20)
+  assert.equal(warmLive.dead, true)
+  assert.equal(adapter.hasWarmSession(sidWarm), false)
   const expired = await rt.evictIdleSessions()
   assert.deepEqual(expired.evicted, [sidWarm])
   assert.equal(root.agents.get(sidWarm), undefined)
