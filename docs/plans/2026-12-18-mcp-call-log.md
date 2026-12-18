@@ -21,7 +21,7 @@ DS Bot 挂的每个 MCP 服务器都经 DSH 的 `@deepseek-ai/dsh-mcp-client` �
 
 | 字段 | 含义 |
 |---|---|
-| `id` | 单调递增序号 |
+| `id` | 单调递增序号，调用完成时分配 |
 | `server` / `tool` | 从工具名拆出的服务器与工具 |
 | `sessionId` / `botId` | 发起调用的会话与 Bot |
 | `nested` | 是否为 `run_code` 内的子调用 |
@@ -29,7 +29,7 @@ DS Bot 挂的每个 MCP 服务器都经 DSH 的 `@deepseek-ai/dsh-mcp-client` �
 | `status` | `ok`、`tool-error`（工具返回失败）、`failed`（瀑布抛出） |
 | `errorName` / `errorCode` | DSH 给出的错误类名与代码 |
 | `argKeys` / `argBytes` | 顶层参数名与参数大小 |
-| `resultBytes` | 返回大小，按服务器原始返回内容计 |
+| `resultBytes` | 返回大小，按脱敏后模型实际拿到的返回内容计 |
 | `blobBytes` / `blobItems` | 返回里内联二进制（图片、音频、blob）的大小与个数 |
 
 记录放在内存环形缓冲里，最多 2000 条，不落盘，宿主重启即清空。
@@ -42,11 +42,14 @@ MCP 工具的参数和返回可能带着密钥、文件内容和隐私数据。�
 
 ## 端点
 
-`POST /api/bot`，`{ endpoint: 'mcp-calls', payload: { since?, server?, errorsOnly?, limit? } }`。
+`POST /api/bot`，`{ endpoint: 'mcp-calls', payload: { since?, afterId?, server?, errorsOnly?, limit? } }`。
 
 - `since`：只返回该时刻（毫秒）之后开始的调用。
+- `afterId`：只返回序号大于它的调用。序号在调用完成时分配，所以并发乱序完成时它不会漏掉更早开始、更晚完成的慢调用；增量轮询用它做游标。
 - `server` / `errorsOnly`：按服务器过滤、只看失败。
-- `limit`：最多返回多少条，默认 500，上限为缓冲容量；结果按时间倒序，并带 `matched` 说明符合条件的总数。
+- `limit`：最多返回多少条，默认 500，上限为缓冲容量；结果按序号倒序（后完成的在前），并带 `matched` 说明符合条件的总数。
+
+响应里的 `recorded` 是最新一条的序号，`oldestAt` 与 `newestAt` 是缓冲里最早与最晚的开始时刻。并发调用乱序完成时，记录顺序是完成顺序，不等于开始顺序。
 
 端点只读。`mcp-` 前缀在 `src/shared/remote-endpoints.js` 里已经是 computer-only，手机和浏览器远程一律拒绝。
 
@@ -59,3 +62,4 @@ MCP 工具的参数和返回可能带着密钥、文件内容和隐私数据。�
 ## 变更
 
 - 2026-12-18：建立。
+- 2026-12-18：服务器名按首个 `__` 切分；`oldestAt` / `newestAt` 取真实极值；增量游标补 `afterId`。
