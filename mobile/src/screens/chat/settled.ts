@@ -1,4 +1,4 @@
-import { t } from '../../ui/i18n.ts'
+import { localAgentHostText, t } from '../../ui/i18n.ts'
 import { viewAnswerText } from '../../../../ds-bot/src/deep-view/core-lite.js'
 import type { ChatItem } from './items.tsx'
 
@@ -90,7 +90,10 @@ export function handoffTitleOf(reason?: string): string {
 export function roundEventText(name: string, event: string | undefined, text?: string, code?: string): string | undefined {
   if (event === undefined) return undefined
   const map: Record<string, () => string> = {
-    failed: () => t('{name} could not answer: {reason}', { name, reason: text ?? code ?? '' }),
+    failed: () => t('{name} could not answer: {reason}', {
+      name,
+      reason: text !== undefined ? localAgentHostText(text) : (code ?? ''),
+    }),
     lookup: () => (text ? t('{name} looked up its own chat for “{text}”', { name, text }) : t('{name} looked up its own chat', { name })),
     missed: () => t("{name} didn't answer in time", { name }),
     'admin-passed': () => t('{name} did not answer or delegate to anyone. The user can address a member with @Name.', { name }),

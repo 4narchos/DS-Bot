@@ -117,6 +117,36 @@ test('stripLongNote preserves leading indentation and relayReplyText decodes arc
   assert.equal(roundEventText('Beacon', 'stopped'), '已停止 Beacon 的任务')
   // Archived group-chat parts in ds-bot/src/host/parts.js emit { kind: 'relay', reply: { kind, ... } }
   assert.equal(relayReplyText({ kind: 'failed', name: 'Beacon', text: '额度用尽' }), 'Beacon 无法回答：额度用尽')
+  // Local-agent host failure reasons reuse desktop Chinese localization rules; unknown reasons stay verbatim.
+  assert.equal(
+    roundEventText(
+      'Beacon',
+      'failed',
+      "Antigravity did not switch to the model gemini-4-neon: Unknown model ID: gemini-4-neon. Pick another model in the Bot's settings.",
+      'LOCAL_AGENT_MODEL',
+    ),
+    'Beacon 无法回答：Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon',
+  )
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'Antigravity exited (1): configuration is required', 'LOCAL_AGENT_EXIT'),
+    'Beacon 无法回答：Antigravity 意外退出（1）：configuration is required',
+  )
+  assert.equal(
+    relayReplyText({ kind: 'failed', name: 'Beacon', code: 'LOCAL_AGENT_SESSION_LOST', text: 'Antigravity no longer has this conversation' }),
+    'Beacon 无法回答：Antigravity 中已找不到这段对话',
+  )
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'the saved local agent session could not be resumed', 'LOCAL_AGENT_SESSION_LOST'),
+    'Beacon 无法回答：无法恢复已保存的本地 Agent 会话',
+  )
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'configuration is required', 'LOCAL_AGENT_EXIT'),
+    'Beacon 无法回答：configuration is required',
+  )
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'messages is required', 'INVALID_REQUEST'),
+    'Beacon 无法回答：messages is required',
+  )
   assert.equal(relayReplyText({ kind: 'admin-passed', name: 'Beacon' }), 'Beacon 未回复，也未分配给其他成员。你可以 @名字 指定成员回复。')
   assert.equal(relayReplyText({ kind: 'paused', idle: true, name: 'Beacon', names: ['Coder'], count: 6 }), 'Beacon、Coder 往返 6 次无进展，已自动暂停。发消息即可继续')
   assert.equal(cleanPreview('[Browser handoff] verification — 完成 GitHub 两步验证\nAnswer: done'), '需要验证 · 完成 GitHub 两步验证')
@@ -124,6 +154,10 @@ test('stripLongNote preserves leading indentation and relayReplyText decodes arc
 
   setLang('en')
   assert.equal(roundEventText('Beacon', 'admin-passed'), 'Beacon did not answer or delegate to anyone. The user can address a member with @Name.')
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'Antigravity exited (1): configuration is required', 'LOCAL_AGENT_EXIT'),
+    'Beacon could not answer: Antigravity exited (1): configuration is required',
+  )
   setLang('system')
 })
 

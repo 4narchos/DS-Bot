@@ -1,6 +1,6 @@
 // What went wrong in this browser, for Settings → Feedback and the report it builds.
 // Calls whose failures the interface swallows (polls, previews) still land here.
-import { hostText, t, language } from './i18n.js'
+import { localAgentHostText, t, language } from './i18n.js'
 
 const MAX = 30
 // The same failure again within this window bumps a count instead of a new line.
@@ -118,20 +118,33 @@ const DETAIL_BEARING_CODES = new Set([
   'LOCAL_AGENT_EXIT',
   'LOCAL_AGENT_MODEL',
   'LOCAL_AGENT_MODE',
+  'LOCAL_AGENT_SESSION_LOST',
   'COORDINATION',
   'SESSION',
   'SESSION_RESET',
 ])
 
 // Codes whose raw messages are constructed by DS Bot's own local-agent host layer
-// (never external HTTP provider error bodies), so hostText() can safely localize them
-// without colliding with UI labels or form-validation rules like "messages is required".
+// (never external HTTP provider error bodies), so localAgentHostText() can safely localize
+// them using only local-agent rules without colliding with UI labels or form-validation rules.
 const HOST_REASON_CODES = new Set([
   'LOCAL_AGENT_EXIT',
   'LOCAL_AGENT_MODEL',
   'LOCAL_AGENT_MODE',
   'LOCAL_AGENT_SESSION_LOST',
 ])
+
+// Outer host-constructed local-agent messages that embed an arbitrary inner detail (e.g. an ACP
+// JSON-RPC error payload or CLI stderr). JSON/HTML extraction runs only on the inner detail so the
+// Agent name, model ID, and trailing guidance stay intact.
+const LOCAL_AGENT_DETAIL_WRAPPERS = [
+  /^(.+? did not switch to the model .+?:\s+)([\s\S]+?)(\.\s*Pick another model in the Bot's settings\.?)?$/,
+  /^(.+? could not start:\s+)([\s\S]+)()$/,
+  /^(.+? exited with code [^:]+:\s+)([\s\S]+)()$/,
+  /^(.+? exited on [^:]+:\s+)([\s\S]+)()$/,
+  /^(.+? exited \([^)]+\):\s+)([\s\S]+)()$/,
+  /^(.+? exited:\s+)([\s\S]+)()$/,
+]
 
 const GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i
 const PROVIDER_REASON_MAX = 180
@@ -174,12 +187,8 @@ export function isAuthLikeFailure(code, status) {
   return numeric === 401 || numeric === 403
 }
 
-// Extracts a concise, human-readable reason from a raw provider error message
-// (unwrapping JSON bodies, HTML gateway pages, and leading status prefixes).
-// Returns '' for auth-shaped errors (providers may echo API keys) and uninformative noise.
-export function extractProviderReason(raw, code, status) {
-  if (isAuthLikeFailure(code, status) || typeof raw !== 'string') return ''
-  let text = raw.trim()
+function unwrapEmbeddedPayload(rawText) {
+  let text = rawText.trim()
   if (text === '') return ''
   // Strip repeated leading failure-code or HTTP-status wrappers, e.g. "INVALID_REQUEST 400: ..." or "400: {...}".
   text = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, '')
@@ -212,9 +221,36 @@ export function extractProviderReason(raw, code, status) {
   }
   // Drop trailing request_id annotations already shown in Technical details.
   text = text.replace(/\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i, '')
-  text = text.replace(/\s+/g, ' ').trim()
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+// Extracts a concise, human-readable reason from a raw provider error message
+// (unwrapping JSON bodies, HTML gateway pages, and leading status prefixes).
+// Returns '' for auth-shaped errors (providers may echo API keys) and uninformative noise.
+export function extractProviderReason(raw, code, status) {
+  if (isAuthLikeFailure(code, status) || typeof raw !== 'string') return ''
+  let text = raw.trim()
+  if (text === '') return ''
+  if (HOST_REASON_CODES.has(code)) {
+    const stripped = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, '').trim()
+    let matchedWrapper = false
+    for (const pattern of LOCAL_AGENT_DETAIL_WRAPPERS) {
+      const match = pattern.exec(stripped)
+      if (match !== null) {
+        const [, prefix, inner, rawSuffix = ''] = match
+        const cleanedInner = unwrapEmbeddedPayload(inner) || inner.trim()
+        const suffix = cleanedInner.endsWith('.') && rawSuffix.startsWith('.') ? rawSuffix.slice(1) : rawSuffix
+        text = `${prefix}${cleanedInner}${suffix}`.replace(/\s+/g, ' ').trim()
+        matchedWrapper = true
+        break
+      }
+    }
+    if (!matchedWrapper) text = unwrapEmbeddedPayload(text)
+  } else {
+    text = unwrapEmbeddedPayload(text)
+  }
   if (text === '' || GENERIC_NOISE_MESSAGE.test(text) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(text)) return ''
-  if (HOST_REASON_CODES.has(code)) text = hostText(text)
+  if (HOST_REASON_CODES.has(code)) text = localAgentHostText(text)
   return text.length > PROVIDER_REASON_MAX ? `${text.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : text
 }
 

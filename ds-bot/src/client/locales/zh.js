@@ -3475,7 +3475,20 @@ export const HOST_ERRORS = [
   [/^A skill named (.+) exists now$/, '已经有叫 $1 的技能了'],
   [/^(.+) is required$/, '请填写 $1'],
   [/^(.+) must be text$/, '$1 必须是文本'],
-  // Local-agent host errors shown in FailureCell / GroupFailureEvent reasons
+  // Appearance (appearance.js on the host)
+  [/^The picture is too large: the limit is (\d+) MB$/, "图片太大：最大 $1 MB"],
+  [/^Pick a PNG, JPEG, WebP or GIF picture$/, "请选 PNG、JPEG、WebP 或 GIF 图片"],
+  [/^This file is not a DS Bot theme$/, "这个文件不是 DS Bot 主题"],
+  [/^A theme needs a name and its light and dark colors$/, "这个主题缺少名称或浅色、深色的颜色"],
+  [/^A theme needs a name$/, "主题需要一个名称"],
+  [/^Theme (light|dark)\.(\w+) must be a #rrggbb color$/, "主题 $1.$2 必须是 #rrggbb 颜色"],
+  [/^You can keep at most (\d+) themes of your own$/, "自己的主题最多 $1 套"],
+]
+
+// Local-agent host errors shown in FailureCell / GroupFailureEvent / mobile group failures.
+// Kept separate from HOST_ERRORS so CLI stderr or arbitrary inner details never fall through
+// into generic form-validation or settings-error rules (e.g. "… is required").
+export const LOCAL_AGENT_HOST_ERRORS = [
   [/^(.+?) did not switch to the model (.+?): ([\s\S]+?)(?:\.\s*Pick another model in the Bot's settings\.?)?$/, '$1 无法切换模型 $2：$3'],
   [/^(.+?) did not switch to a (.+?) mode, so the turn did not start(?:\.\s*Pick a permission preset for this Session\.?)?$/, '$1 无法切换到 $2 权限模式，本轮未启动'],
   [/^(.+?) could not start: ([\s\S]+)$/, '$1 启动失败：$2'],
@@ -3502,14 +3515,6 @@ export const HOST_ERRORS = [
   [/^(.+?) did not acknowledge (?:cancel|interrupt) in time\.?$/, '$1 未及时响应中断请求'],
   [/^(.+?) previous turn start timed out\.?$/, '$1 上一轮启动超时'],
   [/^the saved local agent session could not be resumed(?: for maintenance)?\.?$/i, '无法恢复已保存的本地 Agent 会话'],
-  // Appearance (appearance.js on the host)
-  [/^The picture is too large: the limit is (\d+) MB$/, "图片太大：最大 $1 MB"],
-  [/^Pick a PNG, JPEG, WebP or GIF picture$/, "请选 PNG、JPEG、WebP 或 GIF 图片"],
-  [/^This file is not a DS Bot theme$/, "这个文件不是 DS Bot 主题"],
-  [/^A theme needs a name and its light and dark colors$/, "这个主题缺少名称或浅色、深色的颜色"],
-  [/^A theme needs a name$/, "主题需要一个名称"],
-  [/^Theme (light|dark)\.(\w+) must be a #rrggbb color$/, "主题 $1.$2 必须是 #rrggbb 颜色"],
-  [/^You can keep at most (\d+) themes of your own$/, "自己的主题最多 $1 套"],
 ]
 const HOST_ZH = {
   'The Server address must start with ws:// or wss://': '服务器地址必须以 ws:// 或 wss:// 开头',

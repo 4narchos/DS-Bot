@@ -12,7 +12,8 @@ const { outputFiles } = await build({
   stdin: {
     contents: [
       "import './src/client/locales/all.js'",
-      "export { FailureCell, accountModel, failureFacts, failureText, fixesFor, retryShown } from './src/client/turn-error.js'",
+      "export { FailureCell, GroupFailureEvent, accountModel, failureFacts, failureText, fixesFor, retryShown } from './src/client/turn-error.js'",
+      "export { extractProviderReason, shouldShowProviderReason } from './src/client/diagnostics.js'",
       "export { installLocale } from './src/client/i18n.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -59,7 +60,7 @@ runInNewContext(outputFiles[0].text, {
   clearTimeout: () => {},
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { FailureCell, accountModel, failureFacts, failureText, fixesFor, retryShown, installLocale } = module.exports
+const { FailureCell, GroupFailureEvent, accountModel, failureFacts, failureText, fixesFor, retryShown, extractProviderReason, shouldShowProviderReason, installLocale } = module.exports
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 const walk = (node, match, out = []) => {
@@ -857,7 +858,118 @@ test('Chinese LOCAL_AGENT_MODEL card uses 本地 Agent copy and localizes host r
       const extTree = cell({ code, message: msg }).render()
       assert.equal(textOf(walk(extTree, node => node.props?.['data-provider-reason'] !== undefined)[0]), msg)
     }
+
+    // P2-1: Local-agent failures match only dedicated local-agent rules and never fall through
+    // into generic form-validation or static dictionary translations.
+    for (const [code, msg, expected] of [
+      ['LOCAL_AGENT_EXIT', 'Antigravity exited (1): configuration is required', 'Antigravity 意外退出（1）：configuration is required'],
+      ['LOCAL_AGENT_EXIT', 'Claude Code exited with code 1: token must be text', 'Claude Code 意外退出（退出码 1）：token must be text'],
+      ['LOCAL_AGENT_EXIT', 'configuration is required', 'configuration is required'],
+      ['LOCAL_AGENT_MODEL', 'model must be text', 'model must be text'],
+      ['LOCAL_AGENT_EXIT', 'Timeout', 'Timeout'],
+      ['LOCAL_AGENT_EXIT', 'HTTP 502', 'HTTP 502'],
+    ]) {
+      const tree2 = cell({ code, message: msg }).render()
+      assert.equal(textOf(walk(tree2, node => node.props?.['data-provider-reason'] !== undefined)[0]), expected, `${code}: ${msg}`)
+    }
+
+    // P2-2 (Chinese): JSON error payloads inside ACP local-agent host messages unwrap only the
+    // inner detail while preserving Agent name and model ID.
+    const jsonModelRaw = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Unknown model ID: gemini-4-neon"}}. Pick another model in the Bot\'s settings.'
+    const jsonModelSide = cell({ code: 'LOCAL_AGENT_MODEL', message: jsonModelRaw })
+    const jsonModelTree = jsonModelSide.render()
+    assert.equal(
+      textOf(walk(jsonModelTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      'Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon',
+    )
+    assert.ok(jsonModelSide.tech(jsonModelTree).includes(jsonModelRaw))
+
+    const jsonColonRaw = 'OpenCode did not switch to the model qwen3:32b: 400 {"error":{"message":"model not found"}}. Pick another model in the Bot\'s settings.'
+    assert.equal(
+      extractProviderReason(jsonColonRaw, 'LOCAL_AGENT_MODEL'),
+      'OpenCode 无法切换模型 qwen3:32b：model not found',
+    )
+
+    const jsonExitRaw = 'Antigravity exited (1): {"error":{"message":"configuration is required"}}'
+    assert.equal(
+      extractProviderReason(jsonExitRaw, 'LOCAL_AGENT_EXIT'),
+      'Antigravity 意外退出（1）：configuration is required',
+    )
+
+    // P2-3: LOCAL_AGENT_SESSION_LOST is detail-bearing in both FailureCell and GroupFailureEvent,
+    // keeps deduplication when identical to the headline, and preserves raw Technical details.
+    assert.equal(shouldShowProviderReason('LOCAL_AGENT_SESSION_LOST'), true)
+    const lostRaw = 'Antigravity no longer has this conversation'
+    const lostSide = cell({ code: 'LOCAL_AGENT_SESSION_LOST', message: lostRaw })
+    const lostTree = lostSide.render()
+    assert.equal(textOf(walk(lostTree, node => node.props?.className === 'bt-fail-text')[0]), '本地 Agent 会话无法恢复')
+    assert.equal(
+      textOf(walk(lostTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      'Antigravity 中已找不到这段对话',
+    )
+    assert.ok(lostSide.tech(lostTree).includes(lostRaw))
+
+    const resumeLostRaw = 'the saved local agent session could not be resumed'
+    const resumeLostTree = cell({ code: 'LOCAL_AGENT_SESSION_LOST', message: resumeLostRaw }).render()
+    assert.equal(
+      textOf(walk(resumeLostTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      '无法恢复已保存的本地 Agent 会话',
+    )
+
+    // Dedup still suppresses bt-fail-reason when the extracted reason matches the headline verbatim.
+    const dupLostSide = cell({ code: 'LOCAL_AGENT_SESSION_LOST', message: '本地 Agent 会话无法恢复' })
+    const dupLostTree = dupLostSide.render()
+    assert.equal(walk(dupLostTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+    assert.ok(dupLostSide.tech(dupLostTree).includes('本地 Agent 会话无法恢复'))
+
+    // GroupFailureEvent also surfaces the localized LOCAL_AGENT_SESSION_LOST detail when collapsed
+    // and reveals the verbatim raw message in Technical details when expanded.
+    slots.clear()
+    effects.length = 0
+    const renderGroupLost = () => {
+      scope = ''
+      cursor = 0
+      return expand(GroupFailureEvent({
+        reply: { kind: 'failed', code: 'LOCAL_AGENT_SESSION_LOST', text: lostRaw },
+        bot: { id: 'chief', name: 'Chief' },
+      }))
+    }
+    const groupLostTree = renderGroupLost()
+    assert.equal(
+      textOf(walk(groupLostTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      'Antigravity 中已找不到这段对话',
+    )
+    const [toggleBtn] = walk(groupLostTree, node => node.type === 'button' && String(node.props?.className ?? '').includes('bt-fail-row-toggle'))
+    assert.ok(toggleBtn)
+    toggleBtn.props.onClick()
+    const expandedGroupLostTree = renderGroupLost()
+    assert.ok(walk(expandedGroupLostTree, node => node.type === 'dd').map(textOf).includes(lostRaw))
   } finally {
     off()
   }
+})
+
+test('English LOCAL_AGENT_MODEL JSON errors unwrap only the inner payload and preserve Agent name, model ID, and guidance', () => {
+  const jsonRaw = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Unknown model ID: gemini-4-neon"}}. Pick another model in the Bot\'s settings.'
+  assert.equal(
+    extractProviderReason(jsonRaw, 'LOCAL_AGENT_MODEL'),
+    "Antigravity did not switch to the model gemini-4-neon: Unknown model ID: gemini-4-neon. Pick another model in the Bot's settings.",
+  )
+  // Avoid doubled period when the JSON message already ends with a period.
+  const dottedRaw = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Model not supported."}}. Pick another model in the Bot\'s settings.'
+  assert.equal(
+    extractProviderReason(dottedRaw, 'LOCAL_AGENT_MODEL'),
+    "Antigravity did not switch to the model gemini-4-neon: Model not supported. Pick another model in the Bot's settings.",
+  )
+  // Truncated JSON inside a LOCAL_AGENT_MODEL error still preserves the Agent name and model ID.
+  const truncatedRaw = 'OpenCode did not switch to the model qwen3:32b: {"error":{"message":"model not found","detail":"cut'
+  assert.equal(
+    extractProviderReason(truncatedRaw, 'LOCAL_AGENT_MODEL'),
+    'OpenCode did not switch to the model qwen3:32b: model not found',
+  )
+  // LOCAL_AGENT_SESSION_LOST dedup in English when raw message equals the failure headline.
+  const dupEnSide = cell({ code: 'LOCAL_AGENT_SESSION_LOST', message: 'The local agent session could not be resumed' })
+  const dupEnTree = dupEnSide.render()
+  assert.equal(walk(dupEnTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+  assert.ok(dupEnSide.tech(dupEnTree).includes('The local agent session could not be resumed'))
 })

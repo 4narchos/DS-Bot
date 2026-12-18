@@ -43,9 +43,10 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var zh_exports = {};
 __export(zh_exports, {
   HOST_ERRORS: () => HOST_ERRORS,
+  LOCAL_AGENT_HOST_ERRORS: () => LOCAL_AGENT_HOST_ERRORS,
   ZH: () => ZH
 });
-var ZH, HOST_ERRORS, HOST_ZH;
+var ZH, HOST_ERRORS, LOCAL_AGENT_HOST_ERRORS, HOST_ZH;
 var init_zh = __esm({
   "src/client/locales/zh.js"() {
     ZH = {
@@ -3527,7 +3528,16 @@ var init_zh = __esm({
       [/^A skill named (.+) exists now$/, "已经有叫 $1 的技能了"],
       [/^(.+) is required$/, "请填写 $1"],
       [/^(.+) must be text$/, "$1 必须是文本"],
-      // Local-agent host errors shown in FailureCell / GroupFailureEvent reasons
+      // Appearance (appearance.js on the host)
+      [/^The picture is too large: the limit is (\d+) MB$/, "图片太大：最大 $1 MB"],
+      [/^Pick a PNG, JPEG, WebP or GIF picture$/, "请选 PNG、JPEG、WebP 或 GIF 图片"],
+      [/^This file is not a DS Bot theme$/, "这个文件不是 DS Bot 主题"],
+      [/^A theme needs a name and its light and dark colors$/, "这个主题缺少名称或浅色、深色的颜色"],
+      [/^A theme needs a name$/, "主题需要一个名称"],
+      [/^Theme (light|dark)\.(\w+) must be a #rrggbb color$/, "主题 $1.$2 必须是 #rrggbb 颜色"],
+      [/^You can keep at most (\d+) themes of your own$/, "自己的主题最多 $1 套"]
+    ];
+    LOCAL_AGENT_HOST_ERRORS = [
       [/^(.+?) did not switch to the model (.+?): ([\s\S]+?)(?:\.\s*Pick another model in the Bot's settings\.?)?$/, "$1 无法切换模型 $2：$3"],
       [/^(.+?) did not switch to a (.+?) mode, so the turn did not start(?:\.\s*Pick a permission preset for this Session\.?)?$/, "$1 无法切换到 $2 权限模式，本轮未启动"],
       [/^(.+?) could not start: ([\s\S]+)$/, "$1 启动失败：$2"],
@@ -3553,15 +3563,7 @@ var init_zh = __esm({
       [/^(.+?) no longer has this conversation\.?$/, "$1 中已找不到这段对话"],
       [/^(.+?) did not acknowledge (?:cancel|interrupt) in time\.?$/, "$1 未及时响应中断请求"],
       [/^(.+?) previous turn start timed out\.?$/, "$1 上一轮启动超时"],
-      [/^the saved local agent session could not be resumed(?: for maintenance)?\.?$/i, "无法恢复已保存的本地 Agent 会话"],
-      // Appearance (appearance.js on the host)
-      [/^The picture is too large: the limit is (\d+) MB$/, "图片太大：最大 $1 MB"],
-      [/^Pick a PNG, JPEG, WebP or GIF picture$/, "请选 PNG、JPEG、WebP 或 GIF 图片"],
-      [/^This file is not a DS Bot theme$/, "这个文件不是 DS Bot 主题"],
-      [/^A theme needs a name and its light and dark colors$/, "这个主题缺少名称或浅色、深色的颜色"],
-      [/^A theme needs a name$/, "主题需要一个名称"],
-      [/^Theme (light|dark)\.(\w+) must be a #rrggbb color$/, "主题 $1.$2 必须是 #rrggbb 颜色"],
-      [/^You can keep at most (\d+) themes of your own$/, "自己的主题最多 $1 套"]
+      [/^the saved local agent session could not be resumed(?: for maintenance)?\.?$/i, "无法恢复已保存的本地 Agent 会话"]
     ];
     HOST_ZH = {
       "The Server address must start with ws:// or wss://": "服务器地址必须以 ws:// 或 wss:// 开头",
@@ -27451,6 +27453,7 @@ function setLocaleTestHooks(hooks) {
     lastFailedChunkUrls.delete(lang.toLowerCase());
     delete DICTIONARY[lang];
     delete HOST_ERROR_TABLE[lang];
+    delete LOCAL_AGENT_HOST_ERROR_TABLE[lang];
     delete DSH_LOCALE_PACKS[lang];
   }
 }
@@ -27470,6 +27473,7 @@ function registerLocalePack(langId, pack) {
   loadedPacks.set(langId, pack);
   DICTIONARY[langId] = pack.dict;
   if (pack.hostErrors) HOST_ERROR_TABLE[langId] = pack.hostErrors;
+  if (pack.localAgentHostErrors) LOCAL_AGENT_HOST_ERROR_TABLE[langId] = pack.localAgentHostErrors;
   if (pack.dsh) DSH_LOCALE_PACKS[langId] = pack.dsh;
   if (pack.convertDict || pack.toTraditional) {
     zhTwTools = { convertDict: pack.convertDict, toTraditional: pack.toTraditional };
@@ -27662,6 +27666,16 @@ function hostText(message) {
   }
   return message;
 }
+function localAgentHostText(message) {
+  if (typeof message !== "string" || message === "") return message;
+  const lang = resolveLangKey(language());
+  if (lang === "en") return message;
+  const trimmed2 = message.trim();
+  for (const [pattern, template] of LOCAL_AGENT_HOST_ERROR_TABLE[lang] ?? []) {
+    if (pattern.test(trimmed2)) return trimmed2.replace(pattern, template);
+  }
+  return message;
+}
 function language() {
   const active = service?.getLocale?.().active;
   return typeof active === "string" ? active : "en";
@@ -27678,7 +27692,7 @@ function mdLabels() {
   }
   return labels;
 }
-var NAMESPACE, LANGUAGES, DICTIONARY, HOST_ERROR_TABLE, DSH_LOCALE_PACKS, SUPPORTED_LOCALES, DATE_LOCALES, DEFAULT_LOCALE_RETRIES, DEFAULT_LOCALE_RETRY_DELAY_MS, lastFailedChunkUrls, localeAttempts, localeTestHooks, LOCALE_LOADERS, loadedPacks, pendingLoads, activeSyncHooks, zhTwTools, fill, service, bound, dateLocale, labels;
+var NAMESPACE, LANGUAGES, DICTIONARY, HOST_ERROR_TABLE, LOCAL_AGENT_HOST_ERROR_TABLE, DSH_LOCALE_PACKS, SUPPORTED_LOCALES, DATE_LOCALES, DEFAULT_LOCALE_RETRIES, DEFAULT_LOCALE_RETRY_DELAY_MS, lastFailedChunkUrls, localeAttempts, localeTestHooks, LOCALE_LOADERS, loadedPacks, pendingLoads, activeSyncHooks, zhTwTools, fill, service, bound, dateLocale, labels;
 var init_i18n = __esm({
   "src/client/i18n.js"() {
     NAMESPACE = "ds-bot";
@@ -27692,6 +27706,7 @@ var init_i18n = __esm({
     ];
     DICTIONARY = {};
     HOST_ERROR_TABLE = {};
+    LOCAL_AGENT_HOST_ERROR_TABLE = {};
     DSH_LOCALE_PACKS = {};
     SUPPORTED_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja", "ko", "es", "fr", "de"]);
     DATE_LOCALES = {
@@ -27711,17 +27726,18 @@ var init_i18n = __esm({
     localeTestHooks = null;
     LOCALE_LOADERS = {
       zh: async (attempt = 0) => {
-        const { ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 } = await importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt);
-        return { dict: ZH2, hostErrors: HOST_ERRORS2 };
+        const { ZH: ZH2, HOST_ERRORS: HOST_ERRORS2, LOCAL_AGENT_HOST_ERRORS: LOCAL_AGENT_HOST_ERRORS2 } = await importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt);
+        return { dict: ZH2, hostErrors: HOST_ERRORS2, localAgentHostErrors: LOCAL_AGENT_HOST_ERRORS2 };
       },
       "zh-TW": async (attempt = 0) => {
-        const [{ ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 }, { convertDict: convertDict2, convertHostErrors: convertHostErrors2, toTraditional: toTraditional2 }] = await Promise.all([
+        const [{ ZH: ZH2, HOST_ERRORS: HOST_ERRORS2, LOCAL_AGENT_HOST_ERRORS: LOCAL_AGENT_HOST_ERRORS2 }, { convertDict: convertDict2, convertHostErrors: convertHostErrors2, toTraditional: toTraditional2 }] = await Promise.all([
           importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt),
           importLocaleChunk("zh-tw", () => Promise.resolve().then(() => (init_zh_tw(), zh_tw_exports)), attempt)
         ]);
         return {
           dict: convertDict2(ZH2),
           hostErrors: convertHostErrors2(HOST_ERRORS2),
+          localAgentHostErrors: convertHostErrors2(LOCAL_AGENT_HOST_ERRORS2),
           convertDict: convertDict2,
           toTraditional: toTraditional2
         };
@@ -29228,6 +29244,7 @@ var DETAIL_BEARING_CODES = /* @__PURE__ */ new Set([
   "LOCAL_AGENT_EXIT",
   "LOCAL_AGENT_MODEL",
   "LOCAL_AGENT_MODE",
+  "LOCAL_AGENT_SESSION_LOST",
   "COORDINATION",
   "SESSION",
   "SESSION_RESET"
@@ -29238,6 +29255,14 @@ var HOST_REASON_CODES = /* @__PURE__ */ new Set([
   "LOCAL_AGENT_MODE",
   "LOCAL_AGENT_SESSION_LOST"
 ]);
+var LOCAL_AGENT_DETAIL_WRAPPERS = [
+  /^(.+? did not switch to the model .+?:\s+)([\s\S]+?)(\.\s*Pick another model in the Bot's settings\.?)?$/,
+  /^(.+? could not start:\s+)([\s\S]+)()$/,
+  /^(.+? exited with code [^:]+:\s+)([\s\S]+)()$/,
+  /^(.+? exited on [^:]+:\s+)([\s\S]+)()$/,
+  /^(.+? exited \([^)]+\):\s+)([\s\S]+)()$/,
+  /^(.+? exited:\s+)([\s\S]+)()$/
+];
 var GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i;
 var PROVIDER_REASON_MAX = 180;
 var pickJsonReason = (value, depth = 0) => {
@@ -29274,9 +29299,8 @@ function isAuthLikeFailure(code, status) {
   const numeric2 = Number(status);
   return numeric2 === 401 || numeric2 === 403;
 }
-function extractProviderReason(raw, code, status) {
-  if (isAuthLikeFailure(code, status) || typeof raw !== "string") return "";
-  let text = raw.trim();
+function unwrapEmbeddedPayload(rawText) {
+  let text = rawText.trim();
   if (text === "") return "";
   text = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, "");
   text = text.replace(/^(?:(?:HTTP\s*)?\d{3})(?::\s*|\s+)/i, "");
@@ -29304,9 +29328,32 @@ function extractProviderReason(raw, code, status) {
     text = title || text.replace(/<[^>]+>/g, " ");
   }
   text = text.replace(/\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i, "");
-  text = text.replace(/\s+/g, " ").trim();
+  return text.replace(/\s+/g, " ").trim();
+}
+function extractProviderReason(raw, code, status) {
+  if (isAuthLikeFailure(code, status) || typeof raw !== "string") return "";
+  let text = raw.trim();
+  if (text === "") return "";
+  if (HOST_REASON_CODES.has(code)) {
+    const stripped = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, "").trim();
+    let matchedWrapper = false;
+    for (const pattern of LOCAL_AGENT_DETAIL_WRAPPERS) {
+      const match = pattern.exec(stripped);
+      if (match !== null) {
+        const [, prefix, inner, rawSuffix = ""] = match;
+        const cleanedInner = unwrapEmbeddedPayload(inner) || inner.trim();
+        const suffix = cleanedInner.endsWith(".") && rawSuffix.startsWith(".") ? rawSuffix.slice(1) : rawSuffix;
+        text = `${prefix}${cleanedInner}${suffix}`.replace(/\s+/g, " ").trim();
+        matchedWrapper = true;
+        break;
+      }
+    }
+    if (!matchedWrapper) text = unwrapEmbeddedPayload(text);
+  } else {
+    text = unwrapEmbeddedPayload(text);
+  }
   if (text === "" || GENERIC_NOISE_MESSAGE.test(text) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(text)) return "";
-  if (HOST_REASON_CODES.has(code)) text = hostText(text);
+  if (HOST_REASON_CODES.has(code)) text = localAgentHostText(text);
   return text.length > PROVIDER_REASON_MAX ? `${text.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : text;
 }
 function shouldShowProviderReason(code, status) {
@@ -122878,10 +122925,11 @@ init_ko();
 init_es();
 init_fr();
 init_de();
-registerLocalePack("zh", { dict: ZH, hostErrors: HOST_ERRORS });
+registerLocalePack("zh", { dict: ZH, hostErrors: HOST_ERRORS, localAgentHostErrors: LOCAL_AGENT_HOST_ERRORS });
 registerLocalePack("zh-TW", {
   dict: convertDict(ZH),
   hostErrors: convertHostErrors(HOST_ERRORS),
+  localAgentHostErrors: convertHostErrors(LOCAL_AGENT_HOST_ERRORS),
   convertDict,
   toTraditional
 });

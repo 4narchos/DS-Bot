@@ -1,8 +1,9 @@
-import { ZH as DESKTOP_ZH } from '../../../ds-bot/src/client/locales/zh.js'
+import { LOCAL_AGENT_HOST_ERRORS as DESKTOP_LOCAL_AGENT_HOST_ERRORS, ZH as DESKTOP_ZH } from '../../../ds-bot/src/client/locales/zh.js'
 
 // Phone copy shares the desktop dictionary. Mobile-only strings have their own
 // Chinese entries here; the English source stays the key, as on the desktop.
 const ZH = DESKTOP_ZH as Record<string, string>
+const LOCAL_AGENT_HOST_ZH = DESKTOP_LOCAL_AGENT_HOST_ERRORS as unknown as readonly (readonly [RegExp, string])[]
 // Words the desktop uses in another sense (its "New" badge, "Light" motion, the
 // browser's "Back", the "Not parsed" meaning of "Unknown", OAuth "Verified");
 // the phone's own meaning wins for these.
@@ -400,6 +401,17 @@ export function t(key: string, params?: Record<string, string | number>): string
   }
   text = fill(text, params)
   return zh ? autospaced(text) : text
+}
+
+// Local-agent host failure messages reuse the desktop local-agent rules in Chinese
+// and fall back verbatim for unknown reasons.
+export function localAgentHostText(message: string): string {
+  if (message === '' || !isZh()) return message
+  const trimmed = message.trim()
+  for (const [pattern, template] of LOCAL_AGENT_HOST_ZH) {
+    if (pattern.test(trimmed)) return trimmed.replace(pattern, template)
+  }
+  return message
 }
 
 // Built by hand: Hermes formats dates in the system locale whatever locale is
