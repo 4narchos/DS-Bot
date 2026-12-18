@@ -940,6 +940,64 @@ test('useTeamLink reports onDialState while dialing and polls after inbox-mutati
   assert.ok(stateCalls > before, 'inbox-mutating endpoints trigger state poll when revision is unchanged')
 })
 
+test('a refused write keeps asking for the whole state when an older read answers unchanged after it', async (t) => {
+  const host: TeamState = {
+    revision: 5,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'workspace-write' }],
+  }
+  const asked: number[] = []
+  let holdNext = false
+  let releaseHeld: (() => void) | undefined
+  let rejectWrite: (error: Error) => void = () => {}
+  const h = mountUseTeamLink({
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      // As the host answers: the asked revision is current, so only "unchanged" comes back.
+      const answer = since === host.revision ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState : structuredClone(host)
+      if (holdNext) {
+        holdNext = false
+        await new Promise<void>(resolve => { releaseHeld = resolve })
+      }
+      return answer
+    },
+    onCallBotState: endpoint => endpoint === 'update-room'
+      ? new Promise((_resolve, reject) => { rejectWrite = reject })
+      : Promise.resolve({ value: true }),
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write')
+
+  // An ordinary read goes out and is still on the wire...
+  holdNext = true
+  h.render().refresh()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(asked.at(-1), 5)
+  // ...when a permission write shows its guess and the computer refuses it.
+  const clearing = h.render().call('update-room', { id: 'r1', permission: null })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal('permission' in h.render().team!.rooms![0], false)
+  const refused = assert.rejects(clearing, /Preset change rejected/)
+  rejectWrite(new Error('Preset change rejected'))
+  await refused
+
+  // The older read lands late and answers "unchanged" for the revision it asked about.
+  releaseHeld!()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), -1, 'the queued read still asks for the whole state')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write', 'the refused guess is rolled back')
+
+  // Once a full answer has landed, reads go back to asking for changes only.
+  h.render().refresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), 5)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write')
+})
+
 test('useTeamLink does not redial after NOT_PAIRED even when cloud auth changed mid-dial', async (t) => {
   let opens = 0
   let rejectFirst!: (err: Error) => void

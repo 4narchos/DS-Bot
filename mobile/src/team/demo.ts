@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react'
 import { demoUsage } from './demo-usage.ts'
 import type { TeamState } from '../connection.ts'
 import { demoData } from './demo-team.ts'
-import { demoFolderListing, demoUpdateRoom } from './demo-folders.ts'
+import { demoFolderListing, demoUpdateBot, demoUpdateRoom } from './demo-folders.ts'
 import { ensureUnlock } from './gate'
 import { validateViewAnswer } from '../../../ds-bot/src/deep-view/core-lite.js'
 import type { ChatItem } from '../screens/chat/items.tsx'
@@ -330,8 +330,7 @@ const call = useMemo(() => async (endpoint: string, payload: unknown = {}): Prom
       case 'update-bot': {
         const bot = state.bots.find(b => b.id === String(body.id ?? ''))
         if (bot === undefined) throw Object.assign(new Error('Unknown Bot'), { code: 'bot/not-found' })
-        const { id: _ignored, ...patch } = body as Record<string, unknown>
-        Object.assign(bot, { name: undefined, role: undefined, instructions: undefined, model: undefined, effort: undefined, color: undefined, avatar: undefined, workDir: undefined, private: undefined, permission: undefined }, patch)
+        demoUpdateBot(bot, body as Record<string, unknown>)
         state.revision += 1; touch()
         return { ok: true }
       }

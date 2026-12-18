@@ -1,4 +1,4 @@
-// The demo's stand-ins for the host's `folder-list` and `update-room` answers, in the
+// The demo's stand-ins for the host's `folder-list`, `update-room` and `update-bot` answers, in the
 // shapes the real host returns (folders.js, roster.js), so demo mode walks the same paths.
 
 const TREE: Record<string, string[]> = {
@@ -23,4 +23,24 @@ export function demoUpdateRoom<T extends { workDir?: string; permission?: string
   Object.assign(room, patch)
   if (patch.workDir === '') delete room.workDir
   if (patch.permission === null || patch.permission === '') delete room.permission
+}
+
+// The fields the computer reads `''` as "clear" on a Bot (roster.js updateBot).
+const BOT_CLEARS_ON_EMPTY = new Set(['workDir', 'model', 'effort', 'permission'])
+
+// Like the host, only the fields a write names change; a picker that sends just
+// `{ permission }` leaves the name, folder and instructions as they were. `null`
+// clears a field, and a Bot never loses its name.
+export function demoUpdateBot<T extends object>(bot: T, body: Record<string, unknown>): void {
+  const { id: _id, ...patch } = body
+  const target = bot as Record<string, unknown>
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue
+    if (key === 'name') {
+      if (typeof value === 'string' && value.trim() !== '') target.name = value.trim()
+      continue
+    }
+    if (value === null || (value === '' && BOT_CLEARS_ON_EMPTY.has(key))) delete target[key]
+    else target[key] = value
+  }
 }

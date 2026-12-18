@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { demoFolderListing, demoUpdateRoom } from './demo-folders.ts'
+import { demoFolderListing, demoUpdateBot, demoUpdateRoom } from './demo-folders.ts'
 
 // The same breadcrumb contract the real host answers and the Folder screen reads.
 const parentOf = (listing: ReturnType<typeof demoFolderListing>) => listing.crumbs.length > 1 ? listing.crumbs.at(-2)?.path : undefined
@@ -47,4 +47,26 @@ test('demo room updates drop the permission key on null or empty, like the host 
     assert.equal('permission' in room, false, `permission ${JSON.stringify(clear)} clears`)
     assert.equal(room.name, 'Team')
   }
+})
+
+test('a demo Bot write that names only the permission keeps the rest of the Bot', async () => {
+  const { demoData } = await import('./demo-team.ts')
+  const { state } = demoData()
+  const chief = state.bots.find(bot => bot.id === 'b-chief')!
+  const before = { ...chief }
+  demoUpdateBot(chief, { id: 'b-chief', permission: 'read-only' })
+  assert.deepEqual(chief, { ...before, permission: 'read-only' })
+  // A Bot name check like the new Bot sheet's still reads every name.
+  const clash = (name: string) => state.bots.some(bot => bot.name.toLowerCase() === name.toLowerCase())
+  assert.equal(clash('chief'), true)
+  assert.equal(clash('New Bot'), false)
+})
+
+test('demo Bot writes clear on null or an empty folder, model, effort or permission, and never drop the name', () => {
+  const bot: Record<string, unknown> = { id: 'b1', name: 'Chief', role: 'Lead', instructions: 'Ship it', model: 'm', effort: 'high', workDir: '/work', permission: 'read-only', avatar: { shape: 'star' } }
+  demoUpdateBot(bot, { id: 'b1', workDir: '', model: '', effort: null, permission: '', avatar: null, name: '  ', instructions: undefined })
+  assert.deepEqual(bot, { id: 'b1', name: 'Chief', role: 'Lead', instructions: 'Ship it' })
+  demoUpdateBot(bot, { id: 'b1', name: ' Boss ', role: '' })
+  assert.equal(bot.name, 'Boss')
+  assert.equal(bot.role, '')
 })

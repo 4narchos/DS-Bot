@@ -205,3 +205,38 @@ test('BotDetails passes the read-only state through to its permission picker', (
   assert.ok(radios.length > 0, 'the picker renders')
   for (const radio of radios) assert.equal(radio.props.accessibilityState.disabled, true)
 })
+
+test('four or more presets wrap into two fixed columns that never grow back onto one line', () => {
+  const { render } = screen(settingsTeam({ permission: 'review' }))
+  const radios = permissionRadios(render('GroupSettings', groupProps))
+  assert.equal(radios.length, 4)
+  const flat = (style: unknown): Record<string, unknown> => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : (style && typeof style === 'object' ? style as Record<string, unknown> : {})
+  for (const radio of radios) {
+    const style = flat(radio.props.style)
+    assert.equal(style.flexGrow, 0, 'a wrapped segment does not grow')
+    assert.equal(style.flexBasis, '48%', 'a wrapped segment takes half the row')
+  }
+  const group = nodes(render('GroupSettings', groupProps)).find(node => node.props.accessibilityRole === 'radiogroup' && node.props.children?.length === 4)!
+  assert.equal(flat(group.props.style).flexWrap, 'wrap')
+  // Three presets or fewer stay on one line, each sharing it equally.
+  const three = screen(settingsTeam({ permission: 'read-only' }, { permissions: { options: OPTIONS.slice(0, 3), defaultPreset: 'read-only' } }))
+  for (const radio of permissionRadios(three.render('GroupSettings', groupProps))) {
+    const style = flat(radio.props.style)
+    assert.equal(style.flex, 1)
+    assert.equal('flexBasis' in style, false)
+  }
+})
+
+test('a demo permission pick keeps every Bot named, so the new Bot sheet still checks names', async () => {
+  const { demoData } = await import('./demo-team.ts')
+  const { demoUpdateBot } = await import('./demo-folders.ts')
+  const { state } = demoData()
+  demoUpdateBot(state.bots.find(bot => bot.id === 'b-chief')!, { id: 'b-chief', permission: 'read-only' })
+  const { render } = screen(state as unknown as Record<string, unknown>)
+  const props = { navigation: { navigate: () => {}, goBack: () => {} } }
+  const create = (tree: Node) => nodes(tree).find(node => node.props.right?.label === 'Create')!
+  const first = render('NewBot', props)
+  assert.equal(create(first).props.right.disabled, false)
+  nodes(first).find(node => node.props.placeholder === 'New Bot')!.props.onChangeText('chief')
+  assert.equal(create(render('NewBot', props)).props.right.disabled, true, 'a taken name is caught')
+})

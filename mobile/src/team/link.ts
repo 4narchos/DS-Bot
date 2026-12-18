@@ -105,6 +105,10 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   const [hello, setHello] = useState<Hello | null>(null)
   const clientRef = useRef<RpcClient | undefined>(undefined)
   const revision = useRef<number>(-1)
+  // Set when a write was refused: the phone shows a guess the computer never took,
+  // so every read asks for the whole state until one full answer lands. An older
+  // read that answers "unchanged" after the refusal cannot clear it.
+  const forceFull = useRef(false)
   const writes = useRef<Write[]>([])
   const liveKey = useRef<string | undefined>(undefined)
   const pollRef = useRef<() => void>(() => {})
@@ -116,6 +120,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     void clientRef.current?.close()
     clientRef.current = undefined
     revision.current = -1
+    forceFull.current = false
     writes.current = []
     liveKey.current = undefined
     setTeam(null)
@@ -156,12 +161,16 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   const apply = useCallback((next: TeamState) => {
     if (next.revision < revision.current) return
     revision.current = next.revision
+    if (next.unchanged !== true) forceFull.current = false
     if (typeof next.liveKey === 'string') liveKey.current = next.liveKey
     setTeam(prev => {
       const merged = mergeTeamState(prev, next)
       return fillPhotos(withWrites(merged, writes.current), prev)
     })
   }, [])
+
+  // The revision a read asks changes since; -1 asks for the whole state.
+  const since = () => (forceFull.current ? -1 : revision.current)
 
   const call = useCallback(async (endpoint: string, payload: unknown = {}) => {
     const client = clientRef.current
@@ -180,7 +189,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       if (OPTIMISTIC.has(endpoint)) writes.current.push(write)
       setTeam(prev => optimistic(prev, endpoint, write.payload))
       try {
-        const answer = await callBotState<unknown>(client, endpoint, payload, { since: revision.current, avatars: 'ref', live: liveKey.current })
+        const answer = await callBotState<unknown>(client, endpoint, payload, { since: since(), avatars: 'ref', live: liveKey.current })
         writes.current = writes.current.filter(entry => entry !== write)
         if (answer.state !== undefined && clientRef.current === client) apply(answer.state)
         else if (PENDING_MUTATING.has(endpoint) && clientRef.current === client) pollRef.current()
@@ -189,9 +198,11 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         writes.current = writes.current.filter(entry => entry !== write)
       }
     } catch (failure) {
-      // Snap back to the computer's truth: forget the revision and re-read all.
+      // Snap back to the computer's truth: forget the revision and re-read all
+      // until a full answer lands.
       if (OPTIMISTIC.has(endpoint) && clientRef.current === client) {
         revision.current = -1
+        forceFull.current = true
         pollRef.current()
       }
       throw localized(failure)
@@ -242,6 +253,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     let timer: ReturnType<typeof setTimeout> | undefined
     let bgTimer: ReturnType<typeof setTimeout> | undefined
     revision.current = -1
+    forceFull.current = false
     writes.current = []
     liveKey.current = undefined
     clearAllImageCaches()
@@ -308,7 +320,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       if (reading) { again = true; return }
       reading = true
       try {
-        const next = await callBot<TeamState>(client, 'state', { since: revision.current, avatars: 'ref', live: liveKey.current })
+        const next = await callBot<TeamState>(client, 'state', { since: since(), avatars: 'ref', live: liveKey.current })
         if (stopped || clientRef.current !== client) return
         apply(next)
         setError(null)

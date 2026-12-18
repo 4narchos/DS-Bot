@@ -312,16 +312,18 @@ const hasRoomPermission = (room: Room) => Boolean(room.permission)
 function PermissionPicker({ options, saved, disabled, onPick }: { options: { value: string; name: string }[]; saved?: string; disabled?: boolean; onPick: (value: string) => void }) {
   const { p } = useTheme()
   // Four or more presets would squeeze each full name onto a sliver of one line,
-  // so the segments wrap into two columns instead of truncating.
+  // so the segments wrap into two columns instead of truncating. Yoga lays out
+  // `flex: 1` children on one line even with wrap on, so each segment takes a
+  // fixed share and stops growing.
   const wrap = options.length > 3
   return (
-    <View style={[styles.segments, wrap ? { flexWrap: 'wrap' } : null, disabled ? { opacity: 0.45 } : null, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
+    <View style={[styles.segments, wrap ? styles.segmentsWrap : null, disabled ? { opacity: 0.45 } : null, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
       {options.map(option => {
         const on = option.value === saved
         const danger = option.value === 'danger-full-access'
         return (
           <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => { if (!on) onPick(option.value) }}
-            style={[styles.segment, wrap ? { width: '48.5%' } : null, on ? { backgroundColor: p.card } : null]}>
+            style={[styles.segment, wrap ? styles.segmentWrap : null, on ? { backgroundColor: p.card } : null]}>
             <Text style={[typeScale.small, { color: danger ? p.danger : on ? p.ink : p.ink2, fontWeight: on ? '500' : '400' }]} numberOfLines={wrap ? 2 : 1}>
               {presetLabel(option.value, options)}
             </Text>
@@ -1045,8 +1047,10 @@ export function Schedules({ route, navigation }: any) {
 
 export function Folder({ route, navigation }: any) {
   const { p } = useTheme()
-  const { call } = useTeam()
+  const { call, team } = useTeam()
   const { once, error, busy } = useWrite(navigation)
+  // Read live: the computer can turn read-only while this page is open.
+  const readOnly = Boolean(team?.readOnly)
   const [path, setPath] = useState(String(route.params?.current ?? ''))
   const [listing, setListing] = useState<{ path: string; crumbs?: { path: string }[]; entries: { name: string; path: string }[]; truncated?: boolean } | null>(null)
   const [recent, setRecent] = useState<{ path: string; title: string }[]>([])
@@ -1081,6 +1085,7 @@ export function Folder({ route, navigation }: any) {
     }).catch(() => { setBrowsable(true); load(path) })
   }, [])
   const choose = (picked: string) => {
+    if (readOnly) return
     const target = route.params?.onPick === 'room' ? ['update-room', { id: route.params?.roomId, workDir: picked }]
       : route.params?.onPick === 'team' ? ['team-workspace', { path: picked }]
       : ['update-bot', { id: route.params?.botId, workDir: picked }]
@@ -1099,7 +1104,7 @@ export function Folder({ route, navigation }: any) {
         </View> : null}
         {route.params?.onPick === 'room' ? (
           <Section label={t('Folder')}>
-            <Row label={t("Each Bot's own folder")} disabled={busy} onPress={() => choose('')} />
+            <Row label={t("Each Bot's own folder")} disabled={busy || readOnly} onPress={() => choose('')} />
           </Section>
         ) : null}
         {recent.length > 0 ? (
@@ -1123,7 +1128,7 @@ export function Folder({ route, navigation }: any) {
           </Section>
         )}
         <View style={{ paddingHorizontal: 18, marginTop: 14 }}>
-          <Pressable accessibilityRole="button" disabled={typed === '' || busy} onPress={() => { if (typed !== '') choose(typed) }} style={({ pressed }) => [styles.cta, { backgroundColor: p.accent, opacity: typed === '' || busy ? 0.5 : pressed ? 0.85 : 1 }]}>
+          <Pressable accessibilityRole="button" disabled={typed === '' || busy || readOnly} accessibilityState={{ disabled: typed === '' || busy || readOnly }} onPress={() => { if (typed !== '') choose(typed) }} style={({ pressed }) => [styles.cta, { backgroundColor: p.accent, opacity: typed === '' || busy || readOnly ? 0.5 : pressed ? 0.85 : 1 }]}>
             <Text style={[typeScale.settingsRow, { color: p.accentInk, fontWeight: '600' }]}>{t('Use this folder')}</Text>
           </Pressable>
         </View>
@@ -1271,7 +1276,9 @@ const styles = StyleSheet.create({
   tabs: { flexDirection: 'row', alignSelf: 'center', borderRadius: 10, padding: 2, marginTop: 14 },
   tab: { minWidth: 64, height: 32, borderRadius: 8, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12 },
   segments: { flexDirection: 'row', borderRadius: 10, padding: 2 },
+  segmentsWrap: { flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 2 },
   segment: { flex: 1, minHeight: 36, paddingVertical: 6, borderRadius: 8, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6 },
+  segmentWrap: { flexGrow: 0, flexShrink: 0, flexBasis: '48%' },
   dropdown: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 48, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 14 },
   backRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 8 },
   backBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
