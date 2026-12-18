@@ -5,8 +5,8 @@
 // Zero external dependencies (Node 24 ESM).
 //
 // Usage:
-//   node scripts/release-auto-fixes.mjs --mode collect --base-ref origin/main --head-ref HEAD [--repo Fei-Craft/DS-Bot] [--extra-issues "1 2"] [--json]
-//   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--json]
+//   node scripts/release-auto-fixes.mjs --mode collect --base-ref origin/main --head-ref HEAD [--repo Fei-Craft/DS-Bot] [--extra-issues "1 2"] [--milestone-body-file pr.md] [--json]
+//   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--milestone-issues "1 2"] [--json]
 //   node scripts/release-auto-fixes.mjs --mode close-on-main --base-ref <before-sha> --head-ref <after-sha> [--repo ...] [--dry-run] [--json]
 
 import { spawnSync } from 'node:child_process'
@@ -14,6 +14,7 @@ import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  collectCrossReferencedClosedPrs,
   DEFAULT_API_BASE,
   DEFAULT_REPO,
   extractClosingIssueNumbers,
@@ -30,8 +31,12 @@ export {
 
 export const AUTO_FIXES_START = '<!-- auto-fixes -->'
 export const AUTO_FIXES_END = '<!-- /auto-fixes -->'
+export const MILESTONE_FIXES_START = '<!-- milestone-fixes -->'
+export const MILESTONE_FIXES_END = '<!-- /milestone-fixes -->'
 
 const AUTO_FIXES_BLOCK_RE = /^[ \t]*<!-- auto-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/auto-fixes -->[ \t]*$/gmu
+const MILESTONE_FIXES_BLOCK_RE = /^[ \t]*<!-- milestone-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/milestone-fixes -->[ \t]*$/gmu
+const BLOCK_FIXES_LINE_RE = /^[ \t]*Fixes[ \t]+#(\d+)[ \t]*$/gmu
 const MERGE_PR_SUBJECT_RE = /^Merge pull request #(\d+)\b/u
 const SQUASH_PR_SUBJECT_RE = /\(#(\d+)\)\s*$/u
 const PURE_REVERT_PREFIX_RE = /^Revert\s+"/u
@@ -1048,11 +1053,133 @@ export async function collectClosingIssuesForRelease({
 }
 
 /**
- * Idempotently insert, update, or remove the standalone `<!-- auto-fixes -->` block in a PR body
- * without disturbing human/agent-authored text or inline code mentions.
+ * Verify which candidate issues are still closed by the current `baseRef..headRef` release
+ * range: issues already in `collected.issues`, plus issues whose timeline cross-referenced
+ * closed PRs (not already scanned) pass the same GraphQL merge-time snapshot verification.
+ * Shared by the Milestone gate and the release PR `<!-- milestone-fixes -->` reconciler.
  */
-export function reconcileAutoFixesBlock(body = '', issueNumbers = [], repo = DEFAULT_REPO) {
+export async function verifyCandidateIssuesInRange({
+  issueNumbers = [],
+  collected,
+  range = null,
+  baseRef = 'origin/main',
+  headRef = 'HEAD',
+  repo = DEFAULT_REPO,
+  token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '',
+  apiBase = DEFAULT_API_BASE,
+  cwd = process.cwd(),
+  fetchImpl = fetch,
+} = {}) {
+  const candidates = [...new Set(
+    (issueNumbers || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0),
+  )].sort((a, b) => a - b)
+  const collectedSet = new Set(collected?.issues || [])
+  const verified = new Set()
+  const pending = []
+  for (const num of candidates) {
+    if (collectedSet.has(num)) verified.add(num)
+    else pending.push(num)
+  }
+  if (pending.length === 0) return verified
+
+  const alreadyCheckedPrs = new Set([
+    ...(collected?.scannedPrs || []),
+    ...(collected?.skippedPrs || []).map((s) => s.pr),
+  ])
+  const base = apiBase.replace(/\/+$/u, '')
+  const timelinePrCandidates = new Set()
+  for (const num of pending) {
+    const prNums = await collectCrossReferencedClosedPrs({
+      issueNumber: num,
+      repo,
+      apiBase: base,
+      token,
+      fetchImpl,
+    })
+    for (const prNum of prNums) {
+      if (!alreadyCheckedPrs.has(prNum)) timelinePrCandidates.add(prNum)
+    }
+  }
+  if (timelinePrCandidates.size === 0) return verified
+
+  const revertedShas = (range || analyzeGitReleaseRange({ baseRef, headRef, repo, cwd })).revertedShas
+  const hasLocalHead = spawnSync('git', ['rev-parse', '--verify', `${assertSafeGitRef(headRef, 'headRef')}^{commit}`], {
+    cwd,
+    encoding: 'utf8',
+  }).status === 0
+  const timelineVerified = await verifyMergedPrsAtMerge({
+    prNumbers: [...timelinePrCandidates],
+    repo,
+    token,
+    apiBase: base,
+    baseRef,
+    headRef,
+    cwd,
+    revertedShas,
+    headRefExistsLocally: hasLocalHead,
+    requireDevBaseWhenNoLocalHead: true,
+    fetchImpl,
+  })
+  const pendingSet = new Set(pending)
+  for (const num of timelineVerified.prIssues) {
+    if (pendingSet.has(num)) verified.add(num)
+  }
+  return verified
+}
+
+/** Issue numbers listed by `Fixes #N` lines inside every `<!-- milestone-fixes -->` block. */
+export function extractMilestoneFixesIssues(body = '') {
+  const nums = new Set()
+  for (const block of String(body || '').match(MILESTONE_FIXES_BLOCK_RE) || []) {
+    for (const m of block.matchAll(BLOCK_FIXES_LINE_RE)) {
+      const n = Number(m[1])
+      if (Number.isSafeInteger(n) && n > 0) nums.add(n)
+    }
+  }
+  return [...nums].sort((a, b) => a - b)
+}
+
+/**
+ * Rebuild the cut-release `<!-- milestone-fixes -->` block so it only lists Milestone issues
+ * still in `keepIssueNumbers` (the verified closing set for the current head); remove the block
+ * when nothing remains. Human/agent-authored text outside the block is never touched.
+ */
+export function reconcileMilestoneFixesBlock(body = '', keepIssueNumbers = []) {
   const prev = typeof body === 'string' ? body : ''
+  const listed = extractMilestoneFixesIssues(prev)
+  if (!MILESTONE_FIXES_BLOCK_RE.test(prev)) {
+    MILESTONE_FIXES_BLOCK_RE.lastIndex = 0
+    return prev
+  }
+  MILESTONE_FIXES_BLOCK_RE.lastIndex = 0
+  const keep = new Set((keepIssueNumbers || []).map(Number))
+  const kept = listed.filter((n) => keep.has(n))
+  if (kept.length === 0) {
+    const stripped = prev.replace(MILESTONE_FIXES_BLOCK_RE, '').replace(/(?:\r?\n){3,}/gu, '\n\n').trimEnd()
+    return stripped ? `${stripped}\n` : ''
+  }
+  const block = [MILESTONE_FIXES_START, ...kept.map((n) => `Fixes #${n}`), MILESTONE_FIXES_END].join('\n')
+  let replaced = false
+  const next = prev.replace(MILESTONE_FIXES_BLOCK_RE, () => {
+    if (replaced) return ''
+    replaced = true
+    return block
+  })
+  return next === prev ? prev : next.replace(/(?:\r?\n){3,}/gu, '\n\n')
+}
+
+/**
+ * Idempotently insert, update, or remove the standalone `<!-- auto-fixes -->` block in a PR body
+ * without disturbing human/agent-authored text or inline code mentions. The cut-release
+ * `<!-- milestone-fixes -->` block is first pruned to issues still verified for the current head
+ * (`issueNumbers` plus optional `milestoneIssues`), so a revert pushed onto the release branch can
+ * never leave a stale `Fixes #N` behind for GitHub's native auto-close.
+ */
+export function reconcileAutoFixesBlock(body = '', issueNumbers = [], repo = DEFAULT_REPO, { milestoneIssues = [] } = {}) {
+  const prev = reconcileMilestoneFixesBlock(
+    typeof body === 'string' ? body : '',
+    [...(issueNumbers || []), ...(milestoneIssues || [])],
+  )
   const hasBlock = AUTO_FIXES_BLOCK_RE.test(prev)
   AUTO_FIXES_BLOCK_RE.lastIndex = 0
   const withoutBlock = prev.replace(AUTO_FIXES_BLOCK_RE, '')
@@ -1208,6 +1335,8 @@ function parseCliArgs(argv) {
     outFile: '',
     extraIssues: [],
     precomputedIssues: null,
+    milestoneIssues: null,
+    milestoneBodyFile: '',
     dryRun: false,
     allowApiFailure: false,
     json: false,
@@ -1229,7 +1358,10 @@ function parseCliArgs(argv) {
       opts.extraIssues.push(...next().split(/[\s,]+/u).filter(Boolean))
     } else if (arg === '--issues') {
       opts.precomputedIssues = next().split(/[\s,]+/u).filter(Boolean)
-    } else if (arg === '--dry-run') opts.dryRun = true
+    } else if (arg === '--milestone-issues') {
+      opts.milestoneIssues = next().split(/[\s,]+/u).filter(Boolean)
+    } else if (arg === '--milestone-body-file') opts.milestoneBodyFile = next()
+    else if (arg === '--dry-run') opts.dryRun = true
     else if (arg === '--allow-api-failure') opts.allowApiFailure = true
     else if (arg === '--json') opts.json = true
     else throw new Error(`Unknown argument: ${arg}`)
@@ -1240,13 +1372,26 @@ function parseCliArgs(argv) {
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2))
   if (opts.mode === 'collect') {
+    const range = analyzeGitReleaseRange({ baseRef: opts.baseRef, headRef: opts.headRef, repo: opts.repo })
     const result = await collectClosingIssuesForRelease({
       baseRef: opts.baseRef,
       headRef: opts.headRef,
       repo: opts.repo,
       extraIssues: opts.extraIssues,
       allowApiFailure: opts.allowApiFailure,
+      range,
     })
+    if (opts.milestoneBodyFile) {
+      const verifiedMilestone = await verifyCandidateIssuesInRange({
+        issueNumbers: extractMilestoneFixesIssues(readFileSync(opts.milestoneBodyFile, 'utf8')),
+        collected: result,
+        range,
+        baseRef: opts.baseRef,
+        headRef: opts.headRef,
+        repo: opts.repo,
+      })
+      result.verifiedMilestoneIssues = [...verifiedMilestone].sort((a, b) => a - b)
+    }
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     } else {
@@ -1261,23 +1406,41 @@ async function main() {
     }
     const prev = readFileSync(opts.bodyFile, 'utf8')
     let issues
+    let milestoneIssues = (opts.milestoneIssues || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0)
     let scannedPrs = 0
     if (opts.precomputedIssues !== null) {
       issues = opts.precomputedIssues.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0)
     } else {
+      const range = analyzeGitReleaseRange({ baseRef: opts.baseRef, headRef: opts.headRef, repo: opts.repo })
       const result = await collectClosingIssuesForRelease({
         baseRef: opts.baseRef,
         headRef: opts.headRef,
         repo: opts.repo,
         extraIssues: opts.extraIssues,
         allowApiFailure: opts.allowApiFailure,
+        range,
       })
       issues = result.issues
       scannedPrs = result.scannedPrs.length
+      if (opts.milestoneIssues === null) {
+        milestoneIssues = [...await verifyCandidateIssuesInRange({
+          issueNumbers: extractMilestoneFixesIssues(prev),
+          collected: result,
+          range,
+          baseRef: opts.baseRef,
+          headRef: opts.headRef,
+          repo: opts.repo,
+        })]
+      }
     }
-    const next = reconcileAutoFixesBlock(prev, issues, opts.repo)
+    const next = reconcileAutoFixesBlock(prev, issues, opts.repo, { milestoneIssues })
     writeFileSync(opts.outFile, next, 'utf8')
-    const summary = { changed: next !== prev, issues, scannedPrs }
+    const summary = {
+      changed: next !== prev,
+      issues,
+      milestoneIssues: extractMilestoneFixesIssues(next),
+      scannedPrs,
+    }
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
     } else {

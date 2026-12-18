@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -9,8 +9,11 @@ import {
   collectClosingIssuesForRelease,
   collectMergedPrNumbersFromGit,
   extractEffectiveClosingIssueNumbers,
+  extractMilestoneFixesIssues,
   reconcileAutoFixesBlock,
+  reconcileMilestoneFixesBlock,
   resolvePrTextAtMerge,
+  verifyCandidateIssuesInRange,
 } from '../../scripts/release-auto-fixes.mjs'
 
 function makeTempGitRepo() {
@@ -299,6 +302,122 @@ describe('release-auto-fixes', () => {
 
     const cleared = reconcileAutoFixesBlock(first, [])
     assert.equal(cleared, manualBody)
+  })
+
+  it('prunes stale <!-- milestone-fixes --> entries once a pushed revert drops them from the verified set (P1-2)', async () => {
+    const manual = '## Release v0.4.14 (daily)\n\n- Manual note: Fixes #3783 stays.\n\n<!-- daily-train -->'
+    const body = `${manual}\n\n<!-- milestone-fixes -->\nFixes #481\n<!-- /milestone-fixes -->\n\n<!-- auto-fixes -->\nFixes #500\n<!-- /auto-fixes -->\n`
+    assert.deepEqual(extractMilestoneFixesIssues(body), [481])
+
+    // Still verified: milestone block untouched, auto-fixes never duplicates #481.
+    const kept = reconcileAutoFixesBlock(body, [481, 500])
+    assert.equal(kept, body)
+
+    // Verified set shrinks from [481, 500] to []: both generated blocks vanish, manual text stays.
+    const emptied = reconcileAutoFixesBlock(body, [])
+    assert.equal(emptied, `${manual}\n`)
+    assert.deepEqual(extractMilestoneFixesIssues(emptied), [])
+    assert.deepEqual([...extractEffectiveClosingIssueNumbers(emptied, 'Fei-Craft/DS-Bot')], [3783])
+
+    // Partial shrink keeps only still-verified milestone issues; timeline-verified milestone
+    // issues passed via `milestoneIssues` are kept even when absent from the collected set.
+    const multi = `${manual}\n\n<!-- milestone-fixes -->\nFixes #481\nFixes #482\nFixes #490\n<!-- /milestone-fixes -->\n`
+    const partial = reconcileAutoFixesBlock(multi, [482], 'Fei-Craft/DS-Bot', { milestoneIssues: [490] })
+    assert.equal(partial, `${manual}\n\n<!-- milestone-fixes -->\nFixes #482\nFixes #490\n<!-- /milestone-fixes -->\n`)
+    assert.equal(reconcileMilestoneFixesBlock(partial, [482, 490]), partial)
+
+    // End-to-end on a real git range: collected [481] -> [] after a revert is pushed.
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'fix.txt'), 'fix\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: milestone bug\n\nFixes #481'])
+      const fixSha = git(['rev-parse', 'HEAD'])
+      const noApi = async () => { throw new Error('no API call expected') }
+      const before = await collectClosingIssuesForRelease({ baseRef: baseSha, headRef: fixSha, cwd: dir, token: 'fake-token', fetchImpl: noApi })
+      assert.deepEqual(before.issues, [481])
+      const firstBody = reconcileAutoFixesBlock(`${manual}\n\n<!-- milestone-fixes -->\nFixes #481\n<!-- /milestone-fixes -->\n`, before.issues)
+      assert.deepEqual(extractMilestoneFixesIssues(firstBody), [481])
+
+      git(['revert', '--no-edit', 'HEAD'])
+      const headSha = git(['rev-parse', 'HEAD'])
+      const after = await collectClosingIssuesForRelease({ baseRef: baseSha, headRef: headSha, cwd: dir, token: 'fake-token', fetchImpl: noApi })
+      assert.deepEqual(after.issues, [])
+
+      const timelineCalls = []
+      const verified = await verifyCandidateIssuesInRange({
+        issueNumbers: extractMilestoneFixesIssues(firstBody),
+        collected: after,
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake-token',
+        cwd: dir,
+        fetchImpl: async (url) => {
+          timelineCalls.push(String(url))
+          return new Response('[]', { status: 200 })
+        },
+      })
+      assert.deepEqual([...verified], [])
+      assert.ok(timelineCalls.some((u) => u.includes('/issues/481/timeline')))
+
+      const secondBody = reconcileAutoFixesBlock(firstBody, after.issues, 'Fei-Craft/DS-Bot', { milestoneIssues: [...verified] })
+      assert.equal(secondBody, `${manual}\n`)
+
+      // CLI path used by release-auto-fixes.yml reconcile-pr.
+      const inFile = join(dir, 'in.md')
+      const outFile = join(dir, 'out.md')
+      writeFileSync(inFile, firstBody)
+      const cli = spawnSync(process.execPath, [
+        join(import.meta.dirname, '../../scripts/release-auto-fixes.mjs'),
+        '--mode', 'reconcile-body', '--body-file', inFile, '--out-file', outFile,
+        '--issues', '', '--milestone-issues', '', '--repo', 'Fei-Craft/DS-Bot', '--json',
+      ], { cwd: dir, encoding: 'utf8' })
+      assert.equal(cli.status, 0, cli.stderr)
+      assert.equal(JSON.parse(cli.stdout).changed, true)
+      assert.deepEqual(JSON.parse(cli.stdout).milestoneIssues, [])
+      assert.equal(readFileSync(outFile, 'utf8'), `${manual}\n`)
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('keeps timeline-verified milestone issues whose closing PR still merges at the current head (P1-2)', async () => {
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'pr.txt'), 'pr\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: squash without PR suffix'])
+      const headSha = git(['rev-parse', 'HEAD'])
+      git(['update-ref', 'refs/remotes/origin/dev', headSha])
+      const prFixtures = {
+        4300: makeGraphqlPr({ number: 4300, mergeCommitSha: headSha, title: 'feat: squash', body: 'Fixes #490' }),
+      }
+      const fetchImpl = async (url, init = {}) => {
+        if (String(url).endsWith('/graphql')) return handleGraphqlPrQuery(init.body, prFixtures)
+        if (String(url).includes('/issues/490/timeline')) {
+          return new Response(JSON.stringify([
+            { event: 'cross-referenced', source: { issue: { number: 4300, state: 'closed', pull_request: {}, repository: { full_name: 'Fei-Craft/DS-Bot' } } } },
+          ]), { status: 200 })
+        }
+        return new Response('[]', { status: 200 })
+      }
+      const collected = await collectClosingIssuesForRelease({ baseRef: baseSha, headRef: headSha, cwd: dir, token: 'fake-token', fetchImpl })
+      assert.deepEqual(collected.issues, [])
+      const verified = await verifyCandidateIssuesInRange({
+        issueNumbers: [490, 491],
+        collected,
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake-token',
+        cwd: dir,
+        fetchImpl,
+      })
+      assert.deepEqual([...verified], [490])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
   })
 
   it('closes only still-open non-PR issues on fast-forward main push and refuses non-ancestor baseRef (force-push)', async () => {
@@ -990,5 +1109,66 @@ describe('release-auto-fixes', () => {
     // Unclosed tilde fence at EOF also fails closed
     const unclosedTilde = 'Fixes #703\n~~~txt\nFixes #7112\n'
     assert.deepEqual([...extractEffectiveClosingIssueNumbers(unclosedTilde, 'Fei-Craft/DS-Bot')], [703])
+  })
+
+  it('strips fenced and indented code blocks inside list items and blockquotes before closing on main (P1-1)', async () => {
+    const listFence = '- ```text\n  Fixes #481\n  ```'
+    const ids = (text) => [...extractEffectiveClosingIssueNumbers(text, 'Fei-Craft/DS-Bot')].sort((a, b) => a - b)
+    assert.deepEqual(ids(listFence), [])
+    assert.deepEqual(ids(`Fixes #480\n\n${listFence}\n- Fixes #482`), [480, 482])
+    // Ordered / nested / `*` `+` markers, tilde fences, unclosed fences ending with their list item,
+    // list-item indented code, and fences inside blockquoted list items.
+    assert.deepEqual(ids('1. ```\n   Fixes #4811\n   ```\n2. Closes #4812'), [4812])
+    assert.deepEqual(ids('- outer\n  * ~~~\n    Fixes #4813\n    ~~~\n  + Resolves #4814'), [4814])
+    assert.deepEqual(ids('- ```md\n  Fixes #4815\n\n  Fixes #4816\nCloses #4817'), [4817])
+    assert.deepEqual(ids('- item\n\n      Fixes #4818\n\n  Closes #4819'), [4819])
+    assert.deepEqual(ids('-     Fixes #4820\n- Fixes #4821'), [4821])
+    assert.deepEqual(ids('> - ```\n>   Fixes #4822\n>   ```'), [])
+    assert.deepEqual(ids('- lazy paragraph\ncontinues Fixes #4823'), [4823])
+    // A fence implicitly closes when its list item ends (CommonMark), so later prose still counts.
+    assert.deepEqual(ids('- ```\n  Fixes #4824\nFixes #4825'), [4825])
+
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'list.txt'), 'list\n')
+      git(['add', '.'])
+      git(['commit', '-m', `docs: list code sample\n\n${listFence}`])
+      writeFileSync(join(dir, 'fix.txt'), 'fix\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #4190 from Fei-Craft/fix/list\n\nfix: list'])
+      const headSha = git(['rev-parse', 'HEAD'])
+
+      const prFixtures = {
+        4190: makeGraphqlPr({
+          number: 4190,
+          mergeCommitSha: headSha,
+          title: 'fix: list',
+          body: `Fixes #480\n\n${listFence}\n`,
+        }),
+      }
+      const patched = []
+      const fetchImpl = async (url, init = {}) => {
+        const method = init.method || 'GET'
+        if (url.endsWith('/graphql')) return handleGraphqlPrQuery(init.body, prFixtures)
+        if (method === 'PATCH') patched.push(url)
+        const m = /\/issues\/(\d+)$/u.exec(url)
+        if (method === 'GET' && m) return jsonResponse({ number: Number(m[1]), state: 'open' })
+        return jsonResponse({ ok: true })
+      }
+
+      const res = await closeMissedIssuesOnMain({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake-token',
+        cwd: dir,
+        fetchImpl,
+      })
+      assert.deepEqual(res.issues, [480])
+      assert.deepEqual(res.closed.map((c) => c.issue), [480])
+      assert.ok(!patched.some((u) => u.endsWith('/issues/481')), 'list-item code block must never close #481')
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
   })
 })

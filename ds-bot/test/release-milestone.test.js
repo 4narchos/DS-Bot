@@ -1733,6 +1733,82 @@ describe('release milestone gate', () => {
     assert.deepEqual(result.resolvedPendingMain.map((i) => i.number), [803])
     assert.deepEqual(result.blockingItems.map((i) => i.number).sort((a, b) => a - b), [801, 802, 804, 805])
   })
+
+  it('never exempts Milestone issues mentioned only inside list-item / blockquote code blocks (P1-1)', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-list-code-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args) => {
+      const res = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: gitEnv })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', baseSha])
+
+    writeFileSync(join(dir, 'file.txt'), 'v1\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'docs: list code\n\n- ```text\n  Fixes #481\n  ```\n- item\n\n      Fixes #483'])
+
+    writeFileSync(join(dir, 'file.txt'), 'v2\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #710 from acme/snap/fix-482\n\nfix: real 482'])
+    const sha710 = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', sha710])
+
+    const prFixtures = {
+      'acme/snap': {
+        710: makeMockGraphqlPr({
+          number: 710,
+          repo: 'acme/snap',
+          mergedAt: '2026-12-11T10:00:00Z',
+          mergeCommitSha: sha710,
+          title: 'fix: real 482',
+          body: 'Fixes #482\n\n- ```text\n  Fixes #481\n  ```\n> 1. ~~~\n>    Closes #484\n>    ~~~',
+          timelineNodes: [{ __typename: 'MergedEvent', createdAt: '2026-12-11T10:00:00Z' }],
+        }),
+      },
+    }
+
+    const fakeFetch = async (url, init = {}) => {
+      const u = String(url)
+      if (u.endsWith('/graphql')) {
+        return new Response(JSON.stringify(respondGraphqlPrs(init.body, prFixtures)), { status: 200 })
+      }
+      if (u.includes('/milestones')) {
+        return new Response(JSON.stringify([{ number: 9, title: 'v0.4.14', state: 'open', open_issues: 4 }]), { status: 200 })
+      }
+      if (u.includes('/issues?milestone=9')) {
+        return new Response(JSON.stringify([
+          { number: 481, title: 'List-item fenced code only', state: 'open' },
+          { number: 482, title: 'Genuinely fixed', state: 'open' },
+          { number: 483, title: 'List-item indented code only', state: 'open' },
+          { number: 484, title: 'Blockquote list fenced code only', state: 'open' },
+        ]), { status: 200 })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    }
+
+    const result = await runReleaseMilestoneCheck({
+      version: 'v0.4.14',
+      repo: 'acme/snap',
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      token: 'test-token',
+      fetchImpl: fakeFetch,
+    })
+
+    assert.equal(result.ok, false)
+    assert.deepEqual(result.verifiedClosingIssues, [482])
+    assert.deepEqual(result.blockingItems.map((i) => i.number).sort((a, b) => a - b), [481, 483, 484])
+  })
 })
 
 describe('Windows test shard runner', () => {

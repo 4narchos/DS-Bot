@@ -1050,6 +1050,10 @@ describe('CI workflow separation and path classification', () => {
     assert.match(String(autoFixesWf.jobs['close-on-main'].if || ''), /github\.event\.forced != true/u)
     assert.equal(autoFixesWf.jobs['close-on-main'].permissions?.issues, 'write')
     assert.ok(!autoFixesWf.on.pull_request.types.includes('edited'), 'reconcile-pr must not trigger on edited to avoid edit loops')
+    const reconcileRun = (autoFixesWf.jobs['reconcile-pr'].steps || []).map((s) => s.run || '').join('\n')
+    assert.match(reconcileRun, /--milestone-body-file "\$RUNNER_TEMP\/pr-body-snapshot\.md"/u, 'reconcile-pr must re-verify milestone-fixes issues at the current head')
+    assert.match(reconcileRun, /--milestone-issues "\$milestone_verified"/u, 'reconcile-pr must prune stale milestone-fixes entries')
+    assert.equal(autoFixesWf.jobs['reconcile-pr'].permissions?.issues, 'read')
     const closeMainRun = (autoFixesWf.jobs['close-on-main'].steps || []).map((s) => s.run || '').join('\n')
     assert.match(closeMainRun, /git merge-base --is-ancestor "\$BEFORE_SHA" "\$AFTER_SHA"/u)
 

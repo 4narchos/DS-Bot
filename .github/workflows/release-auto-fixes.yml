@@ -3,8 +3,10 @@ name: Release Auto-Fixes
 # Ensures every release PR into main carries a complete <!-- auto-fixes --> block
 # covering Fixes/Closes/Resolves #N from both commit messages AND merged PR bodies
 # in origin/main..HEAD (even when the release PR was opened manually outside
-# cut-release.yml), and runs a post-merge safety net on push to main for any
-# closing keyword missed by GitHub's native auto-close.
+# cut-release.yml), prunes cut-release's <!-- milestone-fixes --> block to issues
+# still verified at the current head (e.g. after a pushed revert), and runs a
+# post-merge safety net on push to main for any closing keyword missed by
+# GitHub's native auto-close.
 
 on:
   pull_request:
@@ -33,6 +35,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      issues: read
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +45,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Reconcile <!-- auto-fixes --> block on release PR
+      - name: Reconcile <!-- auto-fixes --> and <!-- milestone-fixes --> blocks on release PR
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -51,19 +54,30 @@ jobs:
         run: |
           set -euo pipefail
           git fetch origin main --no-tags
-          # Collect first (slow API scan), then read the latest PR body immediately before editing
-          # to minimize TOCTOU overwrites if a maintainer or cut-release updates the PR concurrently.
-          collected="$(node scripts/release-auto-fixes.mjs \
+          # Collect first (slow API scan) and re-verify every cut-release <!-- milestone-fixes -->
+          # issue against the current head (a pushed revert can drop it), then read the latest PR
+          # body immediately before editing to minimize TOCTOU overwrites if a maintainer or
+          # cut-release updates the PR concurrently.
+          gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body --jq .body > "$RUNNER_TEMP/pr-body-snapshot.md"
+          node scripts/release-auto-fixes.mjs \
             --mode collect \
             --base-ref origin/main \
             --head-ref HEAD \
-            --repo "$GH_REPO")"
+            --repo "$GH_REPO" \
+            --milestone-body-file "$RUNNER_TEMP/pr-body-snapshot.md" \
+            --json > "$RUNNER_TEMP/collect.json"
+          read_nums() {
+            node -e 'const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write((d[process.argv[2]] || []).join(" "));' "$RUNNER_TEMP/collect.json" "$1"
+          }
+          collected="$(read_nums issues)"
+          milestone_verified="$(read_nums verifiedMilestoneIssues)"
           gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body --jq .body > "$RUNNER_TEMP/pr-body-in.md"
           out="$(node scripts/release-auto-fixes.mjs \
             --mode reconcile-body \
             --body-file "$RUNNER_TEMP/pr-body-in.md" \
             --out-file "$RUNNER_TEMP/pr-body-out.md" \
             --issues "$collected" \
+            --milestone-issues "$milestone_verified" \
             --repo "$GH_REPO" \
             --json)"
           echo "$out"

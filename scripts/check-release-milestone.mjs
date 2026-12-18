@@ -147,7 +147,11 @@ const THIS_REVERTS_LINE_RE = /^\s*(?:This\s+)?reverts?\s+commit\s+[^\r\n]*$/iu
 const BLOCKQUOTE_LINE_RE = /^\s*>/u
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/u
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u
-const INDENTED_CODE_LINE_RE = /^(?: {4}|\t)/u
+const BLOCKQUOTE_MARKER_RE = /^ {0,3}>/u
+const LIST_MARKER_RE = /^ {0,3}(?:[-*+]|(\d{1,9})[.)])(?= |$)/u
+const THEMATIC_BREAK_RE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/u
+const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/u
+const SETEXT_UNDERLINE_RE = /^ {0,3}(?:=+|-+)[ \t]*$/u
 const STRIPPED_LINE_BOUNDARY = '\x1f'
 const CLOSING_ISSUE_REF = '(?:[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?#\\d+\\b'
 const CLOSING_ADV = '(?:(?:fully|yet|completely|actually|auto|automatically|still)[ \\t]+)?(?:auto[- ])?'
@@ -218,50 +222,154 @@ function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY)
   return out
 }
 
+function expandTabs(line) {
+  if (!line.includes('\t')) return line
+  let out = ''
+  for (const ch of line) {
+    out += ch === '\t' ? ' '.repeat(4 - (out.length % 4)) : ch
+  }
+  return out
+}
+
+function countLeadingSpaces(s, from = 0) {
+  let i = from
+  while (i < s.length && s[i] === ' ') i += 1
+  return i - from
+}
+
+function classifyMarkdownLeaf(rest, canBeSetextUnderline = false) {
+  if (rest.trim() === '') return { kind: 'blank' }
+  if (countLeadingSpaces(rest) >= 4) return { kind: 'indented' }
+  if (canBeSetextUnderline && SETEXT_UNDERLINE_RE.test(rest)) return { kind: 'other' }
+  const openMatch = FENCE_OPEN_RE.exec(rest)
+  // CommonMark §4.5: backtick fence info strings cannot contain backticks
+  // (single-line ```Fixes #1``` is an inline code span, handled in pass 2).
+  if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+    return { kind: 'fence', char: openMatch[1][0], len: openMatch[1].length }
+  }
+  if (THEMATIC_BREAK_RE.test(rest) || ATX_HEADING_RE.test(rest)) return { kind: 'other' }
+  return { kind: 'paragraph' }
+}
+
 /**
  * Strip CommonMark fenced code blocks (3+ backticks/tildes, matching fence character & >= length,
- * including unclosed fences to EOF), 4-space / tab indented code blocks, optional Markdown
- * blockquotes, HTML comments, and exact-length inline code spans.
+ * including unclosed fences to the end of their container), 4-space / tab indented code blocks,
+ * optional Markdown blockquotes, HTML comments, and exact-length inline code spans.
+ *
+ * Code blocks are detected relative to their CommonMark container (list items `-`/`*`/`+`/`1.`/`1)`
+ * and `>` blockquotes, including nested and lazy-continuation lines), so a fence or indented code
+ * block inside a list item (e.g. "- ```text\n  Fixes #481\n  ```") is stripped exactly like a
+ * top-level one, and a fence implicitly closes when its container ends.
  */
 export function stripMarkdownCode(text, { stripBlockquotes = false, sentinel = STRIPPED_LINE_BOUNDARY } = {}) {
   if (typeof text !== 'string' || text === '') return ''
   const lines = text.split(/\r?\n/u)
-  let fenceChar = null
-  let fenceLen = 0
+  const containers = []
+  let fence = null
+  let paragraphOpen = false
   const cleanedLines = []
 
-  for (const line of lines) {
-    if (fenceChar !== null) {
-      const closeMatch = FENCE_CLOSE_RE.exec(line)
-      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
-        fenceChar = null
-        fenceLen = 0
+  for (const rawLine of lines) {
+    const line = expandTabs(rawLine)
+    let pos = 0
+    let matched = 0
+    for (; matched < containers.length; matched += 1) {
+      const container = containers[matched]
+      if (container.type === 'quote') {
+        const quoteMatch = BLOCKQUOTE_MARKER_RE.exec(line.slice(pos))
+        if (!quoteMatch) break
+        pos += quoteMatch[0].length
+        if (line[pos] === ' ') pos += 1
+      } else if (line.slice(pos).trim() === '') {
+        // CommonMark §5.2: a list item can begin with at most one blank line.
+        if (container.empty) break
+      } else {
+        if (countLeadingSpaces(line, pos) < container.indent) break
+        pos += container.indent
+        container.empty = false
       }
-      cleanedLines.push(sentinel)
-      continue
     }
-    if (stripBlockquotes && BLOCKQUOTE_LINE_RE.test(line)) {
-      cleanedLines.push(sentinel)
-      continue
-    }
-    const openMatch = FENCE_OPEN_RE.exec(line)
-    if (openMatch) {
-      const seq = openMatch[1]
-      const info = openMatch[2]
-      // CommonMark §4.5: backtick fence info strings cannot contain backticks
-      // (single-line ```Fixes #1``` is an inline code span, handled in pass 2).
-      if (seq[0] === '~' || !info.includes('`')) {
-        fenceChar = seq[0]
-        fenceLen = seq.length
+
+    if (fence !== null) {
+      if (matched >= fence.depth) {
+        const closeMatch = FENCE_CLOSE_RE.exec(line.slice(pos))
+        if (closeMatch && closeMatch[1][0] === fence.char && closeMatch[1].length >= fence.len) {
+          fence = null
+        }
         cleanedLines.push(sentinel)
         continue
       }
+      // The fence's container ended (code lines are never lazy continuations), closing the fence.
+      fence = null
+      paragraphOpen = false
     }
-    if (INDENTED_CODE_LINE_RE.test(line)) {
+
+    const unmatched = containers.splice(matched)
+    let opened = 0
+    while (countLeadingSpaces(line, pos) < 4) {
+      const rest = line.slice(pos)
+      const quoteMatch = BLOCKQUOTE_MARKER_RE.exec(rest)
+      if (quoteMatch) {
+        pos += quoteMatch[0].length
+        if (line[pos] === ' ') pos += 1
+        containers.push({ type: 'quote' })
+        opened += 1
+        continue
+      }
+      if (THEMATIC_BREAK_RE.test(rest)) break
+      const interruptsParagraph = opened === 0 && unmatched.length === 0 && paragraphOpen
+      // A `-` setext underline directly under an open paragraph is a heading, not a list item.
+      if (interruptsParagraph && SETEXT_UNDERLINE_RE.test(rest)) break
+      const listMatch = LIST_MARKER_RE.exec(rest)
+      if (!listMatch) break
+      const markerEnd = listMatch[0].length
+      const after = rest.slice(markerEnd)
+      const gap = countLeadingSpaces(after)
+      const empty = after.trim() === ''
+      // CommonMark §5.2: an empty item or an ordered item not starting at 1 cannot interrupt a paragraph.
+      if (interruptsParagraph && (empty || (listMatch[1] !== undefined && Number(listMatch[1]) !== 1))) break
+      const indent = empty || gap >= 5 ? markerEnd + 1 : markerEnd + gap
+      containers.push({ type: 'item', indent, empty })
+      pos = Math.min(pos + indent, line.length)
+      opened += 1
+    }
+
+    const continuesParagraph = paragraphOpen && opened === 0
+    const leaf = classifyMarkdownLeaf(line.slice(pos), continuesParagraph && unmatched.length === 0)
+    // Only lines carrying an explicit `>` marker count as quoted text; a lazy continuation line
+    // after a blockquote keeps its author-written closing keywords.
+    const hasQuoteMarker = containers.some((c) => c.type === 'quote')
+    if (unmatched.length > 0 && continuesParagraph && (leaf.kind === 'paragraph' || leaf.kind === 'indented')) {
+      // Lazy paragraph continuation keeps every unmatched container open.
+      containers.push(...unmatched)
+    }
+    // An indented line only continues an open paragraph; otherwise it is an indented code block.
+    const nextParagraphOpen = leaf.kind === 'paragraph' || (leaf.kind === 'indented' && continuesParagraph)
+
+    if (leaf.kind === 'blank') {
+      paragraphOpen = false
+      cleanedLines.push(rawLine)
+      continue
+    }
+    if (stripBlockquotes && hasQuoteMarker) {
+      paragraphOpen = nextParagraphOpen
       cleanedLines.push(sentinel)
       continue
     }
-    cleanedLines.push(line)
+    if (leaf.kind === 'fence') {
+      fence = { char: leaf.char, len: leaf.len, depth: containers.length }
+      paragraphOpen = false
+      cleanedLines.push(sentinel)
+      continue
+    }
+    paragraphOpen = nextParagraphOpen
+    if (leaf.kind === 'indented') {
+      // Fail closed: indented lines are stripped even when CommonMark would treat them as a
+      // paragraph continuation, so code can never leak a closing keyword.
+      cleanedLines.push(sentinel)
+      continue
+    }
+    cleanedLines.push(rawLine)
   }
 
   return stripInlineCodeAndHtmlComments(cleanedLines.join('\n'), sentinel)
@@ -1197,7 +1305,7 @@ async function paginateGitHub(initialUrl, options) {
  * events. Candidate PRs are NEVER trusted via current REST `title`/`body`; callers MUST verify
  * them through `verifyMergedPrsAtMerge` (GraphQL merge-time snapshot + sanitization).
  */
-async function collectCrossReferencedClosedPrs({
+export async function collectCrossReferencedClosedPrs({
   issueNumber,
   repo,
   apiBase,
@@ -1294,7 +1402,7 @@ export async function runReleaseMilestoneCheck({
       const {
         analyzeGitReleaseRange,
         collectClosingIssuesForRelease,
-        verifyMergedPrsAtMerge,
+        verifyCandidateIssuesInRange,
       } = await import('./release-auto-fixes.mjs')
 
       const range = analyzeGitReleaseRange({ baseRef, headRef, repo, cwd })
@@ -1315,11 +1423,6 @@ export async function runReleaseMilestoneCheck({
         verifiedClosingSet.add(num)
       }
 
-      const alreadyCheckedPrs = new Set([
-        ...collected.scannedPrs,
-        ...collected.skippedPrs.map((s) => s.pr),
-      ])
-
       // Discover additional closing PRs via timeline for open non-PR issues in the target
       // milestone and (in dailyTrain mode) open release-blocker issues, then verify every
       // candidate PR through the same GraphQL merge-snapshot pipeline (never raw REST PR text).
@@ -1333,44 +1436,23 @@ export async function runReleaseMilestoneCheck({
         }
       }
 
-      if (candidateIssues.size > 0) {
-        const timelinePrCandidates = new Set()
-        for (const issue of candidateIssues.values()) {
-          const num = Number(issue.number)
-          if (resolvedSet.has(num)) continue
-          const prNums = await collectCrossReferencedClosedPrs({
-            issueNumber: num,
-            repo,
-            apiBase: base,
-            token,
-            fetchImpl,
-          })
-          for (const prNum of prNums) {
-            if (!alreadyCheckedPrs.has(prNum)) timelinePrCandidates.add(prNum)
-          }
-        }
-
-        if (timelinePrCandidates.size > 0) {
-          const hasLocalHead = spawnSync('git', ['rev-parse', '--verify', `${headRef}^{commit}`], { cwd, encoding: 'utf8' }).status === 0
-          const timelineVerified = await verifyMergedPrsAtMerge({
-            prNumbers: [...timelinePrCandidates],
-            repo,
-            token,
-            apiBase: base,
-            baseRef,
-            headRef,
-            cwd,
-            revertedShas: gitRevertedShas,
-            headRefExistsLocally: hasLocalHead,
-            requireDevBaseWhenNoLocalHead: true,
-            fetchImpl,
-          })
-          for (const num of timelineVerified.prIssues) {
-            if (candidateIssues.has(num)) {
-              resolvedSet.add(num)
-              verifiedClosingSet.add(num)
-            }
-          }
+      const pendingCandidates = [...candidateIssues.keys()].filter((num) => !resolvedSet.has(num))
+      if (pendingCandidates.length > 0) {
+        const timelineVerified = await verifyCandidateIssuesInRange({
+          issueNumbers: pendingCandidates,
+          collected,
+          range,
+          baseRef,
+          headRef,
+          repo,
+          token,
+          apiBase: base,
+          cwd,
+          fetchImpl,
+        })
+        for (const num of timelineVerified) {
+          resolvedSet.add(num)
+          verifiedClosingSet.add(num)
         }
       }
     }

@@ -467,59 +467,41 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
     return a.seq - b.seq
   })
 
+  // Every claimed target stays active until it is explicitly retracted/unmarked (targeted) or
+  // a targetless retraction clears them all. Conflicting claims are never collapsed into a
+  // resettable flag: an unrelated targeted retraction (e.g. `Not a duplicate of #999`) can only
+  // remove #999, so a real #99 vs #100 conflict keeps the active set ambiguous (size > 1).
   const activeTargets = new Set()
-  let ambiguous = false
-
-  const applyPositiveTarget = (target) => {
-    if (ambiguous) return
-    if (activeTargets.size > 0 && !activeTargets.has(target)) {
-      activeTargets.clear()
-      ambiguous = true
-      return
-    }
-    activeTargets.add(target)
-  }
 
   for (const item of postReopen) {
     if (item.kind === 'unmark_all') {
       activeTargets.clear()
-      ambiguous = false
       continue
     }
     if (item.kind === 'unmark') {
       activeTargets.delete(item.target)
-      if (activeTargets.size === 0) ambiguous = false
       continue
     }
     if (item.kind === 'mark') {
-      applyPositiveTarget(item.target)
+      activeTargets.add(item.target)
       continue
     }
     if (item.kind === 'comment') {
       if (item.retractAll) {
         activeTargets.clear()
-        ambiguous = false
         continue
       }
       for (const n of item.retracts) {
         activeTargets.delete(n)
       }
-      if (item.retracts.size > 0 && activeTargets.size === 0) {
-        ambiguous = false
-      }
-      if (item.claims.size > 1) {
-        activeTargets.clear()
-        ambiguous = true
-        continue
-      }
       for (const n of item.claims) {
-        applyPositiveTarget(n)
+        activeTargets.add(n)
       }
     }
   }
 
-  if (ambiguous || activeTargets.size !== 1) return []
-  return [...activeTargets].sort((a, b) => a - b)
+  if (activeTargets.size !== 1) return []
+  return [...activeTargets]
 }
 
 /**

@@ -1140,5 +1140,58 @@ describe('issue-housekeeping', () => {
       }),
       [],
     )
+
+    // 9. Unrelated targeted retraction (#999) never clears a real #99 vs #100 conflict (P1-3)
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(6) },
+          { author_association: 'OWNER', body: 'Duplicate of #100', created_at: daysAgo(5) },
+          { author_association: 'OWNER', body: 'Not a duplicate of #999', created_at: daysAgo(4) },
+          { author_association: 'OWNER', body: 'Duplicate of #100', created_at: daysAgo(3) },
+        ],
+      }),
+      [],
+    )
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [
+          { event: 'marked_as_duplicate', canonical: { number: 99 }, created_at: daysAgo(6) },
+          { event: 'unmarked_as_duplicate', canonical: { number: 999 }, created_at: daysAgo(4) },
+        ],
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #100', created_at: daysAgo(5) },
+          { author_association: 'OWNER', body: 'Duplicate of #100', created_at: daysAgo(3) },
+        ],
+      }),
+      [],
+    )
+    // Retracting one side of the conflict resolves it to the remaining target; a targetless
+    // retraction clears every target.
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(6) },
+          { author_association: 'OWNER', body: 'Duplicate of #100', created_at: daysAgo(5) },
+          { author_association: 'OWNER', body: 'Not a duplicate of #999', created_at: daysAgo(4) },
+          { author_association: 'OWNER', body: 'Not a duplicate of #99', created_at: daysAgo(3) },
+        ],
+      }),
+      [100],
+    )
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #99 and duplicate of #100', created_at: daysAgo(6) },
+          { author_association: 'OWNER', body: 'Not a duplicate', created_at: daysAgo(4) },
+          { author_association: 'OWNER', body: 'Duplicate of #100', created_at: daysAgo(3) },
+        ],
+      }),
+      [100],
+    )
   })
 })
