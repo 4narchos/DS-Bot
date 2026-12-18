@@ -36,6 +36,7 @@ async function bootRealDshBot(t, {
   withPruner = true,
   withPersistence = false,
   withReasoning = true,
+  effortsList,
   alwaysRetry = false,
   rooms = {},
   prunerConfig,
@@ -78,7 +79,7 @@ async function bootRealDshBot(t, {
         defaultMaxTokens,
         ...(withReasoning ? { reasoning: {
           defaultEffort: 'high',
-          efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }],
+          efforts: effortsList ?? [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }],
         } } : {}),
       }
     }
@@ -2930,7 +2931,8 @@ test('#4057: a wire-level 400 rejection of the explicit off thinking level is re
   // claude-opus-5-5-style endpoint: `off` passes the adapter's level validation (the
   // model declares it), but the server rejects the wire form as a plain 400
   // INVALID_REQUEST. Without recovery every later turn fails the same way; the session
-  // must drop the explicit effort and replay the input once.
+  // must drop the explicit effort and step up to a positive level — an input already
+  // admitted is never replayed, only unadmitted input is redriven (#4057).
   const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
   const efforts = []
   const { root, agent, calls } = await bootRealDshBot(t, {
@@ -2948,7 +2950,6 @@ test('#4057: a wire-level 400 rejection of the explicit off thinking level is re
   await agent.whenIdle()
   assert.equal(await waitFor(() => calls.some(call => call.kind === 'turn')), true, 'the failing attempt reaches the adapter')
   await agent.whenIdle()
-  assert.deepEqual(agent.model.current(), route)
   // The input was already admitted into the conversation when the wire refused it, so
   // it is never silently duplicated; what heals is the selection itself.
   assert.deepEqual(efforts, ['off'], 'the failing off effort is never asked twice')
@@ -2958,13 +2959,18 @@ test('#4057: a wire-level 400 rejection of the explicit off thinking level is re
   assert.equal(ends[0].error.code, failure.code)
   assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === message.id).length, 1)
   assert.equal(events.filter(event => event.type === 'model/selection' && event.data.reasoningEffort === undefined).length, 1)
+  // An unset effort is omission-on-the-wire again — byte-for-byte the refused request —
+  // so the recovery must not stop at the clear: it steps up to the first positive level
+  // the model declares before anything reruns input.
+  assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === 'high'), true, 'the refused off level steps up to a declared positive level')
+  assert.deepEqual(agent.model.current(), { ...route, reasoningEffort: 'high' })
   // The session no longer holds the dead level durably, so the next turn it runs on
   // answers at a positive level instead of repeating the same 400.
   await root.sessions.flush(agent.session)
   const disk = await root.sessionPersistence.open(agent.id, 'read')
   try {
     const { events: recorded } = await disk.read()
-    assert.deepEqual(recorded.findLast(event => event.type === 'model/selection').data, route)
+    assert.deepEqual(recorded.findLast(event => event.type === 'model/selection').data, { ...route, reasoningEffort: 'high' })
   } finally {
     await disk.close()
   }
@@ -2986,4 +2992,124 @@ test('#4057: a wire-level 400 rejection of the explicit off thinking level is re
   assert.deepEqual(failures2, ['high'], 'no silent retry on a positive effort rejection')
   assert.deepEqual(agent2.model.current(), { ...route, reasoningEffort: 'high' })
   await root2.fiber.dispose()
+
+  // Nor does an unrelated 400 in off mode: rejections that name no thinking or
+  // reasoning parameter never heal by dropping the level, so the selection must stay.
+  for (const unrelated of [
+    { code: 'INVALID_REQUEST', status: 400, message: '400 {"error":{"message":"invalid request body","type":"invalid_request_error"}}' },
+    { code: 'INVALID_REQUEST', status: 400, message: "'url' field must be a base64 encoded image for effort analysis" },
+    // Even when a content-moderation text happens to name the reasoning parameter,
+    // moderation exclusions win over the keyword match: dropping the effort heals nothing there.
+    { code: 'INVALID_REQUEST', status: 400, message: '400 input rejected by the content policy: reasoning output blocked by the safety system' },
+    { code: 'INVALID_REQUEST', status: 400, message: 'max_tokens value is too large for this model' },
+  ]) {
+    const asked = []
+    const { root: root3, agent: agent3 } = await bootRealDshBot(t, {
+      withReasoning: true,
+      onTurn: async (_step, req) => {
+        asked.push(req.reasoningEffort)
+        return { error: unrelated }
+      },
+    })
+    agent3.model.select({ ...route, reasoningEffort: 'off' })
+    agent3.followup(createUserMessage({ content: [{ type: 'text', text: 'unrelated bad input' }], source: { kind: 'user' } }))
+    await agent3.whenIdle()
+    await new Promise(resolve => setTimeout(resolve, 200))
+    assert.deepEqual(agent3.model.current(), { ...route, reasoningEffort: 'off' }, `an unrelated 400 must not clear off: ${unrelated.message.slice(0, 40)}`)
+    assert.deepEqual(asked, ['off'], 'no silent retry after an unrelated rejection')
+    await root3.fiber.dispose()
+  }
+})
+
+// -----------------------------------------------------------------------------
+// #4057: the steward asks once at 'off' (cheapest) and, when the wire rejects exactly
+// that level with a shape error, retries once at a positive level — but a rejection
+// of an ask that was never 'off' is not worth a byte-for-byte identical retry.
+// -----------------------------------------------------------------------------
+test('#4057: the steward retries only when its rejected ask actually carried off', async (t) => {
+  const big = 'Steward test context block. '.repeat(1_500)
+  const shape400 = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+
+  // Positive: the first ask carries 'off', the gateway rejects that level, and the
+  // retry must land on a positive level and still answer — not default blind.
+  const { rt, calls, runTurn } = await bootRealDshBot(t, {
+    contextWindow: 50_000,
+    defaultMaxTokens: 4_000,
+    checkRatio: 0.4,
+    withPruner: false,
+    onSteward: async (record) => {
+      if (record.reasoningEffort === 'off') return { error: shape400 }
+      return { text: JSON.stringify({ action: 'compact', reason: 'continue' }) }
+    },
+    onCheckpoint: async () => ({ text: '- Done: compacted after steward retry' }),
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-s1', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+      return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+    },
+  })
+  await runTurn(`Continue work: ${big}`)
+  await rt.ctx.get('agents').get('m1').whenIdle()
+  const steward = calls.filter(c => c.kind === 'steward')
+  assert.deepEqual(steward.map(c => c.reasoningEffort), ['off', 'high'], 'the rejected off-level ask is retried exactly once at the first positive level')
+  assert.ok(calls.some(c => c.kind === 'checkpoint'), 'the recovered steward answer compacts in place')
+
+  // Negative: a model that offers no off level already asked at a positive level —
+  // the identical retry would fail byte-for-byte, so the steward must fail once and
+  // default the decision instead of asking twice.
+  const asked2 = []
+  const { rt: rt2, calls: calls2, runTurn: runTurn2 } = await bootRealDshBot(t, {
+    contextWindow: 50_000,
+    defaultMaxTokens: 4_000,
+    checkRatio: 0.4,
+    withPruner: false,
+    effortsList: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+    onSteward: async (record) => {
+      asked2.push(record.reasoningEffort)
+      return { error: shape400 }
+    },
+    onCheckpoint: async () => ({ text: '- Done: compacted on steward failure' }),
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-s2', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+      return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+    },
+  })
+  await runTurn2(`Continue work: ${big}`)
+  await rt2.ctx.get('agents').get('m1').whenIdle()
+  assert.deepEqual(asked2, ['low'], 'a positive-effort rejection is never retried with the identical ask')
+  assert.equal(calls2.filter(c => c.kind === 'steward').length, 1)
+  assert.ok(calls2.some(c => c.kind === 'checkpoint'), 'the blind fallback still compacts in place')
+})
+
+// -----------------------------------------------------------------------------
+// #4057: a checkpoint chain whose first notePlan-asked 'off' is rejected mid-chain
+// (after the full-prefix ask already degraded to tool-free) still recovers once at a
+// positive level instead of dying on the same 400.
+// -----------------------------------------------------------------------------
+test('#4057: a degraded checkpoint chain recovers when its first off ask is rejected', async (t) => {
+  const big = 'Checkpoint chain context block. '.repeat(1_500)
+  const shape400 = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const checkpointEfforts = []
+  const { rt, calls, runTurn } = await bootRealDshBot(t, {
+    contextWindow: 50_000,
+    defaultMaxTokens: 4_000,
+    checkRatio: 0.4,
+    withPruner: false,
+    onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'continue' }) }),
+    onCheckpoint: async (record) => {
+      checkpointEfforts.push(record.reasoningEffort)
+      // Call 1 keeps the session prefix verbatim (effort 'high' from the agent config)
+      // and yields nothing usable, forcing the tool-free retry — the chain's first
+      // notePlan-asked 'off'. That rejection must step down past 'off' once (#4057).
+      if (record.reasoningEffort === 'high') return { text: '' }
+      if (record.reasoningEffort === 'off') return { error: shape400 }
+      return { text: '- Done: recovered at a positive level' }
+    },
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-c1', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+      return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+    },
+  })
+  await runTurn(`Continue work: ${big}`)
+  await rt.ctx.get('agents').get('m1').whenIdle()
+  assert.deepEqual(checkpointEfforts, ['high', 'off', 'high'], 'the rejected off ask steps up to a positive level exactly once')
 })

@@ -8,7 +8,7 @@ import { serviceOf } from './services.js'
 import { isPrefixReusableCompaction, markPrefixReusableCompaction } from './cache-prefix.js'
 import { isMissingSessionError, ownChatSessions, taskOfSession } from './threads.js'
 import { isOverloadFailure } from './turns.js'
-import { INPUT_CONTENT_BLOCKED, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, isContentModerationFailure, isImageUrlRejection, isOutputConfigLimitMessage, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 import { displayNameOf } from './provider-presets.js'
 
 const CATALOG_TTL_MS = 10_000
@@ -64,6 +64,29 @@ function failureCode(failure) {
   if (code === 'PI_AI_ERROR' && GEMINI_MALFORMED.has(failure?.message)) return 'MALFORMED_RESPONSE'
   if (code === 'PI_AI_ERROR' && isOverloadFailure(failure)) return 'SERVER'
   return normalizeFailureCode(failure)
+}
+
+// A plain-400 refusal that accuses the thinking/reasoning parameter itself — the only
+// shape of evidence that re-asking a reasoning level is what broke (#4057). Everything
+// else a 400 can mean (content audit, image urls, output budget, bad tool schema)
+// stays the user's own input problem, and clearing `off` for it would heal nothing.
+const OFF_REFUSAL_WORDS = /\bthinking\b|\breasoning\b|\badaptive\b|\beffort\b/i
+function isOffEffortRefusal(failure) {
+  const seen = new Set()
+  let current = failure
+  for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break
+      seen.add(current)
+    }
+    if (isContentModerationFailure(current)) return false
+    const message = typeof current?.message === 'string' ? current.message : ''
+    if (isImageUrlRejection(current, message)) return false
+    if (isOutputConfigLimitMessage(message)) return false
+    if (message !== '' && OFF_REFUSAL_WORDS.test(message)) return true
+    current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
+  }
+  return false
 }
 
 function chunkHasOutput(chunk) {
@@ -409,15 +432,27 @@ export function install(rt) {
     // (claude-opus-5-5) or a strict gateway rejects as a plain 400 rather than as
     // UNSUPPORTED_REASONING_EFFORT. That 400 is the only proof the level cannot run,
     // so the same recovery clears it instead of failing every later turn (#4057).
+    // Nearly every 400 normalizes to INVALID_REQUEST, so the wire-level match is kept
+    // narrow: the message must accuse the thinking/reasoning parameter itself, and the
+    // rejections that name other parameters (output budget, image urls, content audit)
+    // never heal by dropping the effort — treating them as effort refusals would wipe
+    // a healthy `off` selection on an unrelated bad turn.
     const code = failureCode(error?.failure ?? error)
     const effortRejected = code === 'UNSUPPORTED_REASONING_EFFORT'
-      || (code === 'INVALID_REQUEST' && attempt.selection?.reasoningEffort === 'off')
+      || (code === 'INVALID_REQUEST' && attempt.selection?.reasoningEffort === 'off' && isOffEffortRefusal(error?.failure ?? error))
     if (!effortRejected) return
     if (attempt.turn !== turn || attempt.step !== step || attempt.signal?.aborted || !rt.isBotSession?.(id)) return
     effortSteps.delete(id)
     const current = agent.model.current()
     if (current === undefined || !sameSelection(current, attempt.selection)) return
     const route = { provider: current.provider, model: current.model }
+    // The wire-level 'off' refusal is proven against `off` alone, and an unset effort
+    // is omission-on-the-wire again on a pi-ai route without a profile level —
+    // byte-for-byte the request that just failed. The clear below still has to happen
+    // synchronously (this event precedes turn/end, whose Session publication cannot be
+    // re-entered), so stepping up to a positive level is the continuation's first job,
+    // before anything reruns the input (#4057).
+    const offWireRefusal = code === 'INVALID_REQUEST' && attempt.selection?.reasoningEffort === 'off'
     const entry = rt.live?.get(id)
     const unadmitted = attempt.admitted ? [] : attempt.messages
     const replay = step === 1 && entry?.turn === turn && unadmitted.length > 0 && !effortReplays.has(id)
@@ -442,6 +477,27 @@ export function install(rt) {
       return
     }
     void (async () => {
+      // A wire-level 'off' refusal heals only by asking a positive level: the cleared
+      // selection and `off` reach the wire the same way (omission) wherever no profile
+      // level stands in. Step up to the first positive level the model declares before
+      // flushing or replaying anything, so the retry and later user turns never repeat
+      // the byte-for-byte rejected request. The named refusal keeps the plain clear:
+      // there the level itself was rejected by name and the provider default is the
+      // documented landing.
+      if (offWireRefusal && !readOnly()) {
+        try {
+          const reasoning = await reasoningOf(`${route.provider}/${route.model}`)
+          const positive = reasoning?.efforts?.find(effort => effort.id !== 'off')?.id
+          const live = agent.model.current()
+          if (positive !== undefined && live !== undefined && sameSelection(live, route)) {
+            agent.model.select({ ...route, reasoningEffort: positive })
+            recordSelection(id, { ...route, reasoningEffort: positive })
+            sessionSelections.set(id, { ...route, reasoningEffort: positive })
+          }
+        } catch (error) {
+          rt.warn('ds-bot: could not step %s up from the refused off thinking level: %s', id, error)
+        }
+      }
       try {
         await serviceOf(ctx, 'sessions')?.flush?.(agent.session)
         await rt.save()

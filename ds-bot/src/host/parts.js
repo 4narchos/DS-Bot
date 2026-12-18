@@ -1614,19 +1614,27 @@ export function install(rt) {
     let planSkipsOff = false
     const planned = async (refresh = false, skipOff = false) => {
       // 'off' is never asked twice in one chain (see notePlan); a refresh that skipped
-      // it once keeps skipping it for the rest of the note's attempts.
-      if (refresh || plan === undefined) {
+      // it once keeps skipping it for the rest of the note's attempts, and a caller
+      // that already knows the plan must skip 'off' never gets a stale one back (#4057).
+      if (refresh || plan === undefined || (skipOff && !planSkipsOff)) {
         planSkipsOff = planSkipsOff || skipOff
         plan = await notePlan(route, { skipOff: planSkipsOff })
       }
       return plan
     }
+    // Which attempts actually carried `reasoningEffort: 'off'` on the wire. Only those
+    // failures prove anything about the level — a 400 on any other effort is the
+    // request's own shape, and retrying past 'off' for it heals nothing (#4057).
+    const effortAsked = { off: false }
     return noteAttempts(session, route, base, async (prompt, _attempt, { withoutTools = false, lowerEffort = false, compactInput = false, skipOff = false } = {}) => {
       const { effort, limit, window } = await planned(compactInput, skipOff)
       const windowCap = Number.isInteger(window) && window > 0 ? Math.max(512, Math.floor(window * 0.25)) : NOTE_RETRY_MAX_TOKENS
       const retryBudget = Math.min(NOTE_RETRY_MAX_TOKENS, limit, windowCap)
       const dropTools = withoutTools || compactInput
       const keepPrefix = !dropTools && !lowerEffort
+      // The full-prefix ask inherits the session route verbatim, so its effort is the
+      // configured one; a stepped-down ask goes out at the planned level.
+      effortAsked.off = keepPrefix ? route.reasoningEffort === 'off' : effort === 'off'
       const maxTokens = keepPrefix ? (route.maxTokens ?? limit) : (compactInput ? retryBudget : limit)
       const stripped = dropTools ? stripToolBlocks(messages, route, session.id) : messages
       const history = compactInput
@@ -1678,7 +1686,7 @@ export function install(rt) {
         throw err
       }
       return { text: assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n').trim(), finish: finish.kind, usage: assembler.usage }
-    }, { signal, canCompact: true, initialWithoutTools: startWithoutTools })
+    }, { signal, canCompact: true, initialWithoutTools: startWithoutTools, effortAsked })
   }
 
   // Requires at least half the canonical handoff sections AND non-trivial body text
@@ -1698,7 +1706,7 @@ export function install(rt) {
   // some headings — or even hit the output limit after writing a substantial set of
   // canonical sections — keep the best usable partial note (preferring a non-truncated
   // one) instead of discarding it back to an older part's stale note.
-  async function noteAttempts(session, route, base, request, { signal, canCompact = true, initialWithoutTools = false } = {}) {
+  async function noteAttempts(session, route, base, request, { signal, canCompact = true, initialWithoutTools = false, effortAsked } = {}) {
     let retry
     let problem
     let withoutTools = initialWithoutTools
@@ -1737,7 +1745,11 @@ export function install(rt) {
           })
         }
         const shapeFailure = !sizeFailure && !withoutTools && isPrefixShapeError(error)
-        if (attempt < NOTE_ATTEMPTS && canCompact && !compactInput && !signal?.aborted && (sizeFailure || shapeFailure)) {
+        // A request that actually carried 'off' proves itself unanswerable when the
+        // shape rejection lands on it, however degraded the ask already was — including
+        // the tool-stripped repair note whose first try is never full-prefix (#4057).
+        const offRejection = !sizeFailure && !skipOff && effortAsked?.off === true && isPrefixShapeError(error)
+        if (attempt < NOTE_ATTEMPTS && canCompact && !compactInput && !signal?.aborted && (sizeFailure || shapeFailure || offRejection)) {
           compactInput = true
           withoutTools = true
           lowerEffort = true
@@ -1745,7 +1757,7 @@ export function install(rt) {
           // asked for: a config-declared 'off' effort is omission-on-the-wire, which an
           // adaptive-only model or strict gateway refuses. The retry must not ask it
           // again, or it dies on the exact same 400 (#4057).
-          skipOff = skipOff || shapeFailure
+          skipOff = skipOff || shapeFailure || offRejection
           problem = sizeFailure
             ? 'the conversation was too large for a full-prefix note'
             : 'the provider rejected the full-prefix note request'
@@ -2031,6 +2043,9 @@ export function install(rt) {
       const wanted = splitRef(ref)
       if (wanted !== undefined && routes.every(one => one.provider !== wanted.provider || one.model !== wanted.model)) routes.push({ ...wanted, sameRoute: false })
     }
+    // Whether the ask in flight (or last failed) carried `reasoningEffort: 'off'` on
+    // the wire — the only failures that prove the level itself unanswerable (#4057).
+    let askedOff = false
     const callOnce = async (one, { routeMaxTokens, withoutTools = false, compactInput = false, trimmed = false, shorter = false, lowerEffort = false, plannedEffort, skipOff = false } = {}) => {
       const dropTools = withoutTools || compactInput
       const keepPrefix = prefixPreserved && one.sameRoute === true && !dropTools && !trimmed && !shorter && !lowerEffort
@@ -2039,6 +2054,8 @@ export function install(rt) {
       let callOptions
       if (keepPrefix) {
         const { sameRoute: _sameRoute, ...preserved } = one
+        // The preserved ask goes out at the session's configured effort verbatim.
+        askedOff = one.reasoningEffort === 'off'
         callOptions = {
           ...preserved,
           provider: one.provider,
@@ -2054,6 +2071,8 @@ export function install(rt) {
       } else {
         const plan = await notePlan({ ...one, ...(routeMaxTokens === undefined ? {} : { maxTokens: routeMaxTokens }) }, { skipOff })
         const effort = plannedEffort !== undefined ? plannedEffort : plan.effort
+        // Which level this ask carries decides what its rejection proves (#4057).
+        askedOff = effort === 'off'
         const windowCap = Number.isInteger(plan.window) && plan.window > 0 ? Math.max(512, Math.floor(plan.window * 0.25)) : NOTE_RETRY_MAX_TOKENS
         const retryBudget = Math.min(NOTE_RETRY_MAX_TOKENS, plan.limit, windowCap)
         const callMaxTokens = shorter ? retryBudget : routeMaxTokens
@@ -2099,12 +2118,14 @@ export function install(rt) {
       let bestTruncated
       let compacted = false
       let withoutTools = false
+      let offSkipped = false
       const rememberTruncated = (candidate) => {
         if (candidate?.finish !== 'max-tokens' || candidate.summary.length < CHECKPOINT_PARTIAL_MIN) return
         if (bestTruncated === undefined || candidate.summary.length > bestTruncated.summary.length) bestTruncated = candidate
       }
       let routeEpoch
       try {
+        askedOff = false
         routeEpoch = one?.provider && one?.model ? contextRuntime.captureRouteEpoch?.(one) : undefined
         let res = await callOnce(one, { routeMaxTokens })
         if (res.finish !== 'max-tokens' && (res.summary === '' || res.finish === 'tool-calls') && input.tools?.length > 0) {
@@ -2149,11 +2170,18 @@ export function install(rt) {
         }
         const sizeFailure = isSizeError(failure)
         const shapeFailure = !sizeFailure && !compacted && !withoutTools && isPrefixShapeError(failure)
-        if (!signal?.aborted && ((sizeFailure && (!compacted || (forSwitch && index > 0))) || shapeFailure)) {
+        // A shape rejection landing on an ask that actually carried 'off' proves the
+        // level itself unanswerable, however degraded the ask already was — including
+        // the first planned ask of an in-place chain whose earlier calls dropped tools
+        // or compacted the input on success shapes (#4057).
+        const offRejection = !sizeFailure && !offSkipped && askedOff === true && isPrefixShapeError(failure)
+        if (!signal?.aborted && ((sizeFailure && (!compacted || (forSwitch && index > 0))) || shapeFailure || offRejection)) {
+          const skipOff = shapeFailure || offRejection
+          offSkipped = offSkipped || skipOff
           try {
             const res = forSwitch && index > 0
-              ? await callOnce(one, { routeMaxTokens, withoutTools: true, trimmed: true, skipOff: shapeFailure })
-              : await callOnce(one, { routeMaxTokens, withoutTools: true, compactInput: true, shorter: sizeFailure, skipOff: shapeFailure })
+              ? await callOnce(one, { routeMaxTokens, withoutTools: true, trimmed: true, skipOff })
+              : await callOnce(one, { routeMaxTokens, withoutTools: true, compactInput: true, shorter: sizeFailure, skipOff })
             rememberTruncated(res)
             if (res.finish !== 'max-tokens' && res.summary !== '') {
               return { summary: res.summary, rawOutput: res.rawOutput, provider: one.provider, model: one.model, usage: res.usage }
@@ -2231,11 +2259,15 @@ export function install(rt) {
       }
       return parseDecision(stripReasoning(assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n')))
     }
+    let firstEffort
     try {
+      firstEffort = (await notePlan(route, { skipOff: false })).effort
       return await askOnce()
     } catch (error) {
-      if (!isPrefixShapeError(error)) throw error
-      rt.warn('ds-bot: the steward\'s first answer was rejected on %s/%s; asking again at a positive thinking level: %s', route.provider, route.model, error?.message ?? error)
+      // The retry is only worth one more call when it changes what goes out: a first
+      // ask that was already not 'off' fails again byte-for-byte at the positive level.
+      if (firstEffort !== 'off' || !isPrefixShapeError(error)) throw error
+      rt.warn('ds-bot: the steward\'s off-level ask was rejected on %s/%s; asking again at a positive thinking level: %s', route.provider, route.model, error?.message ?? error)
       return askOnce({ skipOff: true })
     }
   }
