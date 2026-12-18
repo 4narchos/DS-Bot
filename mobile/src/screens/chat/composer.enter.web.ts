@@ -9,16 +9,31 @@ export const submitProps = (_sends: boolean): Record<string, never> => ({})
 // Enter sends and never inserts a newline; Shift+Enter keeps the newline. A CJK IME
 // ends a composition with Enter and reports keyCode 229, which must not send.
 // When the mention/command picker is open, plain Enter accepts the top candidate
-// instead of sending an incomplete trigger token.
+// instead of sending an incomplete trigger token. Auto-repeated Enter events and
+// follow-up Enter presses before key release are prevented so holding Enter to
+// accept a picker candidate cannot immediately fire send().
 export function enterHandler(
   sends: boolean,
   send: () => void,
   onPickerEnter?: () => void,
+  awaitEnterRelease?: boolean | (() => boolean),
 ): ((event: TextInputKeyPressEvent) => void) | undefined {
-  if (!sends && onPickerEnter === undefined) return undefined
+  const waiting = typeof awaitEnterRelease === 'function' ? awaitEnterRelease() : awaitEnterRelease === true
+  if (!sends && onPickerEnter === undefined && !waiting) return undefined
   return event => {
-    const native = event.nativeEvent as typeof event.nativeEvent & { isComposing?: boolean; keyCode?: number; shiftKey?: boolean }
+    const native = event.nativeEvent as typeof event.nativeEvent & {
+      isComposing?: boolean
+      keyCode?: number
+      repeat?: boolean
+      shiftKey?: boolean
+    }
     if (native.key !== 'Enter' || native.shiftKey || native.isComposing || native.keyCode === 229) return
+    const isRepeat = native.repeat === true || (event as { repeat?: boolean }).repeat === true
+    const pendingRelease = typeof awaitEnterRelease === 'function' ? awaitEnterRelease() : awaitEnterRelease === true
+    if (isRepeat || pendingRelease) {
+      event.preventDefault()
+      return
+    }
     if (onPickerEnter !== undefined) {
       event.preventDefault()
       onPickerEnter()

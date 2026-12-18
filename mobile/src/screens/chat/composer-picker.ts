@@ -1,3 +1,4 @@
+import { mentionSpans } from '../../../../ds-bot/src/shared/mentions.js'
 import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 
 export const ROOM_ALL_WORDS = ['all', 'everyone', '所有人', '全体'] as const
@@ -41,7 +42,33 @@ export type LocalSlashAction =
   | { kind: 'details' }
   | { kind: 'memory' }
 
-export function activeComposerTrigger(text: string, caret?: number): ComposerTrigger | null {
+export function mentionCandidates({
+  chatKind,
+  bot,
+  room,
+  bots,
+}: {
+  chatKind: 'bot' | 'room' | 'agent'
+  bot?: Bot
+  room?: Room
+  bots: Bot[]
+}): Bot[] {
+  if (chatKind === 'agent') return []
+  const byId = new Map(bots.map(entry => [entry.id, entry]))
+  if (chatKind === 'room' && room !== undefined) {
+    return (room.members ?? []).map(id => byId.get(id)).filter((entry): entry is Bot => entry !== undefined)
+  }
+  if (chatKind === 'bot' && bot !== undefined) {
+    return bots.filter(entry => entry.id !== bot.id && entry.hidden !== true)
+  }
+  return []
+}
+
+export function activeComposerTrigger(
+  text: string,
+  caret?: number,
+  options?: { mentionBots?: readonly Pick<Bot, 'name'>[] },
+): ComposerTrigger | null {
   if (typeof text !== 'string') return null
   const pos = typeof caret === 'number' && Number.isInteger(caret)
     ? Math.max(0, Math.min(caret, text.length))
@@ -57,6 +84,22 @@ export function activeComposerTrigger(text: string, caret?: number): ComposerTri
     }
   }
 
+  const mentionBots = options?.mentionBots
+  if (mentionBots !== undefined && mentionBots.length > 0 && text.includes('@')) {
+    // Reuse the host's longest-match mention parser so editing inside an existing
+    // multi-word mention (e.g. `@Alice Smith`) replaces its full span instead of
+    // leaving trailing words behind that still invoke the longer-named Bot.
+    const spans = mentionSpans(text, mentionBots as Bot[]) as Array<{ start: number; end: number }>
+    for (const span of spans) {
+      if (pos <= span.start || pos > span.end) continue
+      const charBefore = span.start === 0 ? '' : text[span.start - 1]
+      if (span.start > 0 && !/\s/.test(charBefore)) continue
+      let end = span.end
+      while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
+      return { kind: 'mention', start: span.start, end, query: text.slice(span.start + 1, pos) }
+    }
+  }
+
   const at = before.lastIndexOf('@')
   if (at >= 0) {
     const charBefore = at === 0 ? '' : before[at - 1]
@@ -66,6 +109,20 @@ export function activeComposerTrigger(text: string, caret?: number): ComposerTri
         let end = pos
         while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
         return { kind: 'mention', start: at, end, query }
+      }
+      if (
+        mentionBots !== undefined
+        && mentionBots.length > 0
+        && !query.includes('@')
+        && !/[\r\n]/.test(query)
+        && !/\s$/.test(query)
+      ) {
+        const lowerQuery = query.toLowerCase()
+        if (mentionBots.some(entry => entry.name.toLowerCase().startsWith(lowerQuery))) {
+          let end = pos
+          while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
+          return { kind: 'mention', start: at, end, query }
+        }
       }
     }
   }
@@ -127,13 +184,7 @@ export function buildMentionItems({
 }): MentionPickerItem[] {
   if (chatKind === 'agent') return []
   const needle = query.trim().toLowerCase()
-  const byId = new Map(bots.map(entry => [entry.id, entry]))
-
-  const candidates: Bot[] = chatKind === 'room' && room !== undefined
-    ? (room.members ?? []).map(id => byId.get(id)).filter((entry): entry is Bot => entry !== undefined)
-    : chatKind === 'bot' && bot !== undefined
-      ? bots.filter(entry => entry.id !== bot.id && entry.hidden !== true)
-      : []
+  const candidates = mentionCandidates({ chatKind, bot, room, bots })
 
   const matchedBots: Array<{ item: MentionPickerItem; rank: number }> = []
   for (const entry of candidates) {
@@ -427,31 +478,39 @@ export function parseLocalSlashSubmit(
 /**
  * Reconciles the composer draft after an async local slash action (like `/side`) resolves:
  * only clears the live input if untouched since submit, and cleans up the persisted draft
- * cache if the composer unmounted during the chat switch without subsequent edits.
+ * cache (notifying any remounted composer for the same chatKey) if untouched after unmount.
  */
 export function reconcileSubmittedSlashDraft({
   mounted,
   submitted,
+  submittedVersion,
   currentText,
+  currentVersion,
   storedDraft,
+  storedVersion,
   clearMounted,
   clearStored,
 }: {
   mounted: boolean
   submitted: string
+  submittedVersion?: number
   currentText: string
+  currentVersion?: number
   storedDraft: string
+  storedVersion?: number
   clearMounted: () => void
   clearStored: () => void
 }): 'cleared-mounted' | 'cleared-stored' | 'kept' {
   if (mounted) {
-    if (currentText === submitted) {
+    const versionMatches = submittedVersion === undefined || currentVersion === submittedVersion
+    if (currentText === submitted && versionMatches) {
       clearMounted()
       return 'cleared-mounted'
     }
     return 'kept'
   }
-  if (storedDraft === submitted) {
+  const versionMatches = submittedVersion === undefined || storedVersion === submittedVersion
+  if (storedDraft === submitted && versionMatches) {
     clearStored()
     return 'cleared-stored'
   }

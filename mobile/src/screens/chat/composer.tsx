@@ -18,13 +18,22 @@ import {
   buildMentionItems,
   buildSlashItems,
   estimateCaretAfterEdit,
+  mentionCandidates,
   parseLocalSlashSubmit,
   reconcileSubmittedSlashDraft,
   type ComposerPickerItem,
   type LocalSlashAction,
 } from './composer-picker.ts'
 import { checkDocumentCount } from './documents.ts'
-import { draftTextOf, keepDraftText } from './draft-text.ts'
+import {
+  clearDraftTextIfUnchanged,
+  draftSnapshotOf,
+  draftTextOf,
+  draftVersionOf,
+  keepDraftText,
+  subscribeDraftText,
+  type DraftSnapshot,
+} from './draft-text.ts'
 
 export interface DraftAttachmentHandle {
   uploadId?: string
@@ -105,10 +114,12 @@ export function Composer({
   dark?: boolean
 }) {
   const { call, callBinary } = useTeam()
-  const [text, setText] = useState(() => draftTextOf(chatKey))
-  const [caret, setCaret] = useState(() => draftTextOf(chatKey).length)
+  const [initialDraft] = useState(() => draftSnapshotOf(chatKey))
+  const [text, setText] = useState(initialDraft.text)
+  const [caret, setCaret] = useState(initialDraft.text.length)
   const textRef = useRef(text)
   const caretRef = useRef(caret)
+  const draftVersionRef = useRef(initialDraft.version)
   const [pendingSelection, setPendingSelection] = useState<{ start: number; end: number } | undefined>(undefined)
   const [attachments, setAttachments] = useState<DraftAttachment[]>([])
   const [preparing, setPreparing] = useState(false)
@@ -117,6 +128,8 @@ export function Composer({
   const [pickError, setPickError] = useState<string | null>(null)
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null)
   const submittingSlashRef = useRef(false)
+  const enterReleasePendingRef = useRef(false)
+  const [awaitEnterRelease, setAwaitEnterRelease] = useState(false)
   const mountedRef = useRef(true)
   const attachmentsRef = useRef<DraftAttachment[]>([])
   const activeUploadsRef = useRef(0)
@@ -324,6 +337,51 @@ export function Composer({
     }
   }, [canAttach, canAttachFiles, enqueueItems])
 
+  const clearPendingEnterRelease = useCallback(() => {
+    if (!enterReleasePendingRef.current) return
+    enterReleasePendingRef.current = false
+    setAwaitEnterRelease(false)
+  }, [])
+
+  // Web remote: release the Enter guard on keyup or window blur so holding Enter
+  // to accept a picker candidate cannot fire send() until the key is released.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Enter') clearPendingEnterRelease()
+    }
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', clearPendingEnterRelease)
+    return () => {
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', clearPendingEnterRelease)
+    }
+  }, [clearPendingEnterRelease])
+
+  // Sync external draft clears (e.g. an in-flight /side resolving after switching
+  // away and back to this chatKey) while never clobbering newer user edits.
+  useEffect(() => {
+    const syncFromStore = (snapshot: DraftSnapshot, expectedText?: string) => {
+      if (snapshot.version === draftVersionRef.current) return
+      if (snapshot.text === textRef.current) {
+        draftVersionRef.current = snapshot.version
+        return
+      }
+      if (expectedText !== undefined && textRef.current !== expectedText) return
+      draftVersionRef.current = snapshot.version
+      textRef.current = snapshot.text
+      caretRef.current = snapshot.text.length
+      setText(snapshot.text)
+      setCaret(snapshot.text.length)
+    }
+    const unsubscribe = subscribeDraftText(chatKey, syncFromStore)
+    const current = draftSnapshotOf(chatKey)
+    if (current.version !== draftVersionRef.current && textRef.current === initialDraft.text) {
+      syncFromStore(current)
+    }
+    return unsubscribe
+  }, [chatKey, initialDraft.text])
+
   const changeText = (value: string, nextCaret?: number) => {
     const prevText = textRef.current
     const nextPos = nextCaret !== undefined
@@ -331,12 +389,19 @@ export function Composer({
       : estimateCaretAfterEdit(prevText, value, caretRef.current)
     textRef.current = value
     caretRef.current = nextPos
-    keepDraftText(chatKey, value)
+    draftVersionRef.current = keepDraftText(chatKey, value)
     setText(value)
     setCaret(nextPos)
   }
 
-  const trigger = useMemo(() => activeComposerTrigger(text, caret), [text, caret])
+  const mentionBots = useMemo(
+    () => mentionCandidates({ chatKind, bot, room, bots }),
+    [chatKind, bot, room, bots],
+  )
+  const trigger = useMemo(
+    () => activeComposerTrigger(text, caret, { mentionBots }),
+    [text, caret, mentionBots],
+  )
   const pickerItems: ComposerPickerItem[] = useMemo(() => {
     if (trigger === null) return []
     if (trigger.kind === 'mention') {
@@ -378,7 +443,7 @@ export function Composer({
 
   const pickCandidate = (item: ComposerPickerItem) => {
     const currentText = textRef.current
-    const active = activeComposerTrigger(currentText, caretRef.current)
+    const active = activeComposerTrigger(currentText, caretRef.current, { mentionBots })
     if (active === null) return
     void Haptics.selectionAsync()
     const applied = applyTriggerText(currentText, active, item.insertText)
@@ -458,15 +523,21 @@ export function Composer({
         }
         submittingSlashRef.current = true
         const submitted = currentText
+        const submittedVersion = draftVersionRef.current
         void Promise.resolve(onSlashAction(slash))
           .then(() => {
             reconcileSubmittedSlashDraft({
               mounted: mountedRef.current,
               submitted,
+              submittedVersion,
               currentText: textRef.current,
+              currentVersion: draftVersionRef.current,
               storedDraft: draftTextOf(chatKey),
+              storedVersion: draftVersionOf(chatKey),
               clearMounted: () => changeText('', 0),
-              clearStored: () => keepDraftText(chatKey, ''),
+              clearStored: () => {
+                clearDraftTextIfUnchanged(chatKey, submitted, submittedVersion)
+              },
             })
           }, failure => {
             if (mountedRef.current) setPickError(t(failure instanceof Error ? failure.message : String(failure)))
@@ -685,11 +756,23 @@ export function Composer({
               if (pendingSelection !== undefined && end === pendingSelection.end) setPendingSelection(undefined)
             }}
             onFocus={() => { if (menuOpen) setMenuOpen(false) }}
+            onBlur={clearPendingEnterRelease}
             placeholder={t('Message {name}', { name })}
             placeholderTextColor={p.ink3}
             multiline
             {...submitProps(sends)}
-            onKeyPress={enterHandler(sends, send, pickerOpen ? () => pickCandidate(pickerItems[0]) : undefined)}
+            onKeyPress={enterHandler(
+              sends,
+              send,
+              pickerOpen
+                ? () => {
+                    enterReleasePendingRef.current = true
+                    setAwaitEnterRelease(true)
+                    pickCandidate(pickerItems[0])
+                  }
+                : undefined,
+              () => enterReleasePendingRef.current || awaitEnterRelease,
+            )}
             onSubmitEditing={sends ? send : undefined}
             style={[styles.input, { color: p.ink, paddingLeft: canAttach ? 2 : 6 }]}
             accessibilityLabel={t('Message {name}', { name })}

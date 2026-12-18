@@ -3,6 +3,7 @@ import { demoUsage } from './demo-usage.ts'
 import type { TeamState } from '../connection.ts'
 import { demoData } from './demo-team.ts'
 import { demoFolderListing, demoUpdateRoom } from './demo-folders.ts'
+import { demoSideAsk, demoSideCancel, demoSideClose, demoSideNew } from './demo-side.ts'
 import { ensureUnlock } from './gate'
 import { validateViewAnswer } from '../../../ds-bot/src/deep-view/core-lite.js'
 import type { ChatItem } from '../screens/chat/items.tsx'
@@ -431,27 +432,24 @@ const call = useMemo(() => async (endpoint: string, payload: unknown = {}): Prom
       }
       case 'team-workspace': return { ok: true }
       case 'side-new': {
-        const chatId = `sc-${Math.random().toString(36).slice(2, 8)}`
-        const botId = String(body.sessionId ?? '').split(':')[0] || 'b-chief'
-        ;((state.sideChats ??= {})[botId] ??= []).push({ chatId, entries: [] })
-        return { chatId }
+        const res = demoSideNew(state, body)
+        touch()
+        return res
       }
       case 'side-ask': {
-        const entry = { id: `se-${Math.random().toString(36).slice(2, 8)}`, question: String(body.text ?? ''), answer: '从目前的进展看：这一步还卡在迁移脚本上，其余都在轨。', status: 'done' }
-        const list = Object.values(state.sideChats ?? {}).flat()
-        const chat = list.find(c => c.chatId === body.chatId)
-        if (chat !== undefined) (chat.entries ??= []).push(entry)
-        return entry
+        const res = demoSideAsk(state, body)
+        touch()
+        return res
       }
       case 'side-cancel': {
-        const chat = Object.values(state.sideChats ?? {}).flat().find(c => c.chatId === body.chatId)
-        const entry = (chat?.entries ?? []).find(e => e.id === body.entryId)
-        if (entry !== undefined) entry.status = 'cancelled'
-        return { ok: true }
+        const res = demoSideCancel(state, body)
+        touch()
+        return res
       }
       case 'side-close': {
-        for (const [botId, chats] of Object.entries(state.sideChats ?? {})) state.sideChats![botId] = chats.filter(c => c.chatId !== body.chatId)
-        return { ok: true }
+        const res = demoSideClose(state, body)
+        touch()
+        return res
       }
       case 'browser-frame': {
         const hold = state.browserHolds?.[String(body.botId ?? '')]

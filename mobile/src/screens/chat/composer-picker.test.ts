@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { mentionSpans } from '../../../../ds-bot/src/shared/mentions.js'
 import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 import {
   activeComposerTrigger,
@@ -8,6 +9,7 @@ import {
   buildMentionItems,
   buildSlashItems,
   estimateCaretAfterEdit,
+  mentionCandidates,
   parseLocalSlashSubmit,
   reconcileSubmittedSlashDraft,
   shouldOpenSideAfterSubmit,
@@ -70,6 +72,79 @@ test('applyTriggerText replaces trigger range, collapses duplicate space, and re
 
   const cmd = activeComposerTrigger('/sc', 3)!
   assert.deepEqual(applyTriggerText('/sc', cmd, '/scheduled-task '), { text: '/scheduled-task ', caret: 16 })
+})
+
+test('activeComposerTrigger replaces full multi-word @ mention spans (Alice vs Alice Smith) using host mention rules', () => {
+  const bots: Bot[] = [
+    { id: 'bot-alice', name: 'Alice', role: 'Lead' },
+    { id: 'bot-alice-smith', name: 'Alice Smith', role: 'Security' },
+    { id: 'bot-bob', name: 'Bob', role: 'Ops' },
+  ]
+  const room: Room = { id: 'room-multi', name: 'Multi', members: ['bot-alice', 'bot-alice-smith', 'bot-bob'] }
+  const mentionBots = mentionCandidates({ chatKind: 'room', room, bots })
+
+  // Editing inside the first word of `@Alice Smith` replaces the entire `@Alice Smith` span,
+  // so picking `@Alice` does not leave `Smith` behind (which the host would route back to Alice Smith).
+  const text = 'hi @Alice Smith please check'
+  for (const caret of [4, 6, 9, 10, 12, 15]) {
+    const trigger = activeComposerTrigger(text, caret, { mentionBots })
+    assert.deepEqual(trigger, {
+      kind: 'mention',
+      start: 3,
+      end: 15,
+      query: text.slice(4, caret),
+    })
+    const replacedWithAlice = applyTriggerText(text, trigger!, '@Alice ')
+    assert.equal(replacedWithAlice.text, 'hi @Alice please check')
+    assert.equal(replacedWithAlice.caret, 10)
+    const hostResolved = mentionSpans(replacedWithAlice.text, mentionBots) as Array<{ bot?: Bot }>
+    assert.deepEqual(hostResolved.map(span => span.bot?.id), ['bot-alice'])
+  }
+
+  // Picking `@Bob` while editing inside `@Alice Smith` also strips `Smith`.
+  const midFirstWord = activeComposerTrigger(text, 6, { mentionBots })!
+  assert.deepEqual(applyTriggerText(text, midFirstWord, '@Bob '), {
+    text: 'hi @Bob please check',
+    caret: 8,
+  })
+
+  // Caret right after the trailing space of a completed `@Alice ` or `@Alice Smith ` closes the picker.
+  assert.equal(activeComposerTrigger('hi @Alice ', 10, { mentionBots }), null)
+  assert.equal(activeComposerTrigger('hi @Alice Smith ', 16, { mentionBots }), null)
+  assert.equal(activeComposerTrigger('hi @Alice hello', 15, { mentionBots }), null)
+
+  // Typing or backspacing into a multi-word candidate prefix keeps the picker open and replaces the whole prefix.
+  const backspaced = activeComposerTrigger('hi @Alice Smit', 14, { mentionBots })
+  assert.deepEqual(backspaced, { kind: 'mention', start: 3, end: 14, query: 'Alice Smit' })
+  assert.deepEqual(applyTriggerText('hi @Alice Smit', backspaced!, '@Alice Smith '), {
+    text: 'hi @Alice Smith ',
+    caret: 16,
+  })
+
+  // Word boundary parity with host mentions.js: `@Alice SmithJr` does NOT match `Alice Smith`,
+  // so editing inside `@Alice` only replaces `@Alice` and keeps `SmithJr`.
+  const longerWord = activeComposerTrigger('hi @Alice SmithJr', 9, { mentionBots })
+  assert.deepEqual(longerWord, { kind: 'mention', start: 3, end: 9, query: 'Alice' })
+  assert.deepEqual(applyTriggerText('hi @Alice SmithJr', longerWord!, '@Bob '), {
+    text: 'hi @Bob SmithJr',
+    caret: 8,
+  })
+
+  // Prefix-overlapping multi-word names (`新 Bot` vs `新 Bot 2`) also replace the longest span.
+  const cjkBots: Bot[] = [
+    { id: 'bot-1', name: '新 Bot' },
+    { id: 'bot-2', name: '新 Bot 2' },
+  ]
+  const cjkText = '请 @新 Bot 2 看一下'
+  const cjkTrigger = activeComposerTrigger(cjkText, 5, { mentionBots: cjkBots })!
+  assert.deepEqual(cjkTrigger, { kind: 'mention', start: 2, end: 10, query: '新 ' })
+  const cjkApplied = applyTriggerText(cjkText, cjkTrigger, '@新 Bot ')
+  assert.equal(cjkApplied.text, '请 @新 Bot 看一下')
+  const cjkHost = mentionSpans(cjkApplied.text, cjkBots) as Array<{ bot?: Bot }>
+  assert.deepEqual(cjkHost.map(span => span.bot?.id), ['bot-1'])
+
+  // Double-`@` still does not open a mention trigger even when host `mentionSpans` sees the second `@`.
+  assert.equal(activeComposerTrigger('hi @@Alice Smith', 10, { mentionBots }), null)
 })
 
 test('estimateCaretAfterEdit tracks typing and mid-string edits synchronously', () => {
@@ -439,6 +514,20 @@ test('reconcileSubmittedSlashDraft preserves new edits and cleans up unmounted s
     }),
     'kept',
   )
+  assert.equal(
+    reconcileSubmittedSlashDraft({
+      mounted: false,
+      submitted: '/side hello',
+      submittedVersion: 2,
+      currentText: '/side hello',
+      currentVersion: 2,
+      storedDraft: '/side hello',
+      storedVersion: 4,
+      clearMounted: () => { mountedCleared += 1 },
+      clearStored: () => { storedCleared += 1 },
+    }),
+    'kept',
+  )
   assert.equal(mountedCleared, 1)
   assert.equal(storedCleared, 1)
 })
@@ -455,6 +544,10 @@ test('Composer and ChatView wire synchronous refs and async /side guards', () =>
   assert.match(composer, /textRef\.current = value/)
   assert.match(composer, /estimateCaretAfterEdit\(prevText, value, caretRef\.current\)/)
   assert.match(composer, /reconcileSubmittedSlashDraft\(/)
+  assert.match(composer, /subscribeDraftText\(chatKey,/)
+  assert.match(composer, /clearDraftTextIfUnchanged\(chatKey, submitted, submittedVersion\)/)
+  assert.match(composer, /activeComposerTrigger\(text, caret, \{ mentionBots \}\)/)
+  assert.match(composer, /activeComposerTrigger\(currentText, caretRef\.current, \{ mentionBots \}\)/)
 
   const chat = readFileSync(new URL('../Chat.tsx', import.meta.url), 'utf8')
   assert.match(chat, /shouldOpenSideAfterSubmit\(/)
