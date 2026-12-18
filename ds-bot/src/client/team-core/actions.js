@@ -1023,8 +1023,12 @@ export function createBrowserController({
         const target = ownerOf(id)
         const inst = ensureBrowsers()
         if (!target || !inst) return
-        inst.ensureTabs(target.ownerId)
-        if (inst.tabs.getSnapshot()[target.ownerId]?.active == null) inst.openTab(target.ownerId)
+        const ensureOpen = (browsers) => {
+          browsers.ensureTabs(target.ownerId)
+          if (browsers.tabs.getSnapshot()[target.ownerId]?.active == null) browsers.openTab(target.ownerId)
+        }
+        if (typeof inst.whenReady === 'function') inst.whenReady(ensureOpen)
+        else ensureOpen(inst)
         ui.set(state => ({
           ...state,
           inbox: false,
@@ -1054,8 +1058,13 @@ export function createBrowserController({
         const target = ownerOf(id)
         const inst = ensureBrowsers()
         if (!target || !inst) return null
-        inst.ensureTabs(target.ownerId)
-        const tabId = inst.openTab(target.ownerId)
+        let tabId = null
+        const openNew = (browsers) => {
+          browsers.ensureTabs(target.ownerId)
+          tabId = browsers.openTab(target.ownerId)
+        }
+        if (typeof inst.whenReady === 'function') inst.whenReady(openNew)
+        else openNew(inst)
         ui.set(state => ({
           ...state,
           inbox: false,
@@ -1151,22 +1160,31 @@ export function createBrowserController({
     if (resolved === null || blockedAddress(resolved)) {
       return { ok: false, error: resolved === null ? 'Only http and https addresses open here.' : 'Cloud metadata addresses do not open here.' }
     }
-    inst.ensureTabs(target.ownerId)
-    const prevActive = inst.tabs.getSnapshot()[target.ownerId]?.active ?? null
-    const tabId = inst.openTab(target.ownerId)
+    let browsers = inst
+    if (typeof inst.ready === 'function') {
+      try {
+        browsers = await inst.ready()
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    if (!browsers) return { ok: false, error: 'This Bot has no browser panel here.' }
+    browsers.ensureTabs(target.ownerId)
+    const prevActive = browsers.tabs.getSnapshot()[target.ownerId]?.active ?? null
+    const tabId = browsers.openTab(target.ownerId)
     if (!tabId) return { ok: false, error: 'Could not open a browser tab.' }
     let opened = false
     let navError
     try {
-      opened = (await inst.navigate(tabId, resolved)) === true
-      if (!opened) navError = inst.pages.getSnapshot()[tabId]?.error
+      opened = (await browsers.navigate(tabId, resolved)) === true
+      if (!opened) navError = browsers.pages.getSnapshot()[tabId]?.error
     } catch (error) {
       navError = error instanceof Error ? error.message : String(error)
     }
     if (!opened) {
-      await inst.closeTab(target.ownerId, tabId).catch(() => {})
-      if (prevActive && inst.tabs.getSnapshot()[target.ownerId]?.ids.includes(prevActive)) {
-        inst.activate(target.ownerId, prevActive)
+      await browsers.closeTab(target.ownerId, tabId).catch(() => {})
+      if (prevActive && browsers.tabs.getSnapshot()[target.ownerId]?.ids.includes(prevActive)) {
+        browsers.activate(target.ownerId, prevActive)
       }
       return { ok: false, error: navError || 'Could not open that page.' }
     }

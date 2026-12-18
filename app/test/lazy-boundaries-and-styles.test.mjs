@@ -1366,3 +1366,132 @@ test('classic sidebar list scrollbar auto-hides when idle and reveals on scroll 
   assert.match(classicSidebar, /useAutoHideScrollbar/)
   assert.match(classicSidebar, /onScroll:\s*onListScroll/)
 })
+
+test('bot-browsers-lazy defers bot-browsers load, avoids duplicate openBrowser tabs, awaits ready for openBrowserUrl, and cancels pre-load serveBrowserReads', async () => {
+  const { createSource } = await import('../../ds-bot/src/client/sources.js')
+  const { STORAGE } = await import('../../ds-bot/src/client/storage.js')
+  const { createBotBrowsers, serveBrowserReads, browserAddress, blockedAddress } = await import('../ui/src/lazy-client/bot-browsers-lazy.js')
+
+  assert.equal(browserAddress('localhost:3000'), 'http://localhost:3000/')
+  assert.equal(blockedAddress('http://169.254.169.254/latest/meta-data'), true)
+  assert.equal(blockedAddress('https://example.com'), false)
+
+  const created = []
+  const bridge = {
+    acquire: async key => ({ partition: `persist:${key}` }),
+    forget: async () => {},
+    views: {
+      hold: async () => {},
+      subscribe: () => () => {},
+      place: async () => {},
+      navigate: async (_botId, _tabId, url) => ({ ok: true, url }),
+      command: async () => {},
+      focus: async () => {},
+      read: async () => '',
+      close: async () => {},
+    },
+  }
+  const storageMap = new Map([
+    [STORAGE.browsers, JSON.stringify({
+      'bot-a': {
+        active: 'tab-saved-1',
+        tabs: [{ id: 'tab-saved-1', url: 'https://saved.example.com/', title: 'Saved' }],
+      },
+    })],
+  ])
+  const storage = {
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)) },
+    removeItem: k => { storageMap.delete(k) },
+  }
+  const doc = {
+    body: { appendChild(el) { created.push(el) } },
+    createElement: () => ({ style: {}, dataset: {}, setAttribute() {}, remove() {} }),
+  }
+
+  const inst = createBotBrowsers({ bridge, createSource, storage, document: doc })
+  inst.setHolds({ 'bot-a': { held: true } })
+  assert.deepEqual(inst.holds.getSnapshot(), { 'bot-a': { held: true } })
+
+  // Stop serveBrowserReads synchronously before dynamic import settles -> must never poll.
+  let pollCalls = 0
+  const stopReads = serveBrowserReads({
+    browsers: { ...inst, openUrl: async () => ({ ok: true }) },
+    post: () => { pollCalls += 1; return Promise.resolve([]) },
+  })
+  stopReads()
+
+  // Simulate openBrowser running via whenReady before bot-browsers.js has loaded:
+  // saved tab must be restored without creating an extra blank tab.
+  let openedAfterReady = false
+  inst.whenReady((browsers) => {
+    browsers.ensureTabs('bot-a')
+    if (browsers.tabs.getSnapshot()['bot-a']?.active == null) browsers.openTab('bot-a')
+    openedAfterReady = true
+  })
+
+  const real = await inst.ready()
+  assert.ok(real)
+  assert.equal(openedAfterReady, true)
+  assert.deepEqual(inst.tabs.getSnapshot()['bot-a']?.ids, ['tab-saved-1'])
+  assert.equal(inst.tabs.getSnapshot()['bot-a']?.active, 'tab-saved-1')
+  assert.equal(pollCalls, 0, 'cancelled serveBrowserReads must not start polling after lazy load')
+
+  inst.dispose()
+})
+
+test('classic-adapter-lazy stays unloaded for bot-only hydration and preserves session memory across lazy init', async () => {
+  const { createSource } = await import('../../ds-bot/src/client/sources.js')
+  const { createClassicAdapter } = await import('../ui/src/lazy-client/classic-adapter-lazy.js')
+
+  const calls = []
+  const roster = createSource({
+    ready: true,
+    bots: [{ id: 'b1', sessionId: 'b1' }],
+    rooms: [],
+    byId: { b1: { id: 'b1', sessionId: 'b1' } },
+    roomsById: {},
+    agents: [],
+    agentsById: {},
+    agentOf: {},
+  })
+  const ui = createSource({})
+  const surface = createSource({ mode: 'bot' })
+  const sessions = createSource({ ids: [], byId: {} })
+  const shown = createSource('b1')
+
+  const adapter = createClassicAdapter({
+    call: async (name, body) => { calls.push([name, body]); return { sessions: [] } },
+    after: p => p,
+    pull: async () => {},
+    store: { roster, ui, surface, questionDrafts: new Map() },
+    sessionStore: {
+      sessions,
+      shown,
+      editRow: () => {},
+      clearShown: () => shown.set(null),
+      show: id => shown.set(id),
+    },
+    nav: { bumpNavSeq: () => {} },
+    hasBrowser: false,
+    browserTabs: createSource({}),
+    classicBrowserOwner: 'classic',
+    switchWorkspaceForSession: () => null,
+    pruneFailedSends: () => {},
+    getActions: () => ({ openSession: () => {}, openAgentSession: () => {} }),
+  })
+
+  adapter.noteTeamSession('b1')
+  assert.equal(adapter.lastTeamSession(), 'b1')
+  assert.equal(adapter.isAgentSession('b1'), false)
+  // Bot-only roster hydration must not fetch classic sessions.
+  adapter.onHydrated(roster.getSnapshot())
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(calls.length, 0)
+
+  // Calling an async session-control RPC loads the adapter and preserves lastTeamSession.
+  await adapter.extraActions.sessionControls('b1')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'session-controls')
+  assert.equal(adapter.lastTeamSession(), 'b1')
+})

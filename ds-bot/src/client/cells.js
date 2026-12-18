@@ -43,7 +43,7 @@ import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { messagePopupRoot } from './popup-ownership.js'
 import { lruGet, lruSet, memo, useRosterPick } from './memo.js'
 import { safeRenderCard, wrapCellBoundary } from './error-boundary.js'
-import { DeepViewRow } from './ui/deep-view.js'
+import { DeepViewRow } from './ui/deep-view-row.js'
 
 export { clockLabel }
 
