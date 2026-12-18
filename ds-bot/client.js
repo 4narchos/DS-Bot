@@ -27613,6 +27613,54 @@ var init_i18n = __esm({
 });
 
 // src/shared/mentions.js
+function parseFenceLead(value, lineStart, fencePos) {
+  let i = lineStart;
+  let openQuotes = 0;
+  let afterLastQuote = lineStart;
+  let hasListMarker = false;
+  let sp = 0;
+  while (i < fencePos && value.charCodeAt(i) === 32 && sp < 3) {
+    i += 1;
+    sp += 1;
+  }
+  while (i < fencePos) {
+    const c = value.charCodeAt(i);
+    if (c === 62) {
+      openQuotes += 1;
+      i += 1;
+      if (i < fencePos && value.charCodeAt(i) === 32) i += 1;
+      afterLastQuote = i;
+      hasListMarker = false;
+    } else if (c === 45 || c === 42 || c === 43) {
+      i += 1;
+      if (i >= fencePos || value.charCodeAt(i) !== 32) return null;
+      while (i < fencePos && value.charCodeAt(i) === 32) i += 1;
+      hasListMarker = true;
+      continue;
+    } else if (c >= 48 && c <= 57) {
+      let d = 0;
+      while (i < fencePos && value.charCodeAt(i) >= 48 && value.charCodeAt(i) <= 57 && d < 9) {
+        i += 1;
+        d += 1;
+      }
+      if (i >= fencePos || value.charCodeAt(i) !== 46 && value.charCodeAt(i) !== 41) return null;
+      i += 1;
+      if (i >= fencePos || value.charCodeAt(i) !== 32) return null;
+      while (i < fencePos && value.charCodeAt(i) === 32) i += 1;
+      hasListMarker = true;
+      continue;
+    } else {
+      return null;
+    }
+    let leadSp = 0;
+    while (i < fencePos && value.charCodeAt(i) === 32 && leadSp < 3) {
+      i += 1;
+      leadSp += 1;
+    }
+  }
+  const maxCloseSpaces = hasListMarker ? fencePos - afterLastQuote + 3 : 3;
+  return { openQuotes, maxCloseSpaces };
+}
 function literalSpans(text) {
   const value = String(text ?? "");
   if (value === "") return [];
@@ -27630,8 +27678,8 @@ function literalSpans(text) {
     if (s >= contentEnd) return null;
     const fenceChar = value.charCodeAt(s);
     if (s + 2 >= contentEnd || value.charCodeAt(s + 1) !== fenceChar || value.charCodeAt(s + 2) !== fenceChar) return null;
-    const lead = value.slice(lineStart, s);
-    if (!FENCE_LEAD.test(lead)) return null;
+    const leadInfo = parseFenceLead(value, lineStart, s);
+    if (leadInfo === null) return null;
     let run2 = 3;
     while (s + run2 < contentEnd && value.charCodeAt(s + run2) === fenceChar) run2 += 1;
     if (fenceChar === 96) {
@@ -27639,29 +27687,20 @@ function literalSpans(text) {
         if (value.charCodeAt(j2) === 96) return null;
       }
     }
-    let openQuotes = 0;
-    let afterLastQuote = 0;
-    for (let q2 = 0; q2 < lead.length; q2 += 1) {
-      if (lead.charCodeAt(q2) === 62) {
-        openQuotes += 1;
-        afterLastQuote = q2 + 1;
-      }
-    }
-    const tailLead = lead.slice(afterLastQuote);
-    const hasListMarker = /[-*+]|\d+[.)]/.test(tailLead);
-    const maxCloseSpaces = hasListMarker ? tailLead.length + 3 : 3;
+    const { openQuotes, maxCloseSpaces } = leadInfo;
     let j = contentEnd;
     while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
+    let prevLineEnd = contentEnd;
     let closeEnd = len2;
     while (j < len2) {
       if (value.charCodeAt(j) === 10) j += 1;
       let cPos = j;
       let matchedQuotes = 0;
       while (matchedQuotes < openQuotes) {
-        let sp = 0;
-        while (cPos < len2 && value.charCodeAt(cPos) === 32 && sp < 3) {
+        let sp2 = 0;
+        while (cPos < len2 && value.charCodeAt(cPos) === 32 && sp2 < 3) {
           cPos += 1;
-          sp += 1;
+          sp2 += 1;
         }
         if (cPos < len2 && value.charCodeAt(cPos) === 62) {
           cPos += 1;
@@ -27671,24 +27710,27 @@ function literalSpans(text) {
           break;
         }
       }
-      if (matchedQuotes === openQuotes) {
-        let sp = 0;
-        while (cPos < len2 && value.charCodeAt(cPos) === 32 && sp < maxCloseSpaces) {
-          cPos += 1;
-          sp += 1;
-        }
-        let closeRun = 0;
-        while (cPos + closeRun < len2 && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1;
-        if (closeRun >= run2) {
-          let k = cPos + closeRun;
-          while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1;
-          if (k === len2 || value.charCodeAt(k) === 10) {
-            closeEnd = k;
-            break;
-          }
+      if (matchedQuotes < openQuotes) {
+        closeEnd = prevLineEnd;
+        break;
+      }
+      let sp = 0;
+      while (cPos < len2 && value.charCodeAt(cPos) === 32 && sp < maxCloseSpaces) {
+        cPos += 1;
+        sp += 1;
+      }
+      let closeRun = 0;
+      while (cPos + closeRun < len2 && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1;
+      if (closeRun >= run2) {
+        let k = cPos + closeRun;
+        while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1;
+        if (k === len2 || value.charCodeAt(k) === 10) {
+          closeEnd = k;
+          break;
         }
       }
       while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
+      prevLineEnd = j > 0 && value.charCodeAt(j - 1) === 13 ? j - 1 : j;
     }
     return { start: s, end: closeEnd };
   };
@@ -27708,10 +27750,11 @@ function literalSpans(text) {
     }
     return -1;
   };
-  const matchLinkDestAfter = (pos, lineEnd2) => {
+  const matchLinkDestAfter = (pos, lineEnd2, lastCloseParen) => {
     if (pos >= lineEnd2) return -1;
     const next = value.charCodeAt(pos);
     if (next === 40) {
+      if (lastCloseParen < pos) return -1;
       let k = pos + 1;
       while (k < lineEnd2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
       let pDepth = 1;
@@ -27753,8 +27796,12 @@ function literalSpans(text) {
           }
           return -1;
         }
-        if (c === 40) pDepth += 1;
-        else if (c === 41) pDepth -= 1;
+        if (c === 40) {
+          pDepth += 1;
+          if (pDepth > 33) return -1;
+        } else if (c === 41) {
+          pDepth -= 1;
+        }
         k += 1;
       }
       return pDepth === 0 ? k : -1;
@@ -27791,6 +27838,7 @@ function literalSpans(text) {
       continue;
     }
     const bracketStack = [];
+    let lastCloseParen = -2;
     let p = i;
     while (p < contentEnd) {
       const c = value.charCodeAt(p);
@@ -27801,7 +27849,7 @@ function literalSpans(text) {
       if (c === 96) {
         const closeEnd = matchInlineCodeAt(p, contentEnd);
         if (closeEnd !== -1) {
-          if (bracketStack.length === 0) pushSpan(p, closeEnd);
+          pushSpan(p, closeEnd);
           p = closeEnd;
           continue;
         }
@@ -27816,7 +27864,11 @@ function literalSpans(text) {
         }
         if (c === 93 && bracketStack.length > 0) {
           const open = bracketStack.pop();
-          const linkEnd = matchLinkDestAfter(p + 1, contentEnd);
+          if (lastCloseParen === -2 && p + 1 < contentEnd && value.charCodeAt(p + 1) === 40) {
+            lastCloseParen = value.lastIndexOf(")", contentEnd - 1);
+            if (lastCloseParen < i) lastCloseParen = -1;
+          }
+          const linkEnd = matchLinkDestAfter(p + 1, contentEnd, lastCloseParen);
           if (linkEnd !== -1) {
             pushSpan(open, linkEnd);
             p = linkEnd;
@@ -27947,7 +27999,7 @@ function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) 
     return bot ? [{ start, end, bot, renamed: true }] : [];
   });
 }
-var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, FENCE_LEAD, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
+var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
 var init_mentions = __esm({
   "src/shared/mentions.js"() {
     ALL_WORDS = ["all", "everyone", "所有人", "全体"];
@@ -27962,7 +28014,6 @@ var init_mentions = __esm({
       return false;
     };
     isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
-    FENCE_LEAD = /^ {0,3}(?:(?:> ?|(?:[-*+]|\d+[.)]) +) {0,3})*$/;
     ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
     asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
     fitsAtLower = (text, at3, lower, len2, first) => {

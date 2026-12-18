@@ -373,7 +373,7 @@ const MOBILE_ZH: Record<string, string> = {
   'Could not open this link.': '无法打开该链接。',
   'Open the scheduled tasks of this chat': '打开当前对话的定时任务',
   'View and edit saved memories': '查看和编辑已保存的记忆',
-  "Side chat is only available in a Bot's private chat.": '侧边对话仅支持在 Bot 私聊中使用。',
+  "Side chat is only available in a Bot's private chat.": '旁聊仅支持在 Bot 私聊中使用。',
   '/side does not take attachments.': '/side 不支持发送附件。',
   'Write a question after /side.': '请在 /side 后面输入问题。',
   '{command} is not available in this chat.': '{command} 在当前对话中不可用。',

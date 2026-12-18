@@ -65,10 +65,19 @@ test('addresses, code and links never call', () => {
   assert.deepEqual(called('    ~~~\n    example\n\n@K'), ['K'])
   assert.deepEqual(called('[read @Chief](<https://example.com/a(b>) @K'), ['K'])
   assert.deepEqual(called('[read @Chief](<https://example.com/a(b> "docs") @K'), ['K'])
-  // Adversarial unclosed brackets must stay linear-time (no quadratic blowup).
+  // Inline code inside non-link or unclosed brackets still suppresses mentions even when links exist elsewhere.
+  assert.deepEqual(called('[note `@Chief`]\nsee [docs](https://example.com) @K'), ['K'])
+  assert.deepEqual(called('[todo `@Chief` [docs](https://example.com) @K'), ['K'])
+  // Unclosed fence inside a blockquote ends when the blockquote ends.
+  assert.deepEqual(called('> ```\n> @Chief\n\n@K'), ['K'])
+  assert.deepEqual(called('> ~~~\n> @Chief\n\n@K'), ['K'])
+  // Adversarial ReDoS & unclosed link/bracket inputs must stay strictly linear-time.
   const t0 = Date.now()
+  assert.deepEqual(called(`${'> '.repeat(40)}x\`\`\` @K`), ['K'])
   assert.deepEqual(called(`${'['.repeat(50000)}](x) @K`), ['K'])
-  assert.ok(Date.now() - t0 < 500, 'literalSpans must stay linear on 50k unclosed brackets')
+  assert.deepEqual(called(`${'[a]('.repeat(25000)} @K`), ['K'])
+  assert.deepEqual(called(`${'[a]('.repeat(25000)}) @K`), ['K'])
+  assert.ok(Date.now() - t0 < 500, 'literalSpans must stay linear on adversarial quote/bracket/paren inputs')
 })
 
 test('a file or folder reference that starts with a Bot name is not a call', () => {

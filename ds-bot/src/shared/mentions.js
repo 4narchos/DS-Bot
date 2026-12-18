@@ -22,7 +22,46 @@ const isGoesOnAt = (text, pos) => {
   return false
 }
 const isAddressBefore = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 47
-const FENCE_LEAD = /^ {0,3}(?:(?:> ?|(?:[-*+]|\d+[.)]) +) {0,3})*$/
+// Parse CommonMark blockquote/list lead before a fence marker in strict O(n) time (no backtracking regex).
+function parseFenceLead(value, lineStart, fencePos) {
+  let i = lineStart
+  let openQuotes = 0
+  let afterLastQuote = lineStart
+  let hasListMarker = false
+  let sp = 0
+  while (i < fencePos && value.charCodeAt(i) === 32 && sp < 3) { i += 1; sp += 1 }
+  while (i < fencePos) {
+    const c = value.charCodeAt(i)
+    if (c === 62 /* > */) {
+      openQuotes += 1
+      i += 1
+      if (i < fencePos && value.charCodeAt(i) === 32) i += 1
+      afterLastQuote = i
+      hasListMarker = false
+    } else if (c === 45 || c === 42 || c === 43 /* - * + */) {
+      i += 1
+      if (i >= fencePos || value.charCodeAt(i) !== 32) return null
+      while (i < fencePos && value.charCodeAt(i) === 32) i += 1
+      hasListMarker = true
+      continue
+    } else if (c >= 48 && c <= 57 /* 0-9 */) {
+      let d = 0
+      while (i < fencePos && value.charCodeAt(i) >= 48 && value.charCodeAt(i) <= 57 && d < 9) { i += 1; d += 1 }
+      if (i >= fencePos || (value.charCodeAt(i) !== 46 && value.charCodeAt(i) !== 41)) return null
+      i += 1
+      if (i >= fencePos || value.charCodeAt(i) !== 32) return null
+      while (i < fencePos && value.charCodeAt(i) === 32) i += 1
+      hasListMarker = true
+      continue
+    } else {
+      return null
+    }
+    let leadSp = 0
+    while (i < fencePos && value.charCodeAt(i) === 32 && leadSp < 3) { i += 1; leadSp += 1 }
+  }
+  const maxCloseSpaces = hasListMarker ? (fencePos - afterLastQuote) + 3 : 3
+  return { openQuotes, maxCloseSpaces }
+}
 // Code spans, fenced code blocks (``` / ~~~, including inside lists/quotes), and Markdown
 // links ([...](...) / [...][ref]) are literal text; exported so both host routing and mobile
 // composer pickers use one O(n) rule.
@@ -34,7 +73,7 @@ export function literalSpans(text) {
   const spans = []
   const len = value.length
   const matchFenceLine = (lineStart, contentEnd) => {
-    // Find the first ` or ~ after optional CommonMark quote/list markers (`FENCE_LEAD`).
+    // Find the first ` or ~ after optional CommonMark quote/list markers (strictly O(n)).
     let s = lineStart
     while (s < contentEnd) {
       const c = value.charCodeAt(s)
@@ -44,8 +83,8 @@ export function literalSpans(text) {
     if (s >= contentEnd) return null
     const fenceChar = value.charCodeAt(s)
     if (s + 2 >= contentEnd || value.charCodeAt(s + 1) !== fenceChar || value.charCodeAt(s + 2) !== fenceChar) return null
-    const lead = value.slice(lineStart, s)
-    if (!FENCE_LEAD.test(lead)) return null
+    const leadInfo = parseFenceLead(value, lineStart, s)
+    if (leadInfo === null) return null
     let run = 3
     while (s + run < contentEnd && value.charCodeAt(s + run) === fenceChar) run += 1
     // CommonMark backtick info strings cannot contain backticks; "```code```" on one line is inline code.
@@ -54,19 +93,10 @@ export function literalSpans(text) {
         if (value.charCodeAt(j) === 96) return null
       }
     }
-    let openQuotes = 0
-    let afterLastQuote = 0
-    for (let q = 0; q < lead.length; q += 1) {
-      if (lead.charCodeAt(q) === 62 /* > */) {
-        openQuotes += 1
-        afterLastQuote = q + 1
-      }
-    }
-    const tailLead = lead.slice(afterLastQuote)
-    const hasListMarker = /[-*+]|\d+[.)]/.test(tailLead)
-    const maxCloseSpaces = hasListMarker ? tailLead.length + 3 : 3
+    const { openQuotes, maxCloseSpaces } = leadInfo
     let j = contentEnd
     while (j < len && value.charCodeAt(j) !== 10) j += 1
+    let prevLineEnd = contentEnd
     let closeEnd = len
     while (j < len) {
       if (value.charCodeAt(j) === 10) j += 1
@@ -83,18 +113,22 @@ export function literalSpans(text) {
           break
         }
       }
-      if (matchedQuotes === openQuotes) {
-        let sp = 0
-        while (cPos < len && value.charCodeAt(cPos) === 32 && sp < maxCloseSpaces) { cPos += 1; sp += 1 }
-        let closeRun = 0
-        while (cPos + closeRun < len && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1
-        if (closeRun >= run) {
-          let k = cPos + closeRun
-          while (k < len && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1
-          if (k === len || value.charCodeAt(k) === 10) { closeEnd = k; break }
-        }
+      if (matchedQuotes < openQuotes) {
+        // Blockquote container ended: close the fenced block at the end of the previous line.
+        closeEnd = prevLineEnd
+        break
+      }
+      let sp = 0
+      while (cPos < len && value.charCodeAt(cPos) === 32 && sp < maxCloseSpaces) { cPos += 1; sp += 1 }
+      let closeRun = 0
+      while (cPos + closeRun < len && value.charCodeAt(cPos + closeRun) === fenceChar) closeRun += 1
+      if (closeRun >= run) {
+        let k = cPos + closeRun
+        while (k < len && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1
+        if (k === len || value.charCodeAt(k) === 10) { closeEnd = k; break }
       }
       while (j < len && value.charCodeAt(j) !== 10) j += 1
+      prevLineEnd = j > 0 && value.charCodeAt(j - 1) === 13 ? j - 1 : j
     }
     return { start: s, end: closeEnd }
   }
@@ -114,10 +148,11 @@ export function literalSpans(text) {
     }
     return -1
   }
-  const matchLinkDestAfter = (pos, lineEnd) => {
+  const matchLinkDestAfter = (pos, lineEnd, lastCloseParen) => {
     if (pos >= lineEnd) return -1
     const next = value.charCodeAt(pos)
     if (next === 40 /* ( */) {
+      if (lastCloseParen < pos) return -1
       let k = pos + 1
       while (k < lineEnd && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1
       let pDepth = 1
@@ -153,8 +188,14 @@ export function literalSpans(text) {
           }
           return -1
         }
-        if (c === 40) pDepth += 1
-        else if (c === 41) pDepth -= 1
+        if (c === 40) {
+          pDepth += 1
+          // CommonMark caps balanced parenthesis depth in link destinations at 32,
+          // which also keeps repeated unclosed `](` inputs strictly O(n).
+          if (pDepth > 33) return -1
+        } else if (c === 41) {
+          pDepth -= 1
+        }
         k += 1
       }
       return pDepth === 0 ? k : -1
@@ -189,6 +230,7 @@ export function literalSpans(text) {
     }
     // Single-pass linear scan of this line for inline code spans and balanced [...] links.
     const bracketStack = []
+    let lastCloseParen = -2
     let p = i
     while (p < contentEnd) {
       const c = value.charCodeAt(p)
@@ -196,7 +238,9 @@ export function literalSpans(text) {
       if (c === 96 /* ` */) {
         const closeEnd = matchInlineCodeAt(p, contentEnd)
         if (closeEnd !== -1) {
-          if (bracketStack.length === 0) pushSpan(p, closeEnd)
+          // Always record inline code; if an enclosing `[` closes into a link later,
+          // pushSpan pops any inner spans covered by that outer link.
+          pushSpan(p, closeEnd)
           p = closeEnd
           continue
         }
@@ -211,7 +255,11 @@ export function literalSpans(text) {
         }
         if (c === 93 /* ] */ && bracketStack.length > 0) {
           const open = bracketStack.pop()
-          const linkEnd = matchLinkDestAfter(p + 1, contentEnd)
+          if (lastCloseParen === -2 && p + 1 < contentEnd && value.charCodeAt(p + 1) === 40) {
+            lastCloseParen = value.lastIndexOf(')', contentEnd - 1)
+            if (lastCloseParen < i) lastCloseParen = -1
+          }
+          const linkEnd = matchLinkDestAfter(p + 1, contentEnd, lastCloseParen)
           if (linkEnd !== -1) {
             pushSpan(open, linkEnd)
             p = linkEnd
