@@ -77,32 +77,36 @@ function failureCode(failure) {
 // - `compat` stripped: those switches are exactly what the recovery writes, so counting
 //   them would invalidate the record the moment it is justified (#4057).
 // Endpoint, protocol, model lists and declared levels all change what the wire can
-// carry and DO invalidate. A route the directory does not know (or a host without
-// configurable providers) yields no fingerprint at all, which stores and compares as
-// `null` — a stable answer for routes whose configuration the settings plane never
-// describes.
+// carry and DO invalidate. Returns:
+// - `undefined` when settings (or the provider directory) are transiently unreadable,
+//   so callers conservatively keep any existing refusal record instead of wiping it;
+// - `null` when settings are readable but do not describe this route;
+// - a canonical JSON string otherwise (#4057 review).
 function refusalFingerprint(ctx, provider, described) {
-  if (!Array.isArray(described)) return undefined
-  let entry
+  if (!Array.isArray(described) || ctx.llm === undefined) return undefined
+  if (typeof ctx.llm.listConfigurableProviders !== 'function') return null
+  let providers
   try {
-    entry = ctx.llm?.listConfigurableProviders?.().find(item => item?.provider === provider)
+    providers = ctx.llm.listConfigurableProviders()
   } catch {
     return undefined
   }
-  if (entry === undefined || typeof entry.settingsNs !== 'string') return undefined
+  if (!Array.isArray(providers)) return undefined
+  const entry = providers.find(item => item?.provider === provider)
+  if (entry === undefined || typeof entry.settingsNs !== 'string') return null
   const section = described.find(item => item?.ns === entry.settingsNs)
-  if (section === undefined) return undefined
+  if (section === undefined) return null
   const path = Array.isArray(entry.settingsPath) ? entry.settingsPath : []
   let value = section?.value
   for (const key of path) value = value?.[key]
-  if (value === undefined) return undefined
+  if (value === undefined) return null
   const stripCompat = (input) => {
     if (Array.isArray(input)) return input.map(stripCompat)
     if (input !== null && typeof input === 'object') {
       const out = {}
-      for (const [key, item] of Object.entries(input)) {
+      for (const key of Object.keys(input).sort()) {
         if (key === 'compat') continue
-        out[key] = stripCompat(item)
+        out[key] = stripCompat(input[key])
       }
       return out
     }
@@ -269,6 +273,7 @@ export function install(rt) {
   // exact same 400 again. The record suppresses `off` for the route everywhere a
   // desired effort is resolved, until the user explicitly picks a level again or the
   // route configuration the refusal was proven against changes (#4057 review).
+  let effortEdits = 0
   const describedSettings = () => {
     try { return ctx.get?.('settings')?.describe?.({ redactSecrets: true }) } catch { return undefined }
   }
@@ -277,21 +282,25 @@ export function install(rt) {
     const ref = `${provider}/${model}`
     state.effortRefusals ??= {}
     const prior = state.effortRefusals[ref]
+    const fingerprint = refusalFingerprint(ctx, provider, describedSettings())
     state.effortRefusals[ref] = {
       at: Date.now(),
       adaptive: adaptive === true || prior?.adaptive === true,
-      fingerprint: refusalFingerprint(ctx, provider, describedSettings()) ?? null,
+      fingerprint: fingerprint === undefined ? (prior?.fingerprint ?? null) : fingerprint,
     }
   }
   // The recorded refusal of `off` on one route, or undefined when the settings it was
   // proven against no longer match — a changed endpoint, protocol, model list or level
   // declaration makes the old evidence worthless, and the level deserves one fresh
   // attempt. Compat blocks never count: they are what the recovery itself writes.
+  // When settings are transiently unreadable (`undefined`), conservatively keep the
+  // existing record rather than deleting durable evidence (#4057 review).
   const offRefusalOf = (provider, model) => {
     const ref = `${provider}/${model}`
     const record = state.effortRefusals?.[ref]
     if (record === undefined) return undefined
-    const fingerprint = refusalFingerprint(ctx, provider, describedSettings()) ?? null
+    const fingerprint = refusalFingerprint(ctx, provider, describedSettings())
+    if (fingerprint === undefined) return record
     if ((record.fingerprint ?? null) !== fingerprint) {
       delete state.effortRefusals[ref]
       return undefined
@@ -304,6 +313,7 @@ export function install(rt) {
   // record: the user owns the level choice, and a later genuine refusal re-records
   // itself on the next failure.
   rt.noteUserEffortEdit = (ref) => {
+    effortEdits += 1
     const route = splitRef(ref)
     if (route === undefined || state.effortRefusals === undefined) return
     delete state.effortRefusals[`${route.provider}/${route.model}`]
@@ -491,6 +501,9 @@ export function install(rt) {
     }
   })
   ctx.on?.('session/event', (session, event) => {
+    if (event?.type === 'model/selection' && session?.id !== undefined) {
+      advanceWriteGeneration(session.id)
+    }
     const replay = effortReplays.get(session?.id)
     if (event?.type === 'turn/start' && replay !== undefined && event.data.turn !== replay.turn) {
       // DSH opens the turn before claiming the inbox. Record bucket identity here;
@@ -564,27 +577,26 @@ export function install(rt) {
     // re-entered), so stepping up to a positive level is the continuation's first job,
     // before anything reruns the input (#4057).
     const offWireRefusal = code === 'INVALID_REQUEST' && attempt.selection?.reasoningEffort === 'off'
-    // `off` is proven dead on this route by either shape of refusal: the wire-level 400
-    // the endpoint answers it with, and the client-side UNSUPPORTED_REASONING_EFFORT a
-    // catalog `off: null` declaration raises before the request even leaves. Both prove
-    // the level unanswerable on the route AS CONFIGURED, so both are recorded for the
-    // desired-effort suppression the startup sync and fresh parts resolve with (#4057).
-    if (attempt.selection?.reasoningEffort === 'off') {
-      // The route-level record is written synchronously with the recovery, so the
-      // startup model sync and every fresh part stop re-applying the proven-dead level
-      // instead of rediscovering it with one doomed 400 per restart (#4057 review).
-      noteOffRefusal(route.provider, route.model, { adaptive: evidence.adaptive })
-    }
     // An endpoint that itself demands adaptive thinking cannot serve ANY positive level
     // in the budget wire shape either — the step-up would re-ask the exact shape it
     // just refused. Declaring the adaptive compat on the route's model entry first is
     // what makes the positive level real (#4057 review).
-    const compatWrite = offWireRefusal && evidence.adaptive
-      ? Promise.resolve(rt.enableAdaptiveCompat?.(route.provider, route.model)).then(written => written === true, (error) => {
+    const compatWrite = offWireRefusal && evidence.adaptive && typeof rt.enableAdaptiveCompat === 'function'
+      ? Promise.resolve(rt.enableAdaptiveCompat(route.provider, route.model)).then(written => written === true, (error) => {
           rt.warn('ds-bot: the adaptive thinking compat of %s/%s could not be written: %s', route.provider, route.model, error)
           return false
         })
       : undefined
+    // `off` is proven dead on this route by either shape of refusal: the wire-level 400
+    // the endpoint answers it with, and the client-side UNSUPPORTED_REASONING_EFFORT a
+    // catalog `off: null` declaration raises before the request even leaves. When no
+    // adaptive compat write is required, record it synchronously; when an adaptive
+    // compat write IS required, defer recording until `compatReady` actually succeeds
+    // so a failed write never persists an `effortRefusals` record that lets `desiredEffort`
+    // force budget-shaped step-up after restart (#4057 review).
+    if (attempt.selection?.reasoningEffort === 'off' && compatWrite === undefined) {
+      noteOffRefusal(route.provider, route.model, { adaptive: evidence.adaptive })
+    }
     const entry = rt.live?.get(id)
     const unadmitted = attempt.admitted ? [] : attempt.messages
     const replay = step === 1 && entry?.turn === turn && unadmitted.length > 0 && !effortReplays.has(id)
@@ -609,9 +621,11 @@ export function install(rt) {
       return
     }
     // The selection generation right after the clear: any later select — a user pick
-    // in the Bot's settings or another sync write — advances it, and the step-up below
-    // must then not overwrite what the user chose while the recovery waited.
+    // in the Bot's settings, a direct DSH model picker write, or another sync write —
+    // advances it, and the step-up below must then not overwrite what the user chose
+    // while the recovery waited.
     const generationAfterClear = writeGenerationOf(id)
+    const effortEditsBeforeWait = effortEdits
     void (async () => {
       // A wire-level 'off' refusal heals only by asking a positive level: the cleared
       // selection and `off` reach the wire the same way (omission) wherever no profile
@@ -623,18 +637,21 @@ export function install(rt) {
       // default is the documented landing.
       if (offWireRefusal && !readOnly()) {
         try {
-          const compatReady = compatWrite === undefined ? false : await compatWrite
-          const reasoning = await reasoningOf(`${route.provider}/${route.model}`)
-          const positive = reasoning?.efforts?.find(effort => effort.id !== 'off')?.id
-          const live = agent.model.current()
-          const writeGeneration = writeGenerationOf(id)
-          // The user re-asserting any level while the recovery waited (even the
-          // byte-identical default, which no equality check can see) owns the Session;
-          // stepping up over that pick would silently undo it (#4057 review).
-          if (positive !== undefined && live !== undefined && sameSelection(live, route) && writeGeneration === generationAfterClear) {
-            if (compatWrite !== undefined && !compatReady) {
-              rt.warn('ds-bot: the positive thinking level for %s could not be made wire-compatible; keeping the cleared selection', id)
-            } else {
+          const compatReady = compatWrite === undefined ? true : await compatWrite
+          if (!compatReady) {
+            rt.warn('ds-bot: the positive thinking level for %s could not be made wire-compatible; keeping the cleared selection', id)
+          } else {
+            if (compatWrite !== undefined && effortEdits === effortEditsBeforeWait) {
+              noteOffRefusal(route.provider, route.model, { adaptive: evidence.adaptive })
+            }
+            const reasoning = await reasoningOf(`${route.provider}/${route.model}`)
+            const positive = reasoning?.efforts?.find(effort => effort.id !== 'off')?.id
+            const live = agent.model.current()
+            const writeGeneration = writeGenerationOf(id)
+            // The user re-asserting any level while the recovery waited (even the
+            // byte-identical default, which no equality check can see) owns the Session;
+            // stepping up over that pick would silently undo it (#4057 review).
+            if (positive !== undefined && live !== undefined && sameSelection(live, route) && writeGeneration === generationAfterClear) {
               agent.model.select({ ...route, reasoningEffort: positive })
               recordSelection(id, { ...route, reasoningEffort: positive })
               sessionSelections.set(id, { ...route, reasoningEffort: positive })
@@ -1345,6 +1362,7 @@ export function install(rt) {
   async function selectOnAgent(sessionId, route) {
     const service = llm()
     if (typeof service?.resolveCallConfig !== 'function') return undefined
+    advanceWriteGeneration(sessionId)
     const run = async () => {
       const agent = typeof rt.resolveAgent === 'function'
         ? await rt.resolveAgent(sessionId)
@@ -1374,6 +1392,7 @@ export function install(rt) {
         throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
       }
       if (llm() === undefined || readOnly()) return { selected: { ...selected } }
+      advanceWriteGeneration(sessionId)
       agent.model.select(selected)
       const sessions = serviceOf(ctx, 'sessions')
       if (agent.session !== undefined && typeof sessions?.flush === 'function') {
@@ -1415,6 +1434,7 @@ export function install(rt) {
       let direct = false
       const select = async () => {
         try {
+          advanceWriteGeneration(sessionId)
           const applied = await selectOnAgent(sessionId, route)
           if (applied !== undefined) {
             direct = true

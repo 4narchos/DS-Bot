@@ -7,6 +7,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as PiAiPlugin from '@deepseek-ai/dsh-llm-pi-ai'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { install as installModels } from '../src/host/models.js'
+import { offEffortRefusalOf } from '../src/host/overload.js'
 import { install as installProviders } from '../src/host/providers.js'
 
 // #4057 end-to-end wire proof: a custom anthropic-messages route whose endpoint
@@ -223,4 +224,136 @@ test('#4057 wire: a historical thinking-block 400 inside messages[] never clears
   assert.deepEqual(agent.model.current(), { provider: 'custom', model: 'm', reasoningEffort: 'off' }, 'a history-shape 400 must not clear the off level')
   assert.equal(captured.length, 1)
   assert.equal(settings.mutations.length, 0)
+})
+
+test('#4057 review P1-1/P1-2: offEffortRefusalOf extracts adaptive with param=thinking, narrows output_config to output_config.effort, and excludes RFC 6901 pointers', () => {
+  // P1-1: structured param: "thinking" must NOT short-circuit before scanning text for adaptive evidence.
+  assert.deepEqual(
+    offEffortRefusalOf({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      param: 'thinking',
+      message: GATEWAY_REFUSAL,
+    }),
+    { refusal: true, adaptive: true },
+    'structured param=thinking with adaptive wording must preserve adaptive: true',
+  )
+  assert.deepEqual(
+    offEffortRefusalOf({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      message: `400 ${JSON.stringify({ error: { type: 'invalid_request_error', param: 'thinking', message: GATEWAY_REFUSAL } })}`,
+    }),
+    { refusal: true, adaptive: true },
+    'embedded JSON param=thinking with adaptive wording must preserve adaptive: true',
+  )
+  // Prefix exclusion must still beat positive param match.
+  assert.deepEqual(
+    offEffortRefusalOf({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      param: 'thinking',
+      error: { pointer: '/messages/0/content/0' },
+      message: GATEWAY_REFUSAL,
+    }),
+    { refusal: false, adaptive: false },
+    'messages/tools prefix exclusion must override positive param match',
+  )
+
+  // P1-2: output_config matches ONLY output_config.effort, never output_config.format / output_config.schema / bare output_config.
+  for (const param of ['output_config', 'output_config.format', 'output_config.schema', '/output_config/format']) {
+    assert.deepEqual(
+      offEffortRefusalOf({ code: 'INVALID_REQUEST', status: 400, param, message: 'invalid json schema' }),
+      { refusal: false, adaptive: false },
+      `param ${param} must not match as an off-effort refusal`,
+    )
+  }
+  for (const param of ['output_config.effort', '/output_config/effort']) {
+    assert.deepEqual(
+      offEffortRefusalOf({ code: 'INVALID_REQUEST', status: 400, param, message: 'unsupported value' }),
+      { refusal: true, adaptive: false },
+      `param ${param} must still match as an off-effort refusal`,
+    )
+  }
+
+  // P1-2: RFC 6901 JSON Pointer leading "/" for /messages/... and /tools/... must exclude before text negation matches.
+  assert.deepEqual(
+    offEffortRefusalOf({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      pointer: '/messages/0/content/0',
+      message: 'invalid thinking block in conversation history',
+    }),
+    { refusal: false, adaptive: false },
+    'JSON Pointer /messages/... must exclude before OFF_REFUSAL_NEGATED matches',
+  )
+  assert.deepEqual(
+    offEffortRefusalOf({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      pointer: '/tools/0/input_schema',
+      message: 'invalid reasoning parameter in schema',
+    }),
+    { refusal: false, adaptive: false },
+    'JSON Pointer /tools/... must exclude before OFF_REFUSAL_NEGATED matches',
+  )
+})
+
+test('#4057 wire P1-1: structured param=thinking + adaptive message still enables adaptive compat on the wire', { timeout: 20_000 }, async (t) => {
+  const { agent, captured, settings } = await bootWireRoute(t, (body, res) => {
+    const type = body.thinking?.type
+    if (type === 'disabled' || type === 'enabled') {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', param: 'thinking', message: GATEWAY_REFUSAL } }))
+      return
+    }
+    return anthropicSuccess(res)
+  })
+  agent.model.select({ provider: 'custom', model: 'm', reasoningEffort: 'off' })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'first input' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+
+  assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === 'low'), true, 'steps up to first positive level')
+  assert.equal(settings.read().custom?.models?.[0]?.compat?.forceAdaptiveThinking, true, 'param=thinking + adaptive wording must write adaptive compat')
+
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'second input' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  assert.equal(captured.length, 2)
+  assert.equal(captured[1].body.thinking?.type, 'adaptive')
+  assert.deepEqual(captured[1].body.output_config, { effort: 'low' })
+})
+
+test('#4057 wire P1-4: refusalFingerprint preserves record on transient unreadable settings and invalidates when settings omit route', { timeout: 20_000 }, async (t) => {
+  const { rt, agent, settings } = await bootWireRoute(t, (body, res) => {
+    const type = body.thinking?.type
+    if (type === 'disabled' || type === 'enabled') return anthropicRefusal(res, GATEWAY_REFUSAL)
+    return anthropicSuccess(res)
+  })
+  agent.model.select({ provider: 'custom', model: 'm', reasoningEffort: 'off' })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'first input' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === 'low'), true)
+  assert.ok(rt.state.effortRefusals?.['custom/m']?.fingerprint, 'recorded refusal carries a concrete settings fingerprint')
+
+  // Transient unreadable settings (describe throws) must conservatively keep the record without deleting it.
+  const originalDescribe = settings.describe
+  settings.describe = () => { throw new Error('settings store temporarily unavailable') }
+  try {
+    assert.ok(rt.offRefusalOf('custom', 'm') !== undefined, 'transient settings error must keep stored refusal record')
+    assert.ok(rt.state.effortRefusals?.['custom/m'] !== undefined, 'transient settings error must never delete stored refusal record')
+  } finally {
+    settings.describe = originalDescribe
+  }
+
+  // Readable settings that still describe the route still match.
+  assert.ok(rt.offRefusalOf('custom', 'm') !== undefined)
+
+  // Readable settings that no longer describe the route yield null and invalidate the stored record.
+  settings.describe = () => [{ ns: 'llm-pi-ai', revision: 99, value: { providers: {} }, user: { providers: {} }, base: { providers: {} } }]
+  try {
+    assert.equal(rt.offRefusalOf('custom', 'm'), undefined, 'readable settings without the route must invalidate the old refusal')
+    assert.equal(rt.state.effortRefusals?.['custom/m'], undefined)
+  } finally {
+    settings.describe = originalDescribe
+  }
 })

@@ -264,29 +264,33 @@ export function isOutputConfigLimitMessage(message) {
 // block the endpoint rejects inside `messages`, fails identically no matter which
 // reasoning level the new request asks for, so dropping `off` for it would heal nothing
 // (#4057 review). Such failures are excluded before any positive match is read.
-const OFF_REFUSAL_PATH_EXCLUSION = /\btools\s*(?:\[\s*\d+\s*\]|\.\s*[\w\d])|\bmessages\s*(?:\[\s*\d+\s*\]|\.\s*[\w\d]|\s*:)/i
+const OFF_REFUSAL_PATH_EXCLUSION = /\btools\s*(?:\[\s*\d+\s*\]|\.\s*[\w\d])|\bmessages\s*(?:\[\s*\d+\s*\]|\.\s*[\w\d]|\s*:)|(?:^|[\s"'`(])\/(?:tools|messages)\/\s*[\w\d]/i
 const OFF_REFUSAL_TOOL_WORDING = /\btool_use\b|\btool_calls?\b|\btool\s+(?:schema|definition)s?\b/i
-const OFF_REFUSAL_PARAM_PREFIX = /^(?:tools|messages)(?:\b|[.[\]]|$)/i
+const OFF_REFUSAL_PARAM_PREFIX = /^\/?(?:tools|messages)(?:\b|[.[\]/]|$)/i
 // The request-level reasoning parameters a refusal may legitimately accuse: pi-ai's
 // anthropic-messages wire writes `thinking` (+ `output_config.effort`) or nothing,
 // OpenAI-compatible wires write `reasoning_effort`/`reasoning`, and older Anthropic
 // wires write `thinking.budget_tokens` — all bare top-level parameter names or direct
-// children of them. A param path into `tools`/`messages` never reaches here.
-const OFF_REFUSAL_PARAM = /^(?:thinking|reasoning|reasoning_effort|output_config)(?:\s*(?:[[.]|$))/i
+// children of them (`output_config` narrowed to `output_config.effort` so unrelated
+// `output_config.format` / `output_config.schema` 400s never misclassify).
+const OFF_REFUSAL_PARAM = /^\/?(?:(?:thinking|reasoning|reasoning_effort)(?:\s*(?:[[./]|$))|output_config(?:\s*\.\s*effort|\s*\[\s*['"]?effort['"]?\s*\]|\/effort)(?:\s*(?:[[./]|$)))/i
 function offRefusalParamOf(value) {
   if (typeof value !== 'string' || value.trim() === '') return false
   const param = value.trim()
   if (OFF_REFUSAL_PARAM_PREFIX.test(param)) return false
   return OFF_REFUSAL_PARAM.test(param)
 }
-function structuredRefusalParam(detail) {
-  if (detail === null || typeof detail !== 'object') return undefined
+function structuredRefusalParams(detail, seen = new Set(), depth = 0) {
+  if (detail === null || typeof detail !== 'object' || depth >= 4 || seen.has(detail)) return []
+  seen.add(detail)
+  const params = []
   for (const field of [detail.param, detail.parameter, detail.path, detail.pointer, detail.field]) {
-    if (typeof field === 'string' && field.trim() !== '') return field
+    if (typeof field === 'string' && field.trim() !== '') params.push(field.trim())
   }
-  const error = detail.error
-  if (error !== null && typeof error === 'object') return structuredRefusalParam(error)
-  return undefined
+  for (const nested of [detail.error, detail.details]) {
+    if (nested !== null && typeof nested === 'object') params.push(...structuredRefusalParams(nested, seen, depth + 1))
+  }
+  return params
 }
 
 // Sentences in which the thinking/reasoning words name a tool or the conversation
@@ -347,19 +351,23 @@ function offRefusalEvidenceOf(error, message) {
   if (typeof message === 'string' && message !== '') texts.push(message)
   const body = typeof message === 'string' ? parseEmbeddedJsonObject(message) : undefined
   const details = []
-  if (error !== null && typeof error === 'object') details.push(error)
+  if (error !== null && typeof error === 'object') {
+    details.push(error)
+    if (error.error !== null && typeof error.error === 'object') details.push(error.error)
+    if (error.details !== null && typeof error.details === 'object') details.push(error.details)
+    if (error.failure !== null && typeof error.failure === 'object') details.push(error.failure)
+  }
   if (body !== undefined) details.push(body, body.error)
+  let refusal = false
+  let adaptive = false
   for (const detail of details) {
     if (detail === null || typeof detail !== 'object') continue
     if (typeof detail.message === 'string' && detail.message !== message) texts.push(detail.message)
-    const param = structuredRefusalParam(detail)
-    if (param !== undefined) {
-      if (OFF_REFUSAL_PARAM_PREFIX.test(param.trim())) return { refusal: false, adaptive: false, excluded: true }
-      if (offRefusalParamOf(param)) return { refusal: true, adaptive: false }
+    for (const param of structuredRefusalParams(detail)) {
+      if (OFF_REFUSAL_PARAM_PREFIX.test(param)) return { refusal: false, adaptive: false, excluded: true }
+      if (offRefusalParamOf(param)) refusal = true
     }
   }
-  let refusal = false
-  let adaptive = false
   for (const text of texts) {
     const evidence = offRefusalTextEvidence(text)
     if (evidence.refusal) refusal = true

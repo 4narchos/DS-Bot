@@ -3387,57 +3387,270 @@ test('#4057 review: a proven off refusal suppresses the level durably until the 
 // default, which no equality check can see. The per-session write generation is the
 // only witness.
 // -----------------------------------------------------------------------------
-test('#4057 review: a user selection during the recovery wait suppresses the step-up', { timeout: 8_000 }, async (t) => {
+test('#4057 review: a user selection during the recovery wait suppresses the step-up', { timeout: 12_000 }, async (t) => {
   const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
-  const efforts = []
-  const { root, rt, agent } = await bootRealDshBot(t, {
-    withReasoning: true,
-    effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
-    onTurn: async (_step, req) => {
-      efforts.push(req.reasoningEffort)
-      return req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }
-    },
-  })
-  // The recovery's compat write is the await the user's pick lands inside of: the
-  // gate is real here because the endpoint demanded adaptive thinking.
-  let release
-  const gate = new Promise(resolve => { release = resolve })
-  rt.enableAdaptiveCompat = async () => { await gate; return true }
   const route = { provider: 'mock', model: 'm' }
-  agent.model.select({ ...route, reasoningEffort: 'off' })
-  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
-  await agent.whenIdle()
-  // The refusal is already cleared, and the step-up is parked on the gated write.
-  assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === undefined), true, 'the refusal is cleared first')
-  // The user re-asserts a level of their own while the recovery waits — 'low', a
-  // pick the step-up would silently overwrite if it looked at values alone. The
-  // harness adapter's listModels omits the provider field the validation needs, so
-  // the write path is patched valid just for the pick itself and restored right
-  // after, keeping every other consumer of the harness untouched.
-  const originalListModels = root.llm.listModels
-  root.llm.listModels = async provider => (provider === 'mock' ? [{ provider: 'mock', id: 'm', name: 'm', inputModalities: ['text'] }] : originalListModels(provider))
-  try {
-    await rt.selectSessionModel('m1', { ...route, reasoningEffort: 'low' })
-  } finally {
-    root.llm.listModels = originalListModels
-  }
-  release()
-  await new Promise(resolve => setTimeout(resolve, 400))
-  assert.deepEqual(agent.model.current(), { ...route, reasoningEffort: 'low' }, 'the user pick owns the Session; the recovery must not step over it')
 
-  // Undisturbed, the same recovery does step up.
-  const { rt: rt2, agent: agent2 } = await bootRealDshBot(t, {
-    withReasoning: true,
-    effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
-    onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
-  })
-  let release2
-  rt2.enableAdaptiveCompat = async () => { await new Promise(resolve => { release2 = resolve }); return true }
-  agent2.model.select({ ...route, reasoningEffort: 'off' })
-  agent2.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
-  await agent2.whenIdle()
-  assert.equal(await waitFor(() => agent2.model.current()?.reasoningEffort === undefined), true)
-  release2()
-  assert.equal(await waitFor(() => agent2.model.current()?.reasoningEffort === 'low'), true, 'undisturbed, the recovery steps up to the first positive level')
-  await rt2.ctx.fiber.dispose()
+  // 1. User re-picks the byte-identical default `{ ...route }` (`reasoningEffort: undefined`)
+  //    through `selectSessionModel` while recovery awaits compatWrite. Without generation
+  //    tracking, `sameSelection(live, route)` is true and the recovery would overwrite it
+  //    with 'low'; with generation tracking, it stays `{ ...route }` (#4057 review P2).
+  {
+    const { root, rt, agent } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    rt.enableAdaptiveCompat = async () => { await gate; return true }
+    agent.model.select({ ...route, reasoningEffort: 'off' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === undefined), true, 'the refusal is cleared first')
+    const originalListModels = root.llm.listModels
+    root.llm.listModels = async provider => (provider === 'mock' ? [{ provider: 'mock', id: 'm', name: 'm', inputModalities: ['text'] }] : originalListModels(provider))
+    try {
+      await rt.selectSessionModel('m1', { ...route })
+    } finally {
+      root.llm.listModels = originalListModels
+    }
+    release()
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.deepEqual(agent.model.current(), { ...route }, 'byte-identical default re-pick owns the Session; the recovery must not step over it')
+    await root.fiber.dispose()
+  }
+
+  // 2. DSH picker directly calls `agent.model.select(...)` (emitting `session/event`
+  //    `model/selection` without going through `rt.selectSessionModel`) and lands back
+  //    on the byte-identical default `{ ...route }`: generation still advances.
+  {
+    const { root, rt, agent } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    rt.enableAdaptiveCompat = async () => { await gate; return true }
+    agent.model.select({ ...route, reasoningEffort: 'off' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === undefined), true)
+    agent.model.select({ ...route, reasoningEffort: 'high' })
+    agent.model.select({ ...route })
+    release()
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.deepEqual(agent.model.current(), { ...route }, 'direct DSH model/selection landing on byte-identical default suppresses step-up')
+    await root.fiber.dispose()
+  }
+
+  // 3. `selectOnAgent` in-flight awaiting `sessions.flush()` when `compatWrite` resolves:
+  //    generation must already have advanced before `selectOnAgent` / `sessions.flush()`.
+  {
+    const { root, rt, agent } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    let releaseCompat
+    const compatGate = new Promise(resolve => { releaseCompat = resolve })
+    rt.enableAdaptiveCompat = async () => { await compatGate; return true }
+    agent.model.select({ ...route, reasoningEffort: 'off' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === undefined), true)
+
+    let flushEntered
+    const flushEnteredPromise = new Promise(resolve => { flushEntered = resolve })
+    let releaseFlush
+    const flushGate = new Promise(resolve => { releaseFlush = resolve })
+    const originalFlush = root.sessions.flush.bind(root.sessions)
+    let holdNextFlush = true
+    root.sessions.flush = async (session) => {
+      if (holdNextFlush) {
+        holdNextFlush = false
+        flushEntered()
+        await flushGate
+      }
+      return originalFlush(session)
+    }
+    const originalListModels = root.llm.listModels
+    root.llm.listModels = async provider => (provider === 'mock' ? [{ provider: 'mock', id: 'm', name: 'm', inputModalities: ['text'] }] : originalListModels(provider))
+    try {
+      const pendingSelect = rt.selectSessionModel('m1', { ...route })
+      await flushEnteredPromise
+      // Compat write resolves WHILE `selectOnAgent` is still parked inside `sessions.flush()`.
+      releaseCompat()
+      await new Promise(resolve => setTimeout(resolve, 250))
+      releaseFlush()
+      await pendingSelect
+    } finally {
+      root.llm.listModels = originalListModels
+      root.sessions.flush = originalFlush
+    }
+    await new Promise(resolve => setTimeout(resolve, 250))
+    assert.deepEqual(agent.model.current(), { ...route }, 'in-flight selectOnAgent awaiting sessions.flush() must not be overwritten by recovery step-up')
+    await root.fiber.dispose()
+  }
+
+  // 4. Undisturbed, the same recovery does step up.
+  {
+    const { rt: rt2, agent: agent2 } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    let release2
+    rt2.enableAdaptiveCompat = async () => { await new Promise(resolve => { release2 = resolve }); return true }
+    agent2.model.select({ ...route, reasoningEffort: 'off' })
+    agent2.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent2.whenIdle()
+    assert.equal(await waitFor(() => agent2.model.current()?.reasoningEffort === undefined), true)
+    release2()
+    assert.equal(await waitFor(() => agent2.model.current()?.reasoningEffort === 'low'), true, 'undisturbed, the recovery steps up to the first positive level')
+    await rt2.ctx.fiber.dispose()
+  }
+})
+
+test('#4057 review P1-4: failed compatWrite never writes durable effortRefusals so desiredEffort cannot bypass compatReady', { timeout: 8_000 }, async (t) => {
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const route = { provider: 'mock', model: 'm' }
+
+  for (const mode of ['returns-false', 'throws']) {
+    const { root, rt, agent } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    rt.enableAdaptiveCompat = mode === 'returns-false'
+      ? async () => false
+      : async () => { throw new Error('settings conflict') }
+    agent.model.select({ ...route, reasoningEffort: 'off' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    await new Promise(resolve => setTimeout(resolve, 300))
+
+    assert.deepEqual(agent.model.current(), route, `${mode}: failed compatWrite keeps cleared selection`)
+    assert.equal(rt.state.effortRefusals?.['mock/m'], undefined, `${mode}: failed compatWrite must never persist effortRefusals`)
+    assert.equal(
+      await rt.desiredEffort({ workDir: '/tmp', effort: 'off' }, 'mock/m'),
+      'off',
+      `${mode}: desiredEffort must not bypass compatReady after compatWrite failure`,
+    )
+    await root.fiber.dispose()
+  }
+})
+
+test('#4057 review P1-3: summaryThrough splits offRetried from sizeRetried, and askSteward preserves structured fields & honors offRefusalOf', { timeout: 12_000 }, async (t) => {
+  const big = 'Checkpoint off-then-size context block. '.repeat(1_500)
+  const off400 = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const size413 = { code: 'REQUEST_TOO_LARGE', status: 413, message: 'request entity too large' }
+
+  // 1. summaryThrough: call 1 carries 'off' -> fails with offRejection -> offRetried retries at 'high' ->
+  //    fails with 413 sizeFailure -> sizeRetried MUST STILL fire (compacted/shorter at 'high') and succeed!
+  {
+    const checkpointEfforts = []
+    let checkpointCall = 0
+    const { root, rt, agent, runTurn } = await bootRealDshBot(t, {
+      contextWindow: 50_000,
+      defaultMaxTokens: 4_000,
+      checkRatio: 0.4,
+      withPruner: false,
+      onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'continue' }) }),
+      onCheckpoint: async (record) => {
+        checkpointCall += 1
+        checkpointEfforts.push(record.reasoningEffort)
+        if (checkpointCall === 1) return { error: off400 }
+        if (checkpointCall === 2) return { error: size413 }
+        return { text: '- Done: compacted after off then size retry' }
+      },
+      onTurn: (step) => {
+        if (step === 1) return { toolCall: { id: 'tc-os1', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+        return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+      },
+    })
+    agent.model.select({ provider: 'mock', model: 'm', reasoningEffort: 'off' })
+    await runTurn(`Continue work: ${big}`)
+    await rt.ctx.get('agents').get('m1').whenIdle()
+    assert.deepEqual(checkpointEfforts, ['off', 'high', 'high'], 'first-round offRejection must not consume sizeFailure retry budget in summaryThrough')
+    await root.fiber.dispose()
+  }
+
+  // 2. askSteward preserves structured param="thinking" (even with generic message) -> retries at 'high'
+  {
+    const stewardEfforts = []
+    const { root, rt, calls, runTurn } = await bootRealDshBot(t, {
+      contextWindow: 50_000,
+      defaultMaxTokens: 4_000,
+      checkRatio: 0.4,
+      withPruner: false,
+      onSteward: async (record) => {
+        stewardEfforts.push(record.reasoningEffort)
+        if (record.reasoningEffort === 'off') {
+          return { error: { code: 'INVALID_REQUEST', status: 400, param: 'thinking', message: 'unsupported parameter value' } }
+        }
+        return { text: JSON.stringify({ action: 'compact', reason: 'continue' }) }
+      },
+      onCheckpoint: async () => ({ text: '- Done: compacted after structured param steward retry' }),
+      onTurn: (step) => {
+        if (step === 1) return { toolCall: { id: 'tc-sp1', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+        return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+      },
+    })
+    await runTurn(`Continue work: ${big}`)
+    await rt.ctx.get('agents').get('m1').whenIdle()
+    assert.deepEqual(stewardEfforts, ['off', 'high'], 'askSteward must preserve structured param so off refusal retries at positive level')
+    assert.ok(calls.some(c => c.kind === 'checkpoint'))
+    await root.fiber.dispose()
+  }
+
+  // 3. askSteward preserves structured pointer="/messages/0/content/0" exclusion -> must NOT retry
+  {
+    const stewardEfforts = []
+    const { root, rt, runTurn } = await bootRealDshBot(t, {
+      contextWindow: 50_000,
+      defaultMaxTokens: 4_000,
+      checkRatio: 0.4,
+      withPruner: false,
+      onSteward: async (record) => {
+        stewardEfforts.push(record.reasoningEffort)
+        return { error: { code: 'INVALID_REQUEST', status: 400, pointer: '/messages/0/content/0', message: 'invalid thinking block' } }
+      },
+      onCheckpoint: async () => ({ text: '- Done: fallback' }),
+      onTurn: (step) => {
+        if (step === 1) return { toolCall: { id: 'tc-sp2', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+        return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+      },
+    })
+    await runTurn(`Continue work: ${big}`)
+    await rt.ctx.get('agents').get('m1').whenIdle()
+    assert.deepEqual(stewardEfforts, ['off'], 'askSteward must preserve pointer exclusion and avoid false off retry')
+    await root.fiber.dispose()
+  }
+
+  // 4. notePlan reads rt.offRefusalOf: when mock/m already has a recorded refusal, askSteward skips doomed 'off' hop directly
+  {
+    const stewardEfforts = []
+    const { root, rt, runTurn } = await bootRealDshBot(t, {
+      contextWindow: 50_000,
+      defaultMaxTokens: 4_000,
+      checkRatio: 0.4,
+      withPruner: false,
+      onSteward: async (record) => {
+        stewardEfforts.push(record.reasoningEffort)
+        return { text: JSON.stringify({ action: 'compact', reason: 'continue' }) }
+      },
+      onCheckpoint: async () => ({ text: '- Done: skipped doomed off' }),
+      onTurn: (step) => {
+        if (step === 1) return { toolCall: { id: 'tc-sp3', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+        return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+      },
+    })
+    rt.state.effortRefusals = { 'mock/m': { at: Date.now(), adaptive: true, fingerprint: null } }
+    await runTurn(`Continue work: ${big}`)
+    await rt.ctx.get('agents').get('m1').whenIdle()
+    assert.deepEqual(stewardEfforts, ['high'], 'known off-refusing route must skip doomed off first hop in askSteward via notePlan')
+    await root.fiber.dispose()
+  }
 })

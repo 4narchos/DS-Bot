@@ -28,7 +28,7 @@ function* chunksOf(reply) {
 
 // A Bot's own chat part with the note writer around it. `replies` are answered in
 // order by the model stream; `info` holds resolveModelInfo per route.
-async function switchPart({ replies, info = {}, fallback, route = {}, oldNote, retryPolicy, history, folder = false }) {
+async function switchPart({ replies, info = {}, fallback, route = {}, oldNote, retryPolicy, history, folder = false, offRefusalOf }) {
   const requests = []
   const warnings = []
   const infos = []
@@ -134,6 +134,7 @@ async function switchPart({ replies, info = {}, fallback, route = {}, oldNote, r
     createSession: async () => 's2',
     desiredModel: async subject => subject.model,
     desiredEffort: async () => undefined,
+    ...(offRefusalOf === undefined ? {} : { offRefusalOf }),
     selectSessionModel: async (id, picked) => { selected.push([id, picked]) },
     applyModel: async () => {},
     applyPermission: async () => {},
@@ -481,4 +482,90 @@ test('#4057 review: the confirmed-off recovery fires once outside the attempt bu
   })
   assert.deepEqual(broad.requests.map(request => request.reasoningEffort), ['high', 'off'], 'a bare 400 on the off ask earns no positive retry')
   assert.equal(broad.requests.length, 2)
+})
+
+test('#4057 review P1-3: attempt-1 offRejection keeps full NOTE_ATTEMPTS budget, preserves structured failure fields, and honors offRefusalOf', async () => {
+  const refusal = { code: 'INVALID_REQUEST', status: 400, message: 'custom/m requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const info = { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } }
+
+  // 1. Attempt 1 carries 'off', fails with offRejection -> retries at 'low' without consuming NOTE_ATTEMPTS.
+  //    Then THAT 'low' ask returns empty (attempt 1) -> STILL has attempt 2 to retry and succeed!
+  const attempt1OffThenEmpty = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: refusal },
+      { text: '', kind: 'stop' },
+      { text: note('attempt1-off-budget-preserved') },
+    ],
+    info,
+    route: { reasoningEffort: 'off' },
+    oldNote: note('stale'),
+  })
+  assert.deepEqual(
+    attempt1OffThenEmpty.requests.map(r => r.reasoningEffort),
+    ['off', 'low', 'low'],
+    'attempt-1 offRejection must not spend NOTE_ATTEMPTS budget needed for content retry',
+  )
+  assert.match(attempt1OffThenEmpty.packageText, /attempt1-off-budget-preserved/)
+
+  // 2. Attempt 1 carries 'off', fails with offRejection -> retries at 'low' (attempt 1) ->
+  //    hits 413 sizeFailure -> STILL has attempt 2 to compact & retry and succeed!
+  const attempt1OffThenSize = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: refusal },
+      { text: '', kind: 'error', failure: { code: 'REQUEST_TOO_LARGE', status: 413, message: 'request entity too large' } },
+      { text: note('attempt1-off-then-size') },
+    ],
+    info,
+    route: { reasoningEffort: 'off' },
+    oldNote: note('stale'),
+  })
+  assert.deepEqual(
+    attempt1OffThenSize.requests.map(r => r.reasoningEffort),
+    ['off', 'low', 'low'],
+    'attempt-1 offRejection must not spend the size retry budget',
+  )
+  assert.match(attempt1OffThenSize.packageText, /attempt1-off-then-size/)
+
+  // 3. noteThrough preserves structured failure fields (param / pointer / error / cause / details):
+  //    - positive evidence via param: "thinking" even when message is generic
+  const structuredPositive = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, param: 'thinking', message: 'unsupported parameter value' } },
+      { text: note('structured-param-recovered') },
+    ],
+    info,
+    route: { reasoningEffort: 'high' },
+    oldNote: note('stale'),
+  })
+  assert.deepEqual(structuredPositive.requests.map(r => r.reasoningEffort), ['high', 'off', 'low'])
+  assert.match(structuredPositive.packageText, /structured-param-recovered/)
+
+  //    - exclusion evidence via pointer: "/messages/0/content/0" must survive wrapping so
+  //      "invalid thinking block" is NOT misclassified as an off refusal
+  const structuredExcluded = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, pointer: '/messages/0/content/0', message: 'invalid thinking block' } },
+      { text: note('must-not-retry-excluded') },
+    ],
+    info,
+    route: { reasoningEffort: 'high' },
+    oldNote: note('earlier'),
+  })
+  assert.deepEqual(structuredExcluded.requests.map(r => r.reasoningEffort), ['high', 'off'], 'preserved pointer exclusion must prevent false off-recovery')
+  assert.equal(structuredExcluded.requests.length, 2)
+
+  // 4. notePlan checks rt.offRefusalOf: known off-refusing route skips doomed 'off' first hop directly.
+  const knownRefused = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: note('skipped-doomed-off') },
+    ],
+    info,
+    route: { reasoningEffort: 'high' },
+    offRefusalOf: (provider, model) => (provider === 'deepseek' && model === 'v4' ? { at: 1, adaptive: true, fingerprint: null } : undefined),
+  })
+  assert.deepEqual(knownRefused.requests.map(r => r.reasoningEffort), ['high', 'low'], 'notePlan must skip doomed off hop when route refusal is already known')
+  assert.match(knownRefused.packageText, /skipped-doomed-off/)
 })

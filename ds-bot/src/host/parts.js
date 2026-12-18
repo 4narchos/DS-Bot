@@ -1385,12 +1385,28 @@ export function install(rt) {
   // 'off' is config-declared support, not verified wire behavior — an adaptive-only
   // model (claude-opus-5-5) or a strict gateway rejects it with a 400, and asking for
   // it again would repeat the exact same rejection (#4057).
+  function finishFailureError(finish) {
+    const failure = finish?.failure
+    const err = new Error(
+      failure?.message ?? finish?.kind ?? 'error',
+      failure?.cause !== undefined ? { cause: failure.cause } : undefined,
+    )
+    if (failure !== null && typeof failure === 'object') {
+      for (const key of ['code', 'status', 'statusCode', 'param', 'parameter', 'path', 'pointer', 'field', 'error', 'details']) {
+        if (failure[key] !== undefined) err[key] = failure[key]
+      }
+      err.failure = failure
+    }
+    return err
+  }
+
   async function notePlan(route, { skipOff = false } = {}) {
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
     const efforts = info?.reasoning?.efforts ?? []
     const nonOff = efforts.find(entry => entry.id !== 'off')?.id
+    const knownOffRefusal = Boolean(route?.provider && route?.model && rt.offRefusalOf?.(route.provider, route.model) !== undefined)
     const effort = efforts.length === 0 ? undefined
-      : !skipOff && efforts.some(entry => entry.id === 'off') ? 'off' : nonOff
+      : !skipOff && !knownOffRefusal && efforts.some(entry => entry.id === 'off') ? 'off' : nonOff
     const limit = route.maxTokens ?? info?.defaultMaxTokens ?? NOTE_RETRY_MAX_TOKENS
     const resolved = await contextRuntime.resolveWindow?.(undefined, { route, info }).catch(() => undefined)
     const window = Number.isInteger(resolved?.window) && resolved.window > 0 ? resolved.window : undefined
@@ -1635,11 +1651,12 @@ export function install(rt) {
       const windowCap = Number.isInteger(window) && window > 0 ? Math.max(512, Math.floor(window * 0.25)) : NOTE_RETRY_MAX_TOKENS
       const retryBudget = Math.min(NOTE_RETRY_MAX_TOKENS, limit, windowCap)
       const dropTools = withoutTools || compactInput
+      const knownOffRefusal = Boolean(route?.provider && route?.model && rt.offRefusalOf?.(route.provider, route.model) !== undefined)
       // The verbatim full-prefix ask must never survive a confirmed 'off' refusal: it
       // inherits the session route byte for byte, so with the route itself configured
       // at 'off' it would resend the exact rejected shape and the recovery could loop
       // forever (#4057 review).
-      const keepPrefix = !dropTools && !lowerEffort && !(skipOff && route.reasoningEffort === 'off')
+      const keepPrefix = !dropTools && !lowerEffort && !((skipOff || knownOffRefusal) && route.reasoningEffort === 'off')
       // The full-prefix ask inherits the session route verbatim, so its effort is the
       // configured one; a stepped-down ask goes out at the planned level.
       effortAsked.off = keepPrefix ? route.reasoningEffort === 'off' : effort === 'off'
@@ -1688,10 +1705,7 @@ export function install(rt) {
       }
       const finish = assembler.finish
       if (finish.kind === 'error' || finish.kind === 'aborted') {
-        const err = new Error(finish.failure?.message ?? finish.kind)
-        if (finish.failure?.code !== undefined) err.code = finish.failure.code
-        if (finish.failure?.status !== undefined) err.status = finish.failure.status
-        throw err
+        throw finishFailureError(finish)
       }
       return { text: assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n').trim(), finish: finish.kind, usage: assembler.usage }
     }, { signal, canCompact: true, initialWithoutTools: startWithoutTools, effortAsked })
@@ -1729,10 +1743,10 @@ export function install(rt) {
     let skipOff = false
     // Whether the one off-recovery retry this chain is owed already ran. It is NOT one
     // of the NOTE_ATTEMPTS: a refusal of the thinking level is evidence about the level
-    // alone, so the retry that proves the compacted shape answers costs no budget —
-    // the full attempt count remains available for the content problems (empty notes,
-    // missing sections, output cut-offs) that retry budget exists for (#4057 review).
-    let offRecovered = false
+    // alone, so the retry that steps past `off` costs no attempt — the full attempt
+    // count remains available for the content and size problems (empty notes, missing
+    // sections, output cut-offs, 413) that retry budget exists for (#4057 review).
+    let offRetried = false
     for (let attempt = 1; attempt <= NOTE_ATTEMPTS; attempt += 1) {
       const prompt = retry === undefined ? base : `${base}\n\n${retry}`
       const routeEpoch = route?.provider && route?.model ? contextRuntime.captureRouteEpoch?.(route) : undefined
@@ -1758,13 +1772,23 @@ export function install(rt) {
             routeEpoch,
           })
         }
-        const shapeFailure = !sizeFailure && !withoutTools && isPrefixShapeError(error)
         // A request that actually carried 'off' is proven unanswerable only when the
         // refusal accuses the request-level thinking switch itself — never a bare 400,
         // which is likelier the compacted request's own shape, a content audit, or a
-        // tool schema, none of which skipping 'off' heals (#4057 review).
+        // tool schema, none of which skipping 'off' heals (#4057 review). Handle this
+        // BEFORE the shared compact/shape retry so an attempt-1 off refusal never
+        // consumes NOTE_ATTEMPTS or forces premature compaction.
         const offRejection = !sizeFailure && effortAsked?.off === true && isOffEffortRefusal(error)
-        if (attempt < NOTE_ATTEMPTS && canCompact && !compactInput && !signal?.aborted && (sizeFailure || shapeFailure || offRejection)) {
+        if (!offRetried && !skipOff && offRejection && !signal?.aborted) {
+          offRetried = true
+          skipOff = true
+          rt.warn('ds-bot: handoff note attempt %d of %d for %s on %s/%s rejected the off thinking level; retrying once at a positive level outside the attempt budget: %s',
+            attempt, NOTE_ATTEMPTS, session.id, route.provider, route.model, error?.message ?? error)
+          attempt -= 1
+          continue
+        }
+        const shapeFailure = !sizeFailure && !withoutTools && isPrefixShapeError(error)
+        if (attempt < NOTE_ATTEMPTS && canCompact && !compactInput && !signal?.aborted && (sizeFailure || shapeFailure)) {
           compactInput = true
           withoutTools = true
           lowerEffort = true
@@ -1772,7 +1796,7 @@ export function install(rt) {
           // asked for: a config-declared 'off' effort is omission-on-the-wire, which an
           // adaptive-only model or strict gateway refuses. The retry must not ask it
           // again, or it dies on the exact same 400 (#4057).
-          skipOff = skipOff || shapeFailure || offRejection
+          skipOff = skipOff || shapeFailure
           problem = sizeFailure
             ? 'the conversation was too large for a full-prefix note'
             : 'the provider rejected the full-prefix note request'
@@ -1785,25 +1809,6 @@ export function install(rt) {
               : 'ds-bot: handoff note attempt %d of %d for %s on %s/%s rejected full-prefix request; retrying with compacted tool-free history: %s',
             attempt, NOTE_ATTEMPTS, session.id, route.provider, route.model, error?.message ?? error,
           )
-          continue
-        }
-        // The one confirmed-off recovery this chain is owed when the shared compact
-        // retry cannot fire — the chain is already compacted, or the attempt budget is
-        // spent. A refusal of the thinking level is evidence about the level alone, so
-        // this retry costs no attempt: the full NOTE_ATTEMPTS count stays available
-        // for the content and size problems that budget exists for (#4057 review). The
-        // retried ask reuses the compacted shape the chain degrades to anyway, at the
-        // positive level skipping 'off' plans — once.
-        if (!offRecovered && !skipOff && offRejection && !signal?.aborted) {
-          offRecovered = true
-          skipOff = true
-          compactInput = true
-          withoutTools = true
-          lowerEffort = true
-          retry = retry ?? 'Output the handoff note as plain Markdown text only, without calling any tools.'
-          rt.warn('ds-bot: handoff note attempt %d of %d for %s on %s/%s rejected the off thinking level; retrying once at a positive level outside the attempt budget: %s',
-            attempt, NOTE_ATTEMPTS, session.id, route.provider, route.model, error?.message ?? error)
-          attempt -= 1
           continue
         }
         throw error
@@ -2082,11 +2087,12 @@ export function install(rt) {
     let askedOff = false
     const callOnce = async (one, { routeMaxTokens, withoutTools = false, compactInput = false, trimmed = false, shorter = false, lowerEffort = false, plannedEffort, skipOff = false } = {}) => {
       const dropTools = withoutTools || compactInput
+      const knownOffRefusal = Boolean(one?.provider && one?.model && rt.offRefusalOf?.(one.provider, one.model) !== undefined)
       // The verbatim full-prefix ask must never survive a confirmed 'off' refusal: it
       // inherits the session route byte for byte, so with the route itself configured
       // at 'off' it would resend the exact rejected shape and the recovery could loop
       // forever (#4057 review).
-      const keepPrefix = prefixPreserved && one.sameRoute === true && !dropTools && !trimmed && !shorter && !lowerEffort && !(skipOff && one.reasoningEffort === 'off')
+      const keepPrefix = prefixPreserved && one.sameRoute === true && !dropTools && !trimmed && !shorter && !lowerEffort && !((skipOff || knownOffRefusal) && one.reasoningEffort === 'off')
       const retryPrompt = shorter ? `${prompt}\n\n${CHECKPOINT_RETRY_SHORTER}` : prompt
       const effectivePrompt = dropTools ? `${retryPrompt}\n\nOutput only the summary as plain text, without calling any tools.` : retryPrompt
       let callOptions
@@ -2140,10 +2146,7 @@ export function install(rt) {
       }
       const finish = assembler.finish
       if (finish.kind === 'error' || finish.kind === 'aborted') {
-        const err = new Error(finish.failure?.message ?? finish.kind)
-        if (finish.failure?.code !== undefined) err.code = finish.failure.code
-        if (finish.failure?.status !== undefined) err.status = finish.failure.status
-        throw err
+        throw finishFailureError(finish)
       }
       const rawOutput = assembler.blocks()
       const summary = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
@@ -2194,46 +2197,70 @@ export function install(rt) {
         throw new Error('the checkpoint was empty')
       } catch (error) {
         let failure = error
-        if (isSizeError(failure) && one?.provider && one?.model) {
-          const currentLines = !compacted
-            ? await contextRuntime.linesForSession?.(session, { route: one, checkRatio: config.checkRatio, checkTokens: config.checkTokens }).catch(() => undefined)
-            : undefined
-          contextRuntime.learnWindowCeiling?.(one, {
-            error: failure,
-            code: failure?.code ?? failure?.failure?.code,
-            status: failure?.status ?? failure?.statusCode ?? failure?.failure?.status ?? failure?.failure?.statusCode,
-            message: failure?.message ?? failure?.failure?.message,
-            lastInputTokens: !compacted ? tokensOf(session) : undefined,
-            currentHard: currentLines?.hard,
-            currentWindowSource: currentLines?.source,
-            routeEpoch,
-          })
-        }
-        // The recovery ladder: one shared degradation retry, then — when the confirmed
-        // evidence arrives only in THAT retry's own failure, or the shared retry never
-        // applied — one independent off recovery. The shared retry answers size and
-        // shape evidence by degrading the ask once; the off recovery answers the
-        // endpoint's own accusation of the thinking level by re-asking the compacted
-        // shape at a positive level, once, independent of the shared retry and of any
-        // content/output budget: a refusal of `off` is evidence about the level alone
-        // and must not spend the allowances that exist for the request's own shape
-        // (#4057 review).
-        let retried = false
+        // Two independent recovery budgets: `offRetried` answers an endpoint's own
+        // accusation of the `off` thinking level once without spending the size/shape
+        // degradation budget (`sizeRetried`), and `sizeRetried` answers size or prefix
+        // shape failures once without losing `offRetried` if the compacted retry asks
+        // `off` and gets refused (#4057 review).
+        let offRetried = false
+        let sizeRetried = false
         let sizeEvidence = false
         for (;;) {
           const sizeFailure = isSizeError(failure)
+          if (sizeFailure && one?.provider && one?.model) {
+            const currentLines = !compacted
+              ? await contextRuntime.linesForSession?.(session, { route: one, checkRatio: config.checkRatio, checkTokens: config.checkTokens }).catch(() => undefined)
+              : undefined
+            contextRuntime.learnWindowCeiling?.(one, {
+              error: failure,
+              code: failure?.code ?? failure?.failure?.code,
+              status: failure?.status ?? failure?.statusCode ?? failure?.failure?.status ?? failure?.failure?.statusCode,
+              message: failure?.message ?? failure?.failure?.message,
+              lastInputTokens: !compacted ? tokensOf(session) : undefined,
+              currentHard: currentLines?.hard,
+              currentWindowSource: currentLines?.source,
+              routeEpoch,
+            })
+          }
           // A rejection landing on an ask that actually carried 'off' proves the level
           // itself unanswerable only when the refusal accuses the request-level
           // thinking switch — never a bare 400, which is likelier the compacted
           // request's own shape (#4057 review).
           const offRejection = !sizeFailure && !offSkipped && askedOff === true && isOffEffortRefusal(failure)
+          if (!signal?.aborted && !offRetried && !offSkipped && offRejection) {
+            offRetried = true
+            offSkipped = true
+            try {
+              let res = forSwitch && index > 0 && sizeRetried
+                ? await callOnce(one, { routeMaxTokens, withoutTools: true, trimmed: true, skipOff: true })
+                : await callOnce(one, { routeMaxTokens, withoutTools, compactInput: compacted, shorter: sizeEvidence, skipOff: true })
+              rememberTruncated(res)
+              if (res.finish === 'max-tokens' && !compacted && !sizeRetried && !signal?.aborted) {
+                sizeRetried = true
+                compacted = true
+                withoutTools = true
+                res = await callOnce(one, { routeMaxTokens, withoutTools: true, compactInput: true, shorter: true, lowerEffort: true, skipOff: true })
+                rememberTruncated(res)
+              }
+              if (res.finish !== 'max-tokens' && res.summary !== '') {
+                return { summary: res.summary, rawOutput: res.rawOutput, provider: one.provider, model: one.model, usage: res.usage }
+              }
+              failure = new Error(res.finish === 'max-tokens' ? 'the checkpoint was cut off at the output limit' : 'the checkpoint was empty')
+              break
+            } catch (retryError) {
+              failure = retryError
+              continue
+            }
+          }
           const shapeFailure = !sizeFailure && !compacted && !withoutTools && isPrefixShapeError(failure)
           const sizeRetry = sizeFailure && (!compacted || (forSwitch && index > 0))
-          if (!signal?.aborted && !retried && (sizeRetry || shapeFailure || offRejection)) {
-            retried = true
+          if (!signal?.aborted && !sizeRetried && (sizeRetry || shapeFailure)) {
+            sizeRetried = true
             sizeEvidence = sizeFailure
-            const skipOff = shapeFailure || offRejection
-            offSkipped = offSkipped || skipOff
+            compacted = true
+            withoutTools = true
+            const skipOff = offSkipped || shapeFailure
+            offSkipped = skipOff
             try {
               const res = forSwitch && index > 0
                 ? await callOnce(one, { routeMaxTokens, withoutTools: true, trimmed: true, skipOff })
@@ -2247,26 +2274,6 @@ export function install(rt) {
             } catch (trimmedError) {
               failure = trimmedError
               continue
-            }
-          }
-          // The independent confirmed-off recovery: the shared retry already ran (its
-          // own failure now accusing the level — a size-driven retry never skipped
-          // 'off'), or it never applied. Reuse the same compacted shape the chain
-          // degrades to on this route, at the positive level skipping 'off' plans —
-          // exactly once (#4057 review).
-          if (!signal?.aborted && !offSkipped && offRejection) {
-            offSkipped = true
-            try {
-              const res = forSwitch && index > 0
-                ? await callOnce(one, { routeMaxTokens, withoutTools: true, trimmed: true, skipOff: true })
-                : await callOnce(one, { routeMaxTokens, withoutTools: true, compactInput: true, shorter: sizeEvidence, skipOff: true })
-              rememberTruncated(res)
-              if (res.finish !== 'max-tokens' && res.summary !== '') {
-                return { summary: res.summary, rawOutput: res.rawOutput, provider: one.provider, model: one.model, usage: res.usage }
-              }
-              failure = new Error('the checkpoint was empty')
-            } catch (trimmedError) {
-              failure = trimmedError
             }
           }
           break
@@ -2337,10 +2344,7 @@ export function install(rt) {
       const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
       const finish = assembler.finish
       if (finish.kind === 'error' || finish.kind === 'aborted') {
-        const err = new Error(finish.failure?.message ?? finish.kind)
-        if (finish.failure?.code !== undefined) err.code = finish.failure.code
-        if (finish.failure?.status !== undefined) err.status = finish.failure.status
-        throw err
+        throw finishFailureError(finish)
       }
       return parseDecision(stripReasoning(assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n')))
     }
