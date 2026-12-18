@@ -4045,7 +4045,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         [FAILOVER_TRIED]: failoverNext.tried,
       })
     }
-    if (retry) return await this.ask(sessionId, { system, prompt, signal, route: named, model: namedModel, kind, retryCliFlags: retryCliFlags - 1, [FAILOVER_ROUTE]: route, [FAILOVER_TRIED]: tried })
+    if (retry) return await this.ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags: retryCliFlags - 1, [FAILOVER_ROUTE]: route, [FAILOVER_TRIED]: tried })
   }
 
   async dispose() {

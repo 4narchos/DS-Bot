@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import { format } from 'node:util'
 import { createRuntime } from '../index.js'
 import { clipAgentsMarkdown, readAgentsContext, resolveBotAgentsContext, resolveBotAgentsFolder } from '../src/host/agents-context.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { tidyRequest } from '../src/host/memory-copy.js'
 import { teamRepoNoiseProblem } from '../src/host/memory-entries.js'
 import { fakeContext } from './fake-ctx.js'
@@ -395,22 +396,21 @@ test('agents-context blocks symlink escapes, non-files, and cold session wakes w
   // rt.inData defense-in-depth rejects protected targets.
   assert.equal(await readAgentsContext(inRepoDir, { rt: { inData: async () => true } }), undefined)
 
-  // Cold session lookup NEVER invokes rt.readSessionFolder, and default-workspace
-  // non-private Bots fall back to rt.teamFolder() (private Bots do not).
+  // Cold session lookup NEVER invokes rt.sessionFolder (when not live in ctx.sessions),
+  // and default-workspace non-private Bots fall back to rt.teamFolder() (private Bots do not).
   const teamDir = join(root, 'team-ws')
   mkdirSync(teamDir, { recursive: true })
   writeFileSync(join(teamDir, 'AGENTS.md'), '# Team Workspace Rules\n- Default workspace rule.\n')
-  let coldCalls = 0
+  let sessionFolderCalls = 0
   const fakeRt = {
-    ctx: { get: () => undefined },
-    sessionFolder: () => inRepoDir,
-    readSessionFolder: async () => { coldCalls += 1; return inRepoDir },
+    ctx: { get: () => new Map() },
+    sessionFolder: () => { sessionFolderCalls += 1; return inRepoDir },
     teamFolder: () => teamDir,
     real: async p => p,
     workFolder: async () => undefined,
   }
   const publicCtx = await resolveBotAgentsContext(fakeRt, { id: 'b2', private: false }, { sessionId: 'b2' })
-  assert.equal(coldCalls, 0, 'must never invoke readSessionFolder on cold sessions')
+  assert.equal(sessionFolderCalls, 0, 'must never invoke sessionFolder when session is not live in ctx')
   assert.match(publicCtx?.text ?? '', /Default workspace rule\./)
   assert.equal(await resolveBotAgentsFolder(fakeRt, { id: 'p4', private: true }, { sessionId: 'p4' }), undefined)
 })
@@ -704,7 +704,7 @@ test('memory review and tidy redact boundary-straddling secrets before clipping 
       new Error('primary down'),
       JSON.stringify({ changes: [] }),
     ],
-    config: { memoryReview: true, memoryReviewDelayMs: 5, memoryReviewCatchupDelayMs: 10, memoryReviewCatchupSpacingMs: 0, memoryTidy: false },
+    config: { memoryReview: true, memoryReviewDelayMs: 5, memoryReviewCatchupDelayMs: 10, memoryReviewCatchupSpacingMs: 0, memoryTidy: false, memoryTidyBackoffMs: 0 },
   })
   t.after(() => env.stop())
   env.ctx.llm.listProviders = () => [{ id: 'deepseek', name: 'DeepSeek' }, { id: 'other', name: 'Other' }]
@@ -796,6 +796,52 @@ test('memory review and tidy redact boundary-straddling secrets before clipping 
     { crossProviderText: 'STRIPPED_NO_AGENTS' },
   )
   assert.deepEqual(localPrompts, ['STRIPPED_NO_AGENTS'])
+
+  // 7. LocalAgentAdapter.ask forwards promptForRoute across BOTH quota failover AND cliFlagUnsupported retry!
+  const dispatchedPrompts = []
+  let attemptCount = 0
+  const fakeEngine = {
+    open: async () => {
+      attemptCount += 1
+      return {
+        cliFlagUnsupported: attemptCount === 1,
+        next: async () => {
+          if (attemptCount === 1) throw new Error('unknown option --include-hook-events')
+          return { type: 'done', text: 'ok' }
+        },
+      }
+    },
+    prompt: async (_sess, blocks) => {
+      dispatchedPrompts.push(blocks[0].text)
+    },
+    closeSession: async () => {},
+    forget: () => {},
+    close: async () => {},
+  }
+  const probeRoot = mkdtempSync(join(tmpdir(), 'ds-bot-cli-retry-'))
+  t.after(() => rmSync(probeRoot, { recursive: true, force: true, maxRetries: 5 }))
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {}, tagUsage: () => {}, ctx: { get: () => undefined } },
+    home: probeRoot,
+    probeCwd: () => probeRoot,
+    resolveQuotaRoute: () => ({ route: 'local-claude-code:acctB' }),
+    spawnEngine: () => fakeEngine,
+  })
+  adapter.specOf = route => ({ kind: 'claude', route })
+  adapter.engine = () => fakeEngine
+  adapter.collect = async (_side, pull) => {
+    const first = await pull().event
+    return { text: first.text, usage: {} }
+  }
+  adapter.meter = (_meta, res) => res
+  await adapter.ask('b2', {
+    route: 'local-claude-code:acctA',
+    model: 'sonnet',
+    system: 'sys',
+    prompt: 'FULL_WITH_AGENTS',
+    promptForRoute: actualRoute => (actualRoute === 'local-claude-code:acctA' ? 'FULL_WITH_AGENTS' : 'STRIPPED_FOR_B'),
+  })
+  assert.deepEqual(dispatchedPrompts, ['STRIPPED_FOR_B', 'STRIPPED_FOR_B'], 'both failover attempt and cliFlagUnsupported retry must use route-scoped stripped prompt')
 })
 
 test('non-destructive AGENTS.md preview caps strictly within DSH 64 KiB budget and isolates live session project chain', async (t) => {

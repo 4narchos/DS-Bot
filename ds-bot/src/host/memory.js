@@ -3288,12 +3288,14 @@ export function install(rt) {
       return await oneShot(route, system, payloadFor(route), tag, signal)
     } catch (error) {
       signal?.throwIfAborted()
+      if (error?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED') throw error
       const fallback = splitRef(await rt.defaultModel())
       if (fallback === undefined || (fallback.provider === route.provider && fallback.model === route.model)) throw error
       try {
         return await oneShot(fallback, system, payloadFor(fallback), tag, signal)
       } catch (again) {
         signal?.throwIfAborted()
+        if (again?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED') throw again
         const said = failure => failure?.message ?? String(failure)
         throw new Error(`${route.provider}/${route.model}: ${said(error)}; ${fallback.provider}/${fallback.model}: ${said(again)}`)
       }
