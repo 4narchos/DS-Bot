@@ -255,7 +255,7 @@ test('a demo permission pick keeps every Bot named, so the new Bot sheet still c
   const { demoData } = await import('./demo-team.ts')
   const { demoUpdateBot } = await import('./demo-folders.ts')
   const { state } = demoData()
-  demoUpdateBot(state.bots.find(bot => bot.id === 'b-chief')!, { id: 'b-chief', permission: 'read-only' })
+  demoUpdateBot(state.bots.find(bot => bot.id === 'b-chief')!, { id: 'b-chief', permission: 'read-only' }, state.permissions?.options?.map(option => option.value))
   const { render } = screen(state as unknown as Record<string, unknown>)
   const props = { navigation: { navigate: () => {}, goBack: () => {} } }
   const create = (tree: Node) => nodes(tree).find(node => node.props.right?.label === 'Create')!

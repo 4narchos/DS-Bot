@@ -1079,6 +1079,88 @@ test('a refused write is not undone by an older full answer and a read still on 
   assert.equal(asked.at(-1), 6, 'once the whole state landed, reads ask for changes again')
 })
 
+test('a refused write whose save failed lets the whole state rebuild at the lower revision the computer went back to', async (t) => {
+  // The computer is at revision 5 on disk.
+  let host: TeamState = {
+    revision: 5,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'workspace-write' }],
+  }
+  const saved = structuredClone(host)
+  const asked: number[] = []
+  const answer = (since: number) => since === host.revision
+    ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState
+    : structuredClone(host)
+  let releaseLate: (() => void) | undefined
+  let releaseUnchanged: (() => void) | undefined
+  let rejectWrite: (error: Error) => void = () => {}
+  const h = mountUseTeamLink({
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      asked.push(since)
+      return answer(since)
+    },
+    async onCallBotState(endpoint, _payload, state) {
+      const since = (state as { since: number }).since
+      if (endpoint === 'update-room') return new Promise((_resolve, reject) => { rejectWrite = reject })
+      // 'mark-later' answers with the whole unsaved revision 6, 'mark-unchanged' with "unchanged" for it.
+      const reply = { value: true, state: endpoint === 'mark-later' ? structuredClone(host) : answer(since) }
+      if (endpoint === 'mark-later') await new Promise<void>(resolve => { releaseLate = resolve })
+      if (endpoint === 'mark-unchanged') await new Promise<void>(resolve => { releaseUnchanged = resolve })
+      return reply
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.revision, 5)
+
+  // The computer bumps its revision to 6 in memory before the save; a write's reply carries it.
+  host = { ...structuredClone(host), revision: 6, rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'danger-full-access' }] }
+  await h.render().call('mark-now', {})
+  assert.equal(h.render().team?.revision, 6)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'danger-full-access')
+  // Another write leaves at revision 6; its reply (the unsaved revision 6) stays on the wire.
+  const late = h.render().call('mark-later', {})
+  const unchanged = h.render().call('mark-unchanged', {})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(releaseLate)
+  assert.ok(releaseUnchanged)
+
+  // The save fails because the file was replaced: the computer refuses the write and
+  // goes back to what is on disk, revision 5.
+  const changing = h.render().call('update-room', { id: 'r1', permission: 'read-only' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.render().team?.rooms?.[0].permission, 'read-only')
+  host = structuredClone(saved)
+  const refused = assert.rejects(changing, /changed on disk/)
+  rejectWrite(new Error('The team file changed on disk'))
+  await refused
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // The whole state the refusal asked for rebuilds the phone at revision 5.
+  assert.equal(asked.at(-1), -1)
+  assert.equal(h.render().team?.revision, 5)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write', 'the phone takes the computer back at its lower revision')
+
+  // The answers for the unsaved revision 6 still on the wire come back late and lose.
+  releaseLate!()
+  await late
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.revision, 5)
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write', 'an answer from before the rebuild never brings the unsaved state back')
+  releaseUnchanged!()
+  await unchanged
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.revision, 5, 'an old "unchanged" does not lift the phone back to revision 6')
+
+  h.render().refresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(asked.at(-1), 5, 'after the rebuild, reads ask for changes since revision 5')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'workspace-write')
+})
+
 test('a guessed write still on the wire when the link drops makes the next link to that computer read the whole state', async (t) => {
   const host: TeamState = {
     revision: 5,

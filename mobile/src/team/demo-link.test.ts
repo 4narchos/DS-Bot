@@ -66,3 +66,18 @@ test('a demo Bot write still clears a folder on an empty path', async () => {
   assert.equal('workDir' in writer, false)
   assert.equal(writer.name, 'Writer')
 })
+
+test('the demo refuses an auto preset for a Bot or a group and keeps the revision and the state as they were', async () => {
+  const team = render().team as unknown as { revision: number; bots: Record<string, unknown>[]; rooms: Record<string, unknown>[] }
+  const bot = structuredClone(team.bots.find(entry => entry.id === 'b-chief'))
+  const room = structuredClone(team.rooms[0])
+  const revision = team.revision
+  await assert.rejects(render().call('update-bot', { id: 'b-chief', permission: 'auto' }), /unknown preset/)
+  await assert.rejects(render().call('update-room', { id: room.id, permission: 'auto', name: 'Renamed' }), /unknown preset/)
+  const now = render().team as unknown as typeof team
+  assert.deepEqual(now.bots.find(entry => entry.id === 'b-chief'), bot)
+  assert.deepEqual(now.rooms[0], room)
+  assert.equal(now.revision, revision)
+  await render().call('update-room', { id: room.id, permission: 'workspace-write' })
+  assert.equal((render().team as unknown as typeof team).rooms[0].permission, 'workspace-write')
+})

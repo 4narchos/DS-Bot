@@ -12,6 +12,8 @@ import type { ChatItem } from '../screens/chat/items.tsx'
 // parts.js `chat` pages). Only compiled in when the env var is set at bundle time.
 export const DEMO_HELLO = { api: 1, min: 1, capabilities: ['state', 'state-avatar-refs', 'avatar', 'room-avatars', 'chat', 'room-chat', 'agents', 'send', 'send-images', 'send-files', 'stage-upload-chunks', 'feed', 'feed-room', 'notices', 'questions', 'views', 'approvals', 'stop-member-work', 'memory', 'memory-edit', 'usage-summary', 'stop-chat', 'stop-agent', 'row-meta', 'chat-steps', 'link-feed', 'images', 'image-preview', 'file-download', 'file-download-chunks', 'markdown-image', 'markdown-image-preview', 'write-state'], boot: 'demo', seq: 0 }
 
+const presetsOf = (state: TeamState) => state.permissions?.options?.map(option => option.value)
+
 export function demoLink() {
   const data = useMemo(demoData, [])
   const [, setTick] = useState(0)
@@ -330,7 +332,7 @@ const call = useMemo(() => async (endpoint: string, payload: unknown = {}): Prom
       case 'update-bot': {
         const bot = state.bots.find(b => b.id === String(body.id ?? ''))
         if (bot === undefined) throw Object.assign(new Error('Unknown Bot'), { code: 'bot/not-found' })
-        demoUpdateBot(bot, body as Record<string, unknown>)
+        demoUpdateBot(bot, body as Record<string, unknown>, presetsOf(state))
         state.revision += 1; touch()
         return { ok: true }
       }
@@ -365,7 +367,7 @@ const call = useMemo(() => async (endpoint: string, payload: unknown = {}): Prom
       case 'update-room': {
         const room = state.rooms?.find(r => r.id === String(body.id ?? ''))
         if (room === undefined) throw Object.assign(new Error('Unknown group'), { code: 'bot/not-found' })
-        demoUpdateRoom(room, body as Record<string, unknown>)
+        demoUpdateRoom(room, body as Record<string, unknown>, presetsOf(state))
         state.revision += 1; touch()
         return { ok: true }
       }

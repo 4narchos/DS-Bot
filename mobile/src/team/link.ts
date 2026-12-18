@@ -113,6 +113,9 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   // starts a new generation, so an answer to an older read cannot clear it.
   const forceFull = useRef(false)
   const forceFullGen = useRef(0)
+  // Answers to reads sent in a generation before this one are void: a whole state
+  // took the phone back to a lower revision, so their revisions no longer compare.
+  const baselineGen = useRef(0)
   const writes = useRef<Write[]>([])
   const liveKey = useRef<string | undefined>(undefined)
   const pollRef = useRef<() => void>(() => {})
@@ -164,9 +167,22 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   // One place every state answer goes through. An older in-flight poll must
   // not overwrite a newer write reply. `asked` is what the read asked for when it left.
   const apply = useCallback((next: TeamState, asked: Asked) => {
-    if (next.revision < revision.current) return
+    if (asked.gen < baselineGen.current) {
+      // Asked before the rebuild: read again against the new revision instead.
+      pollRef.current()
+      return
+    }
+    const freshFull = forceFull.current && next.unchanged !== true && asked.since === -1 && asked.gen === forceFullGen.current
+    if (next.revision < revision.current) {
+      // The computer went back to a lower revision (a save it refused restores what is
+      // on disk). Only the first whole answer to a read sent after the refusal may
+      // take the phone there, and it voids every answer to an older read.
+      if (!freshFull) return
+      forceFullGen.current += 1
+      baselineGen.current = forceFullGen.current
+    }
     revision.current = next.revision
-    if (next.unchanged !== true && asked.since === -1 && asked.gen === forceFullGen.current) forceFull.current = false
+    if (freshFull) forceFull.current = false
     if (typeof next.liveKey === 'string') liveKey.current = next.liveKey
     setTeam(prev => {
       const merged = mergeTeamState(prev, next)
