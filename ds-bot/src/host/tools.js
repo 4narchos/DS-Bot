@@ -1826,6 +1826,7 @@ export function install(rt) {
       done: { type: 'boolean', description: 'true ticks the item, false unticks it; defaults to true (action "check")' },
     },
     output,
+    isConcurrencySafe: args => args?.action === 'list',
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
@@ -3404,7 +3405,7 @@ export function install(rt) {
     return next()
   })
 
-  const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
+  const systemPrompt = serviceOf(ctx, 'systemPrompt')
   const assemblyOverrides = new WeakMap()
   const canAssignProp = (obj, prop) => {
     let cur = obj
@@ -4172,6 +4173,9 @@ export function install(rt) {
       name: { type: 'string', description: 'Optional capability name to inspect in detail (including skill instructions or pack members)' },
     },
     output,
+    // Read-only inspection: mid-flight attachment, membership, and privacy changes are
+    // absorbed by the post-async re-checks below, so parallel execution is safe.
+    isConcurrencySafe: () => true,
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
