@@ -94,9 +94,7 @@ export function activeComposerTrigger(
       if (pos <= span.start || pos > span.end) continue
       const charBefore = span.start === 0 ? '' : text[span.start - 1]
       if (span.start > 0 && !/\s/.test(charBefore)) continue
-      let end = span.end
-      while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) end += 1
-      return { kind: 'mention', start: span.start, end, query: text.slice(span.start + 1, pos) }
+      return { kind: 'mention', start: span.start, end: span.end, query: text.slice(span.start + 1, pos) }
     }
   }
 

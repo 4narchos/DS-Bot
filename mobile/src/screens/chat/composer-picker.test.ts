@@ -108,6 +108,15 @@ test('activeComposerTrigger replaces full multi-word @ mention spans (Alice vs A
     caret: 8,
   })
 
+  // Adjacent CJK text after a matched mention span is preserved, not eaten into the replacement range.
+  const cjkText = '@Alice Smith你好世界'
+  const cjkTrigger = activeComposerTrigger(cjkText, 6, { mentionBots })!
+  assert.deepEqual(cjkTrigger, { kind: 'mention', start: 0, end: 12, query: 'Alice' })
+  assert.deepEqual(applyTriggerText(cjkText, cjkTrigger, '@Bob '), {
+    text: '@Bob 你好世界',
+    caret: 5,
+  })
+
   // Caret right after the trailing space of a completed `@Alice ` or `@Alice Smith ` closes the picker.
   assert.equal(activeComposerTrigger('hi @Alice ', 10, { mentionBots }), null)
   assert.equal(activeComposerTrigger('hi @Alice Smith ', 16, { mentionBots }), null)
