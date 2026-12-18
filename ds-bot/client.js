@@ -32544,7 +32544,9 @@ function createTeamStore({
     viewport: initialViewport,
     sidebarWidth: sidebarSaved.width,
     collapsedWidth: 0,
-    collapsed: false
+    collapsed: null,
+    hasDesktopSidebar: false,
+    drawerLayout: false
   });
   const surface = createSource({ mode: readMode(), ...surfaceExtra });
   const activity = createSource({});
@@ -41388,6 +41390,7 @@ function themeVars(mode, dark, accent = mode.accent) {
     "--bt-bubble": tokens.bubble,
     "--bt-sidebar": `var(--bt-skin-sidebar, ${tokens.sidebar})`,
     "--bt-main": `var(--bt-skin-main, ${tokens.main})`,
+    "--bt-solid-main": tokens.main,
     "--bt-card": `var(--bt-skin-card, ${tokens.card})`,
     "--bt-line": tokens.line,
     "--bt-line-2": tokens.line2,
@@ -43385,11 +43388,11 @@ function installCompiledStyles(source, tag) {
 // src/client/styles.js
 init_text();
 var SHELL_CSS = `
-body{--bt-im-telegram:#229ed9;--bt-im-weixin:#07c160;--bt-im-feishu:#3370ff;--bt-im-dingtalk:#1e88e5;--bt-im-wecom:#0082ef;--bt-im-qq:#e03e3e;--bt-im-discord:#5865f2;--bt-im-slack:#4a154b;--bt-im-mark-ink:#ffffff;--bt-qr-paper:#ffffff;--bt-qr-ink:#141414;--bt-ink:#141414;--bt-danger:#e02135;--bt-warn:#8a5a00;--bt-ink-2:rgba(20,20,20,.6);--bt-ink-3:rgba(20,20,20,.36);--bt-bubble:#eeeeee;--bt-sidebar:#f7f7f7;--bt-main:#fcfcfc;--bt-line:rgba(20,20,20,.08);--bt-line-2:rgba(20,20,20,.15);--bt-line-weak:rgba(20,20,20,.1);--bt-hover:rgba(119,119,119,.09);--bt-active:rgba(119,119,119,.17);--bt-card:#ffffff;--bt-accent:#4d6bfe;--bt-green:#00c972;--bt-star:#ff9800;--bt-user:#070707;--bt-user-ink:#fcfcfc;--bt-tag-bg:rgba(20,20,20,.06);--bt-tag-ink:rgba(20,20,20,.56);--bt-knob:#ffffff;--bt-seg-track:var(--bt-hover);--bt-seg-thumb:var(--bt-card);--bt-seg-shadow:0 1px 3px rgba(0,0,0,.08);--bt-palette-scrim:rgba(0,0,0,.28);--bt-cli-tile:#ffffff;--bt-glass-bg:color-mix(in srgb,var(--bt-main) 78%,transparent);--bt-glass-border:rgba(255,255,255,.72);--bt-glass-rim:rgba(20,20,20,.09);--bt-glass-shadow:0 8px 28px -6px rgba(0,0,0,.08),0 2px 6px -1px rgba(0,0,0,.04),inset 0 1px 0 rgba(255,255,255,.82);--bt-island-rim:rgba(255,255,255,.92);--bt-island-shadow:0 22px 54px -16px rgba(15,23,42,.15),0 6px 20px -6px rgba(15,23,42,.07),0 0 0 .5px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,1),inset 0 -1px 0 rgba(15,23,42,.04);--bt-island-sheen:linear-gradient(180deg,rgba(255,255,255,.55) 0%,rgba(255,255,255,.06) 34%,transparent 60%);--bt-island-well:rgba(20,20,20,.045);--bt-island-well-focus:rgba(255,255,255,.92);--bt-island-btn:rgba(255,255,255,.75);--bt-island-btn-hover:rgba(20,20,20,.07);--bt-island-btn-shadow:0 2px 8px -2px rgba(0,0,0,.22);--bt-dialog-shadow:0 28px 90px -12px rgba(0,0,0,.22),0 8px 24px -4px rgba(0,0,0,.08),inset 0 1px 0 rgba(255,255,255,.78);--bt-card-shadow:0 1px 2px rgba(20,20,20,.03),inset 0 1px 0 rgba(255,255,255,.65);--bt-btn-shadow:0 1px 2px rgba(20,20,20,.04);--bt-nav-thumb-bg:color-mix(in srgb,var(--bt-accent) 10%,var(--bt-card));--bt-nav-thumb-shadow:0 1px 2px rgba(20,20,20,.07),inset 0 0 0 .5px color-mix(in srgb,var(--bt-accent) 22%,var(--bt-line-2));--bt-select-arrow:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23888' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");--bt-accent-soft:color-mix(in srgb,var(--bt-accent) 14%,transparent);--bt-danger-soft:color-mix(in srgb,var(--bt-danger) 14%,transparent);--bt-danger-glow:color-mix(in srgb,var(--bt-danger) 24%,transparent);-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;--bt-font:var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);--bt-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
+body{--bt-im-telegram:#229ed9;--bt-im-weixin:#07c160;--bt-im-feishu:#3370ff;--bt-im-dingtalk:#1e88e5;--bt-im-wecom:#0082ef;--bt-im-qq:#e03e3e;--bt-im-discord:#5865f2;--bt-im-slack:#4a154b;--bt-im-mark-ink:#ffffff;--bt-qr-paper:#ffffff;--bt-qr-ink:#141414;--bt-ink:#141414;--bt-danger:#e02135;--bt-warn:#8a5a00;--bt-ink-2:rgba(20,20,20,.6);--bt-ink-3:rgba(20,20,20,.36);--bt-bubble:#eeeeee;--bt-sidebar:#f7f7f7;--bt-main:#fcfcfc;--bt-solid-main:#fcfcfc;--bt-line:rgba(20,20,20,.08);--bt-line-2:rgba(20,20,20,.15);--bt-line-weak:rgba(20,20,20,.1);--bt-hover:rgba(119,119,119,.09);--bt-active:rgba(119,119,119,.17);--bt-card:#ffffff;--bt-accent:#4d6bfe;--bt-green:#00c972;--bt-star:#ff9800;--bt-user:#070707;--bt-user-ink:#fcfcfc;--bt-tag-bg:rgba(20,20,20,.06);--bt-tag-ink:rgba(20,20,20,.56);--bt-knob:#ffffff;--bt-seg-track:var(--bt-hover);--bt-seg-thumb:var(--bt-card);--bt-seg-shadow:0 1px 3px rgba(0,0,0,.08);--bt-palette-scrim:rgba(0,0,0,.28);--bt-cli-tile:#ffffff;--bt-glass-bg:color-mix(in srgb,var(--bt-main) 78%,transparent);--bt-glass-border:rgba(255,255,255,.72);--bt-glass-rim:rgba(20,20,20,.09);--bt-glass-shadow:0 8px 28px -6px rgba(0,0,0,.08),0 2px 6px -1px rgba(0,0,0,.04),inset 0 1px 0 rgba(255,255,255,.82);--bt-island-rim:rgba(255,255,255,.92);--bt-island-shadow:0 22px 54px -16px rgba(15,23,42,.15),0 6px 20px -6px rgba(15,23,42,.07),0 0 0 .5px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,1),inset 0 -1px 0 rgba(15,23,42,.04);--bt-island-sheen:linear-gradient(180deg,rgba(255,255,255,.55) 0%,rgba(255,255,255,.06) 34%,transparent 60%);--bt-island-well:rgba(20,20,20,.045);--bt-island-well-focus:rgba(255,255,255,.92);--bt-island-btn:rgba(255,255,255,.75);--bt-island-btn-hover:rgba(20,20,20,.07);--bt-island-btn-shadow:0 2px 8px -2px rgba(0,0,0,.22);--bt-dialog-shadow:0 28px 90px -12px rgba(0,0,0,.22),0 8px 24px -4px rgba(0,0,0,.08),inset 0 1px 0 rgba(255,255,255,.78);--bt-card-shadow:0 1px 2px rgba(20,20,20,.03),inset 0 1px 0 rgba(255,255,255,.65);--bt-btn-shadow:0 1px 2px rgba(20,20,20,.04);--bt-nav-thumb-bg:color-mix(in srgb,var(--bt-accent) 10%,var(--bt-card));--bt-nav-thumb-shadow:0 1px 2px rgba(20,20,20,.07),inset 0 0 0 .5px color-mix(in srgb,var(--bt-accent) 22%,var(--bt-line-2));--bt-select-arrow:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23888' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");--bt-accent-soft:color-mix(in srgb,var(--bt-accent) 14%,transparent);--bt-danger-soft:color-mix(in srgb,var(--bt-danger) 14%,transparent);--bt-danger-glow:color-mix(in srgb,var(--bt-danger) 24%,transparent);-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;--bt-font:var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);--bt-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
 /* iOS waits out a double-tap zoom on buttons; the plugin's own controls never zoom. */
 :is(.bt-row,.bt-tile,.bt-sec-head,.bt-sec-act,.bt-agent-sub-row,.bt-tool,.bt-menu button,.bt-icon-btn,.bt-round,.bt-pill,.bt-account,.bt-set-row,.bt-settings-item,.bt-react-strip button,.bt-palette-row,.bt-palette-clear,.bt-tab,.bt-ptab,.bt-ptab-x,.bt-bcard-x,.bt-plus,.bt-q-btn,.bt-q-fold,.bt-q-x,.bt-x,.bt-nc-send,.bt-send,.bt-soft,.bt-mini,.bt-typing-bg,.bt-typing-task,.bt-side-send,.bt-shape,.bt-swatch,.bt-color,.bt-newchat,.bt-task-day,.bt-task-remove,.bt-sel){touch-action:manipulation}
 :is(.bt-round,.bt-you,.bt-account,.bt-color,.bt-color span,.bt-swatch,.bt-icon-btn,.bt-avatar-trigger,.bt-avatar-pencil,.bt-plus,.bt-mic,.bt-voice,.bt-task-day,.bt-task-off-mark,.bt-mark-img,.bt-cluster-more,.bt-cluster-you,.bt-unread,.bt-dot,.bt-typing-dot,.bt-option-icon,.bt-nc-plus,.bt-nc-send,.bt-pile-face,.bt-dropzone img,.bt-settings-close,.bt-voice-ring,.bt-voice-btn,.bt-react-strip button,.bt-palette-cmd,.bt-palette-agent,.bt-mem-empty-mark,.bt-mem-send,.bt-mem-spin){corner-shape:round}
-body[data-ds-dark-theme]{--bt-im-telegram:#2ea8de;--bt-im-weixin:#17c96a;--bt-im-feishu:#4d84ff;--bt-im-dingtalk:#3d99ed;--bt-im-wecom:#2898f2;--bt-im-qq:#e85555;--bt-im-discord:#6e7bf2;--bt-im-slack:#7c4380;--bt-im-mark-ink:#ffffff;--bt-ink:#f2f2f2;--bt-danger:#ff6b72;--bt-ink-2:rgba(242,242,242,.6);--bt-ink-3:rgba(242,242,242,.36);--bt-bubble:#262626;--bt-sidebar:#1b1b1b;--bt-main:#141414;--bt-line:rgba(255,255,255,.08);--bt-line-2:rgba(255,255,255,.15);--bt-line-weak:rgba(255,255,255,.1);--bt-hover:rgba(160,160,160,.12);--bt-active:rgba(160,160,160,.2);--bt-card:#1f1f1f;--bt-user:#f2f2f2;--bt-user-ink:#141414;--bt-tag-bg:rgba(255,255,255,.09);--bt-tag-ink:rgba(242,242,242,.62);--bt-seg-track:rgba(0,0,0,.32);--bt-seg-thumb:color-mix(in srgb,var(--bt-ink) 12%,var(--bt-card));--bt-seg-shadow:0 1px 3px rgba(0,0,0,.32),inset 0 .5px 0 rgba(255,255,255,.1);--bt-palette-scrim:rgba(0,0,0,.64);--bt-cli-tile:#f0f0f2;--bt-glass-bg:color-mix(in srgb,var(--bt-main) 74%,transparent);--bt-glass-border:rgba(255,255,255,.13);--bt-glass-rim:rgba(255,255,255,.11);--bt-glass-shadow:0 12px 32px -6px rgba(0,0,0,.42),0 2px 8px -1px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.12);--bt-island-rim:rgba(255,255,255,.14);--bt-island-shadow:0 26px 64px -14px rgba(0,0,0,.68),0 8px 24px -6px rgba(0,0,0,.4),0 0 0 .5px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.18),inset 0 -1px 0 rgba(0,0,0,.35);--bt-island-sheen:linear-gradient(180deg,rgba(255,255,255,.09) 0%,rgba(255,255,255,.015) 32%,transparent 56%);--bt-island-well:rgba(0,0,0,.28);--bt-island-well-focus:rgba(0,0,0,.36);--bt-island-btn:rgba(255,255,255,.07);--bt-island-btn-hover:rgba(255,255,255,.14);--bt-island-btn-shadow:0 2px 10px -2px rgba(0,0,0,.45);--bt-dialog-shadow:0 32px 96px -12px rgba(0,0,0,.62),0 10px 28px -4px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.1);--bt-card-shadow:0 1px 3px rgba(0,0,0,.22),inset 0 .5px 0 rgba(255,255,255,.07);--bt-btn-shadow:0 1px 2px rgba(0,0,0,.2);--bt-nav-thumb-bg:color-mix(in srgb,var(--bt-accent) 18%,rgba(255,255,255,.07));--bt-nav-thumb-shadow:0 1px 3px rgba(0,0,0,.28),inset 0 0 0 .5px color-mix(in srgb,var(--bt-accent) 30%,rgba(255,255,255,.12));--bt-accent-soft:color-mix(in srgb,var(--bt-accent) 18%,transparent);--bt-danger-soft:color-mix(in srgb,var(--bt-danger) 18%,transparent);--bt-danger-glow:color-mix(in srgb,var(--bt-danger) 28%,transparent);--bt-warn:#f0b84a}
+body[data-ds-dark-theme]{--bt-im-telegram:#2ea8de;--bt-im-weixin:#17c96a;--bt-im-feishu:#4d84ff;--bt-im-dingtalk:#3d99ed;--bt-im-wecom:#2898f2;--bt-im-qq:#e85555;--bt-im-discord:#6e7bf2;--bt-im-slack:#7c4380;--bt-im-mark-ink:#ffffff;--bt-ink:#f2f2f2;--bt-danger:#ff6b72;--bt-ink-2:rgba(242,242,242,.6);--bt-ink-3:rgba(242,242,242,.36);--bt-bubble:#262626;--bt-sidebar:#1b1b1b;--bt-main:#141414;--bt-solid-main:#141414;--bt-line:rgba(255,255,255,.08);--bt-line-2:rgba(255,255,255,.15);--bt-line-weak:rgba(255,255,255,.1);--bt-hover:rgba(160,160,160,.12);--bt-active:rgba(160,160,160,.2);--bt-card:#1f1f1f;--bt-user:#f2f2f2;--bt-user-ink:#141414;--bt-tag-bg:rgba(255,255,255,.09);--bt-tag-ink:rgba(242,242,242,.62);--bt-seg-track:rgba(0,0,0,.32);--bt-seg-thumb:color-mix(in srgb,var(--bt-ink) 12%,var(--bt-card));--bt-seg-shadow:0 1px 3px rgba(0,0,0,.32),inset 0 .5px 0 rgba(255,255,255,.1);--bt-palette-scrim:rgba(0,0,0,.64);--bt-cli-tile:#f0f0f2;--bt-glass-bg:color-mix(in srgb,var(--bt-main) 74%,transparent);--bt-glass-border:rgba(255,255,255,.13);--bt-glass-rim:rgba(255,255,255,.11);--bt-glass-shadow:0 12px 32px -6px rgba(0,0,0,.42),0 2px 8px -1px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.12);--bt-island-rim:rgba(255,255,255,.14);--bt-island-shadow:0 26px 64px -14px rgba(0,0,0,.68),0 8px 24px -6px rgba(0,0,0,.4),0 0 0 .5px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.18),inset 0 -1px 0 rgba(0,0,0,.35);--bt-island-sheen:linear-gradient(180deg,rgba(255,255,255,.09) 0%,rgba(255,255,255,.015) 32%,transparent 56%);--bt-island-well:rgba(0,0,0,.28);--bt-island-well-focus:rgba(0,0,0,.36);--bt-island-btn:rgba(255,255,255,.07);--bt-island-btn-hover:rgba(255,255,255,.14);--bt-island-btn-shadow:0 2px 10px -2px rgba(0,0,0,.45);--bt-dialog-shadow:0 32px 96px -12px rgba(0,0,0,.62),0 10px 28px -4px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.1);--bt-card-shadow:0 1px 3px rgba(0,0,0,.22),inset 0 .5px 0 rgba(255,255,255,.07);--bt-btn-shadow:0 1px 2px rgba(0,0,0,.2);--bt-nav-thumb-bg:color-mix(in srgb,var(--bt-accent) 18%,rgba(255,255,255,.07));--bt-nav-thumb-shadow:0 1px 3px rgba(0,0,0,.28),inset 0 0 0 .5px color-mix(in srgb,var(--bt-accent) 30%,rgba(255,255,255,.12));--bt-accent-soft:color-mix(in srgb,var(--bt-accent) 18%,transparent);--bt-danger-soft:color-mix(in srgb,var(--bt-danger) 18%,transparent);--bt-danger-glow:color-mix(in srgb,var(--bt-danger) 28%,transparent);--bt-warn:#f0b84a}
 ${Object.entries(INKS).map(([name, [light]]) => `body{--bt-ink-${name}:${light}}`).join("")}
 ${Object.entries(INKS).map(([name, [, dark]]) => `body[data-ds-dark-theme]{--bt-ink-${name}:${dark}}`).join("")}
 .bt-mark{display:inline-block;flex:none;position:relative;line-height:0}
@@ -43507,12 +43510,18 @@ html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-le
 .bt-rail .bt-agent-ava{width:44px;height:44px}
 /* Icon rows breathe the way the open column's rows do: 8px of gap puts ~20px
    between avatar edges, the open list's 19px (8px padding + 3px gap + 8px). */
+/* No scrollbar on the rail: its gutter pushed every avatar off the axis the
+   buttons above and below sit on. */
 .bt-rail .bt-list{align-self:stretch;align-items:center;gap:8px;scrollbar-width:none}
 .bt-rail .bt-list::-webkit-scrollbar{display:none}
 /* The rail's list spans the whole column: the badges and dots that sit on a row's
    edge need room beside the 56px rows, or the list scrolls sideways. */
 .bt-leftcol[data-left=rail]{padding:calc(var(--bt-lc-clear) + 8px) 0 8px}
 .bt-leftcol-foot-rail{flex-direction:column;gap:8px}
+/* One quiet style for every rail button: the avatars are the rail's subject. */
+.bt-rail-top>.bt-round,.bt-leftcol-foot-rail>:is(.bt-round,.bt-account){border:0;background:transparent;color:var(--bt-ink-2)}
+.bt-rail-top>.bt-round:hover,.bt-leftcol-foot-rail>.bt-round:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-leftcol-foot-rail .bt-you{background:transparent;box-shadow:none}
 /* A drag that crosses the rail's snap line rides the spring to its target: the
    content is pinned at the target size so only the column's edge moves. */
 .bt-leftcol[data-folding]{overflow:hidden;transition:width ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}}
@@ -49503,6 +49512,8 @@ var SHELL_SIDEBAR = `:has(>[class*="_sidebarCol"],>.dshDesktopSidebarSurface ${D
 var SHELL_CENTER = ':is([class*="_centerCol"],.dshDesktopConversationSurface)';
 var COLLAPSED_SHELL = `${SHELL_FRAME}[data-sidebar-collapsed][data-rightbar-collapsed]`;
 var COLLAPSED_BOT_SHELL = `${COLLAPSED_SHELL}:has(>${SHELL_CENTER} .bt-head)`;
+var FULLSCREEN_RIGHTBAR_COL = '[data-rightbar-fullscreen]:not([data-rightbar-fullscreen="false"]) [data-rightbar-col],[data-rightbar-col][data-rightbar-fullscreen]:not([data-rightbar-fullscreen="false"])';
+var FULLSCREEN_RIGHTBAR_PANES = '[data-rightbar-fullscreen]:not([data-rightbar-fullscreen="false"]) [data-rightbar-col] :is([data-dockkit-pane],[data-dockkit-empty]),[data-rightbar-col] [data-sidebar-right-panel="fullscreen"] :is([data-dockkit-pane],[data-dockkit-empty]),[data-sidebar-right-panel="fullscreen"][data-sidebar-right-open] :is([data-dockkit-pane],[data-dockkit-empty])';
 var DSH_SHELL_CSS = `
 :root{--bt-left-inset:0px;--bt-chrome-top:var(--dsh-frame-chrome-top,0px);--bt-top-clearance:var(--dsh-frame-top-clearance,var(--dsh-windows-titlebar-height,0px));--bt-overlay-top:var(--dsh-frame-overlay-top,32px);--bt-titlebar-h:var(--dsh-windows-titlebar-height,0px);--bt-reply-font-default:var(--dsh-font-family-text-default,sans-serif)}
 html body{--bt-content-fs:var(--dsh-content-font-size,14px);--bt-reply-font:var(--dsh-font-family-text);--bt-mono:var(--dsh-font-family-code,var(--dsh-font-mono,ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace))}
@@ -49572,6 +49583,11 @@ html:not([data-windows-titlebar]) [class*="_footArea"],:not([class*="_collapsed"
 body :is([data-composer-card],[class*="_toBottomSlot"]>button){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 body[data-bt-effects=off] [class*="_centerCol"]{transition:none!important}
 [data-composer-overlay] [data-menu-material],[data-trigger-menu]{--dsw-menu-surface-fill:var(--bt-card);--dsw-specific-menu:var(--bt-card)}
+/* Fullscreen rightbar sits over the sidebar and conversation while custom backgrounds
+   set --dsw-alias-bg-base to transparent; restore the opaque theme surface inside it
+   without painting the .panel wrapper (which stays 100vw while collapsed). */
+${FULLSCREEN_RIGHTBAR_COL},[data-sidebar-right-panel="fullscreen"]{--dsw-alias-bg-base:var(--bt-solid-main)}
+${FULLSCREEN_RIGHTBAR_COL},${FULLSCREEN_RIGHTBAR_PANES}{background:var(--bt-solid-main)}
 `;
 var DSH_CONVERSATION_CSS = `
 [data-trigger-menu] [role=option]>span{text-align:left}
@@ -49695,6 +49711,9 @@ function registerHostCollapsed(reader) {
   return () => {
     if (hostCollapsedReader === reader) hostCollapsedReader = null;
   };
+}
+function hasHostCollapsedReader() {
+  return hostCollapsedReader !== null;
 }
 function dshCollapsed() {
   return hostCollapsedReader ? hostCollapsedReader() : null;
@@ -81229,7 +81248,6 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
       onContextMenu
     },
     (0, import_react67.createElement)(BotAvatar, { bot, size: wide ? 36 : 44, state, main }),
-    pinned && !wide ? (0, import_react67.createElement)(PinMark) : null,
     wide ? (0, import_react67.createElement)(
       "span",
       { className: "bt-row-body" },
@@ -81283,7 +81301,6 @@ var RoomRow = memo(function RoomRow2({ room: room2, roster, actions, useSessions
       }
     },
     (0, import_react67.createElement)(RoomAvatar, { room: room2, roster, size: wide ? 36 : 44 }),
-    pinned && !wide ? (0, import_react67.createElement)(PinMark) : null,
     wide ? (0, import_react67.createElement)(
       "span",
       { className: "bt-row-body" },
@@ -81506,7 +81523,7 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries3, row
       restoreHeadFocus.current = false;
       head.current?.focus();
     }
-  }, [renaming]);
+  }, [renaming, wide]);
   const visibleEntries = entries3.filter((entry) => !entry.item.hidden || entry.kind === "bot" && isMainOf(roster, entry.item.id));
   const botsInSec = (0, import_react67.useMemo)(() => {
     const seen = /* @__PURE__ */ new Set();
@@ -81565,29 +81582,36 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries3, row
   };
   const openSecMenu = (kind, x, y) => actions.openMenu({ kind, id: section.id, x, y });
   if (!wide) {
+    const tray = {
+      className: "bt-rail-sec",
+      "data-sec-id": section.id,
+      "data-color": section.color || void 0,
+      style: section.color ? { "--bt-sec-tint": inkFill(section.color) } : void 0
+    };
+    const onContextMenu = (event) => {
+      event.preventDefault();
+      openSecMenu("section", event.clientX, event.clientY);
+    };
+    const onClick = (event) => {
+      if (event?.detail > 0) event.currentTarget.blur?.();
+      toggle();
+    };
     if (section.collapsed) {
       const folderRoom = { id: section.id, name: section.name, members: botsInSec.map((bot) => bot.id) };
       return (0, import_react67.createElement)(
         "div",
-        { className: "bt-rail-sec", "data-sec-id": section.id },
-        (0, import_react67.createElement)(
-          "div",
-          { className: "bt-rail-sec-div", title: section.name, onClick: toggle },
-          (0, import_react67.createElement)("span", { className: "bt-rail-sec-pill", style: section.color ? { background: inkFill(section.color) } : void 0 })
-        ),
+        tray,
         (0, import_react67.createElement)(
           "button",
           {
             type: "button",
             className: "bt-rail-folder",
             "aria-label": section.name,
+            "aria-expanded": false,
             title: `${section.name} (${visibleEntries.length})`,
             "aria-current": activeEntry ? "page" : void 0,
-            onClick: toggle,
-            onContextMenu: (event) => {
-              event.preventDefault();
-              openSecMenu("section", event.clientX, event.clientY);
-            }
+            onClick,
+            onContextMenu
           },
           botsInSec.length > 0 ? (0, import_react67.createElement)(RoomAvatar, { room: folderRoom, roster, size: 38 }) : (0, import_react67.createElement)(FolderIcon),
           statusKind ? (0, import_react67.createElement)("span", { className: `bt-dot${statusKind === "alert" ? " bt-dot-wait" : ""}`, style: statusKind === "working" ? { background: "var(--bt-green)" } : void 0, "aria-hidden": true }) : null
@@ -81595,13 +81619,17 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries3, row
       );
     }
     return (0, import_react67.createElement)(
-      import_react67.Fragment,
-      null,
-      (0, import_react67.createElement)(
-        "div",
-        { className: "bt-rail-sec-div", "data-sec-id": section.id, title: section.name, onClick: toggle },
-        (0, import_react67.createElement)("span", { className: "bt-rail-sec-pill", style: section.color ? { background: inkFill(section.color) } : void 0 })
-      ),
+      "div",
+      { ...tray, "data-open": true },
+      (0, import_react67.createElement)("button", {
+        type: "button",
+        className: "bt-rail-sec-fold",
+        "aria-label": section.name,
+        "aria-expanded": true,
+        title: section.name,
+        onClick,
+        onContextMenu
+      }, (0, import_react67.createElement)(ChevronDownIcon)),
       entries3.map((entry) => renderSidebarEntry(entry, rowProps, markedUnread))
     );
   }
@@ -81938,6 +81966,12 @@ function TeamSidebar(props) {
     [sections, order, wideContent]
   );
   useListGlide(listRef, wideContent, glideKey);
+  (0, import_react67.useEffect)(() => {
+    if (renameSection && !wideContent) actions.setSidebarPref?.("open");
+  }, [renameSection]);
+  (0, import_react67.useEffect)(() => {
+    if (!wideContent && !drag) actions.endSectionRename?.();
+  }, [wideContent, drag]);
   useLandOnMainBot(roster, useSessions, actions);
   useReportReady(roster.ready, roster);
   const dragItemRef = (0, import_react67.useRef)(null);
@@ -82453,12 +82487,21 @@ function TeamSidebar(props) {
   (0, import_react67.useEffect)(() => () => quiet2(false), []);
   (0, import_react67.useLayoutEffect)(() => {
     if (typeof document === "undefined" || typeof actions.toggleSidebar !== "function") return void 0;
+    const collapsed = hasHostCollapsedReader() ? dshCollapsed() : frameSnap.drawerLayout === true || frameSnap.hasDesktopSidebar === false ? null : props.useFrame ? typeof frameSnap.collapsed === "boolean" ? frameSnap.collapsed : null : typeof wide === "boolean" ? !wide : null;
+    if (collapsed === null) {
+      retryScope.current = { wide, collapsed: frameSnap.collapsed };
+      clearTimeout(requestLapse.current);
+      requested.current = false;
+      collapseRetries.current = 0;
+      dsh.current = null;
+      quiet2(false);
+      return void 0;
+    }
     const scope = retryScope.current;
     if (scope.wide !== wide || scope.collapsed !== frameSnap.collapsed) {
       retryScope.current = { wide, collapsed: frameSnap.collapsed };
       collapseRetries.current = 0;
     }
-    const collapsed = dshCollapsed() ?? (props.useFrame ? frameSnap.collapsed : !wide);
     const prev = dsh.current;
     const viewport = window.innerWidth;
     dsh.current = { collapsed, viewport };
@@ -82487,17 +82530,20 @@ function TeamSidebar(props) {
       setLapsed((value) => value + 1);
     }, 300);
     return void 0;
-  }, [wide, frameSnap.viewport, frameSnap.collapsed, lapsed]);
+  }, [wide, frameSnap.viewport, frameSnap.collapsed, frameSnap.hasDesktopSidebar, frameSnap.drawerLayout, lapsed]);
   useEscape(() => actions.setLeftDrawer?.(false), mode === "drawer");
   (0, import_react67.useEffect)(() => {
     if (mode !== "drawer") return void 0;
     const onDown = (event) => {
-      if (event.target instanceof Element && event.target.closest(".bt-leftcol")) return;
+      if (event.isPrimary === false || typeof event.button === "number" && event.button !== 0) return;
+      const target = event.target;
+      const el = target?.nodeType === 1 ? target : target?.parentElement;
+      if (typeof el?.closest === "function" && el.closest(".bt-leftcol,.bt-title-toggle,.dsb-mobile-menu,.bt-menu,.bt-sec-add-menu,.bt-update-pop")) return;
       actions.setLeftDrawer?.(false);
     };
-    window.addEventListener("mousedown", onDown);
+    window.addEventListener("pointerdown", onDown);
     return () => {
-      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("pointerdown", onDown);
     };
   }, [mode]);
   const leftDrawerRef = (0, import_react67.useRef)(leftDrawer);
@@ -83155,7 +83201,6 @@ var SIDEBAR_CSS = `
 .bt-brand .bt-mark{flex:none}
 .bt-pin{flex:none;display:inline-flex;color:var(--bt-ink-3)}
 .bt-rail .bt-row{position:relative}
-.bt-rail .bt-pin{position:absolute;top:1px;left:calc(50% + 14px)}
 .bt-side .bt-read-only{margin:4px 8px 6px;padding:8px 10px;border-radius:10px;background:var(--bt-hover);font-size:12px;line-height:1.45;text-align:left}
 
 /* The update cloud springs in when a newer DS Bot shows up; its arrow drops in a
@@ -83263,11 +83308,21 @@ var SIDEBAR_CSS = `
 .bt-sec[data-collapsed=true] .bt-sec-body-in{opacity:0;transition-duration:.1s}
 .bt-sec-body-in>:first-child{margin-top:2px}
 .bt-sec[data-collapsed=false]:hover .bt-sec-body-in::before{content:'';position:absolute;left:3px;top:6px;bottom:6px;width:1.5px;border-radius:999px;background:var(--bt-line-2);opacity:.55;pointer-events:none}
-.bt-rail-sec{display:flex;flex-direction:column;align-items:center;gap:4px;width:100%}
-.bt-rail-sec-div{display:flex;align-items:center;justify-content:center;width:100%;padding:5px 0 2px;cursor:pointer}
-.bt-rail-sec-pill{width:22px;height:3px;border-radius:999px;background:var(--bt-line-2);transition:width .14s ease,background-color .14s ease}
-.bt-rail-sec-div:hover .bt-rail-sec-pill{width:30px;background:var(--bt-ink-3)}
-.bt-rail-folder{position:relative;display:flex;align-items:center;justify-content:center;width:56px;height:56px;padding:0;border:0;border-radius:16px;background:color-mix(in srgb,var(--bt-ink) 5%,transparent);color:var(--bt-ink-2);box-shadow:inset 0 0 0 .5px var(--bt-line-2);cursor:pointer;transition:background-color .12s ease,transform ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
+.bt-rail-sec{--bt-sec-tint:var(--bt-ink);--bt-sec-bg:5%;--bt-sec-hi:6%;display:flex;flex-direction:column;align-items:center;min-width:56px;flex:none;border-radius:16px;background:color-mix(in srgb,var(--bt-sec-tint) var(--bt-sec-bg),transparent)}
+.bt-rail-sec[data-color]{--bt-sec-bg:13%;--bt-sec-hi:13%}
+.bt-rail-sec[data-open]{padding-bottom:2px}
+.bt-rail-sec-fold{display:flex;align-items:center;justify-content:center;width:100%;height:24px;flex:none;padding:0;border:0;border-radius:16px 16px 12px 12px;background:none;color:var(--bt-ink-3);cursor:pointer;transition:color .12s ease}
+.bt-rail-sec[data-color]>.bt-rail-sec-fold{color:var(--bt-sec-tint)}
+.bt-rail-sec>.bt-rail-sec-fold:hover{color:var(--bt-ink)}
+.bt-rail-sec-fold:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
+/* A row inside a tray takes the tray's whole width and sits flush on the next, so
+   no click lands in a margin. Its highlight is a tint of the tray's own color,
+   painted 4px in from the edge. */
+.bt-rail .bt-rail-sec>.bt-row,.bt-rail .bt-rail-sec>.bt-row:hover,.bt-rail .bt-rail-sec>.bt-row:active,.bt-rail .bt-rail-sec>.bt-row[aria-current=page]{width:56px;height:52px;min-height:52px;border-radius:16px;background:none;isolation:isolate}
+.bt-rail .bt-rail-sec>.bt-row::before{content:'';position:absolute;inset:2px 4px;z-index:-1;border-radius:12px;background:color-mix(in srgb,var(--bt-sec-tint) var(--bt-sec-hi),transparent);opacity:0;transition:opacity .12s ease}
+.bt-rail .bt-rail-sec>.bt-row:hover::before{opacity:.55}
+.bt-rail .bt-rail-sec>.bt-row:active::before,.bt-rail .bt-rail-sec>.bt-row[aria-current=page]::before{opacity:1}
+.bt-rail-folder{position:relative;display:flex;align-items:center;justify-content:center;width:56px;height:56px;flex:none;padding:0;border:0;border-radius:16px;background:none;color:var(--bt-ink-2);cursor:pointer;transition:background-color .12s ease,transform ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
 .bt-rail-folder:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-rail-folder:active{transform:scale(.95)}
 .bt-rail-folder:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
@@ -108304,6 +108359,17 @@ var SETTINGS_SHELL_CSS = `
 
 // src/client/frame-watch.js
 var DESKTOP_SIDEBAR_SURFACE = ".dshDesktopSidebarSurface";
+var isDshDrawerLayout = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
+  if (typeof document === "undefined") return false;
+  if (document.documentElement?.getAttribute?.("data-dsh-app-layout") === "drawer") return true;
+  if (column) return Boolean(column.closest?.("[data-sidebar-drawer]"));
+  return Boolean(document.querySelector?.("[data-sidebar-drawer]"));
+};
+var hasOpenDshDrawer = () => {
+  if (typeof document === "undefined") return false;
+  if (document.documentElement?.getAttribute?.("data-dsh-app-layout") === "drawer") return false;
+  return Boolean(document.querySelector?.("[data-sidebar-drawer]:not([data-sidebar-collapsed])"));
+};
 var sidebarTrackWidth = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (!column) return null;
   const track = column.closest?.(DESKTOP_SIDEBAR_SURFACE) ?? column;
@@ -108313,7 +108379,8 @@ var sidebarTrackWidth = (column = typeof document === "undefined" ? null : docum
 };
 var dshCollapsed2 = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (typeof document === "undefined") return null;
-  return column ? column.closest("[data-sidebar-collapsed]") !== null : null;
+  if (!column || isDshDrawerLayout(column)) return null;
+  return Boolean(column.closest?.("[data-sidebar-collapsed]"));
 };
 var collapsedTrackWidth = () => document.documentElement.hasAttribute("data-windows-titlebar") || document.documentElement.dataset.platform === "darwin" ? 0 : 56;
 var COLUMNS = `[class*="_sidebarCol"],[class*="_centerCol"],${DESKTOP_SIDEBAR_SURFACE}`;
@@ -108328,13 +108395,22 @@ function installFrameWatch(frame3) {
   const observer2 = typeof ResizeObserver === "function" ? new ResizeObserver(() => schedule()) : null;
   const read = () => {
     const column = sidebarColumn?.isConnected ? sidebarColumn : sidebarColumn = document.querySelector('[class*="_sidebarCol"]');
-    const animating = column?.closest("[data-animating]") != null;
-    const width = animating ? null : sidebarTrackWidth(column);
-    const collapsed = dshCollapsed2(column);
+    const drawerLayout = isDshDrawerLayout(column);
+    const hasDesktopSidebar = column !== null && !drawerLayout;
+    const animating = hasDesktopSidebar && column.closest?.("[data-animating]") != null;
+    const width = animating ? null : hasDesktopSidebar ? sidebarTrackWidth(column) : null;
+    const collapsed = hasDesktopSidebar ? Boolean(column.closest?.("[data-sidebar-collapsed]")) : null;
     collapsedWidth = nextCollapsedWidth({ measured: width, collapsed, animating, last: collapsedWidth });
     frame3.set((state) => {
-      const next = { ...state, viewport: window.innerWidth, collapsedWidth, collapsed: collapsed === true };
-      return state.viewport === next.viewport && state.collapsedWidth === next.collapsedWidth && state.collapsed === next.collapsed ? state : next;
+      const next = {
+        ...state,
+        viewport: window.innerWidth,
+        collapsedWidth,
+        collapsed,
+        hasDesktopSidebar,
+        drawerLayout
+      };
+      return state.viewport === next.viewport && state.collapsedWidth === next.collapsedWidth && state.collapsed === next.collapsed && state.hasDesktopSidebar === next.hasDesktopSidebar && state.drawerLayout === next.drawerLayout ? state : next;
     });
   };
   const measure = () => {
@@ -108388,7 +108464,7 @@ function installFrameWatch(frame3) {
   const mutations = new MutationObserver((records) => {
     if (relevant(records)) schedule();
   });
-  mutations.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-sidebar-collapsed", "data-animating"] });
+  mutations.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-sidebar-collapsed", "data-animating", "data-sidebar-drawer", "data-dsh-app-layout"] });
   window.addEventListener("resize", schedule);
   return () => {
     offCollapsed();
@@ -123832,8 +123908,9 @@ ${rules.join("\n")}` : rules.join("\n");
         }
         writeMode(mode);
         surface.set((state) => ({ ...state, mode }));
-        if (mode === "agent" && window.innerWidth >= DSH_NARROW && frame3.getSnapshot().collapsed) ctx.layout.toggleSidebar();
+        if (mode === "agent" && window.innerWidth >= DSH_NARROW && frame3.getSnapshot().collapsed === true) ctx.layout.toggleSidebar();
         if (mode !== "bot") return;
+        if (hasOpenDshDrawer()) ctx.layout.toggleSidebar();
         if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null);
         ensureBotHome();
       },
