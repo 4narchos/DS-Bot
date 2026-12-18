@@ -307,23 +307,48 @@ export class BotBrowserGuests {
       const verdict = await lookupVerdict(hostname, isMain, remainingMs)
       return verdict !== 'allowed'
     }
+    // Gate initial network requests on `configureSession` (which installs the IP-pinned
+    // guestSessionProxy) so the first navigation cannot race ahead on the unconfigured
+    // session proxy; reset on error so a transient setProxy failure fails closed and retries.
+    let sessionReadyPromise = null
+    const ensureSessionReady = () => {
+      if (!this.configureSession) return Promise.resolve(true)
+      if (sessionReadyPromise === null) {
+        const pending = Promise.resolve()
+          .then(() => this.configureSession(storage))
+          .then(() => true, () => {
+            if (sessionReadyPromise === pending) sessionReadyPromise = null
+            return false
+          })
+        sessionReadyPromise = pending
+      }
+      return sessionReadyPromise
+    }
+    void ensureSessionReady()
+
     storage.webRequest.onBeforeRequest((details, callback) => {
       if (!requestAllowed(details.url, this.origin())) {
         callback({ cancel: true })
         return
       }
       const parsed = new URL(details.url)
-      const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
-      if (['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)
-        && isIP(bare) === 0
-        && bare !== 'localhost'
-        && !bare.endsWith('.localhost')) {
-        void checkDnsMetadata(parsed.hostname, details.url, details.resourceType === 'mainFrame')
-          .then(blocked => callback({ cancel: blocked }), () => callback({ cancel: true }))
+      const isNetwork = ['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)
+      if (!isNetwork) {
+        callback({ cancel: false })
         return
       }
-      callback({ cancel: false })
+      const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
+      const needsDnsGuard = isIP(bare) === 0 && bare !== 'localhost' && !bare.endsWith('.localhost')
+      if (!this.configureSession && !needsDnsGuard) {
+        callback({ cancel: false })
+        return
+      }
+      void (async () => {
+        const ready = await ensureSessionReady()
+        if (!ready) return true
+        if (!needsDnsGuard) return false
+        return checkDnsMetadata(parsed.hostname, details.url, details.resourceType === 'mainFrame')
+      })().then(blocked => callback({ cancel: blocked }), () => callback({ cancel: true }))
     })
-    void Promise.resolve(this.configureSession?.(storage)).catch(() => {})
   }
 }

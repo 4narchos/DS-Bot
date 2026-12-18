@@ -278,4 +278,54 @@ test('guest network guards block hostnames resolving to cloud metadata via Elect
   assert.deepEqual(await askRecover({ url: 'https://flaky.example/b.js', resourceType: 'script' }), { cancel: false })
   assert.equal(attempts, 2, 'timed-out inflight DNS entry must clear so subsequent subresource retries cleanly')
   assert.ok(Date.now() - t0 < 500, 'hung resolveProxy must fail closed within bounded timeout')
+
+  // First navigation must wait for async configureSession (setProxy) readiness, fail closed if
+  // configureSession rejects, and retry cleanly on the next request.
+  const gateElectron = fakeElectron()
+  let releaseConfigure
+  let configureCalls = 0
+  let failConfigure = false
+  const gatedGuests = new BotBrowserGuests({
+    session: gateElectron.session,
+    origin: () => ORIGIN,
+    devTools: false,
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    configureSession: () => {
+      configureCalls += 1
+      if (failConfigure) return Promise.reject(new Error('setProxy failed'))
+      return new Promise(resolve => { releaseConfigure = resolve })
+    },
+  })
+  const { partition: p6 } = gatedGuests.acquire(gateElectron.owner, 'bot:f')
+  const gateStorage = gateElectron.sessions.get(p6)
+  let firstSettled = false
+  const firstReq = new Promise(resolve => gateStorage.beforeRequest({ url: 'https://example.com/', resourceType: 'mainFrame' }, value => {
+    firstSettled = true
+    resolve(value)
+  }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(firstSettled, false, 'first network request must wait for configureSession to complete')
+  releaseConfigure()
+  assert.deepEqual(await firstReq, { cancel: false })
+  assert.equal(configureCalls, 1)
+
+  const failElectron = fakeElectron()
+  failConfigure = true
+  let failCalls = 0
+  const failingGuests = new BotBrowserGuests({
+    session: failElectron.session,
+    origin: () => ORIGIN,
+    devTools: false,
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    configureSession: async () => {
+      failCalls += 1
+      if (failCalls === 1) throw new Error('setProxy rejected')
+    },
+  })
+  const { partition: p7 } = failingGuests.acquire(failElectron.owner, 'bot:g')
+  const failStorage = failElectron.sessions.get(p7)
+  const askFail = details => new Promise(resolve => failStorage.beforeRequest(details, resolve))
+  assert.deepEqual(await askFail({ url: 'https://example.com/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.deepEqual(await askFail({ url: 'https://example.com/', resourceType: 'mainFrame' }), { cancel: false })
+  assert.equal(failCalls, 2, 'failed configureSession must fail closed and retry on the next request')
 })

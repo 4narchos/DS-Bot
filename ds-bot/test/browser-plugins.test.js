@@ -1220,6 +1220,63 @@ test('browser guard proxy pins verified IPs on upstream HTTP/CONNECT chains, pre
   assert.equal(seenConnect.length, 4)
   assert.equal(seenOrigin.length, 1)
 
+  // Unsupported or malformed upstream proxy schemes (https://, socks5://, invalid URL) must
+  // fail closed with 502 instead of silently bypassing the user's configured proxy, while
+  // explicit NO_PROXY matches still go direct cleanly.
+  const socksGuard = await createBrowserGuardProxy({
+    env: {
+      HTTPS_PROXY: 'https://proxy.example:8443',
+      ALL_PROXY: 'socks5://proxy.example:1080',
+      NO_PROXY: 'direct-bypass.example',
+    },
+    dnsLookup: async (host) => {
+      if (host === 'direct-bypass.example' || host === 'pinned.example') return [{ address: '127.0.0.1', family: 4 }]
+      return [{ address: '93.184.216.34', family: 4 }]
+    },
+  })
+  t.after(() => socksGuard.close())
+  const socksPort = Number(new URL(socksGuard.proxy.server).port)
+  const sendVia = (portNum, targetUrl, hostHeader) => new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: portNum,
+      method: 'GET',
+      path: targetUrl,
+      headers: { host: hostHeader },
+    }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, errorHeader: res.headers['x-ds-bot-proxy-error'], body: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  const sendConnectVia = (portNum, authority) => new Promise((resolve, reject) => {
+    const req = httpRequest({ agent: false, host: '127.0.0.1', port: portNum, method: 'CONNECT', path: authority })
+    req.on('connect', (res, sock) => { sock.destroy(); resolve({ status: res.statusCode, errorHeader: res.headers['x-ds-bot-proxy-error'] }) })
+    req.on('error', reject)
+    req.end()
+  })
+  const socksHttpRes = await sendVia(socksPort, `http://pinned.example:${originPort}/no-bypass`, `pinned.example:${originPort}`)
+  assert.equal(socksHttpRes.status, 502)
+  assert.equal(socksHttpRes.errorHeader, 'unsupported-upstream-proxy')
+  const httpsProxyConnectRes = await sendConnectVia(socksPort, 'pinned.example:443')
+  assert.equal(httpsProxyConnectRes.status, 502)
+  assert.equal(httpsProxyConnectRes.errorHeader, 'unsupported-upstream-proxy')
+  const bypassRes = await sendVia(socksPort, `http://direct-bypass.example:${originPort}/bypass`, `direct-bypass.example:${originPort}`)
+  assert.equal(bypassRes.status, 200)
+  assert.equal(bypassRes.body, 'origin-ok')
+
+  const badUrlGuard = await createBrowserGuardProxy({
+    env: { HTTP_PROXY: 'not-a-valid-proxy' },
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  })
+  t.after(() => badUrlGuard.close())
+  const badUrlRes = await sendVia(Number(new URL(badUrlGuard.proxy.server).port), `http://pinned.example:${originPort}/bad`, `pinned.example:${originPort}`)
+  assert.equal(badUrlRes.status, 502)
+  assert.equal(badUrlRes.errorHeader, 'unsupported-upstream-proxy')
+
   // Standalone launch with custom `playwrightUrl` still attaches the guard proxy.
   const stubDir = mkdtempSync(join(tmpdir(), 'ds-bot-pw-proxy-'))
   t.after(() => rmSync(stubDir, { recursive: true, force: true }))

@@ -67,23 +67,32 @@ function shouldBypassUpstream(host, noProxy) {
 }
 
 function upstreamProxyFor(protocol, host, env) {
-  if (shouldBypassUpstream(host, env.NO_PROXY ?? env.no_proxy)) return null
+  if (shouldBypassUpstream(host, env.NO_PROXY ?? env.no_proxy)) return { kind: 'direct' }
   const raw = protocol === 'http:'
     ? (env.HTTP_PROXY ?? env.http_proxy ?? env.ALL_PROXY ?? env.all_proxy)
     : (env.HTTPS_PROXY ?? env.https_proxy ?? env.ALL_PROXY ?? env.all_proxy)
-  if (!raw) return null
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return { kind: 'direct' }
+  let parsed
   try {
-    const parsed = new URL(raw)
-    if (parsed.protocol !== 'http:') return null
-    return {
-      host: parsed.hostname,
-      port: Number(parsed.port || 80),
-      auth: parsed.username || parsed.password
-        ? `Basic ${Buffer.from(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`).toString('base64')}`
-        : null,
-    }
+    parsed = new URL(trimmed)
   } catch {
-    return null
+    return { kind: 'error', reason: 'Invalid upstream proxy URL' }
+  }
+  if (parsed.protocol !== 'http:') {
+    return {
+      kind: 'error',
+      reason: `Unsupported upstream proxy protocol (${parsed.protocol}); refusing to bypass proxy directly`,
+    }
+  }
+  if (!parsed.hostname) return { kind: 'error', reason: 'Upstream proxy URL missing hostname' }
+  return {
+    kind: 'http',
+    host: parsed.hostname,
+    port: Number(parsed.port || 80),
+    auth: parsed.username || parsed.password
+      ? `Basic ${Buffer.from(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`).toString('base64')}`
+      : null,
   }
 }
 
@@ -378,7 +387,17 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
       return
     }
 
-    const upstreamProxy = upstreamProxyFor('http:', parsed.hostname, env)
+    const upstreamRoute = upstreamProxyFor('http:', parsed.hostname, env)
+    if (upstreamRoute.kind === 'error') {
+      res.writeHead(502, {
+        connection: 'close',
+        'content-type': 'text/plain; charset=utf-8',
+        'x-ds-bot-proxy-error': 'unsupported-upstream-proxy',
+      })
+      res.end(upstreamRoute.reason)
+      return
+    }
+    const upstreamProxy = upstreamRoute.kind === 'http' ? upstreamRoute : null
     let pinnedUpstream = null
     let tunnel = null
     let useAbsoluteUpstreamFallback = false
@@ -561,7 +580,12 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
       return
     }
 
-    const upstreamProxy = upstreamProxyFor('https:', target.host, env)
+    const upstreamRoute = upstreamProxyFor('https:', target.host, env)
+    if (upstreamRoute.kind === 'error') {
+      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nX-DS-Bot-Proxy-Error: unsupported-upstream-proxy\r\nConnection: close\r\n\r\n')
+      return
+    }
+    const upstreamProxy = upstreamRoute.kind === 'http' ? upstreamRoute : null
     if (upstreamProxy) {
       const pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
       if (!pinnedUpstream.ok) {
