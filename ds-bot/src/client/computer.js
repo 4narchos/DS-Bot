@@ -299,8 +299,7 @@ const parseWebTarget = (raw, allowBareDomain = false) => {
     return null
   }
 }
-const extractCallSite = (params, call, failed) => {
-  if (failed) return null
+const extractCallSite = (params, call) => {
   if (params) {
     for (const key of ['url', 'href', 'uri', 'origin']) {
       const hit = parseWebTarget(params[key], false)
@@ -381,7 +380,7 @@ const describeComputerCall = (call, stepMap) => {
   const detail = stepDetail(method, params, app)
   const settled = call?.kind === 'tool-result' || call?.phase === 'result'
   const failed = settled && call?.isError === true
-  const site = extractCallSite(params, call, failed)
+  const site = settled && !failed ? extractCallSite(params, call) : null
   const errorHint = failed ? stepErrorSummary(call) : ''
   const shot = (call?.content ?? []).find(block => (block?.type === 'image' || block?.type === 'file') && block.attachment !== undefined)?.attachment
   return {
@@ -534,7 +533,7 @@ function ComputerShotThumb({ shot, alt, actions }) {
 
 // Collapses one or more consecutive computer-use calls into a single hairline pill that
 // expands in place into a calm timeline + screenshot strip, matching EventGroup's craft.
-export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen = false }) {
+export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen = false, forceRunning = false }) {
   const list = Array.isArray(calls) ? calls.filter(Boolean) : []
   const bot = roster?.byId?.[sessionId]
   const liveSteps = hooks?.useComputer?.(map => map.bots?.[bot?.id]?.steps)
@@ -548,7 +547,7 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
     }
   }
   const items = list.map((call, index) => ({ key: call.callId ?? index, ...describeComputerCall(call, stepMap) }))
-  const running = items.some(item => item.running)
+  const running = Boolean(forceRunning) || items.some(item => item.running)
   const failedCount = items.filter(item => item.failed).length
   const shots = items.filter(item => item.shot?.attachmentId !== undefined)
 
@@ -654,8 +653,8 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
       }, t('Open computer panel'))) : null) : null)
 }
 
-export function ComputerCallRow({ sessionId, call, calls, roster, actions, hooks, defaultOpen = false }) {
-  return ComputerRunRow({ sessionId, calls: calls ?? (call ? [call] : []), roster, actions, hooks, defaultOpen })
+export function ComputerCallRow({ sessionId, call, calls, roster, actions, hooks, defaultOpen = false, forceRunning = false }) {
+  return ComputerRunRow({ sessionId, calls: calls ?? (call ? [call] : []), roster, actions, hooks, defaultOpen, forceRunning })
 }
 
 // The call the ask waits on: drawn at it in the chat, like the handoff card.

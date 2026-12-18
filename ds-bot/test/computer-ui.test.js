@@ -420,6 +420,33 @@ test('ComputerRunRow extracts confirmed website targets, ignores typed/failed UR
   await Promise.resolve()
   assert.equal(iconCalls.some(([kind]) => kind === 'site'), false, 'typed or failed URLs must never trigger site icon fetches')
 
+  // Pending/unsettled calls carrying params.url never trigger outbound site requests before succeeding,
+  // even when transitioning from pending -> failed/rejected on the same component instance.
+  const pendingCalls = []
+  const pendingActions = { computerTargetIcon: async (kind, target) => { pendingCalls.push([kind, target]); return null } }
+  const pendingSlots = []
+  const runLifecycle = (call) => {
+    current = { index: 0, slots: [], effects: [] }
+    const row = mod.ComputerRunRow({
+      sessionId: 's-w1',
+      calls: [call],
+      roster: { byId: { 's-w1': { id: 'w1', name: 'Chief' } } },
+      actions: pendingActions,
+      hooks: { useComputer: map => map({ bots: {} }) },
+    })
+    const marks = row.props.children[0].props.children[0]
+    current = { index: 0, slots: pendingSlots, effects: [] }
+    marks.type(marks.props)
+    for (const fx of current.effects.splice(0)) fx()
+    return marks
+  }
+  const pendingMarks = runLifecycle({ kind: 'tool-call', name: 'cua', callId: 'pend-1', argsRaw: '{"method":"openUrl","params":{"app":"Safari","url":"https://pending.example.com"}}' })
+  assert.deepEqual(JSON.parse(JSON.stringify(pendingMarks.props.targets)), [{ kind: 'app', target: 'Safari' }])
+  const rejectedMarks = runLifecycle({ kind: 'tool-result', isError: true, error: { code: 'CUA_USER_DENIED' }, name: 'cua', callId: 'pend-1', argsRaw: '{"method":"openUrl","params":{"app":"Safari","url":"https://pending.example.com"}}', content: [] })
+  assert.deepEqual(JSON.parse(JSON.stringify(rejectedMarks.props.targets)), [{ kind: 'app', target: 'Safari' }])
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(pendingCalls.some(([kind]) => kind === 'site'), false, 'pending -> rejected lifecycle must issue zero site icon requests')
+
   // Switching the same mounted ComputerHeadMarks instance from loaded target A to pending target B clears A immediately.
   const HeadMarks = headMarksNode.type
   let resolveB

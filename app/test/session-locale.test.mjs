@@ -442,11 +442,15 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
     assert.deepEqual(liveNotes.at(-1), [sessionId, 'tool:bash-live', null], 'unmounting settled non-Bot tool clears live note')
 
     // Interleaved PTC computer steps + visible bot_remember preserve chronological DOM order,
+    // a running cua_run_code parent keeps data-running="true" even after its child step settles,
     // and a failed cua_run_code parent after a successful child step still reports the failure.
     log = applyFrame(log, ev(25, T0 + 25, 'turn/start', { turn: 5 })).log
     log = applyFrame(log, ev(26, T0 + 26, 'tool/call', { turn: 5, step: 1, callId: 'cua-script-mixed', name: 'cua_run_code', arguments: '{"code":"..."}' })).log
     log = applyFrame(log, ev(27, T0 + 27, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-1', name: 'cua', arguments: '{"method":"getCapabilities"}' })).log
     log = applyFrame(log, ev(28, T0 + 28, 'tool/ptc-dispatch', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-1', name: 'cua', isError: false, content: [] })).log
+    render(log)
+    const runningWrap = [...container.querySelectorAll('.dsb-tool-wrap')].find(el => el.getAttribute('data-bt-call-id') === 'cua-script-mixed')
+    assert.equal(runningWrap?.querySelector('.bt-crun')?.getAttribute('data-running'), 'true', 'unsettled cua_run_code parent keeps ComputerRunRow running after child settles')
     log = applyFrame(log, ev(29, T0 + 29, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-mem-mid', name: 'bot_remember', arguments: '{"scope":"self","text":"midpoint note"}' })).log
     log = applyFrame(log, ev(30, T0 + 30, 'tool/ptc-dispatch', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-mem-mid', name: 'bot_remember', isError: false, content: [{ type: 'text', text: 'Saved to memory.' }] })).log
     log = applyFrame(log, ev(31, T0 + 31, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-2', name: 'cua', arguments: '{"method":"screenshot"}' })).log

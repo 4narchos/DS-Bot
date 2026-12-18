@@ -146,6 +146,46 @@ test('resolveSiteIcon pins the validated IP address on the HTTP request to preve
   assert.deepEqual(seenLookups[1], [{ address: '93.184.216.34', family: 4 }])
 })
 
+test('resolveSiteIcon aborts slow-drip responses via absolute deadline so inFlight never hangs', async () => {
+  const pubLookup = async () => [{ address: '93.184.216.34', family: 4 }]
+  let destroyed = 0
+  let interval = null
+  const slowDripRequest = (_options, cb) => {
+    const req = {
+      setTimeout() {},
+      on() {},
+      destroy() {
+        destroyed += 1
+        if (interval) { clearInterval(interval); interval = null }
+      },
+      end() {
+        const resHandlers = {}
+        const res = {
+          statusCode: 200,
+          headers: { 'content-type': 'image/png' },
+          on(ev, fn) { resHandlers[ev] = fn },
+          destroy() {
+            destroyed += 1
+            if (interval) { clearInterval(interval); interval = null }
+          },
+        }
+        cb(res)
+        // Drip 1 byte every 15ms forever (never hits idle timeout, never finishes).
+        interval = setInterval(() => resHandlers.data?.(Buffer.from([0x89])), 15)
+        interval.unref?.()
+      },
+    }
+    return req
+  }
+  const t0 = Date.now()
+  const hit = await resolveSiteIcon('https://slow.example.com/', { requestImpl: slowDripRequest, lookup: pubLookup, timeoutMs: 80 })
+  const elapsed = Date.now() - t0
+  if (interval) clearInterval(interval)
+  assert.equal(hit, null)
+  assert.ok(destroyed > 0, 'slow-drip request must be destroyed on absolute deadline')
+  assert.ok(elapsed < 1000, `expected bounded deadline exit, got ${elapsed}ms`)
+})
+
 test('createTargetIconResolver caches hits, deduplicates concurrent calls, and uses live knownApp icons', async () => {
   let execCalls = 0
   const resolver = createTargetIconResolver({

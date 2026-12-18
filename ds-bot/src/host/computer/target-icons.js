@@ -309,12 +309,33 @@ async function readHeadChunk(res, maxBytes) {
   return Buffer.concat(chunks, total).toString('utf8')
 }
 
+function withDeadline(promise, remainingMs) {
+  if (remainingMs <= 0) return Promise.resolve(null)
+  let timer = null
+  return Promise.race([
+    Promise.resolve(promise).catch(() => null),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), remainingMs)
+      timer.unref?.()
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer)
+  })
+}
+
 function pinnedHttpGet(target, { accept, timeoutMs, maxBytes, truncate = false, requestImpl = null }) {
+  if (timeoutMs <= 0) return Promise.resolve(null)
   return new Promise((resolve) => {
     let settled = false
+    let deadlineTimer = null
+    let req = null
     const finish = (value) => {
       if (settled) return
       settled = true
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer)
+        deadlineTimer = null
+      }
       resolve(value)
     }
     const { url, address, family } = target
@@ -325,7 +346,12 @@ function pinnedHttpGet(target, { accept, timeoutMs, maxBytes, truncate = false, 
       if (opts?.all) cb(null, [{ address, family }])
       else cb(null, address, family)
     }
-    const req = doRequest({
+    deadlineTimer = setTimeout(() => {
+      req?.destroy?.()
+      finish(null)
+    }, timeoutMs)
+    deadlineTimer.unref?.()
+    req = doRequest({
       protocol: url.protocol,
       hostname: url.hostname,
       port: url.port || (isHttps ? 443 : 80),
@@ -389,11 +415,15 @@ function pinnedHttpGet(target, { accept, timeoutMs, maxBytes, truncate = false, 
   })
 }
 
-async function fetchPublic(rawUrl, { fetchImpl = null, requestImpl = null, lookup = dnsLookup, timeoutMs = ICON_FETCH_TIMEOUT_MS, accept = '*/*', maxBytes = MAX_ICON_BYTES, truncate = false } = {}) {
+async function fetchPublic(rawUrl, { fetchImpl = null, requestImpl = null, lookup = dnsLookup, timeoutMs = ICON_FETCH_TIMEOUT_MS, deadline = Date.now() + timeoutMs, accept = '*/*', maxBytes = MAX_ICON_BYTES, truncate = false } = {}) {
   let current = rawUrl
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const target = await resolvePublicTarget(current, lookup)
+    const remainingBeforeDns = deadline - Date.now()
+    if (remainingBeforeDns <= 0) return null
+    const target = await withDeadline(resolvePublicTarget(current, lookup), remainingBeforeDns)
     if (!target) return null
+    const remainingMs = deadline - Date.now()
+    if (remainingMs <= 0) return null
     if (typeof fetchImpl === 'function') {
       let res
       try {
@@ -401,7 +431,7 @@ async function fetchPublic(rawUrl, { fetchImpl = null, requestImpl = null, looku
           method: 'GET',
           redirect: 'manual',
           headers: { accept, 'user-agent': 'DS-Bot-Favicon/1.0' },
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(remainingMs),
         })
       } catch {
         return null
@@ -417,13 +447,15 @@ async function fetchPublic(rawUrl, { fetchImpl = null, requestImpl = null, looku
         await res.body?.cancel?.().catch(() => {})
         return null
       }
-      const body = truncate
-        ? Buffer.from(await readHeadChunk(res, maxBytes), 'utf8')
-        : await readLimitedBytes(res, maxBytes)
+      const readMs = deadline - Date.now()
+      const body = await withDeadline(
+        truncate ? readHeadChunk(res, maxBytes).then(text => Buffer.from(text, 'utf8')) : readLimitedBytes(res, maxBytes),
+        readMs,
+      )
       if (!body) return null
       return { body, contentType: res.headers?.get?.('content-type') ?? '', finalUrl: target.url.href }
     }
-    const res = await pinnedHttpGet(target, { accept, timeoutMs, maxBytes, truncate, requestImpl })
+    const res = await pinnedHttpGet(target, { accept, timeoutMs: remainingMs, maxBytes, truncate, requestImpl })
     if (!res) return null
     if (res.status >= 300 && res.status < 400) {
       if (!res.location) return null
@@ -471,9 +503,11 @@ async function fetchImageDataUrl(url, deps) {
 export async function resolveSiteIcon(rawUrl, deps = {}) {
   const site = parseSiteOrigin(rawUrl)
   if (!site) return null
-  const direct = await fetchImageDataUrl(`${site.origin}/favicon.ico`, deps)
+  const timeoutMs = deps.timeoutMs ?? ICON_FETCH_TIMEOUT_MS
+  const scopedDeps = { ...deps, timeoutMs, deadline: Date.now() + timeoutMs * 2 }
+  const direct = await fetchImageDataUrl(`${site.origin}/favicon.ico`, scopedDeps)
   if (direct) return { dataUrl: direct }
-  const page = await fetchPublic(`${site.origin}/`, { ...deps, accept: 'text/html,*/*;q=0.5', maxBytes: MAX_HTML_BYTES, truncate: true })
+  const page = await fetchPublic(`${site.origin}/`, { ...scopedDeps, accept: 'text/html,*/*;q=0.5', maxBytes: MAX_HTML_BYTES, truncate: true })
   if (!page || !page.body) return null
   const html = page.body.toString('utf8')
   const links = extractIconLinksFromHtml(html)
@@ -484,7 +518,7 @@ export async function resolveSiteIcon(rawUrl, deps = {}) {
     }
     let resolved
     try { resolved = new URL(href, page.finalUrl).href } catch { continue }
-    const dataUrl = await fetchImageDataUrl(resolved, deps)
+    const dataUrl = await fetchImageDataUrl(resolved, scopedDeps)
     if (dataUrl) return { dataUrl }
   }
   return null

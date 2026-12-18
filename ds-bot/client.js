@@ -53016,8 +53016,7 @@ var parseWebTarget = (raw, allowBareDomain = false) => {
     return null;
   }
 };
-var extractCallSite = (params, call2, failed) => {
-  if (failed) return null;
+var extractCallSite = (params, call2) => {
   if (params) {
     for (const key of ["url", "href", "uri", "origin"]) {
       const hit = parseWebTarget(params[key], false);
@@ -53087,7 +53086,7 @@ var describeComputerCall = (call2, stepMap) => {
   const detail = stepDetail(method, params, app);
   const settled = call2?.kind === "tool-result" || call2?.phase === "result";
   const failed = settled && call2?.isError === true;
-  const site = extractCallSite(params, call2, failed);
+  const site = settled && !failed ? extractCallSite(params, call2) : null;
   const errorHint = failed ? stepErrorSummary(call2) : "";
   const shot = (call2?.content ?? []).find((block) => (block?.type === "image" || block?.type === "file") && block.attachment !== void 0)?.attachment;
   return {
@@ -53261,7 +53260,7 @@ function ComputerShotThumb({ shot, alt, actions }) {
     title: alt || void 0
   }, (0, import_react25.createElement)("img", { src: url, alt: alt || t("Screenshot") }));
 }
-function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen = false }) {
+function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen = false, forceRunning = false }) {
   const list = Array.isArray(calls) ? calls.filter(Boolean) : [];
   const bot = roster?.byId?.[sessionId];
   const liveSteps = hooks?.useComputer?.((map) => map.bots?.[bot?.id]?.steps);
@@ -53274,7 +53273,7 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
     }
   }
   const items = list.map((call2, index) => ({ key: call2.callId ?? index, ...describeComputerCall(call2, stepMap) }));
-  const running = items.some((item) => item.running);
+  const running = Boolean(forceRunning) || items.some((item) => item.running);
   const failedCount = items.filter((item) => item.failed).length;
   const shots = items.filter((item) => item.shot?.attachmentId !== void 0);
   const appCounts = /* @__PURE__ */ new Map();
@@ -53391,8 +53390,8 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
     ) : null
   );
 }
-function ComputerCallRow({ sessionId, call: call2, calls, roster, actions, hooks, defaultOpen = false }) {
-  return ComputerRunRow({ sessionId, calls: calls ?? (call2 ? [call2] : []), roster, actions, hooks, defaultOpen });
+function ComputerCallRow({ sessionId, call: call2, calls, roster, actions, hooks, defaultOpen = false, forceRunning = false }) {
+  return ComputerRunRow({ sessionId, calls: calls ?? (call2 ? [call2] : []), roster, actions, hooks, defaultOpen, forceRunning });
 }
 function AppAccessCall({ sessionId, callId, roster, actions, heldCards, hooks }) {
   const bot = roster.byId[sessionId];
@@ -82736,15 +82735,21 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
   const runAtStart = /* @__PURE__ */ new Map();
   let runStart = -1;
   let runCalls = [];
+  let runForceRunning = false;
   const flushRun = () => {
-    if (runStart >= 0 && runCalls.length > 0) runAtStart.set(runStart, runCalls);
+    if (runStart >= 0 && runCalls.length > 0) runAtStart.set(runStart, { calls: runCalls, forceRunning: runForceRunning });
     runStart = -1;
     runCalls = [];
+    runForceRunning = false;
   };
   visibleCalls.forEach((call2, index) => {
     if (isCua(toolName(call2))) {
       if (runStart < 0) runStart = index;
-      if (!isDroppedWrapper(call2)) runCalls.push(call2);
+      if (isDroppedWrapper(call2)) {
+        if (!isSettledCall(call2)) runForceRunning = true;
+      } else {
+        runCalls.push(call2);
+      }
     } else {
       flushRun();
     }
@@ -82755,13 +82760,13 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
     const name = toolName(call2) || "tool";
     const isComp = isCua(name);
     const isDrawn = DRAWN.has(name) || isComp;
-    const groupCalls = runAtStart.get(index);
+    const groupRun = runAtStart.get(index);
     const callApprovals = inlineApprovals.length > 0 && !isSettledCall(call2) ? matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call2.callId, turn }) : [];
     return safeRenderCard(
       () => (0, import_react65.createElement)(
         import_react65.Fragment,
         { key },
-        groupCalls ? (0, import_react65.createElement)(ComputerCallRow, { sessionId, calls: groupCalls, roster, actions, hooks: env.hooks }) : null,
+        groupRun ? (0, import_react65.createElement)(ComputerCallRow, { sessionId, calls: groupRun.calls, forceRunning: groupRun.forceRunning, roster, actions, hooks: env.hooks }) : null,
         isDrawn ? renderCall(call2, env) : null,
         callApprovals.length > 0 ? (0, import_react65.createElement)(InlineToolApprovals, {
           approvals: callApprovals,

@@ -2216,15 +2216,21 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   const runAtStart = new Map()
   let runStart = -1
   let runCalls = []
+  let runForceRunning = false
   const flushRun = () => {
-    if (runStart >= 0 && runCalls.length > 0) runAtStart.set(runStart, runCalls)
+    if (runStart >= 0 && runCalls.length > 0) runAtStart.set(runStart, { calls: runCalls, forceRunning: runForceRunning })
     runStart = -1
     runCalls = []
+    runForceRunning = false
   }
   visibleCalls.forEach((call, index) => {
     if (isComputerCall(toolName(call))) {
       if (runStart < 0) runStart = index
-      if (!isDroppedWrapper(call)) runCalls.push(call)
+      if (isDroppedWrapper(call)) {
+        if (!isSettledCall(call)) runForceRunning = true
+      } else {
+        runCalls.push(call)
+      }
     } else {
       flushRun()
     }
@@ -2235,13 +2241,13 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
     const name = toolName(call) || 'tool'
     const isComp = isComputerCall(name)
     const isDrawn = DRAWN.has(name) || isComp
-    const groupCalls = runAtStart.get(index)
+    const groupRun = runAtStart.get(index)
     const callApprovals = inlineApprovals.length > 0 && !isSettledCall(call)
       ? matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call.callId, turn })
       : []
     return safeRenderCard(
       () => h(Fragment, { key },
-        groupCalls ? h(ComputerCallRow, { sessionId, calls: groupCalls, roster, actions, hooks: env.hooks }) : null,
+        groupRun ? h(ComputerCallRow, { sessionId, calls: groupRun.calls, forceRunning: groupRun.forceRunning, roster, actions, hooks: env.hooks }) : null,
         isDrawn ? renderCall(call, env) : null,
         callApprovals.length > 0
           ? h(InlineToolApprovals, {
