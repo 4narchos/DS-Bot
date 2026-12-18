@@ -3980,13 +3980,19 @@ export function install(rt) {
       }
     }
 
-    if (live !== undefined && typeof workingDirectory?.ensure === 'function') {
-      cwd = await workingDirectory.ensure(live, signal)
-    } else if (liveSession !== undefined && typeof workingDirectory?.get === 'function') {
-      cwd = workingDirectory.get(liveSession)
-    } else if (typeof liveSession?.header?.cwd === 'string' && liveSession.header.cwd.trim() !== '') {
-      cwd = liveSession.header.cwd
-    } else if (cwd === undefined && liveSession !== undefined && typeof workingDirectory?.defaultDirectory === 'string') {
+    // Read-only invariant: a peer capability inspection must never mutate the inspected
+    // Bot's Session. `workingDirectory.ensure()` appends `working-directory/change` to
+    // uninitialized Sessions and can even commit a recovered directory plus an injected
+    // notice when the recorded one is gone, so only the committed projection read is
+    // acceptable here. When no usable directory can be read, cwdVerified stays false and
+    // the direct registry path reports that session's skills as unavailable instead of
+    // writing to the Session or scanning the wrong workspace.
+    const wdSession = live?.session ?? liveSession
+    if (wdSession !== undefined && typeof workingDirectory?.get === 'function') {
+      cwd = workingDirectory.get(wdSession)
+    } else if (typeof wdSession?.header?.cwd === 'string' && wdSession.header.cwd.trim() !== '') {
+      cwd = wdSession.header.cwd
+    } else if (cwd === undefined && wdSession !== undefined && typeof workingDirectory?.defaultDirectory === 'string') {
       cwd = workingDirectory.defaultDirectory
     }
 
@@ -4088,6 +4094,15 @@ export function install(rt) {
             // Direct ctx.skills matches dsh-tool-skill (model-invocable skills, including
             // userInvocable:false + modelInvocable:true) and honors AbortSignal end-to-end.
             const context = await resolveSessionSkillContext(entry.sessionId, signal, { requireSession: true })
+            // Without a readable effective directory the workspace scan cannot run
+            // read-only, and partial scope-only entries would misrepresent the session's
+            // skills; report the session as unavailable instead.
+            if (!context.cwdVerified) {
+              throw Object.assign(
+                new Error('session working directory unavailable'),
+                { skillQueryReason: 'working directory unavailable' },
+              )
+            }
             const protectedActive = hasOtherProtectedBots(self)
             const cwdBlocked = protectedActive && context.cwdVerified
               ? await isSessionCwdBlocked(context.cwd, self, prePrivacyMemo)
@@ -4141,7 +4156,8 @@ export function install(rt) {
           sessionId: entry.sessionId,
           label: entry.label,
           kind: entry.kind,
-          reason: timedOut ? 'timed out' : cancelled ? 'cancelled' : 'query failed',
+          reason: timedOut ? 'timed out' : cancelled ? 'cancelled'
+            : typeof error?.skillQueryReason === 'string' ? error.skillQueryReason : 'query failed',
         })
       }
     }))
@@ -4210,13 +4226,35 @@ export function install(rt) {
         const skillLookup = isLocalAgentBot(target)
           ? { bySession: new Map(), failures: [] }
           : await fetchSessionSkills(targetSessionsFor(target, self), self, exec?.signal)
-        // Re-check existence, privacy, and derive all capability state fresh after the async lookup.
+        // Re-check existence and privacy after the async lookup before spending
+        // the per-skill filesystem privacy checks on a Bot the caller can no longer inspect.
+        const midTarget = rt.botOf(target.id)
+        if (!midTarget) return `${target.name} was removed while checking its capabilities.`
+        if (!canSeeBotDetails(midTarget, self)) return `${midTarget.name} is a private Bot; other Bots cannot inspect its capabilities.`
+        const localTarget = isLocalAgentBot(midTarget)
+
+        // Async phase: filter every looked-up session's skills by the caller's current
+        // privacy reach, keyed by sessionId. These are the LAST awaits of this tool
+        // execution; everything below them runs synchronously against freshly re-read
+        // state so a mid-flight removal or privacy change can never leak stale results.
+        const filteredSkillsBySession = new Map()
+        if (!localTarget) {
+          const postPrivacyMemo = new Map()
+          for (const [sessionId, rawResult] of skillLookup.bySession) {
+            filteredSkillsBySession.set(sessionId, await filterVisibleSessionSkills(rawResult, self, postPrivacyMemo))
+          }
+        }
+
+        // Final synchronous phase: re-check existence/privacy once more and recompute the
+        // visible session set NOW — the caller may have been removed from a group chat or
+        // the target may have turned private while the skill path checks above awaited.
+        // Skills, failures, pack statuses, and MCP statuses are then derived only from
+        // this latest set; no await may appear between here and the returned text.
         const currentTarget = rt.botOf(target.id)
-        if (!currentTarget) return `${target.name} was removed while checking its capabilities.`
+        if (!currentTarget) return `${midTarget.name} was removed while checking its capabilities.`
         if (!canSeeBotDetails(currentTarget, self)) return `${currentTarget.name} is a private Bot; other Bots cannot inspect its capabilities.`
         const freshItems = rt.capabilityLibraryView()
         const freshByName = new Map(freshItems.map(item => [item.name, item]))
-        const localTarget = isLocalAgentBot(currentTarget)
         const attachedItems = [...new Set(currentTarget.capabilities ?? [])].map(name => freshByName.get(name)).filter(Boolean)
         const catalogItems = [...new Set(currentTarget.packs ?? [])].map(name => freshByName.get(name)).filter(Boolean)
         const targetSessions = targetSessionsFor(currentTarget, self)
@@ -4261,11 +4299,9 @@ export function install(rt) {
         const seenExtraSkills = new Set()
         const skillFailures = []
         if (!localTarget) {
-          const postPrivacyMemo = new Map()
           for (const session of targetSessions) {
-            const rawResult = skillLookup.bySession.get(session.sessionId)
-            if (!rawResult) continue
-            const rawSkills = await filterVisibleSessionSkills(rawResult, self, postPrivacyMemo)
+            const rawSkills = filteredSkillsBySession.get(session.sessionId)
+            if (!rawSkills) continue
             const mountedHere = mountedSkillsInSession(session.sessionId)
             for (const skill of rawSkills) {
               if (mountedHere.has(skill.name) || seenExtraSkills.has(skill.name)) continue

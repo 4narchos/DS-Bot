@@ -1876,6 +1876,138 @@ test('list_capabilities scopes always-on capability and pack statuses to caller-
   assert.equal(rt.capabilityStatusesView().worker['direct-mcp']?.state, 'error')
 })
 
+test('list_capabilities re-filters session skills, pack and MCP statuses synchronously when the caller loses group access during async skill path checks (P1-3)', async (t) => {
+  const publicDir = mkdtempSync(join(tmpdir(), 'dsb-p1-race-'))
+  t.after(() => rmSync(publicDir, { recursive: true, force: true }))
+  const diaryDir = mkdtempSync(join(tmpdir(), 'dsb-p1-race-diary-'))
+  t.after(() => rmSync(diaryDir, { recursive: true, force: true }))
+  mkdirSync(join(publicDir, '.dsh', 'skills'), { recursive: true })
+
+  const state = team()
+  state.rooms = {
+    ops: { id: 'ops', name: 'Ops', members: ['helper', 'worker'], mode: 'everyone', named: true, sessions: { worker: 'ops-worker' } },
+  }
+  // A private Bot activates the path privacy checks (isSkillPathBlocked / privateOwnerOf),
+  // which is where the mutation hook below simulates the mid-flight membership change.
+  state.bots.diary = { id: 'diary', sessionId: 'diary', name: 'Diary', workDir: diaryDir, capabilities: [], private: true, createdAt: 4 }
+  const sessionSkills = new Map([
+    ['worker', [{ name: 'own-skill', description: 'Own chat skill', path: join(publicDir, '.dsh', 'skills', 'own', 'SKILL.md') }]],
+    ['ops-worker', [{ name: 'ops-skill', description: 'Ops workspace skill', path: join(publicDir, '.dsh', 'skills', 'ops', 'SKILL.md') }]],
+  ])
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx }) => {
+      ctx.sessionSkillCatalog = {
+        list: async ({ sessionId }) => ({ skills: sessionSkills.get(sessionId) ?? [] }),
+      }
+    },
+  })
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  const list = (args, id) => rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  await rt.capabilitySave(mcp('direct-mcp', '/bin/direct'), { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'direct-mcp', bot: 'Worker' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'verified-work', bot: 'Worker', mode: 'catalog' }, 'chief')
+
+  // Only the Ops room session of Worker is live: the (ready) MCP status and the loaded
+  // pack status exist exclusively in the session the caller is about to lose access to.
+  const opsWorker = testAgent('ops-worker', mounts, skills)
+  rt.resolveAgent = async id => (id === 'ops-worker' ? opsWorker : { session: { id } })
+  await created(env)({ agent: opsWorker })
+  await rt.usePack('ops-worker', 'verified-work')
+  assert.equal(rt.capabilityStatusesView().worker['direct-mcp']?.state, 'ready')
+
+  // Baseline: Helper (member of Ops) sees the group session's skill, its loaded pack, and the ready MCP status.
+  const baseline = await list({ bot: 'Worker' }, 'helper')
+  assert.match(baseline, /- ops-skill — Ops workspace skill \(in group "Ops"\)/)
+  assert.match(baseline, /verified-work \(pack\)[^\n]*; loaded in group "Ops"/)
+  assert.match(baseline, /- direct-mcp \(mcp\)[^\n]*\(ready\)/)
+
+  // Race: while the async per-skill privacy path checks run, Helper is removed from Ops.
+  // The final text must be derived from a synchronously recomputed session set — the group
+  // session's skills, pack load status, and MCP status must all vanish in the same reply.
+  let removed = false
+  const realOwnerOf = rt.privateOwnerOf.bind(rt)
+  rt.privateOwnerOf = async (path, options) => {
+    if (!removed) {
+      removed = true
+      rt.state.rooms.ops.members = rt.state.rooms.ops.members.filter(member => member !== 'helper')
+    }
+    return realOwnerOf(path, options)
+  }
+  t.after(() => { rt.privateOwnerOf = realOwnerOf })
+  const raced = await list({ bot: 'Worker' }, 'helper')
+  assert.ok(removed, 'the membership mutation hook fired inside the async filtering phase')
+  assert.match(raced, /- own-skill — Own chat skill/, 'the still-visible own chat skill stays listed')
+  assert.doesNotMatch(raced, /ops-skill|Ops workspace skill|group "Ops"/)
+  assert.match(raced, /verified-work \(pack\)/)
+  assert.doesNotMatch(raced, /loaded in group "Ops"|loaded in chat/)
+  assert.match(raced, /- direct-mcp \(mcp\)/)
+  assert.doesNotMatch(raced, /\(ready\)/, 'the ready status lived only in the lost group session and must not survive the re-filter')
+})
+
+test('list_capabilities never mutates a real live DSH Agent Session while inspecting its skills (P2-3 read-only working directory)', async (t) => {
+  const root = new Context()
+  t.after(async () => { await root.fiber.dispose() })
+  await mountAgentLoopTestDependencies(root, { workingDirectory: true })
+  class WdAdapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } } }
+    async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } }
+  }
+  root.llm.registerAdapter(['wd-test'], new WdAdapter())
+  await mountAgentLoopTestHarness(root)
+
+  // A real production Agent whose Session was created without a project directory:
+  // its workingDirectory projection is uninitialized (state null, header cwd undefined),
+  // exactly the shape under which workingDirectory.ensure() would append working-directory/change.
+  const agent = await root.agentLoop.create(SessionId('worker'), { provider: 'wd-test', model: 'test' })
+  assert.equal(agent.session.header.cwd, undefined, 'the fixture Session starts without a project directory')
+  assert.equal(agent.session.snapshotEvents().filter(event => event?.type === 'working-directory/change').length, 0)
+
+  // Bridge the real services into the fake runtime ctx so the inspection goes through
+  // the direct ctx.skills registry path against the live Agent.
+  const ensureCalls = []
+  const realWorkingDirectory = root.workingDirectory
+  const env = await setup({
+    beforeLoad: ({ ctx }) => {
+      ctx.agents = root.agents
+      ctx.sessions = root.sessions
+      ctx.workingDirectory = {
+        defaultDirectory: realWorkingDirectory.defaultDirectory,
+        get: session => realWorkingDirectory.get(session),
+        ensure: async (...args) => {
+          ensureCalls.push(args)
+          return realWorkingDirectory.ensure(...args)
+        },
+      }
+      ctx.skills = {
+        list: async () => [{ name: 'workspace-probe', description: 'Probe skill from the host registry' }],
+      }
+    },
+  })
+  t.after(() => env.dispose())
+  const { rt } = env
+  const list = (args, id) => rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  const eventsBefore = agent.session.snapshotEvents().length
+  const view = await list({ bot: 'Worker' }, 'chief')
+  assert.match(view, /- workspace-probe — Probe skill from the host registry/, 'the read-only scan still lists the live session skills')
+  assert.deepEqual(ensureCalls, [], 'a read-only peer inspection must never call workingDirectory.ensure()')
+  const wdChanges = agent.session.snapshotEvents().filter(event => event?.type === 'working-directory/change')
+  assert.equal(wdChanges.length, 0, 'no working-directory/change event may be appended to the inspected Session')
+  assert.equal(agent.session.snapshotEvents().length, eventsBefore, 'the inspected Session gains no events at all')
+
+  // Negative control: the fixture really is the uninitialized shape — a real ensure()
+  // would have appended exactly the event the read-only inspection must not append.
+  await realWorkingDirectory.ensure(agent)
+  assert.equal(
+    agent.session.snapshotEvents().filter(event => event?.type === 'working-directory/change').length,
+    1,
+    'control: ensure() mutates the uninitialized Session, proving the inspection would have regressed without the fix',
+  )
+})
+
 test('list_capabilities aligns session skills with model-invocable skills via ctx.skills and filters modelInvocable:false on fallback (P2-1)', async (t) => {
   // Part A: Direct ctx.skills path mirrors dsh-tool-skill (includes userInvocable:false model skills,
   // excludes modelInvocable:false user-only skills, and disposes cold preset scopes).
