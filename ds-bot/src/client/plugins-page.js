@@ -225,7 +225,7 @@ function BrowserStage({ plugin, slotStatus, isOff = false, onToggle = null, togg
         meta.traits.map(tr => t(tr)).join(' · ')) : null)),
     h('div', { className: 'bt-plg-stage-end' },
       onToggle ? h(Switch, {
-        on: !isOff,
+        on: Boolean(plugin.desired ?? !isOff),
         label: name,
         disabled: toggleDisabled,
         onChange: next => onToggle(plugin.id, next),
@@ -1072,7 +1072,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
             plugin: stagePlugin,
             slotStatus: stageSlotStatus,
             isOff: stageIsOff,
-            onToggle: singleBrowserMode && stagePlugin.id === 'builtin:bot-browser' ? handleToggle : null,
+            onToggle: !stagePlugin.killed && stagePlugin.status !== 'unverifiable' && !stagePlugin.consentRequired && (stagePlugin.id === 'builtin:bot-browser' || !stageIsOff) ? handleToggle : null,
             toggleDisabled: readOnly || busyId !== null,
             onOpen: id => setSubview({ plugin: id }),
           }) : null,

@@ -34,18 +34,18 @@ function isMetadataHost(hostname) {
   return /^169\.254\.\d+\.\d+$/.test(ipv4Host) || host === 'fd00:ec2::254' || host === 'metadata.google.internal'
 }
 
-async function resolveMetadataStatus(hostname, lookupImpl) {
+async function resolvesToMetadataOrFails(hostname, lookupImpl) {
   const bare = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
-  if (!bare) return { blocked: false, cacheable: false }
-  if (isMetadataHost(bare)) return { blocked: true, cacheable: false }
-  if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return { blocked: false, cacheable: false }
+  if (!bare) return true
+  if (isMetadataHost(bare)) return true
+  if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return false
   try {
     const records = await lookupImpl(bare, { all: true, verbatim: true })
-    if (!Array.isArray(records) || records.length === 0) return { blocked: false, cacheable: false }
-    const blocked = records.some(r => typeof r?.address === 'string' && isMetadataHost(r.address))
-    return { blocked, cacheable: !blocked }
+    if (!Array.isArray(records) || records.length === 0) return true
+    return records.some(r => typeof r?.address === 'string' && isMetadataHost(r.address))
   } catch {
-    return { blocked: false, cacheable: false }
+    // Fail closed so split-horizon / DoH / transient DNS errors cannot bypass metadata blocking.
+    return true
   }
 }
 
@@ -227,38 +227,15 @@ export class BotBrowserGuests {
       if (handler) handler(event, item, source)
       else event.preventDefault()
     })
-    const DNS_CACHE_TTL_MS = 30_000
-    const DNS_CACHE_MAX = 512
-    const dnsCache = new Map()
+    // Deduplicate only concurrently in-flight DNS checks per hostname (never cache positive
+    // verdicts across requests so DNS-rebinding subresources are checked fresh each time).
     const inflightDns = new Map()
-    const rememberSafeHost = (key) => {
-      if (dnsCache.size >= DNS_CACHE_MAX) {
-        const oldest = dnsCache.keys().next().value
-        if (oldest !== undefined) dnsCache.delete(oldest)
-      }
-      dnsCache.set(key, Date.now() + DNS_CACHE_TTL_MS)
-    }
     const checkDnsMetadata = (hostname, isMain) => {
       const key = String(hostname ?? '').toLowerCase()
-      if (!isMain) {
-        const expiresAt = dnsCache.get(key)
-        if (expiresAt !== undefined && expiresAt > Date.now()) return Promise.resolve(false)
-        if (expiresAt !== undefined) dnsCache.delete(key)
-      }
-      if (isMain) {
-        return resolveMetadataStatus(hostname, this.lookup).then(({ blocked, cacheable }) => {
-          if (blocked) dnsCache.delete(key)
-          else if (cacheable) rememberSafeHost(key)
-          return blocked
-        })
-      }
+      if (isMain) return resolvesToMetadataOrFails(hostname, this.lookup)
       let pending = inflightDns.get(key)
       if (pending === undefined) {
-        pending = resolveMetadataStatus(hostname, this.lookup).then(({ blocked, cacheable }) => {
-          if (blocked) dnsCache.delete(key)
-          else if (cacheable) rememberSafeHost(key)
-          return blocked
-        }).finally(() => {
+        pending = resolvesToMetadataOrFails(hostname, this.lookup).finally(() => {
           if (inflightDns.get(key) === pending) inflightDns.delete(key)
         })
         inflightDns.set(key, pending)
@@ -277,7 +254,7 @@ export class BotBrowserGuests {
         && bare !== 'localhost'
         && !bare.endsWith('.localhost')) {
         void checkDnsMetadata(parsed.hostname, details.resourceType === 'mainFrame')
-          .then(blocked => callback({ cancel: blocked }), () => callback({ cancel: false }))
+          .then(blocked => callback({ cancel: blocked }), () => callback({ cancel: true }))
         return
       }
       callback({ cancel: false })

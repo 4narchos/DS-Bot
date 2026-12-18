@@ -515,6 +515,53 @@ test('PluginsPage shows clean single Bot Browser stage with Switch when no third
   unavailSwitch.props.onClick()
   await flush()
   assert.deepEqual(unavail.calls[0], ['toggle', 'builtin:bot-browser', false])
+
+  // When a saved provider is missing from the plugin list (desired='provider:gone', active='builtin:readonly'),
+  // the stage falls back to displaying Bot Browser with desired=false so clicking the Switch enables Bot Browser.
+  const missingProviderView = {
+    ...singleView,
+    slots: {
+      browser: { active: 'builtin:readonly', desired: 'provider:gone', status: 'unavailable', error: 'Missing provider', restartReason: null },
+    },
+    plugins: singleView.plugins.map(p => (p.id === 'builtin:bot-browser'
+      ? { ...p, active: false, enabled: false, desired: false, status: 'inactive' }
+      : p)),
+  }
+  const missing = mountPluginsPage({ view: missingProviderView })
+  missing.draw()
+  await flush()
+  const missingTree = missing.draw()
+  const missingStage = findAll(missingTree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
+  const missingSwitch = findAll(missingStage, n => n.type === 'button' && n.props?.role === 'switch' && n.props['aria-label'] === 'Bot Browser')[0]
+  assert.equal(missingSwitch.props['aria-checked'], false)
+  missingSwitch.props.onClick()
+  await flush()
+  assert.deepEqual(missing.calls[0], ['toggle', 'builtin:bot-browser', true])
+
+  // Even when a third-party browser plugin exists in the catalog (multi-browser mode),
+  // BrowserStage keeps its Switch so the user can turn browser control off (to read-only).
+  const multiView = {
+    ...singleView,
+    plugins: [
+      ...singleView.plugins,
+      {
+        id: 'dsh:alt-browser', name: 'Alt Browser', description: 'Alternative browser',
+        category: 'browser', slot: 'browser', kind: 'dsh', installed: false, enabled: false, active: false, desired: false,
+        status: 'available', builtin: false, supportsPerBot: false, offFor: [], toolPrefixes: ['alt_'],
+      },
+    ],
+  }
+  const multi = mountPluginsPage({ view: multiView })
+  multi.draw()
+  await flush()
+  const multiTree = multi.draw()
+  const multiStage = findAll(multiTree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
+  const multiSwitch = findAll(multiStage, n => n.type === 'button' && n.props?.role === 'switch' && n.props['aria-label'] === 'Bot Browser')[0]
+  assert.ok(multiSwitch, 'BrowserStage must keep off-switch even when alternative browsers are listed')
+  assert.equal(multiSwitch.props['aria-checked'], true)
+  multiSwitch.props.onClick()
+  await flush()
+  assert.deepEqual(multi.calls[0], ['toggle', 'builtin:bot-browser', false])
 })
 
 test('PluginsPage allows disabling failed MCP plugins via desired state and disables Add form while view is pending', async () => {

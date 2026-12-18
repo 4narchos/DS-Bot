@@ -95276,7 +95276,7 @@ function BrowserStage({ plugin, slotStatus, isOff = false, onToggle = null, togg
         "div",
         { className: "bt-plg-stage-end" },
         onToggle ? (0, import_react93.createElement)(Switch, {
-          on: !isOff,
+          on: Boolean(plugin.desired ?? !isOff),
           label: name,
           disabled: toggleDisabled,
           onChange: (next) => onToggle(plugin.id, next)
@@ -96258,7 +96258,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
           plugin: stagePlugin,
           slotStatus: stageSlotStatus,
           isOff: stageIsOff,
-          onToggle: singleBrowserMode && stagePlugin.id === "builtin:bot-browser" ? handleToggle : null,
+          onToggle: !stagePlugin.killed && stagePlugin.status !== "unverifiable" && !stagePlugin.consentRequired && (stagePlugin.id === "builtin:bot-browser" || !stageIsOff) ? handleToggle : null,
           toggleDisabled: readOnly || busyId !== null,
           onOpen: (id) => setSubview({ plugin: id })
         }) : null,

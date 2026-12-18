@@ -80,6 +80,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   const idleTimers = new Map()
   const lastUsed = new Map()
   const lastActiveAt = new Map()
+  const overflowProtectedUntil = new Map()
   let capReclaimTimer = null
   let useSeq = 0
   let disposed = false
@@ -118,6 +119,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     clearIdle(botId)
     lastUsed.delete(botId)
     lastActiveAt.delete(botId)
+    overflowProtectedUntil.delete(botId)
     openedSessions.delete(botId)
     const entry = sessions.get(botId)
     if (entry === undefined) return
@@ -146,11 +148,15 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   }
   const enforceSessionCap = (protectBotId, targetSize = maxSessions - 1, minIdleMs = 0) => {
     if (connect || !maxSessions || maxSessions <= 0 || sessions.size <= targetSize) return
-    const now = minIdleMs > 0 ? Date.now() : 0
+    const now = Date.now()
+    for (const [id, until] of overflowProtectedUntil) {
+      if (until <= now) overflowProtectedUntil.delete(id)
+    }
     const victims = [...sessions.keys()]
       .filter(id => id !== protectBotId
         && !isBusy(id)
         && !isHeld(id)
+        && (overflowProtectedUntil.get(id) ?? 0) <= now
         && (minIdleMs <= 0 || (now - (lastActiveAt.get(id) ?? 0)) >= minIdleMs))
       .sort((a, b) => (lastUsed.get(a) ?? 0) - (lastUsed.get(b) ?? 0))
     for (const victimId of victims) {
@@ -177,10 +183,12 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
         let nextWait = capReclaimDelayMs
         for (const id of sessions.keys()) {
           if (isBusy(id) || isHeld(id)) continue
-          const remaining = capReclaimDelayMs - (now - (lastActiveAt.get(id) ?? 0))
+          const idleRemaining = capReclaimDelayMs - (now - (lastActiveAt.get(id) ?? 0))
+          const protectRemaining = (overflowProtectedUntil.get(id) ?? 0) - now
+          const remaining = Math.max(idleRemaining, protectRemaining)
           if (remaining > 0 && remaining < nextWait) nextWait = remaining
         }
-        scheduleCapReclaim(nextWait)
+        scheduleCapReclaim(Math.max(1, nextWait))
       }
     }, wait)
     capReclaimTimer.unref?.()
@@ -329,6 +337,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     clearAllIdle()
     lastUsed.clear()
     lastActiveAt.clear()
+    overflowProtectedUntil.clear()
     openedSessions.clear()
     closing = (async () => {
       try { offPreStep?.() } catch { /* ignore */ }
@@ -347,6 +356,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     clearIdle(botId)
     lastUsed.delete(botId)
     lastActiveAt.delete(botId)
+    overflowProtectedUntil.delete(botId)
     openedSessions.delete(botId)
     const session = sessions.get(botId)
     sessions.delete(botId)
@@ -406,7 +416,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
                   connect: connect ? id => connect(id, roots ?? []) : undefined,
                   getHold: getHold ? () => getHold(botId) : undefined,
                   onHold: hold => onHold?.(botId, hold),
-                  onActivity: () => { if (sessions.get(botId) === opening) touch(botId) },
+                  onActivity: headless === false ? () => { if (sessions.get(botId) === opening) touch(botId) } : undefined,
                   uploadRoots: uploadRoots ? () => uploadRoots(botId) : undefined,
                 })
                 opened.signal?.throwIfAborted()
@@ -418,11 +428,13 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
                     clearIdle(botId)
                     lastUsed.delete(botId)
                     lastActiveAt.delete(botId)
+                    overflowProtectedUntil.delete(botId)
                   }
                 }, { once: true })
                 return opened
               })
               sessions.set(botId, opening)
+              if (sessions.size > maxSessions) scheduleCapReclaim()
               opening.catch(() => {
                 if (sessions.get(botId) === opening) {
                   sessions.delete(botId)
@@ -430,6 +442,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
                   clearIdle(botId)
                   lastUsed.delete(botId)
                   lastActiveAt.delete(botId)
+                  overflowProtectedUntil.delete(botId)
                 }
               })
               session = opening
@@ -470,6 +483,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
             else inFlight.set(botId, remaining)
             if (sessions.has(botId)) touch(botId)
             if (!isBusy(botId) && sessions.size > maxSessions) {
+              if (capReclaimDelayMs > 0) overflowProtectedUntil.set(botId, Date.now() + capReclaimDelayMs)
               scheduleCapReclaim()
             }
           }

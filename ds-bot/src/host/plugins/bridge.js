@@ -640,7 +640,16 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('unknown-plugin', `Bundle "${rawTarget}" is not installed. Call list_bundles to see installed bundles.`)
       }
       const enabling = args.enabled
-      if (!enabling && item.slot && !item.active && !item.desired) {
+      if (!enabling && item.slot === 'browser' && item.id === 'builtin:readonly') {
+        return okResult({
+          changed: false,
+          application: 'applied',
+          target: item.id,
+          enabled: false,
+          nextStep: 'Read-only Browser is the built-in fallback and is already the read-only browser state.',
+        })
+      }
+      if (!enabling && item.slot && (!item.active && !item.desired || item.desired === false)) {
         return okResult({
           changed: false,
           application: 'applied',
@@ -670,7 +679,7 @@ export function installPluginManagerBridge(rt, api) {
       if (!item.slot && !api.canToggleBundles()) {
         return failResult('operation-error', 'Plugin toggling is unavailable in this environment.')
       }
-      const slotFallback = !enabling && item.slot
+      const slotFallback = !enabling && item.slot && item.id !== 'builtin:readonly'
         ? (item.slot === 'browser' ? 'builtin:readonly' : (api.slotDefaultFor?.(item.slot) ?? null))
         : null
       try {

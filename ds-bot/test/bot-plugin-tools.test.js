@@ -480,6 +480,16 @@ test('plugin_manager set_bundle toggles bundles with slot disclosure and blocks 
   assert.equal(dis.parsed.slotActive, 'builtin:readonly')
   assert.match(env.approvalRequests.at(-1).displayReason.en, /switch the team "browser" slot to read-only \(builtin:readonly\)/)
 
+  // Disabling builtin:readonly or an already-inactive browser bundle never prompts with a misleading slot-switch approval.
+  const approvalsBeforeReadonly = env.approvalRequests.length
+  const roDis = await env.invokePluginManager({ action: 'set_bundle', target: 'builtin:readonly', enabled: false })
+  assert.equal(roDis.parsed.application, 'failed')
+  assert.equal(roDis.parsed.error.code, 'unknown-plugin')
+  const secondDis = await env.invokePluginManager({ action: 'set_bundle', target: 'dsh-ego-browser', enabled: false })
+  assert.equal(secondDis.parsed.application, 'applied')
+  assert.equal(secondDis.parsed.changed, false)
+  assert.equal(env.approvalRequests.length, approvalsBeforeReadonly)
+
   // Background task is refused before approval.
   env.rt.taskOwners.set('task-sess', { botId: 'chief', taskId: 't1' })
   env.rt.chatOwners.set('task-sess', 'chief')

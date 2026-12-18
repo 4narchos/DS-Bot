@@ -1,10 +1,9 @@
 // Loopback HTTP/CONNECT guard proxy for standalone Bot Browser Chromium launches.
 // Resolves each non-loopback hostname once, blocks cloud instance metadata targets
 // (`169.254.0.0/16`, `::ffff:169.254.*`, `fd00:ec2::254`, `metadata.google.internal`),
-// and connects directly to the verified IP (including via IP-pinned CONNECT tunnels
-// when chaining to HTTP_PROXY / HTTPS_PROXY, with IP-pinned absolute-form fallback
-// for Squid-style HTTP proxies that restrict CONNECT to SSL ports). Local previews
-// (`localhost`, `127.0.0.1`, `[::1]`) bypass directly.
+// and connects directly to the verified IP (or via IP-pinned CONNECT tunnels when
+// chaining to HTTP_PROXY / HTTPS_PROXY). Local previews (`localhost`, `*.localhost`,
+// `127.0.0.1`, `[::1]`) bypass directly.
 import { lookup as defaultDnsLookup } from 'node:dns/promises'
 import { Agent, createServer, request as httpRequest } from 'node:http'
 import { connect as netConnect, isIP } from 'node:net'
@@ -120,14 +119,25 @@ export async function resolvePinnedBrowserTarget(hostname, lookupFn = defaultDns
     const single = { address: bare, family: ipFamily }
     return { ok: true, address: bare, family: ipFamily, addresses: [single] }
   }
+  const isLocalhostName = bare === 'localhost' || bare.endsWith('.localhost')
   let records
   try {
     records = await lookupFn(bare, { all: true, verbatim: true })
   } catch (error) {
+    if (isLocalhostName) {
+      const loopback = [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]
+      return { ok: true, address: '127.0.0.1', family: 4, addresses: loopback }
+    }
     return { ok: false, status: 502, reason: error?.message ?? 'DNS lookup failed' }
   }
   const valid = Array.isArray(records) ? records.filter(r => typeof r?.address === 'string') : []
-  if (valid.length === 0) return { ok: false, status: 502, reason: 'no DNS records' }
+  if (valid.length === 0) {
+    if (isLocalhostName) {
+      const loopback = [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]
+      return { ok: true, address: '127.0.0.1', family: 4, addresses: loopback }
+    }
+    return { ok: false, status: 502, reason: 'no DNS records' }
+  }
   if (valid.some(r => isMetadataBrowserHost(r.address))) {
     return { ok: false, status: 403, reason: 'metadata address blocked' }
   }
@@ -142,10 +152,14 @@ export async function resolvePinnedBrowserTarget(hostname, lookupFn = defaultDns
   return { ok: true, address: first.address, family: first.family, addresses }
 }
 
-// Connect sequentially across all DNS-verified non-metadata candidate addresses
-// (preserving IPv6->IPv4 Happy Eyeballs fallback when the first resolved address
-// has no route), while propagating client aborts and proxy shutdown immediately.
-function connectVerifiedTarget({ addresses, port, trackSocket, trackInflight, cancelSource }) {
+const DEFAULT_CONNECT_FALLBACK_DELAY_MS = 300
+
+// Connect across all DNS-verified non-metadata candidate addresses using staggered
+// Happy Eyeballs (RFC 8305): start the first verified address immediately, kick off
+// the next verified address immediately on fast refusal or after `fallbackDelayMs` on
+// a silent/blackholed handshake, destroy all losing attempts once one connects, and
+// propagate client aborts and proxy shutdown immediately.
+function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONNECT_FALLBACK_DELAY_MS, connectSocket = netConnect, trackSocket, trackInflight, cancelSource }) {
   return new Promise((resolve, reject) => {
     const candidates = Array.isArray(addresses) && addresses.length > 0 ? addresses : []
     if (candidates.length === 0) {
@@ -153,63 +167,104 @@ function connectVerifiedTarget({ addresses, port, trackSocket, trackInflight, ca
       return
     }
     let settled = false
-    let activeSocket = null
-    let index = 0
+    let nextIndex = 0
     let lastError = null
+    let staggerTimer = null
+    const pendingSockets = new Set()
     let untrack = () => {}
-    const onCancel = () => {
-      if (settled) return
-      settled = true
-      activeSocket?.destroy()
-      cleanup()
-      reject(Object.assign(new Error('Connection cancelled.'), { status: 502 }))
+
+    const clearStagger = () => {
+      if (staggerTimer !== null) {
+        clearTimeout(staggerTimer)
+        staggerTimer = null
+      }
+    }
+    const destroyPending = (keepSocket = null) => {
+      for (const sock of pendingSockets) {
+        if (sock !== keepSocket) sock.destroy()
+      }
+      pendingSockets.clear()
     }
     const cleanup = () => {
+      clearStagger()
       untrack()
       cancelSource?.off?.('aborted', onCancel)
       cancelSource?.off?.('close', onCancel)
+    }
+    const onCancel = () => {
+      if (settled) return
+      settled = true
+      destroyPending()
+      cleanup()
+      reject(Object.assign(new Error('Connection cancelled.'), { status: 502 }))
     }
     untrack = trackInflight(onCancel)
     cancelSource?.once?.('aborted', onCancel)
     cancelSource?.once?.('close', onCancel)
 
-    const tryNext = () => {
-      if (settled) return
-      if (index >= candidates.length) {
-        settled = true
-        cleanup()
-        reject(Object.assign(lastError ?? new Error('Connection failed.'), { status: 502 }))
+    const scheduleNext = () => {
+      clearStagger()
+      if (settled || nextIndex >= candidates.length) return
+      const delay = Math.max(1, fallbackDelayMs)
+      staggerTimer = setTimeout(() => {
+        staggerTimer = null
+        startNext()
+      }, delay)
+      staggerTimer.unref?.()
+    }
+
+    const maybeRejectAllFailed = () => {
+      if (settled || pendingSockets.size > 0 || nextIndex < candidates.length) return
+      settled = true
+      cleanup()
+      reject(Object.assign(lastError ?? new Error('Connection failed.'), { status: 502 }))
+    }
+
+    const startNext = () => {
+      if (settled || nextIndex >= candidates.length) {
+        maybeRejectAllFailed()
         return
       }
-      const candidate = candidates[index++]
-      const socket = trackSocket(netConnect({
+      const candidate = candidates[nextIndex++]
+      const socket = trackSocket(connectSocket({
         host: candidate.address,
         port,
         family: candidate.family,
       }))
-      activeSocket = socket
+      pendingSockets.add(socket)
+
       const onError = error => {
-        if (settled) return
-        lastError = error
+        pendingSockets.delete(socket)
         socket.off('connect', onConnect)
         socket.destroy()
-        tryNext()
+        if (settled) return
+        lastError = error
+        if (nextIndex < candidates.length && pendingSockets.size === 0) {
+          clearStagger()
+          startNext()
+        } else {
+          maybeRejectAllFailed()
+        }
       }
       const onConnect = () => {
+        pendingSockets.delete(socket)
+        socket.off('error', onError)
         if (settled) {
           socket.destroy()
           return
         }
         settled = true
-        socket.off('error', onError)
+        destroyPending(socket)
         cleanup()
         resolve(socket)
       }
       socket.once('error', onError)
       socket.once('connect', onConnect)
+
+      if (nextIndex < candidates.length) scheduleNext()
     }
 
-    tryNext()
+    startNext()
   })
 }
 
@@ -279,7 +334,7 @@ function openUpstreamConnectTunnel({ upstreamProxy, pinnedUpstream, targetAddres
   })
 }
 
-export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, env = process.env } = {}) {
+export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, env = process.env, connectFallbackDelayMs = DEFAULT_CONNECT_FALLBACK_DELAY_MS, connectSocket = netConnect } = {}) {
   const sockets = new Set()
   const inflightCancels = new Set()
 
@@ -344,13 +399,19 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
         })
       } catch (error) {
         if (req.destroyed || res.destroyed) return
-        // Squid-style HTTP proxies often restrict CONNECT to SSL ports (403/405). Fall
-        // back to IP-pinned absolute-form forwarding so port-80 HTTP still works safely.
-        if (error?.status === 403 || error?.status === 405) {
+        // Only fall back to absolute-form HTTP when the target is already a literal IP:
+        // RFC 9112 §3.2.2 makes upstream HTTP proxies rewrite `Host` from the absolute-URI
+        // authority, so using an IP authority for a hostname would silently break virtual hosts.
+        if ((error?.status === 403 || error?.status === 405) && isIP(normalizeHost(parsed.hostname)) !== 0) {
           useAbsoluteUpstreamFallback = true
         } else {
-          res.writeHead(error?.status ?? 502, { connection: 'close' })
-          res.end()
+          const status = error?.status === 403 || error?.status === 405 ? 502 : (error?.status ?? 502)
+          res.writeHead(status, {
+            connection: 'close',
+            'content-type': 'text/plain; charset=utf-8',
+            'x-ds-bot-proxy-error': 'upstream-connect-required',
+          })
+          res.end('Upstream HTTP proxy refused IP-pinned CONNECT tunnel; refusing hostname-unpinned or IP-authority fallback.')
           return
         }
       }
@@ -368,6 +429,8 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
         directSocket = await connectVerifiedTarget({
           addresses: pinned.addresses,
           port,
+          fallbackDelayMs: connectFallbackDelayMs,
+          connectSocket,
           trackSocket,
           trackInflight,
           cancelSource: req,
@@ -537,6 +600,8 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
       const upstreamSocket = await connectVerifiedTarget({
         addresses: pinned.addresses,
         port: target.port,
+        fallbackDelayMs: connectFallbackDelayMs,
+        connectSocket,
         trackSocket,
         trackInflight,
         cancelSource: clientSocket,
@@ -582,8 +647,8 @@ export async function createBrowserGuardProxy({ dnsLookup = defaultDnsLookup, en
       server: `http://127.0.0.1:${port}`,
       // `<-loopback>` disables Chromium's implicit bypass of link-local `169.254.0.0/16`
       // so literal metadata IPs also pass through the guard proxy (including from Web
-      // Workers), while explicitly keeping localhost/127.0.0.1/[::1] direct for previews.
-      bypass: '<-loopback>,localhost,127.0.0.1,[::1]',
+      // Workers), while explicitly keeping localhost/*.localhost/127.0.0.1/[::1] direct for previews.
+      bypass: '<-loopback>,localhost,.localhost,127.0.0.1,[::1]',
     },
     async close() {
       if (closed) return

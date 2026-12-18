@@ -1150,7 +1150,7 @@ test('browser guard proxy pins verified IPs on upstream HTTP/CONNECT chains, pre
   // No proxy username/password passed into Playwright (prevents origin 401 credential leaks).
   assert.equal(guard.proxy.username, undefined)
   assert.equal(guard.proxy.password, undefined)
-  assert.equal(guard.proxy.bypass, '<-loopback>,localhost,127.0.0.1,[::1]')
+  assert.equal(guard.proxy.bypass, '<-loopback>,localhost,.localhost,127.0.0.1,[::1]')
   const guardPort = Number(new URL(guard.proxy.server).port)
 
   const sendHttp = (targetUrl, hostHeader) => new Promise((resolve, reject) => {
@@ -1199,11 +1199,17 @@ test('browser guard proxy pins verified IPs on upstream HTTP/CONNECT chains, pre
     { url: '93.184.216.34:443', host: '93.184.216.34:443' },
   ])
 
-  // Squid-style HTTP proxy that refuses CONNECT on non-SSL ports falls back cleanly to IP-pinned absolute-form HTTP.
+  // Squid-style HTTP proxy that refuses CONNECT on non-SSL ports:
+  // - Domain targets fail closed with 502 instead of sending an IP-authority URI that would
+  //   make RFC 9112 §3.2.2 proxies overwrite Host and silently hit the wrong virtual host.
+  // - IP-literal targets still fall back cleanly to absolute-form HTTP (Host === IP).
   refuseHttpConnect = true
-  const squidRes = await sendHttp(`http://pinned.example:${originPort}/squid`, `pinned.example:${originPort}`)
-  assert.deepEqual(squidRes, { status: 200, body: 'squid-fallback-ok' })
-  assert.deepEqual(seenFallbackHttp, [{ url: `http://127.0.0.1:${originPort}/squid`, host: `pinned.example:${originPort}` }])
+  const squidDomainRes = await sendHttp(`http://pinned.example:${originPort}/squid`, `pinned.example:${originPort}`)
+  assert.equal(squidDomainRes.status, 502)
+  assert.equal(seenFallbackHttp.length, 0)
+  const squidIpRes = await sendHttp(`http://127.0.0.1:${originPort}/squid-ip`, `127.0.0.1:${originPort}`)
+  assert.deepEqual(squidIpRes, { status: 200, body: 'squid-fallback-ok' })
+  assert.deepEqual(seenFallbackHttp, [{ url: `http://127.0.0.1:${originPort}/squid-ip`, host: `127.0.0.1:${originPort}` }])
   refuseHttpConnect = false
 
   // Metadata-resolving and unresolvable hostnames both fail closed even when HTTP_PROXY/HTTPS_PROXY is set.
@@ -1211,7 +1217,7 @@ test('browser guard proxy pins verified IPs on upstream HTTP/CONNECT chains, pre
   assert.equal((await sendHttp('http://nxdomain.example/path', 'nxdomain.example')).status, 502)
   assert.equal(await sendConnect('meta.example:443'), 403)
   assert.equal(await sendConnect('nxdomain.example:443'), 502)
-  assert.equal(seenConnect.length, 3)
+  assert.equal(seenConnect.length, 4)
   assert.equal(seenOrigin.length, 1)
 
   // Standalone launch with custom `playwrightUrl` still attaches the guard proxy.
@@ -1252,7 +1258,7 @@ test('browser guard proxy pins verified IPs on upstream HTTP/CONNECT chains, pre
   assert.match(captured?.proxy?.server ?? '', /^http:\/\/127\.0\.0\.1:\d+$/)
   assert.equal(captured?.proxy?.username, undefined)
   assert.equal(captured?.proxy?.password, undefined)
-  assert.equal(captured?.proxy?.bypass, '<-loopback>,localhost,127.0.0.1,[::1]')
+  assert.equal(captured?.proxy?.bypass, '<-loopback>,localhost,.localhost,127.0.0.1,[::1]')
 })
 
 test('external browser exit disposes the guard proxy idempotently without overwriting saved cookies', async (t) => {
@@ -1516,14 +1522,21 @@ test('mountBrowserPlugin preserves a just-finished Bot snapshot across concurren
   releaseA()
   assert.equal(await callA, 'a:1')
   assert.deepEqual(closed, [])
+  // Even if Bot C opens a brand-new session during Bot A's overflow protection window,
+  // Bot A's just-finished snapshot stays protected instead of being evicted immediately.
+  const callC = tool.execute({ wait: false }, { botId: 'c', signal: new AbortController().signal })
+  assert.equal(await callC, 'c:3')
+  assert.deepEqual(closed, [], 'new session open during overflow grace must not evict protected Bot A')
   assert.equal(await tool.execute({ wait: false }, { botId: 'a', signal: new AbortController().signal }), 'a:1')
-  assert.deepEqual(opened, ['a:1', 'b:2'], 'follow-up call on Bot A must reuse its live session')
+  assert.deepEqual(opened, ['a:1', 'b:2', 'c:3'], 'follow-up call on Bot A must reuse its live session')
 
   releaseB()
   assert.equal(await callB, 'b:2')
-  // Wait past capReclaimDelayMs so excess idle LRU session (a:1) is reclaimed down to maxSessions (1).
-  await new Promise(resolve => setTimeout(resolve, 110))
-  assert.deepEqual(closed, ['a:1'])
+  // Wait past capReclaimDelayMs so excess idle LRU sessions are reclaimed down to maxSessions (1).
+  await new Promise(resolve => setTimeout(resolve, 130))
+  assert.equal(closed.length, 2)
+  assert.ok(closed.includes('c:3'))
+  assert.ok(closed.includes('a:1'))
 })
 
 test('safeBrowserRequestUrl allows srcdoc/data/blob/PDF-viewer documents while blocking dangerous schemes and metadata blobs', async () => {
@@ -1708,4 +1721,149 @@ test('standalone session activity (page navigation / new tab) resets the idle ev
   // Once activity stops, idle timeout reclaims the session cleanly.
   await new Promise(resolve => setTimeout(resolve, 110))
   assert.equal(closed, 1)
+})
+
+test('headless mode never registers page activity resets and site framenavigated/popups never defeat idle eviction', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-headless-idle-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // 1. mountBrowserPlugin omits onActivity in headless mode.
+  const registered = new Map()
+  const api = {}
+  let receivedOnActivity = 'unset'
+  mountBrowserPlugin(fakeContext(), {
+    api,
+    toolDefs: [{ name: 'hl_probe', description: 'Probe', parameters: {}, needsBrowser: true, async execute() { return 'ok' } }],
+    defineTool: spec => spec,
+    register: tool => registered.set(tool.name, tool),
+    keyOf: async () => 'b1',
+    profileRoot: dir,
+    headless: true,
+    idleTimeoutMs: 60,
+    async openSession({ onActivity }) {
+      receivedOnActivity = onActivity
+      return { signal: new AbortController().signal, async close() {} }
+    },
+  })
+  t.after(() => api.dispose())
+  assert.equal(await registered.get('hl_probe').execute({}, { signal: new AbortController().signal }), 'ok')
+  assert.equal(receivedOnActivity, undefined)
+
+  // 2. Even in headed mode when onActivity is supplied, site framenavigated / window.open popups
+  // do not call onActivity; only a user-opened tab (opener === null) refreshes activity.
+  let activityCalls = 0
+  const page = Object.assign(new EventEmitter(), {
+    url: () => 'https://example.com/',
+    isClosed: () => false,
+    setDefaultTimeout() {},
+    setDefaultNavigationTimeout() {},
+  })
+  const context = Object.assign(new EventEmitter(), {
+    pages: () => [page],
+    async cookies() { return [] },
+    async close() {},
+  })
+  const session = createSession({
+    context,
+    page,
+    botId: 'b1',
+    userDataDir: dir,
+    downloadDir: dir,
+    onActivity: () => { activityCalls += 1 },
+  })
+  t.after(() => session.close())
+  page.emit('framenavigated', {})
+  page.emit('popup', Object.assign(new EventEmitter(), { url: () => 'https://ad.example/', isClosed: () => false }))
+  const scriptPopup = Object.assign(new EventEmitter(), {
+    url: () => 'https://ad.example/',
+    isClosed: () => false,
+    setDefaultTimeout() {},
+    setDefaultNavigationTimeout() {},
+    opener: async () => page,
+  })
+  context.emit('page', scriptPopup)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(activityCalls, 0, 'background refreshes and script-opened popups must not reset idle eviction')
+
+  const userTab = Object.assign(new EventEmitter(), {
+    url: () => 'about:blank',
+    isClosed: () => false,
+    setDefaultTimeout() {},
+    setDefaultNavigationTimeout() {},
+    opener: async () => null,
+  })
+  context.emit('page', userTab)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(activityCalls, 1, 'user-opened standalone tab with no script opener refreshes activity')
+})
+
+test('browser guard proxy handles *.localhost RFC 6761 fallback and Happy Eyeballs staggered fallback on silently stalled dials', async (t) => {
+  const { createServer, request: httpRequest } = await import('node:http')
+  const { connect: realConnect } = await import('node:net')
+  const { createBrowserGuardProxy, resolvePinnedBrowserTarget } = await import('../src/host/browser/proxy.js')
+
+  // 1. Wildcard *.localhost resolves to loopback even without an OS DNS record.
+  const localRes = await resolvePinnedBrowserTarget('preview.localhost', async () => {
+    throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })
+  })
+  assert.equal(localRes.ok, true)
+  assert.equal(localRes.address, '127.0.0.1')
+  assert.equal(localRes.addresses.some(a => a.address === '::1'), true)
+
+  // 2. When the first verified address silently stalls (never emits connect/error),
+  // Happy Eyeballs starts the second verified address after connectFallbackDelayMs and destroys the stalled attempt.
+  const origin = createServer((_req, res) => { res.writeHead(200); res.end('happy-eyeballs-ok') })
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => origin.close(resolve)))
+  const originPort = origin.address().port
+
+  let stalledDestroyed = false
+  let dialCount = 0
+  const guard = await createBrowserGuardProxy({
+    env: {},
+    connectFallbackDelayMs: 30,
+    dnsLookup: async () => [
+      { address: '2001:db8::1', family: 6 },
+      { address: '127.0.0.1', family: 4 },
+    ],
+    connectSocket(opts) {
+      dialCount += 1
+      if (opts.host === '2001:db8::1') {
+        const stalled = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          destroy() {
+            if (!this.destroyed) {
+              this.destroyed = true
+              stalledDestroyed = true
+              this.emit('close')
+            }
+          },
+        })
+        return stalled
+      }
+      return realConnect(opts)
+    },
+  })
+  t.after(() => guard.close())
+  const guardPort = Number(new URL(guard.proxy.server).port)
+
+  const res = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: guardPort,
+      method: 'GET',
+      path: `http://stalled-v6.example:${originPort}/check`,
+      headers: { host: `stalled-v6.example:${originPort}` },
+    }, response => {
+      const chunks = []
+      response.on('data', c => chunks.push(c))
+      response.on('end', () => resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.deepEqual(res, { status: 200, body: 'happy-eyeballs-ok' })
+  assert.equal(dialCount, 2)
+  assert.equal(stalledDestroyed, true, 'losing stalled socket must be destroyed once fallback connects')
 })

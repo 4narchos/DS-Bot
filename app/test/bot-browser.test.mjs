@@ -160,16 +160,27 @@ test('guest network guards block hostnames resolving to cloud metadata and conne
   assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: 'fd00:ec2::254' }), { cancel: true })
   assert.deepEqual(await askHeaders({ url: 'http://localhost:5173/', ip: '127.0.0.1' }), { cancel: false })
 
-  // Positive subresource DNS results are short-TTL cached while mainFrame always refreshes.
+  // Concurrent in-flight subresources coalesce to one DNS lookup, while subsequent requests
+  // re-verify fresh DNS (no stale positive cache) and DNS failures fail closed.
   let count = 0
-  const countingLookup = async () => { count += 1; return [{ address: '93.184.216.34', family: 4 }] }
-  const cachedGuests = new BotBrowserGuests({ session: electron.session, origin: () => ORIGIN, devTools: false, lookup: countingLookup })
-  const { partition: p2 } = cachedGuests.acquire(electron.owner, 'bot:b')
+  let releaseFirstLookup
+  const firstLookupBlocked = new Promise(resolve => { releaseFirstLookup = resolve })
+  const countingLookup = async (host) => {
+    if (host === 'broken-dns.example') throw Object.assign(new Error('SERVFAIL'), { code: 'SERVFAIL' })
+    count += 1
+    if (count === 1) await firstLookupBlocked
+    return [{ address: '93.184.216.34', family: 4 }]
+  }
+  const freshGuests = new BotBrowserGuests({ session: electron.session, origin: () => ORIGIN, devTools: false, lookup: countingLookup })
+  const { partition: p2 } = freshGuests.acquire(electron.owner, 'bot:b')
   const askBefore2 = details => new Promise(resolve => electron.sessions.get(p2).beforeRequest(details, resolve))
-  assert.deepEqual(await askBefore2({ url: 'https://cdn.example/a.js', resourceType: 'script' }), { cancel: false })
-  assert.deepEqual(await askBefore2({ url: 'https://cdn.example/b.js', resourceType: 'script' }), { cancel: false })
+  const inflightA = askBefore2({ url: 'https://cdn.example/a.js', resourceType: 'script' })
+  const inflightB = askBefore2({ url: 'https://cdn.example/b.js', resourceType: 'script' })
+  releaseFirstLookup()
+  assert.deepEqual(await Promise.all([inflightA, inflightB]), [{ cancel: false }, { cancel: false }])
+  assert.equal(count, 1, 'concurrent in-flight subresources on the same host share one DNS lookup')
   assert.deepEqual(await askBefore2({ url: 'https://cdn.example/c.css', resourceType: 'stylesheet' }), { cancel: false })
-  assert.equal(count, 1, 'subresources on the same verified host reuse the short-TTL DNS cache')
-  assert.deepEqual(await askBefore2({ url: 'https://cdn.example/', resourceType: 'mainFrame' }), { cancel: false })
-  assert.equal(count, 2, 'mainFrame navigations bypass the cache for fresh DNS checks')
+  assert.equal(count, 2, 'subsequent subresources re-verify DNS fresh instead of reusing a stale cache')
+  assert.deepEqual(await askBefore2({ url: 'https://broken-dns.example/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.deepEqual(await askBefore2({ url: 'https://broken-dns.example/a.js', resourceType: 'script' }), { cancel: true })
 })

@@ -655,9 +655,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       target.setDefaultNavigationTimeout(actionTimeout)
       target.on('dialog', dialog => { dialog.dismiss().catch(() => {}) })
       target.on('crash', () => crashedPages.add(target))
-      target.on('framenavigated', () => onActivity?.())
       target.on('popup', popup => {
-        onActivity?.()
         if (activeDownloads?.pages.has(target)) activeDownloads.pages.add(popup)
       })
       target.on('download', download => {
@@ -685,7 +683,11 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   }
 
   const onPage = target => {
-    onActivity?.()
+    // Only user-opened top-level tabs (no script opener) refresh standalone headed activity;
+    // site-driven popups and background frame refreshes must never defeat idle eviction.
+    if (onActivity && typeof target.opener === 'function') {
+      void Promise.resolve(target.opener()).then(opener => { if (!opener) onActivity() }, () => {})
+    }
     trackPage(target, true)
   }
   for (const target of context.pages()) trackPage(target)
