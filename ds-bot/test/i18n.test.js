@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { DICTIONARY, LANGUAGES, dateLocale, ensureLocale, hostText, installLocale, isLocaleLoaded, language, loadAllLocales, t } from '../src/client/i18n.js'
+import { DICTIONARY, LANGUAGES, dateLocale, ensureLocale, hostText, installLocale, isLocaleLoaded, language, loadAllLocales, localAgentHostText, t } from '../src/client/i18n.js'
 import * as i18nMod from '../src/client/i18n.js'
 import { DSH_JA, HOST_ERRORS_JA } from '../src/client/locales/ja.js'
 import { DSH_KO, HOST_ERRORS_KO } from '../src/client/locales/ko.js'
@@ -640,6 +640,65 @@ test('message jump notices are translated in every supported locale', async () =
       await ensureLocale(locale)
       for (const key of keys) assert.notEqual(t(key), key, `${locale}: ${key}`)
     }
+  } finally {
+    off()
+  }
+})
+
+test('localAgentHostText matches only local-agent rules in zh/zh-TW and leaves unmatched text raw', async () => {
+  await loadAllLocales()
+  const mock = fakeLocale('zh')
+  const off = installLocale(mock)
+  try {
+    assert.equal(
+      localAgentHostText('Antigravity exited (1): configuration is required'),
+      'Antigravity 意外退出（1）：configuration is required',
+    )
+    assert.equal(localAgentHostText('configuration is required'), 'configuration is required')
+    assert.equal(localAgentHostText('model must be text'), 'model must be text')
+    assert.equal(localAgentHostText('Timeout'), 'Timeout')
+    assert.equal(localAgentHostText('HTTP 502'), 'HTTP 502')
+    assert.equal(
+      localAgentHostText('the saved local agent session could not be resumed'),
+      '无法恢复已保存的本地 Agent 会话',
+    )
+    // Generic hostText still translates form-validation errors as before.
+    assert.equal(hostText('name is required'), '请填写 name')
+
+    mock.setActive('zh-TW')
+    assert.equal(
+      localAgentHostText('Antigravity exited (1): configuration is required'),
+      'Antigravity 意外退出（1）：configuration is required',
+    )
+    assert.equal(
+      localAgentHostText('the saved local agent session could not be resumed'),
+      '無法恢復已保存的本地 Agent 會話',
+    )
+    assert.equal(localAgentHostText('configuration is required'), 'configuration is required')
+
+    mock.setActive('en')
+    assert.equal(
+      localAgentHostText('Antigravity exited (1): configuration is required'),
+      'Antigravity exited (1): configuration is required',
+    )
+  } finally {
+    off()
+  }
+})
+
+test('localAgentHostText never prints a doubled period before the Traditional Chinese guidance', async () => {
+  await loadAllLocales()
+  const mock = fakeLocale('zh-TW')
+  const off = installLocale(mock)
+  try {
+    const text = localAgentHostText('Antigravity did not switch to the model gemini-4-neon: Model not supported.')
+    assert.match(text, /^Antigravity 無法切換模型 gemini-4-neon：Model not supported。請/)
+    assert.doesNotMatch(text, /[.。]{2}/)
+    mock.setActive('zh')
+    const simplified = localAgentHostText('Antigravity did not switch to the model gemini-4-neon: Model not supported.')
+    assert.equal(simplified, 'Antigravity 无法切换模型 gemini-4-neon：Model not supported。请在 Bot 设置中更换模型')
+    const innerPunct = localAgentHostText('Codex did not switch to the model m: 失败. 请重试')
+    assert.equal(innerPunct, 'Codex 无法切换模型 m：失败. 请重试。请在 Bot 设置中更换模型')
   } finally {
     off()
   }

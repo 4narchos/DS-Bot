@@ -41,6 +41,7 @@ import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRe
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
 import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
 import { directChatBlock, ownWorkOf, workMarkState } from '../team/mark-state.ts'
+import { currentChatFailure } from './chat/failure-copy.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a
 // dropped event missed, so it runs rarely.
@@ -831,7 +832,23 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     [computerHoldActive, bot?.id, rawComputerHold?.reason, rawComputerHold?.note],
   )
   const botBlocked = bot !== undefined && directChatBlock(bot) !== undefined ? bot.blocked : undefined
-  const providerName = botBlocked !== undefined ? ((team?.models ?? []).find(model => model.ref.split('/')[0] === botBlocked.provider)?.providerName ?? botBlocked.provider ?? '') : ''
+  const providerNameFor = (provider?: string) => (team?.models ?? []).find(model => model.ref.split('/')[0] === provider)?.providerName ?? provider ?? ''
+  const providerName = botBlocked !== undefined ? providerNameFor(botBlocked.provider) : ''
+  // The current turn failure of this chat's part, from the host's `bot.failures`
+  // (turns.js rememberFailure). A failure a later turn already superseded — or the one
+  // `bot.blocked` already reports — must not double as a second card, and a page still
+  // on an older part shows none: the host's turn count is the current part's.
+  const chatFailure = useMemo(
+    () => (bot === undefined ? undefined : currentChatFailure(
+      bot.failures,
+      sessionId,
+      team?.botTails?.[bot.id]?.latestTurn ?? bot.latestTurn,
+      directChatBlock(bot),
+      bot.sessionId,
+    )),
+    [bot, team?.botTails, sessionId],
+  )
+  const failureProviderName = chatFailure !== undefined ? providerNameFor(chatFailure.provider ?? bot?.model?.split('/')[0] ?? bot?.appliedModel?.split('/')[0]) : ''
   // A jump reminder belongs to an inline view card that is not the newest transcript
   // row: the newest one already sits in reach.
   const jumpEntries = useMemo(
@@ -840,6 +857,9 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   )
   const tailSpecs = useMemo(() => buildTailCards({
     ...(botBlocked !== undefined && bot !== undefined ? { blocked: { bot, ...(providerName !== '' ? { providerName } : {}) } } : {}),
+    ...(chatFailure !== undefined && bot?.name !== undefined
+      ? { failure: { failure: chatFailure, botId: bot.id, botName: bot.name, sessionId, ...(failureProviderName !== '' ? { providerName: failureProviderName } : {}) } }
+      : {}),
     computerAsks,
     ...(computerHold !== undefined ? { computerHold } : {}),
     learning,
@@ -859,7 +879,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     })),
     btw,
     sessionId,
-  }), [botBlocked, bot, providerName, computerAsks, computerHold, learning, approvals, questions, secrets, connectorRequests, mailRequests, browserHold, tailViews, jumpEntries, btw, sessionId])
+  }), [botBlocked, bot, providerName, chatFailure, failureProviderName, computerAsks, computerHold, learning, approvals, questions, secrets, connectorRequests, mailRequests, browserHold, tailViews, jumpEntries, btw, sessionId])
 
   // FlatList data: index 0 is the screen bottom. The tail rows lead reversed, then
   // the streaming seam, then the newest-first messages — the visual seam between the
