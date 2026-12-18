@@ -2259,14 +2259,16 @@ function runSqliteWorker(openUri, { signal = null, timeoutMs = SQLITE_PREVIEW_TI
  * an isolated Worker thread via Node 24's built-in `node:sqlite`.
  * Returns the multi-sheet `SpreadsheetPreview` shape with column header row + data rows per table.
  */
-export async function parseSqliteFile(targetPath, fileSize = 0, { allowedRoots = null, isProtectedData = null, signal = null, timeoutMs = SQLITE_PREVIEW_TIMEOUT_MS } = {}) {
+export async function parseSqliteFile(targetPath, fileSize = 0, { allowedRoots = null, isProtectedData = null, signal = null, timeoutMs = SQLITE_PREVIEW_TIMEOUT_MS, dbBytes = null, readSidecar = null } = {}) {
   if (fileSize > MAX_SQLITE_SNAPSHOT_BYTES) {
     throw Object.assign(new Error('SQLite database exceeds preview size limit'), { code: 'preview/too-large', maxBytes: MAX_SQLITE_SNAPSHOT_BYTES })
   }
-  const canonicalRoots = Array.isArray(allowedRoots)
+  const canonicalRoots = (!dbBytes || typeof readSidecar !== 'function') && Array.isArray(allowedRoots)
     ? await Promise.all(allowedRoots.map(r => realpath(r).catch(() => r)))
     : null
-  const dbRead = await readSafeRegularFileBounded(targetPath, MAX_SQLITE_SNAPSHOT_BYTES, { allowedRoots: canonicalRoots, isProtectedData })
+  const dbRead = dbBytes
+    ? (dbBytes.length > MAX_SQLITE_SNAPSHOT_BYTES ? { status: 'too-large' } : { status: 'ok', bytes: dbBytes })
+    : await readSafeRegularFileBounded(targetPath, MAX_SQLITE_SNAPSHOT_BYTES, { allowedRoots: canonicalRoots, isProtectedData })
   if (dbRead.status === 'too-large') {
     throw Object.assign(new Error('SQLite database exceeds preview size limit'), { code: 'preview/too-large', maxBytes: MAX_SQLITE_SNAPSHOT_BYTES })
   }
@@ -2274,8 +2276,12 @@ export async function parseSqliteFile(targetPath, fileSize = 0, { allowedRoots =
     throw new Error('SQLite database cannot be verified safely for preview')
   }
 
+  const readSidecarFile = typeof readSidecar === 'function'
+    ? readSidecar
+    : (sidePath, maxBytes) => readSafeRegularFileBounded(sidePath, maxBytes, { allowedRoots: canonicalRoots, isProtectedData })
+
   const remainingForWal = MAX_SQLITE_SNAPSHOT_BYTES - dbRead.bytes.length
-  const walRead = await readSafeRegularFileBounded(`${targetPath}-wal`, remainingForWal, { allowedRoots: canonicalRoots, isProtectedData })
+  const walRead = await readSidecarFile(`${targetPath}-wal`, remainingForWal)
   if (walRead.status === 'too-large') {
     // Refuse to silently show stale pre-WAL main-file pages when an active WAL cannot fit in the snapshot budget.
     throw Object.assign(new Error('SQLite database with active WAL exceeds preview size limit'), { code: 'preview/too-large', maxBytes: MAX_SQLITE_SNAPSHOT_BYTES })
@@ -2284,7 +2290,7 @@ export async function parseSqliteFile(targetPath, fileSize = 0, { allowedRoots =
   if (walRead.status === 'ok') {
     const remainingForShm = remainingForWal - walRead.bytes.length
     if (remainingForShm > 0) {
-      const shmRead = await readSafeRegularFileBounded(`${targetPath}-shm`, remainingForShm, { allowedRoots: canonicalRoots, isProtectedData })
+      const shmRead = await readSidecarFile(`${targetPath}-shm`, remainingForShm)
       if (shmRead.status === 'ok') shmBytes = shmRead.bytes
     }
   }
