@@ -32,7 +32,7 @@ export interface Bot {
   // A credential or balance failure that stops the Bot until the user fixes it (turns.js).
   blocked?: { code: string; status?: number; provider?: string; at?: number; roomId?: string; sessionId?: string }
   // The newest turn failure per part, cleared once a later turn succeeds (turns.js).
-  failures?: Record<string, { turn?: number; code?: string; message?: string; provider?: string; at?: number }>
+  failures?: Record<string, { turn?: number; code?: string; message?: string; status?: number; provider?: string; at?: number }>
   color?: string
   avatar?: { shape?: string; image?: string; imageRef?: string }
   model?: string

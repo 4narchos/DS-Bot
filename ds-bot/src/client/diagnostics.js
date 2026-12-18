@@ -1,6 +1,7 @@
 // What went wrong in this browser, for Settings → Feedback and the report it builds.
 // Calls whose failures the interface swallows (polls, previews) still land here.
 import { localAgentHostText, t, language } from './i18n.js'
+import { LOCAL_AGENT_HOST_REASON_CODES, PROVIDER_REASON_MAX as PROVIDER_REASON_MAX_CLIENT, extractFailureReason } from '../shared/failure-reason.js'
 
 const MAX = 30
 // The same failure again within this window bumps a count instead of a new line.
@@ -127,56 +128,7 @@ const DETAIL_BEARING_CODES = new Set([
 // Codes whose raw messages are constructed by DS Bot's own local-agent host layer
 // (never external HTTP provider error bodies), so localAgentHostText() can safely localize
 // them using only local-agent rules without colliding with UI labels or form-validation rules.
-const HOST_REASON_CODES = new Set([
-  'LOCAL_AGENT_EXIT',
-  'LOCAL_AGENT_MODEL',
-  'LOCAL_AGENT_MODE',
-  'LOCAL_AGENT_SESSION_LOST',
-])
-
-// Outer host-constructed local-agent messages that embed an arbitrary inner detail (e.g. an ACP
-// JSON-RPC error payload or CLI stderr). JSON/HTML extraction runs only on the inner detail so the
-// Agent name, model ID, and trailing guidance stay intact.
-const LOCAL_AGENT_DETAIL_WRAPPERS = [
-  /^(.+? did not switch to the model .+?:\s+)([\s\S]+?)(\.\s*Pick another model in the Bot's settings\.?)?$/,
-  /^(.+? could not start:\s+)([\s\S]+)()$/,
-  /^(.+? exited with code [^:]+:\s+)([\s\S]+)()$/,
-  /^(.+? exited on [^:]+:\s+)([\s\S]+)()$/,
-  /^(.+? exited \([^)]+\):\s+)([\s\S]+)()$/,
-  /^(.+? exited:\s+)([\s\S]+)()$/,
-]
-
-const GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i
-const PROVIDER_REASON_MAX = 180
-
-const pickJsonReason = (value, depth = 0) => {
-  if (depth > 4 || value === null || value === undefined) return ''
-  if (typeof value === 'string') return value.trim()
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const picked = pickJsonReason(item, depth + 1)
-      if (picked !== '') return picked
-    }
-    return ''
-  }
-  if (typeof value !== 'object') return ''
-  if (value.error !== undefined) {
-    const nested = pickJsonReason(value.error, depth + 1)
-    if (nested !== '') return nested
-  }
-  if (Array.isArray(value.errors)) {
-    const nested = pickJsonReason(value.errors, depth + 1)
-    if (nested !== '') return nested
-  }
-  for (const key of ['message', 'msg', 'detail', 'error_description', 'reason']) {
-    if (typeof value[key] === 'string' && value[key].trim() !== '') return value[key].trim()
-  }
-  const code = typeof value.code === 'string' ? value.code.trim() : ''
-  const type = typeof value.type === 'string' ? value.type.trim() : ''
-  if (code !== '' && !/^invalid_request_error$/i.test(code)) return code
-  if (type !== '' && !/^(?:error|invalid_request_error)$/i.test(type)) return type
-  return ''
-}
+const HOST_REASON_CODES = LOCAL_AGENT_HOST_REASON_CODES
 
 // Auth-shaped failures (exact AUTH, HTTP_401/403, or non-policy 401/403 status)
 // must never surface raw provider messages because providers may echo API keys.
@@ -187,71 +139,15 @@ export function isAuthLikeFailure(code, status) {
   return numeric === 401 || numeric === 403
 }
 
-function unwrapEmbeddedPayload(rawText) {
-  let text = rawText.trim()
-  if (text === '') return ''
-  // Strip repeated leading failure-code or HTTP-status wrappers, e.g. "INVALID_REQUEST 400: ..." or "400: {...}".
-  text = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, '')
-  text = text.replace(/^(?:(?:HTTP\s*)?\d{3})(?::\s*|\s+)/i, '')
-  text = text.replace(/^(?:BadRequestError|APIError|LlmError|Error)\s*:\s*/i, '').trim()
-  // Unwrap embedded JSON payloads such as `400 {"error":{"message":"..."}}` or `Request failed: {...}`.
-  const jsonStart = text.search(/[{[]/)
-  if (jsonStart >= 0 && (jsonStart === 0 || /[:\s]$/.test(text.slice(0, jsonStart)))) {
-    const candidate = text.slice(jsonStart)
-    try {
-      const parsed = JSON.parse(candidate)
-      const picked = pickJsonReason(parsed)
-      if (picked !== '') text = picked
-    } catch {
-      // Truncated JSON from host slicing: salvage `"message": "..."` when present.
-      const match = /"(?:message|msg|detail)"\s*:\s*"((?:[^"\\]|\\.)+)"/.exec(candidate)
-      if (match !== null) {
-        try {
-          text = JSON.parse(`"${match[1]}"`)
-        } catch {
-          text = match[1]
-        }
-      }
-    }
-  }
-  // Unwrap HTML gateway error pages (e.g. nginx/Cloudflare 502/413).
-  if (/^\s*<(?:!doctype|html|head|body)\b/i.test(text)) {
-    const title = /<title[^>]*>([^<]+)<\/title>/i.exec(text)?.[1]?.trim()
-    text = title || text.replace(/<[^>]+>/g, ' ')
-  }
-  // Drop trailing request_id annotations already shown in Technical details.
-  text = text.replace(/\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i, '')
-  return text.replace(/\s+/g, ' ').trim()
-}
-
 // Extracts a concise, human-readable reason from a raw provider error message
 // (unwrapping JSON bodies, HTML gateway pages, and leading status prefixes).
 // Returns '' for auth-shaped errors (providers may echo API keys) and uninformative noise.
 export function extractProviderReason(raw, code, status) {
   if (isAuthLikeFailure(code, status) || typeof raw !== 'string') return ''
-  let text = raw.trim()
-  if (text === '') return ''
-  if (HOST_REASON_CODES.has(code)) {
-    const stripped = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, '').trim()
-    let matchedWrapper = false
-    for (const pattern of LOCAL_AGENT_DETAIL_WRAPPERS) {
-      const match = pattern.exec(stripped)
-      if (match !== null) {
-        const [, prefix, inner, rawSuffix = ''] = match
-        const cleanedInner = unwrapEmbeddedPayload(inner) || inner.trim()
-        const suffix = cleanedInner.endsWith('.') && rawSuffix.startsWith('.') ? rawSuffix.slice(1) : rawSuffix
-        text = `${prefix}${cleanedInner}${suffix}`.replace(/\s+/g, ' ').trim()
-        matchedWrapper = true
-        break
-      }
-    }
-    if (!matchedWrapper) text = unwrapEmbeddedPayload(text)
-  } else {
-    text = unwrapEmbeddedPayload(text)
-  }
-  if (text === '' || GENERIC_NOISE_MESSAGE.test(text) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(text)) return ''
-  if (HOST_REASON_CODES.has(code)) text = localAgentHostText(text)
-  return text.length > PROVIDER_REASON_MAX ? `${text.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : text
+  const extracted = extractFailureReason(raw, { code, max: false })
+  if (extracted === '') return ''
+  const text = HOST_REASON_CODES.has(code) ? localAgentHostText(extracted) : extracted
+  return text.length > PROVIDER_REASON_MAX_CLIENT ? `${text.slice(0, PROVIDER_REASON_MAX_CLIENT - 1).trimEnd()}…` : text
 }
 
 // Whether showing the extracted provider reason directly in the UI clarifies the error.

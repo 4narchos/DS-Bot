@@ -1,4 +1,4 @@
-import { localAgentHostText, t } from '../../ui/i18n.ts'
+import { failureReasonText, t } from '../../ui/i18n.ts'
 import { viewAnswerText } from '../../../../ds-bot/src/deep-view/core-lite.js'
 import type { ChatItem } from './items.tsx'
 
@@ -92,7 +92,7 @@ export function roundEventText(name: string, event: string | undefined, text?: s
   const map: Record<string, () => string> = {
     failed: () => t('{name} could not answer: {reason}', {
       name,
-      reason: text !== undefined ? localAgentHostText(text) : (code ?? ''),
+      reason: failureReasonText(text, code),
     }),
     lookup: () => (text ? t('{name} looked up its own chat for “{text}”', { name, text }) : t('{name} looked up its own chat', { name })),
     missed: () => t("{name} didn't answer in time", { name }),

@@ -3538,8 +3538,8 @@ var init_zh = __esm({
       [/^You can keep at most (\d+) themes of your own$/, "自己的主题最多 $1 套"]
     ];
     LOCAL_AGENT_HOST_ERRORS = [
-      [/^(.+?) did not switch to the model (.+?): ([\s\S]+?)(?:\.\s*Pick another model in the Bot's settings\.?)?$/, "$1 无法切换模型 $2：$3"],
-      [/^(.+?) did not switch to a (.+?) mode, so the turn did not start(?:\.\s*Pick a permission preset for this Session\.?)?$/, "$1 无法切换到 $2 权限模式，本轮未启动"],
+      [/^(.+?) did not switch to the model (.+?): ([\s\S]+?)(?:\.\s*Pick another model in the Bot's settings\.?)?$/, "$1 无法切换模型 $2：$3。请在 Bot 设置中更换模型"],
+      [/^(.+?) did not switch to a (.+?) mode, so the turn did not start(?:\.\s*Pick a permission preset for this Session\.?)?$/, "$1 无法切换到 $2 权限模式，本轮未启动。请为该会话选择权限预设"],
       [/^(.+?) could not start: ([\s\S]+)$/, "$1 启动失败：$2"],
       [/^(.+?) closed while starting\.?$/, "$1 启动过程中意外退出"],
       [/^(.+?) session closed while opening\.?$/, "$1 会话打开过程中意外关闭"],
@@ -3551,6 +3551,12 @@ var init_zh = __esm({
       [/^(.+?) session closed\.?$/, "$1 会话已关闭"],
       [/^(.+?) worker is closed\.?$/, "$1 进程已关闭"],
       [/^(.+?) stalled: no activity before the local-agent idle timeout\.?$/, "$1 长时间无响应，已空闲超时"],
+      [/^(.+?) stopped reading input: ([\s\S]+)$/, "$1 停止读取输入：$2"],
+      [/^(.+?) stopped: the local agent configuration changed\.?$/, "$1 已停止：运行中修改了本地 Agent 配置"],
+      [/^(.+?) stopped: the local agent profile was removed\.?$/, "$1 已停止：运行中移除了本地 Agent 配置"],
+      [/^(.+?) stopped: the account on this route changed\.?$/, "$1 已停止：运行中切换了该线路的账号"],
+      [/^(.+?) permission mode changed repeatedly while opening\.?$/, "$1 打开过程中权限模式反复变更"],
+      [/^(.+?) stdin is closed\.?$/, "$1 输入通道已关闭"],
       [/^(.+?) exited while cancelling\.?$/, "$1 取消过程中意外退出"],
       [/^(.+?) exited with code ([^:]+): ([\s\S]+)$/, "$1 意外退出（退出码 $2）：$3"],
       [/^(.+?) exited with code ([^:]+?)\.?$/, "$1 意外退出（退出码 $2）"],
@@ -27672,7 +27678,7 @@ function localAgentHostText(message) {
   if (lang === "en") return message;
   const trimmed2 = message.trim();
   for (const [pattern, template] of LOCAL_AGENT_HOST_ERROR_TABLE[lang] ?? []) {
-    if (pattern.test(trimmed2)) return trimmed2.replace(pattern, template);
+    if (pattern.test(trimmed2)) return joinLocalizedSentence(trimmed2.replace(pattern, template));
   }
   return message;
 }
@@ -27692,7 +27698,7 @@ function mdLabels() {
   }
   return labels;
 }
-var NAMESPACE, LANGUAGES, DICTIONARY, HOST_ERROR_TABLE, LOCAL_AGENT_HOST_ERROR_TABLE, DSH_LOCALE_PACKS, SUPPORTED_LOCALES, DATE_LOCALES, DEFAULT_LOCALE_RETRIES, DEFAULT_LOCALE_RETRY_DELAY_MS, lastFailedChunkUrls, localeAttempts, localeTestHooks, LOCALE_LOADERS, loadedPacks, pendingLoads, activeSyncHooks, zhTwTools, fill, service, bound, dateLocale, labels;
+var NAMESPACE, LANGUAGES, DICTIONARY, HOST_ERROR_TABLE, LOCAL_AGENT_HOST_ERROR_TABLE, DSH_LOCALE_PACKS, SUPPORTED_LOCALES, DATE_LOCALES, DEFAULT_LOCALE_RETRIES, DEFAULT_LOCALE_RETRY_DELAY_MS, lastFailedChunkUrls, localeAttempts, localeTestHooks, LOCALE_LOADERS, loadedPacks, pendingLoads, activeSyncHooks, zhTwTools, fill, service, bound, joinLocalizedSentence, dateLocale, labels;
 var init_i18n = __esm({
   "src/client/i18n.js"() {
     NAMESPACE = "ds-bot";
@@ -27770,6 +27776,7 @@ var init_i18n = __esm({
     fill = (text, params) => params ? text.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match) : text;
     service = null;
     bound = null;
+    joinLocalizedSentence = (text) => text.replace(/[.。]+\s*(?=请)/g, "。").replace(/。。+/g, "。");
     dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? "en-US";
     labels = null;
   }
@@ -29137,6 +29144,169 @@ __export(index_exports, {
 });
 module.exports = __toCommonJS(index_exports);
 
+// src/shared/failure-reason.js
+var LOCAL_AGENT_FAILURE_CODES = /* @__PURE__ */ new Set([
+  "LOCAL_AGENT_MISSING",
+  "LOCAL_AGENT_SIGNIN",
+  "LOCAL_AGENT_QUOTA",
+  "LOCAL_AGENT_BUSY",
+  "LOCAL_AGENT_EXIT",
+  "LOCAL_AGENT_ERROR",
+  "LOCAL_AGENT_MODEL",
+  "LOCAL_AGENT_MODE",
+  "LOCAL_AGENT_SESSION_LOST"
+]);
+var LOCAL_AGENT_HOST_REASON_CODES = /* @__PURE__ */ new Set([
+  "LOCAL_AGENT_EXIT",
+  "LOCAL_AGENT_MODEL",
+  "LOCAL_AGENT_MODE",
+  "LOCAL_AGENT_SESSION_LOST"
+]);
+var LOCAL_AGENT_DETAIL_WRAPPERS = [
+  /^(.+? did not switch to the model .+?:\s+)([\s\S]+?)(\.\s*Pick another model in the Bot's settings\.?)?$/,
+  /^(.+? could not start:\s+)([\s\S]+)()$/,
+  /^(.+? exited with code [^:]+:\s+)([\s\S]+)()$/,
+  /^(.+? exited on [^:]+:\s+)([\s\S]+)()$/,
+  /^(.+? exited \([^)]+\):\s+)([\s\S]+)()$/,
+  /^(.+? exited:\s+)([\s\S]+)()$/
+];
+var PROVIDER_REASON_MAX = 180;
+var CLASS_PREFIX = /^(?:BadRequestError|AuthenticationError|PermissionDeniedError|NotFoundError|ConflictError|UnprocessableEntityError|RateLimitError|InternalServerError|APIConnectionError|APIError|LlmError|Error)\s*:\s*/i;
+var STATUS_PREFIX = /^(?:(?:HTTP\s*)?\d{3})(?::\s*|\s+)/i;
+var FOREIGN_PREFIX = /^([A-Z][A-Z0-9_]{2,})(?:\s+(\d{3}))?\s*:\s*/;
+var escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+var pickJsonReason = (value, depth = 0) => {
+  if (depth > 4 || value === null || value === void 0) return "";
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const picked = pickJsonReason(item, depth + 1);
+      if (picked !== "") return picked;
+    }
+    return "";
+  }
+  if (typeof value !== "object") return "";
+  if (value.error !== void 0) {
+    const nested = pickJsonReason(value.error, depth + 1);
+    if (nested !== "") return nested;
+  }
+  if (Array.isArray(value.errors)) {
+    const nested = pickJsonReason(value.errors, depth + 1);
+    if (nested !== "") return nested;
+  }
+  for (const key of ["message", "msg", "detail", "error_description", "reason"]) {
+    if (typeof value[key] === "string" && value[key].trim() !== "") return value[key].trim();
+  }
+  const code = typeof value.code === "string" ? value.code.trim() : "";
+  const type = typeof value.type === "string" ? value.type.trim() : "";
+  if (code !== "" && !/^invalid_request_error$/i.test(code)) return code;
+  if (type !== "" && !/^(?:error|invalid_request_error)$/i.test(type)) return type;
+  return "";
+};
+function jsonEmbeddedReason(text) {
+  const jsonStart = text.search(/[{[]/);
+  if (jsonStart < 0 || jsonStart > 0 && !/[:\s]$/.test(text.slice(0, jsonStart))) return "";
+  const candidate = text.slice(jsonStart);
+  try {
+    const picked = pickJsonReason(JSON.parse(candidate));
+    if (picked !== "") return picked;
+    return "";
+  } catch {
+    const match = /"(?:message|msg|detail)"\s*:\s*"((?:[^"\\]|\\.)+)"/.exec(candidate);
+    if (match === null) return "";
+    try {
+      return JSON.parse(`"${match[1]}"`);
+    } catch {
+      return match[1];
+    }
+  }
+}
+function htmlEmbeddedReason(text) {
+  if (!/^\s*<(?:!doctype|html|head|body)\b/i.test(text)) return "";
+  const title = /<title[^>]*>([^<]+)<\/title>/i.exec(text)?.[1]?.trim();
+  return title ?? text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+var structuredReason = (text) => jsonEmbeddedReason(text) || htmlEmbeddedReason(text);
+var stripRequestId = (text) => text.replace(/\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i, "");
+function extractEmbeddedReason(rawText, { code } = {}) {
+  let text = rawText.trim();
+  if (text === "") return "";
+  const exactCode = typeof code === "string" && /^[A-Z][A-Z0-9_]*$/.test(code) ? code : void 0;
+  for (let guard = 0; guard < 6 && text !== ""; guard += 1) {
+    if (exactCode !== void 0) {
+      const own = new RegExp(`^${escapeRegExp(exactCode)}(?:\\s+\\d{3})?\\s*:\\s*`).exec(text);
+      if (own !== null) {
+        text = text.slice(own[0].length).trim();
+        continue;
+      }
+    }
+    const direct = structuredReason(text);
+    if (direct !== "") {
+      text = direct;
+      continue;
+    }
+    const status = STATUS_PREFIX.exec(text);
+    if (status !== null) {
+      const rest = text.slice(status[0].length);
+      if (structuredReason(rest) !== "" || CLASS_PREFIX.test(rest) || FOREIGN_PREFIX.test(rest) || /^\s*</.test(rest)) {
+        text = rest.trim();
+        continue;
+      }
+    }
+    const klass = CLASS_PREFIX.exec(text);
+    if (klass !== null) {
+      text = text.slice(klass[0].length).trim();
+      continue;
+    }
+    const foreign = FOREIGN_PREFIX.exec(text);
+    if (foreign !== null) {
+      const rest = text.slice(foreign[0].length).trim();
+      if (foreign[2] !== void 0 || structuredReason(rest) !== "") {
+        text = rest;
+        continue;
+      }
+    }
+    break;
+  }
+  return stripRequestId(text.replace(/\s+/g, " ")).trim();
+}
+var HOST_GUIDANCE_TAILS = [
+  /(?:^|\s+)Pick another model in the Bot's settings\.?\s*$/i,
+  /(?:^|\s+)Pick a permission preset for this Session\.?\s*$/i
+];
+var dropHostGuidance = (text) => {
+  for (const tail of HOST_GUIDANCE_TAILS) {
+    if (tail.test(text)) return text.replace(tail, "").trim();
+  }
+  return text;
+};
+function extractLocalAgentDetail(message) {
+  const stripped = message.trim();
+  for (const pattern of LOCAL_AGENT_DETAIL_WRAPPERS) {
+    const match = pattern.exec(stripped);
+    if (match === null) continue;
+    const [, prefix, inner] = match;
+    const cleanedInner = dropHostGuidance(extractEmbeddedReason(inner) || inner.trim().replace(/\s+/g, " "));
+    return `${prefix}${cleanedInner}`.replace(/\s+/g, " ").trim();
+  }
+  return null;
+}
+var GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i;
+function extractFailureReason(raw, { code, max = PROVIDER_REASON_MAX } = {}) {
+  if (typeof raw !== "string") return "";
+  const text = raw.trim();
+  if (text === "") return "";
+  let extracted;
+  if (LOCAL_AGENT_HOST_REASON_CODES.has(code)) {
+    const withoutCode = typeof code === "string" ? text.replace(new RegExp(`^${escapeRegExp(code)}(?:\\s+\\d{3})?\\s*:\\s*`), "").trim() : text;
+    extracted = extractLocalAgentDetail(withoutCode) ?? extractEmbeddedReason(withoutCode, { code });
+  } else {
+    extracted = extractEmbeddedReason(text, { code });
+  }
+  if (extracted === "" || GENERIC_NOISE_MESSAGE.test(extracted) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(extracted)) return "";
+  return max !== false && extracted.length > max ? `${extracted.slice(0, max - 1).trimEnd()}…` : extracted;
+}
+
 // src/client/diagnostics.js
 init_i18n();
 var MAX = 30;
@@ -29249,111 +29419,18 @@ var DETAIL_BEARING_CODES = /* @__PURE__ */ new Set([
   "SESSION",
   "SESSION_RESET"
 ]);
-var HOST_REASON_CODES = /* @__PURE__ */ new Set([
-  "LOCAL_AGENT_EXIT",
-  "LOCAL_AGENT_MODEL",
-  "LOCAL_AGENT_MODE",
-  "LOCAL_AGENT_SESSION_LOST"
-]);
-var LOCAL_AGENT_DETAIL_WRAPPERS = [
-  /^(.+? did not switch to the model .+?:\s+)([\s\S]+?)(\.\s*Pick another model in the Bot's settings\.?)?$/,
-  /^(.+? could not start:\s+)([\s\S]+)()$/,
-  /^(.+? exited with code [^:]+:\s+)([\s\S]+)()$/,
-  /^(.+? exited on [^:]+:\s+)([\s\S]+)()$/,
-  /^(.+? exited \([^)]+\):\s+)([\s\S]+)()$/,
-  /^(.+? exited:\s+)([\s\S]+)()$/
-];
-var GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i;
-var PROVIDER_REASON_MAX = 180;
-var pickJsonReason = (value, depth = 0) => {
-  if (depth > 4 || value === null || value === void 0) return "";
-  if (typeof value === "string") return value.trim();
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const picked = pickJsonReason(item, depth + 1);
-      if (picked !== "") return picked;
-    }
-    return "";
-  }
-  if (typeof value !== "object") return "";
-  if (value.error !== void 0) {
-    const nested = pickJsonReason(value.error, depth + 1);
-    if (nested !== "") return nested;
-  }
-  if (Array.isArray(value.errors)) {
-    const nested = pickJsonReason(value.errors, depth + 1);
-    if (nested !== "") return nested;
-  }
-  for (const key of ["message", "msg", "detail", "error_description", "reason"]) {
-    if (typeof value[key] === "string" && value[key].trim() !== "") return value[key].trim();
-  }
-  const code = typeof value.code === "string" ? value.code.trim() : "";
-  const type = typeof value.type === "string" ? value.type.trim() : "";
-  if (code !== "" && !/^invalid_request_error$/i.test(code)) return code;
-  if (type !== "" && !/^(?:error|invalid_request_error)$/i.test(type)) return type;
-  return "";
-};
+var HOST_REASON_CODES = LOCAL_AGENT_HOST_REASON_CODES;
 function isAuthLikeFailure(code, status) {
   if (code === "AUTH" || code === "HTTP_401" || code === "HTTP_403") return true;
   if (code === "CONTENT_POLICY" || code === "CONTENT_REFUSED") return false;
   const numeric2 = Number(status);
   return numeric2 === 401 || numeric2 === 403;
 }
-function unwrapEmbeddedPayload(rawText) {
-  let text = rawText.trim();
-  if (text === "") return "";
-  text = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, "");
-  text = text.replace(/^(?:(?:HTTP\s*)?\d{3})(?::\s*|\s+)/i, "");
-  text = text.replace(/^(?:BadRequestError|APIError|LlmError|Error)\s*:\s*/i, "").trim();
-  const jsonStart = text.search(/[{[]/);
-  if (jsonStart >= 0 && (jsonStart === 0 || /[:\s]$/.test(text.slice(0, jsonStart)))) {
-    const candidate = text.slice(jsonStart);
-    try {
-      const parsed = JSON.parse(candidate);
-      const picked = pickJsonReason(parsed);
-      if (picked !== "") text = picked;
-    } catch {
-      const match = /"(?:message|msg|detail)"\s*:\s*"((?:[^"\\]|\\.)+)"/.exec(candidate);
-      if (match !== null) {
-        try {
-          text = JSON.parse(`"${match[1]}"`);
-        } catch {
-          text = match[1];
-        }
-      }
-    }
-  }
-  if (/^\s*<(?:!doctype|html|head|body)\b/i.test(text)) {
-    const title = /<title[^>]*>([^<]+)<\/title>/i.exec(text)?.[1]?.trim();
-    text = title || text.replace(/<[^>]+>/g, " ");
-  }
-  text = text.replace(/\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i, "");
-  return text.replace(/\s+/g, " ").trim();
-}
 function extractProviderReason(raw, code, status) {
   if (isAuthLikeFailure(code, status) || typeof raw !== "string") return "";
-  let text = raw.trim();
-  if (text === "") return "";
-  if (HOST_REASON_CODES.has(code)) {
-    const stripped = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, "").trim();
-    let matchedWrapper = false;
-    for (const pattern of LOCAL_AGENT_DETAIL_WRAPPERS) {
-      const match = pattern.exec(stripped);
-      if (match !== null) {
-        const [, prefix, inner, rawSuffix = ""] = match;
-        const cleanedInner = unwrapEmbeddedPayload(inner) || inner.trim();
-        const suffix = cleanedInner.endsWith(".") && rawSuffix.startsWith(".") ? rawSuffix.slice(1) : rawSuffix;
-        text = `${prefix}${cleanedInner}${suffix}`.replace(/\s+/g, " ").trim();
-        matchedWrapper = true;
-        break;
-      }
-    }
-    if (!matchedWrapper) text = unwrapEmbeddedPayload(text);
-  } else {
-    text = unwrapEmbeddedPayload(text);
-  }
-  if (text === "" || GENERIC_NOISE_MESSAGE.test(text) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(text)) return "";
-  if (HOST_REASON_CODES.has(code)) text = localAgentHostText(text);
+  const extracted = extractFailureReason(raw, { code, max: false });
+  if (extracted === "") return "";
+  const text = HOST_REASON_CODES.has(code) ? localAgentHostText(extracted) : extracted;
   return text.length > PROVIDER_REASON_MAX ? `${text.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : text;
 }
 function shouldShowProviderReason(code, status) {

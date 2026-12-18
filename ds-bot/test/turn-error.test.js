@@ -828,7 +828,7 @@ test('Chinese LOCAL_AGENT_MODEL card uses 本地 Agent copy and localizes host r
     assert.equal(head, '本地 Agent 无法切换该模型，请换个模型试试。')
     assert.doesNotMatch(head, /本地代理/)
     const [reasonNode] = walk(tree, node => node.props?.['data-provider-reason'] !== undefined)
-    assert.equal(textOf(reasonNode), 'Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon')
+    assert.equal(textOf(reasonNode), 'Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon。请在 Bot 设置中更换模型')
     assert.ok(side.tech(tree).includes(raw), 'Technical details keeps the verbatim English host message')
 
     // Colon-containing model IDs (e.g. Ollama qwen3:32b) still localize cleanly.
@@ -836,7 +836,7 @@ test('Chinese LOCAL_AGENT_MODEL card uses 本地 Agent copy and localizes host r
     const colonTree = cell({ code: 'LOCAL_AGENT_MODEL', message: colonRaw }).render()
     assert.equal(
       textOf(walk(colonTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
-      'OpenCode 无法切换模型 qwen3:32b：model not found',
+      'OpenCode 无法切换模型 qwen3:32b：model not found。请在 Bot 设置中更换模型',
     )
 
     // ACP/Claude exit & stall host messages localize cleanly under LOCAL_AGENT_EXIT.
@@ -880,14 +880,14 @@ test('Chinese LOCAL_AGENT_MODEL card uses 本地 Agent copy and localizes host r
     const jsonModelTree = jsonModelSide.render()
     assert.equal(
       textOf(walk(jsonModelTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
-      'Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon',
+      'Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon。请在 Bot 设置中更换模型',
     )
     assert.ok(jsonModelSide.tech(jsonModelTree).includes(jsonModelRaw))
 
     const jsonColonRaw = 'OpenCode did not switch to the model qwen3:32b: 400 {"error":{"message":"model not found"}}. Pick another model in the Bot\'s settings.'
     assert.equal(
       extractProviderReason(jsonColonRaw, 'LOCAL_AGENT_MODEL'),
-      'OpenCode 无法切换模型 qwen3:32b：model not found',
+      'OpenCode 无法切换模型 qwen3:32b：model not found。请在 Bot 设置中更换模型',
     )
 
     const jsonExitRaw = 'Antigravity exited (1): {"error":{"message":"configuration is required"}}'
@@ -953,13 +953,13 @@ test('English LOCAL_AGENT_MODEL JSON errors unwrap only the inner payload and pr
   const jsonRaw = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Unknown model ID: gemini-4-neon"}}. Pick another model in the Bot\'s settings.'
   assert.equal(
     extractProviderReason(jsonRaw, 'LOCAL_AGENT_MODEL'),
-    "Antigravity did not switch to the model gemini-4-neon: Unknown model ID: gemini-4-neon. Pick another model in the Bot's settings.",
+    'Antigravity did not switch to the model gemini-4-neon: Unknown model ID: gemini-4-neon',
   )
   // Avoid doubled period when the JSON message already ends with a period.
   const dottedRaw = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Model not supported."}}. Pick another model in the Bot\'s settings.'
   assert.equal(
     extractProviderReason(dottedRaw, 'LOCAL_AGENT_MODEL'),
-    "Antigravity did not switch to the model gemini-4-neon: Model not supported. Pick another model in the Bot's settings.",
+    'Antigravity did not switch to the model gemini-4-neon: Model not supported.',
   )
   // Truncated JSON inside a LOCAL_AGENT_MODEL error still preserves the Agent name and model ID.
   const truncatedRaw = 'OpenCode did not switch to the model qwen3:32b: {"error":{"message":"model not found","detail":"cut'
@@ -972,4 +972,62 @@ test('English LOCAL_AGENT_MODEL JSON errors unwrap only the inner payload and pr
   const dupEnTree = dupEnSide.render()
   assert.equal(walk(dupEnTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
   assert.ok(dupEnSide.tech(dupEnTree).includes('The local agent session could not be resumed'))
+})
+
+test('Chinese host templates cover stopped-reading-input, mid-run stops, and keep the localized guidance', () => {
+  const dicts = new Map()
+  const off = installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+  try {
+    // "stopped reading input" (claude.js) and the mid-run closeRoute reasons
+    // (adapter.js) are host-built local-agent messages: they localize like the others
+    // instead of surfacing raw English on a Chinese card.
+    assert.equal(
+      extractProviderReason('Claude Code stopped reading input: write EPIPE', 'LOCAL_AGENT_EXIT'),
+      'Claude Code 停止读取输入：write EPIPE',
+    )
+    assert.equal(
+      extractProviderReason('Antigravity stopped: the local agent configuration changed.', 'LOCAL_AGENT_EXIT'),
+      'Antigravity 已停止：运行中修改了本地 Agent 配置',
+    )
+    assert.equal(
+      extractProviderReason('Antigravity stopped: the account on this route changed.', 'LOCAL_AGENT_EXIT'),
+      'Antigravity 已停止：运行中切换了该线路的账号',
+    )
+    assert.equal(
+      extractProviderReason('Antigravity stopped: the local agent profile was removed.', 'LOCAL_AGENT_EXIT'),
+      'Antigravity 已停止：运行中移除了本地 Agent 配置',
+    )
+    // The host guidance is not dropped silently: the Chinese copy of "Pick another
+    // model in the Bot's settings" re-appears in the translated reason, once.
+    const guided = extractProviderReason(
+      "OpenCode did not switch to the model qwen3:32b: model not found. Pick another model in the Bot's settings.",
+      'LOCAL_AGENT_MODEL',
+    )
+    assert.equal(guided, 'OpenCode 无法切换模型 qwen3:32b：model not found。请在 Bot 设置中更换模型')
+    assert.equal((guided.match(/请在 Bot 设置中更换模型/g) ?? []).length, 1)
+    // A detail that already ends with a period must not print a doubled one.
+    const dotted = extractProviderReason(
+      'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Model not supported."}}. Pick another model in the Bot\'s settings.',
+      'LOCAL_AGENT_MODEL',
+    )
+    assert.equal(dotted, 'Antigravity 无法切换模型 gemini-4-neon：Model not supported。请在 Bot 设置中更换模型')
+    assert.doesNotMatch(dotted, /。。/)
+    // Plain stderr inside the exit wrapper keeps its source marker in Chinese too.
+    assert.equal(
+      extractProviderReason('Claude Code exited with code 1: CUDA: out of memory', 'LOCAL_AGENT_EXIT'),
+      'Claude Code 意外退出（退出码 1）：CUDA: out of memory',
+    )
+    // External service errors are not local-agent deaths: the SERVER reason never
+    // goes through the local-agent wrapper rules or templates.
+    assert.equal(extractProviderReason('Upstream worker is closed.', 'SERVER'), 'Upstream worker is closed.')
+  } finally {
+    off()
+  }
 })

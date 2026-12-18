@@ -1,4 +1,5 @@
 import { LOCAL_AGENT_HOST_ERRORS as DESKTOP_LOCAL_AGENT_HOST_ERRORS, ZH as DESKTOP_ZH } from '../../../ds-bot/src/client/locales/zh.js'
+import { extractFailureReason, LOCAL_AGENT_FAILURE_CODES, PROVIDER_REASON_MAX } from '../../../ds-bot/src/shared/failure-reason.js'
 
 // Phone copy shares the desktop dictionary. Mobile-only strings have their own
 // Chinese entries here; the English source stays the key, as on the desktop.
@@ -403,15 +404,63 @@ export function t(key: string, params?: Record<string, string | number>): string
   return zh ? autospaced(text) : text
 }
 
+// A detail that already ends with a period must not print a doubled one once the
+// localized guidance follows it (mirrors i18n.js joinLocalizedSentence on the desktop).
+const joinLocalizedSentence = (text: string) => text.replace(/[.。]+\s*(?=请)/g, '。').replace(/。。+/g, '。')
+
 // Local-agent host failure messages reuse the desktop local-agent rules in Chinese
 // and fall back verbatim for unknown reasons.
 export function localAgentHostText(message: string): string {
   if (message === '' || !isZh()) return message
   const trimmed = message.trim()
   for (const [pattern, template] of LOCAL_AGENT_HOST_ZH) {
-    if (pattern.test(trimmed)) return trimmed.replace(pattern, template)
+    if (pattern.test(trimmed)) return joinLocalizedSentence(trimmed.replace(pattern, template))
   }
   return message
+}
+
+export const isLocalAgentFailureCode = (code?: string): boolean =>
+  typeof code === 'string' && LOCAL_AGENT_FAILURE_CODES.has(code)
+
+// Auth-shaped failures never surface raw provider text: the host already blanks them
+// (providers may echo API keys), and the phone suppresses them again in depth, as the
+// desktop's extractProviderReason does.
+export const isAuthLikeFailure = (code: string | undefined, status?: number): boolean =>
+  code === 'AUTH' || code === 'HTTP_401' || code === 'HTTP_403'
+  || ((status === 401 || status === 403) && code !== 'CONTENT_POLICY' && code !== 'CONTENT_REFUSED')
+
+// The reason a group round or a chat failure names, decoded for the caption/card line:
+// only failures the host itself constructed (local-agent codes) unwrap their embedded
+// JSON payload and translate their wrapper in Chinese — the phone must neither misread
+// an external service's error as a local-agent death ("Upstream worker is closed.")
+// nor dump a raw JSON-RPC body. Everything else stays verbatim.
+export function failureReasonText(text: string | undefined, code: string | undefined, status?: number): string {
+  if (text !== undefined && text.trim() !== '') {
+    if (isAuthLikeFailure(code, status)) return ''
+    if (!isLocalAgentFailureCode(code)) return text.trim().replace(/\s+/g, ' ')
+    if (!isZh()) return extractFailureReason(text, { code }) || text.trim().replace(/\s+/g, ' ')
+    const extracted = extractFailureReason(text, { code, max: false })
+    const localized = localAgentHostText(extracted || text.trim().replace(/\s+/g, ' '))
+    return localized.length > PROVIDER_REASON_MAX ? `${localized.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : localized
+  }
+  if (code !== undefined) {
+    // No upstream text: the short words for a local-agent code translate through the
+    // desktop dictionary, everything else shows its code as before.
+    const shortWords: Record<string, string> = {
+      LOCAL_AGENT_MISSING: 'The local agent is not available',
+      LOCAL_AGENT_SIGNIN: 'The local agent needs a sign-in',
+      LOCAL_AGENT_QUOTA: 'The local agent is out of quota',
+      LOCAL_AGENT_BUSY: 'The local agent is busy right now',
+      LOCAL_AGENT_EXIT: 'The local agent closed unexpectedly',
+      LOCAL_AGENT_ERROR: 'The local agent failed',
+      LOCAL_AGENT_MODEL: 'The local agent could not switch to that model',
+      LOCAL_AGENT_MODE: 'The local agent could not switch permission mode',
+      LOCAL_AGENT_SESSION_LOST: 'The local agent session could not be resumed',
+    }
+    const words = shortWords[code]
+    return words !== undefined ? t(words) : code
+  }
+  return ''
 }
 
 // Built by hand: Hermes formats dates in the system locale whatever locale is

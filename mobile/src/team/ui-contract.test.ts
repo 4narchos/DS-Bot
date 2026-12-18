@@ -117,7 +117,8 @@ test('stripLongNote preserves leading indentation and relayReplyText decodes arc
   assert.equal(roundEventText('Beacon', 'stopped'), '已停止 Beacon 的任务')
   // Archived group-chat parts in ds-bot/src/host/parts.js emit { kind: 'relay', reply: { kind, ... } }
   assert.equal(relayReplyText({ kind: 'failed', name: 'Beacon', text: '额度用尽' }), 'Beacon 无法回答：额度用尽')
-  // Local-agent host failure reasons reuse desktop Chinese localization rules; unknown reasons stay verbatim.
+  // Local-agent host failure reasons reuse desktop Chinese localization rules, and the
+  // host's trailing guidance translates too instead of dropping off the caption.
   assert.equal(
     roundEventText(
       'Beacon',
@@ -125,11 +126,46 @@ test('stripLongNote preserves leading indentation and relayReplyText decodes arc
       "Antigravity did not switch to the model gemini-4-neon: Unknown model ID: gemini-4-neon. Pick another model in the Bot's settings.",
       'LOCAL_AGENT_MODEL',
     ),
-    'Beacon 无法回答：Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon',
+    'Beacon 无法回答：Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon。请在 Bot 设置中更换模型',
   )
   assert.equal(
     roundEventText('Beacon', 'failed', 'Antigravity exited (1): configuration is required', 'LOCAL_AGENT_EXIT'),
     'Beacon 无法回答：Antigravity 意外退出（1）：configuration is required',
+  )
+  // P2-2: an ACP JSON-RPC error payload inside the host wrapper unwraps to its inner
+  // reason — the raw JSON body never reaches the caption — and the extracted detail
+  // localizes with the same wrapper templates as the plain-text form.
+  assert.equal(
+    roundEventText(
+      'Beacon',
+      'failed',
+      'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Unknown model ID: gemini-4-neon"}}. Pick another model in the Bot\'s settings.',
+      'LOCAL_AGENT_MODEL',
+    ),
+    'Beacon 无法回答：Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon。请在 Bot 设置中更换模型',
+  )
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'Antigravity exited (1): {"error":{"message":"configuration is required"}}', 'LOCAL_AGENT_EXIT'),
+    'Beacon 无法回答：Antigravity 意外退出（1）：configuration is required',
+  )
+  // P2-1: external service errors are not local-agent deaths. "Upstream worker is
+  // closed" under SERVER must stay verbatim instead of translating through the
+  // local-agent "worker is closed" template; no extraction runs either.
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'Upstream worker is closed.', 'SERVER'),
+    'Beacon 无法回答：Upstream worker is closed.',
+  )
+  assert.equal(
+    relayReplyText({ kind: 'failed', name: 'Beacon', code: 'SERVER', text: 'Upstream worker is closed.' }),
+    'Beacon 无法回答：Upstream worker is closed.',
+  )
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'Claude Code stopped reading input: write EPIPE', 'LOCAL_AGENT_EXIT'),
+    'Beacon 无法回答：Claude Code 停止读取输入：write EPIPE',
+  )
+  assert.equal(
+    roundEventText('Beacon', 'failed', 'Antigravity stopped: the local agent configuration changed.', 'LOCAL_AGENT_EXIT'),
+    'Beacon 无法回答：Antigravity 已停止：运行中修改了本地 Agent 配置',
   )
   assert.equal(
     relayReplyText({ kind: 'failed', name: 'Beacon', code: 'LOCAL_AGENT_SESSION_LOST', text: 'Antigravity no longer has this conversation' }),

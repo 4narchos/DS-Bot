@@ -5,7 +5,7 @@ import type { Approval, Bot, ConnectorRequest, MailRequest, Question, SecretRequ
 import { connectorCanConnectOnMobile } from '../../team/connectors.ts'
 import { canCallEndpoint } from '../../../../ds-bot/src/shared/browser-endpoints.js'
 import { agentEditRows, answerKeepsCard, lineDiff } from '../../../../ds-bot/src/shared/learning-card-model.js'
-import { t } from '../../ui/i18n.ts'
+import { failureReasonText, t } from '../../ui/i18n.ts'
 import { DeepViewBadge, DeepViewButton, DeepViewCard, DeepViewMetaChip } from '../../ui/DeepViewCard.tsx'
 import { MONO, radius, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import type { LearningProposal } from './learning.ts'
@@ -418,27 +418,10 @@ export function learningTitle(proposal: LearningProposal): string {
 }
 
 // ---------------------------------------------------------------------------
-// The desktop's repair card (turn-error.js) for a failure only the user can fix: what
-// went wrong, by the host's failure code, and the way to the fix.
-export function failureText(code: string, name: string, provider: string, status?: number): string {
-  switch (code) {
-    case 'MISSING_CREDENTIAL': return t("{name}'s model has no API key yet.", { name })
-    case 'INVALID_CREDENTIAL': return t('This API key is not in the right format.')
-    case 'AUTH': return status === undefined ? t('{provider} did not accept the current API key.', { provider }) : t('{provider} did not accept the current API key ({status}).', { provider, status })
-    case 'QUOTA': return status === undefined ? t('{provider} is out of balance or quota.', { provider }) : t('{provider} is out of balance or quota ({status}).', { provider, status })
-    case 'ACCOUNT_QUOTA': return t('The DeepSeek account balance is too low.')
-    case 'ACCOUNT_SIGN_IN_REQUIRED': case 'ACCOUNT_SIGNED_OUT': case 'ACCOUNT_TOKEN_INVALID': return t('The DeepSeek account sign-in has expired.')
-    default: return t('This turn failed.')
-  }
-}
-
-export function blockedActions(blocked: NonNullable<Bot['blocked']>, provider: string): { key: boolean; topUp: boolean; keyLabel: string } {
-  return {
-    key: ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH'].includes(blocked.code),
-    topUp: (blocked.code === 'QUOTA' && blocked.provider === 'deepseek-official') || blocked.code === 'ACCOUNT_QUOTA',
-    keyLabel: blocked.code === 'MISSING_CREDENTIAL' ? t('Enter API key') : t('Enter the key again'),
-  }
-}
+// The desktop's repair card copy (turn-error.js) lives in failure-copy.ts so the
+// unit tests exercise it without the React Native import chain.
+export { blockedActions, failureText, offersModelFix } from './failure-copy.ts'
+import { blockedActions, failureText, offersModelFix } from './failure-copy.ts'
 
 export function BlockedBody({ bot, onOpenProviders, onOpenBotDetails, onTopUp, p }: {
   bot: Bot
@@ -449,11 +432,40 @@ export function BlockedBody({ bot, onOpenProviders, onOpenBotDetails, onTopUp, p
 }) {
   const blocked = bot.blocked!
   const actions = blockedActions(blocked, blocked.provider ?? '')
+  // The title already names the failure by its code; the reason line only earns its
+  // place when the upstream message says more (its extracted/localized detail).
+  const message = bot.failures?.[blocked.sessionId ?? '']?.message
+  const reason = message !== undefined && message.trim() !== '' ? failureReasonText(message, blocked.code, blocked.status) : ''
   return (
-    <View style={styles.answerRowNoMargin}>
-      {actions.key ? <DeepViewButton label={actions.keyLabel} variant="primary" onPress={onOpenProviders} p={p} /> : null}
-      {actions.topUp ? <DeepViewButton label={t('Top up ↗')} variant="primary" onPress={onTopUp} p={p} /> : null}
-      <DeepViewButton label={t('Pick another model')} variant="secondary" onPress={onOpenBotDetails} p={p} />
+    <View>
+      {reason !== '' ? <Text selectable style={[type.small, { color: p.ink2, marginBottom: 10 }]}>{reason}</Text> : null}
+      <View style={styles.answerRowNoMargin}>
+        {actions.key ? <DeepViewButton label={actions.keyLabel} variant="primary" onPress={onOpenProviders} p={p} /> : null}
+        {actions.topUp ? <DeepViewButton label={t('Top up ↗')} variant="primary" onPress={onTopUp} p={p} /> : null}
+        <DeepViewButton label={t('Pick another model')} variant="secondary" onPress={onOpenBotDetails} p={p} />
+      </View>
+    </View>
+  )
+}
+
+// A turn failure the Bot does not sit blocked on (a local agent that would not switch
+// models, a transient service error): the same repair card shows what went wrong from
+// `bot.failures`, which keeps the upstream message `bot.blocked` never carries.
+export function FailureBody({ failure, providerName, onOpenBotDetails, p }: {
+  failure: { code?: string; message?: string; provider?: string; status?: number }
+  providerName: string
+  onOpenBotDetails: () => void
+  p: Palette
+}) {
+  const reason = failure.message !== undefined && failure.message.trim() !== '' ? failureReasonText(failure.message, failure.code, failure.status) : ''
+  return (
+    <View>
+      {reason !== '' ? <Text selectable style={[type.small, { color: p.ink2 }]}>{reason}</Text> : null}
+      {offersModelFix(failure.code) ? (
+        <View style={styles.answerRow}>
+          <DeepViewButton label={t('Pick another model')} variant="secondary" onPress={onOpenBotDetails} p={p} />
+        </View>
+      ) : null}
     </View>
   )
 }
@@ -507,6 +519,14 @@ export function PendingTailCard({ spec, p, indent = false, onOpenConnector, onVi
           title={failureText(spec.bot.blocked?.code ?? '', spec.bot.name, spec.providerName ?? spec.bot.blocked?.provider ?? '', spec.bot.blocked?.status)}>
           <BlockedBody bot={spec.bot} p={p}
             onOpenProviders={() => onOpenProviders?.()} onOpenBotDetails={() => onOpenBotDetails?.()} onTopUp={() => onTopUp?.()} />
+        </DeepViewCard>
+      )
+    case 'failure':
+      return (
+        <DeepViewCard variant="active" tone="alert" indent={indent} p={p}
+          title={failureText(spec.failure.code ?? '', spec.botName, spec.providerName ?? spec.failure.provider ?? '', spec.failure.status)}>
+          <FailureBody failure={spec.failure} providerName={spec.providerName ?? spec.failure.provider ?? ''} p={p}
+            onOpenBotDetails={() => onOpenBotDetails?.()} />
         </DeepViewCard>
       )
     case 'computer-ask':
