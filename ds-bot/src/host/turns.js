@@ -3639,10 +3639,18 @@ export function install(rt) {
           }
         } else if (!retry && !suppressed && speaksInGroup(id, info)) {
           if (failure !== undefined) {
+            const owner = rt.groupOwners.get(id)
             const waiterExchanges = new Set(
               claimedRoomSources
                 .map(source => source.exchangeId)
-                .filter(exchangeId => exchangeId !== undefined && roomWaiters.get(exchangeId)?.sessionId === id),
+                .filter((exchangeId) => {
+                  if (exchangeId === undefined) return false
+                  const waiter = roomWaiters.get(exchangeId)
+                  return waiter !== undefined && (
+                    waiter.sessionId === id
+                    || (owner !== undefined && waiter.botId === owner.botId && waiter.roomId === owner.roomId)
+                  )
+                }),
             )
             const inRound = info === undefined && rt.failRoomTurn?.(id, failure) === true
             if (!inRound) {
@@ -3651,11 +3659,17 @@ export function install(rt) {
                 claimedRoom === undefined ? claimedRoomSources : claimedRoomSources.filter(source => source !== claimedRoom),
                 { fail: true },
               )
-              if (claimedRoom?.exchangeId !== undefined) {
-                stoppedRoomTurns.delete(claimedRoom.exchangeId)
-                rt.finishLateRoomExchange?.(claimedRoom.exchangeId, { publishing: true })
+              const stopped = claimedRoom?.exchangeId !== undefined && stoppedRoomTurns.delete(claimedRoom.exchangeId)
+              if (stopped) {
+                rt.finishLateRoomExchange?.(claimedRoom.exchangeId)
+                rt.clearGroupPresented?.(id)
+                rt.settleUnadmittedRoomCall?.(id, claimedRoom)
+              } else {
+                if (claimedRoom?.exchangeId !== undefined) {
+                  rt.finishLateRoomExchange?.(claimedRoom.exchangeId, { publishing: true })
+                }
+                void rt.lateRoomFailure?.(id, info ?? claimedRoom ?? {}, failure)
               }
-              void rt.lateRoomFailure?.(id, info ?? claimedRoom ?? {}, failure)
             } else {
               settleUncommittedClaimedRoom(
                 claimedRoomSources.filter(source => source.exchangeId !== undefined && !waiterExchanges.has(source.exchangeId)),

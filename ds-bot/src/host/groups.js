@@ -5971,7 +5971,11 @@ export function install(rt) {
     if (caps?.idempotency && typeof agent.send === 'function') {
       agent.send(msg, target, true, { idempotencyKey: key })
     } else {
-      if (typeof agent.inbox?.remove !== 'function' || !agent.inbox.remove(parked.id)) return false
+      if (typeof agent.inbox?.remove !== 'function') return false
+      const removed = typeof rt.removeInboxMessageForMove === 'function'
+        ? rt.removeInboxMessageForMove(agent, parked)
+        : agent.inbox.remove(parked.id)
+      if (!removed) return false
       if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
       else agent.followup(msg)
     }

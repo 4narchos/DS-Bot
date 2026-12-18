@@ -826,6 +826,8 @@ export interface HostRuntime {
   isCorruptSessionError: any
   /** @owner src/host/bot-tasks.js */
   isDurableProofStillValid: any
+  /** @owner src/host/models.js */
+  isEffortReplayDiscard: any
   /** @owner src/host/folders.js */
   isFolder: any
   /** @owner src/host/permissions.js */

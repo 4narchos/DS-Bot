@@ -1330,7 +1330,7 @@ export function install(rt) {
       }
     }
     const src = message?.source
-    if (src?.kind === SOURCE_KIND && !rt.isMovingInboxMessage?.(message?.id)) {
+    if (src?.kind === SOURCE_KIND && !rt.isMovingInboxMessage?.(message?.id) && !rt.isEffortReplayDiscard?.(message?.id)) {
       if (typeof src.exchangeId === 'string' && src.exchangeId !== '') {
         rt.forgetDelivery?.(src.exchangeId)
       }
