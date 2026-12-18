@@ -135,35 +135,49 @@ export function buildMentionItems({
       ? bots.filter(entry => entry.id !== bot.id && entry.hidden !== true)
       : []
 
-  const items: MentionPickerItem[] = candidates
-    .filter(entry => entry.name.toLowerCase().includes(needle))
-    .map(entry => ({
-      key: `bot:${entry.id}`,
-      kind: 'mention',
-      bot: entry,
-      label: entry.name,
-      description: entry.role ?? '',
-      insertText: `@${entry.name} `,
-    }))
+  const matchedBots: Array<{ item: MentionPickerItem; rank: number }> = []
+  for (const entry of candidates) {
+    const lower = entry.name.toLowerCase()
+    if (!lower.includes(needle)) continue
+    const rank = needle === '' ? 0 : lower === needle ? 0 : lower.startsWith(needle) ? 2 : 4
+    matchedBots.push({
+      rank,
+      item: {
+        key: `bot:${entry.id}`,
+        kind: 'mention',
+        bot: entry,
+        label: entry.name,
+        description: entry.role ?? '',
+        insertText: `@${entry.name} `,
+      },
+    })
+  }
 
+  let everyoneEntry: { item: MentionPickerItem; rank: number } | null = null
   if (chatKind === 'room' && room !== undefined && candidates.length > 1) {
-    const words = [everyoneLabel, ...ROOM_ALL_WORDS]
-    if (words.some(word => word.toLowerCase().startsWith(needle))) {
+    const words = [everyoneLabel, ...ROOM_ALL_WORDS].map(word => word.toLowerCase())
+    if (words.some(word => word.startsWith(needle))) {
       const everyoneText = ROOM_ALL_WORDS.includes(everyoneLabel.toLowerCase() as (typeof ROOM_ALL_WORDS)[number])
         ? `@${everyoneLabel} `
         : '@everyone '
-      items.push({
-        key: 'everyone',
-        kind: 'mention',
-        everyone: true,
-        label: everyoneLabel,
-        description: membersLabel(candidates.length),
-        insertText: everyoneText,
-      })
+      const rank = needle === '' ? 5 : words.includes(needle) ? 1 : 3
+      everyoneEntry = {
+        rank,
+        item: {
+          key: 'everyone',
+          kind: 'mention',
+          everyone: true,
+          label: everyoneLabel,
+          description: membersLabel(candidates.length),
+          insertText: everyoneText,
+        },
+      }
     }
   }
 
-  return items
+  const ranked = everyoneEntry !== null ? [...matchedBots, everyoneEntry] : matchedBots
+  if (needle !== '') ranked.sort((a, b) => a.rank - b.rank)
+  return ranked.map(entry => entry.item)
 }
 
 export function buildSlashItems({

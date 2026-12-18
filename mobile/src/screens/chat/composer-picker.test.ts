@@ -110,6 +110,21 @@ test('buildMentionItems lists room members + Everyone in group chats and filters
     membersLabel: n => `${n} 位成员`,
   })
   assert.deepEqual(zhAll.map(i => i.insertText), ['@所有人 '])
+
+  const sallyBots: Bot[] = [
+    { id: 'bot-s', name: 'Sally', role: 'Ops' },
+    { id: 'bot-b', name: 'Bob', role: 'Eng' },
+  ]
+  const sallyRoom: Room = { id: 'room-s', name: 'Ops', members: ['bot-s', 'bot-b'] }
+  const allWithSally = buildMentionItems({
+    chatKind: 'room',
+    room: sallyRoom,
+    bots: sallyBots,
+    query: 'all',
+    everyoneLabel: 'Everyone',
+    membersLabel: n => `${n} members`,
+  })
+  assert.deepEqual(allWithSally.map(i => i.insertText), ['@everyone ', '@Sally '])
 })
 
 test('buildMentionItems lists other visible bots in a Bot private chat without Everyone', () => {
