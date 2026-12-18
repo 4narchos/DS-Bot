@@ -18,11 +18,13 @@ import {
   applyTriggerText,
   buildMentionItems,
   buildSlashItems,
+  composerTriggerKey,
   estimateCaretAfterEdit,
   mentionCandidates,
   parseLocalSlashSubmit,
   reconcileSubmittedSlashDraft,
   type ComposerPickerItem,
+  type ComposerTrigger,
   type LocalSlashAction,
 } from './composer-picker.ts'
 import { checkDocumentCount } from './documents.ts'
@@ -399,14 +401,13 @@ export function Composer({
     () => mentionCandidates({ chatKind, bot, room, bots }),
     [chatKind, bot, room, bots],
   )
-  const trigger = useMemo(
-    () => activeComposerTrigger(text, caret, { mentionBots }),
-    [text, caret, mentionBots],
-  )
-  const pickerItems: ComposerPickerItem[] = useMemo(() => {
-    if (trigger === null) return []
+  // Rendering and the Enter key both build candidates from a draft and caret; Enter
+  // passes the latest refs so it never accepts a row from an older render.
+  const pickerItemsFor = useCallback((value: string, at: number): { trigger: ComposerTrigger | null; items: ComposerPickerItem[] } => {
+    const trigger = activeComposerTrigger(value, at, { mentionBots })
+    if (trigger === null) return { trigger, items: [] }
     if (trigger.kind === 'mention') {
-      return buildMentionItems({
+      return { trigger, items: buildMentionItems({
         chatKind,
         bot,
         room,
@@ -414,9 +415,9 @@ export function Composer({
         query: trigger.query,
         everyoneLabel: isZh() ? '所有人' : 'Everyone',
         membersLabel: count => t('{count} members', { count }),
-      })
+      }) }
     }
-    return buildSlashItems({
+    return { trigger, items: buildSlashItems({
       chatKind,
       bot,
       room,
@@ -438,9 +439,18 @@ export function Composer({
         memoryDesc: t('View and edit saved memories'),
         skillBadge: t('Skill'),
       },
-    })
-  }, [trigger, chatKind, bot, room, bots, capabilities, canSide, canSchedules, canDetails, canMemory])
-  const pickerOpen = pickerItems.length > 0
+    }) }
+  }, [mentionBots, chatKind, bot, room, bots, capabilities, canSide, canSchedules, canDetails, canMemory])
+  const picker = useMemo(() => pickerItemsFor(text, caret), [pickerItemsFor, text, caret])
+  const trigger = picker.trigger
+  const pickerItems = picker.items
+  // Escape closes the picker for the token it was open on; a new token opens it again.
+  const triggerKey = composerTriggerKey(trigger)
+  const [dismissedTrigger, setDismissedTrigger] = useState<string | null>(null)
+  useEffect(() => {
+    if (dismissedTrigger !== null && dismissedTrigger !== triggerKey) setDismissedTrigger(null)
+  }, [dismissedTrigger, triggerKey])
+  const pickerOpen = pickerItems.length > 0 && (triggerKey === null || triggerKey !== dismissedTrigger)
 
   const pickCandidate = (item: ComposerPickerItem) => {
     const currentText = textRef.current
@@ -776,12 +786,20 @@ export function Composer({
               send,
               pickerOpen
                 ? () => {
+                    const fresh = pickerItemsFor(textRef.current, caretRef.current)
+                    if (fresh.items.length === 0 || composerTriggerKey(fresh.trigger) === dismissedTrigger) {
+                      if (sends) send()
+                      return
+                    }
                     enterReleasePendingRef.current = true
                     setAwaitEnterRelease(true)
-                    pickCandidate(pickerItems[0])
+                    pickCandidate(fresh.items[0])
                   }
                 : undefined,
               () => enterReleasePendingRef.current || awaitEnterRelease,
+              pickerOpen
+                ? () => setDismissedTrigger(composerTriggerKey(activeComposerTrigger(textRef.current, caretRef.current, { mentionBots })))
+                : undefined,
             )}
             onSubmitEditing={sends ? send : undefined}
             style={[styles.input, { color: p.ink, paddingLeft: canAttach ? 2 : 6 }]}

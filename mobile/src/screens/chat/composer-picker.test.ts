@@ -9,6 +9,7 @@ import {
   applyTriggerText,
   buildMentionItems,
   buildSlashItems,
+  composerTriggerKey,
   estimateCaretAfterEdit,
   mentionCandidates,
   parseLocalSlashSubmit,
@@ -118,17 +119,17 @@ test('activeComposerTrigger replaces full multi-word @ mention spans (Alice vs A
     caret: 5,
   })
 
-  // Caret after a shorter CJK Bot name inside an unfinished longer CJK Bot mention extends to cover
-  // the matching Bot-name prefix without eating non-matching trailing CJK draft text.
+  // Caret inside a recognized host span replaces exactly that span: trailing CJK text that
+  // happens to spell the start of a longer Bot name is still prose and is never deleted.
   const unfinishedCjkBots: Bot[] = [
     { id: 'bot-xm', name: '小明', role: 'Lead' },
     { id: 'bot-xmtx', name: '小明同学', role: 'Docs' },
   ]
   const unfinishedCjkText = '@小明同你好'
   const unfinishedCjkTrigger = activeComposerTrigger(unfinishedCjkText, 3, { mentionBots: unfinishedCjkBots })!
-  assert.deepEqual(unfinishedCjkTrigger, { kind: 'mention', start: 0, end: 4, query: '小明' })
+  assert.deepEqual(unfinishedCjkTrigger, { kind: 'mention', start: 0, end: 3, query: '小明' })
   assert.deepEqual(applyTriggerText(unfinishedCjkText, unfinishedCjkTrigger, '@小明同学 '), {
-    text: '@小明同学 你好',
+    text: '@小明同学 同你好',
     caret: 6,
   })
 
@@ -171,7 +172,7 @@ test('activeComposerTrigger replaces full multi-word @ mention spans (Alice vs A
   assert.equal(activeComposerTrigger('hi @@Alice Smith', 10, { mentionBots }), null)
 })
 
-test('applyMentionInsert swallows the leftover words of an unfinished multi-word mention', () => {
+test('applyMentionInsert keeps every word and separates the pick so the host routes to it', () => {
   const bots: Bot[] = [
     { id: 'bot-alice', name: 'Alice', role: 'Lead' },
     { id: 'bot-alice-smith', name: 'Alice Smith', role: 'Security' },
@@ -183,27 +184,39 @@ test('applyMentionInsert swallows the leftover words of an unfinished multi-word
     (mentionSpans(value, mentionBots) as Array<{ bot?: Bot }>).map(span => span.bot?.id)
 
   // The picker never matched `@Ali Smith` in the host parser, so the trigger ends
-  // after `@Ali`; a naive splice of `@Alice ` would leave ` Smith` behind and the
-  // host would route the message to Alice Smith instead of the picked Alice.
+  // after `@Ali`. Collapsing the space would turn the text into `@Alice Smith` (the
+  // other Bot); deleting `Smith` would lose the user's words. The original space is
+  // kept instead, and the host reads `@Alice  Smith` as Alice plus the word Smith.
   const text = '@Ali Smith'
   const trigger = activeComposerTrigger(text, 4, { mentionBots })!
   assert.deepEqual(trigger, { kind: 'mention', start: 0, end: 4, query: 'Ali' })
   const healed = applyMentionInsert(text, trigger, '@Alice ', mentionBots)
-  assert.equal(healed.text, '@Alice ')
+  assert.equal(healed.text, '@Alice  Smith')
   assert.equal(healed.caret, 7)
   assert.deepEqual(hostIds(healed.text), ['bot-alice'])
 
-  // Same healing with prose after the unfinished mention: the prose survives untouched.
+  // Same with prose after the unfinished mention: every word survives.
   const withProse = '@Ali Smith please review the diff'
   const proseTrigger = activeComposerTrigger(withProse, 4, { mentionBots })!
   const proseHealed = applyMentionInsert(withProse, proseTrigger, '@Alice ', mentionBots)
-  assert.equal(proseHealed.text, '@Alice please review the diff')
+  assert.equal(proseHealed.text, '@Alice  Smith please review the diff')
   assert.deepEqual(hostIds(proseHealed.text), ['bot-alice'])
+
+  // Replacing a recognized `@Alice Smith` span whose sentence goes on with the word
+  // "Smith" must not swallow that word: only the original span is replaced.
+  const subject = '@Alice Smith Smith replied'
+  const subjectTrigger = activeComposerTrigger(subject, 6, { mentionBots })!
+  assert.deepEqual(subjectTrigger, { kind: 'mention', start: 0, end: 12, query: 'Alice' })
+  const subjectApplied = applyMentionInsert(subject, subjectTrigger, '@Alice ', mentionBots)
+  assert.equal(subjectApplied.text, '@Alice  Smith replied')
+  assert.equal(subjectApplied.caret, 7)
+  assert.deepEqual(hostIds(subjectApplied.text), ['bot-alice'])
 
   // Picking a Bot whose name does not combine with the leftover words never
   // misroutes either: the host resolves the mention exactly to the picked Bot,
   // and the tail is treated as prose rather than silently deleted.
   const bob = applyMentionInsert(text, trigger, '@Bob ', mentionBots)
+  assert.equal(bob.text, '@Bob Smith')
   assert.deepEqual(hostIds(bob.text), ['bot-bob'])
 
   // Plain trailing words that no Bot name claims are prose and stay in place.
@@ -236,6 +249,32 @@ test('activeComposerTrigger stops at the host mention end so CJK prose is never 
   const host = mentionSpans(applied.text, mentionBots) as Array<{ bot?: Bot }>
   assert.deepEqual(host.map(span => span.bot?.id), ['bot-xl'])
   assert.equal(applyTriggerText(text, trigger, '@小李 ').text, '@小李 请检查迁移脚本')
+
+  // A longer member name that starts like the following prose (`小王请示`) must not
+  // pull that prose into the replacement: picking 小李 keeps `请` in place.
+  const prefixBots: Bot[] = [
+    { id: 'bot-xw', name: '小王', role: 'Ops' },
+    { id: 'bot-xwqs', name: '小王请示', role: 'Docs' },
+    { id: 'bot-xl', name: '小李', role: 'Design' },
+  ]
+  const prefixRoom: Room = { id: 'room-cjk-prefix', name: 'CJK', members: prefixBots.map(b => b.id) }
+  const prefixMentionBots = mentionCandidates({ chatKind: 'room', room: prefixRoom, bots: prefixBots })
+  const prefixText = '@小王请检查'
+  const prefixTrigger = activeComposerTrigger(prefixText, 2, { mentionBots: prefixMentionBots })!
+  assert.deepEqual(prefixTrigger, { kind: 'mention', start: 0, end: 3, query: '小' })
+  const prefixApplied = applyMentionInsert(prefixText, prefixTrigger, '@小李 ', prefixMentionBots)
+  assert.equal(prefixApplied.text, '@小李 请检查')
+  assert.deepEqual(
+    (mentionSpans(prefixApplied.text, prefixMentionBots) as Array<{ bot?: Bot }>).map(span => span.bot?.id),
+    ['bot-xl'],
+  )
+})
+
+test('composerTriggerKey names one trigger token so Escape can close just that picker', () => {
+  assert.equal(composerTriggerKey(null), null)
+  assert.equal(composerTriggerKey({ kind: 'mention', start: 3, end: 6, query: 'No' }), 'mention:3')
+  assert.equal(composerTriggerKey({ kind: 'mention', start: 3, end: 8, query: 'Nova' }), 'mention:3')
+  assert.equal(composerTriggerKey({ kind: 'command', start: 0, end: 3, query: 'si' }), 'command:0')
 })
 
 test('estimateCaretAfterEdit tracks typing and mid-string edits synchronously', () => {
@@ -426,6 +465,58 @@ test('buildSlashItems treats missing capabilities as empty instead of exposing a
     labels: LABELS,
   })
   assert.deepEqual(mixedCommands.map(i => i.command), ['/design-audit'])
+})
+
+test('buildSlashItems ranks exact, prefix and substring command names ahead of description matches', () => {
+  const askBot: Bot = { id: 'bot-ask', name: 'Asker', capabilities: ['ask', 'task-board', 'flask'] }
+  const askCaps: CapabilityItem[] = [
+    { name: 'flask', kind: 'skill', description: 'Python web apps', approved: true },
+    { name: 'task-board', kind: 'skill', description: 'Board view', approved: true },
+    { name: 'ask', kind: 'skill', description: 'Quick answer', approved: true },
+  ]
+  const ranked = (query: string) => buildSlashItems({
+    chatKind: 'bot',
+    bot: askBot,
+    capabilities: askCaps,
+    canSide: true,
+    canSchedules: true,
+    canDetails: true,
+    canMemory: true,
+    query,
+    labels: LABELS,
+  }).map(item => item.command)
+
+  // `/side` only matches `ask` through its description ("Ask without interrupting"),
+  // so it must not take the Enter slot from the skill literally named `ask`.
+  assert.deepEqual(ranked('ask'), ['/ask', '/scheduled-task', '/flask', '/task-board', '/side'])
+  assert.deepEqual(ranked('ASK'), ['/ask', '/scheduled-task', '/flask', '/task-board', '/side'])
+  assert.deepEqual(ranked('ta')[0], '/task-board')
+  assert.deepEqual(ranked('mem'), ['/memory'])
+})
+
+test('parseLocalSlashSubmit leaves /side text alone in a Classic Agent chat', () => {
+  const errors = {
+    sidePrivateOnly: 'private only',
+    sideNoAttachments: 'no attachments',
+    sideNeedsQuestion: 'needs question',
+    commandUnavailable: (command: string) => `${command} unavailable`,
+    commandNoAttachments: (command: string) => `${command} no attachments`,
+    commandNoArgs: (command: string) => `${command} no args`,
+  }
+  for (const text of ['/side hi', '/side', '/SIDE check the logs']) {
+    assert.equal(
+      parseLocalSlashSubmit(text, {
+        chatKind: 'agent', hasAttachments: false, canSide: false, canSchedules: false, canDetails: false, canMemory: false, errors,
+      }),
+      null,
+    )
+  }
+  assert.equal(
+    parseLocalSlashSubmit('/side hi', {
+      chatKind: 'agent', hasAttachments: true, canSide: false, canSchedules: false, canDetails: false, canMemory: false, errors,
+    }),
+    null,
+  )
 })
 
 test('parseLocalSlashSubmit intercepts local slash commands and returns errors instead of falling back', () => {
@@ -637,7 +728,8 @@ test('Composer and ChatView wire synchronous refs and async /side guards', () =>
   assert.match(composer, /reconcileSubmittedSlashDraft\(/)
   assert.match(composer, /subscribeDraftText\(chatKey,/)
   assert.match(composer, /clearDraftTextIfUnchanged\(chatKey, submitted, submittedVersion\)/)
-  assert.match(composer, /activeComposerTrigger\(text, caret, \{ mentionBots \}\)/)
+  assert.match(composer, /activeComposerTrigger\(value, at, \{ mentionBots \}\)/)
+  assert.match(composer, /pickerItemsFor\(text, caret\)/)
   assert.match(composer, /activeComposerTrigger\(currentText, caretRef\.current, \{ mentionBots \}\)/)
   // Mentions go through the host-validated inserter; the /side in-flight guard is the
   // shared per-chatKey lock so a remounted composer cannot re-fire the same submit.

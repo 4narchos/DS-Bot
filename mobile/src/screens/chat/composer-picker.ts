@@ -94,18 +94,10 @@ export function activeComposerTrigger(
       if (pos <= span.start || pos > span.end) continue
       const charBefore = span.start === 0 ? '' : text[span.start - 1]
       if (span.start > 0 && !/\s/.test(charBefore)) continue
-      // The replacement must not blindly reach past span.end into Unicode letters:
-      // the host accepts a mention even when CJK prose follows it directly
-      // (`@小王请检查…`), so trailing characters are only covered while they still
-      // form the prefix of a longer Bot name (an unfinished mention being typed);
-      // anything else is prose and stays exactly at span.end.
-      let end = span.end
-      while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) {
-        const candidate = text.slice(span.start + 1, end + 1).toLowerCase()
-        if (!mentionBots.some(entry => entry.name.toLowerCase().startsWith(candidate))) break
-        end += 1
-      }
-      return { kind: 'mention', start: span.start, end, query: text.slice(span.start + 1, pos) }
+      // Exactly the host span, never more: the host accepts a mention even when CJK
+      // prose follows it directly (`@小王请检查…`), and that prose stays the user's
+      // even when it happens to spell the start of a longer Bot name (`小王请示`).
+      return { kind: 'mention', start: span.start, end: span.end, query: text.slice(span.start + 1, pos) }
     }
   }
 
@@ -153,16 +145,13 @@ export function applyTriggerText(
 }
 
 /**
- * Applies a picked mention candidate. Beyond applyTriggerText, it heals the case of
- * an unfinished multi-word mention: typing `@Ali` before leftover words (`@Ali Smith`)
- * matches nothing in the host parser, so the trigger ends after `@Ali` and a naive
- * replace would splice the pick in front of the tail (`@Alice Smith`) — which the
- * host then reads as the longer-named Bot "Alice Smith" instead of the picked one.
- * When the replaced text's own host mention reaches past the inserted name, those
- * extra characters are the unfinished mention's leftover words, so the replacement
- * range is extended to swallow them. Plain prose never trips this because prose that
- * follows a mention does not combine into another Bot's name; the final text is
- * re-checked against the host parser so the remaining mention resolves exactly.
+ * Applies a picked mention candidate without ever deleting the user's words. The
+ * plain splice collapses the pick's trailing space into an existing one; if the
+ * host would then read the pick plus the following words as a longer Bot name
+ * (`@Ali Smith` → `@Alice Smith`), the original space is kept instead, and more
+ * spaces are added only while the host still joins them. The host matches a
+ * multi-word name with single spaces, so `@Alice  Smith` calls Alice and keeps
+ * "Smith" as text.
  */
 export function applyMentionInsert(
   text: string,
@@ -171,25 +160,27 @@ export function applyMentionInsert(
   mentionBots?: readonly Pick<Bot, 'name'>[],
 ): { text: string; caret: number } {
   const start = Math.max(0, Math.min(trigger.start, text.length))
-  let end = Math.max(start, Math.min(trigger.end, text.length))
-  let result = applyTriggerText(text, { start, end }, insertText)
-  for (;;) {
-    const spans = mentionSpans(result.text, (mentionBots ?? []) as Bot[]) as Array<{ start: number; end: number }>
-    const span = spans.find(entry => entry.start === start)
-    if (span === undefined) return result
-    const insertEnd = start + insertText.length
-    const overflow = span.end - insertEnd
-    if (overflow <= 0) return result
-    // The characters of result.text beyond the inserted text map one-to-one onto
-    // the original tail (skipping the one space applyTriggerText collapsed), so
-    // the original range to replace ends where those overflow characters end.
-    const needsTrim = insertText.endsWith(' ') && text[end] === ' '
-    const tailStart = needsTrim ? end + 1 : end
-    const extendedEnd = Math.min(text.length, tailStart + overflow)
-    if (extendedEnd <= end) return result
-    end = extendedEnd
-    result = applyTriggerText(text, { start, end }, insertText)
+  const end = Math.max(start, Math.min(trigger.end, text.length))
+  const collapsed = applyTriggerText(text, { start, end }, insertText)
+  const bots = (mentionBots ?? []) as Bot[]
+  if (bots.length === 0) return collapsed
+  const nameEnd = start + insertText.trimEnd().length
+  const resolvesToPick = (value: string) => {
+    const span = (mentionSpans(value, bots) as Array<{ start: number; end: number }>).find(entry => entry.start === start)
+    return span === undefined || span.end <= nameEnd
   }
+  if (resolvesToPick(collapsed.text)) return collapsed
+  const head = text.slice(0, start) + insertText
+  const tail = text.slice(end)
+  const caret = start + insertText.length
+  const longestName = bots.reduce((max, entry) => Math.max(max, entry.name?.length ?? 0), 0)
+  let separator = ''
+  for (let i = 0; i <= longestName; i += 1) {
+    const candidate = head + separator + tail
+    if (resolvesToPick(candidate)) return { text: candidate, caret }
+    separator += ' '
+  }
+  return { text: head + tail, caret }
 }
 
 /**
@@ -443,10 +434,27 @@ export function buildSlashItems({
 
   const needle = query.trim().toLowerCase()
   if (needle === '') return all
-  return all.filter(item => {
-    const fields = [item.command, item.command.slice(1), item.label, item.description, ...(item.aliases ?? [])]
-    return fields.some(field => field.toLowerCase().includes(needle))
-  })
+  // Enter takes the top row, so a command whose name matches outranks one that only
+  // matches through its description (`/ask` before `/side` "Ask without interrupting").
+  const rankOf = (item: SlashPickerItem): number => {
+    const names = [item.command.slice(1), ...(item.aliases ?? [])].map(name => name.toLowerCase())
+    if (names.some(name => name === needle)) return 0
+    if (names.some(name => name.startsWith(needle))) return 1
+    if (names.some(name => name.includes(needle))) return 2
+    if (item.label.toLowerCase().includes(needle)) return 3
+    if (item.description.toLowerCase().includes(needle)) return 4
+    return -1
+  }
+  return all
+    .map(item => ({ item, rank: rankOf(item) }))
+    .filter(entry => entry.rank >= 0)
+    .sort((a, b) => a.rank - b.rank)
+    .map(entry => entry.item)
+}
+
+/** One trigger token (its kind and where it starts), so Escape can close just that picker. */
+export function composerTriggerKey(trigger: ComposerTrigger | null): string | null {
+  return trigger === null ? null : `${trigger.kind}:${trigger.start}`
 }
 
 export function parseLocalSlashSubmit(
@@ -486,6 +494,9 @@ export function parseLocalSlashSubmit(
 ): LocalSlashAction | null {
   const trimmed = rawText.trim()
   if (!trimmed.startsWith('/')) return null
+  // A Classic Agent chat sends every slash line as typed, `/side` included, the same
+  // as the desktop (side-model.js: a non-Bot surface returns before any refusal).
+  if (chatKind === 'agent') return null
 
   const enabledSkills = enabledApprovedSkillNames({ chatKind, bot, room, bots, capabilities })
 
@@ -500,8 +511,6 @@ export function parseLocalSlashSubmit(
     if (question === '') return { kind: 'error', message: errors.sideNeedsQuestion }
     return { kind: 'side', text: question }
   }
-
-  if (chatKind === 'agent') return null
 
   const localMatch = trimmed.match(/^\/(scheduled-task|details|memory)(?:\s+([\s\S]*))?$/i)
   if (localMatch === null) return null

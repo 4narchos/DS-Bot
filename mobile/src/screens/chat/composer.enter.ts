@@ -15,4 +15,5 @@ export const enterHandler = (
   _send: () => void,
   _onPickerEnter?: () => void,
   _awaitEnterRelease?: boolean | (() => boolean),
+  _onPickerEscape?: () => void,
 ): undefined => undefined

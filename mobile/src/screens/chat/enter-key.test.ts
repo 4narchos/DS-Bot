@@ -128,6 +128,38 @@ test('the browser build handles Enter itself, since react-native-web ignores sub
   assert.deepEqual(sequence, ['pick', 'send'])
 })
 
+test('the browser build closes an open picker on Escape without sending', () => {
+  const events: string[] = []
+  const pressKey = (key: string, handlers: { pick?: boolean; escape?: boolean }, sends = true, over: Record<string, unknown> = {}) => {
+    let kept = false
+    webEnter(
+      sends,
+      () => events.push('send'),
+      handlers.pick ? () => events.push('pick') : undefined,
+      undefined,
+      handlers.escape ? () => events.push('escape') : undefined,
+    )?.({
+      preventDefault: () => { kept = true },
+      nativeEvent: { key, shiftKey: false, isComposing: false, keyCode: key === 'Escape' ? 27 : 13, ...over },
+    } as never)
+    return kept
+  }
+  assert.equal(pressKey('Escape', { pick: true, escape: true }), true, 'Escape with the picker open is consumed')
+  assert.equal(pressKey('Escape', { pick: true, escape: true }, false), true, 'Escape closes the picker in newline mode too')
+  assert.deepEqual(events, ['escape', 'escape'], 'Escape never sends or picks')
+  assert.equal(pressKey('Escape', { pick: true, escape: true }, true, { isComposing: true }), false, 'an IME composition keeps its own Escape')
+  assert.equal(pressKey('Escape', {}, true), false, 'Escape with no picker is left to the browser')
+  assert.deepEqual(events, ['escape', 'escape'])
+  assert.equal(nativeEnter(true, () => {}, () => {}, undefined, () => {}), undefined, 'native keeps no key handler')
+})
+
+test('the composer re-reads the live draft for Enter and wires Escape to dismiss the picker', () => {
+  const composer = readFileSync(new URL('./composer.tsx', import.meta.url), 'utf8')
+  assert.match(composer, /pickerItemsFor\(textRef\.current, caretRef\.current\)/, 'Enter recomputes candidates from the latest draft and caret')
+  assert.doesNotMatch(composer, /pickCandidate\(pickerItems\[0\]\)/, 'Enter never picks from a stale render')
+  assert.match(composer, /setDismissedTrigger\(composerTriggerKey\(/, 'Escape remembers which trigger it closed')
+})
+
 test('the composer takes its Enter behavior from the stored mode and the computer', () => {
   const composer = readFileSync(new URL('./composer.tsx', import.meta.url), 'utf8')
   for (const source of [composer, composer.replace(/\r?\n/g, '\r\n')]) {

@@ -11,21 +11,29 @@ export const submitProps = (_sends: boolean): Record<string, never> => ({})
 // When the mention/command picker is open, plain Enter accepts the top candidate
 // instead of sending an incomplete trigger token. Auto-repeated Enter events and
 // follow-up Enter presses before key release are prevented so holding Enter to
-// accept a picker candidate cannot immediately fire send().
+// accept a picker candidate cannot immediately fire send(). Escape closes an open
+// picker and never sends.
 export function enterHandler(
   sends: boolean,
   send: () => void,
   onPickerEnter?: () => void,
   awaitEnterRelease?: boolean | (() => boolean),
+  onPickerEscape?: () => void,
 ): ((event: TextInputKeyPressEvent) => void) | undefined {
   const waiting = typeof awaitEnterRelease === 'function' ? awaitEnterRelease() : awaitEnterRelease === true
-  if (!sends && onPickerEnter === undefined && !waiting) return undefined
+  if (!sends && onPickerEnter === undefined && onPickerEscape === undefined && !waiting) return undefined
   return event => {
     const native = event.nativeEvent as typeof event.nativeEvent & {
       isComposing?: boolean
       keyCode?: number
       repeat?: boolean
       shiftKey?: boolean
+    }
+    if (native.key === 'Escape') {
+      if (onPickerEscape === undefined || native.isComposing || native.keyCode === 229) return
+      event.preventDefault()
+      onPickerEscape()
+      return
     }
     if (native.key !== 'Enter' || native.shiftKey || native.isComposing || native.keyCode === 229) return
     const isRepeat = native.repeat === true || (event as { repeat?: boolean }).repeat === true
