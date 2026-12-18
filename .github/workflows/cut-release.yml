@@ -423,12 +423,19 @@ jobs:
                 --out-file "$RUNNER_TEMP/milestone-pr-body.md" \
                 --release-mode "$MODE" \
                 --milestone-issues "$MILESTONE_ISSUES"
-              node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
+              # Fail closed: a reconcile that aborted (e.g. an ambiguous generated block) must stop
+              # here, before gh pr edit or auto-merge could ship a stale `Fixes #N`.
+              reconcile_summary="$(node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
                 --mode reconcile-body \
                 --body-file "$RUNNER_TEMP/milestone-pr-body.md" \
                 --out-file "$RUNNER_TEMP/updated-pr-body.md" \
                 --issues "$RESOLVED_ISSUES" \
-                --repo "$GITHUB_REPOSITORY"
+                --repo "$GITHUB_REPOSITORY" \
+                --fail-on-abort --json)"
+              if [ "$(printf '%s' "$reconcile_summary" | jq -r '.aborted // false')" != "false" ]; then
+                echo "::error::Release PR #$pr_num body reconcile aborted: $(printf '%s' "$reconcile_summary" | jq -r '.reason // "unknown"')"
+                exit 1
+              fi
               wait_for_pr_head "$pr_num"
               gh pr view "$pr_num" --json body --jq .body > "$RUNNER_TEMP/latest-pr-body.md"
               if ! cmp -s "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/latest-pr-body.md"; then
@@ -471,12 +478,17 @@ jobs:
               fi
             } > "$body_file"
             if [ "$MODE" != "hotfix" ]; then
-              node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
+              reconcile_summary="$(node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
                 --mode reconcile-body \
                 --body-file "$body_file" \
                 --out-file "$RUNNER_TEMP/pr-body-final.md" \
                 --issues "$RESOLVED_ISSUES" \
-                --repo "$GITHUB_REPOSITORY"
+                --repo "$GITHUB_REPOSITORY" \
+                --fail-on-abort --json)"
+              if [ "$(printf '%s' "$reconcile_summary" | jq -r '.aborted // false')" != "false" ]; then
+                echo "::error::Release PR body reconcile aborted: $(printf '%s' "$reconcile_summary" | jq -r '.reason // "unknown"')"
+                exit 1
+              fi
               mv "$RUNNER_TEMP/pr-body-final.md" "$body_file"
             fi
 

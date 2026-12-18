@@ -1595,9 +1595,9 @@ describe('issue-housekeeping', () => {
     assert.deepEqual(res.actions.map((a) => a.issue), [94])
     assert.deepEqual(writes, [{ method: 'PATCH', issue: 94 }, { method: 'POST', issue: 94 }])
 
-    // A failed close never leaves a "closing" comment behind.
+    // A failed close never leaves a "closing" comment behind and is recorded without throwing.
     const failedWrites = []
-    await assert.rejects(runIssueHousekeeping({
+    const failedRes = await runIssueHousekeeping({
       repo: 'Fei-Craft/DS-Bot',
       token: 'fake',
       dryRun: false,
@@ -1616,8 +1616,12 @@ describe('issue-housekeeping', () => {
         if (url.includes('/comments')) return jsonResp([warning])
         return jsonResp(issues[94])
       },
-    }), /GitHub API 403/u)
+    })
     assert.deepEqual(failedWrites, ['PATCH'])
+    assert.deepEqual(failedRes.actions, [])
+    assert.equal(failedRes.errors.length, 1)
+    assert.match(failedRes.errors[0].message, /GitHub API 403/u)
+    assert.equal(failedRes.skipped.find((s) => s.issue === 94)?.reason, 'write-failed:403')
   })
 
   it('skips duplicate comments naming several or ambiguous targets instead of taking the first one (P1-6)', () => {
@@ -1708,5 +1712,233 @@ describe('issue-housekeeping', () => {
     assert.deepEqual(res.actions.map((a) => a.issue), [50])
     assert.equal(writes.length, 2)
     assert.match(writes[0], /^PATCH .*\/repos\/Fei-Craft\/DS-Bot\/issues\/50$/u)
+  })
+
+  it('never retries a failed close PATCH on 5xx, records the error, continues other issues, while still retrying read-only GET/GraphQL (R6-4)', async () => {
+    const graphqlEmpty = () => jsonResp({
+      data: {
+        repository: {
+          issue: {
+            closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    })
+    const warning = { created_at: daysAgo(10), user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: `${STALE_MARKER}\nreminder` }
+    const labeled = [{ event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) }]
+    const issues = {
+      101: { number: 101, state: 'open', user: { login: 'rep101' }, labels: [{ name: 'needs-info' }] },
+      102: { number: 102, state: 'open', user: { login: 'rep102' }, labels: [{ name: 'needs-info' }] },
+    }
+    const writes = []
+    let failedFirstGet = false
+    let failedFirstGraphql = false
+    const res = await runIssueHousekeeping({
+      repo: 'Fei-Craft/DS-Bot',
+      token: 'fake',
+      dryRun: false,
+      now: NOW,
+      fetchImpl: async (url, init = {}) => {
+        const method = init.method || 'GET'
+        if (url.endsWith('/graphql')) {
+          if (!failedFirstGraphql) {
+            failedFirstGraphql = true
+            return jsonResp({ message: 'Transient GraphQL 502' }, 502)
+          }
+          return graphqlEmpty()
+        }
+        if (method !== 'GET') {
+          const num = Number(/\/issues\/(\d+)/u.exec(url)[1])
+          writes.push(`${method} ${num}`)
+          if (method === 'PATCH' && num === 101) return jsonResp({ message: 'Bad Gateway' }, 502)
+          return jsonResp({})
+        }
+        if (url.includes('/pulls?state=open')) {
+          if (!failedFirstGet) {
+            failedFirstGet = true
+            return jsonResp({ message: 'Transient GET 502' }, 502)
+          }
+          return jsonResp([])
+        }
+        if (url.includes('labels=duplicate')) return jsonResp([])
+        if (url.includes('labels=needs-info')) return jsonResp([issues[101], issues[102]])
+        if (url.includes('/events')) return jsonResp(labeled)
+        if (url.includes('/comments')) return jsonResp([warning])
+        const num = Number(/\/issues\/(\d+)/u.exec(url)[1])
+        return jsonResp(issues[num])
+      },
+    })
+    assert.equal(failedFirstGet, true)
+    assert.equal(failedFirstGraphql, true)
+    // PATCH for #101 must only be attempted once (no retry), no comment posted for #101,
+    // and #102 still gets closed and commented.
+    assert.deepEqual(writes, ['PATCH 101', 'PATCH 102', 'POST 102'])
+    assert.deepEqual(res.actions.map((a) => a.issue), [102])
+    assert.equal(res.errors.length, 1)
+    assert.equal(res.errors[0].issue, 101)
+    assert.equal(res.skipped.find((s) => s.issue === 101)?.reason, 'write-failed:502')
+  })
+
+  it('re-reads source issue labels, events, and comments AFTER slow open-PR / canonical queries before closing (R6-5)', async () => {
+    const graphqlEmpty = () => jsonResp({
+      data: {
+        repository: {
+          issue: {
+            closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    })
+    const warning = { created_at: daysAgo(10), user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: `${STALE_MARKER}\nreminder` }
+    const labeled = [{ event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) }]
+    const issues = {
+      110: { number: 110, state: 'open', labels: [{ name: 'duplicate' }] },
+      111: { number: 111, state: 'open', labels: [{ name: 'duplicate' }] },
+      112: { number: 112, state: 'open', user: { login: 'rep112' }, labels: [{ name: 'needs-info' }] },
+      113: { number: 113, state: 'open', user: { login: 'rep113' }, labels: [{ name: 'needs-info' }] },
+      114: { number: 114, state: 'open', user: { login: 'rep114' }, labels: [{ name: 'needs-info' }] },
+    }
+    // Mutate state ONLY when slow revalidation queries run:
+    // - #110 gains `do-not-close` label during the open-PR list refresh
+    // - #111 gets a maintainer retraction comment during the canonical issue lookup
+    // - #112 gains `P0` label during the open-PR list refresh
+    // - #113 gets an author reply during the open-PR list refresh
+    // - #114 stays unchanged and closes
+    let activeRevalIssue = 0
+    const graphqlCounts = new Map()
+    const mutatedAfterSlowQuery = new Set()
+    const writes = []
+    const fetchImpl = async (url, init = {}) => {
+      const method = init.method || 'GET'
+      if (url.endsWith('/graphql')) {
+        const num = JSON.parse(init.body).variables.number
+        const count = (graphqlCounts.get(num) || 0) + 1
+        graphqlCounts.set(num, count)
+        if (count >= 2) activeRevalIssue = num
+        return graphqlEmpty()
+      }
+      if (method !== 'GET') {
+        writes.push(`${method} ${Number(/\/issues\/(\d+)/u.exec(url)[1])}`)
+        return jsonResp({})
+      }
+      if (url.includes('/pulls?state=open')) {
+        if (activeRevalIssue === 110 || activeRevalIssue === 112 || activeRevalIssue === 113) {
+          mutatedAfterSlowQuery.add(activeRevalIssue)
+        }
+        return jsonResp([])
+      }
+      if (url.includes('labels=duplicate')) return jsonResp([issues[110], issues[111]])
+      if (url.includes('labels=needs-info')) return jsonResp([issues[112], issues[113], issues[114]])
+      const m = /\/issues\/(\d+)(\/[a-z]+)?/u.exec(url)
+      const num = Number(m[1])
+      const sub = m[2] || ''
+      if (num === 1100 || num === 1110) {
+        if (num === 1110 && activeRevalIssue === 111) mutatedAfterSlowQuery.add(111)
+        return jsonResp({ number: num, state: 'closed', state_reason: 'completed' })
+      }
+      if (sub === '/timeline') {
+        return jsonResp([{ event: 'marked_as_duplicate', canonical: { number: num * 10 }, created_at: daysAgo(5) }])
+      }
+      if (sub === '/events') return jsonResp(labeled)
+      if (sub === '/comments') {
+        if (num === 111 && mutatedAfterSlowQuery.has(111)) {
+          return jsonResp([{ author_association: 'OWNER', body: 'Not a duplicate of #1110', created_at: daysAgo(0) }])
+        }
+        if (num === 113 && mutatedAfterSlowQuery.has(113)) {
+          return jsonResp([warning, { created_at: daysAgo(0), user: { login: 'rep113' }, author_association: 'NONE', body: 'Added logs' }])
+        }
+        return jsonResp(num >= 112 ? [warning] : [])
+      }
+      if (num === 110 && mutatedAfterSlowQuery.has(110)) {
+        return jsonResp({ ...issues[110], labels: [{ name: 'duplicate' }, { name: 'do-not-close' }] })
+      }
+      if (num === 112 && mutatedAfterSlowQuery.has(112)) {
+        return jsonResp({ ...issues[112], labels: [{ name: 'needs-info' }, { name: 'P0' }] })
+      }
+      return jsonResp(issues[num])
+    }
+
+    const res = await runIssueHousekeeping({ repo: 'Fei-Craft/DS-Bot', token: 'fake', dryRun: false, now: NOW, fetchImpl })
+    const skipReason = (issue) => res.skipped.find((s) => s.issue === issue)?.reason
+    assert.equal(skipReason(110), 'revalidated:protected-label:do-not-close')
+    assert.equal(skipReason(111), 'revalidated:canonical-changed')
+    assert.equal(skipReason(112), 'revalidated:protected-label:p0')
+    assert.equal(skipReason(113), 'revalidated:author-replied-awaiting-triage')
+    assert.deepEqual(res.actions.map((a) => a.issue), [114])
+    assert.deepEqual(writes, ['PATCH 114', 'POST 114'])
+  })
+
+  it('normalizes cross-repo duplicate keys to lowercase and extracts dotted repo refs before splitting clauses (R6-6)', () => {
+    const issue = { number: 50, state: 'open', labels: [{ name: 'duplicate' }] }
+    const self = { number: 50, repository: { full_name: 'Fei-Craft/DS-Bot' } }
+    const canon = (timelineEvents, comments = []) => extractCanonicalIssueNumbers({
+      issue,
+      repo: 'Fei-Craft/DS-Bot',
+      timelineEvents,
+      comments,
+    })
+
+    // Case-insensitive normalization across comments & timeline events.
+    assert.deepEqual(
+      canon([], [{ author_association: 'OWNER', body: 'Duplicate of Other/Repo#789', created_at: daysAgo(2) }]),
+      ['other/repo#789'],
+    )
+    assert.deepEqual(
+      canon([], [
+        { author_association: 'OWNER', body: 'Duplicate of Other/Repo#789', created_at: daysAgo(3) },
+        { author_association: 'MEMBER', body: 'Not a duplicate of other/repo#789', created_at: daysAgo(1) },
+      ]),
+      [],
+    )
+    assert.deepEqual(
+      canon(
+        [{ event: 'marked_as_duplicate', canonical: { number: 789, repository: { full_name: 'Other/Repo' } }, duplicate: self, created_at: daysAgo(3) }],
+        [{ author_association: 'OWNER', body: 'Duplicate of other/repo#789', created_at: daysAgo(2) }],
+      ),
+      ['other/repo#789'],
+    )
+    assert.deepEqual(
+      canon([
+        { event: 'marked_as_duplicate', canonical: { number: 789, repository: { full_name: 'Other/Repo' } }, duplicate: self, created_at: daysAgo(3) },
+        { event: 'unmarked_as_duplicate', canonical: { number: 789, repository: { full_name: 'other/repo' } }, duplicate: self, created_at: daysAgo(2) },
+      ]),
+      [],
+    )
+
+    // Dotted repository names (e.g. `other/test.repo#789`) must not be truncated by sentence splitting.
+    assert.deepEqual(
+      canon([], [{ author_association: 'OWNER', body: 'Duplicate of other/test.repo#789', created_at: daysAgo(2) }]),
+      ['other/test.repo#789'],
+    )
+    assert.deepEqual(
+      canon([], [{ author_association: 'OWNER', body: 'Duplicate of Other/Test.Repo#789.', created_at: daysAgo(2) }]),
+      ['other/test.repo#789'],
+    )
+    assert.deepEqual(
+      canon([], [{ author_association: 'OWNER', body: 'Duplicate of other/test.repo#789, not other/foo.bar#123.', created_at: daysAgo(2) }]),
+      ['other/test.repo#789'],
+    )
+    assert.deepEqual(
+      canon([], [
+        { author_association: 'OWNER', body: 'Duplicate of other/test.repo#789', created_at: daysAgo(3) },
+        { author_association: 'OWNER', body: 'Not a duplicate of Other/Test.Repo#789.', created_at: daysAgo(1) },
+      ]),
+      [],
+    )
+    // Multi-target continuation with a dotted repo ref must stay ambiguous and fail closed.
+    assert.deepEqual(
+      canon([], [{ author_association: 'OWNER', body: 'Duplicate of #99, other/test.repo#789', created_at: daysAgo(1) }]),
+      [],
+    )
+    // Targeted negation of a dotted repo ref must not retract a distinct active target.
+    assert.deepEqual(
+      canon([], [
+        { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(3) },
+        { author_association: 'OWNER', body: 'Not a duplicate of other/test.repo#789', created_at: daysAgo(1) },
+      ]),
+      [99],
+    )
   })
 })

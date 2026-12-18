@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
+  analyzeGitReleaseRange,
+  applyReleaseBodyMarkers,
   closeMissedIssuesOnMain,
   collectClosingIssuesForRelease,
   collectMergedPrNumbersFromGit,
@@ -1778,15 +1780,253 @@ describe('release-auto-fixes', () => {
       // Close first, then comment.
       assert.deepEqual(live.calls, ['PATCH 802', 'POST 802'])
 
-      // A failed close never leaves a "closed" comment behind.
+      // A failed close never leaves a "closed" comment behind, records close-failed, and continues.
       const failing = makeFetch({ failPatchFor: 801 })
-      await assert.rejects(
-        closeMissedIssuesOnMain({ ...common, fetchImpl: failing.fetchImpl, resolveCurrentTip: async () => pushedSha }),
-        /GitHub API 403/u,
-      )
-      assert.deepEqual(failing.calls, ['PATCH 801'])
+      const failedRes = await closeMissedIssuesOnMain({ ...common, fetchImpl: failing.fetchImpl, resolveCurrentTip: async () => pushedSha })
+      assert.deepEqual(failing.calls, ['PATCH 801', 'PATCH 802', 'POST 802'])
+      assert.deepEqual(failedRes.closed.map((c) => c.issue), [802])
+      assert.equal(failedRes.skipped.length, 1)
+      assert.equal(failedRes.skipped[0].issue, 801)
+      assert.equal(failedRes.skipped[0].reason, 'close-failed')
+      assert.match(failedRes.skipped[0].error || '', /GitHub API 403/u)
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
+  })
+
+  it('uses an effective-revert graph instead of parity toggles so two reverts need two re-reverts (R6-1)', () => {
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      // Original fix commit C.
+      writeFileSync(join(dir, 'fix.txt'), 'v1\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: issue 601\n\nFixes #601'])
+      const fixSha = git(['rev-parse', 'HEAD'])
+
+      // First revert R1 of C.
+      git(['revert', '--no-edit', fixSha])
+      const r1Sha = git(['rev-parse', 'HEAD'])
+
+      // Second independent revert commit R2 also pointing at C (e.g. from another branch).
+      writeFileSync(join(dir, 'note.txt'), 'second revert\n')
+      git(['add', '.'])
+      git(['commit', '-m', `Revert "fix: issue 601"\n\nThis reverts commit ${fixSha}.`])
+      const r2Sha = git(['rev-parse', 'HEAD'])
+
+      // Under parity toggle, two reverts would wrongly flip C back to active!
+      const twoReverts = analyzeGitReleaseRange({ baseRef: baseSha, headRef: 'HEAD', repo: 'Fei-Craft/DS-Bot', cwd: dir })
+      assert.ok(twoReverts.revertedShas.has(fixSha), 'two active reverts must keep original commit reverted')
+
+      // Reverting only R1 leaves R2 active, so C must remain reverted.
+      git(['revert', '--no-edit', r1Sha])
+      const oneReRevert = analyzeGitReleaseRange({ baseRef: baseSha, headRef: 'HEAD', repo: 'Fei-Craft/DS-Bot', cwd: dir })
+      assert.ok(oneReRevert.revertedShas.has(r1Sha))
+      assert.ok(oneReRevert.revertedShas.has(fixSha), 'original commit must stay reverted while R2 is still active')
+
+      // Reverting R2 as well restores C (all reverts pointing at C are now effectively reverted).
+      git(['revert', '--no-edit', r2Sha])
+      const bothReReverted = analyzeGitReleaseRange({ baseRef: baseSha, headRef: 'HEAD', repo: 'Fei-Craft/DS-Bot', cwd: dir })
+      assert.ok(bothReReverted.revertedShas.has(r1Sha))
+      assert.ok(bothReReverted.revertedShas.has(r2Sha))
+      assert.ok(!bothReReverted.revertedShas.has(fixSha), 'original commit is restored once every revert pointing at it is undone')
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('revokes copied PR Fixes #N in the merge commit message when the PR commits are reverted, while preserving branch-internal WIP reverts (R6-2)', async () => {
+    const { dir, git } = makeTempGitRepo()
+    try {
+      // PR #510: its merge commit message copies `Fixes #5100` (just like GitHub merge commits),
+      // and its fix commit is later reverted directly on main.
+      git(['checkout', '-b', 'fix/510'])
+      writeFileSync(join(dir, 'pr510.txt'), 'fix\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: part 1'])
+      const fix510Sha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'pr510-other.txt'), 'independent\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: independent commit\n\nFixes #5101'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'fix/510', '-m', 'Merge pull request #510 from Fei-Craft/fix/510\n\nfix: crash\n\nFixes #5100'])
+      const merge510Sha = git(['rev-parse', 'HEAD'])
+      // Revert only fix510Sha on main; the merge commit stays in history.
+      git(['revert', '--no-edit', fix510Sha])
+      const revert510Sha = git(['rev-parse', 'HEAD'])
+
+      // PR #511: has a WIP commit reverted INSIDE its own branch before merge.
+      // That branch-internal revert must NOT revoke PR #511.
+      git(['checkout', '-b', 'fix/511'])
+      writeFileSync(join(dir, 'wip.txt'), 'wip\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'wip: bad attempt'])
+      const wipSha = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-edit', wipSha])
+      writeFileSync(join(dir, 'good.txt'), 'good\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: real fix'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'fix/511', '-m', 'Merge pull request #511 from Fei-Craft/fix/511\n\nfix: real fix\n\nFixes #5110'])
+      const merge511Sha = git(['rev-parse', 'HEAD'])
+
+      const prFixtures = {
+        510: makeGraphqlPr({ number: 510, mergeCommitSha: merge510Sha, title: 'fix: crash', body: 'Fixes #5100' }),
+        511: makeGraphqlPr({ number: 511, mergeCommitSha: merge511Sha, title: 'fix: real fix', body: 'Fixes #5110' }),
+      }
+      const fetchImpl = async (url, init = {}) => handleGraphqlPrQuery(init.body, prFixtures)
+      const collect = () => collectClosingIssuesForRelease({
+        baseRef: 'origin/main',
+        headRef: 'HEAD',
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake-token',
+        cwd: dir,
+        fetchImpl,
+      })
+
+      const res = await collect()
+      // #5100 must NOT leak from merge510Sha's commit message or PR #510 body;
+      // #5101 (unreverted independent commit) and #5110 (branch-internal WIP revert) still count.
+      assert.deepEqual(res.issues, [5101, 5110])
+      assert.ok(res.skippedPrs.some((s) => s.pr === 510 && s.reason === 'pr-commits-reverted'))
+      assert.ok(!res.skippedPrs.some((s) => s.pr === 511))
+
+      // Re-reverting revert510Sha restores PR #510 and #5100.
+      git(['revert', '--no-edit', revert510Sha])
+      const restored = await collect()
+      assert.deepEqual(restored.issues, [5100, 5101, 5110])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('reconcile-body --fail-on-abort returns a non-zero exit code when aborted (R6-3)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-fail-on-abort-'))
+    try {
+      const script = join(import.meta.dirname, '../../scripts/release-auto-fixes.mjs')
+      const inFile = join(dir, 'in.md')
+      const outFile = join(dir, 'out.md')
+      const glued = 'Intro\n\n<!-- auto-fixes -->\nFixes #20\nGlued human text\n'
+      writeFileSync(inFile, glued)
+
+      const res = spawnSync(process.execPath, [
+        script, '--mode', 'reconcile-body', '--body-file', inFile, '--out-file', outFile,
+        '--issues', '20', '--repo', 'Fei-Craft/DS-Bot', '--fail-on-abort', '--json',
+      ], { cwd: dir, encoding: 'utf8' })
+      assert.notEqual(res.status, 0, '--fail-on-abort must exit non-zero on ambiguous block')
+      const summary = JSON.parse(res.stdout)
+      assert.equal(summary.aborted, true)
+      assert.equal(summary.reason, 'ambiguous-generated-block')
+      assert.match(res.stderr, /::error::Refusing to rewrite the PR body/u)
+      assert.equal(readFileSync(outFile, 'utf8'), glued)
+
+      // Also exits non-zero when aborted due to head-moved.
+      const moved = spawnSync(process.execPath, [
+        script, '--mode', 'reconcile-body', '--body-file', inFile, '--out-file', outFile,
+        '--issues', '20', '--repo', 'Fei-Craft/DS-Bot',
+        '--expected-head-sha', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        '--current-head-sha', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        '--fail-on-abort', '--json',
+      ], { cwd: dir, encoding: 'utf8' })
+      assert.notEqual(moved.status, 0, '--fail-on-abort must exit non-zero on head-moved')
+      assert.equal(JSON.parse(moved.stdout).aborted, true)
+      assert.equal(JSON.parse(moved.stdout).reason, 'head-moved')
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('never retries a failed close PATCH on 5xx in close-on-main while still retrying read-only GET (R6-4)', async () => {
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'a.txt'), 'a\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: a\n\nFixes #901'])
+      writeFileSync(join(dir, 'b.txt'), 'b\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: b\n\nFixes #902'])
+      const headSha = git(['rev-parse', 'HEAD'])
+
+      const calls = []
+      let retriedGet = false
+      const fetchImpl = async (url, init = {}) => {
+        const method = init.method || 'GET'
+        const num = Number(/\/issues\/(\d+)/u.exec(url)?.[1] || 0)
+        calls.push(`${method} ${num}`)
+        if (method === 'GET' && num === 901 && !retriedGet) {
+          retriedGet = true
+          return jsonResponse({ message: 'Transient 502' }, 502)
+        }
+        if (method === 'PATCH' && num === 901) {
+          return jsonResponse({ message: 'Bad Gateway' }, 502)
+        }
+        if (method === 'GET' && num) return jsonResponse({ number: num, state: 'open' })
+        return jsonResponse({ ok: true })
+      }
+
+      const res = await closeMissedIssuesOnMain({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake-token',
+        cwd: dir,
+        fetchImpl,
+        resolveCurrentTip: async () => headSha,
+      })
+      assert.equal(retriedGet, true, 'read-only GET should retry once on 502')
+      // #901 GET retried twice, PATCH attempted strictly ONCE (no retry!), no POST for #901;
+      // #902 still closed and commented.
+      assert.deepEqual(calls, ['GET 901', 'GET 901', 'PATCH 901', 'GET 902', 'PATCH 902', 'POST 902'])
+      assert.deepEqual(res.closed.map((c) => c.issue), [902])
+      assert.equal(res.skipped.length, 1)
+      assert.equal(res.skipped[0].issue, 901)
+      assert.equal(res.skipped[0].reason, 'close-failed')
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('stripGeneratedFixesBlocks shares locateGeneratedBlocks (orphan end markers, dangling starts, and <pre> examples) (R6-7 / R6-8)', () => {
+    // Orphan end marker: strips the generated Fixes lines right above it without touching human text.
+    const orphanEnd = 'Release notes.\n\nFixes #100\nFixes #101\n<!-- /auto-fixes -->\n\nHuman: Fixes #200\n'
+    assert.deepEqual(
+      [...extractEffectiveClosingIssueNumbers(stripGeneratedFixesBlocks(orphanEnd), 'Fei-Craft/DS-Bot')],
+      [200],
+    )
+
+    // Dangling start marker: strips only its generated Fixes lines, preserving human text after a blank line.
+    const danglingStart = 'Intro\n\n<!-- auto-fixes -->\nFixes #102\n\nHuman: Fixes #201\n'
+    assert.deepEqual(
+      [...extractEffectiveClosingIssueNumbers(stripGeneratedFixesBlocks(danglingStart), 'Fei-Craft/DS-Bot')],
+      [201],
+    )
+
+    // Markers inside `<pre>` (including `<pre>` with `<!-- </pre> -->` comment) are ignored by both
+    // evidence stripping and body rewriters.
+    const preExample = [
+      'Docs:',
+      '',
+      '<pre>',
+      '<!-- </pre> -->',
+      '<!-- auto-fixes -->',
+      'Fixes #300',
+      '<!-- /auto-fixes -->',
+      '<!-- milestone-fixes -->',
+      'Fixes #301',
+      '<!-- /milestone-fixes -->',
+      '</pre>',
+      '',
+      'Human: Fixes #302',
+    ].join('\n')
+    assert.equal(stripGeneratedFixesBlocks(preExample), preExample)
+    assert.deepEqual(
+      [...extractEffectiveClosingIssueNumbers(stripGeneratedFixesBlocks(preExample), 'Fei-Craft/DS-Bot')],
+      [302],
+    )
+    const reconciled = reconcileAutoFixesBlock(`${preExample}\n`, [302, 303], 'Fei-Craft/DS-Bot')
+    assert.ok(reconciled.includes('<pre>\n<!-- </pre> -->\n<!-- auto-fixes -->\nFixes #300\n<!-- /auto-fixes -->'))
+    assert.match(reconciled, /<\/pre>\n\nHuman: Fixes #302\n\n<!-- auto-fixes -->\nFixes #303\n<!-- \/auto-fixes -->\n$/u)
+    const withMilestone = applyReleaseBodyMarkers(`${preExample}\n`, { mode: 'stable', milestoneIssues: [305] })
+    assert.ok(withMilestone.includes('<pre>\n<!-- </pre> -->\n<!-- auto-fixes -->\nFixes #300\n<!-- /auto-fixes -->\n<!-- milestone-fixes -->\nFixes #301\n<!-- /milestone-fixes -->\n</pre>'))
+    assert.match(withMilestone, /Human: Fixes #302\n\n<!-- milestone-fixes -->\nFixes #305\n<!-- \/milestone-fixes -->\n$/u)
   })
 })

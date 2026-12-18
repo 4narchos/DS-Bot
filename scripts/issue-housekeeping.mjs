@@ -44,7 +44,7 @@ export const TRUSTED_BOT_LOGINS = Object.freeze(new Set([
   'github-actions[bot]',
 ]))
 
-const DUPLICATE_REF_RE = /(?:duplicate\s+of|duplicates?|dup\s+of|重复(?:单)?(?:[:：]\s*原单)?|原单(?:为|是)?)\s*(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/giu
+const DUPLICATE_REF_RE = /(?:duplicate\s+of|duplicates?|dup\s+of|重复(?:单)?(?:[:：]\s*原单)?|原单(?:为|是)?)\s*(?:([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+))?#(\d+)\b/giu
 const DUPLICATE_NEG_RE = /(?:\b(?:not|nor|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|no\s+longer|never|neither|no\s+(?:a\s+)?(?:duplicates?|dup)|different\s+(?:root\s+cause|issue|bug|problem))\b|不是|并非|非重复|不同根|根因不同|不同问题)/iu
 const DUPLICATE_UNCERTAIN_RE = /(?:\b(?:whether|maybe|possibly|probably)\b|[?？])/iu
 const DUPLICATE_TOPIC_RE = /(?:\b(?:duplicates?|dup|different\s+(?:root\s+cause|issue|bug|problem))\b|重复|原单|不同根|根因不同|不同问题)/iu
@@ -55,10 +55,14 @@ const DUPLICATE_NEG_CONTINUATION_RE = /^(?:or|nor|neither|或|或者|也不|亦�
 const DUPLICATE_CORRECTION_RE = /(?:\b(?:actually|rather|instead|in\s+fact|but|really|correction)\b|实际|其实|而是|应为|应该是|更正|改为)/iu
 const ISSUE_REF_RE = /#(\d{1,6})\b/gu
 // Issue reference inside a maintainer duplicate comment, keeping an explicit `owner/repo` prefix.
-const CLAUSE_ISSUE_REF_RE = /(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d{1,6})\b/gu
+const CLAUSE_ISSUE_REF_RE = /(?:([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+))?#(\d+)\b/gu
+// Full cross-repository issue reference (`owner/repo#N`), extracted before clause splitting so
+// dots inside repository names (e.g. `other/test.repo#789`) are never split mid-reference.
+const CROSS_REPO_ISSUE_REF_RE = /[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+#\d+\b/gu
+const CLAUSE_SPLIT_RE = /[.,;。，；]+/gu
 // A clause right after a positive duplicate clause that only lists more targets
 // (`Duplicate of #99, #100` / `…, and #100`) extends the same claim.
-const DUPLICATE_TARGET_CONTINUATION_RE = /^(?:(?:and|or|plus|also|&|和|及|以及|或|或者|、)\s*)?(?:of\s+)?(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d/iu
+const DUPLICATE_TARGET_CONTINUATION_RE = /^(?:(?:and|or|plus|also|&|和|及|以及|或|或者|、)\s*)?(?:of\s+)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+)?#\d/iu
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u
 const BRANCH_ISSUE_RE = /^(?:fix|feat|feature|bug|bugfix|hotfix|docs|chore|refactor|perf|test|ci|issue|issues|wt|t3)\/(?:(?:hot|fix|feat|issue|gh|review|s\d+)[-_])?(\d{1,6})(?=[-_\/]|$)/iu
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -363,15 +367,16 @@ function joinMarkdownSoftBreaks(stripped, sentinel = '\x1f') {
  * same-numbered issue.
  */
 function canonicalKey(refRepo, num, repo) {
-  if (!refRepo || String(refRepo).toLowerCase() === String(repo || '').toLowerCase()) return num
-  return `${refRepo}#${num}`
+  const normRepo = String(refRepo || '').trim().toLowerCase()
+  if (!normRepo || normRepo === String(repo || '').trim().toLowerCase()) return num
+  return `${normRepo}#${num}`
 }
 
 /** Split a canonical key back into `{ repo, number }` (`null` when malformed). */
 export function parseCanonicalKey(key, repo = DEFAULT_REPO) {
   if (typeof key === 'number') return Number.isSafeInteger(key) && key > 0 ? { repo, number: key } : null
   const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/u.exec(String(key))
-  return m ? { repo: m[1], number: Number(m[2]) } : null
+  return m ? { repo: m[1].toLowerCase(), number: Number(m[2]) } : null
 }
 
 function formatCanonicalRef(key) {
@@ -389,6 +394,31 @@ function issueObjectRepo(obj) {
   return html ? html[1] : ''
 }
 
+function splitClausesPreservingRefs(line) {
+  const protectedRanges = []
+  for (const m of line.matchAll(CROSS_REPO_ISSUE_REF_RE)) {
+    protectedRanges.push([m.index, m.index + m[0].length])
+  }
+  if (protectedRanges.length === 0) {
+    return line.split(/[.,;。，；]+/u).map((c) => c.trim()).filter(Boolean)
+  }
+  const clauses = []
+  let start = 0
+  let rIdx = 0
+  for (const m of line.matchAll(CLAUSE_SPLIT_RE)) {
+    while (rIdx < protectedRanges.length && protectedRanges[rIdx][1] <= m.index) rIdx += 1
+    if (rIdx < protectedRanges.length && m.index >= protectedRanges[rIdx][0] && m.index < protectedRanges[rIdx][1]) {
+      continue
+    }
+    const part = line.slice(start, m.index).trim()
+    if (part) clauses.push(part)
+    start = m.index + m[0].length
+  }
+  const tail = line.slice(start).trim()
+  if (tail) clauses.push(tail)
+  return clauses
+}
+
 function analyzeMaintainerDuplicateComment(text, selfNum = 0, repo = DEFAULT_REPO) {
   const claims = new Set()
   const retracts = new Set()
@@ -404,7 +434,7 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0, repo = DEFAULT_REP
 
     let prevClauseNegatedDup = false
     let prevClausePositiveDup = false
-    const clauses = line.split(/[.,;。，；]+/u).map((c) => c.trim()).filter(Boolean)
+    const clauses = splitClausesPreservingRefs(line)
     for (const clause of clauses) {
       const refsInClause = []
       for (const m of clause.matchAll(CLAUSE_ISSUE_REF_RE)) {
@@ -701,7 +731,7 @@ async function githubJson(url, {
   body = null,
   accept = 'application/vnd.github+json',
   allowedOrigin = '',
-  idempotent = method === 'GET' || method === 'PATCH',
+  idempotent = method === 'GET',
   fetchImpl = fetch,
 } = {}) {
   const safeUrl = allowedOrigin ? assertSameOrigin(url, allowedOrigin) : url
@@ -713,8 +743,9 @@ async function githubJson(url, {
   if (token) headers.Authorization = `Bearer ${token}`
   if (body !== null) headers['Content-Type'] = 'application/json'
 
-  // Only retry idempotent requests (GET / PATCH / read-only GraphQL) on transient
-  // network resets or 5xx so POST comments can never duplicate.
+  // Only retry read-only requests (GET / read-only GraphQL) on transient network resets or 5xx.
+  // Writes are never retried: a POST comment could duplicate, and a retried close PATCH would
+  // land after the final revalidation (a P0 label or a retraction added meanwhile would be missed).
   const maxAttempts = idempotent ? 2 : 1
   let lastErr = null
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -1086,6 +1117,7 @@ export async function runIssueHousekeeping({
 
   const actions = []
   const skipped = []
+  const errors = []
   const closedIssues = new Set()
   const linkedPrCache = new Map()
   let remainingBudget = Math.max(0, Number(maxActions) || 0)
@@ -1123,8 +1155,19 @@ export async function runIssueHousekeeping({
         skipped.push({ issue: entry.issue, kind: entry.kind, reason: `revalidated:${fresh.reason}` })
         return false
       }
+      let extra
+      try {
+        extra = await exec(fresh)
+      } catch (err) {
+        // A failed write is recorded and this issue skipped; it is never retried past the
+        // revalidation above.
+        const message = err?.message || String(err)
+        process.stderr.write(`::error::Housekeeping ${entry.kind} ${entry.action} failed for #${entry.issue}: ${message}\n`)
+        skipped.push({ issue: entry.issue, kind: entry.kind, reason: `write-failed:${err?.status || 'error'}` })
+        errors.push({ issue: entry.issue, kind: entry.kind, action: entry.action, message })
+        return false
+      }
       remainingBudget -= 1
-      const extra = await exec(fresh)
       actions.push({ ...entry, dryRun, ...(extra || {}) })
       return true
     }
@@ -1208,8 +1251,9 @@ export async function runIssueHousekeeping({
     }
   }
 
-  // Both revalidators run the slow GraphQL linked-PR query first and re-read the issue state, the
-  // open PR list, and the issue comments/events last, right before the write.
+  // Both revalidators run slow queries (GraphQL linked-PR pagination, open-PR list pagination,
+  // and canonical issue lookups) first, then re-read the source issue's latest events/timeline,
+  // comments, and labels/state LAST right before the write.
   const revalidateDuplicate = async (issueNumber, expectedCanonicals) => {
     const nativeLinkedOpenPrCheck = await fetchIssueNativeLinkedOpenPrs({
       apiBase: base,
@@ -1219,20 +1263,20 @@ export async function runIssueHousekeeping({
       allowedOrigin,
       fetchImpl,
     })
+    const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
+    if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
+    const freshCanonicals = new Map()
+    for (const num of expectedCanonicals) freshCanonicals.set(num, await fetchCanonicalIssueOrNull(num))
     const [timelineEvents, comments] = await Promise.all([
       paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/timeline?per_page=100`, reqOpts),
       paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
     ])
-    const canonicalNumbers = extractCanonicalIssueNumbers({ issue: { number: issueNumber }, timelineEvents, comments, repo })
+    const freshIssue = await fetchFreshIssue(issueNumber)
+    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
+    const canonicalNumbers = extractCanonicalIssueNumbers({ issue: freshIssue, timelineEvents, comments, repo })
     if (canonicalNumbers.join(',') !== expectedCanonicals.join(',')) {
       return { action: 'skip', reason: 'canonical-changed' }
     }
-    const freshCanonicals = new Map()
-    for (const num of canonicalNumbers) freshCanonicals.set(num, await fetchCanonicalIssueOrNull(num))
-    const freshIssue = await fetchFreshIssue(issueNumber)
-    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
-    const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
-    if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
     return evaluateDuplicateIssue({
       issue: freshIssue,
       canonicalNumbers,
@@ -1252,14 +1296,14 @@ export async function runIssueHousekeeping({
       allowedOrigin,
       fetchImpl,
     })
-    const freshIssue = await fetchFreshIssue(issueNumber)
-    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
     const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
     if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
     const [events, comments] = await Promise.all([
       paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/events?per_page=100`, reqOpts),
       paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
     ])
+    const freshIssue = await fetchFreshIssue(issueNumber)
+    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
     return evaluateNeedsInfoIssue({
       issue: freshIssue,
       events,
@@ -1379,6 +1423,7 @@ export async function runIssueHousekeeping({
     },
     actions,
     skipped,
+    errors,
   }
 }
 
@@ -1428,6 +1473,8 @@ async function main() {
       `dryRun=${result.dryRun} actions=${result.actions.length} skipped=${result.skipped.length} scanned(needs-info=${result.scanned.needsInfo},dup=${result.scanned.duplicates})\n`,
     )
   }
+  // Failed writes were skipped so the remaining issues still got processed; surface them.
+  if (result.errors.length > 0) process.exitCode = 1
 }
 
 function isExecutedAsCli(metaUrl) {

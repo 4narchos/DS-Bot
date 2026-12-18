@@ -6,7 +6,7 @@
 //
 // Usage:
 //   node scripts/release-auto-fixes.mjs --mode collect --base-ref origin/main --head-ref HEAD [--repo Fei-Craft/DS-Bot] [--extra-issues "1 2"] [--milestone-body-file pr.md] [--json]
-//   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--milestone-issues "1 2"] [--milestone-baseline-file snapshot.md --collect-file collect.json] [--expected-head-sha <scanned> --current-head-sha <latest>] [--json]
+//   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--milestone-issues "1 2"] [--milestone-baseline-file snapshot.md --collect-file collect.json] [--expected-head-sha <scanned> --current-head-sha <latest>] [--fail-on-abort] [--json]
 //   node scripts/release-auto-fixes.mjs --mode apply-release-markers --body-file in.md --out-file out.md --release-mode daily|stable [--milestone-issues "1 2"]
 //   node scripts/release-auto-fixes.mjs --mode close-on-main --base-ref <before-sha> --head-ref <after-sha> [--repo ...] [--tip-remote origin --tip-branch main] [--dry-run] [--json]
 
@@ -41,9 +41,6 @@ const MILESTONE_FIXES_START_LINE_RE = /^[ \t]*<!-- milestone-fixes -->[ \t]*$/u
 const MILESTONE_FIXES_END_LINE_RE = /^[ \t]*<!-- \/milestone-fixes -->[ \t]*$/u
 const GENERATED_FIXES_LINE_RE = /^[ \t]*Fixes[ \t]+#(\d+)[ \t]*$/u
 const BLANK_LINE_RE = /^[ \t]*$/u
-// Generated evidence blocks, including a dangling start marker whose end marker was deleted
-// (fail closed: everything after it is treated as generated).
-const GENERATED_FIXES_EVIDENCE_RE = /^[ \t]*<!-- (auto-fixes|milestone-fixes) -->[ \t]*$(?:[\s\S]*?^[ \t]*<!-- \/\1 -->[ \t]*$|[\s\S]*)/gmu
 const MERGE_PR_SUBJECT_RE = /^Merge pull request #(\d+)\b/u
 const SQUASH_PR_SUBJECT_RE = /\(#(\d+)\)\s*$/u
 const PURE_REVERT_PREFIX_RE = /^Revert\s+"/u
@@ -65,10 +62,34 @@ function parseMs(iso) {
 /**
  * Remove machine-generated `<!-- auto-fixes -->` / `<!-- milestone-fixes -->` blocks from merged
  * PR bodies and commit messages before collecting closing evidence. These blocks only restate
- * evidence gathered elsewhere, so they must never authorize a closure on their own.
+ * evidence gathered elsewhere, so they must never authorize a closure on their own. Uses the same
+ * block locator as the body writers: markers inside code / `<pre>` examples are ignored, a dangling
+ * start marker owns only its generated `Fixes #N` lines, and an orphan end marker the generated
+ * lines right above it. Each removed block leaves one blank line so paragraphs never merge.
  */
 export function stripGeneratedFixesBlocks(text = '') {
-  return String(text || '').replace(GENERATED_FIXES_EVIDENCE_RE, '')
+  const body = String(text || '')
+  const blocks = [...locateGeneratedBlocks(body, 'auto'), ...locateGeneratedBlocks(body, 'milestone')]
+  if (blocks.length === 0) return body
+  const lines = body.split('\n')
+  const drop = new Array(lines.length).fill(false)
+  for (const block of blocks) {
+    for (let k = block.start; k <= block.end; k += 1) drop[k] = true
+  }
+  const out = []
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!drop[i]) {
+      out.push(lines[i])
+      continue
+    }
+    let end = i
+    while (end + 1 < lines.length && drop[end + 1]) end += 1
+    const seamIsBlank = out.length === 0 || end + 1 >= lines.length
+      || isBlankLine(out[out.length - 1]) || isBlankLine(lines[end + 1])
+    if (!seamIsBlank) out.push('')
+    i = end
+  }
+  return out.join('\n')
 }
 
 /**
@@ -132,11 +153,14 @@ function listPrIntroducedCommits(mergeSha, cwd = process.cwd()) {
 
 /**
  * Walk `baseRef..headRef` in topological order to compute:
- *   - `revertedShas`: commits reverted later in the range (respecting re-revert toggles),
- *     recognizing both `This reverts commit <sha>` and `Reverts commit <sha>`, AND expanding
- *     every reverted merge commit `M`'s side-branch commits (`M^1..M`) so reverted PR commits
- *     cannot leak closing keywords.
+ *   - `revertedShas`: commits effectively reverted later in the range (an effective-revert graph:
+ *     a revert only counts while it is not itself effectively reverted, and a commit comes back
+ *     only once every revert pointing at it is undone), recognizing both `This reverts commit <sha>`
+ *     and `Reverts commit <sha>`, AND expanding every reverted merge commit `M`'s side-branch
+ *     commits (`M^1..M`) so reverted PR commits cannot leak closing keywords.
  *   - `revertedPrNumbers`: PR numbers whose merge commit was reverted (including `Revert "Merge pull request #N"`).
+ *   - `revokedMergeShas`: effective merge commits whose introduced commits were reverted from
+ *     outside their own branch.
  *   - `commits`: parsed commit records in `baseRef..headRef`.
  */
 export function analyzeGitReleaseRange({
@@ -145,7 +169,7 @@ export function analyzeGitReleaseRange({
   repo = DEFAULT_REPO,
   cwd = process.cwd(),
 } = {}) {
-  const empty = { commits: [], revertedShas: new Set(), revertedPrNumbers: new Set() }
+  const empty = { commits: [], revertedShas: new Set(), revertedPrNumbers: new Set(), revokedMergeShas: new Set() }
   if (!baseRef || !headRef) return empty
   const safeBase = assertSafeGitRef(baseRef, 'baseRef')
   const safeHead = assertSafeGitRef(headRef, 'headRef')
@@ -181,24 +205,6 @@ export function analyzeGitReleaseRange({
     return findCommit(lower)?.sha || lower
   }
 
-  const toggleTarget = (refSha, visited = new Set()) => {
-    const norm = normalizeTargetSha(refSha)
-    if (!norm || visited.has(norm)) return
-    visited.add(norm)
-    const target = findCommit(norm)
-    if (target) {
-      target.active = !target.active
-      for (const nested of target.revertedTargets) {
-        toggleTarget(nested, visited)
-      }
-      for (const sideTarget of target.sideRevertTargets) {
-        toggleTarget(sideTarget, visited)
-      }
-      return
-    }
-    externalReverts.set(norm, (externalReverts.get(norm) || 0) + 1)
-  }
-
   for (const record of res.stdout.split('\x1e')) {
     if (!record) continue
     const parts = record.split('\x1f')
@@ -209,10 +215,12 @@ export function analyzeGitReleaseRange({
     const body = parts.slice(3).join('\x1f')
     if (!HEX_SHA_RE.test(sha)) continue
 
-    // For a 2-parent merge commit, inspect side-branch commits already processed in this range
-    // so (1) a merge commit repeating a side-branch revert trailer never double-toggles the target,
-    // and (2) re-reverting this merge revert PR later cascades to the side-branch revert targets.
+    // For a 2-parent merge commit, record the side-branch commits already processed in this range:
+    // they only stay effective while this merge does (reverting the merge undoes them, including
+    // any revert commits on that side branch), and a merge repeating a side-branch revert trailer
+    // is not counted as a second, independent revert of the same target.
     const sideRevertTargetSet = new Set()
+    const sideCommits = []
     if (parents.length >= 2 && HEX_SHA_RE.test(parents[0])) {
       const side = spawnSync('git', ['rev-list', `${parents[0]}..${sha}`, '--'], {
         cwd,
@@ -225,6 +233,7 @@ export function analyzeGitReleaseRange({
           if (s === sha) continue
           const sideCommit = bySha.get(s)
           if (!sideCommit) continue
+          sideCommits.push(sideCommit)
           for (const t of sideCommit.revertedTargets) sideRevertTargetSet.add(t)
           for (const t of sideCommit.sideRevertTargets) sideRevertTargetSet.add(t)
         }
@@ -234,7 +243,7 @@ export function analyzeGitReleaseRange({
     const revertedTargetSet = new Set()
     const addTarget = (refSha) => {
       const norm = normalizeTargetSha(refSha)
-      if (norm && !sideRevertTargetSet.has(norm)) revertedTargetSet.add(norm)
+      if (norm && norm !== sha && !sideRevertTargetSet.has(norm)) revertedTargetSet.add(norm)
     }
 
     const mergeMatch = MERGE_PR_SUBJECT_RE.exec(subject)
@@ -281,16 +290,48 @@ export function analyzeGitReleaseRange({
       mergePrNumber,
       prNumber,
       active: true,
+      reverters: [],
+      containers: [],
+      sideCommits,
     }
     commits.push(entry)
     bySha.set(sha, entry)
     // Index all PR merge/squash commits (including merge revert PRs) so re-reverts by PR number resolve cleanly.
     if (prNumber) byPrNumber.set(prNumber, entry)
 
-    const commitVisited = new Set()
+    for (const sideCommit of sideCommits) sideCommit.containers.push(entry)
     for (const targetSha of revertedTargets) {
-      toggleTarget(targetSha, commitVisited)
+      // Targets resolve only to commits processed earlier, so every revert edge points backwards.
+      const target = bySha.get(targetSha)
+      if (target) {
+        target.reverters.push(entry)
+      } else {
+        if (!externalReverts.has(targetSha)) externalReverts.set(targetSha, [])
+        externalReverts.get(targetSha).push(entry)
+      }
     }
+  }
+
+  // Effective-revert graph instead of parity toggles: a commit is effective only while every merge
+  // that brought it in is effective and no effective revert points at it. A revert is itself a
+  // commit, so it stops counting once it is effectively reverted; the original only comes back
+  // when every revert pointing at it has been undone (two branches reverting the same commit need
+  // two re-reverts). Reverters and containing merges always come later in topological order, so
+  // one newest-to-oldest pass settles every commit.
+  for (let idx = commits.length - 1; idx >= 0; idx -= 1) {
+    const c = commits[idx]
+    c.active = c.containers.every((m) => m.active) && !c.reverters.some((r) => r.active)
+  }
+
+  // Effective merges whose introduced commits were reverted from outside their own branch (a
+  // revert on main or in another PR). The PR text no longer describes code in this range, so it
+  // loses its closing authority; reverts made inside the PR branch itself are part of the PR.
+  const revokedMergeShas = new Set()
+  for (const c of commits) {
+    if (!c.active || c.sideCommits.length === 0) continue
+    const own = new Set(c.sideCommits.map((s) => s.sha))
+    const revoked = c.sideCommits.some((s) => s.reverters.some((r) => r.active && r !== c && !own.has(r.sha)))
+    if (revoked) revokedMergeShas.add(c.sha)
   }
 
   const revertedShas = new Set()
@@ -315,11 +356,11 @@ export function analyzeGitReleaseRange({
       }
     }
   }
-  for (const [sha, count] of externalReverts.entries()) {
-    if (count % 2 === 1) revertedShas.add(sha)
+  for (const [sha, reverters] of externalReverts.entries()) {
+    if (reverters.some((r) => r.active)) revertedShas.add(sha)
   }
 
-  return { commits, revertedShas, revertedPrNumbers }
+  return { commits, revertedShas, revertedPrNumbers, revokedMergeShas }
 }
 
 /**
@@ -361,7 +402,7 @@ async function githubJson(url, {
   token = '',
   method = 'GET',
   body = null,
-  idempotent = method === 'GET' || method === 'PATCH',
+  idempotent = method === 'GET',
   fetchImpl = fetch,
 } = {}) {
   const headers = {
@@ -372,8 +413,9 @@ async function githubJson(url, {
   if (token) headers.Authorization = `Bearer ${token}`
   if (body !== null) headers['Content-Type'] = 'application/json'
 
-  // Only retry idempotent requests (GET / PATCH / read-only GraphQL) so POST comments
-  // can never duplicate on 5xx/EOF.
+  // Only retry read-only requests (GET / read-only GraphQL). Writes are never retried: a POST
+  // comment could duplicate, and a retried close PATCH would land after the final re-verification
+  // (a revert pushed to main meanwhile would be missed).
   const maxAttempts = idempotent ? 2 : 1
   let lastErr = null
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -807,6 +849,7 @@ export async function verifyMergedPrsAtMerge({
   headRef = 'HEAD',
   cwd = process.cwd(),
   revertedShas = new Set(),
+  revokedMergeShas = null,
   headRefExistsLocally = null,
   requireDevBaseWhenNoLocalHead = false,
   fetchImpl = fetch,
@@ -906,9 +949,12 @@ export async function verifyMergedPrsAtMerge({
           }
           // The merge commit can stay in history while the fix commits it introduced were
           // reverted afterwards (e.g. `git revert <fix>` on main); the PR text then no longer
-          // describes code in this range, so it loses its closing authority.
-          if (mergeSha && revertedShas?.size > 0
-            && listPrIntroducedCommits(mergeSha, cwd).some((s) => isShaInSet(s, revertedShas))) {
+          // describes code in this range, so it loses its closing authority. With the range's
+          // revert graph, reverts made inside the PR branch itself do not count.
+          const prCommitsReverted = revokedMergeShas
+            ? isShaInSet(mergeSha, revokedMergeShas)
+            : revertedShas?.size > 0 && listPrIntroducedCommits(mergeSha, cwd).some((s) => isShaInSet(s, revertedShas))
+          if (mergeSha && prCommitsReverted) {
             skippedPrs.push({ pr: prNum, reason: 'pr-commits-reverted' })
             continue
           }
@@ -1016,7 +1062,7 @@ export async function collectClosingIssuesForRelease({
   concurrency = 6,
   range = null,
 } = {}) {
-  const { commits, revertedShas, revertedPrNumbers } = range || analyzeGitReleaseRange({
+  const { commits, revertedShas, revertedPrNumbers, revokedMergeShas = null } = range || analyzeGitReleaseRange({
     baseRef,
     headRef,
     repo,
@@ -1025,14 +1071,6 @@ export async function collectClosingIssuesForRelease({
   const mergedPrNums = [
     ...collectMergedPrNumbersFromGit({ baseRef, headRef, revertedShas, revertedPrNumbers, commits, cwd }),
   ].sort((a, b) => a - b)
-
-  const commitIssues = new Set()
-  for (const c of commits) {
-    if (isShaInSet(c.sha, revertedShas)) continue
-    for (const n of extractEffectiveClosingIssueNumbers(stripGeneratedFixesBlocks(c.body), repo)) {
-      commitIssues.add(n)
-    }
-  }
 
   const safeHead = assertSafeGitRef(headRef, 'headRef')
   const headRefExistsLocally = spawnSync('git', ['rev-parse', '--verify', `${safeHead}^{commit}`], {
@@ -1045,7 +1083,6 @@ export async function collectClosingIssuesForRelease({
     if (!issueSources.has(issueNum)) issueSources.set(issueNum, new Set())
     issueSources.get(issueNum).add(label)
   }
-  for (const n of commitIssues) addSource(n, 'commit')
 
   const verified = await verifyMergedPrsAtMerge({
     prNumbers: mergedPrNums,
@@ -1056,12 +1093,37 @@ export async function collectClosingIssuesForRelease({
     headRef,
     cwd,
     revertedShas,
+    revokedMergeShas,
     headRefExistsLocally,
     fetchImpl,
     allowApiFailure,
     concurrency,
   })
   const { prIssues, issuesByPr, scannedPrs, skippedPrs, errors } = verified
+
+  // A PR whose introduced fix commits were reverted loses its closing authority; GitHub copies
+  // that PR's title/body into its merge commit message, so the merge commit must not re-authorize
+  // the same closure. Independent commits (including the PR's own unreverted commits) still count.
+  const revokedPrNumbers = new Set(
+    skippedPrs.filter((s) => s.reason === 'pr-commits-reverted').map((s) => s.pr),
+  )
+  const isRevokedPrMergeCommit = (c) => {
+    if (!c.mergePrNumber || (c.parents || []).length < 2) return false
+    if (revokedPrNumbers.has(c.mergePrNumber)) return true
+    if (revokedMergeShas) return revokedMergeShas.has(c.sha)
+    return revertedShas.size > 0 && listPrIntroducedCommits(c.sha, cwd).some((s) => isShaInSet(s, revertedShas))
+  }
+
+  const commitIssues = new Set()
+  for (const c of commits) {
+    if (isShaInSet(c.sha, revertedShas)) continue
+    if (isRevokedPrMergeCommit(c)) continue
+    for (const n of extractEffectiveClosingIssueNumbers(stripGeneratedFixesBlocks(c.body), repo)) {
+      commitIssues.add(n)
+    }
+  }
+  for (const n of commitIssues) addSource(n, 'commit')
+
   for (const [prNum, closedSet] of issuesByPr.entries()) {
     for (const num of closedSet) {
       addSource(num, `PR #${prNum}`)
@@ -1154,7 +1216,7 @@ export async function verifyCandidateIssuesInRange({
   }
   if (timelinePrCandidates.size === 0) return verified
 
-  const revertedShas = (range || analyzeGitReleaseRange({ baseRef, headRef, repo, cwd })).revertedShas
+  const { revertedShas, revokedMergeShas = null } = range || analyzeGitReleaseRange({ baseRef, headRef, repo, cwd })
   const hasLocalHead = spawnSync('git', ['rev-parse', '--verify', `${assertSafeGitRef(headRef, 'headRef')}^{commit}`], {
     cwd,
     encoding: 'utf8',
@@ -1168,6 +1230,7 @@ export async function verifyCandidateIssuesInRange({
     headRef,
     cwd,
     revertedShas,
+    revokedMergeShas,
     headRefExistsLocally: hasLocalHead,
     requireDevBaseWhenNoLocalHead: true,
     fetchImpl,
@@ -1623,13 +1686,21 @@ export async function closeMissedIssuesOnMain({
     let commentError = null
     if (!dryRun) {
       // Close first: the explanatory comment only follows a successful close, so a failed or
-      // skipped close never leaves a misleading "closed" comment behind.
-      await githubJson(`${base}/repos/${repo}/issues/${String(issueNum)}`, {
-        token,
-        method: 'PATCH',
-        body: { state: 'closed', state_reason: 'completed' },
-        fetchImpl,
-      })
+      // skipped close never leaves a misleading "closed" comment behind. A failed close is
+      // recorded and this issue skipped (never retried past the final re-verification).
+      try {
+        await githubJson(`${base}/repos/${repo}/issues/${String(issueNum)}`, {
+          token,
+          method: 'PATCH',
+          body: { state: 'closed', state_reason: 'completed' },
+          fetchImpl,
+        })
+      } catch (err) {
+        const closeError = err?.message || String(err)
+        process.stderr.write(`::error::Failed to close #${issueNum}: ${closeError}\n`)
+        skipped.push({ issue: issueNum, reason: 'close-failed', error: closeError })
+        continue
+      }
       try {
         await githubJson(`${base}/repos/${repo}/issues/${String(issueNum)}/comments`, {
           token,
@@ -1673,6 +1744,7 @@ function parseCliArgs(argv) {
     tipBranch: 'main',
     releaseMode: '',
     dryRun: false,
+    failOnAbort: false,
     allowApiFailure: false,
     json: false,
   }
@@ -1704,6 +1776,7 @@ function parseCliArgs(argv) {
     else if (arg === '--tip-branch') opts.tipBranch = next()
     else if (arg === '--release-mode') opts.releaseMode = next()
     else if (arg === '--dry-run') opts.dryRun = true
+    else if (arg === '--fail-on-abort') opts.failOnAbort = true
     else if (arg === '--allow-api-failure') opts.allowApiFailure = true
     else if (arg === '--json') opts.json = true
     else throw new Error(`Unknown argument: ${arg}`)
@@ -1750,7 +1823,13 @@ async function main() {
     const abortRewrite = (reason, warning, extra = {}) => {
       writeFileSync(opts.outFile, prev, 'utf8')
       const summary = { changed: false, aborted: true, reason, ...extra }
-      process.stderr.write(`::warning::Skipping PR body rewrite: ${warning}\n`)
+      if (opts.failOnAbort) {
+        // cut-release must never publish (or auto-merge) a body it could not reconcile.
+        process.stderr.write(`::error::Refusing to rewrite the PR body: ${warning}\n`)
+        process.exitCode = 1
+      } else {
+        process.stderr.write(`::warning::Skipping PR body rewrite: ${warning}\n`)
+      }
       if (opts.json) {
         process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
       } else {
@@ -1875,6 +1954,8 @@ async function main() {
     } else {
       process.stdout.write(`closed=${result.closed.length} alreadyClosed=${result.alreadyClosed.length} skipped=${result.skipped.length}\n`)
     }
+    // Close failures were skipped so the remaining issues still got processed; surface them.
+    if (result.skipped.some((s) => s.reason === 'close-failed')) process.exitCode = 1
     return
   }
 

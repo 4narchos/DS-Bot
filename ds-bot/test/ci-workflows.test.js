@@ -1238,6 +1238,10 @@ describe('CI workflow separation and path classification', () => {
     assert.doesNotMatch(prRun, /milestone-fixes -->\[ \\t\]\*/u, 'cut-release must not carry its own milestone-fixes regex')
     assert.doesNotMatch(prRun, /mRe\b/u)
     assert.match(prRun, /wait_for_pr_head "\$pr_num"\n\s*gh pr view "\$pr_num" --json body --jq \.body > "\$RUNNER_TEMP\/latest-pr-body\.md"\n\s*if ! cmp -s "\$RUNNER_TEMP\/existing-pr-body\.md" "\$RUNNER_TEMP\/latest-pr-body\.md"; then[\s\S]*?fi\n\s*gh pr edit "\$pr_num" --body-file/u)
+    // R6-3: every cut-release reconcile-body call must fail closed on aborted reconcile (both via
+    // --fail-on-abort exit code and an explicit `.aborted` check before gh pr edit / pr create).
+    const cutReconcileBlocks = [...prRun.matchAll(/reconcile_summary="\$\(node "\$RELEASE_TOOLS_DIR\/release-auto-fixes\.mjs" \\\n\s*--mode reconcile-body[\s\S]*?--fail-on-abort --json\)"\n\s*if \[ "\$\(printf '%s' "\$reconcile_summary" \| jq -r '\.aborted \/\/ false'\)" != "false" \]; then[\s\S]*?exit 1\n\s*fi/gu)]
+    assert.equal(cutReconcileBlocks.length, 2, 'cut-release.yml must fail closed on aborted reconcile in both existing-PR and new-PR paths')
     // reconcile-pr compares the PR head AND the body it rewrote immediately before writing.
     assert.match(reconcileRun, /cmp -s "\$RUNNER_TEMP\/pr-body-in\.md" "\$RUNNER_TEMP\/pr-body-final\.md"/u)
 

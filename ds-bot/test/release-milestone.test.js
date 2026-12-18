@@ -15,6 +15,7 @@ import {
   extractClosingIssueNumbers,
   extractEffectiveClosingIssueNumbers,
   findMilestoneForVersion,
+  markdownCodeLineMask,
   parseSemver,
   resolveActiveDevMilestone,
   runPrMergeGuard,
@@ -2030,5 +2031,75 @@ describe('closing keyword sanitization across HTML comments and HTML code elemen
     assert.deepEqual(ids('See <code>Fixes #209\n\nFixes #210'), [210])
     // Tags that merely start with "pre"/"code" are not code elements.
     assert.deepEqual(ids('<preview>Fixes #211</preview>'), [211])
+  })
+
+  it('skips HTML comments inside <pre> / <code> blocks and masks <pre> examples in markdownCodeLineMask (R6-8)', () => {
+    // A `<!-- </pre> -->` or `<!-- </code> -->` HTML comment inside a code element must not close it early.
+    assert.deepEqual(ids('<pre>\n<!-- </pre> -->\nFixes #220\n</pre>\n\nFixes #221'), [221])
+    assert.deepEqual(ids('<code><!-- </code> -->Fixes #222</code> and Fixes #223'), [223])
+    // An unterminated HTML comment inside `<pre>` fails closed to EOF.
+    assert.deepEqual(ids('<pre>\n<!-- </pre>\nFixes #224\n</pre>\nFixes #225'), [])
+
+    const doc = [
+      'Intro',
+      '<pre>',
+      '<!-- </pre> -->',
+      '<!-- auto-fixes -->',
+      'Fixes #226',
+      '<!-- /auto-fixes -->',
+      '</pre>',
+      '<!-- auto-fixes -->',
+      'Fixes #227',
+      '<!-- /auto-fixes -->',
+    ].join('\n')
+    assert.deepEqual(markdownCodeLineMask(doc), [false, true, true, true, true, true, true, false, false, false])
+  })
+
+  it('collectGitRangeState uses effective-revert graph instead of parity toggles (R6-1)', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-rgraph-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args) => {
+      const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: gitEnv })
+      assert.equal(r.status, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.email', 'test@example.com'])
+    g(['config', 'user.name', 'Test'])
+    writeFileSync(join(dir, 'a.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+
+    writeFileSync(join(dir, 'a.txt'), 'fix\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: bug\n\nFixes #701'])
+    const fixSha = g(['rev-parse', 'HEAD'])
+
+    g(['revert', '--no-edit', fixSha])
+    const r1Sha = g(['rev-parse', 'HEAD'])
+
+    writeFileSync(join(dir, 'b.txt'), 'second revert\n')
+    g(['add', '.'])
+    g(['commit', '-m', `Revert "fix: bug"\n\nThis reverts commit ${fixSha}.`])
+    const r2Sha = g(['rev-parse', 'HEAD'])
+
+    // Two active reverts must keep fixSha reverted (not parity-flip back to active).
+    const twoReverts = collectGitRangeState({ baseRef: baseSha, headRef: 'HEAD', repo: 'Fei-Craft/DS-Bot', cwd: dir })
+    assert.ok(twoReverts.revertedShas.has(fixSha))
+    assert.deepEqual([...twoReverts.closingIssues], [])
+
+    // Reverting only R1 keeps fixSha reverted because R2 is still active.
+    g(['revert', '--no-edit', r1Sha])
+    const oneUndo = collectGitRangeState({ baseRef: baseSha, headRef: 'HEAD', repo: 'Fei-Craft/DS-Bot', cwd: dir })
+    assert.ok(oneUndo.revertedShas.has(fixSha))
+    assert.deepEqual([...oneUndo.closingIssues], [])
+
+    // Reverting R2 as well restores fixSha and Fixes #701.
+    g(['revert', '--no-edit', r2Sha])
+    const allUndone = collectGitRangeState({ baseRef: baseSha, headRef: 'HEAD', repo: 'Fei-Craft/DS-Bot', cwd: dir })
+    assert.ok(!allUndone.revertedShas.has(fixSha))
+    assert.deepEqual([...allUndone.closingIssues], [701])
   })
 })

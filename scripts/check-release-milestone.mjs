@@ -191,7 +191,24 @@ function stripMarkdownEmphasis(text) {
   return String(text).replace(MARKDOWN_EMPHASIS_RE, '')
 }
 
-function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY, { commentGap = sentinel } = {}) {
+/**
+ * Find the `</tag>` closing an HTML code element in `rest`, skipping HTML comments so a
+ * `<!-- </pre> -->` inside the element never closes it early. Returns `{ index, length }` or
+ * `null` when the element is unclosed (including an unterminated comment).
+ */
+function findHtmlCodeClose(rest, tag) {
+  const closeRe = new RegExp(`<!--|</${tag}\\s*>`, 'giu')
+  let m
+  while ((m = closeRe.exec(rest)) !== null) {
+    if (m[0] !== '<!--') return { index: m.index, length: m[0].length }
+    const endIdx = rest.indexOf('-->', m.index + 4)
+    if (endIdx === -1) return null
+    closeRe.lastIndex = endIdx + 3
+  }
+  return null
+}
+
+function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY, { commentGap = sentinel, htmlCodeRanges = null } = {}) {
   let out = ''
   let i = 0
   const len = text.length
@@ -217,19 +234,27 @@ function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY,
       const open = HTML_CODE_OPEN_RE.exec(text)
       if (open) {
         const tag = open[1].toLowerCase()
-        const closeRe = new RegExp(`</${tag}\\s*>`, 'iu')
         const rest = text.slice(i + open[0].length)
-        const close = closeRe.exec(rest)
+        const close = findHtmlCodeClose(rest, tag)
         out += sentinel
         if (close) {
-          i += open[0].length + close.index + close[0].length
+          const end = i + open[0].length + close.index + close.length
+          htmlCodeRanges?.push([i, end])
+          i = end
           continue
         }
         // Unclosed: a `<pre>` HTML block runs to the end of the document, an inline `<code>`
         // element to the end of its paragraph (fail closed either way).
-        if (tag === 'pre') break
+        if (tag === 'pre') {
+          htmlCodeRanges?.push([i, len])
+          break
+        }
         const gap = BLANK_LINE_GAP_RE.exec(rest)
-        if (!gap) break
+        if (!gap) {
+          htmlCodeRanges?.push([i, len])
+          break
+        }
+        htmlCodeRanges?.push([i, i + open[0].length + gap.index])
         i += open[0].length + gap.index
         continue
       }
@@ -322,12 +347,36 @@ export function stripMarkdownCode(text, { stripBlockquotes = false, sentinel = S
 /**
  * Per-line mask (aligned with `text.split(/\r?\n/u)`) that is `true` for every line inside a
  * fenced or indented code block or a Markdown blockquote (including lazy continuation lines),
- * using the same CommonMark container rules as `stripMarkdownCode`. Lets callers rewrite only
- * visible top-level Markdown lines without touching documentation examples.
+ * using the same CommonMark container rules as `stripMarkdownCode`, plus every line touched by an
+ * HTML `<pre>` / `<code>` element (the same regions `stripMarkdownCode` blanks). Lets callers
+ * rewrite only visible top-level Markdown lines without touching documentation examples.
  */
 export function markdownCodeLineMask(text) {
   if (typeof text !== 'string' || text === '') return []
-  return scanMarkdownCodeLines(text, { stripBlockquotes: true, sentinel: STRIPPED_LINE_BOUNDARY }).masked
+  const { cleanedLines, masked } = scanMarkdownCodeLines(text, { stripBlockquotes: true, sentinel: STRIPPED_LINE_BOUNDARY })
+  const joined = cleanedLines.join('\n')
+  const htmlCodeRanges = []
+  stripInlineCodeAndHtmlComments(joined, STRIPPED_LINE_BOUNDARY, { htmlCodeRanges })
+  if (htmlCodeRanges.length === 0) return masked
+  const lineStarts = [0]
+  for (let k = 0; k < joined.length; k += 1) {
+    if (joined[k] === '\n') lineStarts.push(k + 1)
+  }
+  const lineOf = (pos) => {
+    let lo = 0
+    let hi = lineStarts.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (lineStarts[mid] <= pos) lo = mid
+      else hi = mid - 1
+    }
+    return lo
+  }
+  for (const [start, end] of htmlCodeRanges) {
+    const last = lineOf(Math.max(start, end - 1))
+    for (let line = lineOf(start); line <= last; line += 1) masked[line] = true
+  }
+  return masked
 }
 
 function scanMarkdownCodeLines(text, { stripBlockquotes, sentinel }) {
@@ -620,20 +669,6 @@ export function collectGitRangeState({
     return matched
   }
 
-  const toggleTarget = (refSha, visited = new Set()) => {
-    if (!refSha || visited.has(refSha)) return
-    visited.add(refSha)
-    const target = findCommit(refSha)
-    if (target) {
-      target.active = !target.active
-      for (const nested of target.revertedTargets) {
-        toggleTarget(nested, visited)
-      }
-      return
-    }
-    externalReverts.set(refSha, (externalReverts.get(refSha) || 0) + 1)
-  }
-
   for (const record of res.stdout.split('\x1e')) {
     if (!record) continue
     const sep = record.indexOf('\x1f')
@@ -651,12 +686,30 @@ export function collectGitRangeState({
       body,
       revertedTargets,
       active: true,
+      reverters: [],
+    }
+    const seenTargets = new Set()
+    for (const refSha of revertedTargets) {
+      if (sha.startsWith(refSha)) continue
+      const target = findCommit(refSha)
+      const key = target ? target.sha : refSha
+      if (seenTargets.has(key)) continue
+      seenTargets.add(key)
+      if (target) {
+        target.reverters.push(entry)
+      } else {
+        if (!externalReverts.has(key)) externalReverts.set(key, [])
+        externalReverts.get(key).push(entry)
+      }
     }
     commits.push(entry)
     bySha.set(sha, entry)
-    for (const targetSha of revertedTargets) {
-      toggleTarget(targetSha)
-    }
+  }
+
+  // Effective-revert graph (no parity toggles): a commit stays reverted while any effective
+  // revert points at it; a revert stops counting once it is effectively reverted itself.
+  for (let idx = commits.length - 1; idx >= 0; idx -= 1) {
+    commits[idx].active = !commits[idx].reverters.some((r) => r.active)
   }
 
   const externalSubjectCache = new Map()
@@ -682,8 +735,8 @@ export function collectGitRangeState({
       }
     }
   }
-  for (const [sha, count] of externalReverts.entries()) {
-    if (count % 2 === 1) revertedShas.add(sha)
+  for (const [sha, reverters] of externalReverts.entries()) {
+    if (reverters.some((r) => r.active)) revertedShas.add(sha)
   }
   return { closingIssues, revertedShas }
 }
