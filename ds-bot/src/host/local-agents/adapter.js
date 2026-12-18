@@ -2141,6 +2141,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           : undefined,
         system: live.spec.kind === 'claude' ? instructions : undefined,
       }), {
+        signal: options.signal,
         onOpenError: async (error) => {
           if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
         },
@@ -3998,9 +3999,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       probeDir = this.deps.probeCwd()
       session = await engine.open(sideId, {
         cwd: probeDir, mcp: undefined, mode: cliMode(spec.kind, 'read-only'), preset: 'read-only', model: record.model, ephemeral: true,
+        ...(spec.kind === 'acp' ? { signal: effectiveSignal } : {}),
         instructions: spec.kind === 'codex' ? system : undefined,
         system: spec.kind === 'claude' ? system : undefined,
-      }).catch(error => { throw toLlmError(error, { spec, route }) })
+      }).catch((error) => {
+        if (effectiveSignal.aborted) throw error
+        throw toLlmError(error, { spec, route })
+      })
       effectiveSignal.throwIfAborted()
       const side = { state: 'running', pending: new Map(), spec, route }
       // A decision needs no long thinking: the least the model offers, when it lists any.

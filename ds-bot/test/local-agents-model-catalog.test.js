@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { AcpEngine, modelsFromProbe, parseModelListing } from '../src/host/local-agents/acp.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { JsonRpcPeer } from '../src/host/local-agents/jsonrpc.js'
@@ -533,6 +534,85 @@ test('ACP repeated empty catalog reports a transient failure after default gradu
   assert.equal(peers.length, 3)
   assert.ok(peers.every(peer => peer.closeError !== undefined))
   assert.deepEqual(calls.map(requests => requests.filter(call => call.method === 'session/new').length), [1, 1, 1])
+})
+
+test('aborting main chat or ask() during the second empty-catalog backoff does not spawn a third worker', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-abort-backoff-'))
+  const { engine: streamEngine, peers: streamPeers } = catalogWorkerEngine(t, [
+    { name: 'empty-1', advertisesModel: false, acceptsModel: false },
+    { name: 'empty-2', advertisesModel: false, acceptsModel: false },
+    { name: 'unexpected-3', advertisesModel: true, acceptsModel: true },
+  ], { catalogRetryDelaysMs: [0, 5_000] })
+  const streamAdapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [{ id: 'catalog', name: 'Catalog ACP', command: 'fixture', args: [] }],
+    findExecutable: path => path,
+    spawnEngine: () => streamEngine,
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => dir,
+    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-abort-probe-')),
+    toolsFor: () => [],
+  })
+  t.after(async () => {
+    await streamAdapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const streamStop = new AbortController()
+  const streaming = collect(streamAdapter.stream({
+    provider: 'local-acp-catalog',
+    model: catalogModel.id,
+    sessionId: 's1',
+    messages: [user('m1', 'hello')],
+    tools: [],
+    signal: streamStop.signal,
+  }))
+  for (let i = 0; (streamPeers.length < 2 || streamPeers[1].closeError === undefined) && i < 200; i += 1) {
+    await delay(10)
+  }
+  assert.equal(streamPeers.length, 2, 'second worker should have failed before abort')
+  streamStop.abort(new Error('user stopped stream'))
+  await assert.rejects(streaming, /user stopped stream/)
+  await delay(50)
+  assert.equal(streamPeers.length, 2, 'aborting during backoff must not spawn a third worker')
+
+  const { engine: askEngine, peers: askPeers } = catalogWorkerEngine(t, [
+    { name: 'ask-empty-1', advertisesModel: false, acceptsModel: false },
+    { name: 'ask-empty-2', advertisesModel: false, acceptsModel: false },
+    { name: 'ask-unexpected-3', advertisesModel: true, acceptsModel: true },
+  ], { catalogRetryDelaysMs: [0, 5_000] })
+  const askAdapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [{ id: 'catalog', name: 'Catalog ACP', command: 'fixture', args: [] }],
+    findExecutable: path => path,
+    spawnEngine: () => askEngine,
+    record: () => ({ route: 'local-acp-catalog', model: catalogModel.id }),
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => dir,
+    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-abort-ask-probe-')),
+    toolsFor: () => [],
+  })
+  t.after(() => askAdapter.dispose())
+
+  const askStop = new AbortController()
+  const asking = askAdapter.ask('s2', {
+    system: 'sys',
+    prompt: 'hi',
+    signal: askStop.signal,
+    route: 'local-acp-catalog',
+    model: catalogModel.id,
+  })
+  for (let i = 0; (askPeers.length < 2 || askPeers[1].closeError === undefined) && i < 200; i += 1) {
+    await delay(10)
+  }
+  assert.equal(askPeers.length, 2, 'second ask worker should have failed before abort')
+  askStop.abort(new Error('user stopped ask'))
+  await assert.rejects(asking, /user stopped ask/)
+  await delay(50)
+  assert.equal(askPeers.length, 2, 'aborting ask() during backoff must not spawn a third worker')
 })
 
 test('ACP shared peer reports an empty catalog as transient and keeps other sessions usable', async (t) => {
