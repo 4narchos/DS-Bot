@@ -326,6 +326,7 @@ const MOBILE_ZH: Record<string, string> = {
   'Allow a secret': '允许使用密钥',
   'the Bot': 'Bot',
   '{name} could not answer: {reason}': '{name} 无法回答：{reason}',
+  '{name} could not answer': '{name} 无法回答',
   'Copy as CSV': '复制为 CSV',
   'Something went wrong': '出了点问题',
   'Unknown error': '未知错误',

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { blockedFailureMessage, currentChatFailure, failureCardActions, failureText, offersModelFix } from './failure-copy.ts'
+import { roundEventText } from './settled.ts'
 import { failureReasonText, setLang } from '../../ui/i18n.ts'
 
 // P1: the phone's direct-chat failure card reads the host's `bot.failures` entry of the
@@ -46,6 +47,13 @@ test('the failure card reason unwraps host JSON payloads and localizes in Chines
     failureReasonText(`400 {"error":{"message":"Bad request","extra":"${'x'.repeat(450)}`, 'INVALID_REQUEST'),
     '',
   )
+  // Group round event omits the dangling colon when failureReasonText drops noise/auth details.
+  assert.equal(roundEventText('Beacon', 'failed', '400 Bad Request', 'INVALID_REQUEST'), 'Beacon 无法回答')
+  assert.equal(roundEventText('Beacon', 'failed', 'Invalid api_key sk-secret', 'AUTH'), 'Beacon 无法回答')
+  setLang('en')
+  assert.equal(roundEventText('Beacon', 'failed', '400 Bad Request', 'INVALID_REQUEST'), 'Beacon could not answer')
+  assert.equal(roundEventText('Beacon', 'failed', 'Invalid api_key sk-secret', 'AUTH'), 'Beacon could not answer')
+  setLang('zh')
   assert.equal(failureReasonText(undefined, 'LOCAL_AGENT_EXIT'), '本地 Agent 意外退出')
   assert.equal(failureReasonText(undefined, 'SERVER'), 'SERVER')
   setLang('en')

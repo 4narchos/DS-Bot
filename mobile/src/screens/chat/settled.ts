@@ -90,10 +90,10 @@ export function handoffTitleOf(reason?: string): string {
 export function roundEventText(name: string, event: string | undefined, text?: string, code?: string): string | undefined {
   if (event === undefined) return undefined
   const map: Record<string, () => string> = {
-    failed: () => t('{name} could not answer: {reason}', {
-      name,
-      reason: failureReasonText(text, code),
-    }),
+    failed: () => {
+      const reason = failureReasonText(text, code)
+      return reason ? t('{name} could not answer: {reason}', { name, reason }) : t('{name} could not answer', { name })
+    },
     lookup: () => (text ? t('{name} looked up its own chat for “{text}”', { name, text }) : t('{name} looked up its own chat', { name })),
     missed: () => t("{name} didn't answer in time", { name }),
     'admin-passed': () => t('{name} did not answer or delegate to anyone. The user can address a member with @Name.', { name }),
