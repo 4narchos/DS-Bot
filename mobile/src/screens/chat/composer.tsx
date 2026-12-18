@@ -424,6 +424,10 @@ export function Composer({
     if (onSlashAction !== undefined) {
       const slash = parseLocalSlashSubmit(currentDraft, {
         chatKind,
+        bot,
+        room,
+        bots,
+        capabilities,
         hasAttachments: sending.length > 0,
         canSide,
         canSchedules,

@@ -357,6 +357,29 @@ test('parseLocalSlashSubmit intercepts local slash commands and returns errors i
     }),
     null,
   )
+  // An enabled approved skill sharing a name with an unavailable local command passes through.
+  const skillBots: Bot[] = [
+    { id: 'bot-k', name: 'Kira', capabilities: ['scheduled-task', 'side'] },
+  ]
+  const skillRoom: Room = { id: 'room-k', name: 'Ops', members: ['bot-k'] }
+  const skillCaps: CapabilityItem[] = [
+    { name: 'scheduled-task', kind: 'skill', approved: true },
+    { name: 'side', kind: 'skill', approved: true },
+  ]
+  assert.equal(
+    parseLocalSlashSubmit('/scheduled-task run nightly', {
+      chatKind: 'room', room: skillRoom, bots: skillBots, capabilities: skillCaps,
+      hasAttachments: false, canSide: false, canSchedules: false, canDetails: true, canMemory: true, errors,
+    }),
+    null,
+  )
+  assert.equal(
+    parseLocalSlashSubmit('/side check logs', {
+      chatKind: 'room', room: skillRoom, bots: skillBots, capabilities: skillCaps,
+      hasAttachments: false, canSide: false, canSchedules: false, canDetails: true, canMemory: true, errors,
+    }),
+    null,
+  )
 })
 
 test('reconcileSubmittedSlashDraft preserves new edits and cleans up unmounted stale drafts', () => {

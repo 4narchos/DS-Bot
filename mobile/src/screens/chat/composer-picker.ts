@@ -180,6 +180,59 @@ export function buildMentionItems({
   return ranked.map(entry => entry.item)
 }
 
+function enabledApprovedSkillNames({
+  chatKind,
+  bot,
+  room,
+  bots,
+  capabilities = [],
+}: {
+  chatKind: 'bot' | 'room' | 'agent'
+  bot?: Bot
+  room?: Room
+  bots?: Bot[]
+  capabilities?: CapabilityItem[]
+}): Set<string> {
+  const result = new Set<string>()
+  if (chatKind !== 'bot' && chatKind !== 'room') return result
+
+  const capByName = new Map(capabilities.map(entry => [entry.name, entry]))
+  const expandNames = (roots: readonly string[], into: Set<string>) => {
+    const seen = new Set<string>()
+    const stack = [...roots]
+    while (stack.length > 0) {
+      const name = stack.pop()!
+      if (seen.has(name)) continue
+      seen.add(name)
+      into.add(name)
+      const entry = capByName.get(name)
+      if (entry?.kind === 'pack' && Array.isArray(entry.items)) {
+        for (const child of entry.items) stack.push(child)
+      }
+    }
+  }
+
+  const enabledNames = new Set<string>()
+  if (chatKind === 'bot' && bot !== undefined) {
+    expandNames(Array.isArray(bot.capabilities) ? bot.capabilities : [], enabledNames)
+  } else if (chatKind === 'room' && room !== undefined && Array.isArray(bots)) {
+    const byId = new Map(bots.map(entry => [entry.id, entry]))
+    for (const memberId of room.members ?? []) {
+      const member = byId.get(memberId)
+      if (member !== undefined) {
+        expandNames(Array.isArray(member.capabilities) ? member.capabilities : [], enabledNames)
+      }
+    }
+  }
+
+  for (const cap of capabilities) {
+    if (cap.kind !== 'skill' || !cap.name) continue
+    if (cap.approved === false || cap.status === 'needs-approval') continue
+    if (enabledNames.has(cap.name)) result.add(cap.name.toLowerCase())
+  }
+  return result
+}
+
 export function buildSlashItems({
   chatKind,
   bot,
@@ -268,40 +321,11 @@ export function buildSlashItems({
   // Include approved skills available to the active Bot or group members.
   // Plain DSH Agent chats do not load Bot capabilities on the host, so skip skills there.
   if (chatKind === 'bot' || chatKind === 'room') {
-    const capByName = new Map(capabilities.map(entry => [entry.name, entry]))
-    const expandNames = (roots: readonly string[], into: Set<string>) => {
-      const seen = new Set<string>()
-      const stack = [...roots]
-      while (stack.length > 0) {
-        const name = stack.pop()!
-        if (seen.has(name)) continue
-        seen.add(name)
-        into.add(name)
-        const entry = capByName.get(name)
-        if (entry?.kind === 'pack' && Array.isArray(entry.items)) {
-          for (const child of entry.items) stack.push(child)
-        }
-      }
-    }
-
-    const enabledSkillNames = new Set<string>()
-    if (chatKind === 'bot' && bot !== undefined) {
-      expandNames(Array.isArray(bot.capabilities) ? bot.capabilities : [], enabledSkillNames)
-    } else if (chatKind === 'room' && room !== undefined && Array.isArray(bots)) {
-      const byId = new Map(bots.map(entry => [entry.id, entry]))
-      for (const memberId of room.members ?? []) {
-        const member = byId.get(memberId)
-        if (member !== undefined) {
-          expandNames(Array.isArray(member.capabilities) ? member.capabilities : [], enabledSkillNames)
-        }
-      }
-    }
-
+    const enabledSkills = enabledApprovedSkillNames({ chatKind, bot, room, bots, capabilities })
     const seenCommands = new Set(all.map(item => item.command.toLowerCase()))
     for (const cap of capabilities) {
       if (cap.kind !== 'skill' || !cap.name) continue
-      if (cap.approved === false || cap.status === 'needs-approval') continue
-      if (!enabledSkillNames.has(cap.name)) continue
+      if (!enabledSkills.has(cap.name.toLowerCase())) continue
       const command = `/${cap.name}`
       if (seenCommands.has(command.toLowerCase())) continue
       seenCommands.add(command.toLowerCase())
@@ -329,6 +353,10 @@ export function parseLocalSlashSubmit(
   rawText: string,
   {
     chatKind,
+    bot,
+    room,
+    bots,
+    capabilities,
     hasAttachments,
     canSide,
     canSchedules,
@@ -337,6 +365,10 @@ export function parseLocalSlashSubmit(
     errors,
   }: {
     chatKind: 'bot' | 'room' | 'agent'
+    bot?: Bot
+    room?: Room
+    bots?: Bot[]
+    capabilities?: CapabilityItem[]
     hasAttachments: boolean
     canSide: boolean
     canSchedules: boolean
@@ -355,9 +387,14 @@ export function parseLocalSlashSubmit(
   const trimmed = rawText.trim()
   if (!trimmed.startsWith('/')) return null
 
+  const enabledSkills = enabledApprovedSkillNames({ chatKind, bot, room, bots, capabilities })
+
   const sideMatch = trimmed.match(/^\/side(?:\s+([\s\S]*))?$/i)
   if (sideMatch !== null) {
-    if (chatKind !== 'bot' || !canSide) return { kind: 'error', message: errors.sidePrivateOnly }
+    if (chatKind !== 'bot' || !canSide) {
+      if (enabledSkills.has('side')) return null
+      return { kind: 'error', message: errors.sidePrivateOnly }
+    }
     if (hasAttachments) return { kind: 'error', message: errors.sideNoAttachments }
     const question = (sideMatch[1] ?? '').trim()
     if (question === '') return { kind: 'error', message: errors.sideNeedsQuestion }
@@ -376,7 +413,10 @@ export function parseLocalSlashSubmit(
     : cmd === 'details'
       ? (chatKind === 'bot' || chatKind === 'room') && canDetails
       : (chatKind === 'bot' || chatKind === 'room') && canMemory
-  if (!available) return { kind: 'error', message: errors.commandUnavailable(slashCmd) }
+  if (!available) {
+    if (enabledSkills.has(cmd)) return null
+    return { kind: 'error', message: errors.commandUnavailable(slashCmd) }
+  }
   if (hasAttachments) return { kind: 'error', message: errors.commandNoAttachments(slashCmd) }
   if ((localMatch[2] ?? '').trim() !== '') return { kind: 'error', message: errors.commandNoArgs(slashCmd) }
   if (cmd === 'scheduled-task') return { kind: 'schedules' }
