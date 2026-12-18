@@ -782,6 +782,13 @@ test('unmatched @ prefixes never eat trailing CJK prose after the caret', () => 
   const prefixBeforeWordTrigger = activeComposerTrigger(prefixBeforeWord, 3, { mentionBots: enBots })!
   assert.deepEqual(prefixBeforeWordTrigger, { kind: 'mention', start: 0, end: 3, query: 'Al' })
   assert.equal(applyMentionInsert(prefixBeforeWord, prefixBeforeWordTrigger, '@Alice ', enBots).text, '@Alice please review')
+
+  // Substring mention completion mid-word (`@sea|rch` -> `@Researcher`) replaces the full matching ASCII token.
+  const subBots: Bot[] = [{ id: 'bot-res', name: 'Researcher', role: 'Research' }]
+  const midSub = '@search please review'
+  const midSubTrigger = activeComposerTrigger(midSub, 4, { mentionBots: subBots })!
+  assert.deepEqual(midSubTrigger, { kind: 'mention', start: 0, end: 7, query: 'sea' })
+  assert.equal(applyMentionInsert(midSub, midSubTrigger, '@Researcher ', subBots).text, '@Researcher please review')
 })
 
 test('exact primary slash skill names outrank built-in command aliases', () => {

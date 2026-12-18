@@ -132,8 +132,8 @@ export function activeComposerTrigger(
         while (end < text.length && TRAILING_ASCII_TOKEN_CHAR.test(text[end])) end += 1
         if (end === pos || mentionBots === undefined) return end
         const fullToken = text.slice(at + 1, end).toLowerCase()
-        const matchesKnown = mentionBots.some(entry => entry.name.toLowerCase().startsWith(fullToken))
-          || (ROOM_ALL_WORDS as readonly string[]).some(word => word.startsWith(fullToken))
+        const matchesKnown = mentionBots.some(entry => entry.name.toLowerCase().includes(fullToken))
+          || (ROOM_ALL_WORDS as readonly string[]).some(word => word.includes(fullToken))
         return matchesKnown ? end : pos
       }
       if (!/[\s@]/.test(query)) {
