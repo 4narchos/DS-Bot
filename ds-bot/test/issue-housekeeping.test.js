@@ -113,6 +113,26 @@ describe('issue-housekeeping', () => {
     })
     assert.equal(quoteReply.action, 'skip')
     assert.equal(quoteReply.reason, 'author-replied-awaiting-triage')
+
+    // Auto-closed issue reopened 2 days ago resets warning window (must NOT immediately re-close!)
+    const reopened = evaluateNeedsInfoIssue({
+      issue: baseIssue,
+      events: [
+        { event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) },
+        { event: 'reopened', created_at: daysAgo(2) },
+      ],
+      comments: [
+        {
+          created_at: daysAgo(20),
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: `${STALE_MARKER}\nold reminder before close`,
+        },
+      ],
+      now: NOW,
+    })
+    assert.equal(reopened.action, 'skip')
+    assert.equal(reopened.reason, 'recently-active')
   })
 
   it('protects P0, maintainer, needs-decision, upstream, and open-PR (both #N and full URL) issues', () => {
@@ -185,13 +205,16 @@ describe('issue-housekeeping', () => {
       [],
     )
 
-    // Timeline marked then unmarked must NOT close
+    // Timeline marked then unmarked must NOT close even when historical maintainer comment remains
     assert.deepEqual(
       extractCanonicalIssueNumbers({
         issue: dupIssue,
         timelineEvents: [
-          { event: 'marked_as_duplicate', duplicate: { number: 2647 } },
-          { event: 'unmarked_as_duplicate', duplicate: { number: 2647 } },
+          { event: 'marked_as_duplicate', duplicate: { number: 2647 }, created_at: daysAgo(10) },
+          { event: 'unmarked_as_duplicate', duplicate: { number: 2647 }, created_at: daysAgo(5) },
+        ],
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #2647', created_at: daysAgo(10) },
         ],
       }),
       [],
@@ -287,5 +310,40 @@ describe('issue-housekeeping', () => {
     assert.equal(res.actions[0].issue, 10)
     assert.ok(res.skipped.some((s) => s.issue === 10 && s.reason === 'already-closed-as-duplicate'))
     assert.ok(res.skipped.some((s) => s.issue === 11 && s.reason === 'max-actions-reached'))
+  })
+
+  it('executes POST comment + PATCH not_planned when dryRun=false and skips 410 Gone canonical issues', async () => {
+    const writes = []
+    const dupCompleted = { number: 30, state: 'open', labels: [{ name: 'duplicate' }] }
+    const dupGone = { number: 31, state: 'open', labels: [{ name: 'duplicate' }] }
+    const fetchImpl = async (url, init = {}) => {
+      const method = init.method || 'GET'
+      if (method !== 'GET') writes.push({ method, url, body: init.body ? JSON.parse(init.body) : null })
+      if (url.includes('/pulls?state=open')) return jsonResp([])
+      if (url.includes('labels=duplicate')) return jsonResp([dupCompleted, dupGone])
+      if (url.includes('labels=needs-info')) return jsonResp([])
+      if (url.includes('/issues/30/timeline')) return jsonResp([{ event: 'marked_as_duplicate', duplicate: { number: 300 }, created_at: daysAgo(2) }])
+      if (url.includes('/issues/31/timeline')) return jsonResp([{ event: 'marked_as_duplicate', duplicate: { number: 301 }, created_at: daysAgo(2) }])
+      if (url.includes('/issues/300')) return jsonResp({ number: 300, state: 'closed', state_reason: 'completed' })
+      if (url.includes('/issues/301')) return { ok: false, status: 410, headers: { get: () => '' }, text: async () => '<html>Gone</html>' }
+      if (url.includes('/comments')) return jsonResp([])
+      return jsonResp({})
+    }
+
+    const res = await runIssueHousekeeping({
+      repo: 'Fei-Craft/DS-Bot',
+      token: 'fake',
+      dryRun: false,
+      maxActions: 5,
+      now: NOW,
+      fetchImpl,
+    })
+
+    assert.equal(res.actions.length, 1)
+    assert.equal(res.actions[0].issue, 30)
+    assert.ok(res.skipped.some((s) => s.issue === 31 && s.reason === 'canonical-unresolved:#301'))
+    assert.ok(writes.some((w) => w.method === 'POST' && w.url.endsWith('/issues/30/comments')))
+    const patch = writes.find((w) => w.method === 'PATCH' && w.url.endsWith('/issues/30'))
+    assert.deepEqual(patch?.body, { state: 'closed', state_reason: 'not_planned' })
   })
 })

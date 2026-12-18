@@ -177,11 +177,6 @@ jobs:
             for (const item of (out.resolvedPendingMain || [])) {
               if (Number.isSafeInteger(item?.number) && item.number > 0) nums.add(item.number);
             }
-            if (process.env.MODE === "daily") {
-              for (const n of (out.gitClosingIssues || [])) {
-                if (Number.isSafeInteger(n) && n > 0) nums.add(n);
-              }
-            }
             fs.writeFileSync(process.argv[2], [...nums].sort((a, b) => a - b).join(" "));
           ' "$RUNNER_TEMP/milestone-check.json" "$RUNNER_TEMP/resolved-issues.txt"
           resolved_issues="$(cat "$RUNNER_TEMP/resolved-issues.txt")"

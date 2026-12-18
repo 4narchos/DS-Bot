@@ -57,9 +57,11 @@ jobs:
           set -euo pipefail
           args=(--repo "$GH_REPO" --warn-days 7 --close-days 7 --json)
           max_actions="${INPUT_MAX_ACTIONS:-20}"
-          if [[ "$max_actions" =~ ^[0-9]+$ ]] && [ "$max_actions" -gt 0 ]; then
-            args+=(--max-actions "$max_actions")
+          if ! [[ "$max_actions" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid max_actions '$max_actions': expected a non-negative integer."
+            exit 1
           fi
+          args+=(--max-actions "$max_actions")
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRY_RUN" != "false" ]; then
             args+=(--dry-run)
           fi

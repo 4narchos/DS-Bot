@@ -284,4 +284,63 @@ describe('release-auto-fixes', () => {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
   })
+
+  it('prevents double-toggle on short SHA + Revert Merge PR, supports GitHub UI Reverts repo#N on squash PRs, honors re-revert, and skips 410 Gone', async () => {
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      // 1. Merge PR #3629 reverted with an 8-char short SHA AND `Revert "Merge pull request #3629"` subject
+      git(['checkout', '-b', 'feat/short-sha-revert'])
+      writeFileSync(join(dir, 's1.txt'), '1\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: s1\n\nFixes #701'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'feat/short-sha-revert', '-m', 'Merge pull request #3629 from Fei-Craft/feat/s1\n\nfeat: s1'])
+      const merge3629 = git(['rev-parse', 'HEAD'])
+      const short3629 = merge3629.slice(0, 8)
+      git(['revert', '-m', '1', '--no-commit', merge3629])
+      git(['commit', '-m', `Revert "Merge pull request #3629 from Fei-Craft/feat/s1"\n\nReverts commit ${short3629}.`])
+
+      // 2. Squash PR #4010 reverted via GitHub UI `Reverts Fei-Craft/DS-Bot#4010`
+      writeFileSync(join(dir, 's2.txt'), '2\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'feat: s2 (#4010)\n\nFixes #702'])
+      const sha4010 = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-commit', sha4010])
+      git(['commit', '-m', 'Revert "feat: s2"\n\nReverts Fei-Craft/DS-Bot#4010'])
+
+      // 3. Re-reverted fix (#703) becomes active again, plus a deleted/410 issue (#704)
+      writeFileSync(join(dir, 's3.txt'), '3\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: s3\n\nFixes #703\nFixes #704'])
+      const shaS3 = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-edit', shaS3])
+      const revertS3 = git(['rev-parse', 'HEAD'])
+      git(['revert', '--no-edit', revertS3])
+
+      const headSha = git(['rev-parse', 'HEAD'])
+
+      const res = await closeMissedIssuesOnMain({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake',
+        cwd: dir,
+        fetchImpl: async (url, init = {}) => {
+          if ((init.method || 'GET') === 'GET' && url.endsWith('/issues/703')) {
+            return jsonResponse({ number: 703, state: 'open' })
+          }
+          if ((init.method || 'GET') === 'GET' && url.endsWith('/issues/704')) {
+            return { ok: false, status: 410, text: async () => '<html>Gone</html>' }
+          }
+          return jsonResponse({ ok: true })
+        },
+      })
+
+      assert.deepEqual(res.issues, [703, 704], 'reverted #701/#702 must stay excluded while re-reverted #703 is active')
+      assert.deepEqual(res.closed.map((c) => c.issue), [703])
+      assert.deepEqual(res.skipped, [{ issue: 704, reason: 'gone' }])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
 })

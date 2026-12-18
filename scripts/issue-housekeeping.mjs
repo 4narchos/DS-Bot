@@ -155,10 +155,14 @@ export function evaluateNeedsInfoIssue({
   const nowMs = now instanceof Date ? now.getTime() : Number(now)
 
   let labeledAtMs = null
+  let latestReopenedMs = null
   for (const ev of events || []) {
+    const t = parseMs(ev?.created_at)
+    if (t === null) continue
     if (ev?.event === 'labeled' && String(ev.label?.name || '').trim().toLowerCase() === 'needs-info') {
-      const t = parseMs(ev.created_at)
-      if (t !== null && (labeledAtMs === null || t > labeledAtMs)) labeledAtMs = t
+      if (labeledAtMs === null || t > labeledAtMs) labeledAtMs = t
+    } else if (ev?.event === 'reopened') {
+      if (latestReopenedMs === null || t > latestReopenedMs) latestReopenedMs = t
     }
   }
   // Fail closed when the `labeled(needs-info)` timestamp cannot be established.
@@ -166,16 +170,18 @@ export function evaluateNeedsInfoIssue({
     return { action: 'skip', reason: 'missing-labeled-event' }
   }
 
+  // Reopening an auto-closed issue resets the warning window so it gets a fresh 7d+7d cycle.
+  const cycleStartMs = Math.max(labeledAtMs, latestReopenedMs ?? 0)
   const issueAuthor = String(issue.user?.login || '').trim().toLowerCase()
   let latestWarningMs = null
   let latestHumanCommentMs = null
-  let authorRepliedAfterLabel = false
+  let authorRepliedAfterCycle = false
 
   for (const c of comments || []) {
     const t = parseMs(c?.created_at)
     if (t === null) continue
     if (isTrustedWarningComment(c)) {
-      if (t >= labeledAtMs && (latestWarningMs === null || t > latestWarningMs)) {
+      if (t >= cycleStartMs && (latestWarningMs === null || t > latestWarningMs)) {
         latestWarningMs = t
       }
       continue
@@ -185,14 +191,14 @@ export function evaluateNeedsInfoIssue({
     if (latestHumanCommentMs === null || t > latestHumanCommentMs) {
       latestHumanCommentMs = t
     }
-    if (issueAuthor && commenter === issueAuthor && t > labeledAtMs) {
-      authorRepliedAfterLabel = true
+    if (issueAuthor && commenter === issueAuthor && t > cycleStartMs) {
+      authorRepliedAfterCycle = true
     }
   }
 
-  // Once the reporter has replied after `needs-info` was applied, hand back to maintainers
+  // Once the reporter has replied after `needs-info` (or reopen), hand back to maintainers
   // instead of warning or auto-closing while triage catches up.
-  if (authorRepliedAfterLabel) {
+  if (authorRepliedAfterCycle) {
     return { action: 'skip', reason: 'author-replied-awaiting-triage' }
   }
 
@@ -212,7 +218,7 @@ export function evaluateNeedsInfoIssue({
     }
   }
 
-  const lastActivityMs = Math.max(labeledAtMs, latestHumanCommentMs ?? 0)
+  const lastActivityMs = Math.max(cycleStartMs, latestHumanCommentMs ?? 0)
   const idleDays = (nowMs - lastActivityMs) / DAY_MS
   if (idleDays >= warnAfterDays) {
     return {
@@ -250,18 +256,28 @@ function sanitizeDuplicateText(text) {
 export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comments = [] } = {}) {
   const selfNum = Number(issue?.number || 0)
   const fromTimeline = new Set()
+  const unmarkedTargets = new Map()
+  let globalUnmarkedAtMs = null
+
   for (const ev of timelineEvents || []) {
+    const evMs = parseMs(ev?.created_at)
     if (ev?.event === 'marked_as_duplicate') {
       const target = Number(ev.duplicate?.number || ev.canonical?.number || ev.source?.issue?.number || 0)
       if (Number.isSafeInteger(target) && target > 0 && target !== selfNum) {
         fromTimeline.add(target)
+        unmarkedTargets.delete(target)
       }
     } else if (ev?.event === 'unmarked_as_duplicate') {
       const target = Number(ev.duplicate?.number || ev.canonical?.number || ev.source?.issue?.number || 0)
       if (Number.isSafeInteger(target) && target > 0) {
         fromTimeline.delete(target)
+        const prev = unmarkedTargets.get(target)
+        unmarkedTargets.set(target, evMs !== null ? Math.max(prev ?? 0, evMs) : Number.POSITIVE_INFINITY)
       } else {
         fromTimeline.clear()
+        globalUnmarkedAtMs = evMs !== null
+          ? Math.max(globalUnmarkedAtMs ?? 0, evMs)
+          : Number.POSITIVE_INFINITY
       }
     }
   }
@@ -270,10 +286,19 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
   const fromMaintainerText = new Set()
   for (const comment of comments || []) {
     if (!isMaintainerComment(comment)) continue
+    const commentMs = parseMs(comment.created_at)
+    if (globalUnmarkedAtMs !== null && (commentMs === null || commentMs <= globalUnmarkedAtMs)) {
+      continue
+    }
     const clean = sanitizeDuplicateText(String(comment.body || ''))
     for (const match of clean.matchAll(DUPLICATE_REF_RE)) {
       const n = Number(match[1])
-      if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) fromMaintainerText.add(n)
+      if (!Number.isSafeInteger(n) || n <= 0 || n === selfNum) continue
+      const unmarkedMs = unmarkedTargets.get(n)
+      if (unmarkedMs !== undefined && (commentMs === null || commentMs <= unmarkedMs)) {
+        continue
+      }
+      fromMaintainerText.add(n)
     }
   }
   return [...fromMaintainerText].sort((a, b) => a - b)
@@ -376,9 +401,16 @@ async function githubJson(url, {
     ...(body !== null ? { body: JSON.stringify(body) } : {}),
   })
   const text = await res.text()
-  const data = text ? JSON.parse(text) : null
+  let data = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      data = null
+    }
+  }
   if (!res.ok) {
-    const err = new Error(`GitHub API ${res.status} (${safeUrl}): ${data?.message || text}`)
+    const err = new Error(`GitHub API ${res.status} (${safeUrl}): ${data?.message || text.slice(0, 200) || `HTTP ${res.status}`}`)
     err.status = res.status
     throw err
   }
@@ -456,7 +488,7 @@ export async function runIssueHousekeeping({
         const { data } = await githubJson(`${base}/repos/${repo}/issues/${String(num)}`, reqOpts)
         canonicalCache.set(num, data)
       } catch (err) {
-        if (err?.status === 404) canonicalCache.set(num, null)
+        if (err?.status === 404 || err?.status === 410) canonicalCache.set(num, null)
         else throw err
       }
     }

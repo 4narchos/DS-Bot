@@ -28,6 +28,7 @@ const SQUASH_PR_SUBJECT_RE = /\(#(\d+)\)\s*$/u
 const REVERT_PREFIX_RE = /^(?:Revert|Reapply)\s+"/u
 const REVERT_COMMIT_LINE_RE = /^\s*(?:This\s+)?reverts?\s+commit\s+([0-9a-f]{7,40})\b/gimu
 const REVERT_MERGE_PR_RE = /^Revert\s+"Merge pull request #(\d+)\b/u
+const REVERT_PR_LINE_RE = /^\s*Reverts?\s+(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/gimu
 const THIS_REVERTS_LINE_RE = /^\s*(?:This\s+)?reverts?\s+commit\s+[^\r\n]*$/iu
 const BLOCKQUOTE_LINE_RE = /^\s*>/u
 const FENCED_CODE_RE = /(?:```[\s\S]*?```|~~~[\s\S]*?~~~)/gu
@@ -116,6 +117,7 @@ export function extractEffectiveClosingIssueNumbers(text, repo = DEFAULT_REPO) {
 export function analyzeGitReleaseRange({
   baseRef = 'origin/main',
   headRef = 'HEAD',
+  repo = DEFAULT_REPO,
   cwd = process.cwd(),
 } = {}) {
   const empty = { commits: [], revertedShas: new Set(), revertedPrNumbers: new Set() }
@@ -129,8 +131,9 @@ export function analyzeGitReleaseRange({
 
   const commits = []
   const bySha = new Map()
-  const byMergePr = new Map()
+  const byPrNumber = new Map()
   const externalReverts = new Map()
+  const targetRepoLower = String(repo || '').toLowerCase()
 
   const findCommit = (refSha) => {
     const exact = bySha.get(refSha)
@@ -145,10 +148,17 @@ export function analyzeGitReleaseRange({
     return matched
   }
 
+  const normalizeTargetSha = (refSha) => {
+    const lower = String(refSha || '').trim().toLowerCase()
+    if (!/^[0-9a-f]{7,40}$/u.test(lower)) return ''
+    return findCommit(lower)?.sha || lower
+  }
+
   const toggleTarget = (refSha, visited = new Set()) => {
-    if (!refSha || visited.has(refSha)) return
-    visited.add(refSha)
-    const target = findCommit(refSha)
+    const norm = normalizeTargetSha(refSha)
+    if (!norm || visited.has(norm)) return
+    visited.add(norm)
+    const target = findCommit(norm)
     if (target) {
       target.active = !target.active
       for (const nested of target.revertedTargets) {
@@ -156,7 +166,7 @@ export function analyzeGitReleaseRange({
       }
       return
     }
-    externalReverts.set(refSha, (externalReverts.get(refSha) || 0) + 1)
+    externalReverts.set(norm, (externalReverts.get(norm) || 0) + 1)
   }
 
   for (const record of res.stdout.split('\x1e')) {
@@ -169,18 +179,29 @@ export function analyzeGitReleaseRange({
     const body = parts.slice(3).join('\x1f')
     if (!/^[0-9a-f]{7,40}$/u.test(sha)) continue
 
-    const revertedTargets = []
+    // Normalize and deduplicate reverted targets per commit so short SHA +
+    // `Revert "Merge pull request #N"` (or duplicate trailer lines) never double-toggle.
+    const revertedTargetSet = new Set()
+    const addTarget = (refSha) => {
+      const norm = normalizeTargetSha(refSha)
+      if (norm) revertedTargetSet.add(norm)
+    }
+
     for (const m of body.matchAll(REVERT_COMMIT_LINE_RE)) {
-      revertedTargets.push(m[1].toLowerCase())
+      addTarget(m[1])
     }
     const revPrMatch = REVERT_MERGE_PR_RE.exec(subject)
     if (revPrMatch) {
-      const prNum = Number(revPrMatch[1])
-      const targetMerge = byMergePr.get(prNum)
-      if (targetMerge && !revertedTargets.includes(targetMerge.sha)) {
-        revertedTargets.push(targetMerge.sha)
-      }
+      const targetCommit = byPrNumber.get(Number(revPrMatch[1]))
+      if (targetCommit) addTarget(targetCommit.sha)
     }
+    for (const m of body.matchAll(REVERT_PR_LINE_RE)) {
+      const explicitRepo = m[1] ? m[1].toLowerCase() : ''
+      if (explicitRepo && targetRepoLower && explicitRepo !== targetRepoLower) continue
+      const targetCommit = byPrNumber.get(Number(m[2]))
+      if (targetCommit) addTarget(targetCommit.sha)
+    }
+    const revertedTargets = [...revertedTargetSet]
 
     const bodyLines = body.split(/\r?\n/u).slice(1).map((l) => l.trim()).filter(Boolean)
     const isRevertCommit = REVERT_PREFIX_RE.test(subject)
@@ -188,7 +209,9 @@ export function analyzeGitReleaseRange({
       || bodyLines.some((l) => REVERT_PREFIX_RE.test(l))
 
     const mergeMatch = MERGE_PR_SUBJECT_RE.exec(subject)
+    const squashMatch = !mergeMatch && !isRevertCommit ? SQUASH_PR_SUBJECT_RE.exec(subject) : null
     const mergePrNumber = mergeMatch ? Number(mergeMatch[1]) : null
+    const prNumber = mergePrNumber || (squashMatch ? Number(squashMatch[1]) : null)
 
     const entry = {
       sha,
@@ -198,14 +221,16 @@ export function analyzeGitReleaseRange({
       revertedTargets,
       isRevertCommit,
       mergePrNumber,
+      prNumber,
       active: true,
     }
     commits.push(entry)
     bySha.set(sha, entry)
-    if (mergePrNumber && !isRevertCommit) byMergePr.set(mergePrNumber, entry)
+    if (prNumber && !isRevertCommit) byPrNumber.set(prNumber, entry)
 
+    const commitVisited = new Set()
     for (const targetSha of revertedTargets) {
-      toggleTarget(targetSha)
+      toggleTarget(targetSha, commitVisited)
     }
   }
 
@@ -214,7 +239,7 @@ export function analyzeGitReleaseRange({
   for (const c of commits) {
     if (!c.active) {
       revertedShas.add(c.sha)
-      if (c.mergePrNumber) revertedPrNumbers.add(c.mergePrNumber)
+      if (c.prNumber) revertedPrNumbers.add(c.prNumber)
       // When a merge commit is reverted, exclude all side-branch commits introduced by it.
       if (c.parents.length >= 2) {
         const side = spawnSync('git', ['rev-list', `${c.parents[0]}..${c.sha}`], {
@@ -282,22 +307,33 @@ async function githubJson(url, { token = '', method = 'GET', body = null, fetchI
   if (token) headers.Authorization = `Bearer ${token}`
   if (body !== null) headers['Content-Type'] = 'application/json'
 
+  // Only retry idempotent methods (GET / PATCH) so POST comments can never duplicate on 5xx/EOF.
+  const canRetry = method === 'GET' || method === 'PATCH'
+  const maxAttempts = canRetry ? 2 : 1
   let lastErr = null
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const res = await fetchImpl(url, {
         method,
         headers,
         ...(body !== null ? { body: JSON.stringify(body) } : {}),
       })
-      if (res.status >= 500 && attempt === 0) {
+      if (res.status >= 500 && attempt + 1 < maxAttempts) {
         lastErr = new Error(`GitHub API ${res.status} for ${url}`)
+        lastErr.status = res.status
         continue
       }
       const text = await res.text()
-      const data = text ? JSON.parse(text) : null
+      let data = null
+      if (text) {
+        try {
+          data = JSON.parse(text)
+        } catch {
+          data = null
+        }
+      }
       if (!res.ok) {
-        const msg = data?.message || text || `HTTP ${res.status}`
+        const msg = data?.message || text.slice(0, 200) || `HTTP ${res.status}`
         const err = new Error(`GitHub API ${res.status} (${url}): ${msg}`)
         err.status = res.status
         throw err
@@ -305,7 +341,7 @@ async function githubJson(url, { token = '', method = 'GET', body = null, fetchI
       return data
     } catch (err) {
       lastErr = err
-      if (attempt === 0 && (!err.status || err.status >= 500)) continue
+      if (attempt + 1 < maxAttempts && (!err.status || err.status >= 500)) continue
       throw err
     }
   }
@@ -350,6 +386,7 @@ export async function collectClosingIssuesForRelease({
   const { commits, revertedShas, revertedPrNumbers } = analyzeGitReleaseRange({
     baseRef,
     headRef,
+    repo,
     cwd,
   })
   const mergedPrNums = [
@@ -423,8 +460,8 @@ export async function collectClosingIssuesForRelease({
           addSource(num, `PR #${prNum}`)
         }
       } catch (err) {
-        if (err?.status === 404) {
-          skippedPrs.push({ pr: prNum, reason: 'not-found' })
+        if (err?.status === 404 || err?.status === 410) {
+          skippedPrs.push({ pr: prNum, reason: err.status === 410 ? 'gone' : 'not-found' })
           return
         }
         errors.push({ pr: prNum, message: err?.message || String(err) })
@@ -575,8 +612,8 @@ export async function closeMissedIssuesOnMain({
     try {
       issue = await githubJson(`${base}/repos/${repo}/issues/${String(issueNum)}`, { token, fetchImpl })
     } catch (err) {
-      if (err?.status === 404) {
-        skipped.push({ issue: issueNum, reason: 'not-found' })
+      if (err?.status === 404 || err?.status === 410) {
+        skipped.push({ issue: issueNum, reason: err.status === 410 ? 'gone' : 'not-found' })
         continue
       }
       throw err
