@@ -60456,6 +60456,16 @@ var REPLY_KIND = "user-question-reply";
 var REPLY_SOURCE_KIND = "deep-view-reply";
 var isRecord2 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 function resolveViewInput(title, view, base = void 0) {
+  if (base === void 0 && typeof view === "string" && view.length <= LANG_SOURCE_MAX_CHARS && view.trimStart().startsWith("{")) {
+    try {
+      view = JSON.parse(view);
+    } catch {
+      return { error: "The view is not JSON data." };
+    }
+    if (isRecord2(view.view) && view.type === void 0) {
+      return { error: "Pass the show_view arguments separately. The view field must contain only the component." };
+    }
+  }
   if (typeof view !== "string") {
     const shown2 = checkShownView(title, view);
     return shown2.error !== void 0 ? { error: shown2.error } : { shown: shown2 };
