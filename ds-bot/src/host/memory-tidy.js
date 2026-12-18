@@ -154,6 +154,8 @@ export function installTidy(rt, memory) {
   const profileHashOf = bot => sha256(`${bot?.role ?? ''}\n${bot?.instructions ?? ''}\n${bot?.workDir ?? ''}`).slice(0, 16)
   /** @type {Set<string>} Bot scope keys whose role/instructions/workDir changed since their last tidy. */
   const profileDirty = new Set()
+  /** @type {Map<string, number>} Monotonic per-scope version incremented on every profile change. */
+  const profileVersion = new Map()
   // All of it sits in the memory's own folder: a private Bot's words stay in its own,
   // and an archive of a deleted Bot or group takes them along.
   const statePath = scope => join(dirOf(scope), 'tidied.json')
@@ -226,6 +228,7 @@ export function installTidy(rt, memory) {
     const ended = offered.filter(entry => isExpired(entry, day))
     const open = offered.filter(entry => !isExpired(entry, day))
     const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper))
+    const profileEpoch = job.scope.kind === 'bot' ? (profileVersion.get(key) ?? 0) : 0
     const profileHash = job.scope.kind === 'bot' ? profileHashOf(job.keeper) : undefined
     let agentsCtx
     if (job.scope.kind === 'bot') {
@@ -265,13 +268,21 @@ export function installTidy(rt, memory) {
         changes = parsed
       }
     }
+    let committed = false
     await queued(async () => {
       await recoverPending()
-      if (rt.botOf(job.keeper.id) === undefined) return
+      const liveBot = rt.botOf(job.keeper.id)
+      if (liveBot === undefined) return
+      // Discard stale LLM results if the Bot's role/instructions/workDir changed
+      // while the model request was in flight, preserving the newer dirty marker.
+      if (job.scope.kind === 'bot' && ((profileVersion.get(key) ?? 0) !== profileEpoch || profileHashOf(liveBot) !== profileHash)) {
+        return
+      }
       writable(job.scope, USER)
       await applyTidy(job, key, day, changes, selected, ended, prior, { profileChanged, profileHash, agentsHash })
+      committed = true
     })
-    profileDirty.delete(key)
+    if (committed && (profileVersion.get(key) ?? 0) === profileEpoch) profileDirty.delete(key)
   }
 
   async function applyTidy(job, key, day, changes, numbered, ended, prior, { profileChanged = false, profileHash, agentsHash = '' } = {}) {
@@ -507,8 +518,11 @@ export function installTidy(rt, memory) {
     if (open >= entriesMinFor()) {
       if (last !== undefined && job.scope.kind === 'bot') {
         const folder = await resolveBotAgentsFolder(rt, job.keeper).catch(() => undefined)
-        const currentAgentsHash = folder === undefined ? '' : await hashAgentsFile(folder, { rt }).catch(() => '')
-        if (currentAgentsHash !== '' && last.agentsHash !== currentAgentsHash) return 'drift'
+        const currentAgentsHash = folder === undefined
+          ? ''
+          : await hashAgentsFile(folder, { rt, botId: job.keeper.id }).catch(() => undefined)
+        const prevAgentsHash = last.agentsHash ?? ''
+        if (currentAgentsHash !== undefined && currentAgentsHash !== prevAgentsHash) return 'drift'
       }
       const driftDays = driftDaysFor()
       if (driftDays > 0 && last?.time !== undefined) {
@@ -574,6 +588,7 @@ export function installTidy(rt, memory) {
     }
     if (bot.role !== prev?.role || bot.instructions !== prev?.instructions || bot.workDir !== prev?.workDir) {
       failures.delete(key)
+      profileVersion.set(key, (profileVersion.get(key) ?? 0) + 1)
       profileDirty.add(key)
     }
   })
@@ -606,6 +621,7 @@ export function installTidy(rt, memory) {
     if (typeof key === 'string') {
       failures.delete(key)
       profileDirty.delete(key)
+      profileVersion.delete(key)
     }
   }
   return { tidyView, tidyViewAsync, undoTidy, tidyNow, tidyTick: tick, forgetScope }

@@ -527,7 +527,10 @@ export function installReview(rt, memory) {
       // not repeated into the log.
       const badTopic = op === 'add' && rawTopic !== '' && topic === undefined
       const problem = op === 'add' || op === 'edit' ? entryProblem(text) : undefined
-      const teamNoise = (op === 'add' || op === 'edit') && scope.kind === 'team' ? teamRepoNoiseProblem(text) : undefined
+      const teamNoise = scope.kind === 'team' && (
+        op === 'add'
+        || (op === 'edit' && target !== undefined && teamRepoNoiseProblem(target.text) === undefined)
+      ) ? teamRepoNoiseProblem(text) : undefined
       const leftOut =
         op !== 'add' && target === undefined ? `it names entry ${change?.entry}, which is not listed` :
         op !== 'add' && isPinned(target) ? 'it changes an entry the user pinned' :

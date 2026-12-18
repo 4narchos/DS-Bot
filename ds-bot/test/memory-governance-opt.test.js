@@ -157,6 +157,7 @@ test('teamRepoNoiseProblem rejects single-repo volatile details while sparing st
   assert.equal(teamRepoNoiseProblem('Team release freeze is 13:00-15:00 CST.'), undefined)
   assert.equal(teamRepoNoiseProblem('Always reply in concise Chinese with short sentences.'), undefined)
   assert.equal(teamRepoNoiseProblem('Meeting room #12 is reserved for Friday demos.'), undefined)
+  assert.equal(teamRepoNoiseProblem('Target #100 people for the beta waitlist.'), undefined)
 })
 
 test('memory-review injects Bot instructions and AGENTS.md, gates team repo noise, and skips hidden Bots on catch-up', async (t) => {
@@ -456,4 +457,121 @@ test('update_bot counts skills inherited via packs and built-in catalog skills',
 
   const res = await env.tool('update_bot', { bot: 'Coder', role: 'Ops' }, 'm1')
   assert.match(res, /2 attached skills/)
+})
+
+test('agents-context rejects paths blocked by private Bot isolation and tidy discards stale profile results + triggers drift on AGENTS.md deletion', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'ds-bot-priv-agents-'))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+
+  const privDir = join(root, 'vault-priv')
+  mkdirSync(privDir, { recursive: true })
+  writeFileSync(join(privDir, 'AGENTS.md'), '# Private Vault Secret\n- DO_NOT_LEAK_PRIVATE\n')
+
+  // Public Bot whose workDir resolves to another Bot's private folder must be blocked.
+  const blockedIds = []
+  const fakeRt = {
+    real: async p => p,
+    workFolder: async () => undefined,
+    isPrivatePathBlocked: async (p, actorBotId) => {
+      blockedIds.push(actorBotId)
+      return p.startsWith(privDir) && actorBotId !== 'p4'
+    },
+  }
+  assert.equal(await resolveBotAgentsContext(fakeRt, { id: 'b2', workDir: privDir }), undefined)
+  assert.ok(blockedIds.includes('b2'))
+  assert.match((await resolveBotAgentsContext(fakeRt, { id: 'p4', workDir: privDir }))?.text ?? '', /DO_NOT_LEAK_PRIVATE/)
+
+  // Stale profile tidy result discarded when Bot profile changes mid-flight, AND
+  // deleting AGENTS.md triggers drift tidy on the next day.
+  const projDir = join(root, 'proj')
+  mkdirSync(projDir, { recursive: true })
+  writeFileSync(join(projDir, 'AGENTS.md'), '# Project\n- Keep builds green.\n')
+
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-stale-prof-'))
+  const b2Dir = join(home, 'memory', 'bots', 'b2')
+  mkdirSync(b2Dir, { recursive: true })
+  writeFileSync(join(b2Dir, 'MEMORY.md'), [
+    '# Memory',
+    '',
+    '- Important role A note [id: r001; added: 2026-10-01]',
+    '- Active note 2 [id: r002; added: 2026-10-01]',
+    '- Active note 3 [id: r003; added: 2026-10-01]',
+    '- Active note 4 [id: r004; added: 2026-10-01]',
+    '',
+    '## Index',
+  ].join('\n') + '\n')
+  const seed = JSON.parse(JSON.stringify(BASE_TEAM))
+  seed.bots.b2.workDir = projDir
+
+  let callCount = 0
+  let env
+  env = start({
+    seed,
+    home,
+    replies: async () => {
+      callCount += 1
+      if (callCount === 1) {
+        // While LLM is in flight for role B, revert Bot back to role A!
+        await env.rt.updateBot('b2', { role: 'Backend Engineer', instructions: 'Focus on host reliability.' }, 'm1')
+        return JSON.stringify({ changes: [{ op: 'retire', entry: 1, why: 'stale under role B' }] })
+      }
+      return JSON.stringify({ changes: [] })
+    },
+    config: { memoryTidy: false },
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+
+  // Change role A -> B, trigger profile tidy; mid-flight revert B -> A must discard stale retire!
+  await env.rt.updateBot('b2', { role: 'Temp Role B', instructions: 'Only B.' }, 'm1')
+  await env.rt.tidyMemoryTick()
+  assert.equal(callCount, 1)
+  assert.match(env.readMem('bots', 'b2', 'MEMORY.md'), /Important role A note/, 'stale mid-flight profile retire must be discarded')
+
+  // Dirty marker stayed set for the reverted profile -> next tick runs fresh tidy and commits cleanly.
+  await env.rt.tidyMemoryTick()
+  assert.equal(callCount, 2)
+  const tidiedBeforeDelete = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
+  assert.ok(tidiedBeforeDelete.agentsHash && tidiedBeforeDelete.agentsHash.length === 16)
+
+  // Delete AGENTS.md and advance day -> drift tidy must trigger even though current hash is now empty!
+  rmSync(join(projDir, 'AGENTS.md'))
+  writeFileSync(join(b2Dir, 'tidied.json'), JSON.stringify({ ...tidiedBeforeDelete, day: '2026-10-01', time: '2026-10-01T00:00:00.000Z' }))
+  await env.rt.tidyMemoryTick()
+  assert.equal(callCount, 3, 'deleting AGENTS.md must trigger drift tidy')
+})
+
+test('team memory auto-review allows editing pre-existing repo-ref team entry while still blocking new repo noise', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-team-edit-'))
+  const teamDir = join(home, 'memory', 'team')
+  mkdirSync(teamDir, { recursive: true })
+  writeFileSync(join(teamDir, 'shared.md'), '# Shared\n\n- Pre-existing note referencing issue #1234 pending [id: s001; added: 2026-10-01]\n')
+  const history = {
+    m1: [
+      { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Update that issue #1234 note to closed.' }] } } },
+      { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Updated.' }] } } } },
+    ],
+  }
+  const replies = [
+    JSON.stringify({
+      changes: [
+        { op: 'edit', entry: 1, text: 'Pre-existing note referencing issue #1234 resolved' },
+        { op: 'add', text: 'Brand new note about PR #5678 in src/host/memory.js:10', team: true },
+      ],
+    }),
+  ]
+  const env = start({
+    home,
+    history,
+    replies,
+    config: { memoryReview: true, memoryReviewDelayMs: 5, memoryReviewCatchupDelayMs: 10, memoryReviewCatchupSpacingMs: 0 },
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+
+  await until(() => env.requests.length >= 1 && env.rt.memoryReviews() === 0)
+  await settle(60)
+  const shared = env.readMem('team', 'shared.md')
+  assert.match(shared, /Pre-existing note referencing issue #1234 resolved/)
+  assert.doesNotMatch(shared, /PR #5678/)
 })
