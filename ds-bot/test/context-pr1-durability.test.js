@@ -3089,7 +3089,7 @@ test('#4057: a degraded checkpoint chain recovers when its first off ask is reje
   const big = 'Checkpoint chain context block. '.repeat(1_500)
   const shape400 = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
   const checkpointEfforts = []
-  const { rt, calls, runTurn } = await bootRealDshBot(t, {
+  const { rt, runTurn } = await bootRealDshBot(t, {
     contextWindow: 50_000,
     defaultMaxTokens: 4_000,
     checkRatio: 0.4,
