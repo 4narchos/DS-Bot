@@ -7,6 +7,7 @@
 // Usage:
 //   node scripts/release-auto-fixes.mjs --mode collect --base-ref origin/main --head-ref HEAD [--repo Fei-Craft/DS-Bot] [--extra-issues "1 2"] [--milestone-body-file pr.md] [--json]
 //   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--milestone-issues "1 2"] [--milestone-baseline-file snapshot.md --collect-file collect.json] [--expected-head-sha <scanned> --current-head-sha <latest>] [--json]
+//   node scripts/release-auto-fixes.mjs --mode apply-release-markers --body-file in.md --out-file out.md --release-mode daily|stable [--milestone-issues "1 2"]
 //   node scripts/release-auto-fixes.mjs --mode close-on-main --base-ref <before-sha> --head-ref <after-sha> [--repo ...] [--tip-remote origin --tip-branch main] [--dry-run] [--json]
 
 import { spawnSync } from 'node:child_process'
@@ -54,6 +55,7 @@ const SAFE_GIT_REF_RE = /^(?!-)[A-Za-z0-9._/~^@{}:\-]+$/u
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/iu
 const GRAPHQL_PR_BATCH_SIZE = 15
 const MAX_HISTORY_PAGES = 10
+const MAX_TIP_RECHECKS = 5
 
 function parseMs(iso) {
   const ms = Date.parse(String(iso ?? ''))
@@ -111,6 +113,21 @@ function isCommitAncestor(commitSha, targetRef, cwd = process.cwd()) {
   if (exists.status !== 0) return false
   const res = spawnSync('git', ['merge-base', '--is-ancestor', left, right], { cwd, encoding: 'utf8' })
   return res.status === 0
+}
+
+/**
+ * Commits a merged PR brought in through its merge commit (`merge^1..merge`, without the merge
+ * itself). Empty for squash/rebase merges and whenever the history is unavailable.
+ */
+function listPrIntroducedCommits(mergeSha, cwd = process.cwd()) {
+  const sha = String(mergeSha || '').trim().toLowerCase()
+  if (!HEX_SHA_RE.test(sha)) return []
+  const res = spawnSync('git', ['rev-list', `${sha}^1..${sha}`, '--'], { cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
+  if (res.status !== 0 || !res.stdout) return []
+  return res.stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim().toLowerCase())
+    .filter((s) => HEX_SHA_RE.test(s) && !s.startsWith(sha) && !sha.startsWith(s))
 }
 
 /**
@@ -887,6 +904,14 @@ export async function verifyMergedPrsAtMerge({
             skippedPrs.push({ pr: prNum, reason: 'missing-merge-commit' })
             continue
           }
+          // The merge commit can stay in history while the fix commits it introduced were
+          // reverted afterwards (e.g. `git revert <fix>` on main); the PR text then no longer
+          // describes code in this range, so it loses its closing authority.
+          if (mergeSha && revertedShas?.size > 0
+            && listPrIntroducedCommits(mergeSha, cwd).some((s) => isShaInSet(s, revertedShas))) {
+            skippedPrs.push({ pr: prNum, reason: 'pr-commits-reverted' })
+            continue
+          }
         } else if (requireDevBaseWhenNoLocalHead) {
           const baseRefName = String(pr.baseRefName || pr.base?.ref || '')
           if (baseRefName !== 'dev') {
@@ -1177,8 +1202,10 @@ function isBlankLine(line) {
  * Locate generated `<!-- auto-fixes -->` / `<!-- milestone-fixes -->` blocks on visible top-level
  * Markdown lines only (markers inside fenced/indented code or blockquotes are user examples).
  * A complete block holds only `Fixes #N` / blank lines between its markers. A start marker whose
- * end marker was deleted owns just the contiguous `Fixes #N` lines right after it (and an orphan
- * end marker the contiguous lines right before it), so user text is never swallowed.
+ * end marker was deleted owns the contiguous `Fixes #N` lines after it (blank lines directly after
+ * the marker allowed), and an orphan end marker the contiguous lines right before it, so user
+ * text is never swallowed. When other text is glued to such a partial block its ownership is
+ * unclear and the block is flagged `ambiguous` so writers abort instead of guessing.
  */
 function locateGeneratedBlocks(body, kind) {
   const spec = GENERATED_BLOCK_SPECS[kind]
@@ -1187,6 +1214,7 @@ function locateGeneratedBlocks(body, kind) {
   const text = (i) => lines[i].replace(/\r$/u, '')
   const visible = (i) => i >= 0 && i < lines.length && !mask[i]
   const isFixesLine = (i) => visible(i) && GENERATED_FIXES_LINE_RE.test(text(i))
+  const isBlankAt = (i) => i >= 0 && i < lines.length && BLANK_LINE_RE.test(text(i))
   const issuesIn = (from, to) => {
     const nums = []
     for (let k = from; k <= to; k += 1) {
@@ -1212,13 +1240,19 @@ function locateGeneratedBlocks(body, kind) {
         if (!GENERATED_FIXES_LINE_RE.test(tj) && !BLANK_LINE_RE.test(tj)) break
       }
       if (end !== -1) {
-        blocks.push({ start: i, end, complete: true, issues: issuesIn(i + 1, end - 1) })
+        blocks.push({ start: i, end, complete: true, ambiguous: false, issues: issuesIn(i + 1, end - 1) })
         i = end
         continue
       }
+      let first = i + 1
+      while (visible(first) && isBlankAt(first)) first += 1
       let last = i
-      while (isFixesLine(last + 1)) last += 1
-      blocks.push({ start: i, end: last, complete: false, issues: issuesIn(i + 1, last) })
+      if (isFixesLine(first)) {
+        last = first
+        while (isFixesLine(last + 1)) last += 1
+      }
+      const ambiguous = last + 1 < lines.length && !isBlankAt(last + 1)
+      blocks.push({ start: i, end: last, complete: false, ambiguous, issues: issuesIn(i + 1, last) })
       i = last
       continue
     }
@@ -1226,20 +1260,32 @@ function locateGeneratedBlocks(body, kind) {
       const floor = blocks.length > 0 ? blocks[blocks.length - 1].end + 1 : 0
       let first = i
       while (first - 1 >= floor && isFixesLine(first - 1)) first -= 1
-      blocks.push({ start: first, end: i, complete: false, issues: issuesIn(first, i - 1) })
+      const ambiguous = first - 1 >= floor && !isBlankAt(first - 1)
+      blocks.push({ start: first, end: i, complete: false, ambiguous, issues: issuesIn(first, i - 1) })
     }
   }
   return blocks
 }
 
+function ambiguousGeneratedBlockError(kind, block) {
+  const err = new Error(
+    `Ambiguous <!-- ${kind}-fixes --> block at line ${block.start + 1}: a partial generated block is glued to other text, refusing to rewrite the body.`,
+  )
+  err.code = 'AMBIGUOUS_GENERATED_BLOCK'
+  return err
+}
+
 /**
  * Replace the first located generated block of `kind` (preferring a complete one) with
  * `replacementLines` and remove every other one; with `replacementLines === null` remove them
- * all. Only the removed lines and the blank-line seam they leave are touched.
+ * all. Only the removed lines and the blank-line seam they leave are touched. Throws
+ * `AMBIGUOUS_GENERATED_BLOCK` when a partial block's ownership is unclear (fail closed).
  */
 function rewriteGeneratedBlocks(body, kind, replacementLines = null) {
   const blocks = locateGeneratedBlocks(body, kind)
   if (blocks.length === 0) return { body, found: false }
+  const ambiguous = blocks.find((b) => b.ambiguous)
+  if (ambiguous) throw ambiguousGeneratedBlockError(kind, ambiguous)
   const target = replacementLines ? (blocks.find((b) => b.complete) || blocks[0]) : null
   const out = body.split('\n')
   let trailing = false
@@ -1382,6 +1428,42 @@ export function reconcileAutoFixesBlock(body = '', issueNumbers = [], repo = DEF
   return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`
 }
 
+export const DAILY_TRAIN_MARKER = '<!-- daily-train -->'
+
+/**
+ * Set the cut-release `<!-- milestone-fixes -->` block to exactly `issueNumbers` through the same
+ * locator reconcile-pr uses (marker examples in code stay untouched); remove it when empty.
+ */
+export function setMilestoneFixesBlock(body = '', issueNumbers = []) {
+  const prev = typeof body === 'string' ? body : ''
+  const nums = [...new Set(
+    (issueNumbers || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0),
+  )].sort((a, b) => a - b)
+  const replacement = nums.length > 0
+    ? [MILESTONE_FIXES_START, ...nums.map((n) => `Fixes #${n}`), MILESTONE_FIXES_END]
+    : null
+  const { body: next, found } = rewriteGeneratedBlocks(prev, 'milestone', replacement)
+  if (found || !replacement) return next
+  const trimmed = prev.trimEnd()
+  const block = replacement.join('\n')
+  return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`
+}
+
+/**
+ * cut-release's update of an existing release PR body: toggle the `<!-- daily-train -->` marker
+ * for the release mode and set the `<!-- milestone-fixes -->` block to the Milestone issues.
+ */
+export function applyReleaseBodyMarkers(body = '', { mode = 'stable', milestoneIssues = [] } = {}) {
+  let next = typeof body === 'string' ? body : ''
+  if (mode === 'daily') {
+    if (!next.includes(DAILY_TRAIN_MARKER)) next = `${next.trimEnd()}\n\n${DAILY_TRAIN_MARKER}\n`
+  } else if (next.includes(DAILY_TRAIN_MARKER)) {
+    next = next.replace(/\n*<!-- daily-train -->\n*/gu, '\n\n').replace(/^\n+/u, '')
+    if (next.endsWith('\n\n')) next = `${next.trimEnd()}\n`
+  }
+  return setMilestoneFixesBlock(next, milestoneIssues)
+}
+
 /**
  * Fetch `refs/heads/<branch>` from `remote` and return its current tip SHA ('' on any failure),
  * so close-on-main can re-verify against the latest main right before writing.
@@ -1471,16 +1553,23 @@ export async function closeMissedIssuesOnMain({
 
   let verifiedTip = headSha
   let verifiedTipIssues = new Set(collected.issues)
+  // Re-verify against the latest main tip until two consecutive reads agree, so the evidence used
+  // for a close always matches the tip read right before the PATCH (a revert pushed while the
+  // re-verification ran is never missed). An unresolvable, rewritten, or constantly moving tip
+  // skips the write.
   const recheckAtCurrentTip = async (issueNum) => {
     if (typeof resolveCurrentTip !== 'function') return null
-    let tip = ''
-    try {
-      tip = String(await resolveCurrentTip() || '').trim().toLowerCase()
-    } catch {
-      tip = ''
+    const readTip = async () => {
+      try {
+        return String(await resolveCurrentTip() || '').trim().toLowerCase()
+      } catch {
+        return ''
+      }
     }
-    if (!HEX_SHA_RE.test(tip)) return 'main-tip-unresolved'
-    if (tip !== verifiedTip) {
+    for (let attempt = 0; attempt < MAX_TIP_RECHECKS; attempt += 1) {
+      const tip = await readTip()
+      if (!HEX_SHA_RE.test(tip)) return 'main-tip-unresolved'
+      if (tip === verifiedTip) return verifiedTipIssues.has(issueNum) ? null : 'not-fixed-at-main-tip'
       if (!headSha || !isCommitAncestor(headSha, tip, cwd)) return 'main-tip-diverged'
       try {
         const atTip = await collectClosingIssuesForRelease({
@@ -1498,7 +1587,7 @@ export async function closeMissedIssuesOnMain({
         return 'main-tip-recheck-failed'
       }
     }
-    return verifiedTipIssues.has(issueNum) ? null : 'not-fixed-at-main-tip'
+    return 'main-tip-unstable'
   }
 
   for (const issueNum of collected.issues) {
@@ -1531,21 +1620,29 @@ export async function closeMissedIssuesOnMain({
     const prRefs = (collected.sourcesByIssue[String(issueNum)] || []).filter((s) => s.startsWith('PR #'))
     const refText = prRefs.length > 0 ? `${prRefs.join(', ')} / \`${shortHead}\`` : `\`${shortHead}\``
     const comment = `已随 \`main\`（${refText}）合入修复，自动关闭。如在最新版本仍复现欢迎补充信息重新打开。`
+    let commentError = null
     if (!dryRun) {
-      await githubJson(`${base}/repos/${repo}/issues/${String(issueNum)}/comments`, {
-        token,
-        method: 'POST',
-        body: { body: comment },
-        fetchImpl,
-      })
+      // Close first: the explanatory comment only follows a successful close, so a failed or
+      // skipped close never leaves a misleading "closed" comment behind.
       await githubJson(`${base}/repos/${repo}/issues/${String(issueNum)}`, {
         token,
         method: 'PATCH',
         body: { state: 'closed', state_reason: 'completed' },
         fetchImpl,
       })
+      try {
+        await githubJson(`${base}/repos/${repo}/issues/${String(issueNum)}/comments`, {
+          token,
+          method: 'POST',
+          body: { body: comment },
+          fetchImpl,
+        })
+      } catch (err) {
+        commentError = err?.message || String(err)
+        process.stderr.write(`::warning::Closed #${issueNum} but failed to post the explanation comment: ${commentError}\n`)
+      }
     }
-    closed.push({ issue: issueNum, sources: prRefs, dryRun })
+    closed.push({ issue: issueNum, sources: prRefs, dryRun, ...(commentError ? { commentError } : {}) })
   }
 
   return {
@@ -1574,6 +1671,7 @@ function parseCliArgs(argv) {
     currentHeadSha: null,
     tipRemote: 'origin',
     tipBranch: 'main',
+    releaseMode: '',
     dryRun: false,
     allowApiFailure: false,
     json: false,
@@ -1604,6 +1702,7 @@ function parseCliArgs(argv) {
     else if (arg === '--current-head-sha') opts.currentHeadSha = next().trim().toLowerCase()
     else if (arg === '--tip-remote') opts.tipRemote = next()
     else if (arg === '--tip-branch') opts.tipBranch = next()
+    else if (arg === '--release-mode') opts.releaseMode = next()
     else if (arg === '--dry-run') opts.dryRun = true
     else if (arg === '--allow-api-failure') opts.allowApiFailure = true
     else if (arg === '--json') opts.json = true
@@ -1720,7 +1819,14 @@ async function main() {
         })]
       }
     }
-    const next = reconcileAutoFixesBlock(prev, issues, opts.repo, { milestoneIssues })
+    let next
+    try {
+      next = reconcileAutoFixesBlock(prev, issues, opts.repo, { milestoneIssues })
+    } catch (err) {
+      if (err?.code !== 'AMBIGUOUS_GENERATED_BLOCK') throw err
+      abortRewrite('ambiguous-generated-block', err.message)
+      return
+    }
     writeFileSync(opts.outFile, next, 'utf8')
     const summary = {
       changed: next !== prev,
@@ -1734,6 +1840,25 @@ async function main() {
     } else {
       process.stdout.write(`changed=${summary.changed} issues=${summary.issues.length} scannedPrs=${summary.scannedPrs}\n`)
     }
+    return
+  }
+
+  if (opts.mode === 'apply-release-markers') {
+    if (!opts.bodyFile || !opts.outFile || !['daily', 'stable'].includes(opts.releaseMode)) {
+      throw new Error('--mode apply-release-markers requires --body-file, --out-file and --release-mode daily|stable')
+    }
+    const prev = readFileSync(opts.bodyFile, 'utf8')
+    let next
+    try {
+      next = applyReleaseBodyMarkers(prev, { mode: opts.releaseMode, milestoneIssues: opts.milestoneIssues || [] })
+    } catch (err) {
+      if (err?.code !== 'AMBIGUOUS_GENERATED_BLOCK') throw err
+      process.stderr.write(`::error::Refusing to rewrite the release PR body: ${err.message}\n`)
+      process.exitCode = 1
+      return
+    }
+    writeFileSync(opts.outFile, next, 'utf8')
+    process.stdout.write(`changed=${next !== prev}\n`)
     return
   }
 

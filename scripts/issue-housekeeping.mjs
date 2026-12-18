@@ -44,7 +44,7 @@ export const TRUSTED_BOT_LOGINS = Object.freeze(new Set([
   'github-actions[bot]',
 ]))
 
-const DUPLICATE_REF_RE = /(?:duplicate\s+of|duplicates?|dup\s+of|重复(?:单)?(?:[:：]\s*原单)?|原单(?:为|是)?)\s*#(\d+)\b/giu
+const DUPLICATE_REF_RE = /(?:duplicate\s+of|duplicates?|dup\s+of|重复(?:单)?(?:[:：]\s*原单)?|原单(?:为|是)?)\s*(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/giu
 const DUPLICATE_NEG_RE = /(?:\b(?:not|nor|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|no\s+longer|never|neither|no\s+(?:a\s+)?(?:duplicates?|dup)|different\s+(?:root\s+cause|issue|bug|problem))\b|不是|并非|非重复|不同根|根因不同|不同问题)/iu
 const DUPLICATE_UNCERTAIN_RE = /(?:\b(?:whether|maybe|possibly|probably)\b|[?？])/iu
 const DUPLICATE_TOPIC_RE = /(?:\b(?:duplicates?|dup|different\s+(?:root\s+cause|issue|bug|problem))\b|重复|原单|不同根|根因不同|不同问题)/iu
@@ -54,6 +54,12 @@ const DUPLICATE_TOPIC_RE = /(?:\b(?:duplicates?|dup|different\s+(?:root\s+cause|
 const DUPLICATE_NEG_CONTINUATION_RE = /^(?:or|nor|neither|或|或者|也不|亦非)(?:\b|(?=\s|#|$))/iu
 const DUPLICATE_CORRECTION_RE = /(?:\b(?:actually|rather|instead|in\s+fact|but|really|correction)\b|实际|其实|而是|应为|应该是|更正|改为)/iu
 const ISSUE_REF_RE = /#(\d{1,6})\b/gu
+// Issue reference inside a maintainer duplicate comment, keeping an explicit `owner/repo` prefix.
+const CLAUSE_ISSUE_REF_RE = /(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d{1,6})\b/gu
+// A clause right after a positive duplicate clause that only lists more targets
+// (`Duplicate of #99, #100` / `…, and #100`) extends the same claim.
+const DUPLICATE_TARGET_CONTINUATION_RE = /^(?:(?:and|or|plus|also|&|和|及|以及|或|或者|、)\s*)?(?:of\s+)?(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d/iu
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u
 const BRANCH_ISSUE_RE = /^(?:fix|feat|feature|bug|bugfix|hotfix|docs|chore|refactor|perf|test|ci|issue|issues|wt|t3)\/(?:(?:hot|fix|feat|issue|gh|review|s\d+)[-_])?(\d{1,6})(?=[-_\/]|$)/iu
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -281,7 +287,9 @@ export function evaluateNeedsInfoIssue({
     return { action: 'skip', reason: 'author-replied-awaiting-triage' }
   }
 
-  if (latestWarningMs !== null && (latestHumanCommentMs === null || latestHumanCommentMs <= latestWarningMs)) {
+  // A human comment in the same second as the reminder cannot be proven to precede it, so it
+  // counts as activity after the reminder (fail closed: never expire into a close).
+  if (latestWarningMs !== null && (latestHumanCommentMs === null || latestHumanCommentMs < latestWarningMs)) {
     const daysSinceWarn = (nowMs - latestWarningMs) / DAY_MS
     if (daysSinceWarn >= closeAfterWarnDays) {
       return {
@@ -349,7 +357,39 @@ function joinMarkdownSoftBreaks(stripped, sentinel = '\x1f') {
   return logical
 }
 
-function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
+/**
+ * Canonical issue key: a plain number for an issue in `repo`, `owner/repo#N` for another
+ * repository, so a cross-repository canonical is never looked up as this repository's
+ * same-numbered issue.
+ */
+function canonicalKey(refRepo, num, repo) {
+  if (!refRepo || String(refRepo).toLowerCase() === String(repo || '').toLowerCase()) return num
+  return `${refRepo}#${num}`
+}
+
+/** Split a canonical key back into `{ repo, number }` (`null` when malformed). */
+export function parseCanonicalKey(key, repo = DEFAULT_REPO) {
+  if (typeof key === 'number') return Number.isSafeInteger(key) && key > 0 ? { repo, number: key } : null
+  const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/u.exec(String(key))
+  return m ? { repo: m[1], number: Number(m[2]) } : null
+}
+
+function formatCanonicalRef(key) {
+  return typeof key === 'number' ? `#${key}` : String(key)
+}
+
+/** Repository slug of an issue payload from a timeline event ('' when it does not say). */
+function issueObjectRepo(obj) {
+  if (!obj || typeof obj !== 'object') return ''
+  const named = String(obj.repository?.full_name || obj.repository?.nameWithOwner || '').trim()
+  if (REPO_SLUG_RE.test(named)) return named
+  const api = /\/repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)\/?$/u.exec(String(obj.repository_url || '').trim())
+  if (api) return api[1]
+  const html = /^https?:\/\/[^/]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/\d+/u.exec(String(obj.html_url || '').trim())
+  return html ? html[1] : ''
+}
+
+function analyzeMaintainerDuplicateComment(text, selfNum = 0, repo = DEFAULT_REPO) {
   const claims = new Set()
   const retracts = new Set()
   let retractAll = false
@@ -363,18 +403,21 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
     if (DUPLICATE_UNCERTAIN_RE.test(line)) continue
 
     let prevClauseNegatedDup = false
+    let prevClausePositiveDup = false
     const clauses = line.split(/[.,;。，；]+/u).map((c) => c.trim()).filter(Boolean)
     for (const clause of clauses) {
       const refsInClause = []
-      for (const m of clause.matchAll(ISSUE_REF_RE)) {
-        const n = Number(m[1])
-        if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) refsInClause.push(n)
+      for (const m of clause.matchAll(CLAUSE_ISSUE_REF_RE)) {
+        const n = Number(m[2])
+        const key = canonicalKey(m[1], n, repo)
+        if (Number.isSafeInteger(n) && n > 0 && key !== selfNum) refsInClause.push(key)
       }
 
       const hasNeg = (prevClauseNegatedDup && DUPLICATE_NEG_CONTINUATION_RE.test(clause)) || DUPLICATE_NEG_RE.test(clause)
       const hasTopic = DUPLICATE_TOPIC_RE.test(clause)
       if (hasNeg && hasTopic) {
         prevClauseNegatedDup = true
+        prevClausePositiveDup = false
         if (refsInClause.length > 0) {
           for (const n of refsInClause) retracts.add(n)
         } else {
@@ -387,14 +430,16 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
       // or continuation `Not a duplicate of #99, #100`).
       if (hasNeg && refsInClause.length > 0) {
         prevClauseNegatedDup = true
+        prevClausePositiveDup = false
         for (const n of refsInClause) retracts.add(n)
         continue
       }
 
       const positiveMatches = []
       for (const m of clause.matchAll(DUPLICATE_REF_RE)) {
-        const n = Number(m[1])
-        if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) positiveMatches.push(n)
+        const n = Number(m[2])
+        const key = canonicalKey(m[1], n, repo)
+        if (Number.isSafeInteger(n) && n > 0 && key !== selfNum) positiveMatches.push(key)
       }
       if (positiveMatches.length > 0) {
         // A positive phrase directly after a negated duplicate clause is only a firm new
@@ -402,7 +447,11 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
         // (`Not a duplicate of #99, a duplicate of #100`) and it is conservatively skipped.
         if (prevClauseNegatedDup && !DUPLICATE_CORRECTION_RE.test(clause)) continue
         prevClauseNegatedDup = false
+        prevClausePositiveDup = true
+        // Any other issue named in the same clause (`Duplicate of #99 and #100`) leaves the target
+        // unclear: claim them all so the conflicting set fails closed instead of taking the first.
         for (const n of positiveMatches) claims.add(n)
+        for (const n of refsInClause) claims.add(n)
         continue
       }
 
@@ -410,7 +459,12 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
         for (const n of refsInClause) retracts.add(n)
         continue
       }
+      if (prevClausePositiveDup && refsInClause.length > 0 && DUPLICATE_TARGET_CONTINUATION_RE.test(clause)) {
+        for (const n of refsInClause) claims.add(n)
+        continue
+      }
       prevClauseNegatedDup = false
+      prevClausePositiveDup = false
     }
   }
 
@@ -431,18 +485,29 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
  * and conflicting targets fail closed (return `[]`) instead of auto-closing on ambiguity.
  * External comments and untrusted bodies are never trusted to close issues.
  */
-function extractDuplicateEventTarget(ev, selfNum) {
+function extractDuplicateEventTarget(ev, selfNum, repo) {
+  const inRepo = (slug) => !slug || slug.toLowerCase() === String(repo || '').toLowerCase()
   const canonicalNum = Number(ev?.canonical?.number || 0)
   if (Number.isSafeInteger(canonicalNum) && canonicalNum > 0) {
-    // If `ev.canonical` is present and points to `selfNum`, this issue is the canonical target,
-    // not the duplicate — never reverse the relationship onto `ev.duplicate`.
-    return canonicalNum === selfNum ? 0 : canonicalNum
+    const canonicalRepo = issueObjectRepo(ev.canonical)
+    // If `ev.canonical` is this very issue, this issue is the canonical target, not the
+    // duplicate — never reverse the relationship onto `ev.duplicate`.
+    if (inRepo(canonicalRepo) && canonicalNum === selfNum) return { target: 0, selfCanonical: true }
+    // When the event names its duplicate side, it must be this issue (same number and repo).
+    if (ev?.duplicate && (Number(ev.duplicate.number || 0) !== selfNum || !inRepo(issueObjectRepo(ev.duplicate)))) {
+      return { target: 0, selfCanonical: false }
+    }
+    return { target: canonicalKey(canonicalRepo, canonicalNum, repo), selfCanonical: false }
   }
-  const fallback = Number(ev?.duplicate?.number || ev?.source?.issue?.number || 0)
-  return Number.isSafeInteger(fallback) && fallback > 0 && fallback !== selfNum ? fallback : 0
+  const fallbackObj = ev?.duplicate?.number ? ev.duplicate : ev?.source?.issue
+  const fallback = Number(fallbackObj?.number || 0)
+  if (!Number.isSafeInteger(fallback) || fallback <= 0) return { target: 0, selfCanonical: false }
+  const fallbackRepo = issueObjectRepo(fallbackObj)
+  if (inRepo(fallbackRepo) && fallback === selfNum) return { target: 0, selfCanonical: false }
+  return { target: canonicalKey(fallbackRepo, fallback, repo), selfCanonical: false }
 }
 
-export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comments = [] } = {}) {
+export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comments = [], repo = DEFAULT_REPO } = {}) {
   const selfNum = Number(issue?.number || 0)
   let latestReopenedMs = null
   const stream = []
@@ -454,15 +519,15 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
       if (evMs === null) return []
       latestReopenedMs = Math.max(latestReopenedMs ?? 0, evMs)
     } else if (ev?.event === 'marked_as_duplicate') {
-      const target = extractDuplicateEventTarget(ev, selfNum)
-      if (target > 0) {
+      const { target } = extractDuplicateEventTarget(ev, selfNum, repo)
+      if (target) {
         stream.push({ kind: 'mark', target, ms: evMs, tiePriority: 0, seq: seq++ })
       }
     } else if (ev?.event === 'unmarked_as_duplicate') {
-      const target = extractDuplicateEventTarget(ev, selfNum)
-      if (target > 0) {
+      const { target, selfCanonical } = extractDuplicateEventTarget(ev, selfNum, repo)
+      if (target) {
         stream.push({ kind: 'unmark', target, ms: evMs, tiePriority: 2, seq: seq++ })
-      } else if (!ev?.canonical?.number || Number(ev.canonical.number) !== selfNum) {
+      } else if (!selfCanonical) {
         stream.push({ kind: 'unmark_all', ms: evMs, tiePriority: 2, seq: seq++ })
       }
     }
@@ -471,7 +536,7 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
   for (const comment of comments || []) {
     if (!isMaintainerComment(comment)) continue
     const commentMs = parseMs(comment.created_at)
-    const parsed = analyzeMaintainerDuplicateComment(String(comment.body || ''), selfNum)
+    const parsed = analyzeMaintainerDuplicateComment(String(comment.body || ''), selfNum, repo)
     // Split each comment into independent claim and retraction operations so that, at an exact
     // same-second tie, every retraction (from any comment) runs after every claim and wins.
     if (parsed.claims.size > 0) {
@@ -589,10 +654,10 @@ export function evaluateDuplicateIssue({
   for (const num of canonicalNumbers) {
     const target = canonicalIssuesByNum.get(num)
     if (!target || target.pull_request) {
-      return { action: 'skip', reason: `canonical-unresolved:#${num}` }
+      return { action: 'skip', reason: `canonical-unresolved:${formatCanonicalRef(num)}` }
     }
     if (target.state !== 'closed' || target.state_reason !== 'completed') {
-      return { action: 'skip', reason: `canonical-not-completed:#${num}(${target.state}/${target.state_reason || 'none'})` }
+      return { action: 'skip', reason: `canonical-not-completed:${formatCanonicalRef(num)}(${target.state}/${target.state_reason || 'none'})` }
     }
     verifiedCompleted.push(num)
   }
@@ -622,7 +687,7 @@ export function buildNeedsInfoCloseComment() {
 }
 
 export function buildDuplicateCloseComment(canonicalNumbers = []) {
-  const refs = canonicalNumbers.map((n) => `#${n}`).join(' / ')
+  const refs = canonicalNumbers.map(formatCanonicalRef).join(' / ')
   return [
     `重复单：对应原单 ${refs} 已修复并关闭，现自动同步关闭本单。如在最新版本仍复现欢迎补充信息重新打开。`,
     '',
@@ -1059,12 +1124,35 @@ export async function runIssueHousekeeping({
         return false
       }
       remainingBudget -= 1
-      await exec(fresh)
-    } else {
-      remainingBudget -= 1
+      const extra = await exec(fresh)
+      actions.push({ ...entry, dryRun, ...(extra || {}) })
+      return true
     }
+    remainingBudget -= 1
     actions.push({ ...entry, dryRun })
     return true
+  }
+
+  // Close first; the explanatory comment only follows a successful close, so a failed close never
+  // leaves a "closing" comment behind. A failed comment after the close is reported, not retried.
+  const closeThenComment = async (issueNumber, commentBody) => {
+    await githubJson(`${base}/repos/${repo}/issues/${String(issueNumber)}`, {
+      ...reqOpts,
+      method: 'PATCH',
+      body: { state: 'closed', state_reason: 'not_planned' },
+    })
+    try {
+      await githubJson(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments`, {
+        ...reqOpts,
+        method: 'POST',
+        body: { body: commentBody },
+      })
+      return null
+    } catch (err) {
+      const commentError = err?.message || String(err)
+      process.stderr.write(`::warning::Closed #${issueNumber} but failed to post the explanation comment: ${commentError}\n`)
+      return { commentError }
+    }
   }
 
   const fetchIssueOrNull = async (num) => {
@@ -1078,6 +1166,25 @@ export async function runIssueHousekeeping({
       if (err?.status === 404 || err?.status === 410) return null
       throw err
     }
+  }
+
+  // Canonical issues may live in another repository (`owner/repo#N`); read them from there and
+  // fail closed unless the payload is unmistakably that issue.
+  const fetchCanonicalIssueOrNull = async (key) => {
+    const ref = parseCanonicalKey(key, repo)
+    if (!ref) return null
+    if (ref.repo.toLowerCase() === repo.toLowerCase()) return fetchIssueOrNull(ref.number)
+    let data
+    try {
+      ({ data } = await githubJson(`${base}/repos/${ref.repo}/issues/${String(ref.number)}`, reqOpts))
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 410) return null
+      throw err
+    }
+    if (!data || typeof data !== 'object' || Number(data.number) !== ref.number) return null
+    const reportedRepo = /\/repos\/([^/]+\/[^/]+?)\/?$/u.exec(String(data.repository_url || ''))?.[1]
+    if (reportedRepo && reportedRepo.toLowerCase() !== ref.repo.toLowerCase()) return null
+    return data
   }
 
   const fetchFreshIssue = async (num) => {
@@ -1101,21 +1208,9 @@ export async function runIssueHousekeeping({
     }
   }
 
+  // Both revalidators run the slow GraphQL linked-PR query first and re-read the issue state, the
+  // open PR list, and the issue comments/events last, right before the write.
   const revalidateDuplicate = async (issueNumber, expectedCanonicals) => {
-    const freshIssue = await fetchFreshIssue(issueNumber)
-    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
-    const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
-    if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
-    const [timelineEvents, comments] = await Promise.all([
-      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/timeline?per_page=100`, reqOpts),
-      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
-    ])
-    const canonicalNumbers = extractCanonicalIssueNumbers({ issue: freshIssue, timelineEvents, comments })
-    if (canonicalNumbers.join(',') !== expectedCanonicals.join(',')) {
-      return { action: 'skip', reason: 'canonical-changed' }
-    }
-    const freshCanonicals = new Map()
-    for (const num of canonicalNumbers) freshCanonicals.set(num, await fetchIssueOrNull(num))
     const nativeLinkedOpenPrCheck = await fetchIssueNativeLinkedOpenPrs({
       apiBase: base,
       repo,
@@ -1124,6 +1219,20 @@ export async function runIssueHousekeeping({
       allowedOrigin,
       fetchImpl,
     })
+    const [timelineEvents, comments] = await Promise.all([
+      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/timeline?per_page=100`, reqOpts),
+      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
+    ])
+    const canonicalNumbers = extractCanonicalIssueNumbers({ issue: { number: issueNumber }, timelineEvents, comments, repo })
+    if (canonicalNumbers.join(',') !== expectedCanonicals.join(',')) {
+      return { action: 'skip', reason: 'canonical-changed' }
+    }
+    const freshCanonicals = new Map()
+    for (const num of canonicalNumbers) freshCanonicals.set(num, await fetchCanonicalIssueOrNull(num))
+    const freshIssue = await fetchFreshIssue(issueNumber)
+    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
+    const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
+    if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
     return evaluateDuplicateIssue({
       issue: freshIssue,
       canonicalNumbers,
@@ -1135,14 +1244,6 @@ export async function runIssueHousekeeping({
   }
 
   const revalidateNeedsInfo = async (issueNumber) => {
-    const freshIssue = await fetchFreshIssue(issueNumber)
-    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
-    const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
-    if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
-    const [events, comments] = await Promise.all([
-      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/events?per_page=100`, reqOpts),
-      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
-    ])
     const nativeLinkedOpenPrCheck = await fetchIssueNativeLinkedOpenPrs({
       apiBase: base,
       repo,
@@ -1151,6 +1252,14 @@ export async function runIssueHousekeeping({
       allowedOrigin,
       fetchImpl,
     })
+    const freshIssue = await fetchFreshIssue(issueNumber)
+    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
+    const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
+    if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
+    const [events, comments] = await Promise.all([
+      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/events?per_page=100`, reqOpts),
+      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
+    ])
     return evaluateNeedsInfoIssue({
       issue: freshIssue,
       events,
@@ -1172,10 +1281,10 @@ export async function runIssueHousekeeping({
       paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/timeline?per_page=100`, reqOpts),
       paginate(`${base}/repos/${repo}/issues/${String(issue.number)}/comments?per_page=100`, reqOpts),
     ])
-    const canonicalNumbers = extractCanonicalIssueNumbers({ issue, timelineEvents, comments })
+    const canonicalNumbers = extractCanonicalIssueNumbers({ issue, timelineEvents, comments, repo })
     for (const num of canonicalNumbers) {
       if (canonicalCache.has(num)) continue
-      canonicalCache.set(num, await fetchIssueOrNull(num))
+      canonicalCache.set(num, await fetchCanonicalIssueOrNull(num))
     }
     let verdict = evaluateDuplicateIssue({
       issue,
@@ -1199,18 +1308,7 @@ export async function runIssueHousekeeping({
       const expectedCanonicals = [...verdict.canonicalNumbers]
       const acted = await takeAction({ kind: 'duplicate', action: 'close', issue: issue.number, ...verdict }, {
         revalidate: () => revalidateDuplicate(issue.number, expectedCanonicals),
-        exec: async () => {
-          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
-            ...reqOpts,
-            method: 'POST',
-            body: { body: buildDuplicateCloseComment(expectedCanonicals) },
-          })
-          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}`, {
-            ...reqOpts,
-            method: 'PATCH',
-            body: { state: 'closed', state_reason: 'not_planned' },
-          })
-        },
+        exec: () => closeThenComment(issue.number, buildDuplicateCloseComment(expectedCanonicals)),
       })
       if (acted) closedIssues.add(issue.number)
     } else {
@@ -1265,18 +1363,7 @@ export async function runIssueHousekeeping({
     } else if (verdict.action === 'close') {
       await takeAction({ kind: 'needs-info', action: 'close', issue: issue.number, ...verdict }, {
         revalidate: () => revalidateNeedsInfo(issue.number),
-        exec: async () => {
-          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
-            ...reqOpts,
-            method: 'POST',
-            body: { body: buildNeedsInfoCloseComment() },
-          })
-          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}`, {
-            ...reqOpts,
-            method: 'PATCH',
-            body: { state: 'closed', state_reason: 'not_planned' },
-          })
-        },
+        exec: () => closeThenComment(issue.number, buildNeedsInfoCloseComment()),
       })
     } else {
       skipped.push({ kind: 'needs-info', issue: issue.number, reason: verdict.reason })

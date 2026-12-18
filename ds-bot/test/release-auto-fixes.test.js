@@ -633,28 +633,28 @@ describe('release-auto-fixes', () => {
       assert.equal(graphqlAttempts, 2, 'read-only GraphQL 502 must retry once')
       assert.deepEqual(collected.issues, [801, 802, 804])
 
-      // Verify POST comment never retries on 502
-      await assert.rejects(
-        () => closeMissedIssuesOnMain({
-          baseRef: baseSha,
-          headRef: headSha,
-          repo: 'Fei-Craft/DS-Bot',
-          token: 'fake',
-          cwd: dir,
-          fetchImpl: async (url, init = {}) => {
-            const method = init.method || 'GET'
-            if (url.endsWith('/graphql')) return handleGraphqlPrQuery(init.body, prMap)
-            if (method === 'GET' && /\/issues\/\d+$/u.test(url)) return jsonResponse({ number: 801, state: 'open' })
-            if (method === 'POST') {
-              postAttempts += 1
-              return { ok: false, status: 502, text: async () => '<html>Bad Gateway</html>' }
-            }
-            return jsonResponse({ ok: true })
-          },
-        }),
-        /502/u,
-      )
-      assert.equal(postAttempts, 1, 'non-idempotent POST comment must never retry on 5xx')
+      // Verify POST comment never retries on 502 (the close already succeeded, so the failed
+      // comment is reported on the closed entry instead of aborting the remaining closures).
+      const commentFailed = await closeMissedIssuesOnMain({
+        baseRef: baseSha,
+        headRef: headSha,
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake',
+        cwd: dir,
+        fetchImpl: async (url, init = {}) => {
+          const method = init.method || 'GET'
+          if (url.endsWith('/graphql')) return handleGraphqlPrQuery(init.body, prMap)
+          if (method === 'GET' && /\/issues\/\d+$/u.test(url)) return jsonResponse({ number: 801, state: 'open' })
+          if (method === 'POST') {
+            postAttempts += 1
+            return { ok: false, status: 502, text: async () => '<html>Bad Gateway</html>' }
+          }
+          return jsonResponse({ ok: true })
+        },
+      })
+      assert.ok(commentFailed.closed.length > 0)
+      assert.equal(postAttempts, commentFailed.closed.length, 'non-idempotent POST comment must never retry on 5xx')
+      for (const entry of commentFailed.closed) assert.match(entry.commentError, /502/u)
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
@@ -1612,5 +1612,181 @@ describe('release-auto-fixes', () => {
 
     // An orphan end marker drops with its directly preceding generated lines only.
     assert.equal(reconcileAutoFixesBlock('Notes\n\nFixes #40\n<!-- /auto-fixes -->\nTail\n', []), 'Notes\n\nTail\n')
+  })
+
+  it('drops a merged PR title/body as closing evidence once the fix commits it introduced are reverted, even though its merge commit stays (P1-1)', async () => {
+    const { dir, git } = makeTempGitRepo()
+    try {
+      git(['checkout', '-b', 'fix/500'])
+      writeFileSync(join(dir, 'fix.txt'), 'fix\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: thing'])
+      const fixSha = git(['rev-parse', 'HEAD'])
+      git(['checkout', 'main'])
+      git(['merge', '--no-ff', 'fix/500', '-m', 'Merge pull request #500 from Fei-Craft/fix/500\n\nfix: thing'])
+      const mergeSha = git(['rev-parse', 'HEAD'])
+      // The PR's own fix commit is reverted directly on main; the merge commit stays in history.
+      git(['revert', '--no-edit', fixSha])
+      const revertSha = git(['rev-parse', 'HEAD'])
+
+      const prFixtures = {
+        500: makeGraphqlPr({ number: 500, mergeCommitSha: mergeSha, title: 'fix: thing', body: 'Fixes #5000' }),
+      }
+      const fetchImpl = async (url, init = {}) => handleGraphqlPrQuery(init.body, prFixtures)
+      const collect = () => collectClosingIssuesForRelease({
+        baseRef: 'origin/main',
+        headRef: 'HEAD',
+        repo: 'Fei-Craft/DS-Bot',
+        token: 'fake-token',
+        cwd: dir,
+        fetchImpl,
+      })
+
+      const reverted = await collect()
+      assert.deepEqual(reverted.issues, [], 'a PR whose introduced fix commits were reverted must not close issues')
+      assert.ok(
+        reverted.skippedPrs.some((s) => s.pr === 500 && s.reason === 'pr-commits-reverted'),
+        `PR #500 must be skipped as pr-commits-reverted, got ${JSON.stringify(reverted.skippedPrs)}`,
+      )
+
+      // Re-applying the fix (revert of the revert) restores the PR's evidence.
+      git(['revert', '--no-edit', revertSha])
+      const reapplied = await collect()
+      assert.deepEqual(reapplied.issues, [5000])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('shares one generated-block locator across both writers: blank lines after a dangling marker, fail-closed ownership, and fenced examples (P1-2)', async () => {
+    const mod = await import('../../scripts/release-auto-fixes.mjs')
+    const msBlock = (nums) => ['<!-- milestone-fixes -->', ...nums.map((n) => `Fixes #${n}`), '<!-- /milestone-fixes -->'].join('\n')
+
+    // A dangling start marker followed by a blank line still owns the generated Fixes lines.
+    assert.equal(reconcileAutoFixesBlock('Intro\n\n<!-- auto-fixes -->\n\nFixes #10\nFixes #11\n', []), 'Intro\n')
+    assert.equal(reconcileMilestoneFixesBlock('Intro\n\n<!-- milestone-fixes -->\n\nFixes #12\n\nManual: thanks\n', []), 'Intro\n\nManual: thanks\n')
+
+    // Non-Fixes text glued to a dangling block makes ownership ambiguous: abort instead of guessing.
+    const glued = 'Intro\n\n<!-- milestone-fixes -->\nFixes #20\nUser note right below\n'
+    assert.throws(() => reconcileMilestoneFixesBlock(glued, []), (err) => err.code === 'AMBIGUOUS_GENERATED_BLOCK')
+    assert.throws(() => reconcileAutoFixesBlock(glued, [1]), (err) => err.code === 'AMBIGUOUS_GENERATED_BLOCK')
+    const interleaved = `${'<!-- auto-fixes -->'}\nFixes #21\nhuman edit\nFixes #22\n<!-- /auto-fixes -->\n`
+    assert.throws(() => reconcileAutoFixesBlock(interleaved, []), (err) => err.code === 'AMBIGUOUS_GENERATED_BLOCK')
+
+    // cut-release writes the milestone block through the same locator: fenced examples survive.
+    assert.equal(typeof mod.applyReleaseBodyMarkers, 'function', 'release-auto-fixes.mjs must export applyReleaseBodyMarkers for cut-release')
+    const example = ['Docs:', '', '```md', msBlock([1]), '```', ''].join('\n')
+    const withReal = `${example}\n${msBlock([2, 3])}\n`
+    assert.equal(
+      mod.applyReleaseBodyMarkers(withReal, { mode: 'stable', milestoneIssues: [3, 4] }),
+      `${example}\n${msBlock([3, 4])}\n`,
+    )
+    assert.equal(mod.applyReleaseBodyMarkers(withReal, { mode: 'stable', milestoneIssues: [] }), `${example.trimEnd()}\n`)
+    assert.equal(mod.applyReleaseBodyMarkers(example, { mode: 'stable', milestoneIssues: [5] }), `${example.trimEnd()}\n\n${msBlock([5])}\n`)
+    assert.equal(
+      mod.applyReleaseBodyMarkers('## Release\n', { mode: 'daily', milestoneIssues: [6] }),
+      `## Release\n\n<!-- daily-train -->\n\n${msBlock([6])}\n`,
+    )
+    assert.equal(
+      mod.applyReleaseBodyMarkers('## Release\n\n<!-- daily-train -->\n', { mode: 'stable', milestoneIssues: [] }),
+      '## Release\n',
+    )
+    assert.throws(() => mod.applyReleaseBodyMarkers(glued, { mode: 'stable', milestoneIssues: [7] }), (err) => err.code === 'AMBIGUOUS_GENERATED_BLOCK')
+
+    // CLI: cut-release mode writes via the shared locator; reconcile-body aborts on ambiguity.
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-shared-locator-'))
+    try {
+      const script = join(import.meta.dirname, '../../scripts/release-auto-fixes.mjs')
+      const inFile = join(dir, 'in.md')
+      const outFile = join(dir, 'out.md')
+      writeFileSync(inFile, withReal)
+      const apply = spawnSync(process.execPath, [
+        script, '--mode', 'apply-release-markers', '--body-file', inFile, '--out-file', outFile,
+        '--release-mode', 'stable', '--milestone-issues', '3 4',
+      ], { cwd: dir, encoding: 'utf8' })
+      assert.equal(apply.status, 0, apply.stderr)
+      assert.equal(readFileSync(outFile, 'utf8'), `${example}\n${msBlock([3, 4])}\n`)
+
+      writeFileSync(inFile, glued)
+      const applyAmbiguous = spawnSync(process.execPath, [
+        script, '--mode', 'apply-release-markers', '--body-file', inFile, '--out-file', outFile,
+        '--release-mode', 'stable', '--milestone-issues', '7',
+      ], { cwd: dir, encoding: 'utf8' })
+      assert.notEqual(applyAmbiguous.status, 0, 'cut-release must refuse to write an ambiguous body')
+
+      const reconcile = spawnSync(process.execPath, [
+        script, '--mode', 'reconcile-body', '--body-file', inFile, '--out-file', outFile,
+        '--issues', '1', '--repo', 'Fei-Craft/DS-Bot', '--json',
+      ], { cwd: dir, encoding: 'utf8' })
+      assert.equal(reconcile.status, 0, reconcile.stderr)
+      const summary = JSON.parse(reconcile.stdout)
+      assert.equal(summary.changed, false)
+      assert.equal(summary.aborted, true)
+      assert.equal(summary.reason, 'ambiguous-generated-block')
+      assert.equal(readFileSync(outFile, 'utf8'), glued)
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('close-on-main re-reads the main tip after re-verification, closes first, and only comments after the close succeeds (P1-3)', async () => {
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'a.txt'), 'a\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: a\n\nFixes #801'])
+      const fixSha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'b.txt'), 'b\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: b\n\nFixes #802'])
+      const pushedSha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'c.txt'), 'c\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'chore: unrelated'])
+      const movedTip = git(['rev-parse', 'HEAD'])
+      // While the run re-verified at movedTip, main advanced again with a revert of fix a.
+      git(['revert', '--no-edit', fixSha])
+      const revertTip = git(['rev-parse', 'HEAD'])
+
+      const makeFetch = ({ failPatchFor = null } = {}) => {
+        const calls = []
+        const fetchImpl = async (url, init = {}) => {
+          const method = init.method || 'GET'
+          const num = Number(/\/issues\/(\d+)/u.exec(url)?.[1] || 0)
+          if (method !== 'GET') calls.push(`${method} ${num}`)
+          if (method === 'PATCH' && num === failPatchFor) return jsonResponse({ message: 'Forbidden' }, 403)
+          if (method === 'GET' && num) return jsonResponse({ number: num, state: 'open' })
+          return jsonResponse({ ok: true })
+        }
+        return { fetchImpl, calls }
+      }
+      const common = { baseRef: baseSha, headRef: pushedSha, repo: 'Fei-Craft/DS-Bot', token: 'fake-token', cwd: dir }
+
+      // First tip read sees movedTip (still fixed); every later read sees the revert.
+      let tipReads = 0
+      const live = makeFetch()
+      const res = await closeMissedIssuesOnMain({
+        ...common,
+        fetchImpl: live.fetchImpl,
+        resolveCurrentTip: async () => {
+          tipReads += 1
+          return tipReads === 1 ? movedTip : revertTip
+        },
+      })
+      assert.deepEqual(res.skipped, [{ issue: 801, reason: 'not-fixed-at-main-tip' }])
+      assert.deepEqual(res.closed.map((c) => c.issue), [802])
+      // Close first, then comment.
+      assert.deepEqual(live.calls, ['PATCH 802', 'POST 802'])
+
+      // A failed close never leaves a "closed" comment behind.
+      const failing = makeFetch({ failPatchFor: 801 })
+      await assert.rejects(
+        closeMissedIssuesOnMain({ ...common, fetchImpl: failing.fetchImpl, resolveCurrentTip: async () => pushedSha }),
+        /GitHub API 403/u,
+      )
+      assert.deepEqual(failing.calls, ['PATCH 801'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
   })
 })

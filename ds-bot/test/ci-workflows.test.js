@@ -745,7 +745,7 @@ describe('CI workflow separation and path classification', () => {
     assert.match(prStep.run, /git merge-base --is-ancestor "\$CHECKED_SHA" "\$head_sha"/u)
     assert.match(prStep.run, /git rev-list --count "\$CHECKED_SHA\.\.\$head_sha"/u)
     assert.match(prStep.run, /gh pr view "\$1" --json headRefOid --jq \.headRefOid/u)
-    assert.match(prStep.run, /wait_for_pr_head "\$pr_num"\n\s*gh pr edit "\$pr_num" --body-file/u)
+    assert.match(prStep.run, /wait_for_pr_head "\$pr_num"\n\s*gh pr view "\$pr_num" --json body --jq \.body > "\$RUNNER_TEMP\/latest-pr-body\.md"[\s\S]*?\n\s*gh pr edit "\$pr_num" --body-file/u)
     assert.match(prStep.run, /remote_sha="\$\(git ls-remote origin "refs\/heads\/\$TARGET_BRANCH" \| cut -f1\)"[\s\S]*pr_url="\$\(gh "\$\{create_args\[@\]\}"\)"/u)
 
     // Execute the branch-creation and Milestone gate steps verbatim against a remote whose
@@ -1228,6 +1228,19 @@ describe('CI workflow separation and path classification', () => {
     assert.match(String(prStep?.run || ''), /node "\$RELEASE_TOOLS_DIR\/release-auto-fixes\.mjs"/u)
     assert.doesNotMatch(String(prStep?.run || ''), /node scripts\/release-auto-fixes\.mjs/u)
 
+    // P1-2: cut-release rewrites the existing release PR's milestone block through the same
+    // Markdown block locator as reconcile-pr (no private regex that also matches fenced examples)
+    // and refuses to overwrite a body that changed since it was read.
+    const prRun = String(prStep?.run || '')
+    assert.match(prRun, /node "\$RELEASE_TOOLS_DIR\/release-auto-fixes\.mjs" \\\n\s*--mode apply-release-markers \\\n\s*--body-file "\$RUNNER_TEMP\/existing-pr-body\.md"/u)
+    assert.match(prRun, /--release-mode "\$MODE"/u)
+    assert.match(prRun, /--milestone-issues "\$MILESTONE_ISSUES"/u)
+    assert.doesNotMatch(prRun, /milestone-fixes -->\[ \\t\]\*/u, 'cut-release must not carry its own milestone-fixes regex')
+    assert.doesNotMatch(prRun, /mRe\b/u)
+    assert.match(prRun, /wait_for_pr_head "\$pr_num"\n\s*gh pr view "\$pr_num" --json body --jq \.body > "\$RUNNER_TEMP\/latest-pr-body\.md"\n\s*if ! cmp -s "\$RUNNER_TEMP\/existing-pr-body\.md" "\$RUNNER_TEMP\/latest-pr-body\.md"; then[\s\S]*?fi\n\s*gh pr edit "\$pr_num" --body-file/u)
+    // reconcile-pr compares the PR head AND the body it rewrote immediately before writing.
+    assert.match(reconcileRun, /cmp -s "\$RUNNER_TEMP\/pr-body-in\.md" "\$RUNNER_TEMP\/pr-body-final\.md"/u)
+
     // Real temp-repo verification of P1-4: stage scripts into $RUNNER_TEMP/release-tools, then
     // checkout an older source_ref commit that lacks scripts/release-auto-fixes.mjs and verify
     // reconciling the PR body from $RELEASE_TOOLS_DIR succeeds without MODULE_NOT_FOUND.
@@ -1328,7 +1341,7 @@ describe('CI workflow separation and path classification', () => {
         '    *"pr edit"*) echo edit >> "$GH_LOG"; cp "$RUNNER_TEMP/pr-body-out.md" "$GH_EDITED"; return 0 ;;',
         '  esac',
         '  case "$*" in',
-        '    *"--json body,headRefOid"*) node -e \'process.stdout.write(JSON.stringify({ body: require("node:fs").readFileSync(process.argv[1], "utf8"), headRefOid: process.argv[2] }))\' "$GH_BODY" "$(next_head)" ;;',
+        '    *"--json body,headRefOid"*) node -e \'process.stdout.write(JSON.stringify({ body: require("node:fs").readFileSync(process.argv[1], "utf8"), headRefOid: process.argv[2] }))\' "$(next_body)" "$(next_head)" ;;',
         '    *"--json headRefOid"*) next_head ;;',
         '    *"--json body"*) cat "$GH_BODY" ;;',
         '    *) echo "unexpected gh $*" >&2; return 1 ;;',
@@ -1339,9 +1352,13 @@ describe('CI workflow separation and path classification', () => {
         '  line="$(sed -n "${n}p" "$GH_HEADS")"; [ -n "$line" ] || line="$(tail -n 1 "$GH_HEADS")"',
         '  printf "%s\\n" "$line"',
         '}',
+        'next_body() {',
+        '  b=$(( $(cat "$GH_BODY_COUNT") + 1 )); echo "$b" > "$GH_BODY_COUNT"',
+        '  if [ "$b" -gt 1 ] && [ -f "$GH_BODY_LATER" ]; then printf "%s\\n" "$GH_BODY_LATER"; else printf "%s\\n" "$GH_BODY"; fi',
+        '}',
       ].join('\n')
 
-      const scenario = (name, heads) => {
+      const scenario = (name, heads, { laterBody = null } = {}) => {
         const runnerTemp = join(dir, `rt-${name}`)
         mkdirSync(runnerTemp)
         const files = {
@@ -1350,8 +1367,12 @@ describe('CI workflow separation and path classification', () => {
           GH_COUNT: join(runnerTemp, 'gh-count'),
           GH_LOG: join(runnerTemp, 'gh-log'),
           GH_EDITED: join(runnerTemp, 'gh-edited.md'),
+          GH_BODY_COUNT: join(runnerTemp, 'gh-body-count'),
+          GH_BODY_LATER: join(runnerTemp, 'gh-body-later.md'),
         }
         writeFileSync(files.GH_BODY, '## Release v0.4.14\n')
+        if (laterBody !== null) writeFileSync(files.GH_BODY_LATER, laterBody)
+        writeFileSync(files.GH_BODY_COUNT, '0')
         writeFileSync(files.GH_HEADS, `${heads.join('\n')}\n`)
         writeFileSync(files.GH_COUNT, '0')
         writeFileSync(files.GH_LOG, '')
@@ -1392,6 +1413,12 @@ describe('CI workflow separation and path classification', () => {
       const movedBeforeEdit = scenario('moved-before-edit', [headSha, headSha, newerSha])
       assert.equal(movedBeforeEdit.edits, 0)
       assert.match(movedBeforeEdit.stdout + movedBeforeEdit.stderr, /::warning::/u)
+
+      // The head stays put but a maintainer edits the body after the reconcile read: the write is
+      // abandoned instead of overwriting that edit with output computed from the older body.
+      const bodyChanged = scenario('body-changed-before-edit', [headSha], { laterBody: '## Release v0.4.14\n\nMaintainer note\n' })
+      assert.equal(bodyChanged.edits, 0)
+      assert.match(bodyChanged.stdout + bodyChanged.stderr, /::warning::Release PR #4500 body changed/u)
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }

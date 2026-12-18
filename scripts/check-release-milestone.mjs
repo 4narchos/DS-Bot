@@ -161,17 +161,26 @@ const THEMATIC_BREAK_RE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/u
 const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/u
 const SETEXT_UNDERLINE_RE = /^ {0,3}(?:=+|-+)[ \t]*$/u
 const STRIPPED_LINE_BOUNDARY = '\x1f'
+// Placeholder for an inline HTML comment inside one visible paragraph. Negation matching treats
+// it as whitespace (`does not <!-- x --> fix #N` renders as one sentence); afterwards it becomes a
+// hard boundary so a comment can never join a positive keyword to an issue ref.
+const INLINE_COMMENT_GAP = '\x1e'
+const NEG_WS1 = '(?:[ \\t\\x1e]+(?:\\r?\\n[ \\t\\x1e]*)?|\\r?\\n[ \\t\\x1e]*)'
+const NEG_WS0 = '(?:[ \\t\\x1e]*(?:\\r?\\n[ \\t\\x1e]*)?)'
+// HTML code elements (`<pre>` blocks and inline `<code>`) hold examples, never directives.
+const HTML_CODE_OPEN_RE = /<(pre|code)(?=[\s>/])[^>]*>/iuy
+const BLANK_LINE_GAP_RE = /\n[ \t]*\n/u
 const CLOSING_ISSUE_REF = '(?:[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?#\\d+\\b'
-const CLOSING_ADV = `(?:(?:fully|yet|completely|actually|auto|automatically|still)${SOFT_WS1})?(?:auto[- ])?`
+const CLOSING_ADV = `(?:(?:fully|yet|completely|actually|auto|automatically|still)${NEG_WS1})?(?:auto[- ])?`
 const ANY_CLOSING_VERB = '(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)'
 const BARE_CLOSING_VERB = '(?:close|fix|resolve)'
-const REF_SEP = `(?:${SOFT_WS0}:${SOFT_WS0}|${SOFT_WS1})`
+const REF_SEP = `(?:${NEG_WS0}:${NEG_WS0}|${NEG_WS1})`
 const NEGATED_CLOSING_START =
-  `(?:(?:\\b(?:does${SOFT_WS1}not|doesn['’]t|do${SOFT_WS1}not|don['’]t|did${SOFT_WS1}not|didn['’]t|will${SOFT_WS1}not|won['’]t|would${SOFT_WS1}not|wouldn['’]t|should${SOFT_WS1}not|shouldn['’]t|cannot|can['’]t|not|never|neither)${SOFT_WS1}${CLOSING_ADV})|(?:暂不|不会|并未|并不|不是|并非|未|不)${SOFT_WS0})${ANY_CLOSING_VERB}${REF_SEP}${CLOSING_ISSUE_REF}`
+  `(?:(?:\\b(?:does${NEG_WS1}not|doesn['’]t|do${NEG_WS1}not|don['’]t|did${NEG_WS1}not|didn['’]t|will${NEG_WS1}not|won['’]t|would${NEG_WS1}not|wouldn['’]t|should${NEG_WS1}not|shouldn['’]t|cannot|can['’]t|not|never|neither)${NEG_WS1}${CLOSING_ADV})|(?:暂不|不会|并未|并不|不是|并非|未|不)${NEG_WS0})${ANY_CLOSING_VERB}${REF_SEP}${CLOSING_ISSUE_REF}`
 const NEGATED_CLOSING_CONT =
-  `(?:(?:(?:,${SOFT_WS0}|${SOFT_WS1})(?:or|nor)(?:${SOFT_WS1}(?:does|do|did|will)(?:${SOFT_WS1}it)?)?${SOFT_WS1}|${SOFT_WS0}\\/${SOFT_WS0}|${SOFT_WS0}(?:或|或者)${SOFT_WS0}|、${SOFT_WS0})(?:${CLOSING_ADV}${ANY_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF}` +
+  `(?:(?:(?:,${NEG_WS0}|${NEG_WS1})(?:or|nor)(?:${NEG_WS1}(?:does|do|did|will)(?:${NEG_WS1}it)?)?${NEG_WS1}|${NEG_WS0}\\/${NEG_WS0}|${NEG_WS0}(?:或|或者)${NEG_WS0}|、${NEG_WS0})(?:${CLOSING_ADV}${ANY_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF}` +
   `|` +
-  `(?:,${SOFT_WS0}(?:and${SOFT_WS1})?|${SOFT_WS1}and${SOFT_WS1}|，${SOFT_WS0}(?:和|及|以及)?${SOFT_WS0}|${SOFT_WS0}(?:和|及|以及)${SOFT_WS0})(?:${CLOSING_ADV}${BARE_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF})`
+  `(?:,${NEG_WS0}(?:and${NEG_WS1})?|${NEG_WS1}and${NEG_WS1}|，${NEG_WS0}(?:和|及|以及)?${NEG_WS0}|${NEG_WS0}(?:和|及|以及)${NEG_WS0})(?:${CLOSING_ADV}${BARE_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF})`
 const NEGATED_CLOSING_RE = new RegExp(`${NEGATED_CLOSING_START}(?:${NEGATED_CLOSING_CONT})*`, 'giu')
 // Markdown emphasis / strikethrough delimiter runs. `*` and `~` never occur in issue refs or repo
 // slugs; `_` only delimits emphasis when it is not intraword (so `my_org/my_repo#1` survives).
@@ -182,7 +191,7 @@ function stripMarkdownEmphasis(text) {
   return String(text).replace(MARKDOWN_EMPHASIS_RE, '')
 }
 
-function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY) {
+function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY, { commentGap = sentinel } = {}) {
   let out = ''
   let i = 0
   const len = text.length
@@ -190,13 +199,40 @@ function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY)
     if (text.startsWith('<!--', i)) {
       const endIdx = text.indexOf('-->', i + 4)
       if (endIdx !== -1) {
-        out += sentinel
+        // A comment opening its own line is an HTML block (it ends the paragraph), and one spanning
+        // a blank line cannot sit inside a paragraph; only other comments are inline gaps.
+        const lineStart = text.lastIndexOf('\n', i - 1) + 1
+        const opensBlock = /^ {0,3}$/u.test(text.slice(lineStart, i))
+        const spansParagraphs = BLANK_LINE_GAP_RE.test(text.slice(i, endIdx))
+        out += opensBlock || spansParagraphs ? sentinel : commentGap
         i = endIdx + 3
         continue
       }
       // CommonMark HTML comment block without closing `-->` consumes through EOF.
       out += sentinel
       break
+    }
+    if (text[i] === '<') {
+      HTML_CODE_OPEN_RE.lastIndex = i
+      const open = HTML_CODE_OPEN_RE.exec(text)
+      if (open) {
+        const tag = open[1].toLowerCase()
+        const closeRe = new RegExp(`</${tag}\\s*>`, 'iu')
+        const rest = text.slice(i + open[0].length)
+        const close = closeRe.exec(rest)
+        out += sentinel
+        if (close) {
+          i += open[0].length + close.index + close[0].length
+          continue
+        }
+        // Unclosed: a `<pre>` HTML block runs to the end of the document, an inline `<code>`
+        // element to the end of its paragraph (fail closed either way).
+        if (tag === 'pre') break
+        const gap = BLANK_LINE_GAP_RE.exec(rest)
+        if (!gap) break
+        i += open[0].length + gap.index
+        continue
+      }
     }
     if (text[i] === '`') {
       let runEnd = i
@@ -515,15 +551,19 @@ export function sanitizeClosingText(text, targetSubjects = []) {
       return [String(s), stripped, stripMarkdownEmphasis(String(s)), stripMarkdownEmphasis(stripped)]
     }))]
     : []
-  const codeStripped = stripMarkdownCode(text, { stripBlockquotes: true, sentinel: STRIPPED_LINE_BOUNDARY })
+  const { cleanedLines } = scanMarkdownCodeLines(text, { stripBlockquotes: true, sentinel: STRIPPED_LINE_BOUNDARY })
+  const codeStripped = stripInlineCodeAndHtmlComments(cleanedLines.join('\n'), STRIPPED_LINE_BOUNDARY, {
+    commentGap: INLINE_COMMENT_GAP,
+  })
   // Match negations and closing directives against the visible text: `does **not** fix #N`
-  // renders as "does not fix #N", so emphasis markers must never split a negated phrase.
+  // renders as "does not fix #N", so emphasis markers and inline comments must never split a
+  // negated phrase.
   const visible = stripMarkdownEmphasis(codeStripped)
   const negatedStripped = visible.replace(
     NEGATED_CLOSING_RE,
     // Keep the line structure intact when a negated phrase spans a soft line break.
     (match) => match.split('\n').map(() => STRIPPED_LINE_BOUNDARY).join('\n'),
-  )
+  ).replaceAll(INLINE_COMMENT_GAP, STRIPPED_LINE_BOUNDARY)
   return negatedStripped
     .split(/\r?\n/u)
     .map((line) => {

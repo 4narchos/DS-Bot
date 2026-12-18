@@ -13,6 +13,7 @@ import {
   evaluatePrMergeGuard,
   evaluateReleaseMilestone,
   extractClosingIssueNumbers,
+  extractEffectiveClosingIssueNumbers,
   findMilestoneForVersion,
   parseSemver,
   resolveActiveDevMilestone,
@@ -1999,5 +2000,35 @@ describe('Windows test shard runner', () => {
       }
     }
     assert.deepEqual(collected.sort(), all)
+  })
+})
+
+describe('closing keyword sanitization across HTML comments and HTML code elements', () => {
+  const ids = (text) => [...extractEffectiveClosingIssueNumbers(text, 'Fei-Craft/DS-Bot')].sort((a, b) => a - b)
+
+  it('keeps a negation intact across an inline HTML comment inside one visible paragraph (P1-4)', () => {
+    assert.deepEqual(ids('This does not <!-- note -->\nfix #123'), [])
+    assert.deepEqual(ids('This does not<!-- note --> fix #124'), [])
+    assert.deepEqual(ids('This does not <!-- a\nmulti-line note --> fix #125'), [])
+    assert.deepEqual(ids('Does not fix #126 <!-- x --> or close #127.'), [])
+    // An HTML comment never joins a positive keyword to its issue ref.
+    assert.deepEqual(ids('Fixes <!-- x --> #128'), [])
+    // A comment on its own line is an HTML block (paragraph boundary), not part of the negation.
+    assert.deepEqual(ids('This does not apply.\n<!-- note -->\n\nFixes #129'), [129])
+    assert.deepEqual(ids('Does not\n<!-- note -->\nfix #130'), [130])
+    assert.deepEqual(ids('Does not <!-- note\n\nstill comment -->\nfix #131'), [131])
+  })
+
+  it('never extracts closing keywords from HTML <pre> / <code> examples (P1-4)', () => {
+    assert.deepEqual(ids('<pre>\nFixes #200\n</pre>\n\nFixes #201'), [201])
+    assert.deepEqual(ids('Use <code>Fixes #202</code> to close an issue.'), [])
+    assert.deepEqual(ids('<PRE lang="md">Fixes #203\nCloses #204</PRE>'), [])
+    assert.deepEqual(ids('<code class="x">\nresolves #205\n</code> and Fixes #206'), [206])
+    // An unclosed <pre> block runs to the end of the document (fail closed).
+    assert.deepEqual(ids('Fixes #207\n<pre>\nFixes #208'), [207])
+    // An unclosed <code> element runs to the end of its paragraph.
+    assert.deepEqual(ids('See <code>Fixes #209\n\nFixes #210'), [210])
+    // Tags that merely start with "pre"/"code" are not code elements.
+    assert.deepEqual(ids('<preview>Fixes #211</preview>'), [211])
   })
 })

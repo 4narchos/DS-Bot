@@ -1340,15 +1340,18 @@ describe('issue-housekeeping', () => {
     assert.equal(skipReason(76), 'revalidated:canonical-changed')
     // Unchanged issues still act; nothing else is written.
     assert.deepEqual(res.actions.map((a) => a.issue).sort((a, b) => a - b), [74, 75])
+    // Close first; the explanatory comment only follows a successful close.
     assert.deepEqual(writes, [
-      { method: 'POST', issue: 75 },
       { method: 'PATCH', issue: 75 },
-      { method: 'POST', issue: 74 },
+      { method: 'POST', issue: 75 },
       { method: 'PATCH', issue: 74 },
+      { method: 'POST', issue: 74 },
     ])
-    for (const num of [70, 71, 72, 73, 74, 75, 76]) {
+    for (const num of [70, 71, 72, 73, 74, 75]) {
       assert.ok((reads.get(String(num)) || 0) >= 1, `issue #${num} must be re-read before writing`)
     }
+    // #76's fresh comments already change the canonical target, so it is skipped from that re-read.
+    assert.ok(reads.get('76/comments') >= 2)
     assert.ok(reads.get('70/comments') >= 2 && reads.get('70/events') >= 2)
     assert.ok(reads.get('710') >= 2, 'canonical issue must be re-read before closing the duplicate')
 
@@ -1442,7 +1445,7 @@ describe('issue-housekeeping', () => {
       assert.equal(skipReason(res, num), 'revalidated:has-open-pr', `#${num} gained an open PR before the write`)
     }
     assert.deepEqual(res.actions.map((a) => a.issue), [84])
-    assert.deepEqual(live.writes, [{ method: 'POST', issue: 84 }, { method: 'PATCH', issue: 84 }])
+    assert.deepEqual(live.writes, [{ method: 'PATCH', issue: 84 }, { method: 'POST', issue: 84 }])
     assert.ok(live.prReads() >= 6, 'every write must re-fetch the open PR list')
 
     const broken = makeFetch({ failPrRefresh: true })
@@ -1506,5 +1509,204 @@ describe('issue-housekeeping', () => {
       now: NOW,
     })
     assert.equal(earlier.action, 'close')
+  })
+
+  it('counts a human comment in the same second as the needs-info reminder as activity (P1-5)', () => {
+    const issue = { number: 61, state: 'open', user: { login: 'reporter' }, labels: [{ name: 'needs-info' }] }
+    const warnedAt = daysAgo(10)
+    const verdict = evaluateNeedsInfoIssue({
+      issue,
+      events: [{ event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) }],
+      comments: [
+        { created_at: warnedAt, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: `${STALE_MARKER}\nreminder` },
+        { created_at: warnedAt, user: { login: 'helper' }, author_association: 'NONE', body: 'Same here on 0.4.14.' },
+      ],
+      now: NOW,
+    })
+    assert.notEqual(verdict.action, 'close', 'a same-second human reply must never let the reminder expire into a close')
+  })
+
+  it('runs the final author-reply / state / open-PR re-check after every slow GraphQL query and closes before commenting (P1-5)', async () => {
+    const graphqlEmpty = () => jsonResp({
+      data: {
+        repository: {
+          issue: {
+            closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    })
+    const warning = { created_at: daysAgo(10), user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: `${STALE_MARKER}\nreminder` }
+    const labeled = [{ event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) }]
+    const issues = {
+      90: { number: 90, state: 'open', user: { login: 'rep90' }, labels: [{ name: 'needs-info' }] },
+      91: { number: 91, state: 'open', user: { login: 'rep91' }, labels: [{ name: 'needs-info' }] },
+      92: { number: 92, state: 'open', user: { login: 'rep92' }, labels: [{ name: 'needs-info' }] },
+      93: { number: 93, state: 'open', labels: [{ name: 'duplicate' }] },
+      94: { number: 94, state: 'open', user: { login: 'rep94' }, labels: [{ name: 'needs-info' }] },
+    }
+    // Changes that land only while the per-issue revalidation GraphQL query is in flight.
+    const changedDuringGraphql = {
+      90: { comments: [warning, { created_at: daysAgo(0), user: { login: 'rep90' }, author_association: 'NONE', body: 'Logs attached.' }] },
+      91: { issue: { ...issues[91], state: 'closed' } },
+      92: { prs: [{ number: 920, title: 'fix: crash (#92)', body: '', head: { ref: 'chore/x' } }] },
+      93: { comments: [{ author_association: 'NONE', body: 'x' }], issue: { ...issues[93], state: 'closed' } },
+    }
+    const graphqlCalls = new Map()
+    const changed = new Set()
+    const writes = []
+    const fetchImpl = async (url, init = {}) => {
+      const method = init.method || 'GET'
+      if (url.endsWith('/graphql')) {
+        const num = JSON.parse(init.body).variables.number
+        const n = (graphqlCalls.get(num) || 0) + 1
+        graphqlCalls.set(num, n)
+        // The first GraphQL call is the scan; the second one belongs to the pre-write revalidation.
+        if (n >= 2 && changedDuringGraphql[num]) changed.add(num)
+        return graphqlEmpty()
+      }
+      if (method !== 'GET') {
+        writes.push({ method, issue: Number(/\/issues\/(\d+)/u.exec(url)[1]) })
+        return jsonResp({})
+      }
+      if (url.includes('/pulls?state=open')) {
+        return jsonResp([...changed].flatMap((num) => changedDuringGraphql[num].prs || []))
+      }
+      if (url.includes('labels=duplicate')) return jsonResp([issues[93]])
+      if (url.includes('labels=needs-info')) return jsonResp([issues[90], issues[91], issues[92], issues[94]])
+      const m = /\/issues\/(\d+)(\/[a-z]+)?/u.exec(url)
+      const num = Number(m[1])
+      const sub = m[2] || ''
+      const now = changed.has(num) ? changedDuringGraphql[num] : {}
+      if (sub === '/timeline') return jsonResp([{ event: 'marked_as_duplicate', canonical: { number: 930 }, created_at: daysAgo(5) }])
+      if (sub === '/events') return jsonResp(labeled)
+      if (sub === '/comments') return jsonResp(now.comments || (num === 93 ? [] : [warning]))
+      if (num === 930) return jsonResp({ number: 930, state: 'closed', state_reason: 'completed' })
+      return jsonResp(now.issue || issues[num])
+    }
+
+    const res = await runIssueHousekeeping({ repo: 'Fei-Craft/DS-Bot', token: 'fake', dryRun: false, now: NOW, fetchImpl })
+    const skipReason = (issue) => res.skipped.find((s) => s.issue === issue)?.reason
+    assert.equal(skipReason(90), 'revalidated:author-replied-awaiting-triage')
+    assert.equal(skipReason(91), 'revalidated:not-open-issue')
+    assert.equal(skipReason(92), 'revalidated:has-open-pr')
+    assert.equal(skipReason(93), 'revalidated:not-open-issue')
+    assert.deepEqual(res.actions.map((a) => a.issue), [94])
+    assert.deepEqual(writes, [{ method: 'PATCH', issue: 94 }, { method: 'POST', issue: 94 }])
+
+    // A failed close never leaves a "closing" comment behind.
+    const failedWrites = []
+    await assert.rejects(runIssueHousekeeping({
+      repo: 'Fei-Craft/DS-Bot',
+      token: 'fake',
+      dryRun: false,
+      now: NOW,
+      fetchImpl: async (url, init = {}) => {
+        const method = init.method || 'GET'
+        if (url.endsWith('/graphql')) return graphqlEmpty()
+        if (method !== 'GET') {
+          failedWrites.push(method)
+          return method === 'PATCH' ? jsonResp({ message: 'Forbidden' }, 403) : jsonResp({})
+        }
+        if (url.includes('/pulls?state=open')) return jsonResp([])
+        if (url.includes('labels=duplicate')) return jsonResp([])
+        if (url.includes('labels=needs-info')) return jsonResp([issues[94]])
+        if (url.includes('/events')) return jsonResp(labeled)
+        if (url.includes('/comments')) return jsonResp([warning])
+        return jsonResp(issues[94])
+      },
+    }), /GitHub API 403/u)
+    assert.deepEqual(failedWrites, ['PATCH'])
+  })
+
+  it('skips duplicate comments naming several or ambiguous targets instead of taking the first one (P1-6)', () => {
+    const issue = { number: 50, state: 'open', labels: [{ name: 'duplicate' }] }
+    const canon = (body) => extractCanonicalIssueNumbers({
+      issue,
+      repo: 'Fei-Craft/DS-Bot',
+      comments: [{ author_association: 'OWNER', body, created_at: daysAgo(1) }],
+    })
+    assert.deepEqual(canon('Duplicate of #99'), [99])
+    assert.deepEqual(canon('Duplicate of #99 and #100'), [])
+    assert.deepEqual(canon('Duplicate of #99, #100'), [])
+    assert.deepEqual(canon('Duplicate of #99 or #100'), [])
+    assert.deepEqual(canon('重复单：原单 #99 和 #100'), [])
+    assert.deepEqual(canon('Duplicate of #99 (see also #100)'), [])
+    assert.deepEqual(canon('Duplicate of #99 and Fei-Craft/other#100'), [])
+    // A self reference or a separately negated target stays unambiguous.
+    assert.deepEqual(canon('Duplicate of #99, not #100'), [99])
+    assert.deepEqual(canon('Duplicate of #99 (this is #50)'), [99])
+  })
+
+  it('keeps the owner/repo of cross-repository canonical issues and verifies the duplicate side is this issue (P1-6)', async () => {
+    const issue = { number: 50, state: 'open', labels: [{ name: 'duplicate' }] }
+    const canon = (timelineEvents, comments = []) => extractCanonicalIssueNumbers({ issue, repo: 'Fei-Craft/DS-Bot', timelineEvents, comments })
+    const self = { number: 50, repository: { full_name: 'Fei-Craft/DS-Bot' } }
+
+    assert.deepEqual(canon([{ event: 'marked_as_duplicate', canonical: { number: 99, repository: { full_name: 'owner/other-repo' } }, duplicate: self, created_at: daysAgo(2) }]), ['owner/other-repo#99'])
+    assert.deepEqual(canon([{ event: 'marked_as_duplicate', canonical: { number: 99, html_url: 'https://github.com/owner/other-repo/issues/99' }, created_at: daysAgo(2) }]), ['owner/other-repo#99'])
+    assert.deepEqual(canon([{ event: 'marked_as_duplicate', canonical: { number: 99, repository_url: 'https://api.github.com/repos/owner/other-repo' }, created_at: daysAgo(2) }]), ['owner/other-repo#99'])
+    // Same number in this repository stays a plain issue number.
+    assert.deepEqual(canon([{ event: 'marked_as_duplicate', canonical: { number: 99, repository: { full_name: 'fei-craft/ds-bot' } }, duplicate: self, created_at: daysAgo(2) }]), [99])
+    // A cross-repo canonical with the same number as this issue is not this issue.
+    assert.deepEqual(canon([{ event: 'marked_as_duplicate', canonical: { number: 50, repository: { full_name: 'owner/other-repo' } }, duplicate: self, created_at: daysAgo(2) }]), ['owner/other-repo#50'])
+    // The duplicate side must be this issue (same number AND same repository).
+    assert.deepEqual(canon([{ event: 'marked_as_duplicate', canonical: { number: 99 }, duplicate: { number: 51 }, created_at: daysAgo(2) }]), [])
+    assert.deepEqual(canon([{ event: 'marked_as_duplicate', canonical: { number: 99 }, duplicate: { number: 50, repository: { full_name: 'owner/other-repo' } }, created_at: daysAgo(2) }]), [])
+    // Unmarking a cross-repo target removes exactly that target.
+    assert.deepEqual(canon([
+      { event: 'marked_as_duplicate', canonical: { number: 99, repository: { full_name: 'owner/other-repo' } }, duplicate: self, created_at: daysAgo(3) },
+      { event: 'unmarked_as_duplicate', canonical: { number: 99 }, duplicate: self, created_at: daysAgo(2) },
+    ]), ['owner/other-repo#99'])
+    assert.deepEqual(canon([
+      { event: 'marked_as_duplicate', canonical: { number: 99, repository: { full_name: 'owner/other-repo' } }, duplicate: self, created_at: daysAgo(3) },
+      { event: 'unmarked_as_duplicate', canonical: { number: 99, repository: { full_name: 'owner/other-repo' } }, duplicate: self, created_at: daysAgo(2) },
+    ]), [])
+    // Maintainer comments keep the repository too.
+    assert.deepEqual(canon([], [{ author_association: 'OWNER', body: 'Duplicate of owner/other-repo#99', created_at: daysAgo(1) }]), ['owner/other-repo#99'])
+    assert.deepEqual(canon([], [{ author_association: 'OWNER', body: 'Duplicate of Fei-Craft/DS-Bot#99', created_at: daysAgo(1) }]), [99])
+
+    // End to end: the canonical issue is read from its own repository, never this repo's #99.
+    const reads = []
+    const writes = []
+    const res = await runIssueHousekeeping({
+      repo: 'Fei-Craft/DS-Bot',
+      token: 'fake',
+      dryRun: false,
+      now: NOW,
+      fetchImpl: async (url, init = {}) => {
+        const method = init.method || 'GET'
+        if (url.endsWith('/graphql')) {
+          return jsonResp({ data: { repository: { issue: {
+            closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          } } } })
+        }
+        if (method !== 'GET') {
+          writes.push(`${method} ${url}`)
+          return jsonResp({})
+        }
+        reads.push(url)
+        if (url.includes('/pulls?state=open')) return jsonResp([])
+        if (url.includes('labels=duplicate')) return jsonResp([issue])
+        if (url.includes('labels=needs-info')) return jsonResp([])
+        if (url.endsWith('/issues/50/timeline?per_page=100')) {
+          return jsonResp([{ event: 'marked_as_duplicate', canonical: { number: 99, repository: { full_name: 'owner/other-repo' } }, duplicate: self, created_at: daysAgo(2) }])
+        }
+        if (url.endsWith('/issues/50/comments?per_page=100')) return jsonResp([])
+        if (url.endsWith('/repos/owner/other-repo/issues/99')) {
+          return jsonResp({ number: 99, state: 'closed', state_reason: 'completed', repository_url: 'https://api.github.com/repos/owner/other-repo' })
+        }
+        if (url.endsWith('/repos/Fei-Craft/DS-Bot/issues/99')) return jsonResp({ number: 99, state: 'open', state_reason: null })
+        if (url.endsWith('/repos/Fei-Craft/DS-Bot/issues/50')) return jsonResp(issue)
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+    assert.ok(!reads.some((u) => u.endsWith('/repos/Fei-Craft/DS-Bot/issues/99')), 'must never read this repo\'s #99 for a cross-repo canonical')
+    assert.ok(reads.some((u) => u.endsWith('/repos/owner/other-repo/issues/99')))
+    assert.deepEqual(res.actions.map((a) => a.issue), [50])
+    assert.equal(writes.length, 2)
+    assert.match(writes[0], /^PATCH .*\/repos\/Fei-Craft\/DS-Bot\/issues\/50$/u)
   })
 })

@@ -69,8 +69,9 @@ jobs:
           fi
           # Collect first (slow API scan) and re-verify every cut-release <!-- milestone-fixes -->
           # issue against HEAD_SHA (a pushed revert can drop it), then read the latest PR body and
-          # head together immediately before editing. Entries added to <!-- milestone-fixes -->
-          # after the snapshot must all verify against the same evidence or the rewrite is abandoned.
+          # head together immediately before editing, then once more right before the write. Entries
+          # added to <!-- milestone-fixes --> after the snapshot must all verify against the same
+          # evidence or the rewrite is abandoned.
           gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body --jq .body > "$RUNNER_TEMP/pr-body-snapshot.md"
           node scripts/release-auto-fixes.mjs \
             --mode collect \
@@ -84,8 +85,12 @@ jobs:
           }
           collected="$(read_nums issues)"
           milestone_verified="$(read_nums verifiedMilestoneIssues)"
-          gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body,headRefOid > "$RUNNER_TEMP/pr-latest.json"
-          latest_head="$(node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); fs.writeFileSync(process.argv[2], String(d.body ?? "")); process.stdout.write(String(d.headRefOid || ""));' "$RUNNER_TEMP/pr-latest.json" "$RUNNER_TEMP/pr-body-in.md")"
+          # Read the PR body and head together into <body-file>; prints the head SHA.
+          read_pr_state() {
+            gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body,headRefOid > "$RUNNER_TEMP/pr-state.json"
+            node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); fs.writeFileSync(process.argv[2], String(d.body ?? "")); process.stdout.write(String(d.headRefOid || ""));' "$RUNNER_TEMP/pr-state.json" "$1"
+          }
+          latest_head="$(read_pr_state "$RUNNER_TEMP/pr-body-in.md")"
           out="$(node scripts/release-auto-fixes.mjs \
             --mode reconcile-body \
             --body-file "$RUNNER_TEMP/pr-body-in.md" \
@@ -103,8 +108,15 @@ jobs:
           echo "$out"
           changed="$(printf '%s' "$out" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.stdout.write(String(Boolean(d.changed)));')"
           if [ "$changed" = "true" ]; then
-            if [ "$(pr_head)" != "$HEAD_SHA" ]; then
+            # GitHub has no compare-and-swap for PR bodies: re-read head and body right before the
+            # write and leave the body alone if either moved since the reconcile read.
+            final_head="$(read_pr_state "$RUNNER_TEMP/pr-body-final.md")"
+            if [ "$final_head" != "$HEAD_SHA" ]; then
               echo "::warning::Release PR #$PR_NUMBER head moved past $HEAD_SHA during reconcile; leaving the body to the newer run."
+              exit 0
+            fi
+            if ! cmp -s "$RUNNER_TEMP/pr-body-in.md" "$RUNNER_TEMP/pr-body-final.md"; then
+              echo "::warning::Release PR #$PR_NUMBER body changed during reconcile; leaving it to the next run instead of overwriting the edit."
               exit 0
             fi
             gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --body-file "$RUNNER_TEMP/pr-body-out.md"

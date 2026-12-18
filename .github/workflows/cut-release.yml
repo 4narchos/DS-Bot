@@ -415,34 +415,14 @@ jobs:
             # stable/daily release PRs without touching maintainer-authored text.
             if [ "$MODE" != "hotfix" ]; then
               gh pr view "$pr_num" --json body --jq .body > "$RUNNER_TEMP/existing-pr-body.md"
-              MILESTONE_ISSUES="$MILESTONE_ISSUES" MODE="$MODE" node -e '
-                const fs = require("node:fs");
-                const mNums = [...new Set((process.env.MILESTONE_ISSUES || "").trim().split(/\s+/).filter(Boolean))].sort((a, b) => Number(a) - Number(b));
-                let next = fs.readFileSync(process.argv[1], "utf8");
-                if (process.env.MODE === "daily") {
-                  if (!next.includes("<!-- daily-train -->")) {
-                    next = `${next.trimEnd()}\n\n<!-- daily-train -->\n`;
-                  }
-                } else {
-                  next = next.replace(/\n*<!-- daily-train -->\n*/gu, "\n\n");
-                }
-                const mRe = /^[ \t]*<!-- milestone-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/milestone-fixes -->[ \t]*$/gmu;
-                if (mNums.length > 0) {
-                  const mBlock = ["<!-- milestone-fixes -->", ...mNums.map(n => `Fixes #${n}`), "<!-- /milestone-fixes -->"].join("\n");
-                  const hasM = mRe.test(next);
-                  mRe.lastIndex = 0;
-                  if (hasM) {
-                    let rep = false;
-                    next = next.replace(mRe, () => (rep ? "" : (rep = true, mBlock))).replace(/(?:\r?\n){3,}/gu, "\n\n");
-                  } else {
-                    next = `${next.trimEnd()}\n\n${mBlock}\n`;
-                  }
-                } else if (mRe.test(next)) {
-                  mRe.lastIndex = 0;
-                  next = next.replace(mRe, "").replace(/(?:\r?\n){3,}/gu, "\n\n").trimEnd() + "\n";
-                }
-                fs.writeFileSync(process.argv[2], next);
-              ' "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/milestone-pr-body.md"
+              # Same Markdown block locator as reconcile-pr: marker examples inside code stay
+              # untouched, and a partial block glued to other text aborts instead of guessing.
+              node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
+                --mode apply-release-markers \
+                --body-file "$RUNNER_TEMP/existing-pr-body.md" \
+                --out-file "$RUNNER_TEMP/milestone-pr-body.md" \
+                --release-mode "$MODE" \
+                --milestone-issues "$MILESTONE_ISSUES"
               node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
                 --mode reconcile-body \
                 --body-file "$RUNNER_TEMP/milestone-pr-body.md" \
@@ -450,6 +430,11 @@ jobs:
                 --issues "$RESOLVED_ISSUES" \
                 --repo "$GITHUB_REPOSITORY"
               wait_for_pr_head "$pr_num"
+              gh pr view "$pr_num" --json body --jq .body > "$RUNNER_TEMP/latest-pr-body.md"
+              if ! cmp -s "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/latest-pr-body.md"; then
+                echo "::error::Release PR #$pr_num body changed while cut-release rebuilt it; refusing to overwrite that edit. Re-run cut-release."
+                exit 1
+              fi
               gh pr edit "$pr_num" --body-file "$RUNNER_TEMP/updated-pr-body.md"
             fi
           else
