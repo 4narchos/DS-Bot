@@ -16,9 +16,11 @@ export function demoFolderListing(requested: unknown) {
   return { path, crumbs, entries, truncated: false }
 }
 
-// The patch lands on the room; the computer reads `''` as "clear" and the state omits the key.
-export function demoUpdateRoom<T extends { workDir?: string }>(room: T, body: Record<string, unknown>): void {
+// The patch lands on the room; the computer reads `''`/`null` as "clear" and the
+// state omits the key.
+export function demoUpdateRoom<T extends { workDir?: string; permission?: string }>(room: T, body: Record<string, unknown>): void {
   const { id: _id, ...patch } = body
   Object.assign(room, patch)
   if (patch.workDir === '') delete room.workDir
+  if (patch.permission === null || patch.permission === '') delete room.permission
 }

@@ -50,7 +50,7 @@ export function optimistic(team: TeamState | null, endpoint: string, payload: Re
       if (typeof patch.name === 'string' && patch.name.trim() !== '') room.named = true
       // The computer reads `''`/`null` as "clear" and the state omits the key.
       if (patch.workDir === '') delete room.workDir
-      if (patch.permission === null) delete room.permission
+      if (patch.permission === null || patch.permission === '') delete room.permission
       next[index] = room
       return { ...team, rooms: next }
     }

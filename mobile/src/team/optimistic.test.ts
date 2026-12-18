@@ -87,6 +87,12 @@ test('update-room applies and clears the group permission without changing other
   assert.equal(cleared.bots, team.bots)
 })
 
+test('update-room also clears the group permission on an empty string, as the host reads it', () => {
+  const enabled = optimistic(team, 'update-room', { id: 'r1', permission: 'workspace-write' })!
+  const cleared = optimistic(enabled, 'update-room', { id: 'r1', permission: '' })!
+  assert.equal('permission' in cleared.rooms![0], false)
+})
+
 test('unknown ids, unknown endpoints and an empty team change nothing', () => {
   assert.equal(optimistic(team, 'update-bot', { id: 'ghost', color: '#000000' }), team)
   assert.equal(optimistic(team, 'set-main', { id: 'ghost', main: true }), team)

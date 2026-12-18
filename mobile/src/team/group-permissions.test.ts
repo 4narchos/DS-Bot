@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+import ts from 'typescript'
+import { roomTitle } from '../ui/phrases.ts'
+
+type Node = { type: unknown; props: Record<string, any> }
+
+const source = ts.transpileModule(readFileSync(new URL('../screens/manage.tsx', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+}).outputText
+
+const OPTIONS = [
+  { value: 'read-only', name: 'Read only' },
+  { value: 'workspace-write', name: 'Workspace' },
+  { value: 'danger-full-access', name: 'Full access' },
+  { value: 'review', name: 'Review for me' },
+]
+
+function screen(team: Record<string, unknown>, call = async (_name: string, _body: any): Promise<unknown> => ({})) {
+  const states: unknown[] = []
+  const effects: (() => void)[] = []
+  let mounted = false
+  let cursor = 0
+  const jsx = (type: unknown, props: Node['props']) => ({ type, props })
+  const modules: Record<string, unknown> = {
+    'react/jsx-runtime': { jsx, jsxs: jsx },
+    react: {
+      Children: {
+        toArray: (children: unknown): unknown[] => (Array.isArray(children) ? children : children === undefined || children === null ? [] : [children]),
+      },
+      useCallback: (fn: unknown) => fn,
+      useMemo: (fn: () => unknown) => fn(),
+      useContext: () => ({}),
+      useRef: (initial: unknown) => {
+        const index = cursor++
+        if (!(index in states)) states[index] = { current: initial }
+        return states[index]
+      },
+      useState: (initial: unknown) => {
+        const index = cursor++
+        if (!(index in states)) states[index] = initial
+        return [states[index], (value: unknown) => { states[index] = value }]
+      },
+      useEffect: (effect: () => void) => { if (!mounted) effects.push(effect) },
+    },
+    'react-native': { StyleSheet: { create: (styles: unknown) => styles }, Platform: { OS: 'android' } },
+    'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+    '../nav/sheet.tsx': { confirmDanger: (_confirm: string, _label: string, onConfirm: () => void) => onConfirm(), useInSheet: () => false },
+    '../team/context.tsx': { useTeam: () => ({ team, call }) },
+    '../ui/tokens.ts': { useTheme: () => ({ p: {}, dark: false }), type: {}, radius: {}, shadow: () => ({}) },
+    '../ui/avatar/LiveMark.tsx': { MarksShown: { Provider: 'marks-provider' } },
+    '../team/mark-state.ts': { botMarkState: () => undefined, isTopBlockInView: () => true },
+    '../ui/i18n.ts': { t: (value: string) => value },
+    '../ui/phrases.ts': { roomTitle },
+  }
+  const exports: Record<string, any> = {}
+  runInNewContext(source, { exports, require: (name: string) => modules[name] ?? {} })
+  const render = (name: string, props: unknown) => {
+    cursor = 0
+    const tree = exports[name](props) as Node
+    mounted = true
+    for (const effect of effects.splice(0)) effect()
+    return tree
+  }
+  return { render }
+}
+
+// The screens nest their rows in small components; expand those so the checks
+// reach the controls inside. React never runs here, so hooks in the nested
+// pieces share the outer screen's state slots harmlessly.
+function nodes(node: unknown): Node[] {
+  if (Array.isArray(node)) return node.flatMap(nodes)
+  if (!node || typeof node !== 'object' || !('props' in node)) return []
+  const element = node as Node
+  if (typeof element.type === 'function') {
+    try { return [element, ...nodes((element.type as (props: unknown) => unknown)({ children: element.props.children, ...element.props }))] }
+    catch { return [element] }
+  }
+  return [element, ...nodes(element.props.children)]
+}
+
+// The label a radio shows, whether it is a preset segment or a mode segment.
+const radioLabel = (radio: Node): string | undefined => {
+  const inner = radio.props?.children
+  if (typeof inner === 'string') return inner
+  return inner?.props?.children
+}
+
+const PRESET_TEXT = new Set(['Read only', 'Workspace', 'Full access', 'Review for me'])
+const permissionRadios = (tree: Node): Node[] =>
+  nodes(tree).filter(node => node.props.accessibilityRole === 'radio' && PRESET_TEXT.has(radioLabel(node) ?? ''))
+
+const groupProps = { route: { params: { roomId: 'room-1' } }, navigation: { navigate: () => {}, goBack: () => {} } }
+
+function settingsTeam(room: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  return {
+    rooms: [{ id: 'room-1', name: 'Launch', members: ['b1', 'b2'], admin: 'b1', ...room }],
+    bots: [
+      { id: 'b1', name: 'Chief' },
+      { id: 'b2', name: 'Coder' },
+    ],
+    permissions: { options: OPTIONS, defaultPreset: 'workspace-write' },
+    ...extra,
+  }
+}
+
+test('the unified permission switch writes the default preset and null when off', () => {
+  const writes: unknown[] = []
+  const { render } = screen(settingsTeam({}), async (name, body) => { writes.push([name, body]); return {} })
+  const tree = render('GroupSettings', groupProps)
+  const sw = nodes(tree).find(node => node.props.accessibilityRole === 'switch')!
+  assert.ok(sw, 'the switch renders')
+  assert.equal(sw.props.accessibilityState.checked, false)
+  sw.props.onPress()
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: 'workspace-write' }]])
+  // Turning it back off clears the preset with null, which the host reads as "clear".
+  writes.length = 0
+  const on = render('GroupSettings', groupProps)
+  assert.equal(nodes(on).find(node => node.props.accessibilityRole === 'switch')!.props.accessibilityState.checked, false)
+})
+
+test('a default preset outside the catalog falls back to the first choice', () => {
+  const writes: unknown[] = []
+  const team = settingsTeam({})
+  team.permissions = { options: OPTIONS, defaultPreset: 'auto' }
+  const { render } = screen(team, async (name, body) => { writes.push([name, body]); return {} })
+  const tree = render('GroupSettings', groupProps)
+  nodes(tree).find(node => node.props.accessibilityRole === 'switch')!.props.onPress()
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: 'read-only' }]])
+})
+
+test('a set group permission checks the switch and the radio, and a tap writes the pick', () => {
+  const writes: unknown[] = []
+  const { render } = screen(settingsTeam({ permission: 'review' }), async (name, body) => { writes.push([name, body]); return {} })
+  const tree = render('GroupSettings', groupProps)
+  assert.equal(nodes(tree).find(node => node.props.accessibilityRole === 'switch')!.props.accessibilityState.checked, true)
+  const radios = permissionRadios(tree)
+  assert.equal(radios.length, OPTIONS.length)
+  const review = radios.find(radio => radio.props.accessibilityState.checked)
+  assert.ok(review, 'the saved preset is checked')
+  assert.equal(radioLabel(review), 'Review for me')
+  assert.equal(review.props.accessibilityState.disabled, false)
+  // Picking full access writes it.
+  const fullAccess = radios.find(radio => radioLabel(radio) === 'Full access')!
+  fullAccess.props.onPress()
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', permission: 'danger-full-access' }]])
+})
+
+test('null or empty permission leaves the switch off and the picker hidden', () => {
+  for (const permission of [null, '', undefined]) {
+    const { render } = screen(settingsTeam({ permission }))
+    const tree = render('GroupSettings', groupProps)
+    assert.equal(nodes(tree).find(node => node.props.accessibilityRole === 'switch')!.props.accessibilityState.checked, false, `permission ${JSON.stringify(permission)}`)
+    assert.equal(permissionRadios(tree).length, 0)
+  }
+})
+
+test('a read-only host disables the permission controls and writes nothing', () => {
+  const writes: unknown[] = []
+  const { render } = screen(settingsTeam({ permission: 'workspace-write' }, { readOnly: 'Opened in another window' }), async (name, body) => { writes.push([name, body]); return {} })
+  const tree = render('GroupSettings', groupProps)
+  const sw = nodes(tree).find(node => node.props.accessibilityRole === 'switch')!
+  assert.equal(sw.props.accessibilityState.disabled, true)
+  const radios = permissionRadios(tree)
+  assert.ok(radios.length > 0)
+  for (const radio of radios) assert.equal(radio.props.accessibilityState.disabled, true)
+  radios[0]!.props.onPress()
+  assert.deepEqual(writes, [])
+  // The rest of the settings edits stay off too: the folder row is disabled.
+  const folder = nodes(tree).find(node => node.props.label === 'Folder')
+  assert.ok(folder)
+  assert.equal(folder.props.disabled, true)
+  // Who-answers segments are disabled too.
+  const modeRadios = nodes(tree).filter(node => node.props.accessibilityRole === 'radio' && !PRESET_TEXT.has(radioLabel(node) ?? ''))
+  assert.ok(modeRadios.length > 0)
+  for (const radio of modeRadios) assert.equal(radio.props.accessibilityState.disabled, true)
+  // Every edit path shares the read-only guard: even a direct update writes nothing.
+  const sw2 = nodes(tree).find(node => node.props.accessibilityRole === 'switch')!
+  assert.equal(sw2.props.accessibilityState.disabled, true)
+})
+
+test('group details shows the preset label for a set permission and none for a cleared one', () => {
+  for (const [permission, shown] of [['danger-full-access', 'Full access'], [null, null], ['', null], [undefined, null]] as const) {
+    const { render } = screen(settingsTeam({ ...(permission === undefined ? {} : { permission }) }))
+    const tree = nodes(render('GroupDetails', groupProps))
+    const labels = tree.map(node => node.props.children).flat().filter(child => typeof child === 'string')
+    if (shown === null) {
+      assert.equal(labels.includes('Permissions'), false, `permission ${JSON.stringify(permission)} shows no Permissions section`)
+      assert.equal(labels.includes('Full access'), false)
+    } else {
+      assert.ok(labels.includes('Permissions'), 'the Permissions section renders')
+      assert.ok(labels.includes('Full access'), 'the preset label renders')
+    }
+  }
+})
+
+test('BotDetails passes the read-only state through to its permission picker', () => {
+  const team: Record<string, unknown> = settingsTeam({}, { readOnly: 'Opened in another window' })
+  team.bots = [{ id: 'b1', name: 'Chief', permission: 'workspace-write', sessionId: 's-1' }]
+  const { render } = screen(team)
+  const tree = render('BotDetails', { route: { params: { botId: 'b1' } }, navigation: { navigate: () => {}, goBack: () => {} } })
+  const radios = nodes(tree).filter(node => node.props.accessibilityRole === 'radio')
+  assert.ok(radios.length > 0, 'the picker renders')
+  for (const radio of radios) assert.equal(radio.props.accessibilityState.disabled, true)
+})

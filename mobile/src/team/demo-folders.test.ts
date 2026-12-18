@@ -18,6 +18,15 @@ test('demo folder listing walks up and down with host-shaped crumbs', () => {
   assert.equal('parent' in project, false)
 })
 
+test('demo team state carries the permission catalog the host answers', async () => {
+  const { demoData } = await import('./demo-team.ts')
+  const permissions = demoData().state.permissions
+  assert.ok(permissions?.options?.some(option => option.value === 'workspace-write'))
+  assert.ok(permissions?.options?.some(option => option.value === 'review'))
+  assert.equal(permissions?.options?.some(option => option.value === 'auto'), false, "'auto' never reaches the catalog a group may keep")
+  assert.ok(permissions?.defaultPreset)
+})
+
 test('demo room updates change only the given fields and an empty folder clears it', () => {
   const room: Record<string, unknown> = { id: 'r1', name: 'Team', notice: 'Hi', mode: 'admin', admin: 'b1', members: ['b1', 'b2'], workDir: '/work' }
   demoUpdateRoom(room, { id: 'r1', workDir: '/work/docs' })
@@ -26,4 +35,16 @@ test('demo room updates change only the given fields and an empty folder clears 
   assert.equal('workDir' in room, false)
   assert.equal(room.name, 'Team')
   assert.deepEqual(room.members, ['b1', 'b2'])
+})
+
+test('demo room updates drop the permission key on null or empty, like the host omits it', () => {
+  const room: Record<string, unknown> = { id: 'r1', name: 'Team', members: ['b1'] }
+  demoUpdateRoom(room, { id: 'r1', permission: 'workspace-write' })
+  assert.equal(room.permission, 'workspace-write')
+  for (const clear of [null, '']) {
+    demoUpdateRoom(room, { id: 'r1', permission: 'read-only' })
+    demoUpdateRoom(room, { id: 'r1', permission: clear })
+    assert.equal('permission' in room, false, `permission ${JSON.stringify(clear)} clears`)
+    assert.equal(room.name, 'Team')
+  }
 })

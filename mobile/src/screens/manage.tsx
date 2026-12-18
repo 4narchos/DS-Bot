@@ -101,11 +101,11 @@ function Row({ label, hint, value, onPress, disabled, end }: { label: string; hi
   return <Pressable accessibilityRole="button" onPress={onPress} style={({ pressed }) => pressed ? { backgroundColor: p.hover } : null}>{body}</Pressable>
 }
 
-function Field({ label, value, placeholder, multiline, onSave }: { label: string; value?: string; placeholder?: string; multiline?: boolean; onSave: (next: string) => void }) {
+function Field({ label, value, placeholder, multiline, disabled, onSave }: { label: string; value?: string; placeholder?: string; multiline?: boolean; disabled?: boolean; onSave: (next: string) => void }) {
   const { p } = useTheme()
   const [draft, setDraft] = useState<string | null>(null)
   return (
-    <View style={styles.row}>
+    <View style={[styles.row, disabled ? { opacity: 0.45 } : null]}>
       <View style={{ flex: 1 }}>
         <Text style={[typeScale.settingsRow, { color: p.ink3, fontSize: 13 }]}>{label}</Text>
         <TextInput
@@ -114,6 +114,7 @@ function Field({ label, value, placeholder, multiline, onSave }: { label: string
           placeholder={placeholder}
           placeholderTextColor={p.ink3}
           multiline={multiline}
+          editable={!disabled}
           onChangeText={setDraft}
           onBlur={() => { const next = (draft ?? '').trim(); setDraft(null); if (next !== (value ?? '')) onSave(next) }}
         />
@@ -139,14 +140,14 @@ function SwitchRow({ label, hint, on, disabled, onChange }: { label: string; hin
 }
 
 // A choice of a few values, all in view: the same control as the phone's own settings.
-function Segmented({ options, value, onPick }: { options: { id: string; label: string }[]; value: string; onPick: (id: string) => void }) {
+function Segmented({ options, value, disabled, onPick }: { options: { id: string; label: string }[]; value: string; disabled?: boolean; onPick: (id: string) => void }) {
   const { p } = useTheme()
   return (
-    <View style={[styles.segRow, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
+    <View style={[styles.segRow, disabled ? { opacity: 0.45 } : null, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
       {options.map(option => {
         const on = option.id === value
         return (
-          <Pressable key={option.id} accessibilityRole="radio" accessibilityState={{ checked: on }} onPress={() => onPick(option.id)}
+          <Pressable key={option.id} accessibilityRole="radio" accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => onPick(option.id)}
             style={[styles.seg, on && [{ backgroundColor: p.card }, shadow(1)]]}>
             <Text style={[typeScale.small, { color: on ? p.ink : p.ink2, fontWeight: on ? '600' : '400' }]} numberOfLines={1}>{option.label}</Text>
           </Pressable>
@@ -156,10 +157,10 @@ function Segmented({ options, value, onPick }: { options: { id: string; label: s
   )
 }
 
-function DangerRow({ label, confirm, busy, onConfirm }: { label: string; confirm: string; busy?: boolean; onConfirm: () => void }) {
+function DangerRow({ label, confirm, busy, disabled, onConfirm }: { label: string; confirm: string; busy?: boolean; disabled?: boolean; onConfirm: () => void }) {
   const { p } = useTheme()
   return (
-    <Pressable accessibilityRole="button" disabled={busy} onPress={() => confirmDanger(confirm, label, onConfirm)} style={({ pressed }) => [styles.row, pressed && { backgroundColor: p.hover }]}>
+    <Pressable accessibilityRole="button" disabled={busy || disabled} accessibilityState={{ disabled: busy || disabled }} onPress={() => confirmDanger(confirm, label, onConfirm)} style={({ pressed }) => [styles.row, pressed && { backgroundColor: p.hover }, disabled ? { opacity: 0.45 } : null]}>
       <Text style={[typeScale.settingsRow, { color: p.danger, flex: 1 }]}>{label}</Text>
     </Pressable>
   )
@@ -261,7 +262,7 @@ export function BotDetails({ route, navigation }: any) {
         {permissions?.options && permissions.options.length > 0 ? (
           <>
             <DetailTitle text={t('Permissions')} />
-            <PermissionPicker options={permissions.options} saved={bot.permission ?? permissions.defaultPreset} onPick={permission => void run('update-bot', { id: bot.id, permission })} />
+            <PermissionPicker options={permissions.options} saved={bot.permission ?? permissions.defaultPreset} disabled={Boolean(team?.readOnly)} onPick={permission => void run('update-bot', { id: bot.id, permission })} />
           </>
         ) : null}
         <DetailTitle text={t('Working folder')} />
@@ -303,18 +304,25 @@ const PRESET_LABELS: Record<string, string> = { 'read-only': 'Read only', 'works
 const presetLabel = (value: string, options?: { value: string; name: string }[]) =>
   Object.hasOwn(PRESET_LABELS, value) ? t(PRESET_LABELS[value]) : options?.find(option => option.value === value)?.name ?? value
 
+// The computer reads `null` and `''` as "clear" and the state omits the key, so
+// only a non-empty string means the group sets one preset for every member.
+const hasRoomPermission = (room: Room) => Boolean(room.permission)
+
 // The presets DeepSeek Harness offers, as one segmented choice (permission-picker.js).
 function PermissionPicker({ options, saved, disabled, onPick }: { options: { value: string; name: string }[]; saved?: string; disabled?: boolean; onPick: (value: string) => void }) {
   const { p } = useTheme()
+  // Four or more presets would squeeze each full name onto a sliver of one line,
+  // so the segments wrap into two columns instead of truncating.
+  const wrap = options.length > 3
   return (
-    <View style={[styles.segments, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
+    <View style={[styles.segments, wrap ? { flexWrap: 'wrap' } : null, disabled ? { opacity: 0.45 } : null, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
       {options.map(option => {
         const on = option.value === saved
         const danger = option.value === 'danger-full-access'
         return (
           <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => { if (!on) onPick(option.value) }}
-            style={[styles.segment, on ? { backgroundColor: p.card } : null]}>
-            <Text style={[typeScale.small, { color: danger ? p.danger : on ? p.ink : p.ink2, fontWeight: on ? '500' : '400' }]} numberOfLines={1}>
+            style={[styles.segment, wrap ? { width: '48.5%' } : null, on ? { backgroundColor: p.card } : null]}>
+            <Text style={[typeScale.small, { color: danger ? p.danger : on ? p.ink : p.ink2, fontWeight: on ? '500' : '400' }]} numberOfLines={wrap ? 2 : 1}>
               {presetLabel(option.value, options)}
             </Text>
           </Pressable>
@@ -619,11 +627,11 @@ export function GroupDetails({ route, navigation }: any) {
         ))}
         <DetailTitle text={t('Who answers')} />
         <Text style={[typeScale.small, { color: p.ink }]}>{mode === 'admin' ? t('Admin leads') : t('Everyone')}</Text>
-        {room.permission !== undefined ? (
+        {hasRoomPermission(room) ? (
           <>
             <DetailTitle text={t('Permissions')} />
             <Text style={[typeScale.small, { color: room.permission === 'danger-full-access' ? p.danger : p.ink }]}>
-              {presetLabel(room.permission, team?.permissions?.options)}
+              {presetLabel(room.permission ?? '', team?.permissions?.options)}
             </Text>
           </>
         ) : null}
@@ -653,11 +661,15 @@ export function GroupSettings({ route, navigation }: any) {
   const bots = team?.bots ?? []
   const permissions = team?.permissions
   const permissionOptions = permissions?.options
-  const sharedPermission = room.permission !== undefined
+  const sharedPermission = hasRoomPermission(room)
   const readOnly = Boolean(team?.readOnly)
   const canSetAvatar = hello?.capabilities?.includes('room-avatars') === true
   const members = new Set(room.members ?? [])
-  const update = (patch: Record<string, unknown>) => void run('update-room', { id: room.id, ...patch })
+  // The catalog passes its default preset through unchanged, so it can name one a
+  // group cannot keep ('auto'); fall back to the first choice the group may take.
+  const defaultPreset = permissionOptions?.some(option => option.value === permissions?.defaultPreset) ? permissions?.defaultPreset : undefined
+  // A read-only host keeps every edit off, as the desktop group settings do.
+  const update = (patch: Record<string, unknown>) => { if (!readOnly) void run('update-room', { id: room.id, ...patch }) }
   const upload = async () => {
     if (!canSetAvatar) return
     setPhotoError('')
@@ -676,19 +688,19 @@ export function GroupSettings({ route, navigation }: any) {
       <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
         {error || photoError ? <Text style={[typeScale.small, { color: p.danger, marginHorizontal: 18, marginTop: 10 }]}>{error || photoError}</Text> : null}
         <View style={{ alignItems: 'center', paddingVertical: 16 }}>
-          <Pressable accessibilityRole="button" accessibilityLabel={t('Edit group avatar')} disabled={!canSetAvatar} accessibilityState={{ disabled: !canSetAvatar }} onPress={() => { void upload() }}>
+          <Pressable accessibilityRole="button" accessibilityLabel={t('Edit group avatar')} disabled={!canSetAvatar || readOnly} accessibilityState={{ disabled: !canSetAvatar || readOnly }} onPress={() => { void upload() }}>
             <RoomAvatar room={room} bots={bots} dark={dark} size={72} ring={p.main} />
           </Pressable>
         </View>
         <Section label={t('Profile')}>
-          <Field label={t('Name')} value={room.named === true ? room.name : ''} placeholder={t('Name after members')} onSave={name => update({ name })} />
-          {canSetAvatar ? <Row label={t('Upload photo')} onPress={() => { void upload() }} /> : null}
-          {canSetAvatar && (room.avatar?.image || room.avatar?.imageRef) ? <Row label={t('Remove photo')} onPress={() => update({ avatar: null })} /> : null}
-          <Field label={t('Notice')} value={room.notice} multiline placeholder={t('Shared instructions every member reads before speaking…')} onSave={notice => update({ notice })} />
+          <Field label={t('Name')} value={room.named === true ? room.name : ''} placeholder={t('Name after members')} disabled={readOnly} onSave={name => update({ name })} />
+          {canSetAvatar ? <Row label={t('Upload photo')} disabled={readOnly} onPress={() => { void upload() }} /> : null}
+          {canSetAvatar && (room.avatar?.image || room.avatar?.imageRef) ? <Row label={t('Remove photo')} disabled={readOnly} onPress={() => update({ avatar: null })} /> : null}
+          <Field label={t('Notice')} value={room.notice} multiline placeholder={t('Shared instructions every member reads before speaking…')} disabled={readOnly} onSave={notice => update({ notice })} />
         </Section>
         <Section label={t('Who answers')}>
           <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-            <Segmented value={mode} onPick={id => update({ mode: id })}
+            <Segmented value={mode} disabled={readOnly} onPick={id => update({ mode: id })}
               options={ROOM_MODES.map(([id, label]) => ({ id, label: t(label) }))} />
           </View>
         </Section>
@@ -696,7 +708,7 @@ export function GroupSettings({ route, navigation }: any) {
           <Section label={t('Permissions')}>
             <SwitchRow label={t('Same for every member')} hint={t("Replaces each member's own permissions in this group.")}
               on={sharedPermission} disabled={readOnly}
-              onChange={on => update({ permission: on ? permissions?.defaultPreset ?? permissionOptions[0].value : null })} />
+              onChange={on => update({ permission: on ? defaultPreset ?? permissionOptions[0].value : null })} />
             {sharedPermission ? (
               <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
                 <PermissionPicker options={permissionOptions} saved={room.permission} disabled={readOnly}
@@ -706,7 +718,7 @@ export function GroupSettings({ route, navigation }: any) {
           </Section>
         ) : null}
         <Section label={t('Working folder')}>
-          <Row label={t('Folder')} value={room.workDir ? folderName(room.workDir) : t("Each Bot's own folder")}
+          <Row label={t('Folder')} value={room.workDir ? folderName(room.workDir) : t("Each Bot's own folder")} disabled={readOnly}
             onPress={() => navigation.navigate('Folder', { current: room.workDir, onPick: 'room', roomId: room.id })} />
         </Section>
         {/* Tick to add or remove a member; among members, the admin is marked and
@@ -717,22 +729,22 @@ export function GroupSettings({ route, navigation }: any) {
             const leads = room.admin === bot.id
             const toggleMember = () => update({ members: inRoom ? [...members].filter(id => id !== bot.id) : [...members, bot.id] })
             return (
-              <View key={bot.id} style={styles.row}>
-                <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: inRoom }} onPress={toggleMember}
+              <View key={bot.id} style={[styles.row, readOnly ? { opacity: 0.45 } : null]}>
+                <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: inRoom, disabled: readOnly }} disabled={readOnly} onPress={toggleMember}
                   style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center' }}>
                   <Avatar bot={bot} dark={dark} size={32} ring={p.card} />
                   <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1, minWidth: 0, marginLeft: 10 }]} numberOfLines={1}>{bot.name}</Text>
                 </Pressable>
                 {leads ? (
-                  <Pressable accessibilityRole="button" onPress={() => update({ admin: null })} hitSlop={6}>
+                  <Pressable accessibilityRole="button" accessibilityState={{ disabled: readOnly }} disabled={readOnly} onPress={() => update({ admin: null })} hitSlop={6}>
                     <Text style={[typeScale.caption, styles.adminTag, { color: p.accent, backgroundColor: p.hover }]}>{t('Admin')}</Text>
                   </Pressable>
                 ) : inRoom ? (
-                  <Pressable accessibilityRole="button" onPress={() => update({ admin: bot.id })} hitSlop={6}>
+                  <Pressable accessibilityRole="button" accessibilityState={{ disabled: readOnly }} disabled={readOnly} onPress={() => update({ admin: bot.id })} hitSlop={6}>
                     <Text style={[typeScale.caption, { color: p.ink3, paddingHorizontal: 6, paddingVertical: 6 }]}>{t('Make admin')}</Text>
                   </Pressable>
                 ) : null}
-                <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: inRoom }} onPress={toggleMember} hitSlop={8}
+                <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: inRoom, disabled: readOnly }} disabled={readOnly} onPress={toggleMember} hitSlop={8}
                   style={[styles.check, { marginLeft: 4, flexShrink: 0, borderColor: inRoom ? p.accent : p.line2, backgroundColor: inRoom ? p.accent : 'transparent' }]}>
                   {inRoom ? <CheckIcon size={14} color={p.accentInk} /> : null}
                 </Pressable>
@@ -741,7 +753,7 @@ export function GroupSettings({ route, navigation }: any) {
           })}
         </Section>
         <Section label={t('Danger')}>
-          <DangerRow label={t('Delete group')} confirm={t('Delete {name}?', { name: title })} onConfirm={() => void run('delete-room', { id: room.id }, () => openChat(navigation))} />
+          <DangerRow label={t('Delete group')} confirm={t('Delete {name}?', { name: title })} disabled={readOnly} onConfirm={() => void run('delete-room', { id: room.id }, () => openChat(navigation))} />
         </Section>
       </ScrollView>
     </Screen>
