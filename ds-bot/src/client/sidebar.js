@@ -1107,8 +1107,6 @@ export function TeamSidebar(props) {
             if (pane.isConnected) pane.style.left = `${state.finalPushed}px`
           }
           chatRoom.finishPanes(roomOwner.current, { restore: false })
-        } else if (chatRoom.isLeftOwner(roomOwner.current)) {
-          chatRoom.finishPanes(roomOwner.current, { restore: false })
         }
         state.activePanes = []
       },
@@ -1181,19 +1179,18 @@ export function TeamSidebar(props) {
     chatRoom.setLeft(state.finalMargin, roomOwner.current)
     correctRoom()
   }
+  const isOwnerAlive = () => {
+    const col = leftColRef.current
+    return col === null || (col.isConnected && (typeof document === 'undefined' || col.ownerDocument === document))
+  }
   useLayoutEffect(() => {
-    const owner = roomOwner.current
-    if (typeof document !== 'undefined' && modeRef.current !== 'hidden') chatRoom.claimLeft(owner, restoreOwnRoom)
-    return () => {
-      const ownsLeft = chatRoom.isLeftOwner(owner)
-      activeDrag.current?.cancel(false)
-      slideRef.current?.stop(ownsLeft)
-      if (typeof document !== 'undefined') chatRoom.releaseLeft(owner)
+    if (typeof document !== 'undefined') {
+      chatRoom.claimLeft(roomOwner.current, { visible: modeRef.current !== 'hidden', onRestore: restoreOwnRoom, isAlive: isOwnerAlive })
     }
   }, [])
   useLayoutEffect(() => {
     if (typeof document === 'undefined') return
-    if (mode !== 'hidden') chatRoom.claimLeft(roomOwner.current, restoreOwnRoom)
+    chatRoom.claimLeft(roomOwner.current, { visible: mode !== 'hidden', onRestore: restoreOwnRoom, isAlive: isOwnerAlive })
     const state = slideRef.current
     const current = activeDrag.current
     if (state.initialized && state.finalPushed !== pushed && (current === null || current.settling)) {
@@ -1298,6 +1295,21 @@ export function TeamSidebar(props) {
     }
   }, [mode, shown, pushed, ourWidth, frameSnap.viewport])
 
+  useEffect(() => {
+    const owner = roomOwner.current
+    if (typeof document !== 'undefined' && !chatRoom.isLeftTracked(owner)) {
+      if (chatRoom.claimLeft(owner, { visible: modeRef.current !== 'hidden', onRestore: restoreOwnRoom, isAlive: isOwnerAlive })) {
+        restoreOwnRoom()
+      }
+    }
+    return () => {
+      const ownsLeft = chatRoom.isLeftOwner(owner)
+      activeDrag.current?.cancel(false)
+      slideRef.current?.stop(ownsLeft)
+      if (typeof document !== 'undefined') chatRoom.releaseLeft(owner)
+    }
+  }, [])
+
   // The edge drag: live while the pointer moves, the column's new state on release.
   // Per frame the drag writes the column's own inline style and each conversation
   // column's inline margin — the same path the panel's resize takes — so nothing
@@ -1306,7 +1318,12 @@ export function TeamSidebar(props) {
   // rides that switch alone: it comes off when the switch settles, so a drag that
   // keeps going afterwards follows the cursor frame by frame again.
   const startDrag = (event) => {
-    if (event.button !== 0 || !chatRoom.isLeftOwner(roomOwner.current)) return
+    if (event.button !== 0) return
+    if (!chatRoom.isLeftOwner(roomOwner.current)) {
+      if (chatRoom.isLeftTracked(roomOwner.current) || !chatRoom.claimLeft(roomOwner.current, { visible: true, onRestore: restoreOwnRoom, isAlive: isOwnerAlive })) {
+        return
+      }
+    }
     event.preventDefault()
     slideRef.current?.settle()
     activeDrag.current?.cancel(false)

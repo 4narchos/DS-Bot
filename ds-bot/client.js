@@ -50060,7 +50060,23 @@ var holdOwners = /* @__PURE__ */ new Set();
 var inlineTransitionOwners = /* @__PURE__ */ new Set();
 var touchedPanes = /* @__PURE__ */ new Map();
 var leftStack = [];
-var canWriteLeft = (owner) => owner === void 0 || owner !== null && (leftOwner === null || leftOwner === owner);
+var pruneLeftStack = () => {
+  const currentDoc = typeof document === "undefined" ? null : document;
+  for (let i = leftStack.length - 1; i >= 0; i -= 1) {
+    const entry = leftStack[i];
+    const staleDoc = currentDoc !== null && entry.doc !== null && entry.doc !== currentDoc;
+    const dead = typeof entry.isAlive === "function" && !entry.isAlive();
+    if (staleDoc || dead) leftStack.splice(i, 1);
+  }
+};
+var pickLeftEntry = () => {
+  pruneLeftStack();
+  for (let i = leftStack.length - 1; i >= 0; i -= 1) {
+    if (leftStack[i].visible) return leftStack[i];
+  }
+  return leftStack.at(-1) ?? null;
+};
+var canWriteLeft = (owner) => owner === void 0 || owner !== null && leftOwner === owner;
 var clearColumnLeft = (clearTransition = false) => {
   if (typeof document === "undefined") return;
   for (const col of document.querySelectorAll("[data-bt-center]")) {
@@ -50087,26 +50103,39 @@ var chatRoom = {
   setRight(width) {
     margin("right", width, roomRule().style);
   },
-  /** Claim ownership of the left-column offset; supersedes any previous holder. */
-  claimLeft(owner, onRestore) {
+  /** Claim or update ownership of the left-column offset; visible owners take priority over hidden ones. */
+  claimLeft(owner, options = {}) {
     if (owner === void 0 || owner === null) return false;
+    const { visible = true, onRestore, isAlive } = typeof options === "function" ? { visible: true, onRestore: options } : options;
+    const doc = typeof document === "undefined" ? null : document;
+    pruneLeftStack();
+    const prev = leftOwner;
     const idx = leftStack.findIndex((entry) => entry.owner === owner);
     if (idx !== -1) {
+      leftStack[idx].visible = visible;
+      leftStack[idx].doc = doc;
       if (onRestore !== void 0) leftStack[idx].onRestore = onRestore;
-      return leftOwner === owner;
+      if (isAlive !== void 0) leftStack[idx].isAlive = isAlive;
+    } else {
+      leftStack.push({ owner, visible, onRestore, isAlive, doc });
     }
-    const prev = leftOwner;
-    const superseded = prev !== null && prev !== owner;
-    leftStack.push({ owner, onRestore });
-    leftOwner = owner;
-    if (superseded) {
+    const nextEntry = pickLeftEntry();
+    const next = nextEntry?.owner ?? null;
+    const changed = prev !== next;
+    leftOwner = next;
+    if (changed && prev !== null) {
       const hadRuleHold = holdOwners.delete(prev);
       const hadInlineTransition = inlineTransitionOwners.delete(prev);
       clearColumnLeft(hadInlineTransition);
       restoreTrackedPanes();
       if (hadRuleHold) clearRuleHoldIfIdle();
+      if (nextEntry !== null && next !== owner) nextEntry.onRestore?.();
     }
-    return true;
+    return leftOwner === owner;
+  },
+  /** Whether `owner` is currently registered in the left-owner stack. */
+  isLeftTracked(owner) {
+    return owner !== void 0 && owner !== null && leftStack.some((entry) => entry.owner === owner);
   },
   /** Whether `owner` currently holds the left-column offset. */
   isLeftOwner(owner) {
@@ -50114,7 +50143,7 @@ var chatRoom = {
   },
   /**
    * Release the left-column offset while `owner` is tracked (or active),
-   * handing ownership back to the most recent remaining live owner if any,
+   * handing ownership back to the highest-priority remaining live owner if any,
    * or resetting unconditionally when `owner` is omitted (`undefined`).
    */
   releaseLeft(owner) {
@@ -50139,8 +50168,8 @@ var chatRoom = {
     if (leftOwner !== owner) return false;
     const hadRuleHold = holdOwners.delete(owner);
     const hadInlineTransition = inlineTransitionOwners.delete(owner);
-    const next = leftStack.at(-1);
-    if (next !== void 0) {
+    const next = pickLeftEntry();
+    if (next !== null) {
       leftOwner = next.owner;
       if (typeof document !== "undefined") {
         clearColumnLeft(hadInlineTransition);
@@ -83292,8 +83321,6 @@ function TeamSidebar(props) {
             if (pane.isConnected) pane.style.left = `${state.finalPushed}px`;
           }
           chatRoom.finishPanes(roomOwner.current, { restore: false });
-        } else if (chatRoom.isLeftOwner(roomOwner.current)) {
-          chatRoom.finishPanes(roomOwner.current, { restore: false });
         }
         state.activePanes = [];
       },
@@ -83361,19 +83388,18 @@ function TeamSidebar(props) {
     chatRoom.setLeft(state.finalMargin, roomOwner.current);
     correctRoom();
   };
+  const isOwnerAlive = () => {
+    const col = leftColRef.current;
+    return col === null || col.isConnected && (typeof document === "undefined" || col.ownerDocument === document);
+  };
   (0, import_react69.useLayoutEffect)(() => {
-    const owner = roomOwner.current;
-    if (typeof document !== "undefined" && modeRef.current !== "hidden") chatRoom.claimLeft(owner, restoreOwnRoom);
-    return () => {
-      const ownsLeft = chatRoom.isLeftOwner(owner);
-      activeDrag.current?.cancel(false);
-      slideRef.current?.stop(ownsLeft);
-      if (typeof document !== "undefined") chatRoom.releaseLeft(owner);
-    };
+    if (typeof document !== "undefined") {
+      chatRoom.claimLeft(roomOwner.current, { visible: modeRef.current !== "hidden", onRestore: restoreOwnRoom, isAlive: isOwnerAlive });
+    }
   }, []);
   (0, import_react69.useLayoutEffect)(() => {
     if (typeof document === "undefined") return;
-    if (mode !== "hidden") chatRoom.claimLeft(roomOwner.current, restoreOwnRoom);
+    chatRoom.claimLeft(roomOwner.current, { visible: mode !== "hidden", onRestore: restoreOwnRoom, isAlive: isOwnerAlive });
     const state = slideRef.current;
     const current2 = activeDrag.current;
     if (state.initialized && state.finalPushed !== pushed && (current2 === null || current2.settling)) {
@@ -83464,8 +83490,27 @@ function TeamSidebar(props) {
       clearTimeout(timer3);
     };
   }, [mode, shown, pushed, ourWidth, frameSnap.viewport]);
+  (0, import_react69.useEffect)(() => {
+    const owner = roomOwner.current;
+    if (typeof document !== "undefined" && !chatRoom.isLeftTracked(owner)) {
+      if (chatRoom.claimLeft(owner, { visible: modeRef.current !== "hidden", onRestore: restoreOwnRoom, isAlive: isOwnerAlive })) {
+        restoreOwnRoom();
+      }
+    }
+    return () => {
+      const ownsLeft = chatRoom.isLeftOwner(owner);
+      activeDrag.current?.cancel(false);
+      slideRef.current?.stop(ownsLeft);
+      if (typeof document !== "undefined") chatRoom.releaseLeft(owner);
+    };
+  }, []);
   const startDrag = (event) => {
-    if (event.button !== 0 || !chatRoom.isLeftOwner(roomOwner.current)) return;
+    if (event.button !== 0) return;
+    if (!chatRoom.isLeftOwner(roomOwner.current)) {
+      if (chatRoom.isLeftTracked(roomOwner.current) || !chatRoom.claimLeft(roomOwner.current, { visible: true, onRestore: restoreOwnRoom, isAlive: isOwnerAlive })) {
+        return;
+      }
+    }
     event.preventDefault();
     slideRef.current?.settle();
     activeDrag.current?.cancel(false);

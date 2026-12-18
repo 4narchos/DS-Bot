@@ -71,7 +71,23 @@ const holdOwners = new Set()
 const inlineTransitionOwners = new Set()
 const touchedPanes = new Map()
 const leftStack = []
-const canWriteLeft = owner => owner === undefined || (owner !== null && (leftOwner === null || leftOwner === owner))
+const pruneLeftStack = () => {
+  const currentDoc = typeof document === 'undefined' ? null : document
+  for (let i = leftStack.length - 1; i >= 0; i -= 1) {
+    const entry = leftStack[i]
+    const staleDoc = currentDoc !== null && entry.doc !== null && entry.doc !== currentDoc
+    const dead = typeof entry.isAlive === 'function' && !entry.isAlive()
+    if (staleDoc || dead) leftStack.splice(i, 1)
+  }
+}
+const pickLeftEntry = () => {
+  pruneLeftStack()
+  for (let i = leftStack.length - 1; i >= 0; i -= 1) {
+    if (leftStack[i].visible) return leftStack[i]
+  }
+  return leftStack.at(-1) ?? null
+}
+const canWriteLeft = owner => owner === undefined || (owner !== null && leftOwner === owner)
 
 const clearColumnLeft = (clearTransition = false) => {
   if (typeof document === 'undefined') return
@@ -100,28 +116,39 @@ const clearRuleHoldIfIdle = () => {
 export const chatRoom = {
   /** The margin the Bot panel takes on the right, in px, or null for the shell's own. */
   setRight(width) { margin('right', width, roomRule().style) },
-  /** Claim ownership of the left-column offset; supersedes any previous holder. */
-  claimLeft(owner, onRestore) {
+  /** Claim or update ownership of the left-column offset; visible owners take priority over hidden ones. */
+  claimLeft(owner, options = {}) {
     if (owner === undefined || owner === null) return false
+    const { visible = true, onRestore, isAlive } = typeof options === 'function' ? { visible: true, onRestore: options } : options
+    const doc = typeof document === 'undefined' ? null : document
+    pruneLeftStack()
+    const prev = leftOwner
     const idx = leftStack.findIndex(entry => entry.owner === owner)
     if (idx !== -1) {
-      // Already tracked: update restore callback, but never allow a superseded
-      // lower-stack owner to steal ownership back from a live newer owner.
+      leftStack[idx].visible = visible
+      leftStack[idx].doc = doc
       if (onRestore !== undefined) leftStack[idx].onRestore = onRestore
-      return leftOwner === owner
+      if (isAlive !== undefined) leftStack[idx].isAlive = isAlive
+    } else {
+      leftStack.push({ owner, visible, onRestore, isAlive, doc })
     }
-    const prev = leftOwner
-    const superseded = prev !== null && prev !== owner
-    leftStack.push({ owner, onRestore })
-    leftOwner = owner
-    if (superseded) {
+    const nextEntry = pickLeftEntry()
+    const next = nextEntry?.owner ?? null
+    const changed = prev !== next
+    leftOwner = next
+    if (changed && prev !== null) {
       const hadRuleHold = holdOwners.delete(prev)
       const hadInlineTransition = inlineTransitionOwners.delete(prev)
       clearColumnLeft(hadInlineTransition)
       restoreTrackedPanes()
       if (hadRuleHold) clearRuleHoldIfIdle()
+      if (nextEntry !== null && next !== owner) nextEntry.onRestore?.()
     }
-    return true
+    return leftOwner === owner
+  },
+  /** Whether `owner` is currently registered in the left-owner stack. */
+  isLeftTracked(owner) {
+    return owner !== undefined && owner !== null && leftStack.some(entry => entry.owner === owner)
   },
   /** Whether `owner` currently holds the left-column offset. */
   isLeftOwner(owner) {
@@ -129,7 +156,7 @@ export const chatRoom = {
   },
   /**
    * Release the left-column offset while `owner` is tracked (or active),
-   * handing ownership back to the most recent remaining live owner if any,
+   * handing ownership back to the highest-priority remaining live owner if any,
    * or resetting unconditionally when `owner` is omitted (`undefined`).
    */
   releaseLeft(owner) {
@@ -154,8 +181,8 @@ export const chatRoom = {
     if (leftOwner !== owner) return false
     const hadRuleHold = holdOwners.delete(owner)
     const hadInlineTransition = inlineTransitionOwners.delete(owner)
-    const next = leftStack.at(-1)
-    if (next !== undefined) {
+    const next = pickLeftEntry()
+    if (next !== null) {
       leftOwner = next.owner
       if (typeof document !== 'undefined') {
         clearColumnLeft(hadInlineTransition)
