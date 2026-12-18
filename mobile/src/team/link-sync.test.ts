@@ -1564,6 +1564,56 @@ test('a same-boot host that replaced state at the same revision while disconnect
   assert.equal(asked.at(-1), 5)
 })
 
+test('a queued optimistic write aborts without sending an RPC once the phone learns the host turned read-only', async (t) => {
+  let host: TeamState = {
+    revision: 5,
+    liveKey: 'lk',
+    bots: [{ id: 'b1', name: 'Chief' }],
+    rooms: [{ id: 'r1', name: 'Group', members: ['b1'], permission: 'read-only' }],
+  }
+  const sent: unknown[] = []
+  let releaseRename!: () => void
+  const h = mountUseTeamLink({
+    async onStateCall(payload) {
+      const since = payload.since ?? -1
+      return since === host.revision
+        ? { revision: host.revision, unchanged: true, liveKey: 'lk' } as TeamState
+        : structuredClone(host)
+    },
+    async onCallBotState(endpoint, payload) {
+      sent.push([endpoint, payload])
+      if ((payload as any)?.name === 'Renamed') {
+        await new Promise<void>(resolve => { releaseRename = resolve })
+        return { value: true }
+      }
+      return { value: true, state: structuredClone(host) }
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // First write on r1 (rename) is in flight; second write (clear permission) queues behind it.
+  const first = h.render().call('update-room', { id: 'r1', name: 'Renamed' })
+  await new Promise(resolve => setImmediate(resolve))
+  const second = h.render().call('update-room', { id: 'r1', permission: null })
+  await new Promise(resolve => setImmediate(resolve))
+
+  // Host turns read-only and phone receives that state before the first write finishes.
+  host = { ...structuredClone(host), revision: 6, readOnly: 'Opened in another window' }
+  h.emit('revision', { revision: 6 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.render().team?.readOnly, 'Opened in another window')
+
+  // Release the first write: the queued clear-permission write must reject locally without hitting the wire.
+  releaseRename()
+  await first
+  await assert.rejects(second, (err: any) => err?.code === 'READ_ONLY')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(sent.length, 1, 'only the first write went on the wire; the queued write aborted after readOnly')
+  assert.equal(h.render().team?.rooms?.[0].permission, 'read-only')
+})
+
 test('a guessed write still on the wire when the link drops makes the next link to that computer read the whole state', async (t) => {
   const host: TeamState = {
     revision: 5,

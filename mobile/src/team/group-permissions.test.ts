@@ -392,3 +392,39 @@ test('turning off a non-Full-access shared group permission always confirms, eve
     )
   }
 })
+
+test('turning off shared permission is disabled while an unconfirmed Full access write is in flight', async () => {
+  const writes: unknown[] = []
+  let rejectFull!: (err: Error) => void
+  let confirm!: () => void
+  const team: Record<string, unknown> = settingsTeam({ permission: 'read-only' })
+  const { render } = screen(
+    team,
+    async (name, body) => {
+      writes.push([name, body])
+      if (body?.permission === 'danger-full-access') {
+        return new Promise((_resolve, reject) => { rejectFull = reject })
+      }
+      return {}
+    },
+    (_title, _label, onConfirm) => { confirm = onConfirm },
+  )
+  const first = render('GroupSettings', groupProps)
+  permissionRadios(first).find(radio => radioLabel(radio) === 'Full access')!.props.onPress()
+  // Confirm Full access; optimistically pretend team now reflects it while the write is still in flight.
+  confirm()
+  ;(team.rooms as any[])[0].permission = 'danger-full-access'
+  const whilePending = render('GroupSettings', groupProps)
+  const togglePending = nodes(whilePending).find(node => node.props.accessibilityRole === 'switch')!
+  assert.equal(togglePending.props.accessibilityState.disabled, true, 'switch is disabled until Full access settles')
+  togglePending.props.onPress()
+  assert.equal(writes.length, 1, 'cannot queue permission:null while Full access is still unconfirmed')
+
+  // Host rejects Full access and team snaps back to read-only.
+  rejectFull(new Error('rejected'))
+  await new Promise(resolve => setImmediate(resolve))
+  ;(team.rooms as any[])[0].permission = 'read-only'
+  const afterFail = render('GroupSettings', groupProps)
+  const toggleAfter = nodes(afterFail).find(node => node.props.accessibilityRole === 'switch')!
+  assert.equal(toggleAfter.props.accessibilityState.disabled, false)
+})

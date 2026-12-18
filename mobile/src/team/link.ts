@@ -124,6 +124,8 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   const bootUnknown = useRef(false)
   const writes = useRef<Write[]>([])
   const writeQueues = useRef<Map<string, Promise<void>>>(new Map())
+  const confirmed = useRef<TeamState | null>(null)
+  const readOnly = useRef(false)
   const liveKey = useRef<string | undefined>(undefined)
   const pollRef = useRef<() => void>(() => {})
   const feedHandlers = useRef(new Set<FeedHandler>())
@@ -140,6 +142,8 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     bootUnknown.current = false
     writes.current = []
     writeQueues.current.clear()
+    confirmed.current = null
+    readOnly.current = false
     liveKey.current = undefined
     setTeam(null)
     setOnline(false)
@@ -194,10 +198,10 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     revision.current = next.revision
     if (freshFull) forceFull.current = false
     if (typeof next.liveKey === 'string') liveKey.current = next.liveKey
-    setTeam(prev => {
-      const merged = mergeTeamState(prev, next)
-      return fillPhotos(withWrites(merged, writes.current), prev)
-    })
+    const merged = mergeTeamState(confirmed.current, next)
+    confirmed.current = merged
+    readOnly.current = Boolean(merged.readOnly)
+    setTeam(prev => fillPhotos(withWrites(merged, writes.current), prev))
     return true
   }, [])
 
@@ -242,14 +246,21 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       const queueKey = isOptimistic ? (targetId !== undefined ? `${endpoint}:${targetId}` : endpoint) : undefined
       let releaseQueue: (() => void) | undefined
       let ownTail: Promise<void> | undefined
+      let waitedForPrev = false
       if (queueKey !== undefined) {
         const prev = writeQueues.current.get(queueKey)
         ownTail = new Promise<void>(resolve => { releaseQueue = resolve })
         writeQueues.current.set(queueKey, ownTail)
-        if (prev !== undefined) await prev
+        if (prev !== undefined) {
+          waitedForPrev = true
+          await prev
+        }
       }
       try {
         if (clientRef.current !== client) throw offline()
+        if (waitedForPrev && isOptimistic && readOnly.current) {
+          throw Object.assign(new Error(t('Opened in another window')), { code: 'READ_ONLY' })
+        }
         const asked = ask()
         const answer = await callBotState<unknown>(client, endpoint, payload, { since: asked.since, avatars: 'ref', live: liveKey.current })
         writes.current = writes.current.filter(entry => entry !== write)
@@ -275,9 +286,14 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         releaseQueue?.()
       }
     } catch (failure) {
-      // Snap back to the computer's truth. When the link dropped first, dropping
-      // it already asked the next link for the whole state.
+      // Snap back to the computer's truth immediately (dropping the failed optimistic
+      // guess) and re-read the whole state. When the link dropped first, dropping it
+      // already asked the next link for the whole state.
       if (guessed && OPTIMISTIC.has(endpoint) && clientRef.current === client) {
+        if (confirmed.current !== null) {
+          const baseline = confirmed.current
+          setTeam(prev => fillPhotos(withWrites(baseline, writes.current), prev))
+        }
         requireFull()
         pollRef.current()
       }
@@ -335,6 +351,8 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     bootUnknown.current = false
     writes.current = []
     writeQueues.current.clear()
+    confirmed.current = null
+    readOnly.current = false
     liveKey.current = undefined
     clearAllImageCaches()
     const noticeCursor = createNoticeCursor()
