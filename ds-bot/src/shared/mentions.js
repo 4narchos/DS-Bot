@@ -22,7 +22,7 @@ const isGoesOnAt = (text, pos) => {
   return false
 }
 const isAddressBefore = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 47
-const FENCE_LEAD = /^(?:[ \t]*|[ \t]*(?:>|[-*+]|\d+[.)])(?:[ \t]+(?:>|[-*+]|\d+[.)]))*[ \t]+)$/
+const FENCE_LEAD = /^ {0,3}(?:(?:> ?|(?:[-*+]|\d+[.)]) +) {0,3})*$/
 // Code spans, fenced code blocks (``` / ~~~), and Markdown links ([...](...) / [...][ref])
 // are literal text; exported so both host routing and mobile composer pickers use one rule.
 export function literalSpans(text) {
@@ -83,21 +83,47 @@ export function literalSpans(text) {
       if (run >= 3) {
         let lineStart = i
         while (lineStart > 0 && value.charCodeAt(lineStart - 1) !== 10 && value.charCodeAt(lineStart - 1) !== 13) lineStart -= 1
-        const atLineStart = FENCE_LEAD.test(value.slice(lineStart, i))
-        if (atLineStart) {
+        const lead = value.slice(lineStart, i)
+        if (FENCE_LEAD.test(lead)) {
+          let openQuotes = 0
+          let afterLastQuote = 0
+          for (let q = 0; q < lead.length; q += 1) {
+            if (lead.charCodeAt(q) === 62 /* > */) {
+              openQuotes += 1
+              afterLastQuote = q + 1
+            }
+          }
+          const tailLead = lead.slice(afterLastQuote)
+          const hasListMarker = /[-*+]|\d+[.)]/.test(tailLead)
+          const maxCloseSpaces = hasListMarker ? tailLead.length + 3 : 3
           let j = i + run
           while (j < len && value.charCodeAt(j) !== 10) j += 1
           let closeEnd = len
           while (j < len) {
             if (value.charCodeAt(j) === 10) j += 1
             let s = j
-            while (s < len && (value.charCodeAt(s) === 32 || value.charCodeAt(s) === 9 || value.charCodeAt(s) === 62)) s += 1
-            let closeRun = 0
-            while (s + closeRun < len && value.charCodeAt(s + closeRun) === 126) closeRun += 1
-            if (closeRun >= run) {
-              let k = s + closeRun
-              while (k < len && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1
-              if (k === len || value.charCodeAt(k) === 10) { closeEnd = k; break }
+            let matchedQuotes = 0
+            while (matchedQuotes < openQuotes) {
+              let sp = 0
+              while (s < len && value.charCodeAt(s) === 32 && sp < 3) { s += 1; sp += 1 }
+              if (s < len && value.charCodeAt(s) === 62 /* > */) {
+                s += 1
+                if (s < len && value.charCodeAt(s) === 32) s += 1
+                matchedQuotes += 1
+              } else {
+                break
+              }
+            }
+            if (matchedQuotes === openQuotes) {
+              let sp = 0
+              while (s < len && value.charCodeAt(s) === 32 && sp < maxCloseSpaces) { s += 1; sp += 1 }
+              let closeRun = 0
+              while (s + closeRun < len && value.charCodeAt(s + closeRun) === 126) closeRun += 1
+              if (closeRun >= run) {
+                let k = s + closeRun
+                while (k < len && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9 || value.charCodeAt(k) === 13)) k += 1
+                if (k === len || value.charCodeAt(k) === 10) { closeEnd = k; break }
+              }
             }
             while (j < len && value.charCodeAt(j) !== 10) j += 1
           }
