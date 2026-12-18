@@ -1180,7 +1180,7 @@ export function install(rt) {
     return changes
   }
 
-  async function publish({ op, scope, steps, row, signal, pin }) {
+  async function publish({ op, scope, steps, row, signal, pin, beforeCommit }) {
     const lease = captureWriteLease('memory')
     const roomId = scope.startsWith('group:') ? scope.slice(6) : roomIdOf(row.session)
     if (roomId !== undefined) {
@@ -1214,10 +1214,14 @@ export function install(rt) {
     const pendingFile = pendingPath(root)
     const pendingDir = resolve(dirname(pendingFile))
     const pendingParent = dirname(pendingDir)
-    const pendingCreated = await writeText(pendingFile, text, signal === undefined ? undefined : () => {
-      signal.throwIfAborted()
-      if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
-    }, lease)
+    const commitGuard = signal === undefined && beforeCommit === undefined ? undefined : () => {
+      if (signal !== undefined) {
+        signal.throwIfAborted()
+        if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
+      }
+      beforeCommit?.()
+    }
+    const pendingCreated = await writeText(pendingFile, text, commitGuard, lease)
     const pendingDirs = new Set()
     collectMemoryDirs(pendingDirs, pendingDir)
     if (pendingParent !== pendingDir) pendingDirs.add(pendingParent)
@@ -3239,20 +3243,42 @@ export function install(rt) {
   // A served model can still refuse the call (a key without access, say), and
   // desiredModel only falls back for models that are not served; so a failed call
   // is tried once more on the profile default.
-  async function botShot(bot, system, text, tag, { reviewRoute, signal, crossProviderText, onCrossProvider } = {}) {
+  async function botShot(bot, system, text, tag, { reviewRoute, signal, crossProviderText, onCrossProvider, forbidCrossProvider = false } = {}) {
     const { route, authorizedProvider } = await resolveShotRoute(bot, reviewRoute)
     signal?.throwIfAborted()
     const payloadFor = (target) => {
-      if (crossProviderText !== undefined && (authorizedProvider === undefined || target?.provider !== authorizedProvider)) {
-        onCrossProvider?.()
-        return crossProviderText
+      const different = authorizedProvider === undefined || target?.provider !== authorizedProvider
+      if (different) {
+        if (forbidCrossProvider) {
+          onCrossProvider?.()
+          const skipped = new Error('Skipped cross-provider auxiliary request')
+          skipped.code = 'MEMORY_CROSS_PROVIDER_SKIPPED'
+          throw skipped
+        }
+        if (crossProviderText !== undefined) {
+          onCrossProvider?.()
+          return crossProviderText
+        }
       }
       return text
     }
     // A local agent CLI answers in a one-off read-only session; a fallback never
-    // leaves the Bot's run mode.
+    // leaves the Bot's run mode. Pass `promptForRoute` so quota failover to another
+    // account selects the cross-provider payload (or aborts when forbidden) per attempt.
     if (rt.isLocalAgentRoute?.(route.provider) === true) {
-      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: route.provider, model: route.model, system, prompt: payloadFor(route), kind: tag?.kind ?? 'memory', signal: shotSignal(signal) }) ?? '').trim()
+      const promptForRoute = (crossProviderText !== undefined || forbidCrossProvider)
+        ? actualRoute => payloadFor({ provider: actualRoute })
+        : undefined
+      const initialPrompt = payloadFor(route)
+      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, {
+        route: route.provider,
+        model: route.model,
+        system,
+        prompt: initialPrompt,
+        ...(promptForRoute === undefined ? {} : { promptForRoute }),
+        kind: tag?.kind ?? 'memory',
+        signal: shotSignal(signal),
+      }) ?? '').trim()
       // As on a model: an empty answer is no answer, so nothing saved is replaced by it.
       if (reply === '') throw new Error(`${route.provider}/${route.model} wrote nothing; no answer was written`)
       return reply

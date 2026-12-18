@@ -3938,7 +3938,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     return 'The local agent is out of quota'
   }
 
-  async ask(sessionId, { system, prompt, signal, route: named, model: namedModel, kind, retryCliFlags = 2, [FAILOVER_TRIED]: triedRoutes, [FAILOVER_ROUTE]: pinnedRoute } = {}) {
+  async ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags = 2, [FAILOVER_TRIED]: triedRoutes, [FAILOVER_ROUTE]: pinnedRoute } = {}) {
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     const record = named !== undefined ? { route: named, model: namedModel } : this.live.get(String(sessionId)) ?? this.deps.record(sessionId)
     const requestedRoute = record?.route
@@ -3954,6 +3954,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const spec = route === undefined ? undefined : this.specOf(route)
     if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')
+    // Resolve route-scoped prompt before opening the CLI session so quota failover to
+    // another account cannot carry reference material authorized only for the original account
+    // (or throw early if cross-account fallback is forbidden).
+    const effectivePrompt = typeof promptForRoute === 'function' ? promptForRoute(route) : prompt
     // An identity change in progress bars even an auxiliary one-shot: it would
     // spawn a CLI against the account being replaced. Waiting is safe here —
     // unlike askModels, a side-ask never runs inside the invalidation chain.
@@ -3988,7 +3992,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       const effort = efforts.some(entry => entry.id === 'off') ? 'off' : efforts[0]?.id
       // An ACP prompt resolves only when its turn ends, and its events wait in the
       // queue; a prompt the CLI refuses ends the request at once.
-      const refused = Promise.resolve(engine.prompt(session, [{ type: 'text', text: spec.kind === 'acp' ? `${system}\n\n${prompt}` : prompt }], { signal: effectiveSignal, effort }))
+      const refused = Promise.resolve(engine.prompt(session, [{ type: 'text', text: spec.kind === 'acp' ? `${system}\n\n${effectivePrompt}` : effectivePrompt }], { signal: effectiveSignal, effort }))
         .then(() => new Promise(() => {}), error => ({ type: 'error', error }))
       const result = await this.collect(side, () => ({ event: Promise.race([session.next(), refused]), drop: () => {} }), effectiveSignal)
       this.deps.onQuotaHealthy?.(route, { generation: quotaEpoch })
@@ -4036,7 +4040,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     if (failoverNext !== undefined) {
       return await this.ask(sessionId, {
-        system, prompt, signal, route: requestedRoute, model: record.model, kind, retryCliFlags,
+        system, prompt, promptForRoute, signal, route: requestedRoute, model: record.model, kind, retryCliFlags,
         [FAILOVER_ROUTE]: failoverNext.route,
         [FAILOVER_TRIED]: failoverNext.tried,
       })

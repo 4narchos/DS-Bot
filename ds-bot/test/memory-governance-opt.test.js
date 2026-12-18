@@ -2,7 +2,7 @@
 // deduplication, team auto-review repo-noise gate, profile/drift tidy triggers,
 // hidden-bot exclusion, and update_bot / attach_capability hygiene notices.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -470,7 +470,7 @@ test('update_bot counts skills inherited via packs and built-in catalog skills',
 })
 
 test('agents-context rejects paths blocked by private Bot isolation and tidy discards stale profile results + defers profile audit while vault locked', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'ds-bot-priv-agents-'))
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ds-bot-priv-agents-')))
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
 
   const privDir = join(root, 'vault-priv')
@@ -765,26 +765,64 @@ test('memory review and tidy redact boundary-straddling secrets before clipping 
   assert.match(tidySameReq, /\[secret:AP/)
   assert.doesNotMatch(tidySameReq, /Project AGENTS\.md/)
 
-  // 5. Cross-provider fallback during tidy omits profile references and preserves prior profileHash.
+  // 5. Cross-provider fallback during profile tidy skips the blind cross-provider call,
+  // preserves prior profileHash for tomorrow, and does NOT loop on subsequent same-day ticks!
   const beforeFallback = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
   env.rt.defaultModel = async () => 'other/fast'
   await env.rt.updateBot('b2', { role: 'Staff Engineer' }, 'm1')
   await env.rt.tidyMemoryTick()
-  assert.equal(env.requests.length, 6)
-  assert.equal(env.requests[5].provider, 'other')
-  assert.doesNotMatch(env.requests[5].messages[0].content[0].text, /Current Bot profile/, 'cross-provider fallback must omit Bot profile reference')
+  assert.equal(env.requests.length, 5, 'profile tidy must not make a blind cross-provider LLM call after primary fails')
   const afterFallback = JSON.parse(readFileSync(join(b2Dir, 'tidied.json'), 'utf8'))
-  assert.equal(afterFallback.profileHash, beforeFallback.profileHash, 'cross-provider fallback must not mark profile as audited')
+  assert.equal(afterFallback.profileHash, beforeFallback.profileHash, 'skipped cross-provider profile tidy must preserve prior profileHash')
+  // A second same-day tick must make ZERO LLM calls (no 30-minute infinite loop!).
+  await env.rt.tidyMemoryTick()
+  assert.equal(env.requests.length, 5, 'second same-day tick after cross-provider profile skip must make no LLM call')
+
+  // 6. Local CLI quota failover to another account invokes promptForRoute and strips reference context.
+  const localPrompts = []
+  env.rt.desiredModel = async () => 'local-codex-cli:acctA/gpt-5'
+  env.rt.isLocalAgentRoute = provider => String(provider ?? '').startsWith('local-')
+  env.rt.localAgentAsk = async (_sid, opts) => {
+    // Simulate quota failover from account A to account B inside LocalAgentAdapter.ask.
+    const actual = typeof opts.promptForRoute === 'function' ? opts.promptForRoute('local-codex-cli:acctB') : opts.prompt
+    localPrompts.push(actual)
+    return JSON.stringify({ changes: [] })
+  }
+  await env.rt.botShot(
+    { id: 'b2', model: 'local-codex-cli:acctA/gpt-5' },
+    'sys',
+    'FULL_WITH_AGENTS',
+    { sessionId: 'b2', kind: 'memory' },
+    { crossProviderText: 'STRIPPED_NO_AGENTS' },
+  )
+  assert.deepEqual(localPrompts, ['STRIPPED_NO_AGENTS'])
 })
 
-test('non-destructive AGENTS.md preview caps strictly within DSH 64 KiB rendered budget', async (t) => {
+test('non-destructive AGENTS.md preview caps strictly within DSH 64 KiB budget and isolates live session project chain', async (t) => {
   const bigDir = mkdtempSync(join(tmpdir(), 'ds-bot-mem-64k-'))
-  t.after(() => rmSync(bigDir, { recursive: true, force: true, maxRetries: 5 }))
+  const projA = mkdtempSync(join(tmpdir(), 'ds-bot-proj-a-'))
+  const projB = mkdtempSync(join(tmpdir(), 'ds-bot-proj-b-'))
+  const projC = mkdtempSync(join(tmpdir(), 'ds-bot-proj-c-'))
+  t.after(() => {
+    rmSync(bigDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(projA, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(projB, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(projC, { recursive: true, force: true, maxRetries: 5 })
+  })
   // 70 KiB AGENTS.md with a rule at the tail that DSH's 65,536-byte budget truncates away.
   const head = '# Project\n- Head rule inside DSH 64 KiB budget.\n'
   const padding = `${'x'.repeat(99)}\n`.repeat(700)
   const tail = '\n## Tail\n- TAIL_RULE_TRUNCATED_BY_DSH\n'
   writeFileSync(join(bigDir, 'AGENTS.md'), `${head}${padding}${tail}`)
+
+  // Project A has AGENTS.md; Project B has .git + AGENTS.md at root with subdir; Project C has .git and NO AGENTS.md.
+  mkdirSync(join(projA, '.git'))
+  writeFileSync(join(projA, 'AGENTS.md'), '# Project A\n- Rule A.\n')
+  mkdirSync(join(projB, '.git'))
+  mkdirSync(join(projB, 'packages', 'sub'), { recursive: true })
+  writeFileSync(join(projB, 'AGENTS.md'), '# Project B\n- Rule B.\n')
+  mkdirSync(join(projC, '.git'))
+  mkdirSync(join(projC, 'sub'), { recursive: true })
 
   const env = start({ config: { memoryTidy: false } })
   t.after(() => env.stop())
@@ -794,6 +832,22 @@ test('non-destructive AGENTS.md preview caps strictly within DSH 64 KiB rendered
   assert.ok(reviewCtx !== undefined)
   assert.match(reviewCtx.text, /Head rule inside DSH 64 KiB budget/)
   assert.doesNotMatch(reviewCtx.text, /TAIL_RULE_TRUNCATED_BY_DSH/, 'preview must never read tail rules beyond DSH 64 KiB render budget')
+
+  // Live session in Project B subdir walks up to Project B root (never falls back to bot.workDir Project A).
+  const fakeSessions = new Map([['s-b', { cwd: join(projB, 'packages', 'sub') }], ['s-c', { cwd: join(projC, 'sub') }]])
+  const fakeRt = {
+    ctx: { get: name => (name === 'sessions' ? fakeSessions : undefined) },
+    sessionFolder: sess => sess.cwd,
+    real: async p => p,
+    workFolder: async () => undefined,
+  }
+  const ctxB = await resolveBotAgentsContext(fakeRt, { id: 'b2', workDir: projA }, { sessionId: 's-b' })
+  assert.match(ctxB?.text ?? '', /Rule B\./, 'live session subdir must walk up to its own .git root AGENTS.md')
+  assert.doesNotMatch(ctxB?.text ?? '', /Rule A\./)
+
+  // Live session in Project C (no AGENTS.md in Project C) must return undefined, NOT fall back to Project A!
+  const ctxC = await resolveBotAgentsContext(fakeRt, { id: 'b2', workDir: projA }, { sessionId: 's-c' })
+  assert.equal(ctxC, undefined, 'live session in Project C without AGENTS.md must not leak Project A AGENTS.md')
 })
 
 test('team tidy blocks laundering new repo noise via merge/about and no-op recheck keeps original batchTime', async (t) => {

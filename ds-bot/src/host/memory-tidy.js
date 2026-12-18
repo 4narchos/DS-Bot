@@ -34,6 +34,7 @@ const FAILURE_BACKOFF_MS = [15 * 60_000, 60 * 60_000, 4 * 60 * 60_000, 12 * 60 *
 
 const sha256 = data => createHash('sha256').update(data).digest('hex')
 const isEmptyTopicLines = lines => lines.every(line => line.trim() === '' || HEADING.test(line) || /^>\s/.test(line))
+class StaleTidyError extends Error {}
 
 async function fileSizeOfAsync(path) {
   try {
@@ -276,22 +277,36 @@ export function installTidy(rt, memory) {
       const request = tidyRequest({ ...baseTidyArgs, role, instructions })
       const crossProviderRequest = role === undefined && instructions === undefined ? undefined : tidyRequest(baseTidyArgs)
       const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
-      const shotOptions = crossProviderRequest === undefined
+      const shotOptions = crossProviderRequest === undefined && !profileChanged
         ? undefined
         : {
-            crossProviderText: mask?.(crossProviderRequest) ?? crossProviderRequest,
+            ...(crossProviderRequest === undefined ? {} : { crossProviderText: mask?.(crossProviderRequest) ?? crossProviderRequest }),
+            forbidCrossProvider: profileChanged,
             onCrossProvider: () => { profileAudited = false },
           }
       usedLlm = true
-      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey }, shotOptions)
-      const parsed = parseTidy(reply)
-      if (parsed === undefined) {
-        rt.warn('ds-bot: the memory tidy of %s got no list of changes from the model', key)
-        // Do not stamp tidied.json for the rest of the day on an unparseable response
-        // when no expired entries need retiring: let tick() back off and retry later.
-        if (ended.length === 0) throw new Error('the memory tidy got no list of changes from the model')
-      } else {
-        changes = parsed
+      let reply
+      let skippedCrossProvider = false
+      try {
+        reply = await botShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey }, shotOptions)
+      } catch (error) {
+        if (error?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED') {
+          skippedCrossProvider = true
+          profileAudited = false
+        } else {
+          throw error
+        }
+      }
+      if (!skippedCrossProvider) {
+        const parsed = parseTidy(reply)
+        if (parsed === undefined) {
+          rt.warn('ds-bot: the memory tidy of %s got no list of changes from the model', key)
+          // Do not stamp tidied.json for the rest of the day on an unparseable response
+          // when no expired entries need retiring: let tick() back off and retry later.
+          if (ended.length === 0) throw new Error('the memory tidy got no list of changes from the model')
+        } else {
+          changes = parsed
+        }
       }
     }
     const isStaleNow = () => {
@@ -317,7 +332,10 @@ export function installTidy(rt, memory) {
       writable(job.scope, USER)
       committed = await applyTidy(job, key, day, changes, selected, ended, { profileChanged, profileHash, profileAudited, isStaleNow })
     })
-    if (committed && profileAudited && (profileVersion.get(key) ?? 0) === profileEpoch) profileDirty.delete(key)
+    // Consume profileDirty once a pass for this epoch completes (including a deferred
+    // cross-provider skip that preserved freshPrior.profileHash for tomorrow's retry),
+    // preventing same-day 30-minute tick loops.
+    if (committed && (profileVersion.get(key) ?? 0) === profileEpoch) profileDirty.delete(key)
   }
 
   async function applyTidy(job, key, day, changes, numbered, ended, { profileChanged = false, profileHash, profileAudited = false, isStaleNow } = {}) {
@@ -455,6 +473,9 @@ export function installTidy(rt, memory) {
       ...(stampedProfileHash === undefined ? {} : { profileHash: stampedProfileHash }),
     }
     const stamp = { ...record, ...counts, ...(touched.length === 0 ? {} : { batch, batchTime: time, items: items.slice(0, ITEMS_SHOWN) }) }
+    const assertFresh = () => {
+      if (isStaleNow?.()) throw new StaleTidyError()
+    }
     if (isStaleNow?.()) return false
     if (touched.length === 0) {
       if (rt.readOnly() === undefined) {
@@ -465,7 +486,12 @@ export function installTidy(rt, memory) {
         const noopStamp = keepBatch
           ? { ...priorBase, batchTime: freshPrior.batchTime ?? freshPrior.time, time, day, ...(stampedProfileHash === undefined ? {} : { profileHash: stampedProfileHash }) }
           : stamp
-        await writeText(statePath(job.scope), JSON.stringify(noopStamp))
+        try {
+          await writeText(statePath(job.scope), JSON.stringify(noopStamp), assertFresh)
+        } catch (error) {
+          if (error instanceof StaleTidyError) return false
+          throw error
+        }
         for (const oldPath of await staleBatchFilesAsync(job.scope, keepBatch ? freshPrior.batch : '')) await unlink(oldPath).catch(() => {})
       }
       return true
@@ -479,10 +505,14 @@ export function installTidy(rt, memory) {
     steps.push(writeStep(batchPath(job.scope, batch), JSON.stringify({ batch, scope: key, files: touched, retiredOffset, retiredLines: retired.length, retiredHash })))
     for (const oldPath of await staleBatchFilesAsync(job.scope, batch)) steps.push(removeStep(oldPath))
     steps.push(writeStep(statePath(job.scope), JSON.stringify(stamp)))
-    // Final synchronous guard right before publishing closes any async yield race
-    // between initial check and publish (single-threaded JS boundary).
-    if (isStaleNow?.()) return false
-    await publish({ op: 'tidy', scope: key, steps, row: { op: 'tidy', scope: key, batch, ...counts, actor: job.keeper.id, actorName: job.keeper.name, auto: true } })
+    // Check staleness synchronously inside publish()'s atomic pending.json commit guard
+    // so concurrent profile/visibility edits during publish() pre-checks abort the commit.
+    try {
+      await publish({ op: 'tidy', scope: key, steps, row: { op: 'tidy', scope: key, batch, ...counts, actor: job.keeper.id, actorName: job.keeper.name, auto: true }, beforeCommit: assertFresh })
+    } catch (error) {
+      if (error instanceof StaleTidyError) return false
+      throw error
+    }
     return true
   }
 
@@ -553,9 +583,12 @@ export function installTidy(rt, memory) {
     const last = await doneOfAsync(job.scope)
     const day = today()
     const key = scopeKey(job.scope)
-    if (job.scope.kind === 'bot') {
-      const dirty = profileDirty.has(key) || (last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper))
-      if (dirty) {
+    if (job.scope.kind === 'bot' && rt.groupVaultUnavailable?.() !== true) {
+      const dirty = profileDirty.has(key)
+      // Live in-session profile edits bypass the same-day gate once; persisted
+      // profileHash mismatches (e.g. after restart or a cross-provider skip) retry
+      // at most once per day so a broken provider can never trigger a 30-minute loop.
+      if (dirty || (last?.day !== day && last?.profileHash !== undefined && last.profileHash !== profileHashOf(job.keeper))) {
         const { open } = await scopeEntryCountsAsync(job, day)
         if (open > 0) return 'profile'
         profileDirty.delete(key)
