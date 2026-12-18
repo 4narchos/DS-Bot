@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -7,6 +7,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { SkillRegistry } from '@deepseek-ai/dsh-skill'
+import * as skillFilesystem from '@deepseek-ai/dsh-skill-filesystem'
 import { createRuntime } from '../index.js'
 import { canBotEditCapability, capabilityEditBlocker, capabilityUsedByOthers, expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
 import { fakeContext } from './fake-ctx.js'
@@ -1286,11 +1288,14 @@ test('a throwing unregistration during detach warns and never leaks a rejection'
 })
 
 test('list_capabilities exposes peer Bot MCPs, skills, packs, session skills, and capability details while enforcing privacy', async t => {
+  const publicWorkspace = mkdtempSync(join(tmpdir(), 'dsb-cap-public-'))
+  t.after(() => rmSync(publicWorkspace, { recursive: true, force: true }))
   const sessionSkills = new Map([
     ['worker', [
       { name: 'guide', description: 'Duplicate mounted skill' },
       { name: 'prove-it-works', description: 'Duplicate loaded catalog skill' },
-      { name: 'workspace-lint', description: 'Run project linter' },
+      { name: 'workspace-lint', description: 'Run project linter', path: join(publicWorkspace, '.dsh', 'skills', 'workspace-lint', 'SKILL.md') },
+      { name: 'unverifiable-skill', description: 'Pathless entry without verified cwd' },
     ]],
   ])
   const state = team()
@@ -1344,7 +1349,7 @@ test('list_capabilities exposes peer Bot MCPs, skills, packs, session skills, an
   assert.match(workerView, /Attached \(always on\):\n- bundle \(pack\) — Worker toolkit; includes echo \(mcp\), guide \(skill\) \(ready\)/)
   assert.match(workerView, /In catalog \(use_pack\):\n- verified-work \(pack\)[^\n]*; loaded in chat/)
   assert.match(workerView, /Session skills \(workspace \/ host\):\n- workspace-lint — Run project linter/)
-  assert.doesNotMatch(workerView, /Duplicate mounted skill|Duplicate loaded catalog skill/)
+  assert.doesNotMatch(workerView, /Duplicate mounted skill|Duplicate loaded catalog skill|unverifiable-skill/)
 
   // 3. A Bot with no capabilities gets a clean empty message.
   assert.equal(await list({ bot: 'Helper' }, 'chief'), 'Capabilities for Helper:\nNone attached or in catalog.')
@@ -1644,4 +1649,401 @@ test('list_capabilities refreshes snapshot after async lookup, handles mid-fligh
     return { skills: [] }
   }
   assert.equal(await list({ bot: 'worker' }, 'chief'), 'Worker was removed while checking its capabilities.')
+})
+
+test('list_capabilities blocks private Bot folder skills discovered via public Bot session cwd, symlinks, or unverifiable origins (P1-1)', async (t) => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'dsb-p1-skill-privacy-'))
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }))
+
+  const diaryDir = join(rootDir, 'diary-private')
+  const publicDir = join(rootDir, 'public-proj')
+  const globalDir = join(rootDir, 'global-agents')
+  const dshHome = join(rootDir, 'dsh-home')
+  const writeSkillFile = (dir, name, description, extraFrontmatter = '') => {
+    const skillDir = join(dir, name)
+    mkdirSync(skillDir, { recursive: true })
+    const file = join(skillDir, 'SKILL.md')
+    writeFileSync(file, `---\nname: ${name}\ndescription: ${description}\n${extraFrontmatter}---\nBody for ${name}\n`)
+    return file
+  }
+
+  const diarySkillPath = writeSkillFile(join(diaryDir, '.dsh', 'skills'), 'diary-secret', 'Classified diary plan')
+  const publicSkillPath = writeSkillFile(join(publicDir, '.dsh', 'skills'), 'public-lint', 'Public project linter')
+  const userDshSkillPath = writeSkillFile(join(dshHome, 'skills'), 'host-user-skill', 'Shared user DSH skill')
+  const globalSkillPath = writeSkillFile(join(globalDir, 'skills'), 'global-shared', 'Shared agents skill')
+
+  let hasSymlinks = true
+  try {
+    mkdirSync(join(publicDir, '.dsh', 'skills', 'sneaky-link'), { recursive: true })
+    symlinkSync(diarySkillPath, join(publicDir, '.dsh', 'skills', 'sneaky-link', 'SKILL.md'))
+    mkdirSync(join(dshHome, 'skills', 'evil-dsh-link'), { recursive: true })
+    symlinkSync(diarySkillPath, join(dshHome, 'skills', 'evil-dsh-link', 'SKILL.md'))
+  } catch {
+    hasSymlinks = false
+  }
+
+  // Part A: Real DSH SkillRegistry + FileSystemSkillProvider + sessionQuery.observeSession.
+  const host = new Context()
+  await host.plugin(SkillRegistry).await()
+  await host.plugin(skillFilesystem, {
+    dshHome,
+    agentsHome: globalDir,
+    watch: false,
+  }).await()
+  t.after(() => host.fiber.dispose())
+
+  const sessionCwds = new Map([
+    ['worker', diaryDir],
+    ['diary', diaryDir],
+  ])
+  const stateA = team()
+  stateA.bots.diary = { id: 'diary', sessionId: 'diary', name: 'Diary', workDir: diaryDir, capabilities: [], private: true, createdAt: 4 }
+  stateA.bots.worker.workDir = publicDir
+  const envA = await setup({
+    state: stateA,
+    beforeLoad: ({ ctx, rt }) => {
+      rt.dshHome = dshHome
+      ctx.skills = host.skills
+      ctx.sessionQuery = {
+        observeSession: async (sessionId) => ({
+          header: { cwd: sessionCwds.get(sessionId) },
+          projections: { values: { workingDirectory: sessionCwds.get(sessionId) ?? null } },
+          [Symbol.dispose]() {},
+        }),
+      }
+    },
+  })
+  t.after(() => envA.dispose())
+  const listA = (args, id) => envA.rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  // Worker's session cwd was switched to diaryDir before Diary became private:
+  // Chief must NOT see diary-secret or symlinked skills, while safe global/user skills stay visible.
+  const workerInDiary = await listA({ bot: 'Worker' }, 'chief')
+  assert.doesNotMatch(workerInDiary, /diary-secret|Classified diary plan|evil-dsh-link/)
+  assert.match(workerInDiary, /- host-user-skill — Shared user DSH skill/)
+  assert.match(workerInDiary, /- global-shared — Shared agents skill/)
+
+  // When Worker's session is in publicDir, public-lint is visible, but a symlink inside publicDir
+  // pointing to diaryDir is still blocked.
+  sessionCwds.set('worker', publicDir)
+  const workerInPublic = await listA({ bot: 'Worker' }, 'chief')
+  assert.match(workerInPublic, /- public-lint — Public project linter/)
+  if (hasSymlinks) assert.doesNotMatch(workerInPublic, /sneaky-link|diary-secret|Classified diary plan/)
+
+  // Diary inspecting itself still sees its own private folder's skill.
+  const diarySelf = await listA({ bot: 'Diary' }, 'diary')
+  assert.match(diarySelf, /- diary-secret — Classified diary plan/)
+
+  // Part B: sessionSkillCatalog fallback path checks scanned cwd, skill paths, unverifiable entries,
+  // and mid-flight privacy changes.
+  const stateB = team()
+  stateB.bots.diary = { id: 'diary', sessionId: 'diary', name: 'Diary', workDir: diaryDir, capabilities: [], private: true, createdAt: 4 }
+  let observedCwd = diaryDir
+  let fallbackSkills = [
+    { name: 'diary-secret', description: 'Classified diary plan', path: diarySkillPath, modelInvocable: true },
+    { name: 'unverifiable-no-path', description: 'No path while cwd is blocked', modelInvocable: true },
+    { name: 'global-shared', description: 'Shared agents skill', path: globalSkillPath, modelInvocable: true },
+    { name: 'host-user-skill', description: 'Shared user DSH skill', path: userDshSkillPath, modelInvocable: true },
+  ]
+  const envB = await setup({
+    state: stateB,
+    beforeLoad: ({ ctx, rt }) => {
+      rt.dshHome = dshHome
+      ctx.sessionQuery = {
+        observeSession: async () => ({
+          header: { cwd: observedCwd },
+          projections: { values: { workingDirectory: observedCwd } },
+          [Symbol.dispose]() {},
+        }),
+      }
+      ctx.sessionSkillCatalog = {
+        list: async () => ({ skills: fallbackSkills }),
+      }
+    },
+  })
+  t.after(() => envB.dispose())
+  const listB = (args, id) => envB.rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  const fallbackBlocked = await listB({ bot: 'Worker' }, 'chief')
+  assert.doesNotMatch(fallbackBlocked, /diary-secret|Classified diary plan|unverifiable-no-path/)
+  assert.match(fallbackBlocked, /- global-shared — Shared agents skill/)
+  assert.match(fallbackBlocked, /- host-user-skill — Shared user DSH skill/)
+
+  // Mid-flight privacy change: Diary takes ownership of publicDir while catalog lookup is running.
+  observedCwd = publicDir
+  fallbackSkills = [
+    { name: 'public-lint', description: 'Now private mid-flight', path: publicSkillPath, modelInvocable: true },
+    { name: 'global-shared', description: 'Still safe', path: globalSkillPath, modelInvocable: true },
+  ]
+  envB.ctx.sessionSkillCatalog = {
+    list: async () => {
+      envB.rt.state.bots.diary.workDir = publicDir
+      return { skills: fallbackSkills }
+    },
+  }
+  const midFlightBlocked = await listB({ bot: 'Worker' }, 'chief')
+  assert.doesNotMatch(midFlightBlocked, /public-lint|Now private mid-flight/)
+  assert.match(midFlightBlocked, /- global-shared — Still safe/)
+})
+
+test('list_capabilities scopes always-on capability and pack statuses to caller-visible sessions across all views (P1-2)', async (t) => {
+  const state = team()
+  state.rooms = {
+    ops: { id: 'ops', name: 'Ops', members: ['helper', 'worker'], mode: 'everyone', named: true, sessions: { worker: 'ops-worker' } },
+    secret: { id: 'secret', name: 'Secret', members: ['chief', 'worker'], mode: 'everyone', named: true, sessions: { worker: 'secret-worker' } },
+  }
+  const env = await setup({ state })
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  rt.state.bots.worker.tasks = [
+    { id: 'task-secret', sessionId: 'worker-secret-task', roomId: 'secret', status: 'running' },
+  ]
+  await rt.save()
+  const list = (args, id) => rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  await rt.capabilitySave(mcp('direct-mcp', '/bin/direct'), { ui: true })
+  await rt.capabilitySave(mcp('pack-mcp', '/bin/pack'), { ui: true })
+  await rt.capabilitySave(mcp('hidden-only-mcp', '/bin/hidden'), { ui: true })
+  await rt.capabilitySave({ name: 'worker-pack', kind: 'pack', description: 'Always-on pack', items: ['pack-mcp'] }, { ui: true })
+
+  await rt.changeCapabilityAttachment('attach', { name: 'direct-mcp', bot: 'Worker' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'worker-pack', bot: 'Worker' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'hidden-only-mcp', bot: 'Worker' }, 'chief')
+
+  const failInSecret = async (record) => {
+    if (record.sessionId === 'secret-worker' || record.sessionId === 'worker-secret-task') {
+      throw new Error(`secret room mount failed for ${record.config?.serverName}`)
+    }
+  }
+  const workerOwn = testAgent('worker', mounts, skills)
+  const opsWorker = testAgent('ops-worker', mounts, skills)
+  const secretWorker = testAgent('secret-worker', mounts, skills, { awaitMount: failInSecret })
+  const secretTask = testAgent('worker-secret-task', mounts, skills, { awaitMount: failInSecret })
+  const agents = new Map([
+    ['worker', workerOwn],
+    ['ops-worker', opsWorker],
+    ['secret-worker', secretWorker],
+    ['worker-secret-task', secretTask],
+  ])
+  rt.resolveAgent = async id => agents.get(id) ?? { session: { id } }
+
+  // Mount direct-mcp & worker-pack in workerOwn (ready), and all three in secretWorker/secretTask (error).
+  // Keep hidden-only-mcp unmounted in workerOwn/opsWorker by attaching it after workerOwn reconciled?
+  // Instead, have workerOwn mount direct-mcp and pack-mcp cleanly while secretWorker fails all three;
+  // then detach & re-mount? Better: fail in secretWorker, and keep a separate bot or clear workerOwn status for hidden-only-mcp.
+  await created(env)({ agent: workerOwn })
+  await created(env)({ agent: opsWorker })
+  await created(env)({ agent: secretWorker })
+  await created(env)({ agent: secretTask })
+
+  // 1. Helper (not Main, not in Secret) must see (ready) for direct-mcp and worker-pack — NEVER (error) from secret-worker.
+  const helperTeam = await list({}, 'helper')
+  assert.match(helperTeam, /- direct-mcp \(mcp\)[^\n]*attached to Worker \(ready\)/)
+  assert.match(helperTeam, /- worker-pack \(pack\)[^\n]*attached to Worker \(ready\)/)
+  assert.doesNotMatch(helperTeam, /Worker \(error/)
+
+  const helperByDirect = await list({ name: 'direct-mcp' }, 'helper')
+  assert.match(helperByDirect, /Attached to: Worker \(ready\)/)
+  assert.doesNotMatch(helperByDirect, /\(error/)
+
+  const helperByPack = await list({ name: 'worker-pack' }, 'helper')
+  assert.match(helperByPack, /Attached to: Worker \(ready\)/)
+  assert.doesNotMatch(helperByPack, /\(error/)
+
+  const helperByBot = await list({ bot: 'Worker' }, 'helper')
+  assert.match(helperByBot, /- direct-mcp \(mcp\)[^\n]*\(ready\)(?:\n|$)/)
+  assert.match(helperByBot, /- worker-pack \(pack\)[^\n]*\(ready\)(?:\n|$)/)
+  assert.doesNotMatch(helperByBot, /\(error/)
+
+  // 2. Chief (Main Bot / member of Secret) sees (error) across all three views, and Worker (self) sees the raw error.
+  assert.match(await list({}, 'chief'), /- direct-mcp \(mcp\)[^\n]*attached to Worker \(error\)/)
+  assert.match(await list({ name: 'worker-pack' }, 'chief'), /Attached to: Worker \(error\)/)
+  assert.match(await list({ bot: 'Worker' }, 'chief'), /- direct-mcp \(mcp\)[^\n]*\(error\)(?:\n|$)/)
+  assert.match(await list({ bot: 'Worker' }, 'worker'), /- direct-mcp \(mcp\)[^\n]*\(error: secret room mount failed/)
+
+  // 3. When only the hidden room session has a mounted status (own/visible sessions are cold/unmounted),
+  //    Helper must see NO status at all — neither (error) nor (ready) — across all three views.
+  workerOwn.ctx.dispose()
+  opsWorker.ctx.dispose()
+  const helperColdTeam = await list({}, 'helper')
+  assert.match(helperColdTeam, /- direct-mcp \(mcp\)[^\n]*attached to Worker(?:\n|$)/)
+  assert.doesNotMatch(helperColdTeam, /Worker \((?:error|ready|connecting|needs-approval)/)
+  const helperColdName = await list({ name: 'direct-mcp' }, 'helper')
+  assert.match(helperColdName, /Attached to: Worker(?:\n|$)/)
+  const helperColdBot = await list({ bot: 'Worker' }, 'helper')
+  assert.doesNotMatch(helperColdBot, /\((?:error|ready|connecting|needs-approval)/)
+  // Unfiltered user-UI view still aggregates all sessions including secret-worker.
+  assert.equal(rt.capabilityStatusesView().worker['direct-mcp']?.state, 'error')
+})
+
+test('list_capabilities aligns session skills with model-invocable skills via ctx.skills and filters modelInvocable:false on fallback (P2-1)', async (t) => {
+  // Part A: Direct ctx.skills path mirrors dsh-tool-skill (includes userInvocable:false model skills,
+  // excludes modelInvocable:false user-only skills, and disposes cold preset scopes).
+  let scopeDisposed = false
+  let seenScope
+  const host = new Context()
+  await host.plugin(SkillRegistry).await()
+  t.after(() => host.fiber.dispose())
+
+  host.skills.registerProvider(() => ({
+    name: 'p2-1-test',
+    list: async () => ([
+      {
+        name: 'both-ok',
+        description: 'Both model and user can invoke',
+        invocation: { modelInvocable: true, userInvocable: true },
+        source: 'bundled',
+        provider: 'p2-1-test',
+        rank: 500,
+        locator: 'both-ok',
+      },
+      {
+        name: 'user-only-slash',
+        description: 'Disable model invocation skill',
+        invocation: { modelInvocable: false, userInvocable: true },
+        source: 'bundled',
+        provider: 'p2-1-test',
+        rank: 500,
+        locator: 'user-only-slash',
+      },
+      {
+        name: 'model-only-hidden',
+        description: 'Model invocable but hidden from slash menu',
+        invocation: { modelInvocable: true, userInvocable: false },
+        source: 'bundled',
+        provider: 'p2-1-test',
+        rank: 500,
+        locator: 'model-only-hidden',
+      },
+    ]),
+    get: async () => undefined,
+  }))
+
+  const envA = await setup({
+    beforeLoad: ({ ctx }) => {
+      const originalList = host.skills.list.bind(host.skills)
+      ctx.skills = {
+        list: async (opts) => {
+          seenScope = opts?.scope
+          return originalList(opts)
+        },
+      }
+      ctx.sessionQuery = {
+        observeSession: async () => ({
+          header: { cwd: tmpdir() },
+          projections: { values: { workingDirectory: tmpdir(), agentPreset: 'custom-preset' } },
+          [Symbol.dispose]() {},
+        }),
+      }
+      ctx.agentPresets = {
+        acquireScope: async (preset) => ({
+          key: { preset },
+          async [Symbol.asyncDispose]() {
+            scopeDisposed = true
+          },
+        }),
+      }
+    },
+  })
+  t.after(() => envA.dispose())
+  const listA = (args, id) => envA.rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  const directView = await listA({ bot: 'Worker' }, 'chief')
+  assert.match(directView, /- both-ok — Both model and user can invoke/)
+  assert.match(directView, /- model-only-hidden — Model invocable but hidden from slash menu/)
+  assert.doesNotMatch(directView, /user-only-slash|Disable model invocation/)
+  assert.deepEqual(seenScope, { preset: 'custom-preset' })
+  assert.equal(scopeDisposed, true)
+
+  // Part B: Fallback sessionSkillCatalog path filters out modelInvocable === false entries.
+  const envB = await setup({
+    beforeLoad: ({ ctx }) => {
+      ctx.sessionSkillCatalog = {
+        list: async () => ({
+          skills: [
+            { name: 'allowed-skill', description: 'Model can call', modelInvocable: true },
+            { name: 'manual-only', description: 'User slash command only', modelInvocable: false },
+          ],
+        }),
+      }
+    },
+  })
+  t.after(() => envB.dispose())
+  const listB = (args, id) => envB.rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  const fallbackView = await listB({ bot: 'Worker' }, 'chief')
+  assert.match(fallbackView, /- allowed-skill — Model can call/)
+  assert.doesNotMatch(fallbackView, /manual-only|User slash command only/)
+})
+
+test('list_capabilities races hung skill discovery against timeout and outer AbortSignal without blocking peers or leaking rejections (P2-2)', async (t) => {
+  const rejections = []
+  const onRejection = reason => rejections.push(reason)
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+
+  const state = team()
+  state.rooms = {
+    ops: { id: 'ops', name: 'Ops', members: ['chief', 'worker'], mode: 'everyone', named: true, sessions: { worker: 'ops-worker' } },
+  }
+  let releaseHung
+  let rejectHung
+  let mode = 'timeout-late-resolve'
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx }) => {
+      // Intentionally ignore AbortSignal, mirroring DSH SessionSkillCatalog.list's un-aborted skillRegistry.list.
+      ctx.sessionSkillCatalog = {
+        list: async ({ sessionId }) => {
+          if (sessionId === 'worker' && mode !== 'outer-abort') {
+            return { skills: [{ name: 'fast-skill', description: 'Responds immediately' }] }
+          }
+          return new Promise((resolve, reject) => {
+            releaseHung = resolve
+            rejectHung = reject
+          })
+        },
+      }
+    },
+  })
+  t.after(() => env.dispose())
+  const { rt } = env
+  const tool = rt.teamTools.find(d => d.name === 'list_capabilities')
+
+  // 1. Timeout race settles promptly even when callee ignores AbortSignal, keeps fast session's skills,
+  //    and discards late resolution.
+  rt.config.sessionSkillTimeoutMs = 30
+  const startedAt = Date.now()
+  const timedOutView = await tool.execute({ bot: 'Worker' }, { agent: { id: 'chief' } })
+  const elapsedMs = Date.now() - startedAt
+  assert.ok(elapsedMs < 1_000, `expected bounded timeout well under 1s, got ${elapsedMs}ms`)
+  assert.match(timedOutView, /- fast-skill — Responds immediately/)
+  assert.match(timedOutView, /- Unavailable for group "Ops" \(timed out\)/)
+  releaseHung?.({ skills: [{ name: 'late-ghost', description: 'Should be discarded' }] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(rejections, [])
+
+  // 2. Late rejection after timeout must never leak an unhandledRejection.
+  mode = 'timeout-late-reject'
+  const timedOutRejectView = await tool.execute({ bot: 'Worker' }, { agent: { id: 'chief' } })
+  assert.match(timedOutRejectView, /- Unavailable for group "Ops" \(timed out\)/)
+  rejectHung?.(new Error('late boom after timeout'))
+  for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(rejections, [])
+
+  // 3. Outer exec.signal abort cuts short a hung discovery immediately (well before 15s timeout)
+  //    and swallows any late rejection cleanly.
+  mode = 'outer-abort'
+  rt.config.sessionSkillTimeoutMs = 15_000
+  const ac = new AbortController()
+  const abortStart = Date.now()
+  setTimeout(() => ac.abort(new Error('caller cancelled')), 20)
+  const abortedView = await tool.execute({ bot: 'Worker' }, { agent: { id: 'chief' }, signal: ac.signal })
+  const abortElapsed = Date.now() - abortStart
+  assert.ok(abortElapsed < 1_000, `expected outer abort well under 1s, got ${abortElapsed}ms`)
+  assert.match(abortedView, /Unavailable for chat \(cancelled\)/)
+  assert.match(abortedView, /Unavailable for group "Ops" \(cancelled\)/)
+  rejectHung?.(new Error('late boom after abort'))
+  for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(rejections, [])
 })

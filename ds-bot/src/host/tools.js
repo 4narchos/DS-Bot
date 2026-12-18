@@ -1,6 +1,7 @@
 // Team tools: the roster, bot-to-bot delegations & notes, group chat settings and posts,
 // and question/view cards. Backed by `rt.coordDb` + `rt.kickScheduler()` + D1/D4 adapter.
 import { randomUUID } from 'node:crypto'
+import { isAbsolute, join, resolve } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
@@ -18,7 +19,7 @@ import {
   TEXT_KEPT,
   VAULT_SHELL_TOOL,
 } from './constants.js'
-import { within } from './folders.js'
+import { expandHome, within } from './folders.js'
 import { missingFileRefs } from './claims.js'
 import { absoluteLinks } from './links.js'
 import { splitProfileRoute } from './local-agents/engines.js'
@@ -3686,6 +3687,10 @@ export function install(rt) {
   })
 
   const SESSION_SKILL_TIMEOUT_MS = 15_000
+  const sessionSkillTimeoutMs = () => {
+    const configured = Number(rt.config?.sessionSkillTimeoutMs)
+    return Number.isFinite(configured) && configured > 0 ? configured : SESSION_SKILL_TIMEOUT_MS
+  }
   const isLocalAgentBot = candidate => rt.isLocalAgentRef?.(candidate?.model ?? candidate?.appliedModel) === true
   const formatCapabilityStatus = (status, includeError = true) => (status
     ? ` (${status.state}${includeError && status.error ? `: ${status.error}` : ''})`
@@ -3827,36 +3832,316 @@ export function install(rt) {
     if (status.state === 'needs-approval') return `load blocked in ${label} (needs-approval)`
     return `loading in ${label} (connecting)`
   }
-  const fetchSessionSkills = async (sessions, execSignal) => {
+  const visibleCapabilityStatuses = (bots, self) => {
+    const allowedByBot = new Map()
+    for (const candidate of bots) {
+      allowedByBot.set(
+        candidate.id,
+        new Set(targetSessionsFor(candidate, self).map(entry => entry.sessionId)),
+      )
+    }
+    return rt.capabilityStatusesView(allowedByBot)
+  }
+  const hasOtherProtectedBots = (self) => {
+    for (const candidate of Object.values(state.bots)) {
+      if (candidate.private === true && candidate.id !== self) return true
+    }
+    for (const archived of state.privateArchives ?? []) {
+      if (archived.id !== self) return true
+    }
+    return false
+  }
+  const isSharedUserDshSkillPath = async (filePath, self, memo) => {
+    const roots = [rt.dshHome, process.env.DS_BOT_USER_DSH_HOME?.trim()].filter(Boolean)
+    if (roots.length === 0) return false
+    const expanded = expandHome(filePath)
+    if (!isAbsolute(expanded)) return false
+    const resolved = resolve(expanded)
+    const realPath = await (rt.realBeyond ?? rt.real)?.(resolved).catch(() => resolved) ?? resolved
+    let inUserDshSkills = false
+    for (const root of roots) {
+      const skillsDir = resolve(expandHome(root), 'skills')
+      const realSkillsDir = await (rt.realBeyond ?? rt.real)?.(skillsDir).catch(() => skillsDir) ?? skillsDir
+      if ((within(resolved, skillsDir) || within(resolved, realSkillsDir)) && within(realPath, realSkillsDir)) {
+        inUserDshSkills = true
+        break
+      }
+    }
+    if (!inUserDshSkills) return false
+    if (typeof rt.privateClash === 'function' && (await rt.privateClash(resolved, { except: self, memo })) !== undefined) {
+      return false
+    }
+    return true
+  }
+  const isSkillPathBlocked = async (filePath, self, { base, search = false, memo } = {}) => {
+    if (typeof filePath !== 'string' || filePath.trim() === '') return false
+    const owner = typeof rt.privateOwnerOf === 'function'
+      ? await rt.privateOwnerOf(filePath, { self, base, search, memo })
+      : (typeof rt.isPrivatePathBlocked === 'function' && await rt.isPrivatePathBlocked(filePath, self, base) ? true : undefined)
+    if (owner === undefined) return false
+    if (!search && base === undefined && await isSharedUserDshSkillPath(filePath, self, memo)) return false
+    return true
+  }
+  const isSessionCwdBlocked = async (cwd, self, memo) => {
+    if (typeof cwd !== 'string' || cwd.trim() === '') return false
+    if (await isSkillPathBlocked(cwd, self, { memo })) return true
+    const expanded = resolve(expandHome(cwd))
+    if (await isSkillPathBlocked(join(expanded, '.dsh', 'skills'), self, { search: true, memo })) return true
+    if (await isSkillPathBlocked(join(expanded, '.agents', 'skills'), self, { search: true, memo })) return true
+    return false
+  }
+  const isModelInvocableSkill = (item) => {
+    if (item?.invocation && typeof item.invocation === 'object' && item.invocation.modelInvocable === false) {
+      return false
+    }
+    if (item?.modelInvocable === false) return false
+    return true
+  }
+  const raceSessionSkillQuery = (run, timeoutMs, execSignal) => {
+    if (execSignal instanceof AbortSignal && execSignal.aborted) {
+      const err = execSignal.reason instanceof Error
+        ? execSignal.reason
+        : Object.assign(new Error('Aborted'), { name: 'AbortError' })
+      return Promise.reject(err)
+    }
+    const controller = new AbortController()
+    let settled = false
+    let timer
+    let onExecAbort
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (onExecAbort !== undefined && execSignal instanceof AbortSignal) {
+        execSignal.removeEventListener('abort', onExecAbort)
+        onExecAbort = undefined
+      }
+    }
+    return new Promise((resolvePromise, rejectPromise) => {
+      const finish = (fn, value) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        fn(value)
+      }
+      timer = setTimeout(() => {
+        const err = new Error(`Session skill query timed out after ${timeoutMs}ms`)
+        err.name = 'TimeoutError'
+        controller.abort(err)
+        finish(rejectPromise, err)
+      }, timeoutMs)
+      timer.unref?.()
+      if (execSignal instanceof AbortSignal) {
+        onExecAbort = () => {
+          const reason = execSignal.reason instanceof Error
+            ? execSignal.reason
+            : Object.assign(new Error('Aborted'), { name: 'AbortError' })
+          controller.abort(reason)
+          finish(rejectPromise, reason)
+        }
+        execSignal.addEventListener('abort', onExecAbort, { once: true })
+      }
+      Promise.resolve()
+        .then(() => run(controller.signal))
+        .then(
+          value => finish(resolvePromise, value),
+          error => finish(rejectPromise, error),
+        )
+    })
+  }
+  const resolveSessionSkillContext = async (sessionId, signal, { requireSession = false } = {}) => {
+    const agents = serviceOf(ctx, 'agents')
+    const sessionsService = serviceOf(ctx, 'sessions')
+    const workingDirectory = serviceOf(ctx, 'workingDirectory')
+    const sessionQuery = serviceOf(ctx, 'sessionQuery')
+    const live = agents?.get?.(sessionId)
+    const liveSession = live?.session ?? sessionsService?.get?.(sessionId)
+    let cwd
+    let agentPreset
+
+    if (typeof sessionQuery?.observeSession === 'function') {
+      let obs
+      try {
+        obs = await sessionQuery.observeSession(sessionId, { signal })
+        if (obs?.projections !== undefined) {
+          cwd = obs.projections.values?.workingDirectory
+            ?? obs.header?.cwd
+            ?? workingDirectory?.defaultDirectory
+          agentPreset = obs.projections.values?.agentPreset ?? undefined
+        } else if (requireSession && live === undefined) {
+          throw new Error('skill catalog requires a projected Session observation')
+        }
+      } catch (error) {
+        if (requireSession && live === undefined) throw error
+      } finally {
+        if (typeof obs?.[Symbol.dispose] === 'function') obs[Symbol.dispose]()
+        else obs?.dispose?.()
+      }
+    }
+
+    if (live !== undefined && typeof workingDirectory?.ensure === 'function') {
+      cwd = await workingDirectory.ensure(live, signal)
+    } else if (liveSession !== undefined && typeof workingDirectory?.get === 'function') {
+      cwd = workingDirectory.get(liveSession)
+    } else if (typeof liveSession?.header?.cwd === 'string' && liveSession.header.cwd.trim() !== '') {
+      cwd = liveSession.header.cwd
+    } else if (cwd === undefined && liveSession !== undefined && typeof workingDirectory?.defaultDirectory === 'string') {
+      cwd = workingDirectory.defaultDirectory
+    }
+
+    const trimmedCwd = typeof cwd === 'string' ? cwd.trim() : ''
+    const cwdVerified = trimmedCwd !== '' && isAbsolute(expandHome(trimmedCwd))
+    return { live, cwd: cwdVerified ? trimmedCwd : undefined, cwdVerified, agentPreset }
+  }
+  const normalizeSessionSkills = (raw) => {
+    const seen = new Set()
+    const skills = []
+    for (const item of Array.isArray(raw) ? raw : []) {
+      if (!isModelInvocableSkill(item)) continue
+      const name = typeof item?.name === 'string' ? item.name.trim() : ''
+      if (!name || seen.has(name)) continue
+      seen.add(name)
+      const description = typeof item?.description === 'string' ? item.description.replace(/\s+/g, ' ').trim() : ''
+      const path = typeof item?.path === 'string' && item.path.trim() !== '' ? item.path.trim() : undefined
+      const resourceDir = item?.resourceBase?.kind === 'directory' && typeof item.resourceBase.path === 'string' && item.resourceBase.path.trim() !== ''
+        ? item.resourceBase.path.trim()
+        : undefined
+      const source = typeof item?.source === 'string' && item.source !== '' ? item.source : undefined
+      skills.push({
+        name,
+        description,
+        ...(path !== undefined ? { path } : {}),
+        ...(resourceDir !== undefined ? { resourceDir } : {}),
+        ...(source !== undefined ? { source } : {}),
+      })
+    }
+    return skills
+  }
+  const filterVisibleSessionSkills = async (result, self, privacyMemo) => {
+    if (!result || !Array.isArray(result.skills) || result.skills.length === 0) return []
+    if (!hasOtherProtectedBots(self)) return result.skills
+    const cwdBlocked = result.cwdBlocked || (result.cwdVerified && await isSessionCwdBlocked(result.cwd, self, privacyMemo))
+    const visible = []
+    for (const skill of result.skills) {
+      if (typeof skill.path === 'string') {
+        const expanded = expandHome(skill.path)
+        if (!isAbsolute(expanded)) {
+          if (!result.cwdVerified || cwdBlocked) continue
+          if (await isSkillPathBlocked(skill.path, self, { base: result.cwd, memo: privacyMemo })) continue
+        } else if (await isSkillPathBlocked(skill.path, self, { memo: privacyMemo })) {
+          continue
+        }
+      }
+      if (typeof skill.resourceDir === 'string') {
+        const expandedDir = expandHome(skill.resourceDir)
+        if (!isAbsolute(expandedDir)) {
+          if (!result.cwdVerified || cwdBlocked) continue
+          if (await isSkillPathBlocked(skill.resourceDir, self, { base: result.cwd, memo: privacyMemo })) continue
+        } else if (await isSkillPathBlocked(skill.resourceDir, self, { memo: privacyMemo })) {
+          continue
+        }
+      }
+      if (skill.path === undefined) {
+        if (result.viaRegistry) {
+          if (skill.source === 'project-dsh' || skill.source === 'project-agents') {
+            if (cwdBlocked || !result.cwdVerified) continue
+          } else if (skill.source !== 'bundled' && skill.source !== 'runtime') {
+            const hasVerifiedResourceDir = typeof skill.resourceDir === 'string' && isAbsolute(expandHome(skill.resourceDir))
+            if (!hasVerifiedResourceDir && (cwdBlocked || !result.cwdVerified)) continue
+          }
+        } else if (cwdBlocked || !result.cwdVerified) {
+          // Fallback sessionSkillCatalog entries lack a `source` discriminator; fail closed
+          // when the scanned workspace cannot be verified safe for the caller.
+          continue
+        }
+      }
+      visible.push(skill)
+    }
+    return visible
+  }
+  const fetchSessionSkills = async (sessions, self, execSignal) => {
     const catalog = serviceOf(ctx, 'sessionSkillCatalog')
-    if (typeof catalog?.list !== 'function' || sessions.length === 0) {
+    const hostSkills = serviceOf(ctx, 'skills')
+    const agentPresets = serviceOf(ctx, 'agentPresets')
+    const sessionQuery = serviceOf(ctx, 'sessionQuery')
+    const agents = serviceOf(ctx, 'agents')
+    const hasCatalog = typeof catalog?.list === 'function'
+    const hasRegistry = typeof hostSkills?.list === 'function' || typeof agentPresets?.serviceFor === 'function'
+    if ((!hasCatalog && !hasRegistry) || sessions.length === 0) {
       return { bySession: new Map(), failures: [] }
     }
+    const timeoutMs = sessionSkillTimeoutMs()
+    const prePrivacyMemo = new Map()
     const bySession = new Map()
     const failures = []
     await Promise.all(sessions.map(async (entry) => {
-      const timeout = AbortSignal.timeout(SESSION_SKILL_TIMEOUT_MS)
-      const signal = execSignal instanceof AbortSignal ? AbortSignal.any([execSignal, timeout]) : timeout
       try {
-        const value = await catalog.list({ sessionId: entry.sessionId }, signal)
-        const raw = Array.isArray(value?.skills) ? value.skills : []
-        const seen = new Set()
-        const skills = []
-        for (const item of raw) {
-          const name = typeof item?.name === 'string' ? item.name.trim() : ''
-          if (!name || seen.has(name)) continue
-          seen.add(name)
-          const description = typeof item?.description === 'string' ? item.description.replace(/\s+/g, ' ').trim() : ''
-          skills.push({ name, description })
-        }
-        bySession.set(entry.sessionId, skills)
+        const result = await raceSessionSkillQuery(async (signal) => {
+          const live = agents?.get?.(entry.sessionId)
+          const scopedRegistry = live !== undefined ? agentPresets?.serviceFor?.(live, 'skills') : undefined
+          const skillRegistry = scopedRegistry ?? hostSkills
+          const useDirectRegistry = typeof skillRegistry?.list === 'function'
+            && (live !== undefined || typeof sessionQuery?.observeSession === 'function' || !hasCatalog)
+
+          if (useDirectRegistry) {
+            // Direct ctx.skills matches dsh-tool-skill (model-invocable skills, including
+            // userInvocable:false + modelInvocable:true) and honors AbortSignal end-to-end.
+            const context = await resolveSessionSkillContext(entry.sessionId, signal, { requireSession: true })
+            const protectedActive = hasOtherProtectedBots(self)
+            const cwdBlocked = protectedActive && context.cwdVerified
+              ? await isSessionCwdBlocked(context.cwd, self, prePrivacyMemo)
+              : false
+            const queryCwd = protectedActive && (cwdBlocked || !context.cwdVerified) ? undefined : context.cwd
+            let lease
+            if (context.live === undefined && typeof agentPresets?.acquireScope === 'function') {
+              try {
+                lease = await agentPresets.acquireScope(context.agentPreset)
+              } catch {
+                lease = undefined
+              }
+            }
+            const scope = context.live ?? lease?.key
+            try {
+              const raw = await skillRegistry.list({ cwd: queryCwd, scope, signal })
+              return {
+                skills: normalizeSessionSkills(raw),
+                cwd: context.cwd,
+                cwdVerified: context.cwdVerified,
+                cwdBlocked,
+                viaRegistry: true,
+              }
+            } finally {
+              await (lease?.[Symbol.asyncDispose]?.() ?? lease?.[Symbol.dispose]?.())
+            }
+          }
+
+          if (!hasCatalog) {
+            return { skills: [], cwd: undefined, cwdVerified: false, cwdBlocked: false, viaRegistry: true }
+          }
+
+          // Fallback when direct ctx.skills is unavailable: sessionSkillCatalog pre-filters by
+          // isUserInvocable (cannot see userInvocable:false model skills), so filter out
+          // modelInvocable:false entries and verify the session cwd + skill paths before returning.
+          const context = await resolveSessionSkillContext(entry.sessionId, signal, { requireSession: false })
+          const value = await catalog.list({ sessionId: entry.sessionId }, signal)
+          return {
+            skills: normalizeSessionSkills(value?.skills),
+            cwd: context.cwd,
+            cwdVerified: context.cwdVerified,
+            cwdBlocked: false,
+            viaRegistry: false,
+          }
+        }, timeoutMs, execSignal)
+        bySession.set(entry.sessionId, result)
       } catch (error) {
-        const timedOut = timeout.aborted || error?.name === 'TimeoutError'
+        const timedOut = error?.name === 'TimeoutError'
+        const cancelled = !timedOut && (execSignal?.aborted === true || error?.name === 'AbortError')
         failures.push({
           sessionId: entry.sessionId,
           label: entry.label,
           kind: entry.kind,
-          reason: timedOut ? 'timed out' : 'query failed',
+          reason: timedOut ? 'timed out' : cancelled ? 'cancelled' : 'query failed',
         })
       }
     }))
@@ -3886,12 +4171,12 @@ export function install(rt) {
       }
       const items = rt.capabilityLibraryView()
       const byName = new Map(items.map(item => [item.name, item]))
-      const allStatuses = rt.capabilityStatusesView()
       const visibleBots = target
         ? [target]
         : Object.values(state.bots)
           .filter(candidate => canSeeBotDetails(candidate, self))
           .sort((a, b) => Number(b.id === self) - Number(a.id === self))
+      const allStatuses = visibleCapabilityStatuses(visibleBots, self)
 
       if (capName) {
         const item = byName.get(capName)
@@ -3924,18 +4209,20 @@ export function install(rt) {
         // Local-agent CLIs do not receive DSH host/runtime session skills; skip querying sessionSkillCatalog for them.
         const skillLookup = isLocalAgentBot(target)
           ? { bySession: new Map(), failures: [] }
-          : await fetchSessionSkills(targetSessionsFor(target, self), exec?.signal)
+          : await fetchSessionSkills(targetSessionsFor(target, self), self, exec?.signal)
         // Re-check existence, privacy, and derive all capability state fresh after the async lookup.
         const currentTarget = rt.botOf(target.id)
         if (!currentTarget) return `${target.name} was removed while checking its capabilities.`
         if (!canSeeBotDetails(currentTarget, self)) return `${currentTarget.name} is a private Bot; other Bots cannot inspect its capabilities.`
         const freshItems = rt.capabilityLibraryView()
         const freshByName = new Map(freshItems.map(item => [item.name, item]))
-        const freshStatuses = rt.capabilityStatusesView()[currentTarget.id] ?? {}
         const localTarget = isLocalAgentBot(currentTarget)
         const attachedItems = [...new Set(currentTarget.capabilities ?? [])].map(name => freshByName.get(name)).filter(Boolean)
         const catalogItems = [...new Set(currentTarget.packs ?? [])].map(name => freshByName.get(name)).filter(Boolean)
         const targetSessions = targetSessionsFor(currentTarget, self)
+        const freshStatuses = rt.capabilityStatusesView(
+          new Map([[currentTarget.id, new Set(targetSessions.map(entry => entry.sessionId))]]),
+        )[currentTarget.id] ?? {}
         const sessionById = new Map(targetSessions.map(entry => [entry.sessionId, entry]))
         const packStatusesBySession = new Map(targetSessions.map(entry => [entry.sessionId, packStatusesFor(entry.sessionId)]))
 
@@ -3974,15 +4261,18 @@ export function install(rt) {
         const seenExtraSkills = new Set()
         const skillFailures = []
         if (!localTarget) {
+          const postPrivacyMemo = new Map()
           for (const session of targetSessions) {
-            const rawSkills = skillLookup.bySession.get(session.sessionId)
-            if (!rawSkills) continue
+            const rawResult = skillLookup.bySession.get(session.sessionId)
+            if (!rawResult) continue
+            const rawSkills = await filterVisibleSessionSkills(rawResult, self, postPrivacyMemo)
             const mountedHere = mountedSkillsInSession(session.sessionId)
             for (const skill of rawSkills) {
               if (mountedHere.has(skill.name) || seenExtraSkills.has(skill.name)) continue
               seenExtraSkills.add(skill.name)
               extraSkills.push({
-                ...skill,
+                name: skill.name,
+                description: skill.description,
                 ...(session.kind !== 'own' ? { where: session.label } : {}),
               })
             }
