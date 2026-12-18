@@ -122,12 +122,10 @@ export function activeComposerTrigger(
     const charBefore = at === 0 ? '' : before[at - 1]
     if (at === 0 || /\s/.test(charBefore)) {
       const query = before.slice(at + 1)
-      // When the Bot list is known and the host parser did not recognize a full mention
-      // span covering `pos`, never pull characters to the right of the caret into the
-      // replacement (`@小王请|检查` or `@Alice Smit|你好` must keep the trailing prose).
-      // Without a Bot list, limit right-side completion to ASCII identifier chars only.
+      // Never pull CJK prose right of the caret into an unmatched `@` replacement
+      // (`@小王请|检查` or `@Alice Smit|你好` keep the trailing prose), while still
+      // replacing the rest of an ASCII token when editing mid-word (`@Al|ic please`).
       const fallbackEnd = () => {
-        if (mentionBots !== undefined) return pos
         let end = pos
         while (end < text.length && TRAILING_ASCII_TOKEN_CHAR.test(text[end])) end += 1
         return end
@@ -144,7 +142,7 @@ export function activeComposerTrigger(
       ) {
         const lowerQuery = query.toLowerCase()
         if (mentionBots.some(entry => entry.name.toLowerCase().startsWith(lowerQuery))) {
-          return { kind: 'mention', start: at, end: pos, query }
+          return { kind: 'mention', start: at, end: fallbackEnd(), query }
         }
       }
     }

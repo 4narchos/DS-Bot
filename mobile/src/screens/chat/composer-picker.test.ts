@@ -760,6 +760,17 @@ test('unmatched @ prefixes never eat trailing CJK prose after the caret', () => 
   const trigger2 = activeComposerTrigger(text2, 11, { mentionBots: enBots })!
   assert.deepEqual(trigger2, { kind: 'mention', start: 0, end: 11, query: 'Alice Smit' })
   assert.equal(applyMentionInsert(text2, trigger2, '@Alice Smith ', enBots).text, '@Alice Smith 你好')
+
+  // Editing mid-word inside an unmatched ASCII @ token still replaces the full ASCII token.
+  const midAscii = '@Alic please review'
+  const midAsciiTrigger = activeComposerTrigger(midAscii, 3, { mentionBots: enBots })!
+  assert.deepEqual(midAsciiTrigger, { kind: 'mention', start: 0, end: 5, query: 'Al' })
+  assert.equal(applyMentionInsert(midAscii, midAsciiTrigger, '@Alice ', enBots).text, '@Alice please review')
+
+  const midMultiWord = '@Alice Smit please review'
+  const midMultiTrigger = activeComposerTrigger(midMultiWord, 9, { mentionBots: enBots })!
+  assert.deepEqual(midMultiTrigger, { kind: 'mention', start: 0, end: 11, query: 'Alice Sm' })
+  assert.equal(applyMentionInsert(midMultiWord, midMultiTrigger, '@Alice Smith ', enBots).text, '@Alice Smith please review')
 })
 
 test('exact primary slash skill names outrank built-in command aliases', () => {
