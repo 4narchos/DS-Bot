@@ -6,8 +6,8 @@
 //
 // Usage:
 //   node scripts/release-auto-fixes.mjs --mode collect --base-ref origin/main --head-ref HEAD [--repo Fei-Craft/DS-Bot] [--extra-issues "1 2"] [--milestone-body-file pr.md] [--json]
-//   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--milestone-issues "1 2"] [--milestone-baseline-file snapshot.md --collect-file collect.json] [--json]
-//   node scripts/release-auto-fixes.mjs --mode close-on-main --base-ref <before-sha> --head-ref <after-sha> [--repo ...] [--dry-run] [--json]
+//   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--milestone-issues "1 2"] [--milestone-baseline-file snapshot.md --collect-file collect.json] [--expected-head-sha <scanned> --current-head-sha <latest>] [--json]
+//   node scripts/release-auto-fixes.mjs --mode close-on-main --base-ref <before-sha> --head-ref <after-sha> [--repo ...] [--tip-remote origin --tip-branch main] [--dry-run] [--json]
 
 import { spawnSync } from 'node:child_process'
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
@@ -17,8 +17,8 @@ import {
   collectCrossReferencedClosedPrs,
   DEFAULT_API_BASE,
   DEFAULT_REPO,
-  extractClosingIssueNumbers,
   extractEffectiveClosingIssueNumbers,
+  markdownCodeLineMask,
   sanitizeClosingText,
   stripMarkdownCode,
 } from './check-release-milestone.mjs'
@@ -34,12 +34,15 @@ export const AUTO_FIXES_END = '<!-- /auto-fixes -->'
 export const MILESTONE_FIXES_START = '<!-- milestone-fixes -->'
 export const MILESTONE_FIXES_END = '<!-- /milestone-fixes -->'
 
-const AUTO_FIXES_BLOCK_RE = /^[ \t]*<!-- auto-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/auto-fixes -->[ \t]*$/gmu
-const MILESTONE_FIXES_BLOCK_RE = /^[ \t]*<!-- milestone-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/milestone-fixes -->[ \t]*$/gmu
+const AUTO_FIXES_START_LINE_RE = /^[ \t]*<!-- auto-fixes -->[ \t]*$/u
+const AUTO_FIXES_END_LINE_RE = /^[ \t]*<!-- \/auto-fixes -->[ \t]*$/u
+const MILESTONE_FIXES_START_LINE_RE = /^[ \t]*<!-- milestone-fixes -->[ \t]*$/u
+const MILESTONE_FIXES_END_LINE_RE = /^[ \t]*<!-- \/milestone-fixes -->[ \t]*$/u
+const GENERATED_FIXES_LINE_RE = /^[ \t]*Fixes[ \t]+#(\d+)[ \t]*$/u
+const BLANK_LINE_RE = /^[ \t]*$/u
 // Generated evidence blocks, including a dangling start marker whose end marker was deleted
 // (fail closed: everything after it is treated as generated).
 const GENERATED_FIXES_EVIDENCE_RE = /^[ \t]*<!-- (auto-fixes|milestone-fixes) -->[ \t]*$(?:[\s\S]*?^[ \t]*<!-- \/\1 -->[ \t]*$|[\s\S]*)/gmu
-const BLOCK_FIXES_LINE_RE = /^[ \t]*Fixes[ \t]+#(\d+)[ \t]*$/gmu
 const MERGE_PR_SUBJECT_RE = /^Merge pull request #(\d+)\b/u
 const SQUASH_PR_SUBJECT_RE = /\(#(\d+)\)\s*$/u
 const PURE_REVERT_PREFIX_RE = /^Revert\s+"/u
@@ -1153,23 +1156,123 @@ export async function verifyCandidateIssuesInRange({
 
 /** Issue numbers listed by `Fixes #N` lines inside every `<!-- milestone-fixes -->` block. */
 export function extractMilestoneFixesIssues(body = '') {
+  const text = typeof body === 'string' ? body : ''
   const nums = new Set()
-  for (const block of String(body || '').match(MILESTONE_FIXES_BLOCK_RE) || []) {
-    for (const m of block.matchAll(BLOCK_FIXES_LINE_RE)) {
-      const n = Number(m[1])
-      if (Number.isSafeInteger(n) && n > 0) nums.add(n)
-    }
+  for (const block of locateGeneratedBlocks(text, 'milestone')) {
+    for (const n of block.issues) nums.add(n)
   }
   return [...nums].sort((a, b) => a - b)
+}
+
+const GENERATED_BLOCK_SPECS = Object.freeze({
+  auto: { start: AUTO_FIXES_START_LINE_RE, end: AUTO_FIXES_END_LINE_RE },
+  milestone: { start: MILESTONE_FIXES_START_LINE_RE, end: MILESTONE_FIXES_END_LINE_RE },
+})
+
+function isBlankLine(line) {
+  return BLANK_LINE_RE.test(String(line).replace(/\r$/u, ''))
+}
+
+/**
+ * Locate generated `<!-- auto-fixes -->` / `<!-- milestone-fixes -->` blocks on visible top-level
+ * Markdown lines only (markers inside fenced/indented code or blockquotes are user examples).
+ * A complete block holds only `Fixes #N` / blank lines between its markers. A start marker whose
+ * end marker was deleted owns just the contiguous `Fixes #N` lines right after it (and an orphan
+ * end marker the contiguous lines right before it), so user text is never swallowed.
+ */
+function locateGeneratedBlocks(body, kind) {
+  const spec = GENERATED_BLOCK_SPECS[kind]
+  const lines = body.split('\n')
+  const mask = markdownCodeLineMask(body)
+  const text = (i) => lines[i].replace(/\r$/u, '')
+  const visible = (i) => i >= 0 && i < lines.length && !mask[i]
+  const isFixesLine = (i) => visible(i) && GENERATED_FIXES_LINE_RE.test(text(i))
+  const issuesIn = (from, to) => {
+    const nums = []
+    for (let k = from; k <= to; k += 1) {
+      const m = GENERATED_FIXES_LINE_RE.exec(text(k))
+      const n = m ? Number(m[1]) : 0
+      if (Number.isSafeInteger(n) && n > 0) nums.push(n)
+    }
+    return nums
+  }
+  const blocks = []
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!visible(i)) continue
+    const line = text(i)
+    if (spec.start.test(line)) {
+      let end = -1
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (!visible(j)) break
+        const tj = text(j)
+        if (spec.end.test(tj)) {
+          end = j
+          break
+        }
+        if (!GENERATED_FIXES_LINE_RE.test(tj) && !BLANK_LINE_RE.test(tj)) break
+      }
+      if (end !== -1) {
+        blocks.push({ start: i, end, complete: true, issues: issuesIn(i + 1, end - 1) })
+        i = end
+        continue
+      }
+      let last = i
+      while (isFixesLine(last + 1)) last += 1
+      blocks.push({ start: i, end: last, complete: false, issues: issuesIn(i + 1, last) })
+      i = last
+      continue
+    }
+    if (spec.end.test(line)) {
+      const floor = blocks.length > 0 ? blocks[blocks.length - 1].end + 1 : 0
+      let first = i
+      while (first - 1 >= floor && isFixesLine(first - 1)) first -= 1
+      blocks.push({ start: first, end: i, complete: false, issues: issuesIn(first, i - 1) })
+    }
+  }
+  return blocks
+}
+
+/**
+ * Replace the first located generated block of `kind` (preferring a complete one) with
+ * `replacementLines` and remove every other one; with `replacementLines === null` remove them
+ * all. Only the removed lines and the blank-line seam they leave are touched.
+ */
+function rewriteGeneratedBlocks(body, kind, replacementLines = null) {
+  const blocks = locateGeneratedBlocks(body, kind)
+  if (blocks.length === 0) return { body, found: false }
+  const target = replacementLines ? (blocks.find((b) => b.complete) || blocks[0]) : null
+  const out = body.split('\n')
+  let trailing = false
+  for (const block of [...blocks].sort((a, b) => b.start - a.start)) {
+    if (block === target) {
+      out.splice(block.start, block.end - block.start + 1, ...replacementLines)
+      continue
+    }
+    out.splice(block.start, block.end - block.start + 1)
+    const seam = block.start
+    if (seam === 0) {
+      while (out.length > 0 && isBlankLine(out[0])) out.shift()
+    }
+    while (seam > 0 && seam < out.length && isBlankLine(out[seam - 1]) && isBlankLine(out[seam])) {
+      out.splice(seam, 1)
+    }
+    if (out.slice(seam).every(isBlankLine)) trailing = true
+  }
+  let next = out.join('\n')
+  if (trailing) {
+    next = next.trimEnd()
+    next = next ? `${next}\n` : ''
+  }
+  return { body: next, found: true }
 }
 
 /**
  * Guard the reconcile-pr read-modify-write window: `verifiedMilestoneIssues` was computed from an
  * earlier body snapshot, so any `<!-- milestone-fixes -->` entry that appeared in the latest body
  * after that snapshot (e.g. written concurrently by cut-release) has never been verified. Verify
- * those additions against the same collected range evidence; if they cannot be verified (no
- * collected evidence or an API failure) report `ok: false` so the caller abandons this overwrite
- * instead of deleting entries using the stale snapshot.
+ * those additions against the same collected range evidence; unless every addition is verified
+ * (no collected evidence, an API failure, or an unconfirmed entry) report `ok: false` so the caller
+ * abandons this overwrite instead of deleting entries using the stale snapshot.
  */
 export async function verifyMilestoneFixesAdditions({
   body = '',
@@ -1203,7 +1306,19 @@ export async function verifyMilestoneFixesAdditions({
       cwd,
       fetchImpl,
     })
-    return { ok: true, added, verified: [...verified].sort((a, b) => a - b) }
+    const verifiedList = [...verified].sort((a, b) => a - b)
+    const unverified = added.filter((n) => !verified.has(n))
+    if (unverified.length > 0) {
+      // A concurrent writer (e.g. cut-release on a newer head) listed issues this scan cannot
+      // confirm; deleting them from a stale snapshot could drop a valid closure, so abandon.
+      return {
+        ok: false,
+        added,
+        verified: verifiedList,
+        reason: `milestone-fixes-added-unverified: ${unverified.map((n) => `#${n}`).join(', ')}`,
+      }
+    }
+    return { ok: true, added, verified: verifiedList }
   } catch (err) {
     return { ok: false, added, verified: [], reason: `milestone-fixes-added-verification-failed: ${err?.message || String(err)}` }
   }
@@ -1217,42 +1332,30 @@ export async function verifyMilestoneFixesAdditions({
 export function reconcileMilestoneFixesBlock(body = '', keepIssueNumbers = []) {
   const prev = typeof body === 'string' ? body : ''
   const listed = extractMilestoneFixesIssues(prev)
-  if (!MILESTONE_FIXES_BLOCK_RE.test(prev)) {
-    MILESTONE_FIXES_BLOCK_RE.lastIndex = 0
-    return prev
-  }
-  MILESTONE_FIXES_BLOCK_RE.lastIndex = 0
+  if (locateGeneratedBlocks(prev, 'milestone').length === 0) return prev
   const keep = new Set((keepIssueNumbers || []).map(Number))
   const kept = listed.filter((n) => keep.has(n))
-  if (kept.length === 0) {
-    const stripped = prev.replace(MILESTONE_FIXES_BLOCK_RE, '').replace(/(?:\r?\n){3,}/gu, '\n\n').trimEnd()
-    return stripped ? `${stripped}\n` : ''
-  }
-  const block = [MILESTONE_FIXES_START, ...kept.map((n) => `Fixes #${n}`), MILESTONE_FIXES_END].join('\n')
-  let replaced = false
-  const next = prev.replace(MILESTONE_FIXES_BLOCK_RE, () => {
-    if (replaced) return ''
-    replaced = true
-    return block
-  })
-  return next === prev ? prev : next.replace(/(?:\r?\n){3,}/gu, '\n\n')
+  const replacement = kept.length === 0
+    ? null
+    : [MILESTONE_FIXES_START, ...kept.map((n) => `Fixes #${n}`), MILESTONE_FIXES_END]
+  const next = rewriteGeneratedBlocks(prev, 'milestone', replacement).body
+  return next === prev ? prev : next
 }
 
 /**
  * Idempotently insert, update, or remove the standalone `<!-- auto-fixes -->` block in a PR body
- * without disturbing human/agent-authored text or inline code mentions. The cut-release
- * `<!-- milestone-fixes -->` block is first pruned to issues still verified for the current head
- * (`issueNumbers` plus optional `milestoneIssues`), so a revert pushed onto the release branch can
- * never leave a stale `Fixes #N` behind for GitHub's native auto-close.
+ * without disturbing human/agent-authored text, inline code mentions, or marker examples inside
+ * code blocks / blockquotes. The cut-release `<!-- milestone-fixes -->` block is first pruned to
+ * issues still verified for the current head (`issueNumbers` plus optional `milestoneIssues`), so
+ * a revert pushed onto the release branch can never leave a stale `Fixes #N` behind for GitHub's
+ * native auto-close. Generated blocks missing their end marker are cleared the same way.
  */
 export function reconcileAutoFixesBlock(body = '', issueNumbers = [], repo = DEFAULT_REPO, { milestoneIssues = [] } = {}) {
   const prev = reconcileMilestoneFixesBlock(
     typeof body === 'string' ? body : '',
     [...(issueNumbers || []), ...(milestoneIssues || [])],
   )
-  const hasBlock = AUTO_FIXES_BLOCK_RE.test(prev)
-  AUTO_FIXES_BLOCK_RE.lastIndex = 0
-  const withoutBlock = prev.replace(AUTO_FIXES_BLOCK_RE, '')
+  const { body: withoutBlock, found: hasBlock } = rewriteGeneratedBlocks(prev, 'auto', null)
   const explicitOutside = extractEffectiveClosingIssueNumbers(withoutBlock, repo)
 
   const uniqueNums = [...new Set(
@@ -1262,34 +1365,50 @@ export function reconcileAutoFixesBlock(body = '', issueNumbers = [], repo = DEF
   )].sort((a, b) => a - b)
 
   if (uniqueNums.length === 0) {
-    if (!hasBlock) return prev
-    const stripped = withoutBlock.replace(/(?:\r?\n){3,}/gu, '\n\n').trimEnd()
-    return stripped ? `${stripped}\n` : ''
+    return hasBlock ? withoutBlock : prev
   }
 
-  const block = [
+  const blockLines = [
     AUTO_FIXES_START,
     ...uniqueNums.map((n) => `Fixes #${n}`),
     AUTO_FIXES_END,
-  ].join('\n')
+  ]
 
   if (hasBlock) {
-    let replaced = false
-    const next = prev.replace(AUTO_FIXES_BLOCK_RE, () => {
-      if (replaced) return ''
-      replaced = true
-      return block
-    })
-    return next.replace(/(?:\r?\n){3,}/gu, '\n\n')
+    return rewriteGeneratedBlocks(prev, 'auto', blockLines).body
   }
+  const block = blockLines.join('\n')
   const trimmed = prev.trimEnd()
   return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`
+}
+
+/**
+ * Fetch `refs/heads/<branch>` from `remote` and return its current tip SHA ('' on any failure),
+ * so close-on-main can re-verify against the latest main right before writing.
+ */
+export function resolveRemoteBranchTip({ remote = 'origin', branch = 'main', cwd = process.cwd() } = {}) {
+  const safeRemote = String(remote || '').trim()
+  const safeBranch = String(branch || '').trim()
+  if (!/^[A-Za-z0-9._-]+$/u.test(safeRemote) || !SAFE_GIT_REF_RE.test(safeBranch) || safeBranch.includes('..')) return ''
+  const trackingRef = `refs/remotes/${safeRemote}/${safeBranch}`
+  const fetched = spawnSync('git', ['fetch', '--no-tags', '--quiet', safeRemote, `+refs/heads/${safeBranch}:${trackingRef}`], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  })
+  if (fetched.status !== 0) return ''
+  const rev = spawnSync('git', ['rev-parse', '--verify', `${trackingRef}^{commit}`], { cwd, encoding: 'utf8' })
+  const sha = rev.status === 0 ? String(rev.stdout || '').trim().toLowerCase() : ''
+  return /^[0-9a-f]{40}$/u.test(sha) ? sha : ''
 }
 
 /**
  * Post-merge safety net for `push` to `main`: closes any still-open non-PR issue
  * referenced by Fixes/Closes/Resolves in `baseRef..headRef` commits or merged PR bodies.
  * Fails closed when `baseRef` is invalid or not an ancestor of `headRef` (e.g. force-push).
+ * With `resolveCurrentTip`, every write is preceded by a lookup of the latest main tip: when main
+ * moved on, the issue must still be fixed in `baseRef..<latest tip>` (a later revert cancels the
+ * closure), and an unresolvable or rewritten tip skips the write.
  */
 export async function closeMissedIssuesOnMain({
   baseRef,
@@ -1300,6 +1419,7 @@ export async function closeMissedIssuesOnMain({
   cwd = process.cwd(),
   dryRun = false,
   fetchImpl = fetch,
+  resolveCurrentTip = null,
 } = {}) {
   if (!baseRef || /^0+$/u.test(String(baseRef).trim())) {
     return {
@@ -1341,9 +1461,45 @@ export async function closeMissedIssuesOnMain({
   })
   const base = apiBase.replace(/\/+$/u, '')
   const shortHead = spawnSync('git', ['rev-parse', '--short', headRef], { cwd, encoding: 'utf8' }).stdout?.trim() || headRef
+  const headSha = String(spawnSync('git', ['rev-parse', '--verify', `${assertSafeGitRef(headRef, 'headRef')}^{commit}`], {
+    cwd,
+    encoding: 'utf8',
+  }).stdout || '').trim().toLowerCase()
   const closed = []
   const alreadyClosed = []
   const skipped = []
+
+  let verifiedTip = headSha
+  let verifiedTipIssues = new Set(collected.issues)
+  const recheckAtCurrentTip = async (issueNum) => {
+    if (typeof resolveCurrentTip !== 'function') return null
+    let tip = ''
+    try {
+      tip = String(await resolveCurrentTip() || '').trim().toLowerCase()
+    } catch {
+      tip = ''
+    }
+    if (!HEX_SHA_RE.test(tip)) return 'main-tip-unresolved'
+    if (tip !== verifiedTip) {
+      if (!headSha || !isCommitAncestor(headSha, tip, cwd)) return 'main-tip-diverged'
+      try {
+        const atTip = await collectClosingIssuesForRelease({
+          baseRef,
+          headRef: tip,
+          repo,
+          token,
+          apiBase,
+          cwd,
+          fetchImpl,
+        })
+        verifiedTip = tip
+        verifiedTipIssues = new Set(atTip.issues)
+      } catch {
+        return 'main-tip-recheck-failed'
+      }
+    }
+    return verifiedTipIssues.has(issueNum) ? null : 'not-fixed-at-main-tip'
+  }
 
   for (const issueNum of collected.issues) {
     let issue
@@ -1365,6 +1521,11 @@ export async function closeMissedIssuesOnMain({
     }
     if (issue?.state !== 'open') {
       alreadyClosed.push(issueNum)
+      continue
+    }
+    const tipSkipReason = await recheckAtCurrentTip(issueNum)
+    if (tipSkipReason) {
+      skipped.push({ issue: issueNum, reason: tipSkipReason })
       continue
     }
     const prRefs = (collected.sourcesByIssue[String(issueNum)] || []).filter((s) => s.startsWith('PR #'))
@@ -1409,6 +1570,10 @@ function parseCliArgs(argv) {
     milestoneBodyFile: '',
     milestoneBaselineFile: '',
     collectFile: '',
+    expectedHeadSha: null,
+    currentHeadSha: null,
+    tipRemote: 'origin',
+    tipBranch: 'main',
     dryRun: false,
     allowApiFailure: false,
     json: false,
@@ -1435,6 +1600,10 @@ function parseCliArgs(argv) {
     } else if (arg === '--milestone-body-file') opts.milestoneBodyFile = next()
     else if (arg === '--milestone-baseline-file') opts.milestoneBaselineFile = next()
     else if (arg === '--collect-file') opts.collectFile = next()
+    else if (arg === '--expected-head-sha') opts.expectedHeadSha = next().trim().toLowerCase()
+    else if (arg === '--current-head-sha') opts.currentHeadSha = next().trim().toLowerCase()
+    else if (arg === '--tip-remote') opts.tipRemote = next()
+    else if (arg === '--tip-branch') opts.tipBranch = next()
     else if (arg === '--dry-run') opts.dryRun = true
     else if (arg === '--allow-api-failure') opts.allowApiFailure = true
     else if (arg === '--json') opts.json = true
@@ -1479,6 +1648,30 @@ async function main() {
       throw new Error('--mode reconcile-body requires --body-file and --out-file')
     }
     const prev = readFileSync(opts.bodyFile, 'utf8')
+    const abortRewrite = (reason, warning, extra = {}) => {
+      writeFileSync(opts.outFile, prev, 'utf8')
+      const summary = { changed: false, aborted: true, reason, ...extra }
+      process.stderr.write(`::warning::Skipping PR body rewrite: ${warning}\n`)
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
+      } else {
+        process.stdout.write(`changed=false aborted=true reason=${summary.reason}\n`)
+      }
+    }
+    if (opts.expectedHeadSha !== null) {
+      // The scan ran against a fixed head SHA; once the PR head moves on, this run's evidence is
+      // stale and the newer head's run owns the rewrite.
+      const expected = opts.expectedHeadSha
+      const current = opts.currentHeadSha || ''
+      if (!HEX_SHA_RE.test(expected) || current !== expected) {
+        abortRewrite(
+          'head-moved',
+          `release PR head moved (scanned ${expected || '<missing>'}, latest ${current || '<unknown>'}); leaving it to the run for the newer head.`,
+          { expectedHeadSha: expected, currentHeadSha: current },
+        )
+        return
+      }
+    }
     let issues
     let milestoneIssues = (opts.milestoneIssues || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0)
     let scannedPrs = 0
@@ -1493,19 +1686,11 @@ async function main() {
         repo: opts.repo,
       })
       if (!milestoneAdditions.ok) {
-        writeFileSync(opts.outFile, prev, 'utf8')
-        const summary = {
-          changed: false,
-          aborted: true,
-          reason: milestoneAdditions.reason,
-          addedMilestoneIssues: milestoneAdditions.added,
-        }
-        process.stderr.write(`::warning::Skipping PR body rewrite: <!-- milestone-fixes --> gained unverified entries (${milestoneAdditions.added.map((n) => `#${n}`).join(', ')}) after the snapshot (${milestoneAdditions.reason}).\n`)
-        if (opts.json) {
-          process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
-        } else {
-          process.stdout.write(`changed=false aborted=true reason=${summary.reason}\n`)
-        }
+        abortRewrite(
+          milestoneAdditions.reason,
+          `<!-- milestone-fixes --> gained unverified entries (${milestoneAdditions.added.map((n) => `#${n}`).join(', ')}) after the snapshot (${milestoneAdditions.reason}).`,
+          { addedMilestoneIssues: milestoneAdditions.added },
+        )
         return
       }
       milestoneIssues = [...new Set([...milestoneIssues, ...milestoneAdditions.verified])]
@@ -1558,6 +1743,7 @@ async function main() {
       headRef: opts.headRef,
       repo: opts.repo,
       dryRun: opts.dryRun,
+      resolveCurrentTip: () => resolveRemoteBranchTip({ remote: opts.tipRemote, branch: opts.tipBranch }),
     })
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)

@@ -1185,6 +1185,25 @@ describe('CI workflow separation and path classification', () => {
     assert.equal(autoFixesWf.jobs['reconcile-pr'].permissions?.issues, 'read')
     const closeMainRun = (autoFixesWf.jobs['close-on-main'].steps || []).map((s) => s.run || '').join('\n')
     assert.match(closeMainRun, /git merge-base --is-ancestor "\$BEFORE_SHA" "\$AFTER_SHA"/u)
+    // P1-2: keep the original before SHA as base and re-verify against the latest main tip before writes.
+    assert.match(closeMainRun, /--base-ref "\$BEFORE_SHA"/u)
+    assert.match(closeMainRun, /--tip-remote origin --tip-branch main/u)
+
+    // P1-1: reconcile-pr scans immutable base/head SHAs and only writes while the PR head is unchanged.
+    const reconcileCheckout = (autoFixesWf.jobs['reconcile-pr'].steps || []).find((s) => String(s.uses || '').startsWith('actions/checkout'))
+    assert.equal(reconcileCheckout?.with?.ref, '${{ github.event.pull_request.head.sha }}')
+    assert.match(reconcileRun, /--mode collect \\\n\s*--base-ref "\$BASE_SHA" \\\n\s*--head-ref "\$HEAD_SHA"/u)
+    assert.match(reconcileRun, /--expected-head-sha "\$HEAD_SHA"/u)
+    assert.match(reconcileRun, /--current-head-sha "\$latest_head"/u)
+    assert.doesNotMatch(reconcileRun, /--head-ref HEAD\b/u)
+
+    // P1-1: cut-release auto-merge is bound to the verified release HEAD SHA.
+    const cutPrStep = cutReleaseWf.jobs['cut-release'].steps.find((s) => s.id === 'pr')
+    assert.match(String(cutPrStep?.run || ''), /echo "head_sha=\$head_sha" >> "\$GITHUB_OUTPUT"/u)
+    const autoMergeStep = cutReleaseWf.jobs['cut-release'].steps.find((s) => String(s.run || '').includes('gh pr merge'))
+    assert.equal(autoMergeStep?.env?.HEAD_SHA, '${{ steps.pr.outputs.head_sha }}')
+    assert.match(autoMergeStep.run, /gh pr merge "\$PR_NUMBER" --merge --match-head-commit "\$HEAD_SHA"/u)
+    assert.doesNotMatch(autoMergeStep.run, /gh pr merge "\$PR_NUMBER" --merge\s*\n/u)
 
     assert.match(String(housekeepingWf.jobs.housekeeping.if || ''), /Fei-Craft\/DS-Bot/u)
     assert.equal(housekeepingWf.on.workflow_dispatch.inputs.dry_run.default, true)
@@ -1264,6 +1283,117 @@ describe('CI workflow separation and path classification', () => {
       assert.match(outBody, /<!-- auto-fixes -->\nFixes #101\nFixes #202\n<!-- \/auto-fixes -->/u)
     } finally {
       rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('executes reconcile-pr verbatim: rewrites only while the release PR head still equals the scanned SHA (P1-1)', () => {
+    const autoFixesWf = loadWorkflow('release-auto-fixes.yml')
+    const step = autoFixesWf.jobs['reconcile-pr'].steps.find((s) => String(s.run || '').includes('--mode reconcile-body'))
+    assert.ok(step?.run, 'reconcile-pr must define the reconcile step')
+
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-reconcile-head-'))
+    try {
+      const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+      const gitIn = (cwd, args) => {
+        const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', env: gitEnv })
+        assert.equal(r.status, 0, r.stderr)
+        return r.stdout.trim()
+      }
+      const remote = join(dir, 'remote.git')
+      gitIn(dir, ['init', '--bare', '-b', 'main', remote])
+      const work = join(dir, 'work')
+      mkdirSync(work)
+      gitIn(work, ['init', '-b', 'main'])
+      gitIn(work, ['config', 'user.email', 'test@example.com'])
+      gitIn(work, ['config', 'user.name', 'Test'])
+      gitIn(work, ['remote', 'add', 'origin', pathToFileURL(remote).href])
+      writeFileSync(join(work, 'README.md'), 'base\n')
+      gitIn(work, ['add', '.'])
+      gitIn(work, ['commit', '-m', 'chore: base'])
+      gitIn(work, ['push', '-q', 'origin', 'main'])
+      gitIn(work, ['checkout', '-b', 'chore/release-0.4.14'])
+      writeFileSync(join(work, 'fix.txt'), 'fix\n')
+      gitIn(work, ['add', '.'])
+      gitIn(work, ['commit', '-m', 'fix: bug\n\nFixes #481'])
+      const headSha = gitIn(work, ['rev-parse', 'HEAD'])
+      mkdirSync(join(work, 'scripts'))
+      for (const f of ['check-release-milestone.mjs', 'release-auto-fixes.mjs']) {
+        writeFileSync(join(work, 'scripts', f), readFileSync(join(REPO_ROOT, 'scripts', f), 'utf8'))
+      }
+
+      const newerSha = 'f'.repeat(40)
+      const ghStub = [
+        'gh() {',
+        '  case "$*" in',
+        '    *"pr edit"*) echo edit >> "$GH_LOG"; cp "$RUNNER_TEMP/pr-body-out.md" "$GH_EDITED"; return 0 ;;',
+        '  esac',
+        '  case "$*" in',
+        '    *"--json body,headRefOid"*) node -e \'process.stdout.write(JSON.stringify({ body: require("node:fs").readFileSync(process.argv[1], "utf8"), headRefOid: process.argv[2] }))\' "$GH_BODY" "$(next_head)" ;;',
+        '    *"--json headRefOid"*) next_head ;;',
+        '    *"--json body"*) cat "$GH_BODY" ;;',
+        '    *) echo "unexpected gh $*" >&2; return 1 ;;',
+        '  esac',
+        '}',
+        'next_head() {',
+        '  n=$(( $(cat "$GH_COUNT") + 1 )); echo "$n" > "$GH_COUNT"',
+        '  line="$(sed -n "${n}p" "$GH_HEADS")"; [ -n "$line" ] || line="$(tail -n 1 "$GH_HEADS")"',
+        '  printf "%s\\n" "$line"',
+        '}',
+      ].join('\n')
+
+      const scenario = (name, heads) => {
+        const runnerTemp = join(dir, `rt-${name}`)
+        mkdirSync(runnerTemp)
+        const files = {
+          GH_BODY: join(runnerTemp, 'gh-body.md'),
+          GH_HEADS: join(runnerTemp, 'gh-heads'),
+          GH_COUNT: join(runnerTemp, 'gh-count'),
+          GH_LOG: join(runnerTemp, 'gh-log'),
+          GH_EDITED: join(runnerTemp, 'gh-edited.md'),
+        }
+        writeFileSync(files.GH_BODY, '## Release v0.4.14\n')
+        writeFileSync(files.GH_HEADS, `${heads.join('\n')}\n`)
+        writeFileSync(files.GH_COUNT, '0')
+        writeFileSync(files.GH_LOG, '')
+        const res = spawnSync(BASH_EXE, ['-c', `${ghStub}\n${step.run}`], {
+          cwd: work,
+          encoding: 'utf8',
+          timeout: 120000,
+          env: {
+            ...gitEnv,
+            ...files,
+            GH_TOKEN: '',
+            GITHUB_TOKEN: '',
+            PR_NUMBER: '4500',
+            GH_REPO: 'Fei-Craft/DS-Bot',
+            RUNNER_TEMP: runnerTemp,
+          },
+        })
+        assert.equal(res.status, 0, `${name}: ${res.stdout}\n${res.stderr}`)
+        return {
+          ...res,
+          edits: readFileSync(files.GH_LOG, 'utf8').split('\n').filter(Boolean).length,
+          edited: existsSync(files.GH_EDITED) ? readFileSync(files.GH_EDITED, 'utf8') : null,
+        }
+      }
+
+      const steady = scenario('steady', [headSha])
+      assert.equal(steady.edits, 1)
+      assert.match(steady.edited, /<!-- auto-fixes -->\nFixes #481\n<!-- \/auto-fixes -->/u)
+
+      const movedBeforeScan = scenario('moved-before-scan', [newerSha])
+      assert.equal(movedBeforeScan.edits, 0)
+      assert.match(movedBeforeScan.stdout + movedBeforeScan.stderr, /::warning::/u)
+
+      const movedDuringScan = scenario('moved-during-scan', [headSha, newerSha])
+      assert.equal(movedDuringScan.edits, 0)
+      assert.match(movedDuringScan.stderr, /::warning::Skipping PR body rewrite: release PR head moved/u)
+
+      const movedBeforeEdit = scenario('moved-before-edit', [headSha, headSha, newerSha])
+      assert.equal(movedBeforeEdit.edits, 0)
+      assert.match(movedBeforeEdit.stdout + movedBeforeEdit.stderr, /::warning::/u)
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
   })
 })

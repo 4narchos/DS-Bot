@@ -268,8 +268,9 @@ export function evaluateNeedsInfoIssue({
     if (latestHumanCommentMs === null || t > latestHumanCommentMs) {
       latestHumanCommentMs = t
     }
-    const isAfterCycle = latestReopenedMs !== null ? t >= cycleStartMs : t > cycleStartMs
-    if (issueAuthor && commenter === issueAuthor && isAfterCycle) {
+    // GitHub timestamps have 1-second resolution: an author comment in the same second as the
+    // label / reopen cannot be proven to precede it, so it conservatively counts as a reply.
+    if (issueAuthor && commenter === issueAuthor && t >= cycleStartMs) {
       authorRepliedAfterCycle = true
     }
   }
@@ -312,6 +313,42 @@ export function evaluateNeedsInfoIssue({
   }
 }
 
+// Lines that start a new Markdown block (list item, ATX heading, thematic break, setext underline)
+// and therefore never continue the previous paragraph.
+const MD_BLOCK_START_RE = /^ {0,3}(?:[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$|=+[ \t]*$|-+[ \t]*$)/u
+const MD_ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/u
+const SENTENCE_END_RE = /[.!?;。！？；][\s*_~)\]"'”’）】]*$/u
+
+/**
+ * Join soft line breaks inside each Markdown paragraph (as GitHub renders them, with a space)
+ * so `This is not\na duplicate of #99` is parsed as one statement. Blank lines, stripped
+ * code/quote lines (sentinel), headings, new list items, and a line ending a sentence stay hard
+ * boundaries, so separate statements never share negation state.
+ */
+function joinMarkdownSoftBreaks(stripped, sentinel = '\x1f') {
+  const logical = []
+  let current = null
+  let currentClosed = false
+  for (const rawLine of stripped.split(/\r?\n/u)) {
+    const line = rawLine.replace(/\r$/u, '')
+    if (line.trim() === '' || line.trim() === sentinel) {
+      if (current !== null) logical.push(current)
+      current = null
+      continue
+    }
+    if (current !== null && !currentClosed && !MD_BLOCK_START_RE.test(line)) {
+      current = `${current} ${line.trim()}`
+      currentClosed = SENTENCE_END_RE.test(line)
+      continue
+    }
+    if (current !== null) logical.push(current)
+    current = line
+    currentClosed = MD_ATX_HEADING_RE.test(line) || SENTENCE_END_RE.test(line)
+  }
+  if (current !== null) logical.push(current)
+  return logical
+}
+
 function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
   const claims = new Set()
   const retracts = new Set()
@@ -319,7 +356,7 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
   if (typeof text !== 'string' || text === '') return { claims, retracts, retractAll }
 
   const stripped = stripMarkdownCode(text, { stripBlockquotes: true, sentinel: '\x1f' })
-  for (const rawLine of stripped.split(/\r?\n/u)) {
+  for (const rawLine of joinMarkdownSoftBreaks(stripped, '\x1f')) {
     const line = rawLine.trim()
     if (!line) continue
     // Questions / speculative comments never authorize closing or count as firm assertions.
@@ -1050,9 +1087,25 @@ export async function runIssueHousekeeping({
     return fresh
   }
 
+  // The startup open-PR snapshot may be minutes old: re-list open PRs right before each write and
+  // recompute title/body/branch references (fail closed when the refresh fails).
+  const fetchFreshOpenPrReferencedIssues = async () => {
+    try {
+      const freshOpenPrs = await paginate(`${base}/repos/${repo}/pulls?state=open&per_page=100`, reqOpts)
+      return {
+        ok: true,
+        referenced: new Set([...openPrReferencedIssues, ...collectOpenPrReferencedIssues(freshOpenPrs, repo)]),
+      }
+    } catch (err) {
+      return { ok: false, reason: `open-pr-refresh-failed:${err?.status || err?.message || 'error'}` }
+    }
+  }
+
   const revalidateDuplicate = async (issueNumber, expectedCanonicals) => {
     const freshIssue = await fetchFreshIssue(issueNumber)
     if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
+    const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
+    if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
     const [timelineEvents, comments] = await Promise.all([
       paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/timeline?per_page=100`, reqOpts),
       paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
@@ -1075,7 +1128,7 @@ export async function runIssueHousekeeping({
       issue: freshIssue,
       canonicalNumbers,
       canonicalIssuesByNum: freshCanonicals,
-      openPrReferencedIssues,
+      openPrReferencedIssues: freshOpenPrRefs.referenced,
       nativeLinkedOpenPrCheck,
       timelineEvents,
     })
@@ -1084,6 +1137,8 @@ export async function runIssueHousekeeping({
   const revalidateNeedsInfo = async (issueNumber) => {
     const freshIssue = await fetchFreshIssue(issueNumber)
     if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
+    const freshOpenPrRefs = await fetchFreshOpenPrReferencedIssues()
+    if (!freshOpenPrRefs.ok) return { action: 'skip', reason: freshOpenPrRefs.reason }
     const [events, comments] = await Promise.all([
       paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/events?per_page=100`, reqOpts),
       paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
@@ -1100,7 +1155,7 @@ export async function runIssueHousekeeping({
       issue: freshIssue,
       events,
       comments,
-      openPrReferencedIssues,
+      openPrReferencedIssues: freshOpenPrRefs.referenced,
       nativeLinkedOpenPrCheck,
       now,
       warnAfterDays,

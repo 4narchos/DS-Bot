@@ -14,6 +14,7 @@ import {
   reconcileAutoFixesBlock,
   reconcileMilestoneFixesBlock,
   resolvePrTextAtMerge,
+  resolveRemoteBranchTip,
   stripGeneratedFixesBlocks,
   verifyCandidateIssuesInRange,
   verifyMilestoneFixesAdditions,
@@ -862,7 +863,9 @@ describe('release-auto-fixes', () => {
 
   it('restores original fixes across Squash Revert PR + Reverts repo#N and Squash Reapply PR, and collapses CRLF blank lines', async () => {
     const crlfBody = 'Header\r\n\r\n<!-- auto-fixes -->\r\nFixes #1\r\n<!-- /auto-fixes -->\r\n\r\nFooter\r\n'
-    assert.equal(reconcileAutoFixesBlock(crlfBody, []), 'Header\n\nFooter\n')
+    // The seam collapses to one blank line while the user's own CRLF line endings stay intact.
+    assert.equal(reconcileAutoFixesBlock(crlfBody, []), 'Header\r\n\r\nFooter\r\n')
+    assert.equal(reconcileAutoFixesBlock('Header\r\n\r\n<!-- auto-fixes -->\r\nFixes #1\r\n<!-- /auto-fixes -->\r\n', []), 'Header\n')
 
     const { dir, git, baseSha } = makeTempGitRepo()
     try {
@@ -1336,7 +1339,8 @@ describe('release-auto-fixes', () => {
       }),
       { ok: true, added: [482, 483], verified: [482, 483] },
     )
-    // Additions checked through the timeline: #482 has no closing PR in range -> not verified.
+    // Additions checked through the timeline: #482 has no closing PR in range -> not verified, so the
+    // stale snapshot must never delete it (abandon the overwrite instead).
     const partial = await verifyMilestoneFixesAdditions({
       body: latest,
       baselineBody: snapshot,
@@ -1344,7 +1348,10 @@ describe('release-auto-fixes', () => {
       token: 'fake-token',
       fetchImpl: async () => new Response('[]', { status: 200 }),
     })
-    assert.deepEqual(partial, { ok: true, added: [482, 483], verified: [483] })
+    assert.equal(partial.ok, false)
+    assert.deepEqual(partial.added, [482, 483])
+    assert.deepEqual(partial.verified, [483])
+    assert.match(partial.reason, /milestone-fixes-added-unverified: #482/u)
     const missing = await verifyMilestoneFixesAdditions({ body: latest, baselineBody: snapshot, collected: null })
     assert.equal(missing.ok, false)
     assert.deepEqual(missing.added, [482, 483])
@@ -1396,5 +1403,214 @@ describe('release-auto-fixes', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
+  })
+
+  it('abandons the reconcile-pr rewrite when the release PR head moved after the scan (P1-1)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-head-race-'))
+    try {
+      const inFile = join(dir, 'in.md')
+      const outFile = join(dir, 'out.md')
+      const body = '## Release v0.4.14\n\n<!-- milestone-fixes -->\nFixes #481\nFixes #482\n<!-- /milestone-fixes -->\n'
+      writeFileSync(inFile, body)
+      const script = join(import.meta.dirname, '../../scripts/release-auto-fixes.mjs')
+      const scanned = 'a'.repeat(40)
+      const run = (extra) => spawnSync(process.execPath, [
+        script, '--mode', 'reconcile-body', '--body-file', inFile, '--out-file', outFile,
+        '--issues', '', '--milestone-issues', '481', '--repo', 'Fei-Craft/DS-Bot', '--json', ...extra,
+      ], { cwd: dir, encoding: 'utf8' })
+
+      // A newer push replaced the head: the stale scan (which would prune #482) never writes.
+      const moved = run(['--expected-head-sha', scanned, '--current-head-sha', 'b'.repeat(40)])
+      assert.equal(moved.status, 0, moved.stderr)
+      const movedSummary = JSON.parse(moved.stdout)
+      assert.equal(movedSummary.changed, false)
+      assert.equal(movedSummary.aborted, true)
+      assert.equal(movedSummary.reason, 'head-moved')
+      assert.match(moved.stderr, /::warning::Skipping PR body rewrite: release PR head moved/u)
+      assert.equal(readFileSync(outFile, 'utf8'), body)
+
+      // Unknown latest head fails closed too.
+      const unknown = run(['--expected-head-sha', scanned])
+      assert.equal(JSON.parse(unknown.stdout).aborted, true)
+      assert.equal(readFileSync(outFile, 'utf8'), body)
+
+      // Same head (case-insensitive) proceeds with the verified rewrite.
+      const same = run(['--expected-head-sha', scanned, '--current-head-sha', scanned.toUpperCase()])
+      assert.equal(same.status, 0, same.stderr)
+      assert.equal(JSON.parse(same.stdout).changed, true)
+      assert.equal(readFileSync(outFile, 'utf8'), '## Release v0.4.14\n\n<!-- milestone-fixes -->\nFixes #481\n<!-- /milestone-fixes -->\n')
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('re-verifies close-on-main against the latest main tip before closing and skips fixes reverted after the push (P1-2)', async () => {
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      git(['remote', 'add', 'origin', dir])
+      writeFileSync(join(dir, 'a.txt'), 'a\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: a\n\nFixes #701'])
+      const fixSha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'b.txt'), 'b\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: b\n\nFixes #702'])
+      const pushedSha = git(['rev-parse', 'HEAD'])
+      // A later push to main reverts fix a before this run reaches its writes.
+      git(['revert', '--no-edit', fixSha])
+      writeFileSync(join(dir, 'c.txt'), 'c\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'chore: unrelated'])
+
+      const makeFetch = () => {
+        const patched = []
+        const posted = []
+        const fetchImpl = async (url, init = {}) => {
+          const method = init.method || 'GET'
+          if (method === 'PATCH') patched.push(Number(url.split('/').pop()))
+          if (method === 'POST') posted.push(url)
+          const m = /\/issues\/(\d+)$/u.exec(url)
+          if (method === 'GET' && m) return jsonResponse({ number: Number(m[1]), state: 'open' })
+          return jsonResponse({ ok: true })
+        }
+        return { fetchImpl, patched, posted }
+      }
+      const common = { baseRef: baseSha, headRef: pushedSha, repo: 'Fei-Craft/DS-Bot', token: 'fake-token', cwd: dir }
+
+      // Without the latest tip the pushed range alone would close both.
+      const naive = makeFetch()
+      const naiveRes = await closeMissedIssuesOnMain({ ...common, fetchImpl: naive.fetchImpl })
+      assert.deepEqual(naive.patched, [701, 702])
+      assert.deepEqual(naiveRes.closed.map((c) => c.issue), [701, 702])
+
+      const live = makeFetch()
+      const res = await closeMissedIssuesOnMain({
+        ...common,
+        fetchImpl: live.fetchImpl,
+        resolveCurrentTip: () => resolveRemoteBranchTip({ remote: 'origin', branch: 'main', cwd: dir }),
+      })
+      assert.deepEqual(res.closed.map((c) => c.issue), [702])
+      assert.deepEqual(res.skipped, [{ issue: 701, reason: 'not-fixed-at-main-tip' }])
+      assert.deepEqual(live.patched, [702])
+      assert.equal(live.posted.length, 1)
+
+      // Unresolvable latest tip fails closed.
+      const noTip = makeFetch()
+      const noTipRes = await closeMissedIssuesOnMain({ ...common, fetchImpl: noTip.fetchImpl, resolveCurrentTip: async () => '' })
+      assert.deepEqual(noTipRes.closed, [])
+      assert.deepEqual(noTipRes.skipped.map((s) => s.reason), ['main-tip-unresolved', 'main-tip-unresolved'])
+      assert.deepEqual(noTip.patched, [])
+      assert.equal(resolveRemoteBranchTip({ remote: 'missing-remote', branch: 'main', cwd: dir }), '')
+
+      // A force-pushed tip that no longer contains the pushed head fails closed.
+      git(['checkout', '-b', 'rewritten', baseSha])
+      writeFileSync(join(dir, 'd.txt'), 'd\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'chore: rewritten history'])
+      const rewrittenSha = git(['rev-parse', 'HEAD'])
+      const forced = makeFetch()
+      const forcedRes = await closeMissedIssuesOnMain({ ...common, fetchImpl: forced.fetchImpl, resolveCurrentTip: async () => rewrittenSha })
+      assert.deepEqual(forcedRes.closed, [])
+      assert.deepEqual(forcedRes.skipped.map((s) => s.reason), ['main-tip-diverged', 'main-tip-diverged'])
+      assert.deepEqual(forced.patched, [])
+
+      // Tip unchanged since the push: closes as before without re-collecting.
+      const same = makeFetch()
+      const sameRes = await closeMissedIssuesOnMain({ ...common, fetchImpl: same.fetchImpl, resolveCurrentTip: async () => pushedSha })
+      assert.deepEqual(sameRes.closed.map((c) => c.issue), [701, 702])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('strips Markdown emphasis before matching negated and positive closing directives (P1-3)', async () => {
+    const ids = (text, repo = 'Fei-Craft/DS-Bot') => [...extractEffectiveClosingIssueNumbers(text, repo)].sort((a, b) => a - b)
+    assert.deepEqual(ids('This change does **not** fix #123.'), [])
+    assert.deepEqual(ids('This change does __not__ close #124.'), [])
+    assert.deepEqual(ids('This change does *not* resolve #125.'), [])
+    assert.deepEqual(ids('This change does _not_ fix #126.'), [])
+    assert.deepEqual(ids('This change ~~does not~~ fix #127.'), [])
+    assert.deepEqual(ids('It **does\nnot** fix #128.'), [])
+    assert.deepEqual(ids('We ***never*** fix #129 here, nor #130.'), [])
+    assert.deepEqual(ids('**Fixes #131**'), [131])
+    assert.deepEqual(ids('snake_case_name fixes #132'), [132])
+    assert.deepEqual(ids('Fixes my_org/my_repo#133', 'my_org/my_repo'), [133])
+    assert.deepEqual(ids('Fixes other_org/repo#134'), [])
+
+    const { dir, git, baseSha } = makeTempGitRepo()
+    try {
+      writeFileSync(join(dir, 'fix.txt'), 'fix\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: slice\n\nThis change does **not** fix #123.\n\nFixes #124'])
+      const headSha = git(['rev-parse', 'HEAD'])
+      const patched = []
+      const fetchImpl = async (url, init = {}) => {
+        const method = init.method || 'GET'
+        if (method === 'PATCH') patched.push(Number(url.split('/').pop()))
+        const m = /\/issues\/(\d+)$/u.exec(url)
+        if (method === 'GET' && m) return jsonResponse({ number: Number(m[1]), state: 'open' })
+        return jsonResponse({ ok: true })
+      }
+      const res = await closeMissedIssuesOnMain({ baseRef: baseSha, headRef: headSha, repo: 'Fei-Craft/DS-Bot', token: 'fake-token', cwd: dir, fetchImpl })
+      assert.deepEqual(res.issues, [124])
+      assert.deepEqual(patched, [124])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('rewrites only real generated blocks: skips code/quote examples and safely clears blocks missing their end marker (P2-1)', () => {
+    const autoBlock = (nums) => ['<!-- auto-fixes -->', ...nums.map((n) => `Fixes #${n}`), '<!-- /auto-fixes -->'].join('\n')
+    const msBlock = (nums) => ['<!-- milestone-fixes -->', ...nums.map((n) => `Fixes #${n}`), '<!-- /milestone-fixes -->'].join('\n')
+
+    // Documentation examples inside fenced, list-item, and indented code are user text.
+    const doc = [
+      'Docs:',
+      '',
+      '```md',
+      autoBlock([1]),
+      msBlock([2]),
+      '```',
+      '',
+      '- ~~~',
+      '  <!-- auto-fixes -->',
+      '  Fixes #3',
+      '  <!-- /auto-fixes -->',
+      '  ~~~',
+      '',
+      'Indented example:',
+      '',
+      '    <!-- milestone-fixes -->',
+      '    Fixes #4',
+      '    <!-- /milestone-fixes -->',
+      '',
+    ].join('\n')
+    assert.deepEqual(extractMilestoneFixesIssues(doc), [])
+    assert.equal(reconcileMilestoneFixesBlock(doc, []), doc)
+    assert.equal(reconcileAutoFixesBlock(doc, []), doc)
+    assert.equal(reconcileAutoFixesBlock(doc, [9]), `${doc.trimEnd()}\n\n${autoBlock([9])}\n`)
+    const withReal = `${doc.trimEnd()}\n\n${msBlock([5, 6])}\n\n${autoBlock([7])}\n`
+    assert.deepEqual(extractMilestoneFixesIssues(withReal), [5, 6])
+    assert.equal(reconcileAutoFixesBlock(withReal, [6]), `${doc.trimEnd()}\n\n${msBlock([6])}\n`)
+
+    // Dangling start marker (end marker deleted): owned Fixes lines are cleared, user text stays.
+    const danglingAuto = 'Intro\n\n<!-- auto-fixes -->\nFixes #10\nFixes #11\n\nUser notes: keep me. Fixes #12\n'
+    assert.equal(reconcileAutoFixesBlock(danglingAuto, []), 'Intro\n\nUser notes: keep me. Fixes #12\n')
+    assert.equal(
+      reconcileAutoFixesBlock(danglingAuto, [11]),
+      `Intro\n\n${autoBlock([11])}\n\nUser notes: keep me. Fixes #12\n`,
+    )
+    const danglingMs = 'Release\n\n<!-- milestone-fixes -->\nFixes #20\nFixes #21\n\nManual: thanks\n'
+    assert.deepEqual(extractMilestoneFixesIssues(danglingMs), [20, 21])
+    assert.equal(reconcileMilestoneFixesBlock(danglingMs, [21]), `Release\n\n${msBlock([21])}\n\nManual: thanks\n`)
+    assert.equal(reconcileMilestoneFixesBlock(danglingMs, []), 'Release\n\nManual: thanks\n')
+    assert.equal(reconcileAutoFixesBlock('<!-- auto-fixes -->\nFixes #13', []), '')
+
+    // A dangling start never swallows user text up to a later complete block.
+    const mixed = `A\n<!-- auto-fixes -->\nFixes #30\n\nUser text\n\n${autoBlock([31])}\n`
+    assert.equal(reconcileAutoFixesBlock(mixed, [31]), `A\n\nUser text\n\n${autoBlock([31])}\n`)
+
+    // An orphan end marker drops with its directly preceding generated lines only.
+    assert.equal(reconcileAutoFixesBlock('Notes\n\nFixes #40\n<!-- /auto-fixes -->\nTail\n', []), 'Notes\n\nTail\n')
   })
 })

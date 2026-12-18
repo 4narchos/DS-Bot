@@ -1376,4 +1376,135 @@ describe('issue-housekeeping', () => {
     assert.equal(failing.actions.length, 0)
     assert.equal(failing.skipped.find((s) => s.issue === 74)?.reason, 'revalidated:issue-unavailable')
   })
+
+  it('re-fetches the open PR list before every write and fails closed when that refresh fails (P1-4)', async () => {
+    const graphqlEmpty = () => jsonResp({
+      data: {
+        repository: {
+          issue: {
+            closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    })
+    const warning = { created_at: daysAgo(10), user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: `${STALE_MARKER}\nreminder` }
+    const labeled = [{ event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) }]
+    const issues = {
+      80: { number: 80, state: 'open', user: { login: 'rep80' }, labels: [{ name: 'needs-info' }] },
+      81: { number: 81, state: 'open', user: { login: 'rep81' }, labels: [{ name: 'needs-info' }] },
+      82: { number: 82, state: 'open', user: { login: 'rep82' }, labels: [{ name: 'needs-info' }] },
+      83: { number: 83, state: 'open', labels: [{ name: 'duplicate' }] },
+      84: { number: 84, state: 'open', user: { login: 'rep84' }, labels: [{ name: 'needs-info' }] },
+    }
+    // PRs opened while the run was busy: referenced by title (#80), body URL (#81), branch name
+    // (#82), and a duplicate (#83). #84 has no new PR and must still close.
+    const freshPrs = [
+      { number: 900, title: 'fix: timeout (#80)', body: '', head: { ref: 'chore/misc' } },
+      { number: 901, title: 'docs: notes', body: 'See https://github.com/Fei-Craft/DS-Bot/issues/81', head: { ref: 'docs/notes' } },
+      { number: 902, title: 'feat: new', body: '', head: { ref: 'fix/82-crash' } },
+      { number: 903, title: 'fix: dup root cause', body: 'Refs #83', head: { ref: 'chore/dup' } },
+    ]
+    const makeFetch = ({ failPrRefresh = false } = {}) => {
+      let prReads = 0
+      const writes = []
+      const fetchImpl = async (url, init = {}) => {
+        const method = init.method || 'GET'
+        if (url.endsWith('/graphql')) return graphqlEmpty()
+        if (method !== 'GET') {
+          writes.push({ method, issue: Number(/\/issues\/(\d+)/u.exec(url)[1]) })
+          return jsonResp({})
+        }
+        if (url.includes('/pulls?state=open')) {
+          prReads += 1
+          if (prReads === 1) return jsonResp([])
+          if (failPrRefresh) return jsonResp({ message: 'boom' }, 502)
+          return jsonResp(freshPrs)
+        }
+        if (url.includes('labels=duplicate')) return jsonResp([issues[83]])
+        if (url.includes('labels=needs-info')) return jsonResp([issues[80], issues[81], issues[82], issues[84]])
+        const m = /\/issues\/(\d+)(\/[a-z]+)?/u.exec(url)
+        const num = Number(m[1])
+        const sub = m[2] || ''
+        if (sub === '/timeline') return jsonResp([{ event: 'marked_as_duplicate', canonical: { number: 830 }, created_at: daysAgo(5) }])
+        if (sub === '/events') return jsonResp(labeled)
+        if (sub === '/comments') return jsonResp(num === 83 ? [] : [warning])
+        if (num === 830) return jsonResp({ number: 830, state: 'closed', state_reason: 'completed' })
+        return jsonResp(issues[num])
+      }
+      return { fetchImpl, writes, prReads: () => prReads }
+    }
+
+    const live = makeFetch()
+    const res = await runIssueHousekeeping({ repo: 'Fei-Craft/DS-Bot', token: 'fake', dryRun: false, now: NOW, fetchImpl: live.fetchImpl })
+    const skipReason = (r, issue) => r.skipped.find((s) => s.issue === issue)?.reason
+    for (const num of [80, 81, 82, 83]) {
+      assert.equal(skipReason(res, num), 'revalidated:has-open-pr', `#${num} gained an open PR before the write`)
+    }
+    assert.deepEqual(res.actions.map((a) => a.issue), [84])
+    assert.deepEqual(live.writes, [{ method: 'POST', issue: 84 }, { method: 'PATCH', issue: 84 }])
+    assert.ok(live.prReads() >= 6, 'every write must re-fetch the open PR list')
+
+    const broken = makeFetch({ failPrRefresh: true })
+    const failed = await runIssueHousekeeping({ repo: 'Fei-Craft/DS-Bot', token: 'fake', dryRun: false, now: NOW, fetchImpl: broken.fetchImpl })
+    assert.deepEqual(broken.writes, [])
+    assert.deepEqual(failed.actions, [])
+    for (const num of [80, 81, 82, 83, 84]) {
+      assert.match(skipReason(failed, num) || '', /^revalidated:open-pr-refresh-failed/u, `#${num} must fail closed`)
+    }
+  })
+
+  it('joins Markdown soft line breaks before parsing maintainer duplicate negations (P1-5)', () => {
+    const issue = { number: 50, state: 'open', labels: [{ name: 'duplicate' }] }
+    const canon = (body) => extractCanonicalIssueNumbers({
+      issue,
+      comments: [{ author_association: 'OWNER', body, created_at: daysAgo(1) }],
+    })
+    assert.deepEqual(canon('This is not\na duplicate of #99'), [])
+    assert.deepEqual(canon('This is not\r\na duplicate of #99'), [])
+    assert.deepEqual(canon('- This is not\n  a duplicate of #99'), [])
+    assert.deepEqual(canon('Not a duplicate of #98,\nor of #99'), [])
+    // A later maintainer soft-wrapped retraction invalidates an earlier claim.
+    assert.deepEqual(extractCanonicalIssueNumbers({
+      issue,
+      comments: [
+        { author_association: 'OWNER', body: 'Duplicate of #99', created_at: daysAgo(3) },
+        { author_association: 'MEMBER', body: '这个不是\n#99 的重复单', created_at: daysAgo(1) },
+      ],
+    }), [])
+    // Paragraph, list-item, heading, and code-block boundaries keep statements independent.
+    assert.deepEqual(canon('This is not ideal.\n\nDuplicate of #99'), [99])
+    assert.deepEqual(canon('Not related to #98\n- Duplicate of #99'), [99])
+    assert.deepEqual(canon('## Not urgent\nDuplicate of #99'), [99])
+    assert.deepEqual(canon('Not\n```\nnote\n```\nduplicate of #99'), [99])
+    assert.deepEqual(canon('Duplicate of\n#99'), [99])
+  })
+
+  it('treats an author reply in the same second as the needs-info label as a reply (P2-2)', () => {
+    const issue = { number: 60, state: 'open', user: { login: 'reporter' }, labels: [{ name: 'needs-info' }] }
+    const labeledAt = daysAgo(30)
+    const verdict = evaluateNeedsInfoIssue({
+      issue,
+      events: [{ event: 'labeled', label: { name: 'needs-info' }, created_at: labeledAt }],
+      comments: [
+        { created_at: labeledAt, user: { login: 'reporter' }, author_association: 'NONE', body: 'Here are the logs.' },
+        { created_at: daysAgo(20), user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: `${STALE_MARKER}\nreminder` },
+      ],
+      now: NOW,
+    })
+    assert.equal(verdict.action, 'skip')
+    assert.equal(verdict.reason, 'author-replied-awaiting-triage')
+
+    // A reply strictly before the label is not a reply to it.
+    const earlier = evaluateNeedsInfoIssue({
+      issue,
+      events: [{ event: 'labeled', label: { name: 'needs-info' }, created_at: labeledAt }],
+      comments: [
+        { created_at: daysAgo(31), user: { login: 'reporter' }, author_association: 'NONE', body: 'Original report details.' },
+        { created_at: daysAgo(20), user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: `${STALE_MARKER}\nreminder` },
+      ],
+      now: NOW,
+    })
+    assert.equal(earlier.action, 'close')
+  })
 })

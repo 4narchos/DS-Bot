@@ -514,6 +514,7 @@ jobs:
           pr_url="$(gh pr view "$pr_num" --json url --jq .url)"
           echo "number=$pr_num" >> "$GITHUB_OUTPUT"
           echo "url=$pr_url" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           echo "Opened release PR #$pr_num: $pr_url" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Auto-merge, publish GitHub Release (not Latest), and open main->dev merge-back PR
@@ -522,6 +523,7 @@ jobs:
           TARGET_VERSION: ${{ steps.meta.outputs.version }}
           TARGET_TAG: ${{ steps.meta.outputs.tag }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           set -euo pipefail
@@ -542,7 +544,9 @@ jobs:
           fi
 
           gh pr checks "$PR_NUMBER" --watch --interval 20
-          gh pr merge "$PR_NUMBER" --merge
+          # Bind the merge to the release HEAD that passed the Milestone gate and checks; GitHub
+          # refuses it if anything was pushed to the release branch afterwards.
+          gh pr merge "$PR_NUMBER" --merge --match-head-commit "$HEAD_SHA"
 
           # Extract this version's section from CHANGELOG.md (line-based to span blank lines cleanly).
           VERSION="$TARGET_VERSION" MODE="$MODE" node -e '

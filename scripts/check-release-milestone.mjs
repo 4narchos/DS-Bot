@@ -173,6 +173,14 @@ const NEGATED_CLOSING_CONT =
   `|` +
   `(?:,${SOFT_WS0}(?:and${SOFT_WS1})?|${SOFT_WS1}and${SOFT_WS1}|，${SOFT_WS0}(?:和|及|以及)?${SOFT_WS0}|${SOFT_WS0}(?:和|及|以及)${SOFT_WS0})(?:${CLOSING_ADV}${BARE_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF})`
 const NEGATED_CLOSING_RE = new RegExp(`${NEGATED_CLOSING_START}(?:${NEGATED_CLOSING_CONT})*`, 'giu')
+// Markdown emphasis / strikethrough delimiter runs. `*` and `~` never occur in issue refs or repo
+// slugs; `_` only delimits emphasis when it is not intraword (so `my_org/my_repo#1` survives).
+const MARKDOWN_EMPHASIS_RE = /~~|\*+|(?<![\p{L}\p{N}])_+|_+(?![\p{L}\p{N}])/gu
+
+/** Remove Markdown emphasis delimiters so matching runs on the rendered (visible) words. */
+function stripMarkdownEmphasis(text) {
+  return String(text).replace(MARKDOWN_EMPHASIS_RE, '')
+}
 
 function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY) {
   let out = ''
@@ -271,11 +279,36 @@ function classifyMarkdownLeaf(rest, canBeSetextUnderline = false) {
  */
 export function stripMarkdownCode(text, { stripBlockquotes = false, sentinel = STRIPPED_LINE_BOUNDARY } = {}) {
   if (typeof text !== 'string' || text === '') return ''
+  const { cleanedLines } = scanMarkdownCodeLines(text, { stripBlockquotes, sentinel })
+  return stripInlineCodeAndHtmlComments(cleanedLines.join('\n'), sentinel)
+}
+
+/**
+ * Per-line mask (aligned with `text.split(/\r?\n/u)`) that is `true` for every line inside a
+ * fenced or indented code block or a Markdown blockquote (including lazy continuation lines),
+ * using the same CommonMark container rules as `stripMarkdownCode`. Lets callers rewrite only
+ * visible top-level Markdown lines without touching documentation examples.
+ */
+export function markdownCodeLineMask(text) {
+  if (typeof text !== 'string' || text === '') return []
+  return scanMarkdownCodeLines(text, { stripBlockquotes: true, sentinel: STRIPPED_LINE_BOUNDARY }).masked
+}
+
+function scanMarkdownCodeLines(text, { stripBlockquotes, sentinel }) {
   const lines = text.split(/\r?\n/u)
   const containers = []
   let fence = null
   let paragraphOpen = false
   const cleanedLines = []
+  const masked = []
+  const keep = (line) => {
+    cleanedLines.push(line)
+    masked.push(false)
+  }
+  const strip = () => {
+    cleanedLines.push(sentinel)
+    masked.push(true)
+  }
 
   for (const rawLine of lines) {
     const line = expandTabs(rawLine)
@@ -304,7 +337,7 @@ export function stripMarkdownCode(text, { stripBlockquotes = false, sentinel = S
         if (closeMatch && closeMatch[1][0] === fence.char && closeMatch[1].length >= fence.len) {
           fence = null
         }
-        cleanedLines.push(sentinel)
+        strip()
         continue
       }
       // The fence's container ended (code lines are never lazy continuations), closing the fence.
@@ -356,31 +389,31 @@ export function stripMarkdownCode(text, { stripBlockquotes = false, sentinel = S
 
     if (leaf.kind === 'blank') {
       paragraphOpen = false
-      cleanedLines.push(rawLine)
+      keep(rawLine)
       continue
     }
     if (stripBlockquotes && inQuote) {
       paragraphOpen = nextParagraphOpen
-      cleanedLines.push(sentinel)
+      strip()
       continue
     }
     if (leaf.kind === 'fence') {
       fence = { char: leaf.char, len: leaf.len, depth: containers.length }
       paragraphOpen = false
-      cleanedLines.push(sentinel)
+      strip()
       continue
     }
     paragraphOpen = nextParagraphOpen
     if (leaf.kind === 'indented') {
       // Fail closed: indented lines are stripped even when CommonMark would treat them as a
       // paragraph continuation, so code can never leak a closing keyword.
-      cleanedLines.push(sentinel)
+      strip()
       continue
     }
-    cleanedLines.push(rawLine)
+    keep(rawLine)
   }
 
-  return stripInlineCodeAndHtmlComments(cleanedLines.join('\n'), sentinel)
+  return { cleanedLines, masked }
 }
 
 function readGitCommitSubject(refSha, cwd = process.cwd(), cache = null) {
@@ -479,11 +512,14 @@ export function sanitizeClosingText(text, targetSubjects = []) {
     ? [...new Set(targetSubjects.flatMap((s) => {
       if (!s) return []
       const stripped = stripInlineCodeAndHtmlComments(String(s))
-      return stripped !== s ? [String(s), stripped] : [String(s)]
+      return [String(s), stripped, stripMarkdownEmphasis(String(s)), stripMarkdownEmphasis(stripped)]
     }))]
     : []
   const codeStripped = stripMarkdownCode(text, { stripBlockquotes: true, sentinel: STRIPPED_LINE_BOUNDARY })
-  const negatedStripped = codeStripped.replace(
+  // Match negations and closing directives against the visible text: `does **not** fix #N`
+  // renders as "does not fix #N", so emphasis markers must never split a negated phrase.
+  const visible = stripMarkdownEmphasis(codeStripped)
+  const negatedStripped = visible.replace(
     NEGATED_CLOSING_RE,
     // Keep the line structure intact when a negated phrase spans a soft line break.
     (match) => match.split('\n').map(() => STRIPPED_LINE_BOUNDARY).join('\n'),

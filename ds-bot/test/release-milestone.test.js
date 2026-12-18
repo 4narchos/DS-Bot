@@ -1877,6 +1877,73 @@ describe('release milestone gate', () => {
     assert.deepEqual(result.verifiedClosingIssues, [490, 491])
     assert.deepEqual(result.blockingItems.map((i) => i.number).sort((a, b) => a - b), [493, 494, 495, 496, 497])
   })
+
+  it('never exempts Milestone issues negated through Markdown emphasis such as "does **not** fix #N" (P1-3)', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-gate-emphasis-'))
+    t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args) => {
+      const res = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: gitEnv })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    g(['update-ref', 'refs/remotes/origin/main', g(['rev-parse', 'HEAD'])])
+
+    writeFileSync(join(dir, 'file.txt'), 'v1\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: partial\n\nThis change does **not** fix #123.\nIt __does not__ close #124 either.\n\nFixes #120'])
+    writeFileSync(join(dir, 'file.txt'), 'v2\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #730 from acme/snap/fix-121\n\nfix: snapshot'])
+    const sha730 = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', sha730])
+
+    assert.deepEqual([...collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/snap', cwd: dir }).closingIssues], [120])
+
+    const prFixtures = {
+      'acme/snap': {
+        730: makeMockGraphqlPr({
+          number: 730,
+          repo: 'acme/snap',
+          mergedAt: '2026-12-11T10:00:00Z',
+          mergeCommitSha: sha730,
+          title: 'fix: snapshot',
+          body: 'This change does *not* fix #125.\nThis PR ~~does not~~ resolve #126 and _never_ fixes #127.\n\nFixes #121',
+          timelineNodes: [{ __typename: 'MergedEvent', createdAt: '2026-12-11T10:00:00Z' }],
+        }),
+      },
+    }
+    const milestoneIssues = [120, 121, 123, 124, 125, 126, 127].map((number) => ({ number, title: `Issue ${number}`, state: 'open' }))
+    const fakeFetch = async (url, init = {}) => {
+      const u = String(url)
+      if (u.endsWith('/graphql')) return new Response(JSON.stringify(respondGraphqlPrs(init.body, prFixtures)), { status: 200 })
+      if (u.includes('/milestones')) {
+        return new Response(JSON.stringify([{ number: 9, title: 'v0.4.14', state: 'open', open_issues: milestoneIssues.length }]), { status: 200 })
+      }
+      if (u.includes('/issues?milestone=9')) return new Response(JSON.stringify(milestoneIssues), { status: 200 })
+      return new Response(JSON.stringify([]), { status: 200 })
+    }
+
+    const result = await runReleaseMilestoneCheck({
+      version: 'v0.4.14',
+      repo: 'acme/snap',
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      token: 'test-token',
+      fetchImpl: fakeFetch,
+    })
+
+    assert.equal(result.ok, false)
+    assert.deepEqual(result.verifiedClosingIssues, [120, 121])
+    assert.deepEqual(result.blockingItems.map((i) => i.number).sort((a, b) => a - b), [123, 124, 125, 126, 127])
+  })
 })
 
 describe('Windows test shard runner', () => {
