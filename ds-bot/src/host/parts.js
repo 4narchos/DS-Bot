@@ -15,8 +15,8 @@
 // word, and where the rest is. Input that arrives meanwhile waits and moves along.
 // read_own_chat searches every part, the condensed messages included.
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
-import { chmod, lstat, mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { lstat, mkdir, open, readdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { replaceFile, replaceFileSync } from './files.js'
@@ -7738,13 +7738,112 @@ export function install(rt) {
   let tailPermSweep
   const INVALID_TAIL_ID_CHARS = /[<>:"/\\|?*]/
   const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
-  const tightenTailMode = async (filePath, mode) => {
-    if (process.platform === 'win32') return
-    try { await chmod(filePath, mode) } catch { /* best-effort POSIX tightening */ }
+  // `<home>/chat-tails` must be a real directory: a link (or junction) to some other
+  // directory is never tightened, written, or swept. POSIX opens it with O_NOFOLLOW and
+  // tightens through the fd, so no path-based chmod can follow a link swapped in later.
+  const TAIL_DIR_LINK = 'ETAILDIRLINK'
+  const POSIX_NOFOLLOW = process.platform !== 'win32' && typeof fsConstants.O_NOFOLLOW === 'number'
+  const TAIL_DIR_OPEN_FLAGS = POSIX_NOFOLLOW ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_DIRECTORY ?? 0) : undefined
+  const TAIL_FILE_OPEN_FLAGS = POSIX_NOFOLLOW ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0) : undefined
+  let tailDirLinkWarned = false
+  const tailDirLinkError = () => Object.assign(new Error(`chat tail directory is a link or not a directory: ${tailDir}`), { code: TAIL_DIR_LINK })
+  const isNoFollowRejection = error => error?.code === 'ELOOP' || error?.code === 'EMLINK' || error?.code === 'ENOTDIR' || error?.code === 'EFTYPE'
+  const sameNode = (a, b) => a.dev === b.dev && a.ino === b.ino
+  const assertRealTailDir = (st) => {
+    if (st.isSymbolicLink() || !st.isDirectory()) throw tailDirLinkError()
+    return st
   }
-  const tightenTailModeSync = (filePath, mode) => {
-    if (process.platform === 'win32') return
-    try { chmodSync(filePath, mode) } catch { /* best-effort POSIX tightening */ }
+  const secureTailDir = async ({ create }) => {
+    let before = await lstat(tailDir).catch(error => (error?.code === 'ENOENT' ? undefined : Promise.reject(error)))
+    if (before === undefined) {
+      if (!create) return undefined
+      await mkdir(tailDir, { recursive: true, mode: TAIL_DIR_MODE })
+      before = await lstat(tailDir)
+    }
+    assertRealTailDir(before)
+    if (TAIL_DIR_OPEN_FLAGS === undefined) return before
+    let handle
+    try {
+      handle = await open(tailDir, TAIL_DIR_OPEN_FLAGS)
+    } catch (error) {
+      throw isNoFollowRejection(error) ? tailDirLinkError() : error
+    }
+    try {
+      const opened = await handle.stat()
+      if (!opened.isDirectory() || !sameNode(opened, before)) throw tailDirLinkError()
+      try { await handle.chmod(TAIL_DIR_MODE) } catch { /* best-effort POSIX tightening */ }
+    } finally {
+      await handle.close().catch(() => {})
+    }
+    return before
+  }
+  const secureTailDirSync = () => {
+    let before
+    try {
+      before = lstatSync(tailDir)
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+      mkdirSync(tailDir, { recursive: true, mode: TAIL_DIR_MODE })
+      before = lstatSync(tailDir)
+    }
+    assertRealTailDir(before)
+    if (TAIL_DIR_OPEN_FLAGS === undefined) return before
+    let fd
+    try {
+      fd = openSync(tailDir, TAIL_DIR_OPEN_FLAGS)
+    } catch (error) {
+      throw isNoFollowRejection(error) ? tailDirLinkError() : error
+    }
+    try {
+      const opened = fstatSync(fd)
+      if (!opened.isDirectory() || !sameNode(opened, before)) throw tailDirLinkError()
+      try { fchmodSync(fd, TAIL_DIR_MODE) } catch { /* best-effort POSIX tightening */ }
+    } finally {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+    return before
+  }
+  // Runs zero-yield right before rename so a link swapped in after the fd check is refused.
+  const assertTailDirUnchanged = (node) => {
+    if (!sameNode(assertRealTailDir(lstatSync(tailDir)), node)) throw tailDirLinkError()
+  }
+  // `wx` (O_CREAT|O_EXCL) never follows a link at the temp path; tighten through the fd.
+  const writeTailTemp = async (temp, payload) => {
+    const handle = await open(temp, 'wx', TAIL_FILE_MODE)
+    try {
+      if (process.platform !== 'win32') {
+        try { await handle.chmod(TAIL_FILE_MODE) } catch { /* best-effort POSIX tightening */ }
+      }
+      await handle.writeFile(payload, 'utf8')
+    } finally {
+      await handle.close()
+    }
+  }
+  const writeTailTempSync = (temp, payload) => {
+    const fd = openSync(temp, 'wx', TAIL_FILE_MODE)
+    try {
+      if (process.platform !== 'win32') {
+        try { fchmodSync(fd, TAIL_FILE_MODE) } catch { /* best-effort POSIX tightening */ }
+      }
+      writeFileSync(fd, payload, 'utf8')
+    } finally {
+      closeSync(fd)
+    }
+  }
+  const tightenTailFile = async (filePath) => {
+    if (TAIL_FILE_OPEN_FLAGS === undefined) return
+    let handle
+    try { handle = await open(filePath, TAIL_FILE_OPEN_FLAGS) } catch { return }
+    try {
+      if ((await handle.stat()).isFile()) await handle.chmod(TAIL_FILE_MODE)
+    } catch { /* best-effort POSIX tightening */ } finally {
+      await handle.close().catch(() => {})
+    }
+  }
+  const warnTailDirLink = (error) => {
+    if (tailDirLinkWarned || tailsDisposed) return
+    tailDirLinkWarned = true
+    rt.warn('ds-bot: chat tails are not saved: %s', error)
   }
   const clearPendingVerify = (sessionId) => {
     const entry = pendingVerifyTails.get(sessionId)
@@ -7887,7 +7986,14 @@ export function install(rt) {
     clearTimeout(entry.timer)
     entry.timer = undefined
     entry.inFlight = true
-    void statSessionRevision(sessionId).then((result) => {
+    // Flush a deferred turn/end before the stat so the checked revision already covers it;
+    // the backlog write then reuses that revision instead of reading a possibly newer one.
+    const flushSession = entry.flushSession
+    entry.flushSession = undefined
+    void (async () => {
+      if (flushSession !== undefined && typeof ctx.sessions?.flush === 'function') await ctx.sessions.flush(flushSession).catch(() => {})
+      return statSessionRevision(sessionId)
+    })().then((result) => {
       if (pendingVerifyTails.get(sessionId) !== entry) return
       entry.inFlight = false
       if (tailsDisposed || disposed || fillingTails.has(sessionId)) return
@@ -7904,20 +8010,26 @@ export function install(rt) {
         return
       }
       if (result.status === 'ok' && result.revision !== entry.savedRevision) {
-        const { overlay, flushSession } = entry
+        const { overlay, flushSession: laterFlush } = entry
         clearPendingVerify(sessionId)
-        void fillTail(sessionId, { replaceStale: true, initialOverlay: overlay, flushSession })
+        void fillTail(sessionId, { replaceStale: true, initialOverlay: overlay, flushSession: laterFlush })
+        return
+      }
+      // A turn/end arrived while this check ran: flush it and verify again before settling.
+      if (entry.flushSession !== undefined) {
+        verifyHydratedTail(sessionId)
         return
       }
       // Revision matched or the session file genuinely does not exist (ENOENT):
-      // settle verification and flush any live update deferred while unverified.
-      const { dirty, flushSession } = entry
+      // settle verification and write any live update deferred while unverified,
+      // stamped with the revision just verified, never one read later.
+      const { dirty } = entry
       clearPendingVerify(sessionId)
       verifiedTails.add(sessionId)
       if (dirty && !incompleteTails.has(sessionId) && !staleRefreshPending.has(sessionId) && !cappedTails.has(sessionId)) {
         const current = tails.get(sessionId)
         if (current !== null && current !== undefined) {
-          persistTail(botId, sessionId, current, flushSession !== undefined ? { flushSession } : {})
+          persistTail(botId, sessionId, current, { revision: result.status === 'ok' ? result.revision : null })
         }
       }
     })
@@ -7964,19 +8076,17 @@ export function install(rt) {
     const run = (async () => {
       try {
         checkLease()
-        const dirStat = await lstat(tailDir).catch(error => (error?.code === 'ENOENT' ? undefined : Promise.reject(error)))
-        if (dirStat === undefined) {
+        const dirNode = await secureTailDir({ create: false })
+        if (dirNode === undefined) {
           tailPermsTightened = true
           return
         }
-        if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return
-        checkLease()
-        await tightenTailMode(tailDir, TAIL_DIR_MODE)
         const entries = await readdir(tailDir, { withFileTypes: true }).catch(() => [])
         for (const entry of entries) {
           if (!entry.isFile() || (!entry.name.endsWith('.json') && !entry.name.endsWith('.tmp'))) continue
           checkLease()
-          await tightenTailMode(join(tailDir, entry.name), TAIL_FILE_MODE)
+          assertTailDirUnchanged(dirNode)
+          await tightenTailFile(join(tailDir, entry.name))
         }
         tailPermsTightened = true
       } catch { /* best-effort POSIX tightening */ }
@@ -8052,14 +8162,18 @@ export function install(rt) {
       })
       const temp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
       try {
-        await mkdir(tailDir, { recursive: true, mode: TAIL_DIR_MODE })
+        const dirNode = await secureTailDir({ create: true })
         checkCommit()
-        await tightenTailMode(tailDir, TAIL_DIR_MODE)
-        checkCommit()
-        await writeFile(temp, payload, { encoding: 'utf8', flag: 'wx', mode: TAIL_FILE_MODE })
-        await tightenTailMode(temp, TAIL_FILE_MODE)
-        await replaceFile(temp, target, checkCommit, { sync: true })
+        await writeTailTemp(temp, payload)
+        await replaceFile(temp, target, () => {
+          checkCommit()
+          assertTailDirUnchanged(dirNode)
+        }, { sync: true })
       } catch (error) {
+        if (error?.code === TAIL_DIR_LINK) {
+          warnTailDirLink(error)
+          return
+        }
         if (error?.code !== 'EEXIST') await unlink(temp).catch(() => {})
         if (!tailsDisposed && !isExpectedTailAbort(error)) {
           rt.warn('ds-bot: chat tail for %s not saved: %s', botId, error)
@@ -8100,6 +8214,8 @@ export function install(rt) {
   const removeTailArtifacts = async (botId, lease) => {
     const path = safeTailFile(botId)
     if (path === undefined || lease === undefined) return
+    const dirStat = await lstat(tailDir).catch(() => undefined)
+    if (dirStat === undefined || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return
     assertTailWriteAllowed(lease, botId, undefined, undefined, { allowDeleting: true })
     rmSync(path, { force: true })
     const prefix = `${botId}.json.`
@@ -8166,17 +8282,20 @@ export function install(rt) {
       tailWriteSeq.set(botId, entry.seq + 1)
       const temp = `${entry.target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
       try {
-        mkdirSync(tailDir, { recursive: true, mode: TAIL_DIR_MODE })
+        const dirNode = secureTailDirSync()
         assertTailWriteAllowed(entry.lease, botId, entry.sessionId, entry.seq + 1)
-        tightenTailModeSync(tailDir, TAIL_DIR_MODE)
-        writeFileSync(temp, JSON.stringify({
+        writeTailTempSync(temp, JSON.stringify({
           ...entry.snapshot,
           ...(typeof entry.revision === 'string' && entry.revision !== '' ? { revision: entry.revision } : {}),
-        }), { encoding: 'utf8', flag: 'wx', mode: TAIL_FILE_MODE })
-        tightenTailModeSync(temp, TAIL_FILE_MODE)
+        }))
         assertTailWriteAllowed(entry.lease, botId, entry.sessionId, entry.seq + 1)
+        assertTailDirUnchanged(dirNode)
         replaceFileSync(temp, entry.target)
       } catch (error) {
+        if (error?.code === TAIL_DIR_LINK) {
+          warnTailDirLink(error)
+          continue
+        }
         if (error?.code !== 'EEXIST') {
           try { unlinkSync(temp) } catch { /* ignore */ }
         }
