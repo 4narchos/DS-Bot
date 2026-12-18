@@ -1186,4 +1186,79 @@ test('same-route account gate strips promptForRoute on switch, expiredOnly tidy 
   const afterUnlock = JSON.parse(readFileSync(join(b2DirExp, 'tidied.json'), 'utf8'))
   assert.equal(afterUnlock.profileAuditPending, undefined)
   assert.notEqual(afterUnlock.profileHash, 'old-hash')
+
+  // 3. Capped profile audit (2 old-role entries, budget=1) keeps profileAuditPending for next day,
+  // and team core tidy prompt explicitly preserves narrower Bot-specific overrides/exceptions.
+  const homeCap = mkdtempSync(join(tmpdir(), 'ds-bot-mem-cap-prof-'))
+  const teamDirCap = join(homeCap, 'memory', 'team')
+  const b2DirCap = join(homeCap, 'memory', 'bots', 'b2')
+  mkdirSync(teamDirCap, { recursive: true })
+  mkdirSync(b2DirCap, { recursive: true })
+  writeFileSync(join(teamDirCap, 'MEMORY.md'), '# Team Memory\n- Default language is English. [id:tc01; added:2026-04-01]\n')
+  writeFileSync(join(b2DirCap, 'MEMORY.md'), [
+    '# Memory',
+    '- Old role rule one. [id:cp01; added:2026-04-01]',
+    '- Old role rule two. [id:cp02; added:2026-04-02]',
+    '',
+  ].join('\n'))
+  const envCap = start({
+    home: homeCap,
+    replies: [
+      JSON.stringify({ changes: [{ op: 'retire', entry: 1, why: 'Old role.' }] }),
+      JSON.stringify({ changes: [] }),
+    ],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+  })
+  t.after(() => envCap.stop())
+  await envCap.call('state')
+  await envCap.rt.updateBot('b2', { role: 'New Role Cap' }, 'm1')
+  await envCap.rt.tidyMemoryTick()
+  assert.equal(envCap.requests.length, 1)
+  assert.match(envCap.requests[0].system, /Keep narrower Bot-specific overrides\/exceptions to team core defaults/)
+  assert.match(envCap.requests[0].messages[0].content[0].text, /keep narrower Bot-specific overrides\/exceptions to team defaults/)
+  const afterCap1 = JSON.parse(readFileSync(join(b2DirCap, 'tidied.json'), 'utf8'))
+  assert.equal(afterCap1.profileAuditPending, true, 'capped profile audit with remaining entries must stay pending for next day')
+  writeFileSync(join(b2DirCap, 'tidied.json'), JSON.stringify({ ...afterCap1, day: '2026-04-01' }))
+  await envCap.rt.tidyMemoryTick()
+  assert.equal(envCap.requests.length, 2, 'next day must audit remaining entry from capped profile pass')
+  const afterCap2 = JSON.parse(readFileSync(join(b2DirCap, 'tidied.json'), 'utf8'))
+  assert.equal(afterCap2.profileAuditPending, undefined, 'clean completion clears profileAuditPending')
+
+  // 4. Cold archived segment review (part rotated away while Bot moved to Project B, not live in sessions)
+  // omits AGENTS.md instead of leaking the Bot's newer bot.workDir Project B rules!
+  const projB = mkdtempSync(join(tmpdir(), 'ds-bot-cold-proj-b-'))
+  t.after(() => rmSync(projB, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(projB, 'AGENTS.md'), '# Project B\n- PROJ_B_RULE_MUST_NOT_LEAK_TO_OLD_PART\n')
+  const homeCold = mkdtempSync(join(tmpdir(), 'ds-bot-mem-cold-arch-'))
+  const seedCold = JSON.parse(JSON.stringify(BASE_TEAM))
+  const oldSessionId = 'b2'
+  const envCold = start({
+    home: homeCold,
+    seed: seedCold,
+    history: {
+      [oldSessionId]: [
+        { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Remember this standing preference from old part.' }] } } },
+        { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Noted.' }] } } } },
+      ],
+    },
+    replies: [JSON.stringify({ changes: [] })],
+    config: { memoryReview: true, memoryTidy: false, memoryReviewDelayMs: 40 },
+  })
+  t.after(() => envCold.stop())
+  const origGet = envCold.ctx.get
+  envCold.ctx.get = name => (name === 'sessions' ? new Map() : origGet?.(name))
+  await envCold.call('state')
+  const { agent: oldAgent } = await envCold.ctx.sessionController.resolveAgent(oldSessionId)
+  envCold.ctx.emit('agent/status', { agent: oldAgent, status: 'running' })
+  envCold.ctx.emit('agent/status', { agent: oldAgent, status: 'idle' })
+  // Before the 40ms review delay fires, b2 switches to Project B and rotates its active chat to a new part!
+  const b2Cold = envCold.rt.botOf('b2')
+  b2Cold.workDir = projB
+  b2Cold.sessionId = 'b2-part-2'
+  b2Cold.pastSessions = [{ sessionId: oldSessionId }]
+  envCold.rt.pastOwners.set(oldSessionId, { botId: 'b2' })
+  await until(() => envCold.requests.length >= 1 && envCold.rt.memoryReviews() === 0)
+  assert.equal(envCold.requests.length, 1, 'cold archived segment review must actually execute')
+  const coldPrompt = envCold.requests[0].messages?.[0]?.content?.[0]?.text ?? ''
+  assert.doesNotMatch(coldPrompt, /PROJ_B_RULE_MUST_NOT_LEAK_TO_OLD_PART/, 'cold archived segment must never receive newer Project B AGENTS.md')
 })

@@ -352,7 +352,7 @@ export function installTidy(rt, memory) {
       }
       if (isStaleNow()) return
       writable(job.scope, USER)
-      committed = await applyTidy(job, key, day, changes, selected, ended, { profileChanged, profileHash, profileAudited, isStaleNow })
+      committed = await applyTidy(job, key, day, changes, selected, ended, { profileChanged, profileHash, profileAudited, omitted, isStaleNow })
     })
     // Consume profileDirty once a pass for this epoch completes (including a deferred
     // cross-provider skip that preserved freshPrior.profileHash for tomorrow's retry),
@@ -360,7 +360,7 @@ export function installTidy(rt, memory) {
     if (committed && (profileVersion.get(key) ?? 0) === profileEpoch) profileDirty.delete(key)
   }
 
-  async function applyTidy(job, key, day, changes, numbered, ended, { profileChanged = false, profileHash, profileAudited = false, isStaleNow } = {}) {
+  async function applyTidy(job, key, day, changes, numbered, ended, { profileChanged = false, profileHash, profileAudited = false, omitted = 0, isStaleNow } = {}) {
     const freshPrior = await doneOfAsync(job.scope)
     const files = await readScope(job.scope)
     const offered = offeredOf(job, files)
@@ -487,8 +487,10 @@ export function installTidy(rt, memory) {
     const mainItem = touched.find(item => item.file === MAIN)
     if (mainItem !== undefined) mainItem.after = mainNow
     else if (main.content !== mainNow && main.lines.length > 0) touched.push({ file: MAIN, before: main.content, after: mainNow })
-    const stampedProfileHash = profileAudited ? profileHash : freshPrior?.profileHash
-    const profileAuditPending = job.scope.kind === 'bot' && !profileAudited && (profileChanged || freshPrior?.profileAuditPending === true)
+    const profilePassIncomplete = profileChanged && profileAudited && (omitted > 0 || (touched.length > 0 && budget.left === 0 && offered.length - counts.retired > 0))
+    const profileAuditComplete = profileAudited && !profilePassIncomplete
+    const stampedProfileHash = profileAuditComplete ? profileHash : freshPrior?.profileHash
+    const profileAuditPending = job.scope.kind === 'bot' && (!profileAuditComplete) && (profileChanged || freshPrior?.profileAuditPending === true)
     const record = {
       time,
       day,
