@@ -771,6 +771,17 @@ test('unmatched @ prefixes never eat trailing CJK prose after the caret', () => 
   const midMultiTrigger = activeComposerTrigger(midMultiWord, 9, { mentionBots: enBots })!
   assert.deepEqual(midMultiTrigger, { kind: 'mention', start: 0, end: 11, query: 'Alice Sm' })
   assert.equal(applyMentionInsert(midMultiWord, midMultiTrigger, '@Alice Smith ', enBots).text, '@Alice Smith please review')
+
+  // Typing `@` or `@Al` directly before an unrelated existing ASCII word never deletes that word.
+  const beforeWord = '@please review'
+  const beforeWordTrigger = activeComposerTrigger(beforeWord, 1, { mentionBots: enBots })!
+  assert.deepEqual(beforeWordTrigger, { kind: 'mention', start: 0, end: 1, query: '' })
+  assert.equal(applyMentionInsert(beforeWord, beforeWordTrigger, '@Alice ', enBots).text, '@Alice please review')
+
+  const prefixBeforeWord = '@Alplease review'
+  const prefixBeforeWordTrigger = activeComposerTrigger(prefixBeforeWord, 3, { mentionBots: enBots })!
+  assert.deepEqual(prefixBeforeWordTrigger, { kind: 'mention', start: 0, end: 3, query: 'Al' })
+  assert.equal(applyMentionInsert(prefixBeforeWord, prefixBeforeWordTrigger, '@Alice ', enBots).text, '@Alice please review')
 })
 
 test('exact primary slash skill names outrank built-in command aliases', () => {

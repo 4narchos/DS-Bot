@@ -122,13 +122,19 @@ export function activeComposerTrigger(
     const charBefore = at === 0 ? '' : before[at - 1]
     if (at === 0 || /\s/.test(charBefore)) {
       const query = before.slice(at + 1)
-      // Never pull CJK prose right of the caret into an unmatched `@` replacement
-      // (`@小王请|检查` or `@Alice Smit|你好` keep the trailing prose), while still
-      // replacing the rest of an ASCII token when editing mid-word (`@Al|ic please`).
+      // Never pull CJK prose or unrelated existing ASCII words right of the caret into
+      // an unmatched `@` replacement (`@|please`, `@Al|please`, `@小王请|检查`), while
+      // still replacing the rest of an ASCII token when it continues a known mention
+      // prefix (`@Al|ic please`, `@Alice Sm|it please`).
       const fallbackEnd = () => {
+        if (query === '') return pos
         let end = pos
         while (end < text.length && TRAILING_ASCII_TOKEN_CHAR.test(text[end])) end += 1
-        return end
+        if (end === pos || mentionBots === undefined) return end
+        const fullToken = text.slice(at + 1, end).toLowerCase()
+        const matchesKnown = mentionBots.some(entry => entry.name.toLowerCase().startsWith(fullToken))
+          || (ROOM_ALL_WORDS as readonly string[]).some(word => word.startsWith(fullToken))
+        return matchesKnown ? end : pos
       }
       if (!/[\s@]/.test(query)) {
         return { kind: 'mention', start: at, end: fallbackEnd(), query }
