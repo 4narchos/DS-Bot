@@ -2688,25 +2688,26 @@ var init_zh = __esm({
       "{count} earlier messages compacted": "已压缩 {count} 条较早消息",
       "Session unavailable": "会话不可用",
       "Couldn’t load this conversation": "无法加载这段对话",
-      "Session log needs offline repair": "会话日志需要离线修复",
-      "Session log needs strict offline check": "会话日志需要离线严格校验",
-      "Session log could not be read": "无法读取会话日志",
+      "This chat history can’t be opened": "这段对话记录损坏，无法打开",
       "Repairable": "可修复",
-      "Quarantined": "已只读隔离",
-      "Inspecting the session log read-only without modifying the original file…": "正在以只读方式检查会话日志，不会修改原文件…",
-      "Quarantined read-only so the original file is not modified ({summary}).": "已只读隔离，原文件未被修改（{summary}）。",
-      "Quarantined read-only so the original file is not modified.": "已只读隔离，原文件未被修改。",
-      "Copy log path": "复制日志路径",
-      "Copy check command": "复制检查命令",
-      "Copy repair command": "复制修复命令",
-      "Recovery guide": "修复说明",
-      "Quit DS Bot and any DeepSeek Harness window using this data folder.": "退出 DS Bot 以及使用同一数据目录的所有 DeepSeek Harness 窗口。",
-      "Open {shell} in an empty folder and run the command below. It saves a verified .bak backup before replacing the log.": "在空文件夹中打开 {shell} 并运行下方命令；替换前会自动写入校验过的 .bak 备份。",
-      "Open {shell} in an empty folder and run the check command below to inspect all format errors.": "在空文件夹中打开 {shell} 并运行下方检查命令，查看全部格式错误。",
-      "Move aside any cached projection for this session in storages/session_projcache/sessions/, then reopen DS Bot.": "如 storages/session_projcache/sessions/ 中有该会话的缓存文件，请先移走，再重新打开 DS Bot。",
+      "Quarantined": "已隔离",
+      "Checking the saved log file…": "正在只读检查日志文件…",
+      "The original log is kept untouched. Start a new chat to keep going with this Bot’s memory and settings intact.": "原记录已保留。开始新对话即可继续使用，Bot 的记忆和设置都会保留。",
+      "The original log is quarantined read-only and untouched. Expand below for offline repair steps.": "原记录已只读隔离，不会被覆盖。展开下方查看离线修复步骤。",
+      "Recover old history": "修复旧记录",
+      "Hide repair steps": "收起修复步骤",
+      "Start a new chat": "开始新对话",
+      "Starting…": "正在开启…",
+      "Quit DS Bot first, then run this command in {shell}. A verified .bak backup is saved before replacing the log.": "先完全退出 DS Bot，再在 {shell} 中运行下方命令（替换前会自动保存 .bak 备份）。",
+      "Quit DS Bot first, then run this check command in {shell} to inspect format errors.": "先完全退出 DS Bot，再在 {shell} 中运行下方检查命令，查看具体格式错误。",
       "Repair command ({shell})": "修复命令（{shell}）",
       "Check command ({shell})": "检查命令（{shell}）",
       "Log file": "日志文件",
+      "Copy log path": "复制日志路径",
+      "Detected: {summary}": "检测到：{summary}",
+      "Copy check command": "复制检查命令",
+      "Copy repair command": "复制修复命令",
+      "Recovery guide": "修复说明",
       "Write": "写入",
       "Read file": "读取文件",
       "Patch": "补丁",
@@ -7077,25 +7078,26 @@ var init_ja = __esm({
       "{count} earlier messages compacted": "以前のメッセージ {count} 件を圧縮しました",
       "Session unavailable": "セッションを利用できません",
       "Couldn’t load this conversation": "この会話を読み込めませんでした",
-      "Session log needs offline repair": "セッションログのオフライン修復が必要です",
-      "Session log needs strict offline check": "セッションログの厳密なオフライン検査が必要です",
-      "Session log could not be read": "セッションログを読み取れませんでした",
+      "This chat history can’t be opened": "この会話履歴は破損しており開けません",
       "Repairable": "修復可能",
-      "Quarantined": "読み取り専用で隔離",
-      "Inspecting the session log read-only without modifying the original file…": "元のファイルを変更せずにセッションログを読み取り専用で検査しています…",
-      "Quarantined read-only so the original file is not modified ({summary}).": "元のファイルを変更しないよう読み取り専用で隔離しました（{summary}）。",
-      "Quarantined read-only so the original file is not modified.": "元のファイルを変更しないよう読み取り専用で隔離しました。",
+      "Quarantined": "隔離済み",
+      "Checking the saved log file…": "保存されたログファイルを読み取り専用で確認中…",
+      "The original log is kept untouched. Start a new chat to keep going with this Bot’s memory and settings intact.": "元のログはそのまま残ります。新しいチャットを始めると、この Bot の記憶と設定を引き継いで続行できます。",
+      "The original log is quarantined read-only and untouched. Expand below for offline repair steps.": "元のログは読み取り専用で隔離されています。オフライン修復手順は下から展開できます。",
+      "Recover old history": "古い履歴を修復",
+      "Hide repair steps": "修復手順を閉じる",
+      "Start a new chat": "新しいチャットを始める",
+      "Starting…": "開始中…",
+      "Quit DS Bot first, then run this command in {shell}. A verified .bak backup is saved before replacing the log.": "先に DS Bot を終了し、{shell} で下のコマンドを実行してください（置換前に検証済みの .bak バックアップが保存されます）。",
+      "Quit DS Bot first, then run this check command in {shell} to inspect format errors.": "先に DS Bot を終了し、{shell} で下の確認コマンドを実行して形式エラーを確認してください。",
+      "Repair command ({shell})": "修復コマンド（{shell}）",
+      "Check command ({shell})": "確認コマンド（{shell}）",
+      "Log file": "ログファイル",
       "Copy log path": "ログパスをコピー",
-      "Copy check command": "検査コマンドをコピー",
+      "Detected: {summary}": "検出内容: {summary}",
+      "Copy check command": "確認コマンドをコピー",
       "Copy repair command": "修復コマンドをコピー",
       "Recovery guide": "修復ガイド",
-      "Quit DS Bot and any DeepSeek Harness window using this data folder.": "DS Bot と同じデータフォルダを使うすべての DeepSeek Harness ウィンドウを終了してください。",
-      "Open {shell} in an empty folder and run the command below. It saves a verified .bak backup before replacing the log.": "空のフォルダで {shell} を開き、下のコマンドを実行してください。ログを置き換える前に検証済みの .bak バックアップを保存します。",
-      "Open {shell} in an empty folder and run the check command below to inspect all format errors.": "空のフォルダで {shell} を開き、下の検査コマンドを実行してすべてのフォーマットエラーを確認してください。",
-      "Move aside any cached projection for this session in storages/session_projcache/sessions/, then reopen DS Bot.": "storages/session_projcache/sessions/ にこのセッションのキャッシュがある場合は移動し、DS Bot を再起動してください。",
-      "Repair command ({shell})": "修復コマンド（{shell}）",
-      "Check command ({shell})": "検査コマンド（{shell}）",
-      "Log file": "ログファイル",
       "Write": "書き込み",
       "Read file": "ファイルを読む",
       "Patch": "パッチ",
@@ -11724,25 +11726,26 @@ var init_ko = __esm({
       "{count} earlier messages compacted": "이전 메시지 {count}개가 압축되었습니다",
       "Session unavailable": "세션을 사용할 수 없습니다",
       "Couldn’t load this conversation": "이 대화를 불러올 수 없습니다",
-      "Session log needs offline repair": "세션 로그 오프라인 복구가 필요합니다",
-      "Session log needs strict offline check": "세션 로그 오프라인 정밀 검사가 필요합니다",
-      "Session log could not be read": "세션 로그를 읽을 수 없습니다",
+      "This chat history can’t be opened": "이 대화 기록이 손상되어 열 수 없습니다",
       "Repairable": "복구 가능",
-      "Quarantined": "읽기 전용 격리됨",
-      "Inspecting the session log read-only without modifying the original file…": "원본 파일을 수정하지 않고 읽기 전용으로 세션 로그를 검사하는 중…",
-      "Quarantined read-only so the original file is not modified ({summary}).": "원본 파일이 수정되지 않도록 읽기 전용으로 격리했습니다 ({summary}).",
-      "Quarantined read-only so the original file is not modified.": "원본 파일이 수정되지 않도록 읽기 전용으로 격리했습니다.",
-      "Copy log path": "로그 경로 복사",
-      "Copy check command": "검사 명령 복사",
-      "Copy repair command": "복구 명령 복사",
-      "Recovery guide": "복구 안내",
-      "Quit DS Bot and any DeepSeek Harness window using this data folder.": "DS Bot 및 같은 데이터 폴더를 사용하는 모든 DeepSeek Harness 창을 종료하세요.",
-      "Open {shell} in an empty folder and run the command below. It saves a verified .bak backup before replacing the log.": "빈 폴더에서 {shell}을(를) 열고 아래 명령을 실행하세요. 로그를 교체하기 전에 검증된 .bak 백업을 저장합니다.",
-      "Open {shell} in an empty folder and run the check command below to inspect all format errors.": "빈 폴더에서 {shell}을(를) 열고 아래 검사 명령을 실행해 모든 형식 오류를 확인하세요.",
-      "Move aside any cached projection for this session in storages/session_projcache/sessions/, then reopen DS Bot.": "storages/session_projcache/sessions/에 이 세션의 캐시 파일이 있으면 옮긴 뒤 DS Bot을 다시 여세요.",
+      "Quarantined": "격리됨",
+      "Checking the saved log file…": "저장된 로그 파일을 읽기 전용으로 확인하는 중…",
+      "The original log is kept untouched. Start a new chat to keep going with this Bot’s memory and settings intact.": "원본 로그는 그대로 보존됩니다. 새 대화를 시작하면 이 Bot의 기억과 설정을 유지한 채 계속 사용할 수 있습니다.",
+      "The original log is quarantined read-only and untouched. Expand below for offline repair steps.": "원본 로그는 읽기 전용으로 격리되어 있습니다. 아래를 펼쳐 오프라인 복구 방법을 확인하세요.",
+      "Recover old history": "이전 기록 복구",
+      "Hide repair steps": "복구 단계 숨기기",
+      "Start a new chat": "새 대화 시작",
+      "Starting…": "시작하는 중…",
+      "Quit DS Bot first, then run this command in {shell}. A verified .bak backup is saved before replacing the log.": "먼저 DS Bot을 종료한 뒤 {shell}에서 아래 명령을 실행하세요(교체 전에 검증된 .bak 백업이 저장됩니다).",
+      "Quit DS Bot first, then run this check command in {shell} to inspect format errors.": "먼저 DS Bot을 종료한 뒤 {shell}에서 아래 검사 명령을 실행해 형식 오류를 확인하세요.",
       "Repair command ({shell})": "복구 명령 ({shell})",
       "Check command ({shell})": "검사 명령 ({shell})",
       "Log file": "로그 파일",
+      "Copy log path": "로그 경로 복사",
+      "Detected: {summary}": "감지됨: {summary}",
+      "Copy check command": "검사 명령 복사",
+      "Copy repair command": "복구 명령 복사",
+      "Recovery guide": "복구 안내",
       "Write": "쓰기",
       "Read file": "파일 읽기",
       "Patch": "패치",
@@ -16372,25 +16375,26 @@ var init_es = __esm({
       "{count} earlier messages compacted": "{count} mensajes anteriores compactados",
       "Session unavailable": "Sesión no disponible",
       "Couldn’t load this conversation": "No se pudo cargar esta conversación",
-      "Session log needs offline repair": "El registro de sesión requiere reparación sin conexión",
-      "Session log needs strict offline check": "El registro de sesión requiere comprobación estricta sin conexión",
-      "Session log could not be read": "No se pudo leer el registro de sesión",
+      "This chat history can’t be opened": "Este historial de chat no se puede abrir",
       "Repairable": "Reparable",
       "Quarantined": "En cuarentena",
-      "Inspecting the session log read-only without modifying the original file…": "Inspeccionando el registro de sesión en modo solo lectura sin modificar el archivo original…",
-      "Quarantined read-only so the original file is not modified ({summary}).": "En cuarentena de solo lectura para no modificar el archivo original ({summary}).",
-      "Quarantined read-only so the original file is not modified.": "En cuarentena de solo lectura para no modificar el archivo original.",
-      "Copy log path": "Copiar ruta del registro",
-      "Copy check command": "Copiar comando de comprobación",
-      "Copy repair command": "Copiar comando de reparación",
-      "Recovery guide": "Guía de recuperación",
-      "Quit DS Bot and any DeepSeek Harness window using this data folder.": "Cierra DS Bot y cualquier ventana de DeepSeek Harness que use esta carpeta de datos.",
-      "Open {shell} in an empty folder and run the command below. It saves a verified .bak backup before replacing the log.": "Abre {shell} en una carpeta vacía y ejecuta el comando siguiente. Guarda una copia .bak verificada antes de reemplazar el registro.",
-      "Open {shell} in an empty folder and run the check command below to inspect all format errors.": "Abre {shell} en una carpeta vacía y ejecuta el comando de comprobación siguiente para inspeccionar todos los errores de formato.",
-      "Move aside any cached projection for this session in storages/session_projcache/sessions/, then reopen DS Bot.": "Aparta cualquier caché de proyección de esta sesión en storages/session_projcache/sessions/ y vuelve a abrir DS Bot.",
+      "Checking the saved log file…": "Comprobando el archivo de registro guardado…",
+      "The original log is kept untouched. Start a new chat to keep going with this Bot’s memory and settings intact.": "El registro original queda intacto. Inicia un chat nuevo para seguir usando este Bot con su memoria y ajustes intactos.",
+      "The original log is quarantined read-only and untouched. Expand below for offline repair steps.": "El registro original está en cuarentena de solo lectura. Expande abajo para ver los pasos de reparación sin conexión.",
+      "Recover old history": "Recuperar historial anterior",
+      "Hide repair steps": "Ocultar pasos de reparación",
+      "Start a new chat": "Iniciar un chat nuevo",
+      "Starting…": "Iniciando…",
+      "Quit DS Bot first, then run this command in {shell}. A verified .bak backup is saved before replacing the log.": "Cierra DS Bot primero y luego ejecuta este comando en {shell}. Se guarda una copia .bak verificada antes de reemplazar el registro.",
+      "Quit DS Bot first, then run this check command in {shell} to inspect format errors.": "Cierra DS Bot primero y luego ejecuta este comando de comprobación en {shell} para revisar los errores de formato.",
       "Repair command ({shell})": "Comando de reparación ({shell})",
       "Check command ({shell})": "Comando de comprobación ({shell})",
       "Log file": "Archivo de registro",
+      "Copy log path": "Copiar ruta del registro",
+      "Detected: {summary}": "Detectado: {summary}",
+      "Copy check command": "Copiar comando de comprobación",
+      "Copy repair command": "Copiar comando de reparación",
+      "Recovery guide": "Guía de recuperación",
       "Write": "Escribir",
       "Read file": "Leer archivo",
       "Patch": "Parche",
@@ -20976,25 +20980,26 @@ var init_fr = __esm({
       "{count} earlier messages compacted": "{count} messages précédents compactés",
       "Session unavailable": "Session indisponible",
       "Couldn’t load this conversation": "Impossible de charger cette conversation",
-      "Session log needs offline repair": "Le journal de session nécessite une réparation hors ligne",
-      "Session log needs strict offline check": "Le journal de session nécessite une vérification stricte hors ligne",
-      "Session log could not be read": "Impossible de lire le journal de session",
+      "This chat history can’t be opened": "Impossible d’ouvrir cet historique de discussion",
       "Repairable": "Réparable",
-      "Quarantined": "Mis en quarantaine",
-      "Inspecting the session log read-only without modifying the original file…": "Inspection en lecture seule du journal de session sans modifier le fichier d’origine…",
-      "Quarantined read-only so the original file is not modified ({summary}).": "Mis en quarantaine en lecture seule pour ne pas modifier le fichier d’origine ({summary}).",
-      "Quarantined read-only so the original file is not modified.": "Mis en quarantaine en lecture seule pour ne pas modifier le fichier d’origine.",
-      "Copy log path": "Copier le chemin du journal",
-      "Copy check command": "Copier la commande de vérification",
-      "Copy repair command": "Copier la commande de réparation",
-      "Recovery guide": "Guide de récupération",
-      "Quit DS Bot and any DeepSeek Harness window using this data folder.": "Quittez DS Bot ainsi que toute fenêtre DeepSeek Harness utilisant ce dossier de données.",
-      "Open {shell} in an empty folder and run the command below. It saves a verified .bak backup before replacing the log.": "Ouvrez {shell} dans un dossier vide et exécutez la commande ci-dessous. Elle enregistre une sauvegarde .bak vérifiée avant de remplacer le journal.",
-      "Open {shell} in an empty folder and run the check command below to inspect all format errors.": "Ouvrez {shell} dans un dossier vide et exécutez la commande de vérification ci-dessous pour consulter toutes les erreurs de format.",
-      "Move aside any cached projection for this session in storages/session_projcache/sessions/, then reopen DS Bot.": "Déplacez l’éventuel cache de projection de cette session dans storages/session_projcache/sessions/, puis rouvrez DS Bot.",
+      "Quarantined": "En quarantaine",
+      "Checking the saved log file…": "Vérification du fichier journal enregistré…",
+      "The original log is kept untouched. Start a new chat to keep going with this Bot’s memory and settings intact.": "Le journal d’origine est conservé intact. Démarrez une nouvelle discussion pour continuer avec la mémoire et les réglages de ce Bot.",
+      "The original log is quarantined read-only and untouched. Expand below for offline repair steps.": "Le journal d’origine est isolé en lecture seule. Dépliez ci-dessous pour voir les étapes de réparation hors ligne.",
+      "Recover old history": "Récupérer l’ancien historique",
+      "Hide repair steps": "Masquer les étapes",
+      "Start a new chat": "Démarrer une nouvelle discussion",
+      "Starting…": "Démarrage…",
+      "Quit DS Bot first, then run this command in {shell}. A verified .bak backup is saved before replacing the log.": "Quittez d’abord DS Bot, puis exécutez cette commande dans {shell}. Une sauvegarde .bak vérifiée est enregistrée avant le remplacement.",
+      "Quit DS Bot first, then run this check command in {shell} to inspect format errors.": "Quittez d’abord DS Bot, puis exécutez cette commande de vérification dans {shell} pour inspecter les erreurs de format.",
       "Repair command ({shell})": "Commande de réparation ({shell})",
       "Check command ({shell})": "Commande de vérification ({shell})",
       "Log file": "Fichier journal",
+      "Copy log path": "Copier le chemin du journal",
+      "Detected: {summary}": "Détecté : {summary}",
+      "Copy check command": "Copier la commande de vérification",
+      "Copy repair command": "Copier la commande de réparation",
+      "Recovery guide": "Guide de récupération",
       "Write": "Écrire",
       "Read file": "Lire le fichier",
       "Patch": "Patch",
@@ -25623,25 +25628,26 @@ var init_de = __esm({
       "{count} earlier messages compacted": "{count} frühere Nachrichten komprimiert",
       "Session unavailable": "Sitzung nicht verfügbar",
       "Couldn’t load this conversation": "Diese Unterhaltung konnte nicht geladen werden",
-      "Session log needs offline repair": "Sitzungsprotokoll erfordert Offline-Reparatur",
-      "Session log needs strict offline check": "Sitzungsprotokoll erfordert strenge Offline-Prüfung",
-      "Session log could not be read": "Sitzungsprotokoll konnte nicht gelesen werden",
+      "This chat history can’t be opened": "Dieser Chatverlauf kann nicht geöffnet werden",
       "Repairable": "Reparierbar",
       "Quarantined": "Isoliert",
-      "Inspecting the session log read-only without modifying the original file…": "Sitzungsprotokoll wird schreibgeschützt geprüft, ohne die Originaldatei zu ändern…",
-      "Quarantined read-only so the original file is not modified ({summary}).": "Schreibgeschützt isoliert, damit die Originaldatei nicht verändert wird ({summary}).",
-      "Quarantined read-only so the original file is not modified.": "Schreibgeschützt isoliert, damit die Originaldatei nicht verändert wird.",
-      "Copy log path": "Protokollpfad kopieren",
-      "Copy check command": "Prüfbefehl kopieren",
-      "Copy repair command": "Reparaturbefehl kopieren",
-      "Recovery guide": "Wiederherstellungsanleitung",
-      "Quit DS Bot and any DeepSeek Harness window using this data folder.": "Beende DS Bot und alle DeepSeek-Harness-Fenster, die diesen Datenordner verwenden.",
-      "Open {shell} in an empty folder and run the command below. It saves a verified .bak backup before replacing the log.": "Öffne {shell} in einem leeren Ordner und führe den Befehl unten aus. Vor dem Ersetzen wird eine geprüfte .bak-Sicherung erstellt.",
-      "Open {shell} in an empty folder and run the check command below to inspect all format errors.": "Öffne {shell} in einem leeren Ordner und führe den Prüfbefehl unten aus, um alle Formatfehler anzuzeigen.",
-      "Move aside any cached projection for this session in storages/session_projcache/sessions/, then reopen DS Bot.": "Verschiebe eine eventuell vorhandene Projektions-Cache-Datei dieser Sitzung in storages/session_projcache/sessions/ und öffne DS Bot neu.",
+      "Checking the saved log file…": "Gespeicherte Protokolldatei wird schreibgeschützt geprüft…",
+      "The original log is kept untouched. Start a new chat to keep going with this Bot’s memory and settings intact.": "Die Originaldatei bleibt unverändert. Starte einen neuen Chat, um mit dem Gedächtnis und den Einstellungen dieses Bots weiterzumachen.",
+      "The original log is quarantined read-only and untouched. Expand below for offline repair steps.": "Die Originaldatei ist schreibgeschützt isoliert. Klappe unten die Schritte zur Offline-Reparatur aus.",
+      "Recover old history": "Alten Verlauf reparieren",
+      "Hide repair steps": "Reparaturschritte ausblenden",
+      "Start a new chat": "Neuen Chat starten",
+      "Starting…": "Wird gestartet…",
+      "Quit DS Bot first, then run this command in {shell}. A verified .bak backup is saved before replacing the log.": "Beende zuerst DS Bot und führe diesen Befehl in {shell} aus. Vor dem Ersetzen wird eine geprüfte .bak-Sicherung erstellt.",
+      "Quit DS Bot first, then run this check command in {shell} to inspect format errors.": "Beende zuerst DS Bot und führe diesen Prüfbefehl in {shell} aus, um Formatfehler anzuzeigen.",
       "Repair command ({shell})": "Reparaturbefehl ({shell})",
       "Check command ({shell})": "Prüfbefehl ({shell})",
       "Log file": "Protokolldatei",
+      "Copy log path": "Protokollpfad kopieren",
+      "Detected: {summary}": "Erkannt: {summary}",
+      "Copy check command": "Prüfbefehl kopieren",
+      "Copy repair command": "Reparaturbefehl kopieren",
+      "Recovery guide": "Wiederherstellungsanleitung",
       "Write": "Schreiben",
       "Read file": "Datei lesen",
       "Patch": "Patch",
@@ -112621,13 +112627,20 @@ var defaultCopyText2 = (text) => {
   return Promise.resolve(false);
 };
 var SESSION_RECOVERY_CSS = `
-.bt-sr-card .bt-sr-body{display:flex;flex-direction:column;gap:10px;padding:0 var(--bt-q-px,14px) 10px}
+.bt-sr-toggle{display:inline-flex;align-items:center;gap:4px;padding:6px 10px;margin-left:-10px;border:0;border-radius:8px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:13px;line-height:18px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-sr-toggle:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-sr-toggle:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-sr-toggle svg{width:14px;height:14px;flex:none;opacity:.75}
+.bt-sr-drawer{display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--bt-q-rule,var(--bt-line))}
 .bt-sr-card .dsb-tool-sec{margin:0}
-.bt-sr-steps{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;font-size:12.5px;line-height:1.45;color:var(--bt-ink-2)}
-.bt-sr-path{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.4;color:var(--bt-ink-2)}
+.bt-sr-note{margin:0;font-size:12.5px;line-height:1.45;color:var(--bt-ink-2)}
+.bt-sr-meta{margin:0;font-size:12px;line-height:1.4;color:var(--bt-ink-3);word-break:break-word}
+.bt-sr-path{display:flex;align-items:center;gap:8px;font-size:12px;line-height:1.4;color:var(--bt-ink-2)}
 .bt-sr-path-label{flex:none;font-weight:500;color:var(--bt-ink-3)}
-.bt-sr-path-val{flex:1;min-width:0;font-family:var(--bt-mono);word-break:break-all;user-select:all;color:var(--bt-ink)}
-.bt-sr-note{margin:0;font-size:12px;line-height:1.45;color:var(--bt-ink-3)}
+.bt-sr-path-val{flex:1;min-width:0;font-family:var(--bt-mono);font-size:11.5px;word-break:break-all;user-select:all;color:var(--bt-ink)}
+.bt-sr-drawer-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-top:2px}
+.bt-sr-drawer-btns{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;margin-left:auto}
+.bt-sr-btn{height:28px;padding:0 11px;font-size:12px}
 .bt-sr-link{font-size:12px;color:var(--bt-accent);text-decoration:none}
 .bt-sr-link:hover{text-decoration:underline}
 `;
@@ -112655,22 +112668,39 @@ function fallbackRecordFor(sessionId, openError) {
     reason: typeof openError?.message === "string" && openError.message.trim() !== "" ? openError.message.trim() : void 0
   };
 }
-function SessionRecoveryCard({ record, loading = false, copyText = defaultCopyText2 }) {
+function SessionRecoveryCard({
+  record,
+  loading = false,
+  onStartNewChat = null,
+  copyText = defaultCopyText2
+}) {
+  const [expanded, setExpanded] = (0, import_react119.useState)(false);
+  const [starting, setStarting] = (0, import_react119.useState)(false);
   const [copied, setCopied] = (0, import_react119.useState)("");
   const timerRef = (0, import_react119.useRef)(null);
+  const activeSessionRef = (0, import_react119.useRef)(record?.sessionId ?? null);
+  const mountedRef = (0, import_react119.useRef)(true);
   (0, import_react119.useEffect)(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    };
+  }, []);
+  (0, import_react119.useEffect)(() => {
+    activeSessionRef.current = record?.sessionId ?? null;
+    setExpanded(false);
+    setStarting(false);
     setCopied("");
     if (timerRef.current !== null) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
   }, [record?.sessionId]);
-  (0, import_react119.useEffect)(() => () => {
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-  }, []);
   if (!record) return null;
   const status = record.status || "unknown";
   const repairable = record.repairable === true;
+  const canStartNewChat = typeof onStartNewChat === "function";
   const shell = record.shell === "powershell" ? "powershell" : "posix";
   const shellLabel = shellDisplayName(shell);
   const checkCommand = record.checkCommand || buildSessionRecoveryCommands(record.logPath, { platform: shell === "powershell" ? "win32" : "posix" }).checkCommand;
@@ -112681,32 +112711,58 @@ function SessionRecoveryCard({ record, loading = false, copyText = defaultCopyTe
   const copy2 = (key, text) => {
     if (!text) return;
     void Promise.resolve(copyText(text)).then((ok) => {
-      if (ok === false) return;
+      if (ok === false || !mountedRef.current) return;
       setCopied(key);
       if (timerRef.current !== null) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
-        setCopied("");
+        if (mountedRef.current) setCopied("");
       }, 1500);
     });
   };
-  const title = repairable ? t("Session log needs offline repair") : status === "unverified" ? t("Session log needs strict offline check") : t("Session log could not be read");
+  const handleStartNewChat = () => {
+    if (!canStartNewChat || starting) return;
+    const targetSessionId = record.sessionId ?? null;
+    setStarting(true);
+    void Promise.resolve(onStartNewChat()).finally(() => {
+      if (mountedRef.current && activeSessionRef.current === targetSessionId) {
+        setStarting(false);
+      }
+    });
+  };
+  const title = t("This chat history can’t be opened");
   const badgeText = repairable ? t("Repairable") : status === "unverified" ? t("Needs check") : t("Quarantined");
-  const detail = loading ? t("Inspecting the session log read-only without modifying the original file…") : hasViolations ? t("Quarantined read-only so the original file is not modified ({summary}).", { summary: record.violationSummary }) : t("Quarantined read-only so the original file is not modified.");
-  const actions = [
-    ...repairable ? [{
-      key: "check",
-      label: copied === "check" ? t("Copied") : t("Copy check command"),
-      variant: "secondary",
-      onClick: () => copy2("check", checkCommand)
-    }] : [],
-    {
-      key: "primary",
-      label: copied === "primary" ? t("Copied") : repairable ? t("Copy repair command") : t("Copy check command"),
+  const detail = loading ? t("Checking the saved log file…") : canStartNewChat ? t("The original log is kept untouched. Start a new chat to keep going with this Bot’s memory and settings intact.") : t("The original log is quarantined read-only and untouched. Expand below for offline repair steps.");
+  const toggleLabel = expanded ? t("Hide repair steps") : t("Recover old history");
+  const footer = canStartNewChat ? (0, import_react119.createElement)(DeepViewActions, {
+    start: (0, import_react119.createElement)(
+      "button",
+      {
+        type: "button",
+        className: "bt-sr-toggle",
+        "data-sr-toggle": "",
+        "aria-expanded": expanded,
+        onClick: () => setExpanded((value) => !value)
+      },
+      expanded ? (0, import_react119.createElement)(ChevronDownIcon) : (0, import_react119.createElement)(ChevronRightIcon),
+      (0, import_react119.createElement)("span", null, toggleLabel)
+    ),
+    actions: [{
+      key: "start-new-chat",
+      label: starting ? t("Starting…") : t("Start a new chat"),
       variant: "primary",
-      onClick: () => copy2("primary", primaryCommand)
-    }
-  ];
+      busy: starting,
+      onClick: handleStartNewChat
+    }]
+  }) : (0, import_react119.createElement)(DeepViewActions, {
+    actions: [{
+      key: "toggle-repair",
+      label: toggleLabel,
+      variant: "secondary",
+      ariaExpanded: expanded,
+      onClick: () => setExpanded((value) => !value)
+    }]
+  });
   return (0, import_react119.createElement)(
     "div",
     { className: "bt-q-inline" },
@@ -112716,40 +112772,27 @@ function SessionRecoveryCard({ record, loading = false, copyText = defaultCopyTe
         role: "alert",
         className: "bt-sr-card",
         dotTone: repairable ? "warn" : "danger",
-        busy: loading,
+        busy: loading || starting,
         title,
         detail,
         badge: (0, import_react119.createElement)("span", { className: "bt-q-badge" }, badgeText),
         dataAttrs: {
           "data-session-recovery": "",
           "data-status": status,
-          "data-repairable": repairable ? "true" : "false"
+          "data-repairable": repairable ? "true" : "false",
+          "data-expanded": expanded ? "true" : "false"
         },
-        footer: (0, import_react119.createElement)(DeepViewActions, {
-          start: (0, import_react119.createElement)("a", {
-            className: "bt-sr-link",
-            href: docsUrl,
-            target: "_blank",
-            rel: "noreferrer"
-          }, t("Recovery guide")),
-          actions
-        })
+        footer
       },
-      (0, import_react119.createElement)(
+      expanded ? (0, import_react119.createElement)(
         "div",
-        { className: "bt-sr-body" },
-        (0, import_react119.createElement)(
-          "ol",
-          { className: "bt-sr-steps" },
-          (0, import_react119.createElement)("li", null, t("Quit DS Bot and any DeepSeek Harness window using this data folder.")),
-          (0, import_react119.createElement)("li", null, repairable ? t("Open {shell} in an empty folder and run the command below. It saves a verified .bak backup before replacing the log.", { shell: shellLabel }) : t("Open {shell} in an empty folder and run the check command below to inspect all format errors.", { shell: shellLabel })),
-          repairable ? (0, import_react119.createElement)("li", null, t("Move aside any cached projection for this session in storages/session_projcache/sessions/, then reopen DS Bot.")) : null
-        ),
+        { className: "bt-sr-drawer", "data-sr-drawer": "" },
+        (0, import_react119.createElement)("p", { className: "bt-sr-note" }, repairable ? t("Quit DS Bot first, then run this command in {shell}. A verified .bak backup is saved before replacing the log.", { shell: shellLabel }) : t("Quit DS Bot first, then run this check command in {shell} to inspect format errors.", { shell: shellLabel })),
         (0, import_react119.createElement)(DeepViewCode, {
           label: repairable ? t("Repair command ({shell})", { shell: shellLabel }) : t("Check command ({shell})", { shell: shellLabel }),
           text: primaryCommand,
-          foldLines: 6,
-          foldChars: 2e3,
+          foldLines: 4,
+          foldChars: 1400,
           onCopy: (text) => copyText(text)
         }),
         record.logPath ? (0, import_react119.createElement)(
@@ -112765,14 +112808,45 @@ function SessionRecoveryCard({ record, loading = false, copyText = defaultCopyTe
             onClick: () => copy2("path", record.logPath)
           }, copied === "path" ? (0, import_react119.createElement)(CheckIcon) : (0, import_react119.createElement)(CopyIcon))
         ) : null,
-        !repairable && record.reason ? (0, import_react119.createElement)("p", { className: "bt-sr-note" }, record.reason) : null
-      )
+        hasViolations ? (0, import_react119.createElement)("p", { className: "bt-sr-meta" }, t("Detected: {summary}", { summary: record.violationSummary })) : !repairable && record.reason ? (0, import_react119.createElement)("p", { className: "bt-sr-meta" }, record.reason) : null,
+        (0, import_react119.createElement)(
+          "div",
+          { className: "bt-sr-drawer-bar" },
+          (0, import_react119.createElement)("a", {
+            className: "bt-sr-link",
+            href: docsUrl,
+            target: "_blank",
+            rel: "noreferrer"
+          }, t("Recovery guide")),
+          (0, import_react119.createElement)(
+            "div",
+            { className: "bt-sr-drawer-btns" },
+            repairable ? (0, import_react119.createElement)("button", {
+              type: "button",
+              className: "bt-q-btn bt-sr-btn",
+              onClick: () => copy2("check", checkCommand)
+            }, copied === "check" ? t("Copied") : t("Copy check command")) : null,
+            (0, import_react119.createElement)("button", {
+              type: "button",
+              className: "bt-q-btn bt-sr-btn",
+              onClick: () => copy2("primary", primaryCommand)
+            }, copied === "primary" ? t("Copied") : repairable ? t("Copy repair command") : t("Copy check command"))
+          )
+        )
+      ) : null
     )
   );
 }
 function SessionRecoveryTail({ ctx }) {
   const sessionId = ctx?.sessionId;
   const rosterRecord = ctx.use.roster((r) => sessionId ? r?.corruptSessions?.[sessionId] ?? null : null);
+  const recoverableBotId = ctx.use.roster((r) => {
+    if (!sessionId || !ctx?.botId || ctx.isRoom || ctx.isClassic || ctx.readOnly) return null;
+    const bot = r?.byId?.[ctx.botId];
+    if (!bot) return null;
+    const current2 = bot.sessionId ?? bot.id;
+    return current2 === sessionId ? bot.id : null;
+  });
   const openError = ctx.use.session?.((s) => s?.openState === "error" ? s.openError ?? null : null) ?? null;
   const openCorrupt = isCorruptSessionError(openError);
   const openErrorKey = openCorrupt ? `${openError?.code ?? ""}\0${openError?.message ?? String(openError ?? "")}` : "";
@@ -112797,9 +112871,11 @@ function SessionRecoveryTail({ ctx }) {
   const activeProbe = probeKey !== null && probe.key === probeKey ? probe : null;
   const record = rosterRecord ?? (openCorrupt ? activeProbe?.record ?? fallbackRecordFor(sessionId, openError) : null);
   if (record === null) return null;
+  const onStartNewChat = recoverableBotId && typeof ctx.actions?.recoverOpening === "function" ? () => ctx.actions.recoverOpening(recoverableBotId) : null;
   return (0, import_react119.createElement)(SessionRecoveryCard, {
     record,
-    loading: rosterRecord === null && activeProbe?.status === "loading"
+    loading: rosterRecord === null && activeProbe?.status === "loading",
+    onStartNewChat
   });
 }
 

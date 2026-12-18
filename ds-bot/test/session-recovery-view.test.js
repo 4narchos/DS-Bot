@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -314,43 +314,70 @@ test('SessionRecoveryTail triggers host inspection on DSH plugin openError and r
     repairCommand: "npm exec --legacy-peer-deps --package=ds-bot -- ds-bot repair-session --in-place '/var/tmp/demo/.dsh/sessions/s-1/session.v4.jsonl.zstd'",
     docsUrl: OFFLINE_REPAIR_DOCS_URL,
   }
+  let startedNewChats = 0
   await act(async () => {
-    root.render(React.createElement(SessionRecoveryCard, { record: repairableRecord, copyText }))
+    root.render(React.createElement(SessionRecoveryCard, {
+      record: repairableRecord,
+      onStartNewChat: async () => { startedNewChats += 1 },
+      copyText,
+    }))
   })
   const card = container.querySelector('[data-session-recovery]')
   assert.ok(card, 'DeepView recovery card must render')
   assert.equal(card.getAttribute('data-status'), 'repairable')
   assert.equal(card.getAttribute('data-repairable'), 'true')
-  assert.match(card.textContent, /Session log needs offline repair/)
-  assert.match(card.textContent, /4x tool-result-outside-turn/)
-  assert.match(card.textContent, /--in-place/)
-  const buttons = [...card.querySelectorAll('.bt-q-foot button')]
-  assert.equal(buttons.length, 2)
-  await act(async () => { buttons[1].click() })
+  assert.equal(card.getAttribute('data-expanded'), 'false')
+  assert.match(card.textContent, /This chat history can’t be opened/)
+  assert.equal(card.querySelector('[data-sr-drawer]'), null, 'CLI details must be collapsed by default')
+  assert.doesNotMatch(card.textContent, /--in-place/, 'raw CLI command must stay hidden until expanded')
+
+  // Primary 1-click CTA starts a new chat cleanly
+  const startBtn = card.querySelector('.bt-q-foot .bt-q-submit')
+  assert.ok(startBtn, 'primary Start a new chat button must render when recoverable')
+  await act(async () => { startBtn.click() })
+  assert.equal(startedNewChats, 1)
+
+  // Expanding reveals offline repair details, command, path, and copy actions
+  const toggleBtn = card.querySelector('[data-sr-toggle]')
+  assert.ok(toggleBtn, 'Recover old history toggle must render')
+  await act(async () => { toggleBtn.click() })
+  assert.equal(card.getAttribute('data-expanded'), 'true')
+  const drawer = card.querySelector('[data-sr-drawer]')
+  assert.ok(drawer, 'offline repair drawer must open on toggle click')
+  assert.match(drawer.textContent, /4x tool-result-outside-turn/)
+  assert.match(drawer.textContent, /--in-place/)
+  const drawerBtns = [...drawer.querySelectorAll('.bt-sr-drawer-btns button')]
+  assert.equal(drawerBtns.length, 2)
+  await act(async () => { drawerBtns[1].click() })
   assert.equal(copied[0], repairableRecord.repairCommand)
-  await act(async () => { buttons[0].click() })
+  await act(async () => { drawerBtns[0].click() })
   assert.equal(copied[1], repairableRecord.checkCommand)
   const copyPathBtn = card.querySelector('.bt-sr-path button')
   assert.ok(copyPathBtn, 'log path row must expose a copy button')
   await act(async () => { copyPathBtn.click() })
   assert.equal(copied[2], repairableRecord.logPath)
 
-  // 2) Unverified state via SessionRecoveryCard
+  // 2) Unverified state via SessionRecoveryCard (no onStartNewChat -> only toggle button)
   await act(async () => {
     root.render(React.createElement(SessionRecoveryCard, {
-      record: { ...repairableRecord, status: 'unverified', repairable: false, violationSummary: 'none', reason: 'DSH rejected an unknown event.' },
+      record: { ...repairableRecord, sessionId: 's-unverified', status: 'unverified', repairable: false, violationSummary: 'none', reason: 'DSH rejected an unknown event.' },
       copyText,
     }))
   })
   const unverifiedCard = container.querySelector('[data-session-recovery]')
   assert.equal(unverifiedCard.getAttribute('data-status'), 'unverified')
-  assert.match(unverifiedCard.textContent, /Session log needs strict offline check/)
+  assert.equal(unverifiedCard.getAttribute('data-expanded'), 'false', 'switching sessions must collapse drawer')
+  assert.equal(unverifiedCard.querySelector('.bt-q-submit'), null, 'non-recoverable view must omit Start a new chat')
+  const unverifiedToggle = unverifiedCard.querySelector('.bt-q-foot button')
+  await act(async () => { unverifiedToggle.click() })
   assert.match(unverifiedCard.textContent, /DSH rejected an unknown event\./)
 
   // 3) DSH Desktop plugin flow (#3093): roster has no quarantine record yet, DSH `useSession`
   //    reports openState === 'error' with `stored log is corrupt: SessionFormatError: ...`.
-  //    SessionRecoveryTail inside RequestTail automatically calls inspectSessionRecovery(sessionId).
+  //    SessionRecoveryTail inside RequestTail automatically calls inspectSessionRecovery(sessionId)
+  //    and wires Start a new chat -> actions.recoverOpening(botId) when sessionId is the Bot's current chat.
   const inspectedIds = []
+  const recoveredBotIds = []
   const ctx = makeTailContext({
     sessionId: 's-main',
     botId: 'm1',
@@ -359,9 +386,15 @@ test('SessionRecoveryTail triggers host inspection on DSH plugin openError and r
         inspectedIds.push(id)
         return { sessionId: id, record: repairableRecord }
       },
+      recoverOpening: async (id) => {
+        recoveredBotIds.push(id)
+      },
     },
     hooks: {
-      useRoster: sel => sel({ corruptSessions: {} }),
+      useRoster: sel => sel({
+        byId: { m1: { id: 'm1', sessionId: 's-main', name: 'Chief' } },
+        corruptSessions: {},
+      }),
       useSession: sel => sel({
         openState: 'error',
         openError: {
@@ -393,7 +426,10 @@ test('SessionRecoveryTail triggers host inspection on DSH plugin openError and r
   const pluginCard = container.querySelector('[data-session-recovery]')
   assert.ok(pluginCard)
   assert.equal(pluginCard.getAttribute('data-status'), 'repairable')
-  assert.match(pluginCard.textContent, /4x tool-result-outside-turn/)
+  const pluginStartBtn = pluginCard.querySelector('.bt-q-foot .bt-q-submit')
+  assert.ok(pluginStartBtn, 'active Bot foreground session must expose Start a new chat')
+  await act(async () => { pluginStartBtn.click() })
+  assert.deepEqual(recoveredBotIds, ['m1'])
   assert.ok(TAIL_ORDER.SESSION_RECOVERY < TAIL_ORDER.MODEL_CHOICE)
 
   // 4) Probe cancellation recovery (P2-1): if rosterRecord arrives while an initial probe is
@@ -545,4 +581,90 @@ test('inspectCorruptSession fallback without sessionController.events ignores re
   const rec = await rt.inspectCorruptSession('s-corrupt-fallback')
   assert.equal(rec?.status, 'repairable')
   assert.equal(statCalls, 1, 'fallback probe must reuse its stat/scan result without a second read')
+})
+
+test('recover-session replaces a corrupt Bot foreground session with a fresh chat, clears quarantine, and leaves raw log bytes untouched', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-3093-recover-corrupt-'))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    workspaceId: 'ws-1',
+    mainBotIds: ['m1'],
+    revision: 1,
+    bots: {
+      m1: {
+        id: 'm1',
+        sessionId: 's-corrupt-bot',
+        name: 'Chief',
+        role: 'Lead researcher',
+        createdAt: 1,
+      },
+    },
+    rooms: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+  }))
+
+  const logPath = join(home, 's-corrupt-bot.v4.jsonl.zstd')
+  const header = { version: 4, id: 's-corrupt-bot', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
+  writeV4ZstdLog(logPath, header, makeRepairableOutOfTurnRows())
+  const bytesBefore = readFileSync(logPath)
+
+  const corruptErr = Object.assign(
+    new Error(`stored log is corrupt: SessionFormatError: tool/result is outside an open turn (raw log: ${logPath})`),
+    { name: 'SessionFormatError' },
+  )
+  ctx = fakeContext()
+  const workspaces = new Map([['ws-1', { id: 'ws-1', path: home }]])
+  let createdSeq = 0
+  ctx.workspaceRegistry = {
+    get: id => workspaces.get(id),
+    resolveByPath: async path => [...workspaces.values()].find(ws => ws.path === path),
+    create: async (path) => {
+      const ws = { id: `ws-${workspaces.size + 1}`, path }
+      workspaces.set(ws.id, ws)
+      return ws
+    },
+    archiveSession: async () => {},
+  }
+  ctx.sessionController = {
+    create: async () => ({ sessionId: `s-fresh-${++createdSeq}` }),
+    resolveAgent: async (id) => {
+      if (id === 's-corrupt-bot') return { error: corruptErr }
+      return {
+        agent: {
+          session: { id },
+          inbox: { nextStep: [], nextTurn: [] },
+          followup: () => {},
+          inject: () => {},
+        },
+      }
+    },
+    selectModel: async () => {},
+  }
+  ctx.sessionTitle = { rename: async () => {} }
+  ctx.sessionPersistence = {
+    stat: async (id) => (id === 's-corrupt-bot' ? { header, location: { kind: 'jsonl', path: logPath } } : undefined),
+  }
+
+  const rt = apply(ctx, { home })
+  await rt.load()
+  await rt.noteCorruptSession('s-corrupt-bot', corruptErr)
+  assert.equal(rt.corruptSessionOf('s-corrupt-bot')?.status, 'repairable')
+
+  const res = await rt.channelCall('recover-session', { botId: 'm1' })
+  assert.equal(res.ok, true, res.error?.message)
+  assert.equal(res.value.recovered, true)
+  assert.ok(res.value.sessionId && res.value.sessionId !== 's-corrupt-bot')
+  assert.equal(rt.chatOf('m1'), res.value.sessionId)
+  assert.equal(rt.botOf('m1')?.name, 'Chief')
+  assert.equal(rt.botOf('m1')?.role, 'Lead researcher')
+  assert.equal(rt.corruptSessionOf('s-corrupt-bot'), undefined, 'quarantine must clear once replaced by a fresh session')
+  assert.deepEqual(readFileSync(logPath), bytesBefore, 'raw corrupt log file must remain untouched on disk')
 })
