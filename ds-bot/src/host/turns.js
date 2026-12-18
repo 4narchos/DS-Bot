@@ -1620,21 +1620,27 @@ export function install(rt) {
     else next[id] = value
     activity = next
   }
-  // Active pre-turn preparation per session (e.g. cold session activation or MCP tool
-  // startup before message injection). Reference-counted so concurrent waiters keep
-  // status visible in existing work/activity views until the last one settles.
-  /** @type {Map<string, {count:number, since:number, note:string}>} */
+  // Active pre-turn preparation per session (e.g. cold MCP tool startup before
+  // message injection). Reference-counted so concurrent waiters keep status visible
+  // in existing work/activity views until the last one settles, pushing a live feed
+  // update on state transitions because desktop clients do not poll live views.
+  /** @type {Map<string, {count:number, since:number, note?:string}>} */
   const preparing = new Map()
-  const beginPreparing = (sessionId, note = 'Preparing tools') => {
+  const beginPreparing = (sessionId, note) => {
     if (typeof sessionId !== 'string' || sessionId === '') return () => {}
     let entry = preparing.get(sessionId)
+    const hasNote = typeof note === 'string' && note !== ''
+    let changed = false
     if (entry === undefined) {
-      entry = { count: 0, since: Date.now(), note }
+      entry = { count: 0, since: Date.now(), ...(hasNote ? { note } : {}) }
       preparing.set(sessionId, entry)
-    } else if (typeof note === 'string' && note !== '') {
+      changed = true
+    } else if (hasNote && entry.note !== note) {
       entry.note = note
+      changed = true
     }
     entry.count += 1
+    if (changed) rt.notifyLive?.()
     let done = false
     return () => {
       if (done) return
@@ -1642,6 +1648,7 @@ export function install(rt) {
       entry.count -= 1
       if (entry.count <= 0 && preparing.get(sessionId) === entry) {
         preparing.delete(sessionId)
+        rt.notifyLive?.()
       }
     }
   }
@@ -1832,6 +1839,7 @@ export function install(rt) {
     const text = `${deletedName} was deleted before it could answer your message.`
     const cancelReason = `${deletedName} was deleted before this work finished.`
     const waiting = new Map()
+    let clearedPreparing = false
     for (const id of sessionIds) {
       rt.abortRoomWaiters?.(id, { left: true })
       await stopSubagents(id)
@@ -1847,9 +1855,10 @@ export function install(rt) {
       stoppedToolJobSessions.delete(id)
       stoppedJobIdsBySession.delete(id)
       subagentJobParents.delete(id)
-      preparing.delete(id)
+      if (preparing.delete(id)) clearedPreparing = true
       setActivity(id, undefined)
     }
+    if (clearedPreparing) rt.notifyLive?.()
     // Stop all non-terminal SQLite works owned by this deleted Bot so parent callers wake immediately.
     const existingDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     const ownedExecutions = []
@@ -2021,7 +2030,12 @@ export function install(rt) {
       const owner = rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
       if (botId === undefined || bots[botId] !== undefined) continue
-      bots[botId] = { since: prep.since, tool: 'capabilities', note: prep.note, ...(owner ? { roomId: owner.roomId } : {}) }
+      bots[botId] = {
+        since: prep.since,
+        tool: 'capabilities',
+        ...(prep.note ? { note: prep.note } : {}),
+        ...(owner ? { roomId: owner.roomId } : {}),
+      }
     }
     return bots
   }
@@ -2070,7 +2084,13 @@ export function install(rt) {
     }
     for (const [id, prep] of preparing) {
       const owner = rt.groupOwners.get(id)
-      if (owner !== undefined) add(owner.roomId, owner.botId, { since: prep.since, tool: 'capabilities', note: prep.note })
+      if (owner !== undefined) {
+        add(owner.roomId, owner.botId, {
+          since: prep.since,
+          tool: 'capabilities',
+          ...(prep.note ? { note: prep.note } : {}),
+        })
+      }
     }
     return rooms
   }
@@ -4008,7 +4028,7 @@ export function install(rt) {
     stoppedSubagentParents.delete(sessionId)
     stoppedToolJobSessions.delete(sessionId)
     roomJobTurns.delete(sessionId)
-    preparing.delete(sessionId)
+    if (preparing.delete(sessionId)) rt.notifyLive?.()
     if ((rt.runningJobs?.(sessionId)?.length ?? 0) === 0) subagentJobParents.delete(sessionId)
     clearRunawayGuard(sessionId)
   }

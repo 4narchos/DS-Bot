@@ -1833,17 +1833,46 @@ export function install(rt) {
     preparation.run = execute()
     return preparation
   }
+  const hasPendingCapabilityWork = (agent, sessionId) => {
+    const bot = botOfSession(sessionId)
+    if (!bot) return false
+    let desired
+    try {
+      desired = desiredFor(agent, bot)
+    } catch {
+      return false
+    }
+    if (desired.size === 0) return false
+    const lib = library()
+    const agentMounts = mounts.get(agent)
+    for (const name of desired) {
+      const item = own(lib, name)
+      if (!item) continue
+      if (isUnapprovedStdio(item)) {
+        const status = sessionStatuses.get(bot.id)?.get(name)?.get(sessionId)
+        if (status?.state === 'needs-approval' && !agentMounts?.has(name)) continue
+      }
+      const reusable = reusableInflightMount(agent, bot, name, item)
+      if (reusable?.timedOut) continue
+      const mounted = agentMounts?.get(name)
+      if (mounted && mounted.active && mounted.settled && mounted.connectionKey === connectionKeyFor(item, bot.id)) {
+        continue
+      }
+      return true
+    }
+    return false
+  }
   // A run that outlasts the limit goes on in the background, and later requests for the
   // same Agent and settings do not wait for it again. Concurrent callers for the same
   // Agent coalesce single-flight; startup work stays off the foreground concurrency pool.
-  const prepare = async (agent, sessionId, { signal, background = false } = {}) => {
+  const prepare = async (agent, sessionId, { signal, background = false, foreground = false, silent = false } = {}) => {
     if (stopped || agents.get(sessionId)?.deref() !== agent) return
     signal?.throwIfAborted?.()
     safePruneAgent(agent)
     if (stopped || agents.get(sessionId)?.deref() !== agent) return
     const totalTimeoutMs = ensureTimeoutMs()
     const deadline = Date.now() + totalTimeoutMs
-    const isStartup = background || startupSessions.has(sessionId)
+    const isStartup = background || (!foreground && startupSessions.has(sessionId))
     let firstPass = true
     while (true) {
       if (!firstPass) {
@@ -1855,6 +1884,7 @@ export function install(rt) {
       const remainingMs = firstPass ? totalTimeoutMs : Math.max(0, deadline - Date.now())
       firstPass = false
       const key = preparationKeyFor(agent, sessionId)
+      const needsPreparing = !isStartup && !silent && hasPendingCapabilityWork(agent, sessionId)
       let preparation = preparations.get(agent)
       const shouldPromoteQueued = !isStartup && preparation?.timedOut && !preparation.started && !preparation.retained
       // A request after a settings, secret, or pack change — or when any non-timed-out sibling
@@ -1865,7 +1895,7 @@ export function install(rt) {
       }
       if (preparation.timedOut) return
       preparation.waiters += 1
-      const endPreparing = !isStartup ? rt.beginPreparing?.(sessionId, 'Preparing tools') : undefined
+      const endPreparing = needsPreparing ? rt.beginPreparing?.(sessionId) : undefined
       let outcome
       let failed = false
       let firstTimeout = false
@@ -1939,9 +1969,10 @@ export function install(rt) {
     const bot = botOfSession(sessionId)
     if (!bot) return
     if ((bot.capabilities ?? []).length === 0 && !loaded.get(sessionId)?.size && !mounts.get(agents.get(sessionId)?.deref())?.size) return
-    const agent = await resolveCapabilityAgent(sessionId, { options, rethrowTimeouts: true })
+    const { silent, ...resolveOpts } = options ?? {}
+    const agent = await resolveCapabilityAgent(sessionId, { options: resolveOpts, rethrowTimeouts: true })
     if (stopped || !agent) return
-    await prepare(agent, sessionId)
+    await prepare(agent, sessionId, { foreground: true, silent: silent === true })
   }
   const effectRegistered = new WeakSet()
   const releaseTrackedSession = (sessionId, agent) => {
@@ -2100,11 +2131,12 @@ export function install(rt) {
       metrics.totalMs = Math.max(0, Math.round(performance.now() - totalStartedAt))
       metrics.degraded = metrics.timedOut + metrics.failed
       startupTelemetry = { ...metrics }
+      if (metrics.bots === 0) return
       const summary = formatStartupTelemetry(metrics)
       ctx.logger?.info?.('ds-bot: startup capabilities %s', summary)
-      if (metrics.capBots > 0 || (metrics.bots > 0 && metrics.totalMs >= 500)) {
+      if (metrics.degraded > 0 || metrics.timedOut > 0 || metrics.failed > 0) {
         rt.noteFailure?.({
-          level: metrics.degraded > 0 ? 'warn' : 'info',
+          level: 'warn',
           source: 'startup',
           text: `startup capabilities ${summary}`,
         })

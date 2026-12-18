@@ -3267,34 +3267,103 @@ test('33. #1406 cold-start stage-level startup telemetry records counts, timings
   }
 })
 
-test('34. #1406 foreground ensureCapabilities exposes Preparing tools via turns workView and clears on settle', async (t) => {
+test('34. #1406 foreground ensureCapabilities exposes tool=capabilities without hardcoded note, notifies live feed, skips zero-cap/warm/silent paths, and clears on settle', async (t) => {
   const state = startupTeam({ worker: 'slow-fg' })
   state.rooms = {}
   const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
+  let liveNotifies = 0
   const env = await setup({
     state,
     beforeLoad: ({ ctx, rt, mounts, skills }) => {
       ctx.agents = { get: () => undefined }
+      const origNotify = rt.notifyLive
+      rt.notifyLive = () => {
+        liveNotifies += 1
+        origNotify?.()
+      }
       const worker = testAgent('worker', mounts, skills, {
         awaitMount: async () => {
           entered.resolve()
           await release.promise
         },
       })
-      rt.resolveAgent = async () => worker
+      const chief = testAgent('chief', mounts, skills)
+      rt.resolveAgent = async sid => (sid === 'worker' ? worker : chief)
     },
   })
   t.after(async () => { release.resolve(); await env.dispose() })
 
+  // Zero-capability Bot (`chief`) must never trigger beginPreparing or notifyLive.
+  await env.rt.ensureCapabilities('chief')
+  assert.equal(liveNotifies, 0, 'zero-capability Bot must not notify live feed')
+  assert.equal(env.rt.workView().chief, undefined)
+
+  // Foreground mount on Bot with capability triggers workView + activityView + notifyLive.
   const pending = env.rt.ensureCapabilities('worker')
   await withinBudget(entered.promise, 1000, 'foreground mount never entered')
-  assert.equal(env.rt.workView().worker?.note, 'Preparing tools')
   assert.equal(env.rt.workView().worker?.tool, 'capabilities')
+  assert.equal(env.rt.workView().worker?.note, undefined, 'host must omit hardcoded English note')
   assert.equal(env.rt.activityView().worker, 'working')
+  assert.equal(liveNotifies, 1, 'beginPreparing must notify live feed on start')
 
   release.resolve()
   await withinBudget(pending, 1000, 'foreground ensureCapabilities never settled')
   assert.equal(env.rt.workView().worker, undefined)
   assert.equal(env.rt.activityView().worker, undefined)
+  assert.equal(liveNotifies, 2, 'endPreparing must notify live feed on settle')
+
+  // Warm follow-up ensureCapabilities when all capabilities are already settled must not flash preparing.
+  await env.rt.ensureCapabilities('worker')
+  assert.equal(liveNotifies, 2, 'already-settled capabilities must not re-trigger beginPreparing')
+})
+
+test('35. #1406 startup telemetry stays quiet when bots === 0 and keeps healthy startups out of diagnostics error buffer', async (t) => {
+  // 1. Empty team (0 Bots): telemetry is recorded, but neither logger.info nor diagnostics is written.
+  const emptyInfoLogs = []
+  const emptyState = { version: 1, mainBotIds: [], bots: {}, rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, revision: 1 }
+  const emptyEnv = await setup({
+    state: emptyState,
+    beforeLoad: ({ ctx }) => {
+      ctx.agents = { get: () => undefined }
+      ctx.logger.info = (...args) => emptyInfoLogs.push(format(...args))
+    },
+  })
+  t.after(() => emptyEnv.dispose())
+  const emptyDeadline = Date.now() + 2000
+  while (emptyEnv.rt.capabilityStartupTelemetry() === null) {
+    if (Date.now() >= emptyDeadline) throw new Error('empty startup telemetry was never recorded')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(emptyEnv.rt.capabilityStartupTelemetry().bots, 0)
+  assert.equal(emptyInfoLogs.some(line => line.includes('startup capabilities')), false, '0-Bot startup must not emit noisy info logs')
+  assert.equal((await emptyEnv.rt.diagnostics.entries()).some(entry => entry.source === 'startup'), false, '0-Bot startup must not write diagnostics')
+
+  // 2. Healthy team with capabilities (degraded === 0): logs ctx.logger.info only, never pollutes diagnostics buffer.
+  const healthyInfoLogs = []
+  const healthyState = startupTeam({ chief: 'healthy-cap' })
+  healthyState.rooms = {}
+  const healthyEnv = await setup({
+    state: healthyState,
+    beforeLoad: ({ ctx, mounts, skills }) => {
+      ctx.logger.info = (...args) => healthyInfoLogs.push(format(...args))
+      const chief = testAgent('chief', mounts, skills)
+      ctx.agents = { get: id => (id === 'chief' ? chief : undefined) }
+    },
+  })
+  t.after(() => healthyEnv.dispose())
+  const healthyDeadline = Date.now() + 2000
+  while (healthyEnv.rt.capabilityStartupTelemetry() === null) {
+    if (Date.now() >= healthyDeadline) throw new Error('healthy startup telemetry was never recorded')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const telemetry = healthyEnv.rt.capabilityStartupTelemetry()
+  assert.equal(telemetry.bots, 3)
+  assert.equal(telemetry.capBots, 1)
+  assert.equal(telemetry.degraded, 0)
+  assert.equal(telemetry.timedOut, 0)
+  assert.equal(telemetry.failed, 0)
+  assert.ok(healthyInfoLogs.some(line => line.includes('startup capabilities') && line.includes('degraded=0')), 'healthy startup must still log structured info telemetry')
+  const diagEntries = await healthyEnv.rt.diagnostics.entries()
+  assert.equal(diagEntries.some(entry => entry.source === 'startup'), false, 'healthy startup must not pollute diagnostics failure ring buffer')
 })

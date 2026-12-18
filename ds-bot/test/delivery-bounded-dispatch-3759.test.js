@@ -205,25 +205,36 @@ const IS_WINDOWS_CI = process.platform === 'win32'
 const WINDOWS_IO_SLACK_MS = IS_WINDOWS_CI ? 1000 : 0
 const withIoSlack = (budgetMs) => budgetMs + WINDOWS_IO_SLACK_MS
 
-test('Issue #3759 (no silent MCP degrade + visible status): delivery waits for MCP preparation, exposes Preparing tools via turns work/activity views, clears cleanly, and logs redacted stage timings', async () => {
+test('Issue #3759 (no silent MCP degrade + visible status): delivery waits for MCP preparation, exposes tool=capabilities without hardcoded English note, notifies live feed, clears cleanly, and logs redacted stage timings', async () => {
   const unhandled = trackUnhandledRejections()
   const capEntered = Promise.withResolvers()
   const capRelease = Promise.withResolvers()
   let toolsReady = false
   let toolsReadyAtInjection = false
   let ensureCalls = 0
+  let liveNotifications = 0
+  let receivedSilentOpt
+  let rtRef
   const { rt, agents, warns, flushes, leaseState } = makeHarness('wake-wait-visible', {
     withTurns: true,
-    ensureCapabilities: async () => {
+    ensureCapabilities: async (sid, opts) => {
       ensureCalls += 1
-      capEntered.resolve()
-      await capRelease.promise
-      toolsReady = true
+      receivedSilentOpt = opts?.silent
+      const end = opts?.silent === true ? undefined : rtRef.beginPreparing?.(sid)
+      try {
+        capEntered.resolve()
+        await capRelease.promise
+        toolsReady = true
+      } finally {
+        end?.()
+      }
     },
     rt: {
       deliverySlowLogMs: 25,
+      notifyLive: () => { liveNotifications += 1 },
     },
   })
+  rtRef = rt
   const origFollowup = agents.get('gb').followup.bind(agents.get('gb'))
   agents.get('gb').followup = (msg, opts) => {
     toolsReadyAtInjection = toolsReady
@@ -251,13 +262,17 @@ test('Issue #3759 (no silent MCP degrade + visible status): delivery waits for M
   assert.equal(settled, false, 'delivery must NOT silently skip MCP preparation before tools are ready')
   assert.equal(agents.get('gb').followups.length, 0, 'message must not be injected while MCP tools are still mounting')
 
-  // Existing work/activity views must show visible preparation status while waiting.
+  // Existing work/activity views must show visible preparation status without hardcoded English note,
+  // and live feed must have been notified immediately on entry.
+  assert.equal(receivedSilentOpt, undefined)
+  assert.equal(liveNotifications, 1, 'beginPreparing must push a live feed update on start')
   assert.equal(rt.activityView().b, 'working')
-  assert.equal(rt.workView().b?.note, 'Preparing tools')
   assert.equal(rt.workView().b?.tool, 'capabilities')
+  assert.equal(rt.workView().b?.note, undefined, 'host must not hardcode English note on capabilities work entry')
   assert.equal(rt.workView().b?.roomId, 'r1')
   assert.equal(rt.roomWorkView().r1?.[0]?.botId, 'b')
-  assert.equal(rt.roomWorkView().r1?.[0]?.note, 'Preparing tools')
+  assert.equal(rt.roomWorkView().r1?.[0]?.tool, 'capabilities')
+  assert.equal(rt.roomWorkView().r1?.[0]?.note, undefined)
 
   capRelease.resolve()
   const exchangeId = await waitWithin(pending, withIoSlack(500), 'delivery must finish once MCP tools are ready')
@@ -272,7 +287,8 @@ test('Issue #3759 (no silent MCP degrade + visible status): delivery waits for M
   assert.equal(leaseState.released, 1)
   assert.equal(leaseState.active.size, 0)
 
-  // Preparation status must be cleared immediately once preparation finishes.
+  // Preparation status must be cleared immediately once preparation finishes, notifying live feed.
+  assert.equal(liveNotifications, 2, 'endPreparing must push a live feed update on clear')
   assert.equal(rt.activityView().b, undefined)
   assert.equal(rt.workView().b, undefined)
   assert.equal(rt.roomWorkView().r1, undefined)
@@ -291,16 +307,29 @@ test('Issue #3759 (no silent MCP degrade + visible status): delivery waits for M
     assert.equal(line.includes('sk-testplaceholder123456'), false)
   }
 
-  // Zero-wake silent note fallback must NOT flash Preparing tools in work/activity views.
+  // Zero-wake silent note fallback must pass silent: true and NOT flash Preparing tools in work/activity views.
   const silentEntered = Promise.withResolvers()
   const silentRelease = Promise.withResolvers()
+  let silentOptSeen
+  let silentLiveNotifies = 0
+  let silentRtRef
   const hSilent = makeHarness('wake-false-no-flash', {
     withTurns: true,
-    ensureCapabilities: async () => {
-      silentEntered.resolve()
-      await silentRelease.promise
+    ensureCapabilities: async (sid, opts) => {
+      silentOptSeen = opts?.silent
+      const end = opts?.silent === true ? undefined : silentRtRef.beginPreparing?.(sid)
+      try {
+        silentEntered.resolve()
+        await silentRelease.promise
+      } finally {
+        end?.()
+      }
+    },
+    rt: {
+      notifyLive: () => { silentLiveNotifies += 1 },
     },
   })
+  silentRtRef = hSilent.rt
   const silentPending = hSilent.rt.deliver({
     fromId: 'a',
     toId: 'b',
@@ -311,12 +340,71 @@ test('Issue #3759 (no silent MCP degrade + visible status): delivery waits for M
     text: 'Silent context note',
   })
   await waitWithin(silentEntered.promise, 500, 'silent fallback ensureCapabilities started')
+  assert.equal(silentOptSeen, true, 'wake:false fallback must pass silent: true to ensureCapabilities')
+  assert.equal(silentLiveNotifies, 0, 'wake:false must not notify live feed for preparing')
   assert.equal(hSilent.rt.activityView().b, undefined, 'wake:false must not mark Bot working')
   assert.equal(hSilent.rt.workView().b, undefined, 'wake:false must not show Preparing tools')
   silentRelease.resolve()
   await waitWithin(silentPending, withIoSlack(500), 'silent fallback finished')
   assert.equal(hSilent.agents.get('dm-b').notes.length, 1)
   assert.deepEqual(unhandled, [])
+})
+
+test('Issue #3759 (turns.beginPreparing live notifications): notifies live feed on entry, release, releaseBot, and forgetSessionTurn with ref-counting', async () => {
+  let liveNotifies = 0
+  const { rt } = makeHarness('turns-begin-preparing-notify', {
+    withTurns: true,
+    rt: {
+      notifyLive: () => { liveNotifies += 1 },
+    },
+  })
+
+  // First caller adds preparing entry -> notifies once; second overlapping caller keeps entry -> no extra notify.
+  const end1 = rt.beginPreparing('dm-b')
+  assert.equal(liveNotifies, 1)
+  assert.equal(rt.workView().b?.tool, 'capabilities')
+  assert.equal(rt.workView().b?.note, undefined)
+  assert.equal(rt.activityView().b, 'working')
+
+  const end2 = rt.beginPreparing('dm-b')
+  assert.equal(liveNotifies, 1, 'overlapping caller without note change must not spam notifyLive')
+
+  // First release decrements refcount from 2 to 1 -> entry stays active, no clear notify yet.
+  end1()
+  assert.equal(liveNotifies, 1)
+  assert.equal(rt.workView().b?.tool, 'capabilities')
+
+  // Duplicate release is a no-op.
+  end1()
+  assert.equal(liveNotifies, 1)
+
+  // Final release removes entry -> notifies once and clears views.
+  end2()
+  assert.equal(liveNotifies, 2)
+  assert.equal(rt.workView().b, undefined)
+  assert.equal(rt.activityView().b, undefined)
+
+  // forgetSessionTurn notifies only when an active preparing entry was actually deleted.
+  rt.forgetSessionTurn('dm-b')
+  assert.equal(liveNotifies, 2, 'forgetSessionTurn without preparing entry must not notify')
+  const endForgotten = rt.beginPreparing('dm-b')
+  assert.equal(liveNotifies, 3)
+  rt.forgetSessionTurn('dm-b')
+  assert.equal(liveNotifies, 4, 'forgetSessionTurn deleting active preparing entry must notifyLive')
+  assert.equal(rt.workView().b, undefined)
+  endForgotten()
+  assert.equal(liveNotifies, 4, 'stale release after forgetSessionTurn must not double-notify')
+
+  // releaseBot notifies only when an active preparing entry was actually deleted.
+  await rt.releaseBot('b', ['dm-b'])
+  assert.equal(liveNotifies, 4, 'releaseBot without preparing entry must not notify')
+  const endReleased = rt.beginPreparing('dm-b')
+  assert.equal(liveNotifies, 5)
+  await rt.releaseBot('b', ['dm-b'])
+  assert.equal(liveNotifies, 6, 'releaseBot deleting active preparing entry must notifyLive')
+  assert.equal(rt.workView().b, undefined)
+  endReleased()
+  assert.equal(liveNotifies, 6, 'stale release after releaseBot must not double-notify')
 })
 
 test('Issue #3759 (single capabilities source of truth): real capabilities.js coalesces concurrent deliveries, isolates hung MCPs on their own timeout without skipping healthy MCPs, and clears Preparing tools', async () => {
@@ -387,7 +475,7 @@ test('Issue #3759 (single capabilities source of truth): real capabilities.js co
     },
   }
   const origGet = ctx.get?.bind(ctx)
-  ctx.agents = new Map([['gb', agent]])
+  ctx.agents = new Map()
   ctx.get = name => (name === 'agents' ? ctx.agents : (name === 'loader' ? { import: async () => mcpPlugin } : origGet?.(name)))
   ctx.sessions = { ...ctx.sessions, flush: async () => true }
 
@@ -400,17 +488,52 @@ test('Issue #3759 (single capabilities source of truth): real capabilities.js co
   })
   rt.warn = (...args) => { warns.push(format(...args)) }
   rt.capabilityEnsureTimeoutMs = 120
-  rt.resolveAgent = async sid => (sid === 'gb' ? agent : makeFakeAgent(sid))
+  let liveNotifies = 0
+  let firstLiveNotify = Promise.withResolvers()
+  const origNotifyLive = rt.notifyLive
+  rt.notifyLive = () => {
+    liveNotifies += 1
+    firstLiveNotify.resolve()
+    origNotifyLive?.()
+  }
+  const zeroCapEntered = Promise.withResolvers()
+  const zeroCapRelease = Promise.withResolvers()
+  const zeroCapAgent = makeFakeAgent('dm-a')
+  rt.resolveAgent = async (sid) => {
+    if (sid === 'gb') {
+      ctx.agents.set('gb', agent)
+      return agent
+    }
+    if (sid === 'dm-a') {
+      zeroCapEntered.resolve()
+      await zeroCapRelease.promise
+      return zeroCapAgent
+    }
+    return makeFakeAgent(sid)
+  }
   await rt.load()
   await rt.loadSecrets()
 
-  // Two concurrent deliveries coalesce onto ONE capabilities.js preparation.
+  // Cold-activating a zero-capability Bot (`a`) must NEVER flash preparing status or notifyLive.
+  const zeroDelivery = rt.deliver({ fromId: 'b', toId: 'a', sessionId: 'dm-a', role: 'request', exchangeId: 'ex-zero-cap', text: 'hello zero-cap' })
+  await waitWithin(zeroCapEntered.promise, 1000, 'zero-cap cold activation started')
+  assert.equal(rt.workView().a, undefined, 'zero-capability Bot cold activation must not expose capabilities work')
+  assert.equal(rt.activityView().a, undefined, 'zero-capability Bot cold activation must not mark working')
+  assert.equal(liveNotifies, 0, 'zero-capability Bot cold activation must not trigger preparing notifyLive')
+  zeroCapRelease.resolve()
+  await waitWithin(zeroDelivery, withIoSlack(500), 'zero-cap delivery settled')
+  assert.equal(zeroCapAgent.followups.length, 1)
+  assert.equal(liveNotifies, 0)
+
+  // Two concurrent deliveries to cold `gb` coalesce onto ONE capabilities.js preparation.
   const d1 = rt.deliver({ fromId: 'a', toId: 'b', sessionId: 'gb', roomId: 'r1', role: 'room', exchangeId: 'ex-ssot-1', text: 'first' })
   const d2 = rt.deliver({ fromId: 'a', toId: 'b', sessionId: 'gb', roomId: 'r1', role: 'room', exchangeId: 'ex-ssot-2', text: 'second' })
-  await waitWithin(healthyStarted.promise, 1000, 'healthy MCP mount starts')
+  await waitWithin(Promise.all([healthyStarted.promise, firstLiveNotify.promise]), 1000, 'healthy MCP mount and foreground preparing status start')
 
   assert.equal(rt.roomWorkView().r1?.[0]?.botId, 'b')
-  assert.equal(rt.roomWorkView().r1?.[0]?.note, 'Preparing tools')
+  assert.equal(rt.roomWorkView().r1?.[0]?.tool, 'capabilities')
+  assert.equal(rt.roomWorkView().r1?.[0]?.note, undefined, 'capabilities preparation must omit hardcoded English note')
+  assert.ok(liveNotifies >= 1, 'real capabilities.js preparation must trigger notifyLive on entry')
 
   // Let healthy MCP finish well within capabilityEnsureTimeoutMs; hung MCP hits 120ms and is isolated.
   releaseHealthy.resolve()
@@ -423,6 +546,7 @@ test('Issue #3759 (single capabilities source of truth): real capabilities.js co
   assert.equal(agent.followups.length, 2)
   assert.equal(rt.workView().b, undefined, 'Preparing tools clears after settlement')
   assert.equal(rt.roomWorkView().r1, undefined)
+  assert.ok(liveNotifies >= 2, 'real capabilities.js preparation must trigger notifyLive on settlement')
   assert.ok(warns.some(line => line.includes('capability mount for gb did not finish within 120ms')), `expected capabilities.js timeout warning, got:\n${warns.join('\n')}`)
 
   // Reordering distinct HTTP headers does not spuriously invalidate capabilities.js's canonical key
