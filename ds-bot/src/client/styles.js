@@ -1802,6 +1802,22 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-event-whole>span:first-child{margin-right:2px}
 /* One button cannot wrap like separate parts, so a long name is cut to fit the chat. */
 .bt-event-whole>.bt-event-name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-event-group{display:flex;flex-direction:column;align-items:center;gap:4px;margin:4px 0;min-width:0;max-width:100%}
+.bt-event-group-toggle{display:inline-flex;align-items:center;gap:6px;max-width:min(520px,100%);min-height:26px;padding:3px 9px 3px 8px;border:0;border-radius:999px;background:color-mix(in srgb,var(--bt-ink) 4%,transparent);box-shadow:inset 0 0 0 .5px var(--bt-line);color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;cursor:pointer;box-sizing:border-box;transition:background-color .12s ease,color .12s ease,box-shadow .12s ease}
+.bt-event-group-toggle:hover{background:var(--bt-hover);box-shadow:inset 0 0 0 .5px var(--bt-line-2);color:var(--bt-ink)}
+.bt-event-group-toggle:active{background:var(--bt-active)}
+.bt-event-group-toggle:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-event-group-marks{flex:none;display:inline-flex;align-items:center}
+.bt-event-group-mark{display:inline-flex;border-radius:50%;box-shadow:0 0 0 1.5px var(--bt-pane,var(--bt-main))}
+.bt-event-group-mark+.bt-event-group-mark{margin-left:-4px}
+.bt-event-group-label{flex:none;font-weight:500;color:inherit;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bt-event-group-sep{flex:none;color:var(--bt-ink-3);opacity:.7}
+.bt-event-group-preview{flex:0 1 auto;min-width:0;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-event-group-chev{flex:none;display:inline-flex;align-items:center;color:var(--bt-ink-3);transition:transform .14s ease}
+.bt-event-group-chev svg{width:12px;height:12px}
+.bt-event-group[data-open] .bt-event-group-chev{transform:rotate(180deg);color:var(--bt-ink-2)}
+.bt-event-group-list{display:flex;flex-direction:column;align-items:center;gap:2px;width:fit-content;max-width:min(540px,100%);padding:6px 10px;border-radius:12px;background:color-mix(in srgb,var(--bt-ink) 2.5%,transparent);box-shadow:inset 0 0 0 .5px var(--bt-line);box-sizing:border-box}
+.bt-event-group-list>.bt-event,.bt-event-group-list>.dsb-tool-wrap>.bt-event{margin:0}
 /* Keep message tools outside paint containment; keep newest tail rows laid out at true height. */
 .bt-bubble,.bt-ububble{content-visibility:auto;contain-intrinsic-size:auto 160px}
 [data-bt-flow]>:nth-last-child(-n+12):not(.bt-earlier) :is(.bt-bubble,.bt-ububble){content-visibility:visible}
@@ -1987,8 +2003,11 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-reading-menu>button[data-depth="2"]{padding-left:32px}
 .bt-reading-menu>button[aria-current=true]{color:var(--bt-accent);font-weight:500}
 @media (prefers-reduced-motion:reduce){.bt-reading{animation:none}}
-.bt-new-sep{display:flex;align-items:center;gap:8px;margin:14px 0 8px;padding:2px 0;font-size:11px;line-height:14px;font-weight:500;letter-spacing:.02em;text-transform:uppercase;color:var(--bt-accent);font-family:var(--bt-font)}
-.bt-new-sep::before,.bt-new-sep::after{content:"";flex:1;height:1px;background:color-mix(in srgb,var(--bt-accent) 20%,transparent)}
+.bt-new-sep{display:flex;align-items:center;gap:10px;margin:14px 0 8px;padding:2px 0;font-size:11px;line-height:14px;font-weight:500;letter-spacing:.02em;color:color-mix(in srgb,var(--bt-accent) 76%,var(--bt-ink-2));font-family:var(--bt-font)}
+.bt-new-sep>span{flex:none;padding:2px 9px;border-radius:999px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);box-shadow:inset 0 0 0 .5px color-mix(in srgb,var(--bt-accent) 18%,transparent)}
+.bt-new-sep::before,.bt-new-sep::after{content:"";flex:1;height:1px}
+.bt-new-sep::before{background:linear-gradient(to right,transparent 0%,color-mix(in srgb,var(--bt-accent) 16%,transparent) 68%,color-mix(in srgb,var(--bt-accent) 24%,transparent) 100%)}
+.bt-new-sep::after{background:linear-gradient(to left,transparent 0%,color-mix(in srgb,var(--bt-accent) 16%,transparent) 68%,color-mix(in srgb,var(--bt-accent) 24%,transparent) 100%)}
 .bt-open-new{display:flex;flex-direction:column}
 .bt-open-new .bt-new-sep{margin:18px 0 0}
 .bt-open-new .bt-time-sep{height:16px;margin:32px 0 2px}
