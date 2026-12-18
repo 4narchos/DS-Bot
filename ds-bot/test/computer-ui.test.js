@@ -41,7 +41,7 @@ const react = {
 }
 const run = (code, sandbox) => {
   const module = { exports: {} }
-  runInNewContext(code, { module, exports: module.exports, require: (name) => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}), ...sandbox }, { filename: 'bundle.cjs' })
+  runInNewContext(code, { module, exports: module.exports, URL, require: (name) => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}), ...sandbox }, { filename: 'bundle.cjs' })
   return module.exports
 }
 const mod = run(outputFiles[0].text)
@@ -346,12 +346,54 @@ test('a computer call row names the app and the action', () => {
   const timeline = body.props.children[0]
   const appPills = timeline.props.children.map(step => step.props.children[1].props.children[0].props.children[0]).filter(Boolean)
   assert.equal(appPills.length, 1)
-  assert.equal(appPills[0].props.children, 'Chrome')
+  assert.equal(appPills[0].props.name, 'Chrome')
   const foot = body.props.children[2]
   const openBtn = foot.props.children
   assert.equal(openBtn.type, 'button')
   openBtn.props.onClick()
   assert.deepEqual(opened, ['s-w1', 'computer'])
+})
+
+test('ComputerRunRow extracts website targets and renders app/site icons with graceful fallback', () => {
+  const calls = [
+    { kind: 'tool-result', name: 'cua', callId: 'w1', argsRaw: '{"method":"getApp","params":{"selector":"Google Chrome"}}', content: [] },
+    { kind: 'tool-result', name: 'cua', callId: 'w2', argsRaw: '{"method":"typeText","params":{"app":"Google Chrome","text":"https://docs.google.com/forms/d/e/abc/viewform"}}', content: [] },
+    { kind: 'tool-result', name: 'cua', callId: 'w3', argsRaw: '{"method":"click","params":{"app":"Google Chrome","x":200,"y":120}}', content: [{ type: 'text', text: '{"url":"https://docs.google.com/forms/d/e/abc/viewform"}' }] },
+  ]
+  const liveFavicon = 'data:image/png;base64,FAVICON'
+  const tree = render('ComputerRunRow', {
+    sessionId: 's-w1',
+    calls,
+    defaultOpen: true,
+    roster: { byId: { 's-w1': { id: 'w1', name: 'Chief' } } },
+    actions: {},
+    hooks: {
+      useComputer: map => map({ bots: {} }),
+      useBrowserPages: map => map({ tab1: { url: 'https://docs.google.com/forms/d/e/abc/viewform', favicon: liveFavicon } }),
+    },
+  })
+  const all = texts(tree)
+  assert.ok(all.includes('docs.google.com'), `expected primary site host in summary: ${JSON.stringify(all)}`)
+  assert.ok(all.includes('3 steps'))
+  // Head marks component receives both app and site targets; unwrapping it renders the live site favicon img.
+  const head = tree.props.children[0]
+  const headMarksNode = head.props.children[0]
+  assert.deepEqual(JSON.parse(JSON.stringify(headMarksNode.props.targets)), [
+    { kind: 'app', target: 'Google Chrome' },
+    { kind: 'site', target: 'https://docs.google.com' },
+  ])
+  const renderedMarks = headMarksNode.type(headMarksNode.props)
+  assert.equal(renderedMarks.props.children.type, 'img')
+  assert.equal(renderedMarks.props.children.props.src, liveFavicon)
+
+  // Expanded timeline deduplicates consecutive site badges across steps 2 and 3.
+  const timeline = tree.props.children[1].props.children[0]
+  const siteBadges = timeline.props.children.map(step => step.props.children[1].props.children[0].props.children[1]).filter(Boolean)
+  assert.equal(siteBadges.length, 1)
+  assert.equal(siteBadges[0].props.site.host, 'docs.google.com')
+  const renderedSiteBadge = siteBadges[0].type(siteBadges[0].props)
+  assert.equal(renderedSiteBadge.props.children[0].type, 'img')
+  assert.equal(renderedSiteBadge.props.children[0].props.src, liveFavicon)
 })
 
 test('ComputerView formats recent step actions into human labels', () => {

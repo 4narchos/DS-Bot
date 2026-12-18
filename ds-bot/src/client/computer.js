@@ -10,7 +10,7 @@ import { AppAccessCard } from './approval-card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
 import { t } from './i18n.js'
-import { ChevronDownIcon, MonitorIcon } from './icons.js'
+import { ChevronDownIcon, GlobeIcon, MonitorIcon } from './icons.js'
 import { SelectMenu } from './select-menu.js'
 import { contentText, toolArgs, toolName } from './text.js'
 
@@ -269,7 +269,7 @@ const readCuaParams = (arg, argValue) => {
   // Native driver calls (`cua_driver_native__*`) carry their arguments at top level.
   const top = {}
   let found = false
-  for (const key of ['app', 'appName', 'app_name', 'selector', 'name', 'text', 'value', 'keys', 'key', 'element', 'menuPath', 'x', 'y', 'direction', 'query']) {
+  for (const key of ['app', 'appName', 'app_name', 'selector', 'name', 'url', 'href', 'uri', 'site', 'domain', 'text', 'value', 'keys', 'key', 'element', 'menuPath', 'x', 'y', 'direction', 'query']) {
     const val = argValue(key)
     if (val !== undefined) {
       top[key] = val
@@ -277,6 +277,60 @@ const readCuaParams = (arg, argValue) => {
     }
   }
   return found ? top : null
+}
+const parseWebTarget = (raw, allowBareDomain = false) => {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.length > 2048) return null
+  let candidate = null
+  if (/^https?:\/\//i.test(trimmed)) {
+    candidate = trimmed
+  } else if (allowBareDomain && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/:?#].*)?$/i.test(trimmed)) {
+    candidate = `https://${trimmed}`
+  }
+  if (!candidate) return null
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    const host = parsed.hostname.replace(/^www\./i, '')
+    if (!host || !host.includes('.')) return null
+    return { origin: parsed.origin, host }
+  } catch {
+    return null
+  }
+}
+const extractUrlFromText = (text) => {
+  if (typeof text !== 'string') return null
+  const match = /https?:\/\/[^\s"'<>)\]]+/i.exec(text)
+  return match ? parseWebTarget(match[0], false) : null
+}
+const extractCallSite = (params, call) => {
+  if (params) {
+    for (const key of ['url', 'href', 'uri', 'origin']) {
+      const hit = parseWebTarget(params[key], false)
+      if (hit) return hit
+    }
+    for (const key of ['site', 'domain']) {
+      const hit = parseWebTarget(params[key], true)
+      if (hit) return hit
+    }
+    const fromText = extractUrlFromText(params.text) ?? extractUrlFromText(params.value)
+    if (fromText) return fromText
+  }
+  const rawResult = contentText(call?.content).trim()
+  if (rawResult.startsWith('{') && rawResult.length <= 16_384) {
+    try {
+      const parsed = JSON.parse(rawResult)
+      if (parsed && typeof parsed === 'object') {
+        const hit = parseWebTarget(parsed.url, false)
+          ?? parseWebTarget(parsed.pageUrl, false)
+          ?? parseWebTarget(parsed.window?.url, false)
+          ?? parseWebTarget(parsed.tab?.url, false)
+        if (hit) return hit
+      }
+    } catch {}
+  }
+  return null
 }
 const joinStringItems = (list, sep) => {
   if (!Array.isArray(list)) return ''
@@ -329,6 +383,7 @@ const describeComputerCall = (call, stepMap) => {
       ? String(params.selector ?? params.name).trim()
       : undefined)
   const app = stepApp ?? paramApp
+  const site = extractCallSite(params, call)
   const action = actionName(method)
   const detail = stepDetail(method, params, app)
   const settled = call?.kind === 'tool-result' || call?.phase === 'result'
@@ -337,14 +392,107 @@ const describeComputerCall = (call, stepMap) => {
   const shot = (call?.content ?? []).find(block => (block?.type === 'image' || block?.type === 'file') && block.attachment !== undefined)?.attachment
   return {
     app,
+    site,
     action,
     detail,
-    summary: [app, action, detail].filter(Boolean).join(' · '),
+    summary: [app ?? site?.host, action, detail].filter(Boolean).join(' · '),
     running: !settled,
     failed,
     errorHint,
     shot,
   }
+}
+
+const TARGET_ICON_CACHE = new Map()
+const TARGET_ICON_FLIGHT = new Map()
+const TARGET_ICON_CACHE_MAX = 128
+
+const cacheTargetIcon = (key, dataUrl) => {
+  if (TARGET_ICON_CACHE.has(key)) TARGET_ICON_CACHE.delete(key)
+  TARGET_ICON_CACHE.set(key, dataUrl)
+  if (TARGET_ICON_CACHE.size > TARGET_ICON_CACHE_MAX) {
+    const oldest = TARGET_ICON_CACHE.keys().next().value
+    if (oldest !== undefined) TARGET_ICON_CACHE.delete(oldest)
+  }
+}
+
+function useTargetIcon(kind, target, actions, hooks) {
+  const liveFavicon = hooks?.useBrowserPages?.((map) => {
+    if (kind !== 'site' || !target || !map || typeof map !== 'object') return null
+    for (const page of Object.values(map)) {
+      if (typeof page?.favicon === 'string' && page.favicon.startsWith('data:') && typeof page?.url === 'string') {
+        try { if (new URL(page.url).origin === target) return page.favicon } catch {}
+      }
+    }
+    return null
+  }) ?? null
+  const key = kind && target ? `${kind}:${target.toLowerCase()}` : ''
+  const cached = key && TARGET_ICON_CACHE.has(key) ? TARGET_ICON_CACHE.get(key) : undefined
+  const [loaded, setLoaded] = useState(() => (liveFavicon ?? (cached !== undefined ? cached : null)))
+  const [failedSrc, setFailedSrc] = useState(null)
+
+  useEffect(() => {
+    if (liveFavicon) { setLoaded(liveFavicon); return undefined }
+    if (!key) { setLoaded(null); return undefined }
+    if (TARGET_ICON_CACHE.has(key)) { setLoaded(TARGET_ICON_CACHE.get(key)); return undefined }
+    const fetchIcon = actions?.computerTargetIcon
+    if (typeof fetchIcon !== 'function') { setLoaded(null); return undefined }
+    let active = true
+    let pending = TARGET_ICON_FLIGHT.get(key)
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() => fetchIcon(kind, target))
+        .then(res => (typeof res?.dataUrl === 'string' && res.dataUrl.startsWith('data:image/') ? res.dataUrl : null), () => null)
+        .then((url) => {
+          cacheTargetIcon(key, url)
+          return url
+        })
+        .finally(() => { TARGET_ICON_FLIGHT.delete(key) })
+      TARGET_ICON_FLIGHT.set(key, pending)
+    }
+    void pending.then((url) => { if (active) setLoaded(url) })
+    return () => { active = false }
+  }, [key, kind, target, liveFavicon, actions?.computerTargetIcon])
+
+  const src = liveFavicon ?? (cached !== undefined ? cached : loaded)
+  if (!src || failedSrc === src) return { src: null, onError: null }
+  return { src, onError: () => setFailedSrc(src) }
+}
+
+function ComputerHeadMarks({ targets, actions, hooks }) {
+  const first = targets[0] ?? null
+  const second = targets[1] ?? null
+  const icon0 = useTargetIcon(first?.kind ?? '', first?.target ?? '', actions, hooks)
+  const icon1 = useTargetIcon(second?.kind ?? '', second?.target ?? '', actions, hooks)
+  const resolved = []
+  if (first && icon0.src) resolved.push({ key: `${first.kind}:${first.target}`, ...icon0 })
+  if (second && icon1.src) resolved.push({ key: `${second.kind}:${second.target}`, ...icon1 })
+  if (resolved.length === 0) {
+    return h('span', { className: 'bt-crun-ico', 'aria-hidden': true }, first?.kind === 'site' ? h(GlobeIcon) : h(MonitorIcon))
+  }
+  if (resolved.length === 1) {
+    return h('span', { className: 'bt-crun-ico bt-crun-ico-img', 'aria-hidden': true },
+      h('img', { src: resolved[0].src, alt: '', onError: resolved[0].onError }))
+  }
+  return h('span', { className: 'bt-crun-marks', 'aria-hidden': true },
+    resolved.map(item => h('span', { key: item.key, className: 'bt-crun-mark' },
+      h('img', { src: item.src, alt: '', onError: item.onError }))))
+}
+
+function StepAppBadge({ name, actions, hooks }) {
+  const icon = useTargetIcon('app', name, actions, hooks)
+  return h('span', { className: 'bt-crun-step-app' },
+    icon.src ? h('img', { className: 'bt-crun-step-ico', src: icon.src, alt: '', 'aria-hidden': true, onError: icon.onError }) : null,
+    name)
+}
+
+function StepSiteBadge({ site, actions, hooks }) {
+  const icon = useTargetIcon('site', site.origin, actions, hooks)
+  return h('span', { className: 'bt-crun-step-site', title: site.origin },
+    icon.src
+      ? h('img', { className: 'bt-crun-step-ico', src: icon.src, alt: '', 'aria-hidden': true, onError: icon.onError })
+      : h('span', { className: 'bt-crun-step-globe', 'aria-hidden': true }, h(GlobeIcon)),
+    site.host)
 }
 
 function ComputerShotThumb({ shot, alt, actions }) {
@@ -386,23 +534,37 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
   const failedCount = items.filter(item => item.failed).length
   const shots = items.filter(item => item.shot?.attachmentId !== undefined)
 
-  // Pick the primary app (most frequent, preserving first appearance on ties) so the pill stays short and never truncates mid-word.
+  // Pick the primary app & primary website (most frequent, first appearance on ties)
+  // so the pill stays compact and shows real app/site icons without truncating text.
   const appCounts = new Map()
+  const siteCounts = new Map()
+  const siteByOrigin = new Map()
   for (const item of items) {
     if (item.app) appCounts.set(item.app, (appCounts.get(item.app) ?? 0) + 1)
+    if (item.site) {
+      siteCounts.set(item.site.origin, (siteCounts.get(item.site.origin) ?? 0) + 1)
+      if (!siteByOrigin.has(item.site.origin)) siteByOrigin.set(item.site.origin, item.site)
+    }
   }
-  let primaryApp = ''
-  let bestCount = 0
-  for (const [name, count] of appCounts) {
-    if (count > bestCount) { primaryApp = name; bestCount = count }
-  }
+  const rankedApps = [...appCounts.entries()].sort((a, b) => b[1] - a[1]).map(([name]) => name)
+  const rankedSites = [...siteCounts.entries()].sort((a, b) => b[1] - a[1]).map(([origin]) => siteByOrigin.get(origin))
+  const primaryApp = rankedApps[0] ?? ''
+  const primarySite = rankedSites[0] ?? null
+
+  // Head icon marks: show up to 2 unique targets (primary app + primary site, or top 2 apps, or top 2 sites).
+  const headTargets = []
+  if (primaryApp) headTargets.push({ kind: 'app', target: primaryApp })
+  if (primarySite) headTargets.push({ kind: 'site', target: primarySite.origin })
+  if (headTargets.length < 2 && rankedApps[1]) headTargets.push({ kind: 'app', target: rankedApps[1] })
+  if (headTargets.length < 2 && rankedSites[1]) headTargets.push({ kind: 'site', target: rankedSites[1].origin })
 
   const single = items.length === 1 ? items[0] : null
+  const primarySubject = primarySite ? primarySite.host : primaryApp
   const pillLabel = running
-    ? (primaryApp ? `${primaryApp} · ${t('Using the computer')}` : t('Using the computer'))
+    ? (primarySubject ? `${primarySubject} · ${t('Using the computer')}` : t('Using the computer'))
     : (single
       ? (single.summary || t('Used the computer'))
-      : (primaryApp || t('Used the computer')))
+      : (primarySubject || t('Used the computer')))
   const pillCount = items.length > 1 ? t('{count} steps', { count: items.length }) : ''
   const shotBadge = shots.length > 0
     ? (shots.length === 1 ? t('1 screenshot') : t('{count} screenshots', { count: shots.length }))
@@ -422,7 +584,7 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
     onToggle: event => setOpen(event.currentTarget.open),
   },
   h('summary', { className: 'bt-crun-head', title: single?.errorHint || summaryTitle },
-    h('span', { className: 'bt-crun-ico', 'aria-hidden': true }, h(MonitorIcon)),
+    h(ComputerHeadMarks, { targets: headTargets, actions, hooks }),
     h('span', { className: 'bt-crun-label' }, pillLabel),
     pillCount !== '' ? h('span', { className: 'bt-crun-sep', 'aria-hidden': true }, '·') : null,
     pillCount !== '' ? h('span', { className: 'bt-crun-meta' }, pillCount) : null,
@@ -435,6 +597,8 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
       items.map((item, idx) => {
         const prevApp = idx > 0 ? items[idx - 1].app : undefined
         const showApp = Boolean(item.app) && item.app !== prevApp
+        const prevOrigin = idx > 0 ? items[idx - 1].site?.origin : undefined
+        const showSite = Boolean(item.site) && item.site.origin !== prevOrigin
         return h('div', {
           key: item.key,
           className: 'bt-crun-step',
@@ -444,7 +608,8 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
         h('span', { className: 'bt-crun-rail', 'aria-hidden': true }, h('span', { className: 'bt-crun-dot' })),
         h('div', { className: 'bt-crun-step-body' },
           h('div', { className: 'bt-crun-step-line' },
-            showApp ? h('span', { className: 'bt-crun-step-app' }, item.app) : null,
+            showApp ? h(StepAppBadge, { name: item.app, actions, hooks }) : null,
+            showSite ? h(StepSiteBadge, { site: item.site, actions, hooks }) : null,
             h('span', { className: 'bt-crun-step-act' }, item.action),
             item.detail ? h('span', { className: 'bt-crun-step-detail' }, item.detail) : null,
             item.failed ? h('span', { className: 'bt-cstep-err' }, t('failed')) : null),
@@ -683,9 +848,14 @@ body[data-bt-layout=flat] .bt-crun{max-width:min(520px,calc(var(--bt-flat-w) * 1
 .bt-crun-head{list-style:none;display:flex;align-items:center;gap:6px;min-height:28px;padding:4px 10px;border-radius:12px;cursor:pointer;color:var(--bt-ink-2);font-size:12px;line-height:16px;user-select:none;box-sizing:border-box}
 .bt-crun-head:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-crun-head::-webkit-details-marker{display:none}
-.bt-crun-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--bt-ink-2);opacity:.78}
-.bt-crun[data-running=true] .bt-crun-ico{color:var(--bt-accent);opacity:1}
+.bt-crun-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;color:var(--bt-ink-2);opacity:.78}
 .bt-crun-ico svg{width:14px;height:14px}
+.bt-crun-ico-img{opacity:1;width:16px;height:16px}
+.bt-crun-ico-img img{display:block;width:16px;height:16px;border-radius:4px;object-fit:contain}
+.bt-crun-marks{flex:none;display:inline-flex;align-items:center;gap:3px}
+.bt-crun-mark{display:inline-flex;width:16px;height:16px;border-radius:4px;overflow:hidden}
+.bt-crun-mark img{display:block;width:100%;height:100%;object-fit:contain}
+.bt-crun[data-running=true] .bt-crun-ico{color:var(--bt-accent);opacity:1}
 .bt-crun-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--bt-ink-2)}
 .bt-crun-sep{flex:none;color:var(--bt-ink-3);opacity:.65}
 .bt-crun-meta{flex:none;color:var(--bt-ink-3);white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -706,8 +876,12 @@ body[data-bt-layout=flat] .bt-crun{max-width:min(520px,calc(var(--bt-flat-w) * 1
 .bt-crun-step[data-state=running] .bt-crun-dot{background:var(--bt-accent);opacity:1}
 .bt-crun-step-body{flex:1 1 auto;min-width:0;padding:2px 0 6px}
 .bt-crun-step:last-child .bt-crun-step-body{padding-bottom:2px}
-.bt-crun-step-line{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px;min-width:0}
-.bt-crun-step-app{flex:none;font-size:11px;line-height:15px;font-weight:500;padding:1px 6px;border-radius:999px;background:var(--bt-tag-bg);color:var(--bt-ink-2)}
+.bt-crun-step-line{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.bt-crun-step-app,.bt-crun-step-site{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:15px;font-weight:500;padding:1px 6px;border-radius:999px;background:var(--bt-tag-bg);color:var(--bt-ink-2)}
+.bt-crun-step-site{color:var(--bt-ink-2)}
+.bt-crun-step-ico{flex:none;display:block;width:13px;height:13px;border-radius:4px;object-fit:contain}
+.bt-crun-step-globe{flex:none;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:var(--bt-ink-3)}
+.bt-crun-step-globe svg{width:12px;height:12px}
 .bt-crun-step-act{flex:none;color:var(--bt-ink)}
 .bt-crun-step-detail{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-3)}
 .bt-cstep-err{flex:none;font-size:11px;line-height:16px;font-weight:500;padding:0 5px;border-radius:4px;background:var(--bt-danger-soft);color:var(--bt-danger)}
