@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -828,17 +828,14 @@ test('chat-tails directory and files enforce 0o700/0o600 on async write, sync ex
   // 2. Sync exit flush path (flushPendingTailsSync) creates chat-tails (0o700) and <botId>.json (0o600).
   const syncHome = mkdtempSync(join(tmpdir(), 'ds-bot-tail-perm-sync-'))
   t.after(() => rmSync(syncHome, { recursive: true, force: true, maxRetries: 5 }))
-  let fillStatDone = false
+  let pauseStat = false
   let releaseFlush
   const syncHost = makeHost({
     home: syncHome,
     bots: { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } },
     history: { s1: [botEvent(1, 'Initial', 1000, 1)] },
     statImpl: async () => {
-      if (!fillStatDone) {
-        fillStatDone = true
-        return { revision: 'rev-1' }
-      }
+      if (!pauseStat) return { revision: 'rev-1' }
       await new Promise(resolve => { releaseFlush = resolve })
       return { revision: 'rev-2' }
     },
@@ -848,9 +845,11 @@ test('chat-tails directory and files enforce 0o700/0o600 on async write, sync ex
   syncHost.rt.chatTail('s1')
   await waitFor(() => syncHost.rt.chatTail('s1'))
   await waitFor(() => existsSync(syncFile))
+  await new Promise(resolve => setTimeout(resolve, 20))
   // Remove dir+file, then queue a live write paused before mkdir so dispose() must flush it synchronously.
   rmSync(syncDir, { recursive: true, force: true })
   assert.equal(existsSync(syncDir), false)
+  pauseStat = true
   syncHost.rt.emitSessionEvent('s1', botEvent(2, 'Sync exit flush', 2500, 2))
   await waitFor(() => releaseFlush !== undefined)
   assert.equal(existsSync(syncDir), false, 'async write must still be paused before mkdir')
@@ -961,6 +960,8 @@ test('transient stat failure keeps pending verification, never stamps stale cach
 
   // 2. Live user message + turn/end arrives while verification is still pending/failed:
   //    must NOT persist inherited stale lastBotAt (9000) / latestTurn (12) under a new revision.
+  //    The log (rev-new) records the prompt as it arrives.
+  history.s1.push(userEvent(2, 'Fresh prompt while unverified', 3000, 3))
   host.rt.emitSessionEvent('s1', userEvent(2, 'Fresh prompt while unverified', 3000, 3))
   host.rt.emitSessionEvent('s1', { type: 'turn/end', seq: 3, time: 3010, data: { turn: 3 } })
   await new Promise(resolve => setTimeout(resolve, 40))
@@ -971,7 +972,7 @@ test('transient stat failure keeps pending verification, never stamps stale cach
   assert.equal(stillOldOnDisk.preview, 'Rolled-back reply')
 
   // 3. Transient stat fault clears: retry detects rev-new !== rev-old, runs replaceStale scan,
-  //    drops rolled-back lastBotAt/latestTurn, keeps the live prompt, and persists rev-new.
+  //    drops rolled-back lastBotAt/latestTurn, reads the live prompt back from the log, and persists rev-new.
   failStat = false
   await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'rev-new')
   const reconciled = JSON.parse(readFileSync(tailPath, 'utf8'))
@@ -1227,17 +1228,20 @@ test('stat retry that matches the saved revision never stamps inherited lastBotA
   mkdirSync(join(home, 'chat-tails'), { recursive: true })
   writeFileSync(tailPath, JSON.stringify(staleTail), 'utf8')
   let currentRev = 'rev-old'
+  const log1 = { s1: [...history.s1] }
   const host = makeHost({
     home,
     bots,
-    history,
+    history: log1,
     statImpl: async (_sessionId, calls) => {
       if (calls === 1) throw Object.assign(new Error('transient EIO'), { code: 'EIO' })
       return { revision: currentRev }
     },
   })
+  // The flush writes the live prompt into the log, which moves it to rev-new.
   host.ctx.sessions = {
     async flush() {
+      if (currentRev !== 'rev-new') log1.s1.push(userEvent(2, 'Fresh prompt', 3000, 3))
       currentRev = 'rev-new'
       return true
     },
@@ -1630,4 +1634,245 @@ test('a chat-tails swap mid-operation stops the startup sweep chmod and the dele
   await delHost.rt.deleteBot('b1')
   assert.equal(armed, false, 'delete must check the lease')
   assert.deepEqual(readdirSync(delShared).sort(), ['b1.json', 'b1.json.123.abcd1234.tmp'], 'delete must not unlink files in the swapped-in directory')
+})
+
+test('a write lease lost during the temp file chmod never writes chat plaintext into the temp file', { skip: process.platform === 'win32' }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-lease-chmod-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const lease = { valid: true, epoch: 1, serial: 1 }
+  const host = makeHost({ home, bots, history: { s1: [botEvent(1, 'First', 1000, 1)] }, leaseState: lease })
+  t.after(() => host.dispose())
+  const dir = join(home, 'chat-tails')
+  const file = join(dir, 'b1.json')
+  host.rt.chatTail('s1')
+  await waitFor(() => existsSync(file))
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // The lease goes away while the temp file is being tightened, right before its contents are written.
+  const probe = await fsPromises.open(fileURLToPath(import.meta.url), 'r')
+  const proto = Object.getPrototypeOf(probe)
+  await probe.close()
+  const realChmod = proto.chmod
+  let hit = false
+  proto.chmod = async function (...args) {
+    if (!hit && fstatSync(this.fd).isFile()) {
+      hit = true
+      lease.valid = false
+    }
+    return realChmod.apply(this, args)
+  }
+  const restore = () => { proto.chmod = realChmod }
+  t.after(restore)
+  host.rt.emitSessionEvent('s1', botEvent(2, 'Secret plaintext reply', 2000, 2))
+  assert.ok(await waitFor(() => hit), 'async write must reach the temp file chmod')
+  await new Promise(resolve => setTimeout(resolve, 40))
+  restore()
+  for (const name of readdirSync(dir)) {
+    assert.ok(!readFileSync(join(dir, name), 'utf8').includes('Secret plaintext reply'), `${name} must not hold chat plaintext written after the lease was lost`)
+  }
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).preview, 'First')
+})
+
+test('startup permission sweep never chmods a tail file hard-linked to a file outside chat-tails', { skip: process.platform === 'win32' }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-hardlink-'))
+  const outside = mkdtempSync(join(tmpdir(), 'ds-bot-tail-hardlink-outside-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.after(() => rmSync(outside, { recursive: true, force: true, maxRetries: 5 }))
+  const dir = join(home, 'chat-tails')
+  mkdirSync(dir, { recursive: true })
+  const external = join(outside, 'shared.json')
+  writeFileSync(external, '{"unrelated":true}', 'utf8')
+  chmodSync(external, 0o644)
+  linkSync(external, join(dir, 'b1.json'))
+  writeFileSync(join(dir, 'b2.json'), JSON.stringify({ session: 's2', lastAt: 1000, preview: 'Legacy' }), 'utf8')
+  chmodSync(join(dir, 'b2.json'), 0o644)
+  const bots = {
+    b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] },
+    b2: { id: 'b2', sessionId: 's2', name: 'Beta', segments: [] },
+  }
+  const host = makeHost({ home, bots, history: {}, leaseState: { valid: true, epoch: 1, serial: 1 } })
+  t.after(() => host.dispose())
+  assert.ok(await waitFor(() => (statSync(join(dir, 'b2.json')).mode & 0o777) === 0o600), 'the sweep tightens a regular tail file')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(statSync(external).mode & 0o777, 0o644, 'the sweep must not fchmod a file hard-linked from outside chat-tails')
+})
+
+test('a failed sessions.flush keeps the pending turn/end flush for the next replaceStale retry', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-flush-fail-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  mkdirSync(join(home, 'chat-tails'), { recursive: true })
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+  writeFileSync(tailPath, JSON.stringify({ session: 's1', lastAt: 9000, preview: 'Rolled-back reply', lastBotAt: 9000, latestTurn: 12, revision: 'rev-old' }), 'utf8')
+  let rev = 'rev-new'
+  let releaseFail
+  const host = makeHost({
+    home,
+    bots,
+    history: {},
+    statImpl: async () => ({ revision: rev }),
+    pageImpl: async (_args, calls) => {
+      if (calls === 1) {
+        await new Promise(resolve => { releaseFail = resolve })
+        throw new Error('transient read error')
+      }
+      if (calls === 2) throw new Error('transient read error')
+      return { records: [{ event: botEvent(1, 'Surviving earlier reply', 1500, 2) }, { event: userEvent(2, 'Live prompt', 3000, 3) }], hasMore: false }
+    },
+  })
+  let flushCalls = 0
+  host.ctx.sessions = {
+    async flush() {
+      flushCalls += 1
+      if (flushCalls === 1) throw new Error('flush EIO')
+      rev = 'rev-flushed'
+      return true
+    },
+  }
+  t.after(() => host.dispose())
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Rolled-back reply')
+  await waitFor(() => releaseFail !== undefined)
+  host.rt.emitSessionEvent('s1', userEvent(2, 'Live prompt', 3000, 3))
+  host.rt.emitSessionEvent('s1', { type: 'turn/end', seq: 3, time: 3010, data: { turn: 3 } })
+  releaseFail()
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  const realNow = Date.now
+  let offset = 0
+  Date.now = () => realNow.call(Date) + offset
+  t.after(() => { Date.now = realNow })
+  try {
+    // Retry 1: the flush fails and the page read fails again.
+    offset = 31_000
+    host.rt.chatTail('s1')
+    await waitFor(() => host.pageCalls >= 2, { timeoutMs: 1000 })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(flushCalls, 1)
+    // Retry 2: the kept flush request runs again before the read.
+    offset = 62_000
+    host.rt.chatTail('s1')
+    await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision !== 'rev-old', { timeoutMs: 1000 })
+  } finally {
+    Date.now = realNow
+  }
+  assert.equal(flushCalls, 2, 'a failed flush must stay pending for the next retry')
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1', lastAt: 3000, preview: 'Live prompt', lastBotAt: 1500, latestTurn: 3, revision: 'rev-flushed',
+  })
+})
+
+test('replaceStale keeps paging for the latest Bot reply when page one holds only user messages', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-split-botat-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  mkdirSync(join(home, 'chat-tails'), { recursive: true })
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+  writeFileSync(tailPath, JSON.stringify({ session: 's1', lastAt: 5000, preview: 'Old cache', lastBotAt: 5000, latestTurn: 2, revision: 'rev-old' }), 'utf8')
+  const host = makeHost({
+    home,
+    bots,
+    history: {},
+    revisions: { s1: 'rev-new' },
+    pageImpl: async ({ beforeSeq }) => (beforeSeq === undefined
+      ? { records: [{ event: userEvent(61, 'Follow-up 1', 6100, 3) }, { event: userEvent(62, 'Follow-up 2', 6200, 3) }], hasMore: true }
+      : { records: [{ event: botEvent(60, 'Earlier reply', 6000, 2) }], hasMore: false }),
+  })
+  t.after(() => host.dispose())
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Old cache')
+  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'rev-new', { timeoutMs: 1000 })
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1', lastAt: 6200, preview: 'Follow-up 2', lastBotAt: 6000, latestTurn: 3, revision: 'rev-new',
+  })
+  assert.equal(host.pageCalls, 2)
+})
+
+test('a replaceStale read that sees the log move from r2 to r3 rereads instead of stamping r2 fields with r3', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-read-drift-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  mkdirSync(join(home, 'chat-tails'), { recursive: true })
+  const tailPath = join(home, 'chat-tails', 'b1.json')
+  writeFileSync(tailPath, JSON.stringify({ session: 's1', lastAt: 9000, preview: 'Old cache', lastBotAt: 9000, latestTurn: 12, revision: 'r1' }), 'utf8')
+  let currentRev = 'r2'
+  let releasePage
+  const host = makeHost({
+    home,
+    bots,
+    history: {},
+    statImpl: async () => ({ revision: currentRev }),
+    pageImpl: async (_args, calls) => {
+      if (calls === 1) {
+        await new Promise(resolve => { releasePage = resolve })
+        return { records: [{ event: botEvent(1, 'Surviving earlier reply', 1500, 2) }, { event: botEvent(2, 'Rolled-back reply', 5000, 4) }], hasMore: false }
+      }
+      return { records: [{ event: botEvent(1, 'Surviving earlier reply', 1500, 2) }, { event: userEvent(3, 'Fresh prompt', 3000, 3) }], hasMore: false }
+    },
+  })
+  t.after(() => host.dispose())
+  assert.equal(host.rt.chatTail('s1')?.preview, 'Old cache')
+  await waitFor(() => releasePage !== undefined)
+  // While the r2 page is read, a live prompt arrives and the log rolls back to r3.
+  host.rt.emitSessionEvent('s1', userEvent(3, 'Fresh prompt', 3000, 3))
+  currentRev = 'r3'
+  releasePage()
+  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'r3', { timeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
+    session: 's1', lastAt: 3000, preview: 'Fresh prompt', lastBotAt: 1500, latestTurn: 3, revision: 'r3',
+  }, 'r2 lastBotAt/latestTurn must never be stamped r3')
+  assert.deepEqual(host.rt.chatTail('s1'), { lastAt: 3000, preview: 'Fresh prompt', lastBotAt: 1500, latestTurn: 3 })
+  assert.equal(host.pageCalls, 2)
+})
+
+test('a cross-revision rebuild never merges live updates collected on the old revision', async (t) => {
+  const bots = { b1: { id: 'b1', sessionId: 's1', name: 'Alpha', segments: [] } }
+  const cached = { session: 's1', lastAt: 1500, preview: 'Surviving earlier reply', lastBotAt: 1500, latestTurn: 2, revision: 'r1' }
+  const seed = (prefix) => {
+    const home = mkdtempSync(join(tmpdir(), prefix))
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    mkdirSync(join(home, 'chat-tails'), { recursive: true })
+    const tailPath = join(home, 'chat-tails', 'b1.json')
+    writeFileSync(tailPath, JSON.stringify(cached), 'utf8')
+    return { home, tailPath }
+  }
+  const history = { s1: [botEvent(1, 'Surviving earlier reply', 1500, 2)] }
+  const rebuilt = { session: 's1', lastAt: 1500, preview: 'Surviving earlier reply', lastBotAt: 1500, latestTurn: 2, revision: 'r2' }
+
+  // 1. Verified r1 tail: a live reply lands on r1, then the log rolls back to r2 and a turn/end rebuilds.
+  const one = seed('ds-bot-tail-rollback-inherited-')
+  let rev1 = 'r1'
+  const host1 = makeHost({ home: one.home, bots, history, statImpl: async () => ({ revision: rev1 }) })
+  host1.ctx.sessions = { async flush() { return true } }
+  t.after(() => host1.dispose())
+  assert.equal(host1.rt.chatTail('s1')?.preview, 'Surviving earlier reply')
+  await waitFor(() => host1.statCalls >= 1)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  host1.rt.emitSessionEvent('s1', botEvent(2, 'Doomed reply', 5000, 3))
+  await waitFor(() => JSON.parse(readFileSync(one.tailPath, 'utf8')).preview === 'Doomed reply', { timeoutMs: 1000 })
+  rev1 = 'r2'
+  host1.rt.emitSessionEvent('s1', { type: 'turn/end', seq: 3, time: 5010, data: {} })
+  await waitFor(() => JSON.parse(readFileSync(one.tailPath, 'utf8')).revision === 'r2', { timeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(JSON.parse(readFileSync(one.tailPath, 'utf8')), rebuilt, 'live updates from r1 must not be merged into the r2 rebuild')
+  await host1.dispose()
+
+  // 2. Unverified tail: a live reply arrives while the stat retries, which then finds r2.
+  const two = seed('ds-bot-tail-rollback-pending-')
+  const host2 = makeHost({
+    home: two.home,
+    bots,
+    history,
+    statImpl: async (_sessionId, calls) => {
+      if (calls === 1) throw Object.assign(new Error('transient EIO'), { code: 'EIO' })
+      return { revision: 'r2' }
+    },
+  })
+  t.after(() => host2.dispose())
+  assert.equal(host2.rt.chatTail('s1')?.preview, 'Surviving earlier reply')
+  await waitFor(() => host2.statCalls >= 1)
+  host2.rt.emitSessionEvent('s1', botEvent(2, 'Doomed reply', 5000, 3))
+  await waitFor(() => JSON.parse(readFileSync(two.tailPath, 'utf8')).revision === 'r2', { timeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(JSON.parse(readFileSync(two.tailPath, 'utf8')), rebuilt, 'live updates from before the rebuild must not be merged')
 })

@@ -7726,7 +7726,7 @@ export function install(rt) {
   const verifiedTails = new Set()
   const pendingVerifyTails = new Map()
   // Hydrated tails whose cached lastBotAt/latestTurn were verified against `verifiedRevision`;
-  // `overlay` collects live updates since then for a rebuild when the log moves on.
+  // when the log moves on they are rebuilt from the log instead of stamped with the new revision.
   const inheritedTails = new Map()
   const pendingTailTurns = new Map()
   const deletingBots = new Set()
@@ -7847,13 +7847,15 @@ export function install(rt) {
     }
   }
   // `wx` (O_CREAT|O_EXCL) never follows a link at the temp path; tighten through the fd.
-  // The caller runs `check` right before this call; it runs again after the open.
+  // The caller runs `check` right before this call; it runs again after the open and after
+  // the chmod, so no chat text reaches the temp file once the lease or directory is gone.
   const writeTailTemp = async (temp, payload, check) => {
     const handle = await open(temp, 'wx', TAIL_FILE_MODE)
     try {
       check()
       if (process.platform !== 'win32') {
         try { await handle.chmod(TAIL_FILE_MODE) } catch { /* best-effort POSIX tightening */ }
+        check()
       }
       await handle.writeFile(payload, 'utf8')
     } finally {
@@ -7872,13 +7874,15 @@ export function install(rt) {
     }
   }
   // A failed `check` aborts the caller's sweep; open and chmod failures only skip this file.
+  // A file with more than one link may be shared with a path outside chat-tails: leave it.
   const tightenTailFile = async (filePath, check) => {
     if (TAIL_FILE_OPEN_FLAGS === undefined) return
     check()
     let handle
     try { handle = await open(filePath, TAIL_FILE_OPEN_FLAGS) } catch { return }
     try {
-      if (!(await handle.stat()).isFile()) return
+      const st = await handle.stat()
+      if (!st.isFile() || st.nlink > 1) return
       check()
       try { await handle.chmod(TAIL_FILE_MODE) } catch { /* best-effort POSIX tightening */ }
     } finally {
@@ -8051,11 +8055,13 @@ export function install(rt) {
     const flushSession = entry.flushSession
     entry.flushSession = undefined
     void (async () => {
-      if (flushSession !== undefined) await flushTailSession(flushSession)
-      return statSessionRevision(sessionId)
+      const flushFailed = flushSession !== undefined && canFlushTails() && !(await flushTailSession(flushSession))
+      return flushFailed ? { status: 'error', revision: undefined, flushFailed } : statSessionRevision(sessionId)
     })().then((result) => {
       if (pendingVerifyTails.get(sessionId) !== entry) return
       entry.inFlight = false
+      // A failed flush stays pending and is retried with the stat backoff below.
+      if (result.flushFailed && entry.flushSession === undefined) entry.flushSession = flushSession
       if (tailsDisposed || disposed || fillingTails.has(sessionId)) return
       const botId = ownChatBotOf(sessionId)
       if (botId === undefined || deletingBots.has(botId)) {
@@ -8070,9 +8076,11 @@ export function install(rt) {
         return
       }
       if (result.status === 'ok' && result.revision !== entry.savedRevision) {
-        const { overlay, flushSession: laterFlush } = entry
+        // Live updates seen before this rebuild may belong to a log that was rolled back:
+        // the rebuild reads them from the log, and only keeps the pending turn/end flush.
+        const laterFlush = entry.flushSession
         clearPendingVerify(sessionId)
-        void fillTail(sessionId, { replaceStale: true, initialOverlay: overlay, flushSession: laterFlush })
+        void fillTail(sessionId, { replaceStale: true, flushSession: laterFlush })
         return
       }
       // A turn/end arrived while this check ran: flush it and verify again before settling.
@@ -8087,7 +8095,7 @@ export function install(rt) {
       clearPendingVerify(sessionId)
       verifiedTails.add(sessionId)
       if (entry.inherited) {
-        inheritedTails.set(sessionId, { verifiedRevision: result.status === 'ok' ? result.revision : undefined, overlay: entry.overlay })
+        inheritedTails.set(sessionId, { verifiedRevision: result.status === 'ok' ? result.revision : undefined })
       }
       if (dirty && !incompleteTails.has(sessionId) && !staleRefreshPending.has(sessionId) && !cappedTails.has(sessionId)) {
         const current = tails.get(sessionId)
@@ -8119,7 +8127,6 @@ export function install(rt) {
         timer: undefined,
         dirty: false,
         flushSession: undefined,
-        overlay: {},
       })
       verifyHydratedTail(sessionId)
     }
@@ -8131,11 +8138,16 @@ export function install(rt) {
   }
   // Flushing writes the Session log, so it needs the write lease right now; a read-only
   // host only stats and reads pages.
+  const canFlushTails = () => typeof ctx.sessions?.flush === 'function'
+    && tailsAcceptingWrites && !tailsDisposed && !disposed && captureTailLease() !== undefined
+  // True only when the Session log really flushed; callers keep a failed flush pending.
   const flushTailSession = async (session) => {
-    if (session === undefined || typeof ctx.sessions?.flush !== 'function') return false
-    if (!tailsAcceptingWrites || tailsDisposed || disposed || captureTailLease() === undefined) return false
-    await ctx.sessions.flush(session).catch(() => {})
-    return true
+    if (session === undefined || !canFlushTails()) return false
+    try {
+      return (await ctx.sessions.flush(session)) !== false
+    } catch {
+      return false
+    }
   }
   const holdsTailLease = (lease, label) => {
     try {
@@ -8211,7 +8223,9 @@ export function install(rt) {
     }
   }
   const isExpectedTailAbort = error => error?.code === 'ETAILSTALE' || error?.code === 'ELOCKLOST' || error?.code === 'bot/read-only'
-  const persistTail = (botId, sessionId, tail, { revision, flushSession } = {}) => {
+  // `expectRevision` is the revision a rebuild read its pages at: the write lands only while the
+  // log is still there (before any `flushSession` flush), otherwise it reads the log again.
+  const persistTail = (botId, sessionId, tail, { revision, flushSession, expectRevision, rebuild } = {}) => {
     const target = safeTailFile(botId)
     if (target === undefined || tail === null || tail === undefined) return
     if (!tailsAcceptingWrites || tailsDisposed || deletingBots.has(botId) || pendingVerifyTails.has(sessionId) || rt.botOf?.(botId) === undefined || rt.chatOf?.(botId) !== sessionId) return
@@ -8233,23 +8247,36 @@ export function install(rt) {
     const run = prevQueue.then(async () => {
       const checkCommit = () => assertTailWriteAllowed(lease, botId, sessionId, seq)
       checkCommit()
+      if (expectRevision !== undefined) {
+        const now = await statSessionRevision(sessionId)
+        checkCommit()
+        if (now.status !== 'ok' || now.revision !== expectRevision) {
+          if (pendingTailSnapshots.get(botId)?.seq === seq) pendingTailSnapshots.delete(botId)
+          if (!fillingTails.has(sessionId) && !tailsDisposed && !disposed) {
+            void fillTail(sessionId, { replaceStale: rebuild?.replaceStale === true, carryOverlay: rebuild?.overlay, flushSession })
+          }
+          return
+        }
+      }
+      let flushed = true
       if (flushSession !== undefined && typeof ctx.sessions?.flush === 'function') {
-        await ctx.sessions.flush(flushSession).catch(() => {})
+        flushed = await ctx.sessions.flush(flushSession).then(result => result !== false, () => false)
         checkCommit()
       }
-      const resolvedRevision = revision === null
+      // After a failed flush the log may lack these live updates: write without a revision.
+      const resolvedRevision = revision === null || !flushed
         ? undefined
         : revision !== undefined
           ? revision
           : (await statSessionRevision(sessionId)).revision
       checkCommit()
       // Cached lastBotAt/latestTurn were only verified against `verifiedRevision`; when the log
-      // has moved on, rebuild from it (keeping the live overlay) instead of stamping them anew.
+      // has moved on, rebuild them from it instead of stamping them anew.
       const inherited = inheritedTails.get(sessionId)
       if (revision === undefined && inherited !== undefined && resolvedRevision !== inherited.verifiedRevision) {
         if (pendingTailSnapshots.get(botId)?.seq === seq) pendingTailSnapshots.delete(botId)
         if (!fillingTails.has(sessionId) && !tailsDisposed && !disposed) {
-          void fillTail(sessionId, { replaceStale: true, initialOverlay: inherited.overlay })
+          void fillTail(sessionId, { replaceStale: true, ...(flushed ? {} : { flushSession }) })
         }
         return
       }
@@ -8476,77 +8503,98 @@ export function install(rt) {
     tails.set(sessionId, next)
     return next
   }
-  const fillTail = async (sessionId, { replaceStale = false, initialOverlay, flushSession } = {}) => {
-    // Walk newest pages back until both a previewable row and the latest turn number are known;
-    // chats almost always find both on page one, and a long tool turn that splits across
-    // the 60-event boundary keeps walking until it recovers its turn number.
+  // A log that keeps moving while its pages are read is read again a few times, then retried later.
+  const TAIL_READ_DRIFT_REREADS = 3
+  const fillTail = async (sessionId, { replaceStale = false, flushSession, carryOverlay } = {}) => {
+    // Walk newest pages back until a previewable row, the latest turn number and the latest Bot
+    // reply are known; chats almost always find all three on page one, and a long tool turn that
+    // splits across the 60-event boundary keeps walking until it recovers its turn number.
     const runToken = Symbol('fillTail')
     fillingTails.set(sessionId, runToken)
     const pendingVerify = pendingVerifyTails.get(sessionId)
-    const startOverlay = initialOverlay ?? pendingVerify?.overlay
     const startFlush = flushSession ?? pendingVerify?.flushSession
     if (pendingVerify !== undefined) clearPendingVerify(sessionId)
-    // A rebuild keeps one live overlay with its pending turn/end flush until it publishes,
-    // so a failed read hands both on to the retry instead of dropping them.
+    // A rebuild keeps one live overlay with its pending turn/end flush until it publishes, so a
+    // failed or drifted read hands both on to the retry instead of dropping them. The overlay only
+    // holds live updates that arrived once this rebuild (or an earlier attempt at it) started:
+    // older ones may belong to a log that was rolled back, and the read brings back the survivors.
     let liveOverlay
     if (replaceStale) {
       staleRefreshPending.add(sessionId)
-      liveOverlay = mergeLiveOverlay(staleLiveOverlays.get(sessionId) ?? {}, startOverlay)
+      liveOverlay = mergeLiveOverlay(staleLiveOverlays.get(sessionId) ?? {}, carryOverlay)
       liveOverlay.runToken = runToken
       if (liveOverlay.pendingFlush === undefined && startFlush !== undefined) liveOverlay.pendingFlush = startFlush
       staleLiveOverlays.set(sessionId, liveOverlay)
     }
     const prevAtStart = tails.get(sessionId)
     try {
-      const flushNow = replaceStale ? liveOverlay.pendingFlush : startFlush
-      if (flushNow !== undefined) {
-        if (replaceStale) liveOverlay.pendingFlush = undefined
-        const flushed = await flushTailSession(flushNow)
-        if (!flushed && replaceStale && liveOverlay.pendingFlush === undefined) liveOverlay.pendingFlush = flushNow
+      let statBeforeRead
+      let latest
+      let lastBotAt
+      let latestTurn
+      let hasMoreRemaining
+      for (let attempt = 0; ; attempt += 1) {
+        const flushNow = replaceStale ? liveOverlay.pendingFlush : (attempt === 0 ? startFlush : undefined)
+        if (flushNow !== undefined) {
+          if (replaceStale) liveOverlay.pendingFlush = undefined
+          const flushed = await flushTailSession(flushNow)
+          if (!flushed && replaceStale && liveOverlay.pendingFlush === undefined) liveOverlay.pendingFlush = flushNow
+          if (fillingTails.get(sessionId) !== runToken) return
+        }
+        const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+        statBeforeRead = await statSessionRevision(sessionId)
         if (fillingTails.get(sessionId) !== runToken) return
+        let beforeSeq
+        latest = undefined
+        lastBotAt = undefined
+        hasMoreRemaining = false
+        latestTurn = await projectionLatestTurn(sessionId)
+        for (let pages = 0; pages < 10; pages += 1) {
+          const page = await ctx.sessionController.page({
+            address: { kind: 'session', sessionId },
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            maxMessages: EARLIER_PAGE,
+          }, signal)
+          const events = page.records.map(record => record.event)
+          for (const event of events) {
+            latestTurn = maxTurn(latestTurn, positiveTurn(event?.data?.turn))
+          }
+          if (latest === undefined || lastBotAt === undefined) {
+            // A cold page can start inside a hidden exchange. Use its turn before showing its text.
+            const seedTurn = page.hasMore && events[0]?.type !== 'turn/start' && (state.exchangeTurns[sessionId]?.length ?? 0) > 0
+              ? await turnBefore(sessionId, events[0]?.seq, signal)
+              : undefined
+            const reversed = displayItems(sessionId, events, undefined, seedTurn).reverse()
+            if (latest === undefined) {
+              const found = reversed.find(item => PREVIEWABLE.has(item.kind))
+              if (found !== undefined) latest = { lastAt: found.time ?? 0, preview: previewText(found) }
+            }
+            if (latest !== undefined && lastBotAt === undefined) {
+              const botRow = reversed.find(isBotReplyItem)
+              if (botRow !== undefined) lastBotAt = botRow.time ?? 0
+            }
+          }
+          hasMoreRemaining = Boolean(page.hasMore) && events.length > 0
+          // Several user messages in a row can push the latest Bot reply past page one.
+          if (latest !== undefined && latestTurn !== undefined && lastBotAt !== undefined) break
+          if (!hasMoreRemaining) break
+          beforeSeq = events[0]?.seq
+        }
+        if (fillingTails.get(sessionId) !== runToken) return
+        // The pages describe `statBeforeRead` only while the log is still there. When it moved
+        // during the read, read again; live updates from this run stay in the overlay.
+        const statAfterRead = await statSessionRevision(sessionId)
+        if (fillingTails.get(sessionId) !== runToken) return
+        if (statAfterRead.status === statBeforeRead.status && statAfterRead.revision === statBeforeRead.revision) break
+        if (attempt + 1 >= TAIL_READ_DRIFT_REREADS) {
+          throw Object.assign(new Error(`chat tail log kept moving during the read: ${sessionId}`), { code: 'ETAILDRIFT' })
+        }
       }
-      const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
-      const statBeforeRead = await statSessionRevision(sessionId)
-      if (fillingTails.get(sessionId) !== runToken) return
       const revisionBeforeRead = statBeforeRead.status === 'ok'
         ? statBeforeRead.revision
         : statBeforeRead.status === 'error'
           ? null
           : undefined
-      let beforeSeq
-      let latest
-      let lastBotAt
-      let hasMoreRemaining = false
-      let latestTurn = await projectionLatestTurn(sessionId)
-      for (let pages = 0; pages < 10; pages += 1) {
-        const page = await ctx.sessionController.page({
-          address: { kind: 'session', sessionId },
-          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
-          maxMessages: EARLIER_PAGE,
-        }, signal)
-        const events = page.records.map(record => record.event)
-        for (const event of events) {
-          latestTurn = maxTurn(latestTurn, positiveTurn(event?.data?.turn))
-        }
-        if (latest === undefined) {
-          // A cold page can start inside a hidden exchange. Use its turn before showing its text.
-          const seedTurn = page.hasMore && events[0]?.type !== 'turn/start' && (state.exchangeTurns[sessionId]?.length ?? 0) > 0
-            ? await turnBefore(sessionId, events[0]?.seq, signal)
-            : undefined
-          const reversed = displayItems(sessionId, events, undefined, seedTurn).reverse()
-          const found = reversed.find(item => PREVIEWABLE.has(item.kind))
-          if (found !== undefined) {
-            latest = { lastAt: found.time ?? 0, preview: previewText(found) }
-            const botRow = reversed.find(isBotReplyItem)
-            if (botRow !== undefined) lastBotAt = botRow.time ?? 0
-          }
-        }
-        hasMoreRemaining = Boolean(page.hasMore) && events.length > 0
-        if (latest !== undefined && latestTurn !== undefined) break
-        if (!hasMoreRemaining) break
-        beforeSeq = events[0]?.seq
-      }
-      if (fillingTails.get(sessionId) !== runToken) return
       const prev = tails.get(sessionId)
       const bufferedTurn = pendingTailTurns.get(sessionId)
       pendingTailTurns.delete(sessionId)
@@ -8621,10 +8669,12 @@ export function install(rt) {
         verifiedTails.add(sessionId)
         const currentBotId = ownChatBotOf(sessionId)
         if (currentBotId !== undefined) {
-          // A turn/end that arrived during the read is flushed before the revision is read.
+          // A turn/end that arrived during the read is flushed before the revision is read; the
+          // write first checks the log is still at the revision the pages were read at.
           const publishFlush = lateFlush ?? (concurrentLiveUpdate ? startFlush : undefined)
           persistTail(currentBotId, sessionId, merged, {
-            revision: concurrentLiveUpdate ? undefined : revisionBeforeRead,
+            revision: publishFlush !== undefined ? undefined : revisionBeforeRead,
+            ...(typeof revisionBeforeRead === 'string' ? { expectRevision: revisionBeforeRead, rebuild: { replaceStale, overlay } } : {}),
             ...(publishFlush !== undefined ? { flushSession: publishFlush } : {}),
           })
         }
@@ -8691,7 +8741,7 @@ export function install(rt) {
         }
       }
       if (isPresented && items.length === 0) pendingPresentedTail.add(session.id)
-      const overlay = staleLiveOverlays.get(session.id) ?? pendingVerifyTails.get(session.id)?.overlay ?? inheritedTails.get(session.id)?.overlay
+      const overlay = staleLiveOverlays.get(session.id)
       // A rebuild in flight (or waiting to retry) keeps the turn/end flush until it publishes.
       if (isTurnEnd) {
         const rebuilding = staleLiveOverlays.get(session.id)
@@ -8732,10 +8782,10 @@ export function install(rt) {
       if (isTurnEnd && pendingPresentedTail.delete(session.id)) {
         if (botId !== undefined && !deletingBots.has(botId)) {
           void (async () => {
-            await flushTailSession(session)
+            const flushed = await flushTailSession(session)
             if (tailsDisposed || disposed || deletingBots.has(botId) || rt.chatOf?.(botId) !== session.id) return
             if (!tails.has(session.id)) tails.set(session.id, null)
-            await fillTail(session.id, { replaceStale: true })
+            await fillTail(session.id, { replaceStale: true, ...(flushed || !canFlushTails() ? {} : { flushSession: session }) })
           })()
         }
         return
