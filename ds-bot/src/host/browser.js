@@ -320,19 +320,28 @@ export function isMetadataBrowserHost(hostname) {
  * metadata service. Preserves IP literals and local preview names (`localhost`,
  * `*.localhost`, `127.0.0.1`, `::1`) without unnecessary DNS lookups.
  */
-export async function hostResolvesToMetadata(hostname, lookupFn = dnsLookup) {
+export async function hostResolvesToMetadata(hostname, lookupFn = dnsLookup, timeoutMs = 1500) {
   const bare = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
   if (!bare) return false
   if (isMetadataBrowserHost(bare)) return true
   if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return false
+  let timer
   try {
-    const records = await lookupFn(bare, { all: true, verbatim: true })
+    const records = await Promise.race([
+      lookupFn(bare, { all: true, verbatim: true }),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), Math.max(1, timeoutMs))
+        timer.unref?.()
+      }),
+    ])
     return Array.isArray(records) && records.some(r => typeof r?.address === 'string' && isMetadataBrowserHost(r.address))
   } catch {
     // Only pre-block when local DNS confirms a metadata address so proxy-only intranet hosts
     // remain reachable; direct-route transport guards (`proxy.js` / `proxy-bridge.mjs`) still
     // fail closed on unresolved DNS before dialing any TCP socket.
     return false
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 

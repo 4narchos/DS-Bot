@@ -219,27 +219,37 @@ test('guest network guards block hostnames resolving to cloud metadata via Elect
   assert.deepEqual(await askProxy({ url: 'https://rebind-meta.example/', resourceType: 'mainFrame' }), { cancel: true })
   assert.equal(proxyDnsCalls, 2)
 
-  // Slow/hanging local DNS must hit the bounded timeout: proxied routes proceed without hanging,
-  // while direct routes fail closed promptly.
+  // Slow/hanging local DNS must hit the bounded timeout: proxied routes (even when resolveProxy
+  // itself takes >250ms within dnsTimeoutMs) proceed without triggering local DNS, while direct
+  // routes fail closed promptly.
   const slowElectron = fakeElectron()
-  const hangingLookup = () => new Promise(() => {})
+  let slowDnsCalls = 0
+  const hangingLookup = () => {
+    slowDnsCalls += 1
+    return new Promise(() => {})
+  }
   const slowGuests = new BotBrowserGuests({
     session: slowElectron.session,
     origin: () => ORIGIN,
     devTools: false,
     lookup: hangingLookup,
-    dnsTimeoutMs: 40,
+    dnsTimeoutMs: 400,
   })
   const { partition: p4 } = slowGuests.acquire(slowElectron.owner, 'bot:d')
   const slowStorage = slowElectron.sessions.get(p4)
-  slowStorage.resolveProxy = async (url) => (url.includes('direct-slow.example') ? 'DIRECT' : 'PROXY corp-proxy.local:8080')
+  slowStorage.resolveProxy = async (url) => {
+    if (url.includes('direct-slow.example')) return 'DIRECT'
+    await new Promise(resolve => setTimeout(resolve, 280))
+    return 'PROXY corp-proxy.local:8080'
+  }
   const askSlow = details => new Promise(resolve => slowStorage.beforeRequest(details, resolve))
   const started = Date.now()
   assert.deepEqual(await askSlow({ url: 'https://proxy-slow.corp/', resourceType: 'mainFrame' }), { cancel: false })
+  assert.equal(slowDnsCalls, 0, 'slow (>250ms) resolveProxy returning a proxy must not misclassify as DIRECT or call local DNS')
   assert.deepEqual(await askSlow({ url: 'https://direct-slow.example/', resourceType: 'mainFrame' }), { cancel: true })
-  assert.ok(Date.now() - started < 500, 'bounded DNS timeout must prevent hanging on unreachable local DNS')
+  assert.ok(Date.now() - started < 1200, 'bounded DNS timeout must prevent hanging on unreachable local DNS')
 
-  // A hung storage.resolveProxy must also be bounded by timeout (falls back to DIRECT),
+  // A hung storage.resolveProxy must fail closed within dnsTimeoutMs (never forge DIRECT),
   // and a timed-out subresource DNS entry must be evicted from inflightDns so later retries succeed.
   const recoverElectron = fakeElectron()
   let attempts = 0
@@ -260,12 +270,12 @@ test('guest network guards block hostnames resolving to cloud metadata via Elect
   })
   const { partition: p5 } = recoverGuests.acquire(recoverElectron.owner, 'bot:e')
   const recoverStorage = recoverElectron.sessions.get(p5)
-  recoverStorage.resolveProxy = () => new Promise(() => {})
+  recoverStorage.resolveProxy = (url) => (url.includes('hung-pac.example') ? new Promise(() => {}) : Promise.resolve('DIRECT'))
   const askRecover = details => new Promise(resolve => recoverStorage.beforeRequest(details, resolve))
   const t0 = Date.now()
-  assert.deepEqual(await askRecover({ url: 'https://fast-with-hung-pac.example/', resourceType: 'mainFrame' }), { cancel: false })
+  assert.deepEqual(await askRecover({ url: 'https://hung-pac.example/', resourceType: 'mainFrame' }), { cancel: true })
   assert.deepEqual(await askRecover({ url: 'https://flaky.example/a.js', resourceType: 'script' }), { cancel: true })
   assert.deepEqual(await askRecover({ url: 'https://flaky.example/b.js', resourceType: 'script' }), { cancel: false })
   assert.equal(attempts, 2, 'timed-out inflight DNS entry must clear so subsequent subresource retries cleanly')
-  assert.ok(Date.now() - t0 < 500, 'hung resolveProxy must not defeat bounded request timeout')
+  assert.ok(Date.now() - t0 < 500, 'hung resolveProxy must fail closed within bounded timeout')
 })

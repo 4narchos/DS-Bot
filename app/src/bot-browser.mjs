@@ -292,16 +292,18 @@ export class BotBrowserGuests {
     }
     const checkDnsMetadata = async (hostname, url, isMain) => {
       const startedAt = Date.now()
-      const proxyCapMs = Math.min(this.dnsTimeoutMs, 250)
       const proxyString = typeof storage.resolveProxy === 'function'
-        ? await raceTimeout(storage.resolveProxy(url), proxyCapMs, 'DIRECT')
+        ? await raceTimeout(storage.resolveProxy(url), this.dnsTimeoutMs, null)
         : 'DIRECT'
+      // Never forge `DIRECT` when proxy resolution itself fails or times out; fail closed.
+      if (proxyString === null) return true
       // When routed through a proxy (including DS Bot's IP-pinned proxyBridge or a remote-DNS
       // corporate proxy), do not trigger redundant/leaking local DNS queries here: literal
       // metadata targets are already blocked by `requestAllowed`, and proxyBridge enforces
       // single-lookup IP pinning at TCP connect time.
       if (isProxiedRoute(proxyString)) return false
-      const remainingMs = Math.max(1, this.dnsTimeoutMs - (Date.now() - startedAt))
+      const remainingMs = this.dnsTimeoutMs - (Date.now() - startedAt)
+      if (remainingMs <= 0) return true
       const verdict = await lookupVerdict(hostname, isMain, remainingMs)
       return verdict !== 'allowed'
     }
