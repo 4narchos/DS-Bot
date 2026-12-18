@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { parsePrimaryRuntime, workspaceDependencyPaths } from '@deepseek-ai/dsh-tool-workspace-dependencies'
-import { canRunPrimaryRuntime, downloadArchive, precompilePrimaryRuntimePython, PRIMARY_RUNTIME_PRECOMPILED_MARKER, primaryRuntimeManifest, runtimeReusable, runtimeTarget } from '../scripts/prepare-runtime.mjs'
+import { canRunPrimaryRuntime, downloadArchive, precompilePrimaryRuntimePython, PRIMARY_RUNTIME_COMPILEALL_EXCLUDE, PRIMARY_RUNTIME_PRECOMPILED_MARKER, primaryRuntimeManifest, runtimeReusable, runtimeTarget } from '../scripts/prepare-runtime.mjs'
 
 /** An answer the download can read, standing in for fetch's Response. */
 function answer(status, body = '') {
@@ -190,7 +190,9 @@ describe('precompilePrimaryRuntimePython', () => {
       assert.deepEqual(calls[0].args, [
         '-I', '-B', '-m', 'compileall', '-q', '-f',
         '-o', '0', '-o', '1', '-o', '2',
-        '--invalidation-mode=checked-hash', '-s', root,
+        '--invalidation-mode=checked-hash',
+        '-x', PRIMARY_RUNTIME_COMPILEALL_EXCLUDE,
+        '-s', root,
         dirname(entries.pythonPackages),
       ])
       assert.equal(calls[0].options.stdio, 'inherit')

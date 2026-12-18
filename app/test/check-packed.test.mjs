@@ -398,9 +398,13 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
 
   const plain = value => JSON.parse(JSON.stringify(value))
 
-  // Skips gracefully when primary-runtime python is absent.
+  // Fails loudly when primary-runtime python is absent unless allowMissing is explicitly requested.
+  assert.throws(
+    () => verifyPrimaryRuntimeSeal(mainExe, { platform: 'darwin', log() {} }),
+    /primary-runtime seal check failed: missing /u,
+  )
   assert.deepEqual(
-    plain(verifyPrimaryRuntimeSeal(mainExe, { platform: 'darwin', log() {} })),
+    plain(verifyPrimaryRuntimeSeal(mainExe, { platform: 'darwin', allowMissing: true, log() {} })),
     { skipped: true, checkedEntries: 0, codesignVerified: false },
   )
 
@@ -435,7 +439,11 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
   assert.equal(passed.codesignVerified, true)
   assert.equal(calls.length, 4)
   assert.notEqual(calls[0].cmd, pyBin, 'probe runs on a disposable copy, never directly inside the supplied bundle')
-  assert.match(calls[0].cmd, /primary-runtime\/dependencies\/python\/bin\/python3$/u)
+  assert.equal(
+    calls[0].cmd.endsWith(join('primary-runtime', 'dependencies', 'python', 'bin', 'python3')),
+    true,
+    `expected disposable probe python path, got ${calls[0].cmd}`,
+  )
   assert.deepEqual(
     plain(calls.slice(0, 3).map(call => call.args.slice(0, -1))),
     [['-I', '-c'], ['-I', '-O', '-c'], ['-I', '-OO', '-c']],
@@ -538,6 +546,16 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
     ),
   })
   assert.equal(noCodesign.codesignVerified, false)
+
+  // Fails loudly when primary-runtime or bundled python is missing unless allowMissing is explicitly set.
+  const emptyExe = join(work, 'Empty.app', 'Contents', 'MacOS', 'DS Bot')
+  mkdirSync(dirname(emptyExe), { recursive: true })
+  assert.throws(
+    () => verifyPrimaryRuntimeSeal(emptyExe, { platform: 'darwin', cwd: work, log() {} }),
+    /primary-runtime seal check failed: missing /u,
+  )
+  const skipped = verifyPrimaryRuntimeSeal(emptyExe, { platform: 'darwin', cwd: work, allowMissing: true, log() {} })
+  assert.equal(skipped.skipped, true)
 })
 
 test('verifyPrimaryRuntimeSeal runs real macOS codesign --verify --deep --strict on a signed bundle (#2352)', { skip: process.platform !== 'darwin' }, (t) => {

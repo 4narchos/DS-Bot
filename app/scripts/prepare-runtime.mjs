@@ -191,6 +191,8 @@ export function primaryRuntimeManifest(target, version) {
 }
 
 export const PRIMARY_RUNTIME_PRECOMPILED_MARKER = '.pyc-precompiled'
+// Standard CPython Makefile exclusions for intentionally invalid syntax fixtures.
+export const PRIMARY_RUNTIME_COMPILEALL_EXCLUDE = 'bad_coding|badsyntax|test/test_lib2to3/data'
 
 /**
  * Whether an output directory already holds a complete payload for the manifest.
@@ -304,7 +306,13 @@ export function precompilePrimaryRuntimePython(root, manifest, options = {}) {
     // .pyc files into the sealed macOS bundle (#2352).
     exec(
       entries.python,
-      ['-I', '-B', '-m', 'compileall', '-q', '-f', '-o', '0', '-o', '1', '-o', '2', '--invalidation-mode=checked-hash', '-s', root, ...targets],
+      [
+        '-I', '-B', '-m', 'compileall', '-q', '-f',
+        '-o', '0', '-o', '1', '-o', '2',
+        '--invalidation-mode=checked-hash',
+        '-x', PRIMARY_RUNTIME_COMPILEALL_EXCLUDE,
+        '-s', root, ...targets,
+      ],
       { stdio: 'inherit', timeout: 300_000 },
     )
   } catch (error) {

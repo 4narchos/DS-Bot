@@ -339,6 +339,7 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
     env = process.env,
     cwd = tmpdir(),
     imports = PRIMARY_RUNTIME_SEAL_IMPORTS,
+    allowMissing = false,
     spawnSyncImpl = spawnSync,
     log = console.log,
   } = options
@@ -347,7 +348,9 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
   const pythonRel = join('dependencies', 'python', ...(platform === 'win32' ? ['python.exe'] : ['bin', 'python3']))
   const pythonPath = join(runtimeRoot, pythonRel)
   if (!existsSync(runtimeRoot) || !existsSync(pythonPath)) {
-    return { skipped: true, checkedEntries: 0, codesignVerified: false }
+    if (allowMissing) return { skipped: true, checkedEntries: 0, codesignVerified: false }
+    const missing = !existsSync(runtimeRoot) ? runtimeRoot : pythonPath
+    throw new Error(`primary-runtime seal check failed: missing ${missing}`)
   }
   // Run the write-enabled Python probe against a disposable copy of primary-runtime
   // so a failing check never mutates an installed signed app bundle in place.
