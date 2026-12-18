@@ -2207,22 +2207,41 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
       || (!isSettledCall(call) && matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call.callId, turn }).length > 0))
   if (visibleCalls.length === 0) return h(CellEmpty)
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
-  const allComputerCalls = visibleCalls.filter(call => isComputerCall(toolName(call)))
-  const computerRunCalls = allComputerCalls.filter(call => !(toolName(call) === 'cua_run_code' && Array.isArray(call.subCalls) && call.subCalls.some(child => isComputerCall(toolName(child)))))
-  let renderedComputerRun = false
+  // Group only contiguous computer calls so interleaved visible Bot events keep exact
+  // chronological order, and keep a failed `cua_run_code` parent so script errors stay visible.
+  const isDroppedWrapper = call => toolName(call) === 'cua_run_code'
+    && call?.isError !== true
+    && Array.isArray(call.subCalls)
+    && call.subCalls.some(child => isComputerCall(toolName(child)))
+  const runAtStart = new Map()
+  let runStart = -1
+  let runCalls = []
+  const flushRun = () => {
+    if (runStart >= 0 && runCalls.length > 0) runAtStart.set(runStart, runCalls)
+    runStart = -1
+    runCalls = []
+  }
+  visibleCalls.forEach((call, index) => {
+    if (isComputerCall(toolName(call))) {
+      if (runStart < 0) runStart = index
+      if (!isDroppedWrapper(call)) runCalls.push(call)
+    } else {
+      flushRun()
+    }
+  })
+  flushRun()
   return h(Fragment, null, visibleCalls.map((call, index) => {
     const key = call.callId ?? index
     const name = toolName(call) || 'tool'
     const isComp = isComputerCall(name)
     const isDrawn = DRAWN.has(name) || isComp
-    const showRun = isComp && !renderedComputerRun && computerRunCalls.length > 0
-    if (showRun) renderedComputerRun = true
+    const groupCalls = runAtStart.get(index)
     const callApprovals = inlineApprovals.length > 0 && !isSettledCall(call)
       ? matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call.callId, turn })
       : []
     return safeRenderCard(
       () => h(Fragment, { key },
-        showRun ? h(ComputerCallRow, { sessionId, calls: computerRunCalls, roster, actions, hooks: env.hooks }) : null,
+        groupCalls ? h(ComputerCallRow, { sessionId, calls: groupCalls, roster, actions, hooks: env.hooks }) : null,
         isDrawn ? renderCall(call, env) : null,
         callApprovals.length > 0
           ? h(InlineToolApprovals, {

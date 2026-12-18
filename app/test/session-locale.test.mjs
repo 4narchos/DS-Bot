@@ -440,6 +440,25 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
     const afterBashWrap = [...container.querySelectorAll('.dsb-tool-wrap')].find(el => el.getAttribute('data-bt-call-id') === 'bash-live')
     assert.equal(afterBashWrap, undefined, 'settled non-Bot tool leaves zero wrapper nodes in Bot DM')
     assert.deepEqual(liveNotes.at(-1), [sessionId, 'tool:bash-live', null], 'unmounting settled non-Bot tool clears live note')
+
+    // Interleaved PTC computer steps + visible bot_remember preserve chronological DOM order,
+    // and a failed cua_run_code parent after a successful child step still reports the failure.
+    log = applyFrame(log, ev(25, T0 + 25, 'turn/start', { turn: 5 })).log
+    log = applyFrame(log, ev(26, T0 + 26, 'tool/call', { turn: 5, step: 1, callId: 'cua-script-mixed', name: 'cua_run_code', arguments: '{"code":"..."}' })).log
+    log = applyFrame(log, ev(27, T0 + 27, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-1', name: 'cua', arguments: '{"method":"getCapabilities"}' })).log
+    log = applyFrame(log, ev(28, T0 + 28, 'tool/ptc-dispatch', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-1', name: 'cua', isError: false, content: [] })).log
+    log = applyFrame(log, ev(29, T0 + 29, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-mem-mid', name: 'bot_remember', arguments: '{"scope":"self","text":"midpoint note"}' })).log
+    log = applyFrame(log, ev(30, T0 + 30, 'tool/ptc-dispatch', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-mem-mid', name: 'bot_remember', isError: false, content: [{ type: 'text', text: 'Saved to memory.' }] })).log
+    log = applyFrame(log, ev(31, T0 + 31, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-2', name: 'cua', arguments: '{"method":"screenshot"}' })).log
+    log = applyFrame(log, ev(32, T0 + 32, 'tool/ptc-dispatch', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-2', name: 'cua', isError: false, content: [] })).log
+    log = applyFrame(log, ev(33, T0 + 33, 'tool/result', { turn: 5, step: 1, message: { toolCallId: 'cua-script-mixed', isError: true, content: [{ type: 'text', text: 'script crashed after screenshot' }] } })).log
+    render(log)
+    const mixedWrap = [...container.querySelectorAll('.dsb-tool-wrap')].find(el => el.getAttribute('data-bt-call-id') === 'cua-script-mixed')
+    assert.ok(mixedWrap, 'mixed cua_run_code renders inside its own tool wrapper')
+    const orderedKinds = [...mixedWrap.querySelectorAll('.bt-crun, .bt-event')].map(el => (el.classList.contains('bt-crun') ? 'crun' : 'event'))
+    assert.deepEqual(orderedKinds, ['crun', 'event', 'crun'], 'interleaved computer calls stay split around visible Bot events in chronological order')
+    const errorCruns = [...mixedWrap.querySelectorAll('.bt-crun')].filter(el => el.getAttribute('data-error') === 'true')
+    assert.equal(errorCruns.length, 1, 'failed cua_run_code parent stays visible as an error even when child computer steps succeeded')
   } finally {
     globalThis.fetch = prevFetch
     act(() => root.unmount())

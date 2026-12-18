@@ -103,6 +103,49 @@ test('resolveSiteIcon falls back from 404 /favicon.ico to HTML <link rel="icon">
   assert.equal(blockedRedirect, null)
 })
 
+test('resolveSiteIcon pins the validated IP address on the HTTP request to prevent DNS rebinding', async () => {
+  let dnsCalls = 0
+  const rebindingLookup = async () => {
+    dnsCalls += 1
+    // Simulate DNS rebinding: 1st query returns public IP, any 2nd query would return loopback!
+    return dnsCalls === 1
+      ? [{ address: '93.184.216.34', family: 4 }]
+      : [{ address: '127.0.0.1', family: 4 }]
+  }
+  const seenLookups = []
+  const fakeRequest = (options, cb) => {
+    // Call the transport's custom lookup callback twice to confirm it ALWAYS returns the pinned IP without re-querying DNS.
+    options.lookup(options.hostname, { all: false }, (_err, addr, fam) => seenLookups.push([addr, fam]))
+    options.lookup(options.hostname, { all: true }, (_err, list) => seenLookups.push(list))
+    assert.equal(options.servername, 'rebind-safe.example.com')
+    const handlers = {}
+    const req = {
+      setTimeout() {},
+      on(ev, fn) { handlers[ev] = fn },
+      destroy() {},
+      end() {
+        const resHandlers = {}
+        const res = {
+          statusCode: 200,
+          headers: { 'content-type': 'image/png' },
+          on(ev, fn) { resHandlers[ev] = fn },
+          destroy() {},
+        }
+        cb(res)
+        resHandlers.data?.(TINY_PNG)
+        resHandlers.end?.()
+      },
+    }
+    return req
+  }
+
+  const hit = await resolveSiteIcon('https://rebind-safe.example.com/', { requestImpl: fakeRequest, lookup: rebindingLookup })
+  assert.ok(hit?.dataUrl?.startsWith('data:image/png;base64,'))
+  assert.equal(dnsCalls, 1, 'DNS must be queried only once per hop')
+  assert.deepEqual(seenLookups[0], ['93.184.216.34', 4])
+  assert.deepEqual(seenLookups[1], [{ address: '93.184.216.34', family: 4 }])
+})
+
 test('createTargetIconResolver caches hits, deduplicates concurrent calls, and uses live knownApp icons', async () => {
   let execCalls = 0
   const resolver = createTargetIconResolver({

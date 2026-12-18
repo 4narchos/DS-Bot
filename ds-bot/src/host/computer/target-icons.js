@@ -4,6 +4,8 @@
 import { execFile } from 'node:child_process'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { existsSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
 import { promisify } from 'node:util'
 
@@ -197,7 +199,7 @@ export function parseSiteOrigin(raw) {
   return { origin: parsed.origin, hostname: host }
 }
 
-export async function validatePublicUrl(rawUrl, lookup = dnsLookup) {
+export async function resolvePublicTarget(rawUrl, lookup = dnsLookup) {
   let parsed
   try { parsed = new URL(rawUrl) } catch { return null }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
@@ -205,8 +207,9 @@ export async function validatePublicUrl(rawUrl, lookup = dnsLookup) {
   const host = parsed.hostname.toLowerCase()
   const bare = host.replace(/^\[|\]$/g, '')
   if (bare === '' || bare === 'localhost' || bare.endsWith('.localhost') || bare.endsWith('.local') || bare.endsWith('.internal')) return null
-  if (isIP(bare) !== 0) {
-    return isPublicIp(bare) ? parsed : null
+  const ipVer = isIP(bare)
+  if (ipVer !== 0) {
+    return isPublicIp(bare) ? { url: parsed, address: bare, family: ipVer } : null
   }
   if (!bare.includes('.')) return null
   let records
@@ -221,7 +224,15 @@ export async function validatePublicUrl(rawUrl, lookup = dnsLookup) {
   for (const rec of records) {
     if (!isPublicIp(rec?.address, { allowFakeIp: true })) return null
   }
-  return parsed
+  const first = records[0]
+  const family = first.family === 4 || first.family === 6 ? first.family : isIP(first.address)
+  if (family !== 4 && family !== 6) return null
+  return { url: parsed, address: first.address, family }
+}
+
+export async function validatePublicUrl(rawUrl, lookup = dnsLookup) {
+  const target = await resolvePublicTarget(rawUrl, lookup)
+  return target ? target.url : null
 }
 
 function sniffImageMime(buf, headerMime) {
@@ -298,39 +309,129 @@ async function readHeadChunk(res, maxBytes) {
   return Buffer.concat(chunks, total).toString('utf8')
 }
 
-async function fetchPublic(rawUrl, { fetchImpl = globalThis.fetch, lookup = dnsLookup, timeoutMs = ICON_FETCH_TIMEOUT_MS, accept = '*/*' } = {}) {
-  if (typeof fetchImpl !== 'function') return null
+function pinnedHttpGet(target, { accept, timeoutMs, maxBytes, truncate = false, requestImpl = null }) {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const { url, address, family } = target
+    const isHttps = url.protocol === 'https:'
+    const doRequest = typeof requestImpl === 'function' ? requestImpl : (isHttps ? httpsRequest : httpRequest)
+    const lookupPinned = (_host, opts, cb) => {
+      if (typeof opts === 'function') { cb = opts; opts = {} }
+      if (opts?.all) cb(null, [{ address, family }])
+      else cb(null, address, family)
+    }
+    const req = doRequest({
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port || (isHttps ? 443 : 80),
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers: { host: url.host, accept, 'user-agent': 'DS-Bot-Favicon/1.0' },
+      lookup: lookupPinned,
+      ...(isHttps ? { servername: url.hostname } : {}),
+    }, (res) => {
+      const status = res.statusCode ?? 0
+      const contentType = Array.isArray(res.headers['content-type']) ? res.headers['content-type'][0] : (res.headers['content-type'] ?? '')
+      const location = Array.isArray(res.headers.location) ? res.headers.location[0] : (res.headers.location ?? '')
+      if (status >= 300 && status < 400) {
+        res.destroy()
+        finish({ status, contentType, location, body: null })
+        return
+      }
+      if (status < 200 || status >= 300) {
+        res.destroy()
+        finish(null)
+        return
+      }
+      const chunks = []
+      let total = 0
+      res.on('data', (chunk) => {
+        if (settled) return
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        if (truncate) {
+          const remaining = maxBytes - total
+          if (remaining > 0) {
+            chunks.push(buf.length > remaining ? buf.subarray(0, remaining) : buf)
+            total += Math.min(buf.length, remaining)
+          }
+          if (total >= maxBytes) {
+            res.destroy()
+            finish({ status, contentType, location: '', body: Buffer.concat(chunks, total) })
+          }
+          return
+        }
+        total += buf.length
+        if (total > maxBytes) {
+          res.destroy()
+          finish(null)
+          return
+        }
+        chunks.push(buf)
+      })
+      res.on('end', () => finish({ status, contentType, location: '', body: Buffer.concat(chunks, total) }))
+      res.on('close', () => {
+        if (!settled && truncate && total > 0) finish({ status, contentType, location: '', body: Buffer.concat(chunks, total) })
+        else finish(null)
+      })
+      res.on('error', () => finish(null))
+    })
+    req.setTimeout(timeoutMs, () => {
+      req.destroy()
+      finish(null)
+    })
+    req.on('error', () => finish(null))
+    req.end()
+  })
+}
+
+async function fetchPublic(rawUrl, { fetchImpl = null, requestImpl = null, lookup = dnsLookup, timeoutMs = ICON_FETCH_TIMEOUT_MS, accept = '*/*', maxBytes = MAX_ICON_BYTES, truncate = false } = {}) {
   let current = rawUrl
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const valid = await validatePublicUrl(current, lookup)
-    if (!valid) return null
-    let res
-    try {
-      res = await fetchImpl(valid.href, {
-        method: 'GET',
-        redirect: 'manual',
-        headers: { accept, 'user-agent': 'DS-Bot-Favicon/1.0' },
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-    } catch {
-      return null
-    }
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers?.get?.('location')
-      await res.body?.cancel?.().catch(() => {})
-      if (!location) return null
+    const target = await resolvePublicTarget(current, lookup)
+    if (!target) return null
+    if (typeof fetchImpl === 'function') {
+      let res
       try {
-        current = new URL(location, valid.href).href
+        res = await fetchImpl(target.url.href, {
+          method: 'GET',
+          redirect: 'manual',
+          headers: { accept, 'user-agent': 'DS-Bot-Favicon/1.0' },
+          signal: AbortSignal.timeout(timeoutMs),
+        })
       } catch {
         return null
       }
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers?.get?.('location')
+        await res.body?.cancel?.().catch(() => {})
+        if (!location) return null
+        try { current = new URL(location, target.url.href).href } catch { return null }
+        continue
+      }
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {})
+        return null
+      }
+      const body = truncate
+        ? Buffer.from(await readHeadChunk(res, maxBytes), 'utf8')
+        : await readLimitedBytes(res, maxBytes)
+      if (!body) return null
+      return { body, contentType: res.headers?.get?.('content-type') ?? '', finalUrl: target.url.href }
+    }
+    const res = await pinnedHttpGet(target, { accept, timeoutMs, maxBytes, truncate, requestImpl })
+    if (!res) return null
+    if (res.status >= 300 && res.status < 400) {
+      if (!res.location) return null
+      try { current = new URL(res.location, target.url.href).href } catch { return null }
       continue
     }
-    if (!res.ok) {
-      await res.body?.cancel?.().catch(() => {})
-      return null
-    }
-    return { res, finalUrl: valid.href }
+    if (!res.body) return null
+    return { body: res.body, contentType: res.contentType, finalUrl: target.url.href }
   }
   return null
 }
@@ -360,13 +461,11 @@ export function extractIconLinksFromHtml(html) {
 }
 
 async function fetchImageDataUrl(url, deps) {
-  const hit = await fetchPublic(url, { ...deps, accept: 'image/*,*/*;q=0.5' })
-  if (!hit) return null
-  const buf = await readLimitedBytes(hit.res, MAX_ICON_BYTES)
-  if (!buf || buf.length === 0) return null
-  const mime = sniffImageMime(buf, hit.res.headers?.get?.('content-type'))
+  const hit = await fetchPublic(url, { ...deps, accept: 'image/*,*/*;q=0.5', maxBytes: MAX_ICON_BYTES, truncate: false })
+  if (!hit || !hit.body || hit.body.length === 0) return null
+  const mime = sniffImageMime(hit.body, hit.contentType)
   if (!mime) return null
-  return `data:${mime};base64,${buf.toString('base64')}`
+  return `data:${mime};base64,${hit.body.toString('base64')}`
 }
 
 export async function resolveSiteIcon(rawUrl, deps = {}) {
@@ -374,9 +473,9 @@ export async function resolveSiteIcon(rawUrl, deps = {}) {
   if (!site) return null
   const direct = await fetchImageDataUrl(`${site.origin}/favicon.ico`, deps)
   if (direct) return { dataUrl: direct }
-  const page = await fetchPublic(`${site.origin}/`, { ...deps, accept: 'text/html,*/*;q=0.5' })
-  if (!page) return null
-  const html = await readHeadChunk(page.res, MAX_HTML_BYTES)
+  const page = await fetchPublic(`${site.origin}/`, { ...deps, accept: 'text/html,*/*;q=0.5', maxBytes: MAX_HTML_BYTES, truncate: true })
+  if (!page || !page.body) return null
+  const html = page.body.toString('utf8')
   const links = extractIconLinksFromHtml(html)
   for (const href of links.slice(0, 3)) {
     if (href.startsWith('data:image/')) {
@@ -428,7 +527,8 @@ export function createTargetIconResolver({
   platform = process.platform,
   lookupKnownApp = null,
   run = runFile,
-  fetchImpl = globalThis.fetch,
+  fetchImpl = null,
+  requestImpl = null,
   lookup = dnsLookup,
   now = () => Date.now(),
 } = {}) {
@@ -484,7 +584,7 @@ export function createTargetIconResolver({
       if (kind === 'site') {
         const site = parseSiteOrigin(target)
         if (!site) return Promise.resolve(null)
-        return runCached(`site:${site.origin}`, NEGATIVE_SITE_TTL_MS, () => resolveSiteIcon(site.origin, { fetchImpl, lookup }))
+        return runCached(`site:${site.origin}`, NEGATIVE_SITE_TTL_MS, () => resolveSiteIcon(site.origin, { fetchImpl, requestImpl, lookup }))
       }
       if (kind === 'app') {
         const name = normalizeAppName(target)
