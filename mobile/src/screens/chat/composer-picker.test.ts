@@ -5,6 +5,7 @@ import { mentionSpans } from '../../../../ds-bot/src/shared/mentions.js'
 import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 import {
   activeComposerTrigger,
+  applyMentionInsert,
   applyTriggerText,
   buildMentionItems,
   buildSlashItems,
@@ -168,6 +169,73 @@ test('activeComposerTrigger replaces full multi-word @ mention spans (Alice vs A
 
   // Double-`@` still does not open a mention trigger even when host `mentionSpans` sees the second `@`.
   assert.equal(activeComposerTrigger('hi @@Alice Smith', 10, { mentionBots }), null)
+})
+
+test('applyMentionInsert swallows the leftover words of an unfinished multi-word mention', () => {
+  const bots: Bot[] = [
+    { id: 'bot-alice', name: 'Alice', role: 'Lead' },
+    { id: 'bot-alice-smith', name: 'Alice Smith', role: 'Security' },
+    { id: 'bot-bob', name: 'Bob', role: 'Ops' },
+  ]
+  const room: Room = { id: 'room-heal', name: 'Heal', members: bots.map(b => b.id) }
+  const mentionBots = mentionCandidates({ chatKind: 'room', room, bots })
+  const hostIds = (value: string) =>
+    (mentionSpans(value, mentionBots) as Array<{ bot?: Bot }>).map(span => span.bot?.id)
+
+  // The picker never matched `@Ali Smith` in the host parser, so the trigger ends
+  // after `@Ali`; a naive splice of `@Alice ` would leave ` Smith` behind and the
+  // host would route the message to Alice Smith instead of the picked Alice.
+  const text = '@Ali Smith'
+  const trigger = activeComposerTrigger(text, 4, { mentionBots })!
+  assert.deepEqual(trigger, { kind: 'mention', start: 0, end: 4, query: 'Ali' })
+  const healed = applyMentionInsert(text, trigger, '@Alice ', mentionBots)
+  assert.equal(healed.text, '@Alice ')
+  assert.equal(healed.caret, 7)
+  assert.deepEqual(hostIds(healed.text), ['bot-alice'])
+
+  // Same healing with prose after the unfinished mention: the prose survives untouched.
+  const withProse = '@Ali Smith please review the diff'
+  const proseTrigger = activeComposerTrigger(withProse, 4, { mentionBots })!
+  const proseHealed = applyMentionInsert(withProse, proseTrigger, '@Alice ', mentionBots)
+  assert.equal(proseHealed.text, '@Alice please review the diff')
+  assert.deepEqual(hostIds(proseHealed.text), ['bot-alice'])
+
+  // Picking a Bot whose name does not combine with the leftover words never
+  // misroutes either: the host resolves the mention exactly to the picked Bot,
+  // and the tail is treated as prose rather than silently deleted.
+  const bob = applyMentionInsert(text, trigger, '@Bob ', mentionBots)
+  assert.deepEqual(hostIds(bob.text), ['bot-bob'])
+
+  // Plain trailing words that no Bot name claims are prose and stay in place.
+  const prose = '@Ali really'
+  const proseOnly = applyMentionInsert(prose, activeComposerTrigger(prose, 4, { mentionBots })!, '@Alice ', mentionBots)
+  assert.equal(proseOnly.text, '@Alice really')
+  assert.deepEqual(hostIds(proseOnly.text), ['bot-alice'])
+})
+
+test('activeComposerTrigger stops at the host mention end so CJK prose is never swallowed', () => {
+  const bots: Bot[] = [
+    { id: 'bot-xw', name: '小王', role: 'Ops' },
+    { id: 'bot-xl', name: '小李', role: 'Design' },
+  ]
+  const room: Room = { id: 'room-cjk', name: 'CJK', members: ['bot-xw', 'bot-xl'] }
+  const mentionBots = mentionCandidates({ chatKind: 'room', room, bots })
+
+  // `@小王请检查迁移脚本` is the host-recognized `@小王` mention directly followed by
+  // Chinese prose. Replacing the mention must not delete the prose characters.
+  const text = '@小王请检查迁移脚本'
+  const trigger = activeComposerTrigger(text, 2, { mentionBots })!
+  assert.deepEqual(trigger, { kind: 'mention', start: 0, end: 3, query: '小' })
+  const items = buildMentionItems({
+    chatKind: 'room', room, bots, query: trigger.query,
+    everyoneLabel: 'Everyone', membersLabel: n => `${n} members`,
+  })
+  assert.deepEqual(items.map(item => item.bot?.id), ['bot-xw', 'bot-xl'])
+  const applied = applyMentionInsert(text, trigger, '@小李 ', mentionBots)
+  assert.equal(applied.text, '@小李 请检查迁移脚本')
+  const host = mentionSpans(applied.text, mentionBots) as Array<{ bot?: Bot }>
+  assert.deepEqual(host.map(span => span.bot?.id), ['bot-xl'])
+  assert.equal(applyTriggerText(text, trigger, '@小李 ').text, '@小李 请检查迁移脚本')
 })
 
 test('estimateCaretAfterEdit tracks typing and mid-string edits synchronously', () => {
@@ -571,6 +639,12 @@ test('Composer and ChatView wire synchronous refs and async /side guards', () =>
   assert.match(composer, /clearDraftTextIfUnchanged\(chatKey, submitted, submittedVersion\)/)
   assert.match(composer, /activeComposerTrigger\(text, caret, \{ mentionBots \}\)/)
   assert.match(composer, /activeComposerTrigger\(currentText, caretRef\.current, \{ mentionBots \}\)/)
+  // Mentions go through the host-validated inserter; the /side in-flight guard is the
+  // shared per-chatKey lock so a remounted composer cannot re-fire the same submit.
+  assert.match(composer, /applyMentionInsert\(currentText, active, item\.insertText, mentionBots\)/)
+  assert.match(composer, /acquireSideSubmitLock\(chatKey\)/)
+  assert.match(composer, /sideLock\.release\(\)/)
+  assert.doesNotMatch(composer, /submittingSlashRef/)
 
   const chat = readFileSync(new URL('../Chat.tsx', import.meta.url), 'utf8')
   assert.match(chat, /shouldOpenSideAfterSubmit\(/)

@@ -94,6 +94,11 @@ export function activeComposerTrigger(
       if (pos <= span.start || pos > span.end) continue
       const charBefore = span.start === 0 ? '' : text[span.start - 1]
       if (span.start > 0 && !/\s/.test(charBefore)) continue
+      // The replacement must not blindly reach past span.end into Unicode letters:
+      // the host accepts a mention even when CJK prose follows it directly
+      // (`@小王请检查…`), so trailing characters are only covered while they still
+      // form the prefix of a longer Bot name (an unfinished mention being typed);
+      // anything else is prose and stays exactly at span.end.
       let end = span.end
       while (end < text.length && TRAILING_TOKEN_CHAR.test(text[end])) {
         const candidate = text.slice(span.start + 1, end + 1).toLowerCase()
@@ -145,6 +150,46 @@ export function applyTriggerText(
   const after = needsTrim ? text.slice(end + 1) : text.slice(end)
   const next = text.slice(0, start) + replacement + after
   return { text: next, caret: start + replacement.length }
+}
+
+/**
+ * Applies a picked mention candidate. Beyond applyTriggerText, it heals the case of
+ * an unfinished multi-word mention: typing `@Ali` before leftover words (`@Ali Smith`)
+ * matches nothing in the host parser, so the trigger ends after `@Ali` and a naive
+ * replace would splice the pick in front of the tail (`@Alice Smith`) — which the
+ * host then reads as the longer-named Bot "Alice Smith" instead of the picked one.
+ * When the replaced text's own host mention reaches past the inserted name, those
+ * extra characters are the unfinished mention's leftover words, so the replacement
+ * range is extended to swallow them. Plain prose never trips this because prose that
+ * follows a mention does not combine into another Bot's name; the final text is
+ * re-checked against the host parser so the remaining mention resolves exactly.
+ */
+export function applyMentionInsert(
+  text: string,
+  trigger: Pick<ComposerTrigger, 'start' | 'end'>,
+  insertText: string,
+  mentionBots?: readonly Pick<Bot, 'name'>[],
+): { text: string; caret: number } {
+  const start = Math.max(0, Math.min(trigger.start, text.length))
+  let end = Math.max(start, Math.min(trigger.end, text.length))
+  let result = applyTriggerText(text, { start, end }, insertText)
+  for (;;) {
+    const spans = mentionSpans(result.text, (mentionBots ?? []) as Bot[]) as Array<{ start: number; end: number }>
+    const span = spans.find(entry => entry.start === start)
+    if (span === undefined) return result
+    const insertEnd = start + insertText.length
+    const overflow = span.end - insertEnd
+    if (overflow <= 0) return result
+    // The characters of result.text beyond the inserted text map one-to-one onto
+    // the original tail (skipping the one space applyTriggerText collapsed), so
+    // the original range to replace ends where those overflow characters end.
+    const needsTrim = insertText.endsWith(' ') && text[end] === ' '
+    const tailStart = needsTrim ? end + 1 : end
+    const extendedEnd = Math.min(text.length, tailStart + overflow)
+    if (extendedEnd <= end) return result
+    end = extendedEnd
+    result = applyTriggerText(text, { start, end }, insertText)
+  }
 }
 
 /**

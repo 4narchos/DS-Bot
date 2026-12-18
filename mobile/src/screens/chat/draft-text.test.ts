@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  acquireSideSubmitLock,
   clearDraftTextIfUnchanged,
+  draftEntryExists,
   draftSnapshotOf,
   draftTextOf,
   draftVersionOf,
   keepDraftText,
+  sideSubmitInFlight,
   subscribeDraftText,
 } from './draft-text.ts'
 
@@ -24,6 +27,7 @@ test('each chat keeps its own unsent composer text', () => {
   keepDraftText(chief, '')
   assert.equal(draftTextOf(chief), '')
   assert.equal(draftTextOf(coder), 'Coder draft')
+  keepDraftText(coder, '')
 })
 
 test('clearDraftTextIfUnchanged notifies a remounted composer for the same chatKey only when untouched', () => {
@@ -45,7 +49,7 @@ test('clearDraftTextIfUnchanged notifies a remounted composer for the same chatK
   assert.equal(clearDraftTextIfUnchanged(key, submitted, submittedVersion), true)
   assert.equal(draftTextOf(key), '')
   assert.equal(mountedText, '')
-  assert.equal(mountedVersion, draftVersionOf(key))
+  assert.ok(mountedVersion > submittedVersion)
   unsubscribe()
 })
 
@@ -73,4 +77,67 @@ test('clearDraftTextIfUnchanged preserves subsequent edits after switching back,
 
   unsubscribe()
   keepDraftText(key, '')
+})
+
+test('a cleared draft drops its chatKey entirely instead of leaking versions forever', () => {
+  const key = 'computer-a:bot:leak-check'
+  assert.equal(draftEntryExists(key), false)
+
+  const firstVersion = keepDraftText(key, 'draft')
+  assert.equal(draftEntryExists(key), true)
+
+  // Clearing an empty draft removes the record, so long sessions cannot accumulate
+  // one dead entry per chat ever opened. The global counter keeps versions unique,
+  // so a later draft never collides with a stale version captured before cleanup.
+  keepDraftText(key, '')
+  assert.equal(draftEntryExists(key), false)
+  assert.equal(draftVersionOf(key), 0)
+  assert.equal(draftTextOf(key), '')
+
+  const revivedVersion = keepDraftText(key, 'again')
+  assert.ok(revivedVersion > firstVersion)
+  assert.equal(draftEntryExists(key), true)
+  keepDraftText(key, '')
+  assert.equal(draftEntryExists(key), false)
+
+  // clearDraftTextIfUnchanged prunes the same way.
+  const submittedVersion = keepDraftText(key, '/side prune me')
+  assert.equal(clearDraftTextIfUnchanged(key, '/side prune me', submittedVersion), true)
+  assert.equal(draftEntryExists(key), false)
+})
+
+test('the /side submit lock is shared per chatKey across composer instances', () => {
+  const key = 'computer-a:bot:side-lock'
+  keepDraftText(key, '/side first')
+
+  // First mount acquires the lock; a remounted composer for the same chatKey must
+  // be refused while the first side-ask is still in flight.
+  const first = acquireSideSubmitLock(key)
+  assert.notEqual(first, null)
+  assert.equal(sideSubmitInFlight(key), true)
+  assert.equal(acquireSideSubmitLock(key), null)
+
+  // The record cannot be pruned mid-request even if the input gets cleared, so the
+  // version the reply reconciles against stays continuous.
+  keepDraftText(key, '')
+  assert.equal(draftEntryExists(key), true)
+
+  // Releasing reopens submissions and lets the emptied record leave the store.
+  first!.release()
+  assert.equal(sideSubmitInFlight(key), false)
+  assert.equal(draftEntryExists(key), false)
+
+  // A release closure is single-shot: firing it again must not undo a newer lock.
+  const second = acquireSideSubmitLock(key)
+  assert.notEqual(second, null)
+  first!.release()
+  assert.equal(sideSubmitInFlight(key), true)
+  assert.equal(acquireSideSubmitLock(key), null)
+  second!.release()
+  assert.equal(sideSubmitInFlight(key), false)
+
+  // Other chats are never blocked by this chat's in-flight /side.
+  const other = acquireSideSubmitLock('computer-a:bot:side-lock-other')
+  assert.notEqual(other, null)
+  other!.release()
 })

@@ -14,6 +14,7 @@ import { radius, shadow, type as typeScale, type Palette } from '../../ui/tokens
 import { enterHandler, submitProps } from './composer.enter'
 import {
   activeComposerTrigger,
+  applyMentionInsert,
   applyTriggerText,
   buildMentionItems,
   buildSlashItems,
@@ -26,6 +27,7 @@ import {
 } from './composer-picker.ts'
 import { checkDocumentCount } from './documents.ts'
 import {
+  acquireSideSubmitLock,
   clearDraftTextIfUnchanged,
   draftSnapshotOf,
   draftTextOf,
@@ -127,7 +129,6 @@ export function Composer({
   const [dragging, setDragging] = useState(false)
   const [pickError, setPickError] = useState<string | null>(null)
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null)
-  const submittingSlashRef = useRef(false)
   const enterReleasePendingRef = useRef(false)
   const [awaitEnterRelease, setAwaitEnterRelease] = useState(false)
   const mountedRef = useRef(true)
@@ -446,7 +447,9 @@ export function Composer({
     const active = activeComposerTrigger(currentText, caretRef.current, { mentionBots })
     if (active === null) return
     void Haptics.selectionAsync()
-    const applied = applyTriggerText(currentText, active, item.insertText)
+    const applied = item.kind === 'mention'
+      ? applyMentionInsert(currentText, active, item.insertText, mentionBots)
+      : applyTriggerText(currentText, active, item.insertText)
     setPickError(null)
     changeText(applied.text, applied.caret)
     if (applied.caret !== applied.text.length) {
@@ -512,20 +515,27 @@ export function Composer({
           setPickError(slash.message)
           return
         }
-        if (submittingSlashRef.current) return
-        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
-        setPickError(null)
-        setMenuOpen(false)
         if (slash.kind !== 'side') {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+          setPickError(null)
+          setMenuOpen(false)
           changeText('', 0)
           void onSlashAction(slash)
           return
         }
-        submittingSlashRef.current = true
+        // The in-flight guard lives in the shared draft store, not on this instance:
+        // switching away and back remounts the composer, and the new instance must
+        // not fire a second side-ask while the first one is still awaiting its reply.
+        const sideLock = acquireSideSubmitLock(chatKey)
+        if (sideLock === null) return
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+        setPickError(null)
+        setMenuOpen(false)
         const submitted = currentText
         const submittedVersion = draftVersionRef.current
-        void Promise.resolve(onSlashAction(slash))
-          .then(() => {
+        void (async () => {
+          try {
+            await onSlashAction(slash)
             reconcileSubmittedSlashDraft({
               mounted: mountedRef.current,
               submitted,
@@ -539,12 +549,12 @@ export function Composer({
                 clearDraftTextIfUnchanged(chatKey, submitted, submittedVersion)
               },
             })
-          }, failure => {
+          } catch (failure) {
             if (mountedRef.current) setPickError(t(failure instanceof Error ? failure.message : String(failure)))
-          })
-          .finally(() => {
-            submittingSlashRef.current = false
-          })
+          } finally {
+            sideLock.release()
+          }
+        })()
         return
       }
     }
