@@ -13,6 +13,8 @@ DS Bot 挂的每个 MCP 服务器都经 DSH 的 `@deepseek-ai/dsh-mcp-client` �
 
 计时从瀑布内开始到结果返回。审批等待不在其中：DSH 在 `tools/pre-execute` 阶段就处理完审批，之后才进入 `tools/execute`。
 
+监听器注册在密钥脱敏包装之外，所以记下的大小是脱敏之后、模型实际拿到的结果的大小。
+
 ## 记什么
 
 每条记录只有元数据：
