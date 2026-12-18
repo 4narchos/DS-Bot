@@ -31,9 +31,53 @@ function setup({ team = TEAM, services = {} } = {}) {
     const { writeFileSync } = process.getBuiltinModule('node:fs')
     writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   }
-  const ctx = fakeContext({ services })
+  const ctx = withInjectMock(fakeContext({ services }))
   const rt = createRuntime(ctx, { home })
   return { ctx, home, rt }
+}
+
+// Computer-use-only cordis `inject` stand-in. Kept local on purpose: the shared
+// fake context has no `inject`, so modules that branch on it (secrets, schedules)
+// keep their own fixtures unchanged. Injected children activate while every
+// required service is present and available; losing one runs the disposer.
+// mockAvailability models an availability predicate returning false while the
+// value stays published — how DSH 0.3.0+ gates `cuaEnabled` behind its switch.
+// Tests mutate plain service bags nothing can observe, so mockInjectSync is the
+// counterpart of cordis' reflect.notify.
+function withInjectMock(ctx) {
+  const fibers = []
+  const availability = new Map()
+  const evaluate = (fiber) => {
+    // Resolve through ctx.get at evaluation time: tests replace ctx.get with a
+    // getter over their own mutable service bag.
+    const available = fiber.deps.every(name => ctx.get(name) !== undefined && availability.get(name) !== false)
+    if (available && !fiber.active) {
+      fiber.active = true
+      // Like a cordis child context, the callback's ctx carries every injected
+      // service as a property.
+      const sub = Object.create(ctx)
+      for (const name of fiber.deps) Object.defineProperty(sub, name, { value: ctx.get(name), configurable: true })
+      const result = fiber.callback(sub)
+      fiber.dispose = typeof result === 'function' ? result : undefined
+    } else if (!available && fiber.active) {
+      fiber.active = false
+      const dispose = fiber.dispose
+      fiber.dispose = undefined
+      try { dispose?.() } catch {}
+    }
+  }
+  ctx.inject = (deps, callback) => {
+    const fiber = { deps: Array.isArray(deps) ? deps : Object.keys(deps ?? {}), callback, active: false, dispose: undefined }
+    fibers.push(fiber)
+    evaluate(fiber)
+    return { state: fiber.active ? 2 : 0 }
+  }
+  ctx.mockInjectSync = () => { for (const fiber of fibers) evaluate(fiber) }
+  ctx.mockAvailability = (name, value) => {
+    if (value === undefined) availability.delete(name)
+    else availability.set(name, value)
+  }
+  return ctx
 }
 
 const deepFreeze = (value) => {
@@ -418,7 +462,9 @@ test('legacy macOS getApp accepts task approval and records grants under the ret
 // held is rejected, the fiber fails (3), and the seat is left untouched — which
 // lets tests model a seat claimed inside the fiber's await window through the
 // `onProviderMount` hook.
-function withProvider(ctx, services, { providerName, collisionAware = false, onProviderMount } = {}) {
+// `disposeGate`, when given, is awaited inside a provider fiber's dispose() before
+// it is DISPOSED and its seat released — a cordis unload still closing its resources.
+function withProvider(ctx, services, { providerName, collisionAware = false, onProviderMount, disposeGate } = {}) {
   const fibers = []
   let seatOwner
   ctx.plugin = (module, config) => {
@@ -429,6 +475,7 @@ function withProvider(ctx, services, { providerName, collisionAware = false, onP
       state: 2,
       await: async () => {},
       dispose: async () => {
+        if (isProvider) await disposeGate?.()
         fiber.state = 4
         if (seatOwner === fiber) {
           seatOwner = undefined
@@ -1307,6 +1354,153 @@ test('#4150 R2: a self-mount losing its seat afterwards fails closed at the gate
   const foreignAgain = await call('w1', 'cua', { method: 'getState', params: {} })
   assert.equal(foreignAgain.kind, 'deny')
   assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})
+
+// R4: every exit out of a ready seat runs the same revocation. An app-access card
+// opened while Bots could use the adopted built-in must go stale with the seat,
+// whichever entry first notices the seat is gone.
+async function openAppAccessAsk(ctx, rt) {
+  const [track] = ctx.listeners.get('tools/execute').filter(fn => fn.name === 'computerTrack')
+  await track({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'lw-seat-r4' },
+    async () => ({ windows: [{ pid: 42, name: 'OtherApp', path: 'C:\\app\\other.exe' }] }))
+  const pending = gateOf(ctx)('w1', 'cua_driver_native__click', { pid: 42 })
+  let ask
+  for (let i = 0; i < 10 && ask === undefined; i += 1) {
+    await new Promise(resolve => setImmediate(resolve))
+    ask = Object.values(rt.computerLive().asks)[0]
+  }
+  assert.ok(ask, 'the click must open an app-access card')
+  return { pending, ask }
+}
+
+async function adoptedComposition(t, { fiberState = 2 } = {}) {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: 'dsh-cua' },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  const entries = compositionEntries({ fiberState, settled: true })
+  withCompositionLoader(services, entries)
+  ctx.mockInjectSync()
+  withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  return { ctx, rt, services, entries }
+}
+
+test('#4150 R4: the built-in leaving its seat >50 ms after its tools left revokes on the 3 s poll — an old card cannot grant Full access', async (t) => {
+  // Only the poll interval is mocked: it is created when the runtime installs.
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctx, rt, services, entries } = await adoptedComposition(t)
+  const { pending, ask } = await openAppAccessAsk(ctx, rt)
+  // The built-in unloads its tools first; the seat is still claimed then, so the
+  // tools/change sees nothing to revoke and the 50 ms masking debounce passes.
+  ctx.emit('tools/change')
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.ok(rt.computerLive().asks[ask.id], 'the seat still reads dsh-cua, the card stays open')
+  // Later the seat is released without any event, and only the poll sees it.
+  entries.find(entry => entry?.options?.id === 'cua-native').fiber.state = 4
+  services.computerUse.providerName = undefined
+  t.mock.timers.tick(3_000)
+  // No status or view read before the answer: the poll alone must have revoked.
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false)
+  assert.notEqual(rt.botOf('w1').computer?.level, 'full', 'a card from the old seat must not raise the Bot to Full access')
+  assert.equal((await pending).kind, 'deny')
+  assert.deepEqual(rt.computerLive().asks, {})
+  assert.equal(rt.computerStatus().state, 'error')
+})
+
+test('#4150 R4: the built-in switch turning off revokes at once, even while the closing provider still holds the seat', async (t) => {
+  const { ctx, rt, services } = await adoptedComposition(t)
+  const { pending, ask } = await openAppAccessAsk(ctx, rt)
+  // The injected switch observer unloads; the provider's registration lingers.
+  ctx.mockAvailability('cuaEnabled', false)
+  ctx.mockInjectSync()
+  assert.equal(services.computerUse.providerName, 'dsh-cua')
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false)
+  assert.notEqual(rt.botOf('w1').computer?.level, 'full')
+  assert.equal((await pending).kind, 'deny')
+  const status = rt.computerStatus()
+  assert.equal(status.state, 'missing')
+  // The settings page tells a switch turned off apart from a missing package.
+  assert.equal(status.reason, 'builtin-off')
+  const denied = await gateOf(ctx)('w1', 'cua', { method: 'getCapabilities', params: {} })
+  assert.equal(denied.kind, 'deny', 'the lingering seat of a switched-off built-in must not serve Bots')
+  assert.equal(await gateOf(ctx)('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})
+
+test('#4150 R4: DSH adding its cua-runtime rows while an old self-mount disposal closes gets no duplicate mount', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] }, cuaEnabled: true }
+  ctx.get = name => services[name]
+  const entries = []
+  withCompositionLoader(services, entries)
+  let gate
+  const fibers = withProvider(ctx, services, { disposeGate: () => gate })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+  const old = fibers.find(entry => entry.config !== undefined)
+  // The self-mount degrades; its disposal is still closing.
+  let release
+  gate = new Promise(resolve => { release = resolve })
+  old.fiber.state = 5
+  services.computerUse.providerName = undefined
+  ctx.emit('tools/change')
+  assert.equal(rt.computerStatus().state, 'error')
+  // A retry imports the provider and then waits for that disposal.
+  const retry = rt.computerEndpoint('provider-retry', {})
+  for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve))
+  // Meanwhile DSH composes its built-in provider.
+  entries.push(...compositionEntries())
+  release()
+  await retry
+  assert.equal(fibers.filter(entry => entry.config !== undefined).length, 0, 'the composition owns the provider: no second mount')
+  assert.equal(rt.computerStatus().state, 'loading')
+})
+
+test('#4150 R4: a quick off-and-on never adopts our own still-closing self-mount as the built-in', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  let gate
+  // A self-mounted 0.3.x native package legitimately registers `dsh-cua` too.
+  const fibers = withProvider(ctx, services, { providerName: 'dsh-cua', disposeGate: () => gate })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua' })
+  const old = fibers.find(entry => entry.config !== undefined)
+  let release
+  gate = new Promise(resolve => { release = resolve })
+  // Degraded: the fiber is unloading and dropped, its seat registration lingers.
+  old.fiber.state = 5
+  ctx.emit('tools/change')
+  assert.equal(services.computerUse.providerName, 'dsh-cua')
+  const off = rt.computerEndpoint('set-enabled', { enabled: false })
+  const on = rt.computerEndpoint('set-enabled', { enabled: true })
+  // Give both switches time to land (each saves state). Turning off waits for
+  // the closing fiber, so the race only settles early without that wait.
+  await Promise.race([Promise.all([off, on]), new Promise(resolve => setTimeout(resolve, 500))])
+  for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.notEqual(rt.computerStatus().shared, true, 'our own closing registration is never the built-in')
+  release()
+  await off
+  await on
+  await rt.computerEndpoint('provider-retry', {})
+  const status = rt.computerStatus()
+  assert.deepEqual(status, { state: 'ready', name: 'dsh-cua' }, `expected a fresh self-mount, got ${JSON.stringify(status)}`)
+  assert.equal(old.fiber.state, 4)
+  assert.equal(fibers.filter(entry => entry.config !== undefined).length, 1, 'exactly one fresh self-mount')
 })
 
 // Give w1 an Always grant on Notes and one admitted click, so it holds a lease.

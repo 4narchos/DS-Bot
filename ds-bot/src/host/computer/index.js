@@ -319,10 +319,21 @@ export function install(rt) {
   let providerStatus = { state: 'off' }
   // The provider status is volatile, but it rides in the view payload: the poll
   // only re-sends the view after a new revision, so a status change must save.
-  const setProviderStatus = (next) => {
-    if (next.state === providerStatus.state && next.name === providerStatus.name && next.message === providerStatus.message && next.shared === providerStatus.shared) return
+  // Every status change funnels through here, so no entry — poll, status or
+  // view re-classification, injected switch observer, tools/change, retry — can
+  // move the status off a ready seat (or hand a ready seat to another owner)
+  // without the seat revocation. Turning off revokes through its own teardown.
+  const setProviderStatus = (next, message = 'Computer Use is no longer running.') => {
+    const prev = providerStatus
+    if (next.state === prev.state && next.name === prev.name && next.message === prev.message && next.shared === prev.shared && next.reason === prev.reason) return
     providerStatus = next
     void rt.save().catch(error => rt.warn('ds-bot: computer-use status not saved: %s', error))
+    const sameSeat = next.state === 'ready' && next.name === prev.name && next.shared === prev.shared
+    if (prev.state === 'ready' && !sameSeat && next.state !== 'off') {
+      revokeSeat(message)
+      void releaseHeldInputsForAll()
+      refreshComputer()
+    }
   }
   // Provider ownership has exactly two distinct states, never both:
   // - `mountedByUs === true`: DS Bot mounted the provider fiber itself (legacy
@@ -378,13 +389,15 @@ export function install(rt) {
     // suppresses adoption while a dying registration can genuinely still linger.
     void chain.finally(() => { if (selfMountDisposal === chain) selfMountDisposal = undefined })
   }
-  // Await any pending self-mount disposal before mounting a replacement. The
+  // Await every pending self-mount disposal before mounting a replacement or
+  // clearing ownership. A disposal chained while waiting is awaited too; the
   // chain is reset once settled so a long-done disposal never gates fresh mounts.
   async function awaitSelfMountDisposal() {
-    const disposal = selfMountDisposal
-    if (disposal === undefined) return
-    await disposal
-    if (selfMountDisposal === disposal) selfMountDisposal = undefined
+    while (selfMountDisposal !== undefined) {
+      const disposal = selfMountDisposal
+      await disposal
+      if (selfMountDisposal === disposal) selfMountDisposal = undefined
+    }
   }
   // A `dsh-cua` seat that still belongs to our own dying fiber must never be
   // adopted as the built-in: registrations stay reserved inside a fiber's
@@ -420,22 +433,42 @@ export function install(rt) {
     const fiber = providerFiber
     providerFiber = undefined
     discardFiber(fiber)
-    setProviderStatus(seat !== undefined && seat !== mountedSeatName
+    leaveSeat(seat !== undefined && seat !== mountedSeatName
       ? { state: 'occupied', name: String(seat) }
-      : { state: 'error', message: 'Computer Use is no longer running.' })
+      : { state: 'error', message: 'Computer Use is no longer running.' }, 'Computer Use is no longer running.')
+  }
+  // The one revocation every exit out of a governed seat runs — shared seat
+  // lost, self-mount degraded, built-in switch turned off, poll or status
+  // re-classification, turn-off: the global epoch advances so every open
+  // approval card and staged consent goes stale, leases are released, and
+  // in-flight calls, gates and pending asks are cancelled. No entry may move
+  // the status away from a ready seat without it, or an approval opened under
+  // the old seat could still raise a Bot's level afterwards.
+  function revokeSeat(message) {
     globalOffEpoch += 1
     leases.releaseAll()
     unexecutedLeases.clear()
-    for (const { abort } of inFlight.values()) abort.abort(new Error('Computer Use is no longer running.'))
-    for (const { abort } of pendingGates) abort.abort(new Error('Computer Use is no longer running.'))
+    for (const { abort } of inFlight.values()) abort.abort(new Error(message))
+    for (const { abort } of pendingGates) abort.abort(new Error(message))
     for (const ask of [...pendingAsks.values()]) ask.resolve('deny', { cancelled: true })
+  }
+  function leaveSeat(next, message) {
+    // Leaving a ready seat already revoked inside setProviderStatus; a seat lost
+    // from any other state (a degraded era, a mount still classifying) revokes here.
+    const wasReady = providerStatus.state === 'ready'
+    setProviderStatus(next, message)
+    if (wasReady && next.state !== 'ready' && next.state !== 'off') return
+    revokeSeat(message)
     void releaseHeldInputsForAll()
     refreshComputer()
   }
   // The tools/change-time counterpart of reconcileSharedProvider for self-mounts.
+  // A degradation already ran once the fiber is gone and the status left ready:
+  // repeating it would only re-advance the epoch on every poll.
   function reconcileSelfMount() {
     if (!mountedByUs || adoptedBuiltin) return false
     if (selfMountOwnsSeat()) return false
+    if (providerFiber === undefined && providerStatus.state !== 'ready') return false
     degradeSelfMount()
     return true
   }
@@ -821,7 +854,13 @@ export function install(rt) {
         return
       }
       const primary = candidates[0]
-      setProviderStatus({ state: 'loading' })
+      // A ready seat stays ready while it is re-classified below: demoting it to
+      // loading first would revoke a healthy seat on every retry. A seat that
+      // turns out lost leaves ready through the classification, which revokes.
+      if (providerStatus.state !== 'ready') setProviderStatus({ state: 'loading' })
+      // A seat already lost revokes before anything is re-classified or remounted.
+      reconcileSharedProvider()
+      reconcileSelfMount()
       try {
         // A retry while our self-mount verifiably owns the seat has nothing to
         // do: re-importing and re-mounting would only collide with our own live
@@ -926,6 +965,16 @@ export function install(rt) {
         await awaitSelfMountDisposal()
         if (stopped || !enabled()) return
         if (adoptOrOccupyExisting()) return
+        // The wait can be long: DSH may have added its `cua-runtime` rows in the
+        // meantime. Composition ownership is re-read right before mounting, so a
+        // late composition converges to its own state instead of getting a copy.
+        {
+          const late = compositionProviderRows()
+          if (late.present) {
+            setProviderStatus(builtinAvailability(late))
+            return
+          }
+        }
         providerFiber = ctx.plugin(provider, config)
         await providerFiber.await?.()
         if (stopped || !enabled()) return
@@ -1053,25 +1102,32 @@ export function install(rt) {
   // shared ready state and a verifiable live self-mount are left alone.
   function reconcileBuiltinSeat() {
     if (!enabled() || stopped) return false
+    // A shared seat that emptied or changed hands revokes first — before any
+    // classification below can overwrite the shared status, and whatever else
+    // is in flight. Every later transition off a ready seat revokes too, inside
+    // setProviderStatus.
+    const revoked = reconcileSharedProvider()
     // A mount in flight classifies its own fiber's registration when `await`
     // settles; pre-empting it here would adopt our own live fiber as the
     // built-in. The composition branch leaves `ensuring` settled long before
     // the native preparation completes, so convergence is unaffected.
-    if (ensuring !== undefined) return false
-    if (selfMountOwnsSeat()) return false
-    if (providerStatus.state === 'ready' && providerStatus.shared === true && service('computerUse')?.providerName === BUILTIN_PROVIDER_NAME) return false
+    if (ensuring !== undefined) return revoked
+    if (selfMountOwnsSeat()) return revoked
+    const degraded = reconcileSelfMount()
     const composition = compositionProviderRows()
     const seat = service('computerUse')?.providerName
     // A switch provably off can never mean the built-in is adoptable: a
     // `dsh-cua` seat still visible at that moment is the provider's own
-    // registration inside its closing unload, not a provider that will serve.
-    // A foreign provider on the seat still classifies as occupied below — the
-    // built-in switch says nothing about somebody else's computer use.
+    // registration inside its closing unload, not a provider that will serve —
+    // so an adopted ready seat leaves here too, revoking. A foreign provider on
+    // the seat still classifies as occupied below — the built-in switch says
+    // nothing about somebody else's computer use.
     if (composition.present && cuaEnabledOn === false && (seat === undefined || seat === BUILTIN_PROVIDER_NAME)) {
       const next = builtinAvailability(composition)
-      if (next.state !== providerStatus.state || next.message !== providerStatus.message) setProviderStatus(next)
+      if (next.state !== providerStatus.state || next.message !== providerStatus.message || next.reason !== providerStatus.reason) setProviderStatus(next)
       return true
     }
+    if (providerStatus.state === 'ready' && providerStatus.shared === true && seat === BUILTIN_PROVIDER_NAME) return revoked || degraded
     if (seat !== undefined) {
       if (seat === BUILTIN_PROVIDER_NAME) {
         if (!ownSeatLingering() && !(providerStatus.state === 'ready' && providerStatus.shared === true)) adoptBuiltinSeat()
@@ -1082,7 +1138,7 @@ export function install(rt) {
       }
       return true
     }
-    if (!composition.present) return false
+    if (!composition.present) return revoked || degraded
     const next = builtinAvailability(composition)
     // The classification is a pure reading of the composition's current truth,
     // so any difference is progress in either direction: a switch turning on
@@ -1091,7 +1147,8 @@ export function install(rt) {
     if (next.state === providerStatus.state
       && next.message === providerStatus.message
       && next.name === providerStatus.name
-      && next.shared === providerStatus.shared) return false
+      && next.shared === providerStatus.shared
+      && next.reason === providerStatus.reason) return revoked || degraded
     setProviderStatus(next)
     return true
   }
@@ -1101,9 +1158,12 @@ export function install(rt) {
     // The switch state comes from the inject-observed availability of `cuaEnabled`,
     // never from reflect: DSH 0.3.0+ always publishes the static value `true` and
     // gates it behind an availability predicate the reflection layer cannot see.
+    // `reason: 'builtin-off'` tells the settings page a switch is off, not that
+    // a package is missing.
     if (cuaEnabledOn === false) {
       return {
         state: 'missing',
+        reason: 'builtin-off',
         message: 'Built-in Computer use is turned off. Enable it in the DSH settings (Plugins → Built-in plugin settings), then retry.',
       }
     }
@@ -1126,6 +1186,7 @@ export function install(rt) {
       if (service('cuaEnabled') === undefined) {
         return {
           state: 'missing',
+          reason: 'builtin-off',
           message: 'Built-in Computer use is turned off. Enable it in the DSH settings (Plugins → Built-in plugin settings), then retry.',
         }
       }
@@ -1136,6 +1197,7 @@ export function install(rt) {
       if (composition.providerEntry?.fiber === undefined && cuaCompositionSettled(composition)) {
         return {
           state: 'missing',
+          reason: 'builtin-off',
           message: 'Built-in Computer use is turned off. Enable it in the DSH settings (Plugins → Built-in plugin settings), then retry.',
         }
       }
@@ -1342,25 +1404,22 @@ export function install(rt) {
     // turning DS Bot off (or reloading it) leaves DSH's own computer use running.
     const fiber = providerFiber
     providerFiber = undefined
+    // Turn-off, teardown and degradation share one drop path: the fiber joins
+    // the disposal chain (an UNLOADING fiber included, which cordis would
+    // otherwise re-activate into an orphan), and every disposal still closing —
+    // one started by an earlier degradation too — settles before the ownership
+    // facts clear. Until then `ownSeatLingering()` keeps a quick off-and-on from
+    // adopting our own dying registration as the built-in.
+    discardFiber(fiber)
+    await awaitSelfMountDisposal()
     mountedByUs = false
     adoptedBuiltin = false
     mountedSeatName = undefined
     mountedPackage = undefined
-    if (fiber) {
-      // Turn-off and teardown are terminal user decisions, so disposal is
-      // awaited here — including for a fiber merely UNLOADING over a dependency
-      // reload, which cordis would otherwise re-activate into an orphan.
-      if (fiber.state !== 4) await Promise.resolve().then(() => fiber.dispose()).catch(() => {})
-    }
     if (service('computerUse')?.providerName === undefined && registryFiber === undefined) {
       // The registry stays; another provider may still want it.
     }
-    globalOffEpoch += 1
-    leases.releaseAll()
-    unexecutedLeases.clear()
-    for (const { abort } of inFlight.values()) abort.abort(new Error('Computer use was turned off'))
-    for (const { abort } of pendingGates) abort.abort(new Error('Computer use was turned off'))
-    for (const ask of [...pendingAsks.values()]) ask.resolve('deny', { cancelled: true })
+    revokeSeat('Computer use was turned off')
     refreshComputer()
   }
   function reconcileSharedProvider() {
@@ -1371,17 +1430,9 @@ export function install(rt) {
     // governance era, so the gate keeps refusing bot calls even after this
     // first reconciliation consumed the shared flag — otherwise the second
     // call would fall through every check against a dead or foreign seat.
-    setProviderStatus(currentName !== undefined
+    leaveSeat(currentName !== undefined
       ? { state: 'occupied', name: String(currentName) }
-      : { state: 'error', message: 'DSH Computer Use is no longer running.' })
-    globalOffEpoch += 1
-    leases.releaseAll()
-    unexecutedLeases.clear()
-    for (const { abort } of inFlight.values()) abort.abort(new Error('DSH Computer Use is no longer running.'))
-    for (const { abort } of pendingGates) abort.abort(new Error('DSH Computer Use is no longer running.'))
-    for (const ask of [...pendingAsks.values()]) ask.resolve('deny', { cancelled: true })
-    void releaseHeldInputsForAll()
-    refreshComputer()
+      : { state: 'error', message: 'DSH Computer Use is no longer running.' }, 'DSH Computer Use is no longer running.')
     return true
   }
   async function teardownProvider() {
@@ -2697,6 +2748,12 @@ export function install(rt) {
     if (adoptedBuiltin && liveSeat !== BUILTIN_PROVIDER_NAME) {
       return { kind: 'deny', reason: 'DSH Computer Use is no longer running. The user can check Settings → Computer use.' }
     }
+    // An adopted era serves only while the status still holds the shared seat:
+    // a built-in switch turned off leaves the seat reading `dsh-cua` inside the
+    // provider's closing unload, and that seat must not serve either.
+    if (adoptedBuiltin && !(providerStatus.state === 'ready' && providerStatus.shared === true)) {
+      return { kind: 'deny', reason: 'DSH Computer Use is no longer running. The user can check Settings → Computer use.' }
+    }
     // Self-mounted providers get no blind exemption either: the boolean only
     // records that a mount once happened. When the fiber died, or the seat no
     // longer matches what the mount verifiably registered (displaced by a third
@@ -3781,7 +3838,7 @@ export function install(rt) {
       case 'revoke-app':
         return revokeApp(String(body.botId ?? ''), String(body.appKey ?? ''))
       case 'provider-retry':
-        setProviderStatus({ state: 'loading' })
+        if (providerStatus.state !== 'ready') setProviderStatus({ state: 'loading' })
         await ensureProvider()
         return rt.computerView()
       case 'system-status': {
