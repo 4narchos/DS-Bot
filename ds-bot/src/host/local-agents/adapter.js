@@ -3958,14 +3958,29 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const hadGateOrClosing = route !== undefined && (this.hasRouteGate(route) || this.closingRoutes.has(route))
     const identityEpochBefore = route === undefined ? 0 : (this.routeIdentityEpochs.get(route) ?? 0)
+    const awaitBarrier = (promise) => {
+      if (signal === undefined) return promise
+      if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+        signal.addEventListener('abort', onAbort, { once: true })
+        Promise.resolve(promise).then(
+          value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+          error => { signal.removeEventListener('abort', onAbort); reject(error) },
+        )
+      })
+    }
     // An identity change in progress bars even an auxiliary one-shot: it would
     // spawn a CLI against the account being replaced. Waiting is safe here —
-    // unlike askModels, a side-ask never runs inside the invalidation chain.
+    // unlike askModels, a side-ask never runs inside the invalidation chain —
+    // and respects the caller's AbortSignal so a stuck barrier cannot wedge
+    // background memory reviews.
     while (route !== undefined && (this.hasRouteGate(route) || this.closingRoutes.has(route))) {
-      await this.gateOfRoute(route)
+      await awaitBarrier(this.gateOfRoute(route))
       const closing = this.closingRoutes.get(route)
-      if (closing !== undefined) await closing.catch(() => {})
+      if (closing !== undefined) await awaitBarrier(closing.catch(() => {}))
       signal?.throwIfAborted()
+      if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     }
     const spec = route === undefined ? undefined : this.specOf(route)
     if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')

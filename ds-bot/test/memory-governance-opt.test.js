@@ -1146,6 +1146,36 @@ test('same-route account gate strips promptForRoute on switch, expiredOnly tidy 
   await assert.rejects(() => forbidPromise, err => err?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED')
   assert.equal(openedOnForbid, false, 'forbidden post-gate ask must abort before spawning CLI')
 
+  // AbortSignal exits immediately while waiting on a stuck gateRoute or closingRoutes barrier without releasing the gate.
+  const releaseStuck = adapter.gateRoute('local-claude-code:acctA')
+  const acGate = new AbortController()
+  const gatedAsk = adapter.ask('b2', {
+    route: 'local-claude-code:acctA',
+    model: 'sonnet',
+    system: 'sys',
+    prompt: 'STUCK_GATE',
+    signal: acGate.signal,
+  })
+  acGate.abort(new Error('memory review timeout'))
+  await assert.rejects(() => gatedAsk, /memory review timeout/)
+  assert.equal(adapter.hasRouteGate('local-claude-code:acctA'), true, 'aborting ask must not release the account gate')
+  releaseStuck()
+
+  let finishClosing
+  adapter.closingRoutes.set('local-claude-code:acctA', new Promise(resolve => { finishClosing = resolve }))
+  const acClose = new AbortController()
+  const closingAsk = adapter.ask('b2', {
+    route: 'local-claude-code:acctA',
+    model: 'sonnet',
+    system: 'sys',
+    prompt: 'STUCK_CLOSE',
+    signal: acClose.signal,
+  })
+  acClose.abort(new Error('closing barrier timeout'))
+  await assert.rejects(() => closingAsk, /closing barrier timeout/)
+  finishClosing()
+  adapter.closingRoutes.delete('local-claude-code:acctA')
+
   // 2. expiredOnly tidy while vault is locked must NOT clear profileAuditPending or overwrite profileHash.
   const homeExp = mkdtempSync(join(tmpdir(), 'ds-bot-mem-exp-keep-pending-'))
   const b2DirExp = join(homeExp, 'memory', 'bots', 'b2')
