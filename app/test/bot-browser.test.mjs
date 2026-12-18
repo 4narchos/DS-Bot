@@ -220,12 +220,15 @@ test('guest network guards block hostnames resolving to cloud metadata via Elect
   assert.equal(proxyDnsCalls, 2)
 
   // Slow/hanging local DNS must hit the bounded timeout: proxied routes (even when resolveProxy
-  // itself takes >250ms within dnsTimeoutMs) proceed without triggering local DNS, while direct
-  // routes fail closed promptly.
+  // itself takes >250ms within dnsTimeoutMs) proceed without triggering local DNS, slow DIRECT
+  // routes get independent resolveProxy + DNS budgets, and hanging direct routes fail closed promptly.
   const slowElectron = fakeElectron()
   let slowDnsCalls = 0
-  const hangingLookup = () => {
+  const hangingLookup = (host) => {
     slowDnsCalls += 1
+    if (host === 'direct-healthy-slow.example') {
+      return new Promise(resolve => setTimeout(() => resolve([{ address: '93.184.216.34', family: 4 }]), 220))
+    }
     return new Promise(() => {})
   }
   const slowGuests = new BotBrowserGuests({
@@ -239,6 +242,10 @@ test('guest network guards block hostnames resolving to cloud metadata via Elect
   const slowStorage = slowElectron.sessions.get(p4)
   slowStorage.resolveProxy = async (url) => {
     if (url.includes('direct-slow.example')) return 'DIRECT'
+    if (url.includes('direct-healthy-slow.example')) {
+      await new Promise(resolve => setTimeout(resolve, 260))
+      return 'DIRECT'
+    }
     await new Promise(resolve => setTimeout(resolve, 280))
     return 'PROXY corp-proxy.local:8080'
   }
@@ -246,8 +253,9 @@ test('guest network guards block hostnames resolving to cloud metadata via Elect
   const started = Date.now()
   assert.deepEqual(await askSlow({ url: 'https://proxy-slow.corp/', resourceType: 'mainFrame' }), { cancel: false })
   assert.equal(slowDnsCalls, 0, 'slow (>250ms) resolveProxy returning a proxy must not misclassify as DIRECT or call local DNS')
+  assert.deepEqual(await askSlow({ url: 'https://direct-healthy-slow.example/', resourceType: 'mainFrame' }), { cancel: false }, 'resolveProxy latency must not starve healthy DNS lookup')
   assert.deepEqual(await askSlow({ url: 'https://direct-slow.example/', resourceType: 'mainFrame' }), { cancel: true })
-  assert.ok(Date.now() - started < 1200, 'bounded DNS timeout must prevent hanging on unreachable local DNS')
+  assert.ok(Date.now() - started < 1600, 'bounded DNS timeout must prevent hanging on unreachable local DNS')
 
   // A hung storage.resolveProxy must fail closed within dnsTimeoutMs (never forge DIRECT),
   // and a timed-out subresource DNS entry must be evicted from inflightDns so later retries succeed.

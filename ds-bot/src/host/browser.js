@@ -346,10 +346,10 @@ export async function hostResolvesToMetadata(hostname, lookupFn = dnsLookup, tim
 }
 
 /** The only addresses `open_browser` and `browser_open` may open: credential-free http(s), never a metadata service. */
-export function safeOpenBrowserUrl(value) {
+export function safeOpenBrowserUrl(value, { maxLength = 2000 } = {}) {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
-  if (trimmed === '' || trimmed.length > 2000) return null
+  if (trimmed === '' || (maxLength > 0 && trimmed.length > maxLength)) return null
   let parsed
   try { parsed = new URL(trimmed) } catch { return null }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null

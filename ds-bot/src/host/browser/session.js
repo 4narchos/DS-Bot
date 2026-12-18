@@ -8,7 +8,7 @@ import { hostResolvesToMetadata, isMetadataBrowserHost, OPEN_BROWSER_BAD_URL, sa
 import { replaceFile, writeFileFlushed } from '../files.js'
 import { resolveBrowserLaunch } from './executable.js'
 import { gateScope } from './gate.js'
-import { createBrowserGuardProxy } from './proxy.js'
+import { createBrowserGuardProxy, detectOsSystemProxy, hasEnvProxy } from './proxy.js'
 import { runIsolatedScript } from './script-runner.js'
 
 // Login cookies are the session's only state: writing them in place would leave a
@@ -580,9 +580,9 @@ async function installNavigationGuard(context, dnsLookup) {
 }
 
 /**
- * @param {{ botId: string, profileRoot: string, headless?: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, downloadDir?: string | (() => Promise<string | undefined>), uploadRoots?: () => Promise<string[]>, connect?: (botId: string) => Promise<string>, getHold?: () => any, onHold?: (hold: any) => void, onActivity?: () => void, dnsLookup?: Function }} options
+ * @param {{ botId: string, profileRoot: string, headless?: boolean, playwrightUrl?: string, executablePath?: string, actionTimeout?: number, downloadGraceMs?: number, downloadDir?: string | (() => Promise<string | undefined>), uploadRoots?: () => Promise<string[]>, connect?: (botId: string) => Promise<string>, getHold?: () => any, onHold?: (hold: any) => void, onActivity?: () => void, dnsLookup?: Function, detectSystemProxy?: () => Promise<any>, upstreamResolver?: (url: string) => Promise<string | null> }} options
  */
-export async function openBotBrowser({ botId, profileRoot, downloadDir, headless = true, playwrightUrl, executablePath, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, connect, getHold, onHold, onActivity, uploadRoots, dnsLookup }) {
+export async function openBotBrowser({ botId, profileRoot, downloadDir, headless = true, playwrightUrl, executablePath, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, connect, getHold, onHold, onActivity, uploadRoots, dnsLookup, detectSystemProxy = detectOsSystemProxy, upstreamResolver }) {
   const getDownloadDir = typeof downloadDir === 'function' ? downloadDir : async () => downloadDir
   const userDataDir = join(profileRoot, botId)
   const chromium = await loadChromium(playwrightUrl)
@@ -599,13 +599,38 @@ export async function openBotBrowser({ botId, profileRoot, downloadDir, headless
   let context
   let guardProxy = null
   let disposeGuard = null
+  let closedDuringInit = false
+  const onEarlyClose = () => { closedDuringInit = true }
+  const detachEarlyClose = () => {
+    context?.off?.('close', onEarlyClose)
+    browser?.off?.('disconnected', onEarlyClose)
+  }
+  const assertAlive = () => {
+    if (closedDuringInit || (browser && typeof browser.isConnected === 'function' && !browser.isConnected())) {
+      throw new Error('The browser closed during initialization.')
+    }
+  }
   try {
     browser = connect
       ? await chromium.connectOverCDP(await connect(botId))
       : undefined
     if (!connect) {
       await mkdir(userDataDir, { recursive: true })
-      guardProxy = await createBrowserGuardProxy({ dnsLookup })
+      const envHasProxy = hasEnvProxy(process.env)
+      const osProxy = (!envHasProxy && !upstreamResolver)
+        ? await detectSystemProxy().catch(() => ({ kind: 'none' }))
+        : null
+      // When an enterprise machine configures ONLY an explicit OS PAC URL (and no env or
+      // static OS proxy), let Chromium evaluate the PAC natively in its own sandboxed V8
+      // resolver rather than forcing `--proxy-server` without a PAC engine; CDP navigation
+      // and WebSocket guards + `hostResolvesToMetadata` + `serverAddr()` remain active.
+      if (osProxy?.kind !== 'pac-only') {
+        guardProxy = await createBrowserGuardProxy({
+          dnsLookup,
+          upstreamResolver,
+          ...(envHasProxy || upstreamResolver ? {} : { detectSystemProxy }),
+        })
+      }
     }
     context = browser
       ? browser.contexts()[0]
@@ -618,23 +643,48 @@ export async function openBotBrowser({ botId, profileRoot, downloadDir, headless
         args: ['--disable-dev-shm-usage'],
       })
     if (!context) throw new Error('The app browser relay has no browser context.')
+    context.on?.('close', onEarlyClose)
+    browser?.on?.('disconnected', onEarlyClose)
+    assertAlive()
     if (!browser) {
       const disposeCdp = await installNavigationGuard(context, dnsLookup)
       disposeGuard = async () => {
         await disposeCdp?.().catch(() => {})
         await guardProxy?.close().catch(() => {})
       }
+      assertAlive()
     }
     const page = context.pages()[0] ?? await context.newPage()
+    assertAlive()
     const cookieFile = join(userDataDir, 'cookies.json')
     if (!browser) {
+      let saved = null
       try {
-        const saved = JSON.parse(await readFile(cookieFile, 'utf8'))
-        if (Array.isArray(saved) && saved.length > 0) await context.addCookies(saved)
+        saved = JSON.parse(await readFile(cookieFile, 'utf8'))
       } catch { /* no cookies yet */ }
+      if (Array.isArray(saved)) {
+        if (saved.length > 0) {
+          try {
+            await context.addCookies(saved)
+          } catch (error) {
+            assertAlive()
+            // Ignore malformed cookie entries on a live context, but never swallow browser exit.
+            void error
+          }
+        }
+        assertAlive()
+        // Consume the snapshot once imported into Chromium's persistent profile: if the user
+        // later clears cookies and closes the browser window externally, reopening will not
+        // resurrect stale cookies from an older clean shutdown.
+        await unlink(cookieFile).catch(() => {})
+      }
     }
-    return createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir: getDownloadDir, actionTimeout, downloadGraceMs, headless: launchHeadless, getHold, onHold, onActivity, uploadRoots, disposeGuard, dnsLookup })
+    assertAlive()
+    const session = createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir: getDownloadDir, actionTimeout, downloadGraceMs, headless: launchHeadless, getHold, onHold, onActivity, uploadRoots, disposeGuard, dnsLookup })
+    detachEarlyClose()
+    return session
   } catch (error) {
+    detachEarlyClose()
     await disposeGuard?.().catch(() => {})
     await guardProxy?.close().catch(() => {})
     if (browser) await browser.close().catch(() => {})
@@ -1670,7 +1720,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     url: () => activePage()?.url() ?? '',
     async open(url) {
       ready()
-      const safeUrl = safeOpenBrowserUrl(typeof url === 'string' ? url : String(url ?? ''))
+      const safeUrl = safeOpenBrowserUrl(typeof url === 'string' ? url : String(url ?? ''), { maxLength: 32_768 })
       if (safeUrl === null) throw new Error(OPEN_BROWSER_BAD_URL)
       if (await hostResolvesToMetadata(new URL(safeUrl).hostname, dnsLookup)) {
         throw new Error(OPEN_BROWSER_BAD_URL)

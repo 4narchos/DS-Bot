@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -1220,13 +1220,13 @@ test('browser guard proxy pins verified IPs on upstream HTTP/CONNECT chains, pre
   assert.equal(seenConnect.length, 4)
   assert.equal(seenOrigin.length, 1)
 
-  // Unsupported or malformed upstream proxy schemes (https://, socks5://, invalid URL) must
+  // Unsupported or malformed upstream proxy schemes (ftp://, gopher://, invalid URL) must
   // fail closed with 502 instead of silently bypassing the user's configured proxy, while
   // explicit NO_PROXY matches still go direct cleanly.
   const socksGuard = await createBrowserGuardProxy({
     env: {
-      HTTPS_PROXY: 'https://proxy.example:8443',
-      ALL_PROXY: 'socks5://proxy.example:1080',
+      HTTPS_PROXY: 'ftp://proxy.example:2121',
+      ALL_PROXY: 'gopher://proxy.example:70',
       NO_PROXY: 'direct-bypass.example',
     },
     dnsLookup: async (host) => {
@@ -2194,4 +2194,389 @@ test('openBotBrowser falls back to page-level CDP Fetch guard when browser-level
   assert.deepEqual(state.allowed, ['r-ok'])
   await session.close()
   assert.equal(state.pageCdpDisabled, 1)
+})
+
+test('guard proxy tunnels through SOCKS5/SOCKS5h/SOCKS4a env proxies and respects OS static proxies and upstreamResolver', async (t) => {
+  const { createServer: createTcpServer } = await import('node:net')
+  const { createServer: createHttpServer, request: httpRequest } = await import('node:http')
+  const {
+    createBrowserGuardProxy,
+    parseMacOsSystemProxy,
+    parsePacProxyList,
+    parseWindowsSystemProxy,
+  } = await import('../src/host/browser/proxy.js')
+
+  // Verify macOS scutil --proxy and Windows reg query parsers (including ignoring WPAD AutoDetect alone).
+  const macStatic = parseMacOsSystemProxy(`
+    <dictionary> {
+      HTTPEnable : 1
+      HTTPProxy : 127.0.0.1
+      HTTPPort : 7890
+      HTTPSEnable : 1
+      HTTPSProxy : 127.0.0.1
+      HTTPSPort : 7890
+      SOCKSEnable : 1
+      SOCKSProxy : 127.0.0.1
+      SOCKSPort : 7891
+      ExceptionsList : <array> {
+        0 : *.local
+        1 : 169.254/16
+        2 : bypass.corp
+      }
+      ProxyAutoConfigEnable : 0
+    }
+  `)
+  assert.equal(macStatic.kind, 'static')
+  assert.equal(macStatic.http, 'http://127.0.0.1:7890')
+  assert.equal(macStatic.https, 'http://127.0.0.1:7890')
+  assert.equal(macStatic.socks, 'socks5://127.0.0.1:7891')
+  assert.deepEqual(macStatic.bypass, ['*.local', '169.254/16', 'bypass.corp'])
+
+  const macPac = parseMacOsSystemProxy(`
+    <dictionary> {
+      HTTPEnable : 0
+      HTTPSEnable : 0
+      SOCKSEnable : 0
+      ProxyAutoConfigEnable : 1
+      ProxyAutoConfigURLString : http://pac.corp.internal/proxy.pac
+    }
+  `)
+  assert.equal(macPac.kind, 'pac-only')
+  assert.equal(macPac.pacUrl, 'http://pac.corp.internal/proxy.pac')
+
+  const winStatic = parseWindowsSystemProxy(`
+    HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings
+        ProxyEnable    REG_DWORD    0x1
+        ProxyServer    REG_SZ    http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080
+        ProxyOverride    REG_SZ    localhost;*.corp.local;<local>
+        AutoDetect    REG_DWORD    0x1
+  `)
+  assert.equal(winStatic.kind, 'static')
+  assert.equal(winStatic.http, 'http://127.0.0.1:8080')
+  assert.equal(winStatic.https, 'http://127.0.0.1:8443')
+  assert.equal(winStatic.socks, 'socks5://127.0.0.1:1080')
+  assert.deepEqual(winStatic.bypass, ['localhost', '*.corp.local', '<local>'])
+
+  // Windows fresh install has AutoDetect=1 without AutoConfigURL or ProxyEnable; must remain 'none'.
+  const winDefault = parseWindowsSystemProxy(`
+    HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings
+        ProxyEnable    REG_DWORD    0x0
+        AutoDetect    REG_DWORD    0x1
+  `)
+  assert.equal(winDefault.kind, 'none')
+  assert.deepEqual(parsePacProxyList('PROXY corp:8080; SOCKS5 127.0.0.1:1080; DIRECT').map(p => p.kind), ['http', 'socks5h', 'direct'])
+
+  // Local origin HTTP server recording Host headers.
+  const seenHosts = []
+  const origin = createHttpServer((req, res) => {
+    seenHosts.push({ host: req.headers.host, url: req.url })
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('ok-via-tunnel')
+  })
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => origin.close(() => resolve())))
+  const originPort = origin.address().port
+
+  // Real loopback SOCKS5 server (supports optional user/pass auth and ATYP 0x01/0x03).
+  const socks5Requests = []
+  const socks5Server = createTcpServer(socket => {
+    socket.on('error', () => {})
+    let stage = 'greeting'
+    let buf = Buffer.alloc(0)
+    let upstream = null
+    socket.on('data', chunk => {
+      if (stage === 'relay') {
+        upstream?.write(chunk)
+        return
+      }
+      buf = Buffer.concat([buf, chunk])
+      while (true) {
+        if (stage === 'greeting') {
+          if (buf.length < 2) return
+          const nmethods = buf[1]
+          if (buf.length < 2 + nmethods) return
+          const methods = buf.subarray(2, 2 + nmethods)
+          buf = buf.subarray(2 + nmethods)
+          if (methods.includes(0x02)) {
+            socket.write(Buffer.from([0x05, 0x02]))
+            stage = 'auth'
+          } else {
+            socket.write(Buffer.from([0x05, 0x00]))
+            stage = 'request'
+          }
+          continue
+        }
+        if (stage === 'auth') {
+          if (buf.length < 2) return
+          const ulen = buf[1]
+          if (buf.length < 2 + ulen + 1) return
+          const plen = buf[2 + ulen]
+          if (buf.length < 2 + ulen + 1 + plen) return
+          const user = buf.subarray(2, 2 + ulen).toString('utf8')
+          const pass = buf.subarray(3 + ulen, 3 + ulen + plen).toString('utf8')
+          buf = buf.subarray(3 + ulen + plen)
+          const ok = user === 'alice' && pass === 's3cr3t'
+          socket.write(Buffer.from([0x01, ok ? 0x00 : 0x01]))
+          if (!ok) { socket.end(); return }
+          stage = 'request'
+          continue
+        }
+        if (stage === 'request') {
+          if (buf.length < 5) return
+          const atyp = buf[3]
+          let host
+          let offset
+          if (atyp === 0x01) {
+            if (buf.length < 10) return
+            host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`
+            offset = 8
+          } else if (atyp === 0x03) {
+            const len = buf[4]
+            if (buf.length < 5 + len + 2) return
+            host = buf.subarray(5, 5 + len).toString('utf8')
+            offset = 5 + len
+          } else {
+            socket.end()
+            return
+          }
+          const port = buf.readUInt16BE(offset)
+          const leftover = buf.subarray(offset + 2)
+          socks5Requests.push({ atyp, host, port })
+          stage = 'relay'
+          import('node:net').then(({ connect }) => {
+            upstream = connect({ host: '127.0.0.1', port })
+            upstream.on('error', () => socket.destroy())
+            upstream.once('connect', () => {
+              socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]))
+              if (leftover.length) upstream.write(leftover)
+              upstream.pipe(socket)
+            })
+            socket.once('close', () => upstream?.destroy())
+          })
+          return
+        }
+      }
+    })
+  })
+  await new Promise(resolve => socks5Server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => socks5Server.close(() => resolve())))
+  const socks5Port = socks5Server.address().port
+
+  const sendHttp = (guardPort, url, hostHeader) => new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: guardPort,
+      method: 'GET',
+      path: url,
+      headers: { host: hostHeader },
+    }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+
+  // 1) socks5:// with username/password sends IP-pinned ATYP 0x01 and preserves origin Host.
+  const socks5Guard = await createBrowserGuardProxy({
+    env: { ALL_PROXY: `socks5://alice:s3cr3t@127.0.0.1:${socks5Port}` },
+    dnsLookup: async (host) => {
+      if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
+      return [{ address: '127.0.0.1', family: 4 }]
+    },
+  })
+  t.after(() => socks5Guard.close())
+  const s5Port = Number(new URL(socks5Guard.proxy.server).port)
+  const r1 = await sendHttp(s5Port, `http://vhost.example:${originPort}/socks5`, `vhost.example:${originPort}`)
+  assert.equal(r1.status, 200)
+  assert.equal(r1.body, 'ok-via-tunnel')
+  assert.deepEqual(socks5Requests[0], { atyp: 0x01, host: '127.0.0.1', port: originPort })
+  assert.equal(seenHosts[0].host, `vhost.example:${originPort}`)
+  const rMeta = await sendHttp(s5Port, 'http://rebind-meta.example/latest/meta-data/', 'rebind-meta.example')
+  assert.equal(rMeta.status, 403)
+
+  // 2) socks5h:// forwards hostname (ATYP 0x03) even when local DNS returns ENOTFOUND,
+  // while still blocking literal and locally-resolved cloud metadata targets with 403.
+  const socks5hGuard = await createBrowserGuardProxy({
+    env: { ALL_PROXY: `socks5h://127.0.0.1:${socks5Port}` },
+    dnsLookup: async (host) => {
+      if (host === '127.0.0.1') return [{ address: '127.0.0.1', family: 4 }]
+      if (host === 'meta-rebind.example') return [{ address: '169.254.169.254', family: 4 }]
+      throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })
+    },
+  })
+  t.after(() => socks5hGuard.close())
+  const s5hPort = Number(new URL(socks5hGuard.proxy.server).port)
+  const r2 = await sendHttp(s5hPort, `http://remote-only.corp:${originPort}/s5h`, `remote-only.corp:${originPort}`)
+  assert.equal(r2.status, 200)
+  assert.deepEqual(socks5Requests[1], { atyp: 0x03, host: 'remote-only.corp', port: originPort })
+  assert.equal((await sendHttp(s5hPort, 'http://169.254.169.254/latest/meta-data/', '169.254.169.254')).status, 403)
+  assert.equal((await sendHttp(s5hPort, 'http://meta-rebind.example/latest/meta-data/', 'meta-rebind.example')).status, 403)
+
+  // 3) OS static system proxy chains through SOCKS/HTTP and honors OS bypass list,
+  // while STILL refusing 169.254.169.254 with 403 even when 169.254/16 is in macOS ExceptionsList.
+  const osGuard = await createBrowserGuardProxy({
+    env: {},
+    systemProxy: {
+      kind: 'static',
+      http: null,
+      https: null,
+      socks: `socks5://127.0.0.1:${socks5Port}`,
+      pacUrl: null,
+      bypass: ['169.254/16', 'direct.corp'],
+    },
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  })
+  t.after(() => osGuard.close())
+  const osPort = Number(new URL(osGuard.proxy.server).port)
+  const beforeSocksCount = socks5Requests.length
+  const rOsProxied = await sendHttp(osPort, `http://external.example:${originPort}/os`, `external.example:${originPort}`)
+  assert.equal(rOsProxied.status, 200)
+  assert.equal(socks5Requests.length, beforeSocksCount + 1)
+  const rOsBypass = await sendHttp(osPort, `http://direct.corp:${originPort}/bypass`, `direct.corp:${originPort}`)
+  assert.equal(rOsBypass.status, 200)
+  assert.equal(socks5Requests.length, beforeSocksCount + 1, 'OS bypass host must go direct via guard proxy')
+  const rOsMeta = await sendHttp(osPort, 'http://169.254.169.254/latest/meta-data/', '169.254.169.254')
+  assert.equal(rOsMeta.status, 403, 'OS ExceptionsList 169.254/16 must NEVER bypass cloud metadata blocking')
+
+  // 4) upstreamResolver PAC callback routes matching requests through returned proxy.
+  const resolverGuard = await createBrowserGuardProxy({
+    env: {},
+    upstreamResolver: async (url) => (url.includes('via-pac.example') ? `SOCKS5 127.0.0.1:${socks5Port}` : 'DIRECT'),
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  })
+  t.after(() => resolverGuard.close())
+  const resPort = Number(new URL(resolverGuard.proxy.server).port)
+  const beforePacCount = socks5Requests.length
+  const rPac = await sendHttp(resPort, `http://via-pac.example:${originPort}/pac`, `via-pac.example:${originPort}`)
+  assert.equal(rPac.status, 200)
+  assert.equal(socks5Requests.length, beforePacCount + 1)
+})
+
+test('openBotBrowser consumes cookie snapshot on import, rejects browser exit during init, respects OS PAC-only mode, and allows long signed URLs', async (t) => {
+  const { pathToFileURL } = await import('node:url')
+  const { openBotBrowser } = await import('../src/host/browser/session.js')
+  const { safeOpenBrowserUrl } = await import('../src/host/browser.js')
+  const stubDir = mkdtempSync(join(tmpdir(), 'ds-bot-session-lifecycle-'))
+  t.after(() => rmSync(stubDir, { recursive: true, force: true }))
+  const stateKey = `__dsbLifecycle_${Date.now()}`
+  writeFileSync(join(stubDir, 'stub-pw-lifecycle.mjs'), `
+    import { EventEmitter } from 'node:events'
+    export const chromium = {
+      async launchPersistentContext(_dir, opts) {
+        const state = globalThis[${JSON.stringify(stateKey)}]
+        state.launchOpts.push(opts)
+        const page = Object.assign(new EventEmitter(), {
+          url: () => state.currentUrl,
+          isClosed: () => false,
+          setDefaultTimeout() {},
+          setDefaultNavigationTimeout() {},
+          async waitForLoadState() {},
+          async waitForTimeout() {},
+          async ariaSnapshot() { return '- document "Signed Page"' },
+          frames: () => [],
+          async goto(url) { state.currentUrl = url; return { serverAddr: async () => ({ ipAddress: '93.184.216.34' }) } },
+          async title() { return 'Signed Page' },
+          async evaluate() { return '' },
+          locator: () => ({ ariaSnapshot: async () => '' }),
+        })
+        const context = Object.assign(new EventEmitter(), {
+          pages: () => [page],
+          async addCookies(list) {
+            state.addedCookies.push(list)
+            if (state.closeDuringAddCookies) {
+              context.emit('close')
+              throw new Error('Target page, context or browser has been closed')
+            }
+          },
+          async cookies() { return state.liveCookies },
+          async close() { state.closedCount += 1 },
+        })
+        state.contexts.push(context)
+        return context
+      },
+    }
+  `)
+  const state = {
+    launchOpts: [],
+    addedCookies: [],
+    liveCookies: [{ name: 'sid', value: 'v1', domain: 'example.test', path: '/', expires: -1 }],
+    closeDuringAddCookies: false,
+    closedCount: 0,
+    contexts: [],
+    currentUrl: 'about:blank',
+  }
+  globalThis[stateKey] = state
+  t.after(() => { delete globalThis[stateKey] })
+  const profileRoot = join(stubDir, 'profiles')
+  const pwUrl = pathToFileURL(join(stubDir, 'stub-pw-lifecycle.mjs')).href
+  const cookieFile = join(profileRoot, 'b1', 'cookies.json')
+
+  // 1) Clean shutdown writes cookies.json; next launch imports & consumes it so an external
+  // browser close after user clears cookies does NOT resurrect deleted cookies on launch 3.
+  const s1 = await openBotBrowser({
+    botId: 'b1',
+    profileRoot,
+    playwrightUrl: pwUrl,
+    detectSystemProxy: async () => ({ kind: 'none', bypass: [] }),
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  })
+  assert.ok(state.launchOpts[0].proxy?.server, 'normal standalone launch attaches guard proxy')
+  // Long (>2000 char) signed URL works in session.open(), while safeOpenBrowserUrl keeps its 2000-char default.
+  const longSignedUrl = `https://example.test/download?sig=${'a'.repeat(2400)}`
+  assert.equal(safeOpenBrowserUrl(longSignedUrl), null)
+  await s1.open(longSignedUrl)
+  assert.equal(state.currentUrl, longSignedUrl)
+  await s1.close()
+  assert.ok(existsSync(cookieFile), 'graceful close persists cookies.json')
+
+  const s2 = await openBotBrowser({
+    botId: 'b1',
+    profileRoot,
+    playwrightUrl: pwUrl,
+    detectSystemProxy: async () => ({ kind: 'none', bypass: [] }),
+  })
+  assert.equal(state.addedCookies.length, 1, 'second launch imports saved cookies')
+  assert.equal(existsSync(cookieFile), false, 'cookies.json must be consumed after import')
+  // User clears cookies in browser UI and closes Chromium externally.
+  state.liveCookies = []
+  state.contexts[1].emit('close')
+  await s2.close()
+
+  const s3 = await openBotBrowser({
+    botId: 'b1',
+    profileRoot,
+    playwrightUrl: pwUrl,
+    detectSystemProxy: async () => ({ kind: 'none', bypass: [] }),
+  })
+  assert.equal(state.addedCookies.length, 1, 'reopening after external close must not replay cleared cookies')
+  await s3.close()
+
+  // 2) Browser closing mid-initialization (during addCookies) must reject and preserve cookies.json.
+  writeFileSync(cookieFile, JSON.stringify([{ name: 'keep', value: '1', domain: 'example.test', path: '/' }]))
+  state.closeDuringAddCookies = true
+  await assert.rejects(
+    () => openBotBrowser({
+      botId: 'b1',
+      profileRoot,
+      playwrightUrl: pwUrl,
+      detectSystemProxy: async () => ({ kind: 'none', bypass: [] }),
+    }),
+    /closed during initialization/i,
+  )
+  assert.ok(existsSync(cookieFile), 'failed mid-init launch must preserve cookies.json for next open')
+  state.closeDuringAddCookies = false
+
+  // 3) Explicit OS PAC-only mode (no env proxy, no static proxy) skips --proxy-server override
+  // so Chromium runs its native sandboxed PAC engine instead of failing with 502.
+  const sPac = await openBotBrowser({
+    botId: 'b2',
+    profileRoot,
+    playwrightUrl: pwUrl,
+    detectSystemProxy: async () => ({ kind: 'pac-only', pacUrl: 'http://pac.corp.internal/proxy.pac', bypass: [] }),
+  })
+  assert.equal(state.launchOpts.at(-1).proxy, undefined, 'explicit OS PAC-only mode must defer proxy resolution to Chromium')
+  await sPac.close()
 })

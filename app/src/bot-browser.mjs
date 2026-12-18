@@ -88,7 +88,7 @@ export class BotBrowserGuests {
    * @param {{ session: any, origin: () => string | undefined, devTools: boolean, configureSession?: (storage: any) => void, onProxyLogin?: (authInfo: any) => { username: string, password: string } | null, lookup?: Function, dnsTimeoutMs?: number }} options - Electron's
    * `session` module, the Host's loopback origin, which guests cannot reach, and whether guests open DevTools.
    */
-  constructor({ session, origin, devTools, configureSession, onProxyLogin, lookup, dnsTimeoutMs = 1500 }) {
+  constructor({ session, origin, devTools, configureSession, onProxyLogin, lookup, dnsTimeoutMs = 5000 }) {
     this.session = session
     this.origin = origin
     this.devTools = devTools
@@ -291,7 +291,6 @@ export class BotBrowserGuests {
       return timeoutMs < this.dnsTimeoutMs ? raceTimeout(pending, timeoutMs, 'unresolved') : pending
     }
     const checkDnsMetadata = async (hostname, url, isMain) => {
-      const startedAt = Date.now()
       const proxyString = typeof storage.resolveProxy === 'function'
         ? await raceTimeout(storage.resolveProxy(url), this.dnsTimeoutMs, null)
         : 'DIRECT'
@@ -302,9 +301,9 @@ export class BotBrowserGuests {
       // metadata targets are already blocked by `requestAllowed`, and proxyBridge enforces
       // single-lookup IP pinning at TCP connect time.
       if (isProxiedRoute(proxyString)) return false
-      const remainingMs = this.dnsTimeoutMs - (Date.now() - startedAt)
-      if (remainingMs <= 0) return true
-      const verdict = await lookupVerdict(hostname, isMain, remainingMs)
+      // On truly DIRECT routes there is no downstream proxyBridge transport guard, so give
+      // DNS lookup its own full `dnsTimeoutMs` budget and fail closed if still unresolved.
+      const verdict = await lookupVerdict(hostname, isMain, this.dnsTimeoutMs)
       return verdict !== 'allowed'
     }
     // Gate initial network requests on `configureSession` (which installs the IP-pinned
