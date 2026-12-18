@@ -974,6 +974,8 @@ export interface HostRuntime {
   load: any
   /** @owner src/host/capabilities.js */
   loadedPacksOf: any
+  /** @owner src/host/capabilities.js */
+  loadedPackStatusesOf: any
   /** @owner src/host/secrets.js */
   loadSecrets: any
   /** @owner src/host/local-agents/index.js */
