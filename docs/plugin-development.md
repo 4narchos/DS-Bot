@@ -58,7 +58,7 @@ Implemented in [`capabilities.js`](../ds-bot/src/host/capabilities.js), [`tools.
 | `'needs-approval'` | `mcp` (`stdio`) has `approved !== true` | Dormant; not mounted until user allows in **Settings > Capabilities** |
 | `'connecting'` | Approved MCP has no active mount and no recorded error | Reconciling asynchronously (or stalled past `ENSURE_TIMEOUT_MS = 15000`) |
 | `'ready'` | Approved capability has matching active mount (or `'skill'`) | Mounted in Bot's `agent.ctx`; tools/instructions exposed next turn |
-| `'error'` | Startup failure (`failOnStartupError: true`) or missing pack member | Error text surfaced in `list_capabilities` and **Settings > Capabilities** |
+| `'error'` | Startup failure (`failOnStartupError: true`) or missing pack member | Error text surfaced in the owning Bot's own `list_capabilities` view and **Settings > Capabilities**; other Bots only see the `error` state |
 
 ### 2.3 Secret Injection & Redaction (`secrets.js`)
 

@@ -2314,6 +2314,50 @@ export function install(rt) {
       await Promise.all(live.flatMap(agentMounts => [...agentMounts.values()].map(disposeMount)))
     }
   }, 'ds-bot: capabilities')
+  const loadedPackStatusesOf = (sessionId) => {
+    const result = new Map()
+    const entries = loaded.get(sessionId)
+    if (!entries || entries.size === 0) return result
+    const bot = botOfSession(sessionId)
+    const byItem = bot ? sessionStatuses.get(bot.id) : undefined
+    for (const [packName, leaves] of entries) {
+      if (!leaves || leaves.size === 0) {
+        result.set(packName, { state: 'ready', readyLeaves: [] })
+        continue
+      }
+      const readyLeaves = []
+      let errorStatus
+      let needsApproval = false
+      for (const leaf of leaves) {
+        const st = byItem?.get(leaf)?.get(sessionId)
+        if (st?.state === 'ready') readyLeaves.push(leaf)
+        else if (st?.state === 'error' && !errorStatus) errorStatus = st
+        else if (st?.state === 'needs-approval') needsApproval = true
+      }
+      if (readyLeaves.length === leaves.size) {
+        result.set(packName, { state: 'ready', readyLeaves })
+      } else if (readyLeaves.length > 0) {
+        const blocker = errorStatus ? 'error' : needsApproval ? 'needs-approval' : 'connecting'
+        result.set(packName, {
+          state: 'partial',
+          blocker,
+          ...(errorStatus?.error ? { error: errorStatus.error } : {}),
+          readyLeaves,
+        })
+      } else if (errorStatus) {
+        result.set(packName, {
+          state: 'error',
+          ...(errorStatus.error ? { error: errorStatus.error } : {}),
+          readyLeaves: [],
+        })
+      } else if (needsApproval) {
+        result.set(packName, { state: 'needs-approval', readyLeaves: [] })
+      } else {
+        result.set(packName, { state: 'connecting', readyLeaves: [] })
+      }
+    }
+    return result
+  }
   Object.assign(rt, {
     capabilitySave,
     capabilityDelete,
@@ -2330,5 +2374,6 @@ export function install(rt) {
     dropPack,
     hasLoadedPacks: sessionId => (loaded.get(sessionId)?.size ?? 0) > 0,
     loadedPacksOf: sessionId => new Set(loaded.get(sessionId)?.keys() ?? []),
+    loadedPackStatusesOf,
   })
 }

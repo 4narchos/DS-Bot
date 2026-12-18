@@ -26,7 +26,7 @@ import { NAME_MAX } from './requests.js'
 import { serviceOf } from './services.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
 import { splitRef, unquote } from './text.js'
-import { foregroundAddress, ownChatSessions } from './threads.js'
+import { activeTasksOf, foregroundAddress, ownChatSessions } from './threads.js'
 import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
 import { inlineToolSchemaRefs, plainToolSchema } from './tool-schema.js'
@@ -3685,6 +3685,8 @@ export function install(rt) {
     keptUp.delete(id)
   })
 
+  const SESSION_SKILL_TIMEOUT_MS = 15_000
+  const isLocalAgentBot = candidate => rt.isLocalAgentRef?.(candidate?.model ?? candidate?.appliedModel) === true
   const formatCapabilityStatus = (status, includeError = true) => (status
     ? ` (${status.state}${includeError && status.error ? `: ${status.error}` : ''})`
     : '')
@@ -3709,25 +3711,39 @@ export function install(rt) {
     for (const candidate of bots) {
       const label = candidate.id === self ? 'you' : candidate.name
       const includeError = candidate.id === self
+      const local = isLocalAgentBot(candidate)
       const alwaysNames = candidate.capabilities ?? []
       const catalogNames = candidate.packs ?? []
       if (alwaysNames.includes(item.name)) {
-        attached.push(`${label}${formatCapabilityStatus(allStatuses[candidate.id]?.[item.name], includeError)}`)
+        const statusText = local
+          ? ' (unavailable on local-agent Bots)'
+          : formatCapabilityStatus(allStatuses[candidate.id]?.[item.name], includeError)
+        attached.push(`${label}${statusText}`)
       } else if (item.kind !== 'pack') {
         const viaAlways = [...new Set(alwaysNames)].filter((packName) => {
           const pack = byName.get(packName)
           return pack?.kind === 'pack' && (pack.items ?? []).includes(item.name)
         })
-        if (viaAlways.length > 0) attached.push(`${label} (via ${viaAlways.join(', ')})`)
+        if (viaAlways.length > 0) {
+          const viaSuffix = local
+            ? `via ${viaAlways.join(', ')}; unavailable on local-agent Bots`
+            : `via ${viaAlways.join(', ')}`
+          attached.push(`${label} (${viaSuffix})`)
+        }
       }
       if (catalogNames.includes(item.name)) {
-        catalog.push(label)
+        catalog.push(local ? `${label} (unavailable on local-agent Bots)` : label)
       } else if (item.kind !== 'pack') {
         const viaCatalog = [...new Set(catalogNames)].filter((packName) => {
           const pack = byName.get(packName)
           return pack?.kind === 'pack' && (pack.items ?? []).includes(item.name)
         })
-        if (viaCatalog.length > 0) catalog.push(`${label} (via ${viaCatalog.join(', ')})`)
+        if (viaCatalog.length > 0) {
+          const viaSuffix = local
+            ? `via ${viaCatalog.join(', ')}; unavailable on local-agent Bots`
+            : `via ${viaCatalog.join(', ')}`
+          catalog.push(`${label} (${viaSuffix})`)
+        }
       }
     }
     return { attached, catalog }
@@ -3762,37 +3778,89 @@ export function install(rt) {
       `Endpoint: ${endpoint}`,
     ]
   }
-  const sessionSkillsFor = async (target, mountedItems, byName, execSignal) => {
+  const targetSessionsFor = (botTarget, self) => {
+    const sessions = []
+    const seen = new Set()
+    const add = (sessionId, label, kind) => {
+      if (typeof sessionId !== 'string' || sessionId === '' || seen.has(sessionId)) return
+      seen.add(sessionId)
+      sessions.push({ sessionId, label, kind })
+    }
+    add(rt.chatOf(botTarget.id), 'chat', 'own')
+
+    const allowedRooms = visibleRooms(self)
+    const allowedRoomById = new Map(allowedRooms.map(room => [room.id, room]))
+
+    for (const room of allowedRooms) {
+      if (!room.members.includes(botTarget.id)) continue
+      add(room.sessions?.[botTarget.id], `group "${room.name}"`, 'group')
+    }
+
+    for (const task of activeTasksOf(botTarget)) {
+      if (typeof task.roomId === 'string' && task.roomId !== '') {
+        const room = allowedRoomById.get(task.roomId)
+        if (!room) continue
+        add(task.sessionId, `a background task in "${room.name}"`, 'task')
+      } else {
+        add(task.sessionId, 'a background task', 'task')
+      }
+    }
+    return sessions
+  }
+  const packStatusesFor = (sessionId) => {
+    if (typeof rt.loadedPackStatusesOf === 'function') return rt.loadedPackStatusesOf(sessionId)
+    const fallback = new Map()
+    for (const name of rt.loadedPacksOf?.(sessionId) ?? []) {
+      fallback.set(name, { state: 'ready', readyLeaves: null })
+    }
+    return fallback
+  }
+  const formatLoadedPackStatus = (status, label, includeError) => {
+    if (!status) return ''
+    if (status.state === 'ready') return `loaded in ${label}`
+    const errSuffix = includeError && status.error ? `: ${status.error}` : ''
+    if (status.state === 'partial') {
+      const detail = status.blocker === 'error' ? `error${errSuffix}` : status.blocker
+      return `partially loaded in ${label} (${detail})`
+    }
+    if (status.state === 'error') return `load failed in ${label} (error${errSuffix})`
+    if (status.state === 'needs-approval') return `load blocked in ${label} (needs-approval)`
+    return `loading in ${label} (connecting)`
+  }
+  const fetchSessionSkills = async (sessions, execSignal) => {
     const catalog = serviceOf(ctx, 'sessionSkillCatalog')
-    const sessionId = rt.chatOf(target.id)
-    if (typeof catalog?.list !== 'function' || !sessionId) return []
-    const mountedSkillNames = new Set()
-    for (const item of mountedItems) {
-      if (item.kind === 'skill') mountedSkillNames.add(item.name)
-      else if (item.kind === 'pack') {
-        for (const childName of item.items ?? []) {
-          if (byName.get(childName)?.kind === 'skill') mountedSkillNames.add(childName)
-        }
-      }
+    if (typeof catalog?.list !== 'function' || sessions.length === 0) {
+      return { bySession: new Map(), failures: [] }
     }
-    try {
-      const timeout = AbortSignal.timeout(3_000)
+    const bySession = new Map()
+    const failures = []
+    await Promise.all(sessions.map(async (entry) => {
+      const timeout = AbortSignal.timeout(SESSION_SKILL_TIMEOUT_MS)
       const signal = execSignal instanceof AbortSignal ? AbortSignal.any([execSignal, timeout]) : timeout
-      const value = await catalog.list({ sessionId }, signal)
-      const raw = Array.isArray(value?.skills) ? value.skills : []
-      const seen = new Set()
-      const skills = []
-      for (const entry of raw) {
-        const name = typeof entry?.name === 'string' ? entry.name.trim() : ''
-        if (!name || mountedSkillNames.has(name) || seen.has(name)) continue
-        seen.add(name)
-        const description = typeof entry?.description === 'string' ? entry.description.replace(/\s+/g, ' ').trim() : ''
-        skills.push({ name, description })
+      try {
+        const value = await catalog.list({ sessionId: entry.sessionId }, signal)
+        const raw = Array.isArray(value?.skills) ? value.skills : []
+        const seen = new Set()
+        const skills = []
+        for (const item of raw) {
+          const name = typeof item?.name === 'string' ? item.name.trim() : ''
+          if (!name || seen.has(name)) continue
+          seen.add(name)
+          const description = typeof item?.description === 'string' ? item.description.replace(/\s+/g, ' ').trim() : ''
+          skills.push({ name, description })
+        }
+        bySession.set(entry.sessionId, skills)
+      } catch (error) {
+        const timedOut = timeout.aborted || error?.name === 'TimeoutError'
+        failures.push({
+          sessionId: entry.sessionId,
+          label: entry.label,
+          kind: entry.kind,
+          reason: timedOut ? 'timed out' : 'query failed',
+        })
       }
-      return skills
-    } catch {
-      return []
-    }
+    }))
+    return { bySession, failures }
   }
 
   rt.teamTools.push(defineTool({
@@ -3853,47 +3921,132 @@ export function install(rt) {
       }
 
       if (target) {
-        const statuses = allStatuses[target.id] ?? {}
-        const attachedItems = [...new Set(target.capabilities ?? [])].map(name => byName.get(name)).filter(Boolean)
-        const catalogItems = [...new Set(target.packs ?? [])].map(name => byName.get(name)).filter(Boolean)
-        const loadedInChat = rt.loadedPacksOf?.(rt.chatOf(target.id))
-        const mountedItems = [
-          ...attachedItems,
-          ...catalogItems.filter(item => loadedInChat?.has(item.name)),
-        ]
-        const extraSkills = await sessionSkillsFor(target, mountedItems, byName, exec?.signal)
-        // Re-check privacy after the async skill catalog lookup in case the Bot was made private or deleted mid-flight.
+        // Local-agent CLIs do not receive DSH host/runtime session skills; skip querying sessionSkillCatalog for them.
+        const skillLookup = isLocalAgentBot(target)
+          ? { bySession: new Map(), failures: [] }
+          : await fetchSessionSkills(targetSessionsFor(target, self), exec?.signal)
+        // Re-check existence, privacy, and derive all capability state fresh after the async lookup.
         const currentTarget = rt.botOf(target.id)
-        if (!currentTarget) return `No Bot named ${botRef}. Team: ${teamNames()}`
+        if (!currentTarget) return `${target.name} was removed while checking its capabilities.`
         if (!canSeeBotDetails(currentTarget, self)) return `${currentTarget.name} is a private Bot; other Bots cannot inspect its capabilities.`
+        const freshItems = rt.capabilityLibraryView()
+        const freshByName = new Map(freshItems.map(item => [item.name, item]))
+        const freshStatuses = rt.capabilityStatusesView()[currentTarget.id] ?? {}
+        const localTarget = isLocalAgentBot(currentTarget)
+        const attachedItems = [...new Set(currentTarget.capabilities ?? [])].map(name => freshByName.get(name)).filter(Boolean)
+        const catalogItems = [...new Set(currentTarget.packs ?? [])].map(name => freshByName.get(name)).filter(Boolean)
+        const targetSessions = targetSessionsFor(currentTarget, self)
+        const sessionById = new Map(targetSessions.map(entry => [entry.sessionId, entry]))
+        const packStatusesBySession = new Map(targetSessions.map(entry => [entry.sessionId, packStatusesFor(entry.sessionId)]))
+
+        const alwaysMountedSkills = new Set()
+        for (const item of attachedItems) {
+          if (item.kind === 'skill') alwaysMountedSkills.add(item.name)
+          else if (item.kind === 'pack') {
+            for (const childName of item.items ?? []) {
+              if (freshByName.get(childName)?.kind === 'skill') alwaysMountedSkills.add(childName)
+            }
+          }
+        }
+        const mountedSkillsInSession = (sessionId) => {
+          const mounted = new Set(alwaysMountedSkills)
+          const packStatuses = packStatusesBySession.get(sessionId)
+          for (const item of catalogItems) {
+            const st = packStatuses?.get(item.name)
+            if (!st) continue
+            if (Array.isArray(st.readyLeaves)) {
+              for (const leaf of st.readyLeaves) {
+                if (freshByName.get(leaf)?.kind === 'skill') mounted.add(leaf)
+              }
+            } else if (st.state === 'ready') {
+              if (item.kind === 'skill') mounted.add(item.name)
+              else if (item.kind === 'pack') {
+                for (const childName of item.items ?? []) {
+                  if (freshByName.get(childName)?.kind === 'skill') mounted.add(childName)
+                }
+              }
+            }
+          }
+          return mounted
+        }
+
+        const extraSkills = []
+        const seenExtraSkills = new Set()
+        const skillFailures = []
+        if (!localTarget) {
+          for (const session of targetSessions) {
+            const rawSkills = skillLookup.bySession.get(session.sessionId)
+            if (!rawSkills) continue
+            const mountedHere = mountedSkillsInSession(session.sessionId)
+            for (const skill of rawSkills) {
+              if (mountedHere.has(skill.name) || seenExtraSkills.has(skill.name)) continue
+              seenExtraSkills.add(skill.name)
+              extraSkills.push({
+                ...skill,
+                ...(session.kind !== 'own' ? { where: session.label } : {}),
+              })
+            }
+          }
+          for (const failure of skillLookup.failures) {
+            const currentSession = sessionById.get(failure.sessionId)
+            if (!currentSession) continue
+            skillFailures.push({ ...failure, label: currentSession.label, kind: currentSession.kind })
+          }
+        }
+
         const header = `Capabilities for ${currentTarget.name}${currentTarget.id === self ? ' (you)' : ''}:`
-        if (attachedItems.length === 0 && catalogItems.length === 0 && extraSkills.length === 0) {
-          return `${header}\nNone attached or in catalog.`
+        if (attachedItems.length === 0 && catalogItems.length === 0 && extraSkills.length === 0 && skillFailures.length === 0) {
+          return localTarget
+            ? `${header}\nNone attached or in catalog. (Shared DS Bot capabilities and host session skills are unavailable on local-agent Bots.)`
+            : `${header}\nNone attached or in catalog.`
         }
         const sections = [header]
+        const includeError = currentTarget.id === self
+        if (attachedItems.length === 0 && catalogItems.length === 0) {
+          sections.push('None attached or in catalog.')
+        }
         if (attachedItems.length > 0) {
-          const includeError = currentTarget.id === self
           sections.push('Attached (always on):')
           for (const item of attachedItems) {
-            const extra = formatCapabilityExtra(item, byName)
+            const extra = formatCapabilityExtra(item, freshByName)
             const builtin = item.builtin ? '; built in, catalog only' : ''
-            const st = formatCapabilityStatus(statuses[item.name], includeError)
+            const st = localTarget
+              ? '; unavailable on local-agent Bots'
+              : formatCapabilityStatus(freshStatuses[item.name], includeError)
             sections.push(`- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${st}`)
           }
         }
         if (catalogItems.length > 0) {
           sections.push('In catalog (use_pack):')
           for (const item of catalogItems) {
-            const extra = formatCapabilityExtra(item, byName)
+            const extra = formatCapabilityExtra(item, freshByName)
             const builtin = item.builtin ? '; built in, catalog only' : ''
-            const loaded = loadedInChat?.has(item.name) ? '; loaded in chat' : ''
-            sections.push(`- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${loaded}`)
+            let loadedSuffix = ''
+            if (localTarget) {
+              loadedSuffix = '; unavailable on local-agent Bots'
+            } else {
+              const parts = []
+              for (const session of targetSessions) {
+                const st = packStatusesBySession.get(session.sessionId)?.get(item.name)
+                if (st) parts.push(formatLoadedPackStatus(st, session.label, includeError))
+              }
+              if (parts.length > 0) loadedSuffix = `; ${parts.join('; ')}`
+            }
+            sections.push(`- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${loadedSuffix}`)
           }
         }
-        if (extraSkills.length > 0) {
-          sections.push('Session skills (workspace / host):')
-          for (const skill of extraSkills) {
-            sections.push(`- ${skill.name}${skill.description ? ` — ${skill.description}` : ''}`)
+        if (extraSkills.length > 0 || skillFailures.length > 0) {
+          if (extraSkills.length === 0 && skillFailures.length === 1 && skillFailures[0].kind === 'own') {
+            sections.push(`Session skills (workspace / host): unavailable (${skillFailures[0].reason})`)
+          } else {
+            sections.push('Session skills (workspace / host):')
+            for (const skill of extraSkills) {
+              const where = skill.where ? ` (in ${skill.where})` : ''
+              sections.push(`- ${skill.name}${skill.description ? ` — ${skill.description}` : ''}${where}`)
+            }
+            for (const failure of skillFailures) {
+              sections.push(`- Unavailable for ${failure.label} (${failure.reason})`)
+            }
           }
         }
         return sections.join('\n')

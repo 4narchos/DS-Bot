@@ -1408,3 +1408,240 @@ test('list_capabilities exposes peer Bot MCPs, skills, packs, session skills, an
   }
   assert.equal(await list({ bot: 'Worker' }, 'chief'), 'Worker is a private Bot; other Bots cannot inspect its capabilities.')
 })
+
+test('list_capabilities marks local-agent Bots unavailable instead of ready and skips DSH session skills', async (t) => {
+  const state = team()
+  state.bots.local = {
+    id: 'local',
+    sessionId: 'local',
+    name: 'LocalCodex',
+    model: 'local-codex-cli/gpt-5',
+    capabilities: [],
+    createdAt: 4,
+  }
+  state.bots.emptyLocal = {
+    id: 'emptyLocal',
+    sessionId: 'emptyLocal',
+    name: 'EmptyCodex',
+    model: 'local-codex-cli/gpt-5',
+    capabilities: [],
+    createdAt: 5,
+  }
+  const queriedSessions = []
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx }) => {
+      ctx.sessionSkillCatalog = {
+        list: async ({ sessionId }) => {
+          queriedSessions.push(sessionId)
+          return { skills: [{ name: 'dsh-host-skill', description: 'Host only skill' }] }
+        },
+      }
+    },
+  })
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  rt.isLocalAgentRef = ref => typeof ref === 'string' && ref.startsWith('local-')
+  const list = (args, id) => rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  await rt.capabilitySave(mcp('echo'), { ui: true })
+  await rt.capabilitySave({ name: 'direct-mcp', kind: 'mcp', description: 'Direct', transport: 'streamable-http', url: 'https://direct.example.test/mcp', headers: {} }, { ui: true })
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', description: 'Guide', content: 'Follow steps.' }, { ui: true })
+  await rt.capabilitySave({ name: 'bundle', kind: 'pack', description: 'Toolkit', items: ['echo', 'guide'] }, { ui: true })
+
+  await rt.changeCapabilityAttachment('attach', { name: 'direct-mcp', bot: 'LocalCodex' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'bundle', bot: 'LocalCodex' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'verified-work', bot: 'LocalCodex', mode: 'catalog' }, 'chief')
+
+  // Even after DSH mounts the capabilities as ready on agent.ctx, list_capabilities must report CLI unavailability.
+  const localAgent = testAgent('local', mounts, skills)
+  rt.resolveAgent = async id => (id === 'local' ? localAgent : { session: { id } })
+  await created(env)({ agent: localAgent })
+  await rt.usePack('local', 'verified-work')
+  assert.equal(rt.capabilityStatusesView().local['direct-mcp']?.state, 'ready')
+  assert.equal(rt.capabilityStatusesView().local.bundle?.state, 'ready')
+
+  const teamView = await list({}, 'chief')
+  assert.match(teamView, /- direct-mcp \(mcp\)[^\n]*attached to LocalCodex \(unavailable on local-agent Bots\)/)
+  assert.match(teamView, /- echo \(mcp\)[^\n]*attached to LocalCodex \(via bundle; unavailable on local-agent Bots\)/)
+  assert.match(teamView, /- guide \(skill\)[^\n]*attached to LocalCodex \(via bundle; unavailable on local-agent Bots\)/)
+  assert.match(teamView, /- bundle \(pack\)[^\n]*attached to LocalCodex \(unavailable on local-agent Bots\)/)
+  assert.match(teamView, /- verified-work \(pack\)[^\n]*in catalog: LocalCodex \(unavailable on local-agent Bots\)/)
+  assert.doesNotMatch(teamView, /LocalCodex \(ready\)/)
+
+  const detailView = await list({ bot: 'LocalCodex', name: 'echo' }, 'chief')
+  assert.match(detailView, /Attached to: LocalCodex \(via bundle; unavailable on local-agent Bots\)/)
+
+  const botView = await list({ bot: 'LocalCodex' }, 'chief')
+  assert.match(botView, /- direct-mcp \(mcp\)[^\n]*; unavailable on local-agent Bots(?:\n|$)/)
+  assert.match(botView, /- bundle \(pack\)[^\n]*; unavailable on local-agent Bots(?:\n|$)/)
+  assert.match(botView, /- verified-work \(pack\)[^\n]*; unavailable on local-agent Bots(?:\n|$)/)
+  assert.doesNotMatch(botView, /\(ready\)|loaded in chat|dsh-host-skill|Session skills/)
+  assert.deepEqual(queriedSessions, [])
+
+  const emptyLocalView = await list({ bot: 'EmptyCodex' }, 'chief')
+  assert.match(emptyLocalView, /None attached or in catalog\./)
+  assert.match(emptyLocalView, /unavailable on local-agent Bots/)
+  assert.deepEqual(queriedSessions, [])
+})
+
+test('list_capabilities distinguishes failed, blocked, and partially loaded catalog packs without leaking peer errors', async (t) => {
+  const sessionSkills = new Map([
+    ['worker', [
+      { name: 'good-skill', description: 'Mounted skill' },
+      { name: 'unmounted-skill', description: 'Skill from catalog pack that was never loaded' },
+      { name: 'workspace-only', description: 'Workspace skill' },
+    ]],
+  ])
+  const env = await setup({
+    beforeLoad: ({ ctx }) => {
+      ctx.sessionSkillCatalog = {
+        list: async ({ sessionId }) => ({ skills: sessionSkills.get(sessionId) ?? [] }),
+      }
+    },
+  })
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  const list = (args, id) => rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  await rt.capabilitySave(mcp('crash-mcp', '/bin/crash'), { ui: true })
+  await rt.capabilitySave(mcp('slow-mcp', '/bin/slow'), { ui: true })
+  await rt.capabilitySave(mcp('unapproved-mcp', '/bin/blocked'), { botId: 'chief' })
+  await rt.capabilitySave({ name: 'good-skill', kind: 'skill', description: 'Good', content: 'Do good work.' }, { ui: true })
+  await rt.capabilitySave({ name: 'unmounted-skill', kind: 'skill', description: 'Unmounted', content: 'Not loaded.' }, { ui: true })
+  await rt.capabilitySave({ name: 'mixed-pack', kind: 'pack', description: 'Skill + crashing MCP', items: ['good-skill', 'crash-mcp'] }, { ui: true })
+  await rt.capabilitySave({ name: 'idle-pack', kind: 'pack', description: 'Never loaded pack', items: ['unmounted-skill'] }, { ui: true })
+
+  await rt.changeCapabilityAttachment('attach', { name: 'crash-mcp', bot: 'Worker', mode: 'catalog' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'slow-mcp', bot: 'Worker', mode: 'catalog' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'unapproved-mcp', bot: 'Worker', mode: 'catalog' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'mixed-pack', bot: 'Worker', mode: 'catalog' }, 'chief')
+  await rt.changeCapabilityAttachment('attach', { name: 'idle-pack', bot: 'Worker', mode: 'catalog' }, 'chief')
+
+  let releaseSlow
+  rt.capabilityEnsureTimeoutMs = 20
+  const workerAgent = testAgent('worker', mounts, skills, {
+    awaitMount: async (record) => {
+      if (record.config?.serverName === 'crash-mcp') throw new Error('crash-mcp failed to start')
+      if (record.config?.serverName === 'slow-mcp') await new Promise(resolve => { releaseSlow = resolve })
+    },
+  })
+  t.after(() => releaseSlow?.())
+  rt.resolveAgent = async id => (id === 'worker' ? workerAgent : { session: { id } })
+  await created(env)({ agent: workerAgent })
+
+  await rt.usePack('worker', 'crash-mcp')
+  await rt.usePack('worker', 'unapproved-mcp')
+  await rt.usePack('worker', 'mixed-pack')
+  await rt.usePack('worker', 'slow-mcp')
+
+  const peerView = await list({ bot: 'Worker' }, 'chief')
+  assert.match(peerView, /- crash-mcp \(mcp\)[^\n]*; load failed in chat \(error\)(?:\n|$)/)
+  assert.match(peerView, /- slow-mcp \(mcp\)[^\n]*; loading in chat \(connecting\)(?:\n|$)/)
+  assert.match(peerView, /- unapproved-mcp \(mcp\)[^\n]*; load blocked in chat \(needs-approval\)(?:\n|$)/)
+  assert.match(peerView, /- mixed-pack \(pack\)[^\n]*; partially loaded in chat \(error\)(?:\n|$)/)
+  assert.match(peerView, /- idle-pack \(pack\) — Never loaded pack; includes unmounted-skill \(skill\)(?:\n|$)/)
+  assert.doesNotMatch(peerView, /; loaded in chat/)
+  assert.doesNotMatch(peerView, /crash-mcp failed to start/)
+  // good-skill actually mounted so it is deduplicated; unmounted-skill was not mounted so it stays visible.
+  assert.doesNotMatch(peerView, /Mounted skill/)
+  assert.match(peerView, /- unmounted-skill — Skill from catalog pack that was never loaded/)
+  assert.match(peerView, /- workspace-only — Workspace skill/)
+
+  // Self still sees detailed error messages on its own failed/partial catalog loads.
+  const selfView = await list({ bot: 'Worker' }, 'worker')
+  assert.match(selfView, /- crash-mcp \(mcp\)[^\n]*; load failed in chat \(error: crash-mcp failed to start\)/)
+  assert.match(selfView, /- mixed-pack \(pack\)[^\n]*; partially loaded in chat \(error: crash-mcp failed to start\)/)
+  releaseSlow?.()
+})
+
+test('list_capabilities refreshes snapshot after async lookup, handles mid-flight removal, session skill errors, and multi-session packs', async (t) => {
+  const state = team()
+  state.rooms = {
+    ops: { id: 'ops', name: 'Ops', members: ['helper', 'worker'], mode: 'everyone', named: true, sessions: { worker: 'ops-worker' } },
+    secret: { id: 'secret', name: 'Secret', members: ['chief', 'worker'], mode: 'everyone', named: true, sessions: { worker: 'secret-worker' } },
+  }
+  const sessionSkills = new Map([
+    ['worker', [{ name: 'own-skill', description: 'Own chat skill' }]],
+    ['ops-worker', [{ name: 'ops-skill', description: 'Ops workspace skill' }]],
+    ['secret-worker', [{ name: 'secret-skill', description: 'Secret room skill' }]],
+    ['worker-task-1', []],
+    ['worker-secret-task', [{ name: 'secret-task-skill', description: 'Secret task skill' }]],
+  ])
+  let catalogHandler = async ({ sessionId }) => ({ skills: sessionSkills.get(sessionId) ?? [] })
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx }) => {
+      ctx.sessionSkillCatalog = {
+        list: async (req, signal) => catalogHandler(req, signal),
+      }
+    },
+  })
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  // Register active background tasks after startup so host-restart recovery does not settle them.
+  rt.state.bots.worker.tasks = [
+    { id: 'task-1', sessionId: 'worker-task-1', status: 'running' },
+    { id: 'task-secret', sessionId: 'worker-secret-task', roomId: 'secret', status: 'running' },
+  ]
+  await rt.save()
+  const list = (args, id) => rt.teamTools.find(d => d.name === 'list_capabilities').execute(args, { agent: { id } })
+
+  await rt.capabilitySave({ name: 'late-skill', kind: 'skill', description: 'Attached mid-flight', content: 'Fresh.' }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'verified-work', bot: 'Worker', mode: 'catalog' }, 'chief')
+
+  const agentsBySession = new Map([
+    ['worker', testAgent('worker', mounts, skills)],
+    ['ops-worker', testAgent('ops-worker', mounts, skills)],
+    ['secret-worker', testAgent('secret-worker', mounts, skills)],
+    ['worker-task-1', testAgent('worker-task-1', mounts, skills)],
+  ])
+  rt.resolveAgent = async id => agentsBySession.get(id) ?? { session: { id } }
+  for (const agent of agentsBySession.values()) await created(env)({ agent })
+
+  await rt.usePack('ops-worker', 'verified-work')
+  await rt.usePack('secret-worker', 'verified-work')
+  await rt.usePack('worker-task-1', 'verified-work')
+
+  // 1. Helper (in Ops, not Main, not in Secret) sees Ops and own-task loads/skills, never Secret.
+  const fromHelper = await list({ bot: 'Worker' }, 'helper')
+  assert.match(fromHelper, /verified-work \(pack\)[^\n]*; loaded in group "Ops"; loaded in a background task/)
+  assert.match(fromHelper, /- own-skill — Own chat skill/)
+  assert.match(fromHelper, /- ops-skill — Ops workspace skill \(in group "Ops"\)/)
+  assert.doesNotMatch(fromHelper, /Secret|secret-skill|secret-task-skill/)
+
+  // 2. Snapshot is refreshed after awaiting sessionSkillCatalog (mid-flight attachment appears).
+  let attachedMidFlight = false
+  catalogHandler = async ({ sessionId }) => {
+    if (!attachedMidFlight) {
+      attachedMidFlight = true
+      rt.state.bots.worker.capabilities = ['late-skill']
+    }
+    return { skills: sessionSkills.get(sessionId) ?? [] }
+  }
+  const refreshed = await list({ bot: 'Worker' }, 'chief')
+  assert.match(refreshed, /- late-skill \(skill\) — Attached mid-flight/)
+
+  // 3. Timeout and generic failures surface clearly without leaking raw error text.
+  catalogHandler = async () => {
+    const err = new Error('timed out')
+    err.name = 'TimeoutError'
+    throw err
+  }
+  const timedOut = await list({ bot: 'Helper' }, 'chief')
+  assert.match(timedOut, /None attached or in catalog\.\nSession skills \(workspace \/ host\): unavailable \(timed out\)/)
+
+  catalogHandler = async () => {
+    throw new Error('EACCES /private/secret-host-path')
+  }
+  const failedLookup = await list({ bot: 'Helper' }, 'chief')
+  assert.match(failedLookup, /None attached or in catalog\.\nSession skills \(workspace \/ host\): unavailable \(query failed\)/)
+  assert.doesNotMatch(failedLookup, /EACCES|secret-host-path/)
+
+  // 4. Mid-flight deletion when caller passed id or @ref reports the Bot's real name, not raw botRef.
+  catalogHandler = async () => {
+    delete rt.state.bots.worker
+    return { skills: [] }
+  }
+  assert.equal(await list({ bot: 'worker' }, 'chief'), 'Worker was removed while checking its capabilities.')
+})

@@ -1058,7 +1058,7 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'list_connectors',
-    description: 'List the connectors the team can use: name, what it offers, whether it is connected, and which Bots may use it. Give bot to check one Bot\'s connector availability. Connect one for yourself with request_connector.',
+    description: 'List the connectors the team can use: name, what it offers, whether it is connected, and any per-Bot restrictions (turned off or unavailable on local-agent Bots; connected connectors without restrictions are available to all visible Bots). Give bot to check one Bot\'s connector availability. Connect one for yourself with request_connector.',
     parameters: {
       bot: { type: 'string', description: 'Optional exact Bot name from list_bots to check connector availability for that Bot' },
     },
@@ -1104,7 +1104,7 @@ export function install(rt) {
           let suffix = ''
           if (off) suffix = `; turned off for ${target.id === self ? 'you' : target.name}`
           else if (localTarget && !bridged) suffix = '; unavailable on local-agent Bots'
-          else if (label === 'connected' && target.id !== self) suffix = `; enabled for ${target.name}`
+          else if (label === 'connected') suffix = `; enabled for ${target.id === self ? 'you' : target.name}`
           return `- ${entry.name} (${entry.id}) — ${aboutOf(entry)} — ${label}${suffix}`
         })
         return [`Connectors for ${target.name}${target.id === self ? ' (you)' : ''}:`, ...lines].join('\n')

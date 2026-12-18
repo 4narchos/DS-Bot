@@ -3617,6 +3617,10 @@ test('list_connectors inspects peer Bot connector availability and enforces priv
   assert.match(forLocal, /Mailbox \(mail\)[^\n]*— connected; enabled for LocalCodex/)
   assert.match(forLocal, /Notion \(notion\)[^\n]*; unavailable on local-agent Bots/)
 
+  const forSelf = String(await listConnectors.execute({ bot: 'Chief' }, { agent: { id: 'm1' } }))
+  assert.match(forSelf, /^Connectors for Chief \(you\):/)
+  assert.match(forSelf, /Mailbox \(mail\)[^\n]*— connected; enabled for you/)
+
   // Private Bot cannot be inspected by others, but can inspect itself.
   assert.equal(
     await listConnectors.execute({ bot: 'Diary' }, { agent: { id: 'm1' } }),
