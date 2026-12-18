@@ -21,7 +21,7 @@ after(() => { rmSync(dir, { recursive: true, force: true }) })
 const entryCode = `
   export { createElement, act } from 'react'
   export { createRoot } from 'react-dom/client'
-  export { createImageSizeCache, imageSizeCache, isInlineImageUrl, previewImageCache } from './ui/src/image-cache.js'
+  export { createImageSizeCache, imageSizeCache, isInlineImageUrl, previewImageCache, reservedImageStyle } from './ui/src/image-cache.js'
   export { DeliveredImage, UserImageThumb } from './ui/src/delivered-image.js'
   export { MarkdownImage, MarkdownImageSession } from './ui/src/markdown-image.js'
 `
@@ -60,7 +60,9 @@ const {
   imageSizeCache,
   isInlineImageUrl,
   previewImageCache,
+  reservedImageStyle,
   DeliveredImage,
+  UserImageThumb,
   MarkdownImage,
   MarkdownImageSession,
 } = await import(pathToFileURL(bundlePath).href)
@@ -100,6 +102,11 @@ test('createImageSizeCache tracks bounded LRU dimensions and isInlineImageUrl de
   assert.equal(isInlineImageUrl('blob:http://127.0.0.1/abc'), true)
   assert.equal(isInlineImageUrl('https://example.com/a.png'), false)
   assert.equal(isInlineImageUrl(null), false)
+
+  assert.equal(reservedImageStyle(null, '220px'), undefined)
+  const style = reservedImageStyle({ width: 800, height: 600 }, 'min(460px, 60vh)')
+  assert.equal(style?.aspectRatio, '800 / 600')
+  assert.match(style?.width ?? '', /^min\(100%, 800px, calc\(\(min\(460px, 60vh\)\) \* 1\.333/)
 })
 
 test('DeliveredImage caches blob URLs and natural dimensions across virtual unmount/remount', async () => {
@@ -232,7 +239,51 @@ test('WorkspaceImage caches local Markdown images and dimensions across virtual 
     assert.equal(payloads.at(-1)?.knownRev, 'rev-1')
     assert.equal(r3.host.querySelector('img')?.getAttribute('src'), `data:image/gif;base64,${PNG_B64_V2}`, 'replaced workspace image updates in place')
     r3.unmount()
+
+    // Transient network error on revalidation keeps cached bytes; explicit host refusal
+    // (bot/forbidden) evicts the cache and switches to the unavailable fallback.
+    globalThis.__imgScrollCall = async () => {
+      throw Object.assign(new Error('offline'), { code: 'NETWORK', transport: true })
+    }
+    const r4 = mount(revEl())
+    await flush()
+    assert.equal(r4.host.querySelector('img')?.getAttribute('src'), `data:image/gif;base64,${PNG_B64_V2}`, 'transient network error preserves cached image')
+    r4.unmount()
+
+    globalThis.__imgScrollCall = async () => {
+      throw Object.assign(new Error('Image outside workspace'), { code: 'bot/forbidden', transport: false })
+    }
+    const r5 = mount(revEl())
+    await flush()
+    assert.equal(r5.host.querySelector('img'), null, 'bot/forbidden revokes cached image display')
+    assert.ok(r5.host.querySelector('.dsb-md-img-fallback'), 'bot/forbidden degrades to unavailable fallback')
+    assert.equal(previewImageCache.peek('md-img:s-md-rev:b1:chart.png'), null, 'bot/forbidden evicts previewImageCache entry')
+    r5.unmount()
   } finally {
+    previewImageCache.clear()
+    imageSizeCache.clear()
+  }
+})
+
+test('UserImageThumb clears data-bt-img-pending once retry budget is exhausted', async () => {
+  previewImageCache.clear()
+  imageSizeCache.clear()
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  globalThis.setTimeout = (fn) => { fn(); return 0 }
+  globalThis.clearTimeout = () => {}
+  try {
+    const view = mount(h(UserImageThumb, {
+      sessionId: 's-uimg',
+      attachment: { attachmentId: 'att-miss', name: 'missing.png' },
+      loadImage: async () => null,
+    }))
+    await flush(24)
+    assert.equal(view.host.querySelector('[data-bt-img-pending]'), null, 'exhausted UserImageThumb clears pending marker')
+    view.unmount()
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
     previewImageCache.clear()
     imageSizeCache.clear()
   }

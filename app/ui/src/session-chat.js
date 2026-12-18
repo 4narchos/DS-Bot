@@ -1775,12 +1775,13 @@ function sameMentionBotList(a, b) {
   return true
 }
 
+const ATOMIC_ANCHOR_TAGS = new Set(['P', 'LI', 'BLOCKQUOTE', 'PRE', 'TABLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BUTTON', 'IMG'])
+
 function pickInnerAnchor(row, scrollerTop, scrollerBottom) {
   let container = row
-  let bestSpan = null
+  let best = null
   for (let depth = 0; depth < 8; depth += 1) {
-    let spanChild = null
-    let foundInside = null
+    let first = null
     for (let el = container.firstElementChild; el; el = el.nextElementSibling) {
       if (typeof el.getBoundingClientRect !== 'function') continue
       if (el.getAttribute?.('aria-hidden') === 'true') continue
@@ -1788,18 +1789,20 @@ function pickInnerAnchor(row, scrollerTop, scrollerBottom) {
       if (cls.includes('bt-utools') || cls.includes('dsb-dsh-user-actions') || cls.includes('dsb-dsh-asst-actions')) continue
       const r = el.getBoundingClientRect()
       if (r.height <= 0 || r.bottom <= scrollerTop || r.top >= scrollerBottom) continue
-      if (r.top >= scrollerTop - 1) {
-        foundInside = { el, rect: r }
-        break
-      }
-      spanChild = { el, rect: r }
+      first = { el, rect: r }
+      break
     }
-    if (foundInside) return foundInside
-    if (!spanChild) break
-    bestSpan = spanChild
-    container = spanChild.el
+    if (!first) break
+    best = first
+    // Stop once we reach a block starting inside the viewport or an atomic leaf block
+    // (paragraph/pending image wrapper) crossing the top edge, so images expanding below
+    // the reading point inside the same block never push the reading point off-screen.
+    if (first.rect.top >= scrollerTop - 1) return first
+    const tag = typeof first.el.tagName === 'string' ? first.el.tagName.toUpperCase() : ''
+    if (ATOMIC_ANCHOR_TAGS.has(tag) || first.el.hasAttribute?.('data-bt-img-pending')) return first
+    container = first.el
   }
-  return bestSpan
+  return best
 }
 
 export function captureViewportAnchor(scroller, flow) {

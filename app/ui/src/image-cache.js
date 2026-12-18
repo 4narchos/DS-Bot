@@ -226,6 +226,21 @@ export const imageSizeCache = createImageSizeCache()
 
 export const isInlineImageUrl = (url) => typeof url === 'string' && (url.startsWith('data:') || url.startsWith('blob:'))
 
+/**
+ * Computes an inline `{ width, aspectRatio }` style that reserves an image's exact
+ * rendered box before decode even when author CSS specifies `width: auto; height: auto`.
+ */
+export function reservedImageStyle(dims, maxHeightCss) {
+  if (!dims || !Number.isFinite(dims.width) || !Number.isFinite(dims.height) || dims.width <= 0 || dims.height <= 0) {
+    return undefined
+  }
+  const ratio = dims.width / dims.height
+  const width = maxHeightCss
+    ? `min(100%, ${dims.width}px, calc((${maxHeightCss}) * ${ratio}))`
+    : `min(100%, ${dims.width}px)`
+  return { width, aspectRatio: `${dims.width} / ${dims.height}` }
+}
+
 const SIZE_UNITS = ['B', 'KB', 'MB', 'GB']
 export function fileSizeText(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return ''

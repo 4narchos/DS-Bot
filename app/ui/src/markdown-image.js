@@ -160,6 +160,20 @@ function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError
 
 const WORKSPACE_IMAGE_REV_MAX = 512
 const workspaceImageRevs = new Map()
+const ACCESS_REVOKED_CODES = new Set([
+  'bot/forbidden',
+  'bot/not-found',
+  'bot/refused',
+  'bot/invalid',
+  'HTTP_403',
+  'HTTP_404',
+])
+
+function isAccessRevokedError(error) {
+  if (!error || error.transport === true) return false
+  if (typeof error.code === 'string' && ACCESS_REVOKED_CODES.has(error.code)) return true
+  return error.status === 403 || error.status === 404
+}
 
 function readWorkspaceImageRev(key) {
   if (!key || !workspaceImageRevs.has(key)) return null
@@ -207,8 +221,24 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
               release()
               release = previewImageCache.acquire(cacheKey, url)
               setState({ status: 'ready', src: url })
+            } else {
+              previewImageCache.delete(cacheKey)
+              workspaceImageRevs.delete(cacheKey)
+              release()
+              release = () => {}
+              setState({ status: 'error', src: undefined })
             }
-          }).catch(() => { /* keep cached image on transient revalidation failure */ })
+          }).catch((error) => {
+            if (controller.signal.aborted) return
+            if (isAccessRevokedError(error)) {
+              previewImageCache.delete(cacheKey)
+              workspaceImageRevs.delete(cacheKey)
+              release()
+              release = () => {}
+              setState({ status: 'error', src: undefined })
+            }
+            // Keep cached image on transient network/5xx revalidation failure.
+          })
         }
         return () => { controller.abort(); release() }
       }

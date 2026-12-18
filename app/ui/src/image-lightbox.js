@@ -7,7 +7,7 @@ import { createPortal } from 'react-dom'
 import { CheckIcon, CloseIcon, CopyIcon, DownloadIcon, ImageIcon } from '../../../ds-bot/src/client/icons.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ESCAPE_PRIORITY, useCloseLayer, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
-import { decodeBase64ToBytes, fileSizeText, imageSizeCache, isInlineImageUrl, previewImageCache, revokeBlobUrl } from './image-cache.js'
+import { decodeBase64ToBytes, fileSizeText, imageSizeCache, isInlineImageUrl, previewImageCache, reservedImageStyle, revokeBlobUrl } from './image-cache.js'
 import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 import { LAYER } from '../../../ds-bot/src/client/ui/layers.js'
 
@@ -565,6 +565,7 @@ export function ToolImageThumb({
         loading: isInlineImageUrl(src) ? undefined : 'lazy',
         width: savedDims?.width,
         height: savedDims?.height,
+        style: reservedImageStyle(savedDims, '220px'),
         onLoad: (event) => {
           if (dimKey) imageSizeCache.set(dimKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
         },

@@ -4,7 +4,7 @@ import { presentedFileTarget } from '../../../ds-bot/src/client/file-target.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ImageIcon } from '../../../ds-bot/src/client/icons.js'
 import { fileChunks } from '../../../ds-bot/src/shared/file-chunks.js'
-import { buildImageUrl, imageSizeCache, isInlineImageUrl, previewImageCache } from './image-cache.js'
+import { buildImageUrl, imageSizeCache, isInlineImageUrl, previewImageCache, reservedImageStyle } from './image-cache.js'
 import { ImageContextMenu, ImageLightbox, defaultImageFilename } from './image-lightbox.js'
 
 const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/
@@ -19,7 +19,9 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const ancKey = Array.isArray(ancestors) && ancestors.length > 0 ? ancestors.map(a => a.sessionId).join('>') : ''
   const cacheKey = `${sessionId}:${parent ?? ''}:${mode ?? ''}:${ancKey}:${attachmentId}:p`
   const cached = !direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null
+  const canLoad = !direct && Boolean(sessionId && attachmentId && typeof loadImage === 'function')
   const [loaded, setLoaded] = useState(cached)
+  const [pendingLoad, setPendingLoad] = useState(() => canLoad && !cached)
   const [directFailed, setDirectFailed] = useState(false)
   const [cycle, setCycle] = useState(0)
   const [zoomed, setZoomed] = useState(false)
@@ -34,17 +36,22 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const freshLoadRef = useRef(false)
   const delayLoadRef = useRef(0)
   useEffect(() => {
-    setLoaded(!direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null)
+    const peeked = !direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null
+    setLoaded(peeked)
+    setPendingLoad(Boolean(!direct && !peeked && sessionId && attachmentId && typeof loadImage === 'function'))
     setDirectFailed(false)
     setCycle(0)
     retryCountRef.current = 0
     failedUrlRef.current = null
     freshLoadRef.current = false
     delayLoadRef.current = 0
-  }, [cacheKey, direct, sessionId, attachmentId])
+  }, [cacheKey, direct, sessionId, attachmentId, loadImage])
 
   useEffect(() => {
-    if (direct || !sessionId || !attachmentId || typeof loadImage !== 'function') return undefined
+    if (direct || !sessionId || !attachmentId || typeof loadImage !== 'function') {
+      setPendingLoad(false)
+      return undefined
+    }
     let alive = true
     let timer
     let release = () => {}
@@ -52,6 +59,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       release()
       release = previewImageCache.acquire(cacheKey, url)
       setLoaded(url)
+      setPendingLoad(false)
     }
     const fresh = freshLoadRef.current
     freshLoadRef.current = false
@@ -64,6 +72,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
         return () => { alive = false; release() }
       }
     }
+    setPendingLoad(true)
     const tryLoad = (useFresh) => {
       void loadImage(sessionId, attachmentId, { parent, mode, ancestors, preview: true, fresh: useFresh }).then((url) => {
         if (!alive) return
@@ -72,6 +81,8 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
         if (n < IMG_RETRY_DELAYS.length) {
           retryCountRef.current = n + 1
           timer = setTimeout(() => { if (alive) tryLoad(true) }, IMG_RETRY_DELAYS[n])
+        } else {
+          setPendingLoad(false)
         }
       })
     }
@@ -93,11 +104,12 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
           failedUrlRef.current = null
           freshLoadRef.current = true
           delayLoadRef.current = 0
+          setPendingLoad(true)
           setCycle(c => c + 1)
         },
       } : {}),
       className: 'bt-ufile', title: name,
-      'data-bt-img-pending': retryable ? '' : undefined,
+      'data-bt-img-pending': pendingLoad ? '' : undefined,
     },
       h('span', { className: 'dsb-ufile-icon', 'aria-hidden': true }, h(ImageIcon)),
       h('span', { className: 'bt-ufile-text' }, h('span', { className: 'bt-ufile-name' }, name)))
@@ -108,6 +120,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const downloadName = defaultImageFilename(src, name, attachment?.name)
   const dimKey = direct ? null : cacheKey
   const savedDims = dimKey ? imageSizeCache.peek(dimKey) : null
+  const imgStyle = reservedImageStyle(savedDims, '220px')
   return h(Fragment, null,
     h('button', {
       type: 'button',
@@ -125,6 +138,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       loading: isInlineImageUrl(src) ? undefined : 'lazy',
       width: savedDims?.width,
       height: savedDims?.height,
+      style: imgStyle,
       onLoad: (event) => {
         if (dimKey) imageSizeCache.set(dimKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
       },
@@ -137,7 +151,10 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
           retryCountRef.current = n + 1
           freshLoadRef.current = true
           delayLoadRef.current = IMG_RETRY_DELAYS[n]
+          setPendingLoad(true)
           setCycle(c => c + 1)
+        } else {
+          setPendingLoad(false)
         }
       },
     })),
@@ -289,6 +306,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         className: 'dsb-timg', src, alt: name, decoding: 'async',
         width: savedDims?.width,
         height: savedDims?.height,
+        style: reservedImageStyle(savedDims, 'min(460px, 60vh)'),
         onLoad: (event) => {
           if (cacheKey) imageSizeCache.set(cacheKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
           setLoadedSrc(src)

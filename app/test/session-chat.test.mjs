@@ -3881,36 +3881,47 @@ test('virtualized transcript anchoring ignores offscreen vrows and avoids double
   assert.equal(computeAnchorDrift(anchor, scroller), 0)
 
   // 9. Tall row starting above scrollerTop (e.g. multiple images in one bubble/deliverables row)
-  // anchors to the first visible inner block so intra-row image loads above the viewport compensate.
-  const makeInner = (id, top, height) => ({
+  // descends into structural containers to hold the block at the viewport top edge so:
+  // (a) intra-row expansion ABOVE that block compensates scrollTop, and
+  // (b) expansion BELOW the reading point inside that block leaves drift at 0.
+  const makeInner = (id, top, height, tagName = 'DIV') => ({
     id,
+    tagName,
     isConnected: true,
     nextElementSibling: null,
     firstElementChild: null,
     className: '',
+    hasAttribute: () => false,
     getAttribute: () => null,
     getBoundingClientRect: () => ({ top, bottom: top + height, height }),
     _setTop(nextTop) { top = nextTop },
   })
-  const tallImgAbove = makeInner('img-0', -360, 40)
-  const tallImgSpan = makeInner('img-1', -20, 320)
-  const tallImgVisible = makeInner('img-2', 310, 420)
-  tallImgAbove.nextElementSibling = tallImgSpan
-  tallImgSpan.nextElementSibling = tallImgVisible
+  const tallImgAbove = makeInner('img-0', -360, 40, 'P')
+  const tallReadingSpan = makeInner('p-reading', -20, 320, 'P')
+  const tallBelow = makeInner('p-next', 310, 420, 'P')
+  tallImgAbove.nextElementSibling = tallReadingSpan
+  tallReadingSpan.nextElementSibling = tallBelow
+  const tallWrap = makeInner('md-wrap', -400, 1200, 'DIV')
+  tallWrap.firstElementChild = tallImgAbove
   const tallRow = makeRow('r-tall', -400, 1200)
-  tallRow.firstElementChild = tallImgAbove
+  tallRow.firstElementChild = tallWrap
   const tallScroller = makeScroller(7500)
   const tallAnchor = captureViewportAnchor(tallScroller, link([tallRow]))
-  assert.equal(tallAnchor?.el, tallImgVisible)
+  // Anchors to the spanning reading paragraph at viewport top edge, NOT the later sibling below it.
+  assert.equal(tallAnchor?.el, tallReadingSpan)
   assert.equal(tallAnchor?.rowEl, tallRow)
-  assert.equal(tallAnchor?.viewportTop, 210)
-  assert.equal(tallAnchor?.docTop, 7710)
-  // Intra-row expansion above tallImgVisible (+422px) leaves tallRow.top unchanged (-400)
-  // while pushing tallImgVisible down by +422px -> computeAnchorDrift returns +422.
-  tallImgVisible._setTop(310 + 422)
+  assert.equal(tallAnchor?.viewportTop, -120)
+  assert.equal(tallAnchor?.docTop, 7380)
+  // (b) Image expanding at the bottom of tallReadingSpan pushes only tallBelow (+300px);
+  // tallReadingSpan.top stays at -20 -> drift is 0 (reading text is not yanked off-screen).
+  tallBelow._setTop(310 + 300)
+  assert.equal(computeAnchorDrift(tallAnchor, tallScroller), 0)
+  // (a) Intra-row expansion above tallReadingSpan (+422px) leaves tallRow.top unchanged (-400)
+  // while pushing tallReadingSpan down by +422px -> computeAnchorDrift returns +422.
+  tallReadingSpan._setTop(-20 + 422)
   assert.equal(computeAnchorDrift(tallAnchor, tallScroller), 422)
   // If the inner element disconnects, computeAnchorDrift falls back cleanly to rowEl.
-  tallImgVisible.isConnected = false
+  tallReadingSpan.isConnected = false
   tallRow._setTop(-400 + 180)
   assert.equal(computeAnchorDrift(tallAnchor, tallScroller), 180)
 })
