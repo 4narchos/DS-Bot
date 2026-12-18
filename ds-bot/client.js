@@ -83383,11 +83383,12 @@ function TeamSidebar(props) {
   }
   const restoreOwnRoom = () => {
     const state = slideRef.current;
-    if (!state || typeof document === "undefined") return;
+    if (!state || typeof document === "undefined" || typeof document.createElement !== "function") return;
     chatRoom.setLeftInset(modeRef.current === "hidden" ? 0 : state.finalPushed, roomOwner.current);
     chatRoom.setLeft(state.finalMargin, roomOwner.current);
     correctRoom();
   };
+  const releasedRef = (0, import_react69.useRef)(false);
   const isOwnerAlive = () => {
     const col = leftColRef.current;
     return col === null || col.isConnected && (typeof document === "undefined" || col.ownerDocument === document);
@@ -83492,12 +83493,14 @@ function TeamSidebar(props) {
   }, [mode, shown, pushed, ourWidth, frameSnap.viewport]);
   (0, import_react69.useEffect)(() => {
     const owner = roomOwner.current;
-    if (typeof document !== "undefined" && !chatRoom.isLeftTracked(owner)) {
+    if (releasedRef.current && typeof document !== "undefined" && !chatRoom.isLeftTracked(owner)) {
+      releasedRef.current = false;
       if (chatRoom.claimLeft(owner, { visible: modeRef.current !== "hidden", onRestore: restoreOwnRoom, isAlive: isOwnerAlive })) {
         restoreOwnRoom();
       }
     }
     return () => {
+      releasedRef.current = true;
       const ownsLeft = chatRoom.isLeftOwner(owner);
       activeDrag.current?.cancel(false);
       slideRef.current?.stop(ownsLeft);
