@@ -842,7 +842,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         const running = live.state === 'running'
         if (!running) {
-          if (live.activeStreams > 0 || live.openPromise !== undefined) {
+          if (live.openPromise !== undefined || live.mcpInitPromise !== undefined) {
             live.scheduleIdle()
             return
           }
@@ -877,6 +877,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.scheduleIdle = () => {
       const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
       clearClockTimeout(live.idle)
+      live.idle = undefined
       quietMs = 0
       toolWasRunning = false
       const deadlineMs = live.state === 'idle' ? idleSessionCloseMs : idleCloseMs

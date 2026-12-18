@@ -1163,11 +1163,12 @@ export class AcpEngine {
     try {
       if (!canRetry) return await this.openWorkerSession(dshSessionId, workerArgs, openToken, pinned)
       const retrySignal = signal === undefined ? openToken.signal : AbortSignal.any([signal, openToken.signal])
+      let abortedClose
       const abortDedicatedWorker = () => {
         const dedicated = openToken.dedicatedWorker
         if (dedicated !== undefined && !dedicated.retired) {
           this.detachWorker(dedicated)
-          this.closeWorkerTracked(dedicated)
+          abortedClose = this.closeWorkerTracked(dedicated)
         }
       }
       signal?.addEventListener('abort', abortDedicatedWorker, { once: true })
@@ -1192,6 +1193,7 @@ export class AcpEngine {
         }
       } finally {
         signal?.removeEventListener('abort', abortDedicatedWorker)
+        if (abortedClose !== undefined) await abortedClose.catch(() => {})
       }
     } finally {
       pending.delete(openToken)
