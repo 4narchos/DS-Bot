@@ -53144,27 +53144,32 @@ function useTargetIcon(kind, target, actions, hooks, allowRemote = true) {
   const cached = readCachedTargetIcon(key);
   const [loaded, setLoaded] = (0, import_react25.useState)(() => ({ key, url: liveFavicon ?? (cached !== void 0 ? cached : null) }));
   const [failedSrc, setFailedSrc] = (0, import_react25.useState)(null);
+  const fetchIconRef = (0, import_react25.useRef)(actions?.computerTargetIcon);
+  fetchIconRef.current = actions?.computerTargetIcon;
   (0, import_react25.useEffect)(() => {
+    const update = (nextKey, nextUrl) => {
+      setLoaded((prev) => prev.key === nextKey && prev.url === nextUrl ? prev : { key: nextKey, url: nextUrl });
+    };
     if (liveFavicon) {
-      setLoaded({ key, url: liveFavicon });
+      update(key, liveFavicon);
       return void 0;
     }
     if (!key) {
-      setLoaded({ key: "", url: null });
+      update("", null);
       return void 0;
     }
     const hit = readCachedTargetIcon(key);
     if (hit !== void 0) {
-      setLoaded({ key, url: hit });
+      update(key, hit);
       return void 0;
     }
     if (kind === "site" && !allowRemote) {
-      setLoaded({ key, url: null });
+      update(key, null);
       return void 0;
     }
-    const fetchIcon = actions?.computerTargetIcon;
+    const fetchIcon = fetchIconRef.current;
     if (typeof fetchIcon !== "function") {
-      setLoaded({ key, url: null });
+      update(key, null);
       return void 0;
     }
     let active = true;
@@ -53179,12 +53184,12 @@ function useTargetIcon(kind, target, actions, hooks, allowRemote = true) {
       TARGET_ICON_FLIGHT.set(key, pending);
     }
     void pending.then((url) => {
-      if (active) setLoaded({ key, url });
+      if (active) update(key, url);
     });
     return () => {
       active = false;
     };
-  }, [key, kind, target, liveFavicon, allowRemote, actions?.computerTargetIcon]);
+  }, [key, kind, target, liveFavicon, allowRemote]);
   const asyncUrl = loaded.key === key ? loaded.url : null;
   const src = liveFavicon ?? (cached !== void 0 ? cached : asyncUrl);
   if (!src || failedSrc === src) return { src: null, onError: null };
@@ -82746,6 +82751,14 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
   if (visibleCalls.length === 0) return (0, import_react65.createElement)(CellEmpty);
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot: findBot2, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } };
   const isDroppedWrapper = (call2) => toolName(call2) === "cua_run_code" && call2?.isError !== true && Array.isArray(call2.subCalls) && call2.subCalls.some((child) => isCua(toolName(child)));
+  const runningParentChildren = /* @__PURE__ */ new Set();
+  for (const call2 of visibleCalls) {
+    if (isDroppedWrapper(call2) && !isSettledCall(call2)) {
+      for (const child of callTree(call2)) {
+        if (child !== call2 && isCua(toolName(child))) runningParentChildren.add(child);
+      }
+    }
+  }
   const runAtStart = /* @__PURE__ */ new Map();
   let runStart = -1;
   let runCalls = [];
@@ -82759,10 +82772,9 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
   visibleCalls.forEach((call2, index) => {
     if (isCua(toolName(call2))) {
       if (runStart < 0) runStart = index;
-      if (isDroppedWrapper(call2)) {
-        if (!isSettledCall(call2)) runForceRunning = true;
-      } else {
+      if (!isDroppedWrapper(call2)) {
         runCalls.push(call2);
+        if (runningParentChildren.has(call2)) runForceRunning = true;
       }
     } else {
       flushRun();

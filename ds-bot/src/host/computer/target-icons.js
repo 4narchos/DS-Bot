@@ -138,7 +138,7 @@ export function normalizeAppName(raw) {
   return name
 }
 
-function isPublicIpv4(ip, { allowFakeIp = false } = {}) {
+function isPublicIpv4(ip) {
   const parts = ip.split('.').map(Number)
   if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false
   const [a, b, c] = parts
@@ -148,34 +148,36 @@ function isPublicIpv4(ip, { allowFakeIp = false } = {}) {
   if (a === 172 && b >= 16 && b <= 31) return false
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return false
   if (a === 192 && b === 168) return false
-  if (!allowFakeIp && a === 198 && (b === 18 || b === 19)) return false
+  if (a === 198 && (b === 18 || b === 19)) return false
   if (a === 198 && b === 51 && c === 100) return false
   if (a === 203 && b === 0 && c === 113) return false
   if (a >= 224) return false
   return true
 }
 
-export function isPublicIp(rawIp, options = undefined) {
+export function isPublicIp(rawIp) {
   const ip = String(rawIp ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]
   const ver = isIP(ip)
-  if (ver === 4) return isPublicIpv4(ip, options)
+  if (ver === 4) return isPublicIpv4(ip)
   if (ver !== 6) return false
   if (ip === '::' || ip === '::1') return false
   const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)
-  if (mappedV4) return isPublicIpv4(mappedV4[1], options)
+  if (mappedV4) return isPublicIpv4(mappedV4[1])
   const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip)
   if (mappedHex) {
     const hi = parseInt(mappedHex[1], 16)
     const lo = parseInt(mappedHex[2], 16)
-    return isPublicIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`, options)
+    return isPublicIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`)
   }
-  const firstHex = ip.split(':')[0]
+  const segments = ip.split(':')
+  const firstHex = segments[0]
   const first = firstHex === '' ? 0 : parseInt(firstHex, 16)
   if (!Number.isInteger(first)) return false
-  // ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), unspecified/loopback/docs
+  // ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), NAT64 (64:ff9b::/96 & 64:ff9b:1::/48), unspecified/loopback/docs
   if ((first & 0xfe00) === 0xfc00) return false
   if ((first & 0xffc0) === 0xfe80) return false
   if ((first & 0xff00) === 0xff00) return false
+  if (first === 0x0064 && /^0*ff9b$/i.test(segments[1] ?? '')) return false
   if (ip.startsWith('2001:db8:') || ip.startsWith('2001:0db8:')) return false
   if (ip.startsWith('0:') || ip.startsWith('0000:')) return false
   return true
@@ -221,10 +223,8 @@ export async function resolvePublicTarget(rawUrl, lookup = dnsLookup) {
     return null
   }
   if (!Array.isArray(records) || records.length === 0) return null
-  // Allow RFC 2544 fake-IP DNS answers (198.18.0.0/15) used by local TUN proxies for real public domains,
-  // while still blocking literal 198.18.x.x URLs and all private/loopback/link-local/CGNAT/ULA ranges.
   for (const rec of records) {
-    if (!isPublicIp(rec?.address, { allowFakeIp: true })) return null
+    if (!isPublicIp(rec?.address)) return null
   }
   const first = records[0]
   const family = first.family === 4 || first.family === 6 ? first.family : isIP(first.address)

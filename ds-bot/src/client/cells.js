@@ -2213,6 +2213,16 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
     && call?.isError !== true
     && Array.isArray(call.subCalls)
     && call.subCalls.some(child => isComputerCall(toolName(child)))
+  // Bind unsettled parent `cua_run_code` running state directly to its computer descendants so
+  // leading non-computer Bot events before the first computer step never drop the running state.
+  const runningParentChildren = new Set()
+  for (const call of visibleCalls) {
+    if (isDroppedWrapper(call) && !isSettledCall(call)) {
+      for (const child of callTree(call)) {
+        if (child !== call && isComputerCall(toolName(child))) runningParentChildren.add(child)
+      }
+    }
+  }
   const runAtStart = new Map()
   let runStart = -1
   let runCalls = []
@@ -2226,10 +2236,9 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   visibleCalls.forEach((call, index) => {
     if (isComputerCall(toolName(call))) {
       if (runStart < 0) runStart = index
-      if (isDroppedWrapper(call)) {
-        if (!isSettledCall(call)) runForceRunning = true
-      } else {
+      if (!isDroppedWrapper(call)) {
         runCalls.push(call)
+        if (runningParentChildren.has(call)) runForceRunning = true
       }
     } else {
       flushRun()

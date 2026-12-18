@@ -27,7 +27,7 @@ test('normalizeAppName rejects path traversal, slashes, control chars, and overs
 })
 
 test('isPublicIp and validatePublicUrl block loopback, private, link-local, CGNAT, and local domains', async () => {
-  for (const blocked of ['127.0.0.1', '10.0.0.1', '172.16.0.5', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fe80::1', 'fc00::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1']) {
+  for (const blocked of ['127.0.0.1', '10.0.0.1', '172.16.0.5', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '198.18.0.20', '::1', 'fe80::1', 'fc00::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', '64:ff9b::7f00:1', '64:ff9b:1::1']) {
     assert.equal(isPublicIp(blocked), false, `${blocked} must be blocked`)
   }
   assert.equal(isPublicIp('93.184.216.34'), true)
@@ -44,10 +44,13 @@ test('isPublicIp and validatePublicUrl block loopback, private, link-local, CGNA
   assert.equal(await validatePublicUrl('https://user:pass@example.com/', pubLookup), null)
   assert.equal(await validatePublicUrl('https://rebind.example.com/', privLookup), null)
   assert.equal(await validatePublicUrl('https://mixed.example.com/', mixedLookup), null)
-  // Literal 198.18.x.x is blocked, while TUN fake-IP DNS answers for public domains are allowed.
+  // RFC 2544 reserved 198.18.0.0/15 and NAT64 64:ff9b::/96 are blocked identically for literals and DNS results.
   assert.equal(await validatePublicUrl('http://198.18.0.20/favicon.ico', pubLookup), null)
-  const fakeIpLookup = async () => [{ address: '198.18.0.20', family: 4 }]
-  assert.equal((await validatePublicUrl('https://github.com/favicon.ico', fakeIpLookup))?.href, 'https://github.com/favicon.ico')
+  assert.equal(await validatePublicUrl('http://[64:ff9b::7f00:1]/favicon.ico', pubLookup), null)
+  const rfc2544Lookup = async () => [{ address: '198.18.0.20', family: 4 }]
+  assert.equal(await validatePublicUrl('https://benchmark.example.com/favicon.ico', rfc2544Lookup), null)
+  const nat64Lookup = async () => [{ address: '64:ff9b::7f00:1', family: 6 }]
+  assert.equal(await validatePublicUrl('https://nat64.example.com/favicon.ico', nat64Lookup), null)
   const ok = await validatePublicUrl('https://example.com/favicon.ico', pubLookup)
   assert.equal(ok?.href, 'https://example.com/favicon.ico')
 })

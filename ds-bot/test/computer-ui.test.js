@@ -37,7 +37,7 @@ const react = {
   useLayoutEffect: (make, deps) => effect(make, deps ?? []),
   useMemo: (make) => make(),
   useRef: value => slot(() => ({ current: value })),
-  useState: initial => { const cell = slot(() => ({ value: typeof initial === 'function' ? initial() : initial })); return [cell.value, next => { cell.value = next }] },
+  useState: initial => { const cell = slot(() => ({ value: typeof initial === 'function' ? initial() : initial })); return [cell.value, next => { cell.value = typeof next === 'function' ? next(cell.value) : next }] },
 }
 const run = (code, sandbox) => {
   const module = { exports: {} }

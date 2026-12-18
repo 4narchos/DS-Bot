@@ -1,4 +1,4 @@
-import { createElement as h, useEffect, useId, useState } from 'react'
+import { createElement as h, useEffect, useId, useRef, useState } from 'react'
 import { BotAvatar } from './mark.js'
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
@@ -441,15 +441,20 @@ function useTargetIcon(kind, target, actions, hooks, allowRemote = true) {
   const cached = readCachedTargetIcon(key)
   const [loaded, setLoaded] = useState(() => ({ key, url: liveFavicon ?? (cached !== undefined ? cached : null) }))
   const [failedSrc, setFailedSrc] = useState(null)
+  const fetchIconRef = useRef(actions?.computerTargetIcon)
+  fetchIconRef.current = actions?.computerTargetIcon
 
   useEffect(() => {
-    if (liveFavicon) { setLoaded({ key, url: liveFavicon }); return undefined }
-    if (!key) { setLoaded({ key: '', url: null }); return undefined }
+    const update = (nextKey, nextUrl) => {
+      setLoaded(prev => (prev.key === nextKey && prev.url === nextUrl ? prev : { key: nextKey, url: nextUrl }))
+    }
+    if (liveFavicon) { update(key, liveFavicon); return undefined }
+    if (!key) { update('', null); return undefined }
     const hit = readCachedTargetIcon(key)
-    if (hit !== undefined) { setLoaded({ key, url: hit }); return undefined }
-    if (kind === 'site' && !allowRemote) { setLoaded({ key, url: null }); return undefined }
-    const fetchIcon = actions?.computerTargetIcon
-    if (typeof fetchIcon !== 'function') { setLoaded({ key, url: null }); return undefined }
+    if (hit !== undefined) { update(key, hit); return undefined }
+    if (kind === 'site' && !allowRemote) { update(key, null); return undefined }
+    const fetchIcon = fetchIconRef.current
+    if (typeof fetchIcon !== 'function') { update(key, null); return undefined }
     let active = true
     let pending = TARGET_ICON_FLIGHT.get(key)
     if (!pending) {
@@ -463,9 +468,9 @@ function useTargetIcon(kind, target, actions, hooks, allowRemote = true) {
         .finally(() => { TARGET_ICON_FLIGHT.delete(key) })
       TARGET_ICON_FLIGHT.set(key, pending)
     }
-    void pending.then((url) => { if (active) setLoaded({ key, url }) })
+    void pending.then((url) => { if (active) update(key, url) })
     return () => { active = false }
-  }, [key, kind, target, liveFavicon, allowRemote, actions?.computerTargetIcon])
+  }, [key, kind, target, liveFavicon, allowRemote])
 
   const asyncUrl = loaded.key === key ? loaded.url : null
   const src = liveFavicon ?? (cached !== undefined ? cached : asyncUrl)

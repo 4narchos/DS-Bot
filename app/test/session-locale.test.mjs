@@ -463,6 +463,17 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
     assert.deepEqual(orderedKinds, ['crun', 'event', 'crun'], 'interleaved computer calls stay split around visible Bot events in chronological order')
     const errorCruns = [...mixedWrap.querySelectorAll('.bt-crun')].filter(el => el.getAttribute('data-error') === 'true')
     assert.equal(errorCruns.length, 1, 'failed cua_run_code parent stays visible as an error even when child computer steps succeeded')
+
+    // Unsettled cua_run_code whose first child is a non-computer Bot event still marks the subsequent settled cua run as running.
+    log = applyFrame(log, ev(34, T0 + 34, 'turn/start', { turn: 6 })).log
+    log = applyFrame(log, ev(35, T0 + 35, 'tool/call', { turn: 6, step: 1, callId: 'cua-script-lead-event', name: 'cua_run_code', arguments: '{"code":"..."}' })).log
+    log = applyFrame(log, ev(36, T0 + 36, 'tool/ptc-dispatch-start', { turn: 6, parentCallId: 'cua-script-lead-event', rootCallId: 'cua-script-lead-event', subCallId: 'sub-mem-first', name: 'bot_remember', arguments: '{"scope":"self","text":"lead note"}' })).log
+    log = applyFrame(log, ev(37, T0 + 37, 'tool/ptc-dispatch', { turn: 6, parentCallId: 'cua-script-lead-event', rootCallId: 'cua-script-lead-event', subCallId: 'sub-mem-first', name: 'bot_remember', isError: false, content: [{ type: 'text', text: 'Saved to memory.' }] })).log
+    log = applyFrame(log, ev(38, T0 + 38, 'tool/ptc-dispatch-start', { turn: 6, parentCallId: 'cua-script-lead-event', rootCallId: 'cua-script-lead-event', subCallId: 'sub-cua-after', name: 'cua', arguments: '{"method":"screenshot"}' })).log
+    log = applyFrame(log, ev(39, T0 + 39, 'tool/ptc-dispatch', { turn: 6, parentCallId: 'cua-script-lead-event', rootCallId: 'cua-script-lead-event', subCallId: 'sub-cua-after', name: 'cua', isError: false, content: [] })).log
+    render(log)
+    const leadEventWrap = [...container.querySelectorAll('.dsb-tool-wrap')].find(el => el.getAttribute('data-bt-call-id') === 'cua-script-lead-event')
+    assert.equal(leadEventWrap?.querySelector('.bt-crun')?.getAttribute('data-running'), 'true', 'unsettled parent script running state survives a leading non-computer Bot event')
   } finally {
     globalThis.fetch = prevFetch
     act(() => root.unmount())
