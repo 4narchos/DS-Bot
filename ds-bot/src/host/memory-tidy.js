@@ -7,10 +7,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { open as openFile, readdir, readFile, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { HEADING, MAIN, MEMORY_LIMITS, addLink, cleanEntry, cleanTopic, entryId, extractJsonCandidates, formatEntry, insertEntry, isExpired, isPinned, joinLines, parseMemory, removeLink, topicAbout } from './memory-entries.js'
+import { HEADING, MAIN, MEMORY_LIMITS, addLink, cleanEntry, cleanTopic, entryId, extractJsonCandidates, formatEntry, insertEntry, isExpired, isPinned, joinLines, parseMemory, removeLink, teamRepoNoiseProblem, topicAbout } from './memory-entries.js'
 import { tidyRequest, tidySystem } from './memory-copy.js'
-import { hashAgentsFile, resolveBotAgentsContext, resolveBotAgentsFolder } from './agents-context.js'
+import { hashAgentsFile, resolveBotAgentsBudget, resolveBotAgentsContext, resolveBotAgentsFolder } from './agents-context.js'
 import { inlineUntrusted } from '../shared/quoted-text-fence.js'
+import { redactSecretsForLog } from '../shared/secret-mask.js'
 
 const EVERY_MS = 30 * 60_000
 // Below this there is nothing a normal tidy would be worth a model call for
@@ -215,6 +216,14 @@ export function installTidy(rt, memory) {
       : Math.max(1, Math.floor(total / SHARE_MAX))
   )
 
+  async function tidyAgentsHashAsync(bot) {
+    const budget = await resolveBotAgentsBudget(rt, bot, { allowLocalAgent: false }).catch(() => 0)
+    if (budget <= 0) return ''
+    const folder = await resolveBotAgentsFolder(rt, bot).catch(() => undefined)
+    if (folder === undefined) return ''
+    return hashAgentsFile(folder, { maxReadBytes: budget, requireWholeFile: true, rt, botId: bot.id }).catch(() => undefined)
+  }
+
   async function tidy(job, { expiredOnly = false, reason = 'changed', manual = false } = {}) {
     const key = scopeKey(job.scope)
     const day = today()
@@ -230,8 +239,11 @@ export function installTidy(rt, memory) {
     const profileEpoch = job.scope.kind === 'bot' ? (profileVersion.get(key) ?? 0) : 0
     const profileHash = job.scope.kind === 'bot' ? profileHashOf(job.keeper) : undefined
     let agentsCtx
+    let agentsAudited = job.scope.kind === 'bot'
     if (job.scope.kind === 'bot') {
-      agentsCtx = await resolveBotAgentsContext(rt, job.keeper, { maxChars: AGENTS_CONTEXT_MAX }).catch(() => undefined)
+      // Only treat AGENTS.md as a retirement reference when the entire file (and any
+      // same-folder local overlays) fits inside the Bot's active DSH render budget.
+      agentsCtx = await resolveBotAgentsContext(rt, job.keeper, { maxChars: AGENTS_CONTEXT_MAX, requireWholeFile: true }).catch(() => undefined)
     }
     const agentsHash = job.scope.kind === 'bot' ? (agentsCtx?.hash ?? '') : ''
     let teamCoreSnapshot = ''
@@ -248,20 +260,37 @@ export function installTidy(rt, memory) {
       const existingTopics = files.slice(1)
         .filter(file => file.topic !== undefined && !isEmptyTopicLines(file.lines))
         .map(file => ({ name: file.topic, about: topicAbout(file) }))
-      const rawInstructions = job.scope.kind === 'bot' && typeof job.keeper.instructions === 'string' ? job.keeper.instructions.trim() : ''
-      const instructions = rawInstructions === '' ? undefined : rawInstructions.length > INSTRUCTIONS_CONTEXT_MAX ? `${rawInstructions.slice(0, INSTRUCTIONS_CONTEXT_MAX)} […]` : rawInstructions
-      const role = job.scope.kind === 'bot' ? job.keeper.role : undefined
+      if (job.scope.kind === 'bot' || job.scope.kind === 'group') await rt.loadSecrets?.()
+      if (job.scope.kind === 'group' && rt.groupVaultUnavailable?.()) return
+      const vaultUnavailable = job.scope.kind === 'bot' && rt.groupVaultUnavailable?.() === true
+      const scrubReference = (text) => {
+        if (typeof text !== 'string' || text === '') return undefined
+        const scrubbed = redactSecretsForLog(rt.redactSecrets?.(text) ?? text)
+        return scrubbed === '' ? undefined : scrubbed
+      }
+      const rawInstructions = job.scope.kind === 'bot' && !vaultUnavailable && typeof job.keeper.instructions === 'string' ? job.keeper.instructions.trim() : ''
+      const clippedInstructions = rawInstructions === '' ? undefined : rawInstructions.length > INSTRUCTIONS_CONTEXT_MAX ? `${rawInstructions.slice(0, INSTRUCTIONS_CONTEXT_MAX)} […]` : rawInstructions
+      const instructions = scrubReference(clippedInstructions)
+      const role = job.scope.kind === 'bot' && !vaultUnavailable ? scrubReference(job.keeper.role) : undefined
+      const agentsMd = vaultUnavailable ? undefined : scrubReference(agentsCtx?.text)
+      if (vaultUnavailable && agentsHash !== '') agentsAudited = false
       // Only pass team core memory into per-Bot tidy, never into team tidy itself.
       const teamCore = job.scope.kind === 'bot' && typeof teamCoreLinesAsync === 'function'
         ? await teamCoreLinesAsync(TEAM_CORE_CONTEXT_MAX).catch(() => [])
         : []
       teamCoreSnapshot = teamCore.join('\n')
-      const request = tidyRequest({ entries: selected, pinned: selectPinnedContext(pinned), topics: existingTopics, omitted, today: day, language: languageNow(), role, instructions, agentsMd: agentsCtx?.text, teamCore })
-      if (job.scope.kind === 'group') await rt.loadSecrets?.()
-      if (job.scope.kind === 'group' && rt.groupVaultUnavailable?.()) return
+      const baseTidyArgs = { entries: selected, pinned: selectPinnedContext(pinned), topics: existingTopics, omitted, today: day, language: languageNow(), role, instructions, teamCore }
+      const request = tidyRequest({ ...baseTidyArgs, agentsMd })
+      const crossProviderRequest = agentsMd === undefined ? undefined : tidyRequest(baseTidyArgs)
       const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
+      const shotOptions = crossProviderRequest === undefined
+        ? undefined
+        : {
+            crossProviderText: mask?.(crossProviderRequest) ?? crossProviderRequest,
+            onCrossProvider: () => { agentsAudited = false },
+          }
       usedLlm = true
-      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey })
+      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey }, shotOptions)
       const parsed = parseTidy(reply)
       if (parsed === undefined) {
         rt.warn('ds-bot: the memory tidy of %s got no list of changes from the model', key)
@@ -286,13 +315,13 @@ export function installTidy(rt, memory) {
       const liveBot = rt.botOf(job.keeper.id)
       if (job.scope.kind === 'bot') {
         // Re-verify reference context (AGENTS.md + team core) when the model proposed changes,
-        // so branch switches or team-core edits mid-flight cannot retire the last copy of a rule.
+        // so branch switches, growth past DSH's render budget, or team-core edits mid-flight
+        // cannot retire the last copy of a rule.
         if (usedLlm && changes.length > 0) {
-          const liveFolder = await resolveBotAgentsFolder(rt, liveBot).catch(() => undefined)
-          const liveAgentsHash = liveFolder === undefined
-            ? ''
-            : await hashAgentsFile(liveFolder, { rt, botId: liveBot.id }).catch(() => undefined)
-          if (liveAgentsHash === undefined || liveAgentsHash !== agentsHash) return
+          if (agentsAudited) {
+            const liveAgentsHash = await tidyAgentsHashAsync(liveBot)
+            if (liveAgentsHash === undefined || liveAgentsHash !== agentsHash) return
+          }
           if (typeof teamCoreLinesAsync === 'function') {
             const liveTeamCore = await teamCoreLinesAsync(TEAM_CORE_CONTEXT_MAX).catch(() => undefined)
             if (liveTeamCore === undefined || liveTeamCore.join('\n') !== teamCoreSnapshot) return
@@ -301,12 +330,12 @@ export function installTidy(rt, memory) {
       }
       if (isStaleNow()) return
       writable(job.scope, USER)
-      committed = await applyTidy(job, key, day, changes, selected, ended, { profileChanged, profileHash, agentsHash, isStaleNow })
+      committed = await applyTidy(job, key, day, changes, selected, ended, { profileChanged, profileHash, agentsHash, agentsAudited, isStaleNow })
     })
     if (committed && (profileVersion.get(key) ?? 0) === profileEpoch) profileDirty.delete(key)
   }
 
-  async function applyTidy(job, key, day, changes, numbered, ended, { profileChanged = false, profileHash, agentsHash = '', isStaleNow } = {}) {
+  async function applyTidy(job, key, day, changes, numbered, ended, { profileChanged = false, profileHash, agentsHash = '', agentsAudited = false, isStaleNow } = {}) {
     const freshPrior = await doneOfAsync(job.scope)
     const files = await readScope(job.scope)
     const offered = offeredOf(job, files)
@@ -347,6 +376,7 @@ export function installTidy(rt, memory) {
         const lines = draft.get(`${name}.md`)
         const text = cleanEntry(change.text).slice(0, NOTE_MAX)
         if (name === undefined || lines === undefined || text === '' || entryProblem(text) !== undefined) continue
+        if (job.scope.kind === 'team' && teamRepoNoiseProblem(text) !== undefined) continue
         const kept = lines.filter(line => !/^>\s*\S/.test(line))
         const title = kept.findIndex(line => HEADING.test(line))
         while (title !== -1 && kept[title + 1] === '' && kept[title + 2] === '') kept.splice(title + 1, 1)
@@ -359,9 +389,9 @@ export function installTidy(rt, memory) {
         if (rawEntries.some(entry => entry === undefined || used.has(entry))) continue
         const text = cleanEntry(change.text)
         // A merge writes new text too: it may not silently re-add what memory
-        // dropped within the guard window, or a removed entry would come back
-        // laundered through the tidy itself.
+        // dropped within the guard window, or launder new repo noise into team memory.
         if (rawEntries.length < 2 || rawEntries.length > budget.left || entryProblem(text) !== undefined) continue
+        if (job.scope.kind === 'team' && rawEntries.every(entry => teamRepoNoiseProblem(entry.text) === undefined) && teamRepoNoiseProblem(text) !== undefined) continue
         if (await readdGuarded?.(job.scope, text, { liveInputs: rawEntries.map(entry => ({ id: entryId(entry), text: entry.text })) }) !== undefined) continue
         budget.left -= rawEntries.length
         // Keep the merged survivor in MEMORY.md when merging across MEMORY.md and a topic
@@ -432,23 +462,24 @@ export function installTidy(rt, memory) {
     const mainItem = touched.find(item => item.file === MAIN)
     if (mainItem !== undefined) mainItem.after = mainNow
     else if (main.content !== mainNow && main.lines.length > 0) touched.push({ file: MAIN, before: main.content, after: mainNow })
+    const stampedAgentsHash = agentsAudited ? agentsHash : (freshPrior?.agentsHash ?? '')
     const record = {
       time,
       day,
       ...(freshPrior?.batch === undefined ? {} : { previous: freshPrior.batch }),
       ...(profileHash === undefined ? {} : { profileHash }),
-      ...(agentsHash === '' ? {} : { agentsHash }),
+      ...(stampedAgentsHash === '' ? {} : { agentsHash: stampedAgentsHash }),
     }
-    const stamp = { ...record, ...counts, ...(touched.length === 0 ? {} : { batch, items: items.slice(0, ITEMS_SHOWN) }) }
+    const stamp = { ...record, ...counts, ...(touched.length === 0 ? {} : { batch, batchTime: time, items: items.slice(0, ITEMS_SHOWN) }) }
     if (isStaleNow?.()) return false
     if (touched.length === 0) {
       if (rt.readOnly() === undefined) {
-        // Preserve any currently-valid undoable batch from freshPrior (re-read inside
-        // the write queue so a concurrent undo/tidy is never overwritten or unlinked).
+        // Preserve any currently-valid undoable batch (and its original batchTime so
+        // no-op rechecks do not hide newer undo batches from other scopes).
         const keepBatch = typeof freshPrior?.batch === 'string' && freshPrior.batch !== ''
         const { agentsHash: _oldAgentsHash, ...priorBase } = freshPrior ?? {}
         const noopStamp = keepBatch
-          ? { ...priorBase, time, day, ...(profileHash === undefined ? {} : { profileHash }), ...(agentsHash === '' ? {} : { agentsHash }) }
+          ? { ...priorBase, batchTime: freshPrior.batchTime ?? freshPrior.time, time, day, ...(profileHash === undefined ? {} : { profileHash }), ...(stampedAgentsHash === '' ? {} : { agentsHash: stampedAgentsHash }) }
           : stamp
         await writeText(statePath(job.scope), JSON.stringify(noopStamp))
         for (const oldPath of await staleBatchFilesAsync(job.scope, keepBatch ? freshPrior.batch : '')) await unlink(oldPath).catch(() => {})
@@ -499,20 +530,20 @@ export function installTidy(rt, memory) {
         steps.push(saved.retiredBefore === '' ? removeStep(retiredPath) : writeStep(retiredPath, saved.retiredBefore))
       }
       steps.push(removeStep(batchPath(scope, batch)))
-      const { batch: _gone, items: _items, ...rest } = last
+      const { batch: _gone, batchTime: _batchTime, items: _items, ...rest } = last
       steps.push(writeStep(statePath(scope), JSON.stringify({ ...rest, undone: batch })))
       await publish({ op: 'tidy-undo', scope: key, steps, row: { op: 'tidy-undo', scope: key, batch, actor: 'user', actorName: 'user' } })
     })
   }
 
   const tidyView = (scopes) => {
-    const latest = Object.entries(scopes).map(([tag, scope]) => ({ tag, ...doneOf(scope) })).filter(item => item.batch !== undefined).sort((a, b) => String(b.time).localeCompare(String(a.time)))[0]
-    return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
+    const latest = Object.entries(scopes).map(([tag, scope]) => ({ tag, ...doneOf(scope) })).filter(item => item.batch !== undefined).sort((a, b) => String(b.batchTime ?? b.time).localeCompare(String(a.batchTime ?? a.time)))[0]
+    return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.batchTime ?? latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
   }
   const tidyViewAsync = async (scopes) => {
     const items = await Promise.all(Object.entries(scopes).map(async ([tag, scope]) => ({ tag, ...(await doneOfAsync(scope)) })))
-    const latest = items.filter(item => item.batch !== undefined).sort((a, b) => String(b.time).localeCompare(String(a.time)))[0]
-    return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
+    const latest = items.filter(item => item.batch !== undefined).sort((a, b) => String(b.batchTime ?? b.time).localeCompare(String(a.batchTime ?? a.time)))[0]
+    return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.batchTime ?? latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
   }
 
   const scopeEntryCountsAsync = async (job, day) => {
@@ -551,10 +582,7 @@ export function installTidy(rt, memory) {
     const { open, expired } = await scopeEntryCountsAsync(job, day)
     if (open >= entriesMinFor()) {
       if (last !== undefined && job.scope.kind === 'bot') {
-        const folder = await resolveBotAgentsFolder(rt, job.keeper).catch(() => undefined)
-        const currentAgentsHash = folder === undefined
-          ? ''
-          : await hashAgentsFile(folder, { rt, botId: job.keeper.id }).catch(() => undefined)
+        const currentAgentsHash = await tidyAgentsHashAsync(job.keeper)
         const prevAgentsHash = last.agentsHash ?? ''
         if (currentAgentsHash !== undefined && currentAgentsHash !== prevAgentsHash) return 'drift'
       }

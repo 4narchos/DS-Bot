@@ -3139,14 +3139,20 @@ export function install(rt) {
   }))
 
   // A Bot's memory calls run on what the Bot runs on: a local agent Bot's on its own
-  // CLI and model (see botShot).
-  async function modelFor(bot, reviewRoute) {
+  // CLI and model (see botShot). Also returns `botPrimary` so callers can omit
+  // workspace-derived context when a review override or fallback switches providers.
+  async function resolveShotRoute(bot, reviewRoute) {
     const own = splitRef(await rt.desiredModel(bot))
-    if (reviewRoute !== undefined && !rt.isLocalAgentRoute?.(own?.provider)) return reviewRoute
+    const localOwn = rt.isLocalAgentRoute?.(own?.provider) === true
+    if (reviewRoute !== undefined && !localOwn) {
+      const botPrimary = own ?? splitRef(await rt.defaultModel())
+      return { route: reviewRoute, botPrimary }
+    }
     const route = own ?? splitRef(await rt.defaultModel())
     if (route === undefined) throw new Error('No model is available. Add one in Settings > Models.')
-    return route
+    return { route, botPrimary: route }
   }
+  const modelFor = async (bot, reviewRoute) => (await resolveShotRoute(bot, reviewRoute)).route
   const modelTimeoutMs = config.memoryModelTimeoutMs ?? MODEL_TIMEOUT_MS
   // The panel's model calls belong to the Bot or group whose memory they serve;
   // without the tag the meter would file them under "other". Auxiliary memory calls
@@ -3229,26 +3235,33 @@ export function install(rt) {
   // A served model can still refuse the call (a key without access, say), and
   // desiredModel only falls back for models that are not served; so a failed call
   // is tried once more on the profile default.
-  async function botShot(bot, system, text, tag, { reviewRoute, signal } = {}) {
-    const route = await modelFor(bot, reviewRoute)
+  async function botShot(bot, system, text, tag, { reviewRoute, signal, crossProviderText, onCrossProvider } = {}) {
+    const { route, botPrimary } = await resolveShotRoute(bot, reviewRoute)
     signal?.throwIfAborted()
+    const payloadFor = (target) => {
+      if (crossProviderText !== undefined && (botPrimary?.provider === undefined || target?.provider !== botPrimary.provider)) {
+        onCrossProvider?.()
+        return crossProviderText
+      }
+      return text
+    }
     // A local agent CLI answers in a one-off read-only session; a fallback never
     // leaves the Bot's run mode.
     if (rt.isLocalAgentRoute?.(route.provider) === true) {
-      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: route.provider, model: route.model, system, prompt: text, kind: tag?.kind ?? 'memory', signal: shotSignal(signal) }) ?? '').trim()
+      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: route.provider, model: route.model, system, prompt: payloadFor(route), kind: tag?.kind ?? 'memory', signal: shotSignal(signal) }) ?? '').trim()
       // As on a model: an empty answer is no answer, so nothing saved is replaced by it.
       if (reply === '') throw new Error(`${route.provider}/${route.model} wrote nothing; no answer was written`)
       return reply
     }
-    if (reviewRoute !== undefined) return oneShot(route, system, text, tag, signal)
+    if (reviewRoute !== undefined) return oneShot(route, system, payloadFor(route), tag, signal)
     try {
-      return await oneShot(route, system, text, tag, signal)
+      return await oneShot(route, system, payloadFor(route), tag, signal)
     } catch (error) {
       signal?.throwIfAborted()
       const fallback = splitRef(await rt.defaultModel())
       if (fallback === undefined || (fallback.provider === route.provider && fallback.model === route.model)) throw error
       try {
-        return await oneShot(fallback, system, text, tag, signal)
+        return await oneShot(fallback, system, payloadFor(fallback), tag, signal)
       } catch (again) {
         signal?.throwIfAborted()
         const said = failure => failure?.message ?? String(failure)
@@ -3257,10 +3270,10 @@ export function install(rt) {
     }
   }
 
-  const reviewShot = (bot, system, text, tag, signal) => {
+  const reviewShot = (bot, system, text, tag, signal, options = {}) => {
     const route = splitRef(state.prefs.memoryReviewModel)
     const reviewRoute = route?.model && !rt.isLocalAgentRoute?.(route.provider) ? route : undefined
-    return botShot(bot, system, text, tag, { reviewRoute, signal })
+    return botShot(bot, system, text, tag, { ...options, reviewRoute, signal })
   }
 
   /** @type {Map<string, {hash:string, text:string, at:number}>} */

@@ -22,6 +22,7 @@ import { speakerOf } from '../shared/mentions.js'
 import { HANDOFF_ACK, HISTORY_PAGE } from './constants.js'
 import { INPUT_CONTENT_BLOCKED, normalizeFailureCode } from './overload.js'
 import { fenceQuotedText, inlineUntrusted } from '../shared/quoted-text-fence.js'
+import { redactSecretsForLog } from '../shared/secret-mask.js'
 
 // The memory review reads at most this much of what is new, newest kept first.
 const REVIEW_DELAY_MS = 2_000
@@ -901,17 +902,30 @@ export function installReview(rt, memory) {
       let instructions
       let agentsMd
       if (!group) {
-        const rawInstructions = typeof keeper.instructions === 'string' ? keeper.instructions.trim() : ''
-        if (rawInstructions !== '') instructions = clip(rawInstructions, 2_000)
-        const agentsCtx = await resolveBotAgentsContext(rt, keeper, { sessionId: retrySeen?.sessionId, maxChars: 8_000 })
+        await rt.loadSecrets?.()
         if (interrupted() || !alive()) return
-        agentsMd = agentsCtx?.text
+        const vaultUnavailable = rt.groupVaultUnavailable?.() === true
+        const scrubReference = (text) => {
+          if (typeof text !== 'string' || text === '') return undefined
+          const scrubbed = redactSecretsForLog(rt.redactSecrets?.(text) ?? text)
+          return scrubbed === '' ? undefined : scrubbed
+        }
+        if (!vaultUnavailable) {
+          const rawInstructions = typeof keeper.instructions === 'string' ? keeper.instructions.trim() : ''
+          if (rawInstructions !== '') instructions = scrubReference(clip(rawInstructions, 2_000))
+          const agentsCtx = await resolveBotAgentsContext(rt, keeper, { sessionId: retrySeen?.sessionId, maxChars: 8_000 })
+          if (interrupted() || !alive()) return
+          agentsMd = scrubReference(agentsCtx?.text)
+        }
       }
-      const request = reviewRequest({ who, tag: tagged, teamWrites: teamWrites(), numbered, left, topics: existingTopics, sizes, today: today(), where: batch.where, earlier: fencedEarlier, fresh: fencedFresh, more, language, instructions, agentsMd })
+      const baseRequestArgs = { who, tag: tagged, teamWrites: teamWrites(), numbered, left, topics: existingTopics, sizes, today: today(), where: batch.where, earlier: fencedEarlier, fresh: fencedFresh, more, language, instructions }
+      const request = reviewRequest({ ...baseRequestArgs, agentsMd })
+      const crossProviderRequest = agentsMd === undefined ? undefined : reviewRequest(baseRequestArgs)
       if (group) await rt.loadSecrets?.()
       if (group && rt.groupVaultUnavailable?.()) return
       const mask = group ? memory.groupMemoryMask(home.roomId) : undefined
-      reply = await reviewShot(keeper, reviewSystem({ teamWrites: teamWrites(), group, routes: !group && rt.isMain(keeper.id), rooms: group || !teamWrites() ? [] : writableRoomsOf(keeper).map(room => inlineUntrusted(room.name, 60)) }), mask?.(request) ?? request, tag, signal)
+      const shotOptions = crossProviderRequest === undefined ? undefined : { crossProviderText: mask?.(crossProviderRequest) ?? crossProviderRequest }
+      reply = await reviewShot(keeper, reviewSystem({ teamWrites: teamWrites(), group, routes: !group && rt.isMain(keeper.id), rooms: group || !teamWrites() ? [] : writableRoomsOf(keeper).map(room => inlineUntrusted(room.name, 60)) }), mask?.(request) ?? request, tag, signal, shotOptions)
       if (interrupted() || !alive()) return
       const parsed = parseReview(reply)
       // An unparseable answer must not advance reviewed.json and silently discard the
