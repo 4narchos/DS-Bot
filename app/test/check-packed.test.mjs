@@ -417,6 +417,8 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
       PYTHONDONTWRITEBYTECODE: '1',
       pythondontwritebytecode: '1',
       PYTHONPYCACHEPREFIX: '/tmp/pycache',
+      PYTHONHOME: '/tmp/bogus-python',
+      PYTHONPATH: '/tmp/bogus-path',
     },
     cwd: work,
     log() {},
@@ -436,6 +438,8 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
   assert.equal('PYTHONDONTWRITEBYTECODE' in calls[0].opts.env, false)
   assert.equal('pythondontwritebytecode' in calls[0].opts.env, false)
   assert.equal('PYTHONPYCACHEPREFIX' in calls[0].opts.env, false)
+  assert.equal('PYTHONHOME' in calls[0].opts.env, false)
+  assert.equal('PYTHONPATH' in calls[0].opts.env, false)
   assert.equal(calls[0].opts.cwd, work)
   assert.equal(calls[1].cmd, 'codesign')
   assert.deepEqual(plain(calls[1].args), ['--verify', '--deep', '--strict', appPath])
@@ -455,7 +459,7 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
         return { status: 0, signal: null, stdout: '', stderr: '' }
       },
     }),
-    /primary-runtime mutated during bundled Python imports: added/u,
+    /primary-runtime mutated during bundled Python imports.*: added/u,
   )
 
   // Fails when python modifies an existing file inside primary-runtime.
@@ -469,7 +473,7 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
         return { status: 0, signal: null, stdout: '', stderr: '' }
       },
     }),
-    /primary-runtime mutated during bundled Python imports: modified/u,
+    /primary-runtime mutated during bundled Python imports.*: modified/u,
   )
 
   // Fails when python deletes an existing file inside primary-runtime.
@@ -483,7 +487,7 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
         return { status: 0, signal: null, stdout: '', stderr: '' }
       },
     }),
-    /primary-runtime mutated during bundled Python imports: removed/u,
+    /primary-runtime mutated during bundled Python imports.*: removed/u,
   )
 
   // Fails when codesign fails on darwin.

@@ -350,7 +350,7 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
   }
   const before = snapshotPrimaryRuntime(runtimeRoot)
   const cleanEnv = Object.fromEntries(
-    Object.entries(env).filter(([key]) => !/^(?:PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX)$/iu.test(key)),
+    Object.entries(env).filter(([key]) => !/^(?:PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX|PYTHONHOME|PYTHONPATH)$/iu.test(key)),
   )
   const pythonResult = spawnSyncImpl(pythonPath, ['-c', imports], {
     cwd,
@@ -368,7 +368,7 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
   if (added.length > 0 || removed.length > 0 || modified.length > 0) {
     const sample = (label, list) => (list.length === 0 ? null : `${label} (${String(list.length)}): ${list.slice(0, 10).join(', ')}`)
     const summary = [sample('added', added), sample('removed', removed), sample('modified', modified)].filter(Boolean).join('; ')
-    throw new Error(`primary-runtime mutated during bundled Python imports: ${summary}`)
+    throw new Error(`primary-runtime mutated during bundled Python imports (ensure prepare-runtime precompiled .pyc on the target platform/arch): ${summary}`)
   }
   let codesignVerified = false
   if (platform === 'darwin') {
