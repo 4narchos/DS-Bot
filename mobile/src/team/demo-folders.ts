@@ -26,13 +26,16 @@ export function demoUpdateRoom<T extends { workDir?: string; permission?: string
 }
 
 // The fields the computer reads `''` as "clear" on a Bot (roster.js updateBot).
-const BOT_CLEARS_ON_EMPTY = new Set(['workDir', 'model', 'effort', 'permission'])
+const BOT_CLEARS_ON_EMPTY = new Set(['workDir', 'model', 'effort'])
 
 // Like the host, only the fields a write names change; a picker that sends just
 // `{ permission }` leaves the name, folder and instructions as they were. `null`
-// clears a field, and a Bot never loses its name.
+// clears a field, and a Bot never loses its name. A Bot always keeps a permission
+// preset: as on the host (permissions.js checkPreset), `null` or `''` refuses the
+// whole write and nothing changes.
 export function demoUpdateBot<T extends object>(bot: T, body: Record<string, unknown>): void {
   const { id: _id, ...patch } = body
+  if (patch.permission === null || patch.permission === '') throw new Error('permission: unknown preset ""')
   const target = bot as Record<string, unknown>
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue

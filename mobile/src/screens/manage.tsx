@@ -658,6 +658,10 @@ export function GroupSettings({ route, navigation }: any) {
   const { team, hello } = useTeam()
   const { run, error } = useWrite(navigation)
   const [photoError, setPhotoError] = useState('')
+  // The host can turn read-only while a photo picker or a delete confirm is open:
+  // those check the latest state when they finish, not the one they opened with.
+  const readOnlyNow = useRef(false)
+  readOnlyNow.current = Boolean(team?.readOnly)
   const room = roomOf(team, route.params?.roomId ?? '')
   if (room === undefined) return <Screen title=""><BackRow title="" onBack={() => navigation.goBack()} /></Screen>
   const bots = team?.bots ?? []
@@ -671,7 +675,7 @@ export function GroupSettings({ route, navigation }: any) {
   // group cannot keep ('auto'); fall back to the first choice the group may take.
   const defaultPreset = permissionOptions?.some(option => option.value === permissions?.defaultPreset) ? permissions?.defaultPreset : undefined
   // A read-only host keeps every edit off, as the desktop group settings do.
-  const update = (patch: Record<string, unknown>) => { if (!readOnly) void run('update-room', { id: room.id, ...patch }) }
+  const update = (patch: Record<string, unknown>) => { if (!readOnlyNow.current) void run('update-room', { id: room.id, ...patch }) }
   const upload = async () => {
     if (!canSetAvatar) return
     setPhotoError('')
@@ -755,7 +759,7 @@ export function GroupSettings({ route, navigation }: any) {
           })}
         </Section>
         <Section label={t('Danger')}>
-          <DangerRow label={t('Delete group')} confirm={t('Delete {name}?', { name: title })} disabled={readOnly} onConfirm={() => void run('delete-room', { id: room.id }, () => openChat(navigation))} />
+          <DangerRow label={t('Delete group')} confirm={t('Delete {name}?', { name: title })} disabled={readOnly} onConfirm={() => { if (!readOnlyNow.current) void run('delete-room', { id: room.id }, () => openChat(navigation)) }} />
         </Section>
       </ScrollView>
     </Screen>

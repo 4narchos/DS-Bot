@@ -18,7 +18,11 @@ const OPTIONS = [
   { value: 'review', name: 'Review for me' },
 ]
 
-function screen(team: Record<string, unknown>, call = async (_name: string, _body: any): Promise<unknown> => ({})) {
+function screen(
+  team: Record<string, unknown>,
+  call = async (_name: string, _body: any): Promise<unknown> => ({}),
+  confirmDanger = (_confirm: string, _label: string, onConfirm: () => void) => onConfirm(),
+) {
   const states: unknown[] = []
   const effects: (() => void)[] = []
   let mounted = false
@@ -47,7 +51,7 @@ function screen(team: Record<string, unknown>, call = async (_name: string, _bod
     },
     'react-native': { StyleSheet: { create: (styles: unknown) => styles }, Platform: { OS: 'android' } },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
-    '../nav/sheet.tsx': { confirmDanger: (_confirm: string, _label: string, onConfirm: () => void) => onConfirm(), useInSheet: () => false },
+    '../nav/sheet.tsx': { confirmDanger, useInSheet: () => false },
     '../team/context.tsx': { useTeam: () => ({ team, call }) },
     '../ui/tokens.ts': { useTheme: () => ({ p: {}, dark: false }), type: {}, radius: {}, shadow: () => ({}) },
     '../ui/avatar/LiveMark.tsx': { MarksShown: { Provider: 'marks-provider' } },
@@ -179,6 +183,26 @@ test('a read-only host disables the permission controls and writes nothing', () 
   // Every edit path shares the read-only guard: even a direct update writes nothing.
   const sw2 = nodes(tree).find(node => node.props.accessibilityRole === 'switch')!
   assert.equal(sw2.props.accessibilityState.disabled, true)
+})
+
+test('a delete confirm left open when the host turns read-only deletes nothing', () => {
+  for (const turnsReadOnly of [false, true]) {
+    const writes: unknown[] = []
+    const team: Record<string, unknown> = settingsTeam({})
+    let confirmDelete: (() => void) | undefined
+    const { render } = screen(team, async (name, body) => { writes.push([name, body]); return {} }, (_confirm, _label, onConfirm) => { confirmDelete = onConfirm })
+    const danger = nodes(render('GroupSettings', groupProps)).find(node => node.props.label === 'Delete group' && typeof node.props.onConfirm === 'function')
+    assert.ok(danger)
+    const row = nodes(danger).find(node => typeof node.props.onPress === 'function')
+    assert.ok(row)
+    row.props.onPress()
+    assert.ok(confirmDelete, 'the confirm is open')
+    // The computer turns read-only while the confirm still shows.
+    if (turnsReadOnly) team.readOnly = 'Opened in another window'
+    render('GroupSettings', groupProps)
+    confirmDelete()
+    assert.deepEqual(JSON.parse(JSON.stringify(writes)), turnsReadOnly ? [] : [['delete-room', { id: 'room-1' }]])
+  }
 })
 
 test('group details shows the preset label for a set permission and none for a cleared one', () => {

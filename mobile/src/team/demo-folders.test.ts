@@ -62,11 +62,23 @@ test('a demo Bot write that names only the permission keeps the rest of the Bot'
   assert.equal(clash('New Bot'), false)
 })
 
-test('demo Bot writes clear on null or an empty folder, model, effort or permission, and never drop the name', () => {
+test('demo Bot writes clear on null or an empty folder, model or effort, and never drop the name', () => {
   const bot: Record<string, unknown> = { id: 'b1', name: 'Chief', role: 'Lead', instructions: 'Ship it', model: 'm', effort: 'high', workDir: '/work', permission: 'read-only', avatar: { shape: 'star' } }
-  demoUpdateBot(bot, { id: 'b1', workDir: '', model: '', effort: null, permission: '', avatar: null, name: '  ', instructions: undefined })
-  assert.deepEqual(bot, { id: 'b1', name: 'Chief', role: 'Lead', instructions: 'Ship it' })
+  demoUpdateBot(bot, { id: 'b1', workDir: '', model: '', effort: null, avatar: null, name: '  ', instructions: undefined })
+  assert.deepEqual(bot, { id: 'b1', name: 'Chief', role: 'Lead', instructions: 'Ship it', permission: 'read-only' })
   demoUpdateBot(bot, { id: 'b1', name: ' Boss ', role: '' })
   assert.equal(bot.name, 'Boss')
   assert.equal(bot.role, '')
+})
+
+test('demo Bot writes refuse a null or empty permission and keep the Bot as it was, while a group may clear its own', () => {
+  for (const permission of [null, '']) {
+    const bot: Record<string, unknown> = { id: 'b1', name: 'Chief', model: 'm', permission: 'read-only' }
+    const before = structuredClone(bot)
+    assert.throws(() => demoUpdateBot(bot, { id: 'b1', permission, model: '', name: 'Boss' }), /unknown preset/)
+    assert.deepEqual(bot, before, 'a refused write changes nothing, not even the other fields it named')
+    const room: { workDir?: string; permission?: string } = { permission: 'read-only' }
+    demoUpdateRoom(room, { id: 'r1', permission })
+    assert.equal('permission' in room, false)
+  }
 })
