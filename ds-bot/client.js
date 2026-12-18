@@ -27675,9 +27675,9 @@ function literalSpans(text) {
       let run2 = 1;
       while (i + run2 < len2 && value.charCodeAt(i + run2) === 126) run2 += 1;
       if (run2 >= 3) {
-        let ls = i;
-        while (ls > 0 && value.charCodeAt(ls - 1) === 32 && i - ls < 3) ls -= 1;
-        const atLineStart = ls === 0 || value.charCodeAt(ls - 1) === 10 || value.charCodeAt(ls - 1) === 13;
+        let lineStart = i;
+        while (lineStart > 0 && value.charCodeAt(lineStart - 1) !== 10 && value.charCodeAt(lineStart - 1) !== 13) lineStart -= 1;
+        const atLineStart = FENCE_LEAD.test(value.slice(lineStart, i));
         if (atLineStart) {
           let j = i + run2;
           while (j < len2 && value.charCodeAt(j) !== 10) j += 1;
@@ -27685,7 +27685,7 @@ function literalSpans(text) {
           while (j < len2) {
             if (value.charCodeAt(j) === 10) j += 1;
             let s = j;
-            while (s < len2 && value.charCodeAt(s) === 32 && s - j < 3) s += 1;
+            while (s < len2 && (value.charCodeAt(s) === 32 || value.charCodeAt(s) === 9 || value.charCodeAt(s) === 62)) s += 1;
             let closeRun = 0;
             while (s + closeRun < len2 && value.charCodeAt(s + closeRun) === 126) closeRun += 1;
             if (closeRun >= run2) {
@@ -27745,9 +27745,30 @@ function literalSpans(text) {
         const next = value.charCodeAt(j);
         if (next === 40) {
           let k = j + 1;
+          while (k < len2 && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1;
           let pDepth = 1;
           let valid = true;
-          while (k < len2 && pDepth > 0) {
+          if (k < len2 && value.charCodeAt(k) === 60) {
+            k += 1;
+            while (k < len2 && value.charCodeAt(k) !== 62) {
+              const c = value.charCodeAt(k);
+              if (c === 10 || c === 13 || c === 60) {
+                valid = false;
+                break;
+              }
+              if (c === 92 && k + 1 < len2) {
+                k += 2;
+                continue;
+              }
+              k += 1;
+            }
+            if (valid && k < len2 && value.charCodeAt(k) === 62) {
+              k += 1;
+            } else {
+              valid = false;
+            }
+          }
+          while (valid && k < len2 && pDepth > 0) {
             const c = value.charCodeAt(k);
             if (c === 10 || c === 13) {
               valid = false;
@@ -27944,7 +27965,7 @@ function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) 
     return bot ? [{ start, end, bot, renamed: true }] : [];
   });
 }
-var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
+var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, FENCE_LEAD, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
 var init_mentions = __esm({
   "src/shared/mentions.js"() {
     ALL_WORDS = ["all", "everyone", "所有人", "全体"];
@@ -27959,6 +27980,7 @@ var init_mentions = __esm({
       return false;
     };
     isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
+    FENCE_LEAD = /^(?:[ \t]*|[ \t]*(?:>|[-*+]|\d+[.)])(?:[ \t]+(?:>|[-*+]|\d+[.)]))*[ \t]+)$/;
     ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
     asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
     fitsAtLower = (text, at3, lower, len2, first) => {

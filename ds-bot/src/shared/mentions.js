@@ -22,6 +22,7 @@ const isGoesOnAt = (text, pos) => {
   return false
 }
 const isAddressBefore = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 47
+const FENCE_LEAD = /^(?:[ \t]*|[ \t]*(?:>|[-*+]|\d+[.)])(?:[ \t]+(?:>|[-*+]|\d+[.)]))*[ \t]+)$/
 // Code spans, fenced code blocks (``` / ~~~), and Markdown links ([...](...) / [...][ref])
 // are literal text; exported so both host routing and mobile composer pickers use one rule.
 export function literalSpans(text) {
@@ -80,9 +81,9 @@ export function literalSpans(text) {
       let run = 1
       while (i + run < len && value.charCodeAt(i + run) === 126) run += 1
       if (run >= 3) {
-        let ls = i
-        while (ls > 0 && value.charCodeAt(ls - 1) === 32 && i - ls < 3) ls -= 1
-        const atLineStart = ls === 0 || value.charCodeAt(ls - 1) === 10 || value.charCodeAt(ls - 1) === 13
+        let lineStart = i
+        while (lineStart > 0 && value.charCodeAt(lineStart - 1) !== 10 && value.charCodeAt(lineStart - 1) !== 13) lineStart -= 1
+        const atLineStart = FENCE_LEAD.test(value.slice(lineStart, i))
         if (atLineStart) {
           let j = i + run
           while (j < len && value.charCodeAt(j) !== 10) j += 1
@@ -90,7 +91,7 @@ export function literalSpans(text) {
           while (j < len) {
             if (value.charCodeAt(j) === 10) j += 1
             let s = j
-            while (s < len && value.charCodeAt(s) === 32 && s - j < 3) s += 1
+            while (s < len && (value.charCodeAt(s) === 32 || value.charCodeAt(s) === 9 || value.charCodeAt(s) === 62)) s += 1
             let closeRun = 0
             while (s + closeRun < len && value.charCodeAt(s + closeRun) === 126) closeRun += 1
             if (closeRun >= run) {
@@ -141,9 +142,24 @@ export function literalSpans(text) {
         const next = value.charCodeAt(j)
         if (next === 40 /* ( */) {
           let k = j + 1
+          while (k < len && (value.charCodeAt(k) === 32 || value.charCodeAt(k) === 9)) k += 1
           let pDepth = 1
           let valid = true
-          while (k < len && pDepth > 0) {
+          if (k < len && value.charCodeAt(k) === 60 /* < */) {
+            k += 1
+            while (k < len && value.charCodeAt(k) !== 62 /* > */) {
+              const c = value.charCodeAt(k)
+              if (c === 10 || c === 13 || c === 60) { valid = false; break }
+              if (c === 92 && k + 1 < len) { k += 2; continue }
+              k += 1
+            }
+            if (valid && k < len && value.charCodeAt(k) === 62) {
+              k += 1
+            } else {
+              valid = false
+            }
+          }
+          while (valid && k < len && pDepth > 0) {
             const c = value.charCodeAt(k)
             if (c === 10 || c === 13) { valid = false; break }
             if (c === 92 && k + 1 < len) { k += 2; continue }
