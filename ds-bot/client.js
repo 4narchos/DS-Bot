@@ -3716,6 +3716,7 @@ var init_zh = __esm({
       "Loading the provider…": "正在加载提供方…",
       "Could not load the provider": "提供方加载失败",
       "The provider package is not installed": "提供方包未安装",
+      "Built-in computer use is turned off": "内置电脑操控已关闭",
       "Install it in this DSH": "在这个 DSH 里安装",
       "Run {command}, then restart DSH.": "运行 {command}，然后重启 DSH。",
       "Copy command": "复制命令",
@@ -6725,6 +6726,7 @@ var init_ja = __esm({
       "Loading the provider…": "プロバイダーを読み込み中…",
       "Could not load the provider": "プロバイダーを読み込めませんでした",
       "The provider package is not installed": "プロバイダーパッケージがインストールされていません",
+      "Built-in computer use is turned off": "内蔵のコンピュータ操作はオフです",
       "Install it in this DSH": "この DSH にインストール",
       "Run {command}, then restart DSH.": "{command} を実行してから DSH を再起動してください。",
       "Copy command": "コマンドをコピー",
@@ -11375,6 +11377,7 @@ var init_ko = __esm({
       "Loading the provider…": "제공자 불러오는 중…",
       "Could not load the provider": "제공자를 불러오지 못했습니다",
       "The provider package is not installed": "제공자 패키지가 설치되지 않았습니다",
+      "Built-in computer use is turned off": "내장 컴퓨터 제어가 꺼져 있습니다",
       "Install it in this DSH": "이 DSH에 설치",
       "Run {command}, then restart DSH.": "{command} 명령을 실행한 후 DSH를 재시작하세요.",
       "Copy command": "명령어 복사",
@@ -16026,6 +16029,7 @@ var init_es = __esm({
       "Loading the provider…": "Cargando el proveedor…",
       "Could not load the provider": "No se pudo cargar el proveedor",
       "The provider package is not installed": "El paquete del proveedor no está instalado",
+      "Built-in computer use is turned off": "El uso del ordenador integrado está desactivado",
       "Install it in this DSH": "Instalarlo en este DSH",
       "Run {command}, then restart DSH.": "Ejecuta {command} y luego reinicia DSH.",
       "Copy command": "Copiar comando",
@@ -20633,6 +20637,7 @@ var init_fr = __esm({
       "Loading the provider…": "Chargement du fournisseur…",
       "Could not load the provider": "Impossible de charger le fournisseur",
       "The provider package is not installed": "Le paquet du fournisseur n’est pas installé",
+      "Built-in computer use is turned off": "Le contrôle de l’ordinateur intégré est désactivé",
       "Install it in this DSH": "L’installer dans ce DSH",
       "Run {command}, then restart DSH.": "Exécutez {command}, puis redémarrez DSH.",
       "Copy command": "Copier la commande",
@@ -25283,6 +25288,7 @@ var init_de = __esm({
       "Loading the provider…": "Anbieter wird geladen…",
       "Could not load the provider": "Anbieter konnte nicht geladen werden",
       "The provider package is not installed": "Das Anbieterpaket ist nicht installiert",
+      "Built-in computer use is turned off": "Die integrierte Computersteuerung ist ausgeschaltet",
       "Install it in this DSH": "In diesem DSH installieren",
       "Run {command}, then restart DSH.": "Führe {command} aus und starte danach DSH neu.",
       "Copy command": "Befehl kopieren",
@@ -51951,6 +51957,7 @@ var PROVIDER_TEXT = {
   occupied: ["Another computer-use provider is running", "error"],
   unsupported: ["Computer use is not available on this platform", "error"]
 };
+var providerTitle = (provider) => provider.state === "missing" && provider.reason === "builtin-off" ? "Built-in computer use is turned off" : PROVIDER_TEXT[provider.state]?.[0] ?? PROVIDER_TEXT.error[0];
 function InstallRow({ install, Row: Row4 }) {
   const [copied, setCopied] = (0, import_react24.useState)(false);
   const copy2 = () => {
@@ -52009,7 +52016,7 @@ function ComputerPage({ roster, actions, run: run2, Section: Section2, Row: Row4
       { key: "provider", title: t("Computer provider") },
       (0, import_react24.createElement)(
         Row4,
-        { label: t(PROVIDER_TEXT[provider.state]?.[0] ?? PROVIDER_TEXT.error[0]), hint: provider.message },
+        { label: t(providerTitle(provider)), hint: provider.message },
         ["error", "missing", "occupied"].includes(provider.state) && actions.computerProviderRetry ? (0, import_react24.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => {
           if (!readOnly) void run2(actions.computerProviderRetry());
         } }, t("Retry")) : null
