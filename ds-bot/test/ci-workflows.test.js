@@ -727,6 +727,133 @@ describe('CI workflow separation and path classification', () => {
     }
   })
 
+  it('runs the cut-release Milestone gate on the final release branch HEAD (honoring pushed reverts) and guards PR body writes by head SHA (P1-3)', async () => {
+    const cutReleaseWf = loadWorkflow('cut-release.yml')
+    const steps = cutReleaseWf.jobs['cut-release'].steps
+    const branchIdx = steps.findIndex((s) => String(s.name || '').startsWith('Create release branch'))
+    const milestoneIdx = steps.findIndex((s) => s.id === 'milestone')
+    const prIdx = steps.findIndex((s) => s.id === 'pr')
+    assert.ok(branchIdx >= 0 && branchIdx < milestoneIdx && milestoneIdx < prIdx, 'Milestone gate must run after the release branch HEAD is final and before the PR step')
+    const milestoneStep = steps[milestoneIdx]
+    assert.doesNotMatch(milestoneStep.run, /--head-ref "\$BASE_REF"/u)
+    assert.match(milestoneStep.run, /checked_sha="\$\(git rev-parse HEAD\)"/u)
+    assert.match(milestoneStep.run, /--head-ref "\$checked_sha"/u)
+    assert.match(milestoneStep.run, /--mode collect --base-ref origin\/main --head-ref "\$checked_sha"/u)
+    assert.match(milestoneStep.run, /echo "checked_sha=\$checked_sha" >> "\$GITHUB_OUTPUT"/u)
+    const prStep = steps[prIdx]
+    assert.equal(prStep.env?.CHECKED_SHA, '${{ steps.milestone.outputs.checked_sha }}')
+    assert.match(prStep.run, /git merge-base --is-ancestor "\$CHECKED_SHA" "\$head_sha"/u)
+    assert.match(prStep.run, /git rev-list --count "\$CHECKED_SHA\.\.\$head_sha"/u)
+    assert.match(prStep.run, /gh pr view "\$1" --json headRefOid --jq \.headRefOid/u)
+    assert.match(prStep.run, /wait_for_pr_head "\$pr_num"\n\s*gh pr edit "\$pr_num" --body-file/u)
+    assert.match(prStep.run, /remote_sha="\$\(git ls-remote origin "refs\/heads\/\$TARGET_BRANCH" \| cut -f1\)"[\s\S]*pr_url="\$\(gh "\$\{create_args\[@\]\}"\)"/u)
+
+    // Execute the branch-creation and Milestone gate steps verbatim against a remote whose
+    // existing release branch already carries a revert of a dev fix.
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-cut-gate-head-'))
+    try {
+      const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+      const gitIn = (cwd, args) => {
+        const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', env: gitEnv })
+        assert.equal(r.status, 0, r.stderr)
+        return r.stdout.trim()
+      }
+      const remote = join(dir, 'remote.git')
+      gitIn(dir, ['init', '--bare', '-b', 'main', remote])
+      const seed = join(dir, 'seed')
+      mkdirSync(join(seed, 'ds-bot', 'src', 'shared'), { recursive: true })
+      mkdirSync(join(seed, 'app'), { recursive: true })
+      gitIn(seed, ['init', '-b', 'main'])
+      gitIn(seed, ['config', 'user.email', 'test@example.com'])
+      gitIn(seed, ['config', 'user.name', 'Test'])
+      gitIn(seed, ['remote', 'add', 'origin', pathToFileURL(remote).href])
+      writeFileSync(join(seed, 'ds-bot', 'package.json'), '{"name":"ds-bot","version":"0.4.2"}\n')
+      writeFileSync(join(seed, 'ds-bot', 'package-lock.json'), '{"name":"ds-bot","version":"0.4.2","packages":{"":{"version":"0.4.2"}}}\n')
+      writeFileSync(join(seed, 'ds-bot', 'src', 'shared', 'release-notes-generated.js'), 'export const notes = []\n')
+      writeFileSync(join(seed, 'app', 'package.json'), '{"name":"dsbot","version":"0.4.2"}\n')
+      writeFileSync(join(seed, 'app', 'package-lock.json'), '{"name":"dsbot","version":"0.4.2","packages":{"":{"version":"0.4.2"}}}\n')
+      writeFileSync(join(seed, 'README.md'), '# x\n')
+      writeFileSync(join(seed, 'README.zh.md'), '# x\n')
+      writeFileSync(join(seed, 'CHANGELOG.md'), '# Changelog\n\n## [Unreleased]\n')
+      gitIn(seed, ['add', '.'])
+      gitIn(seed, ['commit', '-m', 'base'])
+      gitIn(seed, ['checkout', '-b', 'dev'])
+      writeFileSync(join(seed, 'fix.txt'), 'fix\n')
+      gitIn(seed, ['add', '.'])
+      gitIn(seed, ['commit', '-m', 'fix: milestone bug\n\nFixes #481'])
+      gitIn(seed, ['checkout', '-b', 'chore/release-0.4.3'])
+      writeFileSync(join(seed, 'ds-bot', 'package.json'), '{"name":"ds-bot","version":"0.4.3"}\n')
+      gitIn(seed, ['add', '.'])
+      gitIn(seed, ['commit', '-m', 'release: v0.4.3'])
+      gitIn(seed, ['revert', '--no-edit', 'dev'])
+      gitIn(seed, ['push', '-q', 'origin', 'main', 'dev', 'chore/release-0.4.3'])
+
+      const work = join(dir, 'work')
+      gitIn(dir, ['clone', '-q', pathToFileURL(remote).href, work])
+      const runnerTemp = join(dir, 'runner-temp')
+      const toolsDir = join(runnerTemp, 'release-tools')
+      mkdirSync(toolsDir, { recursive: true })
+      const argsOut = join(runnerTemp, 'gate-args.json')
+      writeFileSync(
+        join(toolsDir, 'check-release-milestone.mjs'),
+        "import { writeFileSync } from 'node:fs'\nwriteFileSync(process.env.GATE_ARGS_OUT, JSON.stringify(process.argv.slice(2)))\nconsole.log(JSON.stringify({ ok: true, skipped: false, message: 'stub gate', verifiedClosingIssues: [], resolvedPendingMain: [] }))\n",
+      )
+      const githubOutput = join(runnerTemp, 'github-output')
+      writeFileSync(githubOutput, '')
+      const substitutions = {
+        'steps.meta.outputs.version': '0.4.3',
+        'steps.meta.outputs.tag': 'v0.4.3',
+        'steps.meta.outputs.branch': 'chore/release-0.4.3',
+        'steps.meta.outputs.base_ref': 'origin/dev',
+        'steps.meta.outputs.base_sha': gitIn(work, ['rev-parse', 'origin/dev']),
+        'steps.meta.outputs.release_tools_dir': toolsDir,
+      }
+      const stepEnv = (step) => Object.fromEntries(Object.entries(step.env || {}).map(([key, raw]) => [
+        key,
+        String(raw).replace(/\$\{\{\s*([^}]+?)\s*\}\}/gu, (full, expr) => {
+          if (!(expr.trim() in substitutions)) throw new Error(`unresolved workflow expression: ${full}`)
+          return substitutions[expr.trim()]
+        }),
+      ]))
+      const runStep = (step) => spawnSync(BASH_EXE, ['-c', `gh() { :; }\n${step.run}`], {
+        cwd: work,
+        encoding: 'utf8',
+        timeout: 120000,
+        env: {
+          ...gitEnv,
+          ...stepEnv(step),
+          MODE: 'stable',
+          GITHUB_ACTOR: 'tester',
+          GITHUB_REF_NAME: 'dev',
+          GITHUB_REPOSITORY: 'Fei-Craft/DS-Bot',
+          GITHUB_OUTPUT: githubOutput,
+          RUNNER_TEMP: runnerTemp,
+          GATE_ARGS_OUT: argsOut,
+        },
+      })
+      const branchRun = runStep(steps[branchIdx])
+      assert.equal(branchRun.status, 0, `${branchRun.stdout}\n${branchRun.stderr}`)
+      const gateRun = runStep(milestoneStep)
+      assert.equal(gateRun.status, 0, `${gateRun.stdout}\n${gateRun.stderr}`)
+
+      const releaseHead = gitIn(work, ['rev-parse', 'HEAD'])
+      assert.equal(releaseHead, gitIn(work, ['rev-parse', 'origin/chore/release-0.4.3']))
+      const gateArgs = JSON.parse(readFileSync(argsOut, 'utf8'))
+      assert.equal(gateArgs[gateArgs.indexOf('--head-ref') + 1], releaseHead, 'gate must verify the reused release branch HEAD, not BASE_REF')
+      assert.match(readFileSync(githubOutput, 'utf8'), new RegExp(`^checked_sha=${releaseHead}$`, 'mu'))
+
+      // The verified HEAD honors the revert pushed onto the release branch; BASE_REF would not.
+      const { collectClosingIssuesForRelease } = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'release-auto-fixes.mjs')).href)
+      const noApi = async () => { throw new Error('no API call expected') }
+      const atHead = await collectClosingIssuesForRelease({ baseRef: 'origin/main', headRef: releaseHead, cwd: work, token: 'fake-token', fetchImpl: noApi })
+      const atBase = await collectClosingIssuesForRelease({ baseRef: 'origin/main', headRef: 'origin/dev', cwd: work, token: 'fake-token', fetchImpl: noApi })
+      assert.deepEqual(atHead.issues, [])
+      assert.deepEqual(atBase.issues, [481])
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
   it('extracts full CHANGELOG.md release notes across blank lines in cut-release.yml', () => {
     const changelog = readFileSync(join(REPO_ROOT, 'CHANGELOG.md'), 'utf8')
     const lines = changelog.split(/\r?\n/u)
@@ -1053,6 +1180,8 @@ describe('CI workflow separation and path classification', () => {
     const reconcileRun = (autoFixesWf.jobs['reconcile-pr'].steps || []).map((s) => s.run || '').join('\n')
     assert.match(reconcileRun, /--milestone-body-file "\$RUNNER_TEMP\/pr-body-snapshot\.md"/u, 'reconcile-pr must re-verify milestone-fixes issues at the current head')
     assert.match(reconcileRun, /--milestone-issues "\$milestone_verified"/u, 'reconcile-pr must prune stale milestone-fixes entries')
+    assert.match(reconcileRun, /--milestone-baseline-file "\$RUNNER_TEMP\/pr-body-snapshot\.md"/u, 'reconcile-pr must detect milestone-fixes entries added after the snapshot')
+    assert.match(reconcileRun, /--collect-file "\$RUNNER_TEMP\/collect\.json"/u, 'reconcile-pr must verify concurrent milestone-fixes additions with the collected evidence')
     assert.equal(autoFixesWf.jobs['reconcile-pr'].permissions?.issues, 'read')
     const closeMainRun = (autoFixesWf.jobs['close-on-main'].steps || []).map((s) => s.run || '').join('\n')
     assert.match(closeMainRun, /git merge-base --is-ancestor "\$BEFORE_SHA" "\$AFTER_SHA"/u)

@@ -56,8 +56,9 @@ jobs:
           git fetch origin main --no-tags
           # Collect first (slow API scan) and re-verify every cut-release <!-- milestone-fixes -->
           # issue against the current head (a pushed revert can drop it), then read the latest PR
-          # body immediately before editing to minimize TOCTOU overwrites if a maintainer or
-          # cut-release updates the PR concurrently.
+          # body immediately before editing. Entries added to <!-- milestone-fixes --> after the
+          # snapshot are verified against the same collected evidence (or the rewrite is abandoned)
+          # so the stale snapshot can never delete a concurrent cut-release update.
           gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body --jq .body > "$RUNNER_TEMP/pr-body-snapshot.md"
           node scripts/release-auto-fixes.mjs \
             --mode collect \
@@ -78,6 +79,10 @@ jobs:
             --out-file "$RUNNER_TEMP/pr-body-out.md" \
             --issues "$collected" \
             --milestone-issues "$milestone_verified" \
+            --milestone-baseline-file "$RUNNER_TEMP/pr-body-snapshot.md" \
+            --collect-file "$RUNNER_TEMP/collect.json" \
+            --base-ref origin/main \
+            --head-ref HEAD \
             --repo "$GH_REPO" \
             --json)"
           echo "$out"

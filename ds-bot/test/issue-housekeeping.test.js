@@ -715,6 +715,7 @@ describe('issue-housekeeping', () => {
       if (url.includes('/issues/31/timeline')) return jsonResp([{ event: 'marked_as_duplicate', duplicate: { number: 301 }, created_at: daysAgo(2) }])
       if (url.includes('/issues/300')) return jsonResp({ number: 300, state: 'closed', state_reason: 'completed' })
       if (url.includes('/issues/301')) return { ok: false, status: 410, headers: { get: () => '' }, text: async () => '<html>Gone</html>' }
+      if (method === 'GET' && url.endsWith('/issues/30')) return jsonResp(dupCompleted)
       if (url.includes('/comments')) return jsonResp([])
       return jsonResp({})
     }
@@ -1193,5 +1194,186 @@ describe('issue-housekeeping', () => {
       }),
       [100],
     )
+  })
+
+  it('carries negation through nor / neither...nor / or continuations and skips ambiguous post-negation claims (P1-4)', () => {
+    const dupIssue = { number: 810, state: 'open', labels: [{ name: 'duplicate' }] }
+    const canon = (...bodies) => extractCanonicalIssueNumbers({
+      issue: dupIssue,
+      comments: bodies.map((body, idx) => ({ author_association: 'OWNER', body, created_at: daysAgo(10 - idx) })),
+    })
+
+    assert.deepEqual(canon('Not a duplicate of #99, nor a duplicate of #100.'), [])
+    // The `nor` clause retracts an earlier #100 claim instead of re-asserting it.
+    assert.deepEqual(canon('Duplicate of #100', 'Not a duplicate of #99, nor a duplicate of #100.'), [])
+    assert.deepEqual(canon('Duplicate of #100', 'Neither a duplicate of #99, nor of #100.'), [])
+    assert.deepEqual(canon('Duplicate of #100', 'Neither a duplicate of #99 nor #100'), [])
+    assert.deepEqual(canon('Duplicate of #100', 'Not a duplicate of #99, or a duplicate of #100.'), [])
+    assert.deepEqual(canon('Not a duplicate of #99, or of #100'), [])
+    // Positive phrasing right after a negation without an explicit correction is ambiguous: skipped.
+    assert.deepEqual(canon('Not a duplicate of #99, a duplicate of #100.'), [])
+    assert.deepEqual(canon('Not a duplicate of #99, and a duplicate of #100.'), [])
+    // Explicit corrections still assert the replacement target.
+    assert.deepEqual(canon('Not a duplicate of #99, actually duplicate of #100.'), [100])
+    assert.deepEqual(canon('Not a duplicate of #99, but a duplicate of #100.'), [100])
+    assert.deepEqual(canon('不是 #99 的重复单，实际重复单 #100'), [100])
+    // Negation state never leaks onto the next line.
+    assert.deepEqual(canon('Not a duplicate of #99.\nDuplicate of #100'), [100])
+  })
+
+  it('splits each maintainer comment into claim and retraction atoms so same-second retractions always win (P2-2)', () => {
+    const dupIssue = { number: 820, state: 'open', labels: [{ name: 'duplicate' }] }
+    const sameSecond = daysAgo(2)
+    const comment = (body) => ({ author_association: 'OWNER', body, created_at: sameSecond })
+    const mixedA = comment('Duplicate of #100. Not a duplicate of #300.')
+    const mixedC = comment('Duplicate of #300. Not a duplicate of #100.')
+    // Each target is claimed by one comment and retracted by the other in the same second:
+    // retraction wins for both, regardless of comment order.
+    assert.deepEqual(extractCanonicalIssueNumbers({ issue: dupIssue, comments: [mixedA, mixedC] }), [])
+    assert.deepEqual(extractCanonicalIssueNumbers({ issue: dupIssue, comments: [mixedC, mixedA] }), [])
+
+    // A same-second pure claim can never resurrect a target retracted by a mixed comment.
+    const mixedB = comment('Duplicate of #200. Not a duplicate of #100.')
+    const pureClaim = comment('Duplicate of #100')
+    assert.deepEqual(extractCanonicalIssueNumbers({ issue: dupIssue, comments: [mixedB, pureClaim] }), [200])
+    assert.deepEqual(extractCanonicalIssueNumbers({ issue: dupIssue, comments: [pureClaim, mixedB] }), [200])
+
+    // Same-second timeline mark vs mixed comment retraction: retraction wins.
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        timelineEvents: [{ event: 'marked_as_duplicate', canonical: { number: 100 }, created_at: sameSecond }],
+        comments: [mixedB],
+      }),
+      [200],
+    )
+    // Dateless mixed comment among dated items: its retraction lands last, its claim first.
+    assert.deepEqual(
+      extractCanonicalIssueNumbers({
+        issue: dupIssue,
+        comments: [
+          { author_association: 'OWNER', body: 'Duplicate of #300. Not a duplicate of #100.' },
+          comment('Duplicate of #100'),
+        ],
+      }),
+      [300],
+    )
+  })
+
+  it('re-reads issue state, labels, comments, events, and canonical issues right before every write (P1-5)', async () => {
+    const graphqlEmpty = () => jsonResp({
+      data: {
+        repository: {
+          issue: {
+            closedByPullRequestsReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    })
+    const warning = { created_at: daysAgo(10), user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: `${STALE_MARKER}\nreminder` }
+    const labeled = [{ event: 'labeled', label: { name: 'needs-info' }, created_at: daysAgo(30) }]
+    const issues = {
+      70: { number: 70, state: 'open', user: { login: 'rep70' }, labels: [{ name: 'needs-info' }] },
+      71: { number: 71, state: 'open', labels: [{ name: 'duplicate' }] },
+      72: { number: 72, state: 'open', labels: [{ name: 'duplicate' }] },
+      73: { number: 73, state: 'open', user: { login: 'rep73' }, labels: [{ name: 'needs-info' }] },
+      74: { number: 74, state: 'open', user: { login: 'rep74' }, labels: [{ name: 'needs-info' }] },
+      75: { number: 75, state: 'open', labels: [{ name: 'duplicate' }] },
+      76: { number: 76, state: 'open', labels: [{ name: 'duplicate' }] },
+    }
+    // Second (fresh) reads reflect changes made while the run was busy elsewhere.
+    const fresh = {
+      issue: {
+        72: { ...issues[72], labels: [] },
+        73: { ...issues[73], labels: [{ name: 'needs-info' }, { name: 'do-not-close' }] },
+      },
+      comments: {
+        70: [warning, { created_at: daysAgo(0), user: { login: 'rep70' }, author_association: 'NONE', body: 'Logs attached.' }],
+        76: [{ author_association: 'OWNER', body: 'Not a duplicate of #760 after all.', created_at: daysAgo(0) }],
+      },
+      canonical: { 710: { number: 710, state: 'open', state_reason: 'reopened' } },
+    }
+    const reads = new Map()
+    const readCount = (key) => {
+      const n = (reads.get(key) || 0) + 1
+      reads.set(key, n)
+      return n
+    }
+    const writes = []
+    const fetchImpl = async (url, init = {}) => {
+      const method = init.method || 'GET'
+      if (url.endsWith('/graphql')) return graphqlEmpty()
+      if (method !== 'GET') {
+        writes.push({ method, issue: Number(/\/issues\/(\d+)/u.exec(url)[1]) })
+        return jsonResp({})
+      }
+      if (url.includes('/pulls?state=open')) return jsonResp([])
+      if (url.includes('labels=duplicate')) return jsonResp([issues[71], issues[72], issues[75], issues[76]])
+      if (url.includes('labels=needs-info')) return jsonResp([issues[70], issues[73], issues[74]])
+      const m = /\/issues\/(\d+)(\/[a-z]+)?/u.exec(url)
+      const num = Number(m[1])
+      const sub = m[2] || ''
+      const n = readCount(`${num}${sub}`)
+      if (sub === '/timeline') {
+        return jsonResp([{ event: 'marked_as_duplicate', canonical: { number: num * 10 }, created_at: daysAgo(5) }])
+      }
+      if (sub === '/events') return jsonResp(labeled)
+      if (sub === '/comments') {
+        if (n > 1 && fresh.comments[num]) return jsonResp(fresh.comments[num])
+        return jsonResp(issues[num]?.labels.some((l) => l.name === 'needs-info') ? [warning] : [])
+      }
+      if (num >= 700) {
+        if (n > 1 && fresh.canonical[num]) return jsonResp(fresh.canonical[num])
+        return jsonResp({ number: num, state: 'closed', state_reason: 'completed' })
+      }
+      return jsonResp((n > 0 && fresh.issue[num]) || issues[num])
+    }
+
+    const res = await runIssueHousekeeping({ repo: 'Fei-Craft/DS-Bot', token: 'fake', dryRun: false, now: NOW, fetchImpl })
+
+    const skipReason = (issue) => res.skipped.find((s) => s.issue === issue)?.reason
+    assert.equal(skipReason(70), 'revalidated:author-replied-awaiting-triage')
+    assert.equal(skipReason(71), 'revalidated:canonical-not-completed:#710(open/reopened)')
+    assert.equal(skipReason(72), 'revalidated:missing-duplicate-label')
+    assert.equal(skipReason(73), 'revalidated:protected-label:do-not-close')
+    assert.equal(skipReason(76), 'revalidated:canonical-changed')
+    // Unchanged issues still act; nothing else is written.
+    assert.deepEqual(res.actions.map((a) => a.issue).sort((a, b) => a - b), [74, 75])
+    assert.deepEqual(writes, [
+      { method: 'POST', issue: 75 },
+      { method: 'PATCH', issue: 75 },
+      { method: 'POST', issue: 74 },
+      { method: 'PATCH', issue: 74 },
+    ])
+    for (const num of [70, 71, 72, 73, 74, 75, 76]) {
+      assert.ok((reads.get(String(num)) || 0) >= 1, `issue #${num} must be re-read before writing`)
+    }
+    assert.ok(reads.get('70/comments') >= 2 && reads.get('70/events') >= 2)
+    assert.ok(reads.get('710') >= 2, 'canonical issue must be re-read before closing the duplicate')
+
+    // A failing re-read cancels the write instead of acting on stale data.
+    const failingWrites = []
+    const failing = await runIssueHousekeeping({
+      repo: 'Fei-Craft/DS-Bot',
+      token: 'fake',
+      dryRun: false,
+      now: NOW,
+      fetchImpl: async (url, init = {}) => {
+        const method = init.method || 'GET'
+        if (url.endsWith('/graphql')) return graphqlEmpty()
+        if (method !== 'GET') failingWrites.push(url)
+        if (url.includes('/pulls?state=open')) return jsonResp([])
+        if (url.includes('labels=duplicate')) return jsonResp([])
+        if (url.includes('labels=needs-info')) return jsonResp([issues[74]])
+        if (url.includes('/events')) return jsonResp(labeled)
+        if (url.includes('/comments')) return jsonResp([warning])
+        if (url.endsWith('/issues/74')) return { ok: false, status: 404, headers: { get: () => '' }, text: async () => '{"message":"Not Found"}' }
+        return jsonResp({})
+      },
+    })
+    assert.equal(failingWrites.length, 0)
+    assert.equal(failing.actions.length, 0)
+    assert.equal(failing.skipped.find((s) => s.issue === 74)?.reason, 'revalidated:issue-unavailable')
   })
 })

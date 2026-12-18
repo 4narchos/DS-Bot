@@ -6,7 +6,7 @@
 //
 // Usage:
 //   node scripts/release-auto-fixes.mjs --mode collect --base-ref origin/main --head-ref HEAD [--repo Fei-Craft/DS-Bot] [--extra-issues "1 2"] [--milestone-body-file pr.md] [--json]
-//   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--milestone-issues "1 2"] [--json]
+//   node scripts/release-auto-fixes.mjs --mode reconcile-body --body-file in.md --out-file out.md --base-ref origin/main --head-ref HEAD [--repo ...] [--extra-issues "1 2"] [--issues "1 2"] [--milestone-issues "1 2"] [--milestone-baseline-file snapshot.md --collect-file collect.json] [--json]
 //   node scripts/release-auto-fixes.mjs --mode close-on-main --base-ref <before-sha> --head-ref <after-sha> [--repo ...] [--dry-run] [--json]
 
 import { spawnSync } from 'node:child_process'
@@ -36,6 +36,9 @@ export const MILESTONE_FIXES_END = '<!-- /milestone-fixes -->'
 
 const AUTO_FIXES_BLOCK_RE = /^[ \t]*<!-- auto-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/auto-fixes -->[ \t]*$/gmu
 const MILESTONE_FIXES_BLOCK_RE = /^[ \t]*<!-- milestone-fixes -->[ \t]*\r?\n[\s\S]*?^[ \t]*<!-- \/milestone-fixes -->[ \t]*$/gmu
+// Generated evidence blocks, including a dangling start marker whose end marker was deleted
+// (fail closed: everything after it is treated as generated).
+const GENERATED_FIXES_EVIDENCE_RE = /^[ \t]*<!-- (auto-fixes|milestone-fixes) -->[ \t]*$(?:[\s\S]*?^[ \t]*<!-- \/\1 -->[ \t]*$|[\s\S]*)/gmu
 const BLOCK_FIXES_LINE_RE = /^[ \t]*Fixes[ \t]+#(\d+)[ \t]*$/gmu
 const MERGE_PR_SUBJECT_RE = /^Merge pull request #(\d+)\b/u
 const SQUASH_PR_SUBJECT_RE = /\(#(\d+)\)\s*$/u
@@ -52,6 +55,27 @@ const MAX_HISTORY_PAGES = 10
 function parseMs(iso) {
   const ms = Date.parse(String(iso ?? ''))
   return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * Remove machine-generated `<!-- auto-fixes -->` / `<!-- milestone-fixes -->` blocks from merged
+ * PR bodies and commit messages before collecting closing evidence. These blocks only restate
+ * evidence gathered elsewhere, so they must never authorize a closure on their own.
+ */
+export function stripGeneratedFixesBlocks(text = '') {
+  return String(text || '').replace(GENERATED_FIXES_EVIDENCE_RE, '')
+}
+
+/**
+ * Closing issues referenced by a merged PR, parsing the title and body as independent Markdown
+ * documents (joining them would let the title paragraph swallow a leading body block such as an
+ * ordered list item with indented code) and ignoring generated fixes blocks in the body.
+ */
+export function extractPrClosingIssueNumbers({ title = '', body = '' } = {}, repo = DEFAULT_REPO) {
+  return new Set([
+    ...extractEffectiveClosingIssueNumbers(String(title || ''), repo),
+    ...extractEffectiveClosingIssueNumbers(stripGeneratedFixesBlocks(body), repo),
+  ])
 }
 
 function isShaInSet(sha, shaSet) {
@@ -921,7 +945,7 @@ export async function verifyMergedPrsAtMerge({
         }
 
         scannedPrs.push(prNum)
-        const extracted = extractEffectiveClosingIssueNumbers(`${resolved.title}\n${resolved.body}`, repo)
+        const extracted = extractPrClosingIssueNumbers(resolved, repo)
         const closedForPr = new Set()
         for (const num of extracted) {
           if (num === prNum) continue
@@ -977,7 +1001,7 @@ export async function collectClosingIssuesForRelease({
   const commitIssues = new Set()
   for (const c of commits) {
     if (isShaInSet(c.sha, revertedShas)) continue
-    for (const n of extractEffectiveClosingIssueNumbers(c.body, repo)) {
+    for (const n of extractEffectiveClosingIssueNumbers(stripGeneratedFixesBlocks(c.body), repo)) {
       commitIssues.add(n)
     }
   }
@@ -1137,6 +1161,52 @@ export function extractMilestoneFixesIssues(body = '') {
     }
   }
   return [...nums].sort((a, b) => a - b)
+}
+
+/**
+ * Guard the reconcile-pr read-modify-write window: `verifiedMilestoneIssues` was computed from an
+ * earlier body snapshot, so any `<!-- milestone-fixes -->` entry that appeared in the latest body
+ * after that snapshot (e.g. written concurrently by cut-release) has never been verified. Verify
+ * those additions against the same collected range evidence; if they cannot be verified (no
+ * collected evidence or an API failure) report `ok: false` so the caller abandons this overwrite
+ * instead of deleting entries using the stale snapshot.
+ */
+export async function verifyMilestoneFixesAdditions({
+  body = '',
+  baselineBody = '',
+  collected = null,
+  range = null,
+  baseRef = 'origin/main',
+  headRef = 'HEAD',
+  repo = DEFAULT_REPO,
+  token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '',
+  apiBase = DEFAULT_API_BASE,
+  cwd = process.cwd(),
+  fetchImpl = fetch,
+} = {}) {
+  const baseline = new Set(extractMilestoneFixesIssues(baselineBody))
+  const added = extractMilestoneFixesIssues(body).filter((n) => !baseline.has(n))
+  if (added.length === 0) return { ok: true, added, verified: [] }
+  if (!collected || !Array.isArray(collected.issues)) {
+    return { ok: false, added, verified: [], reason: 'milestone-fixes-added-without-collected-evidence' }
+  }
+  try {
+    const verified = await verifyCandidateIssuesInRange({
+      issueNumbers: added,
+      collected,
+      range,
+      baseRef,
+      headRef,
+      repo,
+      token,
+      apiBase,
+      cwd,
+      fetchImpl,
+    })
+    return { ok: true, added, verified: [...verified].sort((a, b) => a - b) }
+  } catch (err) {
+    return { ok: false, added, verified: [], reason: `milestone-fixes-added-verification-failed: ${err?.message || String(err)}` }
+  }
 }
 
 /**
@@ -1337,6 +1407,8 @@ function parseCliArgs(argv) {
     precomputedIssues: null,
     milestoneIssues: null,
     milestoneBodyFile: '',
+    milestoneBaselineFile: '',
+    collectFile: '',
     dryRun: false,
     allowApiFailure: false,
     json: false,
@@ -1361,6 +1433,8 @@ function parseCliArgs(argv) {
     } else if (arg === '--milestone-issues') {
       opts.milestoneIssues = next().split(/[\s,]+/u).filter(Boolean)
     } else if (arg === '--milestone-body-file') opts.milestoneBodyFile = next()
+    else if (arg === '--milestone-baseline-file') opts.milestoneBaselineFile = next()
+    else if (arg === '--collect-file') opts.collectFile = next()
     else if (arg === '--dry-run') opts.dryRun = true
     else if (arg === '--allow-api-failure') opts.allowApiFailure = true
     else if (arg === '--json') opts.json = true
@@ -1408,6 +1482,34 @@ async function main() {
     let issues
     let milestoneIssues = (opts.milestoneIssues || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0)
     let scannedPrs = 0
+    let milestoneAdditions = null
+    if (opts.milestoneBaselineFile) {
+      milestoneAdditions = await verifyMilestoneFixesAdditions({
+        body: prev,
+        baselineBody: readFileSync(opts.milestoneBaselineFile, 'utf8'),
+        collected: opts.collectFile ? JSON.parse(readFileSync(opts.collectFile, 'utf8')) : null,
+        baseRef: opts.baseRef,
+        headRef: opts.headRef,
+        repo: opts.repo,
+      })
+      if (!milestoneAdditions.ok) {
+        writeFileSync(opts.outFile, prev, 'utf8')
+        const summary = {
+          changed: false,
+          aborted: true,
+          reason: milestoneAdditions.reason,
+          addedMilestoneIssues: milestoneAdditions.added,
+        }
+        process.stderr.write(`::warning::Skipping PR body rewrite: <!-- milestone-fixes --> gained unverified entries (${milestoneAdditions.added.map((n) => `#${n}`).join(', ')}) after the snapshot (${milestoneAdditions.reason}).\n`)
+        if (opts.json) {
+          process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
+        } else {
+          process.stdout.write(`changed=false aborted=true reason=${summary.reason}\n`)
+        }
+        return
+      }
+      milestoneIssues = [...new Set([...milestoneIssues, ...milestoneAdditions.verified])]
+    }
     if (opts.precomputedIssues !== null) {
       issues = opts.precomputedIssues.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0)
     } else {
@@ -1440,6 +1542,7 @@ async function main() {
       issues,
       milestoneIssues: extractMilestoneFixesIssues(next),
       scannedPrs,
+      ...(milestoneAdditions ? { addedMilestoneIssues: milestoneAdditions.added, addedMilestoneVerified: milestoneAdditions.verified } : {}),
     }
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)

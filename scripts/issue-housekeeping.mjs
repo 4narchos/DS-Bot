@@ -45,9 +45,14 @@ export const TRUSTED_BOT_LOGINS = Object.freeze(new Set([
 ]))
 
 const DUPLICATE_REF_RE = /(?:duplicate\s+of|duplicates?|dup\s+of|重复(?:单)?(?:[:：]\s*原单)?|原单(?:为|是)?)\s*#(\d+)\b/giu
-const DUPLICATE_NEG_RE = /(?:\b(?:not|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|no\s+longer|never|neither|no\s+(?:a\s+)?(?:duplicates?|dup)|different\s+(?:root\s+cause|issue|bug|problem))\b|不是|并非|非重复|不同根|根因不同|不同问题)/iu
+const DUPLICATE_NEG_RE = /(?:\b(?:not|nor|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|no\s+longer|never|neither|no\s+(?:a\s+)?(?:duplicates?|dup)|different\s+(?:root\s+cause|issue|bug|problem))\b|不是|并非|非重复|不同根|根因不同|不同问题)/iu
 const DUPLICATE_UNCERTAIN_RE = /(?:\b(?:whether|maybe|possibly|probably)\b|[?？])/iu
 const DUPLICATE_TOPIC_RE = /(?:\b(?:duplicates?|dup|different\s+(?:root\s+cause|issue|bug|problem))\b|重复|原单|不同根|根因不同|不同问题)/iu
+// After a negated duplicate clause, a clause opening with `or` / `nor` continues the negation
+// (`Not a duplicate of #99, or of #100`), while an explicit correction marker starts a new firm
+// assertion (`Not a duplicate of #99, actually duplicate of #100`).
+const DUPLICATE_NEG_CONTINUATION_RE = /^(?:or|nor|neither|或|或者|也不|亦非)(?:\b|(?=\s|#|$))/iu
+const DUPLICATE_CORRECTION_RE = /(?:\b(?:actually|rather|instead|in\s+fact|but|really|correction)\b|实际|其实|而是|应为|应该是|更正|改为)/iu
 const ISSUE_REF_RE = /#(\d{1,6})\b/gu
 const BRANCH_ISSUE_RE = /^(?:fix|feat|feature|bug|bugfix|hotfix|docs|chore|refactor|perf|test|ci|issue|issues|wt|t3)\/(?:(?:hot|fix|feat|issue|gh|review|s\d+)[-_])?(\d{1,6})(?=[-_\/]|$)/iu
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -329,7 +334,7 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
         if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) refsInClause.push(n)
       }
 
-      const hasNeg = DUPLICATE_NEG_RE.test(clause)
+      const hasNeg = (prevClauseNegatedDup && DUPLICATE_NEG_CONTINUATION_RE.test(clause)) || DUPLICATE_NEG_RE.test(clause)
       const hasTopic = DUPLICATE_TOPIC_RE.test(clause)
       if (hasNeg && hasTopic) {
         prevClauseNegatedDup = true
@@ -355,6 +360,10 @@ function analyzeMaintainerDuplicateComment(text, selfNum = 0) {
         if (Number.isSafeInteger(n) && n > 0 && n !== selfNum) positiveMatches.push(n)
       }
       if (positiveMatches.length > 0) {
+        // A positive phrase directly after a negated duplicate clause is only a firm new
+        // assertion with an explicit correction marker; otherwise its scope is ambiguous
+        // (`Not a duplicate of #99, a duplicate of #100`) and it is conservatively skipped.
+        if (prevClauseNegatedDup && !DUPLICATE_CORRECTION_RE.test(clause)) continue
         prevClauseNegatedDup = false
         for (const n of positiveMatches) claims.add(n)
         continue
@@ -426,18 +435,16 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
     if (!isMaintainerComment(comment)) continue
     const commentMs = parseMs(comment.created_at)
     const parsed = analyzeMaintainerDuplicateComment(String(comment.body || ''), selfNum)
-    if (parsed.claims.size === 0 && parsed.retracts.size === 0 && !parsed.retractAll) continue
-    const hasRetract = parsed.retractAll || parsed.retracts.size > 0
-    stream.push({
-      kind: 'comment',
-      claims: parsed.claims,
-      retracts: parsed.retracts,
-      retractAll: parsed.retractAll,
-      ms: commentMs,
-      // On exact same-second ties, retractions run after positive claims so retractions win fail-closed.
-      tiePriority: hasRetract && parsed.claims.size === 0 ? 2 : 1,
-      seq: seq++,
-    })
+    // Split each comment into independent claim and retraction operations so that, at an exact
+    // same-second tie, every retraction (from any comment) runs after every claim and wins.
+    if (parsed.claims.size > 0) {
+      stream.push({ kind: 'claim', targets: parsed.claims, ms: commentMs, tiePriority: 1, seq: seq++ })
+    }
+    if (parsed.retractAll) {
+      stream.push({ kind: 'unmark_all', ms: commentMs, tiePriority: 2, seq: seq++ })
+    } else if (parsed.retracts.size > 0) {
+      stream.push({ kind: 'retract', targets: parsed.retracts, ms: commentMs, tiePriority: 2, seq: seq++ })
+    }
   }
 
   // Reopening an auto-closed duplicate invalidates all prior marks/comments (and any
@@ -454,8 +461,7 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
   const effectiveMs = (item) => {
     if (item.ms !== null) return item.ms
     if (!hasDated) return 0
-    const isNegative = item.kind === 'unmark' || item.kind === 'unmark_all'
-      || (item.kind === 'comment' && (item.retractAll || item.retracts.size > 0))
+    const isNegative = item.kind === 'unmark' || item.kind === 'unmark_all' || item.kind === 'retract'
     return isNegative ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY
   }
 
@@ -486,17 +492,12 @@ export function extractCanonicalIssueNumbers({ issue, timelineEvents = [], comme
       activeTargets.add(item.target)
       continue
     }
-    if (item.kind === 'comment') {
-      if (item.retractAll) {
-        activeTargets.clear()
-        continue
-      }
-      for (const n of item.retracts) {
-        activeTargets.delete(n)
-      }
-      for (const n of item.claims) {
-        activeTargets.add(n)
-      }
+    if (item.kind === 'retract') {
+      for (const n of item.targets) activeTargets.delete(n)
+      continue
+    }
+    if (item.kind === 'claim') {
+      for (const n of item.targets) activeTargets.add(n)
     }
   }
 
@@ -1001,15 +1002,110 @@ export async function runIssueHousekeeping({
     return check
   }
 
-  const takeAction = async (entry, execFn) => {
+  const takeAction = async (entry, { revalidate, exec }) => {
     if (remainingBudget <= 0) {
       skipped.push({ issue: entry.issue, kind: entry.kind, reason: 'max-actions-reached' })
       return false
     }
-    remainingBudget -= 1
-    if (!dryRun) await execFn()
+    if (!dryRun) {
+      // Earlier reads may be minutes old (GraphQL/pagination for every issue). Re-read the
+      // latest issue state, labels, comments, events, and canonical issues immediately before
+      // writing, and cancel the write whenever the fresh decision differs.
+      let fresh
+      try {
+        fresh = await revalidate()
+      } catch (err) {
+        fresh = { action: 'skip', reason: `revalidate-failed:${err?.status || err?.message || 'error'}` }
+      }
+      if (fresh.action !== entry.action) {
+        skipped.push({ issue: entry.issue, kind: entry.kind, reason: `revalidated:${fresh.reason}` })
+        return false
+      }
+      remainingBudget -= 1
+      await exec(fresh)
+    } else {
+      remainingBudget -= 1
+    }
     actions.push({ ...entry, dryRun })
     return true
+  }
+
+  const fetchIssueOrNull = async (num) => {
+    try {
+      const { data } = await githubJson(`${base}/repos/${repo}/issues/${String(num)}`, reqOpts)
+      if (!data || typeof data !== 'object') {
+        throw new Error(`Invalid issue response from GitHub API for #${num}`)
+      }
+      return data
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 410) return null
+      throw err
+    }
+  }
+
+  const fetchFreshIssue = async (num) => {
+    const fresh = await fetchIssueOrNull(num)
+    // Fail closed unless the fresh payload is unmistakably this issue.
+    if (!fresh || Number(fresh.number) !== Number(num) || typeof fresh.state !== 'string') return null
+    return fresh
+  }
+
+  const revalidateDuplicate = async (issueNumber, expectedCanonicals) => {
+    const freshIssue = await fetchFreshIssue(issueNumber)
+    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
+    const [timelineEvents, comments] = await Promise.all([
+      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/timeline?per_page=100`, reqOpts),
+      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
+    ])
+    const canonicalNumbers = extractCanonicalIssueNumbers({ issue: freshIssue, timelineEvents, comments })
+    if (canonicalNumbers.join(',') !== expectedCanonicals.join(',')) {
+      return { action: 'skip', reason: 'canonical-changed' }
+    }
+    const freshCanonicals = new Map()
+    for (const num of canonicalNumbers) freshCanonicals.set(num, await fetchIssueOrNull(num))
+    const nativeLinkedOpenPrCheck = await fetchIssueNativeLinkedOpenPrs({
+      apiBase: base,
+      repo,
+      issueNumber,
+      token,
+      allowedOrigin,
+      fetchImpl,
+    })
+    return evaluateDuplicateIssue({
+      issue: freshIssue,
+      canonicalNumbers,
+      canonicalIssuesByNum: freshCanonicals,
+      openPrReferencedIssues,
+      nativeLinkedOpenPrCheck,
+      timelineEvents,
+    })
+  }
+
+  const revalidateNeedsInfo = async (issueNumber) => {
+    const freshIssue = await fetchFreshIssue(issueNumber)
+    if (!freshIssue) return { action: 'skip', reason: 'issue-unavailable' }
+    const [events, comments] = await Promise.all([
+      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/events?per_page=100`, reqOpts),
+      paginate(`${base}/repos/${repo}/issues/${String(issueNumber)}/comments?per_page=100`, reqOpts),
+    ])
+    const nativeLinkedOpenPrCheck = await fetchIssueNativeLinkedOpenPrs({
+      apiBase: base,
+      repo,
+      issueNumber,
+      token,
+      allowedOrigin,
+      fetchImpl,
+    })
+    return evaluateNeedsInfoIssue({
+      issue: freshIssue,
+      events,
+      comments,
+      openPrReferencedIssues,
+      nativeLinkedOpenPrCheck,
+      now,
+      warnAfterDays,
+      closeAfterWarnDays,
+    })
   }
 
   // 1. Run `duplicate` cleanup first so issues carrying both `duplicate` and `needs-info`
@@ -1024,16 +1120,7 @@ export async function runIssueHousekeeping({
     const canonicalNumbers = extractCanonicalIssueNumbers({ issue, timelineEvents, comments })
     for (const num of canonicalNumbers) {
       if (canonicalCache.has(num)) continue
-      try {
-        const { data } = await githubJson(`${base}/repos/${repo}/issues/${String(num)}`, reqOpts)
-        if (!data || typeof data !== 'object') {
-          throw new Error(`Invalid canonical issue response from GitHub API for #${num}`)
-        }
-        canonicalCache.set(num, data)
-      } catch (err) {
-        if (err?.status === 404 || err?.status === 410) canonicalCache.set(num, null)
-        else throw err
-      }
+      canonicalCache.set(num, await fetchIssueOrNull(num))
     }
     let verdict = evaluateDuplicateIssue({
       issue,
@@ -1054,17 +1141,21 @@ export async function runIssueHousekeeping({
       })
     }
     if (verdict.action === 'close') {
-      const acted = await takeAction({ kind: 'duplicate', action: 'close', issue: issue.number, ...verdict }, async () => {
-        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
-          ...reqOpts,
-          method: 'POST',
-          body: { body: buildDuplicateCloseComment(verdict.canonicalNumbers) },
-        })
-        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}`, {
-          ...reqOpts,
-          method: 'PATCH',
-          body: { state: 'closed', state_reason: 'not_planned' },
-        })
+      const expectedCanonicals = [...verdict.canonicalNumbers]
+      const acted = await takeAction({ kind: 'duplicate', action: 'close', issue: issue.number, ...verdict }, {
+        revalidate: () => revalidateDuplicate(issue.number, expectedCanonicals),
+        exec: async () => {
+          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
+            ...reqOpts,
+            method: 'POST',
+            body: { body: buildDuplicateCloseComment(expectedCanonicals) },
+          })
+          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}`, {
+            ...reqOpts,
+            method: 'PATCH',
+            body: { state: 'closed', state_reason: 'not_planned' },
+          })
+        },
       })
       if (acted) closedIssues.add(issue.number)
     } else {
@@ -1106,25 +1197,31 @@ export async function runIssueHousekeeping({
       })
     }
     if (verdict.action === 'warn') {
-      await takeAction({ kind: 'needs-info', action: 'warn', issue: issue.number, ...verdict }, async () => {
-        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
-          ...reqOpts,
-          method: 'POST',
-          body: { body: buildNeedsInfoWarnComment(closeAfterWarnDays, warnAfterDays) },
-        })
+      await takeAction({ kind: 'needs-info', action: 'warn', issue: issue.number, ...verdict }, {
+        revalidate: () => revalidateNeedsInfo(issue.number),
+        exec: async () => {
+          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
+            ...reqOpts,
+            method: 'POST',
+            body: { body: buildNeedsInfoWarnComment(closeAfterWarnDays, warnAfterDays) },
+          })
+        },
       })
     } else if (verdict.action === 'close') {
-      await takeAction({ kind: 'needs-info', action: 'close', issue: issue.number, ...verdict }, async () => {
-        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
-          ...reqOpts,
-          method: 'POST',
-          body: { body: buildNeedsInfoCloseComment() },
-        })
-        await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}`, {
-          ...reqOpts,
-          method: 'PATCH',
-          body: { state: 'closed', state_reason: 'not_planned' },
-        })
+      await takeAction({ kind: 'needs-info', action: 'close', issue: issue.number, ...verdict }, {
+        revalidate: () => revalidateNeedsInfo(issue.number),
+        exec: async () => {
+          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}/comments`, {
+            ...reqOpts,
+            method: 'POST',
+            body: { body: buildNeedsInfoCloseComment() },
+          })
+          await githubJson(`${base}/repos/${repo}/issues/${String(issue.number)}`, {
+            ...reqOpts,
+            method: 'PATCH',
+            body: { state: 'closed', state_reason: 'not_planned' },
+          })
+        },
       })
     } else {
       skipped.push({ kind: 'needs-info', issue: issue.number, reason: verdict.reason })

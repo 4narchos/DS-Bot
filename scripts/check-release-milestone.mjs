@@ -52,7 +52,15 @@ function itemHasLabel(item, targetLower) {
 }
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u
-const CLOSING_KEYWORD_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/giu
+// Whitespace inside one Markdown paragraph: spaces/tabs plus at most one soft line break.
+// A blank line (paragraph break) or a stripped-line sentinel never joins two tokens, so the
+// positive and negated closing patterns share exactly the same paragraph boundary.
+const SOFT_WS1 = '(?:[ \\t]+(?:\\r?\\n[ \\t]*)?|\\r?\\n[ \\t]*)'
+const SOFT_WS0 = '(?:[ \\t]*(?:\\r?\\n[ \\t]*)?)'
+const CLOSING_KEYWORD_RE = new RegExp(
+  `\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:${SOFT_WS0}:${SOFT_WS0}|${SOFT_WS1})(?:([A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+))?#(\\d+)\\b`,
+  'giu',
+)
 
 /** Parse a semver string (with optional leading "v"). Returns null when invalid. */
 export function parseSemver(raw) {
@@ -154,16 +162,16 @@ const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/u
 const SETEXT_UNDERLINE_RE = /^ {0,3}(?:=+|-+)[ \t]*$/u
 const STRIPPED_LINE_BOUNDARY = '\x1f'
 const CLOSING_ISSUE_REF = '(?:[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?#\\d+\\b'
-const CLOSING_ADV = '(?:(?:fully|yet|completely|actually|auto|automatically|still)[ \\t]+)?(?:auto[- ])?'
+const CLOSING_ADV = `(?:(?:fully|yet|completely|actually|auto|automatically|still)${SOFT_WS1})?(?:auto[- ])?`
 const ANY_CLOSING_VERB = '(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)'
 const BARE_CLOSING_VERB = '(?:close|fix|resolve)'
-const REF_SEP = '(?:[ \\t]*:[ \\t]*|[ \\t]+)'
+const REF_SEP = `(?:${SOFT_WS0}:${SOFT_WS0}|${SOFT_WS1})`
 const NEGATED_CLOSING_START =
-  `(?:(?:\\b(?:does[ \\t]+not|doesn['’]t|do[ \\t]+not|don['’]t|did[ \\t]+not|didn['’]t|will[ \\t]+not|won['’]t|would[ \\t]+not|wouldn['’]t|should[ \\t]+not|shouldn['’]t|cannot|can['’]t|not|never|neither)[ \\t]+${CLOSING_ADV})|(?:暂不|不会|并未|并不|不是|并非|未|不)[ \\t]*)${ANY_CLOSING_VERB}${REF_SEP}${CLOSING_ISSUE_REF}`
+  `(?:(?:\\b(?:does${SOFT_WS1}not|doesn['’]t|do${SOFT_WS1}not|don['’]t|did${SOFT_WS1}not|didn['’]t|will${SOFT_WS1}not|won['’]t|would${SOFT_WS1}not|wouldn['’]t|should${SOFT_WS1}not|shouldn['’]t|cannot|can['’]t|not|never|neither)${SOFT_WS1}${CLOSING_ADV})|(?:暂不|不会|并未|并不|不是|并非|未|不)${SOFT_WS0})${ANY_CLOSING_VERB}${REF_SEP}${CLOSING_ISSUE_REF}`
 const NEGATED_CLOSING_CONT =
-  `(?:(?:(?:,[ \\t]*|[ \\t]+)(?:or|nor)(?:[ \\t]+(?:does|do|did|will)(?:[ \\t]+it)?)?[ \\t]+|[ \\t]*\\/[ \\t]*|[ \\t]*(?:或|或者)[ \\t]*|、[ \\t]*)(?:${CLOSING_ADV}${ANY_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF}` +
+  `(?:(?:(?:,${SOFT_WS0}|${SOFT_WS1})(?:or|nor)(?:${SOFT_WS1}(?:does|do|did|will)(?:${SOFT_WS1}it)?)?${SOFT_WS1}|${SOFT_WS0}\\/${SOFT_WS0}|${SOFT_WS0}(?:或|或者)${SOFT_WS0}|、${SOFT_WS0})(?:${CLOSING_ADV}${ANY_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF}` +
   `|` +
-  `(?:,[ \\t]*(?:and[ \\t]+)?|[ \\t]+and[ \\t]+|，[ \\t]*(?:和|及|以及)?[ \\t]*|[ \\t]*(?:和|及|以及)[ \\t]*)(?:${CLOSING_ADV}${BARE_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF})`
+  `(?:,${SOFT_WS0}(?:and${SOFT_WS1})?|${SOFT_WS1}and${SOFT_WS1}|，${SOFT_WS0}(?:和|及|以及)?${SOFT_WS0}|${SOFT_WS0}(?:和|及|以及)${SOFT_WS0})(?:${CLOSING_ADV}${BARE_CLOSING_VERB}${REF_SEP})?${CLOSING_ISSUE_REF})`
 const NEGATED_CLOSING_RE = new RegExp(`${NEGATED_CLOSING_START}(?:${NEGATED_CLOSING_CONT})*`, 'giu')
 
 function stripInlineCodeAndHtmlComments(text, sentinel = STRIPPED_LINE_BOUNDARY) {
@@ -336,13 +344,13 @@ export function stripMarkdownCode(text, { stripBlockquotes = false, sentinel = S
 
     const continuesParagraph = paragraphOpen && opened === 0
     const leaf = classifyMarkdownLeaf(line.slice(pos), continuesParagraph && unmatched.length === 0)
-    // Only lines carrying an explicit `>` marker count as quoted text; a lazy continuation line
-    // after a blockquote keeps its author-written closing keywords.
-    const hasQuoteMarker = containers.some((c) => c.type === 'quote')
     if (unmatched.length > 0 && continuesParagraph && (leaf.kind === 'paragraph' || leaf.kind === 'indented')) {
       // Lazy paragraph continuation keeps every unmatched container open.
       containers.push(...unmatched)
     }
+    // Decide quote membership only after lazy containers are restored: a lazy continuation line
+    // without its own `>` marker still belongs to the blockquote paragraph (CommonMark §5.1).
+    const inQuote = containers.some((c) => c.type === 'quote')
     // An indented line only continues an open paragraph; otherwise it is an indented code block.
     const nextParagraphOpen = leaf.kind === 'paragraph' || (leaf.kind === 'indented' && continuesParagraph)
 
@@ -351,7 +359,7 @@ export function stripMarkdownCode(text, { stripBlockquotes = false, sentinel = S
       cleanedLines.push(rawLine)
       continue
     }
-    if (stripBlockquotes && hasQuoteMarker) {
+    if (stripBlockquotes && inQuote) {
       paragraphOpen = nextParagraphOpen
       cleanedLines.push(sentinel)
       continue
@@ -475,7 +483,11 @@ export function sanitizeClosingText(text, targetSubjects = []) {
     }))]
     : []
   const codeStripped = stripMarkdownCode(text, { stripBlockquotes: true, sentinel: STRIPPED_LINE_BOUNDARY })
-  const negatedStripped = codeStripped.replace(NEGATED_CLOSING_RE, STRIPPED_LINE_BOUNDARY)
+  const negatedStripped = codeStripped.replace(
+    NEGATED_CLOSING_RE,
+    // Keep the line structure intact when a negated phrase spans a soft line break.
+    (match) => match.split('\n').map(() => STRIPPED_LINE_BOUNDARY).join('\n'),
+  )
   return negatedStripped
     .split(/\r?\n/u)
     .map((line) => {
