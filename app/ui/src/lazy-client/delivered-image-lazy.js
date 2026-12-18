@@ -3,16 +3,17 @@ import { createElement as h } from 'react'
 import { t } from '../../../../ds-bot/src/client/i18n.js'
 import { createCompactLazy } from './compact-lazy.js'
 
-const loadDeliveredImage = () => import('../delivered-image.js')
 const DELIVERED_IMAGE_RE = /\/delivered-image(?:-[^/?#]+)?\.js(?:$|[?#])/i
 
 export const DeliveredImage = createCompactLazy({
   name: 'delivered-image',
-  load: loadDeliveredImage,
+  load: () => import('../delivered-image.js'),
   chunkPattern: DELIVERED_IMAGE_RE,
   pick: m => m.DeliveredImage,
   getFallback: props => props?.card ?? null,
 })
+
+const loadDeliveredImage = () => import('../delivered-image.js')
 
 export const UserImageThumb = createCompactLazy({
   name: 'user-image-thumb',
