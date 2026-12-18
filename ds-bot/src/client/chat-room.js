@@ -70,8 +70,8 @@ const DEFAULT_HOLD_OWNER = Symbol('default-hold')
 const holdOwners = new Set()
 const inlineTransitionOwners = new Set()
 const touchedPanes = new Map()
-const supersededOwners = new WeakSet()
-const canWriteLeft = owner => owner === undefined || (owner !== null && !supersededOwners.has(owner) && (leftOwner === null || leftOwner === owner))
+const leftStack = []
+const canWriteLeft = owner => owner === undefined || (owner !== null && (leftOwner === null || leftOwner === owner))
 
 const clearColumnLeft = (clearTransition = false) => {
   if (typeof document === 'undefined') return
@@ -101,15 +101,20 @@ export const chatRoom = {
   /** The margin the Bot panel takes on the right, in px, or null for the shell's own. */
   setRight(width) { margin('right', width, roomRule().style) },
   /** Claim ownership of the left-column offset; supersedes any previous holder. */
-  claimLeft(owner) {
+  claimLeft(owner, onRestore) {
     if (owner === undefined || owner === null) return false
-    if (leftOwner === null && typeof owner === 'object') supersededOwners.delete(owner)
-    if (typeof owner === 'object' && supersededOwners.has(owner)) return false
+    const idx = leftStack.findIndex(entry => entry.owner === owner)
+    if (idx !== -1) {
+      // Already tracked: update restore callback, but never allow a superseded
+      // lower-stack owner to steal ownership back from a live newer owner.
+      if (onRestore !== undefined) leftStack[idx].onRestore = onRestore
+      return leftOwner === owner
+    }
     const prev = leftOwner
     const superseded = prev !== null && prev !== owner
+    leftStack.push({ owner, onRestore })
     leftOwner = owner
     if (superseded) {
-      if (typeof prev === 'object') supersededOwners.add(prev)
       const hadRuleHold = holdOwners.delete(prev)
       const hadInlineTransition = inlineTransitionOwners.delete(prev)
       clearColumnLeft(hadInlineTransition)
@@ -123,15 +128,44 @@ export const chatRoom = {
     return owner !== undefined && owner !== null && leftOwner === owner
   },
   /**
-   * Release the left-column offset while `owner` is the active holder,
-   * or unconditionally when `owner` is omitted (`undefined`, legacy unscoped reset).
+   * Release the left-column offset while `owner` is tracked (or active),
+   * handing ownership back to the most recent remaining live owner if any,
+   * or resetting unconditionally when `owner` is omitted (`undefined`).
    */
   releaseLeft(owner) {
-    if (owner === null || (owner !== undefined && leftOwner !== owner)) return false
-    const prev = leftOwner
+    if (owner === null) return false
+    if (owner === undefined) {
+      const prev = leftOwner
+      leftOwner = null
+      leftStack.length = 0
+      const hadRuleHold = prev !== null && holdOwners.delete(prev)
+      const hadInlineTransition = prev !== null && inlineTransitionOwners.delete(prev)
+      if (typeof document !== 'undefined') {
+        clearColumnLeft(hadInlineTransition)
+        restoreTrackedPanes()
+        if (hadRuleHold) clearRuleHoldIfIdle()
+        margin('left', null, roomRule().style)
+        document.documentElement?.style?.setProperty('--bt-left-inset', '0px')
+      }
+      return true
+    }
+    const idx = leftStack.findIndex(entry => entry.owner === owner)
+    if (idx !== -1) leftStack.splice(idx, 1)
+    if (leftOwner !== owner) return false
+    const hadRuleHold = holdOwners.delete(owner)
+    const hadInlineTransition = inlineTransitionOwners.delete(owner)
+    const next = leftStack.at(-1)
+    if (next !== undefined) {
+      leftOwner = next.owner
+      if (typeof document !== 'undefined') {
+        clearColumnLeft(hadInlineTransition)
+        restoreTrackedPanes()
+        if (hadRuleHold) clearRuleHoldIfIdle()
+      }
+      next.onRestore?.()
+      return true
+    }
     leftOwner = null
-    const hadRuleHold = prev !== null && holdOwners.delete(prev)
-    const hadInlineTransition = prev !== null && inlineTransitionOwners.delete(prev)
     if (typeof document !== 'undefined') {
       clearColumnLeft(hadInlineTransition)
       restoreTrackedPanes()

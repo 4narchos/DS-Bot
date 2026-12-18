@@ -1108,7 +1108,7 @@ export function TeamSidebar(props) {
           }
           chatRoom.finishPanes(roomOwner.current, { restore: false })
         } else if (chatRoom.isLeftOwner(roomOwner.current)) {
-          chatRoom.finishPanes(roomOwner.current, { restore: true })
+          chatRoom.finishPanes(roomOwner.current, { restore: false })
         }
         state.activePanes = []
       },
@@ -1174,12 +1174,26 @@ export function TeamSidebar(props) {
     })
     slideRef.current = state
   }
+  const restoreOwnRoom = () => {
+    const state = slideRef.current
+    if (!state || typeof document === 'undefined') return
+    chatRoom.setLeftInset(modeRef.current === 'hidden' ? 0 : state.finalPushed, roomOwner.current)
+    chatRoom.setLeft(state.finalMargin, roomOwner.current)
+    correctRoom()
+  }
   useLayoutEffect(() => {
-    if (typeof document !== 'undefined' && modeRef.current !== 'hidden') chatRoom.claimLeft(roomOwner.current)
+    const owner = roomOwner.current
+    if (typeof document !== 'undefined' && modeRef.current !== 'hidden') chatRoom.claimLeft(owner, restoreOwnRoom)
+    return () => {
+      const ownsLeft = chatRoom.isLeftOwner(owner)
+      activeDrag.current?.cancel(false)
+      slideRef.current?.stop(ownsLeft)
+      if (typeof document !== 'undefined') chatRoom.releaseLeft(owner)
+    }
   }, [])
   useLayoutEffect(() => {
     if (typeof document === 'undefined') return
-    if (mode !== 'hidden') chatRoom.claimLeft(roomOwner.current)
+    if (mode !== 'hidden') chatRoom.claimLeft(roomOwner.current, restoreOwnRoom)
     const state = slideRef.current
     const current = activeDrag.current
     if (state.initialized && state.finalPushed !== pushed && (current === null || current.settling)) {
@@ -1283,14 +1297,6 @@ export function TeamSidebar(props) {
       clearTimeout(timer)
     }
   }, [mode, shown, pushed, ourWidth, frameSnap.viewport])
-
-  useEffect(() => () => {
-    const owner = roomOwner.current
-    const ownsLeft = chatRoom.isLeftOwner(owner)
-    activeDrag.current?.cancel(false)
-    slideRef.current?.stop(ownsLeft)
-    if (typeof document !== 'undefined') chatRoom.releaseLeft(owner)
-  }, [])
 
   // The edge drag: live while the pointer moves, the column's new state on release.
   // Per frame the drag writes the column's own inline style and each conversation

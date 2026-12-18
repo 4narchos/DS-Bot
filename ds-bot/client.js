@@ -50059,8 +50059,8 @@ var DEFAULT_HOLD_OWNER = /* @__PURE__ */ Symbol("default-hold");
 var holdOwners = /* @__PURE__ */ new Set();
 var inlineTransitionOwners = /* @__PURE__ */ new Set();
 var touchedPanes = /* @__PURE__ */ new Map();
-var supersededOwners = /* @__PURE__ */ new WeakSet();
-var canWriteLeft = (owner) => owner === void 0 || owner !== null && !supersededOwners.has(owner) && (leftOwner === null || leftOwner === owner);
+var leftStack = [];
+var canWriteLeft = (owner) => owner === void 0 || owner !== null && (leftOwner === null || leftOwner === owner);
 var clearColumnLeft = (clearTransition = false) => {
   if (typeof document === "undefined") return;
   for (const col of document.querySelectorAll("[data-bt-center]")) {
@@ -50088,15 +50088,18 @@ var chatRoom = {
     margin("right", width, roomRule().style);
   },
   /** Claim ownership of the left-column offset; supersedes any previous holder. */
-  claimLeft(owner) {
+  claimLeft(owner, onRestore) {
     if (owner === void 0 || owner === null) return false;
-    if (leftOwner === null && typeof owner === "object") supersededOwners.delete(owner);
-    if (typeof owner === "object" && supersededOwners.has(owner)) return false;
+    const idx = leftStack.findIndex((entry) => entry.owner === owner);
+    if (idx !== -1) {
+      if (onRestore !== void 0) leftStack[idx].onRestore = onRestore;
+      return leftOwner === owner;
+    }
     const prev = leftOwner;
     const superseded = prev !== null && prev !== owner;
+    leftStack.push({ owner, onRestore });
     leftOwner = owner;
     if (superseded) {
-      if (typeof prev === "object") supersededOwners.add(prev);
       const hadRuleHold = holdOwners.delete(prev);
       const hadInlineTransition = inlineTransitionOwners.delete(prev);
       clearColumnLeft(hadInlineTransition);
@@ -50110,15 +50113,44 @@ var chatRoom = {
     return owner !== void 0 && owner !== null && leftOwner === owner;
   },
   /**
-   * Release the left-column offset while `owner` is the active holder,
-   * or unconditionally when `owner` is omitted (`undefined`, legacy unscoped reset).
+   * Release the left-column offset while `owner` is tracked (or active),
+   * handing ownership back to the most recent remaining live owner if any,
+   * or resetting unconditionally when `owner` is omitted (`undefined`).
    */
   releaseLeft(owner) {
-    if (owner === null || owner !== void 0 && leftOwner !== owner) return false;
-    const prev = leftOwner;
+    if (owner === null) return false;
+    if (owner === void 0) {
+      const prev = leftOwner;
+      leftOwner = null;
+      leftStack.length = 0;
+      const hadRuleHold2 = prev !== null && holdOwners.delete(prev);
+      const hadInlineTransition2 = prev !== null && inlineTransitionOwners.delete(prev);
+      if (typeof document !== "undefined") {
+        clearColumnLeft(hadInlineTransition2);
+        restoreTrackedPanes();
+        if (hadRuleHold2) clearRuleHoldIfIdle();
+        margin("left", null, roomRule().style);
+        document.documentElement?.style?.setProperty("--bt-left-inset", "0px");
+      }
+      return true;
+    }
+    const idx = leftStack.findIndex((entry) => entry.owner === owner);
+    if (idx !== -1) leftStack.splice(idx, 1);
+    if (leftOwner !== owner) return false;
+    const hadRuleHold = holdOwners.delete(owner);
+    const hadInlineTransition = inlineTransitionOwners.delete(owner);
+    const next = leftStack.at(-1);
+    if (next !== void 0) {
+      leftOwner = next.owner;
+      if (typeof document !== "undefined") {
+        clearColumnLeft(hadInlineTransition);
+        restoreTrackedPanes();
+        if (hadRuleHold) clearRuleHoldIfIdle();
+      }
+      next.onRestore?.();
+      return true;
+    }
     leftOwner = null;
-    const hadRuleHold = prev !== null && holdOwners.delete(prev);
-    const hadInlineTransition = prev !== null && inlineTransitionOwners.delete(prev);
     if (typeof document !== "undefined") {
       clearColumnLeft(hadInlineTransition);
       restoreTrackedPanes();
@@ -83261,7 +83293,7 @@ function TeamSidebar(props) {
           }
           chatRoom.finishPanes(roomOwner.current, { restore: false });
         } else if (chatRoom.isLeftOwner(roomOwner.current)) {
-          chatRoom.finishPanes(roomOwner.current, { restore: true });
+          chatRoom.finishPanes(roomOwner.current, { restore: false });
         }
         state.activePanes = [];
       },
@@ -83322,12 +83354,26 @@ function TeamSidebar(props) {
     });
     slideRef.current = state;
   }
+  const restoreOwnRoom = () => {
+    const state = slideRef.current;
+    if (!state || typeof document === "undefined") return;
+    chatRoom.setLeftInset(modeRef.current === "hidden" ? 0 : state.finalPushed, roomOwner.current);
+    chatRoom.setLeft(state.finalMargin, roomOwner.current);
+    correctRoom();
+  };
   (0, import_react69.useLayoutEffect)(() => {
-    if (typeof document !== "undefined" && modeRef.current !== "hidden") chatRoom.claimLeft(roomOwner.current);
+    const owner = roomOwner.current;
+    if (typeof document !== "undefined" && modeRef.current !== "hidden") chatRoom.claimLeft(owner, restoreOwnRoom);
+    return () => {
+      const ownsLeft = chatRoom.isLeftOwner(owner);
+      activeDrag.current?.cancel(false);
+      slideRef.current?.stop(ownsLeft);
+      if (typeof document !== "undefined") chatRoom.releaseLeft(owner);
+    };
   }, []);
   (0, import_react69.useLayoutEffect)(() => {
     if (typeof document === "undefined") return;
-    if (mode !== "hidden") chatRoom.claimLeft(roomOwner.current);
+    if (mode !== "hidden") chatRoom.claimLeft(roomOwner.current, restoreOwnRoom);
     const state = slideRef.current;
     const current2 = activeDrag.current;
     if (state.initialized && state.finalPushed !== pushed && (current2 === null || current2.settling)) {
@@ -83418,13 +83464,6 @@ function TeamSidebar(props) {
       clearTimeout(timer3);
     };
   }, [mode, shown, pushed, ourWidth, frameSnap.viewport]);
-  (0, import_react69.useEffect)(() => () => {
-    const owner = roomOwner.current;
-    const ownsLeft = chatRoom.isLeftOwner(owner);
-    activeDrag.current?.cancel(false);
-    slideRef.current?.stop(ownsLeft);
-    if (typeof document !== "undefined") chatRoom.releaseLeft(owner);
-  }, []);
   const startDrag = (event) => {
     if (event.button !== 0 || !chatRoom.isLeftOwner(roomOwner.current)) return;
     event.preventDefault();

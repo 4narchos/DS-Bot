@@ -641,6 +641,23 @@ test('committed drag pane left survives settle-window remount, superseded pointe
         for (let now = 16; now <= 1500; now += 16) flushRaf(now)
         assert.equal(readMarginLeft(), '280px', 'initially-hidden instance can claim leftOwner when later opened')
         assert.equal(readLeftInset(), '280px')
+
+        // 6. Reverse unmount: when A and B are both open and newer B unmounts FIRST,
+        // ownership and 280px layout automatically hand back to surviving A without re-rendering A.
+        const visibleRoot2 = createRoot(document.getElementById('m2'))
+        try {
+          await act(async () => {
+            visibleRoot2.render(h(TeamSidebar, makeProps(visiblePref)))
+          })
+          assert.equal(readMarginLeft(), '280px')
+          await act(async () => {
+            visibleRoot2.unmount()
+          })
+          assert.equal(readMarginLeft(), '280px', 'surviving older visible owner automatically restores margin on reverse unmount')
+          assert.equal(readLeftInset(), '280px')
+        } finally {
+          await act(async () => { visibleRoot2.unmount() })
+        }
       } finally {
         await act(async () => {
           visibleRoot.unmount()
