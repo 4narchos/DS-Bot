@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
@@ -371,9 +371,12 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
     source.indexOf('\nfunction startMock()'),
   )
   const verifyPrimaryRuntimeSeal = runInNewContext(fnSource + '\nverifyPrimaryRuntimeSeal', {
+    cpSync,
     existsSync,
     lstatSync,
+    mkdtempSync,
     readdirSync,
+    rmSync,
     dirname,
     join,
     relative,
@@ -431,10 +434,12 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
   assert.ok(passed.checkedEntries > 0)
   assert.equal(passed.codesignVerified, true)
   assert.equal(calls.length, 2)
-  assert.equal(calls[0].cmd, pyBin)
+  assert.notEqual(calls[0].cmd, pyBin, 'probe runs on a disposable copy, never directly inside the supplied bundle')
+  assert.match(calls[0].cmd, /primary-runtime\/dependencies\/python\/bin\/python3$/u)
   assert.equal(calls[0].args.includes('-B'), false, 'must not pass -B so real runtime bytecode behavior is tested')
-  assert.equal(calls[0].args[0], '-c')
-  assert.match(calls[0].args[1], /\bjson\b.*\bcsv\b.*\bhashlib\b/u)
+  assert.equal(calls[0].args[0], '-I', 'must pass -I so host user-site packages cannot mask missing bundled packages')
+  assert.equal(calls[0].args[1], '-c')
+  assert.match(calls[0].args[2], /\bjson\b.*\bcsv\b.*\bhashlib\b/u)
   assert.equal('PYTHONDONTWRITEBYTECODE' in calls[0].opts.env, false)
   assert.equal('pythondontwritebytecode' in calls[0].opts.env, false)
   assert.equal('PYTHONPYCACHEPREFIX' in calls[0].opts.env, false)
@@ -444,23 +449,26 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
   assert.equal(calls[1].cmd, 'codesign')
   assert.deepEqual(plain(calls[1].args), ['--verify', '--deep', '--strict', appPath])
 
-  // Fails when python creates a new .pyc inside primary-runtime.
-  const leakedPyc = join(dirname(pyMod), '__pycache__', 'sample.cpython-312.pyc')
+  // Fails when python creates a new .pyc inside primary-runtime, and leaves the supplied bundle untouched.
+  const origCacheDir = join(dirname(pyMod), '__pycache__')
+  const probeRootOf = cmd => resolve(cmd, '..', '..', '..', '..')
   assert.throws(
     () => verifyPrimaryRuntimeSeal(mainExe, {
       platform: 'darwin',
       cwd: work,
       log() {},
       spawnSyncImpl: (cmd) => {
-        if (cmd === pyBin) {
-          mkdirSync(dirname(leakedPyc), { recursive: true })
-          writeFileSync(leakedPyc, 'pyc')
+        if (cmd !== 'codesign') {
+          const probePyc = join(probeRootOf(cmd), 'dependencies', 'python', 'lib', 'python3.12', '__pycache__', 'sample.cpython-312.pyc')
+          mkdirSync(dirname(probePyc), { recursive: true })
+          writeFileSync(probePyc, 'pyc')
         }
         return { status: 0, signal: null, stdout: '', stderr: '' }
       },
     }),
     /primary-runtime mutated during bundled Python imports.*: added/u,
   )
+  assert.equal(existsSync(origCacheDir), false, 'failed write-enabled probe must leave the original bundle untouched')
 
   // Fails when python modifies an existing file inside primary-runtime.
   assert.throws(
@@ -469,12 +477,16 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
       cwd: work,
       log() {},
       spawnSyncImpl: (cmd) => {
-        if (cmd === pyBin) writeFileSync(leakedPyc, 'rewritten-pyc')
+        if (cmd !== 'codesign') {
+          const probeMod = join(probeRootOf(cmd), 'dependencies', 'python', 'lib', 'python3.12', 'sample.py')
+          writeFileSync(probeMod, 'x = 2\n')
+        }
         return { status: 0, signal: null, stdout: '', stderr: '' }
       },
     }),
     /primary-runtime mutated during bundled Python imports.*: modified/u,
   )
+  assert.equal(readFileSync(pyMod, 'utf8'), 'x = 1\n', 'original bundle file stays untouched after failed probe')
 
   // Fails when python deletes an existing file inside primary-runtime.
   assert.throws(
@@ -483,12 +495,16 @@ test('verifyPrimaryRuntimeSeal enforces immutable primary-runtime without -B or 
       cwd: work,
       log() {},
       spawnSyncImpl: (cmd) => {
-        if (cmd === pyBin) rmSync(leakedPyc)
+        if (cmd !== 'codesign') {
+          const probeMod = join(probeRootOf(cmd), 'dependencies', 'python', 'lib', 'python3.12', 'sample.py')
+          rmSync(probeMod)
+        }
         return { status: 0, signal: null, stdout: '', stderr: '' }
       },
     }),
     /primary-runtime mutated during bundled Python imports.*: removed/u,
   )
+  assert.equal(existsSync(pyMod), true, 'original bundle file is never deleted by failed probe')
 
   // Fails when codesign fails on darwin.
   assert.throws(
@@ -525,9 +541,12 @@ test('verifyPrimaryRuntimeSeal runs real macOS codesign --verify --deep --strict
     source.indexOf('\nfunction startMock()'),
   )
   const verifyPrimaryRuntimeSeal = runInNewContext(fnSource + '\nverifyPrimaryRuntimeSeal', {
+    cpSync,
     existsSync,
     lstatSync,
+    mkdtempSync,
     readdirSync,
+    rmSync,
     dirname,
     join,
     relative,

@@ -344,31 +344,47 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
   } = options
   const resources = platform === 'darwin' ? resolve(app, '..', '..', 'Resources') : join(dirname(app), 'resources')
   const runtimeRoot = join(resources, 'primary-runtime')
-  const pythonPath = join(runtimeRoot, 'dependencies', 'python', ...(platform === 'win32' ? ['python.exe'] : ['bin', 'python3']))
+  const pythonRel = join('dependencies', 'python', ...(platform === 'win32' ? ['python.exe'] : ['bin', 'python3']))
+  const pythonPath = join(runtimeRoot, pythonRel)
   if (!existsSync(runtimeRoot) || !existsSync(pythonPath)) {
     return { skipped: true, checkedEntries: 0, codesignVerified: false }
   }
-  const before = snapshotPrimaryRuntime(runtimeRoot)
-  const cleanEnv = Object.fromEntries(
-    Object.entries(env).filter(([key]) => !/^(?:PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX|PYTHONHOME|PYTHONPATH)$/iu.test(key)),
-  )
-  const pythonResult = spawnSyncImpl(pythonPath, ['-c', imports], {
-    cwd,
-    env: cleanEnv,
-    encoding: 'utf8',
-    timeout: 120_000,
-  })
-  if (pythonResult.error || pythonResult.status !== 0) {
-    throw new Error(`bundled Python import check failed (exit ${String(pythonResult.status)}, signal ${String(pythonResult.signal)}): ${pythonResult.error?.message ?? ''}\n${pythonResult.stderr ?? ''}`)
-  }
-  const after = snapshotPrimaryRuntime(runtimeRoot)
-  const added = [...after.keys()].filter(path => !before.has(path)).sort()
-  const removed = [...before.keys()].filter(path => !after.has(path)).sort()
-  const modified = [...after.keys()].filter(path => before.has(path) && before.get(path) !== after.get(path)).sort()
-  if (added.length > 0 || removed.length > 0 || modified.length > 0) {
-    const sample = (label, list) => (list.length === 0 ? null : `${label} (${String(list.length)}): ${list.slice(0, 10).join(', ')}`)
-    const summary = [sample('added', added), sample('removed', removed), sample('modified', modified)].filter(Boolean).join('; ')
-    throw new Error(`primary-runtime mutated during bundled Python imports (ensure prepare-runtime precompiled .pyc on the target platform/arch): ${summary}`)
+  // Run the write-enabled Python probe against a disposable copy of primary-runtime
+  // so a failing check never mutates an installed signed app bundle in place.
+  const probeTmp = mkdtempSync(join(tmpdir(), 'ds-bot-runtime-seal-'))
+  const probeRoot = join(probeTmp, 'primary-runtime')
+  const probePython = join(probeRoot, pythonRel)
+  let checkedEntries = 0
+  try {
+    cpSync(runtimeRoot, probeRoot, { recursive: true, verbatimSymlinks: true })
+    const before = snapshotPrimaryRuntime(probeRoot)
+    checkedEntries = before.size
+    const cleanEnv = Object.fromEntries(
+      Object.entries(env).filter(([key]) => !/^(?:PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX|PYTHONHOME|PYTHONPATH)$/iu.test(key)),
+    )
+    // Pass `-I` (isolated mode: ignores user site-packages and PYTHON* env vars)
+    // WITHOUT `-B`, so Python still tries to write `.pyc` if any bundled bytecode
+    // is missing or stale and cannot be masked by host user-site packages.
+    const pythonResult = spawnSyncImpl(probePython, ['-I', '-c', imports], {
+      cwd,
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 120_000,
+    })
+    if (pythonResult.error || pythonResult.status !== 0) {
+      throw new Error(`bundled Python import check failed (exit ${String(pythonResult.status)}, signal ${String(pythonResult.signal)}): ${pythonResult.error?.message ?? ''}\n${pythonResult.stderr ?? ''}`)
+    }
+    const after = snapshotPrimaryRuntime(probeRoot)
+    const added = [...after.keys()].filter(path => !before.has(path)).sort()
+    const removed = [...before.keys()].filter(path => !after.has(path)).sort()
+    const modified = [...after.keys()].filter(path => before.has(path) && before.get(path) !== after.get(path)).sort()
+    if (added.length > 0 || removed.length > 0 || modified.length > 0) {
+      const sample = (label, list) => (list.length === 0 ? null : `${label} (${String(list.length)}): ${list.slice(0, 10).join(', ')}`)
+      const summary = [sample('added', added), sample('removed', removed), sample('modified', modified)].filter(Boolean).join('; ')
+      throw new Error(`primary-runtime mutated during bundled Python imports (ensure prepare-runtime precompiled .pyc on the target platform/arch): ${summary}`)
+    }
+  } finally {
+    rmSync(probeTmp, { recursive: true, force: true, maxRetries: 5 })
   }
   let codesignVerified = false
   if (platform === 'darwin') {
@@ -385,8 +401,8 @@ function verifyPrimaryRuntimeSeal(app, options = {}) {
       codesignVerified = true
     }
   }
-  log(`check-packed: primary-runtime stayed immutable across ${String(before.size)} entries after Python imports${codesignVerified ? ' and macOS codesign passed' : ''}`)
-  return { skipped: false, checkedEntries: before.size, codesignVerified }
+  log(`check-packed: primary-runtime stayed immutable across ${String(checkedEntries)} entries after Python imports${codesignVerified ? ' and macOS codesign passed' : ''}`)
+  return { skipped: false, checkedEntries, codesignVerified }
 }
 
 function startMock() {
