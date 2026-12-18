@@ -1031,3 +1031,85 @@ test('Chinese host templates cover stopped-reading-input, mid-run stops, and kee
     off()
   }
 })
+
+const zhLocale = () => {
+  const dicts = new Map()
+  return installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+}
+
+test('a JSON message the host cut at 500 characters reads as text, never as a raw JSON body', () => {
+  // turns.js rememberFailure keeps only the first 500 characters, so a long ACP
+  // JSON-RPC error loses its closing quote and its host guidance tail.
+  const long = 'the requested model is not available for this account and region '.repeat(12)
+  const raw = `Antigravity did not switch to the model gemini-4-neon: {"error":{"code":-32603,"message":"Internal error: ${long}`.slice(0, 500)
+  const english = extractProviderReason(raw, 'LOCAL_AGENT_MODEL')
+  assert.ok(english.startsWith('Antigravity did not switch to the model gemini-4-neon: Internal error: the requested model'), english)
+  assert.doesNotMatch(english, /[{}"]/)
+  // An escape the cut split in half never leaks its backslash.
+  const split = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"line one\\nline \\"two\\" \\u00'
+  assert.equal(extractProviderReason(split, 'LOCAL_AGENT_MODEL'), 'Antigravity did not switch to the model gemini-4-neon: line one line "two"…')
+  // Nothing readable inside: the clean host summary stays, without the JSON junk.
+  const opaque = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"code":-32603,"data":{"stack":"at foo (/x.js:1'
+  assert.equal(extractProviderReason(opaque, 'LOCAL_AGENT_MODEL'), 'Antigravity did not switch to the model gemini-4-neon')
+  const opaqueExit = 'Antigravity exited (1): {"jsonrpc":"2.0","error":{"code":-32603,"data":{"x":1'
+  assert.equal(extractProviderReason(opaqueExit, 'LOCAL_AGENT_EXIT'), 'Antigravity exited (1)')
+  const off = zhLocale()
+  try {
+    const chinese = extractProviderReason(raw, 'LOCAL_AGENT_MODEL')
+    assert.ok(chinese.startsWith('Antigravity 无法切换模型 gemini-4-neon：Internal error: the requested model'), chinese)
+    assert.doesNotMatch(chinese, /[{}"]/)
+    assert.equal(extractProviderReason(opaque, 'LOCAL_AGENT_MODEL'), 'Antigravity 无法切换模型 gemini-4-neon。请在 Bot 设置中更换模型')
+    assert.equal(extractProviderReason(opaqueExit, 'LOCAL_AGENT_EXIT'), 'Antigravity 意外退出（1）')
+  } finally {
+    off()
+  }
+})
+
+test('Claude "stopped reading input" keeps its meaning when stderr carries JSON or HTML', () => {
+  const json = 'Claude Code stopped reading input: write EPIPE: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+  const page = 'Claude Code stopped reading input: write EPIPE: <html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>'
+  const tags = 'Claude Code stopped reading input: write EPIPE: <p>upstream <b>closed</b> the stream</p>'
+  assert.equal(extractProviderReason(json, 'LOCAL_AGENT_EXIT'), 'Claude Code stopped reading input: Overloaded')
+  assert.equal(extractProviderReason(page, 'LOCAL_AGENT_EXIT'), 'Claude Code stopped reading input: 502 Bad Gateway')
+  assert.equal(extractProviderReason(tags, 'LOCAL_AGENT_EXIT'), 'Claude Code stopped reading input: write EPIPE: upstream closed the stream')
+  const off = zhLocale()
+  try {
+    assert.equal(extractProviderReason(json, 'LOCAL_AGENT_EXIT'), 'Claude Code 停止读取输入：Overloaded')
+    assert.equal(extractProviderReason(page, 'LOCAL_AGENT_EXIT'), 'Claude Code 停止读取输入：502 Bad Gateway')
+    assert.equal(extractProviderReason(tags, 'LOCAL_AGENT_EXIT'), 'Claude Code 停止读取输入：write EPIPE: upstream closed the stream')
+  } finally {
+    off()
+  }
+})
+
+test('removing a running local agent profile reads in Chinese on the desktop card', () => {
+  const raw = 'Antigravity stopped: the local agent profile was removed.'
+  const reasonOf = tree => walk(tree, node => node.props?.['data-provider-reason'] !== undefined).map(textOf)
+  assert.equal(shouldShowProviderReason('LOCAL_AGENT_MISSING', undefined, raw), true)
+  // Other LOCAL_AGENT_MISSING messages stay as before: the headline says it all.
+  assert.equal(shouldShowProviderReason('LOCAL_AGENT_MISSING', undefined, 'Unknown local agent acp-x'), false)
+  assert.deepEqual(reasonOf(cell({ code: 'LOCAL_AGENT_MISSING', message: raw }).render()), [raw])
+  const off = zhLocale()
+  try {
+    assert.equal(extractProviderReason(raw, 'LOCAL_AGENT_MISSING'), 'Antigravity 已停止：运行中移除了本地 Agent 配置')
+    const side = cell({ code: 'LOCAL_AGENT_MISSING', message: raw })
+    const tree = side.render()
+    assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), '本地 Agent 不可用，请检查安装状态或换个模型。')
+    assert.deepEqual(reasonOf(tree), ['Antigravity 已停止：运行中移除了本地 Agent 配置'])
+    assert.ok(side.tech(tree).includes(raw), 'Technical details keeps the verbatim English host message')
+    assert.deepEqual(reasonOf(cell({ code: 'LOCAL_AGENT_MISSING', message: 'Unknown local agent acp-x' }).render()), [])
+    scope = ''
+    cursor = 0
+    const group = expand(GroupFailureEvent({ reply: { kind: 'failed', code: 'LOCAL_AGENT_MISSING', text: raw }, bot: { id: 'chief', name: 'Chief' } }))
+    assert.deepEqual(reasonOf(group), ['Antigravity 已停止：运行中移除了本地 Agent 配置'])
+  } finally {
+    off()
+  }
+})

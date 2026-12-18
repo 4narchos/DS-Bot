@@ -649,3 +649,19 @@ test('localAgentHostText matches only local-agent rules in zh/zh-TW and leaves u
     off()
   }
 })
+
+test('localAgentHostText never prints a doubled period before the Traditional Chinese guidance', async () => {
+  await loadAllLocales()
+  const mock = fakeLocale('zh-TW')
+  const off = installLocale(mock)
+  try {
+    const text = localAgentHostText('Antigravity did not switch to the model gemini-4-neon: Model not supported.')
+    assert.match(text, /^Antigravity 無法切換模型 gemini-4-neon：Model not supported。請/)
+    assert.doesNotMatch(text, /[.。]{2}/)
+    mock.setActive('zh')
+    const simplified = localAgentHostText('Antigravity did not switch to the model gemini-4-neon: Model not supported.')
+    assert.equal(simplified, 'Antigravity 无法切换模型 gemini-4-neon：Model not supported。请在 Bot 设置中更换模型')
+  } finally {
+    off()
+  }
+})

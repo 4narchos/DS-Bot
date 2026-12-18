@@ -3490,8 +3490,10 @@ export const HOST_ERRORS = [
 // into generic form-validation or settings-error rules (e.g. "… is required").
 export const LOCAL_AGENT_HOST_ERRORS = [
   [/^(.+?) did not switch to the model (.+?): ([\s\S]+?)(?:\.\s*Pick another model in the Bot's settings\.?)?$/, '$1 无法切换模型 $2：$3。请在 Bot 设置中更换模型'],
+  [/^(.+?) did not switch to the model (.+?)\.?$/, '$1 无法切换模型 $2。请在 Bot 设置中更换模型'],
   [/^(.+?) did not switch to a (.+?) mode, so the turn did not start(?:\.\s*Pick a permission preset for this Session\.?)?$/, '$1 无法切换到 $2 权限模式，本轮未启动。请为该会话选择权限预设'],
   [/^(.+?) could not start: ([\s\S]+)$/, '$1 启动失败：$2'],
+  [/^(.+?) could not start\.?$/, '$1 启动失败'],
   [/^(.+?) closed while starting\.?$/, '$1 启动过程中意外退出'],
   [/^(.+?) session closed while opening\.?$/, '$1 会话打开过程中意外关闭'],
   [/^(.+?) session closed before opening\.?$/, '$1 会话尚未打开即已关闭'],
@@ -3503,6 +3505,7 @@ export const LOCAL_AGENT_HOST_ERRORS = [
   [/^(.+?) worker is closed\.?$/, '$1 进程已关闭'],
   [/^(.+?) stalled: no activity before the local-agent idle timeout\.?$/, '$1 长时间无响应，已空闲超时'],
   [/^(.+?) stopped reading input: ([\s\S]+)$/, '$1 停止读取输入：$2'],
+  [/^(.+?) stopped reading input\.?$/, '$1 停止读取输入'],
   [/^(.+?) stopped: the local agent configuration changed\.?$/, '$1 已停止：运行中修改了本地 Agent 配置'],
   [/^(.+?) stopped: the local agent profile was removed\.?$/, '$1 已停止：运行中移除了本地 Agent 配置'],
   [/^(.+?) stopped: the account on this route changed\.?$/, '$1 已停止：运行中切换了该线路的账号'],

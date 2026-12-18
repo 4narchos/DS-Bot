@@ -373,8 +373,9 @@ export function hostText(message) {
 }
 
 // A detail that already ends with a period must not print a doubled one once the
-// localized guidance follows it ("…model not found.。请在 Bot 设置中更换模型").
-const joinLocalizedSentence = text => text.replace(/[.。]+\s*(?=请)/g, '。').replace(/。。+/g, '。')
+// localized guidance follows it ("…model not found.。请在 Bot 设置中更换模型"), in
+// Simplified and Traditional (請) Chinese alike.
+const joinLocalizedSentence = text => text.replace(/[.。]+\s*(?=[请請])/g, '。').replace(/。。+/g, '。')
 
 // Local-agent host failure messages match only dedicated local-agent rules, never static UI
 // labels or generic form-validation HOST_ERRORS (e.g. "… is required"); unmatched text stays raw.

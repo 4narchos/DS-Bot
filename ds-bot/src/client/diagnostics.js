@@ -1,7 +1,7 @@
 // What went wrong in this browser, for Settings → Feedback and the report it builds.
 // Calls whose failures the interface swallows (polls, previews) still land here.
 import { localAgentHostText, t, language } from './i18n.js'
-import { LOCAL_AGENT_HOST_REASON_CODES, PROVIDER_REASON_MAX as PROVIDER_REASON_MAX_CLIENT, extractFailureReason } from '../shared/failure-reason.js'
+import { LOCAL_AGENT_HOST_REASON_CODES, LOCAL_AGENT_PROFILE_REMOVED, PROVIDER_REASON_MAX as PROVIDER_REASON_MAX_CLIENT, extractFailureReason } from '../shared/failure-reason.js'
 
 const MAX = 30
 // The same failure again within this window bumps a count instead of a new line.
@@ -151,10 +151,13 @@ export function extractProviderReason(raw, code, status) {
 }
 
 // Whether showing the extracted provider reason directly in the UI clarifies the error.
-export function shouldShowProviderReason(code, status) {
+// `message` lets a code that usually says it all show the one message that adds why:
+// a running local agent whose profile the user removed.
+export function shouldShowProviderReason(code, status, message) {
   if (isAuthLikeFailure(code, status)) return false
   if (typeof code !== 'string' || code === '') return true
   if (DETAIL_BEARING_CODES.has(code) || /^HTTP_\d{3}$/.test(code)) return true
+  if (code === 'LOCAL_AGENT_MISSING') return typeof message === 'string' && LOCAL_AGENT_PROFILE_REMOVED.test(message.trim())
   return !Object.hasOwn(FAILURES, code)
 }
 

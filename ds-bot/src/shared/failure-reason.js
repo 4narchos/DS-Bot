@@ -22,7 +22,10 @@ export const LOCAL_AGENT_FAILURE_CODES = new Set([
 
 // Codes whose raw messages run through the host wrapper/extraction path: sign-in,
 // quota and busy messages never embed JSON payloads or stderr tails.
+// LOCAL_AGENT_MISSING joins for the mid-run route stop below; its other messages
+// match no wrapper and fall back to the plain extraction.
 export const LOCAL_AGENT_HOST_REASON_CODES = new Set([
+  'LOCAL_AGENT_MISSING',
   'LOCAL_AGENT_EXIT',
   'LOCAL_AGENT_MODEL',
   'LOCAL_AGENT_MODE',
@@ -36,11 +39,17 @@ export const LOCAL_AGENT_HOST_REASON_CODES = new Set([
 export const LOCAL_AGENT_DETAIL_WRAPPERS = [
   /^(.+? did not switch to the model .+?:\s+)([\s\S]+?)(\.\s*Pick another model in the Bot's settings\.?)?$/,
   /^(.+? could not start:\s+)([\s\S]+)()$/,
+  /^(.+? stopped reading input:\s+)([\s\S]+)()$/,
   /^(.+? exited with code [^:]+:\s+)([\s\S]+)()$/,
   /^(.+? exited on [^:]+:\s+)([\s\S]+)()$/,
   /^(.+? exited \([^)]+\):\s+)([\s\S]+)()$/,
   /^(.+? exited:\s+)([\s\S]+)()$/,
 ]
+
+// The mid-run route stop of adapter.js closeRoute when the user removes a running
+// local agent profile: the one LOCAL_AGENT_MISSING message whose words add to the
+// card's headline ("not available") by saying why.
+export const LOCAL_AGENT_PROFILE_REMOVED = /\bstopped: the local agent profile was removed\.?\s*$/
 
 export const PROVIDER_REASON_MAX = 180
 
@@ -96,22 +105,39 @@ export function jsonEmbeddedReason(text) {
     return ''
   } catch {
     const match = /"(?:message|msg|detail)"\s*:\s*"((?:[^"\\]|\\.)+)"/.exec(candidate)
-    if (match === null) return ''
-    try {
-      return JSON.parse(`"${match[1]}"`)
-    } catch {
-      return match[1]
-    }
+    if (match !== null) return decodeJsonString(match[1])
+    // The host cut the message mid-string (turns.js keeps 500 characters): the
+    // string never closes. Its complete escapes still decode; a half escape drops.
+    const cut = /"(?:message|msg|detail)"\s*:\s*"((?:[^"\\]|\\(?:u[0-9a-fA-F]{4}|[^u]))*)(?:\\(?:u[0-9a-fA-F]{0,3})?)?$/.exec(candidate)
+    if (cut === null) return ''
+    const partial = decodeJsonString(cut[1]).trim()
+    return partial === '' ? '' : `${partial}…`
+  }
+}
+
+const decodeJsonString = (body) => {
+  try {
+    return JSON.parse(`"${body}"`)
+  } catch {
+    return body
   }
 }
 
 // A gateway error page (nginx/Cloudflare 502/413) reads as its <title>, or as its
 // text when there is none. Returns '' for non-HTML text.
+// Like a JSON body, the page may follow a prefix that ends in a colon or a space
+// ("write EPIPE: <html>…"); the page's words win over the prefix.
 export function htmlEmbeddedReason(text) {
-  if (!/^\s*<(?:!doctype|html|head|body)\b/i.test(text)) return ''
-  const title = /<title[^>]*>([^<]+)<\/title>/i.exec(text)?.[1]?.trim()
-  return title ?? text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+  const start = text.search(/<(?:!doctype|html|head|body)\b/i)
+  if (start < 0 || (start > 0 && !/[:\s]$/.test(text.slice(0, start)))) return ''
+  const page = text.slice(start)
+  const title = /<title[^>]*>([^<]+)<\/title>/i.exec(page)?.[1]?.trim()
+  return title || stripHtmlTags(page)
 }
+
+// Tag-free readable text; a tag the host cut in half drops too.
+const stripHtmlTags = text => text.replace(/<[^>]*>/g, ' ').replace(/<[^>]*$/, ' ').replace(/\s+/g, ' ').trim()
+const HTML_TAG = /<\/?[a-z][a-z0-9-]*(?:\s[^<>]*)?\/?>/i
 
 const structuredReason = text => jsonEmbeddedReason(text) || htmlEmbeddedReason(text)
 
@@ -186,7 +212,12 @@ export function extractLocalAgentDetail(message) {
     const match = pattern.exec(stripped)
     if (match === null) continue
     const [, prefix, inner] = match
-    const cleanedInner = dropHostGuidance(extractEmbeddedReason(inner) || inner.trim().replace(/\s+/g, ' '))
+    let cleanedInner = dropHostGuidance(extractEmbeddedReason(inner) || inner.trim().replace(/\s+/g, ' '))
+    // Stray markup in a stderr tail reads as its text.
+    if (HTML_TAG.test(cleanedInner)) cleanedInner = stripHtmlTags(cleanedInner)
+    // A payload with nothing readable left (an opaque or cut JSON body) is junk on a
+    // card: the host summary alone stays, without its dangling colon.
+    if (cleanedInner === '' || /^[{[]/.test(cleanedInner)) return prefix.replace(/:\s*$/, '').trim()
     // The wrapper's trailing group only ever holds the host guidance tail, which drops
     // like everywhere else: the card's own fix carries it, and Chinese re-adds its copy.
     return `${prefix}${cleanedInner}`.replace(/\s+/g, ' ').trim()

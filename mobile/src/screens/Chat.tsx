@@ -798,14 +798,16 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const providerNameFor = (provider?: string) => (team?.models ?? []).find(model => model.ref.split('/')[0] === provider)?.providerName ?? provider ?? ''
   const providerName = botBlocked !== undefined ? providerNameFor(botBlocked.provider) : ''
   // The current turn failure of this chat's part, from the host's `bot.failures`
-  // (turns.js rememberFailure). A failure a later turn already superseded — or one
-  // `bot.blocked` already reports — must not double as a second card.
+  // (turns.js rememberFailure). A failure a later turn already superseded — or the one
+  // `bot.blocked` already reports — must not double as a second card, and a page still
+  // on an older part shows none: the host's turn count is the current part's.
   const chatFailure = useMemo(
     () => (bot === undefined ? undefined : currentChatFailure(
       bot.failures,
       sessionId,
       team?.botTails?.[bot.id]?.latestTurn ?? bot.latestTurn,
-      directChatBlock(bot)?.sessionId,
+      directChatBlock(bot),
+      bot.sessionId,
     )),
     [bot, team?.botTails, sessionId],
   )
@@ -819,7 +821,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const tailSpecs = useMemo(() => buildTailCards({
     ...(botBlocked !== undefined && bot !== undefined ? { blocked: { bot, ...(providerName !== '' ? { providerName } : {}) } } : {}),
     ...(chatFailure !== undefined && bot?.name !== undefined
-      ? { failure: { failure: chatFailure, botName: bot.name, ...(failureProviderName !== '' ? { providerName: failureProviderName } : {}) } }
+      ? { failure: { failure: chatFailure, botId: bot.id, botName: bot.name, sessionId, ...(failureProviderName !== '' ? { providerName: failureProviderName } : {}) } }
       : {}),
     computerAsks,
     ...(computerHold !== undefined ? { computerHold } : {}),

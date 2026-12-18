@@ -421,7 +421,7 @@ export function learningTitle(proposal: LearningProposal): string {
 // The desktop's repair card copy (turn-error.js) lives in failure-copy.ts so the
 // unit tests exercise it without the React Native import chain.
 export { blockedActions, failureText, offersModelFix } from './failure-copy.ts'
-import { blockedActions, failureText, offersModelFix } from './failure-copy.ts'
+import { blockedActions, blockedFailureMessage, failureCardActions, failureText } from './failure-copy.ts'
 
 export function BlockedBody({ bot, onOpenProviders, onOpenBotDetails, onTopUp, p }: {
   bot: Bot
@@ -433,8 +433,9 @@ export function BlockedBody({ bot, onOpenProviders, onOpenBotDetails, onTopUp, p
   const blocked = bot.blocked!
   const actions = blockedActions(blocked, blocked.provider ?? '')
   // The title already names the failure by its code; the reason line only earns its
-  // place when the upstream message says more (its extracted/localized detail).
-  const message = bot.failures?.[blocked.sessionId ?? '']?.message
+  // place when the upstream message says more (its extracted/localized detail). A
+  // later failure of the part has its own card: its message never lands under this title.
+  const message = blockedFailureMessage(blocked, bot.failures)
   const reason = message !== undefined && message.trim() !== '' ? failureReasonText(message, blocked.code, blocked.status) : ''
   return (
     <View>
@@ -451,21 +452,39 @@ export function BlockedBody({ bot, onOpenProviders, onOpenBotDetails, onTopUp, p
 // A turn failure the Bot does not sit blocked on (a local agent that would not switch
 // models, a transient service error): the same repair card shows what went wrong from
 // `bot.failures`, which keeps the upstream message `bot.blocked` never carries.
-export function FailureBody({ failure, providerName, onOpenBotDetails, p }: {
+export function FailureBody({ failure, botId, sessionId, onOpenBotDetails, call, p }: {
   failure: { code?: string; message?: string; provider?: string; status?: number }
-  providerName: string
+  botId: string
+  sessionId: string
   onOpenBotDetails: () => void
+  call: Call
   p: Palette
 }) {
+  const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
+  const [error, setError] = useState('')
   const reason = failure.message !== undefined && failure.message.trim() !== '' ? failureReasonText(failure.message, failure.code, failure.status) : ''
+  const actions = failureCardActions(failure.code, Platform.OS)
+  // A paused turn goes on through the desktop card's Continue (channel.js `resume`).
+  const resume = () => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    setError('')
+    call('resume', { botId, sessionId })
+      .catch((failed: Error) => setError(failed?.message ?? String(failed)))
+      .finally(() => { busyRef.current = false; setBusy(false) })
+  }
   return (
     <View>
       {reason !== '' ? <Text selectable style={[type.small, { color: p.ink2 }]}>{reason}</Text> : null}
-      {offersModelFix(failure.code) ? (
-        <View style={styles.answerRow}>
-          <DeepViewButton label={t('Pick another model')} variant="secondary" onPress={onOpenBotDetails} p={p} />
+      {actions.resume || actions.modelFix ? (
+        <View style={reason !== '' ? styles.answerRow : styles.answerRowNoMargin}>
+          {actions.resume ? <DeepViewButton label={busy ? t('Continuing…') : t('Continue')} variant="primary" disabled={busy} onPress={resume} p={p} /> : null}
+          {actions.modelFix ? <DeepViewButton label={t('Pick another model')} variant="secondary" onPress={onOpenBotDetails} p={p} /> : null}
         </View>
       ) : null}
+      {error !== '' ? <Text accessibilityRole="alert" style={[type.small, { color: p.danger, marginTop: 8 }]}>{error}</Text> : null}
     </View>
   )
 }
@@ -524,8 +543,8 @@ export function PendingTailCard({ spec, p, indent = false, onOpenConnector, onVi
     case 'failure':
       return (
         <DeepViewCard variant="active" tone="alert" indent={indent} p={p}
-          title={failureText(spec.failure.code ?? '', spec.botName, spec.providerName ?? spec.failure.provider ?? '', spec.failure.status)}>
-          <FailureBody failure={spec.failure} providerName={spec.providerName ?? spec.failure.provider ?? ''} p={p}
+          title={failureText(spec.failure.code ?? '', spec.botName, spec.providerName ?? spec.failure.provider ?? '', spec.failure.status, { canContinue: failureCardActions(spec.failure.code, Platform.OS).resume })}>
+          <FailureBody failure={spec.failure} botId={spec.botId} sessionId={spec.sessionId} call={call} p={p}
             onOpenBotDetails={() => onOpenBotDetails?.()} />
         </DeepViewCard>
       )

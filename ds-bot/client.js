@@ -3539,8 +3539,10 @@ var init_zh = __esm({
     ];
     LOCAL_AGENT_HOST_ERRORS = [
       [/^(.+?) did not switch to the model (.+?): ([\s\S]+?)(?:\.\s*Pick another model in the Bot's settings\.?)?$/, "$1 无法切换模型 $2：$3。请在 Bot 设置中更换模型"],
+      [/^(.+?) did not switch to the model (.+?)\.?$/, "$1 无法切换模型 $2。请在 Bot 设置中更换模型"],
       [/^(.+?) did not switch to a (.+?) mode, so the turn did not start(?:\.\s*Pick a permission preset for this Session\.?)?$/, "$1 无法切换到 $2 权限模式，本轮未启动。请为该会话选择权限预设"],
       [/^(.+?) could not start: ([\s\S]+)$/, "$1 启动失败：$2"],
+      [/^(.+?) could not start\.?$/, "$1 启动失败"],
       [/^(.+?) closed while starting\.?$/, "$1 启动过程中意外退出"],
       [/^(.+?) session closed while opening\.?$/, "$1 会话打开过程中意外关闭"],
       [/^(.+?) session closed before opening\.?$/, "$1 会话尚未打开即已关闭"],
@@ -3552,6 +3554,7 @@ var init_zh = __esm({
       [/^(.+?) worker is closed\.?$/, "$1 进程已关闭"],
       [/^(.+?) stalled: no activity before the local-agent idle timeout\.?$/, "$1 长时间无响应，已空闲超时"],
       [/^(.+?) stopped reading input: ([\s\S]+)$/, "$1 停止读取输入：$2"],
+      [/^(.+?) stopped reading input\.?$/, "$1 停止读取输入"],
       [/^(.+?) stopped: the local agent configuration changed\.?$/, "$1 已停止：运行中修改了本地 Agent 配置"],
       [/^(.+?) stopped: the local agent profile was removed\.?$/, "$1 已停止：运行中移除了本地 Agent 配置"],
       [/^(.+?) stopped: the account on this route changed\.?$/, "$1 已停止：运行中切换了该线路的账号"],
@@ -27776,7 +27779,7 @@ var init_i18n = __esm({
     fill = (text, params) => params ? text.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match) : text;
     service = null;
     bound = null;
-    joinLocalizedSentence = (text) => text.replace(/[.。]+\s*(?=请)/g, "。").replace(/。。+/g, "。");
+    joinLocalizedSentence = (text) => text.replace(/[.。]+\s*(?=[请請])/g, "。").replace(/。。+/g, "。");
     dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? "en-US";
     labels = null;
   }
@@ -29157,6 +29160,7 @@ var LOCAL_AGENT_FAILURE_CODES = /* @__PURE__ */ new Set([
   "LOCAL_AGENT_SESSION_LOST"
 ]);
 var LOCAL_AGENT_HOST_REASON_CODES = /* @__PURE__ */ new Set([
+  "LOCAL_AGENT_MISSING",
   "LOCAL_AGENT_EXIT",
   "LOCAL_AGENT_MODEL",
   "LOCAL_AGENT_MODE",
@@ -29165,11 +29169,13 @@ var LOCAL_AGENT_HOST_REASON_CODES = /* @__PURE__ */ new Set([
 var LOCAL_AGENT_DETAIL_WRAPPERS = [
   /^(.+? did not switch to the model .+?:\s+)([\s\S]+?)(\.\s*Pick another model in the Bot's settings\.?)?$/,
   /^(.+? could not start:\s+)([\s\S]+)()$/,
+  /^(.+? stopped reading input:\s+)([\s\S]+)()$/,
   /^(.+? exited with code [^:]+:\s+)([\s\S]+)()$/,
   /^(.+? exited on [^:]+:\s+)([\s\S]+)()$/,
   /^(.+? exited \([^)]+\):\s+)([\s\S]+)()$/,
   /^(.+? exited:\s+)([\s\S]+)()$/
 ];
+var LOCAL_AGENT_PROFILE_REMOVED = /\bstopped: the local agent profile was removed\.?\s*$/;
 var PROVIDER_REASON_MAX = 180;
 var CLASS_PREFIX = /^(?:BadRequestError|AuthenticationError|PermissionDeniedError|NotFoundError|ConflictError|UnprocessableEntityError|RateLimitError|InternalServerError|APIConnectionError|APIError|LlmError|Error)\s*:\s*/i;
 var STATUS_PREFIX = /^(?:(?:HTTP\s*)?\d{3})(?::\s*|\s+)/i;
@@ -29213,19 +29219,29 @@ function jsonEmbeddedReason(text) {
     return "";
   } catch {
     const match = /"(?:message|msg|detail)"\s*:\s*"((?:[^"\\]|\\.)+)"/.exec(candidate);
-    if (match === null) return "";
-    try {
-      return JSON.parse(`"${match[1]}"`);
-    } catch {
-      return match[1];
-    }
+    if (match !== null) return decodeJsonString(match[1]);
+    const cut = /"(?:message|msg|detail)"\s*:\s*"((?:[^"\\]|\\(?:u[0-9a-fA-F]{4}|[^u]))*)(?:\\(?:u[0-9a-fA-F]{0,3})?)?$/.exec(candidate);
+    if (cut === null) return "";
+    const partial = decodeJsonString(cut[1]).trim();
+    return partial === "" ? "" : `${partial}…`;
   }
 }
+var decodeJsonString = (body) => {
+  try {
+    return JSON.parse(`"${body}"`);
+  } catch {
+    return body;
+  }
+};
 function htmlEmbeddedReason(text) {
-  if (!/^\s*<(?:!doctype|html|head|body)\b/i.test(text)) return "";
-  const title = /<title[^>]*>([^<]+)<\/title>/i.exec(text)?.[1]?.trim();
-  return title ?? text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const start = text.search(/<(?:!doctype|html|head|body)\b/i);
+  if (start < 0 || start > 0 && !/[:\s]$/.test(text.slice(0, start))) return "";
+  const page = text.slice(start);
+  const title = /<title[^>]*>([^<]+)<\/title>/i.exec(page)?.[1]?.trim();
+  return title || stripHtmlTags(page);
 }
+var stripHtmlTags = (text) => text.replace(/<[^>]*>/g, " ").replace(/<[^>]*$/, " ").replace(/\s+/g, " ").trim();
+var HTML_TAG = /<\/?[a-z][a-z0-9-]*(?:\s[^<>]*)?\/?>/i;
 var structuredReason = (text) => jsonEmbeddedReason(text) || htmlEmbeddedReason(text);
 var stripRequestId = (text) => text.replace(/\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i, "");
 function extractEmbeddedReason(rawText, { code } = {}) {
@@ -29286,7 +29302,9 @@ function extractLocalAgentDetail(message) {
     const match = pattern.exec(stripped);
     if (match === null) continue;
     const [, prefix, inner] = match;
-    const cleanedInner = dropHostGuidance(extractEmbeddedReason(inner) || inner.trim().replace(/\s+/g, " "));
+    let cleanedInner = dropHostGuidance(extractEmbeddedReason(inner) || inner.trim().replace(/\s+/g, " "));
+    if (HTML_TAG.test(cleanedInner)) cleanedInner = stripHtmlTags(cleanedInner);
+    if (cleanedInner === "" || /^[{[]/.test(cleanedInner)) return prefix.replace(/:\s*$/, "").trim();
     return `${prefix}${cleanedInner}`.replace(/\s+/g, " ").trim();
   }
   return null;
@@ -29433,10 +29451,11 @@ function extractProviderReason(raw, code, status) {
   const text = HOST_REASON_CODES.has(code) ? localAgentHostText(extracted) : extracted;
   return text.length > PROVIDER_REASON_MAX ? `${text.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : text;
 }
-function shouldShowProviderReason(code, status) {
+function shouldShowProviderReason(code, status, message) {
   if (isAuthLikeFailure(code, status)) return false;
   if (typeof code !== "string" || code === "") return true;
   if (DETAIL_BEARING_CODES.has(code) || /^HTTP_\d{3}$/.test(code)) return true;
+  if (code === "LOCAL_AGENT_MISSING") return typeof message === "string" && LOCAL_AGENT_PROFILE_REMOVED.test(message.trim());
   return !Object.hasOwn(FAILURES, code);
 }
 var knownFailure = (code) => Object.hasOwn(FAILURES, code ?? "") ? t(FAILURES[code]) : void 0;
@@ -77118,7 +77137,7 @@ function turnErrorSignature(e) {
   if (!e || typeof e !== "object") return "unknown\0\0";
   const c = typeof e.code === "string" ? e.code.trim() : "";
   const s = e.status != null && e.status !== "" ? String(e.status) : "";
-  const reason = shouldShowProviderReason(c, e.status) ? extractProviderReason(e.message, c, e.status) : "";
+  const reason = shouldShowProviderReason(c, e.status, e.message) ? extractProviderReason(e.message, c, e.status) : "";
   const detail = reason !== "" ? reason : (() => {
     const m = normErrMsg(e.message);
     return m !== "" ? `h:${hashText(m)}` : "";
@@ -77639,7 +77658,7 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster);
   const status = data.status ?? blocked?.status;
   const text = failureText(data.code, { name: bot?.name ?? t("This Bot"), provider: providerName(roster, provider), status });
-  const extractedReason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : "";
+  const extractedReason = shouldShowProviderReason(data.code, status, data.message) ? extractProviderReason(data.message, data.code, status) : "";
   const reason = extractedReason !== "" && extractedReason !== text ? extractedReason : "";
   const facts2 = failureFacts(data, blocked);
   const current2 = bot !== void 0 && (currentPart(bot) === sessionId || groupOwner !== void 0) && !later;
@@ -77825,7 +77844,7 @@ function GroupFailureEvent({ reply, bot }) {
   const [copied, setCopied] = (0, import_react60.useState)(false);
   const reason = failureLabelWithStatus(reply.code, reply.status, reply.text);
   const hint = groupFailureHint(reply.code);
-  const extracted = shouldShowProviderReason(reply.code, reply.status) ? extractProviderReason(reply.text, reply.code, reply.status) : "";
+  const extracted = shouldShowProviderReason(reply.code, reply.status, reply.text) ? extractProviderReason(reply.text, reply.code, reply.status) : "";
   const detail = extracted !== "" && extracted !== reason ? extracted : "";
   const facts2 = failureFacts({
     code: reply.code,
@@ -84565,7 +84584,7 @@ function whenText(time) {
 function entrySummary(entry) {
   if (entry.source === "turn") {
     const label = failureLabel(entry.code, entry.text, entry.status);
-    if (shouldShowProviderReason(entry.code, entry.status)) {
+    if (shouldShowProviderReason(entry.code, entry.status, entry.text)) {
       const detail = extractProviderReason(entry.text, entry.code, entry.status);
       if (detail !== "" && detail !== label) return `${label}: ${detail}`;
     }

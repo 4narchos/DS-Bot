@@ -373,6 +373,8 @@ const MOBILE_ZH: Record<string, string> = {
   'Could not finish signing in. Please try again.': '未能完成登录，请重试。',
   'Could not reach the sign-in server. Check your network and try again.': '无法连接登录服务器，请检查网络后重试。',
   'Could not open this link.': '无法打开该链接。',
+  '{name} paused because tool calls kept failing or repeating. Reply with guidance.': '{name} 的工具调用连续失败或重复循环，已自动暂停。回复指导即可继续。',
+  '{name} paused after switching conversation parts several times without stopping. Reply with guidance.': '{name} 已连续多次自动换段仍未结束，已自动暂停。回复指导即可继续。',
 }
 
 const systemZh = (): boolean => {
@@ -406,7 +408,7 @@ export function t(key: string, params?: Record<string, string | number>): string
 
 // A detail that already ends with a period must not print a doubled one once the
 // localized guidance follows it (mirrors i18n.js joinLocalizedSentence on the desktop).
-const joinLocalizedSentence = (text: string) => text.replace(/[.。]+\s*(?=请)/g, '。').replace(/。。+/g, '。')
+const joinLocalizedSentence = (text: string) => text.replace(/[.。]+\s*(?=[请請])/g, '。').replace(/。。+/g, '。')
 
 // Local-agent host failure messages reuse the desktop local-agent rules in Chinese
 // and fall back verbatim for unknown reasons.

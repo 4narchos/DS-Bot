@@ -1,9 +1,12 @@
 import { t } from '../../ui/i18n.ts'
+import { canCallEndpoint } from '../../../../ds-bot/src/shared/browser-endpoints.js'
 
 // The desktop's repair card (turn-error.js) failure copy, in pure functions so the
 // phone's pending cards and the unit tests share one implementation. Keep in step
 // with ds-bot/src/client/turn-error.js failureText / fixesFor.
-export function failureText(code: string, name: string, provider: string, status?: number): string {
+// `canContinue: false` drops the Continue guidance of a paused turn where the card
+// cannot offer the button (a browser may not call `resume`).
+export function failureText(code: string, name: string, provider: string, status?: number, { canContinue = true }: { canContinue?: boolean } = {}): string {
   switch (code) {
     case 'MISSING_CREDENTIAL': return t("{name}'s model has no API key yet.", { name })
     case 'INVALID_CREDENTIAL': return t('This API key is not in the right format.')
@@ -43,8 +46,12 @@ export function failureText(code: string, name: string, provider: string, status
     case 'LOCAL_AGENT_MODEL': return t('The local agent could not switch to that model. Pick another model.')
     case 'LOCAL_AGENT_MODE': return t('The local agent could not switch to the selected permission mode.')
     case 'MODEL_SWITCH_COMPACTION_FAILED': return t('The conversation could not be compacted for this model. Try again or choose another model.')
-    case 'TURN_PAUSED_LOOP': return t('{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.', { name })
-    case 'TURN_PAUSED_SWITCH_LIMIT': return t('{name} paused after switching conversation parts several times without stopping. Reply with guidance or click Continue.', { name })
+    case 'TURN_PAUSED_LOOP': return canContinue
+      ? t('{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.', { name })
+      : t('{name} paused because tool calls kept failing or repeating. Reply with guidance.', { name })
+    case 'TURN_PAUSED_SWITCH_LIMIT': return canContinue
+      ? t('{name} paused after switching conversation parts several times without stopping. Reply with guidance or click Continue.', { name })
+      : t('{name} paused after switching conversation parts several times without stopping. Reply with guidance.', { name })
     default: return t('This turn failed.')
   }
 }
@@ -68,20 +75,60 @@ const MODEL_FIX_CODES = new Set([
 
 export const offersModelFix = (code?: string): boolean => code !== undefined && MODEL_FIX_CODES.has(code)
 
+const PAUSED_CODES = new Set(['TURN_PAUSED_LOOP', 'TURN_PAUSED_SWITCH_LIMIT'])
+
+// The buttons a failure card carries on this platform: another model where that is
+// the fix, and Continue for a paused turn where the phone may call `resume` (the
+// desktop card's Continue, turn-error.js).
+export function failureCardActions(code: string | undefined, platformOs: string): { modelFix: boolean; resume: boolean } {
+  return {
+    modelFix: offersModelFix(code),
+    resume: code !== undefined && PAUSED_CODES.has(code) && canCallEndpoint('resume', platformOs),
+  }
+}
+
+type FailureEntry = { turn?: number; code?: string; message?: string; provider?: string; status?: number; at?: number }
+type BlockedRef = { code?: string; sessionId?: string; at?: number }
+
+// turns.js records one failure twice, back to back: rememberFailure (`bot.failures`)
+// then blockBot (`bot.blocked`), each stamped with Date.now(). A later failure of the
+// same part rewrites `bot.failures` alone when its code does not block, so only the
+// same code stamped at the same moment is the failure the block reports.
+const SAME_FAILURE_MS = 2_000
+
+function failureOfBlock(failure: FailureEntry | undefined, blocked: BlockedRef | undefined): boolean {
+  if (failure === undefined || blocked === undefined || failure.code !== blocked.code) return false
+  // Older hosts stamp no time: the matching code is the only evidence.
+  if (typeof failure.at !== 'number' || typeof blocked.at !== 'number') return true
+  return Math.abs(blocked.at - failure.at) <= SAME_FAILURE_MS
+}
+
+// The upstream message of the failure `bot.blocked` reports, or undefined once a
+// later failure of its part replaced it in `bot.failures`.
+export function blockedFailureMessage(blocked: BlockedRef | undefined, failures: Record<string, FailureEntry> | undefined): string | undefined {
+  if (blocked?.sessionId === undefined) return undefined
+  const failure = failures?.[blocked.sessionId]
+  return failureOfBlock(failure, blocked) ? failure?.message : undefined
+}
+
 // The current failure of a chat part, as Chat.tsx derives it from `bot.failures`
 // (turns.js rememberFailure): keyed by part session, superseded once a later turn
-// runs, and never doubled when `bot.blocked` already reports the same session.
+// runs, and never doubled when `bot.blocked` already reports that very failure.
+// `hostSessionId` is the Bot's current part: the host counts turns per part, so a page
+// still on an older part cannot compare its failure with the new part's turns.
 export function currentChatFailure(
-  failures: Record<string, { turn?: number; code?: string; message?: string; provider?: string; status?: number; at?: number }> | undefined,
+  failures: Record<string, FailureEntry> | undefined,
   sessionId: string,
   latestTurn: number | undefined,
-  blockedSessionId: string | undefined,
+  blocked: BlockedRef | undefined,
+  hostSessionId?: string,
 ): { code?: string; message?: string; provider?: string; status?: number } | undefined {
+  if (hostSessionId !== undefined && hostSessionId !== sessionId) return undefined
   const entries = Object.entries(failures ?? {}).filter(([, failure]) => typeof failure?.code === 'string')
   if (entries.length === 0) return undefined
   const current = entries.filter(([partSessionId, failure]) => {
     if (partSessionId !== sessionId) return false
-    if (partSessionId === blockedSessionId) return false
+    if (partSessionId === blocked?.sessionId && failureOfBlock(failure, blocked)) return false
     const turn = failure.turn
     return !(typeof turn === 'number' && turn >= 1 && typeof latestTurn === 'number' && latestTurn > turn)
   })
