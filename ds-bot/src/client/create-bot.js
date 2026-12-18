@@ -9,6 +9,7 @@ import { Dialog } from './ui/dialog.js'
 import { createPayload, freshBotName, startModel } from './bot-draft.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { defaultPreset, presetState } from './agent-preset.js'
+import { FolderMenu } from './folder-menu.js'
 import { ModelMenu, useAgentModels } from './model-menu.js'
 import { CliList, ReadingModels, RunModeSwitch, useLocalAgents } from './agent-cards.js'
 import { agentAvatar, modelsFor, routeOf } from './agent-routes.js'
@@ -22,7 +23,7 @@ const randomLook = (avoid = {}) => {
   return { shape: pick(shapes), color: pick(colors) }
 }
 
-// The new-Bot form: what it runs on, then look, name and model. Nothing exists until Create.
+// The new-Bot form: look, identity, workspace, then engine and model. Nothing exists until Create.
 // `inline` drops the pane's header for a form shown inside Settings.
 export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBack, onCreated, inline = false }) {
   const [look, setLook] = useState(() => randomLook())
@@ -49,6 +50,8 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const [reading, readModels] = useAgentModels(actions)
   const [role, setRole] = useState('')
   const [instructions, setInstructions] = useState('')
+  const [workDir, setWorkDir] = useState('')
+  const [extraDirs, setExtraDirs] = useState([])
   const local = mode === 'local'
   const chosen = local ? agentModel : model
   const chosenEffort = local ? agentEffort : effort
@@ -59,12 +62,16 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const clash = roster.bots.some(bot => bot.name.toLowerCase() === finalName.toLowerCase())
   const problem = nameProblem(finalName)
   const blocked = busy || clash || Boolean(problem) || (local && chosen === '')
+  const runFolder = task => Promise.resolve(task).catch((failure) => {
+    setError(failure?.message ?? String(failure))
+    return false
+  })
   const create = async () => {
     if (blocked) return
     setError('')
     setBusy(true)
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role: inline ? role : undefined, instructions: inline ? instructions : undefined, agentPreset: local ? undefined : pickedPreset, ownLook, sectionId: start?.sectionId }))
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role, instructions, workDir, extraDirs, agentPreset: local ? undefined : pickedPreset, ownLook, sectionId: start?.sectionId }))
       onCreated(bot)
     } catch (failure) {
       setError(failure?.message ?? String(failure))
@@ -97,7 +104,6 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const worn = local && chosen !== '' && !ownLook ? agentAvatar(routeOf(chosen))?.image : undefined
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look
   const card = h('div', { className: 'bt-create-card' },
-    h(RunModeSwitch, { mode, setMode }),
     h('div', { className: 'bt-create-preview' },
       // The key remounts the mark, so every new pick plays the pop.
       h('span', { key: `${look.shape}:${look.color}:${previewLook.image ? 'photo' : ''}`, className: 'bt-create-pop' },
@@ -118,22 +124,37 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
         h('input', { ref: fileRef, type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif', hidden: true, onChange: (event) => { const file = event.target.files?.[0]; event.target.value = ''; upload(file) } }))),
     // The library is a block of its own under the look, not a part of the button row.
     library ? h(AvatarLibraryPanel, { actions, onPick: entry => { setImage(entry.image); setLibrary(false) } }) : null,
+    h('div', { className: 'bt-create-row' },
+      h('label', { className: 'bt-field' },
+        h('span', { className: 'bt-field-label' }, t('Name')),
+        h('input', {
+          className: 'bt-input', autoFocus: !inline, value: name, placeholder: fallbackName, maxLength: 40, 'aria-label': t('Name'),
+          onChange: event => setName(event.target.value),
+          onKeyDown: createOnEnter,
+        }),
+        problem ? h('span', { className: 'bt-note bt-danger' }, hostText(problem))
+          : clash ? h('span', { className: 'bt-note bt-danger' }, t('A Bot named {name} already exists', { name: finalName })) : null),
+      h('label', { className: 'bt-field' },
+        h('span', { className: 'bt-field-label' }, t('Label')),
+        h('input', { className: 'bt-input', value: role, placeholder: t('Research, admin…'), maxLength: 24, 'aria-label': t('Label'), onChange: event => setRole(event.target.value), onKeyDown: createOnEnter }))),
     h('label', { className: 'bt-field' },
-      h('span', { className: 'bt-field-label' }, t('Name')),
-      h('input', {
-        className: 'bt-input', autoFocus: !inline, value: name, placeholder: fallbackName, maxLength: 40, 'aria-label': t('Name'),
-        onChange: event => setName(event.target.value),
-        onKeyDown: createOnEnter,
-      }),
-      problem ? h('span', { className: 'bt-note bt-danger' }, hostText(problem))
-        : clash ? h('span', { className: 'bt-note bt-danger' }, t('A Bot named {name} already exists', { name: finalName })) : null),
-    // Only the Settings entry asks what the Bot does; New chat keeps its short form.
-    inline ? h('label', { className: 'bt-field' },
-      h('span', { className: 'bt-field-label' }, t('Label')),
-      h('input', { className: 'bt-input', value: role, placeholder: t('Research, admin…'), maxLength: 24, 'aria-label': t('Label'), onChange: event => setRole(event.target.value), onKeyDown: createOnEnter })) : null,
-    inline ? h('label', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Instructions')),
-      h('textarea', { className: 'bt-input bt-input-area', value: instructions, placeholder: t('What this Bot is responsible for…'), 'aria-label': t('Instructions'), onChange: event => setInstructions(event.target.value) })) : null,
+      h('textarea', { className: 'bt-input bt-input-area bt-create-instructions', value: instructions, placeholder: t('What this Bot is responsible for…'), 'aria-label': t('Instructions'), onChange: event => setInstructions(event.target.value) })),
+    h('div', { className: 'bt-field' },
+      h('span', { className: 'bt-field-label' }, t('Working folder')),
+      h(FolderMenu, {
+        value: workDir || undefined,
+        extraDirs,
+        multiple: true,
+        wide: true,
+        portalRef,
+        actions,
+        run: runFolder,
+        onCommit: ({ workDir: nextDir = '', extraDirs: nextExtras = [] }) => { setWorkDir(nextDir); setExtraDirs(nextExtras) },
+      })),
+    h('div', { className: 'bt-field' },
+      h('span', { className: 'bt-field-label' }, t('Runs on')),
+      h(RunModeSwitch, { mode, setMode })),
     local ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Local agent')),
       h(CliList, { ...localAgents, selected: routeOf(chosen), onPick: pickAgent, actions })) : null,

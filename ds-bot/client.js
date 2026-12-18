@@ -44581,8 +44581,12 @@ body[data-bt-layout=flat] .bt-claim{margin-left:0}
 .bt-create-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:48px;padding:6px 12px;border-bottom:1px solid var(--bt-line);box-sizing:border-box}
 .bt-create-gap{width:28px}
 .bt-create-title{font-size:14px;line-height:20px;font-weight:500}
-.bt-create-body{flex:1;overflow-y:auto;padding:28px 16px 32px;display:flex;justify-content:center}
-.bt-create-card{width:100%;max-width:400px;display:flex;flex-direction:column;gap:18px;animation:bt-q-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both,bt-veil-in .22s ease-out both}
+.bt-create-body{flex:1;overflow-y:auto;padding:24px 16px 32px;display:flex;justify-content:center;align-items:flex-start}
+.bt-create-card{width:100%;max-width:440px;display:flex;flex-direction:column;gap:16px;animation:bt-q-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both,bt-veil-in .22s ease-out both}
+.bt-create-row{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:10px;align-items:start}
+.bt-input-area.bt-create-instructions{min-height:76px}
+.bt-create-card .bt-seg{width:100%}
+@media (max-width:440px){.bt-create-row{grid-template-columns:minmax(0,1fr)}}
 .bt-create-preview{display:flex;flex-direction:column;align-items:center;gap:10px}
 .bt-create-pop{display:inline-flex;animation:bt-create-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing} both}
 @keyframes bt-create-pop{from{transform:scale(.72);opacity:.4}}
@@ -44730,7 +44734,7 @@ html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel [data-window-drag] 
 .bt-danger{color:var(--bt-danger)}
 
 /* Bot settings: fields, the avatar editor popover, and the details-pane sub-view. */
-.bt-field{display:flex;flex-direction:column;gap:6px}
+.bt-field{display:flex;flex-direction:column;gap:6px;min-width:0}
 .bt-field-label{font-size:13px;line-height:18px;font-weight:500}
 .bt-input{width:100%;box-sizing:border-box;height:36px;border:.5px solid var(--bt-line-2);border-radius:8px;padding:0 11px;background:var(--bt-card);color:var(--bt-ink);font:inherit;font-size:13px;outline:none;transition:border-color .14s ease,box-shadow .14s ease,background-color .14s ease}
 .bt-input:hover:not(:disabled):not(:focus){border-color:color-mix(in srgb,var(--bt-ink) 24%,transparent)}
@@ -68932,7 +68936,7 @@ function startModel(roster) {
   const usable = modelsFor(roster.models).filter((model) => model.needsKey !== true);
   return (usable.find((model) => model.ref === roster.prefs?.defaultBotModel) ?? usable.find((model) => model.ref === roster.defaultModel) ?? usable[0])?.ref ?? "";
 }
-function createPayload({ name, look, image, model, effort, brief, role, instructions, agentPreset, ownLook = false, sectionId }) {
+function createPayload({ name, look, image, model, effort, brief, role, instructions, workDir, extraDirs, agentPreset, ownLook = false, sectionId }) {
   const badge = !image && !ownLook && isLocalRoute(model) ? agentAvatar(String(model).split("/")[0]) : void 0;
   const payload = { name, color: look.color, avatar: image ? { shape: look.shape, image } : badge !== void 0 ? { shape: look.shape, image: badge.image } : { shape: look.shape } };
   if (model) payload.model = model;
@@ -68942,6 +68946,17 @@ function createPayload({ name, look, image, model, effort, brief, role, instruct
   if (cleanRole) payload.role = cleanRole;
   const cleanInstructions = String(instructions ?? "").trim();
   if (cleanInstructions) payload.instructions = cleanInstructions;
+  const cleanWorkDir = String(workDir ?? "").trim();
+  if (cleanWorkDir) payload.workDir = cleanWorkDir;
+  const seenExtras = new Set(cleanWorkDir ? [cleanWorkDir] : []);
+  const cleanExtraDirs = [];
+  for (const dir of extraDirs ?? []) {
+    const clean = String(dir ?? "").trim();
+    if (!clean || seenExtras.has(clean)) continue;
+    seenExtras.add(clean);
+    cleanExtraDirs.push(clean);
+  }
+  if (cleanExtraDirs.length > 0) payload.extraDirs = cleanExtraDirs;
   if (agentPreset !== void 0) payload.agentPreset = agentPreset;
   if (sectionId) payload.sectionId = sectionId;
   return payload;
@@ -70835,7 +70850,8 @@ function FolderMenu({
   onPick,
   onCommit,
   wide = false,
-  disabled = false
+  disabled = false,
+  portalRef
 }) {
   const committedSel = normalizeSelection(value, extraDirs);
   const allowMultiple = multiple && !team && typeof onCommit === "function";
@@ -71051,7 +71067,9 @@ function FolderMenu({
     const isMulti = multiRef.current;
     activeRef.current = false;
     close();
-    void run2(Promise.resolve(actions.folderPick()).then((path2) => {
+    const invoke = typeof run2 === "function" ? run2 : (task) => Promise.resolve(task).catch(() => {
+    });
+    void invoke(Promise.resolve(actions.folderPick()).then((path2) => {
       if (allowMultiple && isMulti) {
         const next = path2 ? applyFolderOp(base, { type: "addMany", paths: [path2], teamPath: tp }) : base;
         if (path2) rememberEntries([path2]);
@@ -71417,7 +71435,7 @@ function FolderMenu({
       { ref: menu, className: `bt-menu bt-model-menu bt-folder-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, role: "menu", "aria-label": team ? t("Team workspace") : t("Working folder"), style: shownPlace, "data-leaving": leaving || void 0 },
       shownView,
       problem2 ? (0, import_react47.createElement)("div", { className: "bt-folder-error", role: "alert" }, problem2) : null
-    ), document.body) : null
+    ), portalRef?.current ?? document.body) : null
   );
 }
 function WorkingFolders({
@@ -71430,7 +71448,8 @@ function WorkingFolders({
   actions,
   run: run2,
   onChange,
-  disabled = false
+  disabled = false,
+  portalRef
 }) {
   const serverSel = normalizeSelection(workDir, extraDirs);
   const serverKey = selectionKey(serverSel);
@@ -71503,6 +71522,7 @@ function WorkingFolders({
     actions,
     run: run2,
     disabled,
+    portalRef,
     onCommit: commit
   } : {
     value: shown.workDir || void 0,
@@ -71512,6 +71532,7 @@ function WorkingFolders({
     actions,
     run: run2,
     disabled,
+    portalRef,
     onPick: (path2) => onChangeRef.current({ workDir: path2 })
   };
   if (compact2) return (0, import_react47.createElement)(FolderMenu, menuProps);
@@ -90892,6 +90913,8 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const [reading, readModels] = useAgentModels(actions);
   const [role, setRole] = (0, import_react83.useState)("");
   const [instructions, setInstructions] = (0, import_react83.useState)("");
+  const [workDir, setWorkDir] = (0, import_react83.useState)("");
+  const [extraDirs, setExtraDirs] = (0, import_react83.useState)([]);
   const local = mode === "local";
   const chosen = local ? agentModel : model;
   const chosenEffort = local ? agentEffort : effort;
@@ -90902,12 +90925,16 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const clash = roster.bots.some((bot) => bot.name.toLowerCase() === finalName.toLowerCase());
   const problem2 = nameProblem(finalName);
   const blocked = busy || clash || Boolean(problem2) || local && chosen === "";
+  const runFolder = (task) => Promise.resolve(task).catch((failure) => {
+    setError(failure?.message ?? String(failure));
+    return false;
+  });
   const create = async () => {
     if (blocked) return;
     setError("");
     setBusy(true);
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role: inline ? role : void 0, instructions: inline ? instructions : void 0, agentPreset: local ? void 0 : pickedPreset, ownLook, sectionId: start?.sectionId }));
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role, instructions, workDir, extraDirs, agentPreset: local ? void 0 : pickedPreset, ownLook, sectionId: start?.sectionId }));
       onCreated(bot);
     } catch (failure) {
       setError(failure?.message ?? String(failure));
@@ -90941,7 +90968,6 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const card = (0, import_react83.createElement)(
     "div",
     { className: "bt-create-card" },
-    (0, import_react83.createElement)(RunModeSwitch, { mode, setMode }),
     (0, import_react83.createElement)(
       "div",
       { className: "bt-create-preview" },
@@ -90995,34 +91021,61 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
       setLibrary(false);
     } }) : null,
     (0, import_react83.createElement)(
-      "label",
-      { className: "bt-field" },
-      (0, import_react83.createElement)("span", { className: "bt-field-label" }, t("Name")),
-      (0, import_react83.createElement)("input", {
-        className: "bt-input",
-        autoFocus: !inline,
-        value: name,
-        placeholder: fallbackName,
-        maxLength: 40,
-        "aria-label": t("Name"),
-        onChange: (event) => setName(event.target.value),
-        onKeyDown: createOnEnter
-      }),
-      problem2 ? (0, import_react83.createElement)("span", { className: "bt-note bt-danger" }, hostText(problem2)) : clash ? (0, import_react83.createElement)("span", { className: "bt-note bt-danger" }, t("A Bot named {name} already exists", { name: finalName })) : null
+      "div",
+      { className: "bt-create-row" },
+      (0, import_react83.createElement)(
+        "label",
+        { className: "bt-field" },
+        (0, import_react83.createElement)("span", { className: "bt-field-label" }, t("Name")),
+        (0, import_react83.createElement)("input", {
+          className: "bt-input",
+          autoFocus: !inline,
+          value: name,
+          placeholder: fallbackName,
+          maxLength: 40,
+          "aria-label": t("Name"),
+          onChange: (event) => setName(event.target.value),
+          onKeyDown: createOnEnter
+        }),
+        problem2 ? (0, import_react83.createElement)("span", { className: "bt-note bt-danger" }, hostText(problem2)) : clash ? (0, import_react83.createElement)("span", { className: "bt-note bt-danger" }, t("A Bot named {name} already exists", { name: finalName })) : null
+      ),
+      (0, import_react83.createElement)(
+        "label",
+        { className: "bt-field" },
+        (0, import_react83.createElement)("span", { className: "bt-field-label" }, t("Label")),
+        (0, import_react83.createElement)("input", { className: "bt-input", value: role, placeholder: t("Research, admin…"), maxLength: 24, "aria-label": t("Label"), onChange: (event) => setRole(event.target.value), onKeyDown: createOnEnter })
+      )
     ),
-    // Only the Settings entry asks what the Bot does; New chat keeps its short form.
-    inline ? (0, import_react83.createElement)(
-      "label",
-      { className: "bt-field" },
-      (0, import_react83.createElement)("span", { className: "bt-field-label" }, t("Label")),
-      (0, import_react83.createElement)("input", { className: "bt-input", value: role, placeholder: t("Research, admin…"), maxLength: 24, "aria-label": t("Label"), onChange: (event) => setRole(event.target.value), onKeyDown: createOnEnter })
-    ) : null,
-    inline ? (0, import_react83.createElement)(
+    (0, import_react83.createElement)(
       "label",
       { className: "bt-field" },
       (0, import_react83.createElement)("span", { className: "bt-field-label" }, t("Instructions")),
-      (0, import_react83.createElement)("textarea", { className: "bt-input bt-input-area", value: instructions, placeholder: t("What this Bot is responsible for…"), "aria-label": t("Instructions"), onChange: (event) => setInstructions(event.target.value) })
-    ) : null,
+      (0, import_react83.createElement)("textarea", { className: "bt-input bt-input-area bt-create-instructions", value: instructions, placeholder: t("What this Bot is responsible for…"), "aria-label": t("Instructions"), onChange: (event) => setInstructions(event.target.value) })
+    ),
+    (0, import_react83.createElement)(
+      "div",
+      { className: "bt-field" },
+      (0, import_react83.createElement)("span", { className: "bt-field-label" }, t("Working folder")),
+      (0, import_react83.createElement)(FolderMenu, {
+        value: workDir || void 0,
+        extraDirs,
+        multiple: true,
+        wide: true,
+        portalRef,
+        actions,
+        run: runFolder,
+        onCommit: ({ workDir: nextDir = "", extraDirs: nextExtras = [] }) => {
+          setWorkDir(nextDir);
+          setExtraDirs(nextExtras);
+        }
+      })
+    ),
+    (0, import_react83.createElement)(
+      "div",
+      { className: "bt-field" },
+      (0, import_react83.createElement)("span", { className: "bt-field-label" }, t("Runs on")),
+      (0, import_react83.createElement)(RunModeSwitch, { mode, setMode })
+    ),
     local ? (0, import_react83.createElement)(
       "div",
       { className: "bt-field" },
