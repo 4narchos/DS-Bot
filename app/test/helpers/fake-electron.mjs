@@ -1,6 +1,7 @@
 // The Electron parts of the app, as a test double: enough of the API for the main process
 // of src/main.mjs to run without a display, without DSH and without the user's data.
 // The loader (test/helpers/loader.mjs) puts this module in place of "electron".
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -281,7 +282,9 @@ export class FakeWindow extends EventEmitter {
       const parsed = new URL(url)
       const token = parsed.searchParams.get('token')
       if (token !== null) {
-        cookieJar.emitChanged({ name: 'dsh-auth', value: token, domain: parsed.hostname, path: '/', httpOnly: true, sameSite: 'strict' }, 'explicit', false)
+        const authority = parsed.protocol === 'https:' ? parsed.origin : parsed.host
+        const name = `dsh-auth-${createHash('sha256').update(authority).digest('base64url')}`
+        cookieJar.emitChanged({ name, value: token, domain: parsed.hostname, path: '/', httpOnly: true, sameSite: 'strict' }, 'explicit', false)
       }
     } catch { /* a page without an address of its own */ }
     // A page that hangs on its first load: the load ends only when its renderer goes.

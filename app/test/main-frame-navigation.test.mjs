@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { before, test } from 'node:test'
+import { hostAuthCookieName } from '../src/frame-navigation.mjs'
 import { app, BrowserWindow, paths, session, state } from './helpers/fake-electron.mjs'
 import { state as hostState } from './helpers/fake-host-process.mjs'
 import { startApp, waitFor, window } from './helpers/app-harness.mjs'
@@ -26,7 +27,7 @@ before(async () => {
   // live desktop boot.
   hostState.release()
   await waitFor(() => window().loaded.some(url => url.includes('token=')), 'load the launch URL')
-  await waitFor(() => state.cookies.some(entry => entry.name === 'dsh-auth' && entry.httpOnly === true), 'plant the HttpOnly owner cookie')
+  await waitFor(() => state.cookies.some(entry => entry.name === hostAuthCookieName(appOrigin()) && entry.httpOnly === true), 'plant the HttpOnly owner cookie')
 })
 
 // The port the app wrote for its Host is the one the guard treats as the trusted origin.
@@ -296,7 +297,7 @@ test('defaultSession cookie watcher evicts renderer-written non-HttpOnly Host co
   // Expiring via `cookies.set(..., expirationDate: 1)` must evict ONLY the `/api` shadow
   // while keeping the `Path=/` HttpOnly owner cookie intact (Electron's `cookies.remove`
   // prefix-matches and would wipe both).
-  const ownerName = 'dsh-auth'
+  const ownerName = hostAuthCookieName(appOrigin())
   assert.ok(
     state.cookies.some(entry => entry.name === ownerName && (entry.path ?? '/') === '/' && entry.httpOnly === true),
     'the launch flow planted the Path=/ HttpOnly owner cookie',

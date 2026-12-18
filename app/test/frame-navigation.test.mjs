@@ -828,6 +828,20 @@ test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS an
       'content-type': ['text/html'],
     },
   })
+  // Always append an independent main-process `worker-src 'none'` policy even if the
+  // preview server supplies a lookalike (e.g. non-ASCII whitespace that JS `trim()`
+  // strips differently from Chromium's CSP parser).
+  assert.deepEqual(runHeadersReceived({
+    url: 'http://127.0.0.1:8734/lookalike-csp',
+    initiatorOrigin: 'http://127.0.0.1:8734',
+    responseHeaders: {
+      'Content-Security-Policy': ["\u00a0worker-src 'none'"],
+    },
+  }), {
+    responseHeaders: {
+      'Content-Security-Policy': ["\u00a0worker-src 'none'", "worker-src 'none'"],
+    },
+  })
   assert.deepEqual(runHeadersReceived({
     url: 'http://127.0.0.1:8734/report-only',
     initiatorOrigin: ORIGIN,
@@ -858,7 +872,8 @@ test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS an
       'Content-Security-Policy': ["worker-src 'none'"],
     },
   })
-  // Duplicate differently-cased CSP keys collapse cleanly without duplicating `worker-src 'none'`.
+  // Duplicate differently-cased CSP keys collapse into one header array and always append
+  // an independent main-process `worker-src 'none'` policy without trusting server values.
   assert.deepEqual(runHeadersReceived({
     url: 'http://127.0.0.1:8734/mixed-case-csp',
     initiatorOrigin: ORIGIN,
@@ -868,7 +883,7 @@ test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS an
     },
   }), {
     responseHeaders: {
-      'Content-Security-Policy': ["default-src 'self'", "worker-src 'none'"],
+      'Content-Security-Policy': ["default-src 'self'", "worker-src 'none'", "worker-src 'none'"],
     },
   })
   // Cross-port response targeting the Host origin from a preview initiator is also hardened.
@@ -1221,10 +1236,10 @@ test('hasHostCookie matches the Host authority-scoped HttpOnly auth cookie and i
     { name: expectedName, value: 'forged', domain: '127.0.0.1', path: '/api', httpOnly: false, secure: true },
     { name: expectedName, value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
   ]), ORIGIN), true)
-  // Legacy bare `dsh-auth` HttpOnly cookie remains accepted for compatibility.
+  // Legacy bare `dsh-auth` HttpOnly cookie is NOT accepted by DSH BrowserAuth.authenticate().
   assert.equal(await hasHostCookie(sesWith([
     { name: 'dsh-auth', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
-  ]), ORIGIN), true)
+  ]), ORIGIN), false)
   // Fail closed on missing/broken session or invalid origin.
   assert.equal(await hasHostCookie(null, ORIGIN), false)
   assert.equal(await hasHostCookie(sesWith([]), undefined), false)

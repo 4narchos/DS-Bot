@@ -444,7 +444,6 @@ const REQUEST_COOKIE_HEADERS = new Set(['cookie', 'cookie2'])
 const RESPONSE_STRIPPED_HEADERS = new Set(['set-cookie', 'set-cookie2', 'clear-site-data'])
 const PREVIEW_WORKER_CSP = "worker-src 'none'"
 const HOST_AUTH_COOKIE_PREFIX = 'dsh-auth-'
-const LEGACY_HOST_AUTH_COOKIE_NAME = 'dsh-auth'
 
 function stripHeaders(headers, blocked) {
   if (!headers || typeof headers !== 'object') return null
@@ -501,7 +500,10 @@ function hardenStrippedResponseHeaders(headers) {
   }
   if (cspKey === null) {
     next['Content-Security-Policy'] = [PREVIEW_WORKER_CSP]
-  } else if (!next[cspKey].some(policy => policy.trim() === PREVIEW_WORKER_CSP)) {
+  } else {
+    // Always append an independent main-process policy rather than deduplicating
+    // against server-supplied values whose whitespace/syntax Chromium's CSP parser
+    // may interpret differently from JS `String.prototype.trim()`.
     next[cspKey].push(PREVIEW_WORKER_CSP)
   }
   return next
@@ -944,8 +946,8 @@ export function hostAuthCookieName(hostOrigin) {
 
 /**
  * Whether `ses` holds a genuine, unexpired `HttpOnly` Host auth cookie for `hostOrigin`
- * (matching `hostAuthCookieName(hostOrigin)` or the legacy `'dsh-auth'` name). Rejects
- * non-HttpOnly (including Partitioned/CHIPS), nameless, unrelated local-service HttpOnly
+ * (matching `hostAuthCookieName(hostOrigin)` strictly). Rejects non-HttpOnly (including
+ * Partitioned/CHIPS), nameless, legacy bare `'dsh-auth'`, unrelated local-service HttpOnly
  * cookies, and stale `dsh-auth-*` cookies minted for a different Host port, so
  * boot/reconnect never mistakes foreign jar entries for an authenticated Host session.
  */
@@ -973,7 +975,7 @@ export async function hasHostCookie(ses, hostOrigin) {
     cookie != null
     && cookie.httpOnly === true
     && typeof cookie.name === 'string'
-    && (cookie.name === expectedName || cookie.name === LEGACY_HOST_AUTH_COOKIE_NAME)
+    && cookie.name === expectedName
     && hostCookieDomainMatches(cookie.domain, hostName)
     && (typeof cookie.expirationDate !== 'number' || cookie.expirationDate > nowSec),
   )
