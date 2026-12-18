@@ -882,7 +882,7 @@ export function install(rt) {
     return undefined
   }
 
-  const findAdmittedForSend = async ({ ref, refs, sessionId, requestId, callerSupplied = true, targetOnly = false } = {}) => {
+  const findAdmittedForSend = async ({ ref, refs, sessionId, requestId, callerSupplied = true, targetOnly = false, freshAttempt = false } = {}) => {
     if (requestId === undefined) return { admitted: false }
     const owner = logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref)
     const ownerKey = ownerKeyOf(owner)
@@ -1009,13 +1009,12 @@ export function install(rt) {
           addCandidate(typeof part === 'string' ? part : part?.sessionId, true, scoped)
         }
       }
-      if (room?.segments !== null && typeof room?.segments === 'object') {
-        const segLists = Array.isArray(room.segments) ? [room.segments] : Object.values(room.segments)
-        for (const list of segLists) {
-          if (!Array.isArray(list)) continue
-          for (const seg of [...list].reverse().slice(0, 4)) {
-            addCandidate(seg?.sessionId, true, scoped)
-          }
+      // Only scan the room's own past parts (`room.parts`, plus legacy array `room.segments`).
+      // Object-keyed `room.segments[botId]` stores member Bot execution sessions, which never
+      // receive user room `POST /send` requests; scanning them serially stalls large groups.
+      if (Array.isArray(room?.segments)) {
+        for (const seg of [...room.segments].reverse().slice(0, 4)) {
+          addCandidate(seg?.sessionId, true, scoped)
         }
       }
     }
@@ -1100,7 +1099,11 @@ export function install(rt) {
       }
       coldCandidates.push([sid, meta])
     }
-    if (!callerSupplied || coldCandidates.length === 0) return pendingLedgerHit ?? { admitted: false }
+    // Brand-new first-attempt sends from the UI generate a fresh UUID that cannot exist
+    // in cold historical archives on disk; in-memory/live/ledger checks above still catch
+    // any same-process duplicates, while retries, IM, API, and legacy callers run the full
+    // cold persisted scan.
+    if (!callerSupplied || freshAttempt === true || coldCandidates.length === 0) return pendingLedgerHit ?? { admitted: false }
     let readFailure
     // Persisted evidence on a retired past part proves durability only when it is
     // an append-only `user/message`: a turn that started there is part of the

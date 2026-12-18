@@ -2265,6 +2265,7 @@ export const Composer = memo(function Composer({
     const previous = draftSends.get(originChatKey)
     let request
     let mode
+    let isFreshRequest = false
     if (sameSendDraft(previous, originChatKey, value, files)) {
       request = previous.request
       mode = previous.mode
@@ -2288,10 +2289,12 @@ export const Composer = memo(function Composer({
       } else {
         request = { requestId: newSendRequestId() }
         mode = options?.mode
+        isFreshRequest = true
       }
     } else {
       request = { requestId: newSendRequestId() }
       mode = options?.mode
+      isFreshRequest = true
     }
     const requestId = request.requestId
     const preSubmitDraftRev = originDraftId ? readDraftRev(originDraftId) : null
@@ -2359,6 +2362,7 @@ export const Composer = memo(function Composer({
     try {
       const sendOptions = {
         request,
+        ...(isFreshRequest ? { fresh: true } : {}),
         ...(mode ? { mode } : {}),
         pendingUploads: uploadPromisesRef.current,
         limits: attachmentLimitsOf(rosterRef.current),
