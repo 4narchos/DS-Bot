@@ -329,6 +329,9 @@ export async function hostResolvesToMetadata(hostname, lookupFn = dnsLookup) {
     const records = await lookupFn(bare, { all: true, verbatim: true })
     return Array.isArray(records) && records.some(r => typeof r?.address === 'string' && isMetadataBrowserHost(r.address))
   } catch {
+    // Only pre-block when local DNS confirms a metadata address so proxy-only intranet hosts
+    // remain reachable; direct-route transport guards (`proxy.js` / `proxy-bridge.mjs`) still
+    // fail closed on unresolved DNS before dialing any TCP socket.
     return false
   }
 }

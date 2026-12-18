@@ -2070,3 +2070,71 @@ test('user takeover in visible standalone Chromium keeps the window open and reu
     }
   }
 })
+
+test('openBotBrowser falls back to page-level CDP Fetch guard when browser-level Fetch.enable is unsupported', async (t) => {
+  const { pathToFileURL } = await import('node:url')
+  const { openBotBrowser } = await import('../src/host/browser/session.js')
+  const stubDir = mkdtempSync(join(tmpdir(), 'ds-bot-cdp-fallback-'))
+  t.after(() => rmSync(stubDir, { recursive: true, force: true }))
+  const stateKey = `__dsbCdpFallback_${Date.now()}`
+  writeFileSync(join(stubDir, 'stub-pw-cdp.mjs'), `
+    import { EventEmitter } from 'node:events'
+    export const chromium = {
+      async launchPersistentContext() {
+        const state = { browserDetached: false, pageCdpEnabled: 0, pageCdpDisabled: 0, blocked: [], allowed: [] }
+        globalThis[${JSON.stringify(stateKey)}] = state
+        const makePage = () => Object.assign(new EventEmitter(), {
+          url: () => 'about:blank',
+          isClosed: () => false,
+          setDefaultTimeout() {},
+          setDefaultNavigationTimeout() {},
+        })
+        const page = makePage()
+        const browserCdp = Object.assign(new EventEmitter(), {
+          async send(method) {
+            if (method === 'Fetch.enable') throw new Error('Protocol error (Fetch.enable): Method not found')
+          },
+          async detach() { state.browserDetached = true },
+        })
+        const pageCdps = []
+        const context = Object.assign(new EventEmitter(), {
+          pages: () => [page],
+          browser: () => ({ async newBrowserCDPSession() { return browserCdp } }),
+          async newCDPSession() {
+            const pCdp = Object.assign(new EventEmitter(), {
+              async send(method, params) {
+                if (method === 'Fetch.enable') state.pageCdpEnabled += 1
+                if (method === 'Fetch.disable') state.pageCdpDisabled += 1
+                if (method === 'Fetch.failRequest') state.blocked.push(params.requestId)
+                if (method === 'Fetch.continueRequest') state.allowed.push(params.requestId)
+              },
+              async detach() {},
+            })
+            pageCdps.push(pCdp)
+            state.pageCdps = pageCdps
+            return pCdp
+          },
+          async cookies() { return [] },
+          async close() {},
+        })
+        return context
+      },
+    }
+  `)
+  const session = await openBotBrowser({
+    botId: 'b1',
+    profileRoot: join(stubDir, 'profiles'),
+    playwrightUrl: pathToFileURL(join(stubDir, 'stub-pw-cdp.mjs')).href,
+  })
+  t.after(() => { delete globalThis[stateKey] })
+  const state = globalThis[stateKey]
+  assert.equal(state.browserDetached, true)
+  assert.equal(state.pageCdpEnabled, 1)
+  state.pageCdps[0].emit('Fetch.requestPaused', { requestId: 'r-meta', resourceType: 'Document', request: { url: 'http://169.254.169.254/latest/meta-data/' } })
+  state.pageCdps[0].emit('Fetch.requestPaused', { requestId: 'r-ok', resourceType: 'Document', request: { url: 'http://localhost:5173/' } })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(state.blocked, ['r-meta'])
+  assert.deepEqual(state.allowed, ['r-ok'])
+  await session.close()
+  assert.equal(state.pageCdpDisabled, 1)
+})

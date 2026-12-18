@@ -69,13 +69,25 @@ async function resolvePinnedDirectAddresses(host, dnsLookup) {
 }
 
 async function connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup, dial = net.connect) {
-  const addresses = await resolvePinnedDirectAddresses(targetHost, dnsLookup)
+  const deadline = Date.now() + timeoutMs
+  let dnsTimer
+  const addresses = await Promise.race([
+    resolvePinnedDirectAddresses(targetHost, dnsLookup),
+    new Promise((_, reject) => {
+      dnsTimer = setTimeout(() => reject(new Error('Connection timed out')), timeoutMs)
+      dnsTimer.unref?.()
+    }),
+  ]).finally(() => {
+    if (dnsTimer !== undefined) clearTimeout(dnsTimer)
+  })
+  const remainingMs = deadline - Date.now()
+  if (remainingMs <= 0) throw new Error('Connection timed out')
   if (addresses.length === 1 && dial === net.connect) {
-    return connectSocket({ host: addresses[0].address, port: targetPort, family: addresses[0].family }, timeoutMs)
+    return connectSocket({ host: addresses[0].address, port: targetPort, family: addresses[0].family }, remainingMs)
   }
   // Staggered Happy Eyeballs across ALL verified non-metadata addresses (both dual-stack
-  // IPv6+IPv4 and multi-A/AAAA records) under one unified `timeoutMs` deadline.
-  const staggerMs = Math.min(250, Math.max(20, Math.floor(timeoutMs / 4)))
+  // IPv6+IPv4 and multi-A/AAAA records) under the remaining unified `timeoutMs` deadline.
+  const staggerMs = Math.min(250, Math.max(20, Math.floor(remainingMs / 4)))
   return new Promise((resolve, reject) => {
     let settled = false
     let nextIndex = 0
@@ -104,7 +116,7 @@ async function connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup,
       clearStagger()
       destroyPending()
       reject(new Error('Connection timed out'))
-    }, timeoutMs)
+    }, remainingMs)
     overallTimer.unref?.()
 
     const finishReject = (error) => {

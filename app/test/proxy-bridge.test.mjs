@@ -2523,4 +2523,45 @@ test('proxy bridge pins verified direct DNS IPs to defeat cloud metadata rebindi
     await bridge.close()
     await closeServer(origin)
   }
+
+  // Slow/hanging DNS lookup must be bounded by the same unified timeoutMs deadline and never dial late.
+  let lateDialCalls = 0
+  let releaseLateDns
+  const slowDnsBridge = await createProxyBridge({
+    getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),
+    resolveSystemProxy: async () => 'DIRECT',
+    getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
+    allowLoopbackTargets: true,
+    timeoutMs: 80,
+    dnsLookup: () => new Promise(resolve => { releaseLateDns = () => resolve([{ address: '127.0.0.1', family: 4 }]) }),
+    dialDirect(opts) {
+      lateDialCalls += 1
+      return net.connect(opts)
+    },
+  })
+  const slowAuth = `Basic ${Buffer.from(`${new URL(slowDnsBridge.proxyUrl).username}:${new URL(slowDnsBridge.proxyUrl).password}`).toString('base64')}`
+  try {
+    const t0 = Date.now()
+    const slowRes = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: slowDnsBridge.port,
+        method: 'GET',
+        path: 'http://slow-dns.example:80/check',
+        headers: { host: 'slow-dns.example', 'proxy-authorization': slowAuth, connection: 'close' },
+      }, res => {
+        res.resume()
+        res.once('end', () => resolve(res.statusCode))
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    assert.equal(slowRes, 502)
+    assert.ok(Date.now() - t0 < 500, 'hanging DNS lookup must fail within unified timeoutMs')
+    releaseLateDns?.()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(lateDialCalls, 0, 'late DNS resolution after timeout must never initiate a TCP dial')
+  } finally {
+    await slowDnsBridge.close()
+  }
 })

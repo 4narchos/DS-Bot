@@ -492,39 +492,87 @@ async function installNavigationGuard(context, dnsLookup) {
     wsRouted = true
   }
 
+  const makePauseHandler = sessionCdp => async event => {
+    try {
+      const navigation = event.resourceType === 'Document'
+      const allowed = await isRequestUrlAllowed(event.request?.url, { navigation, freshDns: navigation })
+      if (allowed) {
+        await sessionCdp.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => {})
+      } else {
+        await sessionCdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
+      }
+    } catch {
+      await sessionCdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
+    }
+  }
+
   const hostBrowser = typeof context.browser === 'function' ? context.browser() : null
   let cdp = null
   let onPaused = null
+  let browserLevelEnabled = false
   if (typeof hostBrowser?.newBrowserCDPSession === 'function') {
-    cdp = await hostBrowser.newBrowserCDPSession()
-    onPaused = async event => {
-      try {
-        const navigation = event.resourceType === 'Document'
-        const allowed = await isRequestUrlAllowed(event.request?.url, { navigation, freshDns: navigation })
-        if (allowed) {
-          await cdp.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => {})
-        } else {
-          await cdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
-        }
-      } catch {
-        await cdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
-      }
-    }
-    cdp.on('Fetch.requestPaused', onPaused)
     try {
+      cdp = await hostBrowser.newBrowserCDPSession()
+      onPaused = makePauseHandler(cdp)
+      cdp.on('Fetch.requestPaused', onPaused)
       await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] })
-    } catch (error) {
-      cdp.off?.('Fetch.requestPaused', onPaused)
-      await cdp.detach?.().catch(() => {})
-      throw error
+      browserLevelEnabled = true
+    } catch {
+      // Older Chrome/Edge builds may not expose Fetch on the browser target; clean up and
+      // fall back to per-page CDP Fetch sessions below (alongside the IP-pinned guard proxy).
+      if (cdp && onPaused) cdp.off?.('Fetch.requestPaused', onPaused)
+      await cdp?.detach?.().catch(() => {})
+      cdp = null
+      onPaused = null
     }
   }
+
+  const pageSessions = new Map()
+  let guardDisposed = false
+  const attachPageFetch = async target => {
+    if (guardDisposed || browserLevelEnabled || pageSessions.has(target) || typeof context.newCDPSession !== 'function') return
+    try {
+      const pageCdp = await context.newCDPSession(target)
+      if (guardDisposed) {
+        await pageCdp.detach?.().catch(() => {})
+        return
+      }
+      const handler = makePauseHandler(pageCdp)
+      pageCdp.on('Fetch.requestPaused', handler)
+      await pageCdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] })
+      if (guardDisposed) {
+        pageCdp.off?.('Fetch.requestPaused', handler)
+        await pageCdp.send('Fetch.disable').catch(() => {})
+        await pageCdp.detach?.().catch(() => {})
+        return
+      }
+      pageSessions.set(target, { cdp: pageCdp, handler })
+      target.once?.('close', () => { pageSessions.delete(target) })
+    } catch {
+      // Transport-layer IP-pinned guardProxy and routeWebSocket remain active even if a page
+      // closes mid-attach or a custom Chromium build refuses page-level Fetch.enable.
+    }
+  }
+  const onNewPage = target => { void attachPageFetch(target) }
+  if (!browserLevelEnabled && typeof context.newCDPSession === 'function') {
+    await Promise.all((context.pages?.() ?? []).map(target => attachPageFetch(target)))
+    context.on?.('page', onNewPage)
+  }
+
   return async () => {
+    guardDisposed = true
+    context.off?.('page', onNewPage)
     if (cdp && onPaused) {
       cdp.off?.('Fetch.requestPaused', onPaused)
       await cdp.send('Fetch.disable').catch(() => {})
       await cdp.detach?.().catch(() => {})
     }
+    for (const { cdp: pageCdp, handler } of pageSessions.values()) {
+      pageCdp.off?.('Fetch.requestPaused', handler)
+      await pageCdp.send('Fetch.disable').catch(() => {})
+      await pageCdp.detach?.().catch(() => {})
+    }
+    pageSessions.clear()
     if (wsRouted) {
       await context.unrouteAll?.({ behavior: 'ignoreErrors' }).catch(() => {})
     }
