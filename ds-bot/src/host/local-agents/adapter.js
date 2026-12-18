@@ -1507,6 +1507,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (prev.length > 0) await Promise.allSettled(prev)
   }
 
+  hasWarmSession(sessionId) {
+    const live = this.live.get(String(sessionId))
+    return live !== undefined && !live.dead && live.engineSession !== undefined && live.idle !== undefined
+  }
+
   isForkUnsupported(route) {
     return this.forkUnsupportedRoutes.has(route) || this.engines.get(route)?.forkSupported === false
   }
@@ -3683,9 +3688,6 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.dead) {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
-      const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
-      clearClockTimeout(live.idle)
-      live.idle = undefined
       // Re-read effective permissions right before opening so a downgrade
       // during recycle, ensureMcp, or cwdFor never launches with stale policy.
       const effectivePreset = this.deps.presetFor(sessionId)
@@ -3725,6 +3727,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.spec.kind === 'acp' && signal !== undefined) {
         openArgs.signal = signal
       }
+      const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
+      clearClockTimeout(live.idle)
+      live.idle = undefined
       const openAttempt = live.engine.open(sessionId, openArgs)
       live.openPromise = openAttempt
       const clearOpenPromise = () => {

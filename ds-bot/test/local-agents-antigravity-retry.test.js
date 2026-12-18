@@ -347,8 +347,10 @@ test('idle warm session survives past 10 minutes and re-arms the 10m stall deadl
 
   // Twenty-five minutes between turns: past 10m stall deadline, well under 45m
   // idle-session keepalive. The warm ACP process stays alive and is reused.
+  assert.equal(adapter.hasWarmSession('s1'), true)
   clock.advance(25 * MIN)
   assert.equal(live.dead, false)
+  assert.equal(adapter.hasWarmSession('s1'), true)
   assert.equal(adapter.live.get('s1'), live)
   const recordPath = join(dir, 'requests.jsonl')
   const prompts = () => readFileSync(recordPath, 'utf8').split('\n').filter(Boolean)
@@ -397,6 +399,8 @@ test('injected idleSessionCloseMs controls idle keepalive independently of runni
   assert.equal(live.dead, false)
   clock.advance(1_599)
   assert.equal(live.dead, false)
+  assert.equal(adapter.hasWarmSession('s1'), true)
   clock.advance(1)
   assert.equal(live.dead, true)
+  assert.equal(adapter.hasWarmSession('s1'), false)
 })

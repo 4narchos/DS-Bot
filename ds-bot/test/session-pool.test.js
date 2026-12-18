@@ -2078,3 +2078,39 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
   )
   assert.ok(reopened.root.agents.get(oldPartId) === undefined, 'handoff must leave the archived source cold')
 })
+
+test('real DSH SessionPool respects warm local-agent CLI keepalive during periodic idle sweeps while still allowing force and post-expiry unload', async (t) => {
+  const { root, rt, seenPrompts } = await createRealDshHost(t, {
+    idleUnloadMs: 120,
+    sessionIdleSweepMs: 40,
+  })
+  await rt.load()
+
+  const warmBot = await rt.createBot({ name: 'WarmCli', role: 'Worker', model: 'pool-test/m1' })
+  const forceBot = await rt.createBot({ name: 'ForceCli', role: 'Worker', model: 'pool-test/m1' })
+  const sidWarm = rt.chatOf(warmBot.id)
+  const sidForce = rt.chatOf(forceBot.id)
+  await waitKickoffs(root, rt, seenPrompts, [sidWarm, sidForce])
+
+  const warmSessions = new Set([sidWarm, sidForce])
+  rt.hasWarmLocalAgentSession = id => warmSessions.has(id)
+
+  // Periodic sweeps past idleUnloadMs must keep warm local-agent sessions alive.
+  await delay(260)
+  const skipped = await rt.evictIdleSessions()
+  assert.deepEqual(skipped.evicted, [], 'warm local-agent sessions must not be idle-unloaded during CLI keepalive')
+  assert.ok(root.agents.get(sidWarm) !== undefined)
+  assert.ok(root.agents.get(sidForce) !== undefined)
+
+  // Explicit forceIds eviction still unloads immediately even while warm.
+  const forced = await rt.evictIdleSessions({ forceIds: [sidForce] })
+  assert.deepEqual(forced.evicted, [sidForce])
+  assert.equal(root.agents.get(sidForce), undefined)
+
+  // Once the adapter's own 45m keepalive ends and closes the CLI live,
+  // periodic idle unload evicts the Session normally.
+  warmSessions.delete(sidWarm)
+  const expired = await rt.evictIdleSessions()
+  assert.deepEqual(expired.evicted, [sidWarm])
+  assert.equal(root.agents.get(sidWarm), undefined)
+})
