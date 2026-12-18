@@ -1862,11 +1862,15 @@ test('local ACP Bot under a real PtcExecutor: a card answer folds by rootCallId 
 
 test('local ACP Bot: mixed coordination redelivery folds the secret card receipt first without STALE_WAIT and preserves the plain message for the next turn', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-mixed-coord-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const { ctx, adapter } = await boot()
+  let coordDbToClose
+  // Close SQLite and dispose adapter/fiber BEFORE deleting dir so Windows does
+  // not fail rmSync with EPERM on an open coordination.sqlite handle.
   t.after(async () => {
+    coordDbToClose?.close?.()
     await adapter.dispose()
     await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })
   })
   const calls = []
   ctx.tools.register({
@@ -1892,8 +1896,8 @@ test('local ACP Bot: mixed coordination redelivery folds the secret card receipt
     localAgentCapability: () => ({ isLocalAgent: true, supportsSteer: false, serialPerSession: true, exclusiveWorkspace: false }),
   }
   installCoordDb(rt)
+  coordDbToClose = rt.coordDb
   installDshAdapter(rt)
-  t.after(() => rt.coordDb?.close?.())
 
   // Mirror turns.js lifecycle forwarding for this real ReactLoopAgent session.
   const turnInfos = new Map()
