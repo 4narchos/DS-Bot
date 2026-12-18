@@ -57,7 +57,7 @@ const MOBILE_ZH: Record<string, string> = {
   'Update DS Bot on the computer to send files larger than 2.8 MB': '请更新电脑端 DS Bot 以发送超过 2.8 MB 的文件',
   'This file is too large to send (max 3 MB)': '文件太大，无法发送（最大 3 MB）',
   'You can send up to 20 files per message': '每条消息最多可发送 20 个文件',
-  'Not sent. Tap to retry': '未发出，点按重试', 'Latest messages': '最新消息', 'Forget {name}?': '忘记 {name}？', 'Clear diagnostics?': '清空诊断记录？',
+  'Not sent. Tap to retry': '未发出，点按重试', 'Latest messages': '最新消息', 'Forget {name}?': '忘记 {name}？', 'Use Full access?': '使用完全权限？', 'Turn off shared permissions?': '关闭全员统一权限？', 'Turn off': '关闭', 'Members with Full access can edit files and run commands without asking.': '拥有完全权限的成员将可直接修改文件并执行命令，无需再确认。', 'Clear diagnostics?': '清空诊断记录？',
   'Pick at least two Bots. The admin leads the group.': '至少选两个 Bot，管理员带领这个群。', 'Reconnecting…': '正在重新连接…',
   'A photo did not arrive. Send it again.': '有张照片没传到，请重新发送。', 'This is not a photo DS Bot can send': '这不是 DS Bot 能发送的照片',
   'The computer did not accept this phone. Show a new QR code on the computer and scan it again.': '电脑没有接受这台手机。在电脑上出示新的二维码，再扫一次。',
@@ -383,12 +383,23 @@ const MOBILE_ZH: Record<string, string> = {
   'Could not open this link.': '无法打开该链接。',
   '{name} paused because tool calls kept failing or repeating. Reply with guidance.': '{name} 的工具调用连续失败或重复循环，已自动暂停。回复指导即可继续。',
   '{name} paused after switching conversation parts several times without stopping. Reply with guidance.': '{name} 已连续多次自动换段仍未结束，已自动暂停。回复指导即可继续。',
+  'Open the scheduled tasks of this chat': '打开当前对话的定时任务',
+  'View and edit saved memories': '查看和编辑已保存的记忆',
+  "Side chat is only available in a Bot's private chat.": '旁聊仅支持在 Bot 私聊中使用。',
+  '/side does not take attachments.': '/side 不支持发送附件。',
+  'Write a question after /side.': '请在 /side 后面输入问题。',
+  '{command} is not available in this chat.': '{command} 在当前对话中不可用。',
+  '{command} does not take attachments.': '{command} 不支持发送附件。',
+  '{command} does not take arguments.': '{command} 不接受额外参数。',
+  'Mention': '提及',
+  'Commands': '命令',
+  'This side chat was closed. Your draft is kept; pick another side chat or start a new one.': '这个旁聊已关闭。已为你保留输入内容，请另选一个旁聊或新建。',
 }
 
 const systemZh = (): boolean => {
   try { return Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase().startsWith('zh') } catch { return false }
 }
-const isZh = (): boolean => langOverride === 'zh' || (langOverride === 'system' && systemZh())
+export const isZh = (): boolean => langOverride === 'zh' || (langOverride === 'system' && systemZh())
 
 const fill = (text: string, params?: Record<string, string | number>) =>
   params === undefined ? text : text.replace(/\{(\w+)\}/g, (match, name: string) => (params[name] === undefined ? match : String(params[name])))
