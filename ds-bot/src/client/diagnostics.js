@@ -1,6 +1,6 @@
 // What went wrong in this browser, for Settings → Feedback and the report it builds.
 // Calls whose failures the interface swallows (polls, previews) still land here.
-import { t, language } from './i18n.js'
+import { hostText, t, language } from './i18n.js'
 
 const MAX = 30
 // The same failure again within this window bumps a count instead of a new line.
@@ -123,6 +123,16 @@ const DETAIL_BEARING_CODES = new Set([
   'SESSION_RESET',
 ])
 
+// Codes whose raw messages are constructed by DS Bot's own local-agent host layer
+// (never external HTTP provider error bodies), so hostText() can safely localize them
+// without colliding with UI labels or form-validation rules like "messages is required".
+const HOST_REASON_CODES = new Set([
+  'LOCAL_AGENT_EXIT',
+  'LOCAL_AGENT_MODEL',
+  'LOCAL_AGENT_MODE',
+  'LOCAL_AGENT_SESSION_LOST',
+])
+
 const GENERIC_NOISE_MESSAGE = /^(?:(?:http\s*)?\d{3}(?:\s*[:\-–]\s*|\s+)?)?(?:bad request|invalid request|payload too large|request entity too large|content too large|internal server error|bad gateway|service unavailable|gateway timeout|forbidden|unauthorized|not found|too many requests|status code(?:\s*\(no body\))?|request failed|the model call failed|unknown error|error)\.?$/i
 const PROVIDER_REASON_MAX = 180
 
@@ -204,6 +214,7 @@ export function extractProviderReason(raw, code, status) {
   text = text.replace(/\s*[([]\s*(?:request[-_ ]?id|x-request-id)\s*[:=]\s*[^\])]+[)\]]\s*$/i, '')
   text = text.replace(/\s+/g, ' ').trim()
   if (text === '' || GENERIC_NOISE_MESSAGE.test(text) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(text)) return ''
+  if (HOST_REASON_CODES.has(code)) text = hostText(text)
   return text.length > PROVIDER_REASON_MAX ? `${text.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : text
 }
 

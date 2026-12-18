@@ -261,7 +261,8 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster)
   const status = data.status ?? blocked?.status
   const text = failureText(data.code, { name: bot?.name ?? t('This Bot'), provider: providerName(roster, provider), status })
-  const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : ''
+  const extractedReason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : ''
+  const reason = extractedReason !== '' && extractedReason !== text ? extractedReason : ''
   const facts = failureFacts(data, blocked)
   const current = bot !== undefined && (currentPart(bot) === sessionId || groupOwner !== undefined) && !later
   // The key route never takes the account's credential, so a sign-in alone leaves the Bot

@@ -603,7 +603,7 @@ test('the host correction reaches the card for the failed turn', () => {
 })
 
 // The words a Chinese interface may still show in English (design note, 用词).
-const ENGLISH_ALLOWED = /\b(DeepSeek|DS Bot|Bot|API|Key|Harness|DSH|HTTP|Router|Chief)\b/gi
+const ENGLISH_ALLOWED = /\b(DeepSeek|DS Bot|Bot|Agent|API|Key|Harness|DSH|HTTP|Router|Chief)\b/gi
 
 test('in a Chinese interface every repair card state reads in Chinese, outside Technical details', () => {
   const dicts = new Map()
@@ -624,7 +624,7 @@ test('in a Chinese interface every repair card state reads in Chinese, outside T
     return shown(node.props?.children)
   }
   try {
-    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED', 'REQUEST_TOO_LARGE', 'TOOL_HISTORY_INVALID', 'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'INVALID_REQUEST', 'OTHER']
+    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED', 'REQUEST_TOO_LARGE', 'TOOL_HISTORY_INVALID', 'INVALID_REPLAY_STATE', 'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'INVALID_REQUEST', 'LOCAL_AGENT_MISSING', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_BUSY', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_ERROR', 'LOCAL_AGENT_MODEL', 'LOCAL_AGENT_MODE', 'LOCAL_AGENT_SESSION_LOST', 'OTHER']
     const account = { status: 'credential-stored', links: { topUpUrl: 'https://platform.example/top_up' }, attempt: null }
     for (const code of codes) {
       for (const blocked of [undefined, { code, status: 401, requestId: 'req-1', provider: 'deepseek-official', at: 1 }]) {
@@ -807,4 +807,57 @@ test('consecutive >= 2 recoverable failures show a clean-part hint and secondary
 test('INVALID_TOOL_ARGUMENTS maps to the same user-facing reply error copy as MALFORMED_RESPONSE', () => {
   assert.equal(failureText('INVALID_TOOL_ARGUMENTS', 'OpenAI'), failureText('MALFORMED_RESPONSE', 'OpenAI'))
   assert.match(failureText('INVALID_TOOL_ARGUMENTS', 'OpenAI'), /unreadable reply/i)
+})
+
+test('Chinese LOCAL_AGENT_MODEL card uses 本地 Agent copy and localizes host reason while preserving raw Technical details', () => {
+  const dicts = new Map()
+  const off = installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+  try {
+    const raw = "Antigravity did not switch to the model gemini-4-neon: Unknown model ID: gemini-4-neon. Pick another model in the Bot's settings."
+    const side = cell({ code: 'LOCAL_AGENT_MODEL', message: raw })
+    const tree = side.render()
+    const head = textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0])
+    assert.equal(head, '本地 Agent 无法切换该模型，请换个模型试试。')
+    assert.doesNotMatch(head, /本地代理/)
+    const [reasonNode] = walk(tree, node => node.props?.['data-provider-reason'] !== undefined)
+    assert.equal(textOf(reasonNode), 'Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon')
+    assert.ok(side.tech(tree).includes(raw), 'Technical details keeps the verbatim English host message')
+
+    // Colon-containing model IDs (e.g. Ollama qwen3:32b) still localize cleanly.
+    const colonRaw = "OpenCode did not switch to the model qwen3:32b: model not found. Pick another model in the Bot's settings."
+    const colonTree = cell({ code: 'LOCAL_AGENT_MODEL', message: colonRaw }).render()
+    assert.equal(
+      textOf(walk(colonTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      'OpenCode 无法切换模型 qwen3:32b：model not found',
+    )
+
+    // ACP/Claude exit & stall host messages localize cleanly under LOCAL_AGENT_EXIT.
+    for (const [msg, expected] of [
+      ['Antigravity exited (1): EOF', 'Antigravity 意外退出（1）：EOF'],
+      ['Claude Code exited with code 1', 'Claude Code 意外退出（退出码 1）'],
+      ['Antigravity stalled: no activity before the local-agent idle timeout.', 'Antigravity 长时间无响应，已空闲超时'],
+    ]) {
+      const exitTree = cell({ code: 'LOCAL_AGENT_EXIT', message: msg }).render()
+      assert.equal(textOf(walk(exitTree, node => node.props?.['data-provider-reason'] !== undefined)[0]), expected)
+    }
+
+    // External provider error bodies must NOT be mis-translated by UI/form hostText rules.
+    for (const [code, msg] of [
+      ['INVALID_REQUEST', 'messages is required'],
+      ['SERVER', 'Timeout'],
+      ['HTTP_502', 'HTTP 502'],
+    ]) {
+      const extTree = cell({ code, message: msg }).render()
+      assert.equal(textOf(walk(extTree, node => node.props?.['data-provider-reason'] !== undefined)[0]), msg)
+    }
+  } finally {
+    off()
+  }
 })
