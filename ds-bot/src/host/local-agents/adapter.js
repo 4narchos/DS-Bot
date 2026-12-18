@@ -842,6 +842,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         const running = live.state === 'running'
         if (!running) {
+          if (live.activeStreams > 0 || live.openPromise !== undefined) {
+            live.scheduleIdle()
+            return
+          }
           if (!(idleSessionCloseMs > 0)) return
           if (quietMs < idleSessionCloseMs) {
             arm(idleSessionCloseMs - quietMs)
@@ -3679,6 +3683,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.dead) {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
+      const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
+      clearClockTimeout(live.idle)
+      live.idle = undefined
       // Re-read effective permissions right before opening so a downgrade
       // during recycle, ensureMcp, or cwdFor never launches with stale policy.
       const effectivePreset = this.deps.presetFor(sessionId)
@@ -3746,6 +3753,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         clearOpenPromise()
         if (onOpenError !== undefined) await onOpenError(error)
+        if (!live.dead && live.engineSession === undefined && live.openPromise === undefined) live.scheduleIdle?.()
         throw toLlmError(error, live)
       }
       clearOpenPromise()
@@ -3760,6 +3768,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
       live.engineSession = opened
+      live.scheduleIdle?.()
       if (signal?.aborted) throw signal.reason ?? new Error('aborted')
       const latestPreset = this.deps.presetFor(sessionId)
       const latestReview = this.deps.reviewFor?.(sessionId) === true

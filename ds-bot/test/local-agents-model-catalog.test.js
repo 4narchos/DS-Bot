@@ -434,19 +434,22 @@ const catalogModel = { id: 'alpha', name: 'Alpha' }
 const catalogModeOption = { id: 'mode', category: 'mode', currentValue: 'ask', options: [{ value: 'ask' }] }
 const catalogModelOption = { id: 'model', category: 'model', currentValue: catalogModel.id, options: [{ value: catalogModel.id, name: catalogModel.name }] }
 
-function wireCatalogPeer(engine, { name, advertisesModel, acceptsModel }, calls) {
+function wireCatalogPeer(engine, { name, advertisesModel, acceptsModel, holdNewSession }, calls) {
   let sessions = 0
   const peer = new JsonRpcPeer(({ id, method, params }) => {
     calls.push({ method, params })
     const respond = response => peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id, ...response }))
     switch (method) {
-      case 'session/new':
-        respond({ result: {
+      case 'session/new': {
+        const reply = () => respond({ result: {
           sessionId: `${name}-${++sessions}`,
           configOptions: advertisesModel ? [catalogModeOption, catalogModelOption] : [catalogModeOption],
           models: { availableModels: advertisesModel ? [{ modelId: catalogModel.id, name: catalogModel.name }] : [] },
         } })
+        if (holdNewSession !== undefined) void holdNewSession.then(reply)
+        else reply()
         break
+      }
       case 'session/set_config_option':
       case 'session/set_model':
         respond(acceptsModel
@@ -536,8 +539,37 @@ test('ACP repeated empty catalog reports a transient failure after default gradu
   assert.deepEqual(calls.map(requests => requests.filter(call => call.method === 'session/new').length), [1, 1, 1])
 })
 
-test('aborting main chat or ask() during the second empty-catalog backoff does not spawn a third worker', async (t) => {
+function makeFakeClock() {
+  let now = 0
+  const pending = new Map()
+  return {
+    setTimeout: (fn, ms) => {
+      const handle = {}
+      pending.set(handle, { at: now + ms, fn })
+      return handle
+    },
+    clearTimeout: (handle) => { pending.delete(handle) },
+    advance(ms) {
+      const target = now + ms
+      for (;;) {
+        let due
+        for (const [handle, entry] of pending) {
+          if (entry.at <= target && (due === undefined || entry.at < pending.get(due).at)) due = handle
+        }
+        if (due === undefined) break
+        const entry = pending.get(due)
+        pending.delete(due)
+        now = Math.max(now, entry.at)
+        entry.fn()
+      }
+      now = target
+    },
+  }
+}
+
+test('aborting main chat or ask() during the second empty-catalog backoff does not spawn a third worker and reclaims idle live', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-abort-backoff-'))
+  const clock = makeFakeClock()
   const { engine: streamEngine, peers: streamPeers } = catalogWorkerEngine(t, [
     { name: 'empty-1', advertisesModel: false, acceptsModel: false },
     { name: 'empty-2', advertisesModel: false, acceptsModel: false },
@@ -545,6 +577,10 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
   ], { catalogRetryDelaysMs: [0, 5_000] })
   const streamAdapter = new LocalAgentAdapter({
     rt: { warn: () => {} },
+    idleCloseMs: 400,
+    idleSessionCloseMs: 2_000,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
     findExecutable: path => path,
     spawnEngine: () => streamEngine,
     record: () => undefined,
@@ -576,7 +612,13 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
   await assert.rejects(streaming, /user stopped stream/)
   await delay(50)
   assert.equal(streamPeers.length, 2, 'aborting during backoff must not spawn a third worker')
-  assert.ok(streamAdapter.live.get('s1')?.idle !== undefined, 'cancelled cold start must arm idle timer so live/MCP do not leak')
+  const live = streamAdapter.live.get('s1')
+  assert.equal(live?.dead, false)
+  clock.advance(1_999)
+  assert.equal(live?.dead, false)
+  clock.advance(1)
+  await delay(20)
+  assert.equal(live?.dead, true, 'cancelled cold start must reclaim live and MCP at idleSessionCloseMs')
 
   const { engine: askEngine, peers: askPeers } = catalogWorkerEngine(t, [
     { name: 'ask-empty-1', advertisesModel: false, acceptsModel: false },
@@ -612,6 +654,110 @@ test('aborting main chat or ask() during the second empty-catalog backoff does n
   await assert.rejects(asking, /user stopped ask/)
   await delay(50)
   assert.equal(askPeers.length, 2, 'aborting ask() during backoff must not spawn a third worker')
+})
+
+test('stale idle timer after cancelled cold start does not kill a subsequent pending open, and exhausted retries reclaim MCP', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-open-idle-'))
+  const clock = makeFakeClock()
+  const holdOpen = Promise.withResolvers()
+  const { engine, peers } = catalogWorkerEngine(t, [
+    { name: 'empty-1', advertisesModel: false, acceptsModel: false },
+    { name: 'slow-open', advertisesModel: true, acceptsModel: true, holdNewSession: holdOpen.promise },
+  ], { catalogRetryDelaysMs: [5_000] })
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    idleCloseMs: 400,
+    idleSessionCloseMs: 2_000,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    findExecutable: path => path,
+    spawnEngine: () => engine,
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => dir,
+    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-open-idle-probe-')),
+    toolsFor: () => [],
+  })
+  t.after(async () => {
+    holdOpen.resolve()
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  // First stream aborts during backoff, arming the 2000ms idle timer on `live`.
+  const stop1 = new AbortController()
+  const first = collect(adapter.stream({
+    provider: 'local-antigravity',
+    model: catalogModel.id,
+    sessionId: 's1',
+    messages: [user('m1', 'first')],
+    tools: [],
+    signal: stop1.signal,
+  }))
+  for (let i = 0; (peers.length < 1 || peers[0].closeError === undefined) && i < 200; i += 1) {
+    await delay(10)
+  }
+  stop1.abort(new Error('cancelled'))
+  await assert.rejects(first, /cancelled/)
+
+  // Start a second stream on the same `live` whose `session/new` stays pending
+  // past the previous 2000ms idle deadline.
+  const second = collect(adapter.stream({
+    provider: 'local-antigravity',
+    model: catalogModel.id,
+    sessionId: 's1',
+    messages: [user('m1', 'first'), user('m2', 'second')],
+    tools: [],
+    signal: AbortSignal.timeout(10_000),
+  }))
+  for (let i = 0; peers.length < 2 && i < 200; i += 1) await delay(10)
+  clock.advance(5_000)
+  await delay(20)
+  assert.equal(adapter.live.get('s1')?.dead, false, 'stale idle timer must not close a pending open')
+  assert.equal(peers[1].closeError, undefined, 'pending open worker must stay alive past old idle deadline')
+  holdOpen.resolve()
+  const outcome = await second
+  assert.equal(outcome.finish?.kind, 'stop')
+
+  // Exhausted empty-catalog retries on a separate session must still arm the
+  // idle timer so the live bridge and MCP server are reclaimed.
+  const { engine: busyEngine } = catalogWorkerEngine(t, [
+    { name: 'busy-1', advertisesModel: false, acceptsModel: false },
+    { name: 'busy-2', advertisesModel: false, acceptsModel: false },
+    { name: 'busy-3', advertisesModel: false, acceptsModel: false },
+  ], { catalogRetryDelaysMs: [0, 0] })
+  const busyClock = makeFakeClock()
+  const busyAdapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    idleCloseMs: 400,
+    idleSessionCloseMs: 2_000,
+    setTimeout: busyClock.setTimeout,
+    clearTimeout: busyClock.clearTimeout,
+    findExecutable: path => path,
+    spawnEngine: () => busyEngine,
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => dir,
+    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-busy-idle-probe-')),
+    toolsFor: () => [],
+  })
+  t.after(() => busyAdapter.dispose())
+
+  await assert.rejects(collect(busyAdapter.stream({
+    provider: 'local-antigravity',
+    model: catalogModel.id,
+    sessionId: 's-busy',
+    messages: [user('m1', 'busy')],
+    tools: [],
+    signal: AbortSignal.timeout(10_000),
+  })), { code: 'LOCAL_AGENT_BUSY' })
+  const busyLive = busyAdapter.live.get('s-busy')
+  assert.equal(busyLive?.dead, false)
+  busyClock.advance(2_000)
+  await delay(20)
+  assert.equal(busyLive?.dead, true, 'exhausted catalog retries must reclaim live and MCP at idleSessionCloseMs')
 })
 
 test('ACP shared peer reports an empty catalog as transient and keeps other sessions usable', async (t) => {
