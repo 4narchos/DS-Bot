@@ -333,6 +333,13 @@ export function install(rt) {
   //   or remount it; plain DSH Sessions stay untouched (#4150, #3890).
   let mountedByUs = false
   let adoptedBuiltin = false
+  // The availability of the built-in computer-use switch, as cordis injection
+  // actually resolves it — never the statically published value. `undefined`
+  // means the injected observer fiber has not run once yet (its service may be
+  // provided but unavailable); `true`/`false` are the predicate's verdicts.
+  // DSH 0.3.0+ always publishes the value `true` and hides the switch behind the
+  // availability predicate, so reflection can never tell the difference.
+  let cuaEnabledOn
   // The seat name captured at the moment our own provider fiber verifiably
   // registered. Ownership of the seat is only ever claimed while the fiber is
   // still alive AND the live seat still equals this name — never from the
@@ -342,12 +349,53 @@ export function install(rt) {
   let mountedPackage
   let registryFiber
   let providerFiber
+  // The disposal of the most recently dropped self-mount fiber. A cordis fiber's
+  // registration survives inside its closing resources until the unload settles,
+  // so a replacement must never mount before the previous fiber's disposal
+  // finished — otherwise the new registration collides with the dying fiber's
+  // still-reserved seat.
+  let selfMountDisposal
   let ensuring
   let stopped = false
   // FiberState FAILED 3, DISPOSED 4, UNLOADING 5. A fiber in any of these states
   // can no longer hold its registration; 0–2 (pending/loading/active) can, and
   // a state-less mock fiber is treated as alive for backward compatibility.
   const fiberIsDead = fiber => fiber?.state !== undefined && [3, 4, 5].includes(fiber.state)
+  // Drop a self-mounted fiber for good. UNLOADING (5) is NOT terminal in cordis:
+  // a fiber unloading over a reloaded dependency re-activates the very same fiber
+  // once the dependency returns — re-registering a seat nothing tracks anymore.
+  // DISPOSED (4) alone is permanent, so every fiber that is not already disposed
+  // is torn down explicitly (a FAILED fiber stays in the runtime registry as a
+  // zombie otherwise). Disposal is tracked so the next mount can await it instead
+  // of colliding with a registration the dying fiber still reserves.
+  function discardFiber(fiber) {
+    if (!fiber) return
+    if (fiber.state === 4) return
+    const disposal = Promise.resolve().then(() => fiber.dispose()).catch(() => {})
+    const chain = (selfMountDisposal ?? Promise.resolve()).then(() => disposal)
+    selfMountDisposal = chain
+    // The pending marker clears itself once the chain settles, so it only ever
+    // suppresses adoption while a dying registration can genuinely still linger.
+    void chain.finally(() => { if (selfMountDisposal === chain) selfMountDisposal = undefined })
+  }
+  // Await any pending self-mount disposal before mounting a replacement. The
+  // chain is reset once settled so a long-done disposal never gates fresh mounts.
+  async function awaitSelfMountDisposal() {
+    const disposal = selfMountDisposal
+    if (disposal === undefined) return
+    await disposal
+    if (selfMountDisposal === disposal) selfMountDisposal = undefined
+  }
+  // A `dsh-cua` seat that still belongs to our own dying fiber must never be
+  // adopted as the built-in: registrations stay reserved inside a fiber's
+  // closing resources until its unload settles (a DISPOSED state included —
+  // the uid clears before cleanup finishes), and the seat string alone cannot
+  // tell our fiber's lingering registration from the real built-in's. Every
+  // adoption path first degrades or drops the fiber and then consults this:
+  // true exactly while a self-mount disposal is still closing that seat out.
+  function ownSeatLingering() {
+    return mountedByUs && mountedSeatName === BUILTIN_PROVIDER_NAME && selfMountDisposal !== undefined
+  }
   // The only ownership proof accepted anywhere: a live self-mounted fiber whose
   // registered seat name still matches the registry's current provider.
   function selfMountOwnsSeat() {
@@ -360,15 +408,18 @@ export function install(rt) {
   // A self-mount that no longer verifiably owns its seat degrades synchronously:
   // the status tells the truth (occupied when a replacement is visible, error
   // when the provider simply died), Bot leases and in-flight work are revoked
-  // now rather than at the next retry, and any fiber remnant is disposed. The
-  // era facts (`mountedByUs`/`mountedSeatName`) survive on purpose, exactly like
-  // the adopted era marker, so the gate keeps refusing while ownership stays
-  // unverifiable instead of falling open once the status was consumed.
+  // now rather than at the next retry, and the fiber itself is disposed for good
+  // — even one merely UNLOADING over a dependency reload, which cordis would
+  // otherwise re-activate into an orphaned registration nobody owns. The era
+  // facts (`mountedByUs`/`mountedSeatName`) survive on purpose, exactly like the
+  // adopted era marker, so the gate keeps refusing while ownership stays
+  // unverifiable instead of falling open once the status was consumed; they are
+  // cleared by any successful adoption or remount.
   function degradeSelfMount() {
     const seat = service('computerUse')?.providerName
     const fiber = providerFiber
     providerFiber = undefined
-    if (fiber && !fiberIsDead(fiber)) void Promise.resolve().then(() => fiber.dispose()).catch(() => {})
+    discardFiber(fiber)
     setProviderStatus(seat !== undefined && seat !== mountedSeatName
       ? { state: 'occupied', name: String(seat) }
       : { state: 'error', message: 'Computer Use is no longer running.' })
@@ -388,6 +439,38 @@ export function install(rt) {
     degradeSelfMount()
     return true
   }
+
+  // Observe the built-in computer-use switch the way cordis actually resolves it:
+  // an injected child fiber activates exactly while `cuaEnabled`'s availability
+  // predicate is true and unloads when it turns false or the service leaves, so
+  // `cuaEnabledOn` tracks the real switch — including volatile runtime flips —
+  // instead of the always-true published value reflection would report. The same
+  // fiber optionally requires the loader: its activation is deferred until the
+  // loader's startup tasks settle, which makes the first evaluation of the
+  // composition seat classify a finished startup instead of a boot-time snapshot.
+  // Availability flips re-evaluate immediately, so a mid-session switch change or
+  // a startup failure converges without a manual retry.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['cuaEnabled', 'loader'], () => {
+      cuaEnabledOn = true
+      reconcileBuiltinSeat()
+      return () => {
+        cuaEnabledOn = false
+        reconcileBuiltinSeat()
+      }
+    })
+  } else {
+    // Hosts without inject support fall back to presence semantics: reflection
+    // cannot see availability predicates, so a published value counts as on.
+    cuaEnabledOn = undefined
+  }
+  // The composition seat is also re-evaluated on a slow interval: an import
+  // failure produces no event at all, and no listener may depend on the loader's
+  // internal notify plumbing. The timer is a cheap no-op in every terminal state.
+  const reconcileTimer = setInterval(() => {
+    try { reconcileBuiltinSeat() } catch {}
+  }, 3_000)
+  reconcileTimer.unref?.()
 
   const enabled = () => state.computer?.enabled === true
   const levelOf = bot => (LEVELS.includes(bot?.computer?.level) ? bot.computer.level : 'background')
@@ -779,17 +862,12 @@ export function install(rt) {
           // DS Bot computer use masks Bots without disposing DSH's provider. Unknown
           // third-party providers still fail closed as `occupied`.
           if (String(existing) === BUILTIN_PROVIDER_NAME) {
+            // A lingering registration of our own dying fiber is not the
+            // built-in: the disposal must settle before this seat means anything.
+            if (ownSeatLingering()) return false
             // Drop any self-mount remnant first (a fiber that lost its registration
             // race must not linger next to the adopted built-in).
-            const remnant = providerFiber
-            providerFiber = undefined
-            mountedByUs = false
-            mountedSeatName = undefined
-            if (remnant) void Promise.resolve().then(() => remnant.dispose()).catch(() => {})
-            adoptedBuiltin = true
-            mountedPackage = undefined
-            setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
-            refreshComputer()
+            adoptBuiltinSeat()
             return true
           }
           setProviderStatus({ state: 'occupied', name: String(existing) })
@@ -843,6 +921,11 @@ export function install(rt) {
           setProviderStatus(builtinAvailability(compositionProviderRows()))
           return
         }
+        // A previous fiber's disposal may still hold its seat reservation while
+        // closing: never let a replacement race into that window and collide.
+        await awaitSelfMountDisposal()
+        if (stopped || !enabled()) return
+        if (adoptOrOccupyExisting()) return
         providerFiber = ctx.plugin(provider, config)
         await providerFiber.await?.()
         if (stopped || !enabled()) return
@@ -860,15 +943,10 @@ export function install(rt) {
             // mount error) or it is alive without a visible seat. Either way the
             // seat — if any — belongs to someone else, so classify it honestly.
             providerFiber = undefined
-            if (fiber && !fiberIsDead(fiber)) await Promise.resolve().then(() => fiber.dispose()).catch(() => {})
+            discardFiber(fiber)
             if (seatNow !== undefined) {
               if (String(seatNow) === BUILTIN_PROVIDER_NAME) {
-                adoptedBuiltin = true
-                mountedByUs = false
-                mountedSeatName = undefined
-                mountedPackage = undefined
-                setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
-                refreshComputer()
+                adoptBuiltinSeat()
                 return
               }
               setProviderStatus({ state: 'occupied', name: String(seatNow) })
@@ -918,6 +996,7 @@ export function install(rt) {
       return { present: false }
     }
     let providerEntry
+    let groupEntry
     for (const entry of entries) {
       const options = entry?.options
       // A cua-runtime composition group is recognized by its structure: a nested
@@ -927,15 +1006,102 @@ export function install(rt) {
       for (const row of options.config) {
         if (row?.name !== wanted) continue
         providerEntry ??= entries.find(item => item?.options?.name === wanted)
-        return { present: true, providerEntry }
+        groupEntry = entry
+        return { present: true, providerEntry, groupEntry, entries }
       }
     }
     return { present: false }
   }
+  // Whether the composition's cua chain has finished its current startup work:
+  // no loader entry anywhere still imports or loads/unloads a plugin, and the
+  // group fiber itself is out of its loading transition. An import that failed
+  // settles the same way but leaves no fiber at all — the distinction the
+  // availability classification needs to stop reporting an eternal startup.
+  function cuaCompositionSettled(composition) {
+    const entries = composition?.entries
+    if (!Array.isArray(entries)) return false
+    for (const entry of entries) {
+      if (!entry) continue
+      if (entry._initTask !== undefined && entry._initTask !== null) return false
+      if (entry.fiber?.inertia !== undefined && entry.fiber?.inertia !== null) return false
+    }
+    const groupState = composition.groupEntry?.fiber?.state
+    if (groupState === 1 || groupState === 5) return false
+    return true
+  }
+  // Adopt the built-in seat once it verifiably reads `dsh-cua`. Any self-mount
+  // remnant — including the degraded era facts kept for the gate — ends here:
+  // the seat is provably the built-in's, so a leftover fiber (or one dying in
+  // the middle of its unload, whose registration can still linger) must never
+  // compete, and ownership must return to exactly one of the two states.
+  function adoptBuiltinSeat() {
+    const remnant = providerFiber
+    providerFiber = undefined
+    mountedByUs = false
+    mountedSeatName = undefined
+    discardFiber(remnant)
+    adoptedBuiltin = true
+    mountedPackage = undefined
+    setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
+    refreshComputer()
+  }
+  // Re-evaluate the unclaimed seat of a composition-owned built-in provider, on
+  // every status read, tool change, and the bounded recheck — never only on a
+  // manual retry. A claimed built-in seat converges to ready (a foreign one to
+  // occupied); a switch turned off converges to missing; a settled composition
+  // whose provider fiber failed or never materialized converges to error. The
+  // shared ready state and a verifiable live self-mount are left alone.
+  function reconcileBuiltinSeat() {
+    if (!enabled() || stopped) return false
+    // A mount in flight classifies its own fiber's registration when `await`
+    // settles; pre-empting it here would adopt our own live fiber as the
+    // built-in. The composition branch leaves `ensuring` settled long before
+    // the native preparation completes, so convergence is unaffected.
+    if (ensuring !== undefined) return false
+    if (selfMountOwnsSeat()) return false
+    if (providerStatus.state === 'ready' && providerStatus.shared === true && service('computerUse')?.providerName === BUILTIN_PROVIDER_NAME) return false
+    const composition = compositionProviderRows()
+    const seat = service('computerUse')?.providerName
+    // A switch provably off can never mean the built-in is adoptable: a
+    // `dsh-cua` seat still visible at that moment is the provider's own
+    // registration inside its closing unload, not a provider that will serve.
+    // A foreign provider on the seat still classifies as occupied below — the
+    // built-in switch says nothing about somebody else's computer use.
+    if (composition.present && cuaEnabledOn === false && (seat === undefined || seat === BUILTIN_PROVIDER_NAME)) {
+      const next = builtinAvailability(composition)
+      if (next.state !== providerStatus.state || next.message !== providerStatus.message) setProviderStatus(next)
+      return true
+    }
+    if (seat !== undefined) {
+      if (seat === BUILTIN_PROVIDER_NAME) {
+        if (!ownSeatLingering() && !(providerStatus.state === 'ready' && providerStatus.shared === true)) adoptBuiltinSeat()
+        return true
+      }
+      if (providerStatus.state !== 'occupied' || providerStatus.name !== String(seat)) {
+        setProviderStatus({ state: 'occupied', name: String(seat) })
+      }
+      return true
+    }
+    if (!composition.present) return false
+    const next = builtinAvailability(composition)
+    // The classification is a pure reading of the composition's current truth,
+    // so any difference is progress in either direction: a switch turning on
+    // moves missing back to loading, a retrying import moves error the same
+    // way, and both directions reach the user without a manual retry.
+    if (next.state === providerStatus.state
+      && next.message === providerStatus.message
+      && next.name === providerStatus.name
+      && next.shared === providerStatus.shared) return false
+    setProviderStatus(next)
+    return true
+  }
   // The honest, actionable state of a built-in provider seat that has not been
   // claimed yet, read entirely from composition state — never by remounting.
   function builtinAvailability(composition) {
-    if (service('cuaEnabled') === undefined) {
+    // The switch state comes from the inject-observed availability of `cuaEnabled`,
+    // never from reflect: DSH 0.3.0+ always publishes the static value `true` and
+    // gates it behind an availability predicate the reflection layer cannot see.
+    if (cuaEnabledOn === false) {
       return {
         state: 'missing',
         message: 'Built-in Computer use is turned off. Enable it in the DSH settings (Plugins → Built-in plugin settings), then retry.',
@@ -953,16 +1119,54 @@ export function install(rt) {
         message: 'The built-in Computer use provider is not running. Open the DSH Computer use page to check it, then retry.',
       }
     }
+    if (cuaEnabledOn === undefined) {
+      // Until the switch's availability has ever been observed — including hosts
+      // too old to offer injection — the service being absent entirely is the
+      // strongest available evidence that nothing enables the built-in provider.
+      if (service('cuaEnabled') === undefined) {
+        return {
+          state: 'missing',
+          message: 'Built-in Computer use is turned off. Enable it in the DSH settings (Plugins → Built-in plugin settings), then retry.',
+        }
+      }
+      // The value is published but its availability never fired: while the
+      // loader is fully settled with no provider fiber at all, the rows were
+      // simply never materialized — the switch is off, regardless of what the
+      // static published value pretends.
+      if (composition.providerEntry?.fiber === undefined && cuaCompositionSettled(composition)) {
+        return {
+          state: 'missing',
+          message: 'Built-in Computer use is turned off. Enable it in the DSH settings (Plugins → Built-in plugin settings), then retry.',
+        }
+      }
+      return { state: 'loading' }
+    }
+    // cuaEnabledOn === true: the switch is on, so a settled composition with no
+    // live provider fiber is a genuine startup failure — the optional native
+    // package failed to import, or its fiber died before or during activation —
+    // never a startup still in progress. A PENDING fiber out of a settled loader
+    // means its own dependencies never became available; equally terminal.
+    if (fiberState === undefined && cuaCompositionSettled(composition)) {
+      return {
+        state: 'error',
+        message: 'The built-in Computer use provider is not running. Open the DSH Computer use page to check it, then retry.',
+      }
+    }
+    if (fiberState === 0 && cuaCompositionSettled(composition)) {
+      return {
+        state: 'error',
+        message: 'The built-in Computer use provider is not running. Open the DSH Computer use page to check it, then retry.',
+      }
+    }
     return { state: 'loading' }
   }
   // After a failed mount attempt, a claimed `dsh-cua` seat means the built-in won
-  // the race: adopt it instead of surfacing the collision.
+  // the race: adopt it instead of surfacing the collision. The duplicate fiber
+  // whose registration was rejected is dropped for good, and the self-mount era
+  // facts reset with it — ownership must never sit in both states at once.
   function adoptAfterCollision() {
     if (service('computerUse')?.providerName !== BUILTIN_PROVIDER_NAME) return false
-    adoptedBuiltin = true
-    mountedPackage = undefined
-    setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
-    refreshComputer()
+    adoptBuiltinSeat()
     return true
   }
   // DSH 0.3.0 held inputs (`sendKeyEvent('down')` / `toggleMouse('down')`) persist across
@@ -1142,7 +1346,12 @@ export function install(rt) {
     adoptedBuiltin = false
     mountedSeatName = undefined
     mountedPackage = undefined
-    if (fiber) await Promise.resolve().then(() => fiber.dispose()).catch(() => {})
+    if (fiber) {
+      // Turn-off and teardown are terminal user decisions, so disposal is
+      // awaited here — including for a fiber merely UNLOADING over a dependency
+      // reload, which cordis would otherwise re-activate into an orphan.
+      if (fiber.state !== 4) await Promise.resolve().then(() => fiber.dispose()).catch(() => {})
+    }
     if (service('computerUse')?.providerName === undefined && registryFiber === undefined) {
       // The registry stays; another provider may still want it.
     }
@@ -1400,27 +1609,35 @@ export function install(rt) {
   })
   ctx.on('tools/change', () => {
     if (stopped || selfToolOpDepth !== 0) return
+    // A seat loss must never ride the 50 ms masking debounce: a removed or
+    // third-party-replaced built-in revokes synchronously, before any running
+    // agent is re-admitted below — switching to occupied/error, releasing leases,
+    // and aborting in-flight calls right now. The same immediacy applies to a
+    // self-mounted provider whose fiber died or whose seat was displaced. The
+    // degradations run first so adoption below never confuses a lingering
+    // registration of our own dying fiber with the built-in's seat.
+    const seatReconciled = reconcileSharedProvider() || reconcileSelfMount()
     // The built-in provider claims its seat asynchronously (native preparation) and
     // registers its tools right after; the registration itself emits no dedicated
     // event, so the tool change is the deterministic adoption signal. While DS Bot
     // is still waiting on the composition provider (loading/error/missing — but
     // never an occupied foreign seat, which must stay fail-closed), a claimed
-    // `dsh-cua` seat converges to ready without waiting for a manual retry. This
-    // intentionally does not exclude the adopted era: after a crash degradation,
-    // the provider returning to its seat re-converges the same way.
-    if (enabled() && !mountedByUs
+    // `dsh-cua` seat converges to ready without waiting for a manual retry. The
+    // adoption is ownership-verified: a live self-mount is never displaced by it,
+    // a dying fiber's lingering seat registration stays our own until the
+    // disposal settles, and a switch verifiably off never adopts the seat its
+    // provider is vacating. This intentionally does not exclude the adopted era:
+    // after a crash degradation, the provider returning to its seat re-converges
+    // the same way.
+    if (enabled() && ensuring === undefined && !selfMountOwnsSeat() && !ownSeatLingering() && cuaEnabledOn !== false
       && ['loading', 'error', 'missing'].includes(providerStatus.state)
       && service('computerUse')?.providerName === BUILTIN_PROVIDER_NAME) {
-      adoptedBuiltin = true
-      mountedPackage = undefined
-      setProviderStatus({ state: 'ready', name: BUILTIN_PROVIDER_NAME, shared: true })
+      adoptBuiltinSeat()
     }
-    // A seat loss must never ride the 50 ms masking debounce: a removed or
-    // third-party-replaced built-in revokes synchronously, before any running
-    // agent is re-admitted below — switching to occupied/error, releasing leases,
-    // and aborting in-flight calls right now. The same immediacy applies to a
-    // self-mounted provider whose fiber died or whose seat was displaced.
-    const seatReconciled = reconcileSharedProvider() || reconcileSelfMount()
+    // An unclaimed composition seat converges on the same signal: a failed or
+    // never-materialized provider fiber settles into error, a turned-off switch
+    // into missing, without waiting for a manual retry.
+    reconcileBuiltinSeat()
     if (!seatReconciled && refreshTimer === undefined) {
       refreshTimer = setTimeout(() => {
         refreshTimer = undefined
@@ -3649,10 +3866,12 @@ export function install(rt) {
 
   rt.computerStatus = () => {
     reconcileSharedProvider()
+    reconcileBuiltinSeat()
     return providerStatus
   }
   rt.computerView = () => {
     reconcileSharedProvider()
+    reconcileBuiltinSeat()
     let systemInput
     try {
       const cfg = service('cuaAccess')?.systemInputConfiguration?.()
@@ -3763,6 +3982,7 @@ export function install(rt) {
     stopped = true
     clearTimeout(refreshTimer)
     refreshTimer = undefined
+    clearInterval(reconcileTimer)
     runningAgents.clear()
     offReleased?.()
     offUnarchiving?.()

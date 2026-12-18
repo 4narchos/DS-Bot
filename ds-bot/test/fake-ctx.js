@@ -70,6 +70,30 @@ export function fakeContext({ services = {} } = {}) {
   // Listeners by event name, in registration order.
   const listeners = new Map()
   const sections = new Map()
+  // Injected child fibers, in cordis shape: a callback plus the services it
+  // requires. Re-evaluated on demand through mockInjectSync (tests mutate the
+  // plain services object, which nothing can observe). A service marked
+  // unavailable through mockAvailability models an availability predicate
+  // returning false while the value stays published — how DSH 0.3.0+ gates
+  // `cuaEnabled` behind its settings switch.
+  const injectFibers = []
+  const availability = new Map()
+  const evaluateInject = (fiber) => {
+    // Resolve through ctx.get at evaluation time, never the closure services:
+    // tests frequently replace ctx.get with a getter over their own mutable
+    // service bag, exactly like cordis resolves against the live registry.
+    const available = fiber.deps.every(name => ctx.get(name) !== undefined && availability.get(name) !== false)
+    if (available && !fiber.active) {
+      fiber.active = true
+      const result = fiber.callback(ctx)
+      fiber.dispose = typeof result === 'function' ? result : undefined
+    } else if (!available && fiber.active) {
+      fiber.active = false
+      const dispose = fiber.dispose
+      fiber.dispose = undefined
+      try { dispose?.() } catch {}
+    }
+  }
   const ctx = {
     calls,
     registeredTools,
@@ -82,6 +106,25 @@ export function fakeContext({ services = {} } = {}) {
     get subagents() { throw new Error('cannot get property "subagents" without inject') },
     // The real ctx guards plain access with `inject`; service() reads this.
     reflect: { get: name => ctx.get(name) },
+    // Injected children activate only while every required service is present
+    // and available; losing one unloads the child and runs its disposer. Initial
+    // evaluation is synchronous, like a settled host activating a fresh fiber.
+    inject(deps, callback) {
+      const list = Array.isArray(deps) ? deps : Object.keys(deps ?? {})
+      const fiber = { deps: list, callback, active: false, dispose: undefined }
+      injectFibers.push(fiber)
+      evaluateInject(fiber)
+      return { state: fiber.active ? 2 : 0 }
+    },
+    // Re-evaluate every injected child after the test mutated services or
+    // availability — the mock counterpart of cordis' reflect.notify.
+    mockInjectSync() {
+      for (const fiber of injectFibers) evaluateInject(fiber)
+    },
+    mockAvailability(name, value) {
+      if (value === undefined) availability.delete(name)
+      else availability.set(name, value)
+    },
     on(name, listener, options) {
       calls.push(`on ${name}${options?.prepend ? ' (prepend)' : ''}`)
       listeners.set(name, [...(listeners.get(name) ?? []), listener])

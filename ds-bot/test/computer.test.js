@@ -407,23 +407,33 @@ test('legacy macOS getApp accepts task approval and records grants under the ret
 })
 
 // A fake Cordis plugin mount + the registry the provider registers on.
-// Fibers carry a FiberState-shaped `state` (2 = ACTIVE): dispose() moves them to
-// 4 (DISPOSED). With `collisionAware` the registry behaves like the real one —
-// a second registration while a seat is held is rejected, the fiber fails (3),
-// and the seat is left untouched — which lets tests model a seat claimed inside
-// the fiber's await window through the `onProviderMount` hook.
+// The provider mount is the one carrying a config object — on every platform and
+// DSH generation the self-mount passes one (`{ agentPreset: false, … }` or `{}`),
+// while the registry mount never does; filtering on the experimental package
+// name would silently misclassify the 0.3.x native packages. Fibers carry a
+// FiberState-shaped `state` (2 = ACTIVE): dispose() moves them to 4 (DISPOSED)
+// and releases the seat exactly when that fiber registered it, mirroring the
+// real registry's reserved-until-closed semantics. With `collisionAware` the
+// registry behaves like the real one — a second registration while a seat is
+// held is rejected, the fiber fails (3), and the seat is left untouched — which
+// lets tests model a seat claimed inside the fiber's await window through the
+// `onProviderMount` hook.
 function withProvider(ctx, services, { providerName, collisionAware = false, onProviderMount } = {}) {
   const fibers = []
+  let seatOwner
   ctx.plugin = (module, config) => {
     const entry = { module, config }
     fibers.push(entry)
-    // The registry mount brings the service up; only the provider mount names a provider.
-    const isProvider = String(module?.name ?? '').includes('experimental')
+    const isProvider = config !== undefined
     const fiber = {
       state: 2,
       await: async () => {},
       dispose: async () => {
         fiber.state = 4
+        if (seatOwner === fiber) {
+          seatOwner = undefined
+          services.computerUse.providerName = undefined
+        }
         const index = fibers.indexOf(entry); if (index >= 0) fibers.splice(index, 1)
       },
     }
@@ -434,6 +444,7 @@ function withProvider(ctx, services, { providerName, collisionAware = false, onP
       if (services.computerUse.providerName !== undefined && collisionAware) {
         fiber.state = 3 // FiberState.FAILED: the registry rejected the second registration.
       } else {
+        seatOwner = fiber
         services.computerUse.providerName = providerName ?? 'fake-provider'
       }
     } else services.computerUse ??= { providerName: undefined }
@@ -445,12 +456,19 @@ function withProvider(ctx, services, { providerName, collisionAware = false, onP
 // #4150: the DSH 0.3.0+ platform composition. `cua-runtime` keeps its child rows in
 // the loader entry's static config even while the built-in switch is off (the rows
 // just never mount then), so DS Bot must read composition ownership from them
-// instead of racing a duplicate provider mount.
-function compositionEntries({ fiberState, platform = process.platform } = {}) {
+// instead of racing a duplicate provider mount. Entries carry the loader's real
+// lifecycle fields: `_initTask` truthy means the row's import or startup is still
+// in flight (the composition is NOT settled), and fibers may carry `inertia`
+// while they load or unload. `providerRow: false` models the real shape of a
+// switch left off: the group strips the provider row, so no provider entry
+// exists at all. `settled: true` models a finished startup; otherwise the
+// provider row keeps an import task open, like a boot still in progress.
+function compositionEntries({ fiberState, platform = process.platform, providerRow = true, settled = false } = {}) {
   const native = { darwin: '@deepseek-ai/dsh-cua-macos', win32: '@deepseek-ai/dsh-cua-windows' }[platform] ?? '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'
-  const providerEntry = {
+  const providerEntry = providerRow === false ? undefined : {
     options: { id: 'cua-native', name: native },
     fiber: fiberState === undefined ? undefined : { state: fiberState },
+    ...(settled ? {} : { _initTask: Promise.resolve().catch(() => {}) }),
   }
   return [
     { options: { id: 'ui-cua', name: '@deepseek-ai/dsh-cua' } },
@@ -464,8 +482,9 @@ function compositionEntries({ fiberState, platform = process.platform } = {}) {
           { id: 'cua-native', name: native },
         ],
       },
+      fiber: { state: 2 },
     },
-    providerEntry,
+    ...(providerEntry ? [providerEntry] : []),
   ]
 }
 
@@ -815,31 +834,40 @@ test('#4150: the seat lifecycle matrix — off switch guidance, late claim conve
   await rt.computerEndpoint('provider-retry', {})
   assert.equal(rt.computerStatus().state, 'loading')
   assert.equal(importCalls, 0)
-  // The seat is claimed and convergence completes without any further user action.
+  // The provider fiber finishes loading (it registered during activation) and
+  // the composition's startup tasks drain: the seat claims and convergence
+  // completes without any further user action.
+  const providerEntry = entries.find(entry => entry?.options?.id === 'cua-native')
+  assert.ok(providerEntry?.fiber, 'composition fixture must carry the provider entry')
+  providerEntry.fiber.state = 2 // FiberState.ACTIVE
+  providerEntry._initTask = undefined
   services.computerUse.providerName = 'dsh-cua'
   ctx.emit('tools/change')
   assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
-  // The built-in disappears mid-run: the first Bot call reconciles the degradation
-  // and is refused honestly, while the status degrades to error.
+  // The built-in crashes mid-run: the fiber fails and its seat unregisters with
+  // it. The first Bot call reconciles the degradation and is refused honestly,
+  // while the status degrades to error.
   services.computerUse.providerName = undefined
+  providerEntry.fiber.state = 3 // FiberState.FAILED
   assert.match((await gateOf(ctx)('w1', 'cua', { method: 'click', params: {} })).reason, /no longer running/)
   assert.equal(rt.computerStatus().state, 'error')
   assert.equal(await gateOf(ctx)('plain', 'cua', { method: 'click', params: {} }), 'allowed')
   // Fail-safe retry: the crash is permanent (failed fiber), so the status reports
   // the built-in's own state — and crucially never remounts a competing copy.
-  const providerEntry = entries.find(entry => entry?.options?.name !== undefined && entry.fiber !== undefined)
-  assert.ok(providerEntry, 'composition fixture must carry the provider entry')
-  providerEntry.fiber.state = 3 // FiberState.FAILED
   await rt.computerEndpoint('provider-retry', {})
   const crashed = rt.computerStatus()
   assert.equal(crashed.state, 'error')
   assert.match(crashed.message, /built-in Computer use provider is not running/)
   assert.equal(importCalls, 0, 'a disappeared built-in must never trigger a self-mount retry')
   // The provider fiber recovers (DSH remounts it) and claims the seat again:
-  // the retry adopts it back instead of duplicating.
+  // the retry adopts it back instead of duplicating. The remount restarts the
+  // row's startup work, so the composition is not settled while it loads.
   providerEntry.fiber.state = 1 // FiberState.LOADING
+  providerEntry._initTask = Promise.resolve().catch(() => {})
   await rt.computerEndpoint('provider-retry', {})
   assert.equal(rt.computerStatus().state, 'loading')
+  providerEntry.fiber.state = 2
+  providerEntry._initTask = undefined
   services.computerUse.providerName = 'dsh-cua'
   await rt.computerEndpoint('provider-retry', {})
   assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
@@ -1022,9 +1050,10 @@ test('#4150 R2: a third party claiming the seat inside the fiber await window wi
   // The post-mount verification must classify the foreign seat — not report
   // ready for a mount whose registration never landed.
   assert.deepEqual(rt.computerStatus(), { state: 'occupied', name: 'evil-cua' })
-  const providerEntries = fibers.filter(entry => String(entry.module?.name ?? '').includes('experimental'))
-  assert.equal(providerEntries.length, 1, 'a failed fiber stays in the tree like a real cordis fiber')
-  assert.equal(providerEntries[0].fiber.state, 3, 'the raced-out fiber must end FAILED, its registration rejected')
+  const providerEntries = fibers.filter(entry => entry.config !== undefined)
+  assert.equal(providerEntries.length, 0, 'the raced-out fiber is disposed for good instead of lingering in the runtime')
+  // Its seat was never released because it never held one: the winner keeps it.
+  assert.equal(services.computerUse.providerName, 'evil-cua')
   const denied = await gateOf(ctx)('w1', 'cua', { method: 'getState', params: {} })
   assert.equal(denied.kind, 'deny')
   assert.match(denied.reason, /Another Computer Use plugin/)
@@ -1044,11 +1073,201 @@ test('#4150 R2: the built-in claiming the seat inside the fiber await window is 
   await rt.computerEndpoint('set-enabled', { enabled: true })
   await rt.computerEndpoint('provider-retry', {})
   assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
-  const providerEntries = fibers.filter(entry => String(entry.module?.name ?? '').includes('experimental'))
-  assert.equal(providerEntries.length, 1, 'a failed fiber stays in the tree like a real cordis fiber')
-  assert.equal(providerEntries[0].fiber.state, 3, 'the raced-out fiber must end FAILED, its registration rejected')
+  const providerEntries = fibers.filter(entry => entry.config !== undefined)
+  assert.equal(providerEntries.length, 0, 'the raced-out fiber is disposed for good instead of lingering in the runtime')
+  // The adoption cleaned up after itself without touching the winner's seat.
+  assert.equal(services.computerUse.providerName, 'dsh-cua')
   assert.equal(await gateOf(ctx)('w1', 'cua', { method: 'getCapabilities', params: {} }), 'allowed')
   assert.equal(await gateOf(ctx)('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+  // Ownership is exactly one state: the adopted era carries no self-mount facts,
+  // so a crash-and-recovery cycle re-converges automatically instead of being
+  // blocked by a stale mountedByUs flag.
+  services.computerUse.providerName = undefined
+  ctx.emit('tools/change')
+  assert.equal(rt.computerStatus().state, 'error')
+  services.computerUse.providerName = 'dsh-cua'
+  ctx.emit('tools/change')
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+})
+
+// R3: cordis can re-activate a fiber that is merely UNLOADING over a dependency
+// reload — it is never terminal. Dropping such a fiber must dispose it for good,
+// or it comes back orphaned: re-registering a seat nothing owns anymore.
+test('#4150 R3: an UNLOADING self-mount fiber is disposed for good, never orphaned back onto the seat', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  const fibers = withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+  const providerEntry = fibers.find(entry => entry.config !== undefined)
+  assert.ok(providerEntry?.fiber, 'the mock must expose the provider fiber')
+  const seatBeforeDispose = services.computerUse.providerName
+  assert.equal(seatBeforeDispose, 'fake-provider')
+  // A required service reloads: cordis puts the fiber into UNLOADING and its
+  // tool cleanup emits tools/change. The fiber would re-activate once the
+  // dependency returns — unless it is disposed while unloading.
+  providerEntry.fiber.state = 5 // FiberState.UNLOADING
+  services.computerUse.providerName = undefined
+  ctx.emit('tools/change')
+  assert.equal(rt.computerStatus().state, 'error')
+  // Disposal is triggered without re-entering the tools/change listener, so it
+  // completes within the turn's microtasks rather than synchronously.
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(providerEntry.fiber.state, 4, 'the unloading fiber must be disposed, not orphaned')
+  assert.equal(fibers.includes(providerEntry), false, 'the disposed fiber leaves the mock tree')
+  // A retry mounts a fresh provider and governs it fully: no zombie fiber, no
+  // split ownership.
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'ready')
+  assert.equal(rt.computerStatus().name, 'fake-provider')
+  const remounts = fibers.filter(entry => entry.config !== undefined)
+  assert.equal(remounts.length, 1, 'exactly one live provider fiber after the retry')
+  // Turning computer use off disposes even a fiber stuck in UNLOADING: the
+  // provider must never survive the user switching the feature off.
+  remounts[0].fiber.state = 5
+  await rt.computerEndpoint('set-enabled', { enabled: false })
+  assert.equal(remounts[0].fiber.state, 4, 'switch-off disposal does not skip an unloading fiber')
+  assert.equal(services.computerUse.providerName, undefined, 'the seat is released with the switch off')
+})
+
+// R3: when a mount attempt fails after the built-in claimed the seat inside the
+// await window, the duplicate fiber must be disposed and every self-mount fact
+// reset — otherwise ownership sits in both states and crash recovery can never
+// re-adopt the built-in automatically.
+test('#4150 R3: collision adoption disposes the duplicate fiber and resets every self-mount fact', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] } }
+  ctx.get = name => services[name]
+  const fibers = withProvider(ctx, services, {
+    collisionAware: true,
+    onProviderMount: () => { services.computerUse.providerName = 'dsh-cua' },
+  })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  // The duplicate fiber is gone for good — never an orphan re-activating later.
+  assert.equal(fibers.filter(entry => entry.config !== undefined).length, 0)
+  assert.equal(services.computerUse.providerName, 'dsh-cua', "the built-in's seat is untouched")
+  // The built-in crashing out of its seat degrades, and its return re-converges
+  // without any retry: mountedByUs must not block the adoption path.
+  services.computerUse.providerName = undefined
+  ctx.emit('tools/change')
+  assert.equal(rt.computerStatus().state, 'error')
+  assert.equal((await gateOf(ctx)('w1', 'cua', { method: 'getState', params: {} })).kind, 'deny')
+  services.computerUse.providerName = 'dsh-cua'
+  ctx.emit('tools/change')
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  assert.equal(await gateOf(ctx)('w1', 'cua', { method: 'getCapabilities', params: {} }), 'allowed')
+})
+
+// R3: DSH 0.3.0+ always publishes the static value `true` for `cuaEnabled` and
+// gates the switch behind an availability predicate reflection cannot see. The
+// inject-observed availability must classify the off state as missing — never
+// as a provider eternally starting.
+test('#4150 R3: a published-but-unavailable cuaEnabled reports the switch off, not eternal loading', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: undefined },
+    // The settings plugin is loaded and publishes its static `true` — but the
+    // switch is off, so the availability predicate returns false and the
+    // injected observer never activates.
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  // The real shape of a switch left off: the group strips the provider row, so
+  // no provider entry ever materializes, and startup finished long ago.
+  const entries = compositionEntries({ providerRow: false, settled: true })
+  withCompositionLoader(services, entries)
+  ctx.mockAvailability('cuaEnabled', false)
+  withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  const status = rt.computerStatus()
+  assert.equal(status.state, 'missing', `a published-but-unavailable switch must read missing, got ${JSON.stringify(status)}`)
+  assert.match(status.message, /turned off/)
+  assert.equal(services.computerUse.providerName, undefined, 'no self-mount for a composition-owned provider')
+  // The user turns the switch on in DSH settings: availability flips, the
+  // observer activates, and the status moves on without a manual retry. The
+  // group's update materializes the provider row, whose import is in flight.
+  ctx.mockAvailability('cuaEnabled', true)
+  entries.push({
+    options: { id: 'cua-native', name: { darwin: '@deepseek-ai/dsh-cua-macos', win32: '@deepseek-ai/dsh-cua-windows' }[process.platform] ?? '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native' },
+    fiber: { state: 1 },
+    _initTask: Promise.resolve().catch(() => {}),
+  })
+  ctx.mockInjectSync()
+  assert.equal(rt.computerStatus().state, 'loading', 'a starting provider reads loading once the switch is on')
+  // The seat arrives and converges to ready through the same signal as before.
+  services.computerUse.providerName = 'dsh-cua'
+  ctx.emit('tools/change')
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  // Mid-session the user turns the switch back off: the observer unloads and
+  // the seat loss degrades synchronously, then reports the honest switch state.
+  services.computerUse.providerName = undefined
+  ctx.mockAvailability('cuaEnabled', false)
+  ctx.mockInjectSync()
+  const offStatus = rt.computerStatus()
+  assert.equal(offStatus.state, 'missing', `a mid-session switch-off must read missing, got ${JSON.stringify(offStatus)}`)
+  assert.match(offStatus.message, /turned off/)
+})
+
+// R3: a built-in provider that never registers — the optional native package
+// failed to import, so no fiber ever materializes — must converge to an
+// actionable error as startup finishes, without a manual retry.
+test('#4150 R3: a settled composition without any provider fiber converges to error, not eternal loading', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) },
+    agents: { list: () => [] },
+    computerUse: { providerName: undefined },
+    cuaEnabled: true,
+  }
+  ctx.get = name => services[name]
+  // The provider row exists (the switch is on) but its import is still in
+  // flight: the composition is not settled, so the status is honestly loading.
+  const entries = compositionEntries({ fiberState: undefined })
+  withCompositionLoader(services, entries)
+  withProvider(ctx, services)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  assert.equal(rt.computerStatus().state, 'loading')
+  // The import fails: the row never gains a fiber, and the loader's startup
+  // tasks drain. Settling notifies the injected services, so the observer
+  // fiber activates and re-evaluates immediately — the actionable error
+  // arrives without any retry click.
+  const providerEntry = entries.find(entry => entry?.options?.id === 'cua-native')
+  assert.ok(providerEntry, 'composition fixture must carry the provider row')
+  providerEntry._initTask = undefined
+  ctx.mockInjectSync()
+  const settled = rt.computerStatus()
+  assert.equal(settled.state, 'error', `a settled fiberless provider must read error, got ${JSON.stringify(settled)}`)
+  assert.match(settled.message, /not running/)
+  // A fiber failing asynchronously AFTER the first availability check — the
+  // native preparation rejecting mid-boot — converges the same way without a
+  // retry click: the fiber materializes, starts loading, then dies, and the
+  // next evaluation reports the error.
+  providerEntry.fiber = { state: 1 }
+  providerEntry._initTask = Promise.resolve().catch(() => {})
+  const retry = await rt.computerEndpoint('provider-retry', {})
+  assert.equal(retry.provider.state, 'loading', 'a provider back in flight honestly reports loading')
+  providerEntry.fiber.state = 3 // FiberState.FAILED
+  providerEntry._initTask = undefined
+  ctx.emit('tools/change')
+  const crashed = rt.computerStatus()
+  assert.equal(crashed.state, 'error', `an asynchronously failed fiber must converge to error, got ${JSON.stringify(crashed)}`)
+  assert.match(crashed.message, /not running/)
 })
 
 test('#4150 R2: a self-mount losing its seat afterwards fails closed at the gate and revokes synchronously', async (t) => {
@@ -1063,7 +1282,7 @@ test('#4150 R2: a self-mount losing its seat afterwards fails closed at the gate
   assert.equal(rt.computerStatus().state, 'ready')
   assert.equal(rt.computerStatus().shared, undefined, 'a self-mount is governed, never shared')
   const call = await adoptedLikeLease(ctx, rt, call0 => call0)
-  const providerEntry = fibers.find(entry => String(entry.module?.name ?? '').includes('experimental'))
+  const providerEntry = fibers.find(entry => entry.config !== undefined)
   assert.ok(providerEntry?.fiber, 'the mock must expose the provider fiber')
   // Case 1: the provider fiber dies and its registration disappears with it.
   providerEntry.fiber.state = 4 // FiberState.DISPOSED
