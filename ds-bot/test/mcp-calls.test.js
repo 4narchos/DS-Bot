@@ -56,7 +56,7 @@ test('only MCP tool calls are logged, split into server and tool', async () => {
 
 test('an entry carries sizes and argument names, never values, content or error text', async () => {
   const { fire, read } = harness()
-  const secret = 'sk-live-do-not-log'
+  const secret = 'should-not-reach-the-call-log'
   await fire(
     exec('mcp__github__create_issue', { title: secret, token: secret, 'bad key': 1 }),
     mcpResult([{ type: 'text', text: `created ${secret}` }, { type: 'image', data: 'A'.repeat(4000), mimeType: 'image/png' }]),
@@ -169,7 +169,7 @@ test('the running host logs MCP calls and serves them on mcp-calls', async (t) =
 
   const listener = (ctx.listeners.get('tools/execute') ?? []).find(entry => entry.name === 'mcpCallLog')
   assert.ok(listener, 'the call log listens on tools/execute')
-  const secret = 'sk-live-do-not-log'
+  const secret = 'should-not-reach-the-call-log'
   await listener(
     { name: 'mcp__playwright__browser_navigate', arguments: { url: `https://example.com/?token=${secret}` }, agent: { id: 's1' } },
     async () => ({ isError: false, value: { content: [{ type: 'text', text: `ok ${secret}` }] }, content: [{ type: 'text', text: 'ok' }] }),
