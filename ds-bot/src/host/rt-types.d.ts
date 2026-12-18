@@ -750,6 +750,8 @@ export interface HostRuntime {
   hasSessionControlEndpoint: any
   /** @owner src/host/turns.js */
   hasSubagents: any
+  /** @owner src/host/local-agents/index.js */
+  hasWarmLocalAgentSession: any
   /** @owner src/host/parts.js */
   heldBack: any
   /** @owner src/host/builtin-packs.js */
