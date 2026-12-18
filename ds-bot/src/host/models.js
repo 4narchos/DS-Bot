@@ -231,6 +231,20 @@ export function install(rt) {
   const scheduledTurns = new WeakMap()
   const effortSteps = new Map()
   const effortReplays = new Map()
+  const effortReplayDiscards = new Map()
+  const holdEffortReplayDiscard = (messageId) => {
+    if (messageId === undefined) return () => {}
+    effortReplayDiscards.set(messageId, (effortReplayDiscards.get(messageId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const remaining = (effortReplayDiscards.get(messageId) ?? 0) - 1
+      if (remaining > 0) effortReplayDiscards.set(messageId, remaining)
+      else effortReplayDiscards.delete(messageId)
+    }
+  }
+  rt.isEffortReplayDiscard = messageId => messageId !== undefined && effortReplayDiscards.has(messageId)
 
   // Selection write generations, counted in-memory per Session: every selection
   // recorded through this module advances the Session's counter. The off recovery
@@ -310,8 +324,11 @@ export function install(rt) {
     if (replay.pending.size === 0) releaseEffortReplay(replay)
     let removed = false
     for (const { message } of messages) {
+      const releaseDiscard = holdEffortReplayDiscard(message?.id)
       try { removed = agent.inbox.remove(message.id) || removed } catch (error) {
         if (!lifetime.signal.aborted) rt.warn('ds-bot: removing cancelled recovery input in %s failed: %s', agent.id, error)
+      } finally {
+        releaseDiscard()
       }
     }
     const settle = error => {
@@ -380,7 +397,12 @@ export function install(rt) {
       for (const message of messages) {
         if (claimed.has(message.id)) continue
         replay.removing = message.id
-        if (agent.inbox.remove(message.id)) stopped.add(message.id)
+        const releaseDiscard = holdEffortReplayDiscard(message?.id)
+        try {
+          if (agent.inbox.remove(message.id)) stopped.add(message.id)
+        } finally {
+          releaseDiscard()
+        }
       }
     } finally {
       replay.removing = undefined
@@ -503,6 +525,8 @@ export function install(rt) {
   ctx.on?.('agent/inbox/discarded', ({ agent, message }) => {
     const replay = effortReplays.get(agent.id)
     if (replay?.pending.has(message.id) && replay.removing !== message.id && !rt.isMovingInboxMessage?.(message.id)) {
+      const releaseDiscard = holdEffortReplayDiscard(message.id)
+      queueMicrotask(releaseDiscard)
       finishEffortReplay(replay, { messageId: message.id })
     }
   })
@@ -1957,6 +1981,7 @@ export function install(rt) {
     closing = true
     lifetime.abort()
     for (const replay of effortReplays.values()) finishEffortReplay(replay)
+    effortReplayDiscards.clear()
     if (adaptersSyncTimer !== undefined) {
       clearTimeout(adaptersSyncTimer)
       adaptersSyncTimer = undefined
