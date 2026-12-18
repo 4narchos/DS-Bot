@@ -35,21 +35,6 @@ function normalizeCatalogRetryDelays(catalogRetryDelaysMs, catalogRetryDelayMs) 
   }
   return [...DEFAULT_CATALOG_RETRY_DELAYS_MS]
 }
-
-function configOptionHasEntries(option) {
-  if (option === undefined || option === null) return false
-  if (Array.isArray(option.options)) {
-    if (option.options.some(entry => (Array.isArray(entry?.options) ? entry.options.length > 0 : true))) return true
-  }
-  return scalarValueOf(option.currentValue).trim() !== ''
-}
-
-function sessionHasNoModels(session, reply) {
-  const ownConfig = Array.isArray(session?.ownConfigOptions) ? session.ownConfigOptions : (reply?.configOptions ?? [])
-  const modelOption = configOptionsOf(ownConfig, 'model')
-  const available = reply?.models?.availableModels
-  return !configOptionHasEntries(modelOption) && (!Array.isArray(available) || available.length === 0)
-}
 // One switch in the per-model walk gets a bounded share of the walk's total
 // budget, so a single slow answer cannot starve the models behind it (#2564).
 const MODEL_EFFORT_PROBE_REQUEST_MS = 5_000
@@ -1056,7 +1041,6 @@ export class AcpEngine {
             const modelChanged = incomingModel !== undefined && prevModel !== undefined && incomingModel !== prevModel
             const merged = mergeConfigOptions(prevConfig, update.configOptions, { complete })
             session.configOptions = merged
-            session.ownConfigOptions = mergeConfigOptions(session.ownConfigOptions, update.configOptions, { complete })
             session.modes = update.modes?.availableModes ?? configOptionsOf(update.configOptions, 'mode')?.options ?? session.modes
             // A complete notification carries the CLI's full state as of now
             // and supersedes every in-flight config request on this session; a
@@ -1107,8 +1091,6 @@ export class AcpEngine {
             }
           } else {
             session.configOptions = update.configOptions
-            session.ownConfigOptions = []
-            session.configGeneration = (session.configGeneration ?? 0) + 1
             session.modes = update.modes?.availableModes ?? session.modes
           }
         }
@@ -1404,7 +1386,6 @@ export class AcpEngine {
       session = this.sessionFor(dshSessionId)
       this.sessionOwner.delete(session)
       session._peer = peer
-      session.ownConfigOptions = undefined
       const readConfigOrder = captureConfigOrder(session)
       let reply
       let loaded = false
@@ -1465,11 +1446,6 @@ export class AcpEngine {
         : reply
       const prevSessionConfig = session.configOptions
       const nextSessionConfig = hasReplyConfig ? appliedConfig.sessionConfig : session.configOptions
-      if (hasReplyConfig && !configStale) {
-        session.ownConfigOptions = applyReplyConfig(session.ownConfigOptions, reply.configOptions, order).sessionConfig
-      } else if (Array.isArray(reply?.configOptions) && reply.configOptions.length === 0 && session.ownConfigOptions === undefined) {
-        session.ownConfigOptions = []
-      }
       const rememberConfig = hasReplyConfig && !configStale ? appliedConfig.rememberConfig : reply?.configOptions
       const rememberReply = hasReplyConfig && rememberConfig !== reply.configOptions
         ? { ...reply, configOptions: rememberConfig }
@@ -1531,7 +1507,7 @@ export class AcpEngine {
         modelReply = await this.setOption(session, 'model', modelKey, { signal }).catch((error) => {
           if (signal?.aborted || peer.closeError !== undefined || this.peer === undefined || error?.code === 'LOCAL_AGENT_EXIT') throw error
           if (isModelAuthError(error)) throw error
-          if (sessionHasNoModels(session, reply)) {
+          if (configOptionsOf(reply?.configOptions ?? [], 'model') === undefined && (reply?.models?.availableModels?.length ?? 0) === 0) {
             throw Object.assign(new Error(`${this.engine.name} model catalog is temporarily unavailable.`), { code: 'LOCAL_AGENT_BUSY', [EMPTY_MODEL_CATALOG]: true })
           }
           throw Object.assign(new Error(`${this.engine.name} did not switch to the model ${modelKey}: ${error?.message ?? error}. Pick another model in the Bot's settings.`), { code: 'LOCAL_AGENT_MODEL' })
@@ -1626,10 +1602,7 @@ export class AcpEngine {
         const configStale = order.wholeStale
         const appliedConfig = applyReplyConfig(session.configOptions, reply.configOptions, order)
         const prevSessionConfig = session.configOptions
-        if (!configStale && reply.configOptions.length > 0) {
-          session.configOptions = appliedConfig.sessionConfig
-          session.ownConfigOptions = applyReplyConfig(session.ownConfigOptions, reply.configOptions, order).sessionConfig
-        }
+        if (!configStale && reply.configOptions.length > 0) session.configOptions = appliedConfig.sessionConfig
         const rememberConfig = appliedConfig.rememberConfig
         const rememberReply = rememberConfig !== reply.configOptions
           ? { ...reply, configOptions: rememberConfig }
