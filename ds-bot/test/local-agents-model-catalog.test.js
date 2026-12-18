@@ -433,7 +433,7 @@ const catalogModel = { id: 'alpha', name: 'Alpha' }
 const catalogModeOption = { id: 'mode', category: 'mode', currentValue: 'ask', options: [{ value: 'ask' }] }
 const catalogModelOption = { id: 'model', category: 'model', currentValue: catalogModel.id, options: [{ value: catalogModel.id, name: catalogModel.name }] }
 
-function wireCatalogPeer(engine, { name, advertisesModel, modelConfigOption, acceptsModel }, calls) {
+function wireCatalogPeer(engine, { name, advertisesModel, modelConfigOption, switchNoticeConfigOptions, acceptsModel }, calls) {
   let sessions = 0
   const peer = new JsonRpcPeer(({ id, method, params }) => {
     calls.push({ method, params })
@@ -452,6 +452,13 @@ function wireCatalogPeer(engine, { name, advertisesModel, modelConfigOption, acc
       }
       case 'session/set_config_option':
       case 'session/set_model':
+        if (switchNoticeConfigOptions !== undefined) {
+          peer.handleLine(JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: params.sessionId, update: { sessionUpdate: 'config_option_update', configOptions: switchNoticeConfigOptions } },
+          }))
+        }
         respond(acceptsModel
           ? { result: { configOptions: [catalogModeOption, catalogModelOption] } }
           : { error: { code: -32602, message: `Unknown model ID: ${params.value ?? params.modelId}` } })
@@ -465,6 +472,10 @@ function wireCatalogPeer(engine, { name, advertisesModel, modelConfigOption, acc
   })
   engine.caps.mcpMode = 'http'
   engine.peer = peer
+  peer.notificationHandler = (method, params) => {
+    if (engine.peer !== peer) return
+    engine.onNotice(method, params, peer)
+  }
   engine.ensure = async () => peer
   return peer
 }
@@ -563,6 +574,37 @@ test('ACP empty model configOption arrays trigger empty-catalog retry while non-
   ], { catalogRetryDelaysMs: [0] })
   await assert.rejects(engine.open('session', { cwd: tmpdir(), model: catalogModel.id }), { code: 'LOCAL_AGENT_MODEL' })
   assert.equal(peers.length, 1)
+
+  // A model option with empty options[] but a non-empty currentValue still names
+  // a concrete active model and must stay LOCAL_AGENT_MODEL without retrying.
+  const { engine: activeValEngine, peers: activeValPeers } = catalogWorkerEngine(t, [
+    {
+      name: 'active-current',
+      advertisesModel: false,
+      modelConfigOption: { id: 'model', category: 'model', currentValue: 'beta', options: [] },
+      acceptsModel: false,
+    },
+  ], { catalogRetryDelaysMs: [0] })
+  await assert.rejects(activeValEngine.open('session', { cwd: tmpdir(), model: catalogModel.id }), { code: 'LOCAL_AGENT_MODEL' })
+  assert.equal(activeValPeers.length, 1)
+
+  // If the same session receives a live config_option_update with a non-empty
+  // model catalog while setOption is in flight, a rejection is a genuine
+  // LOCAL_AGENT_MODEL refusal rather than a stale empty-catalog retry.
+  const { engine: noticeEngine, peers: noticePeers } = catalogWorkerEngine(t, [
+    {
+      name: 'live-notice',
+      advertisesModel: false,
+      modelConfigOption: { id: 'model', category: 'model', options: [] },
+      switchNoticeConfigOptions: [
+        catalogModeOption,
+        { id: 'model', category: 'model', currentValue: 'beta', options: [{ value: 'beta', name: 'Beta' }] },
+      ],
+      acceptsModel: false,
+    },
+  ], { catalogRetryDelaysMs: [0] })
+  await assert.rejects(noticeEngine.open('session', { cwd: tmpdir(), model: catalogModel.id }), { code: 'LOCAL_AGENT_MODEL' })
+  assert.equal(noticePeers.length, 1)
 })
 
 test('ACP shared peer reports an empty catalog as transient and keeps other sessions usable', async (t) => {

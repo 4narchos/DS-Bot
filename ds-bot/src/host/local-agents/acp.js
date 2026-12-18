@@ -38,8 +38,10 @@ function normalizeCatalogRetryDelays(catalogRetryDelaysMs, catalogRetryDelayMs) 
 
 function configOptionHasEntries(option) {
   if (option === undefined || option === null) return false
-  if (!Array.isArray(option.options)) return scalarValueOf(option.currentValue).trim() !== ''
-  return option.options.some(entry => (Array.isArray(entry?.options) ? entry.options.length > 0 : true))
+  if (Array.isArray(option.options)) {
+    if (option.options.some(entry => (Array.isArray(entry?.options) ? entry.options.length > 0 : true))) return true
+  }
+  return scalarValueOf(option.currentValue).trim() !== ''
 }
 
 function replyHasNoModels(reply) {
@@ -1053,6 +1055,8 @@ export class AcpEngine {
             const modelChanged = incomingModel !== undefined && prevModel !== undefined && incomingModel !== prevModel
             const merged = mergeConfigOptions(prevConfig, update.configOptions, { complete })
             session.configOptions = merged
+            const noticeModel = configOptionsOf(update.configOptions, 'model')
+            if (noticeModel !== undefined) session.liveModelCatalog = configOptionHasEntries(noticeModel)
             session.modes = update.modes?.availableModes ?? configOptionsOf(update.configOptions, 'mode')?.options ?? session.modes
             // A complete notification carries the CLI's full state as of now
             // and supersedes every in-flight config request on this session; a
@@ -1398,6 +1402,7 @@ export class AcpEngine {
       session = this.sessionFor(dshSessionId)
       this.sessionOwner.delete(session)
       session._peer = peer
+      session.liveModelCatalog = undefined
       const readConfigOrder = captureConfigOrder(session)
       let reply
       let loaded = false
@@ -1519,7 +1524,12 @@ export class AcpEngine {
         modelReply = await this.setOption(session, 'model', modelKey, { signal }).catch((error) => {
           if (signal?.aborted || peer.closeError !== undefined || this.peer === undefined || error?.code === 'LOCAL_AGENT_EXIT') throw error
           if (isModelAuthError(error)) throw error
-          if (replyHasNoModels(reply)) {
+          const emptyCatalog = session.liveModelCatalog === true
+            ? false
+            : session.liveModelCatalog === false
+              ? (!Array.isArray(reply?.models?.availableModels) || reply.models.availableModels.length === 0)
+              : replyHasNoModels(reply)
+          if (emptyCatalog) {
             throw Object.assign(new Error(`${this.engine.name} model catalog is temporarily unavailable.`), { code: 'LOCAL_AGENT_BUSY', [EMPTY_MODEL_CATALOG]: true })
           }
           throw Object.assign(new Error(`${this.engine.name} did not switch to the model ${modelKey}: ${error?.message ?? error}. Pick another model in the Bot's settings.`), { code: 'LOCAL_AGENT_MODEL' })
