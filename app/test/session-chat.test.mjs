@@ -3832,8 +3832,9 @@ test('virtualized transcript anchoring ignores offscreen vrows and avoids double
     for (let i = 0; i < rows.length; i += 1) rows[i].nextElementSibling = rows[i + 1] ?? null
     return { firstElementChild: rows[0] ?? null }
   }
-  const makeScroller = (scrollTop, top = 100, bottom = 900) => ({
+  const makeScroller = (scrollTop, top = 100, bottom = 900, scrollHeight = 12000) => ({
     scrollTop,
+    scrollHeight,
     getBoundingClientRect: () => ({ top, bottom, height: bottom - top }),
   })
 
@@ -3849,6 +3850,7 @@ test('virtualized transcript anchoring ignores offscreen vrows and avoids double
   assert.equal(anchor?.el, visible)
   assert.equal(anchor?.viewportTop, 140)
   assert.equal(anchor?.docTop, 5140)
+  assert.equal(anchor?.scrollHeight, 12000)
 
   // 3. Pure layout growth above anchor (+280px) returns +280 so scrollTop compensates cleanly.
   visible._setTop(240 + 280)

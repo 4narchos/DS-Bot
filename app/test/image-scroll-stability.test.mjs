@@ -197,19 +197,55 @@ test('WorkspaceImage caches local Markdown images and dimensions across virtual 
     await flush()
     assert.equal(calls, 1, 'remounting cached WorkspaceImage issues zero duplicate markdown-image RPCs')
     second.unmount()
+
+    // When the host returns a revision (`rev`), remount paints cached bytes immediately
+    // and revalidates in the background via `knownRev` so replaced files update in place.
+    const PNG_B64_V2 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+    const payloads = []
+    let mode = 'v1'
+    globalThis.__imgScrollCall = async (_endpoint, payload) => {
+      payloads.push(payload)
+      if (mode === 'v1') return { mime: 'image/png', bytes: PNG_B64, rev: 'rev-1' }
+      if (mode === 'unchanged') return { mime: 'image/png', unchanged: true, rev: 'rev-1' }
+      return { mime: 'image/gif', bytes: PNG_B64_V2, rev: 'rev-2' }
+    }
+    const revEl = () => h(MarkdownImageSession.Provider, { value: { sessionId: 's-md-rev', botId: 'b1' } },
+      h(MarkdownImage, { src: 'chart.png', alt: 'Chart' }))
+    const r1 = mount(revEl())
+    await flush()
+    assert.equal(r1.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${PNG_B64}`)
+    r1.unmount()
+
+    mode = 'unchanged'
+    const r2 = mount(revEl())
+    assert.equal(r2.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${PNG_B64}`, 'frame 1 uses cached bytes')
+    await flush()
+    assert.equal(payloads.at(-1)?.knownRev, 'rev-1')
+    assert.equal(r2.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${PNG_B64}`)
+    r2.unmount()
+
+    mode = 'v2'
+    const r3 = mount(revEl())
+    assert.equal(r3.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${PNG_B64}`, 'frame 1 still paints cached bytes without fallback flash')
+    assert.equal(r3.host.querySelector('.dsb-md-img-fallback'), null)
+    await flush()
+    assert.equal(payloads.at(-1)?.knownRev, 'rev-1')
+    assert.equal(r3.host.querySelector('img')?.getAttribute('src'), `data:image/gif;base64,${PNG_B64_V2}`, 'replaced workspace image updates in place')
+    r3.unmount()
   } finally {
     previewImageCache.clear()
     imageSizeCache.clear()
   }
 })
 
-test('SessionTranscript and Transcript guard pending image measurements, pre-sync anchor drift, and upward scrollbar drag', () => {
+test('SessionTranscript and Transcript guard pending image measurements, pre-sync anchor drift, EarlierParts scrollHeight guard, and upward scrollbar drag', () => {
   const sessionChat = readFileSync(join(appDir, 'ui', 'src', 'session-chat.js'), 'utf8')
   const transcript = readFileSync(join(appDir, 'ui', 'src', 'chat-transcript.js'), 'utf8')
   const appCss = readFileSync(join(appDir, 'ui', 'src', 'app.css'), 'utf8')
   assert.match(sessionChat, /el\.querySelector\?\.\('\[data-bt-img-pending\]'\)\s*!==\s*null/)
   assert.match(sessionChat, /reconcileAnchorDrift\(\)/)
   assert.match(sessionChat, /pickInnerAnchor\(child, scrollerTop, scrollerBottom\)/)
+  assert.match(sessionChat, /Math\.abs\(curScrollHeight - anchor\.scrollHeight\)\s*<=\s*1/)
   assert.match(transcript, /delta < -1 && end >= prevEnd - 1 && dist > 1/)
   assert.match(appCss, /\.md_markdown img\{max-width:100%;height:auto;border-radius:6px\}/)
 })

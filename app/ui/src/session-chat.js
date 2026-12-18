@@ -1824,6 +1824,7 @@ export function captureViewportAnchor(scroller, flow) {
         docTop: scrollTop + viewportTop,
         viewportTop,
         scrollTop,
+        scrollHeight: scroller.scrollHeight || 0,
         ...(inner ? { rowEl: child, rowDocTop: scrollTop + rowViewportTop, rowViewportTop } : {}),
       }
     }
@@ -2012,10 +2013,17 @@ export function SessionTranscript({
     const onScrollerScroll = () => {
       const anchor = anchorRef.current
       if (!following && anchor && (anchor.el?.isConnected || anchor.rowEl?.isConnected)) {
-        const curTop = scroller.scrollTop || 0
-        anchor.scrollTop = curTop
-        anchor.viewportTop = anchor.docTop - curTop
-        if (Number.isFinite(anchor.rowDocTop)) anchor.rowViewportTop = anchor.rowDocTop - curTop
+        const curScrollHeight = scroller.scrollHeight || 0
+        // Only rebase viewportTop for pure user scrolling (scrollHeight unchanged).
+        // Programmatic scrollTop adjustments after EarlierParts/page prepends grow
+        // scrollHeight while keeping the anchor visually steady; rebasing them would
+        // cause computeAnchorDrift to apply the prepend offset a second time.
+        if (!Number.isFinite(anchor.scrollHeight) || Math.abs(curScrollHeight - anchor.scrollHeight) <= 1) {
+          const curTop = scroller.scrollTop || 0
+          anchor.scrollTop = curTop
+          anchor.viewportTop = anchor.docTop - curTop
+          if (Number.isFinite(anchor.rowDocTop)) anchor.rowViewportTop = anchor.rowDocTop - curTop
+        }
       }
       schedule()
     }
