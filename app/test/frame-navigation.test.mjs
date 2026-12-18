@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { subframeNavigationAllowed } from '../src/frame-navigation.mjs'
+import { createSubframeNavigationGuard, subframeNavigationAllowed } from '../src/frame-navigation.mjs'
 
 const ORIGIN = 'http://127.0.0.1:4321'
 
@@ -430,7 +430,7 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
   const preview = 'http://127.0.0.1:8734/preview/index.html'
   const mountFrame = () => mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])
 
-  // The CSP in app/ui/index.html must mirror this allowance exactly: only the three
+  // The CSP in app/ui/index.html must mirror this allowance exactly: only the two
   // loopback spellings on wildcard ports, never a wildcard host or scheme.
   const indexHtml = readFileSync(fileURLToPath(new URL('../ui/index.html', import.meta.url)), 'utf8')
   assert.match(indexHtml, /frame-src 'self' blob: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*;/)
@@ -452,10 +452,29 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
   assert.equal(subframeNavigationAllowed('http://[0::1]:8734/preview/', ORIGIN, mountFrame(), trustedDetails), false)
 
   // The privileged app origin stays forbidden however the loopback host is spelled —
-  // matching by port, not by origin string, closes the localhost/127.0.0.1 swap.
+  // matching by port, not by origin string, closes the localhost/127.0.0.1 swap, including
+  // implicit default port 80 and uppercase hostname normalization.
   assert.equal(subframeNavigationAllowed(`${ORIGIN}/`, ORIGIN, mountFrame(), trustedDetails), false)
   assert.equal(subframeNavigationAllowed('http://localhost:4321/', ORIGIN, mountFrame(), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('http://LOCALHOST:4321/', ORIGIN, mountFrame(), trustedDetails), false)
   assert.equal(subframeNavigationAllowed('http://127.1:4321/', ORIGIN, mountFrame(), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('http://LOCALHOST:8734/preview/', ORIGIN, mountFrame(), trustedDetails), true)
+
+  // Implicit default port 80 handling: an app hosted on default port 80 refuses both
+  // `http://localhost/` and `http://127.0.0.1:80/`, while an app on :4321 may frame an
+  // implicit-port-80 loopback dev server.
+  const port80Origin = 'http://127.0.0.1'
+  const port80Main = { url: `${port80Origin}/`, origin: port80Origin, parent: null }
+  const port80Frame = () => mockFrame({ url: '', origin: 'null' }, [port80Main])
+  const port80Trusted = { initiator: { url: `${port80Origin}/`, origin: port80Origin } }
+  assert.equal(subframeNavigationAllowed('http://localhost/', port80Origin, port80Frame(), port80Trusted), false)
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:80/', port80Origin, port80Frame(), port80Trusted), false)
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1:8734/preview', port80Origin, port80Frame(), port80Trusted), true)
+  assert.equal(subframeNavigationAllowed('http://127.0.0.1/preview', ORIGIN, mountFrame(), trustedDetails), true)
+
+  // Trailing-dot FQDN spellings fail closed regardless of port.
+  assert.equal(subframeNavigationAllowed('http://localhost.:4321/', ORIGIN, mountFrame(), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('http://localhost.:8734/', ORIGIN, mountFrame(), trustedDetails), false)
 
   // Everything outside plain-http loopback stays refused: external hosts, external
   // ports of non-loopback hosts, https (even loopback), and every other scheme.
@@ -565,4 +584,56 @@ test('plugin loopback preview iframes mount as trusted direct children, stay loo
 
   // The outer Canvas wrapper frame itself may never navigate to loopback either.
   assert.equal(subframeNavigationAllowed(preview, ORIGIN, outerLoadedFrame(T1), trustedDetails), false)
+})
+
+test('loopback preview guard blocks cross-port 302 redirects even when Chromium preserves trusted initiatorOrigin (#4011)', () => {
+  const guard = createSubframeNavigationGuard(ORIGIN)
+
+  // 1. Pre-commit 302 on initial mount: frameUrl is still '' / 'about:blank' and
+  //    details.initiator.origin is still ORIGIN. Same-port redirect is allowed, while
+  //    cross-port 302 (e.g. to DS Bot external API :17830) is blocked.
+  const initialFrame = mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])
+  assert.equal(guard.allowNavigate('http://127.0.0.1:8734/start', initialFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:8734/login', initialFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://localhost:8734/login', initialFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', initialFrame, trustedDetails), false)
+  assert.equal(guard.allowRedirect(`${ORIGIN}/settings`, initialFrame, trustedDetails), false)
+  assert.equal(guard.allowRedirect('http://evil.com/', initialFrame, trustedDetails), false)
+
+  // 2. Separate JS wrapper objects sharing the same Electron `frameTreeNodeId` preserve
+  //    the port approved in `will-frame-navigate` when `will-redirect` fires.
+  const navFrame = { url: 'about:blank', origin: 'null', parent: MAIN_FRAME, frameTreeNodeId: 42 }
+  const redirectFrame = { url: 'about:blank', origin: 'null', parent: MAIN_FRAME, frameTreeNodeId: 42 }
+  assert.equal(guard.allowNavigate('http://127.0.0.1:8734/app', navFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:8734/app/', redirectFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', redirectFrame, trustedDetails), false)
+
+  // 3. Committed preview frame: trusted app updates iframe src within :8734, server
+  //    returns 302 -> :17830 while Chromium preserves trusted initiatorOrigin. Refused.
+  const committed = mockFrame({ url: 'http://127.0.0.1:8734/page', origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
+  assert.equal(guard.allowNavigate('http://127.0.0.1:8734/next', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:8734/next/', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', committed, trustedDetails), false)
+
+  // 4. Committed preview frame: trusted app explicitly switches port :8734 -> :9090 via
+  //    will-frame-navigate. Redirects stay pinned strictly to :9090 (neither :17830 nor
+  //    bouncing back to :8734 is allowed on that redirect chain).
+  assert.equal(guard.allowNavigate('http://127.0.0.1:9090/start', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:9090/dashboard', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', committed, trustedDetails), false)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:8734/old', committed, trustedDetails), false)
+
+  // 5. Redirect without a prior allowNavigate approval fails closed on uncommitted frames,
+  //    and stays pinned to the mounted port on committed frames even with trustedDetails.
+  const freshFrame = mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])
+  assert.equal(guard.allowRedirect('http://127.0.0.1:8734/start', freshFrame, trustedDetails), false)
+  const untrackedCommitted = mockFrame({ url: 'http://127.0.0.1:8734/a', origin: 'http://127.0.0.1:8734' }, [MAIN_FRAME])
+  assert.equal(guard.allowRedirect('http://127.0.0.1:8734/b', untrackedCommitted, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:17830/v1/bots', untrackedCommitted, trustedDetails), false)
+
+  // 6. Navigating to an inert/non-loopback URL clears the frame's approved loopback port.
+  assert.equal(guard.allowNavigate('about:srcdoc', initialFrame, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:8734/stale', initialFrame, trustedDetails), false)
+  assert.equal(guard.allowNavigate('about:blank', committed, trustedDetails), true)
+  assert.equal(guard.allowRedirect('http://127.0.0.1:9090/stale', committed, trustedDetails), false)
 })

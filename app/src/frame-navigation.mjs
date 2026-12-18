@@ -150,12 +150,19 @@ function isDeepViewHtmlFrameUrl(rawUrl, origin) {
  * Whether the subframe navigation of `frame` to `url` is allowed.
  * `details` is Electron's `will-frame-navigate`/`will-redirect` event payload when the
  * caller has it: its `initiator` (a WebFrameMain) must prove the trusted app origin for a
- * first outer Canvas mount. Every frame, ancestor and initiator getter that throws —
- * destroyed frames do — closes the decision rather than degrading it.
+ * first outer Canvas mount. `options` carries event-kind context that cannot be read off
+ * the Electron payload itself (`isRedirect`, and the `approvedLoopbackPort` recorded when
+ * `will-frame-navigate` admitted a loopback mount or port switch). Every frame, ancestor
+ * and initiator getter that throws — destroyed frames do — closes the decision rather
+ * than degrading it.
  */
-export function subframeNavigationAllowed(url, origin, frame = null, details = undefined) {
+export function subframeNavigationAllowed(url, origin, frame = null, details = undefined, options = undefined) {
   if (typeof url !== 'string' || url === '') return false
   try {
+    const isRedirect = options?.isRedirect === true
+    const approvedLoopbackPort = typeof options?.approvedLoopbackPort === 'string' && options.approvedLoopbackPort !== ''
+      ? options.approvedLoopbackPort
+      : undefined
     let frameUrl = ''
     let frameOrigin = ''
     if (frame != null) {
@@ -223,13 +230,25 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     // and nested iframes cannot pivot sideways to unrelated local services (e.g. DS Bot's
     // external API port 17830, other DSH instances, or local OAuth/MCP servers). Only a
     // direct child of the top-level app frame initiated by the trusted app origin may
-    // switch the iframe to a different loopback preview port.
+    // switch the iframe to a different loopback preview port — and a server-side 302
+    // redirect (`isRedirect === true`) may NEVER switch ports on its own even though
+    // Chromium preserves the original trusted `initiator.origin === origin`: it must stay
+    // on the mounted port (or the specific port just approved by `will-frame-navigate`).
     const mountedLoopback = loopbackPreviewOf(frameUrl, origin)
       ?? chain.map(entry => loopbackPreviewOf(entry.url, origin)).find(Boolean)
     if (mountedLoopback !== undefined) {
       if (inertAboutUrl(url)) return true
       const targetLoopback = loopbackPreviewOf(url, origin)
       if (targetLoopback === undefined) return false
+      if (isRedirect) {
+        const canUseApprovedSwitch = approvedLoopbackPort !== undefined
+          && chain.length === 1
+          && typeof origin === 'string' && origin !== ''
+          && chain[0].origin === origin
+          && initiatorOrigin === origin
+        const expectedPort = canUseApprovedSwitch ? approvedLoopbackPort : mountedLoopback.port
+        return targetLoopback.port === expectedPort
+      }
       if (targetLoopback.port === mountedLoopback.port) return true
       return chain.length === 1
         && typeof origin === 'string' && origin !== ''
@@ -278,7 +297,13 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     // so only the application document can decide which local service gets framed.
     // The loopback target is only ever plain `http:` (dev servers); `https` is refused
     // because the CSP token list spells no secure loopback either.
-    if (loopbackPreviewOf(url, origin) !== undefined) {
+    // On a pre-commit server redirect (`isRedirect === true`), Chromium keeps
+    // `initiator.origin === origin` and `frameUrl === ''`/`'about:blank'`: pin the
+    // redirect strictly to `approvedLoopbackPort` recorded by `will-frame-navigate` so a
+    // preview server on port 8734 cannot 302-pivot to an unrelated local port like 17830.
+    const initialLoopback = loopbackPreviewOf(url, origin)
+    if (initialLoopback !== undefined) {
+      if (isRedirect && initialLoopback.port !== approvedLoopbackPort) return false
       return (frameUrl === '' || frameUrl === 'about:blank')
         && chain.length === 1
         && typeof origin === 'string' && origin !== ''
@@ -316,5 +341,76 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
   } catch {
     // A destroyed frame, ancestor or initiator throws its getters: fail closed.
     return false
+  }
+}
+
+const MAX_TRACKED_FRAME_NODES = 512
+
+/**
+ * Stateful per-WebContents subframe guard pairing `will-frame-navigate` and `will-redirect`.
+ * Records the loopback preview port approved by `will-frame-navigate` for each frame so
+ * `will-redirect` can permit same-port dev-server redirects before commit while blocking
+ * cross-port 302 pivots that inherit the app's trusted `initiator.origin`.
+ */
+export function createSubframeNavigationGuard(origin) {
+  const byFrame = new WeakMap()
+  const byNodeId = new Map()
+
+  const readNodeId = (frame) => {
+    const id = frame?.frameTreeNodeId
+    return typeof id === 'number' && Number.isInteger(id) ? id : undefined
+  }
+
+  const getApprovedPort = (frame) => {
+    if (frame == null || typeof frame !== 'object') return undefined
+    const nodeId = readNodeId(frame)
+    if (nodeId !== undefined && byNodeId.has(nodeId)) return byNodeId.get(nodeId)
+    return byFrame.get(frame)
+  }
+
+  const setApprovedPort = (frame, port) => {
+    if (frame == null || typeof frame !== 'object') return
+    const nodeId = readNodeId(frame)
+    if (port === undefined) {
+      byFrame.delete(frame)
+      if (nodeId !== undefined) byNodeId.delete(nodeId)
+      return
+    }
+    byFrame.set(frame, port)
+    if (nodeId !== undefined) {
+      byNodeId.delete(nodeId)
+      byNodeId.set(nodeId, port)
+      if (byNodeId.size > MAX_TRACKED_FRAME_NODES) {
+        const oldest = byNodeId.keys().next().value
+        if (oldest !== undefined) byNodeId.delete(oldest)
+      }
+    }
+  }
+
+  return {
+    allowNavigate(url, frame = null, details = undefined) {
+      const allowed = subframeNavigationAllowed(url, origin, frame, details)
+      if (!allowed) return false
+      try {
+        const target = loopbackPreviewOf(url, origin)
+        setApprovedPort(frame, target?.port)
+      } catch {
+        // Destroyed frame getter after allow: fail closed so no stale port is trusted.
+        return false
+      }
+      return true
+    },
+    allowRedirect(url, frame = null, details = undefined) {
+      let approvedLoopbackPort
+      try {
+        approvedLoopbackPort = getApprovedPort(frame)
+      } catch {
+        return false
+      }
+      return subframeNavigationAllowed(url, origin, frame, details, {
+        isRedirect: true,
+        approvedLoopbackPort,
+      })
+    },
   }
 }

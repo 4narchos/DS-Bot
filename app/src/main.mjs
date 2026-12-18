@@ -49,7 +49,7 @@ import { createDeferredPrompt } from './update-prompt.mjs'
 import { CAPTION_HEIGHT, cssColor, frameOptions, framelessOn, keepVibrancy, materialOf, nativeThemeSource } from './window-frame.mjs'
 import { deferMaximizeOnShow, isAllowedWindowTitle, readWindowBounds, resolveRestoredBounds, watchWindowBounds, WINDOW_BOUNDS_FILE } from './window-bounds.mjs'
 import { pickPreferredLanguageTag } from './locale-match.mjs'
-import { subframeNavigationAllowed } from './frame-navigation.mjs'
+import { createSubframeNavigationGuard } from './frame-navigation.mjs'
 import { zoomKey, zoomLevel } from './zoom-keys.mjs'
 import { appCommandHistoryDirection, matchBrowserViewSurfaceAction, matchForwardedShortcut } from './shortcut-match.mjs'
 import { clearDetectedAppsCache, detectInstalledAppsCached, openInExternalApp, OpenInAppStore, withinRoot } from './open-in-app.mjs'
@@ -2697,13 +2697,15 @@ function createWindow() {
     child.webContents.on('will-navigate', away)
     child.webContents.on('will-redirect', away)
   })
+  const subframeGuard = createSubframeNavigationGuard(origin)
   contents.on('will-frame-navigate', (details) => {
-    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame, details)) return
+    if (details.isMainFrame || subframeGuard.allowNavigate(details.url, details.frame, details)) return
     details.preventDefault()
   })
   // Server-side redirects navigate the frame too, without ever firing will-frame-navigate:
-  // a subframe redirect answers the same subframe guard, a main-frame redirect the same
-  // same-origin rule as will-navigate, so neither can smuggle a navigation past them.
+  // a subframe redirect answers the same subframe guard (pinned to the approved loopback
+  // port so a preview server cannot 302-pivot to another local port), a main-frame redirect
+  // the same same-origin rule as will-navigate, so neither can smuggle a navigation past them.
   contents.on('will-redirect', (details, legacyUrl) => {
     // Electron 44 passes one details object; the positional url argument is the deprecated form.
     const url = typeof details?.url === 'string' ? details.url : legacyUrl
@@ -2714,7 +2716,7 @@ function createWindow() {
       openOutside(url)
       return
     }
-    if (subframeNavigationAllowed(url, origin, details.frame ?? null, details)) return
+    if (subframeGuard.allowRedirect(url, details.frame ?? null, details)) return
     details.preventDefault()
   })
   contents.on('will-navigate', (event, url) => {
