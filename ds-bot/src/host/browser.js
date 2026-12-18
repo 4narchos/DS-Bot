@@ -309,6 +309,7 @@ export function isMetadataBrowserHost(hostname) {
     : host
   return /^169\.254\.\d+\.\d+$/.test(ipv4Host)
     || ipv4Host === '168.63.129.16'
+    || ipv4Host === '100.100.100.200'
     || /^fe[89ab][0-9a-f]:/.test(host)
     || host === 'fd00:ec2::254'
     || host === 'metadata.google.internal'

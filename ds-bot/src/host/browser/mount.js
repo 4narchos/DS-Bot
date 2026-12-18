@@ -326,9 +326,10 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   const unsubscribeHolds = subscribeHolds?.((botId, hold) => {
     if (hold?.by === 'user') {
       // CDP relay detaches Playwright while leaving the desktop webview open, and headless
-      // sessions have no user-visible window; a visible standalone Chromium window must stay
-      // open so the user can finish interacting until they hand control back.
-      if (connect || headless !== false) {
+      // sessions (including headless-shell fallback when headed was requested) have no
+      // user-visible window; only a visible standalone Chromium window must stay open.
+      const actualHeadless = openedSessions.get(botId)?.headless ?? (headless !== false)
+      if (connect || actualHeadless) {
         evictSession(botId)
       } else {
         clearIdle(botId)
@@ -423,7 +424,7 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
                   connect: connect ? id => connect(id, roots ?? []) : undefined,
                   getHold: getHold ? () => getHold(botId) : undefined,
                   onHold: hold => onHold?.(botId, hold),
-                  onActivity: headless === false ? () => { if (sessions.get(botId) === opening) touch(botId) } : undefined,
+                  onActivity: headless === false ? () => { if (sessions.get(botId) === opening && openedSessions.get(botId)?.headless !== true) touch(botId) } : undefined,
                   uploadRoots: uploadRoots ? () => uploadRoots(botId) : undefined,
                 })
                 opened.signal?.throwIfAborted()

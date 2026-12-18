@@ -1562,6 +1562,7 @@ test('safeBrowserRequestUrl allows srcdoc/data/blob/PDF-viewer documents while b
   assert.equal(safeBrowserRequestUrl('http://user:pass@example.com/', { navigation: true }), false)
   assert.equal(safeBrowserRequestUrl('http://169.254.169.254/latest/meta-data/', { navigation: true }), false)
   assert.equal(safeBrowserRequestUrl('http://168.63.129.16/', { navigation: true }), false)
+  assert.equal(safeBrowserRequestUrl('http://100.100.100.200/latest/meta-data/', { navigation: true }), false)
   assert.equal(safeBrowserRequestUrl('http://[fe80::1]/', { navigation: true }), false)
   assert.equal(safeBrowserRequestUrl('blob:http://169.254.169.254/uuid-meta', { navigation: true }), false)
 })
@@ -1982,4 +1983,36 @@ test('user takeover in visible standalone Chromium keeps the window open and reu
   assert.equal(dismissed, 1, 'Bot-mode dialogs resume auto-dismiss after handback')
   assert.equal(canceled, 1, 'unattended Bot downloads resume cancellation after handback')
   assert.equal(deleted, 1)
+
+  // If headless: false downgraded to headless-shell (session.headless === true),
+  // user takeover still evicts the invisible headless session instead of stranding it.
+  const shellReg = new Map()
+  const shellApi = {}
+  let shellHold = null
+  let shellNotifyHold
+  let shellCloses = 0
+  mountBrowserPlugin(fakeContext(), {
+    api: shellApi,
+    toolDefs: [{ name: 'shell_probe', description: 'Probe', parameters: {}, needsBrowser: true, async execute() { return 'ok' } }],
+    defineTool: spec => spec,
+    register: tSpec => shellReg.set(tSpec.name, tSpec),
+    keyOf: async () => 'b1',
+    profileRoot: dir,
+    headless: false,
+    getHold: () => shellHold,
+    subscribeHolds: listener => { shellNotifyHold = listener; return () => {} },
+    async openSession() {
+      return {
+        headless: true,
+        signal: new AbortController().signal,
+        async close() { shellCloses += 1 },
+      }
+    },
+  })
+  t.after(() => shellApi.dispose())
+  assert.equal(await shellReg.get('shell_probe').execute({}, { signal: new AbortController().signal }), 'ok')
+  shellHold = { by: 'user', reason: 'takeover' }
+  shellNotifyHold?.('b1', shellHold)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(shellCloses, 1, 'headless-shell fallback session must still evict on user takeover')
 })

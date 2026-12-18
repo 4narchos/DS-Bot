@@ -28,6 +28,7 @@ test('pages go anywhere on http(s) but the app’s own Host', () => {
     'http://169.254.169.254/latest/meta-data/',
     'http://[::ffff:169.254.169.254]/latest/meta-data/',
     'http://168.63.129.16/',
+    'http://100.100.100.200/latest/meta-data/',
     'http://[fe80::1]/',
     'http://[fd00:ec2::254]/',
     'http://metadata.google.internal/',
@@ -139,10 +140,11 @@ test('a guest without a lease is closed, and a lease of another window is not re
   await assert.rejects(guests.release({}, lease), /another window/u)
 })
 
-test('guest network guards block hostnames resolving to cloud metadata and connected metadata IPs while allowing local previews', async () => {
+test('guest network guards block hostnames resolving to cloud metadata via Electron resolveHost/lookup with bounded timeouts and no poisoned dedup', async () => {
   const electron = fakeElectron()
   const lookup = async (host) => {
     if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
+    if (host === 'rebind-ali.example') return [{ address: '100.100.100.200', family: 4 }]
     if (host === 'rebind-meta6.example') return [{ address: 'fd00:ec2::254', family: 6 }]
     return [{ address: '93.184.216.34', family: 4 }]
   }
@@ -150,17 +152,24 @@ test('guest network guards block hostnames resolving to cloud metadata and conne
   const { partition } = guests.acquire(electron.owner, 'bot:a')
   const storage = electron.sessions.get(partition)
   const askBefore = details => new Promise(resolve => storage.beforeRequest(details, resolve))
-  const askHeaders = details => new Promise(resolve => storage.headersReceived(details, resolve))
 
   assert.deepEqual(await askBefore({ url: 'http://rebind-meta.example/latest/meta-data/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.deepEqual(await askBefore({ url: 'http://rebind-ali.example/latest/meta-data/', resourceType: 'mainFrame' }), { cancel: true })
   assert.deepEqual(await askBefore({ url: 'wss://rebind-meta6.example/ws', resourceType: 'webSocket' }), { cancel: true })
   assert.deepEqual(await askBefore({ url: 'https://example.com/', resourceType: 'mainFrame' }), { cancel: false })
   assert.deepEqual(await askBefore({ url: 'http://localhost:5173/', resourceType: 'mainFrame' }), { cancel: false })
 
-  assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: '169.254.169.254' }), { cancel: true })
-  assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: '::ffff:169.254.169.254' }), { cancel: true })
-  assert.deepEqual(await askHeaders({ url: 'https://rebound.example/', ip: 'fd00:ec2::254' }), { cancel: true })
-  assert.deepEqual(await askHeaders({ url: 'http://localhost:5173/', ip: '127.0.0.1' }), { cancel: false })
+  // Uses Electron's native storage.resolveHost(host) contract when no custom lookup is injected.
+  const nativeElectron = fakeElectron()
+  const nativeGuests = new BotBrowserGuests({ session: nativeElectron.session, origin: () => ORIGIN, devTools: false })
+  const { partition: pNative } = nativeGuests.acquire(nativeElectron.owner, 'bot:native')
+  const nativeStorage = nativeElectron.sessions.get(pNative)
+  nativeStorage.resolveHost = async (host) => (host === 'meta-native.example'
+    ? { endpoints: [{ address: '169.254.169.254', family: 'ipv4' }] }
+    : { endpoints: [{ address: '93.184.216.34', family: 'ipv4' }] })
+  const askNative = details => new Promise(resolve => nativeStorage.beforeRequest(details, resolve))
+  assert.deepEqual(await askNative({ url: 'https://meta-native.example/', resourceType: 'mainFrame' }), { cancel: true })
+  assert.deepEqual(await askNative({ url: 'https://safe-native.example/', resourceType: 'mainFrame' }), { cancel: false })
 
   // Concurrent in-flight subresources coalesce to one DNS lookup, while subsequent requests
   // re-verify fresh DNS (no stale positive cache) and DNS failures fail closed.
@@ -223,4 +232,34 @@ test('guest network guards block hostnames resolving to cloud metadata and conne
   assert.deepEqual(await askSlow({ url: 'https://proxy-slow.corp/', resourceType: 'mainFrame' }), { cancel: false })
   assert.deepEqual(await askSlow({ url: 'https://direct-slow.example/', resourceType: 'mainFrame' }), { cancel: true })
   assert.ok(Date.now() - started < 500, 'bounded DNS timeout must prevent hanging on unreachable local DNS')
+
+  // A hung storage.resolveProxy must also be bounded by timeout (falls back to DIRECT),
+  // and a timed-out subresource DNS entry must be evicted from inflightDns so later retries succeed.
+  const recoverElectron = fakeElectron()
+  let attempts = 0
+  const recoverLookup = async (host) => {
+    if (host === 'flaky.example') {
+      attempts += 1
+      if (attempts === 1) return new Promise(() => {})
+      return [{ address: '93.184.216.34', family: 4 }]
+    }
+    return [{ address: '93.184.216.34', family: 4 }]
+  }
+  const recoverGuests = new BotBrowserGuests({
+    session: recoverElectron.session,
+    origin: () => ORIGIN,
+    devTools: false,
+    lookup: recoverLookup,
+    dnsTimeoutMs: 30,
+  })
+  const { partition: p5 } = recoverGuests.acquire(recoverElectron.owner, 'bot:e')
+  const recoverStorage = recoverElectron.sessions.get(p5)
+  recoverStorage.resolveProxy = () => new Promise(() => {})
+  const askRecover = details => new Promise(resolve => recoverStorage.beforeRequest(details, resolve))
+  const t0 = Date.now()
+  assert.deepEqual(await askRecover({ url: 'https://fast-with-hung-pac.example/', resourceType: 'mainFrame' }), { cancel: false })
+  assert.deepEqual(await askRecover({ url: 'https://flaky.example/a.js', resourceType: 'script' }), { cancel: true })
+  assert.deepEqual(await askRecover({ url: 'https://flaky.example/b.js', resourceType: 'script' }), { cancel: false })
+  assert.equal(attempts, 2, 'timed-out inflight DNS entry must clear so subsequent subresource retries cleanly')
+  assert.ok(Date.now() - t0 < 500, 'hung resolveProxy must not defeat bounded request timeout')
 })

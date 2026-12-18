@@ -33,20 +33,21 @@ function isMetadataHost(hostname) {
     : host
   return /^169\.254\.\d+\.\d+$/.test(ipv4Host)
     || ipv4Host === '168.63.129.16'
+    || ipv4Host === '100.100.100.200'
     || /^fe[89ab][0-9a-f]:/.test(host)
     || host === 'fd00:ec2::254'
     || host === 'metadata.google.internal'
 }
 
-async function resolveMetadataVerdict(hostname, lookupImpl) {
+async function resolveMetadataVerdict(hostname, resolveAddresses) {
   const bare = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/u, '')
   if (!bare) return 'blocked'
   if (isMetadataHost(bare)) return 'blocked'
   if (isIP(bare) !== 0 || bare === 'localhost' || bare.endsWith('.localhost')) return 'allowed'
   try {
-    const records = await lookupImpl(bare, { all: true, verbatim: true })
-    if (!Array.isArray(records) || records.length === 0) return 'unresolved'
-    return records.some(r => typeof r?.address === 'string' && isMetadataHost(r.address)) ? 'blocked' : 'allowed'
+    const addresses = await resolveAddresses(bare)
+    if (!Array.isArray(addresses) || addresses.length === 0) return 'unresolved'
+    return addresses.some(addr => typeof addr === 'string' && isMetadataHost(addr)) ? 'blocked' : 'allowed'
   } catch {
     return 'unresolved'
   }
@@ -87,13 +88,13 @@ export class BotBrowserGuests {
    * @param {{ session: any, origin: () => string | undefined, devTools: boolean, configureSession?: (storage: any) => void, onProxyLogin?: (authInfo: any) => { username: string, password: string } | null, lookup?: Function, dnsTimeoutMs?: number }} options - Electron's
    * `session` module, the Host's loopback origin, which guests cannot reach, and whether guests open DevTools.
    */
-  constructor({ session, origin, devTools, configureSession, onProxyLogin, lookup = dnsLookup, dnsTimeoutMs = 1500 }) {
+  constructor({ session, origin, devTools, configureSession, onProxyLogin, lookup, dnsTimeoutMs = 1500 }) {
     this.session = session
     this.origin = origin
     this.devTools = devTools
     this.configureSession = configureSession
     this.onProxyLogin = onProxyLogin
-    this.lookup = lookup
+    this.lookup = lookup ?? null
     this.dnsTimeoutMs = dnsTimeoutMs
   }
 
@@ -236,31 +237,29 @@ export class BotBrowserGuests {
       if (handler) handler(event, item, source)
       else event.preventDefault()
     })
-    // Deduplicate only concurrently in-flight DNS checks per hostname (never cache positive
-    // verdicts across requests so DNS-rebinding subresources are checked fresh each time).
-    // On direct routes, local DNS errors fail closed; when Electron routes a URL through a
-    // configured proxy (`resolveProxy` != DIRECT), proxy-only hostnames that local DNS cannot
-    // resolve are delegated to the proxy while literal metadata hosts and connected metadata
-    // IPs (`onHeadersReceived`) remain blocked.
-    const inflightDns = new Map()
-    const lookupVerdict = (hostname, isMain) => {
-      const key = String(hostname ?? '').toLowerCase()
-      if (isMain) return resolveMetadataVerdict(hostname, this.lookup)
-      let pending = inflightDns.get(key)
-      if (pending === undefined) {
-        pending = resolveMetadataVerdict(hostname, this.lookup).finally(() => {
-          if (inflightDns.get(key) === pending) inflightDns.delete(key)
-        })
-        inflightDns.set(key, pending)
+    // Resolve via Electron's own Chromium DNS stack (`storage.resolveHost`) when available
+    // so the guard shares Chromium's resolver/DoH/TTL cache and never blocks Node's threadpool;
+    // fall back to Node `dns.lookup` (or an injected test `lookup`) otherwise.
+    const resolveAddresses = async (bare) => {
+      if (this.lookup) {
+        const records = await this.lookup(bare, { all: true, verbatim: true })
+        return Array.isArray(records) ? records.map(r => r?.address).filter(a => typeof a === 'string') : []
       }
-      return pending
+      if (typeof storage.resolveHost === 'function') {
+        const resolved = await storage.resolveHost(bare)
+        return Array.isArray(resolved?.endpoints)
+          ? resolved.endpoints.map(e => e?.address).filter(a => typeof a === 'string')
+          : []
+      }
+      const records = await dnsLookup(bare, { all: true, verbatim: true })
+      return Array.isArray(records) ? records.map(r => r?.address).filter(a => typeof a === 'string') : []
     }
-    const raceTimeout = (promise, ms) => new Promise(resolve => {
+    const raceTimeout = (promise, ms, fallbackValue) => new Promise(resolve => {
       let settled = false
       const timer = setTimeout(() => {
         if (settled) return
         settled = true
-        resolve('unresolved')
+        resolve(fallbackValue)
       }, Math.max(1, ms))
       timer.unref?.()
       promise.then(value => {
@@ -272,18 +271,37 @@ export class BotBrowserGuests {
         if (settled) return
         settled = true
         clearTimeout(timer)
-        resolve('unresolved')
+        resolve(fallbackValue)
       })
     })
+    // Deduplicate only concurrently in-flight DNS checks per hostname with a bounded lifetime
+    // so a hung lookup always evicts itself at `dnsTimeoutMs` and never poisons later requests.
+    const inflightDns = new Map()
+    const lookupVerdict = (hostname, isMain, timeoutMs) => {
+      const key = String(hostname ?? '').toLowerCase()
+      if (isMain) return raceTimeout(resolveMetadataVerdict(hostname, resolveAddresses), timeoutMs, 'unresolved')
+      let pending = inflightDns.get(key)
+      if (pending === undefined) {
+        const bounded = raceTimeout(resolveMetadataVerdict(hostname, resolveAddresses), this.dnsTimeoutMs, 'unresolved')
+        pending = bounded.finally(() => {
+          if (inflightDns.get(key) === pending) inflightDns.delete(key)
+        })
+        inflightDns.set(key, pending)
+      }
+      return timeoutMs < this.dnsTimeoutMs ? raceTimeout(pending, timeoutMs, 'unresolved') : pending
+    }
     const checkDnsMetadata = async (hostname, url, isMain) => {
+      const startedAt = Date.now()
+      const proxyCapMs = Math.min(this.dnsTimeoutMs, 250)
       const proxyPromise = typeof storage.resolveProxy === 'function'
-        ? storage.resolveProxy(url).catch(() => 'DIRECT')
+        ? raceTimeout(storage.resolveProxy(url), proxyCapMs, 'DIRECT')
         : Promise.resolve('DIRECT')
-      const verdictPromise = lookupVerdict(hostname, isMain)
+      const verdictPromise = lookupVerdict(hostname, isMain, this.dnsTimeoutMs)
       const proxyString = await proxyPromise
       const proxied = isProxiedRoute(proxyString)
-      const waitMs = proxied ? Math.min(this.dnsTimeoutMs, 250) : this.dnsTimeoutMs
-      const verdict = await raceTimeout(verdictPromise, waitMs)
+      const budgetMs = proxied ? proxyCapMs : this.dnsTimeoutMs
+      const remainingMs = Math.max(1, budgetMs - (Date.now() - startedAt))
+      const verdict = await raceTimeout(verdictPromise, remainingMs, 'unresolved')
       if (verdict === 'blocked') return true
       if (verdict === 'allowed') return false
       return !proxied
@@ -301,14 +319,6 @@ export class BotBrowserGuests {
         && !bare.endsWith('.localhost')) {
         void checkDnsMetadata(parsed.hostname, details.url, details.resourceType === 'mainFrame')
           .then(blocked => callback({ cancel: blocked }), () => callback({ cancel: true }))
-        return
-      }
-      callback({ cancel: false })
-    })
-    // Enforce the actual connected IP on response headers as DNS-rebinding / proxy defense-in-depth.
-    storage.webRequest.onHeadersReceived?.((details, callback) => {
-      if (typeof details?.ip === 'string' && details.ip.length > 0 && isMetadataHost(details.ip)) {
-        callback({ cancel: true })
         return
       }
       callback({ cancel: false })

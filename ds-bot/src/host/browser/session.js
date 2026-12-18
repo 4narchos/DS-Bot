@@ -581,7 +581,7 @@ export async function openBotBrowser({ botId, profileRoot, downloadDir, headless
         if (Array.isArray(saved) && saved.length > 0) await context.addCookies(saved)
       } catch { /* no cookies yet */ }
     }
-    return createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir: getDownloadDir, actionTimeout, downloadGraceMs, getHold, onHold, onActivity, uploadRoots, disposeGuard, dnsLookup })
+    return createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir: getDownloadDir, actionTimeout, downloadGraceMs, headless: launchHeadless, getHold, onHold, onActivity, uploadRoots, disposeGuard, dnsLookup })
   } catch (error) {
     await disposeGuard?.().catch(() => {})
     await guardProxy?.close().catch(() => {})
@@ -591,7 +591,7 @@ export async function openBotBrowser({ botId, profileRoot, downloadDir, headless
   }
 }
 
-export function createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, getHold, onHold, onActivity, uploadRoots, disposeGuard, dnsLookup }) {
+export function createSession({ context, browser, page, botId, userDataDir, cookieFile, downloadDir, actionTimeout = ACTION_TIMEOUT, downloadGraceMs = DOWNLOAD_GRACE_MS, headless = true, getHold, onHold, onActivity, uploadRoots, disposeGuard, dnsLookup }) {
   const pages = new Set()
   const unknownByOrigin = new Map()
   const unknownPageOrigins = new WeakMap()
@@ -2063,6 +2063,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       }
       return 'Script finished without done().'
     },
+    headless: Boolean(headless),
     // Teardown runs exactly once, however many callers ask for it or ask again: a
     // repeated read of a closing context cannot tell a wiped cookie jar from a dead
     // one, and a second write would persist that confusion over the real cookies.
