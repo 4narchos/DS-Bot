@@ -2724,6 +2724,38 @@ export function install(rt) {
     return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
   }
 
+  // A card receipt re-delivered through the coordination queue (a secret card
+  // answer waking a suspended work) carries the call it answers. It must reach
+  // the Bot as a message of its own: folding it into a mixed batch would both
+  // drop its call identity behind the batch's metadata and bury unrelated
+  // content inside the tool result the suspended call receives.
+  const isCardReceiptInboxMessage = msg => typeof msg?.payload?.callId === 'string' && msg.payload.callId !== ''
+    || typeof msg?.payload?.rootCallId === 'string' && msg.payload.rootCallId !== ''
+
+  // Split the unread set into delivery parts in input order: card receipts
+  // ride as singletons, everything else batches as before.
+  function partitionInboxParts(unreadMessages) {
+    const parts = []
+    let batch = []
+    const flushBatch = () => {
+      if (batch.length > 0) parts.push({ messages: batch.splice(0), receipt: false })
+    }
+    for (const msg of unreadMessages) {
+      if (isCardReceiptInboxMessage(msg)) {
+        flushBatch()
+        parts.push({ messages: [msg], receipt: true })
+      } else {
+        batch.push(msg)
+      }
+    }
+    flushBatch()
+    // A resumed work can re-dispatch with its input already committed (the
+    // transient-retry path rewinds no unread rows): the turn still needs its
+    // '(continue work)' nudge, exactly as the unpartitioned batch sent one.
+    if (parts.length === 0) parts.push({ messages: [], receipt: false })
+    return parts
+  }
+
   function formatInboxBatch(work, unreadMessages) {
     const parts = []
     for (const msg of unreadMessages) {
@@ -5207,64 +5239,78 @@ export function install(rt) {
         }
       }
 
-      const body = formatInboxBatch(work, unreadMessages)
-      const lastMsg = unreadMessages.at(-1)
-      const msgPayload = lastMsg?.payload ?? {}
-      const extraSource = msgPayload.source && typeof msgPayload.source === 'object' ? msgPayload.source : {}
+      // Card receipts re-delivered here are singleton messages of their own so
+      // their call identity survives; everything else batches as before.
+      const inboxParts = partitionInboxParts(unreadMessages)
       const images = unreadMessages.flatMap(m => (Array.isArray(m.payload?.images) ? m.payload.images : []))
       const files = unreadMessages.flatMap(m => [
         ...(Array.isArray(m.payload?.files) ? m.payload.files : []),
         ...(Array.isArray(m.payload?.workMeta?.files) && !Array.isArray(m.payload?.files) ? m.payload.workMeta.files : []),
       ])
-      const resolvedRole = msgPayload.role
-        ?? msgPayload.callMeta?.role
-        ?? msgPayload.workMeta?.role
-        ?? (lastMsg?.kind === 'ask' ? 'ask_back' : lastMsg?.kind === 'answer' ? 'answer' : lastMsg?.kind === 'result' ? 'reply' : 'request')
-      const resolvedRoomId = msgPayload.roomId ?? msgPayload.workMeta?.roomId ?? work.roomId
-      const resolvedImOrigin = msgPayload.imOrigin ?? msgPayload.workMeta?.imOrigin ?? work.imOrigin
-      const resolvedWorkRef = msgPayload.workRef ?? msgPayload.source?.workRef ?? work.workRef
-      const resolvedReplyTo = msgPayload.replyTo ?? msgPayload.source?.replyTo
-      const resolvedSenderName = msgPayload.senderName ?? msgPayload.source?.senderName ?? rt.botOf?.(lastMsg?.senderBotId)?.name
-      const resolvedLength = typeof msgPayload.length === 'number'
-        ? msgPayload.length
-        : (typeof msgPayload.workMeta?.length === 'number' ? msgPayload.workMeta.length : undefined)
-      const resolvedDisplayLength = typeof msgPayload.displayLength === 'number'
-        ? msgPayload.displayLength
-        : (typeof msgPayload.workMeta?.displayLength === 'number' ? msgPayload.workMeta.displayLength : undefined)
-      const resolvedWorkField = work.kind !== 'foreground'
-        ? work.workId
-        : (typeof msgPayload.work === 'string' && !msgPayload.work.startsWith('fg:') ? msgPayload.work : undefined)
-      const exchangeId = msgPayload.exchangeId ?? deliveryKey
-      const message = createUserMessage({
-        content: [
-          { type: 'text', text: body || '(continue work)' },
-          ...images.map(attachment => ({ type: 'image', attachment })),
-          ...files.map(attachment => ({ type: 'file', attachment })),
-        ],
-        source: {
-          ...extraSource,
-          kind: SOURCE_KIND,
-          form: 'relay',
-          role: resolvedRole,
-          exchangeId,
-          transferId: msgPayload.transferId ?? extraSource.transferId ?? deliveryKey,
-          idempotencyKey: deliveryKey,
-          coordWorkId: work.workId,
-          coordThroughSeq: throughSeq,
-          coordRevision: claimedRevision,
-          coordClaimToken: claimToken,
-          coordDeliveryKey: deliveryKey,
-          ...(resolvedWorkField ? { work: resolvedWorkField } : {}),
-          ...(resolvedRoomId ? { roomId: resolvedRoomId } : {}),
-          ...(resolvedWorkRef ? { workRef: resolvedWorkRef } : {}),
-          ...(resolvedReplyTo ? { replyTo: resolvedReplyTo } : {}),
-          ...(resolvedSenderName ? { senderName: resolvedSenderName } : {}),
-          ...(resolvedImOrigin ? { imOrigin: resolvedImOrigin } : {}),
-          ...(resolvedLength !== undefined ? { length: resolvedLength } : {}),
-          ...(resolvedDisplayLength !== undefined ? { displayLength: resolvedDisplayLength } : {}),
-          ...(lastMsg?.senderBotId ? { senderSessionId: lastMsg.senderBotId } : {}),
-        },
-      })
+      const buildPartMessage = (part, partIndex) => {
+        const partMessages = part.messages
+        const body = formatInboxBatch(work, partMessages)
+        const lastMsg = partMessages.at(-1)
+        const msgPayload = lastMsg?.payload ?? {}
+        const extraSource = msgPayload.source && typeof msgPayload.source === 'object' ? msgPayload.source : {}
+        const resolvedRole = msgPayload.role
+          ?? msgPayload.callMeta?.role
+          ?? msgPayload.workMeta?.role
+          ?? (lastMsg?.kind === 'ask' ? 'ask_back' : lastMsg?.kind === 'answer' ? 'answer' : lastMsg?.kind === 'result' ? 'reply' : 'request')
+        const resolvedRoomId = msgPayload.roomId ?? msgPayload.workMeta?.roomId ?? work.roomId
+        const resolvedImOrigin = msgPayload.imOrigin ?? msgPayload.workMeta?.imOrigin ?? work.imOrigin
+        const resolvedWorkRef = msgPayload.workRef ?? msgPayload.source?.workRef ?? work.workRef
+        const resolvedReplyTo = msgPayload.replyTo ?? msgPayload.source?.replyTo
+        const resolvedSenderName = msgPayload.senderName ?? msgPayload.source?.senderName ?? rt.botOf?.(lastMsg?.senderBotId)?.name
+        const resolvedLength = typeof msgPayload.length === 'number'
+          ? msgPayload.length
+          : (typeof msgPayload.workMeta?.length === 'number' ? msgPayload.workMeta.length : undefined)
+        const resolvedDisplayLength = typeof msgPayload.displayLength === 'number'
+          ? msgPayload.displayLength
+          : (typeof msgPayload.workMeta?.displayLength === 'number' ? msgPayload.workMeta.displayLength : undefined)
+        const resolvedWorkField = work.kind !== 'foreground'
+          ? work.workId
+          : (typeof msgPayload.work === 'string' && !msgPayload.work.startsWith('fg:') ? msgPayload.work : undefined)
+        const partKey = partIndex === 0 ? deliveryKey : `${deliveryKey}#${partIndex}`
+        const exchangeId = msgPayload.exchangeId ?? partKey
+        const resolvedCallId = typeof msgPayload.callId === 'string' && msgPayload.callId !== '' ? msgPayload.callId : undefined
+        const resolvedRootCallId = typeof msgPayload.rootCallId === 'string' && msgPayload.rootCallId !== '' ? msgPayload.rootCallId : undefined
+        return createUserMessage({
+          content: [
+            { type: 'text', text: body || '(continue work)' },
+            // Attachments ride the first part so no part loses them and no part repeats them.
+            ...(partIndex === 0 ? images.map(attachment => ({ type: 'image', attachment })) : []),
+            ...(partIndex === 0 ? files.map(attachment => ({ type: 'file', attachment })) : []),
+          ],
+          source: {
+            ...extraSource,
+            kind: SOURCE_KIND,
+            form: 'relay',
+            role: resolvedRole,
+            exchangeId,
+            transferId: msgPayload.transferId ?? extraSource.transferId ?? partKey,
+            idempotencyKey: partKey,
+            coordWorkId: work.workId,
+            coordThroughSeq: throughSeq,
+            coordRevision: claimedRevision,
+            coordClaimToken: claimToken,
+            coordDeliveryKey: deliveryKey,
+            ...(resolvedCallId !== undefined ? { callId: resolvedCallId } : {}),
+            ...(resolvedRootCallId !== undefined ? { rootCallId: resolvedRootCallId } : {}),
+            ...(resolvedWorkField ? { work: resolvedWorkField } : {}),
+            ...(resolvedRoomId ? { roomId: resolvedRoomId } : {}),
+            ...(resolvedWorkRef ? { workRef: resolvedWorkRef } : {}),
+            ...(resolvedReplyTo ? { replyTo: resolvedReplyTo } : {}),
+            ...(resolvedSenderName ? { senderName: resolvedSenderName } : {}),
+            ...(resolvedImOrigin ? { imOrigin: resolvedImOrigin } : {}),
+            ...(resolvedLength !== undefined ? { length: resolvedLength } : {}),
+            ...(resolvedDisplayLength !== undefined ? { displayLength: resolvedDisplayLength } : {}),
+            ...(lastMsg?.senderBotId ? { senderSessionId: lastMsg.senderBotId } : {}),
+          },
+        })
+      }
+      const messages = inboxParts.map((part, partIndex) => buildPartMessage(part, partIndex))
+      const useSteer = (unreadMessages.at(-1)?.payload ?? {}).steer === true && cliCap?.supportsSteer !== false
 
       const latestBeforeSend = coordDb.getWork(work.workId)
       const stillOwnsClaim = latestBeforeSend?.status === 'running'
@@ -5292,12 +5338,14 @@ export function install(rt) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
       }
-      const useSteer = msgPayload.steer === true && cliCap?.supportsSteer !== false
       sendAttempted = true
-      if (useSteer && typeof agent.steer === 'function') {
-        agent.steer(message, { idempotencyKey: deliveryKey })
-      } else {
-        agent.followup(message, { idempotencyKey: deliveryKey })
+      for (const [partIndex, partMessage] of messages.entries()) {
+        const partKey = partIndex === 0 ? deliveryKey : `${deliveryKey}#${partIndex}`
+        if (useSteer && typeof agent.steer === 'function') {
+          agent.steer(partMessage, { idempotencyKey: partKey })
+        } else {
+          agent.followup(partMessage, { idempotencyKey: partKey })
+        }
       }
       enqueued = true
       await boundedDispatchStage(

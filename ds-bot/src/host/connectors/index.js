@@ -1046,13 +1046,13 @@ export function install(rt) {
         request.status = 'connected'
         request.settledAt = Date.now()
         const entry = entryFor(id)
-        notes.push([botId, `The user connected ${entry?.name ?? id}. Its tools are available as ${toolHint(id)} now. Carry on with what you needed it for.`, request.callId])
+        notes.push([botId, `The user connected ${entry?.name ?? id}. Its tools are available as ${toolHint(id)} now. Carry on with what you needed it for.`, request.callId, request.rootCallId])
       }
     }
     if (notes.length === 0) return
     await rt.save()
-    for (const [botId, text, callId] of notes) {
-      await rt.deliver({ toId: botId, role: 'connector', text, ...(callId ? { callId } : {}) }).catch(error => rt.warn('ds-bot: connector note to %s failed: %s', botId, error))
+    for (const [botId, text, callId, rootCallId] of notes) {
+      await rt.deliver({ toId: botId, role: 'connector', text, ...(callId ? { callId } : {}), ...(rootCallId ? { rootCallId } : {}) }).catch(error => rt.warn('ds-bot: connector note to %s failed: %s', botId, error))
     }
   }
 
@@ -1192,6 +1192,7 @@ export function install(rt) {
       list.push({
         id: randomUUID(),
         ...(exec.callId ? { callId: exec.callId } : {}),
+        ...(typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== exec.callId ? { rootCallId: exec.rootCallId } : {}),
         sessionId: agentId,
         connectorId: id,
         name: entry.name,
@@ -1595,6 +1596,7 @@ export function install(rt) {
         role: 'connector',
         text: `The user dismissed your request to connect ${entryFor(found.request.connectorId)?.name ?? found.request.connectorId}. Carry on without it, or tell the user what you cannot do without it.`,
         ...(found.request.callId ? { callId: found.request.callId } : {}),
+        ...(found.request.rootCallId ? { rootCallId: found.request.rootCallId } : {}),
       }).catch(() => {})
       return true
     },

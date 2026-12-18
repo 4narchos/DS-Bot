@@ -11,7 +11,7 @@ import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import * as Present from '@deepseek-ai/dsh-tool-present'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
@@ -26,6 +26,14 @@ const FIXTURE = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url
 const CLAUDE_FIXTURE = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url))
 const CODEX_FIXTURE = fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url))
 const TEAM = ['message_bot', 'approve_agent_action', 'request_secret', 'ask_user', 'show_view', 'mail_send']
+// Plain catalog entries for the bridged MCP server when a test drives the adapter
+// under a PTC root: the model-facing request carries run_code alone, so the team
+// tools are served by name from the registration, as the host's toolsFor() does.
+const TEAM_SCHEMAS = () => TEAM.map(name => ({
+  name,
+  description: `Team tool ${name}`,
+  parameters: { type: 'object', properties: {} },
+}))
 
 function makeAdapter(ctx, records = {}, { args = [], ...deps } = {}) {
   return new LocalAgentAdapter({
@@ -676,6 +684,76 @@ test('local ACP Bot: user steer arriving during a bridged MCP tool cancels the s
   const secondPromptText = (recordedPrompts[1]?.params?.prompt ?? []).map(block => block.text ?? '').join('\n')
   assert.match(secondPromptText, /stop checking alpha/)
   assert.match(secondPromptText, /delivered to Chief/)
+  const end = agent.session.snapshotEvents().filter(event => event.type === 'turn/end').at(-1)
+  assert.equal(end?.data?.reason?.kind, 'completed')
+})
+
+test('local ACP Bot: a chained loopback tool call fired before session/cancel lands is refused instead of entering the replacement turn', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-chain-cancel-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'calls.jsonl')
+  const { ctx, agent } = await bootLocalSteerLoop(t, {
+    provider: 'local-acp-fake',
+    customAgents: [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE, '--record', recordPath] },
+      { findExecutable: path => path },
+    ),
+  })
+  const toolEntered = Promise.withResolvers()
+  const releaseTool = Promise.withResolvers()
+  let messageBotCalls = 0
+  let showViewCalls = 0
+  ctx.tools.register({
+    name: 'message_bot',
+    description: 'Message another Bot',
+    parameters: { type: 'object', properties: { to: { type: 'string' }, message: { type: 'string' } } },
+    output,
+    async execute() {
+      messageBotCalls += 1
+      toolEntered.resolve()
+      await releaseTool.promise
+      return 'delivered to Chief'
+    },
+  })
+  ctx.tools.register({
+    name: 'show_view',
+    description: 'Show a view card',
+    parameters: { type: 'object', properties: { view: { type: 'object' } } },
+    output,
+    async execute() {
+      showViewCalls += 1
+      return 'View shown.'
+    },
+  })
+
+  // The CLI blocks on `message_bot`; when the user steers, the interrupt cancels
+  // the turn. The CLI's first tool result and the cancel travel on different
+  // channels, so it fires a chained `show_view` from the dead turn before the
+  // cancel lands: that call must be refused at the loopback, never admitted as
+  // a DSH tool call of the replacement turn.
+  send(agent, 'call-tool-chain-after-cancel')
+  await toolEntered.promise
+  agent.steer(createUserMessage({ content: [{ type: 'text', text: 'stop and replan' }], source: { kind: 'user' } }))
+  // DSH completes the step before claiming the steer, so the CLI necessarily
+  // receives its first tool result with the replacement input already waiting:
+  // it fires the chained call inside the cancel window, exactly the race a real
+  // CLI hits when its result lands before session/cancel is noticed.
+  releaseTool.resolve()
+  await Promise.race([agent.whenIdle(), new Promise((_, reject) => setTimeout(() => reject(new Error('steered chained-call ACP turn hung')), 8_000))])
+
+  assert.equal(showViewCalls, 0, 'a chained loopback call of the cancelled turn must never reach DSH')
+  const verdict = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).find(entry => entry.method === 'verdict')?.params?.chain
+  assert.match(verdict ?? '', /^chain refused: /, 'the chained call must be refused at the loopback')
+  assert.match(verdict ?? '', /belongs to the cancelled turn/, 'the refusal must tell the CLI why its chained call was not run')
+  const recorded = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line))
+  assert.ok(recorded.some(entry => entry.method === 'session/cancel'), 'the interrupt must cancel the stale ACP turn')
+  const recordedPrompts = recorded.filter(call => call.method === 'session/prompt')
+  assert.equal(recordedPrompts.length, 2, 'the user steer still becomes replacement prompt #2')
+  assert.match((recordedPrompts[1]?.params?.prompt ?? []).map(block => block.text ?? '').join('\n'), /stop and replan/)
   const end = agent.session.snapshotEvents().filter(event => event.type === 'turn/end').at(-1)
   assert.equal(end?.data?.reason?.kind, 'completed')
 })
@@ -1690,4 +1768,89 @@ test('local ACP Bot: willInterruptAcp defers pending tool resolution past slow a
   const allText = texts(agent)
   assert.doesNotMatch(allText, /STALE_WAIT/)
   assert.match(allText, /"mimeType":"image\/png"/)
+})
+
+test('local ACP Bot under a real PtcExecutor: a card answer folds by rootCallId into the suspended outer run_code call', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-ptc-card-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'calls.jsonl')
+  const ctx = new Context()
+  // The real PTC executor chain: NodePtcRuntime needs fs/subprocess/sandbox/policy.
+  const [
+    { default: FsLocal },
+    { default: SubprocessLocal },
+    { default: SandboxLocal },
+    { default: SandboxPolicy },
+    { default: NodePtcRuntime },
+  ] = await Promise.all([
+    import('@deepseek-ai/dsh-fs-local'),
+    import('@deepseek-ai/dsh-subprocess-local'),
+    import('@deepseek-ai/dsh-sandbox-local'),
+    import('@deepseek-ai/dsh-sandbox-policy'),
+    import('@deepseek-ai/dsh-ptc-runtime-node'),
+  ])
+  await mountAgentLoopTestDependencies(ctx, { tools: { mode: 'ptc' } })
+  await ctx.plugin(FsLocal)
+  await ctx.plugin(SubprocessLocal)
+  await ctx.plugin(SandboxLocal)
+  await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
+  await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call', timeoutMs: 30_000 })
+  provideWorkingDirectoryFixture(ctx, dir)
+  const adapter = makeAdapter(ctx, {}, {
+    customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
+    spawnEngine: (_kind, route, spec) => new AcpEngine(
+      route,
+      { ...spec, command: process.execPath, args: [FIXTURE, '--record', recordPath] },
+      { findExecutable: path => path },
+    ),
+    ptcRuntime: () => ctx.get('ptcRuntime'),
+    // Under a PTC root the model-facing catalog is run_code alone, so the bridged
+    // catalog is served from the team tools by name, as toolsFor() does in the host.
+    toolsFor: () => TEAM_SCHEMAS(),
+  })
+  ctx.llm.registerAdapter(['local-acp-fake'], adapter)
+  await mountAgentLoopTestHarness(ctx)
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+  })
+  const executions = []
+  ctx.tools.register({
+    name: 'ask_user',
+    description: 'Ask the user a question through a card',
+    parameters: { type: 'object', properties: { questions: { type: 'array' } } },
+    output,
+    async execute(_args, exec) {
+      executions.push({ callId: exec.callId, rootCallId: exec.rootCallId })
+      exec.concludeTurn()
+      return 'The question is on screen. The user\'s answer arrives as their next message.'
+    },
+  })
+  const agent = await ctx.agentLoop.create(SessionId('s-ptc-card'), { provider: 'local-acp-fake', model: 'default' })
+
+  send(agent, 'call-card:ask_user')
+  await waitForIdle(ctx, agent)
+
+  assert.equal(executions.length, 1, 'the bridged ask_user must run once as a PTC sub-call')
+  const [{ callId: innerCallId, rootCallId }] = executions
+  assert.match(innerCallId, /:ptc:1$/, `PTC pins the inner call id as <outer>:ptc:<n> (got ${innerCallId})`)
+  assert.ok(typeof rootCallId === 'string' && rootCallId !== '' && !rootCallId.includes(':ptc:'), 'the executor supplies the outer run_code call id as rootCallId')
+  assert.ok(innerCallId.startsWith(`${rootCallId}:`), 'the inner id is derived from the outer id')
+  assert.match(texts(agent), /Opening ask_user card\./)
+  assert.doesNotMatch(texts(agent), /STALE_WAIT/)
+
+  // The receipt carries the card's own callId AND the outer rootCallId: it must
+  // fold into the suspended loopback call keyed by the outer run_code id.
+  agent.followup(createUserMessage({
+    content: [{ type: 'text', text: 'The user answered your question:\n- Pick one → B' }],
+    source: { kind: REPLY_KIND, callId: innerCallId, rootCallId, outcome: 'answered' },
+  }))
+  await waitForIdle(ctx, agent)
+
+  const allText = texts(agent)
+  assert.doesNotMatch(allText, /STALE_WAIT/, 'the card answer must fold by rootCallId instead of emitting a stale waiting reply')
+  assert.match(allText, /CARD_CONTINUED:[\s\S]*Pick one → B/)
+  const recordedPrompts = (existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(call => call.method === 'session/prompt')
+  assert.equal(recordedPrompts.length, 1, 'the folded answer resolves the suspended call without a stale wrap-up prompt')
 })

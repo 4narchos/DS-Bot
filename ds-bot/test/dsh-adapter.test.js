@@ -4147,6 +4147,129 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('coordination re-delivery keeps a card receipt callId/rootCallId and delivers it as its own message outside the mixed batch', async () => {
+    const home = makeHome()
+    const fgAgent = makeFakeAgent('sess-fg')
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-fg', fgAgent]]) })
+    const rt = {
+      ctx,
+      home,
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async id => ctx.get('agents').get(id),
+      localAgentCapability: () => ({ isLocalAgent: false, supportsSteer: true, serialPerSession: false, exclusiveWorkspace: false }),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-fg' })
+    // Two wakes on the same work: an ordinary note first, then the secret card
+    // receipt — the reverse order of what the batch metadata used to expose.
+    rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'plain:1', required: false })
+    rt.coordDb.resolveWait({
+      workId: fg.workId,
+      kind: 'secret',
+      targetId: 'plain:1',
+      inboxMessage: {
+        kind: 'answer',
+        senderAddress: 'user',
+        bodyPreview: 'Unrelated teammate note',
+        payload: {
+          text: 'Unrelated teammate note',
+          renderedText: '[Note]\nUnrelated teammate note',
+          role: 'secret',
+        },
+      },
+      wake: false,
+    })
+    rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'secret:req-1', required: false })
+    rt.coordDb.resolveWait({
+      workId: fg.workId,
+      kind: 'secret',
+      targetId: 'secret:req-1',
+      inboxMessage: {
+        kind: 'answer',
+        senderAddress: 'user',
+        dedupKey: 'secret:req-1',
+        bodyPreview: '[Secret card]\nThe user provided KEY in a private file',
+        payload: {
+          text: 'The user provided KEY in a private temporary file (0600): /tmp/key',
+          renderedText: '[Secret card]\nThe user provided KEY in a private temporary file (0600): /tmp/key',
+          role: 'secret',
+          callId: 'dsbot-mcp-abc:ptc:1',
+          rootCallId: 'dsbot-mcp-abc',
+        },
+      },
+      wake: true,
+    })
+
+    await rt.kickScheduler()
+
+    assert.equal(fgAgent.followups.length, 2, 'the batch and the card receipt arrive as two separate messages')
+    const [batchMsg, receiptMsg] = fgAgent.followups.map(entry => entry.msg)
+    assert.match(batchMsg.content[0].text, /Unrelated teammate note/)
+    assert.doesNotMatch(batchMsg.content[0].text, /private temporary file/, 'the card answer must not be folded into the mixed batch')
+    assert.equal(batchMsg.source.callId, undefined, 'the unrelated batch must not carry the receipt call identity')
+
+    assert.equal(receiptMsg.source.callId, 'dsbot-mcp-abc:ptc:1', 'the receipt keeps the sub-call id it answers')
+    assert.equal(receiptMsg.source.rootCallId, 'dsbot-mcp-abc', 'the receipt keeps the outer run_code call id for bridge matching')
+    assert.equal(receiptMsg.source.role, 'secret')
+    assert.match(receiptMsg.content[0].text, /private temporary file/)
+    assert.doesNotMatch(receiptMsg.content[0].text, /Unrelated teammate note/)
+    const keys = fgAgent.followups.map(entry => entry.opts?.idempotencyKey)
+    assert.notEqual(keys[0], keys[1], 'each delivery part carries a distinct idempotency key')
+    assert.equal(keys[0].includes('#'), false, 'the first part keeps the primary delivery key so status queries track it')
+    assert.equal(receiptMsg.source.idempotencyKey, keys[1])
+    assert.equal(receiptMsg.source.coordDeliveryKey, batchMsg.source.coordDeliveryKey, 'both parts belong to the same delivery')
+    ctx.dispose()
+  })
+
+  it('a lone card receipt re-delivery rides the primary delivery key', async () => {
+    const home = makeHome()
+    const fgAgent = makeFakeAgent('sess-fg')
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-fg', fgAgent]]) })
+    const rt = {
+      ctx,
+      home,
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async id => ctx.get('agents').get(id),
+      localAgentCapability: () => ({ isLocalAgent: false, supportsSteer: true, serialPerSession: false, exclusiveWorkspace: false }),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-fg' })
+    rt.coordDb.addWait({ workId: fg.workId, kind: 'secret', targetId: 'secret:req-only', required: false })
+    rt.coordDb.resolveWait({
+      workId: fg.workId,
+      kind: 'secret',
+      targetId: 'secret:req-only',
+      inboxMessage: {
+        kind: 'answer',
+        senderAddress: 'user',
+        dedupKey: 'secret:req-only',
+        bodyPreview: '[Secret card]\nThe user provided KEY',
+        payload: {
+          text: 'The user provided KEY in a private temporary file (0600): /tmp/key',
+          renderedText: '[Secret card]\nThe user provided KEY',
+          role: 'secret',
+          callId: 'dsbot-mcp-solo',
+        },
+      },
+      wake: true,
+    })
+
+    await rt.kickScheduler()
+
+    assert.equal(fgAgent.followups.length, 1, 'a lone receipt still dispatches as a single message')
+    const only = fgAgent.followups[0]
+    assert.equal(only.msg.source.callId, 'dsbot-mcp-solo')
+    assert.equal(only.msg.source.idempotencyKey, only.opts?.idempotencyKey, 'the lone receipt keeps the primary delivery key so status queries track it')
+    assert.equal(only.msg.source.idempotencyKey.includes('#'), false)
+    ctx.dispose()
+  })
+
   it('kickScheduler stops cleanly on write lease loss errors', async () => {
     for (const code of ['ELOCKLOST', 'bot/read-only', 'coordination/readonly']) {
       const home = makeHome()

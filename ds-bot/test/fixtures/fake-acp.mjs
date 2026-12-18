@@ -635,6 +635,35 @@ async function runPrompt(session, prompt, requestId) {
     }
     return
   }
+  if (text.includes('call-tool-chain-after-cancel')) {
+    // The interrupt race a real CLI lives in: its first loopback tool result
+    // arrives on the MCP channel before session/cancel lands on the ACP one,
+    // so it fires a chained call from the (already cancelled) turn. With
+    // admission unpaused the chained call leaks into the replacement turn as
+    // its own work; with admission paused it is refused and the verdict says so.
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'mcp dsbot message_bot', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      await mcpCall(server, 'message_bot', { to: 'Chief', message: 'first' })
+      const chained = await mcpCall(server, 'show_view', { view: { type: 'text', text: 'late chained card' } })
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      // The verdict outlives the cancelled turn: the cancel ack may reach the
+      // client before the CLI finishes writing, so late assistant output never
+      // surfaces. The record file is the observable channel. A refused call comes
+      // back as an isError result, not a transport error — the refusal text is
+      // exactly what a real CLI would read as its chained call's output.
+      const chainedText = (chained.content ?? []).map(block => block.text ?? '').join('')
+      const refused = chained.isError === true
+      record('verdict', { chain: refused ? `chain refused: ${chainedText}` : `CHAIN_ADMITTED: ${chainedText}` })
+      finish(`${refused ? 'chain refused' : 'CHAIN_ADMITTED'}: ${chainedText}`)
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      record('verdict', { chain: `chain refused: ${error.message}` })
+      finish(`chain refused: ${error.message}`)
+    }
+    return
+  }
   if (text.includes('call-tool') || text.includes('two-calls')) {
     const server = session.mcp
     session.pendingPrompt = requestId
@@ -951,6 +980,7 @@ process.stdin.on('data', (chunk) => {
         break
       }
       case 'session/cancel': {
+        record('session/cancel', params)
         if (flipOnCancel) flipMode(params.sessionId)
         if (noCancelAck) break
         const targetSession = sessions.get(params.sessionId)

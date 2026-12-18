@@ -90,17 +90,31 @@ const hasImageBlock = message => Array.isArray(message?.content)
 const isNonCardToolResult = entry => (entry.name === 'request_secret'
   && /(?:is already saved|is already available|Saved .+ to a private temporary file)/.test(entry.text))
   || (entry.name === 'mail_send' && /^Sent "/.test(entry.text))
+// A card receipt pins the call it answers by `source.callId` (the card tool's
+// own DSH call). Cards raised inside a bridged `run_code` program run as PTC
+// sub-calls whose callId is `<outer run_code id>:ptc:<n>` while the suspended
+// loopback call is keyed by the outer run_code id; the executor supplies the
+// outer call id as the sub-call's `rootCallId`, so the receipt carries it as
+// `source.rootCallId` and either id may identify the pending entry. Matching
+// stays strict equality on executor-supplied ids only — never a `:ptc:`
+// prefix carve-out — and a receipt without either id can never attach to a
+// newer unrelated card of the same role.
+const receiptCallIds = (source) => {
+  const ids = []
+  if (typeof source?.callId === 'string' && source.callId !== '') ids.push(source.callId)
+  if (typeof source?.rootCallId === 'string' && source.rootCallId !== '' && !ids.includes(source.rootCallId)) ids.push(source.rootCallId)
+  return ids
+}
 function matchCardAnswerTarget(message, resolvedPending, claimed) {
   if (hasImageBlock(message)) return undefined
   const source = message?.source
   const allowed = allowedCardToolsFor(source)
   if (allowed === undefined) return undefined
-  // Require an exact callId match so an older/legacy card receipt without a
-  // callId can never attach to a newer unrelated card of the same role.
-  if (typeof source.callId !== 'string' || source.callId === '') return undefined
+  const ids = receiptCallIds(source)
+  if (ids.length === 0) return undefined
   return resolvedPending.find(entry => !entry.isError
     && !claimed.has(entry)
-    && entry.toolCallId === source.callId
+    && ids.includes(entry.toolCallId)
     && allowed.has(entry.name)
     && !isNonCardToolResult(entry))
 }
@@ -1441,6 +1455,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     // A stopped turn may hold the longer running-tool deadline; idle again starts the idle one.
     live.scheduleIdle?.()
     live.queue.length = 0
+    // Refuse late loopback calls the cancelled turn fires before it notices the
+    // stop: the tool result and the cancel travel on different channels, so
+    // anything the CLI posts in between belongs to the dead turn, never the
+    // next one. The gate lifts when the next prompt is dispatched.
+    this.gateLoopbackCalls(live, reason)
     this.clearCancelledEvents(live)
     const stopped = live.engineSession === undefined ? undefined : live.engine.cancel?.(live.engineSession)
     live.mcp?.failAll(new Error(reason))
@@ -1450,6 +1469,22 @@ export class LocalAgentAdapter extends LlmAdapter {
     // them; keeping them would only ever leak memory.
     if (live.sessionId !== undefined) this.approvalDecisions.delete(String(live.sessionId))
     return stopped
+  }
+
+  // Loopback admission is paused for the turn being cancelled. The gate binds
+  // to the CLI session object so the cancel-ack timeout recovery path (a fresh
+  // engine session) reopens admission on its own, and `startTurn` lifts it the
+  // moment the replacement prompt is actually sent — at which point every new
+  // tool call necessarily belongs to the new turn.
+  gateLoopbackCalls(live, reason) {
+    if (live.engineSession === undefined) return
+    live.mcpGate = { session: live.engineSession, reason: String(reason ?? 'the turn was stopped') }
+  }
+
+  loopbackGateError(live) {
+    const gate = live.mcpGate
+    if (gate === undefined || gate.session !== live.engineSession) return undefined
+    return { isError: true, text: `${gate.reason}. This tool call belongs to the cancelled turn and was not run; the replacement prompt starts over.` }
   }
 
   // Close idle and suspended CLI sessions whose secret environment changed so
@@ -1736,6 +1771,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (live.mcpInitPromise !== undefined) return live.mcpInitPromise
     const init = (async () => {
       const onCall = ({ name, arguments: args, callId }) => {
+        // A cancelled turn's late tool calls are refused before they can become
+        // DSH work: admission stays closed from session/cancel until the
+        // replacement prompt is sent (or the wedged session is swapped out).
+        const gated = this.loopbackGateError(live)
+        if (gated !== undefined) return gated
         const argsKey = stableCallArgs(args)
         if (argsKey !== undefined) {
           for (const entry of live.pending.values()) {
@@ -2086,15 +2126,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     const remaining = []
     let answered = openCall === undefined
     for (const message of unmatchedUsers) {
-      const explicitCallId = typeof message.source?.callId === 'string' && message.source.callId !== ''
-        ? message.source.callId
-        : undefined
+      const receiptIds = receiptCallIds(message.source)
       const cardTools = allowedCardToolsFor(message.source)
       const isCardAnswer = cardTools !== undefined
       const cardAnswerMatchesOpen = isCardAnswer
         && openCall !== undefined
-        && explicitCallId !== undefined
-        && explicitCallId === openCall[0]
+        && receiptIds.includes(openCall[0])
         && cardTools.has(openCall[1].name)
       const acpHumanSteer = live.spec.kind === 'acp'
         && live.state !== 'idle'
@@ -2642,15 +2679,25 @@ export class LocalAgentAdapter extends LlmAdapter {
           const priorContext = prior.flatMap(entry => entry.flushedContext ?? [])
           const combinedBlocks = priorBlocks.length > 0 ? mergeTextBlocks([...priorBlocks, ...body]) : body
           const combinedContext = [...priorContext, ...(flushedContext ?? [])]
+          // Pause loopback admission BEFORE anything else: the CLI learns its
+          // tool result before it notices session/cancel (the result travels on
+          // the MCP channel, the cancel on the ACP channel), so without the
+          // gate it can fire a fresh tools/call in between that the replacement
+          // turn would read as its own work. The gate lifts only when the
+          // replacement prompt is actually sent (the old prompt is confirmed
+          // over by then) or the wedged session is swapped out on the cancel-ack
+          // timeout recovery path.
+          this.gateLoopbackCalls(live, 'interrupted by user')
+          if (live.sessionId !== undefined) this.approvalDecisions.delete(String(live.sessionId))
+          this.clearCancelledEvents(live)
+          live.engine.cancel?.(live.engineSession)
+          // Settle the suspended calls only after session/cancel is on the wire.
           live.mcp?.failAll(new Error('interrupted by user'))
           if (live.pending.size > 0) {
             for (const pending of live.pending.values()) pending.resolve({ text: 'interrupted by user', isError: true })
             live.pending.clear()
           }
           onInterruptPending?.('interrupted by user')
-          if (live.sessionId !== undefined) this.approvalDecisions.delete(String(live.sessionId))
-          this.clearCancelledEvents(live)
-          live.engine.cancel?.(live.engineSession)
           if (combinedContext.length > 0) live.flushedContext = combinedContext
           return this.startTurn(live, combinedBlocks, signal, effort, { onDispatch })
         }
@@ -2740,6 +2787,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     try {
       const markDispatched = () => {
         live.dispatched = true
+        // The replacement prompt is on the wire: the cancelled prompt is
+        // confirmed over (the engine waits for it before sending), so loopback
+        // admission reopens for calls that now genuinely belong to this turn.
+        live.mcpGate = undefined
         onDispatch?.()
       }
       const promptOpts = { signal, effort, onProgress: live.scheduleIdle, onDispatch: markDispatched }

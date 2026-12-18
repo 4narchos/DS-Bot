@@ -1116,6 +1116,7 @@ export function install(rt) {
       await rt.deliver({
         toId: botId, role: 'secret', text, sessionId, roomId: request.roomId, work: work?.workId, idempotencyKey: key,
         ...(request?.callId ? { callId: request.callId } : {}),
+        ...(request?.rootCallId ? { rootCallId: request.rootCallId } : {}),
         shouldEnqueue: () => (enqueued = request.answerPending === true && groupVaultSession(botId, request) === sessionId
           && (!work || db.getWork(work.workId)?.activeDeliveryKey === key)),
       })
@@ -1140,7 +1141,11 @@ export function install(rt) {
             senderAddress: 'user',
             dedupKey: key,
             bodyPreview: renderedText,
-            payload: { text, renderedText, role: 'secret', requestId: request.id, status: request.status },
+            payload: {
+              text, renderedText, role: 'secret', requestId: request.id, status: request.status,
+              ...(request.callId ? { callId: request.callId } : {}),
+              ...(request.rootCallId ? { rootCallId: request.rootCallId } : {}),
+            },
           },
           wake: false,
         })
@@ -1200,6 +1205,7 @@ export function install(rt) {
         text,
         ...(request?.id ? { idempotencyKey: `secret:${request.id}` } : {}),
         ...(request?.callId ? { callId: request.callId } : {}),
+        ...(request?.rootCallId ? { rootCallId: request.rootCallId } : {}),
       })
       delivered = true
     } catch (error) {
@@ -1233,6 +1239,8 @@ export function install(rt) {
                 secretName: request.name,
                 requestId: request.id,
                 status: status ?? request.status,
+                ...(request.callId ? { callId: request.callId } : {}),
+                ...(request.rootCallId ? { rootCallId: request.rootCallId } : {}),
               },
             },
             wake: !delivered,
@@ -2266,6 +2274,7 @@ export function install(rt) {
       const entry = {
         id: randomUUID(),
         ...(exec.callId ? { callId: exec.callId } : {}),
+        ...(typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== exec.callId ? { rootCallId: exec.rootCallId } : {}),
         sessionId: id,
         ...(roomId === undefined ? {} : { roomId }),
         name,

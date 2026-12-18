@@ -99,7 +99,7 @@ export function questionReply(question, answer) {
   const given = { id: question.id, selected, ...(custom !== '' ? { custom } : {}) }
   return {
     text: JSON.stringify({ kind: 'answer_to_pending_question', tool: 'ask_user', callId, questions: [asked], answers: [given] }),
-    source: { kind: REPLY_KIND, callId, outcome: 'answered' },
+    source: { kind: REPLY_KIND, callId, ...(typeof question?.rootCallId === 'string' && question.rootCallId !== '' ? { rootCallId: question.rootCallId } : {}), outcome: 'answered' },
   }
 }
 
@@ -125,7 +125,7 @@ export function handoffReply(hold, outcome) {
       outcome: settled,
       message,
     }),
-    source: { kind: REPLY_KIND, callId, outcome: 'answered' },
+    source: { kind: REPLY_KIND, callId, ...(typeof hold?.rootCallId === 'string' && hold.rootCallId !== '' ? { rootCallId: hold.rootCallId } : {}), outcome: 'answered' },
   }
 }
 
