@@ -1280,7 +1280,9 @@ export function createRunCoordinator(rt, auth) {
     const db = readableDb()
     if (db) {
       try {
-        const activeRoomWorks = db.listWorks({ roomId, activeOnly: true, limit: 50 })
+        // Scan every unsettled room Work: historical rows are skipped below, so a capped
+        // page of newer historical rows could hide an older Work that still runs.
+        const activeRoomWorks = db.listWorks({ roomId, activeOnly: true, limit: null })
           .filter(w => w.apiRunId === null && w.originKind !== 'request_dedup' && w.status !== 'idle')
         const priorSecretIds = tracker?.priorGroupSecretIds
         // Works bound to a retired or switching segment, and waiting Works held only by
@@ -1289,12 +1291,34 @@ export function createRunCoordinator(rt, auth) {
         const ignorableWait = wait => (wait.kind === 'secret' && priorSecretIds?.has(wait.meta?.requestId) === true)
           || (tracker !== undefined && wait.kind === 'approval'
             && isHistoricalGroupApproval(tracker, approvalWaitCandidate(wait).candidate))
+        // A Work is excluded when it is bound to a historical segment, or when it only
+        // waits and every open required wait is ignorable or a call whose target Work is
+        // itself excluded. Follows `call.targetWorkId` edges; a revisited Work (a cycle)
+        // counts as a real hold.
+        const excluded = new Map()
+        const visiting = new Set()
+        const isExcludedWork = (work) => {
+          if (excluded.has(work.workId)) return excluded.get(work.workId)
+          if (visiting.has(work.workId)) return false
+          visiting.add(work.workId)
+          let result = false
+          if (tracker !== undefined && isHistoricalGroupSession(tracker, work.sessionId)) {
+            result = true
+          } else if (work.status === 'waiting') {
+            const required = db.listWaits({ workId: work.workId, status: 'open', limit: null }).filter(wait => wait.required)
+            result = required.length > 0 && required.every(wait => {
+              if (ignorableWait(wait)) return true
+              if (tracker === undefined || wait.kind !== 'call' || typeof wait.targetWorkId !== 'string') return false
+              const target = db.getWork(wait.targetWorkId)
+              return target !== undefined && target !== null && isExcludedWork(target)
+            })
+          }
+          visiting.delete(work.workId)
+          excluded.set(work.workId, result)
+          return result
+        }
         for (const work of activeRoomWorks) {
-          if (tracker !== undefined && isHistoricalGroupSession(tracker, work.sessionId)) continue
-          if (work.status !== 'waiting') return false
-          const waits = db.listWaits({ workId: work.workId, status: 'open', limit: 200 })
-          const required = waits.filter(wait => wait.required)
-          if (waits.length === 200 || required.length === 0 || !required.every(ignorableWait)) return false
+          if (!isExcludedWork(work)) return false
         }
       } catch { /* best-effort */ }
     }

@@ -1885,3 +1885,154 @@ test('P1-2 (settlement): historical-segment SQLite Works never wedge the live gr
   assert.equal(db.getWork(taskWork.workId).status, 'idle')
   assert.equal(statusOf(runC).status, 'completed')
 })
+
+async function groupRunHarness(t) {
+  const { createRunCoordinator } = await import('../src/host/api/runs.js')
+  let sentRequestId
+  const harness = makeHarness(t, {
+    team: {
+      bots: {
+        b1: { id: 'b1', sessionId: 'b1-cur', name: 'Chief', role: 'Ops', instructions: '', createdAt: 1 },
+        b2: { id: 'b2', sessionId: 'b2-cur', name: 'Aide', role: 'Ops', instructions: '', createdAt: 2 },
+      },
+      rooms: {
+        r1: {
+          id: 'r1',
+          sessionId: 'r1-relay',
+          name: 'Ops Room',
+          members: ['b1', 'b2'],
+          sessions: { b1: 'g-b1-live', b2: 'g-b2-live' },
+          segments: { b2: [{ sessionId: 'g-b2-old', endedAt: 100 }] },
+          log: [],
+        },
+      },
+    },
+    extraRt: {
+      roomActive: () => false,
+      workingInRoom: () => [],
+      roomWorkView: () => ({}),
+      sendUser: async ({ requestId }) => { sentRequestId = requestId; return { ok: true } },
+      stopRoom: async () => {},
+      stopBot: async () => {},
+      roomWorkSnapshot: () => ({ state: 'idle', members: [] }),
+    },
+  })
+  const { rt, listeners } = harness
+  await rt.load()
+  const auth = {
+    canAccessGroup: () => true,
+    hasScope: () => true,
+    audit: () => {},
+    acquireRunSlot: () => ({ ok: true, release: () => {} }),
+  }
+  const runs = createRunCoordinator(rt, auth)
+  runs.attachListeners()
+  t.after(() => runs.dispose())
+  const principal = {
+    keyId: 'k1',
+    name: 'test',
+    scopes: ['run', 'read', 'approval'],
+    hasScope: () => true,
+    assertRoomAccess: () => ({ ok: true }),
+    assertBotAccess: () => ({ ok: true }),
+    canAccessRoom: () => true,
+    canAccessBot: () => true,
+  }
+  const fire = (sid, type, data) => {
+    for (const fn of listeners.get('session/event') ?? []) fn({ id: sid }, { type, data })
+  }
+  const startRun = async (text, turn) => {
+    const started = await runs.startGroupRun({ principal, room: rt.roomOf('r1'), text })
+    const runId = started.run.runId
+    fire('r1-relay', 'turn/start', { turn })
+    fire('r1-relay', 'user/message', { source: { rpcId: sentRequestId } })
+    assert.equal(runs.getRunForPrincipal(runId, principal).run?.status, 'running')
+    return runId
+  }
+  const finishRelayTurn = async (turn) => {
+    const callId = `relay-${turn}`
+    fire('r1-relay', 'tool/call', { name: 'group_relay', callId })
+    fire('r1-relay', 'tool/result', { name: 'group_relay', message: { toolCallId: callId } })
+    fire('r1-relay', 'turn/end', { turn, reason: { kind: 'done' } })
+    await ticks()
+  }
+  const statusOf = runId => runs.getRunForPrincipal(runId, principal).run
+  return { ...harness, fire, startRun, finishRelayTurn, statusOf }
+}
+
+test('P1 (settlement): a current-part Work waiting only on a call to a historical-part approval Work never wedges later group Runs', async (t) => {
+  const { rt, ask, fire, startRun, finishRelayTurn, statusOf } = await groupRunHarness(t)
+  const db = rt.coordDb
+
+  // Real parent -> child call edge: the parent Work is bound to b1's CURRENT room part and
+  // its only dependency is a required call to b2's RETIRED part, parked on its approval.
+  db.createWork({ workId: 'w_parent', botId: 'b1', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b1', status: 'running', title: 'Parent', sessionId: 'g-b1-live' })
+  db.createWork({ workId: 'w_child_old', botId: 'b2', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b2:old', status: 'running', title: 'Old child', sessionId: 'g-b2-old' })
+  const { call, wait: callWait } = db.createCall({ callId: 'rc_old', parentWorkId: 'w_parent', childWorkId: 'w_child_old', callerBotId: 'b1', calleeBotId: 'b2', roomId: 'r1', visibleScope: 'room', required: true })
+  db.parkWaiting('w_parent')
+  assert.equal(callWait.targetWorkId, 'w_child_old')
+  assert.equal(call.parentWorkId, 'w_parent')
+
+  const runA = await startRun('first', 1)
+  const pendingOld = ask({ agent: agentOf('g-b2-old'), toolName: 'write', callId: 'c-old', reason: 'Historical write' })
+  await ticks()
+  db.parkWaiting('w_child_old')
+  assert.equal(db.listWaits({ workId: 'w_child_old', kind: 'approval', status: 'open' }).length, 1)
+  const parentWaits = db.listWaits({ workId: 'w_parent', status: 'open' })
+  assert.deepEqual(parentWaits.map(w => [w.kind, w.targetWorkId, w.required]), [['call', 'w_child_old', true]])
+  assert.equal(db.getWork('w_parent').status, 'waiting')
+
+  await finishRelayTurn(1)
+  assert.equal(statusOf(runA).status, 'completed')
+
+  // A later Run in the same room reaches completed although the historical chain stays open.
+  const runB = await startRun('second', 2)
+  await finishRelayTurn(2)
+  assert.equal(statusOf(runB).status, 'completed')
+  assert.equal(statusOf(runB).pendingAction, null)
+
+  // A real dependency on the same parent still holds the Run: a required call to a
+  // CURRENT-part child (idle, so not itself counted) is not historical.
+  db.createWork({ workId: 'w_child_live', botId: 'b2', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b2', status: 'idle', title: 'Live child', sessionId: 'g-b2-live' })
+  db.createCall({ callId: 'rc_live', parentWorkId: 'w_parent', childWorkId: 'w_child_live', callerBotId: 'b1', calleeBotId: 'b2', roomId: 'r1', visibleScope: 'room', required: true })
+  const runC = await startRun('third', 3)
+  await finishRelayTurn(3)
+  assert.equal(statusOf(runC).status, 'running')
+  assert.equal(statusOf(runC).pendingAction, null)
+
+  // Once the live child's call closes, the parent waits only on the historical chain again.
+  db.stopWork('w_child_live', { reason: 'done' })
+  assert.equal(db.listWaits({ workId: 'w_parent', status: 'open' }).every(w => w.targetWorkId === 'w_child_old'), true)
+  fire('g-b1-live', 'turn/end', { turn: 1, reason: { kind: 'done' } })
+  await ticks()
+  assert.equal(statusOf(runC).status, 'completed')
+
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.equal(await pendingOld, 'rejected')
+})
+
+test('P2 (settlement): 50+ newer historical Works never hide an older still-running current Work', async (t) => {
+  const { rt, fire, startRun, finishRelayTurn, statusOf } = await groupRunHarness(t)
+  const db = rt.coordDb
+
+  // The current Work is created first and sorts last on ties, so every historical row is
+  // strictly ahead of it in `updated_at DESC, work_id ASC` order.
+  db.createWork({ workId: 'w_zz_current', botId: 'b1', roomId: 'r1', kind: 'room_work', logicalAddress: 'room:r1:b1', status: 'running', title: 'Current', sessionId: 'g-b1-live' })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  for (let i = 0; i < 60; i += 1) {
+    const n = String(i).padStart(2, '0')
+    db.createWork({ workId: `w_hist_${n}`, botId: 'b2', roomId: 'r1', kind: 'room_work', logicalAddress: `room:r1:b2:old:${n}`, status: 'running', title: `Old ${n}`, sessionId: 'g-b2-old' })
+  }
+  const page = db.listWorks({ roomId: 'r1', activeOnly: true, limit: 50 })
+  assert.equal(page.some(w => w.workId === 'w_zz_current'), false, 'fixture: the current Work is beyond the first 50 rows')
+
+  const runA = await startRun('first', 1)
+  await finishRelayTurn(1)
+  assert.equal(statusOf(runA).status, 'running')
+  assert.equal(statusOf(runA).pendingAction, null)
+
+  db.stopWork('w_zz_current', { reason: 'done' })
+  fire('g-b1-live', 'turn/end', { turn: 1, reason: { kind: 'done' } })
+  await ticks()
+  assert.equal(statusOf(runA).status, 'completed')
+})
