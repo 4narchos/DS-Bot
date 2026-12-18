@@ -144,7 +144,9 @@ describe('runtimeReusable', () => {
 
   test('is false without a payload, enforces precompiled marker on native hosts, and false on a digest change', () => {
     const nativeHost = { platform: manifest.platform, arch: manifest.arch }
-    const foreignHost = { platform: 'linux', arch: 'x64' }
+    const foreignHost = manifest.platform === 'linux' && manifest.arch === 'x64'
+      ? { platform: 'darwin', arch: 'arm64' }
+      : { platform: 'linux', arch: 'x64' }
     assert.equal(runtimeReusable(output, manifest, nativeHost), false)
     const entries = workspaceDependencyPaths(root, manifest)
     for (const path of [entries.python, entries.node]) {
