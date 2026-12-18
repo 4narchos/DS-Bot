@@ -242,16 +242,47 @@ test('defaultSession webRequest strips Cookie and Set-Cookie for non-Host loopba
     }), {}, `foreign Set-Cookie passes through: ${url}`)
   }
 
-  // Preview server Set-Cookie headers are stripped so it cannot poison or evict Host cookies.
+  // Preview server Set-Cookie / Clear-Site-Data headers are stripped and hardened with
+  // `Content-Security-Policy: worker-src 'none'` (preserving any existing CSP and leaving
+  // Report-Only untouched, and covering headerless/304 responses) so Worker/SharedWorker/
+  // ServiceWorker contexts cannot bypass webRequest on WebSocket upgrades.
   const outResp = recvHeaders({
     url: `http://127.0.0.1:${previewPort}/preview`,
     initiatorOrigin: origin,
     responseHeaders: {
       'Set-Cookie': [`dsh-auth-${hostPort}=forged; Path=/`],
+      'Clear-Site-Data': ['"cookies"'],
       'Content-Type': ['text/html'],
     },
   })
-  assert.deepEqual(outResp, { responseHeaders: { 'Content-Type': ['text/html'] } })
+  assert.deepEqual(outResp, {
+    responseHeaders: {
+      'Content-Type': ['text/html'],
+      'Content-Security-Policy': ["worker-src 'none'"],
+    },
+  })
+  assert.deepEqual(recvHeaders({
+    url: `http://127.0.0.1:${previewPort}/with-csp`,
+    initiatorOrigin: `http://127.0.0.1:${previewPort}`,
+    responseHeaders: {
+      'content-security-policy': ["default-src 'self'"],
+      'Content-Security-Policy-Report-Only': ["default-src 'none'"],
+    },
+  }), {
+    responseHeaders: {
+      'content-security-policy': ["default-src 'self'", "worker-src 'none'"],
+      'Content-Security-Policy-Report-Only': ["default-src 'none'"],
+    },
+  })
+  assert.deepEqual(recvHeaders({
+    url: `http://127.0.0.1:${previewPort}/304`,
+    initiatorOrigin: `http://127.0.0.1:${previewPort}`,
+    responseHeaders: undefined,
+  }), {
+    responseHeaders: {
+      'Content-Security-Policy': ["worker-src 'none'"],
+    },
+  })
 })
 
 test('defaultSession cookie watcher evicts renderer-written non-HttpOnly Host cookies and the boot sweep removes pre-planted ones (#4011)', async () => {

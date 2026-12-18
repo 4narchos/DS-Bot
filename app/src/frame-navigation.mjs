@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 // Subframe navigation guard for the main desktop window (`will-frame-navigate` and
 // `will-redirect`). The desktop UI has no trusted app-origin iframes: only sandboxed HTML
 // previews (`about:srcdoc`), same-origin PDF `blob:` previews, and the two-layer sandboxed
@@ -439,7 +441,10 @@ export function createSubframeNavigationGuard(origin) {
 }
 
 const REQUEST_COOKIE_HEADERS = new Set(['cookie', 'cookie2'])
-const RESPONSE_COOKIE_HEADERS = new Set(['set-cookie', 'set-cookie2'])
+const RESPONSE_STRIPPED_HEADERS = new Set(['set-cookie', 'set-cookie2', 'clear-site-data'])
+const PREVIEW_WORKER_CSP = "worker-src 'none'"
+const HOST_AUTH_COOKIE_PREFIX = 'dsh-auth-'
+const LEGACY_HOST_AUTH_COOKIE_NAME = 'dsh-auth'
 
 function stripHeaders(headers, blocked) {
   if (!headers || typeof headers !== 'object') return null
@@ -453,6 +458,53 @@ function stripHeaders(headers, blocked) {
     next[key] = value
   }
   return changed ? next : null
+}
+
+// Strips hostile response headers (`Set-Cookie`, `Set-Cookie2`, `Clear-Site-Data`) and
+// appends an enforced `Content-Security-Policy: worker-src 'none'` header on every
+// response sharing the Host's cookie jar that is not an allowed exact-Host response.
+// Chromium intersects multiple enforced CSP headers, so preserving any existing
+// `Content-Security-Policy` entries and appending `worker-src 'none'` keeps the page's
+// own policy intact while unconditionally blocking `Worker`, `SharedWorker`, and
+// `ServiceWorker` creation (including in `blob:` / `srcdoc` / `about:blank` subframes
+// that inherit CSP). This closes an Electron 44.7.0 / Chromium webRequest gap where
+// WebSockets opened from workers without a `RenderFrameHost` (notably `SharedWorker`)
+// bypass `onBeforeSendHeaders` and would otherwise leak the Host's `HttpOnly` session
+// cookie to another local port on the same hostname. `Content-Security-Policy-Report-Only`
+// is left untouched, and headerless / 304 responses still receive the enforced header.
+// Note on `Clear-Site-Data`: stripping it here is defense-in-depth; Chromium's network
+// service can process `Clear-Site-Data` at the URLLoader delegate layer before
+// `webRequest.onHeadersReceived` runs, leaving a residual cookie-jar wipe DoS boundary
+// (same class as `document.cookie` LRU eviction, recoverable on restart via the launch
+// token; never a cookie leak or session takeover).
+function hardenStrippedResponseHeaders(headers) {
+  const next = {}
+  let cspKey = null
+  if (headers && typeof headers === 'object') {
+    for (const [key, value] of Object.entries(headers)) {
+      const lower = key.toLowerCase()
+      if (RESPONSE_STRIPPED_HEADERS.has(lower)) continue
+      if (lower === 'content-security-policy') {
+        const list = Array.isArray(value)
+          ? value.map(item => String(item))
+          : (value == null ? [] : [String(value)])
+        if (cspKey === null) {
+          cspKey = key
+          next[cspKey] = list
+        } else {
+          next[cspKey].push(...list)
+        }
+        continue
+      }
+      next[key] = value
+    }
+  }
+  if (cspKey === null) {
+    next['Content-Security-Policy'] = [PREVIEW_WORKER_CSP]
+  } else if (!next[cspKey].some(policy => policy.trim() === PREVIEW_WORKER_CSP)) {
+    next[cspKey].push(PREVIEW_WORKER_CSP)
+  }
+  return next
 }
 
 /**
@@ -872,16 +924,37 @@ function installHostCookieWatcher(ses, readOrigin, store) {
 }
 
 /**
- * Whether `ses` holds at least one genuine, unexpired, named HttpOnly cookie for
- * `hostOrigin`. Ignores non-HttpOnly (including Partitioned/CHIPS) and nameless cookies
- * that a loopback preview iframe can plant via `document.cookie`, so boot/reconnect never
- * mistakes hostile jar junk for an authenticated Host session.
+ * Computes the deterministic browser-session cookie name minted by
+ * `@deepseek-ai/dsh-client-connection`'s `BrowserAuth` for `hostOrigin`:
+ * `dsh-auth-${base64url(sha256(authority))}`, where `authority` is `url.origin` for
+ * HTTPS and `url.host` for HTTP. Returns `null` when `hostOrigin` is not a valid
+ * `http:` / `https:` URL.
+ */
+export function hostAuthCookieName(hostOrigin) {
+  if (typeof hostOrigin !== 'string' || hostOrigin === '') return null
+  try {
+    const parsed = new URL(hostOrigin)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    const authority = parsed.protocol === 'https:' ? parsed.origin : parsed.host
+    return `${HOST_AUTH_COOKIE_PREFIX}${createHash('sha256').update(authority).digest('base64url')}`
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether `ses` holds a genuine, unexpired `HttpOnly` Host auth cookie for `hostOrigin`
+ * (matching `hostAuthCookieName(hostOrigin)` or the legacy `'dsh-auth'` name). Rejects
+ * non-HttpOnly (including Partitioned/CHIPS), nameless, unrelated local-service HttpOnly
+ * cookies, and stale `dsh-auth-*` cookies minted for a different Host port, so
+ * boot/reconnect never mistakes foreign jar entries for an authenticated Host session.
  */
 export async function hasHostCookie(ses, hostOrigin) {
   const cookies = ses?.cookies
   if (!cookies || typeof cookies.get !== 'function') return false
   const hostName = hostHostnameOf(hostOrigin)
-  if (hostName === null) return false
+  const expectedName = hostAuthCookieName(hostOrigin)
+  if (hostName === null || expectedName === null) return false
   let originUrl
   try {
     originUrl = `${new URL(hostOrigin).origin}/`
@@ -900,7 +973,7 @@ export async function hasHostCookie(ses, hostOrigin) {
     cookie != null
     && cookie.httpOnly === true
     && typeof cookie.name === 'string'
-    && cookie.name !== ''
+    && (cookie.name === expectedName || cookie.name === LEGACY_HOST_AUTH_COOKIE_NAME)
     && hostCookieDomainMatches(cookie.domain, hostName)
     && (typeof cookie.expirationDate !== 'number' || cookie.expirationDate > nowSec),
   )
@@ -943,9 +1016,14 @@ export async function sweepHostCookieJar(ses, hostOrigin) {
 
 /**
  * Installs the Host cookie isolation of the default session:
- * - webRequest hooks strip `Cookie` on outbound requests and `Set-Cookie` on responses for
- *   every request that shares the Host's cookie jar (same hostname at any port) but is not
- *   the Host's exact origin + port initiated by the browser or the Host page itself;
+ * - webRequest hooks strip `Cookie` on outbound requests, strip `Set-Cookie`/`Clear-Site-Data`
+ *   on responses, and append `Content-Security-Policy: worker-src 'none'` on every response
+ *   that shares the Host's cookie jar (same hostname at any port) but is not the Host's
+ *   exact origin + port initiated by the browser or the Host page itself — preventing
+ *   `Worker` / `SharedWorker` / `ServiceWorker` contexts (which lack a `RenderFrameHost` in
+ *   Electron 44.7.0 and bypass `onBeforeSendHeaders` on WebSocket upgrades) from leaking the
+ *   Host's `HttpOnly` session cookie while keeping main-thread WebSockets (e.g. Vite HMR)
+ *   and separate-jar `localhost` previews working;
  * - an authoritative Header-level HttpOnly whitelist filters `Cookie` headers on allowed
  *   exact-Host requests, keeping only exact `name=value` pairs confirmed by the main
  *   process (`cookies.get` / `sweepHostCookieJar`, `cookies.on('changed')`, and Host
@@ -1032,12 +1110,7 @@ export function installHostCookieIsolation(ses, getOrigin) {
   webRequest.onHeadersReceived((details, callback) => {
     const hostOrigin = readOrigin()
     if (mustStrip(details?.url, hostOrigin, details?.initiatorOrigin)) {
-      const responseHeaders = stripHeaders(details?.responseHeaders, RESPONSE_COOKIE_HEADERS)
-      if (responseHeaders !== null) {
-        callback({ responseHeaders })
-        return
-      }
-      callback({})
+      callback({ responseHeaders: hardenStrippedResponseHeaders(details?.responseHeaders) })
       return
     }
     const hostName = hostHostnameOf(hostOrigin)

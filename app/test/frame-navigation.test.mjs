@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
@@ -6,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import {
   createSubframeNavigationGuard,
   hasHostCookie,
+  hostAuthCookieName,
   installHostCookieIsolation,
   isHostCookieRequestAllowed,
   isTrustedTopLevelFrame,
@@ -787,17 +789,98 @@ test('Host cookie isolation allows cookies only for exact Host origin HTTP/WS an
     assert.deepEqual(out, { requestHeaders: { 'X-Custom': 'keep' } }, url)
   }
 
-  // Preview server Set-Cookie response is stripped so it cannot poison or evict Host cookies.
+  // Preview server Set-Cookie / Clear-Site-Data responses are stripped and hardened with
+  // an enforced `Content-Security-Policy: worker-src 'none'` header so Worker/SharedWorker/
+  // ServiceWorker contexts cannot bypass webRequest on WebSocket upgrades.
   const respOut = runHeadersReceived({
     url: 'http://127.0.0.1:8734/frame',
     initiatorOrigin: ORIGIN,
     responseHeaders: {
       'set-cookie': ['dsh-auth-4321=evil; Path=/'],
       'SET-COOKIE2': ['y=2'],
+      'Clear-Site-Data': ['"cookies"'],
       'content-type': ['text/html'],
     },
   })
-  assert.deepEqual(respOut, { responseHeaders: { 'content-type': ['text/html'] } })
+  assert.deepEqual(respOut, {
+    responseHeaders: {
+      'content-type': ['text/html'],
+      'Content-Security-Policy': ["worker-src 'none'"],
+    },
+  })
+
+  // Existing Content-Security-Policy headers (any casing) are preserved and intersected
+  // with `worker-src 'none'` rather than overwritten; Report-Only is untouched while the
+  // enforced Content-Security-Policy header is still added; headerless/304 responses still
+  // receive the enforced header.
+  assert.deepEqual(runHeadersReceived({
+    url: 'http://127.0.0.1:8734/with-csp',
+    initiatorOrigin: 'http://127.0.0.1:8734',
+    responseHeaders: {
+      'content-security-policy': ["default-src 'self'"],
+      'Content-Security-Policy-Report-Only': ["default-src 'none'; report-uri /csp"],
+      'content-type': ['text/html'],
+    },
+  }), {
+    responseHeaders: {
+      'content-security-policy': ["default-src 'self'", "worker-src 'none'"],
+      'Content-Security-Policy-Report-Only': ["default-src 'none'; report-uri /csp"],
+      'content-type': ['text/html'],
+    },
+  })
+  assert.deepEqual(runHeadersReceived({
+    url: 'http://127.0.0.1:8734/report-only',
+    initiatorOrigin: ORIGIN,
+    responseHeaders: {
+      'Content-Security-Policy-Report-Only': ["script-src 'self'"],
+    },
+  }), {
+    responseHeaders: {
+      'Content-Security-Policy-Report-Only': ["script-src 'self'"],
+      'Content-Security-Policy': ["worker-src 'none'"],
+    },
+  })
+  assert.deepEqual(runHeadersReceived({
+    url: 'http://127.0.0.1:8734/not-modified',
+    initiatorOrigin: 'http://127.0.0.1:8734',
+    responseHeaders: undefined,
+  }), {
+    responseHeaders: {
+      'Content-Security-Policy': ["worker-src 'none'"],
+    },
+  })
+  assert.deepEqual(runHeadersReceived({
+    url: 'http://127.0.0.1:8734/empty-headers',
+    initiatorOrigin: 'http://127.0.0.1:8734',
+    responseHeaders: {},
+  }), {
+    responseHeaders: {
+      'Content-Security-Policy': ["worker-src 'none'"],
+    },
+  })
+  // Duplicate differently-cased CSP keys collapse cleanly without duplicating `worker-src 'none'`.
+  assert.deepEqual(runHeadersReceived({
+    url: 'http://127.0.0.1:8734/mixed-case-csp',
+    initiatorOrigin: ORIGIN,
+    responseHeaders: {
+      'Content-Security-Policy': ["default-src 'self'"],
+      'content-security-policy': ["worker-src 'none'"],
+    },
+  }), {
+    responseHeaders: {
+      'Content-Security-Policy': ["default-src 'self'", "worker-src 'none'"],
+    },
+  })
+  // Cross-port response targeting the Host origin from a preview initiator is also hardened.
+  assert.deepEqual(runHeadersReceived({
+    url: `${ORIGIN}/api/bot`,
+    initiatorOrigin: 'http://127.0.0.1:8734',
+    responseHeaders: { 'Set-Cookie': ['dsh-auth-4321=secret; HttpOnly'] },
+  }), {
+    responseHeaders: {
+      'Content-Security-Policy': ["worker-src 'none'"],
+    },
+  })
 
   // Hostnames with their own cookie jar are NOT stripped (P2: jar isolation is host-scoped,
   // and neither 127.0.0.1 nor any other host can read or write the jar of localhost, [::1],
@@ -1100,20 +1183,47 @@ test('Host cookie header whitelist strips Partitioned/Secure/nameless shadows an
   }), { requestHeaders: { Accept: '*/*' } })
 })
 
-test('hasHostCookie counts only genuine named HttpOnly Host cookies and ignores non-HttpOnly or Partitioned junk (#4011)', async () => {
+test('hasHostCookie matches the Host authority-scoped HttpOnly auth cookie and ignores unrelated or other-port cookies (#4011)', async () => {
   const sesWith = (entries) => ({ cookies: { get: async () => entries } })
+  const expectedName = `dsh-auth-${createHash('sha256').update('127.0.0.1:4321').digest('base64url')}`
+  const otherPortName = hostAuthCookieName('http://127.0.0.1:8734')
+
+  assert.equal(hostAuthCookieName(ORIGIN), expectedName)
+  assert.equal(
+    hostAuthCookieName('http://127.0.0.1:80'),
+    `dsh-auth-${createHash('sha256').update('127.0.0.1').digest('base64url')}`,
+  )
+  assert.equal(
+    hostAuthCookieName('https://127.0.0.1:4321'),
+    `dsh-auth-${createHash('sha256').update('https://127.0.0.1:4321').digest('base64url')}`,
+  )
+  assert.equal(
+    hostAuthCookieName('https://127.0.0.1:443'),
+    `dsh-auth-${createHash('sha256').update('https://127.0.0.1').digest('base64url')}`,
+  )
+  assert.equal(hostAuthCookieName('ws://127.0.0.1:4321'), null)
+  assert.equal(hostAuthCookieName('not-a-url'), null)
+  assert.equal(hostAuthCookieName(''), null)
+
   assert.equal(await hasHostCookie(sesWith([]), ORIGIN), false)
-  // Non-HttpOnly / Partitioned / nameless / foreign-domain cookies must never count.
+  // Non-HttpOnly / Partitioned / nameless / foreign-domain / expired / unrelated HttpOnly /
+  // stale other-port DSH cookies must never count as an authenticated session for ORIGIN.
   assert.equal(await hasHostCookie(sesWith([
-    { name: 'dsh-auth-4321', value: 'forged', domain: '127.0.0.1', path: '/', httpOnly: false, secure: true },
+    { name: expectedName, value: 'forged', domain: '127.0.0.1', path: '/', httpOnly: false, secure: true },
+    { name: expectedName, value: 'expired', domain: '127.0.0.1', path: '/', httpOnly: true, expirationDate: 1 },
+    { name: expectedName, value: 'wrong-domain', domain: 'localhost', path: '/', httpOnly: true },
+    { name: otherPortName, value: 'stale-other-port', domain: '127.0.0.1', path: '/', httpOnly: true },
+    { name: 'connect.sid', value: 'other-local-app', domain: '127.0.0.1', path: '/', httpOnly: true },
     { name: '', value: 'nameless', domain: '127.0.0.1', path: '/', httpOnly: true },
-    { name: 'dev', value: '1', domain: 'localhost', path: '/', httpOnly: true },
-    { name: 'expired', value: '1', domain: '127.0.0.1', path: '/', httpOnly: true, expirationDate: 1 },
   ]), ORIGIN), false)
-  // Genuine HttpOnly Host cookie counts.
+  // Genuine HttpOnly Host auth cookie for ORIGIN counts.
   assert.equal(await hasHostCookie(sesWith([
-    { name: 'dsh-auth-4321', value: 'forged', domain: '127.0.0.1', path: '/api', httpOnly: false, secure: true },
-    { name: 'dsh-auth-4321', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
+    { name: expectedName, value: 'forged', domain: '127.0.0.1', path: '/api', httpOnly: false, secure: true },
+    { name: expectedName, value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
+  ]), ORIGIN), true)
+  // Legacy bare `dsh-auth` HttpOnly cookie remains accepted for compatibility.
+  assert.equal(await hasHostCookie(sesWith([
+    { name: 'dsh-auth', value: 'owner', domain: '127.0.0.1', path: '/', httpOnly: true },
   ]), ORIGIN), true)
   // Fail closed on missing/broken session or invalid origin.
   assert.equal(await hasHostCookie(null, ORIGIN), false)
