@@ -375,16 +375,20 @@ test('ComputerRunRow extracts website targets and renders app/site icons with gr
   const all = texts(tree)
   assert.ok(all.includes('docs.google.com'), `expected primary site host in summary: ${JSON.stringify(all)}`)
   assert.ok(all.includes('3 steps'))
-  // Head marks component receives both app and site targets; unwrapping it renders the live site favicon img.
+  // Head marks always lead with the Computer Use logo, followed by a divider and target icons.
   const head = tree.props.children[0]
   const headMarksNode = head.props.children[0]
   assert.deepEqual(JSON.parse(JSON.stringify(headMarksNode.props.targets)), [
     { kind: 'app', target: 'Google Chrome' },
     { kind: 'site', target: 'https://docs.google.com' },
   ])
-  const renderedMarks = headMarksNode.type(headMarksNode.props)
-  assert.equal(renderedMarks.props.children.type, 'img')
-  assert.equal(renderedMarks.props.children.props.src, liveFavicon)
+  const renderedLead = headMarksNode.type(headMarksNode.props)
+  assert.equal(renderedLead.props.className, 'bt-crun-lead')
+  assert.equal(renderedLead.props.children[0].props.className, 'bt-crun-logo')
+  assert.equal(renderedLead.props.children[1].props.className, 'bt-crun-lead-div')
+  const marksWrap = renderedLead.props.children[2]
+  assert.equal(marksWrap.props.children[0].props.children.type, 'img')
+  assert.equal(marksWrap.props.children[0].props.children.props.src, liveFavicon)
 
   // Expanded timeline deduplicates consecutive site badges across steps 2 and 3.
   const timeline = tree.props.children[1].props.children[0]

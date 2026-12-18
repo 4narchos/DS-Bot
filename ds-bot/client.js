@@ -46008,6 +46008,33 @@ var MemoryIcon = lineIcon(["M5.5 3.5h8A1.5 1.5 0 0 1 15 5v10a1.5 1.5 0 0 1-1.5 1
 var TerminalIcon = lineIcon(["M4.5 4h11A1.5 1.5 0 0 1 17 5.5v9a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-9A1.5 1.5 0 0 1 4.5 4z", "M6.5 8l2.5 2.5L6.5 13", "M11 13h3.5"]);
 var FolderIcon = lineIcon(["M3 6A1.5 1.5 0 0 1 4.5 4.5h3.2l1.8 2h6A1.5 1.5 0 0 1 17 8v6.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5z"]);
 var MonitorIcon = lineIcon(["M3.5 4.5h13A1.5 1.5 0 0 1 18 6v7a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 13V6a1.5 1.5 0 0 1 1.5-1.5z", "M8 17.5h4", "M10 14.5v3"]);
+function ComputerUseIcon() {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", "aria-hidden": true },
+    (0, import_react3.createElement)("path", {
+      d: "M9 14.5H4A1.5 1.5 0 0 1 2.5 13V5.5A1.5 1.5 0 0 1 4 4h12a1.5 1.5 0 0 1 1.5 1.5V9",
+      stroke: "currentColor",
+      strokeWidth: 1.5,
+      strokeLinecap: "round",
+      strokeLinejoin: "round"
+    }),
+    (0, import_react3.createElement)("path", {
+      d: "M6.5 17h3.5M8.25 14.5V17",
+      stroke: "currentColor",
+      strokeWidth: 1.5,
+      strokeLinecap: "round",
+      strokeLinejoin: "round"
+    }),
+    (0, import_react3.createElement)("path", {
+      d: "M12.2 10.2l5.6 3.2-2.45.65-1.1 2.35-2.05-6.2z",
+      fill: "currentColor",
+      stroke: "currentColor",
+      strokeWidth: 0.75,
+      strokeLinejoin: "round"
+    })
+  );
+}
 var SideIcon = lineIcon(["M4.5 4h11A1.5 1.5 0 0 1 17 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9L5.5 16v-3h-1A1.5 1.5 0 0 1 3 11.5v-6A1.5 1.5 0 0 1 4.5 4z", "M6.5 7h7", "M6.5 10h4.5"]);
 var GoalIcon = lineIcon(["M15.1 8.8A6.5 6.5 0 1 1 11.2 4.9", "M9 8a3 3 0 1 0 0 6 3 3 0 1 0 0-6", "M9 11l7.5-7.5", "M14.6 2.8v2.6h2.6"]);
 var ChatsIcon = lineIcon(["M3.5 5.5A1.5 1.5 0 0 1 5 4h7a1.5 1.5 0 0 1 1.5 1.5V10A1.5 1.5 0 0 1 12 11.5H8L5 14v-2.5A1.5 1.5 0 0 1 3.5 10z", "M13.5 7.5H15A1.5 1.5 0 0 1 16.5 9v4.5A1.5 1.5 0 0 1 15 15v2l-2.5-2h-3A1.5 1.5 0 0 1 8 13.5V13"]);
@@ -52643,29 +52670,33 @@ function useTargetIcon(kind, target, actions, hooks) {
 function ComputerHeadMarks({ targets, actions, hooks }) {
   const first = targets[0] ?? null;
   const second = targets[1] ?? null;
+  const third = targets[2] ?? null;
   const icon0 = useTargetIcon(first?.kind ?? "", first?.target ?? "", actions, hooks);
   const icon1 = useTargetIcon(second?.kind ?? "", second?.target ?? "", actions, hooks);
+  const icon22 = useTargetIcon(third?.kind ?? "", third?.target ?? "", actions, hooks);
   const resolved = [];
-  if (first && icon0.src) resolved.push({ key: `${first.kind}:${first.target}`, ...icon0 });
-  if (second && icon1.src) resolved.push({ key: `${second.kind}:${second.target}`, ...icon1 });
-  if (resolved.length === 0) {
-    return (0, import_react25.createElement)("span", { className: "bt-crun-ico", "aria-hidden": true }, first?.kind === "site" ? (0, import_react25.createElement)(GlobeIcon) : (0, import_react25.createElement)(MonitorIcon));
-  }
-  if (resolved.length === 1) {
-    return (0, import_react25.createElement)(
-      "span",
-      { className: "bt-crun-ico bt-crun-ico-img", "aria-hidden": true },
-      (0, import_react25.createElement)("img", { src: resolved[0].src, alt: "", onError: resolved[0].onError })
-    );
+  for (const [entry, icon4] of [[first, icon0], [second, icon1], [third, icon22]]) {
+    if (!entry) continue;
+    if (icon4.src) {
+      resolved.push({ key: `${entry.kind}:${entry.target}`, kind: entry.kind, src: icon4.src, onError: icon4.onError });
+    } else if (entry.kind === "site") {
+      resolved.push({ key: `${entry.kind}:${entry.target}`, kind: "site", src: null, onError: null });
+    }
   }
   return (0, import_react25.createElement)(
     "span",
-    { className: "bt-crun-marks", "aria-hidden": true },
-    resolved.map((item) => (0, import_react25.createElement)(
+    { className: "bt-crun-lead", "aria-hidden": true },
+    (0, import_react25.createElement)("span", { className: "bt-crun-logo" }, (0, import_react25.createElement)(ComputerUseIcon)),
+    resolved.length > 0 ? (0, import_react25.createElement)("span", { className: "bt-crun-lead-div" }) : null,
+    resolved.length > 0 ? (0, import_react25.createElement)(
       "span",
-      { key: item.key, className: "bt-crun-mark" },
-      (0, import_react25.createElement)("img", { src: item.src, alt: "", onError: item.onError })
-    ))
+      { className: "bt-crun-marks" },
+      resolved.map((item) => (0, import_react25.createElement)(
+        "span",
+        { key: item.key, className: item.src ? "bt-crun-mark" : "bt-crun-mark bt-crun-mark-globe" },
+        item.src ? (0, import_react25.createElement)("img", { src: item.src, alt: "", onError: item.onError }) : (0, import_react25.createElement)(GlobeIcon)
+      ))
+    ) : null
   );
 }
 function StepAppBadge({ name, actions, hooks }) {
@@ -52745,8 +52776,14 @@ function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defaultOpen 
   const headTargets = [];
   if (primaryApp) headTargets.push({ kind: "app", target: primaryApp });
   if (primarySite) headTargets.push({ kind: "site", target: primarySite.origin });
-  if (headTargets.length < 2 && rankedApps[1]) headTargets.push({ kind: "app", target: rankedApps[1] });
-  if (headTargets.length < 2 && rankedSites[1]) headTargets.push({ kind: "site", target: rankedSites[1].origin });
+  for (const name of rankedApps.slice(1)) {
+    if (headTargets.length >= 3) break;
+    headTargets.push({ kind: "app", target: name });
+  }
+  for (const site of rankedSites.slice(1)) {
+    if (headTargets.length >= 3) break;
+    headTargets.push({ kind: "site", target: site.origin });
+  }
   const single = items.length === 1 ? items[0] : null;
   const primarySubject = primarySite ? primarySite.host : primaryApp;
   const pillLabel = running ? primarySubject ? `${primarySubject} · ${t("Using the computer")}` : t("Using the computer") : single ? single.summary || t("Used the computer") : primarySubject || t("Used the computer");
@@ -53050,14 +53087,16 @@ body[data-bt-layout=flat] .bt-crun{max-width:min(520px,calc(var(--bt-flat-w) * 1
 .bt-crun-head{list-style:none;display:flex;align-items:center;gap:6px;min-height:28px;padding:4px 10px;border-radius:12px;cursor:pointer;color:var(--bt-ink-2);font-size:12px;line-height:16px;user-select:none;box-sizing:border-box}
 .bt-crun-head:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-crun-head::-webkit-details-marker{display:none}
-.bt-crun-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;color:var(--bt-ink-2);opacity:.78}
-.bt-crun-ico svg{width:14px;height:14px}
-.bt-crun-ico-img{opacity:1;width:16px;height:16px}
-.bt-crun-ico-img img{display:block;width:16px;height:16px;border-radius:4px;object-fit:contain}
+.bt-crun-lead{flex:none;display:inline-flex;align-items:center;gap:5px}
+.bt-crun-logo{flex:none;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;color:var(--bt-ink-2);opacity:.86}
+.bt-crun-logo svg{width:15px;height:15px}
+.bt-crun-lead-div{flex:none;width:1px;height:11px;background:var(--bt-line-2)}
 .bt-crun-marks{flex:none;display:inline-flex;align-items:center;gap:3px}
-.bt-crun-mark{display:inline-flex;width:16px;height:16px;border-radius:4px;overflow:hidden}
+.bt-crun-mark{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:4px;overflow:hidden}
 .bt-crun-mark img{display:block;width:100%;height:100%;object-fit:contain}
-.bt-crun[data-running=true] .bt-crun-ico{color:var(--bt-accent);opacity:1}
+.bt-crun-mark-globe{color:var(--bt-ink-3)}
+.bt-crun-mark-globe svg{width:13px;height:13px}
+.bt-crun[data-running=true] .bt-crun-logo{color:var(--bt-accent);opacity:1}
 .bt-crun-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--bt-ink-2)}
 .bt-crun-sep{flex:none;color:var(--bt-ink-3);opacity:.65}
 .bt-crun-meta{flex:none;color:var(--bt-ink-3);white-space:nowrap;font-variant-numeric:tabular-nums}

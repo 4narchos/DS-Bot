@@ -10,7 +10,7 @@ import { AppAccessCard } from './approval-card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
 import { t } from './i18n.js'
-import { ChevronDownIcon, GlobeIcon, MonitorIcon } from './icons.js'
+import { ChevronDownIcon, ComputerUseIcon, GlobeIcon } from './icons.js'
 import { SelectMenu } from './select-menu.js'
 import { contentText, toolArgs, toolName } from './text.js'
 
@@ -462,21 +462,29 @@ function useTargetIcon(kind, target, actions, hooks) {
 function ComputerHeadMarks({ targets, actions, hooks }) {
   const first = targets[0] ?? null
   const second = targets[1] ?? null
+  const third = targets[2] ?? null
   const icon0 = useTargetIcon(first?.kind ?? '', first?.target ?? '', actions, hooks)
   const icon1 = useTargetIcon(second?.kind ?? '', second?.target ?? '', actions, hooks)
+  const icon2 = useTargetIcon(third?.kind ?? '', third?.target ?? '', actions, hooks)
   const resolved = []
-  if (first && icon0.src) resolved.push({ key: `${first.kind}:${first.target}`, ...icon0 })
-  if (second && icon1.src) resolved.push({ key: `${second.kind}:${second.target}`, ...icon1 })
-  if (resolved.length === 0) {
-    return h('span', { className: 'bt-crun-ico', 'aria-hidden': true }, first?.kind === 'site' ? h(GlobeIcon) : h(MonitorIcon))
+  for (const [entry, icon] of [[first, icon0], [second, icon1], [third, icon2]]) {
+    if (!entry) continue
+    if (icon.src) {
+      resolved.push({ key: `${entry.kind}:${entry.target}`, kind: entry.kind, src: icon.src, onError: icon.onError })
+    } else if (entry.kind === 'site') {
+      resolved.push({ key: `${entry.kind}:${entry.target}`, kind: 'site', src: null, onError: null })
+    }
   }
-  if (resolved.length === 1) {
-    return h('span', { className: 'bt-crun-ico bt-crun-ico-img', 'aria-hidden': true },
-      h('img', { src: resolved[0].src, alt: '', onError: resolved[0].onError }))
-  }
-  return h('span', { className: 'bt-crun-marks', 'aria-hidden': true },
-    resolved.map(item => h('span', { key: item.key, className: 'bt-crun-mark' },
-      h('img', { src: item.src, alt: '', onError: item.onError }))))
+  return h('span', { className: 'bt-crun-lead', 'aria-hidden': true },
+    h('span', { className: 'bt-crun-logo' }, h(ComputerUseIcon)),
+    resolved.length > 0 ? h('span', { className: 'bt-crun-lead-div' }) : null,
+    resolved.length > 0
+      ? h('span', { className: 'bt-crun-marks' },
+        resolved.map(item => h('span', { key: item.key, className: item.src ? 'bt-crun-mark' : 'bt-crun-mark bt-crun-mark-globe' },
+          item.src
+            ? h('img', { src: item.src, alt: '', onError: item.onError })
+            : h(GlobeIcon))))
+      : null)
 }
 
 function StepAppBadge({ name, actions, hooks }) {
@@ -551,12 +559,18 @@ export function ComputerRunRow({ sessionId, calls, roster, actions, hooks, defau
   const primaryApp = rankedApps[0] ?? ''
   const primarySite = rankedSites[0] ?? null
 
-  // Head icon marks: show up to 2 unique targets (primary app + primary site, or top 2 apps, or top 2 sites).
+  // Head icon marks: always lead with the Computer Use logo, then follow with up to 3 unique app/site icons.
   const headTargets = []
   if (primaryApp) headTargets.push({ kind: 'app', target: primaryApp })
   if (primarySite) headTargets.push({ kind: 'site', target: primarySite.origin })
-  if (headTargets.length < 2 && rankedApps[1]) headTargets.push({ kind: 'app', target: rankedApps[1] })
-  if (headTargets.length < 2 && rankedSites[1]) headTargets.push({ kind: 'site', target: rankedSites[1].origin })
+  for (const name of rankedApps.slice(1)) {
+    if (headTargets.length >= 3) break
+    headTargets.push({ kind: 'app', target: name })
+  }
+  for (const site of rankedSites.slice(1)) {
+    if (headTargets.length >= 3) break
+    headTargets.push({ kind: 'site', target: site.origin })
+  }
 
   const single = items.length === 1 ? items[0] : null
   const primarySubject = primarySite ? primarySite.host : primaryApp
@@ -848,14 +862,16 @@ body[data-bt-layout=flat] .bt-crun{max-width:min(520px,calc(var(--bt-flat-w) * 1
 .bt-crun-head{list-style:none;display:flex;align-items:center;gap:6px;min-height:28px;padding:4px 10px;border-radius:12px;cursor:pointer;color:var(--bt-ink-2);font-size:12px;line-height:16px;user-select:none;box-sizing:border-box}
 .bt-crun-head:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-crun-head::-webkit-details-marker{display:none}
-.bt-crun-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;color:var(--bt-ink-2);opacity:.78}
-.bt-crun-ico svg{width:14px;height:14px}
-.bt-crun-ico-img{opacity:1;width:16px;height:16px}
-.bt-crun-ico-img img{display:block;width:16px;height:16px;border-radius:4px;object-fit:contain}
+.bt-crun-lead{flex:none;display:inline-flex;align-items:center;gap:5px}
+.bt-crun-logo{flex:none;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;color:var(--bt-ink-2);opacity:.86}
+.bt-crun-logo svg{width:15px;height:15px}
+.bt-crun-lead-div{flex:none;width:1px;height:11px;background:var(--bt-line-2)}
 .bt-crun-marks{flex:none;display:inline-flex;align-items:center;gap:3px}
-.bt-crun-mark{display:inline-flex;width:16px;height:16px;border-radius:4px;overflow:hidden}
+.bt-crun-mark{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:4px;overflow:hidden}
 .bt-crun-mark img{display:block;width:100%;height:100%;object-fit:contain}
-.bt-crun[data-running=true] .bt-crun-ico{color:var(--bt-accent);opacity:1}
+.bt-crun-mark-globe{color:var(--bt-ink-3)}
+.bt-crun-mark-globe svg{width:13px;height:13px}
+.bt-crun[data-running=true] .bt-crun-logo{color:var(--bt-accent);opacity:1}
 .bt-crun-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--bt-ink-2)}
 .bt-crun-sep{flex:none;color:var(--bt-ink-3);opacity:.65}
 .bt-crun-meta{flex:none;color:var(--bt-ink-3);white-space:nowrap;font-variant-numeric:tabular-nums}
