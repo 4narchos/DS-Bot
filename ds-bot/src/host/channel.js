@@ -80,7 +80,7 @@ export const PREFIX_CHANNEL_ROUTES = Object.freeze([
     names: Object.freeze([
       'set-enabled', 'cursor-wait', 'set-level', 'revoke-app', 'provider-retry', 'system-status',
       'permission', 'open-settings', 'stop', 'takeover', 'handback', 'allow-foreground',
-      'user-active', 'shot', 'app-answer', 'hold-answer',
+      'user-active', 'shot', 'target-icon', 'app-answer', 'hold-answer',
     ]),
   }),
   Object.freeze({
@@ -1284,7 +1284,7 @@ export function install(rt) {
           return ok(rt.groupRelayReplies(body.sessionId, body.preview))
         case 'create-bot': {
           await rt.bootstrap()
-          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, agentPreset: body.agentPreset, section: body.section, sectionId: body.sectionId })
+          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, extraDirs: body.extraDirs, agentPreset: body.agentPreset, section: body.section, sectionId: body.sectionId })
           return ok(bot)
         }
         case 'update-bot':
