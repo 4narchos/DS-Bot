@@ -2365,3 +2365,8 @@ test('SettingsDialog only embeds inline windowPlugins slot on desktop ownWindow,
     }
   })
 })
+
+test('the look shared by settings pages leaves the Usage page as it is', async () => {
+  const { SETTINGS_LOOK_CSS } = await import('../src/client/settings-look.js')
+  assert.doesNotMatch(SETTINGS_LOOK_CSS, /\.bt-us[-\s{.>]/)
+})

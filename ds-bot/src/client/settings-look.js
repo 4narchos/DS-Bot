@@ -1,10 +1,11 @@
 // One look for everything in the Settings window, on a page or under the input: a setting
 // is a line of text with its control at the end, a hairline apart from the next one, and no
 // frame around them. Every page keeps its own rows; only their cards lose the frame here, so
-// the same forms stay cards in the chat's side drawer.
+// the same forms stay cards in the chat's side drawer. The Usage page is not touched: its
+// cards are the look other surfaces are measured against (docs/design/ui-standard.md).
 const LINE = 'linear-gradient(to right,transparent 16px,var(--bt-line) 16px,var(--bt-line) calc(100% - 16px),transparent calc(100% - 16px)) 1'
 const CARD = ':is(.bt-set-card,.bt-connectors-card)'
-const GROUP = ':is(.bt-set-section,.bt-la-sec-head,.bt-ov-head,.bt-plg-sec-head,.bt-app-section-head,.bt-us-card-head,.dsb-preset-group)>h3'
+const GROUP = ':is(.bt-set-section,.bt-la-sec-head,.bt-ov-head,.bt-plg-sec-head,.bt-app-section-head,.dsb-preset-group)>h3'
 
 /** A settings page of a plugin, which takes the whole height there is. */
 export const FILLS = ':is([data-page]:not(:has(.dsb-engine-page)))'
@@ -33,14 +34,6 @@ export const SETTINGS_LOOK_CSS = `
 .bt-intent .bt-create-looks .bt-shapes{grid-template-columns:repeat(auto-fill,minmax(80px,1fr))}
 .bt-intent .bt-create-looks .bt-colors{grid-template-columns:repeat(auto-fit,minmax(40px,1fr))}
 .bt-intent .bt-pv-row-name{font-size:13px;line-height:18px}
-/* Figures stand on the page too: a line between one set and the next. */
-.bt-intent .bt-us-sheet{gap:0}
-.bt-intent :is(.bt-us-stats,.bt-us-card){border:0;border-radius:0;background:none}
-.bt-intent .bt-us-card{padding:20px 0 24px}
-.bt-intent .bt-us-sheet>*+*{border-top:1px solid var(--bt-line)}
-.bt-intent .bt-us-stat:first-child{padding-left:0}
-.bt-intent .bt-us-sheet>.bt-us-pair{gap:0 40px}
-@media (max-width:780px){.bt-intent .bt-us-stat:nth-child(odd){padding-left:0;border-left:0}.bt-intent .bt-us-pair>.bt-us-card+.bt-us-card{border-top:1px solid var(--bt-line)}}
 /* Apps and plugins: a list in two columns, each a name and what can be done with it. */
 .bt-intent :is(.bt-app,.bt-plg-tile){border-color:transparent;background:none;box-shadow:none}
 .bt-intent :is(.bt-app,.bt-plg-tile):hover{background:var(--bt-hover)}
