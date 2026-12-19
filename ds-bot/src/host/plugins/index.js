@@ -28,8 +28,8 @@ import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js
 import { defaultRegistryUrl } from './registry-url.js'
 import { defineBotPlugin, defineBrowserProvider, PLUGIN_CATEGORIES } from './sdk.js'
 import { installPluginManagerBridge } from './bridge.js'
+import { createMcpClientLoader } from '../mcp-client-loader.js'
 
-const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
 const SLOT_RE = /^[a-z][a-z0-9-]{0,31}$/
 
@@ -318,7 +318,6 @@ export function install(rt) {
   const inactiveSlotWarned = new Set()
   /** @type {Map<string, any>} */
   let cachedBundles = new Map()
-  let mcpPluginPromise = null
   let stopped = false
   let suspendingSlots = false
   const slotsSuspended = () => suspendingSlots || rt.hasLoaded?.() === false || pluginStore().slotsSuspended === true
@@ -379,21 +378,7 @@ export function install(rt) {
     return cachedBundles
   }
 
-  async function loadMcpPlugin() {
-    if (!mcpPluginPromise) {
-      mcpPluginPromise = (async () => {
-        const loader = ctx.get?.('loader')
-        if (typeof loader?.import !== 'function') throw new Error('This DSH runtime cannot load MCP plugins.')
-        const exports = await loader.import(MCP_CLIENT)
-        return loader.unwrapExports?.(exports) ?? exports?.default ?? exports
-      })().catch((error) => {
-        // Clear cached rejection so a transient load failure can recover on retry.
-        mcpPluginPromise = null
-        throw error
-      })
-    }
-    return mcpPluginPromise
-  }
+  const loadMcpPlugin = createMcpClientLoader(ctx, { unavailableError: 'This DSH runtime cannot load MCP plugins.' })
 
   // The DSH runtime resolves bundle packages installation-first, then in the profile —
   // exactly what `resolveBundleDir` implements. It is reached through the Cordis loader
