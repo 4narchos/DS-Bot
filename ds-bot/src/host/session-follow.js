@@ -162,6 +162,7 @@ export function install(rt) {
   const controller = () => ctx.sessionController
   /** @type {Set<() => void>} */
   const open = new Set()
+  let disposed = false
   const ownerSession = address => address.kind === 'session' ? address.sessionId : address.parentSessionId
   const targetSession = address => address.kind === 'session' ? address.sessionId : address.childSessionId
   const hiddenRoomMember = id => {
@@ -402,6 +403,7 @@ export function install(rt) {
     const openingTimeoutMs = Number.isFinite(rawOpeningTimeout) && rawOpeningTimeout > 0
       ? rawOpeningTimeout
       : OPENING_SNAPSHOT_TIMEOUT_MS
+    if (signal?.aborted) return
     const followStop = new AbortController()
     let openingTimedOut = false
     let openingAborted = false
@@ -665,16 +667,25 @@ export function install(rt) {
     methods: ['GET'],
     requestBody: 'buffered',
     fetch: async (request) => {
+      const disposedResponse = () => Response.json(
+        { ok: false, error: { code: 'bot/unavailable', message: 'Host is stopping', details: {} } },
+        { status: 503 },
+      )
+      if (disposed) return disposedResponse()
       const query = new URL(request.url).searchParams
       const stats = query.get('stats') === '1'
       let follow
       try {
         await rt.load()
+        if (disposed) return disposedResponse()
         const max = whole(query.get('max'), 'max', 1)
         const after = whole(query.get('after'), 'after', 0)
         const address = addressOf({ sessionId: query.get('id'), parent: query.get('parent'), mode: query.get('mode') })
         requireGenericRead(address)
-        if (groupAddress(address)) await rt.loadSecrets()
+        if (groupAddress(address)) {
+          await rt.loadSecrets()
+          if (disposed) return disposedResponse()
+        }
         follow = {
           request: { address, assistantStream: true, ...(max === undefined ? {} : { maxMessages: max }) },
           after,
@@ -685,6 +696,7 @@ export function install(rt) {
       if (stats) {
         const { address } = follow.request
         await rt.refresh()
+        if (disposed) return disposedResponse()
         try {
           requireClassicSession(rt, address.kind === 'session' ? address.sessionId : address.childSessionId)
           if (address.kind !== 'session') throw Object.assign(new Error('Classic stats require a top-level Session address'), { code: 'bot/refused' })
@@ -692,6 +704,7 @@ export function install(rt) {
           return Response.json({ ok: false, error: { code: error.code, message: error.message, details: {} } }, { status: 403 })
         }
       }
+      if (disposed) return disposedResponse()
       const stop = new AbortController()
       const ended = () => stop.abort()
       request.signal.addEventListener('abort', ended, { once: true })
@@ -728,6 +741,12 @@ export function install(rt) {
             }
           }
           const pump = async () => {
+            if (disposed || stop.signal.aborted) {
+              ended()
+              request.signal.removeEventListener('abort', ended)
+              try { stream.close() } catch { /* the window left */ }
+              return
+            }
             keepalive = setInterval(() => write(': keepalive\n\n', undefined, { whenEmpty: true }), KEEPALIVE_MS)
             keepalive.unref?.()
             open.add(ended)
@@ -778,6 +797,7 @@ export function install(rt) {
   }), 'ds-bot: session follow route')
 
   ctx.effect(() => () => {
+    disposed = true
     for (const end of open) end()
   }, 'ds-bot: session follows')
 }
