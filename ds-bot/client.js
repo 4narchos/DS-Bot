@@ -3049,7 +3049,7 @@ var init_zh = __esm({
       "Search fonts…": "搜索字体…",
       "No matching fonts": "没有匹配的字体",
       'Use "{font}"': "使用「{font}」",
-      "Built-in engine": "内置引擎",
+      "Model API": "模型 API",
       "No newline at end of file": "文件末尾无换行符",
       "Binary": "二进制",
       "Large": "大文件",
@@ -7508,7 +7508,7 @@ var init_ja = __esm({
       "Search fonts…": "フォントを検索…",
       "No matching fonts": "一致するフォントがありません",
       'Use "{font}"': "「{font}」を使用",
-      "Built-in engine": "内蔵エンジン",
+      "Model API": "モデル API",
       "No newline at end of file": "ファイル末尾に改行がありません",
       "Binary": "バイナリ",
       "Large": "大容量",
@@ -12187,7 +12187,7 @@ var init_ko = __esm({
       "Search fonts…": "글꼴 검색…",
       "No matching fonts": "일치하는 글꼴 없음",
       'Use "{font}"': '"{font}" 사용',
-      "Built-in engine": "내장 엔진",
+      "Model API": "모델 API",
       "No newline at end of file": "파일 끝에 줄바꿈이 없습니다",
       "Binary": "바이너리",
       "Large": "대용량",
@@ -16867,7 +16867,7 @@ var init_es = __esm({
       "Search fonts…": "Buscar fuentes…",
       "No matching fonts": "No hay fuentes coincidentes",
       'Use "{font}"': "Usar «{font}»",
-      "Built-in engine": "Motor integrado",
+      "Model API": "API de modelo",
       "No newline at end of file": "Sin salto de línea al final del archivo",
       "Binary": "Binario",
       "Large": "Grande",
@@ -21503,7 +21503,7 @@ var init_fr = __esm({
       "Search fonts…": "Rechercher des polices…",
       "No matching fonts": "Aucune police correspondante",
       'Use "{font}"': "Utiliser « {font} »",
-      "Built-in engine": "Moteur intégré",
+      "Model API": "API de modèle",
       "No newline at end of file": "Aucune nouvelle ligne en fin de fichier",
       "Binary": "Binaire",
       "Large": "Volumineux",
@@ -26182,7 +26182,7 @@ var init_de = __esm({
       "Search fonts…": "Schriften suchen…",
       "No matching fonts": "Keine passenden Schriften",
       'Use "{font}"': "„{font}“ verwenden",
-      "Built-in engine": "Integrierte Engine",
+      "Model API": "Modell-API",
       "No newline at end of file": "Kein Zeilenumbruch am Dateiende",
       "Binary": "Binär",
       "Large": "Groß",
@@ -69292,7 +69292,7 @@ function LocalAgentMenuList({ agents, known, scanning, refresh, rosterModels, cu
 var RunModeSwitch = ({ mode, setMode }) => (0, import_react43.createElement)(
   Segmented,
   { label: t("Engine"), value: mode },
-  (0, import_react43.createElement)("button", { type: "button", "aria-pressed": mode === "model", onClick: () => setMode("model") }, t("Built-in engine")),
+  (0, import_react43.createElement)("button", { type: "button", "aria-pressed": mode === "model", onClick: () => setMode("model") }, t("Model API")),
   (0, import_react43.createElement)("button", { type: "button", "aria-pressed": mode === "local", onClick: () => setMode("local") }, t("Local agent"))
 );
 var ReadingModels = () => (0, import_react43.createElement)(
@@ -74754,7 +74754,7 @@ function RunModeCard({ bot, roster, actions, run: run2, Card: CardBox = SettingC
   const [confirming, setConfirming] = (0, import_react55.useState)(false);
   const confirmGenRef = (0, import_react55.useRef)(0);
   const currentEngine = botEngineOf(bot);
-  const engineName = currentEngine === void 0 ? t("Built-in engine") : (roster?.models ?? []).find((model) => model.provider === currentEngine)?.providerName ?? currentEngine;
+  const engineName = currentEngine === void 0 ? t("Model API") : (roster?.models ?? []).find((model) => model.provider === currentEngine)?.providerName ?? currentEngine;
   (0, import_react55.useEffect)(() => {
     confirmGenRef.current += 1;
     setStaged(null);

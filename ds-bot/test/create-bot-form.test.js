@@ -102,9 +102,9 @@ const MODELS = [
   { ref: 'local-codex-cli/default', provider: 'local-codex-cli', id: 'default', name: 'CLI default', providerName: 'Codex CLI' },
 ]
 
-test('the form opens on Built-in engine and can create at once', () => {
+test('the form opens on Model API and can create at once', () => {
   render({ models: MODELS })
-  assert.equal(button('Built-in engine').props['aria-pressed'], true)
+  assert.equal(button('Model API').props['aria-pressed'], true)
   assert.equal(button('Local agent').props['aria-pressed'], false)
   assert.equal(button('Create').props.disabled, false)
 })
@@ -153,7 +153,7 @@ test('on Local agent, Create waits for a CLI', () => {
   assert.equal(button('Local agent').props['aria-pressed'], true)
   assert.match(flatten(concrete).join(' '), /Looking for agent CLIs/)
   assert.equal(button('Create').props.disabled, true)
-  button('Built-in engine').props.onClick()
+  button('Model API').props.onClick()
   assert.equal(presetPickers().length, 1)
   assert.equal(button('Create').props.disabled, false)
 })
