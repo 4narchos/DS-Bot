@@ -519,7 +519,8 @@ export async function runDev({ dataRoot }, hooks = {}) {
   // closing it keeps two passes from closing the same handle twice.
   const closeWatchers = () => {
     if (closing !== null) return closing
-    closing = (async () => {
+    let done = false
+    const task = (async () => {
       try {
         for (;;) {
           const current = fileWatchers.splice(0)
@@ -536,10 +537,16 @@ export async function runDev({ dataRoot }, hooks = {}) {
           try { await ui?.close() } catch { /* already closed */ }
         }
       } finally {
+        done = true
         closing = null
       }
     })()
-    return closing
+    // An empty drain (or a close that throws before its first await) settles
+    // synchronously, so `finally` already cleared `closing` before this assignment
+    // runs. Writing that fulfilled promise back would poison `closing` for ever and
+    // a later server would never be closed. Keep only a still-pending task.
+    if (!done) closing = task
+    return task
   }
   // stopped resolves only after the child has exited, so runDev cannot return while Electron
   // is still flushing .ds-bot-local. Listeners come off in finally, including when prepare() throws.

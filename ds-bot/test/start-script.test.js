@@ -644,6 +644,29 @@ for (const [signal, other] of [['SIGINT', 'SIGTERM'], ['SIGTERM', 'SIGINT']]) {
   })
 }
 
+test('runDev closes a UI server that resolves after SIGINT with no file watchers to close', async () => {
+  const signals = new EventEmitter()
+  let releaseUi
+  let closes = 0
+  const pending = runDev({ dataRoot: '/data' }, devHooks({
+    signals,
+    platform: 'linux',
+    armWatchers: () => [],
+    startUi: () => new Promise((resolve) => {
+      releaseUi = () => resolve({ async close() { closes += 1 } })
+    }),
+    spawnApp: () => { throw new Error('must not spawn after a stop request') },
+  }))
+  await wait(20)
+  signals.emit('SIGINT')
+  await wait(20)
+  releaseUi()
+  assert.equal(await pending, 0)
+  assert.equal(closes, 1, 'an empty first close must not poison closing for the late UI server')
+  assert.equal(signals.listenerCount('SIGINT'), 0)
+  assert.equal(signals.listenerCount('SIGTERM'), 0)
+})
+
 test('a startUi failure after a stop request still exits cleanly with the stop code', async () => {
   const signals = new EventEmitter()
   let rejectUi
