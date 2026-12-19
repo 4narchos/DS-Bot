@@ -2668,6 +2668,8 @@ export const ES = {
   'Stopped by the security kill list': 'Detenido por la lista de bloqueo de seguridad',
   'Approval needed': 'Requiere aprobación',
   'Unverifiable': 'No verificable',
+  'Not supported': 'No compatible',
+  'Not supported on this platform.': 'No es compatible con esta plataforma.',
   'Plugin files cannot be verified': 'No se pueden verificar los archivos del plugin',
   'Approving…': 'Aprobando…',
   'Execution tier': 'Nivel de ejecución',

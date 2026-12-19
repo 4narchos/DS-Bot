@@ -1187,6 +1187,8 @@ export const ZH = {
   'Stopped by the security kill list': '已被安全拦截列表停用',
   'Approval needed': '需要重新批准',
   Unverifiable: '无法验证',
+  'Not supported': '不支持',
+  'Not supported on this platform.': '当前系统不支持此插件。',
   'Plugin files cannot be verified': '插件文件无法验证',
   'Approving…': '批准中…',
   'Execution tier': '执行层级',

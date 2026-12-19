@@ -2634,6 +2634,8 @@ export const JA = {
   "Stopped by the security kill list": "セキュリティキルリストによって停止されました",
   "Approval needed": "再承認が必要",
   "Unverifiable": "検証できません",
+  "Not supported": "非対応",
+  "Not supported on this platform.": "このプラットフォームではサポートされていません。",
   "Plugin files cannot be verified": "プラグインファイルを検証できません",
   "Approving…": "承認中…",
   "Execution tier": "実行ティア",

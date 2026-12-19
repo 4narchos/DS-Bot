@@ -2634,6 +2634,8 @@ export const FR = {
   "Stopped by the security kill list": "Arrêté par la liste de blocage de sécurité",
   "Approval needed": "Approbation requise",
   "Unverifiable": "Invérifiable",
+  "Not supported": "Non pris en charge",
+  "Not supported on this platform.": "Non pris en charge sur cette plateforme.",
   "Plugin files cannot be verified": "Les fichiers du plugin ne peuvent pas être vérifiés",
   "Approving…": "Approbation…",
   "Execution tier": "Niveau d'exécution",

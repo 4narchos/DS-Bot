@@ -3290,3 +3290,99 @@ test('native slot provider re-enable during teardown avoids a writer-lock deadlo
   assert.equal(disposeCallsC, 1, 'a mount that resolves after stopped must be disposed')
   assert.equal(c.rt.plugins.getActiveMount('slot:browser') ?? null, null)
 })
+
+test('host plugins view excludes @deepseek-ai/dsh-cua-bundle, filters uninstalled unsupported/unlisted bundles, and formats unsupported-platform errors', async (t) => {
+  const pmCalls = []
+  const pm = {
+    async listBundles() {
+      return [
+        {
+          name: '@deepseek-ai/dsh-cua-bundle',
+          official: true,
+          availability: 'installation',
+          version: '0.2.2-rc.5',
+          enabled: false,
+          installed: true,
+          optional: true,
+          listedByDefault: false,
+          removable: false,
+          updatable: false,
+          meta: { title: 'Computer use', description: 'macOS CUA bundle' },
+          error: { code: 'unsupported-platform' },
+          rows: [],
+          overrides: [],
+        },
+        {
+          name: '@vendor/uninstalled-mac-bundle',
+          official: false,
+          availability: 'installation',
+          version: '1.0.0',
+          enabled: false,
+          installed: false,
+          optional: true,
+          listedByDefault: false,
+          removable: false,
+          updatable: false,
+          meta: { title: 'Uninstalled Mac Bundle' },
+          error: { code: 'unsupported-platform' },
+          rows: [],
+          overrides: [],
+        },
+        {
+          name: '@vendor/installed-mac-bundle',
+          official: false,
+          availability: 'profile',
+          version: '1.0.0',
+          enabled: false,
+          installed: true,
+          optional: false,
+          listedByDefault: false,
+          removable: true,
+          updatable: false,
+          meta: { title: 'Installed Mac Bundle' },
+          error: { code: 'unsupported-platform' },
+          rows: [],
+          overrides: [],
+        },
+      ]
+    },
+    async setBundleEnabled(name, enabled) {
+      pmCalls.push([name, enabled])
+      return { changed: false, application: 'failed', error: { code: 'unsupported-platform' } }
+    },
+  }
+  const h = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
+    },
+    services: { pluginManager: pm },
+  })
+  t.after(() => h.stop())
+  await h.rt.load()
+  await h.rt.reconcilePlugins()
+
+  const listRes = await h.call('plugins-list', {})
+  assert.equal(listRes.ok, true)
+  const view = listRes.value
+  const ids = view.plugins.map(p => p.id)
+  assert.equal(ids.includes('dsh:@deepseek-ai/dsh-cua-bundle'), false, 'DSH CUA bundle must never leak into Bot Plugins')
+  assert.equal(ids.includes('dsh:@vendor/uninstalled-mac-bundle'), false, 'uninstalled unsupported/unlisted bundle stays hidden')
+  const installedMac = view.plugins.find(p => p.id === 'dsh:@vendor/installed-mac-bundle')
+  assert.ok(installedMac, 'user-installed unsupported bundle stays visible so it can be inspected or removed')
+  assert.equal(installedMac.unsupportedPlatform, true)
+  assert.equal(installedMac.error, 'Not supported on this platform.')
+
+  // Summary count excludes @deepseek-ai/dsh-cua-bundle (2 built-in browser plugins + 1 user-installed bundle = 3).
+  assert.equal(h.rt.pluginsSummary().installedCount, 3)
+
+  // Enabling an unsupported-platform bundle fails with human-readable error before mutating consent or calling PM.
+  const toggleRes = await h.call('plugins-toggle', { id: 'dsh:@vendor/installed-mac-bundle', enabled: true })
+  assert.equal(toggleRes.ok, false)
+  assert.match(String(toggleRes.error?.message ?? toggleRes.error ?? ''), /Not supported on this platform\./)
+  assert.equal(pmCalls.length, 0, 'unsupported-platform bundle is refused before calling setBundleEnabled')
+  assert.equal(h.rt.state.plugins?.consent?.['dsh:@vendor/installed-mac-bundle'], undefined, 'no consent baseline written for unsupported bundle')
+})
