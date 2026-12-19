@@ -79,6 +79,9 @@ body[data-bt-bg] .dsb-head::before{background:none}
 .dsb-changes-group>.bt-changes-row{margin-top:0}
 .dsb-changes-group>.bt-utime{margin-top:0}
 .dsb-vrow:empty{display:none}
+.dsb-vrow:has(> .dsb-tool-wrap:only-child > [data-bt-empty]):not(:has(> .dsb-tool-wrap > :not([data-bt-empty]))),
+.dsb-vrow:has(> .dsb-tool-wrap:only-child > .bt-q-inline[data-claimed]),
+.dsb-vrow:has(> .dsb-tool-wrap:only-child > .bt-q-inline > .bt-q-hold[data-claimed]){display:none}
 /* Skip offscreen layout/paint for settled transcript rows and cards while keeping floating hover tools outside containment. */
 .bt-ubody,.dsb-dsh-user-bubble{content-visibility:auto;contain-intrinsic-block-size:auto 72px}
 .bt-bubble{content-visibility:auto;contain-intrinsic-block-size:auto 100px}
@@ -93,6 +96,7 @@ body[data-bt-bg] .dsb-head::before{background:none}
 .dsb-flow>:nth-last-child(-n+24):not(.bt-earlier):is(.bt-ubody,.dsb-dsh-user-bubble,.bt-ububble,.bt-bubble,.dsb-dsh-asst-body,.dsb-tool,.dsb-deliverables),
 .dsb-flow>:nth-last-child(-n+24):not(.bt-earlier) :is(.bt-ubody,.dsb-dsh-user-bubble,.bt-ububble,.bt-bubble,.dsb-dsh-asst-body,.dsb-tool,.dsb-deliverables),
 .dsb-vrow:not([data-vkind="earlier"]) :is(.bt-ubody,.dsb-dsh-user-bubble,.bt-ububble,.bt-bubble,.dsb-dsh-asst-body,.dsb-tool,.dsb-deliverables){content-visibility:visible;contain-intrinsic-block-size:none;contain-intrinsic-size:none}
+.dsb-scroll[data-bt-virtual] .bt-earlier :is(.bt-ubody,.dsb-dsh-user-bubble,.bt-ububble,.bt-bubble,.dsb-dsh-asst-body,.dsb-tool,.dsb-deliverables){content-visibility:visible;contain-intrinsic-block-size:none;contain-intrinsic-size:none}
 /* The first separator sits where DSH puts a transcript's opening time. */
 .dsb-flow>.bt-time-sep,.dsb-vrow>.bt-time-sep{margin:8px 0 2px}
 .dsb-flow>.bt-time-sep:first-child,.dsb-vrow:first-child>.bt-time-sep:first-child{margin:17px 0 6px}

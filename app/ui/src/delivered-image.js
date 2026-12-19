@@ -214,11 +214,15 @@ export function AssistantImages({ images, sessionId, parent, mode, ancestors, lo
 }
 
 const DELIVERED_IMAGE_ROOT_MARGIN = '900px 0px'
+const ACCESS_REVOKED_CODES = new Set(['bot/forbidden', 'bot/not-found', 'bot/refused', 'bot/invalid', 'HTTP_403', 'HTTP_404'])
+const isAccessRevokedError = (error) => Boolean(error && error.transport !== true
+  && ((typeof error.code === 'string' && ACCESS_REVOKED_CODES.has(error.code)) || error.status === 403 || error.status === 404))
 
 export function DeliveredImage({ card, actionUrl, name, description }) {
   const initialTarget = presentedFileTarget(actionUrl)
   const cacheKey = initialTarget ? `delivered:${initialTarget.sessionId}:${initialTarget.seq}:${initialTarget.index}` : null
   const initialCached = cacheKey ? previewImageCache.peek(cacheKey) : null
+  const initialRev = cacheKey ? previewImageCache.peekRev(cacheKey) : null
   const [srcState, setSrcState] = useState(() => ({ key: cacheKey, url: initialCached }))
   const [loadedSrc, setLoadedSrc] = useState(initialCached)
   const [decodedSrc, setDecodedSrc] = useState(null)
@@ -228,7 +232,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const ref = useRef(null)
   const imgRef = useRef(null)
   const effectReleaseRef = useRef(() => {})
-  const pinnedRef = useRef({ key: null, src: null })
+  const pinnedRef = useRef({ key: null, src: null, rev: null })
   const src = srcState.key === cacheKey ? srcState.url : null
 
   // Pin any live/deferred blob URL for this exact cacheKey during commit; if the entry
@@ -236,22 +240,23 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   // re-downloads instead of rendering a dead blob URL.
   useLayoutEffect(() => {
     if (!cacheKey || !src) {
-      pinnedRef.current = { key: null, src: null }
+      pinnedRef.current = { key: null, src: null, rev: null }
       return undefined
     }
     const release = previewImageCache.tryAcquire(cacheKey, src)
     if (!release) {
-      pinnedRef.current = { key: null, src: null }
+      pinnedRef.current = { key: null, src: null, rev: null }
       return undefined
     }
-    pinnedRef.current = { key: cacheKey, src }
+    const rev = previewImageCache.peekRev(cacheKey) ?? initialRev
+    pinnedRef.current = { key: cacheKey, src, rev }
     return () => {
       if (pinnedRef.current.key === cacheKey && pinnedRef.current.src === src) {
-        pinnedRef.current = { key: null, src: null }
+        pinnedRef.current = { key: null, src: null, rev: null }
       }
       release()
     }
-  }, [cacheKey, src])
+  }, [cacheKey, src, initialRev])
 
   useEffect(() => {
     const img = imgRef.current
@@ -278,14 +283,80 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       effectReleaseRef.current()
       effectReleaseRef.current = fn
     }
+    const fetchPresented = async ({ knownVersion } = {}) => {
+      const parts = []
+      let size = 0
+      let mime
+      let version = null
+      const reqTarget = knownVersion ? { ...target, knownVersion } : target
+      for await (const part of fileChunks((endpoint, body) => call(endpoint, body, controller.signal), reqTarget)) {
+        if (controller.signal.aborted) return
+        if (part.unchanged === true) return
+        if (version === null && typeof part.version === 'string' && part.version !== '') version = part.version
+        size += part.data.byteLength
+        if (!IMAGE_TYPE.test(part.mime) || part.size > MAX_PREVIEW_BYTES || size > MAX_PREVIEW_BYTES) {
+          if (knownVersion) {
+            const sameRev = previewImageCache.peekRev(cacheKey) === knownVersion
+            if (sameRev) previewImageCache.delete(cacheKey)
+            if (sameRev || !previewImageCache.has(cacheKey)) {
+              imageSizeCache.delete(cacheKey)
+              setRelease(() => {})
+              if (alive) { setSrcState(nextKeyedUrl(cacheKey, null)); setLoadedSrc(null); setSettled(true) }
+            }
+          } else if (alive) {
+            setSettled(true)
+          }
+          return
+        }
+        parts.push(part.data)
+        mime = part.mime
+      }
+      if (controller.signal.aborted || !alive || size === 0) {
+        if (alive && !controller.signal.aborted && !knownVersion) setSettled(true)
+        return
+      }
+      const curRev = previewImageCache.peekRev(cacheKey)
+      let url = null
+      if (version && curRev === version) {
+        url = previewImageCache.get(cacheKey)
+      } else if (!knownVersion && !version) {
+        url = previewImageCache.get(cacheKey)
+      }
+      if (!url) {
+        if (knownVersion) imageSizeCache.delete(cacheKey)
+        const created = URL.createObjectURL(new Blob(parts, { type: mime }))
+        url = previewImageCache.set(cacheKey, { url: created, bytes: size, isBlob: true, rev: version })
+      }
+      if (!alive || controller.signal.aborted) return
+      setRelease(previewImageCache.acquire(cacheKey, url))
+      setSrcState({ key: cacheKey, url })
+      if (knownVersion) setLoadedSrc(url)
+    }
+    const revalidate = (knownVersion) => {
+      if (!knownVersion) return
+      void fetchPresented({ knownVersion }).catch((error) => {
+        if (!alive || controller.signal.aborted || !isAccessRevokedError(error)) return
+        const sameRev = previewImageCache.peekRev(cacheKey) === knownVersion
+        if (sameRev) previewImageCache.delete(cacheKey)
+        if (sameRev || !previewImageCache.has(cacheKey)) {
+          imageSizeCache.delete(cacheKey)
+          setRelease(() => {})
+          setSrcState(nextKeyedUrl(cacheKey, null))
+          setLoadedSrc(null)
+          setSettled(true)
+        }
+      })
+    }
     const cached = previewImageCache.get(cacheKey)
     if (cached) {
       setRelease(previewImageCache.acquire(cacheKey, cached))
       setSrcState(nextKeyedUrl(cacheKey, cached))
       setLoadedSrc(cached)
       setSettled(true)
+      revalidate(previewImageCache.peekRev(cacheKey))
       return () => {
         alive = false
+        controller.abort()
         setRelease(() => {})
       }
     }
@@ -298,8 +369,10 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         setRelease(pinnedRelease)
         setLoadedSrc(pinned)
         setSettled(true)
+        revalidate(previewImageCache.peekRev(cacheKey) ?? pinnedRef.current.rev)
         return () => {
           alive = false
+          controller.abort()
           setRelease(() => {})
         }
       }
@@ -307,36 +380,8 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
     setSrcState(nextKeyedUrl(cacheKey, null))
     setLoadedSrc(null)
     setSettled(false)
-    const load = async () => {
-      const parts = []
-      let size = 0
-      let mime
-      for await (const part of fileChunks((endpoint, body) => call(endpoint, body, controller.signal), target)) {
-        size += part.data.byteLength
-        if (controller.signal.aborted || !IMAGE_TYPE.test(part.mime)
-          || part.size > MAX_PREVIEW_BYTES || size > MAX_PREVIEW_BYTES) {
-          if (alive && !controller.signal.aborted) setSettled(true)
-          return
-        }
-        parts.push(part.data)
-        mime = part.mime
-      }
-      if (controller.signal.aborted || !alive || size === 0) {
-        if (alive && !controller.signal.aborted) setSettled(true)
-        return
-      }
-      const existing = previewImageCache.get(cacheKey)
-      let url = existing
-      if (!url) {
-        const created = URL.createObjectURL(new Blob(parts, { type: mime }))
-        url = previewImageCache.set(cacheKey, { url: created, bytes: size, isBlob: true })
-      }
-      if (!alive || controller.signal.aborted) return
-      setRelease(previewImageCache.acquire(cacheKey, url))
-      setSrcState({ key: cacheKey, url })
-    }
     const start = () => {
-      void load().catch(() => {
+      void fetchPresented().catch(() => {
         if (alive && !controller.signal.aborted) setSettled(true)
       })
     }

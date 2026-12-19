@@ -72,7 +72,7 @@ const entryCode = `
   export { DeliveredImage, UserImageThumb } from './ui/src/delivered-image.js'
   export { ToolImageThumb } from './ui/src/image-lightbox.js'
   export { MarkdownImage, MarkdownImageSession } from './ui/src/markdown-image.js'
-  export { SessionTranscript } from './ui/src/session-chat.js'
+  export { SessionTranscript, computeVirtualOriginTop } from './ui/src/session-chat.js'
   export { Transcript } from './ui/src/chat-transcript.js'
   export { applyFrame, emptyLog } from '../ds-bot/src/client/session-log.js'
 `
@@ -127,6 +127,7 @@ const {
   MarkdownImage,
   MarkdownImageSession,
   SessionTranscript,
+  computeVirtualOriginTop,
   Transcript,
   applyFrame,
   emptyLog,
@@ -1332,4 +1333,154 @@ test('Transcript + SessionTranscript combined ResizeObserver order reconciles ab
     globalThis.ResizeObserver = prevRO
     globalThis.fetch = prevFetch
   }
+})
+
+test('createImageCache keeps independent deferred ownership for multiple keys sharing a URL', () => {
+  const revoked = []
+  const cache = createImageCache({ maxBytes: 1024, revokeObjectURL: url => revoked.push(url) })
+  const sharedUrl = 'blob:shared-owner-test'
+  cache.set('dup-1', { url: sharedUrl, bytes: 10, isBlob: true, rev: 'r1' })
+  cache.set('dup-2', { url: sharedUrl, bytes: 10, isBlob: true, rev: 'r2' })
+  const rel1 = cache.tryAcquire('dup-1', sharedUrl)
+  const rel2 = cache.tryAcquire('dup-2', sharedUrl)
+  assert.ok(rel1 && rel2, 'both keys acquire independently')
+
+  cache.delete('dup-1')
+  cache.delete('dup-2')
+  assert.deepEqual(revoked, [], 'shared blob stays unrevoked while both keys hold refs')
+
+  const rel1b = cache.tryAcquire('dup-1', sharedUrl)
+  const rel2b = cache.tryAcquire('dup-2', sharedUrl)
+  assert.ok(rel1b, 'dup-1 deferred entry is not clobbered by dup-2 retirement')
+  assert.ok(rel2b, 'dup-2 deferred entry remains independently addressable')
+
+  rel1()
+  rel1b()
+  assert.deepEqual(revoked, [], 'releasing dup-1 does not revoke shared URL while dup-2 holds refs')
+  rel2()
+  assert.deepEqual(revoked, [], 'still held by rel2b')
+  rel2b()
+  assert.deepEqual(revoked, [sharedUrl], 'shared blob revokes once all keys sharing the URL release')
+})
+
+test('DeliveredImage revalidates cached presented files via knownVersion (unchanged, overwritten, deleted)', async () => {
+  previewImageCache.clear()
+  imageSizeCache.clear()
+  const prevCreate = URL.createObjectURL
+  const prevRevoke = URL.revokeObjectURL
+  const prevIO = globalThis.IntersectionObserver
+  const prevCall = globalThis.__imgScrollCall
+  let nextBlobId = 1
+  const revoked = []
+  URL.createObjectURL = () => `blob:delivered-rev-${nextBlobId++}`
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  globalThis.IntersectionObserver = undefined
+
+  let serverVersion = '1:2:100:1000'
+  let serverDeleted = false
+  const calls = []
+  globalThis.__imgScrollCall = async (endpoint, body) => {
+    calls.push({ endpoint, body })
+    if (serverDeleted) throw Object.assign(new Error('This file is no longer available'), { code: 'bot/not-found' })
+    if (body.offset === 0 && body.knownVersion && body.knownVersion === serverVersion) {
+      return { unchanged: true, name: 'chart.png', mime: 'image/png', size: 100, version: serverVersion }
+    }
+    return {
+      name: 'chart.png',
+      mime: 'image/png',
+      bytes: PNG_B64,
+      size: 68,
+      offset: 0,
+      version: serverVersion,
+      done: true,
+    }
+  }
+
+  try {
+    const actionUrl = 'present://file?sessionId=s-rev&seq=12&index=0'
+    const card = h('div', { className: 'dsb-file-card' }, 'chart.png')
+    // 1. Initial mount downloads v1 and caches with rev.
+    const m1 = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
+    await flush()
+    const img1 = m1.host.querySelector('img')
+    assert.ok(img1, 'initial delivered image renders')
+    const urlV1 = img1.getAttribute('src')
+    assert.equal(previewImageCache.peekRev('delivered:s-rev:12:0'), '1:2:100:1000')
+    imageSizeCache.set('delivered:s-rev:12:0', 800, 600)
+    m1.unmount()
+
+    // 2. Remount while unchanged renders cached v1 immediately and revalidates with knownVersion -> unchanged.
+    calls.length = 0
+    const m2 = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
+    assert.equal(m2.host.querySelector('img')?.getAttribute('src'), urlV1, 'cached v1 renders synchronously on remount')
+    await flush()
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].body.knownVersion, '1:2:100:1000')
+    assert.equal(m2.host.querySelector('img')?.getAttribute('src'), urlV1, 'unchanged response keeps v1 blob')
+    assert.deepEqual(imageSizeCache.peek('delivered:s-rev:12:0'), { width: 800, height: 600 }, 'unchanged keeps cached dims')
+    m2.unmount()
+
+    // 3. File overwritten on disk (v2): remount renders cached v1 with zero collapse, then swaps to v2 and clears stale dims.
+    serverVersion = '1:2:120:2000'
+    calls.length = 0
+    const m3 = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
+    assert.equal(m3.host.querySelector('img')?.getAttribute('src'), urlV1)
+    await flush()
+    const urlV2 = m3.host.querySelector('img')?.getAttribute('src')
+    assert.notEqual(urlV2, urlV1, 'overwritten file swaps to fresh v2 blob URL')
+    assert.equal(previewImageCache.peekRev('delivered:s-rev:12:0'), '1:2:120:2000')
+    assert.equal(imageSizeCache.peek('delivered:s-rev:12:0'), null, 'stale imageSizeCache cleared on overwrite')
+    assert.ok(revoked.includes(urlV1), 'superseded v1 blob revoked after release')
+    m3.unmount()
+
+    // 4. File deleted on disk: remount revalidates, receives bot/not-found, evicts cache and falls back to card.
+    serverDeleted = true
+    const m4 = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
+    await flush()
+    assert.equal(m4.host.querySelector('img'), null, 'deleted file clears stale image preview')
+    assert.ok(m4.host.querySelector('.dsb-file-card'), 'deleted file falls back to file card')
+    assert.equal(previewImageCache.has('delivered:s-rev:12:0'), false, 'deleted file evicted from previewImageCache')
+    m4.unmount()
+  } finally {
+    URL.createObjectURL = prevCreate
+    URL.revokeObjectURL = prevRevoke
+    globalThis.IntersectionObserver = prevIO
+    globalThis.__imgScrollCall = prevCall
+    previewImageCache.clear()
+    imageSizeCache.clear()
+  }
+})
+
+test('computeVirtualOriginTop measures top spacer, visible vrow, or prefix fallback past EarlierParts and app.css hides silent tool vrows', () => {
+  const scroller = {
+    scrollTop: 500,
+    getBoundingClientRect: () => ({ top: 100, bottom: 900, height: 800, width: 800 }),
+  }
+  const makeEl = ({ attrs = {}, cls = [], rect = { top: 0, bottom: 0, height: 0, width: 0 }, hidden = false, next = null }) => ({
+    getAttribute: k => (k in attrs ? attrs[k] : null),
+    hasAttribute: k => k in attrs,
+    classList: { contains: c => cls.includes(c) },
+    getClientRects: () => (hidden ? [] : [rect]),
+    getBoundingClientRect: () => rect,
+    nextElementSibling: next,
+  })
+  // 1. With EarlierParts (3000px) + topSpacer starting at docY 3076 (viewport top = 3076 - 500 + 100 = 2676)
+  const topSpacer = makeEl({ attrs: { 'data-bt-vspacer': 'top' }, cls: ['dsb-vspacer'], rect: { top: 2676, bottom: 5676, height: 3000, width: 780 } })
+  const earlier = makeEl({ cls: ['bt-earlier'], rect: { top: -424, bottom: 2670, height: 3094, width: 780 }, next: topSpacer })
+  assert.equal(computeVirtualOriginTop(scroller, { firstElementChild: earlier, offsetTop: 76 }), 3076)
+
+  // 2. No topSpacer, first vrow hidden (display:none), second vrow visible at docY 3076
+  const visRow = makeEl({ attrs: { 'data-bt-vrow': 'r2' }, cls: ['dsb-vrow'], rect: { top: 2676, bottom: 2776, height: 100, width: 780 } })
+  const hiddenRow = makeEl({ attrs: { 'data-bt-vrow': 'r1' }, cls: ['dsb-vrow'], hidden: true, next: visRow })
+  earlier.nextElementSibling = hiddenRow
+  assert.equal(computeVirtualOriginTop(scroller, { firstElementChild: earlier, offsetTop: 76 }), 3076)
+
+  // 3. All mounted vrows hidden -> falls back to prefixBottom + VIRTUAL_ROW_GAP_PX (3070 + 6 = 3076)
+  const onlyHidden = makeEl({ attrs: { 'data-bt-vrow': 'r1' }, cls: ['dsb-vrow'], hidden: true })
+  earlier.nextElementSibling = onlyHidden
+  assert.equal(computeVirtualOriginTop(scroller, { firstElementChild: earlier, offsetTop: 76 }), 3076)
+
+  const appCss = readFileSync(join(appDir, 'ui', 'src', 'app.css'), 'utf8')
+  assert.match(appCss, /\.dsb-vrow:has\(> \.dsb-tool-wrap:only-child > \[data-bt-empty\]\)/)
+  assert.match(appCss, /\.dsb-scroll\[data-bt-virtual\] \.bt-earlier :is\([^)]*\.bt-bubble[^)]*\)\{content-visibility:visible/)
 })

@@ -1755,46 +1755,113 @@ const VIRTUAL_OVERSCAN_PX = 1600
 const VIRTUAL_MIN_ROWS = 20
 const VIRTUAL_ROW_GAP_PX = 6
 
+const IMAGE_FILE_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i
+const MD_IMAGE_RE = /!\[[^\]]*\]\(/g
+
+function countLines(text) {
+  let n = 1
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) n += 1
+  }
+  return n
+}
+
 function estimateCommittedRowHeight(row, { classic, showThinking }) {
   if (!row) return 0
   if ((row.kind === 'compaction' || row.kind === 'context') && !classic) return 0
-  if (row.kind === 'tool' && !classic && !hasBotToolInTree(row.block)) {
-    return row.block?.kind === 'tool-result' ? 0 : 8
-  }
+  if (row.kind === 'tool' && !classic && !hasBotToolInTree(row.block)) return 0
   switch (row.kind) {
     case 'user': {
-      const len = typeof row.text === 'string' ? row.text.length : 0
-      return 74 + Math.min(260, Math.ceil(len * 0.22))
+      const text = typeof row.text === 'string' ? row.text : ''
+      const len = text.length
+      const extraLines = len > 0 ? countLines(text) - 1 : 0
+      const imgCount = (Array.isArray(row.imageRefs) ? row.imageRefs.length : 0)
+        + (Array.isArray(row.attachments) ? row.attachments.filter(a => a?.type === 'image').length : 0)
+      return 74 + Math.min(1200, Math.max(extraLines * 22, Math.ceil(len * 0.28))) + imgCount * 220
     }
     case 'assistant': {
       const texts = Array.isArray(row.texts) ? row.texts : []
-      const hasImages = Array.isArray(row.images) && row.images.length > 0
+      const imgCount = Array.isArray(row.images) ? row.images.length : 0
       const hasThink = showThinking && ((row.activity?.length ?? 0) > 0 || Boolean(row.reasoning))
-      if (texts.length === 0 && !hasImages && !hasThink) return 0
+      if (texts.length === 0 && imgCount === 0 && !hasThink) return 0
       let chars = 0
-      for (const part of texts) chars += typeof part === 'string' ? part.length : 0
-      return 64 + Math.min(520, Math.ceil(chars * 0.26)) + (hasImages ? 180 : 0) + (hasThink ? 40 : 0)
+      let extraLines = 0
+      let mdImgs = 0
+      for (const part of texts) {
+        if (typeof part !== 'string' || part === '') continue
+        chars += part.length
+        extraLines += countLines(part) - 1
+        const matches = part.match(MD_IMAGE_RE)
+        if (matches) mdImgs += matches.length
+      }
+      const textH = chars > 0 ? Math.min(6000, Math.max(extraLines * 22, Math.ceil(chars * 0.34))) : 0
+      return 64 + textH + imgCount * 320 + mdImgs * 360 + (hasThink ? 40 : 0)
     }
     case 'tool': return 64
     case 'changes': return 78
-    case 'deliverables': return 72
+    case 'deliverables': {
+      const files = Array.isArray(row.files) ? row.files : []
+      let imgFiles = 0
+      for (const f of files) {
+        if (IMAGE_FILE_RE.test(f?.name || f?.path || '')) imgFiles += 1
+      }
+      return 72 + imgFiles * 320
+    }
     case 'event-group': return 34
     case 'event': return 40
     case 'part-start': return 44
-    case 'turn-tail': return 28
+    case 'turn-tail': return 0
     default: return 54
   }
 }
 
-function findOffsetIndex(offsets, target) {
+function findOffsetIndex(offsets, target, upper = false) {
   let lo = 0
   let hi = offsets.length - 1
   while (lo < hi) {
     const mid = (lo + hi) >>> 1
-    if (offsets[mid] < target) lo = mid + 1
+    if (upper ? offsets[mid] <= target : offsets[mid] < target) lo = mid + 1
     else hi = mid
   }
   return lo
+}
+
+// Upper bound: first index whose offset strictly exceeds `target`, so a run of
+// zero-height rows sitting right at `target` never cuts off the visible row after them.
+const findOffsetEndIndex = (offsets, target) => findOffsetIndex(offsets, target, true)
+
+// Measures where offset 0 of the virtualized rows actually starts in scroller document
+// coordinates, accounting for any non-virtual prefix siblings (e.g. `EarlierParts`).
+export function computeVirtualOriginTop(scroller, flow) {
+  if (!scroller || !flow) return 0
+  if (typeof scroller.getBoundingClientRect !== 'function') return flow.offsetTop || 0
+  const sr = scroller.getBoundingClientRect()
+  const scrollTop = scroller.scrollTop || 0
+  let prefixBottom = null
+  for (let el = flow.firstElementChild; el; el = el.nextElementSibling) {
+    if (el.getAttribute?.('data-bt-vspacer') === 'top') {
+      const r = el.getBoundingClientRect()
+      return Math.max(0, scrollTop + (r.top - sr.top))
+    }
+    if (el.hasAttribute?.('data-bt-vrow')) {
+      if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) continue
+      const r = el.getBoundingClientRect()
+      if (r.height > 0 || r.width > 0) return Math.max(0, scrollTop + (r.top - sr.top))
+      continue
+    }
+    if (el.classList?.contains('dsb-vspacer') || el.classList?.contains('dsb-vrow')) break
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) continue
+    const r = el.getBoundingClientRect()
+    if (r.height > 0 || r.width > 0) prefixBottom = r.bottom
+  }
+  if (prefixBottom !== null) return Math.max(0, scrollTop + (prefixBottom - sr.top) + VIRTUAL_ROW_GAP_PX)
+  if (typeof flow.getBoundingClientRect === 'function') {
+    const fr = flow.getBoundingClientRect()
+    if (fr.height > 0 || fr.width > 0 || fr.top !== 0) {
+      return Math.max(0, scrollTop + (fr.top - sr.top))
+    }
+  }
+  return flow.offsetTop || 0
 }
 
 function sameMentionBotList(a, b) {
@@ -2036,7 +2103,7 @@ export function SessionTranscript({
       reconcileAnchorDrift()
       const nextHeight = scroller.clientHeight || 0
       const nextTop = scroller.scrollTop || 0
-      const nextFlowTop = flow ? (flow.offsetTop || 0) : 0
+      const nextFlowTop = flow ? computeVirtualOriginTop(scroller, flow) : 0
       const bumpHeights = heightsDirtyRef.current
       heightsDirtyRef.current = false
       const followingNow = isFollowingTail(scroller)
@@ -2131,24 +2198,47 @@ export function SessionTranscript({
     }
     offsets[n] = acc
     const vh = activeMetrics.height
-    const maxStart = Math.max(0, n - VIRTUAL_MIN_ROWS)
+    // Count visible (non-zero-height) rows for the minimum window floor so long runs of
+    // silent tool calls never collapse the mounted tail to a couple of visible messages.
+    let maxStart = 0
+    let tailVisible = 0
+    for (let i = n - 1; i >= 0; i -= 1) {
+      if (offsets[i + 1] > offsets[i]) {
+        tailVisible += 1
+        if (tailVisible >= VIRTUAL_MIN_ROWS) { maxStart = i; break }
+      }
+    }
+    const maxTop = Math.max(0, acc - vh - VIRTUAL_OVERSCAN_PX)
     let start = 0
     let end = n
     if (following) {
-      const targetTop = Math.max(0, acc - vh - VIRTUAL_OVERSCAN_PX)
-      start = Math.max(0, Math.min(maxStart, findOffsetIndex(offsets, targetTop)))
+      start = Math.max(0, Math.min(maxStart, findOffsetIndex(offsets, maxTop) - 1))
       end = n
     } else {
-      // On the first render after breaking follow (`true -> false`), `useEffect` has not yet
-      // flushed `viewportMetrics.scrollTop`; read the live scroller offset so we never flash top-of-log.
-      const effectiveTop = wasFollowingRef.current
-        ? (scrollerRef?.current?.scrollTop ?? Math.max(0, acc - vh))
+      // On the first render after breaking follow (`true -> false`) or when `measuredHeightsRef`
+      // was mutated before `sync()` flushed `viewportMetrics`, read live scrollTop and virtual
+      // origin together so `relScroll` and `offsets` stay in the same coordinate frame.
+      const needsLiveMetrics = wasFollowingRef.current || heightsDirtyRef.current
+      const scroller = scrollerRef?.current
+      const liveFlow = needsLiveMetrics && scroller ? scroller.querySelector?.('[data-bt-flow]') : null
+      const effectiveTop = needsLiveMetrics
+        ? (scroller?.scrollTop ?? Math.max(0, acc - vh))
         : activeMetrics.scrollTop
-      const relScroll = Math.max(0, effectiveTop - activeMetrics.flowTop)
-      const top = Math.max(0, relScroll - VIRTUAL_OVERSCAN_PX)
+      const effectiveFlowTop = liveFlow ? computeVirtualOriginTop(scroller, liveFlow) : activeMetrics.flowTop
+      const relScroll = Math.max(0, effectiveTop - effectiveFlowTop)
+      const top = Math.min(maxTop, Math.max(0, relScroll - VIRTUAL_OVERSCAN_PX))
       const bottom = relScroll + vh + VIRTUAL_OVERSCAN_PX
       start = Math.max(0, Math.min(maxStart, findOffsetIndex(offsets, top) - 1))
-      end = Math.min(n, Math.max(start + VIRTUAL_MIN_ROWS, findOffsetIndex(offsets, bottom) + 1))
+      let minEnd = start
+      let sliceVisible = 0
+      for (let i = start; i < n; i += 1) {
+        minEnd = i + 1
+        if (offsets[i + 1] > offsets[i]) {
+          sliceVisible += 1
+          if (sliceVisible >= VIRTUAL_MIN_ROWS) break
+        }
+      }
+      end = Math.min(n, Math.max(minEnd, findOffsetEndIndex(offsets, bottom) + 1))
     }
     return {
       start,
@@ -2613,6 +2703,7 @@ export function SessionTranscript({
     ? [h('div', {
       key: '__vtop',
       className: 'dsb-vspacer',
+      'data-bt-vspacer': 'top',
       'aria-hidden': true,
       style: { height: `${topSpacerPx}px`, flexShrink: 0, overflowAnchor: 'none' },
     })]

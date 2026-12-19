@@ -60,21 +60,51 @@ export function revokeBlobUrl(url, revokeObjectURL) {
 export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), revokeObjectURL } = {}) {
   const entries = new Map()
   const byUrl = new Map()
+  // Map<url, Map<key, entry>> so multiple keys sharing one URL keep independent deferred ownership.
   const deferred = new Map()
   let totalBytes = 0
 
   const touch = (k, e) => { entries.delete(k); entries.set(k, e) }
+  const addDeferred = (entry) => {
+    let bucket = deferred.get(entry.url)
+    if (!bucket) { bucket = new Map(); deferred.set(entry.url, bucket) }
+    bucket.set(entry.key, entry)
+  }
+  const getDeferred = (url, key) => deferred.get(url)?.get(key) ?? null
+  const anyDeferredForUrl = (url) => {
+    const bucket = deferred.get(url)
+    if (!bucket || bucket.size === 0) return null
+    return bucket.values().next().value ?? null
+  }
+  const removeDeferred = (entry) => {
+    const bucket = deferred.get(entry.url)
+    if (!bucket || bucket.get(entry.key) !== entry) return
+    bucket.delete(entry.key)
+    if (bucket.size === 0) deferred.delete(entry.url)
+  }
+  const findLiveByUrl = (url) => {
+    for (const candidate of entries.values()) {
+      if (candidate.url === url) return candidate
+    }
+    return null
+  }
   const revokeEntry = (entry) => {
-    if (entry.isBlob) revokeBlobUrl(entry.url, revokeObjectURL)
+    if (!entry.isBlob) return
+    if (byUrl.has(entry.url) || deferred.has(entry.url)) return
+    revokeBlobUrl(entry.url, revokeObjectURL)
   }
 
   const retire = (entry) => {
     entry.evicted = true
-    if (byUrl.get(entry.url) === entry) byUrl.delete(entry.url)
+    if (byUrl.get(entry.url) === entry) {
+      const replacement = findLiveByUrl(entry.url)
+      if (replacement) byUrl.set(entry.url, replacement)
+      else byUrl.delete(entry.url)
+    }
     if (entry.refs <= 0) {
       revokeEntry(entry)
     } else {
-      deferred.set(entry.url, entry)
+      addDeferred(entry)
     }
   }
 
@@ -100,7 +130,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       released = true
       entry.refs = Math.max(0, entry.refs - 1)
       if (entry.evicted && entry.refs === 0) {
-        if (deferred.get(entry.url) === entry) deferred.delete(entry.url)
+        removeDeferred(entry)
         revokeEntry(entry)
       }
     }
@@ -129,7 +159,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         existing.isBlob = isBlob
         existing.rev = nextRev
         existing.evicted = false
-        if (deferred.get(url) === existing) deferred.delete(url)
+        removeDeferred(existing)
         touch(key, existing)
         byUrl.set(url, existing)
         evictIfNeeded(key)
@@ -140,11 +170,10 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         totalBytes -= existing.bytes
         retire(existing)
       }
-      const revived = deferred.get(url)
+      const revived = getDeferred(url, key)
       let entry
-      if (revived && revived.key === key) {
-        deferred.delete(url)
-        revived.key = key
+      if (revived) {
+        removeDeferred(revived)
         revived.bytes = cost
         revived.isBlob = isBlob
         revived.rev = nextRev
@@ -166,15 +195,15 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         touch(key, entry)
         return acquireEntry(entry)
       }
-      const pending = deferred.get(url)
-      return pending && pending.key === key ? acquireEntry(pending) : null
+      const pending = getDeferred(url, key)
+      return pending ? acquireEntry(pending) : null
     },
     acquire(key, url) {
       return this.tryAcquire(key, url) ?? this.acquireUrl(url)
     },
     acquireUrl(url) {
       if (typeof url !== 'string' || url === '') return () => {}
-      const entry = byUrl.get(url) ?? deferred.get(url)
+      const entry = byUrl.get(url) ?? anyDeferredForUrl(url)
       return entry ? acquireEntry(entry) : () => {}
     },
     delete(key) {
@@ -186,9 +215,10 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       return true
     },
     clear() {
-      for (const entry of entries.values()) retire(entry)
+      const stale = [...entries.values()]
       entries.clear()
       totalBytes = 0
+      for (const entry of stale) retire(entry)
     },
   }
 }
