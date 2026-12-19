@@ -109094,7 +109094,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .b
 .bt-intent-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-intent-text{width:240px;max-width:100%}
 .bt-intent-note{margin:0;padding:4px 16px 10px;font-size:13px;line-height:18px;color:var(--bt-ink-2);text-wrap:pretty}
-.bt-intent-foot{display:flex;justify-content:flex-end;align-items:center;gap:8px;padding:4px 16px 16px;animation:bt-veil-in .22s ease-out .16s backwards}
+.bt-intent-foot{display:flex;justify-content:flex-end;align-items:center;gap:8px;padding:4px 24px 20px;animation:bt-veil-in .22s ease-out .16s backwards}
 .bt-intent-apply{height:28px;font-size:12px;font-weight:500}
 .bt-intent-drop{display:flex;align-items:center;gap:10px;position:absolute;left:50%;translate:-50% 0;width:max-content;height:48px;padding:0 20px;box-sizing:border-box;font-size:14px;line-height:20px;white-space:nowrap;animation:bt-veil-in .2s ease-out .06s backwards}
 .bt-intent-drop>.bt-shimmer{overflow:hidden;text-overflow:ellipsis}
