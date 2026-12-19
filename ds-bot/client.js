@@ -108798,13 +108798,18 @@ function impliedChange({ control, value }, catalog) {
   const other = next && catalog.controls.get(next.id);
   return other && other.value !== next.value ? { control: other, value: next.value } : void 0;
 }
+var differs = (control, value, others, controls2) => value !== control.value || control.group === "Theme colors" && others.some(({ id, value: next }) => (id === "color-mode" || id === "theme-picker") && next !== void 0 && next !== controls2.get(id)?.value);
+var proposedChanges = (rows2, { controls: controls2 }) => rows2.flatMap((row) => {
+  const control = controls2.get(row.id);
+  return control && "proposed" in row && differs(control, row.proposed, rows2.map(({ id, proposed }) => ({ id, value: proposed })), controls2) ? [{ control, value: row.proposed }] : [];
+});
 function planRows(items, catalog) {
   const rows2 = [];
   for (const item of items) {
     const control = catalog.controls.get(item.id);
     if (control) {
       const accepted = item.value === void 0 ? void 0 : acceptValue(control, item.value, catalog.models);
-      const changes = accepted !== void 0 && accepted.value !== control.value;
+      const changes = accepted !== void 0 && differs(control, accepted.value, items, catalog.controls);
       rows2.push(changes ? { id: item.id, proposed: accepted.value } : { id: item.id });
       const implied = changes ? impliedChange({ control, value: accepted.value }, catalog) : void 0;
       if (implied && !items.some((other) => other.id === implied.control.id)) rows2.push({ id: implied.control.id, proposed: implied.value });
@@ -109202,10 +109207,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
     }
     show2("plan", next, plan.note || (next.length === 0 ? t("No setting matches that yet.") : ""));
   };
-  const proposals = rows2.flatMap((row) => {
-    const control = catalog.controls.get(row.id);
-    return control && "proposed" in row && row.proposed !== control.value ? [{ control, value: row.proposed }] : [];
-  });
+  const proposals = proposedChanges(rows2, catalog);
   const commit = async (changes, after) => {
     if (changes.some(({ control }) => control.recolors)) triggerColorMorph();
     const before = changes.map(({ control }) => ({ control, value: control.value }));

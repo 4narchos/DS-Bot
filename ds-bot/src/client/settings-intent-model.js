@@ -247,6 +247,17 @@ export function impliedChange({ control, value }, catalog) {
   return other && other.value !== next.value ? { control: other, value: next.value } : undefined
 }
 
+// A theme color is the color of one theme in one mode. Asked for together with another theme
+// or mode it is meant for that one, so it counts even when it equals the color shown now.
+const differs = (control, value, others, controls) => value !== control.value
+  || control.group === 'Theme colors' && others.some(({ id, value: next }) => (id === 'color-mode' || id === 'theme-picker') && next !== undefined && next !== controls.get(id)?.value)
+
+/** The changes a plan on screen would save. */
+export const proposedChanges = (rows, { controls }) => rows.flatMap((row) => {
+  const control = controls.get(row.id)
+  return control && 'proposed' in row && differs(control, row.proposed, rows.map(({ id, proposed }) => ({ id, value: proposed })), controls) ? [{ control, value: row.proposed }] : []
+})
+
 /** Rows for a plan: each control with its proposed value, each place with its hit. */
 export function planRows(items, catalog) {
   const rows = []
@@ -254,7 +265,7 @@ export function planRows(items, catalog) {
     const control = catalog.controls.get(item.id)
     if (control) {
       const accepted = item.value === undefined ? undefined : acceptValue(control, item.value, catalog.models)
-      const changes = accepted !== undefined && accepted.value !== control.value
+      const changes = accepted !== undefined && differs(control, accepted.value, items, catalog.controls)
       rows.push(changes ? { id: item.id, proposed: accepted.value } : { id: item.id })
       const implied = changes ? impliedChange({ control, value: accepted.value }, catalog) : undefined
       if (implied && !items.some(other => other.id === implied.control.id)) rows.push({ id: implied.control.id, proposed: implied.value })

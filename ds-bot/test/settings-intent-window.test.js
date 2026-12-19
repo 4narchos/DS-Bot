@@ -17,7 +17,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { SettingsDialog, isFrontPage } from './src/client/settings-home.js'
-      export { intentCatalog, intentSpecs, mergeParts, planRows, previewRows, saveChanges, settingControls } from './src/client/settings-intent-model.js'
+      export { intentCatalog, intentSpecs, mergeParts, planRows, previewRows, proposedChanges, saveChanges, settingControls } from './src/client/settings-intent-model.js'
       export { liveBlocks } from './src/client/settings-live.js'
       export { TOUR_SEEN_KEY } from './src/client/settings-tour.js'
       export { drawRimMap } from './src/client/ui/liquid.js'
@@ -46,7 +46,7 @@ after(() => window.close())
 const loaded = { exports: {} }
 new Function('module', 'exports', 'require', outputFiles[0].text)(loaded, loaded.exports, id => (
   id === 'react' ? React : id === 'react-dom' ? ReactDOM : id === '@deepseek-ai/dsh-client-ui-primitives' ? { IconSettingsOutlineMedium: () => null } : req(id)))
-const { SettingsDialog, TOUR_SEEN_KEY, drawRimMap, intentCatalog, intentSpecs, isFrontPage, liveBlocks, mergeParts, planRows, previewRows, saveChanges, settingControls } = loaded.exports
+const { SettingsDialog, TOUR_SEEN_KEY, drawRimMap, intentCatalog, intentSpecs, isFrontPage, liveBlocks, mergeParts, planRows, previewRows, proposedChanges, saveChanges, settingControls } = loaded.exports
 window.localStorage.setItem(TOUR_SEEN_KEY, '1')
 const { createRoot } = await import('react-dom/client')
 
@@ -382,6 +382,15 @@ test('colors asked for together with a theme or a mode land there, in one save, 
   assert.match(moved[0].theme, /^my-(?!first$)/, 'a copy of the theme that was asked for')
   assert.equal(moved[0].themes['my-first'], undefined, 'the theme left behind is not touched')
   assert.deepEqual(moved[1], { theme: 'my-first', themes: { [moved[0].theme]: null } })
+})
+
+test('a color asked for with another mode counts even when the mode on screen has it already', () => {
+  const catalog = intentCatalog({ roster: makeRoster(), actions: {} })
+  const { value } = catalog.controls.get('colors-bg')
+  const ids = items => proposedChanges(planRows(items, catalog), catalog).map(({ control }) => control.id)
+  assert.deepEqual(ids([{ id: 'color-mode', value: 'dark' }, { id: 'colors-bg', value }]), ['color-mode', 'colors-bg'])
+  assert.deepEqual(ids([{ id: 'colors-bg', value }]), [], 'on its own it changes nothing')
+  assert.deepEqual(ids([{ id: 'color-mode', value: 'light' }, { id: 'colors-bg', value }]), [], 'the mode stays too')
 })
 
 test('a label or a group name can be emptied by asking, and an empty one is not changed again', () => {

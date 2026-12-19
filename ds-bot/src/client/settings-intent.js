@@ -26,7 +26,7 @@ import { Slider } from './ui/slider.js'
 import { acceptValue } from '../shared/settings-intent.js'
 import { liveBlocks, LiveFold, LiveSettings, LiveThing, PlaceRow, SETTINGS_LIVE_CSS } from './settings-live.js'
 import { SETTINGS_LOOK_CSS } from './settings-look.js'
-import { holdsSecret, impliedChange, intentCatalog, intentSpecs, namedRows, planRows, previewRows, saveChanges, valueText } from './settings-intent-model.js'
+import { holdsSecret, impliedChange, intentCatalog, intentSpecs, namedRows, planRows, previewRows, proposedChanges, saveChanges, valueText } from './settings-intent-model.js'
 
 const PREVIEW_DELAY = 140
 const DONE_MS = 6_000
@@ -354,10 +354,7 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     show('plan', next, plan.note || (next.length === 0 ? t('No setting matches that yet.') : ''))
   }
 
-  const proposals = rows.flatMap((row) => {
-    const control = catalog.controls.get(row.id)
-    return control && 'proposed' in row && row.proposed !== control.value ? [{ control, value: row.proposed }] : []
-  })
+  const proposals = proposedChanges(rows, catalog)
   const commit = async (changes, after) => {
     if (changes.some(({ control }) => control.recolors)) triggerColorMorph()
     const before = changes.map(({ control }) => ({ control, value: control.value }))
