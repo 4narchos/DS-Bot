@@ -15,7 +15,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 // stable because the tree expands the same way every pass.
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { AddMenu, BotConnectors, ConnectorRow, MailCatalogRow, MailToolCell } from './src/client/connectors.js'\nexport { ConnectorsPage } from './src/client/connectors-page.js'",
+    contents: "export { AddMenu, BotConnectors, ConnectorRow, MailCatalogRow, MailToolCell } from './src/client/connectors.js'\nexport { ConnectorsPage, CONNECTORS_PAGE_CSS } from './src/client/connectors-page.js'\nexport { SHELL_CSS } from './src/client/styles.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -81,7 +81,7 @@ runInNewContext(outputFiles[0].text, {
   window: { matchMedia: () => ({ matches: false }), dshDesktop: {}, open: (url) => { opened.push(url); return null } },
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { AddMenu, BotConnectors, ConnectorRow, MailCatalogRow, MailToolCell, ConnectorsPage } = module.exports
+const { AddMenu, BotConnectors, ConnectorRow, MailCatalogRow, MailToolCell, ConnectorsPage, CONNECTORS_PAGE_CSS, SHELL_CSS } = module.exports
 // The mail tests below draw MailCatalogRow; the connector tests name their own component.
 const render = (component = MailCatalogRow) => { active = () => expand({ type: component, props }); rerender() }
 const renderCell = (cellProps) => { slots.length = 0; active = () => expand({ type: MailToolCell, props: cellProps }); rerender() }
@@ -864,4 +864,55 @@ test('X connector tile opens dual-mode detail view supporting both Grok CLI mana
   click('Connect')
   await flush()
   assert.deepEqual(structuredClone(connectCalls.at(-1)), { id: 'x', body: { mode: 'api', bearerToken: 'AAAA-DEMO-TOKEN' } })
+})
+
+test('signing-in catalog tiles contain BrowserPanel without overflowing and keep Open again + Cancel grouped', async () => {
+  // CSS containment invariants: border-box prevents padding-left:48px + flex-basis:100%
+  // from overflowing the right border of compact 2-column .bt-app[data-signing] tiles,
+  // and form rows wrap cleanly with shrinkable inputs.
+  assert.match(SHELL_CSS, /\.bt-connector-form\{[^}]*box-sizing:border-box[^}]*min-width:0/)
+  assert.match(SHELL_CSS, /\.bt-connector-form-row\{[^}]*flex-wrap:wrap[^}]*min-width:0/)
+  assert.match(SHELL_CSS, /\.bt-connector-form-row>\.bt-input\{[^}]*flex:1 1 160px;min-width:0/)
+  assert.match(SHELL_CSS, /\.bt-connector-form-actions\{flex:none;display:inline-flex;align-items:center;gap:8px\}/)
+  assert.match(CONNECTORS_PAGE_CSS, /\.bt-app\[data-signing\] \.bt-app-main\{flex-basis:100%;min-height:39px\}/)
+  assert.match(CONNECTORS_PAGE_CSS, /\.bt-app\[data-signing\] \.bt-connector-form\{flex:1 0 100%;min-width:0;padding-left:0\}/)
+
+  const calls = []
+  const figma = {
+    id: 'figma',
+    name: 'Figma',
+    category: 'design',
+    state: 'connecting',
+    auth: { kind: 'oauth' },
+    pending: { kind: 'browser', url: 'https://www.figma.com/oauth/mcp?state=test' },
+  }
+  slots.length = 0
+  opened.length = 0
+  renderPage({
+    roster: { connectors: { connectors: [figma], mail: { accounts: [] } } },
+    actions: {
+      connectorCancel: (id) => { calls.push(['cancel', id]); return Promise.resolve() },
+      connectorSignInCode: (id, code) => { calls.push(['code', id, code]); return Promise.resolve() },
+    },
+  })
+
+  // Instruction text sits above the action row, and Open again + Cancel stay grouped inside .bt-connector-form-actions.
+  const actionGroups = collect(n => n.props?.className === 'bt-connector-form-actions')
+  assert.equal(actionGroups.length, 1)
+  assert.deepEqual(flatten(actionGroups[0]), ['Open again', 'Cancel'])
+
+  click('Open again')
+  assert.deepEqual(opened, ['https://www.figma.com/oauth/mcp?state=test'])
+
+  // Switching to manual callback paste keeps Open again + Cancel grouped and submits pasted redirect URLs.
+  click('Did not come back here?')
+  assert.equal(collect(n => n.props?.className === 'bt-connector-form-actions').length, 1)
+  fill('Paste the address you land on', 'http://127.0.0.1:38517/callback?code=abc')
+  click('Finish sign-in')
+  await flush()
+  assert.deepEqual(calls, [['code', 'figma', 'http://127.0.0.1:38517/callback?code=abc']])
+
+  click('Cancel')
+  await flush()
+  assert.deepEqual(calls.at(-1), ['cancel', 'figma'])
 })
