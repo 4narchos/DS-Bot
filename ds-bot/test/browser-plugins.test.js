@@ -3148,3 +3148,196 @@ test('browser guard proxy enforces bounded connectTimeoutMs across silent direct
   assert.equal(stalledFallbackSockets.length, 1)
   assert.equal(stalledFallbackSockets[0].destroyed, true, 'stalled fallback socket must be destroyed on timeout')
 })
+
+test('browser guard proxy handles CONNECT early tunnel data on disconnect, cap overflow, and ordered handoff', async (t) => {
+  const { connect: realConnect, createServer: createTcpServer } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  // Upstream TCP collector: gathers all client bytes until client EOF, then replies with byte count.
+  const receivedPayloads = []
+  const tcpTarget = createTcpServer(sock => {
+    const chunks = []
+    sock.on('error', () => {})
+    sock.on('data', chunk => chunks.push(chunk))
+    sock.on('end', () => {
+      const full = Buffer.concat(chunks)
+      receivedPayloads.push(full)
+      sock.end(`ACK:${full.length}`)
+    })
+  })
+  await new Promise(resolve => tcpTarget.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => tcpTarget.close(() => resolve())))
+  const tcpPort = tcpTarget.address().port
+
+  const gates = {
+    'early-end.example': { entered: Promise.withResolvers(), release: Promise.withResolvers() },
+    'early-destroy.example': { entered: Promise.withResolvers(), release: Promise.withResolvers() },
+    'early-overflow.example': { entered: Promise.withResolvers(), release: Promise.withResolvers() },
+    'early-keep.example': { entered: Promise.withResolvers(), release: Promise.withResolvers() },
+  }
+  let dialCount = 0
+  const guard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async (host) => {
+      const gate = gates[host]
+      if (gate) {
+        gate.entered.resolve()
+        await gate.release.promise
+      }
+      return [{ address: '127.0.0.1', family: 4 }]
+    },
+    connectSocket(opts) {
+      dialCount += 1
+      return realConnect(opts)
+    },
+  })
+  t.after(() => {
+    for (const g of Object.values(gates)) g.release.resolve()
+    return guard.close()
+  })
+  const guardPort = Number(new URL(guard.proxy.server).port)
+
+  // 1a) Negative: client sends CONNECT, writes early tunnel bytes while DNS is gated, then calls end().
+  // Proxy must drain the early bytes so FIN emits `end`, close the socket before DNS resolves, and dial 0 times.
+  const endSock = realConnect({ host: '127.0.0.1', port: guardPort })
+  endSock.on('error', () => {})
+  let endDnsReleased = false
+  let endClosedBeforeDns = false
+  const endClosed = Promise.withResolvers()
+  endSock.once('close', () => {
+    if (!endDnsReleased) endClosedBeforeDns = true
+    endClosed.resolve()
+  })
+  endSock.write(`CONNECT early-end.example:${tcpPort} HTTP/1.1\r\nHost: early-end.example:${tcpPort}\r\n\r\n`)
+  await Promise.race([
+    gates['early-end.example'].entered.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('early-end DNS did not enter')), 3000)),
+  ])
+  await new Promise(resolve => endSock.write('early-tunnel-before-end', resolve))
+  endSock.end()
+  await Promise.race([
+    endClosed.promise,
+    new Promise(resolve => setTimeout(resolve, 120)),
+  ])
+  endDnsReleased = true
+  gates['early-end.example'].release.resolve()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  endSock.destroy()
+  assert.equal(dialCount, 0, 'CONNECT client that writes early data then calls end() during DNS must trigger zero outbound dials')
+  assert.equal(endClosedBeforeDns, true, 'proxy must detect early FIN after draining early CONNECT data before DNS resolves')
+
+  // 1b) Negative: client sends CONNECT, writes early tunnel bytes while DNS is gated, then calls destroy().
+  const destroySock = realConnect({ host: '127.0.0.1', port: guardPort })
+  destroySock.on('error', () => {})
+  destroySock.write(`CONNECT early-destroy.example:${tcpPort} HTTP/1.1\r\nHost: early-destroy.example:${tcpPort}\r\n\r\n`)
+  await Promise.race([
+    gates['early-destroy.example'].entered.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('early-destroy DNS did not enter')), 3000)),
+  ])
+  await new Promise(resolve => destroySock.write('early-tunnel-before-destroy', resolve))
+  destroySock.destroy()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  gates['early-destroy.example'].release.resolve()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(dialCount, 0, 'CONNECT client that writes early data then calls destroy() during DNS must trigger zero outbound dials')
+
+  // 2) Negative: client writes early tunnel data exceeding the 64 KiB cap while DNS is gated.
+  // Proxy must abort and close immediately before DNS resolves and trigger zero outbound dials.
+  const overflowSock = realConnect({ host: '127.0.0.1', port: guardPort })
+  overflowSock.on('error', () => {})
+  let overflowResp = ''
+  overflowSock.on('data', chunk => { overflowResp += chunk.toString('latin1') })
+  let overflowDnsReleased = false
+  let overflowClosedBeforeDns = false
+  const overflowClosed = Promise.withResolvers()
+  overflowSock.once('close', () => {
+    if (!overflowDnsReleased) overflowClosedBeforeDns = true
+    overflowClosed.resolve()
+  })
+  overflowSock.write(`CONNECT early-overflow.example:${tcpPort} HTTP/1.1\r\nHost: early-overflow.example:${tcpPort}\r\n\r\n`)
+  await Promise.race([
+    gates['early-overflow.example'].entered.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('early-overflow DNS did not enter')), 3000)),
+  ])
+  overflowSock.write(Buffer.alloc(65 * 1024, 0x61))
+  await Promise.race([
+    overflowClosed.promise,
+    new Promise(resolve => setTimeout(resolve, 200)),
+  ])
+  overflowDnsReleased = true
+  gates['early-overflow.example'].release.resolve()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  overflowSock.destroy()
+  assert.equal(dialCount, 0, 'oversized early CONNECT payload must abort without outbound dial')
+  assert.equal(overflowClosedBeforeDns, true, 'oversized early CONNECT payload must close connection before DNS resolves')
+  if (overflowResp.length > 0) {
+    assert.match(overflowResp, /^HTTP\/1\.1 413 /)
+  }
+
+  // 3) Positive: client stays connected, sending inline `head` + multi-chunk early tunnel data (including
+  // a 24 KiB block exercising backpressure drain) during DNS, then follow-up data after 200 Established.
+  // Upstream must receive `head + early + follow-up` in exact order with zero loss or duplication.
+  const inlineHead = Buffer.from('HEAD-1|')
+  const earlyPartA = Buffer.from('EARLY-2A|')
+  const earlyPartB = Buffer.alloc(24 * 1024, 0x45)
+  const followUp = Buffer.from('|FOLLOWUP-3-END')
+  const expectedFull = Buffer.concat([inlineHead, earlyPartA, earlyPartB, followUp])
+
+  const keepSock = realConnect({ host: '127.0.0.1', port: guardPort })
+  const headerDone = Promise.withResolvers()
+  const replyDone = Promise.withResolvers()
+  let responseHead = ''
+  const replyChunks = []
+  let headerParsed = false
+  keepSock.on('error', err => {
+    headerDone.reject(err)
+    replyDone.reject(err)
+  })
+  keepSock.on('data', chunk => {
+    if (!headerParsed) {
+      responseHead += chunk.toString('latin1')
+      const marker = responseHead.indexOf('\r\n\r\n')
+      if (marker !== -1) {
+        headerParsed = true
+        const statusLine = responseHead.slice(0, responseHead.indexOf('\r\n'))
+        const rest = responseHead.slice(marker + 4)
+        if (rest.length > 0) replyChunks.push(Buffer.from(rest, 'latin1'))
+        headerDone.resolve(statusLine)
+      }
+      return
+    }
+    replyChunks.push(chunk)
+  })
+  keepSock.on('end', () => replyDone.resolve(Buffer.concat(replyChunks).toString('utf8')))
+
+  keepSock.write(Buffer.concat([
+    Buffer.from(`CONNECT early-keep.example:${tcpPort} HTTP/1.1\r\nHost: early-keep.example:${tcpPort}\r\n\r\n`),
+    inlineHead,
+  ]))
+  await Promise.race([
+    gates['early-keep.example'].entered.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('early-keep DNS did not enter')), 3000)),
+  ])
+  await new Promise(resolve => keepSock.write(earlyPartA, resolve))
+  await new Promise(resolve => keepSock.write(earlyPartB, resolve))
+  await new Promise(resolve => setTimeout(resolve, 30))
+  gates['early-keep.example'].release.resolve()
+
+  const statusLine = await Promise.race([
+    headerDone.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('CONNECT 200 did not arrive')), 3000)),
+  ])
+  assert.match(statusLine, /^HTTP\/1\.1 200 /)
+  keepSock.write(followUp)
+  keepSock.end()
+
+  const ack = await Promise.race([
+    replyDone.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('upstream tunnel reply did not arrive')), 3000)),
+  ])
+  assert.equal(dialCount, 1, 'only the connected CONNECT tunnel should dial outbound')
+  assert.equal(receivedPayloads.length, 1)
+  assert.equal(receivedPayloads[0].length, expectedFull.length, 'upstream must receive exact byte count with no loss or duplication')
+  assert.ok(receivedPayloads[0].equals(expectedFull), 'upstream must receive head + early chunks + post-200 data in exact order')
+  assert.equal(ack, `ACK:${expectedFull.length}`)
+})

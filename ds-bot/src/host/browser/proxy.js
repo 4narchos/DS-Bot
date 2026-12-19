@@ -28,6 +28,7 @@ const HOP_BY_HOP = new Set([
 
 const OS_PROXY_CACHE_TTL_MS = 5_000
 const MAX_CONNECT_HEADER_BYTES = 16 * 1024
+const MAX_CONNECT_EARLY_DATA_BYTES = 64 * 1024
 const EMPTY_OS_PROXY = Object.freeze({ kind: 'none', http: null, https: null, socks: null, pacUrl: null, bypass: [] })
 let cachedOsProxy = null
 let cachedOsProxyAt = 0
@@ -613,6 +614,29 @@ function connectVerifiedTarget({
     }
 
     startNext()
+  })
+}
+
+function waitForWritableDrain(targetSocket, peerSocket) {
+  return new Promise(resolve => {
+    if (targetSocket.destroyed || targetSocket.writableEnded || peerSocket.destroyed) {
+      resolve(false)
+      return
+    }
+    const cleanup = () => {
+      targetSocket.off('drain', onDrain)
+      targetSocket.off('error', onAbort)
+      targetSocket.off('close', onAbort)
+      peerSocket.off('error', onAbort)
+      peerSocket.off('close', onAbort)
+    }
+    const onDrain = () => { cleanup(); resolve(true) }
+    const onAbort = () => { cleanup(); resolve(false) }
+    targetSocket.once('drain', onDrain)
+    targetSocket.once('error', onAbort)
+    targetSocket.once('close', onAbort)
+    peerSocket.once('error', onAbort)
+    peerSocket.once('close', onAbort)
   })
 }
 
@@ -1568,123 +1592,82 @@ export async function createBrowserGuardProxy({
   )
 
   server.on('connect', async (req, clientSocket, head) => {
-    // Node's `http.Server` enables `allowHalfOpen: true`, so a CONNECT client that
-    // disconnects during DNS or upstream dial emits `end` (`readableEnded = true`)
-    // without setting `destroyed = true` or firing `close`. Destroy on early `end`
-    // before the tunnel starts, then detach once `200 Connection Established` is sent
-    // so legitimate half-closed tunnels continue working normally.
-    let clientEndedBeforeTunnel = false
-    const onClientEarlyEnd = () => {
-      clientEndedBeforeTunnel = true
-      if (!clientSocket.destroyed) clientSocket.destroy()
-    }
-    clientSocket.once('end', onClientEarlyEnd)
-    const isClientGone = () => closed || clientEndedBeforeTunnel || clientSocket.destroyed || clientSocket.readableEnded
     trackSocket(clientSocket)
-    if (isClientGone()) {
-      clientSocket.off('end', onClientEarlyEnd)
+    if (closed || clientSocket.destroyed || clientSocket.readableEnded) {
       clientSocket.destroy()
       return
     }
     if (!isLoopbackRemote(clientSocket.remoteAddress)) {
-      clientSocket.off('end', onClientEarlyEnd)
       clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
     }
     const target = parseAuthority(req.url, 443)
     if (!target) {
-      clientSocket.off('end', onClientEarlyEnd)
       clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
-    const targetUrl = `https://${formatHostForAuthority(target.host)}:${target.port}/`
-    const upstreamRoute = await resolveRoute('https:', target.host, targetUrl)
-    if (isClientGone()) {
-      clientSocket.off('end', onClientEarlyEnd)
-      return
-    }
-    if (upstreamRoute.kind === 'error') {
-      clientSocket.off('end', onClientEarlyEnd)
-      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nX-DS-Bot-Proxy-Error: unsupported-upstream-proxy\r\nConnection: close\r\n\r\n')
-      return
-    }
-    const pinned = await resolveTargetForRoute(target.host, upstreamRoute)
-    if (isClientGone()) {
-      clientSocket.off('end', onClientEarlyEnd)
-      return
-    }
-    if (!pinned.ok) {
-      clientSocket.off('end', onClientEarlyEnd)
-      const line = pinned.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
-      clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
-      return
-    }
-
-    const upstreamProxy = upstreamRoute.kind !== 'direct' ? upstreamRoute : null
-    if (upstreamProxy) {
-      const pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
-      if (isClientGone()) {
-        clientSocket.off('end', onClientEarlyEnd)
-        return
-      }
-      if (!pinnedUpstream.ok) {
-        clientSocket.off('end', onClientEarlyEnd)
-        const line = pinnedUpstream.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
-        clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
-        return
-      }
-      try {
-        const tunnel = await openTunnelForRoute({
-          route: upstreamProxy,
-          pinnedUpstream,
-          pinnedTarget: pinned,
-          targetHost: target.host,
-          targetPort: target.port,
-          cancelSource: clientSocket,
-          isCancelled: isClientGone,
-        })
-        clientSocket.off('end', onClientEarlyEnd)
-        if (isClientGone()) {
-          tunnel.socket.destroy()
-          return
-        }
-        if (tunnel.socket.destroyed) {
-          tunnel.socket.destroy()
-          clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
-          return
-        }
-        tunnel.socket.on('error', () => {
-          if (!clientSocket.destroyed) clientSocket.destroy()
-          if (!tunnel.socket.destroyed) tunnel.socket.destroy()
-        })
-        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        if (head?.length) tunnel.socket.write(head)
-        if (tunnel.head?.length) clientSocket.write(tunnel.head)
-        clientSocket.pipe(tunnel.socket)
-        tunnel.socket.pipe(clientSocket)
-        clientSocket.once('close', () => tunnel.socket.destroy())
-      } catch (error) {
-        clientSocket.off('end', onClientEarlyEnd)
-        if (!isClientGone()) {
-          clientSocket.end(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
-        }
-      }
-      return
-    }
-
-    try {
-      const upstreamSocket = await connectVerifiedTarget({
-        addresses: pinned.addresses,
-        port: target.port,
-        fallbackDelayMs: connectFallbackDelayMs,
-        timeoutMs: effectiveConnectTimeoutMs,
-        connectSocket,
-        trackSocket,
-        trackInflight,
-        cancelSource: clientSocket,
-        isCancelled: isClientGone,
+    const initialHead = head?.length ? head : null
+    if ((initialHead?.length ?? 0) > MAX_CONNECT_EARLY_DATA_BYTES) {
+      clientSocket.end('HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n', () => {
+        if (!clientSocket.destroyed) clientSocket.destroy()
       })
+      return
+    }
+
+    // Node's `http.Server` enables `allowHalfOpen: true`, so a CONNECT client that
+    // disconnects during routing, DNS, or upstream dial emits `end` (`readableEnded`)
+    // without destroying the socket — and if the client also wrote early tunnel data
+    // before disconnecting, Node will not emit `end` until those bytes are consumed.
+    // Drain and cap early tunnel data while waiting so FIN triggers `end` immediately,
+    // then flush `head` + buffered chunks in order before handing off to `pipe()`.
+    let clientEndedBeforeTunnel = false
+    let earlyBytes = initialHead?.length ?? 0
+    const earlyChunks = []
+    let earlyActive = true
+
+    function cleanupEarlyConnect() {
+      if (!earlyActive) return
+      earlyActive = false
+      if (!clientSocket.destroyed) clientSocket.pause()
+      clientSocket.off('data', onClientEarlyData)
       clientSocket.off('end', onClientEarlyEnd)
+      clientSocket.off('close', cleanupEarlyConnect)
+      earlyChunks.length = 0
+    }
+    function onClientEarlyEnd() {
+      clientEndedBeforeTunnel = true
+      cleanupEarlyConnect()
+      if (!clientSocket.destroyed) clientSocket.destroy()
+    }
+    function onClientEarlyData(chunk) {
+      if (!earlyActive) return
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      if (buf.length === 0) return
+      if (earlyBytes + buf.length > MAX_CONNECT_EARLY_DATA_BYTES) {
+        clientEndedBeforeTunnel = true
+        cleanupEarlyConnect()
+        if (!clientSocket.destroyed) {
+          if (clientSocket.writable && !clientSocket.writableEnded) {
+            clientSocket.end('HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n', () => {
+              if (!clientSocket.destroyed) clientSocket.destroy()
+            })
+          } else {
+            clientSocket.destroy()
+          }
+        }
+        return
+      }
+      earlyBytes += buf.length
+      earlyChunks.push(buf)
+    }
+
+    const isClientGone = () => closed || clientEndedBeforeTunnel || clientSocket.destroyed || clientSocket.readableEnded
+    const bridgeConnectTunnel = async (upstreamSocket, upstreamHead) => {
+      // Pause before detaching the temporary listener so bytes arriving during handoff
+      // stay queued in `clientSocket` and flush strictly after `head` + `earlyChunks`.
+      if (!clientSocket.destroyed) clientSocket.pause()
+      const bufferedEarly = earlyChunks.slice()
+      cleanupEarlyConnect()
       if (isClientGone()) {
         upstreamSocket.destroy()
         return
@@ -1698,16 +1681,110 @@ export async function createBrowserGuardProxy({
         if (!clientSocket.destroyed) clientSocket.destroy()
         if (!upstreamSocket.destroyed) upstreamSocket.destroy()
       })
+      clientSocket.once('close', () => {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+      })
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      if (head?.length) upstreamSocket.write(head)
-      clientSocket.pipe(upstreamSocket)
+      if (upstreamHead?.length) clientSocket.write(upstreamHead)
       upstreamSocket.pipe(clientSocket)
-      clientSocket.once('close', () => upstreamSocket.destroy())
-    } catch (error) {
-      clientSocket.off('end', onClientEarlyEnd)
-      if (!isClientGone()) {
-        clientSocket.end(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+
+      const prePipeChunks = initialHead ? [initialHead, ...bufferedEarly] : bufferedEarly
+      for (const chunk of prePipeChunks) {
+        if (closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded) {
+          if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+          if (!clientSocket.destroyed && !upstreamSocket.readableEnded) clientSocket.destroy()
+          return
+        }
+        if (!upstreamSocket.write(chunk)) {
+          const drained = await waitForWritableDrain(upstreamSocket, clientSocket)
+          if (!drained || closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded) {
+            if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+            if (!clientSocket.destroyed && !upstreamSocket.readableEnded) clientSocket.destroy()
+            return
+          }
+        }
       }
+      if (closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded) {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+        if (!clientSocket.destroyed && !upstreamSocket.readableEnded) clientSocket.destroy()
+        return
+      }
+      clientSocket.pipe(upstreamSocket)
+    }
+
+    clientSocket.once('end', onClientEarlyEnd)
+    clientSocket.once('close', cleanupEarlyConnect)
+    clientSocket.on('data', onClientEarlyData)
+
+    try {
+      const targetUrl = `https://${formatHostForAuthority(target.host)}:${target.port}/`
+      const upstreamRoute = await resolveRoute('https:', target.host, targetUrl)
+      if (isClientGone()) return
+      if (upstreamRoute.kind === 'error') {
+        cleanupEarlyConnect()
+        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nX-DS-Bot-Proxy-Error: unsupported-upstream-proxy\r\nConnection: close\r\n\r\n')
+        return
+      }
+      const pinned = await resolveTargetForRoute(target.host, upstreamRoute)
+      if (isClientGone()) return
+      if (!pinned.ok) {
+        cleanupEarlyConnect()
+        const line = pinned.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
+        clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
+        return
+      }
+
+      const upstreamProxy = upstreamRoute.kind !== 'direct' ? upstreamRoute : null
+      if (upstreamProxy) {
+        const pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
+        if (isClientGone()) return
+        if (!pinnedUpstream.ok) {
+          cleanupEarlyConnect()
+          const line = pinnedUpstream.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
+          clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
+          return
+        }
+        try {
+          const tunnel = await openTunnelForRoute({
+            route: upstreamProxy,
+            pinnedUpstream,
+            pinnedTarget: pinned,
+            targetHost: target.host,
+            targetPort: target.port,
+            cancelSource: clientSocket,
+            isCancelled: isClientGone,
+          })
+          await bridgeConnectTunnel(tunnel.socket, tunnel.head)
+        } catch (error) {
+          cleanupEarlyConnect()
+          if (!isClientGone()) {
+            clientSocket.end(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+          }
+        }
+        return
+      }
+
+      try {
+        const upstreamSocket = await connectVerifiedTarget({
+          addresses: pinned.addresses,
+          port: target.port,
+          fallbackDelayMs: connectFallbackDelayMs,
+          timeoutMs: effectiveConnectTimeoutMs,
+          connectSocket,
+          trackSocket,
+          trackInflight,
+          cancelSource: clientSocket,
+          isCancelled: isClientGone,
+        })
+        await bridgeConnectTunnel(upstreamSocket, null)
+      } catch (error) {
+        cleanupEarlyConnect()
+        if (!isClientGone()) {
+          clientSocket.end(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+        }
+      }
+    } finally {
+      cleanupEarlyConnect()
     }
   })
 
