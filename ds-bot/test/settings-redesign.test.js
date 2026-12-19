@@ -493,7 +493,7 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
     assert.equal(textOf(findAll(home, n => n.type === 'h2')[0]), 'Overview')
     const nav = findAll(home, n => n.type === 'nav' && n.props?.className === 'bt-settings-nav')[0]
     const labels = findAll(nav, n => n.props?.className === 'bt-settings-label').map(textOf)
-    assert.deepEqual(labels, ['Overview', 'General', 'Appearance', 'Models', 'Team', 'Connect', 'Tools', 'Plugins', 'Usage', 'About DS Bot'])
+    assert.deepEqual(labels, ['Overview', 'General', 'Appearance', 'Models', 'Team', 'Extensions', 'Connect', 'Tools', 'Usage', 'About DS Bot'])
     // Team shows its count; About shows an update when one is out.
     assert.equal(textOf(findAll(nav, n => n.props?.className === 'bt-settings-count')[0]), '2')
     assert.equal(textOf(findAll(nav, n => n.props?.className === 'bt-settings-chip')[0]), 'Update')
@@ -523,7 +523,8 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
       ['bots', 'Team', 'Bots'],
       ['groups', 'Team', 'Group chats'],
       ['schedules', 'Team', 'Scheduled tasks'],
-      ['connectors', 'Connect', 'Connectors'],
+      ['plugins', 'Extensions', 'Plugins'],
+      ['connectors', 'Extensions', 'Connectors'],
       ['im', 'Connect', 'IM'],
       ['phone', 'Connect', 'Phone'],
       ['api', 'Connect', 'API'],
@@ -630,7 +631,7 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
 
     desktopSlotCalls.length = 0
     const diagTree = renderPage('plugins', 'diagnostics:shell', { dsh: desktopDshStub })
-    assert.equal(textOf(findAll(diagTree, n => n.type === 'h2')[0]), 'Plugins')
+    assert.equal(textOf(findAll(diagTree, n => n.type === 'h2')[0]), 'Extensions')
     const diagCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'engine-diagnostics')
     assert.ok(diagCall, 'Plugins renders engine-diagnostics slot')
     assert.equal(diagCall.props.subTarget, 'shell')
@@ -638,7 +639,7 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
 
     desktopSlotCalls.length = 0
     const legacyDiagTree = renderPage('dsh', 'plugins:agent-loop', { dsh: desktopDshStub })
-    assert.equal(textOf(findAll(legacyDiagTree, n => n.type === 'h2')[0]), 'Plugins')
+    assert.equal(textOf(findAll(legacyDiagTree, n => n.type === 'h2')[0]), 'Extensions')
     const legacyDiagCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'engine-diagnostics')
     assert.equal(legacyDiagCall?.props?.subTarget, 'agent-loop')
 
@@ -1352,8 +1353,8 @@ test('Overview fixes a missing API key in place, marks the Bots it stops, and su
     const tiles = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-ov-tile')
     const value = at => textOf(findAll(tiles[at], n => n.props?.className === 'bt-ov-value')[0])
     assert.equal(value(0), '1models')
-    assert.equal(value(3), '3.5Ktokens')
     assert.equal(value(4), '1active')
+    assert.equal(value(6), '3.5Ktokens')
 
     // Bot models' offer lists only the Bots that would move, and none shows when none would.
     const offerOf = ref => {
@@ -2029,8 +2030,9 @@ test('readOnly roster disables mutating controls across all Settings pages while
       assert.equal(findAll(groupForm, n => n.type === 'button' && n.props?.className === 'bt-gs-who')[0]?.props?.disabled, undefined, 'Member chat navigation stays enabled')
 
       // Connect & Tools pages: mutating controls disabled while search/filter/show stay enabled.
-      const conn = await open('connectors')
-      assert.equal(findAll(conn.tree, n => n.type === 'button' && textOf(n).includes('Custom'))[0]?.props?.disabled, true)
+      const extensions = await open('connectors')
+      assert.equal(findAll(extensions.tree, n => n.type === 'button' && textOf(n).includes('Custom'))[0]?.props?.disabled, true)
+      const conn = await open('im')
       assert.equal(findAll(conn.tree, n => n.type === 'button' && textOf(n) === 'Allow')[0]?.props?.disabled, true, 'IM Allow disabled')
       assert.equal(findAll(conn.tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Phone access')[0]?.props?.disabled, true)
 

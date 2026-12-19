@@ -3,7 +3,9 @@
 import { modelLine, modelName } from './bot-models-page.js'
 import { isLocalRoute } from './agent-routes.js'
 import { shortcutsForHost } from './shortcuts-model.js'
+import { pluginText, shownPlugins } from './plugin-text.js'
 import { layoutOf } from './themes.js'
+import { IM_PLATFORMS } from '../shared/im-platforms.js'
 import { t } from './i18n.js'
 
 // Every Settings page and real setting control, with English and Chinese keywords and
@@ -63,7 +65,7 @@ export const SEARCH_ENTRIES = [
   { id: 'density', label: 'Density', group: 'Appearance', page: 'appearance', icon: 'appearance', settingId: 'density', keywords: 'density compact standard roomy spacing layout 密度 紧凑 标准 宽松 界面间距' },
   { id: 'window-background', label: 'Window background', group: 'Appearance', page: 'appearance', icon: 'appearance', settingId: 'window-background', keywords: 'background wallpaper picture image gradient blur dim opacity surface 窗口背景 背景图片 壁纸 渐变 模糊 暗化 透明度' },
   { id: 'window-material', label: 'Window material', group: 'Appearance', section: 'Window background', page: 'appearance', icon: 'appearance', settingId: 'window-material', requiresOwnWindow: true, keywords: 'window material mica vibrancy acrylic translucent glass blur 窗口材质 毛玻璃 半透明 磨砂 透明效果' },
-  { id: 'layout', label: 'Message layout', group: 'Appearance', section: 'Messages', page: 'appearance', icon: 'appearance', settingId: 'message-layout', keywords: 'message layout bubble flat width 消息布局 气泡 平铺 排版' },
+  { id: 'layout', label: 'Message layout', group: 'Appearance', section: 'Messages', page: 'appearance', icon: 'appearance', settingId: 'message-layout', keywords: 'message layout bubble flat width 消息布局 气泡 平铺 排版 text width 正文宽度' },
   { id: 'bubble-width', label: 'Bubble width', group: 'Appearance', section: 'Messages', page: 'appearance', icon: 'appearance', settingId: 'bubble-width', keywords: 'bubble width message max width 气泡宽度 消息宽度 宽度' },
   { id: 'text-width', label: 'Text width', group: 'Appearance', section: 'Messages', page: 'appearance', icon: 'appearance', settingId: 'text-width', requiresFlatLayout: true, keywords: 'text width flat width reading column 正文宽度 文本宽度 平铺宽度' },
   { id: 'show-thinking', label: 'Show thinking', group: 'Appearance', section: 'Messages', page: 'appearance', icon: 'appearance', settingId: 'show-thinking', keywords: 'show thinking reasoning chain of thought thought process 显示思考过程 思考过程 推理过程 思维链' },
@@ -93,7 +95,7 @@ export const SEARCH_ENTRIES = [
   { id: 'schedules', label: 'Scheduled tasks', group: 'Team', page: 'schedules', icon: 'schedules', isPage: true, keywords: 'cron timer automation schedule task 定时任务 计划任务 周期 自动执行' },
 
   // Connect
-  { id: 'connectors', label: 'Connectors', group: 'Connect', page: 'connectors', icon: 'connectors', isPage: true, keywords: 'github mail email mailbox notion figma linear slack mcp 连接器 邮箱 应用 集成' },
+  { id: 'connectors', label: 'Connectors', group: 'Extensions', page: 'connectors', icon: 'connectors', isPage: true, keywords: 'github mail email mailbox notion figma linear slack mcp 连接器 邮箱 应用 集成' },
   { id: 'im', label: 'IM', group: 'Connect', page: 'im', icon: 'im', isPage: true, keywords: 'wechat weixin feishu dingtalk wecom qq telegram discord slack 微信 飞书 钉钉 企微 企业微信 聊天软件 即时通讯' },
   { id: 'phone', label: 'Phone', group: 'Connect', page: 'phone', icon: 'phone', isPage: true, keywords: 'mobile app qr relay tailscale ssh android ios remote 手机 二维码 远控 配对 移动端' },
   { id: 'phone-access', label: 'Phone access', group: 'Connect', section: 'Phone', page: 'phone', icon: 'phone', settingId: 'phone-access', keywords: 'phone access remote enable mobile 手机访问 开启手机远控 远程访问' },
@@ -127,7 +129,7 @@ export const SEARCH_ENTRIES = [
   { id: 'secret-providers', label: 'Shell & external providers', group: 'Tools', section: 'Secrets', page: 'secrets', icon: 'secrets', settingId: 'secret-providers', keywords: '1password op cli env shell external secret provider 外部密钥源 环境变量' },
 
   // Plugins & Usage
-  { id: 'plugins', label: 'Plugins', group: 'Plugins', page: 'plugins', icon: 'plugins', isPage: true, keywords: 'plugin extension browser bot browser mcp registry catalog diagnostics shell bash agent loop 插件 扩展 浏览器 市场 仓库 诊断 命令执行 运行' },
+  { id: 'plugins', label: 'Plugins', group: 'Extensions', page: 'plugins', icon: 'plugins', isPage: true, keywords: 'plugin extension browser bot browser mcp registry catalog diagnostics shell bash agent loop 插件 扩展 浏览器 市场 仓库 诊断 命令执行 运行' },
   { id: 'usage', label: 'Usage', group: 'Usage', page: 'usage', icon: 'usage', isPage: true, keywords: 'tokens cost stats chart spend 用量 统计 消耗 费用' },
 
   // About, Privacy, Feedback
@@ -203,9 +205,11 @@ const ENGINE_DIAGNOSTICS_SEARCH_ENTRIES = [
 
 const PER_KIND = 6
 const MAX_SETTING_HITS = 16
+// The least score of a match in the title itself.
+const TITLE_SCORE = 58
 
 const CJK_RE = /[\u4e00-\u9fff]/
-const ZH_FILLER_RE = /^(?:怎么|如何|在哪儿?|哪里|请问|我想|我要|帮我|把)+|^(?:设置|修改|更改|调整|改变|切换|开启|打开|启用|关闭|禁用|取消|停用|查看|配置|换一下|换个|改一下|调一下|调大|调小|改|换)+|(?:怎么设置|在哪里|在哪|怎么改|怎么开|怎么关|调大|调小|变大|变小|大一点|小一点|开关|功能|选项|一下)$/g
+const ZH_FILLER_RE = /^(?:怎么|如何|在哪儿?|哪里|请问|我想|我要|帮我|把)+|^(?:设置|修改|更改|调整|改变|切换|开启|打开|启用|关闭|关掉|关上|禁用|取消|停用|不要|查看|配置|换一下|换个|换成|改一下|改成|设为|设成|调一下|调成|调到|调大|调小|改|换)+|(?:怎么设置|在哪里|在哪|怎么改|怎么开|怎么关|调大|调小|变大|变小|大一点|小一点|关掉|关闭|打开|开启|开关|功能|选项|一下)$/g
 
 const normalize = text => String(text ?? '')
   .toLowerCase()
@@ -477,18 +481,49 @@ export function settingEntries({ roster, extra = [], dsh = null, pageAvailable =
   return [...baseSettings, ...dshExtraEntries, ...dshGeneralEntries, ...engineEntries, ...shortcutEntries]
 }
 
+/**
+ * Each app, plugin, IM platform and model provider by its own name, so "connect GitHub"
+ * leads to GitHub and not to a list that has it somewhere.
+ * @param {any} context - the search's own, with `device.plugins` once the catalog was read
+ */
+export function entityEntries({ roster, dsh, device, pageAvailable = () => true }) {
+  const entry = (kind, id, title, group, page, rest) => {
+    const { words = '', ...more } = rest
+    return { id: `${kind}:${id}`, kind, title, meta: t(group), page, ...more, haystack: normalize(`${title} ${words}`) }
+  }
+  const apps = (roster.connectors?.connectors ?? []).filter(app => app.id !== 'mail')
+  const providers = new Map((roster.models ?? []).filter(model => model.provider && !isLocalRoute(model.ref)).map(model => [model.provider, model.providerName ?? model.provider]))
+  const mail = roster.connectors ? [entry('app', 'mail', t('Mailbox'), 'Connectors', 'connectors', { only: 'mail', words: 'mailbox mail email imap gmail qq 163 126 icloud 邮箱 邮件' })] : []
+  return [
+    ...mail,
+    ...apps.map(app => entry('app', app.id, app.name, 'Connectors', 'connectors', { only: app.id, words: app.id })),
+    ...shownPlugins(device?.plugins, { ownWindow: dsh?.ownWindow }).filter(plugin => plugin.id !== 'builtin:readonly')
+      .map(plugin => entry('plugin', plugin.id, pluginText(plugin, 'name') || plugin.id, 'Plugins', 'plugins', { only: plugin.id, words: `${plugin.name ?? ''} ${plugin.packageName ?? ''}` })),
+    ...(roster.im?.platforms ?? []).flatMap((id) => {
+      const platform = IM_PLATFORMS.find(one => one.id === id)
+      return platform ? [entry('im', id, t(platform.name), 'IM', 'im', { only: id, words: `${platform.name} ${id}` })] : []
+    }),
+    ...(pageAvailable('models') ? [...providers].map(([id, name]) => entry('provider', id, name, 'Providers', 'models', { target: `provider:${id}`, words: `${id} api key` })) : []),
+  ]
+}
+
 // The hits for one query, in the order the list shows them: settings (exact/title hits before
-// keyword-only hits), Bots, group chats, then models with the batch switch beside each one.
+// keyword-only hits), apps and plugins, Bots, group chats, then models with the batch switch
+// beside each one.
 export function searchHits(query, context) {
   const plan = buildQueryPlan(query)
   if (plan.tokens.length === 0) return []
   const { roster } = context
+  const named = text => matchesTokens(text, plan.tokens) || (plan.core !== '' && text.includes(plan.core))
+  const entities = entityEntries(context).filter(entry => named(entry.haystack)).slice(0, PER_KIND)
+  // A page that came up for a word in its keywords gives way to the thing of that name.
+  const covered = new Set(entities.map(entry => entry.page))
   const scoredSettings = settingEntries(context)
     .map((entry, order) => ({ entry, score: matchSetting(entry, plan), order }))
-    .filter(item => item.score >= 0)
+    .filter(item => item.score >= 0 && !(item.entry.isPage && item.score < TITLE_SCORE && covered.has(item.entry.page)))
     .sort((a, b) => (b.score - a.score) || (a.order - b.order))
     .slice(0, MAX_SETTING_HITS)
-    .map(item => item.entry)
+  const settingsIn = close => scoredSettings.filter(item => (item.score >= TITLE_SCORE) === close).map(item => item.entry)
 
   const bots = (roster.bots ?? []).map(bot => ({
     id: `bot:${bot.id}`, kind: 'bot', bot, title: bot.name, meta: modelLine(bot, roster), page: 'bots', target: bot.id,
@@ -508,9 +543,10 @@ export function searchHits(query, context) {
       // one already on the model.
       const movers = (roster.bots ?? []).filter(bot => !isLocalRoute(bot.model ?? bot.appliedModel) && (bot.model ?? bot.appliedModel) !== entry.ref)
       return [
-        { id: `model:${entry.ref}`, kind: 'model', title: entry.name ?? entry.ref, meta: entry.providerName ?? entry.ref.split('/')[0], page: 'models', icon: 'models' },
+        { id: `model:${entry.ref}`, kind: 'model', title: entry.name ?? entry.ref, meta: entry.providerName ?? entry.ref.split('/')[0], page: 'models', target: entry.provider ? `provider:${entry.provider}` : undefined, icon: 'models' },
         movers.length > 0 ? { id: `switch:${entry.ref}`, kind: 'action', title: t('Switch Bots to {model}…', { model: name }), meta: t('Bot models'), page: 'bot-models', target: entry.ref } : null,
       ].filter(Boolean)
     })
-  return [...scoredSettings, ...bots, ...rooms, ...models]
+  // What has the words in its own name comes before what only has them in its keywords.
+  return [...settingsIn(true), ...entities, ...settingsIn(false), ...bots, ...rooms, ...models]
 }

@@ -83,8 +83,8 @@ const SECTION_TOURS = {
     },
   ],
   connectors: [
-    { target: 'conn-search', title: 'Search connectors', cue: 'Search an app here, or click "+ Custom" to add your own MCP server.' },
     { target: 'conn-grid', title: 'Connectors', cue: 'Click "Connect" on any card to sign in or paste credentials.' },
+    { target: 'conn-custom', title: 'Custom', cue: 'Click "+ Custom" to add your own MCP server.' },
   ],
   im: [
     { target: 'im-platforms', title: 'Add an IM bot', cue: 'Click a platform below and follow its steps to bind a Bot.' },

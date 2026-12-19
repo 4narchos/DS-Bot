@@ -18,6 +18,7 @@ const { outputFiles } = await build({
     contents: `
       export { SettingsDialog, isFrontPage } from './src/client/settings-home.js'
       export { intentCatalog, intentSpecs, mergeParts, planRows, previewRows, saveChanges, settingControls } from './src/client/settings-intent-model.js'
+      export { liveBlocks } from './src/client/settings-live.js'
       export { TOUR_SEEN_KEY } from './src/client/settings-tour.js'
       export { drawRimMap } from './src/client/ui/liquid.js'
     `,
@@ -45,7 +46,7 @@ after(() => window.close())
 const loaded = { exports: {} }
 new Function('module', 'exports', 'require', outputFiles[0].text)(loaded, loaded.exports, id => (
   id === 'react' ? React : id === 'react-dom' ? ReactDOM : id === '@deepseek-ai/dsh-client-ui-primitives' ? { IconSettingsOutlineMedium: () => null } : req(id)))
-const { SettingsDialog, TOUR_SEEN_KEY, drawRimMap, intentCatalog, intentSpecs, isFrontPage, mergeParts, planRows, previewRows, saveChanges, settingControls } = loaded.exports
+const { SettingsDialog, TOUR_SEEN_KEY, drawRimMap, intentCatalog, intentSpecs, isFrontPage, liveBlocks, mergeParts, planRows, previewRows, saveChanges, settingControls } = loaded.exports
 window.localStorage.setItem(TOUR_SEEN_KEY, '1')
 const { createRoot } = await import('react-dom/client')
 
@@ -80,7 +81,7 @@ async function open({ plan = () => ({ items: [], note: '' }), roster = makeRoste
       await act(async () => draw())
     },
   }
-  const draw = () => root.render(React.createElement(SettingsDialog, { page, id: null, roster: state, actions }))
+  const draw = () => root.render(React.createElement(SettingsDialog, { page, id: null, roster: state, actions, useUpdate: pick => pick({}) }))
   await act(async () => draw())
   const $ = selector => window.document.querySelector(selector)
   const wait = ms => act(async () => { await new Promise(done => setTimeout(done, ms)) })
@@ -199,15 +200,19 @@ test('Escape goes back one step at a time and stops a request under way', async 
   assert.equal(ui.$('.bt-intent-input').value, 'dark', 'the words stay for another try')
   assert.equal(ui.closed(), 0)
   await ui.escape()
+  assert.equal(ui.$('.bt-intent-input').value, '', 'then the words go')
+  assert.equal(ui.closed(), 0)
+  await ui.escape()
   assert.equal(ui.closed(), 1)
 })
 
-test('one place to go opens its page; every page is one click away', async () => {
-  const plan = ({ settings }) => ({ items: [{ id: settings.find(spec => spec.kind === 'open' && /secrets|usage|models/i.test(spec.name)).id }], note: '' })
+test('one place to go opens right there; every page is one click away', async () => {
+  const plan = ({ settings }) => ({ items: [{ id: settings.find(spec => spec.kind === 'open' && /secrets/i.test(spec.name)).id }], note: '' })
   const ui = await open({ plan })
-  await ui.type('where are my models')
+  await ui.type('where do my tokens live')
   await ui.enter()
-  assert.ok(ui.$('.bt-settings'))
+  assert.equal(ui.$('.bt-settings'), null, 'the pages stay closed')
+  assert.ok(ui.$('.bt-live[data-open] .bt-live-page'), 'the page is open in the list')
   await ui.close()
   const all = await open()
   await all.click('.bt-intent-go')
@@ -290,12 +295,12 @@ test('a letter typed anywhere goes to the input, but not from a field, an open m
   const ui = await open()
   await ui.click('.bt-intent-go')
   const input = ui.$('.bt-intent-input')
-  assert.equal(window.document.activeElement, input, 'the button that opened the pages hands the keyboard back')
+  assert.ok(window.document.activeElement === input, 'the button that opened the pages hands the keyboard back')
   const key = (target, init) => act(async () => { target.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true, ...init })) })
   const away = () => act(async () => { input.blur() })
   await away()
   await key(window.document.body)
-  assert.equal(window.document.activeElement, input)
+  assert.ok(window.document.activeElement === input)
   for (const init of [{ metaKey: true }, { ctrlKey: true }, { key: ' ' }, { key: 'Tab' }]) {
     await away()
     await key(window.document.body, init)
@@ -317,7 +322,7 @@ test('the arrows walk from the input down the rows and back', async () => {
   await key('ArrowDown')
   assert.ok(window.document.activeElement.closest('.bt-intent-item'))
   await key('ArrowUp')
-  assert.equal(window.document.activeElement, ui.$('.bt-intent-input'))
+  assert.ok(window.document.activeElement === ui.$('.bt-intent-input'))
 })
 
 test('a theme color changes a copy of a built-in theme, and the old color back drops the copy', async () => {
@@ -385,6 +390,60 @@ test('every clause of a long sentence gets its own row', () => {
   const context = { roster: makeRoster(), actions: {}, extra: [], hasSurface: true, pageAvailable: () => true }
   const ids = previewRows('font size, show thinking', context, intentCatalog(context)).map(row => row.id)
   assert.deepEqual(ids, ['font-size', 'show-thinking'])
+})
+
+const withApps = {
+  connectors: { connectors: [{ id: 'github', name: 'GitHub', state: 'off' }, { id: 'slack', name: 'Slack', state: 'off' }], mail: { accounts: [] } },
+  im: { platforms: ['slack', 'telegram'], connections: [] },
+}
+const found = (text, roster = makeRoster(withApps)) => {
+  const context = { roster, actions: { providers: async () => {} }, extra: [], hasSurface: true, pageAvailable: () => true }
+  return previewRows(text, context, intentCatalog(context)).map(row => row.id)
+}
+
+test('a name in full brings what has it and nothing else', () => {
+  assert.deepEqual(found('GitHub'), ['go:app:github'])
+  assert.deepEqual(found('slack'), ['go:app:slack', 'go:im:slack'])
+  assert.deepEqual(found('font size'), ['font-size'])
+  assert.deepEqual(found('Chief'), ['go:bot:chief'])
+})
+
+test('the figure in a wish is a value, not a word to look for', () => {
+  assert.deepEqual(found('font size 16'), ['font-size'])
+  assert.deepEqual(found('font size 16, line height 1.8'), ['font-size', 'line-height'])
+})
+
+test('rows of one page share one live copy of it; a thing and a page stand alone', () => {
+  const places = new Map([
+    ['a', { id: 'a', settingId: 'a', page: 'api' }], ['b', { id: 'b', settingId: 'b', page: 'api' }],
+    ['t', { id: 't', only: 'github', page: 'connectors' }], ['p', { id: 'p', page: 'secrets', isPage: true }],
+  ])
+  const blocks = liveBlocks([{ id: 'a' }, { id: 'c' }, { id: 't' }, { id: 'b' }, { id: 'p' }, { id: 'gone' }], { controls: new Map([['c', {}]]), places })
+  assert.deepEqual(blocks.map(({ kind, hits }) => [kind, hits?.map(hit => hit.id)]), [['settings', ['a', 'b']], ['control', undefined], ['thing', undefined], ['page', undefined]])
+})
+
+test('an app is connected from its own row, with no page around it', async () => {
+  const ui = await open({ roster: makeRoster(withApps) })
+  await ui.type('github')
+  await ui.wait(220)
+  assert.equal(ui.text('.bt-intent-item').length, 1)
+  assert.equal(ui.$('.bt-settings-main'), null)
+  assert.ok([...window.document.querySelectorAll('.bt-live button')].some(button => button.textContent === 'Connect'))
+  assert.equal(ui.$('.bt-app-bar'), null, 'the rest of the Connectors page stays away')
+})
+
+test('a page opens in the list and its links stay there', async () => {
+  const ui = await open({ roster: makeRoster({ secrets: [] }) })
+  await ui.type('about ds bot')
+  await ui.wait(220)
+  assert.ok(ui.$('.bt-live[data-open] .bt-about-hero'))
+  await act(async () => { [...window.document.querySelectorAll('.bt-live .bt-set-row')].find(row => row.textContent.startsWith('Report a problem')).querySelector('button').click() })
+  assert.equal(ui.$('.bt-live-page').dataset.page, 'feedback')
+  assert.equal(ui.$('.bt-settings-main'), null)
+  await ui.click('.bt-live-back')
+  assert.equal(ui.$('.bt-live-page').dataset.page, 'about')
+  await ui.click('.bt-live-head')
+  assert.equal(ui.$('.bt-live-page'), null, 'the same row folds it away')
 })
 
 test('one refused batch leaves the others saved', async () => {

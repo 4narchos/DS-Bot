@@ -1,13 +1,14 @@
 // What the Settings input can change by itself (docs/plans/2026-12-18-settings-intent.md):
 // each control knows its current value, how it is drawn and how it is saved. A setting
-// without a control here is a place to go, opened on its own settings page.
+// without a control here is shown as its page draws it (settings-live.js).
 import { FONT_SIZE, LINE_HEIGHT, readAppearance } from '../shared/appearance.js'
 import { acceptValue } from '../shared/settings-intent.js'
 import { detectSecrets } from '../shared/secret-mask.js'
 import { isLocalRoute } from './agent-routes.js'
 import { runningEnterMode } from './enter-key.js'
 import { t } from './i18n.js'
-import { settingEntries, searchHits } from './settings-palette.js'
+import { ROOM_MODES, shownMode } from './room-modes.js'
+import { entityEntries, settingEntries, searchHits } from './settings-palette.js'
 import { effectsOf, flatWidthOf, layoutOf, MESSAGE_WIDTH, moveBasics, thinkingShown, themesOf, widthOf } from './themes.js'
 
 // How many rows a half-typed sentence may bring up; a finished request shows all it needs.
@@ -132,6 +133,12 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
     add('computer-enabled', 'Let Bots use the computer', 'Tools', { kind: 'switch', value: roster.computer.enabled === true, part: value => value, batch: { key: 'computer', save: ([on]) => actions.computerSetEnabled(on) } })
   }
 
+  if (roster.api && typeof actions.apiSet === 'function') {
+    const batch = { key: 'api', save: parts => actions.apiSet(mergeParts(parts)) }
+    add('api-enable', 'Enable local API server', 'API', { kind: 'switch', value: roster.api.enabled === true, part: enabled => ({ enabled }), batch })
+    add('api-openai-compat', 'OpenAI compatibility', 'API', { kind: 'switch', value: roster.api.openaiCompat !== false, part: openaiCompat => ({ openaiCompat }), batch })
+  }
+
   if (notify) add('notifications', 'Notifications', 'General', { kind: 'switch', value: notify.on, part: value => value, batch: { key: 'notify', save: async ([on]) => notify.save(on) } })
   if (typeof updates?.autoUpdate === 'boolean' && typeof actions.setOwnAppAutoUpdate === 'function') {
     add('auto-update', 'Automatic updates', 'Updates', { kind: 'switch', value: updates.autoUpdate, part: value => value, batch: { key: 'auto-update', save: ([on]) => actions.setOwnAppAutoUpdate(on) } })
@@ -148,6 +155,7 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
     }
   }
 
+  const mains = roster.mainBotIds ?? []
   for (const bot of roster.bots ?? []) {
     const profile = { key: `bot:${bot.id}`, save: parts => actions.updateBot(bot.id, mergeParts(parts)) }
     const flags = { key: `flags:${bot.id}`, save: parts => actions.setFlags(bot.id, mergeParts(parts)) }
@@ -157,8 +165,20 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
     if (!isLocalRoute(ref)) own('model', 'Model', { kind: 'model', value: ref ?? null, part: model => ({ model }), batch: profile })
     own('name', 'Name', { kind: 'text', value: bot.name, required: true, part: name => ({ name }), batch: profile })
     own('role', 'Label', { kind: 'text', value: bot.role || null, part: role => ({ role: role ?? '' }), batch: profile })
+    const main = mains.includes(bot.id)
+    // The last Main Bot stays one, and a private Bot cannot become one.
+    if (main ? mains.length > 1 : bot.private !== true) own('main', 'Main Bot', { kind: 'switch', value: main, part: on => on, batch: { key: `main:${bot.id}`, save: ([on]) => actions.setMain(bot.id, on) } })
     if (roster.mainBotId !== bot.id) own('pinned', 'Pin', { kind: 'switch', value: bot.pinned === true, part: pinned => ({ pinned }), batch: flags })
-    if (!(roster.mainBotIds ?? []).includes(bot.id)) own('hidden', 'Hide from sidebar', { kind: 'switch', value: bot.hidden === true, part: hidden => ({ hidden }), batch: flags })
+    if (!main) own('hidden', 'Hide from sidebar', { kind: 'switch', value: bot.hidden === true, part: hidden => ({ hidden }), batch: flags })
+  }
+  for (const room of roster.rooms ?? []) {
+    const profile = { key: `room:${room.id}`, save: parts => actions.updateRoom(room.id, mergeParts(parts)) }
+    const flags = { key: `flags:${room.id}`, save: parts => actions.setFlags(room.id, mergeParts(parts)) }
+    const own = (field, label, control) => add(`room:${room.id}:${field}`, label, room.name, { room, ...control })
+    own('name', 'Group name', { kind: 'text', value: room.named ? room.name : null, placeholder: t('Name after members'), part: name => ({ name: name ?? '' }), batch: profile })
+    if (roster.byId?.[room.admin]) own('mode', 'Who answers', { kind: 'choice', value: shownMode(room, roster), options: ROOM_MODES.map(([id, label]) => [id, t(label)]), part: mode => ({ mode }), batch: profile })
+    own('pinned', 'Pin', { kind: 'switch', value: room.pinned === true, part: pinned => ({ pinned }), batch: flags })
+    own('hidden', 'Hide from sidebar', { kind: 'switch', value: room.hidden === true, part: hidden => ({ hidden }), batch: flags })
   }
   return controls
 }
@@ -170,8 +190,8 @@ export const intentModels = roster => (roster.models ?? []).filter(model => mode
 const placeId = hit => (hit.kind === 'setting' || hit.kind === undefined ? hit.id : `go:${hit.id}`)
 
 /**
- * Everything the window can show: its controls, every other setting as a place to go, and
- * for each control the page it lives on (`homes`).
+ * Everything the window can show: its controls, every other setting, page and thing as a
+ * place of its own, and for each control the page it lives on (`homes`).
  */
 export function intentCatalog(context) {
   const controls = settingControls(context)
@@ -181,12 +201,21 @@ export function intentCatalog(context) {
     if (controls.has(entry.id)) homes.set(entry.id, entry)
     else if (!places.has(entry.id)) places.set(entry.id, entry)
   }
+  for (const entry of entityEntries(context)) places.set(`go:${entry.id}`, entry)
   for (const bot of context.roster.bots ?? []) places.set(`go:bot:${bot.id}`, { id: `bot:${bot.id}`, kind: 'bot', bot, title: bot.name, meta: t('Bot settings'), page: 'bots', target: bot.id })
   for (const room of context.roster.rooms ?? []) places.set(`go:room:${room.id}`, { id: `room:${room.id}`, kind: 'room', room, title: room.name, meta: t('Group settings'), page: 'groups', target: room.id })
   return { controls, places, homes, models: intentModels(context.roster) }
 }
 
 const both = (source, shown) => (source && source !== shown ? `${source} (${shown})` : shown)
+const PLACE_NAMES = {
+  bot: name => `Bot: ${name}, all settings`,
+  room: name => `Group chat: ${name}, all settings`,
+  app: name => `Connector: ${name}, connect or disconnect`,
+  plugin: name => `Plugin: ${name}, install, turn on or off`,
+  im: name => `IM platform: ${name}, connect a Bot to it`,
+  provider: name => `Model provider: ${name}, API key and models`,
+}
 /** The catalog as the model reads it. A value that holds a credential (a proxy address with a password) stays here. */
 export function intentSpecs({ controls, places }) {
   return [
@@ -194,7 +223,7 @@ export function intentSpecs({ controls, places }) {
       id, kind, name: `${group}: ${both(source, label)}`, ...(typeof value === 'string' && holdsSecret(value) ? {} : { value }),
       ...(options ? { options } : {}), ...(kind === 'number' ? { min, max, step } : {}), ...(nullable ? { nullable } : {}),
     })),
-    ...[...places].filter(([, hit]) => !hit.isShortcut).map(([id, hit]) => ({ id, kind: 'open', name: hit.kind === 'bot' ? `Bot: ${hit.title}, all settings` : hit.kind === 'room' ? `Group chat: ${hit.title}, settings` : both(hit.label, hit.title) })),
+    ...[...places].filter(([, hit]) => !hit.isShortcut).map(([id, hit]) => ({ id, kind: 'open', name: PLACE_NAMES[hit.kind]?.(hit.title) ?? both(hit.label, hit.title) })),
   ]
 }
 
@@ -227,6 +256,7 @@ export function planRows(items, catalog) {
 
 const plain = text => String(text ?? '').toLowerCase().trim()
 const LATIN = /^[\x00-\x7f]+$/
+const FIGURE = /\s*\d[\d.]*\s*(?:%|px|像素|号|倍)?$/
 // "Switch to dark" and "换成月光" name a value, not a setting: the choice that has it counts.
 // Values that many settings share say nothing on their own.
 const COMMON = new Set(['system', 'standard', 'normal', 'full', 'off', 'custom', 'stable'])
@@ -242,12 +272,21 @@ const byValue = (clause, controls) => [...controls.values()]
 export function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
   const rows = []
   const clauses = String(text ?? '').split(CLAUSE).map(part => part?.trim()).filter(Boolean)
+  // The figure in "font size 16" is a value, so the words before it are what to look for.
   // Wishes set apart by spaces alone find nothing as one phrase.
-  const phrases = clauses.flatMap(clause => (searchHits(clause, context).length > 0 ? [clause] : clause.split(/\s+/)))
-  const found = phrases.map(phrase => [
-    ...byValue(plain(phrase), catalog.controls).map(id => ({ id })),
-    ...searchHits(phrase, context).map(hit => ({ id: placeId(hit), hit })),
-  ])
+  const finds = words => words !== '' && searchHits(words, context).length > 0
+  const phrases = clauses.flatMap((clause) => {
+    const words = clause.replace(FIGURE, '').trim()
+    return finds(clause) ? [clause] : finds(words) ? [words] : (words || clause).split(/\s+/)
+  })
+  const found = phrases.map((phrase) => {
+    const hits = searchHits(phrase, context).map(hit => ({ id: placeId(hit), hit }))
+    // A name in full brings what has it and nothing else; a page comes with all its settings.
+    const named = hits.filter(({ hit }) => isNamed(phrase, hit))
+    const page = named.find(({ hit }) => hit.isPage)
+    if (named.length > 0) return page ? [page] : named
+    return [...byValue(plain(phrase), catalog.controls).map(id => ({ id })), ...hits]
+  })
   // One clause after another, best hit first, so every wish of a long sentence gets its row.
   for (let depth = 0; rows.length < limit && found.some(hits => depth < hits.length); depth += 1) {
     if (depth > 0 && found.length > 1) break
@@ -261,11 +300,11 @@ export function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
   return rows
 }
 
+const isNamed = (text, hit) => plain(hit.title) === plain(text) || plain(hit.label) === plain(text)
 /** The one setting or page these words are the exact name of. It needs no model to find. */
 export function namedPlace(text, { homes, places }) {
-  const name = plain(text)
-  if (name === '') return undefined
-  const hits = [...homes.values(), ...places.values()].filter(hit => plain(hit.title) === name || plain(hit.label) === name)
+  if (plain(text) === '') return undefined
+  const hits = [...homes.values(), ...places.values()].filter(hit => isNamed(text, hit))
   return hits.find(hit => hit.isPage) ?? hits[0]
 }
 

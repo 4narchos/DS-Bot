@@ -1,12 +1,14 @@
 // Settings is one window with one input (docs/plans/2026-12-18-settings-intent.md). The
 // user says what they want; the model picks the settings and values; the same pane of glass
-// opens to show them and closes to a drop once they are saved. The settings pages open in
-// that pane too, under the same input: typing there covers the page with what was found,
-// and clearing the words brings the page back. A control the user moves by hand saves at
+// opens to show them and closes to a drop once they are saved. Anything the window has no
+// small control for runs in it as its page draws it (settings-live.js), so nothing has to be
+// looked up on a page first. The settings pages open in that pane too, under the same input:
+// typing there covers the page with what was found, and clearing the words brings the page
+// back. A control the user moves by hand saves at
 // once, like everywhere else in Settings; what the model proposes waits for one Enter.
 import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { ArrowUpIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon, SlidersIcon } from './icons.js'
+import { ArrowUpIcon, CheckIcon, ChevronLeftIcon, CloseIcon, SearchIcon, SlidersIcon } from './icons.js'
 import { BotAvatar, RoomAvatar } from './mark.js'
 import { ModelMenu } from './model-menu.js'
 import { isImeComposing } from './enter-key.js'
@@ -22,6 +24,8 @@ import { Dialog } from './ui/dialog.js'
 import { LiquidSurface, LIQUID_CSS } from './ui/liquid.js'
 import { Slider } from './ui/slider.js'
 import { acceptValue } from '../shared/settings-intent.js'
+import { liveBlocks, LiveFold, LiveSettings, LiveThing, PlaceRow, SETTINGS_LIVE_CSS } from './settings-live.js'
+import { SETTINGS_LOOK_CSS } from './settings-look.js'
 import { holdsSecret, impliedChange, intentCatalog, intentSpecs, namedPlace, planRows, previewRows, saveChanges, valueText } from './settings-intent-model.js'
 
 const PREVIEW_DELAY = 140
@@ -33,6 +37,13 @@ const INPUT_HEIGHT = 60
 // Over a settings page there is room for a longer list than under the input alone.
 const PAGE_ROWS = 10
 const PHONE = 768
+// The input's own width, and the width a page needs when one opens under it.
+const NARROW = 620
+const ROOMY = 780
+// The least height of the window with a page in it, and how long a page that got shorter is
+// given to fill again: while it loads, the window waits for it.
+const SHORTEST = 460
+const SHRINK_AFTER = 260
 
 const isMac = () => typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? '')
 const hasKeyboard = () => typeof window.matchMedia !== 'function' || !window.matchMedia('(pointer: coarse)').matches
@@ -48,14 +59,14 @@ function useWindowSize() {
   return size
 }
 
-// The pane while the settings pages are open: one size for every page, the whole window at
-// phone width.
-function pagesBox({ width, height }) {
+// The pane while the settings pages are open: as tall as the page in view needs, its top edge
+// always in one place; the whole window at phone width.
+function pagesBox({ width, height }, fit) {
   if (width <= PHONE) return { width, height, y: 0, radius: 0 }
   const style = getComputedStyle(document.body)
   const read = name => Number.parseFloat(style.getPropertyValue(name)) || 0
   const tall = Math.min(820, height - 2 * Math.max(32, read('--bt-overlay-top')))
-  return { width: Math.min(1100, width - 48), height: tall, y: Math.round((height - read('--bt-chrome-top') - tall) / 2), radius: 26 }
+  return { width: Math.min(1100, width - 48), height: fit === null ? tall : Math.min(tall, Math.max(SHORTEST, INPUT_HEIGHT + fit + 10)), y: Math.round((height - read('--bt-chrome-top') - tall) / 2), radius: 26 }
 }
 
 // A value that lives outside the team's settings, kept as saved. The page below has its own
@@ -72,13 +83,15 @@ function useHeld(read, deps) {
 
 const proxyOf = (info, before = {}) => ({ mode: info?.mode ?? before.mode ?? 'system', url: info?.url ?? before.url ?? '', bypass: info?.bypass ?? before.bypass ?? '' })
 /**
- * The computer's proxy and notifications, the app's updates, and what it may report.
+ * The computer's proxy and notifications, the app's updates, what it may report, and the
+ * plugins there are.
  * `asking` is whether the input holds words; `onSaved` tells the page below to read again.
  */
 function useDevice({ actions, ownWindow, useUpdate, asking, onSaved }) {
   const bridge = globalThis.dsBotApp
   const [proxy, setProxy] = useHeld(() => bridge?.proxy?.get().then(proxyOf), [bridge, asking])
   const [telemetry, setTelemetry] = useHeld(() => actions.telemetryStatus?.(), [actions.telemetryStatus, asking])
+  const [plugins] = useHeld(() => (asking ? actions.pluginsList?.(false) : undefined), [actions.pluginsList, asking])
   const notify = useNotifyPrefs()
   const update = useUpdate?.(value => value)
   return useMemo(() => ({
@@ -91,7 +104,8 @@ function useDevice({ actions, ownWindow, useUpdate, asking, onSaved }) {
     telemetry: telemetry && typeof actions.telemetryUpdate === 'function' ? { value: telemetry, save: async (patch) => { setTelemetry(await actions.telemetryUpdate(patch)); onSaved() } } : null,
     notify: ownWindow ? { on: notify.enabled === true, save: enabled => changeNotify({ enabled }) } : null,
     updates: update?.source === 'app' ? update.ownApp : null,
-  }), [bridge, proxy, telemetry, notify, update, ownWindow, actions, onSaved])
+    plugins,
+  }), [bridge, proxy, telemetry, plugins, notify, update, ownWindow, actions, onSaved])
 }
 
 function ControlField({ control, value, models, roster, actions, set, disabled }) {
@@ -137,8 +151,11 @@ function ControlRow({ row, control, catalog, roster, actions, set, failure, disa
   const proposed = 'proposed' in row
   const value = proposed ? row.proposed : control.value
   const now = proposed && value !== control.value ? t('Now {value}', { value: valueText(control, control.value, catalog.models) }) : null
-  const label = control.bot
-    ? h('span', { className: 'bt-intent-bot' }, h(BotAvatar, { bot: control.bot, size: 22, badge: false, live: false }), h('span', null, `${control.bot.name} · ${control.label}`))
+  const owner = control.bot ?? control.room
+  const label = owner
+    ? h('span', { className: 'bt-intent-bot' },
+        control.bot ? h(BotAvatar, { bot: control.bot, size: 22, badge: false, live: false }) : h(RoomAvatar, { room: control.room, roster, size: 22 }),
+        h('span', null, `${owner.name} · ${control.label}`))
     : control.label
   const line = h(SettingRow, {
     label,
@@ -149,22 +166,20 @@ function ControlRow({ row, control, catalog, roster, actions, set, failure, disa
   return control.themes ? h(Fragment, null, line, h(ThemePicker, { control, value, set, disabled })) : line
 }
 
-function PlaceRow({ hit, roster, open }) {
-  const face = hit.kind === 'bot' ? h(BotAvatar, { bot: hit.bot, size: 22, badge: false, live: false })
-    : hit.kind === 'room' ? h(RoomAvatar, { room: hit.room, roster, size: 22 }) : null
-  return h('button', { type: 'button', className: 'bt-set-row bt-intent-row bt-intent-place', onClick: () => open(hit) },
-    face,
-    h('span', { className: 'bt-set-copy' }, h('span', null, hit.title), hit.meta && hit.meta !== hit.title ? h('span', { className: 'bt-set-hint' }, hit.meta) : null),
-    h('span', { className: 'bt-chevron' }, h(ChevronRightIcon)))
-}
-
 const FOCUSABLE = 'button:not(:disabled),input:not(:disabled),[tabindex="0"]'
+// A button the arrows may leave: one with a menu or a choice behind it uses them itself.
+const PLAIN_BUTTON = 'button:not([aria-haspopup]):not([aria-pressed]):not([role]),[role=switch]'
+// A live row keeps the rest of its page beside it, out of sight.
+const firstFocusable = (item) => {
+  const all = [...item.querySelectorAll(FOCUSABLE)]
+  return all.find(node => node.getClientRects().length > 0) ?? all[0]
+}
 
 /**
  * @param {object} props
  * @param {object} props.context - what the search and the controls read: roster, actions, dsh, extra, pageAvailable, hasSurface
  * @param {(hit: object | null) => void} props.onOpen - opens the settings pages, on a hit or on Overview
- * @param {null | ((view: { covered: boolean, leave: () => void, deviceSaves: number }) => unknown)} props.pages - draws the open settings pages; `covered` while what was found lies over them, `deviceSaves` grows when a value the pages read by themselves was saved here
+ * @param {null | ((view: { covered: boolean, leave: () => void, deviceSaves: number, onFit: (height: number) => void }) => unknown)} props.pages - draws the open settings pages; `covered` while what was found lies over them, `deviceSaves` grows when a value the pages read by themselves was saved here, `onFit` takes the height the page in view needs
  * @param {{ current: HTMLElement | null }} props.frameRef - the box that holds the input and the pages
  * @param {{ current: { dismissTour?: () => void } | null }} props.pagesRef
  */
@@ -187,6 +202,17 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   const [note, setNote] = useState('')
   const [failures, setFailures] = useState({})
   const [done, setDone] = useState(null)
+  // Pages the user opened or closed by hand among the rows, by row.
+  const [folds, setFolds] = useState({})
+  const [fit, setFit] = useState(null)
+  const shrink = useRef(0)
+  const onFit = useCallback((height) => {
+    clearTimeout(shrink.current)
+    if (height <= 0) return
+    setFit(now => (now === null || height > now ? height : now))
+    shrink.current = setTimeout(() => setFit(height), SHRINK_AFTER)
+  }, [])
+  useEffect(() => () => clearTimeout(shrink.current), [])
   const dialog = useRef(null)
   const barRef = useRef(null)
   const input = useRef(null)
@@ -290,9 +316,13 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
       show('plan', planRows((wish.includes('://') ? ['network-proxy-address'] : ['add-provider', 'secrets']).map(id => ({ id })), catalog), t('That looks like a key, so it was not sent to a model. Add it here:'))
       return
     }
-    // The name of a setting says where to go; there is nothing to think about.
+    // The name of a setting says which one; there is nothing to think about.
     const named = namedPlace(wish, catalog)
-    if (named !== undefined) { open(named); return }
+    if (named !== undefined) {
+      if (paged || named.page === 'overview') open(named)
+      else { setFolds({}); show('preview', [{ id: named.id }]) }
+      return
+    }
     if (catalog.models.length === 0 || typeof actions.planSettings !== 'function') {
       fallBack(wish, needsModel ? t('Add a model and you can ask in your own words.') : '')
       return
@@ -309,8 +339,8 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     }
     if (abort.signal.aborted) return
     const next = planRows(plan.items ?? [], latest.current.catalog)
-    // One place to go and nothing to decide: go there.
-    if (next.length === 1 && !plan.note && latest.current.catalog.places.has(next[0].id)) { open(latest.current.catalog.places.get(next[0].id)); return }
+    const place = next.length === 1 && !plan.note ? latest.current.catalog.places.get(next[0].id) : undefined
+    if (place?.page === 'overview') { open(place); return }
     show('plan', next, plan.note || (next.length === 0 ? t('No setting matches that yet.') : ''))
   }
 
@@ -369,11 +399,10 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   const stop = () => {
     if (phase === 'saving') return
     if (phase === 'thinking') { asked.current.abort?.abort(); show('idle'); return }
-    // Over the pages the first Escape gives the page back, the next one closes.
-    if (paged) { if (text !== '' || rows.length > 0) { clear(); toInput() } else onClose(); return }
-    if (phase === 'plan') { show('idle'); toInput(true); return }
-    if (phase === 'done') { setDone(null); show('idle'); return }
-    onClose()
+    if (phase === 'plan' && !paged) { show('idle'); toInput(true); return }
+    if (phase === 'done' && !paged) { setDone(null); show('idle'); return }
+    // The first Escape clears the words and what they brought, the next one closes.
+    if (text !== '' || rows.length > 0) { clear(); toInput() } else onClose()
   }
   const submit = () => {
     if (phase === 'plan' && text.trim() === asked.current.text) {
@@ -401,10 +430,10 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   }
   // The arrows walk from the input down the rows and back.
   const walk = (event) => {
-    if ((event.key !== 'ArrowDown' && event.key !== 'ArrowUp') || isImeComposing(event)) return
+    if ((event.key !== 'ArrowDown' && event.key !== 'ArrowUp') || event.defaultPrevented || isImeComposing(event)) return
     const from = event.target.closest('.bt-intent-item')
-    if (from !== null && !event.target.matches('.bt-intent-place,[role=switch]')) return
-    const items = [...(found.current?.querySelectorAll('.bt-intent-item') ?? [])].map(item => item.querySelector(FOCUSABLE)).filter(Boolean)
+    if (from !== null && !event.target.matches(PLAIN_BUTTON)) return
+    const items = [...(found.current?.querySelectorAll('.bt-intent-item') ?? [])].map(firstFocusable).filter(Boolean)
     const at = from === null ? -1 : items.findIndex(node => from.contains(node))
     const next = at + (event.key === 'ArrowDown' ? 1 : -1)
     if (next >= items.length || (from === null && next < 0)) return
@@ -416,7 +445,12 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   const filled = rows.length > 0 || note !== ''
   const ready = text.trim() !== ''
   const drop = !paged && (phase === 'thinking' || phase === 'done' || (phase === 'saving' && !filled))
-  const full = Math.min(620, screen.width - 24)
+  const full = Math.min(NARROW, screen.width - 24)
+  const blocks = liveBlocks(rows, catalog)
+  // One page asked for by name opens at once; beside other rows it waits for a click. With
+  // the pages open below, it is a place to go.
+  const isOpen = block => block.hit?.page !== 'overview' && (folds[block.key] ?? blocks.length === 1)
+  const roomy = blocks.some(block => block.kind === 'page' && isOpen(block))
   const dropRef = useRef(null)
   const [dropWidth, setDropWidth] = useState(220)
   useEffect(() => {
@@ -430,21 +464,30 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     observer.observe(node)
     return () => observer.disconnect()
   }, [drop, phase])
-  const top = Math.round(Math.max(56, screen.height * 0.22))
-  const box = paged ? pagesBox(screen) : null
+  const top = Math.round(roomy ? Math.max(36, screen.height * 0.07) : Math.max(56, screen.height * 0.22))
+  // A list found while typing is given all the room there is.
+  const box = paged ? pagesBox(screen, filled ? null : fit) : null
   const shape = box ?? (drop ? { width: dropWidth, height: 48, radius: 24, y: top + 6 }
-    : { width: full, radius: filled || needsModel ? 26 : INPUT_HEIGHT / 2, y: top })
+    : { width: roomy ? Math.min(ROOMY, screen.width - 24) : full, radius: filled || needsModel ? 26 : INPUT_HEIGHT / 2, y: top })
 
-  const placeRow = hit => h(PlaceRow, { hit, roster, open })
-  const rowNode = (row, index) => {
-    const control = catalog.controls.get(row.id)
-    const hit = row.hit ?? catalog.places.get(row.id)
-    if (!control && !hit) return null
-    return h('div', { key: row.id, className: 'bt-intent-item', style: { '--i': index } },
-      control
-        ? h(ControlRow, { row, control, catalog, roster, actions, failure: failures[row.id], disabled: readOnly || phase === 'saving' || phase === 'thinking', order: row.id, set: value => setValue(row, control, value) })
-        : placeRow(hit))
+  const env = {
+    roster, actions, dsh, useUpdate, deviceSaves, plugins: device.plugins, close: onClose,
+    startTour: () => open({ tour: true }),
   }
+  const blockNode = (block) => {
+    const { key, kind, hit, row } = block
+    if (kind === 'control') {
+      const control = catalog.controls.get(row.id)
+      return h(ControlRow, { row, control, catalog, roster, actions, failure: failures[row.id], disabled: readOnly || phase === 'saving' || phase === 'thinking', order: row.id, set: value => setValue(row, control, value) })
+    }
+    if (kind === 'settings') return h(LiveSettings, { hits: block.hits, env })
+    if (kind === 'thing') return h(LiveThing, { hit, env })
+    // Overview is the pages themselves.
+    if (hit.page === 'overview') return h(PlaceRow, { hit, roster, open })
+    const opened = isOpen(block)
+    return h(LiveFold, { hit, env, open: opened, onToggle: () => setFolds(all => ({ ...all, [key]: !opened })) })
+  }
+  const blockRow = (block, index) => h('div', { key: block.key, className: 'bt-intent-item', style: { '--i': index } }, blockNode(block))
   const doneText = done?.undone ? t('Changed back') : done?.count === 1 ? t('1 setting changed') : t('{count} settings changed', { count: done?.count ?? 0 })
   const doneLine = h(Fragment, null,
     h('span', { className: 'bt-intent-ok', 'aria-hidden': true }, h(CheckIcon)),
@@ -475,10 +518,10 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
 
   const list = filled || (needsModel && !paged)
   const results = list ? h('div', { key: 'found', ref: found, className: paged ? 'bt-intent-found bt-intent-cover' : 'bt-intent-found', onKeyDown: walk },
-    h('div', { className: 'bt-intent-body', style: paged ? undefined : { maxHeight: Math.max(160, screen.height - top - INPUT_HEIGHT - 120) } },
+    h('div', { className: 'bt-intent-body', style: paged ? undefined : { maxHeight: Math.max(160, screen.height - top - INPUT_HEIGHT - 48) } },
       note ? h('p', { className: 'bt-intent-note', role: 'status' }, note) : null,
-      rows.map(rowNode),
-      needsModel && !rows.some(row => row.id === 'add-provider') && catalog.places.has('add-provider') ? h('div', { className: 'bt-intent-item' }, placeRow(catalog.places.get('add-provider'))) : null),
+      blocks.map(blockRow),
+      needsModel && !rows.some(row => row.id === 'add-provider') && catalog.places.has('add-provider') ? blockRow({ key: 'add-provider', kind: 'page', hit: catalog.places.get('add-provider') }, rows.length) : null),
     proposals.length > 0 ? h('div', { className: 'bt-intent-foot' },
       h('button', { type: 'button', className: 'bt-send bt-intent-apply', disabled: phase === 'saving' || readOnly, onClick: apply },
         proposals.length === 1 ? t('Apply') : t('Apply {count}', { count: proposals.length }))) : null) : null
@@ -496,7 +539,7 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     className: 'bt-intent',
     dataAttrs: { 'data-shortcut-modal': 'settings', 'data-phase': phase, 'data-entry': entry, 'data-pages': paged ? '' : undefined },
   },
-  h('style', { 'data-ds-bot': 'settings-intent' }, LIQUID_CSS + THEME_CARD_CSS + SETTINGS_INTENT_CSS),
+  h('style', { 'data-ds-bot': 'settings-intent' }, LIQUID_CSS + THEME_CARD_CSS + SETTINGS_INTENT_CSS + SETTINGS_LIVE_CSS + SETTINGS_LOOK_CSS),
   h('span', { className: 'bt-intent-aura', 'aria-hidden': true, style: { top: shape.y, width: Math.min(shape.width, full), height: drop ? 48 : INPUT_HEIGHT } }),
   h(LiquidSurface, { ...shape, follow: barRef, plain: paged, className: 'bt-intent-pane' },
     drop
@@ -504,7 +547,7 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
           phase === 'done' ? doneLine : h('span', { className: 'bt-shimmer' }, text.trim() || t('Saving…')))
       : h('div', { key: 'sheet', ref: frameRef, className: paged ? 'bt-intent-sheet bt-settings' : 'bt-intent-sheet', style: box ? { height: box.height } : undefined },
           askBar,
-          paged ? pages({ covered: results !== null, leave: clear, deviceSaves }) : null,
+          paged ? pages({ covered: results !== null, leave: clear, deviceSaves, onFit }) : null,
           results)))
 }
 
