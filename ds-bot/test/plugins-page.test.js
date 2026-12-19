@@ -1165,4 +1165,29 @@ test('PluginsPage omits redundant category chips when only Browser exists and ke
   toolsTree = toolsMount.draw()
   assert.match(textOf(toolsTree), /Bot Browser/, 'disappeared category resets cleanly back to All')
   assert.equal(findAll(toolsTree, n => n.props?.className === 'bt-plg-cats').length, 0)
+
+  // An unsupported disabled plugin with consentRequired suppresses orphan Approval needed badge/banner.
+  const unsupportedConsentView = {
+    ...browserOnlyView,
+    plugins: [
+      ...browserOnlyView.plugins,
+      {
+        id: 'dsh:@vendor/mac-only', name: 'Mac Only', description: 'macOS only',
+        category: 'tools', slot: null, kind: 'dsh', installed: true, enabled: false, active: false,
+        status: 'consent-required', consentRequired: true, unsupportedPlatform: true,
+        error: 'Not supported on this platform.', removable: true,
+      },
+    ],
+  }
+  const ucMount = mountPluginsPage({ view: unsupportedConsentView })
+  ucMount.draw()
+  await flush()
+  let ucTree = ucMount.draw()
+  const ucTile = findAll(ucTree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Mac Only'))[0]
+  assert.ok(ucTile)
+  assert.ok(findAll(ucTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'Not supported').length === 1)
+  assert.equal(findAll(ucTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'Approval needed').length, 0)
+  findAll(ucTile, n => n.type === 'button' && n.props?.className === 'bt-plg-main')[0].props.onClick()
+  ucTree = ucMount.draw()
+  assert.equal(findAll(ucTree, n => n.type === 'button' && textOf(n) === 'Approve').length, 0, 'no misleading Approve button for unsupported disabled plugin')
 })

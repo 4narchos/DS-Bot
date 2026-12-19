@@ -3642,3 +3642,108 @@ test('stale legacy Bot consent on @deepseek-ai/dsh-cua-bundle never disables upg
   assert.equal(cuaEnabled, false, 'unverifiable @deepseek-ai/dsh-cua-bundle must still be disabled')
   assert.ok(pmDisableCalls.some(([name, enabled]) => name === '@deepseek-ai/dsh-cua-bundle' && enabled === false))
 })
+
+test('oversized @deepseek-ai/dsh-cua-bundle completes full directory verification for hash-scoped kill-list and symlink checks, and unknown error codes stay null', async (t) => {
+  const { mkdtempSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { hashPluginTree } = await import('../src/host/plugins/content-hash.js')
+  const cuaDir = mkdtempSync(join(tmpdir(), 'ds-bot-cua-oversized-'))
+  const outsideFile = join(tmpdir(), `ds-bot-cua-outside-os-${Date.now()}.txt`)
+  t.after(() => {
+    rmSync(cuaDir, { recursive: true, force: true })
+    rmSync(outsideFile, { force: true })
+  })
+  // 2 files exceeds maxFiles: 1 below, forcing oversized handling.
+  writeFileSync(join(cuaDir, 'index.js'), 'export const a = 1\n')
+  writeFileSync(join(cuaDir, 'extra.js'), 'export const b = 2\n')
+  writeFileSync(outsideFile, 'outside')
+  const { hash: exactHash } = await hashPluginTree(cuaDir, { maxFiles: Infinity, maxBytes: Infinity })
+
+  let cuaEnabled = true
+  let killEntries = []
+  const pm = {
+    async listBundles() {
+      return [
+        {
+          name: '@deepseek-ai/dsh-cua-bundle',
+          official: true,
+          availability: 'installation',
+          version: '0.2.3',
+          enabled: cuaEnabled,
+          installed: true,
+          optional: true,
+          listedByDefault: false,
+          removable: false,
+          updatable: false,
+          source: `link:${cuaDir}`,
+          rows: [],
+          overrides: [],
+        },
+        {
+          name: '@vendor/unknown-err-code',
+          official: false,
+          availability: 'profile',
+          version: '1.0.0',
+          enabled: false,
+          installed: true,
+          removable: true,
+          error: { code: 'activation-failed' },
+          rows: [],
+          overrides: [],
+        },
+      ]
+    },
+    async setBundleEnabled(name, enabled) {
+      if (name === '@deepseek-ai/dsh-cua-bundle') cuaEnabled = enabled
+      return { changed: true, application: 'applied' }
+    },
+  }
+  const h = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
+    },
+    services: { pluginManager: pm },
+    config: {
+      pluginContentHashLimits: { maxFiles: 1, maxBytes: 1024 * 1024 },
+      pluginFetch: async () => Response.json({
+        schemaVersion: 1,
+        plugins: [],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: killEntries,
+        },
+      }),
+    },
+  })
+  t.after(() => h.stop())
+  await h.rt.load()
+
+  // Unknown raw error code without diagnostic does not leak into view.error.
+  const initialList = await h.call('plugins-list', {})
+  const unknownItem = initialList.value.plugins.find(p => p.id === 'dsh:@vendor/unknown-err-code')
+  assert.ok(unknownItem)
+  assert.equal(unknownItem.error, null, 'unknown internal bundle error code without diagnostic stays null')
+
+  // Oversized CUA stays enabled when healthy, and computes the exact hash for hash-scoped kill-list checks.
+  await h.rt.reconcilePlugins()
+  assert.equal(cuaEnabled, true)
+
+  killEntries = [{ id: 'dsh:@deepseek-ai/dsh-cua-bundle', hash: exactHash, reason: 'hash-scoped revocation' }]
+  await h.call('plugins-list', { refresh: true })
+  await h.rt.reconcilePlugins()
+  assert.equal(cuaEnabled, false, 'hash-scoped kill list must still match oversized @deepseek-ai/dsh-cua-bundle')
+
+  // Lift kill list, re-enable, and place an escaping symlink past maxFiles: 1 -> must fail closed.
+  killEntries = []
+  cuaEnabled = true
+  await h.call('plugins-list', { refresh: true })
+  symlinkSync(outsideFile, join(cuaDir, 'zzz-escape.txt'))
+  await h.rt.reconcilePlugins()
+  assert.equal(cuaEnabled, false, 'escaping symlink past default scan limit must still disable @deepseek-ai/dsh-cua-bundle')
+})

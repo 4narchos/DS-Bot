@@ -96994,10 +96994,13 @@ function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, r
   const isActive = Boolean(plugin.slot ? plugin.active && plugin.desired !== false : plugin.installed && plugin.enabled);
   const externalBrowser = isExternalBrowserPlugin(plugin);
   const unsupportedPlatform = isUnsupportedPlatform(plugin);
+  const unsupportedBlocked = unsupportedPlatform && !plugin.enabled && !plugin.active;
+  const reservedCua = isReservedCuaPlugin(plugin);
+  const showConsentNeeded = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== "unverifiable" && !unsupportedBlocked && !reservedCua);
   const fresh = useJustActivated(isActive);
   const subtitle = plugin.error ? pluginErrorText(plugin.error) : unsupportedPlatform ? t("Not supported on this platform.") : plugin.status === "restart-required" ? t("Restart required") : desc;
-  const tone = plugin.status === "error" || plugin.status === "unavailable" && (plugin.installed || plugin.desired || plugin.error) || plugin.killed || plugin.status === "unverifiable" || unsupportedPlatform || plugin.error && !plugin.consentRequired ? "error" : plugin.status === "restart-required" || plugin.consentRequired ? "warn" : void 0;
-  const blockedTag = plugin.killed || plugin.consentRequired || plugin.status === "unverifiable" || unsupportedPlatform;
+  const tone = plugin.status === "error" || plugin.status === "unavailable" && (plugin.installed || plugin.desired || plugin.error) || plugin.killed || plugin.status === "unverifiable" || unsupportedPlatform || plugin.error && !showConsentNeeded ? "error" : plugin.status === "restart-required" || showConsentNeeded ? "warn" : void 0;
+  const blockedTag = plugin.killed || showConsentNeeded || plugin.status === "unverifiable" || unsupportedPlatform;
   return (0, import_react93.createElement)(
     "div",
     {
@@ -97025,9 +97028,9 @@ function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, r
           externalBrowser && !blockedTag ? (0, import_react93.createElement)("span", { className: "bt-tag" }, t("External window")) : null,
           plugin.custom && !blockedTag ? (0, import_react93.createElement)("span", { className: "bt-tag" }, t("Added")) : null,
           plugin.killed ? (0, import_react93.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Stopped")) : null,
-          plugin.consentRequired ? (0, import_react93.createElement)("span", { className: "bt-tag", "data-tone": "warn" }, t("Approval needed")) : null,
+          showConsentNeeded ? (0, import_react93.createElement)("span", { className: "bt-tag", "data-tone": "warn" }, t("Approval needed")) : null,
           plugin.status === "unverifiable" ? (0, import_react93.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Unverifiable")) : null,
-          !plugin.killed && !plugin.consentRequired && plugin.status !== "unverifiable" && unsupportedPlatform ? (0, import_react93.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Not supported")) : null
+          !plugin.killed && !showConsentNeeded && plugin.status !== "unverifiable" && unsupportedPlatform ? (0, import_react93.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Not supported")) : null
         ),
         subtitle ? (0, import_react93.createElement)("span", { className: "bt-plg-sub" }, subtitle) : null
       )
@@ -97053,6 +97056,8 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
     plugin.slot === "browser" || plugin.packageName || plugin.installSpec && plugin.installSpec !== plugin.packageName || plugin.mcp?.url || plugin.mcp?.command || plugin.toolPrefixes?.length || homepageUrl || repoUrl || plugin.updatable && plugin.installed || plugin.removable
   );
   const isActive = Boolean(plugin.slot ? plugin.active && plugin.desired !== false : plugin.installed && plugin.enabled);
+  const unsupportedBlocked = isUnsupportedPlatform(plugin) && !plugin.enabled && !plugin.active;
+  const showConsentBanner = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== "unverifiable" && !unsupportedBlocked && !isReservedCuaPlugin(plugin));
   return (0, import_react93.createElement)(
     Subview3,
     { title: name, onBack },
@@ -97069,11 +97074,11 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
           (0, import_react93.createElement)("span", { className: "bt-plg-detail-name" }, name),
           metaParts ? (0, import_react93.createElement)("span", { className: "bt-plg-detail-meta" }, metaParts) : null
         ),
-        plugin.consentRequired ? null : (0, import_react93.createElement)(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
+        showConsentBanner ? null : (0, import_react93.createElement)(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
       ),
-      plugin.error && !plugin.consentRequired ? (0, import_react93.createElement)("div", { className: "bt-plg-detail-err", role: "alert" }, pluginErrorText(plugin.error)) : null
+      plugin.error && !showConsentBanner ? (0, import_react93.createElement)("div", { className: "bt-plg-detail-err", role: "alert" }, pluginErrorText(plugin.error)) : null
     ),
-    plugin.consentRequired ? (0, import_react93.createElement)(
+    showConsentBanner ? (0, import_react93.createElement)(
       "div",
       { className: "bt-plg-banner", "data-tone": "warn", role: "alert" },
       (0, import_react93.createElement)("span", null, plugin.error ? hostText(plugin.error) : t("This plugin changed since it was approved — its capabilities, execution tier, executable entry, content, or placement. It stays stopped until you approve the plugin exactly as it is now.")),

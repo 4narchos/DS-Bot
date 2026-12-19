@@ -196,7 +196,7 @@ function formatBundleError(error) {
     }
     return 'Incompatible with the running DSH version.'
   }
-  return typeof error.code === 'string' && error.code.trim() !== '' ? error.code.trim() : null
+  return null
 }
 
 function isBundleAvailable(bundle) {
@@ -2213,10 +2213,15 @@ function oversizedConsentMessage(hashError) {
         resolvedSpecs.push({ key: `dsh:${bundle.name}`, spec: { activationKind: 'dsh', entry: null, bundle } })
       }
       const matchedKeys = resolvedSpecs.map(r => r.key)
+      // Engine plugins (not Bot Plugins) owns @deepseek-ai/dsh-cua-bundle: always hash its
+      // full tree (unbounded) so directory/symlink verification and hash-scoped kill-list
+      // rules never truncate at a scan limit, while stale legacy Bot consent never traps
+      // Engine-managed Computer use upgrades off.
+      const reservedEngineCua = bundle.name === RESERVED_CUA_BUNDLE
       // If any consent key resolving to THIS bundle already holds an explicit oversized
       // approval, hash the full tree so we verify every file/symlink, enforce hash-only
       // kill-list rules, and detect byte drift anywhere in the tree.
-      const allowOversized = matchedKeys.some(key => Boolean(own(store.consent, key)?.allowOversized))
+      const allowOversized = reservedEngineCua || matchedKeys.some(key => Boolean(own(store.consent, key)?.allowOversized))
       // Each consent key is evaluated with the inputs ITS activation path computes —
       // slot and replaces differ per entry, and the fingerprint must match what the
       // gate recorded under that key. Hash cost is bounded: keys of one package share
@@ -2285,10 +2290,6 @@ function oversizedConsentMessage(hashError) {
       const consented = states.some(s => s.state === 'granted')
       const unverifiable = Boolean(unverifiableError)
       const oversizedUnconsented = Boolean(oversizedError) && !consented
-      // Engine plugins (not Bot Plugins) owns @deepseek-ai/dsh-cua-bundle: keep enforcing
-      // kill-list and directory-verification fail-closed checks, but never let a stale
-      // legacy Bot consent record disable or trap an Engine-enabled Computer use upgrade.
-      const reservedEngineCua = bundle.name === RESERVED_CUA_BUNDLE
       const invalid = foreignSharedBundle
         ? Boolean(killHit)
         : reservedEngineCua
@@ -3064,6 +3065,7 @@ function oversizedConsentMessage(hashError) {
       const bundle = resolveDshBundleForEntry(entry, bundles)
       const pkgName = bundle?.name ?? entry.install?.packageName ?? entry.packageName ?? entry.id.replace(/^dsh:/, '')
       if (bundle?.name) matchedBundles.add(bundle.name)
+      if (pkgName === RESERVED_CUA_BUNDLE && !entry.custom) continue
       const nativeBacking = findNativeForPackage(pkgName)
       if (nativeBacking) matchedNativeIds.add(nativeBacking.id)
 

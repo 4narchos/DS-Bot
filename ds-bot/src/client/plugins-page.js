@@ -391,6 +391,9 @@ function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, r
   const isActive = Boolean(plugin.slot ? (plugin.active && plugin.desired !== false) : (plugin.installed && plugin.enabled))
   const externalBrowser = isExternalBrowserPlugin(plugin)
   const unsupportedPlatform = isUnsupportedPlatform(plugin)
+  const unsupportedBlocked = unsupportedPlatform && !plugin.enabled && !plugin.active
+  const reservedCua = isReservedCuaPlugin(plugin)
+  const showConsentNeeded = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable' && !unsupportedBlocked && !reservedCua)
   const fresh = useJustActivated(isActive)
   const subtitle = plugin.error
     ? pluginErrorText(plugin.error)
@@ -404,10 +407,10 @@ function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, r
     || plugin.killed
     || plugin.status === 'unverifiable'
     || unsupportedPlatform
-    || (plugin.error && !plugin.consentRequired)
+    || (plugin.error && !showConsentNeeded)
     ? 'error'
-    : plugin.status === 'restart-required' || plugin.consentRequired ? 'warn' : undefined
-  const blockedTag = plugin.killed || plugin.consentRequired || plugin.status === 'unverifiable' || unsupportedPlatform
+    : plugin.status === 'restart-required' || showConsentNeeded ? 'warn' : undefined
+  const blockedTag = plugin.killed || showConsentNeeded || plugin.status === 'unverifiable' || unsupportedPlatform
 
   return h('div', {
     className: 'bt-plg-tile',
@@ -430,9 +433,9 @@ function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, r
       plugin.custom && !blockedTag
         ? h('span', { className: 'bt-tag' }, t('Added')) : null,
       plugin.killed ? h('span', { className: 'bt-tag', 'data-tone': 'error' }, t('Stopped')) : null,
-      plugin.consentRequired ? h('span', { className: 'bt-tag', 'data-tone': 'warn' }, t('Approval needed')) : null,
+      showConsentNeeded ? h('span', { className: 'bt-tag', 'data-tone': 'warn' }, t('Approval needed')) : null,
       plugin.status === 'unverifiable' ? h('span', { className: 'bt-tag', 'data-tone': 'error' }, t('Unverifiable')) : null,
-      !plugin.killed && !plugin.consentRequired && plugin.status !== 'unverifiable' && unsupportedPlatform
+      !plugin.killed && !showConsentNeeded && plugin.status !== 'unverifiable' && unsupportedPlatform
         ? h('span', { className: 'bt-tag', 'data-tone': 'error' }, t('Not supported')) : null),
     subtitle ? h('span', { className: 'bt-plg-sub' }, subtitle) : null)),
   h(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent }))
@@ -468,6 +471,8 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
   )
 
   const isActive = Boolean(plugin.slot ? (plugin.active && plugin.desired !== false) : (plugin.installed && plugin.enabled))
+  const unsupportedBlocked = isUnsupportedPlatform(plugin) && !plugin.enabled && !plugin.active
+  const showConsentBanner = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable' && !unsupportedBlocked && !isReservedCuaPlugin(plugin))
 
   return h(Subview, { title: name, onBack },
     h('div', { className: 'bt-set-card bt-plg-detail-hero' },
@@ -476,11 +481,11 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
         h('div', { className: 'bt-plg-detail-title' },
           h('span', { className: 'bt-plg-detail-name' }, name),
           metaParts ? h('span', { className: 'bt-plg-detail-meta' }, metaParts) : null),
-        plugin.consentRequired
+        showConsentBanner
           ? null
           : h(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })),
-      plugin.error && !plugin.consentRequired ? h('div', { className: 'bt-plg-detail-err', role: 'alert' }, pluginErrorText(plugin.error)) : null),
-    plugin.consentRequired ? h('div', { className: 'bt-plg-banner', 'data-tone': 'warn', role: 'alert' },
+      plugin.error && !showConsentBanner ? h('div', { className: 'bt-plg-detail-err', role: 'alert' }, pluginErrorText(plugin.error)) : null),
+    showConsentBanner ? h('div', { className: 'bt-plg-banner', 'data-tone': 'warn', role: 'alert' },
       h('span', null, plugin.error
         ? hostText(plugin.error)
         : t('This plugin changed since it was approved — its capabilities, execution tier, executable entry, content, or placement. It stays stopped until you approve the plugin exactly as it is now.')),
