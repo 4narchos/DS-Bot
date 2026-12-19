@@ -13593,8 +13593,14 @@ export function install(rt) {
     }
     cleanLiveRoomScans.delete(roomId)
     const wasStopping = isStoppingRoom(roomId)
+    const initialRoom = rt.roomOf(roomId)
     const initialEvents = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : undefined
-    const restoredAborted = await restoreAbortedStoppedRoomClaims(roomId, agent, { events: initialEvents })
+    const pendingStoppedClaims = initialRoom !== undefined && Array.isArray(initialEvents)
+      ? unrestoredAbortedStoppedClaimsIn(initialRoom, initialEvents)
+      : []
+    const restoredAborted = pendingStoppedClaims.length > 0
+      ? await restoreAbortedStoppedRoomClaims(roomId, agent, { events: initialEvents })
+      : 0
     const events = restoredAborted > 0 && typeof agent.session?.snapshotEvents === 'function'
       ? agent.session.snapshotEvents()
       : initialEvents
@@ -13612,6 +13618,7 @@ export function install(rt) {
         room !== undefined
         && agent.status !== 'running'
         && !wasStopping
+        && pendingStoppedClaims.length === 0
         && restoredAborted === 0
         && reconstructedCount === 0
         && !blockedOnCreated

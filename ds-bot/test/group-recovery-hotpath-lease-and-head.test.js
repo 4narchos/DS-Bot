@@ -214,7 +214,7 @@ test('agent/created idle wakeup keeps write-lease checks O(1) and avoids double 
   const origGet = ctx.get?.bind(ctx)
   ctx.get = name => (name === 'agents' ? agentsMap : origGet?.(name))
   ctx.sessions = {
-    ...(ctx.sessions ?? {}),
+    ...ctx.sessions,
     get: sid => (sid === room.sessionId ? session : undefined),
     flush: async () => true,
   }
@@ -309,7 +309,7 @@ test('hasBlockingPendingLedgerHead stays O(U + R) over historical plain turns an
   const origGet = ctx.get?.bind(ctx)
   ctx.get = name => (name === 'agents' ? agentsMap : origGet?.(name))
   ctx.sessions = {
-    ...(ctx.sessions ?? {}),
+    ...ctx.sessions,
     get: sid => (sid === room.sessionId ? session : undefined),
     flush: async () => true,
   }
@@ -499,7 +499,7 @@ test('multi-row reconcile keeps supersededSeqsOf scans incremental instead of O(
   const origGet = ctx.get?.bind(ctx)
   ctx.get = name => (name === 'agents' ? agentsMap : origGet?.(name))
   ctx.sessions = {
-    ...(ctx.sessions ?? {}),
+    ...ctx.sessions,
     get: sid => (sid === room.sessionId ? session : undefined),
     flush: async () => true,
   }
@@ -523,4 +523,108 @@ test('multi-row reconcile keeps supersededSeqsOf scans incremental instead of O(
     scans.scans() <= 20,
     `reconciling ${rows} rows must not rescan the ledger per supersede, got ${scans.scans()} scans`,
   )
+})
+
+test('agent/created never caches a clean scan when aborted stopped-claim restore fails to prepend', async (t) => {
+  const { ctx, rt } = await startHost(t)
+  const { room } = installRoom(rt, 'r-aborted-claim', { sessionId: 'room-s-aborted-claim' })
+  const message = {
+    id: 'msg-owed-created',
+    source: { kind: 'user', rpcId: 'rpc-owed-created' },
+    content: [{ type: 'text', text: 'Still owed after stop' }],
+  }
+  const events = [
+    { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [message] } },
+    { seq: 2, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    { seq: 3, type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'ds-bot/stopped' } } } },
+  ]
+  const session = { id: room.sessionId, snapshotEvents: () => [...events] }
+  // First agent has no inbox.prepend so restoreAbortedStoppedRoomClaims returns 0 even though a claim is owed.
+  const brokenAgent = {
+    id: room.sessionId,
+    status: 'idle',
+    session,
+    inbox: { nextStep: [], nextTurn: [] },
+    ctx: { effect: () => {} },
+  }
+  const agentsMap = new Map([[room.sessionId, brokenAgent]])
+  const origGet = ctx.get?.bind(ctx)
+  ctx.get = name => (name === 'agents' ? agentsMap : origGet?.(name))
+  ctx.sessions = { ...ctx.sessions, get: sid => (sid === room.sessionId ? session : undefined), flush: async () => true }
+
+  await ctx.emit('agent/created', { agent: brokenAgent })
+  await new Promise(resolve => setTimeout(resolve, 40))
+
+  // A subsequent recovery with a working inbox.prepend must not hit a stale clean cache and must restore the claim.
+  const prepended = []
+  const workingAgent = {
+    id: room.sessionId,
+    status: 'idle',
+    session,
+    inbox: {
+      nextStep: [],
+      nextTurn: [],
+      prepend(lane, msg) {
+        prepended.push({ lane, id: msg.id })
+        events.push({ seq: events.length + 1, type: 'agent/inbox/spliced', data: { target: lane, start: 0, removedCount: 0, inserted: [msg] } })
+      },
+    },
+  }
+  agentsMap.set(room.sessionId, workingAgent)
+  await rt.recoverPendingRoomLedgerDispatches(room.id, workingAgent)
+  assert.deepEqual(prepended, [{ lane: 'next-turn', id: 'msg-owed-created' }], 'owed stopped claim must be restored when prepend becomes available')
+})
+
+test('incremental pendingLedgerState resolves targetSeq-only cancellations appended across batches in hasBlockingPendingLedgerHead', async (t) => {
+  const { ctx, rt } = await startHost(t)
+  const { room } = installRoom(rt, 'r-cancel-targetseq', { sessionId: 'room-s-cancel-targetseq' })
+  const book = `group-${room.id}`
+  const base = 1_733_900_000_000
+  const events = [
+    {
+      seq: 1,
+      type: 'user/message',
+      time: base,
+      data: { id: 'msg-cancel-1', content: [{ type: 'text', text: 'Cancel me' }], source: { kind: 'user', rpcId: 'rpc-cancel-1' } },
+    },
+    { seq: 2, type: 'turn/end', time: base + 1, data: { reason: { kind: 'interrupted' } } },
+  ]
+  rt.ledger.append(book, {
+    seq: 1, who: 'User', text: 'Cancel me', rpcId: 'rpc-cancel-1', messageId: 'msg-cancel-1', time: base,
+  })
+  room.seq = 1
+  await rt.ledger.written(book)
+
+  // Simulate seq 1 still unpersisted so only cancellation can unblock hasBlockingPendingLedgerHead.
+  const realSnapshot = rt.ledger.persistedSnapshot.bind(rt.ledger)
+  rt.ledger.persistedSnapshot = (key) => {
+    const check = realSnapshot(key)
+    if (key !== book) return check
+    return record => (record?.seq === 1 ? false : check(record))
+  }
+
+  const session = { id: room.sessionId, snapshotEvents: () => [...events] }
+  const agent = { id: room.sessionId, status: 'idle', session, inbox: { nextStep: [], nextTurn: [] } }
+  const agentsMap = new Map([[room.sessionId, agent]])
+  const origGet = ctx.get?.bind(ctx)
+  ctx.get = name => (name === 'agents' ? agentsMap : origGet?.(name))
+  ctx.sessions = { ...ctx.sessions, get: sid => (sid === room.sessionId ? session : undefined), flush: async () => true }
+
+  const delivered = []
+  attachDurableMemberDelivery(ctx, rt, delivered)
+  const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+
+  // Warm incremental pendingLedgerStateCache before the cancellation event is appended: must stay blocked.
+  rt.roomInbox.set(room.id, [{ text: 'Follow-up', rpcId: 'rpc-follow-cancel' }])
+  await relay.execute({ roundId: 'before-cancel' }, { agent })
+  assert.equal(rt.roomActive(room.id), false, 'unpersisted uncanceled turn must block relay')
+
+  // Append a targetSeq-only cancellation marker (no rpcId/messageId on the marker itself).
+  rt.ledger.append(book, { event: 'dispatched', targetSeq: 1, all: true, cancelled: true, time: base + 10 })
+  await rt.ledger.written(book)
+
+  await relay.execute({ roundId: 'after-cancel' }, { agent })
+  assert.equal(rt.roomActive(room.id), true, 'targetSeq-only cancellation appended in a later batch must unblock relay')
+  await Promise.all(rt.roomRounds(room.id))
+  assert.ok(delivered.length >= 1)
 })
