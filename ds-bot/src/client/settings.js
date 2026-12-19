@@ -595,6 +595,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
   const dialogRef = useRef(null)
   const scrollRef = useRef(null)
   const pluginsView = useRef(null)
+  const connectorStateRef = useRef({ nav: null, scrollTop: null })
   const tourNonceRef = useRef(1)
   const tourRef = useRef(tour)
   tourRef.current = tour
@@ -616,9 +617,14 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
       return hostActions.openSettings(...route)
     }
     const same = asked => asked?.page === nextPage && (asked.id ?? null) === nextId
+    if (nextPage !== 'connectors' || !nextId) connectorStateRef.current.nav = null
+    if (nextPage !== 'connectors') connectorStateRef.current.scrollTop = null
     if (tourRef.current || same(routeRef.current)) {
       // Back to where the page already is: a change on its way elsewhere is dropped.
-      if (transition.busy() && !same(askedRef.current)) transition.cancel()
+      if (transition.busy() && !same(askedRef.current)) {
+        connectorStateRef.current.nav = null
+        transition.cancel()
+      }
       return apply()
     }
     // A second click on the way to the same page: the change under way brings it.
@@ -635,6 +641,8 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
   const update = useUpdate?.(value => value) ?? {}
   const close = useCallback(() => {
     if (tourRef.current?.mode === 'full') markTourSeen()
+    connectorStateRef.current.nav = null
+    connectorStateRef.current.scrollTop = null
     transition.cancel()
     actions.closeSettings()
   }, [actions, transition])
@@ -1001,7 +1009,10 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     const box = scrollRef.current
     const target = box?.querySelector?.(`[data-part="${key}"]`)
     if (!box || !target) return
-    const top = key === partKeys[0] ? 0 : target.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop
+    const saved = key === 'connectors' && !smooth ? connectorStateRef.current.scrollTop : null
+    const top = typeof saved === 'number'
+      ? saved
+      : key === partKeys[0] ? 0 : target.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop
     box.scrollTo?.({ top: Math.max(0, top), behavior: smooth && !reducedMotion() ? 'smooth' : 'auto' })
   }
   const diagOpenToken = isDiagRoute ? jump + 1 : 0
@@ -1140,7 +1151,10 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
       scrollToPart(shown, false)
     }
     const frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(settle) : 0
-    const later = setTimeout(settle, 420)
+    const later = setTimeout(() => {
+      settle()
+      if (typeof ResizeObserver !== 'function' && shown === 'connectors') connectorStateRef.current.scrollTop = null
+    }, 420)
     // Lazy sibling sections above the target part may resolve after 420 ms and grow;
     // keep re-anchoring until the user takes over scrolling or the settle window ends.
     let observer = null
@@ -1156,6 +1170,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
         observer?.disconnect()
         observer = null
         pendingAdvancedScroll.current = false
+        connectorStateRef.current.scrollTop = null
       }, 3000)
     }
     return () => {
@@ -1177,6 +1192,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     userScrolled.current = true
     pendingAdvancedScroll.current = false
     pendingSettingRef.current = null
+    connectorStateRef.current.scrollTop = null
     heading.current = null
   }
   const goPart = (key) => {
@@ -1323,7 +1339,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
       case 'bots': return h(BotsPage, { roster, actions, run })
       case 'groups': return h(GroupsPage, { roster, actions, run })
       case 'schedules': return h(SchedulesPage, { key: request('schedules')?.key ?? 'schedules', roster, actions, start: request('schedules')?.id })
-      case 'connectors': return h(ConnectorsPage, { roster, actions })
+      case 'connectors': return h(ConnectorsPage, { roster, actions, routeStateRef: connectorStateRef })
       case 'im': return h(ImPage, { roster, actions })
       case 'phone': return h(PhonePage, { roster, actions, Section: SetSection, Row: SetRow })
       case 'api': return h(ApiPage, { roster, actions, Section: SetSection, Row: SetRow })
@@ -1417,7 +1433,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
         section ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, subTarget, openModels: () => actions.openSettings('models') }, { only: section.id })) : null,
         creatingBot ? h('div', { className: 'bt-settings-form' }, h(CreateBot, { roster, actions, inline: true, onBack: () => actions.openSettings('bots'), onCreated: created => actions.openSettings('bots', created.id) })) : null,
         providerRoute ? h(ProviderPage, { key: providerRoute, route: providerRoute, actions, roster }) : null,
-        connectorRoute ? h(ConnectorsPage, { key: connectorRoute, route: connectorRoute, actions, roster }) : null,
+        connectorRoute ? h(ConnectorsPage, { key: connectorRoute, route: connectorRoute, routeStateRef: connectorStateRef, actions, roster }) : null,
         bot ? h('div', { className: 'bt-settings-form' }, h(BotSettingsForm, { key: bot.id, bot, roster, actions, run })) : null,
         room ? h('div', { className: 'bt-settings-form' }, h(GroupSettingsForm, { key: room.id, room, roster, actions, run })) : null,
         !parts && !atHome && !bot && !creatingBot && !room && !enginePlugins && !providerRoute && !connectorRoute && !section && !['account', 'general', 'appearance', 'plugins', 'usage'].includes(shown) ? partPage(shown) : null))

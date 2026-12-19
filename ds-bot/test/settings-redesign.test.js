@@ -2494,6 +2494,39 @@ test('SettingsDialog opens connector detail as a clean depth-1 subpage without s
         page: 'connectors', id: 'app:removed-custom', roster, actions, useUpdate: sel => sel({}),
       }))
       assert.equal(findAll(missingTree, n => n.props?.['data-part'] === 'connectors').length, 1)
+
+      // Scroll position is saved when leaving the Connectors catalog for a depth-1 detail page and restored on return.
+      const scrollCalls = []
+      const scrollEl = {
+        scrollTop: 280,
+        clientHeight: 500,
+        scrollHeight: 1600,
+        getBoundingClientRect: () => ({ top: 0 }),
+        querySelector: sel => (sel === '[data-part="connectors"]' ? { getBoundingClientRect: () => ({ top: 0 }) } : null),
+        querySelectorAll: () => [{ dataset: { part: 'connectors' }, getBoundingClientRect: () => ({ top: 0 }) }],
+        scrollTo: opts => scrollCalls.push(opts.top),
+      }
+      const catalogTree = harness.render(harness.React.createElement(SettingsDialog, {
+        page: 'connectors', id: null, roster, actions, useUpdate: sel => sel({}),
+      }))
+      const scrollNode = findAll(catalogTree, n => String(n.props?.className ?? '').includes('bt-settings-scroll'))[0]
+      if (scrollNode?.props?.ref) scrollNode.props.ref.current = scrollEl
+      const appsRoot = findAll(catalogTree, n => n.props?.className === 'bt-apps')[0]
+      if (appsRoot?.props?.ref) appsRoot.props.ref.current = { closest: sel => (sel === '.bt-settings-scroll' ? scrollEl : null) }
+      const ghTile = findAll(catalogTree, n => n.type === 'button' && n.props?.className === 'bt-app-main' && textOf(n).includes('GitHub'))[0]
+      assert.ok(ghTile)
+      ghTile.props.onClick()
+      assert.deepEqual(nav.at(-1), ['connectors', 'app:github'])
+      harness.render(harness.React.createElement(SettingsDialog, {
+        page: 'connectors', id: 'app:github', roster, actions, useUpdate: sel => sel({}),
+      }))
+      const returnedTree = harness.render(harness.React.createElement(SettingsDialog, {
+        page: 'connectors', id: null, roster, actions, useUpdate: sel => sel({}),
+      }))
+      const retScrollNode = findAll(returnedTree, n => String(n.props?.className ?? '').includes('bt-settings-scroll'))[0]
+      if (retScrollNode?.props?.ref) retScrollNode.props.ref.current = scrollEl
+      await new Promise(resolve => setTimeout(resolve, 460))
+      assert.equal(scrollCalls.at(-1), 280, 'returning from connector detail restores saved catalog scrollTop')
     } finally {
       harness.unmount()
     }

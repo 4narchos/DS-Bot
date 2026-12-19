@@ -14,28 +14,18 @@ import { reserveWindow } from './open-window.js'
 import { ChevronLeftIcon, ChevronRightIcon, CheckIcon, PlusIcon, SearchIcon } from './icons.js'
 import { hostText, t } from './i18n.js'
 
-// Transient navigation payload passed across SettingsDialog depth-1 route transitions
-// (e.g. Figma "Add local server" prefill or CLI sign-in initial error).
-let pendingRouteState = null
+const ROUTE_STATE_TTL_MS = 5_000
 
-export function takeConnectorRouteState(route) {
-  if (!pendingRouteState || pendingRouteState.route !== route) return null
-  const state = pendingRouteState
-  pendingRouteState = null
-  return state
-}
-
-export function connectorRouteTitle(route, roster) {
-  if (!route) return t('Connectors')
-  if (route === 'connected') return t('Connected')
-  if (route === 'custom') return t('Other MCP server')
-  if (route === 'app:mail') return t('Mailbox')
-  if (route.startsWith('app:')) {
-    const id = route.slice(4)
-    const found = (roster?.connectors?.connectors ?? []).find(entry => entry.id === id)
-    return found?.name ?? t('Connectors')
+function readRouteState(routeStateRef, route) {
+  const nav = routeStateRef?.current?.nav
+  if (!nav) return null
+  if (typeof nav.at === 'number' && Date.now() - nav.at > ROUTE_STATE_TTL_MS) {
+    routeStateRef.current.nav = null
+    return null
   }
-  return t('Connectors')
+  if (nav.route !== route) return null
+  routeStateRef.current.nav = null
+  return nav
 }
 
 const CATEGORIES = [['dev', 'Developer'], ['docs', 'Docs & files'], ['work', 'Work'], ['design', 'Design'], ['data', 'Data'], ['commerce', 'Commerce'], ['search', 'Search']]
@@ -183,6 +173,15 @@ function Subview({ title, onBack, rootRef, bare = false, children }) {
 }
 
 function ConnectorBotsSection({ connector, bots, actions, run, readOnly = false }) {
+  const [overrides, setOverrides] = useState({})
+  const seqRef = useRef(0)
+  const queueRef = useRef(Promise.resolve())
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+  useEffect(() => { setOverrides({}) }, [connector.id])
   if (connector.state !== 'ready') return null
   const list = Array.isArray(bots) ? bots : []
   if (list.length === 0) return null
@@ -190,11 +189,31 @@ function ConnectorBotsSection({ connector, bots, actions, run, readOnly = false 
   const eligible = bridged ? list : list.filter(bot => !isLocalAgentBot(bot))
   if (eligible.length === 0) return null
   const offFor = Array.isArray(connector.offFor) ? connector.offFor : []
+  const toggleBot = (botId, checked) => {
+    if (readOnly) return
+    const seq = ++seqRef.current
+    setOverrides(cur => ({ ...cur, [botId]: { enabled: checked, seq } }))
+    const connectorId = connector.id
+    const clear = () => {
+      if (!mountedRef.current) return
+      setOverrides((cur) => {
+        if (cur[botId]?.seq !== seq) return cur
+        const next = { ...cur }
+        delete next[botId]
+        return next
+      })
+    }
+    const job = queueRef.current.then(
+      () => run(actions.connectorSet(connectorId, { botId, enabled: checked })),
+      () => run(actions.connectorSet(connectorId, { botId, enabled: checked })),
+    )
+    queueRef.current = job.finally(clear)
+  }
   return h('section', { className: 'bt-set-section' },
     h('h3', null, t('Bots')),
     h('div', { className: 'bt-set-card' },
       eligible.map((bot) => {
-        const enabled = !offFor.includes(bot.id)
+        const enabled = Object.hasOwn(overrides, bot.id) ? overrides[bot.id].enabled : !offFor.includes(bot.id)
         return h('div', { key: bot.id, className: 'bt-set-row bt-conn-bot-row' },
           h(BotAvatar, { bot, size: 24, badge: false, live: false }),
           h('span', { className: 'bt-conn-bot-info' },
@@ -204,11 +223,7 @@ function ConnectorBotsSection({ connector, bots, actions, run, readOnly = false 
             label: bot.name,
             on: enabled,
             disabled: readOnly,
-            onChange: (checked) => {
-              if (readOnly) return
-              const next = checked ? offFor.filter(id => id !== bot.id) : [...offFor, bot.id]
-              void run(actions.connectorSet(connector.id, { offFor: next }))
-            },
+            onChange: checked => toggleBot(bot.id, checked),
           }))
       })))
 }
@@ -236,24 +251,28 @@ function routeFromView(next) {
   return null
 }
 
-export function ConnectorsPage({ roster, actions, route = null }) {
+export function ConnectorsPage({ roster, actions, route = null, routeStateRef = null }) {
   const readOnly = Boolean(roster?.readOnly)
   const useSettingsRoute = typeof actions?.openSettings === 'function'
   const routed = route !== null && route !== ''
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
   const [localView, setLocalView] = useState(null)
-  const [routeExtra, setRouteExtra] = useState(() => (routed ? takeConnectorRouteState(route) : null))
+  const [routeExtra, setRouteExtra] = useState(() => (routed ? readRouteState(routeStateRef, route) : null))
   const [error, setError] = useState(null)
   const signInPlaces = useRef({})
   const rootRef = useRef(null)
   const savedScroll = useRef(null)
   const scrollIntent = useRef(null)
   useEffect(() => {
-    if (!routed) { setRouteExtra(null); return }
-    const next = takeConnectorRouteState(route)
+    if (!routed) {
+      setRouteExtra(null)
+      if (routeStateRef?.current) routeStateRef.current.nav = null
+      return
+    }
+    const next = readRouteState(routeStateRef, route)
     if (next) setRouteExtra(next)
-  }, [routed, route])
+  }, [routed, route, routeStateRef])
   const view = routed ? viewFromRoute(route, routeExtra) : localView
   const scrollBox = () => rootRef.current?.closest?.('.bt-settings-scroll') ?? null
   useLayoutEffect(() => {
@@ -275,15 +294,19 @@ export function ConnectorsPage({ roster, actions, route = null }) {
   const enterView = (next) => {
     const targetRoute = routeFromView(next)
     if (useSettingsRoute && targetRoute) {
-      if (typeof next === 'object' && next !== null && (next.initialError || next.name || next.url)) {
-        pendingRouteState = {
-          route: targetRoute,
-          ...(next.initialError ? { initialError: next.initialError } : {}),
-          ...(next.name ? { name: next.name } : {}),
-          ...(next.url ? { url: next.url } : {}),
+      if (routeStateRef?.current) {
+        if (!routed) routeStateRef.current.scrollTop = scrollBox()?.scrollTop ?? null
+        if (typeof next === 'object' && next !== null && (next.initialError || next.name || next.url)) {
+          routeStateRef.current.nav = {
+            route: targetRoute,
+            at: Date.now(),
+            ...(next.initialError ? { initialError: next.initialError } : {}),
+            ...(next.name ? { name: next.name } : {}),
+            ...(next.url ? { url: next.url } : {}),
+          }
+        } else {
+          routeStateRef.current.nav = null
         }
-      } else {
-        pendingRouteState = null
       }
       actions.openSettings('connectors', targetRoute)
       return

@@ -129,7 +129,7 @@ export async function writeClipboardText(text) {
 // count, so it says "copied" only for a write that worked, in either order.
 const MAX_CODE_COPIES = 50
 export const codeCopies = new Map()
-const autoCopyAttempted = new Map()
+const autoCopyInFlight = new Set()
 const copyWatchers = new Set()
 const copyCode = (code) => {
   if (!code) return Promise.resolve(false)
@@ -142,9 +142,9 @@ const copyCode = (code) => {
 }
 const autoCopyCode = (code) => {
   if (!code) return Promise.resolve(false)
-  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyAttempted.has(code)) return Promise.resolve(false)
-  lruSet(autoCopyAttempted, code, true, MAX_CODE_COPIES)
-  return copyCode(code)
+  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyInFlight.has(code)) return Promise.resolve(false)
+  autoCopyInFlight.add(code)
+  return copyCode(code).finally(() => { autoCopyInFlight.delete(code) })
 }
 const watchCopies = (watcher) => { copyWatchers.add(watcher); return () => copyWatchers.delete(watcher) }
 
@@ -154,8 +154,14 @@ function DevicePanel({ connector, actions, run, onUseToken }) {
   const hostLabel = verificationUri.replace(/^https?:\/\//, '').split('?')[0]
   const copies = useSyncExternalStore(watchCopies, () => codeCopies.get(userCode) ?? 0)
   useEffect(() => {
-    if (!userCode) return
+    if (!userCode) return undefined
     void autoCopyCode(userCode)
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+    const onFocus = () => {
+      if ((codeCopies.get(userCode) ?? 0) === 0) void autoCopyCode(userCode)
+    }
+    window.addEventListener('focus', onFocus)
+    return () => { window.removeEventListener('focus', onFocus) }
   }, [userCode])
   return h('div', { className: 'bt-connector-form bt-connector-device-panel' },
     h('div', { className: 'bt-connector-device' },

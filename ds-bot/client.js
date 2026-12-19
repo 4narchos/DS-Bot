@@ -76263,7 +76263,7 @@ async function writeClipboardText(text) {
 }
 var MAX_CODE_COPIES = 50;
 var codeCopies = /* @__PURE__ */ new Map();
-var autoCopyAttempted = /* @__PURE__ */ new Map();
+var autoCopyInFlight = /* @__PURE__ */ new Set();
 var copyWatchers = /* @__PURE__ */ new Set();
 var copyCode = (code) => {
   if (!code) return Promise.resolve(false);
@@ -76276,9 +76276,11 @@ var copyCode = (code) => {
 };
 var autoCopyCode = (code) => {
   if (!code) return Promise.resolve(false);
-  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyAttempted.has(code)) return Promise.resolve(false);
-  lruSet(autoCopyAttempted, code, true, MAX_CODE_COPIES);
-  return copyCode(code);
+  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyInFlight.has(code)) return Promise.resolve(false);
+  autoCopyInFlight.add(code);
+  return copyCode(code).finally(() => {
+    autoCopyInFlight.delete(code);
+  });
 };
 var watchCopies = (watcher) => {
   copyWatchers.add(watcher);
@@ -76290,8 +76292,16 @@ function DevicePanel({ connector, actions, run: run2, onUseToken }) {
   const hostLabel = verificationUri.replace(/^https?:\/\//, "").split("?")[0];
   const copies = (0, import_react57.useSyncExternalStore)(watchCopies, () => codeCopies.get(userCode) ?? 0);
   (0, import_react57.useEffect)(() => {
-    if (!userCode) return;
+    if (!userCode) return void 0;
     void autoCopyCode(userCode);
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return void 0;
+    const onFocus = () => {
+      if ((codeCopies.get(userCode) ?? 0) === 0) void autoCopyCode(userCode);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
   }, [userCode]);
   return (0, import_react57.createElement)(
     "div",
@@ -91404,24 +91414,17 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
 // src/client/connectors-page.js
 var import_react82 = require("react");
 init_i18n();
-var pendingRouteState = null;
-function takeConnectorRouteState(route) {
-  if (!pendingRouteState || pendingRouteState.route !== route) return null;
-  const state = pendingRouteState;
-  pendingRouteState = null;
-  return state;
-}
-function connectorRouteTitle(route, roster) {
-  if (!route) return t("Connectors");
-  if (route === "connected") return t("Connected");
-  if (route === "custom") return t("Other MCP server");
-  if (route === "app:mail") return t("Mailbox");
-  if (route.startsWith("app:")) {
-    const id = route.slice(4);
-    const found = (roster?.connectors?.connectors ?? []).find((entry) => entry.id === id);
-    return found?.name ?? t("Connectors");
+var ROUTE_STATE_TTL_MS = 5e3;
+function readRouteState(routeStateRef, route) {
+  const nav = routeStateRef?.current?.nav;
+  if (!nav) return null;
+  if (typeof nav.at === "number" && Date.now() - nav.at > ROUTE_STATE_TTL_MS) {
+    routeStateRef.current.nav = null;
+    return null;
   }
-  return t("Connectors");
+  if (nav.route !== route) return null;
+  routeStateRef.current.nav = null;
+  return nav;
 }
 var CATEGORIES = [["dev", "Developer"], ["docs", "Docs & files"], ["work", "Work"], ["design", "Design"], ["data", "Data"], ["commerce", "Commerce"], ["search", "Search"]];
 var FEATURED = ["github", "mail", "notion", "linear", "slack", "context7"];
@@ -91576,6 +91579,19 @@ function Subview({ title, onBack, rootRef, bare: bare3 = false, children }) {
   );
 }
 function ConnectorBotsSection({ connector, bots, actions, run: run2, readOnly = false }) {
+  const [overrides, setOverrides] = (0, import_react82.useState)({});
+  const seqRef = (0, import_react82.useRef)(0);
+  const queueRef = (0, import_react82.useRef)(Promise.resolve());
+  const mountedRef = (0, import_react82.useRef)(true);
+  (0, import_react82.useEffect)(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  (0, import_react82.useEffect)(() => {
+    setOverrides({});
+  }, [connector.id]);
   if (connector.state !== "ready") return null;
   const list = Array.isArray(bots) ? bots : [];
   if (list.length === 0) return null;
@@ -91583,6 +91599,26 @@ function ConnectorBotsSection({ connector, bots, actions, run: run2, readOnly = 
   const eligible = bridged ? list : list.filter((bot) => !isLocalAgentBot(bot));
   if (eligible.length === 0) return null;
   const offFor = Array.isArray(connector.offFor) ? connector.offFor : [];
+  const toggleBot = (botId, checked) => {
+    if (readOnly) return;
+    const seq = ++seqRef.current;
+    setOverrides((cur) => ({ ...cur, [botId]: { enabled: checked, seq } }));
+    const connectorId = connector.id;
+    const clear = () => {
+      if (!mountedRef.current) return;
+      setOverrides((cur) => {
+        if (cur[botId]?.seq !== seq) return cur;
+        const next = { ...cur };
+        delete next[botId];
+        return next;
+      });
+    };
+    const job = queueRef.current.then(
+      () => run2(actions.connectorSet(connectorId, { botId, enabled: checked })),
+      () => run2(actions.connectorSet(connectorId, { botId, enabled: checked }))
+    );
+    queueRef.current = job.finally(clear);
+  };
   return (0, import_react82.createElement)(
     "section",
     { className: "bt-set-section" },
@@ -91591,7 +91627,7 @@ function ConnectorBotsSection({ connector, bots, actions, run: run2, readOnly = 
       "div",
       { className: "bt-set-card" },
       eligible.map((bot) => {
-        const enabled = !offFor.includes(bot.id);
+        const enabled = Object.hasOwn(overrides, bot.id) ? overrides[bot.id].enabled : !offFor.includes(bot.id);
         return (0, import_react82.createElement)(
           "div",
           { key: bot.id, className: "bt-set-row bt-conn-bot-row" },
@@ -91606,11 +91642,7 @@ function ConnectorBotsSection({ connector, bots, actions, run: run2, readOnly = 
             label: bot.name,
             on: enabled,
             disabled: readOnly,
-            onChange: (checked) => {
-              if (readOnly) return;
-              const next = checked ? offFor.filter((id) => id !== bot.id) : [...offFor, bot.id];
-              void run2(actions.connectorSet(connector.id, { offFor: next }));
-            }
+            onChange: (checked) => toggleBot(bot.id, checked)
           })
         );
       })
@@ -91641,14 +91673,14 @@ function routeFromView(next) {
   if (next?.app) return `app:${next.app}`;
   return null;
 }
-function ConnectorsPage({ roster, actions, route = null }) {
+function ConnectorsPage({ roster, actions, route = null, routeStateRef = null }) {
   const readOnly = Boolean(roster?.readOnly);
   const useSettingsRoute = typeof actions?.openSettings === "function";
   const routed = route !== null && route !== "";
   const [query, setQuery] = (0, import_react82.useState)("");
   const [category, setCategory] = (0, import_react82.useState)("");
   const [localView, setLocalView] = (0, import_react82.useState)(null);
-  const [routeExtra, setRouteExtra] = (0, import_react82.useState)(() => routed ? takeConnectorRouteState(route) : null);
+  const [routeExtra, setRouteExtra] = (0, import_react82.useState)(() => routed ? readRouteState(routeStateRef, route) : null);
   const [error, setError] = (0, import_react82.useState)(null);
   const signInPlaces = (0, import_react82.useRef)({});
   const rootRef = (0, import_react82.useRef)(null);
@@ -91657,11 +91689,12 @@ function ConnectorsPage({ roster, actions, route = null }) {
   (0, import_react82.useEffect)(() => {
     if (!routed) {
       setRouteExtra(null);
+      if (routeStateRef?.current) routeStateRef.current.nav = null;
       return;
     }
-    const next = takeConnectorRouteState(route);
+    const next = readRouteState(routeStateRef, route);
     if (next) setRouteExtra(next);
-  }, [routed, route]);
+  }, [routed, route, routeStateRef]);
   const view = routed ? viewFromRoute(route, routeExtra) : localView;
   const scrollBox = () => rootRef.current?.closest?.(".bt-settings-scroll") ?? null;
   (0, import_react82.useLayoutEffect)(() => {
@@ -91679,15 +91712,19 @@ function ConnectorsPage({ roster, actions, route = null }) {
   const enterView = (next) => {
     const targetRoute = routeFromView(next);
     if (useSettingsRoute && targetRoute) {
-      if (typeof next === "object" && next !== null && (next.initialError || next.name || next.url)) {
-        pendingRouteState = {
-          route: targetRoute,
-          ...next.initialError ? { initialError: next.initialError } : {},
-          ...next.name ? { name: next.name } : {},
-          ...next.url ? { url: next.url } : {}
-        };
-      } else {
-        pendingRouteState = null;
+      if (routeStateRef?.current) {
+        if (!routed) routeStateRef.current.scrollTop = scrollBox()?.scrollTop ?? null;
+        if (typeof next === "object" && next !== null && (next.initialError || next.name || next.url)) {
+          routeStateRef.current.nav = {
+            route: targetRoute,
+            at: Date.now(),
+            ...next.initialError ? { initialError: next.initialError } : {},
+            ...next.name ? { name: next.name } : {},
+            ...next.url ? { url: next.url } : {}
+          };
+        } else {
+          routeStateRef.current.nav = null;
+        }
       }
       actions.openSettings("connectors", targetRoute);
       return;
@@ -107098,6 +107135,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
   const dialogRef = (0, import_react106.useRef)(null);
   const scrollRef = (0, import_react106.useRef)(null);
   const pluginsView = (0, import_react106.useRef)(null);
+  const connectorStateRef = (0, import_react106.useRef)({ nav: null, scrollTop: null });
   const tourNonceRef = (0, import_react106.useRef)(1);
   const tourRef = (0, import_react106.useRef)(tour);
   tourRef.current = tour;
@@ -107113,8 +107151,13 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
       return hostActions.openSettings(...route2);
     };
     const same2 = (asked) => asked?.page === nextPage && (asked.id ?? null) === nextId;
+    if (nextPage !== "connectors" || !nextId) connectorStateRef.current.nav = null;
+    if (nextPage !== "connectors") connectorStateRef.current.scrollTop = null;
     if (tourRef.current || same2(routeRef.current)) {
-      if (transition.busy() && !same2(askedRef.current)) transition.cancel();
+      if (transition.busy() && !same2(askedRef.current)) {
+        connectorStateRef.current.nav = null;
+        transition.cancel();
+      }
       return apply2();
     }
     if (transition.busy() && same2(askedRef.current)) return void 0;
@@ -107132,6 +107175,8 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
   const update = useUpdate?.((value) => value) ?? {};
   const close = (0, import_react106.useCallback)(() => {
     if (tourRef.current?.mode === "full") markTourSeen();
+    connectorStateRef.current.nav = null;
+    connectorStateRef.current.scrollTop = null;
     transition.cancel();
     actions.closeSettings();
   }, [actions, transition]);
@@ -107442,7 +107487,8 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
     const box = scrollRef.current;
     const target = box?.querySelector?.(`[data-part="${key}"]`);
     if (!box || !target) return;
-    const top = key === partKeys[0] ? 0 : target.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+    const saved = key === "connectors" && !smooth ? connectorStateRef.current.scrollTop : null;
+    const top = typeof saved === "number" ? saved : key === partKeys[0] ? 0 : target.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
     box.scrollTo?.({ top: Math.max(0, top), behavior: smooth && !reducedMotion2() ? "smooth" : "auto" });
   };
   const diagOpenToken = isDiagRoute ? jump + 1 : 0;
@@ -107600,7 +107646,10 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
       scrollToPart(shown, false);
     };
     const frame3 = typeof requestAnimationFrame === "function" ? requestAnimationFrame(settle) : 0;
-    const later = setTimeout(settle, 420);
+    const later = setTimeout(() => {
+      settle();
+      if (typeof ResizeObserver !== "function" && shown === "connectors") connectorStateRef.current.scrollTop = null;
+    }, 420);
     let observer2 = null;
     let stopObserve = 0;
     const box = scrollRef.current;
@@ -107618,6 +107667,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
         observer2?.disconnect();
         observer2 = null;
         pendingAdvancedScroll.current = false;
+        connectorStateRef.current.scrollTop = null;
       }, 3e3);
     }
     return () => {
@@ -107639,6 +107689,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
     userScrolled.current = true;
     pendingAdvancedScroll.current = false;
     pendingSettingRef.current = null;
+    connectorStateRef.current.scrollTop = null;
     heading.current = null;
   };
   const goPart = (key) => {
@@ -107793,7 +107844,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
       case "schedules":
         return (0, import_react106.createElement)(SchedulesPage, { key: request2("schedules")?.key ?? "schedules", roster, actions, start: request2("schedules")?.id });
       case "connectors":
-        return (0, import_react106.createElement)(ConnectorsPage, { roster, actions });
+        return (0, import_react106.createElement)(ConnectorsPage, { roster, actions, routeStateRef: connectorStateRef });
       case "im":
         return (0, import_react106.createElement)(ImPage, { roster, actions });
       case "phone":
@@ -107916,7 +107967,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
         section ? (0, import_react106.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget, openModels: () => actions.openSettings("models") }, { only: section.id })) : null,
         creatingBot ? (0, import_react106.createElement)("div", { className: "bt-settings-form" }, (0, import_react106.createElement)(CreateBot, { roster, actions, inline: true, onBack: () => actions.openSettings("bots"), onCreated: (created) => actions.openSettings("bots", created.id) })) : null,
         providerRoute ? (0, import_react106.createElement)(ProviderPage, { key: providerRoute, route: providerRoute, actions, roster }) : null,
-        connectorRoute ? (0, import_react106.createElement)(ConnectorsPage, { key: connectorRoute, route: connectorRoute, actions, roster }) : null,
+        connectorRoute ? (0, import_react106.createElement)(ConnectorsPage, { key: connectorRoute, route: connectorRoute, routeStateRef: connectorStateRef, actions, roster }) : null,
         bot ? (0, import_react106.createElement)("div", { className: "bt-settings-form" }, (0, import_react106.createElement)(BotSettingsForm, { key: bot.id, bot, roster, actions, run: run2 })) : null,
         room2 ? (0, import_react106.createElement)("div", { className: "bt-settings-form" }, (0, import_react106.createElement)(GroupSettingsForm, { key: room2.id, room: room2, roster, actions, run: run2 })) : null,
         !parts && !atHome && !bot && !creatingBot && !room2 && !enginePlugins && !providerRoute && !connectorRoute && !section && !["account", "general", "appearance", "plugins", "usage"].includes(shown) ? partPage(shown) : null

@@ -1078,6 +1078,29 @@ test('device code auto-copy uses Electron dsBotApp.copyText, falls back to execC
     dom.window.document.execCommand = (cmd) => { execCalls.push(cmd); return cmd === 'copy' }
     assert.equal(await writeClipboardText('FALL-BACK'), true)
     assert.deepEqual(execCalls, ['copy'])
+
+    // 4. Failed openSignIn auto-copy rolls back so DevicePanel mount retries cleanly once clipboard works.
+    dom.window.document.execCommand = undefined
+    clipboard.writeText = () => Promise.reject(new Error('Document is not focused'))
+    const retryCode = 'RTRY-2468'
+    const pendingRetry = github(devicePending(retryCode))
+    slots.length = 0
+    renderPage(pageWith(github(), { connectorConnect: () => Promise.resolve({ connectors: [pendingRetry] }) }))
+    sectionButton('Recommended', 'Connect').props.onClick()
+    await flush()
+    assert.doesNotMatch(pageText(), /Copied to clipboard/)
+    const retried = []
+    clipboard.writeText = (text) => { retried.push(text); return Promise.resolve() }
+    slots.length = 0
+    effects.length = 0
+    collectEffects = true
+    renderPage(pageWith(pendingRetry, { connectorCancel: () => Promise.resolve() }))
+    runEffects()
+    collectEffects = false
+    await flush()
+    rerender()
+    assert.deepEqual(retried, [retryCode], 'DevicePanel mount retries auto-copy after initial failure')
+    assert.match(pageText(), /Copied to clipboard/)
   } finally {
     collectEffects = false
     effects.length = 0
@@ -1140,12 +1163,52 @@ test('connector detail view renders clean hero, aligned Read-only card, per-Bot 
     switches.map(s => [s.props['aria-label'], s.props['aria-checked']]),
     [['Read-only', false], ['Chief', true], ['Reviewer', false]],
   )
-  switches[0].props.onClick()
-  switches[1].props.onClick()
-  switches[2].props.onClick()
+  // Rapidly toggle Read-only, Chief, and Reviewer before any host response lands:
+  // Bot toggles emit atomic { botId, enabled } patches in order and keep optimistic UI state.
+  let releaseFirst
+  let firstPending = true
+  const slowActions = {
+    ...actions,
+    connectorSet: (id, patch) => {
+      calls.push({ id, patch })
+      if (firstPending && patch.botId === 'b1') {
+        firstPending = false
+        return new Promise((resolve) => { releaseFirst = resolve })
+      }
+      return Promise.resolve()
+    },
+  }
+  slots.length = 0
+  renderPage({ roster, actions: slowActions, route: 'app:github' })
+  const slowSwitches = collect(n => n.props?.role === 'switch')
+  slowSwitches[0].props.onClick()
+  slowSwitches[1].props.onClick()
+  slowSwitches[2].props.onClick()
+  // Optimistic UI reflects both Bot toggles immediately without overwriting each other.
+  const afterRapid = collect(n => n.props?.role === 'switch')
+  assert.deepEqual(
+    afterRapid.map(s => [s.props['aria-label'], s.props['aria-checked']]),
+    [['Read-only', false], ['Chief', false], ['Reviewer', true]],
+  )
+  await flush()
+  // Serialized queue sends b1 first, holds b2 until b1 settles.
   assert.deepEqual(structuredClone(calls), [
     { id: 'github', patch: { readOnly: true } },
-    { id: 'github', patch: { offFor: ['b2', 'b1'] } },
-    { id: 'github', patch: { offFor: [] } },
+    { id: 'github', patch: { botId: 'b1', enabled: false } },
   ])
+  releaseFirst()
+  await flush()
+  assert.deepEqual(structuredClone(calls), [
+    { id: 'github', patch: { readOnly: true } },
+    { id: 'github', patch: { botId: 'b1', enabled: false } },
+    { id: 'github', patch: { botId: 'b2', enabled: true } },
+  ])
+
+  // Expired routeStateRef nav payload (>5s TTL) is discarded and does not leak into Custom MCP form.
+  const staleStateRef = { current: { nav: { route: 'custom', name: 'Figma Local', url: 'http://127.0.0.1:3845/mcp', at: Date.now() - 10_000 }, scrollTop: null } }
+  slots.length = 0
+  renderPage({ roster, actions, route: 'custom', routeStateRef: staleStateRef })
+  const nameInput = collect(n => n.type === 'input' && n.props?.placeholder === 'Name')[0]
+  assert.equal(nameInput?.props?.value, '', 'stale route nav prefill must not leak into unrelated Custom navigation')
+  assert.equal(staleStateRef.current.nav, null)
 })
