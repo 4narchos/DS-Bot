@@ -19,15 +19,16 @@ Instructions for AI coding agents. Full workflow: [CONTRIBUTING.md](CONTRIBUTING
 ## Hard rules
 
 1. **Build on DSH; never patch it.** Use documented plugin APIs and entry points (`@deepseek-ai/dsh/profile-boot`, `dsh` CLI). Stop and report if DSH lacks a capability.
-2. **No secrets or real user data.** Never commit/print keys, tokens, cookies, personal paths/emails, or `DSH_HOME`. Tests use `ds-bot/dev/mock-llm.mjs` and `.dsh-test-<name>/`, never `~/.dsh` or `~/.ds-bot`.
+2. **No secrets.** Never write, print, or commit API keys, tokens, cookies, personal paths/emails, or `DSH_HOME` contents. Use `ds-bot/dev/mock-llm.mjs` for tests.
 3. **Original material only.** Apache-2.0-compatible code or official logos for connected third-party products must be listed in `NOTICE`.
 4. **Never hand-edit generated bundles.** `npm run build` in `ds-bot/` produces **5 committed outputs**: `client.js`, `assets/deep-view-rich.js`, `office.js`, `src/shared/release-notes-generated.js`, and `link.js`. Edit source, rebuild, commit both.
-5. **Canonical UI carriers only (`ds-bot/src/client/ui/index.js`).**
+5. **Do not touch user DSH data.** Desktop app import only reads `~/.dsh`; tests isolate state in `.dsh-test-<name>/`. Never point tests at `~/.dsh`, `~/.ds-bot`, or a running user DSH.
+6. **Canonical UI carriers only (`ds-bot/src/client/ui/index.js`).**
    - **One card:** `DeepView` (`ui/deep-view.js`, blocks in `ui/deep-view-blocks.js` / `ui/deep-view-row.js`, `show_view` blueprints in `deep-view-blueprint.js`, approvals in `approval-card.js`). Pending cards mount inline in `RequestTail` / `IntoTranscript` (`transcript-tail.js`). Never add a second card, `.bt-q` frame, `bt-q-raised`, or `bt-q-dock`.
    - **One status surface:** `DynamicIsland` (`ui/island.js`). Never add persistent bars or docks above the composer.
    - **Primitives:** reuse `Slider`, `Dialog` (no custom mask/scrim props), `LAYER`/`--bt-z-*` (no `z-index >= 45`), `PopoverMenu`, `HoverTip`, `useScrollFade`, `controls.js`, and `motion.js` springs. No raw `<select>`, `<input type="range">`, `role="switch"`, or hand-rolled modals in `ds-bot/src/client/` or `app/ui/src/`.
    - **Strict gates:** `ui/deep-view*.js`, `request-registry.js`, and `transcript-tail.js` must not import `src/deep-view/*` or business cards. Enforced by `ui-architecture-guard.test.js`, `composer-slot-guard.test.js`, `style-debt.test.js`, `app/test/composer-slot-guard.test.mjs`, `mobile/src/ui/architecture-guard.test.ts`, and `PR merge guard` (`.github/workflows/pr-merge-guard.yml` blocks allowlist/debt increases and edits to `UI_GUARD_ENFORCEMENT_FILES` without maintainer `ui-slot-approved`). When removing debt, update baselines with `node scripts/style-debt.mjs --write` or `node scripts/ui-architecture-guard.mjs --write`.
-6. **Host, desktop & i18n guards.**
+7. **Host, desktop & i18n guards.**
    - Zero ESM cycles in `ds-bot/index.js` + `ds-bot/src/host/` (`host-cycles.test.js`); keep `rt` contract & types synced (`rt-contract.test.js`, `node scripts/rt-contract.mjs --write-types`).
    - No `--dsh-*` vars or DSH-private selectors in `app/ui/src/` outside `*-dsh.js` (`scripts/check-desktop-selectors.mjs`).
    - Every `t('...')` key in `ds-bot/src/{client,shared}/` must be translated in `ds-bot/src/client/locales/{zh,ja,ko,es,fr,de}.js` (`i18n.test.js`).

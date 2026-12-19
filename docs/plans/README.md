@@ -73,7 +73,6 @@
 | [电脑操控](2026-11-04-computer-use.md) | 按 Bot 四档权限、应用授权与禁碰清单、应用/前台租约与顶部指示条 |
 | [连接器](2026-11-04-connectors.md) | 通用连接器引擎、OAuth 浏览器登录、自定义 MCP 服务器与邮箱集成 |
 | [内置 X 连接器](2026-12-09-x-connector.md) | 基于 Grok CLI 与 X Platform API 的内置 X 连接器接入与凭据边界（英文） |
-| [可选代码模式（v1）](2026-11-18-code-mode.md) | 初版可选 `ds-bot/code-mode` 代码执行器接入方式与限制 |
 | [代码模式 v2（独立脚本沙箱）](2026-12-09-code-mode-v2.md) | 独立脚本沙箱 Worker、工具桥接与执行编排 |
 | [代码模式检查脚本定时任务](2026-12-09-code-mode-schedules.md) | 结合代码模式沙箱的低成本定时检查脚本调度（英文） |
 | [ChatGPT 套餐登录](2026-11-22-chatgpt-sign-in.md) | 桌面端 OAuth 登录 ChatGPT 套餐并经系统安全存储持久化（英文） |
@@ -102,7 +101,6 @@
 | [云账号登录与官方 Relay 鉴权](2026-11-30-cloud-auth.md) | 开源 Cloudflare Worker + D1 账号服务（Google / GitHub / 知乎 OAuth + Ed25519 JWT）、Relay 三态验签（自建默认关）与三端 PKCE 登录 |
 | [iOS 出包与 TestFlight](2026-11-13-ios-release.md) | Apple 账号准备、签名归档与 TestFlight 上传指引 |
 | [IM](2026-11-04-im.md) | 微信、飞书、钉钉、企业微信、QQ、Telegram、Discord、Slack 双向桥接与配对边界 |
-| [MCP 访问](2026-11-20-mcp-access.md) | （已收口至 [对外统一 API](2026-11-21-external-api.md)）初版独立 MCP 访问设计记录；现统一由设置 → API 同端口 `/mcp` 与自动迁移承接 |
 | [对外统一 API](2026-11-21-external-api.md) | 持锁宿主自建本机网关（默认关闭、`127.0.0.1:17830`）：独立可撤销 Bearer Token、Scope × 目标白名单与隐私隔离、统一 `Run` 状态机、`/v1/*` REST+SSE、`/mcp` Streamable HTTP、薄层 `ds-bot` CLI 与可选 OpenAI 兼容层 |
 
 ### 7. 界面与交互
@@ -120,12 +118,6 @@
 | [消息布局和宽度](2026-10-22-message-layout.md) | 气泡 / 平铺两种消息布局与百分比宽度滑块 |
 | [头像库](2026-10-23-avatar-library.md) | 按内容哈希去重的可复用自定义头像库与批量导入 |
 | [头像动效](2026-11-24-avatar-motion.md) | 同一 3D 模型运行时转身、14 种表情、多轨片段与状态动作袋、三档与省电时钟 |
-
-## 已废除的设计
-
-| 文档 | 说明 |
-|---|---|
-| [一个 Bot 同时跑两个会话](2026-11-13-parallel-sessions.md) | 已废除（#2039、#2042）：由单 Bot 单连续对话 + [Bot 异步工作](2026-11-16-async-work.md)取代 |
 
 ## 新文档模板
 
