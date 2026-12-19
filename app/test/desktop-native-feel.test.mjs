@@ -77,12 +77,29 @@ test('app.css sets native desktop selection, drag, and overscroll defaults witho
     'input',
     'textarea',
     '[data-text-interaction-source]',
+    '[role="alert"]',
     '.bt-bubble',
     '.bt-ububble',
+    ':not(.bt-q-fold)>.bt-q-text',
+    '.bt-q-error',
+    '.bt-q-summary',
+    '.bt-q-expand',
+    '.bt-q-kv-val',
+    '.bt-card-error-min',
+    '.dv-view-body',
     '.dsb-dsh-user-bubble',
     '.dsb-dsh-asst-body',
+    '.dsb-dsh-plugin-surface',
     '.md_markdown',
     '.dsb-tool-body',
+    '.dsb-composer-error',
+    '.dsb-failed-meta',
+    '.dsb-composer-notice-text',
+    '.dsb-plan-card-note',
+    '.dsb-risk-body',
+    '.dsb-risk-error',
+    '.dsb-term-cwd',
+    '.dsb-rp-error',
     '.dsb-pv-path',
     '.dsb-pv-body',
     '.dsb-chg-banner',
@@ -92,6 +109,6 @@ test('app.css sets native desktop selection, drag, and overscroll defaults witho
   ]) {
     assert.ok(appCss.includes(selector), `expected ${selector} in selectable allowlist`)
   }
-  assert.match(appCss, /button,summary,\[role="tab"\],\[role="switch"\],\[role="menuitem"\]\{-webkit-user-select:none;user-select:none\}/)
+  assert.match(appCss, /button,summary,\[role="tab"\],\[role="switch"\],\[role="menuitem"\],\.bt-q-fold,\.bt-q-fold \.bt-q-text\{-webkit-user-select:none;user-select:none\}/)
   assert.match(mainJs, /installShortInputSpellcheck\(document\)/)
 })
