@@ -123,17 +123,9 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
   pref('background', 'Background commands after (seconds)', 'General', { kind: 'number', value: prefs.backgroundAfterSec ?? 5, min: 0, max: 600, step: 1 }, backgroundAfterSec => ({ backgroundAfterSec }))
 
   if (proxy) {
-    const batch = {
-      key: 'proxy',
-      save: (parts) => {
-        const next = mergeParts([proxy.value, ...parts])
-        // An address without a mode means the user wants that proxy in use.
-        if (parts.some(part => part.url) && !parts.some(part => part.mode)) next.mode = 'custom'
-        return proxy.save(next)
-      },
-    }
+    const batch = { key: 'proxy', save: parts => proxy.save(mergeParts(parts)) }
     add('network', 'Proxy', 'Network', { kind: 'choice', value: proxy.value.mode, options: [['system', t('System')], ['custom', t('Custom')], ['direct', t('No proxy')]], part: mode => ({ mode }), batch })
-    add('network-proxy-address', 'Proxy address', 'Network', { kind: 'text', value: proxy.value.url || null, placeholder: 'http://127.0.0.1:7890', part: url => ({ url: url ?? '' }), batch })
+    add('network-proxy-address', 'Proxy address', 'Network', { kind: 'text', value: proxy.value.url || null, placeholder: 'http://127.0.0.1:7890', part: url => ({ url: url ?? '' }), batch, implies: url => (url ? { id: 'network', value: 'custom' } : undefined) })
     add('network-proxy-bypass', 'Bypass', 'Network', { kind: 'text', value: proxy.value.bypass || null, nullable: true, placeholder: 'localhost, 127.0.0.1, .local', part: bypass => ({ bypass: bypass ?? '' }), batch })
   }
   if (roster.computer && typeof actions.computerSetEnabled === 'function') {
@@ -206,6 +198,17 @@ export function intentSpecs({ controls, places }) {
   ]
 }
 
+/**
+ * What a change brings with it: a proxy address is there to be used, so it switches the
+ * proxy to it. Shown and undone like any other change, never done on the side.
+ * @param {{ control: any, value: unknown }} change
+ */
+export function impliedChange({ control, value }, catalog) {
+  const next = control.implies?.(value)
+  const other = next && catalog.controls.get(next.id)
+  return other && other.value !== next.value ? { control: other, value: next.value } : undefined
+}
+
 /** Rows for a plan: each control with its proposed value, each place with its hit. */
 export function planRows(items, catalog) {
   const rows = []
@@ -215,6 +218,8 @@ export function planRows(items, catalog) {
       const accepted = item.value === undefined ? undefined : acceptValue(control, item.value, catalog.models)
       const changes = accepted !== undefined && accepted.value !== control.value
       rows.push(changes ? { id: item.id, proposed: accepted.value } : { id: item.id })
+      const implied = changes ? impliedChange({ control, value: accepted.value }, catalog) : undefined
+      if (implied && !items.some(other => other.id === implied.control.id)) rows.push({ id: implied.control.id, proposed: implied.value })
     } else if (catalog.places.has(item.id)) rows.push({ id: item.id })
   }
   return rows

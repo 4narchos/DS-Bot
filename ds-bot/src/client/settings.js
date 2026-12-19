@@ -161,7 +161,7 @@ function SecondsField({ label, value, save, disabled = false }) {
   return h('input', { className: 'bt-input bt-set-number', type: 'number', min: 0, max: 600, step: 1, disabled, 'aria-label': label, value: text, onChange: event => setText(event.target.value), onBlur: commit, onKeyDown: event => { if (event.key === 'Enter') event.target.blur() } })
 }
 
-export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
+export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0, deviceSaves = 0 }) {
   const items = (dsh?.items ?? []).map(row => row.id).filter(id => id !== '')
   const newBotDsh = NEW_BOT_ITEMS.filter(id => items.includes(id))
   const basicDsh = BASIC_ITEMS.filter(id => items.includes(id))
@@ -217,7 +217,7 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
         }),
         prefs.approvalModel ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => run(actions.setPrefs({ approvalModel: null })) }, t('Follow team default')) : null)),
     h(LocationsSection, { key: 'places', actions, run, readOnly }),
-    h(NetworkSection, { key: 'network' }),
+    h(NetworkSection, { key: `network:${deviceSaves}` }),
     actions.setSurface && !inAgentMode ? h(SetSection, { key: 'classic-mode', title: t('Mode'), settingId: 'surface-mode' },
       h(SetRow, { label: t('Classic Agent mode') },
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => actions.setSurface('agent') }, t('Switch')))) : null,
@@ -556,7 +556,7 @@ const OWN_HEAD_PARTS = new Set(['groups', 'schedules', 'capabilities', 'feedback
  * @param {boolean} [props.covered] - what the input found lies over the page
  * @param {() => void} [props.onMove] - every trip to a page, so the input lets go of its words
  */
-export function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh, arrival = null, covered = false, frameRef: dialogRef, handleRef, onMove, close: closeWindow = hostActions.closeSettings }) {
+export function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh, arrival = null, covered = false, deviceSaves = 0, frameRef: dialogRef, handleRef, onMove, close: closeWindow = hostActions.closeSettings }) {
   // Warm host and client local-agent quota caches as soon as Settings opens so Models →
   // Local agents and Usage show readings with zero wait. The proxy below passes
   // `providers` through unchanged, so the host's own reference keys the effect.
@@ -664,7 +664,6 @@ export function SettingsPages({ page, id, roster, actions: hostActions, useUpdat
 
   const hasProviders = actions.providers !== undefined
   const hasServices = actions.deepseekServices !== undefined
-  const hasSurface = typeof actions.setSurface === 'function'
   const hasAccount = hasSection(dsh, 'account')
   const hasCloudAccount = typeof actions.cloudAuthStatus === 'function'
   const hasAnyAccount = hasAccount || hasCloudAccount
@@ -1242,7 +1241,7 @@ export function SettingsPages({ page, id, roster, actions: hostActions, useUpdat
 
   const partPage = (key) => {
     switch (key) {
-      case 'general': return h(GeneralPage, { roster, actions, run, dsh, openAdvanced: advancedToken })
+      case 'general': return h(GeneralPage, { roster, actions, run, dsh, openAdvanced: advancedToken, deviceSaves })
       case 'shortcuts': return h(ShortcutsPage, { roster, actions, surfaceMode: dsh?.surfaceMode ?? 'bot', Section: SetSection, Row: SetRow, resetFilterToken: shortcutsResetToken })
       case 'models': return h(ProvidersPage, { actions, roster, Section: SetSection })
       case 'local-agents': return h(LocalAgentsPage, { run, Section: SetSection, Row: SetRow, readOnly: Boolean(roster?.readOnly) })
@@ -1268,7 +1267,7 @@ export function SettingsPages({ page, id, roster, actions: hostActions, useUpdat
       case 'web-search': return hasWebSearch ? dsh.renderSlot('settings.section', { close }, { only: 'web-search' }) : null
       case 'capabilities': return h(CapabilitiesPage, { roster, actions, run })
       case 'secrets': return h(SecretsPage, { roster, actions, run, Section: SetSection })
-      case 'privacy': return h(PrivacyPage, { actions, run, Section: SetSection, Row: SetRow, readOnly: Boolean(roster?.readOnly) })
+      case 'privacy': return h(PrivacyPage, { key: deviceSaves, actions, run, Section: SetSection, Row: SetRow, readOnly: Boolean(roster?.readOnly) })
       case 'feedback': return h(FeedbackPage, { actions, run, Section: SetSection, Row: SetRow })
       case 'about': return h(AboutPage, { useUpdate, actions, run, Section: SetSection, Row: SetRow, Switch, onStartTour: () => startTour('full'), inlineFeedback: false })
       default: return null
@@ -1332,7 +1331,7 @@ export function SettingsPages({ page, id, roster, actions: hostActions, useUpdat
         }) : null,
         shown === 'account' && hasCloudAccount ? h(CloudAccountPage, { roster, actions, Section: SetSection, Row: SetRow }) : null,
         shown === 'account' && hasAccount ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, openModels: () => actions.openSettings('models') }, { only: 'account' })) : null,
-        shown === 'general' ? h(GeneralPage, { roster, actions, run, dsh, openAdvanced: advancedToken }) : null,
+        shown === 'general' ? h(GeneralPage, { roster, actions, run, dsh, openAdvanced: advancedToken, deviceSaves }) : null,
         shown === 'appearance' ? h(AppearancePage, { roster, actions, run, Section: SetSection, Row: SetRow, Choice, Switch, ownWindow: dsh?.ownWindow ?? (dsh === undefined), dshRows: lookRows(dsh), openMoreColors: moreColorsToken }) : null,
         shown === 'plugins' && !enginePlugins ? h(PluginsPage, {
           roster,

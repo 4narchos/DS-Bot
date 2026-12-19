@@ -2576,8 +2576,6 @@ export const JA = {
   "Motion": "モーション",
   "Allow action": "操作を許可",
   "Phone online": "スマホ接続中",
-  "Search settings": "設定を検索",
-  "No matching settings": "一致する設定はありません",
   "Show QR code": "QR コードを表示",
   "Turn on & pair": "オンにしてペアリング",
   "Waiting for connection…": "接続を待っています…",
@@ -2777,7 +2775,8 @@ export const JA = {
   "connected": "件接続済み",
   "models": "個のモデル",
   "{provider} needs an API key": "{provider} には API キーが必要です",
-  "Click here to search any setting, Bot, or model.": "ここをクリックして設定・Bot・モデルを検索します。",
+  "Say what to change": "変えたいことを書くだけ",
+  "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "変えたいことを自分の言葉で入力するか、設定・Bot・モデルの名前を入力します。",
   // Appearance (appearance-page.js)
   "Render": "レンダー",
   "Tablet": "タブレット",

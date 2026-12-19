@@ -1,8 +1,8 @@
 # Settings reference
 
-Open **Settings** from the sidebar. Settings opens as one input: the user types what they want to change in their own words, presses Enter to see every change listed, and presses Enter again (or **Apply**) to save them; **Undo** takes them back. Typing a setting's name shows its control without a model. The **All settings** button beside the input opens the pages below, starting on **Overview**. Bot permissions, accounts, keys and pairing are only set on their pages.
+Open **Settings** from the sidebar. Settings opens as one input: the user types what they want to change in their own words, presses Enter to see every change listed, and presses Enter again (or **Apply**) to save them; **Undo** takes them back. Typing a setting's name shows its control without a model. The **All settings** button beside the input opens the pages below in the same window, starting on **Overview**; the input stays on top of every page, and typing there shows what was found over the page until the words are cleared. Bot permissions, accounts, keys and pairing are only set on their pages.
 
-The pages group domains in the left rail; multi-part domains scroll as one page with top anchor links, and Settings search (⌘K / Ctrl+K) jumps straight to any setting, Bot, group chat or model. Other references abbreviate paths to the page name. DSH and other plugins can add more pages. A page's presence does not mean every service on it is available on this host.
+The pages group domains in the left rail; multi-part domains scroll as one page with top anchor links, and ⌘K / Ctrl+K goes to the input, where a name finds any setting, Bot, group chat or model. Other references abbreviate paths to the page name. DSH and other plugins can add more pages. A page's presence does not mean every service on it is available on this host.
 
 | Page | Use it for | Who configures it |
 | --- | --- | --- |

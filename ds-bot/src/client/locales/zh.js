@@ -1133,8 +1133,6 @@ export const ZH = {
   Motion: '动效',
   'Allow action': '允许操作',
   'Phone online': '手机已在线',
-  'Search settings': '搜索设置',
-  'No matching settings': '没有匹配的设置',
   'Show QR code': '显示二维码',
   'Turn on & pair': '开启并配对',
   'Waiting for connection…': '等待连接…',
@@ -2596,7 +2594,8 @@ export const ZH = {
   "connected": "已连接",
   "models": "个模型",
   "{provider} needs an API key": "{provider} 需要 API key",
-  "Click here to search any setting, Bot, or model.": "点这里搜索设置项、Bot 或模型。",
+  "Say what to change": "直接说想改什么",
+  "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "用自己的话说想改什么，或输入设置项、Bot、模型的名字。",
   // Appearance (appearance-page.js)
   "Safe appearance: the background and your stylesheet are off in this window. Turn them back on in Settings → Appearance.": "安全外观：这个窗口关掉了背景和自定义样式表。到 设置 → 外观 可以重新打开。",
   "The file could not be read": "文件读不了",

@@ -2610,8 +2610,6 @@ export const ES = {
   Motion: 'Movimiento',
   'Allow action': 'Permitir acción',
   'Phone online': 'Teléfono en línea',
-  'Search settings': 'Buscar ajustes',
-  'No matching settings': 'No hay ajustes coincidentes',
   'Show QR code': 'Mostrar código QR',
   'Turn on & pair': 'Activar y vincular',
   'Waiting for connection…': 'Esperando conexión…',
@@ -2811,7 +2809,8 @@ export const ES = {
   "connected": "conectados",
   "models": "modelos",
   "{provider} needs an API key": "{provider} necesita una clave de API",
-  "Click here to search any setting, Bot, or model.": "Haz clic aquí para buscar cualquier ajuste, Bot o modelo.",
+  "Say what to change": "Di qué quieres cambiar",
+  "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "Escribe con tus palabras qué quieres cambiar, o el nombre de un ajuste, Bot o modelo.",
   // Appearance (appearance-page.js)
   "Render": "Vista",
   "Tablet": "Tableta",

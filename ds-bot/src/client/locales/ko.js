@@ -2610,8 +2610,6 @@ export const KO = {
   Motion: '모션',
   'Allow action': '작업 허용',
   'Phone online': '휴대폰 온라인',
-  'Search settings': '설정 검색',
-  'No matching settings': '일치하는 설정이 없습니다',
   'Show QR code': 'QR 코드 표시',
   'Turn on & pair': '켜고 페어링',
   'Waiting for connection…': '연결 대기 중…',
@@ -2811,7 +2809,8 @@ export const KO = {
   "connected": "개 연결됨",
   "models": "개 모델",
   "{provider} needs an API key": "{provider}에 API 키가 필요합니다",
-  "Click here to search any setting, Bot, or model.": "여기를 눌러 설정, Bot, 모델을 검색하세요.",
+  "Say what to change": "바꾸고 싶은 것을 말하세요",
+  "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "바꾸고 싶은 것을 자유롭게 쓰거나 설정, Bot, 모델의 이름을 입력하세요.",
   // Appearance (appearance-page.js)
   "Render": "렌더",
   "Tablet": "태블릿",

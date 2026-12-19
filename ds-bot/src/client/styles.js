@@ -539,7 +539,9 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 /* A page change as a view transition (page-transition.js): only the title, the back button,
    the head actions and guide, the tab row and the page are captured, while the rail, the dialog and
    everything behind it stay live. The old page holds the screen until the new one renders.
-   Boxes move on the shape spring; the pictures only fade, and the page shifts the way it went. */
+   Boxes move on the quick tap spring: until the change is over the new page takes no clicks,
+   so it must be done before the pointer gets there. The pictures only fade, and the page
+   shifts the way it went. */
 :root.bt-page-move{view-transition-name:none}
 :root.bt-page-move::view-transition{pointer-events:none}
 :root.bt-page-move .bt-settings-head h2{view-transition-name:bt-set-title}
@@ -548,7 +550,7 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 :root.bt-page-move .bt-settings-head .bt-tour-trigger{view-transition-name:bt-set-guide}
 :root.bt-page-move .bt-settings-anchors{view-transition-name:bt-set-tabs}
 :root.bt-page-move :is(.bt-settings-main>.bt-settings-page,.bt-settings-usage:not([data-off])){view-transition-name:bt-set-page}
-:root.bt-page-move::view-transition-group(*){animation-duration:${SPRING_SHAPE.duration}ms;animation-timing-function:${SPRING_SHAPE.easing}}
+:root.bt-page-move::view-transition-group(*){animation-duration:${SPRING_TAP.duration}ms;animation-timing-function:${SPRING_TAP.easing}}
 :root.bt-page-move::view-transition-group(bt-set-page){overflow:clip}
 :root.bt-page-move::view-transition-old(bt-set-title),:root.bt-page-move::view-transition-new(bt-set-title),:root.bt-page-move::view-transition-old(bt-set-actions),:root.bt-page-move::view-transition-new(bt-set-actions){width:auto;height:100%;object-fit:none}
 :root.bt-page-move::view-transition-old(bt-set-actions),:root.bt-page-move::view-transition-new(bt-set-actions){left:auto;right:0}
@@ -556,8 +558,8 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 :root.bt-page-move::view-transition-old(*){animation-name:bt-vt-out}
 :root.bt-page-move::view-transition-new(*){animation-name:bt-fade}
 :root.bt-page-move::view-transition-old(bt-set-page){animation:bt-vt-out .14s ease-out both}
-:root.bt-page-move::view-transition-new(bt-set-page){animation:bt-fade .22s ease-out both,bt-vt-from ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both}
-:root.bt-page-move:is([data-bt-page-move=in],[data-bt-page-move=out])::view-transition-old(bt-set-page){animation:bt-vt-out .16s ease-out both,bt-vt-to ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both}
+:root.bt-page-move::view-transition-new(bt-set-page){animation:bt-fade .22s ease-out both,bt-vt-from ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} both}
+:root.bt-page-move:is([data-bt-page-move=in],[data-bt-page-move=out])::view-transition-old(bt-set-page){animation:bt-vt-out .16s ease-out both,bt-vt-to ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} both}
 :root.bt-page-move[data-bt-page-move=in]::view-transition-image-pair(bt-set-page){--bt-vt-from:24px 0;--bt-vt-to:-24px 0}
 :root.bt-page-move[data-bt-page-move=out]::view-transition-image-pair(bt-set-page){--bt-vt-from:-24px 0;--bt-vt-to:24px 0}
 :root.bt-page-move[data-bt-page-move=down]::view-transition-image-pair(bt-set-page){--bt-vt-from:0 10px}
@@ -784,14 +786,13 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-set-places .bt-set-hint{overflow-wrap:anywhere}
 .bt-set-network .bt-set-proxy-form>.bt-set-row+.bt-set-row{border-top:.5px solid var(--bt-line)}
 .bt-set-network .bt-set-proxy-form>.bt-set-row>.bt-set-control{flex:0 1 65%;min-width:0;justify-content:flex-end}
-.bt-set-places .bt-folder-trigger{background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
-.bt-set-places .bt-folder-trigger:is(:hover,[aria-expanded=true]){background:var(--bt-hover)}
 .bt-set-proxy-input{width:min(320px,100%);max-width:320px}
 .bt-set-proxy-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-top:.5px solid var(--bt-line)}
 .bt-set-hint.bt-danger,.bt-set-note.bt-danger{color:var(--bt-danger)}
 .bt-set-bot{flex:1;display:flex;align-items:center;gap:10px;min-width:0}
 .bt-set-bot-model{flex:0 1 auto;min-width:0;max-width:40%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bt-set-bot .bt-tag{flex:0 9 auto;min-width:0}
+.bt-set-bot>.bt-row-title{flex:none;max-width:60%}
+.bt-set-bot .bt-tag{flex:0 1 auto;min-width:0}
 .bt-browser-note{margin:0;padding:12px 16px;color:var(--bt-ink-2);font-size:12px;line-height:18px}
 .bt-browser-grant{display:flex;align-items:center;gap:12px;padding:12px 16px}
 .bt-browser-grant+.bt-browser-grant{border-top:.5px solid var(--bt-line)}
@@ -1396,6 +1397,9 @@ body[data-ds-dark-theme] .bt-menu.bt-sel-menu{background:color-mix(in srgb,var(-
 button.bt-select{display:inline-flex;align-items:center;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-set-control>.bt-model-trigger:not([data-wide]){min-width:148px;min-height:34px;padding:5px 10px 5px 12px;justify-content:space-between;border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-hover);box-shadow:none;font-size:13px}
 .bt-set-control>.bt-model-trigger:not([data-wide]):hover,.bt-set-control>.bt-model-trigger:not([data-wide])[aria-expanded=true]{background:var(--bt-active)}
+/* In Settings a menu looks like a menu, whichever one it is. */
+.bt-settings-main :is(.bt-set-control,.bt-set-row,.bt-bs-row)>.bt-model-trigger:not([data-wide]){border:.5px solid var(--bt-line-2);background:var(--bt-card);box-shadow:none}
+.bt-settings-main :is(.bt-set-control,.bt-set-row,.bt-bs-row)>.bt-model-trigger:not([data-wide]):is(:hover,[aria-expanded=true]){background:var(--bt-hover);border-color:color-mix(in srgb,var(--bt-ink) 24%,transparent)}
 .bt-select:hover:not(:disabled){background-color:var(--bt-active)}
 .bt-select[data-danger]{color:var(--bt-danger)}
 .bt-select:disabled{opacity:.45;cursor:default}
@@ -1633,6 +1637,11 @@ body[data-ds-dark-theme] .bt-cli-logo{background:var(--bt-cli-tile);filter:brigh
   .bt-settings-main{grid-area:2/1;margin:0;border-radius:0;box-shadow:none}
   .bt-settings-head{padding:8px 16px}
   .bt-settings-scroll.bt-settings-parts{padding-top:16px}
+  .bt-set-row:has(>.bt-set-bot-model){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 10px}
+  .bt-set-row>.bt-set-bot-model{grid-area:2/1;max-width:none;margin-left:38px}
+  .bt-set-row:has(>.bt-set-bot-model)>.bt-chevron{grid-area:1/2/3/3;align-self:center}
+  .bt-set-row:has(>.bt-set-control>.bt-svc-actions>.bt-switch:only-child){flex-direction:row;align-items:center;justify-content:space-between}
+  .bt-set-row:has(>.bt-set-control>.bt-svc-actions>.bt-switch:only-child)>.bt-set-copy{width:auto;flex:1 1 0%;min-width:0}
   .bt-settings-head h2{font-size:20px;line-height:28px}
   .bt-settings-scroll{overflow-x:clip;padding:4px 16px calc(24px + env(safe-area-inset-bottom,0px))}
   .bt-tour-card{width:auto;max-width:calc(100% - 24px)}

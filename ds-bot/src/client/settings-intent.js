@@ -22,7 +22,7 @@ import { Dialog } from './ui/dialog.js'
 import { LiquidSurface, LIQUID_CSS } from './ui/liquid.js'
 import { Slider } from './ui/slider.js'
 import { acceptValue } from '../shared/settings-intent.js'
-import { holdsSecret, intentCatalog, intentSpecs, namedPlace, planRows, previewRows, saveChanges, valueText } from './settings-intent-model.js'
+import { holdsSecret, impliedChange, intentCatalog, intentSpecs, namedPlace, planRows, previewRows, saveChanges, valueText } from './settings-intent-model.js'
 
 const PREVIEW_DELAY = 140
 const DONE_MS = 6_000
@@ -58,7 +58,8 @@ function pagesBox({ width, height }) {
   return { width: Math.min(1100, width - 48), height: tall, y: Math.round((height - read('--bt-chrome-top') - tall) / 2), radius: 26 }
 }
 
-// A value that lives outside the team's settings: read once the window opens, kept as saved.
+// A value that lives outside the team's settings, kept as saved. The page below has its own
+// copy, so it is read again each time the user turns to the input.
 function useHeld(read, deps) {
   const [value, setValue] = useState(null)
   useEffect(() => {
@@ -70,19 +71,27 @@ function useHeld(read, deps) {
 }
 
 const proxyOf = (info, before = {}) => ({ mode: info?.mode ?? before.mode ?? 'system', url: info?.url ?? before.url ?? '', bypass: info?.bypass ?? before.bypass ?? '' })
-/** The computer's proxy and notifications, the app's updates, and what it may report. */
-function useDevice({ actions, ownWindow, useUpdate }) {
+/**
+ * The computer's proxy and notifications, the app's updates, and what it may report.
+ * `asking` is whether the input holds words; `onSaved` tells the page below to read again.
+ */
+function useDevice({ actions, ownWindow, useUpdate, asking, onSaved }) {
   const bridge = globalThis.dsBotApp
-  const [proxy, setProxy] = useHeld(() => bridge?.proxy?.get().then(proxyOf), [bridge])
-  const [telemetry, setTelemetry] = useHeld(() => actions.telemetryStatus?.(), [actions.telemetryStatus])
+  const [proxy, setProxy] = useHeld(() => bridge?.proxy?.get().then(proxyOf), [bridge, asking])
+  const [telemetry, setTelemetry] = useHeld(() => actions.telemetryStatus?.(), [actions.telemetryStatus, asking])
   const notify = useNotifyPrefs()
   const update = useUpdate?.(value => value)
   return useMemo(() => ({
-    proxy: bridge?.proxy && proxy ? { value: proxy, save: async (next) => { setProxy(proxyOf(await bridge.proxy.set(next), next)) } } : null,
-    telemetry: telemetry && typeof actions.telemetryUpdate === 'function' ? { value: telemetry, save: async (patch) => { setTelemetry(await actions.telemetryUpdate(patch)) } } : null,
+    proxy: bridge?.proxy && proxy ? { value: proxy, save: async (patch) => {
+      // On top of what is set by now, wherever that was changed.
+      const next = { ...proxyOf(await bridge.proxy.get()), ...patch }
+      setProxy(proxyOf(await bridge.proxy.set(next), next))
+      onSaved()
+    } } : null,
+    telemetry: telemetry && typeof actions.telemetryUpdate === 'function' ? { value: telemetry, save: async (patch) => { setTelemetry(await actions.telemetryUpdate(patch)); onSaved() } } : null,
     notify: ownWindow ? { on: notify.enabled === true, save: enabled => changeNotify({ enabled }) } : null,
     updates: update?.source === 'app' ? update.ownApp : null,
-  }), [bridge, proxy, telemetry, notify, update, ownWindow, actions])
+  }), [bridge, proxy, telemetry, notify, update, ownWindow, actions, onSaved])
 }
 
 function ControlField({ control, value, models, roster, actions, set, disabled }) {
@@ -155,7 +164,7 @@ const FOCUSABLE = 'button:not(:disabled),input:not(:disabled),[tabindex="0"]'
  * @param {object} props
  * @param {object} props.context - what the search and the controls read: roster, actions, dsh, extra, pageAvailable, hasSurface
  * @param {(hit: object | null) => void} props.onOpen - opens the settings pages, on a hit or on Overview
- * @param {null | ((view: { covered: boolean, leave: () => void }) => unknown)} props.pages - draws the open settings pages; `covered` while what was found lies over them
+ * @param {null | ((view: { covered: boolean, leave: () => void, deviceSaves: number }) => unknown)} props.pages - draws the open settings pages; `covered` while what was found lies over them, `deviceSaves` grows when a value the pages read by themselves was saved here
  * @param {{ current: HTMLElement | null }} props.frameRef - the box that holds the input and the pages
  * @param {{ current: { dismissTour?: () => void } | null }} props.pagesRef
  */
@@ -164,12 +173,14 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   const paged = pages !== null
   const readOnly = Boolean(roster.readOnly)
   const dark = useDarkMode()
-  const device = useDevice({ actions, ownWindow: dsh?.ownWindow ?? (dsh === undefined), useUpdate })
+  const [text, setText] = useState('')
+  const [deviceSaves, setDeviceSaves] = useState(0)
+  const onDeviceSaved = useCallback(() => setDeviceSaves(count => count + 1), [])
+  const device = useDevice({ actions, ownWindow: dsh?.ownWindow ?? (dsh === undefined), useUpdate, asking: text !== '', onSaved: onDeviceSaved })
   const context = useMemo(() => ({ ...base, device, dark }), [base, device, dark])
   const catalog = useMemo(() => intentCatalog(context), [context])
   const screen = useWindowSize()
   const [entry] = useState(paged ? 'pages' : 'input')
-  const [text, setText] = useState('')
   // idle · preview (found while typing) · thinking · plan · saving · done
   const [phase, setPhase] = useState('idle')
   const [rows, setRows] = useState([])
@@ -180,9 +191,9 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   const barRef = useRef(null)
   const input = useRef(null)
   const found = useRef(null)
-  const asked = useRef({ text: '', at: 0, abort: null })
+  const asked = useRef({ text: '', at: Infinity, abort: null })
   const latest = useRef({})
-  latest.current = { context, catalog, phase, rows, paged }
+  Object.assign(latest.current, { context, catalog, phase, rows, paged })
   const needsModel = catalog.models.length === 0 && typeof actions.providers === 'function'
 
   const toInput = useCallback((select = false) => {
@@ -196,12 +207,20 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     else toInput()
   }, [leaving, toInput])
   useEffect(() => () => { asked.current.abort?.abort() }, [])
+  // The button that opened the pages is gone, and the keyboard with it, unless a first
+  // walkthrough has taken it.
+  useEffect(() => {
+    if (!paged || leaving || (document.activeElement !== document.body && document.activeElement !== null)) return
+    if (hasKeyboard()) toInput()
+    else dialog.current?.focus({ preventScroll: true })
+  }, [paged])
   // ⌘K on a Mac, Ctrl+K elsewhere, goes to the input from anywhere in Settings. Ctrl+K on a
-  // Mac stays the text fields' delete-to-end.
+  // Mac stays the text fields' delete-to-end. A letter with nowhere to go does the same.
   useEffect(() => {
     if (leaving) return undefined
     const mac = isMac()
     const onKeyDown = (event) => {
+      latest.current.catchLetter(event)
       if (event.defaultPrevented || event.repeat || isImeComposing(event) || isShortcutRecording()) return
       const modifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
       if (!modifier || event.altKey || event.shiftKey || (event.code !== 'KeyK' && String(event.key).toLowerCase() !== 'k')) return
@@ -251,6 +270,8 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   // The input comes back with every shape that has one, and takes the keyboard again: one
   // Enter asks, the next one agrees.
   useEffect(() => {
+    // Counted from when the plan is on screen: a slow first draw is no time to read it.
+    if (phase === 'plan' && asked.current.at === Infinity) asked.current.at = Date.now()
     if (leaving || (phase !== 'idle' && phase !== 'plan') || (paged && phase === 'idle')) return
     toInput()
     const end = input.current?.value.length ?? 0
@@ -263,7 +284,7 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     if (wish === '' || phase === 'thinking' || phase === 'saving') return
     asked.current.abort?.abort()
     const abort = new AbortController()
-    asked.current = { text: wish, at: Date.now(), abort }
+    asked.current = { text: wish, at: Infinity, abort }
     // A key typed here never leaves the computer: its own page takes it.
     if (holdsSecret(wish)) {
       show('plan', planRows((wish.includes('://') ? ['network-proxy-address'] : ['add-provider', 'secrets']).map(id => ({ id })), catalog), t('That looks like a key, so it was not sent to a model. Add it here:'))
@@ -288,7 +309,6 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     }
     if (abort.signal.aborted) return
     const next = planRows(plan.items ?? [], latest.current.catalog)
-    asked.current.at = Date.now()
     // One place to go and nothing to decide: go there.
     if (next.length === 1 && !plan.note && latest.current.catalog.places.has(next[0].id)) { open(latest.current.catalog.places.get(next[0].id)); return }
     show('plan', next, plan.note || (next.length === 0 ? t('No setting matches that yet.') : ''))
@@ -326,6 +346,7 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   }
   const undo = () => {
     const changes = done?.undo ?? []
+    if (phase !== 'done' || changes.length === 0) return
     setPhase('saving')
     void commit(changes, ({ failed }) => {
       if (failed.length > 0) {
@@ -341,7 +362,8 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   const setValue = (row, control, value) => {
     if (readOnly || value === control.value && !('proposed' in row)) return
     if ('proposed' in row) { setRows(list => list.map(item => (item.id === row.id ? { ...item, proposed: value } : item))); return }
-    void commit([{ control, value }], () => {})
+    const implied = impliedChange({ control, value }, catalog)
+    void commit(implied ? [{ control, value }, implied] : [{ control, value }], () => {})
   }
 
   const stop = () => {
@@ -368,11 +390,12 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   }
   // Typing with nothing to type in goes to the input: over a finished round, after a click
   // on a switch, on any settings page. The key just pressed is its first letter.
-  const onKeyDownCapture = (event) => {
-    if (event.metaKey || event.ctrlKey || event.altKey || (event.key.length !== 1 && event.key !== 'Process') || event.key === ' ') return
+  latest.current.catchLetter = (event) => {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || (event.key?.length !== 1 && event.key !== 'Process') || event.key === ' ') return
     if (phase === 'thinking' || phase === 'saving' || isShortcutRecording() || !settingsOwnsKeyboard(dialog.current)) return
-    if (dialog.current !== event.target && !dialog.current?.contains(event.target)) return
-    if (event.target.closest('input,textarea,select,[contenteditable],[role=listbox],[role=menu],.bt-tour-layer')) return
+    if (event.target?.nodeType !== 1 || (event.target !== document.body && !dialog.current?.contains(event.target))) return
+    if (event.target.closest('input,textarea,select,[contenteditable],[role=listbox],[role=menu],[aria-haspopup][aria-expanded=true],.bt-tour-layer')) return
+    if (dialog.current.querySelector('.bt-tour-layer')) return
     if (phase === 'done' && !paged) flushSync(() => { setDone(null); show('idle') })
     toInput(true)
   }
@@ -471,7 +494,6 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     onBackdrop: onClose,
     autoFocus: false,
     className: 'bt-intent',
-    onKeyDownCapture,
     dataAttrs: { 'data-shortcut-modal': 'settings', 'data-phase': phase, 'data-entry': entry, 'data-pages': paged ? '' : undefined },
   },
   h('style', { 'data-ds-bot': 'settings-intent' }, LIQUID_CSS + THEME_CARD_CSS + SETTINGS_INTENT_CSS),
@@ -482,7 +504,7 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
           phase === 'done' ? doneLine : h('span', { className: 'bt-shimmer' }, text.trim() || t('Saving…')))
       : h('div', { key: 'sheet', ref: frameRef, className: paged ? 'bt-intent-sheet bt-settings' : 'bt-intent-sheet', style: box ? { height: box.height } : undefined },
           askBar,
-          paged ? pages({ covered: results !== null, leave: clear }) : null,
+          paged ? pages({ covered: results !== null, leave: clear, deviceSaves }) : null,
           results)))
 }
 
@@ -495,6 +517,7 @@ export const SETTINGS_INTENT_CSS = `
 .bt-intent:is([data-phase=thinking],[data-phase=done]) .bt-intent-aura{opacity:1}
 .bt-intent[data-pages] .bt-intent-aura,.bt-ui-dialog-mask[data-leaving] .bt-intent-aura{opacity:0}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-intent-aura{display:none}
+body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-intent[data-pages] .bt-liquid-glass{background:linear-gradient(var(--bt-sidebar),var(--bt-sidebar)),var(--bt-main)}
 .bt-intent-pane{pointer-events:auto}
 .bt-intent[data-entry=input] .bt-intent-pane{animation:bt-intent-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
 .bt-intent[data-entry=pages] .bt-intent-pane{animation:bt-intent-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} backwards,bt-veil-in .2s ease-out}

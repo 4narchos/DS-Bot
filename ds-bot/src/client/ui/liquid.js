@@ -114,8 +114,7 @@ export function LiquidSurface({ width, height, radius, y = 0, follow, plain = fa
       // costs this box alone. A clip or a scale would cut or smear the rim and the shadow.
       node.style.width = `${w}px`
       node.style.height = `${tall}px`
-      // Not a variable: one that is inherited would restyle everything the pane holds, each frame.
-      node.style.borderRadius = `${Math.min(now.r, w / 2, tall / 2)}px`
+      node.style.setProperty('--bt-liquid-corner', `${Math.min(now.r, w / 2, tall / 2)}px`)
       wide.current = w
       lead()
       // On the way its own `translate`, so the pop's `scale` grows the pane in place and not
@@ -171,8 +170,11 @@ export function LiquidSurface({ width, height, radius, y = 0, follow, plain = fa
   h('span', { className: 'bt-liquid-rim', 'aria-hidden': true }))
 }
 
+// The corner is registered as not inherited: an inherited variable would restyle everything
+// the pane holds, each frame.
 export const LIQUID_CSS = `
-.bt-liquid{--bt-liquid-bend:opacity(1);position:absolute;left:50%;top:0;border-radius:24px;color:var(--bt-ink);box-shadow:var(--bt-island-shadow)}
+@property --bt-liquid-corner{syntax:"<length>";inherits:false;initial-value:24px}
+.bt-liquid{--bt-liquid-bend:opacity(1);--bt-liquid-corner:24px;position:absolute;left:50%;top:0;border-radius:var(--bt-liquid-corner);color:var(--bt-ink);box-shadow:var(--bt-island-shadow)}
 .bt-liquid[data-moving]{contain:layout;will-change:width,height,translate}
 .bt-liquid[data-moving] .bt-liquid-in{will-change:transform}
 .bt-liquid-defs{position:absolute}

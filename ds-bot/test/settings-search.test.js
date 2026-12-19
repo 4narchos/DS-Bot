@@ -114,13 +114,6 @@ function findAll(node, pred, out = []) {
   return out
 }
 
-function textOf(node) {
-  if (Array.isArray(node)) return node.map(textOf).join('')
-  if (typeof node === 'string' || typeof node === 'number') return String(node)
-  if (!node || typeof node !== 'object') return ''
-  return (node.children ?? []).map(textOf).join('')
-}
-
 const iconStub = () => null
 const primitivesStub = {
   IconAgentPresetOutlineMedium: iconStub,

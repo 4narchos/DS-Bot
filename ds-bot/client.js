@@ -1205,8 +1205,6 @@ var init_zh = __esm({
       Motion: "动效",
       "Allow action": "允许操作",
       "Phone online": "手机已在线",
-      "Search settings": "搜索设置",
-      "No matching settings": "没有匹配的设置",
       "Show QR code": "显示二维码",
       "Turn on & pair": "开启并配对",
       "Waiting for connection…": "等待连接…",
@@ -2652,7 +2650,8 @@ var init_zh = __esm({
       "connected": "已连接",
       "models": "个模型",
       "{provider} needs an API key": "{provider} 需要 API key",
-      "Click here to search any setting, Bot, or model.": "点这里搜索设置项、Bot 或模型。",
+      "Say what to change": "直接说想改什么",
+      "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "用自己的话说想改什么，或输入设置项、Bot、模型的名字。",
       // Appearance (appearance-page.js)
       "Safe appearance: the background and your stylesheet are off in this window. Turn them back on in Settings → Appearance.": "安全外观：这个窗口关掉了背景和自定义样式表。到 设置 → 外观 可以重新打开。",
       "The file could not be read": "文件读不了",
@@ -6889,8 +6888,6 @@ var init_ja = __esm({
       "Motion": "モーション",
       "Allow action": "操作を許可",
       "Phone online": "スマホ接続中",
-      "Search settings": "設定を検索",
-      "No matching settings": "一致する設定はありません",
       "Show QR code": "QR コードを表示",
       "Turn on & pair": "オンにしてペアリング",
       "Waiting for connection…": "接続を待っています…",
@@ -7090,7 +7087,8 @@ var init_ja = __esm({
       "connected": "件接続済み",
       "models": "個のモデル",
       "{provider} needs an API key": "{provider} には API キーが必要です",
-      "Click here to search any setting, Bot, or model.": "ここをクリックして設定・Bot・モデルを検索します。",
+      "Say what to change": "変えたいことを書くだけ",
+      "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "変えたいことを自分の言葉で入力するか、設定・Bot・モデルの名前を入力します。",
       // Appearance (appearance-page.js)
       "Render": "レンダー",
       "Tablet": "タブレット",
@@ -11598,8 +11596,6 @@ var init_ko = __esm({
       Motion: "모션",
       "Allow action": "작업 허용",
       "Phone online": "휴대폰 온라인",
-      "Search settings": "설정 검색",
-      "No matching settings": "일치하는 설정이 없습니다",
       "Show QR code": "QR 코드 표시",
       "Turn on & pair": "켜고 페어링",
       "Waiting for connection…": "연결 대기 중…",
@@ -11799,7 +11795,8 @@ var init_ko = __esm({
       "connected": "개 연결됨",
       "models": "개 모델",
       "{provider} needs an API key": "{provider}에 API 키가 필요합니다",
-      "Click here to search any setting, Bot, or model.": "여기를 눌러 설정, Bot, 모델을 검색하세요.",
+      "Say what to change": "바꾸고 싶은 것을 말하세요",
+      "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "바꾸고 싶은 것을 자유롭게 쓰거나 설정, Bot, 모델의 이름을 입력하세요.",
       // Appearance (appearance-page.js)
       "Render": "렌더",
       "Tablet": "태블릿",
@@ -16308,8 +16305,6 @@ var init_es = __esm({
       Motion: "Movimiento",
       "Allow action": "Permitir acción",
       "Phone online": "Teléfono en línea",
-      "Search settings": "Buscar ajustes",
-      "No matching settings": "No hay ajustes coincidentes",
       "Show QR code": "Mostrar código QR",
       "Turn on & pair": "Activar y vincular",
       "Waiting for connection…": "Esperando conexión…",
@@ -16509,7 +16504,8 @@ var init_es = __esm({
       "connected": "conectados",
       "models": "modelos",
       "{provider} needs an API key": "{provider} necesita una clave de API",
-      "Click here to search any setting, Bot, or model.": "Haz clic aquí para buscar cualquier ajuste, Bot o modelo.",
+      "Say what to change": "Di qué quieres cambiar",
+      "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "Escribe con tus palabras qué quieres cambiar, o el nombre de un ajuste, Bot o modelo.",
       // Appearance (appearance-page.js)
       "Render": "Vista",
       "Tablet": "Tableta",
@@ -20974,8 +20970,6 @@ var init_fr = __esm({
       "Motion": "Mouvement",
       "Allow action": "Autoriser une action",
       "Phone online": "Téléphone en ligne",
-      "Search settings": "Rechercher dans les paramètres",
-      "No matching settings": "Aucun paramètre correspondant",
       "Show QR code": "Afficher le code QR",
       "Turn on & pair": "Activer et associer",
       "Waiting for connection…": "En attente de connexion…",
@@ -21175,7 +21169,8 @@ var init_fr = __esm({
       "connected": "connectés",
       "models": "modèles",
       "{provider} needs an API key": "{provider} a besoin d’une clé API",
-      "Click here to search any setting, Bot, or model.": "Cliquez ici pour rechercher un réglage, un Bot ou un modèle.",
+      "Say what to change": "Dites ce que vous voulez changer",
+      "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "Écrivez avec vos mots ce que vous voulez changer, ou le nom d’un réglage, d’un Bot ou d’un modèle.",
       // Appearance (appearance-page.js)
       "Render": "Rendu",
       "Tablet": "Tablette",
@@ -25683,8 +25678,6 @@ var init_de = __esm({
       Motion: "Bewegung",
       "Allow action": "Aktion erlauben",
       "Phone online": "Telefon online",
-      "Search settings": "Einstellungen durchsuchen",
-      "No matching settings": "Keine passenden Einstellungen",
       "Show QR code": "QR-Code anzeigen",
       "Turn on & pair": "Aktivieren und koppeln",
       "Waiting for connection…": "Warte auf Verbindung…",
@@ -25884,7 +25877,8 @@ var init_de = __esm({
       "connected": "verbunden",
       "models": "Modelle",
       "{provider} needs an API key": "{provider} braucht einen API-Schlüssel",
-      "Click here to search any setting, Bot, or model.": "Klicke hier, um nach Einstellungen, Bots oder Modellen zu suchen.",
+      "Say what to change": "Sag, was sich ändern soll",
+      "Type what you want to change in your own words, or the name of any setting, Bot, or model.": "Schreib in eigenen Worten, was sich ändern soll, oder den Namen einer Einstellung, eines Bots oder Modells.",
       // Appearance (appearance-page.js)
       "Render": "Ansicht",
       "Tablet": "Tablet",
@@ -45047,7 +45041,9 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 /* A page change as a view transition (page-transition.js): only the title, the back button,
    the head actions and guide, the tab row and the page are captured, while the rail, the dialog and
    everything behind it stay live. The old page holds the screen until the new one renders.
-   Boxes move on the shape spring; the pictures only fade, and the page shifts the way it went. */
+   Boxes move on the quick tap spring: until the change is over the new page takes no clicks,
+   so it must be done before the pointer gets there. The pictures only fade, and the page
+   shifts the way it went. */
 :root.bt-page-move{view-transition-name:none}
 :root.bt-page-move::view-transition{pointer-events:none}
 :root.bt-page-move .bt-settings-head h2{view-transition-name:bt-set-title}
@@ -45056,7 +45052,7 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 :root.bt-page-move .bt-settings-head .bt-tour-trigger{view-transition-name:bt-set-guide}
 :root.bt-page-move .bt-settings-anchors{view-transition-name:bt-set-tabs}
 :root.bt-page-move :is(.bt-settings-main>.bt-settings-page,.bt-settings-usage:not([data-off])){view-transition-name:bt-set-page}
-:root.bt-page-move::view-transition-group(*){animation-duration:${SPRING_SHAPE.duration}ms;animation-timing-function:${SPRING_SHAPE.easing}}
+:root.bt-page-move::view-transition-group(*){animation-duration:${SPRING_TAP.duration}ms;animation-timing-function:${SPRING_TAP.easing}}
 :root.bt-page-move::view-transition-group(bt-set-page){overflow:clip}
 :root.bt-page-move::view-transition-old(bt-set-title),:root.bt-page-move::view-transition-new(bt-set-title),:root.bt-page-move::view-transition-old(bt-set-actions),:root.bt-page-move::view-transition-new(bt-set-actions){width:auto;height:100%;object-fit:none}
 :root.bt-page-move::view-transition-old(bt-set-actions),:root.bt-page-move::view-transition-new(bt-set-actions){left:auto;right:0}
@@ -45064,8 +45060,8 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 :root.bt-page-move::view-transition-old(*){animation-name:bt-vt-out}
 :root.bt-page-move::view-transition-new(*){animation-name:bt-fade}
 :root.bt-page-move::view-transition-old(bt-set-page){animation:bt-vt-out .14s ease-out both}
-:root.bt-page-move::view-transition-new(bt-set-page){animation:bt-fade .22s ease-out both,bt-vt-from ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both}
-:root.bt-page-move:is([data-bt-page-move=in],[data-bt-page-move=out])::view-transition-old(bt-set-page){animation:bt-vt-out .16s ease-out both,bt-vt-to ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both}
+:root.bt-page-move::view-transition-new(bt-set-page){animation:bt-fade .22s ease-out both,bt-vt-from ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} both}
+:root.bt-page-move:is([data-bt-page-move=in],[data-bt-page-move=out])::view-transition-old(bt-set-page){animation:bt-vt-out .16s ease-out both,bt-vt-to ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} both}
 :root.bt-page-move[data-bt-page-move=in]::view-transition-image-pair(bt-set-page){--bt-vt-from:24px 0;--bt-vt-to:-24px 0}
 :root.bt-page-move[data-bt-page-move=out]::view-transition-image-pair(bt-set-page){--bt-vt-from:-24px 0;--bt-vt-to:24px 0}
 :root.bt-page-move[data-bt-page-move=down]::view-transition-image-pair(bt-set-page){--bt-vt-from:0 10px}
@@ -45292,14 +45288,13 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-set-places .bt-set-hint{overflow-wrap:anywhere}
 .bt-set-network .bt-set-proxy-form>.bt-set-row+.bt-set-row{border-top:.5px solid var(--bt-line)}
 .bt-set-network .bt-set-proxy-form>.bt-set-row>.bt-set-control{flex:0 1 65%;min-width:0;justify-content:flex-end}
-.bt-set-places .bt-folder-trigger{background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
-.bt-set-places .bt-folder-trigger:is(:hover,[aria-expanded=true]){background:var(--bt-hover)}
 .bt-set-proxy-input{width:min(320px,100%);max-width:320px}
 .bt-set-proxy-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-top:.5px solid var(--bt-line)}
 .bt-set-hint.bt-danger,.bt-set-note.bt-danger{color:var(--bt-danger)}
 .bt-set-bot{flex:1;display:flex;align-items:center;gap:10px;min-width:0}
 .bt-set-bot-model{flex:0 1 auto;min-width:0;max-width:40%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bt-set-bot .bt-tag{flex:0 9 auto;min-width:0}
+.bt-set-bot>.bt-row-title{flex:none;max-width:60%}
+.bt-set-bot .bt-tag{flex:0 1 auto;min-width:0}
 .bt-browser-note{margin:0;padding:12px 16px;color:var(--bt-ink-2);font-size:12px;line-height:18px}
 .bt-browser-grant{display:flex;align-items:center;gap:12px;padding:12px 16px}
 .bt-browser-grant+.bt-browser-grant{border-top:.5px solid var(--bt-line)}
@@ -45904,6 +45899,9 @@ body[data-ds-dark-theme] .bt-menu.bt-sel-menu{background:color-mix(in srgb,var(-
 button.bt-select{display:inline-flex;align-items:center;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-set-control>.bt-model-trigger:not([data-wide]){min-width:148px;min-height:34px;padding:5px 10px 5px 12px;justify-content:space-between;border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-hover);box-shadow:none;font-size:13px}
 .bt-set-control>.bt-model-trigger:not([data-wide]):hover,.bt-set-control>.bt-model-trigger:not([data-wide])[aria-expanded=true]{background:var(--bt-active)}
+/* In Settings a menu looks like a menu, whichever one it is. */
+.bt-settings-main :is(.bt-set-control,.bt-set-row,.bt-bs-row)>.bt-model-trigger:not([data-wide]){border:.5px solid var(--bt-line-2);background:var(--bt-card);box-shadow:none}
+.bt-settings-main :is(.bt-set-control,.bt-set-row,.bt-bs-row)>.bt-model-trigger:not([data-wide]):is(:hover,[aria-expanded=true]){background:var(--bt-hover);border-color:color-mix(in srgb,var(--bt-ink) 24%,transparent)}
 .bt-select:hover:not(:disabled){background-color:var(--bt-active)}
 .bt-select[data-danger]{color:var(--bt-danger)}
 .bt-select:disabled{opacity:.45;cursor:default}
@@ -46141,6 +46139,11 @@ body[data-ds-dark-theme] .bt-cli-logo{background:var(--bt-cli-tile);filter:brigh
   .bt-settings-main{grid-area:2/1;margin:0;border-radius:0;box-shadow:none}
   .bt-settings-head{padding:8px 16px}
   .bt-settings-scroll.bt-settings-parts{padding-top:16px}
+  .bt-set-row:has(>.bt-set-bot-model){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 10px}
+  .bt-set-row>.bt-set-bot-model{grid-area:2/1;max-width:none;margin-left:38px}
+  .bt-set-row:has(>.bt-set-bot-model)>.bt-chevron{grid-area:1/2/3/3;align-self:center}
+  .bt-set-row:has(>.bt-set-control>.bt-svc-actions>.bt-switch:only-child){flex-direction:row;align-items:center;justify-content:space-between}
+  .bt-set-row:has(>.bt-set-control>.bt-svc-actions>.bt-switch:only-child)>.bt-set-copy{width:auto;flex:1 1 0%;min-width:0}
   .bt-settings-head h2{font-size:20px;line-height:28px}
   .bt-settings-scroll{overflow-x:clip;padding:4px 16px calc(24px + env(safe-area-inset-bottom,0px))}
   .bt-tour-card{width:auto;max-width:calc(100% - 24px)}
@@ -50354,7 +50357,7 @@ function LiquidSurface({ width, height, radius, y = 0, follow, plain: plain2 = f
       const tall = Math.max(1, now3.h);
       node.style.width = `${w}px`;
       node.style.height = `${tall}px`;
-      node.style.borderRadius = `${Math.min(now3.r, w / 2, tall / 2)}px`;
+      node.style.setProperty("--bt-liquid-corner", `${Math.min(now3.r, w / 2, tall / 2)}px`);
       wide.current = w;
       lead();
       if (node.hasAttribute("data-moving") !== moving) node.toggleAttribute("data-moving", moving);
@@ -50421,7 +50424,8 @@ function LiquidSurface({ width, height, radius, y = 0, follow, plain: plain2 = f
   );
 }
 var LIQUID_CSS = `
-.bt-liquid{--bt-liquid-bend:opacity(1);position:absolute;left:50%;top:0;border-radius:24px;color:var(--bt-ink);box-shadow:var(--bt-island-shadow)}
+@property --bt-liquid-corner{syntax:"<length>";inherits:false;initial-value:24px}
+.bt-liquid{--bt-liquid-bend:opacity(1);--bt-liquid-corner:24px;position:absolute;left:50%;top:0;border-radius:var(--bt-liquid-corner);color:var(--bt-ink);box-shadow:var(--bt-island-shadow)}
 .bt-liquid[data-moving]{contain:layout;will-change:width,height,translate}
 .bt-liquid[data-moving] .bt-liquid-in{will-change:transform}
 .bt-liquid-defs{position:absolute}
@@ -74653,7 +74657,7 @@ function AccentSwatches({ value, fallback, disabled = false, pick: pick2 }) {
 var THEME_CARD_CSS = `
 .bt-look-themes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:12px 16px}
 @media (max-width:440px){.bt-look-themes{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.bt-look-theme{display:flex;flex-direction:column;width:100%;padding:0;margin:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);color:inherit;font:inherit;text-align:left;box-sizing:border-box;transition:border-color .18s ease,box-shadow .18s ease,transform .14s cubic-bezier(.22,1,.36,1)}
+.bt-look-theme{display:flex;flex-direction:column;width:100%;padding:0;margin:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);color:inherit;font:inherit;text-align:left;box-sizing:border-box;transition:border-color .18s ease,box-shadow .18s ease,transform ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
 button.bt-look-theme{cursor:pointer}
 button.bt-look-theme:active,.bt-look-theme-pick:active{transform:scale(.98)}
 .bt-look-theme:not([data-on]):not(.bt-look-new):hover{border-color:color-mix(in srgb,var(--bt-ink) 26%,transparent)}
@@ -74665,11 +74669,11 @@ button.bt-look-theme:active,.bt-look-theme-pick:active{transform:scale(.98)}
 .bt-look-swatch span:last-child::before{content:"";position:absolute;left:8px;top:9px;width:44%;height:10px;border-radius:999px;background:var(--b)}
 .bt-look-swatch span:last-child::after{content:"";position:absolute;right:8px;bottom:9px;width:28%;height:10px;border-radius:999px;background:var(--a)}
 .bt-look-tname{display:flex;flex-direction:column;gap:2px;padding:6px 8px;font-size:12px;line-height:16px;color:var(--bt-ink)}
-.bt-swatch{transition:transform .16s cubic-bezier(.22,1,.36,1),box-shadow .18s ease,border-color .18s ease}
+.bt-swatch{transition:transform ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},box-shadow .18s ease,border-color .18s ease}
 .bt-swatch:hover{transform:scale(1.12)}
 .bt-swatch:active{transform:scale(.92)}
 @keyframes bt-swatch-pop{0%{transform:scale(.84)}60%{transform:scale(1.14)}100%{transform:scale(1)}}
-.bt-swatch[aria-pressed=true],.bt-swatch[data-on=true]{animation:bt-swatch-pop .24s cubic-bezier(.22,1,.36,1)}
+.bt-swatch[aria-pressed=true],.bt-swatch[data-on=true]{animation:bt-swatch-pop .24s ease-out}
 .bt-look-well{width:28px;height:28px;padding:0;border:.5px solid var(--bt-line-2);border-radius:8px;background:none;cursor:pointer}
 .bt-look-well::-webkit-color-swatch-wrapper{padding:0}
 .bt-look-well::-webkit-color-swatch{border:0;border-radius:8px}
@@ -86594,7 +86598,7 @@ var hasSectionTour = (page) => Object.hasOwn(SECTION_TOURS, page);
 function stepsForTour(mode, { hasProviders = true } = {}) {
   if (mode === "full") {
     return [
-      { page: "overview", target: "search", title: "Search settings", cue: "Click here to search any setting, Bot, or model." },
+      { page: "overview", target: "search", title: "Say what to change", cue: "Type what you want to change in your own words, or the name of any setting, Bot, or model." },
       hasProviders ? { page: "models", target: "provider-list", title: "Models", cue: 'Click a provider to enter your API key, or click "+ Add a provider".' } : { page: "bot-models", target: "bm-bar", title: "Bot models", cue: "Select Bots below and pick a model here to switch them together." },
       { page: "bots", target: "new-bot", title: "Team", cue: 'Click "+ New Bot" to add a member, or click any Bot row to edit it.' },
       { page: "phone", target: "phone-pair", title: "Connect", cue: 'Click "Turn on & pair" to show a one-time QR code, then scan it on your phone.' },
@@ -105795,7 +105799,7 @@ function SecondsField({ label, value, save, disabled = false }) {
     if (event.key === "Enter") event.target.blur();
   } });
 }
-function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
+function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0, deviceSaves = 0 }) {
   const items = (dsh?.items ?? []).map((row) => row.id).filter((id) => id !== "");
   const newBotDsh = NEW_BOT_ITEMS.filter((id) => items.includes(id));
   const basicDsh = BASIC_ITEMS.filter((id) => items.includes(id));
@@ -105893,7 +105897,7 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
       )
     ),
     (0, import_react107.createElement)(LocationsSection, { key: "places", actions, run: run2, readOnly }),
-    (0, import_react107.createElement)(NetworkSection, { key: "network" }),
+    (0, import_react107.createElement)(NetworkSection, { key: `network:${deviceSaves}` }),
     actions.setSurface && !inAgentMode ? (0, import_react107.createElement)(
       SettingSection,
       { key: "classic-mode", title: t("Mode"), settingId: "surface-mode" },
@@ -106306,7 +106310,7 @@ function partAt(box) {
 var SCROLL_KEYS = /* @__PURE__ */ new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
 var reducedMotion2 = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 var OWN_HEAD_PARTS = /* @__PURE__ */ new Set(["groups", "schedules", "capabilities", "feedback"]);
-function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh, arrival = null, covered = false, frameRef: dialogRef, handleRef, onMove, close: closeWindow = hostActions.closeSettings }) {
+function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh, arrival = null, covered = false, deviceSaves = 0, frameRef: dialogRef, handleRef, onMove, close: closeWindow = hostActions.closeSettings }) {
   (0, import_react107.useEffect)(() => {
     if (leaving) {
       closeActiveQuotaPopover();
@@ -106411,7 +106415,6 @@ function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leav
   });
   const hasProviders = actions.providers !== void 0;
   const hasServices = actions.deepseekServices !== void 0;
-  const hasSurface = typeof actions.setSurface === "function";
   const hasAccount = hasSection(dsh, "account");
   const hasCloudAccount = typeof actions.cloudAuthStatus === "function";
   const hasAnyAccount = hasAccount || hasCloudAccount;
@@ -106960,7 +106963,7 @@ function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leav
   const partPage = (key) => {
     switch (key) {
       case "general":
-        return (0, import_react107.createElement)(GeneralPage, { roster, actions, run: run2, dsh, openAdvanced: advancedToken });
+        return (0, import_react107.createElement)(GeneralPage, { roster, actions, run: run2, dsh, openAdvanced: advancedToken, deviceSaves });
       case "shortcuts":
         return (0, import_react107.createElement)(ShortcutsPage, { roster, actions, surfaceMode: dsh?.surfaceMode ?? "bot", Section: SettingSection, Row: SettingRow, resetFilterToken: shortcutsResetToken });
       case "models":
@@ -107009,7 +107012,7 @@ function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leav
       case "secrets":
         return (0, import_react107.createElement)(SecretsPage, { roster, actions, run: run2, Section: SettingSection });
       case "privacy":
-        return (0, import_react107.createElement)(PrivacyPage, { actions, run: run2, Section: SettingSection, Row: SettingRow, readOnly: Boolean(roster?.readOnly) });
+        return (0, import_react107.createElement)(PrivacyPage, { key: deviceSaves, actions, run: run2, Section: SettingSection, Row: SettingRow, readOnly: Boolean(roster?.readOnly) });
       case "feedback":
         return (0, import_react107.createElement)(FeedbackPage, { actions, run: run2, Section: SettingSection, Row: SettingRow });
       case "about":
@@ -107095,7 +107098,7 @@ function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leav
         }) : null,
         shown === "account" && hasCloudAccount ? (0, import_react107.createElement)(CloudAccountPage, { roster, actions, Section: SettingSection, Row: SettingRow }) : null,
         shown === "account" && hasAccount ? (0, import_react107.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, openModels: () => actions.openSettings("models") }, { only: "account" })) : null,
-        shown === "general" ? (0, import_react107.createElement)(GeneralPage, { roster, actions, run: run2, dsh, openAdvanced: advancedToken }) : null,
+        shown === "general" ? (0, import_react107.createElement)(GeneralPage, { roster, actions, run: run2, dsh, openAdvanced: advancedToken, deviceSaves }) : null,
         shown === "appearance" ? (0, import_react107.createElement)(AppearancePage, { roster, actions, run: run2, Section: SettingSection, Row: SettingRow, Choice, Switch, ownWindow: dsh?.ownWindow ?? dsh === void 0, dshRows: lookRows(dsh), openMoreColors: moreColorsToken }) : null,
         shown === "plugins" && !enginePlugins ? (0, import_react107.createElement)(PluginsPage, {
           roster,
@@ -108368,16 +108371,9 @@ function settingControls({ roster, actions, dsh, dark = false, device = {} }) {
   }
   pref("background", "Background commands after (seconds)", "General", { kind: "number", value: prefs.backgroundAfterSec ?? 5, min: 0, max: 600, step: 1 }, (backgroundAfterSec) => ({ backgroundAfterSec }));
   if (proxy) {
-    const batch = {
-      key: "proxy",
-      save: (parts) => {
-        const next = mergeParts([proxy.value, ...parts]);
-        if (parts.some((part) => part.url) && !parts.some((part) => part.mode)) next.mode = "custom";
-        return proxy.save(next);
-      }
-    };
+    const batch = { key: "proxy", save: (parts) => proxy.save(mergeParts(parts)) };
     add("network", "Proxy", "Network", { kind: "choice", value: proxy.value.mode, options: [["system", t("System")], ["custom", t("Custom")], ["direct", t("No proxy")]], part: (mode2) => ({ mode: mode2 }), batch });
-    add("network-proxy-address", "Proxy address", "Network", { kind: "text", value: proxy.value.url || null, placeholder: "http://127.0.0.1:7890", part: (url) => ({ url: url ?? "" }), batch });
+    add("network-proxy-address", "Proxy address", "Network", { kind: "text", value: proxy.value.url || null, placeholder: "http://127.0.0.1:7890", part: (url) => ({ url: url ?? "" }), batch, implies: (url) => url ? { id: "network", value: "custom" } : void 0 });
     add("network-proxy-bypass", "Bypass", "Network", { kind: "text", value: proxy.value.bypass || null, nullable: true, placeholder: "localhost, 127.0.0.1, .local", part: (bypass) => ({ bypass: bypass ?? "" }), batch });
   }
   if (roster.computer && typeof actions.computerSetEnabled === "function") {
@@ -108439,6 +108435,11 @@ function intentSpecs({ controls: controls2, places }) {
     ...[...places].filter(([, hit]) => !hit.isShortcut).map(([id, hit]) => ({ id, kind: "open", name: hit.kind === "bot" ? `Bot: ${hit.title}, all settings` : hit.kind === "room" ? `Group chat: ${hit.title}, settings` : both2(hit.label, hit.title) }))
   ];
 }
+function impliedChange({ control, value }, catalog) {
+  const next = control.implies?.(value);
+  const other = next && catalog.controls.get(next.id);
+  return other && other.value !== next.value ? { control: other, value: next.value } : void 0;
+}
 function planRows(items, catalog) {
   const rows2 = [];
   for (const item of items) {
@@ -108447,6 +108448,8 @@ function planRows(items, catalog) {
       const accepted = item.value === void 0 ? void 0 : acceptValue(control, item.value, catalog.models);
       const changes = accepted !== void 0 && accepted.value !== control.value;
       rows2.push(changes ? { id: item.id, proposed: accepted.value } : { id: item.id });
+      const implied = changes ? impliedChange({ control, value: accepted.value }, catalog) : void 0;
+      if (implied && !items.some((other) => other.id === implied.control.id)) rows2.push({ id: implied.control.id, proposed: implied.value });
     } else if (catalog.places.has(item.id)) rows2.push({ id: item.id });
   }
   return rows2;
@@ -108558,22 +108561,25 @@ function useHeld(read, deps) {
   return [value, setValue];
 }
 var proxyOf = (info, before = {}) => ({ mode: info?.mode ?? before.mode ?? "system", url: info?.url ?? before.url ?? "", bypass: info?.bypass ?? before.bypass ?? "" });
-function useDevice({ actions, ownWindow, useUpdate }) {
+function useDevice({ actions, ownWindow, useUpdate, asking, onSaved }) {
   const bridge3 = globalThis.dsBotApp;
-  const [proxy, setProxy] = useHeld(() => bridge3?.proxy?.get().then(proxyOf), [bridge3]);
-  const [telemetry, setTelemetry] = useHeld(() => actions.telemetryStatus?.(), [actions.telemetryStatus]);
+  const [proxy, setProxy] = useHeld(() => bridge3?.proxy?.get().then(proxyOf), [bridge3, asking]);
+  const [telemetry, setTelemetry] = useHeld(() => actions.telemetryStatus?.(), [actions.telemetryStatus, asking]);
   const notify2 = useNotifyPrefs();
   const update = useUpdate?.((value) => value);
   return (0, import_react109.useMemo)(() => ({
-    proxy: bridge3?.proxy && proxy ? { value: proxy, save: async (next) => {
+    proxy: bridge3?.proxy && proxy ? { value: proxy, save: async (patch) => {
+      const next = { ...proxyOf(await bridge3.proxy.get()), ...patch };
       setProxy(proxyOf(await bridge3.proxy.set(next), next));
+      onSaved();
     } } : null,
     telemetry: telemetry && typeof actions.telemetryUpdate === "function" ? { value: telemetry, save: async (patch) => {
       setTelemetry(await actions.telemetryUpdate(patch));
+      onSaved();
     } } : null,
     notify: ownWindow ? { on: notify2.enabled === true, save: (enabled) => changeNotify({ enabled }) } : null,
     updates: update?.source === "app" ? update.ownApp : null
-  }), [bridge3, proxy, telemetry, notify2, update, ownWindow, actions]);
+  }), [bridge3, proxy, telemetry, notify2, update, ownWindow, actions, onSaved]);
 }
 function ControlField({ control, value, models: models2, roster, actions, set, disabled }) {
   const { kind, label } = control;
@@ -108657,12 +108663,14 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
   const paged = pages !== null;
   const readOnly = Boolean(roster.readOnly);
   const dark = useDarkMode();
-  const device = useDevice({ actions, ownWindow: dsh?.ownWindow ?? dsh === void 0, useUpdate });
+  const [text, setText] = (0, import_react109.useState)("");
+  const [deviceSaves, setDeviceSaves] = (0, import_react109.useState)(0);
+  const onDeviceSaved = (0, import_react109.useCallback)(() => setDeviceSaves((count) => count + 1), []);
+  const device = useDevice({ actions, ownWindow: dsh?.ownWindow ?? dsh === void 0, useUpdate, asking: text !== "", onSaved: onDeviceSaved });
   const context = (0, import_react109.useMemo)(() => ({ ...base, device, dark }), [base, device, dark]);
   const catalog = (0, import_react109.useMemo)(() => intentCatalog(context), [context]);
   const screen = useWindowSize();
   const [entry] = (0, import_react109.useState)(paged ? "pages" : "input");
-  const [text, setText] = (0, import_react109.useState)("");
   const [phase, setPhase] = (0, import_react109.useState)("idle");
   const [rows2, setRows] = (0, import_react109.useState)([]);
   const [note, setNote] = (0, import_react109.useState)("");
@@ -108672,9 +108680,9 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
   const barRef = (0, import_react109.useRef)(null);
   const input = (0, import_react109.useRef)(null);
   const found = (0, import_react109.useRef)(null);
-  const asked = (0, import_react109.useRef)({ text: "", at: 0, abort: null });
+  const asked = (0, import_react109.useRef)({ text: "", at: Infinity, abort: null });
   const latest = (0, import_react109.useRef)({});
-  latest.current = { context, catalog, phase, rows: rows2, paged };
+  Object.assign(latest.current, { context, catalog, phase, rows: rows2, paged });
   const needsModel = catalog.models.length === 0 && typeof actions.providers === "function";
   const toInput = (0, import_react109.useCallback)((select = false) => {
     input.current?.focus({ preventScroll: true });
@@ -108689,9 +108697,15 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
     asked.current.abort?.abort();
   }, []);
   (0, import_react109.useEffect)(() => {
+    if (!paged || leaving || document.activeElement !== document.body && document.activeElement !== null) return;
+    if (hasKeyboard()) toInput();
+    else dialog.current?.focus({ preventScroll: true });
+  }, [paged]);
+  (0, import_react109.useEffect)(() => {
     if (leaving) return void 0;
     const mac = isMac();
     const onKeyDown = (event) => {
+      latest.current.catchLetter(event);
       if (event.defaultPrevented || event.repeat || isImeComposing(event) || isShortcutRecording()) return;
       const modifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       if (!modifier || event.altKey || event.shiftKey || event.code !== "KeyK" && String(event.key).toLowerCase() !== "k") return;
@@ -108748,6 +108762,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
     return () => clearTimeout(timer3);
   }, [phase, done]);
   (0, import_react109.useEffect)(() => {
+    if (phase === "plan" && asked.current.at === Infinity) asked.current.at = Date.now();
     if (leaving || phase !== "idle" && phase !== "plan" || paged && phase === "idle") return;
     toInput();
     const end = input.current?.value.length ?? 0;
@@ -108759,7 +108774,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
     if (wish === "" || phase === "thinking" || phase === "saving") return;
     asked.current.abort?.abort();
     const abort = new AbortController();
-    asked.current = { text: wish, at: Date.now(), abort };
+    asked.current = { text: wish, at: Infinity, abort };
     if (holdsSecret(wish)) {
       show2("plan", planRows((wish.includes("://") ? ["network-proxy-address"] : ["add-provider", "secrets"]).map((id) => ({ id })), catalog), t("That looks like a key, so it was not sent to a model. Add it here:"));
       return;
@@ -108784,7 +108799,6 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
     }
     if (abort.signal.aborted) return;
     const next = planRows(plan.items ?? [], latest.current.catalog);
-    asked.current.at = Date.now();
     if (next.length === 1 && !plan.note && latest.current.catalog.places.has(next[0].id)) {
       open(latest.current.catalog.places.get(next[0].id));
       return;
@@ -108822,6 +108836,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
   };
   const undo = () => {
     const changes = done?.undo ?? [];
+    if (phase !== "done" || changes.length === 0) return;
     setPhase("saving");
     void commit(changes, ({ failed }) => {
       if (failed.length > 0) {
@@ -108839,7 +108854,8 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       setRows((list2) => list2.map((item) => item.id === row.id ? { ...item, proposed: value } : item));
       return;
     }
-    void commit([{ control, value }], () => {
+    const implied = impliedChange({ control, value }, catalog);
+    void commit(implied ? [{ control, value }, implied] : [{ control, value }], () => {
     });
   };
   const stop = () => {
@@ -108883,11 +108899,12 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
     }
     if (phase === "plan") show2("preview", rows2.map(({ id, hit }) => ({ id, hit })));
   };
-  const onKeyDownCapture = (event) => {
-    if (event.metaKey || event.ctrlKey || event.altKey || event.key.length !== 1 && event.key !== "Process" || event.key === " ") return;
+  latest.current.catchLetter = (event) => {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.key?.length !== 1 && event.key !== "Process" || event.key === " ") return;
     if (phase === "thinking" || phase === "saving" || isShortcutRecording() || !settingsOwnsKeyboard(dialog.current)) return;
-    if (dialog.current !== event.target && !dialog.current?.contains(event.target)) return;
-    if (event.target.closest("input,textarea,select,[contenteditable],[role=listbox],[role=menu],.bt-tour-layer")) return;
+    if (event.target?.nodeType !== 1 || event.target !== document.body && !dialog.current?.contains(event.target)) return;
+    if (event.target.closest("input,textarea,select,[contenteditable],[role=listbox],[role=menu],[aria-haspopup][aria-expanded=true],.bt-tour-layer")) return;
+    if (dialog.current.querySelector(".bt-tour-layer")) return;
     if (phase === "done" && !paged) (0, import_react_dom20.flushSync)(() => {
       setDone(null);
       show2("idle");
@@ -109014,7 +109031,6 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       onBackdrop: onClose,
       autoFocus: false,
       className: "bt-intent",
-      onKeyDownCapture,
       dataAttrs: { "data-shortcut-modal": "settings", "data-phase": phase, "data-entry": entry, "data-pages": paged ? "" : void 0 }
     },
     (0, import_react109.createElement)("style", { "data-ds-bot": "settings-intent" }, LIQUID_CSS + THEME_CARD_CSS + SETTINGS_INTENT_CSS),
@@ -109030,7 +109046,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
         "div",
         { key: "sheet", ref: frameRef, className: paged ? "bt-intent-sheet bt-settings" : "bt-intent-sheet", style: box ? { height: box.height } : void 0 },
         askBar,
-        paged ? pages({ covered: results !== null, leave: clear }) : null,
+        paged ? pages({ covered: results !== null, leave: clear, deviceSaves }) : null,
         results
       )
     )
@@ -109045,6 +109061,7 @@ var SETTINGS_INTENT_CSS = `
 .bt-intent:is([data-phase=thinking],[data-phase=done]) .bt-intent-aura{opacity:1}
 .bt-intent[data-pages] .bt-intent-aura,.bt-ui-dialog-mask[data-leaving] .bt-intent-aura{opacity:0}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-intent-aura{display:none}
+body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-intent[data-pages] .bt-liquid-glass{background:linear-gradient(var(--bt-sidebar),var(--bt-sidebar)),var(--bt-main)}
 .bt-intent-pane{pointer-events:auto}
 .bt-intent[data-entry=input] .bt-intent-pane{animation:bt-intent-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
 .bt-intent[data-entry=pages] .bt-intent-pane{animation:bt-intent-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} backwards,bt-veil-in .2s ease-out}
@@ -109136,7 +109153,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     pagesRef,
     onOpen: open,
     onClose: close,
-    pages: opened || direct ? ({ covered, leave }) => (0, import_react110.createElement)(SettingsPages, { handleRef: pagesRef, frameRef, page, id, roster, actions, useUpdate, leaving, dsh, arrival, covered, onMove: leave, close }) : null
+    pages: opened || direct ? ({ covered, leave, deviceSaves }) => (0, import_react110.createElement)(SettingsPages, { deviceSaves, handleRef: pagesRef, frameRef, page, id, roster, actions, useUpdate, leaving, dsh, arrival, covered, onMove: leave, close }) : null
   });
 }
 

@@ -17,7 +17,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { SettingsDialog, isFrontPage } from './src/client/settings-home.js'
-      export { intentCatalog, intentSpecs, mergeParts, previewRows, saveChanges } from './src/client/settings-intent-model.js'
+      export { intentCatalog, intentSpecs, mergeParts, planRows, previewRows, saveChanges, settingControls } from './src/client/settings-intent-model.js'
       export { TOUR_SEEN_KEY } from './src/client/settings-tour.js'
       export { drawRimMap } from './src/client/ui/liquid.js'
     `,
@@ -45,7 +45,7 @@ after(() => window.close())
 const loaded = { exports: {} }
 new Function('module', 'exports', 'require', outputFiles[0].text)(loaded, loaded.exports, id => (
   id === 'react' ? React : id === 'react-dom' ? ReactDOM : id === '@deepseek-ai/dsh-client-ui-primitives' ? { IconSettingsOutlineMedium: () => null } : req(id)))
-const { SettingsDialog, TOUR_SEEN_KEY, drawRimMap, intentCatalog, intentSpecs, isFrontPage, mergeParts, previewRows, saveChanges } = loaded.exports
+const { SettingsDialog, TOUR_SEEN_KEY, drawRimMap, intentCatalog, intentSpecs, isFrontPage, mergeParts, planRows, previewRows, saveChanges, settingControls } = loaded.exports
 window.localStorage.setItem(TOUR_SEEN_KEY, '1')
 const { createRoot } = await import('react-dom/client')
 
@@ -70,7 +70,7 @@ async function open({ plan = () => ({ items: [], note: '' }), roster = makeRoste
   const root = createRoot(host)
   let state = roster
   const actions = {
-    openSettings() {}, closeSettings: () => { closed += 1 }, setSurface() {},
+    openSettings() {}, closeSettings: () => { closed += 1 }, setSurface() {}, folders: async () => ({ team: '/work' }),
     planSettings: async (request, signal) => { asked.push(request); return plan(request, signal) },
     setPrefs: async (patch) => {
       const reason = refuse(patch)
@@ -240,6 +240,124 @@ test('themes are picked by how they look, right in the list', async () => {
   assert.ok(ui.text('.bt-intent-item .bt-look-theme').length > 1)
   await ui.click('.bt-intent-item .bt-look-theme:not([data-on])')
   assert.equal(typeof ui.saved[0]?.theme, 'string')
+})
+
+test('a proxy address shows that it also switches the proxy to it, and Undo takes both back', async (t) => {
+  let proxy = { mode: 'system', url: 'http://old.test:8080', bypass: 'localhost' }
+  globalThis.dsBotApp = { dataLocation: async () => ({ path: '/data' }), proxy: { get: async () => ({ ...proxy }), set: async (next) => { proxy = { ...next }; return next } } }
+  t.after(() => { delete globalThis.dsBotApp })
+  const ui = await open({ page: 'general', plan: () => ({ items: [{ id: 'network-proxy-address', value: 'http://new.test:7890' }], note: '' }) })
+  const pageMode = () => ui.$('.bt-set-network [aria-pressed=true]')?.textContent
+  assert.equal(pageMode(), 'System')
+  await ui.type('use new.test:7890')
+  await ui.enter()
+  assert.equal(ui.text('.bt-intent-item').length, 2)
+  assert.match(ui.text('.bt-intent-apply')[0], /2/)
+  // Changed somewhere else meanwhile: neither saving nor undoing takes it back.
+  proxy.bypass = 'localhost, .lan'
+  await ui.wait(400)
+  await ui.enter()
+  assert.deepEqual(proxy, { mode: 'custom', url: 'http://new.test:7890', bypass: 'localhost, .lan' })
+  await ui.wait(20)
+  assert.equal(pageMode(), 'Custom', 'the page below reads the saved value')
+  await ui.click('.bt-intent-said button')
+  assert.deepEqual(proxy, { mode: 'system', url: 'http://old.test:8080', bypass: 'localhost, .lan' })
+})
+
+test('the Enter that asked cannot agree, however slow the plan is to draw', async () => {
+  const now = Date.now
+  const ui = await open({ plan: () => { Date.now = () => now() + 5_000; return DARK_16() } })
+  try {
+    await ui.type('dark, bigger text')
+    await ui.enter()
+    assert.equal(ui.phase(), 'plan')
+    await ui.enter()
+    assert.deepEqual(ui.saved, [])
+  } finally { Date.now = now }
+})
+
+test('a row whose setting is gone leaves the list, not the window', async () => {
+  const ui = await open({ roster: makeRoster({ prefs: { layout: 'flat', appearance: {} } }), plan: () => ({ items: [{ id: 'layout' }, { id: 'text-width' }], note: '' }) })
+  await ui.type('message layout and its width')
+  await ui.enter()
+  assert.equal(ui.text('.bt-intent-item').length, 2)
+  await ui.click('.bt-intent-item button:not([aria-pressed=true])')
+  assert.equal(ui.prefs().layout, 'bubble')
+  assert.equal(ui.text('.bt-intent-item').length, 1)
+})
+
+test('a letter typed anywhere goes to the input, but not from a field, an open menu or a shortcut', async () => {
+  const ui = await open()
+  await ui.click('.bt-intent-go')
+  const input = ui.$('.bt-intent-input')
+  assert.equal(window.document.activeElement, input, 'the button that opened the pages hands the keyboard back')
+  const key = (target, init) => act(async () => { target.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true, ...init })) })
+  const away = () => act(async () => { input.blur() })
+  await away()
+  await key(window.document.body)
+  assert.equal(window.document.activeElement, input)
+  for (const init of [{ metaKey: true }, { ctrlKey: true }, { key: ' ' }, { key: 'Tab' }]) {
+    await away()
+    await key(window.document.body, init)
+    assert.notEqual(window.document.activeElement, input, JSON.stringify(init))
+  }
+  const item = ui.$('.bt-settings-item')
+  item.setAttribute('aria-haspopup', 'menu')
+  item.setAttribute('aria-expanded', 'true')
+  await key(item)
+  assert.notEqual(window.document.activeElement, input, 'an open menu keeps its own letters')
+})
+
+test('the arrows walk from the input down the rows and back', async () => {
+  const ui = await open({ page: 'appearance' })
+  const key = name => act(async () => { window.document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })) })
+  ui.$('.bt-intent-input').focus()
+  await ui.type('providers')
+  await ui.wait(220)
+  await key('ArrowDown')
+  assert.ok(window.document.activeElement.closest('.bt-intent-item'))
+  await key('ArrowUp')
+  assert.equal(window.document.activeElement, ui.$('.bt-intent-input'))
+})
+
+test('a theme color changes a copy of a built-in theme, and the old color back drops the copy', async () => {
+  const saved = []
+  const actions = { setPrefs: async (patch) => { saved.push(patch) } }
+  const control = settingControls({ roster: makeRoster({ prefs: {} }), actions }).get('colors-sidebar')
+  await saveChanges([{ control, value: '#112233' }])
+  const copy = saved[0].theme
+  assert.match(copy, /^my-/)
+  assert.equal(saved[0].themes[copy].light.sidebar, '#112233')
+  await saveChanges([{ control, value: control.value }])
+  assert.deepEqual(saved[1], { theme: 'deepseek', themes: { [copy]: null } })
+})
+
+test('what lives outside the team settings has its control only where it can be saved', () => {
+  const roster = makeRoster()
+  const ids = device => [...settingControls({ roster, actions: { setOwnAppAutoUpdate() {}, setOwnAppUpdateChannel() {} }, device }).keys()]
+  const outside = ['network', 'notifications', 'auto-update', 'update-channel', 'privacy-usage', 'privacy-errors']
+  assert.deepEqual(outside.filter(id => ids({}).includes(id)), [])
+  const device = { proxy: { value: { mode: 'system', url: '', bypass: '' } }, notify: { on: false }, updates: { autoUpdate: true, channel: 'alpha' }, telemetry: { value: { noticeAccepted: false, usage: true } } }
+  assert.deepEqual(outside.filter(id => !ids(device).includes(id)), [])
+  assert.equal(ids({ telemetry: { value: { envDisabled: true } } }).includes('privacy-usage'), false)
+})
+
+test('turning one kind of report on before the notice was answered leaves the other off', async () => {
+  const sent = []
+  const telemetry = { value: { noticeAccepted: false, usage: true, errors: true }, save: async (patch) => { sent.push(patch) } }
+  const control = settingControls({ roster: makeRoster(), actions: {}, device: { telemetry } }).get('privacy-errors')
+  assert.equal(control.value, false, 'nothing is sent before the answer, so nothing reads as on')
+  await saveChanges([{ control, value: true }])
+  assert.deepEqual(sent, [{ usage: false, errors: true, noticeAccepted: true }])
+})
+
+test('values name their setting too: a mode, a theme, several at once', () => {
+  const context = { roster: makeRoster(), actions: {}, extra: [], hasSurface: true, pageAvailable: () => true }
+  const ids = text => previewRows(text, context, intentCatalog(context)).map(row => row.id)
+  assert.equal(ids('dark')[0], 'color-mode')
+  assert.ok(ids('compact').includes('density'))
+  assert.equal(ids('moonlight')[0], 'theme-picker')
+  assert.deepEqual(planRows([{ id: 'nothing-like-it', value: 1 }], intentCatalog(context)), [])
 })
 
 test('a read-only window shows the plan but saves nothing', async () => {

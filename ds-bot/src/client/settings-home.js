@@ -32,7 +32,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   return h(SettingsIntent, {
     context, useUpdate, leaving, frameRef, pagesRef, onOpen: open, onClose: close,
     pages: opened || direct
-      ? ({ covered, leave }) => h(SettingsPages, { handleRef: pagesRef, frameRef, page, id, roster, actions, useUpdate, leaving, dsh, arrival, covered, onMove: leave, close })
+      ? ({ covered, leave, deviceSaves }) => h(SettingsPages, { deviceSaves, handleRef: pagesRef, frameRef, page, id, roster, actions, useUpdate, leaving, dsh, arrival, covered, onMove: leave, close })
       : null,
   })
 }

@@ -1468,7 +1468,7 @@ test('Overview lists a Bot the model stopped once, and the Bots list shows engin
     assert.deepEqual(tagsOf(rowOf('Writer')), ['Needs fix'])
     const stylesSrc = readFileSync(join(repoRoot, 'ds-bot/src/client/styles.js'), 'utf8')
     assert.ok(!/^[.]bt-set-model[{]/m.test(stylesSrc), 'General page model rows share .bt-set-model and must not get the Bots-list width cap')
-    assert.ok(stylesSrc.includes('.bt-set-bot .bt-tag{flex:0 9 auto;min-width:0}'), 'Bots-list tags shrink before the name in narrow rows')
+    assert.ok(stylesSrc.includes('.bt-set-bot .bt-tag{flex:0 1 auto;min-width:0}'), 'Bots-list tags shrink in narrow rows')
     harness.unmount()
   })
 })
