@@ -125,14 +125,14 @@ test('the full-column form owns all picker portals but the inline form leaves th
 
 test('Runs on switch sits below Working folder and right above Model / Local agent', () => {
   render({ models: MODELS })
-  const headings = collect(n => (n.type === 'span' && n.props.className === 'bt-field-label') || (n.type === 'div' && n.props.className === 'bt-create-step'))
-    .map(n => flatten(n).join(''))
-  assert.deepEqual(headings, ['Look', 'Profile', 'Name', 'Label', 'Instructions', 'Working folder', 'Runs on', 'Model', 'Agent preset'])
+  const order = collect(n => (n.type === 'span' && n.props.className === 'bt-field-label') || (n.type === 'div' && n.props.role === 'group' && n.props['aria-label'] === 'Engine'))
+    .map(n => (n.props.role === 'group' ? 'Engine' : flatten(n).join('')))
+  assert.deepEqual(order, ['Name', 'Label', 'Instructions', 'Working folder', 'Engine', 'Model', 'Agent preset'])
 
   button('Local agent').props.onClick()
-  const localHeadings = collect(n => (n.type === 'span' && n.props.className === 'bt-field-label') || (n.type === 'div' && n.props.className === 'bt-create-step'))
-    .map(n => flatten(n).join(''))
-  assert.deepEqual(localHeadings, ['Look', 'Profile', 'Name', 'Label', 'Instructions', 'Working folder', 'Runs on', 'Local agent'])
+  const localOrder = collect(n => (n.type === 'span' && n.props.className === 'bt-field-label') || (n.type === 'div' && n.props.role === 'group' && n.props['aria-label'] === 'Engine'))
+    .map(n => (n.props.role === 'group' ? 'Engine' : flatten(n).join('')))
+  assert.deepEqual(localOrder, ['Name', 'Label', 'Instructions', 'Working folder', 'Engine', 'Local agent'])
 })
 
 test('a name another Bot has blocks Create on both sides', () => {
