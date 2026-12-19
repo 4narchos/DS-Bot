@@ -3397,12 +3397,28 @@ test('host plugins view excludes @deepseek-ai/dsh-cua-bundle, filters uninstalle
   assert.match(String(customSaveRes.error?.message ?? customSaveRes.error ?? ''), /Settings → Tools → Computer use/)
   assert.equal(h.rt.state.plugins?.custom?.['dsh:@deepseek-ai/dsh-cua-bundle'], undefined)
 
-  // Direct install (versioned spec and alias resolving to @deepseek-ai/dsh-cua-bundle) is refused cleanly too.
-  let removedReserved = []
-  pm.installBundle = async (spec) => ({
-    application: 'applied',
-    bundle: spec === 'alias:cua-tarball' ? '@deepseek-ai/dsh-cua-bundle' : spec,
-  })
+  // Direct install (versioned spec and alias resolving to @deepseek-ai/dsh-cua-bundle) is refused cleanly
+  // without uninstalling an already-installed Engine copy of @deepseek-ai/dsh-cua-bundle.
+  const removedReserved = []
+  let cuaBundleRemovable = true
+  let cuaBundleInstalled = true
+  let cuaBundleEnabled = true
+  const baseListBundles = pm.listBundles.bind(pm)
+  pm.listBundles = async () => {
+    const list = await baseListBundles()
+    return list
+      .filter(b => b.name !== '@deepseek-ai/dsh-cua-bundle' || cuaBundleInstalled)
+      .map(b => (b.name === '@deepseek-ai/dsh-cua-bundle'
+        ? { ...b, installed: cuaBundleInstalled, enabled: cuaBundleEnabled, removable: cuaBundleRemovable, error: undefined }
+        : b))
+  }
+  pm.installBundle = async (spec) => {
+    if (spec === 'alias:cua-tarball') {
+      cuaBundleInstalled = true
+      return { application: 'applied', bundle: '@deepseek-ai/dsh-cua-bundle' }
+    }
+    return { application: 'applied', bundle: spec }
+  }
   pm.removeBundle = async (name) => {
     removedReserved.push(name)
     return { application: 'applied' }
@@ -3415,11 +3431,41 @@ test('host plugins view excludes @deepseek-ai/dsh-cua-bundle, filters uninstalle
   assert.match(String(directInstallRes.error?.message ?? directInstallRes.error ?? ''), /Settings → Tools → Computer use/)
   assert.equal(h.rt.state.plugins?.custom?.['dsh:@deepseek-ai/dsh-cua-bundle'], undefined)
 
-  const aliasInstallRes = await h.call('plugins-install', {
+  // Existing removable Engine CUA bundle must NOT be uninstalled when an alias install is refused.
+  const existingAliasRes = await h.call('plugins-install', {
     spec: 'alias:cua-tarball',
     customMeta: { name: 'Alias CUA' },
   })
-  assert.equal(aliasInstallRes.ok, false)
-  assert.match(String(aliasInstallRes.error?.message ?? aliasInstallRes.error ?? ''), /Settings → Tools → Computer use/)
-  assert.equal(h.rt.state.plugins?.custom?.['dsh:@deepseek-ai/dsh-cua-bundle'], undefined)
+  assert.equal(existingAliasRes.ok, false)
+  assert.match(String(existingAliasRes.error?.message ?? existingAliasRes.error ?? ''), /Settings → Tools → Computer use/)
+  assert.deepEqual(removedReserved, [], 'refused install must not uninstall an already-installed Engine CUA bundle')
+
+  // Freshly created removable install (not installed beforehand) IS rolled back cleanly on refusal.
+  cuaBundleInstalled = false
+  const freshAliasRes = await h.call('plugins-install', {
+    spec: 'alias:cua-tarball',
+    customMeta: { name: 'Fresh Alias CUA' },
+  })
+  assert.equal(freshAliasRes.ok, false)
+  assert.deepEqual(removedReserved, ['@deepseek-ai/dsh-cua-bundle'], 'freshly installed reserved bundle is rolled back')
+
+  // Removing a legacy custom CUA entry cleans only Bot state without removing or disabling an enabled Engine CUA bundle.
+  cuaBundleInstalled = true
+  cuaBundleEnabled = true
+  cuaBundleRemovable = true
+  removedReserved.length = 0
+  pmCalls.length = 0
+  h.rt.state.plugins.custom['dsh:@deepseek-ai/dsh-cua-bundle'] = {
+    id: 'dsh:@deepseek-ai/dsh-cua-bundle',
+    name: 'Legacy CUA',
+    kind: 'dsh',
+    packageName: '@deepseek-ai/dsh-cua-bundle',
+    install: { spec: '@deepseek-ai/dsh-cua-bundle', packageName: '@deepseek-ai/dsh-cua-bundle' },
+  }
+  await h.rt.save()
+  const removeLegacyRes = await h.call('plugins-remove', { id: 'dsh:@deepseek-ai/dsh-cua-bundle' })
+  assert.equal(removeLegacyRes.ok, true)
+  assert.equal(h.rt.state.plugins.custom['dsh:@deepseek-ai/dsh-cua-bundle'], undefined, 'legacy custom Bot entry deleted')
+  assert.deepEqual(removedReserved, [], 'removing legacy custom entry must not uninstall Engine CUA bundle')
+  assert.deepEqual(pmCalls, [], 'removing legacy custom entry must not disable Engine CUA bundle')
 })

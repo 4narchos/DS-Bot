@@ -3498,6 +3498,7 @@ function oversizedConsentMessage(hashError) {
     // residual (SECURITY_MODEL.md): pnpm fetching and lifecycle build scripts of the
     // package itself run during installation regardless — approval of build scripts is
     // the separate `approvedBuilds` mechanism, never implied.
+    const hadReservedBundleBefore = Boolean(cachedBundles.get(RESERVED_CUA_BUNDLE)?.installed)
     let result = await pm.installBundle(installSpec, {
       enabled: false,
       ...(Array.isArray(approvedBuilds) && approvedBuilds.length > 0 ? { approvedBuilds } : {}),
@@ -3516,7 +3517,7 @@ function oversizedConsentMessage(hashError) {
     if (actualPkg === RESERVED_CUA_BUNDLE) {
       await refreshBundles()
       const installedReserved = cachedBundles.get(actualPkg)
-      if (installedReserved?.removable && typeof pm.removeBundle === 'function') {
+      if (!hadReservedBundleBefore && installedReserved?.removable && typeof pm.removeBundle === 'function') {
         try { await pm.removeBundle(actualPkg) } catch { /* best-effort rollback */ }
         await refreshBundles()
       }
@@ -3710,6 +3711,9 @@ function oversizedConsentMessage(hashError) {
       const pm = pluginManager()
       const bundle = entry ? resolveDshBundleForEntry(entry) : cachedBundles.get(targetId.replace(/^dsh:/, ''))
       const pkgName = bundle?.name ?? entry?.install?.packageName ?? entry?.packageName ?? targetId.replace(/^dsh:/, '')
+      if (pkgName === RESERVED_CUA_BUNDLE) {
+        throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+      }
       if (!pm || typeof pm.setBundleEnabled !== 'function') {
         throw Object.assign(new Error('Plugin manager is unavailable in this environment.'), { code: 'bot/refused' })
       }
@@ -3786,21 +3790,25 @@ function oversizedConsentMessage(hashError) {
           if (retired?.toolPrefixes?.length) prefixes = cleanPrefixes(retired.toolPrefixes)
         }
         const pm = pluginManager()
-        if (bundle?.removable && pm && typeof pm.removeBundle === 'function') {
-          removalResult = await pm.removeBundle(pkgName)
-          if (removalResult?.application === 'failed' || removalResult?.application === 'cancelled') {
-            throw Object.assign(new Error(formatBundleError(removalResult.error) || 'Could not remove plugin.'), { code: 'bot/refused' })
-          }
-          if (removalResult?.application === 'restart-required') {
-            pendingRestartPackages.set(pkgName, { action: 'remove', reason: removalResult.restartReason ?? 'no-hmr' })
-          }
-        } else if (bundle?.enabled && pm && typeof pm.setBundleEnabled === 'function' && !isPackageNeededByActiveUse(pkgName, { excludeSlot: entry?.slot ?? findRetiredSlotBundle(pkgName)?.slot ?? null })) {
-          removalResult = await pm.setBundleEnabled(pkgName, false)
-          if (removalResult?.application === 'failed' || removalResult?.application === 'cancelled') {
-            throw Object.assign(new Error(formatBundleError(removalResult.error) || 'Could not disable plugin.'), { code: 'bot/refused' })
-          }
-          if (removalResult?.application === 'restart-required') {
-            pendingRestartPackages.set(pkgName, { action: 'disable', reason: removalResult.restartReason ?? 'no-hmr' })
+        // Removing a legacy Bot-side custom record for the reserved CUA bundle only
+        // cleans up Bot state and never disables or uninstalls the Engine-managed bundle.
+        if (pkgName !== RESERVED_CUA_BUNDLE) {
+          if (bundle?.removable && pm && typeof pm.removeBundle === 'function') {
+            removalResult = await pm.removeBundle(pkgName)
+            if (removalResult?.application === 'failed' || removalResult?.application === 'cancelled') {
+              throw Object.assign(new Error(formatBundleError(removalResult.error) || 'Could not remove plugin.'), { code: 'bot/refused' })
+            }
+            if (removalResult?.application === 'restart-required') {
+              pendingRestartPackages.set(pkgName, { action: 'remove', reason: removalResult.restartReason ?? 'no-hmr' })
+            }
+          } else if (bundle?.enabled && pm && typeof pm.setBundleEnabled === 'function' && !isPackageNeededByActiveUse(pkgName, { excludeSlot: entry?.slot ?? findRetiredSlotBundle(pkgName)?.slot ?? null })) {
+            removalResult = await pm.setBundleEnabled(pkgName, false)
+            if (removalResult?.application === 'failed' || removalResult?.application === 'cancelled') {
+              throw Object.assign(new Error(formatBundleError(removalResult.error) || 'Could not disable plugin.'), { code: 'bot/refused' })
+            }
+            if (removalResult?.application === 'restart-required') {
+              pendingRestartPackages.set(pkgName, { action: 'disable', reason: removalResult.restartReason ?? 'no-hmr' })
+            }
           }
         }
       }
@@ -3819,7 +3827,7 @@ function oversizedConsentMessage(hashError) {
       if (removedPkg) delete store.managedBundles[removedPkg]
       if (custom) delete store.custom[targetId]
 
-      if (removedPkg && prefixes.length > 0 && (removalResult?.application === 'restart-required' || (!removalResult && cachedBundles.has(removedPkg)))) {
+      if (removedPkg && removedPkg !== RESERVED_CUA_BUNDLE && prefixes.length > 0 && (removalResult?.application === 'restart-required' || (!removalResult && cachedBundles.has(removedPkg)))) {
         store.knownPrefixes[removedPkg] = prefixes
       }
 
