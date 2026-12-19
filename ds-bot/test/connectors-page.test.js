@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -874,8 +875,16 @@ test('signing-in catalog tiles contain BrowserPanel without overflowing and keep
   assert.match(SHELL_CSS, /\.bt-connector-form-row\{[^}]*flex-wrap:wrap[^}]*min-width:0/)
   assert.match(SHELL_CSS, /\.bt-connector-form-row>\.bt-input\{[^}]*flex:1 1 160px;min-width:0/)
   assert.match(SHELL_CSS, /\.bt-connector-form-actions\{flex:none;display:inline-flex;align-items:center;gap:8px\}/)
+  assert.match(SHELL_CSS, /\.bt-cloud-manual\{[^}]*flex-wrap:wrap/)
+  assert.match(SHELL_CSS, /\.bt-cloud-manual-input\{flex:1 1 160px;min-width:0\}/)
   assert.match(CONNECTORS_PAGE_CSS, /\.bt-app\[data-signing\] \.bt-app-main\{flex-basis:100%;min-height:39px\}/)
   assert.match(CONNECTORS_PAGE_CSS, /\.bt-app\[data-signing\] \.bt-connector-form\{flex:1 0 100%;min-width:0;padding-left:0\}/)
+  // Same-class 100% + horizontal-padding rules across settings/chat stay border-box contained.
+  assert.match(readFileSync(join(PLUGIN, 'src/client/providers-page.js'), 'utf8'), /\.bt-pv-confirm\{[^}]*width:100%;box-sizing:border-box/)
+  assert.match(readFileSync(join(PLUGIN, 'src/client/providers-page.js'), 'utf8'), /\.bt-xai-plan-sub \.bt-connector-form-row>:first-child\{flex:1 1 160px;min-width:0\}/)
+  assert.match(readFileSync(join(PLUGIN, 'src/client/appearance-page.js'), 'utf8'), /\.bt-look-warn\{flex-basis:100%;box-sizing:border-box;padding-left:32px/)
+  assert.match(readFileSync(join(PLUGIN, 'src/client/bot-settings.js'), 'utf8'), /\.bt-look-warn\{flex-basis:100%;box-sizing:border-box;padding-left:32px/)
+  assert.match(readFileSync(join(PLUGIN, 'src/client/ui/deep-view.js'), 'utf8'), /\.bt-fail-row \.dsb-tool-summary\{[^}]*flex:1 0 100%;box-sizing:border-box/)
 
   const calls = []
   const figma = {
