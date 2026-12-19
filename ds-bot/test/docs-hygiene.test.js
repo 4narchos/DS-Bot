@@ -119,11 +119,12 @@ test('checkEnZhPairs allows Alpha-stamped prerelease package versions while catc
     'Valid spaced link: [space](<space doc.md>)',
     'Multi-line code: ``see [fake](not-real.md)',
     'across lines``',
-    'Ref link: [good][g] and [bad][b]',
+    'Ref link: [good][g] and [bad][b] and footnote[^1]',
     '[g]: <space doc.md>',
     '[b]: missing-ref.md',
+    '[^1]: Footnote explanation text must not be treated as a broken file link.',
   ].join('\n'))
   const refRes = checkMarkdownLinks(dir)
-  assert.equal(refRes.errors.some(e => e.includes('space doc.md') || e.includes('not-real.md')), false, `unexpected false positive: ${refRes.errors}`)
+  assert.equal(refRes.errors.some(e => e.includes('space doc.md') || e.includes('not-real.md') || e.includes('Footnote')), false, `unexpected false positive: ${refRes.errors}`)
   assert.ok(refRes.errors.some(e => e.includes('broken relative link "missing-ref.md"')), `expected broken ref link error, got: ${refRes.errors}`)
 })

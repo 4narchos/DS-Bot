@@ -111,6 +111,8 @@ function RiskConfirmDialog({ preset, busy, error, onConfirm, onCancel }) {
     ariaDescribedBy: descId,
     size: 'sm',
     variant: 'modal', layer: 'ALERT', scrim: 'dark',
+    focusTrap: true,
+    initialFocusRef: cancelRef,
     className: 'dsb-risk-dialog',
     closeOnBackdrop: !busy && !leaving,
     escapePriority: ESCAPE_PRIORITY.MODAL_CHILD,

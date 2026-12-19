@@ -130,8 +130,8 @@ export function checkMarkdownLinks(rootDir = DEFAULT_ROOT) {
       for (const m of line.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/g)) {
         validateTarget(abs, rel, i + 1, extractLinkDestination(m[1]))
       }
-      // Reference-style link definitions: [ref]: dest
-      const refDef = /^\s*\[[^\]]+\]:\s*(.+)$/.exec(line)
+      // Reference-style link definitions: [ref]: dest (skip Markdown footnotes `[^1]: ...`).
+      const refDef = /^\s*\[(?!\^)[^\]]+\]:\s*(.+)$/.exec(line)
       if (refDef) {
         validateTarget(abs, rel, i + 1, extractLinkDestination(refDef[1]))
       }

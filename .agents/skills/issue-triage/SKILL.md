@@ -11,7 +11,7 @@ description: 给 DS Bot 仓库的 Issue 和 PR 分诊：打类型、优先级、
 
 ```sh
 node .agents/skills/issue-triage/scripts/snapshot.mjs --out /tmp/triage
-# 写回后回读校验（0 输出即全部合规）：
+# 写回后回读校验（退出码 0 且输出 OK: 即全部合规）：
 node .agents/skills/issue-triage/scripts/snapshot.mjs --verify
 ```
 

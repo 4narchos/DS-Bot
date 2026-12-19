@@ -51,7 +51,7 @@ export function validateCommitAuthorship(commits = []) {
   return errors
 }
 
-const RELEASE_OR_BACKMERGE_BRANCH_RE = /^(?:main|chore\/merge-main-|release\/)/i
+const RELEASE_OR_BACKMERGE_BRANCH_RE = /^(?:main|chore\/(?:merge-main-|release-)|release\/)/i
 
 export function validateChangelogGuard({ changedFiles = [], baseBranch = 'dev', branch = '', isReleasePr = false } = {}) {
   const errors = []

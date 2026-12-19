@@ -23,7 +23,7 @@ const LIVE_FS_CALLS = new Set([
   'readFile', 'writeFile', 'rm', 'unlink', 'mkdir', 'open', 'appendFile', 'cp', 'copyFile', 'rename',
 ])
 const LIVE_EXPLICIT_HOME_RE = /^~\/\.(?:dsh|ds-bot)(?:\/|$)|Agent[/\\]dsbot/
-const LIVE_REL_DIR_RE = /^\.(?:dsh|ds-bot)(?:\/|$)/
+const LIVE_REL_DIR_RE = /(?:^|[/\\])\.(?:dsh|ds-bot)(?:[/\\]|$)/
 const HOME_ENV_KEYS = new Set(['HOME', 'USERPROFILE'])
 
 function parseModule(source) {
@@ -250,12 +250,14 @@ test('Hard Rule 5: tests and test helpers never perform direct filesystem operat
   }
   assert.deepEqual(violations, [])
 
-  // Negative & positive self-checks (first-arg, second-arg destination, copyFileSync, hoisted homedir/HOME, hoisted path; tmpdir & quoted fixture ignored).
+  // Negative & positive self-checks (first-arg, second-arg destination, copyFileSync, hoisted homedir/HOME, + concat, hoisted path; tmpdir & quoted fixture ignored).
   assert.equal(findLiveUserDataAccess('bad1.test.js', "writeFileSync(join(homedir(), '.dsh', 'state.json'), '{}')").length, 1)
   assert.equal(findLiveUserDataAccess('bad2.test.js', "cpSync(backupDir, join(homedir(), '.ds-bot', 'state.json'))").length, 1)
   assert.equal(findLiveUserDataAccess('bad3.test.js', "const home = homedir(); copyFileSync(src, join(home, '.dsh', 'cfg.json'))").length, 1)
   assert.equal(findLiveUserDataAccess('bad4.test.js', "const target = `${process.env.HOME}/.ds-bot/state.json`; rmSync(target)").length, 1)
   assert.equal(findLiveUserDataAccess('bad5.test.js', "writeFileSync('~/.dsh/state.json', '{}')").length, 1)
+  assert.equal(findLiveUserDataAccess('bad6.test.js', "const target = process.env.HOME + '/.ds-bot/state.json'; rmSync(target)").length, 1)
+  assert.equal(findLiveUserDataAccess('bad7.test.js', "readFileSync(homedir() + '/.dsh/config.json')").length, 1)
   assert.equal(findLiveUserDataAccess('ok1.test.js', "mkdirSync(join(tmpDir, '.dsh', 'sessions'), { recursive: true })").length, 0)
   assert.equal(findLiveUserDataAccess('ok2.test.js', 'const fixture = "readFileSync(join(homedir(), \'.dsh\'))"').length, 0)
 })
@@ -298,6 +300,7 @@ test('PR hygiene validator enforces branch naming, human-only authorship, and no
   assert.equal(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'feat/foo', isReleasePr: false }).length, 1)
   assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'main', isReleasePr: true }), [])
   assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'chore/merge-main-0.4.14' }), [])
+  assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'chore/release-0.4.15' }), [])
   assert.equal(evaluatePrHygiene({ branch: 'feat/1-ok', baseBranch: 'dev', changedFiles: ['ds-bot/index.js'], commits: [] }).ok, true)
 })
 
