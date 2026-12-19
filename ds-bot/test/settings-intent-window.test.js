@@ -258,7 +258,7 @@ test('one refused batch leaves the others saved', async () => {
 
 test('the rim map bends only the edge, toward the middle', () => {
   const { width, height, data } = drawRimMap(200, 80, 30)
-  const at = (x, y) => [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 2)]
+  const at = (x, y) => Array.from(data.subarray((y * width + x) * 4, (y * width + x) * 4 + 2))
   assert.deepEqual([width, height], [100, 40])
   assert.deepEqual(at(50, 20), [128, 128])
   assert.ok(at(0, 20)[0] > 128 && at(99, 20)[0] < 128)
