@@ -470,6 +470,9 @@ jobs:
       - run: node scripts/scan.mjs "$RUNNER_TEMP/tree"
         env:
           SCAN_EXTRA_PATTERNS: ${{ secrets.SCAN_EXTRA_PATTERNS }}
+      - name: Check docs hygiene
+        if: github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('scripts/check-docs.mjs') != ''
+        run: node scripts/check-docs.mjs
 
   app:
     name: Desktop app profile
@@ -499,6 +502,30 @@ jobs:
       - name: Build desktop UI bundle
         run: npm run build
       - run: npm test
+      - name: Install ds-bot deps for cross-package guards
+        if: needs.changes.outputs.ds_bot != 'true' && (github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('ds-bot/test/ui-standard-guards.test.js') != '')
+        working-directory: ds-bot
+        run: npm ci --no-fund --no-audit
+      - name: Restore DSH test harness for desktop hook lint
+        if: needs.changes.outputs.ds_bot != 'true' && (github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('ds-bot/test/ui-standard-guards.test.js') != '')
+        id: harness-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ds-bot/dev/harness/node_modules
+          key: dsh-harness-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('ds-bot/dev/harness/package.json', 'ds-bot/dev/harness/package-lock.json') }}
+      - name: Install DSH test harness for desktop hook lint
+        if: needs.changes.outputs.ds_bot != 'true' && (github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('ds-bot/test/ui-standard-guards.test.js') != '') && steps.harness-cache.outputs.cache-hit != 'true'
+        working-directory: ds-bot
+        run: npm run harness
+      - name: Run desktop hook lint and cross-package guards
+        if: needs.changes.outputs.ds_bot != 'true' && (github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('ds-bot/test/ui-standard-guards.test.js') != '')
+        working-directory: ds-bot
+        run: |
+          node scripts/lint.mjs --app-only
+          node --import ./test/harness-resolve.mjs --test --test-timeout=60000 --test-force-exit \
+            test/i18n.test.js \
+            test/ui-standard-guards.test.js \
+            test/repo-invariants.test.js
 
   app-windows:
     name: Desktop app unit tests (Windows)

@@ -20,20 +20,26 @@ if (!bin) {
   console.error('lint: no oxlint found; run npm run harness, or set DSH_HARNESS to a deepseek-harness checkout')
   process.exit(2)
 }
-const result = spawnSync(
-  process.execPath,
-  [bin, '-c', '.oxlintrc.json', ...process.argv.slice(2), 'plugin.js', 'index.js', 'web-search.js', 'web-fetch.js', 'code-mode.js', 'bin', 'src', 'dev', 'scripts', 'test'],
-  { cwd: plugin, stdio: 'inherit' },
-)
-if (result.error) console.error(`lint: ${result.error.message}`)
-if ((result.status ?? 1) !== 0) process.exit(result.status ?? 1)
+const rawArgs = process.argv.slice(2)
+const appOnly = rawArgs.includes('--app-only')
+const extraArgs = rawArgs.filter(arg => arg !== '--app-only')
+
+if (!appOnly) {
+  const result = spawnSync(
+    process.execPath,
+    [bin, '-c', '.oxlintrc.json', ...extraArgs, 'plugin.js', 'index.js', 'web-search.js', 'web-fetch.js', 'code-mode.js', 'bin', 'src', 'dev', 'scripts', 'test'],
+    { cwd: plugin, stdio: 'inherit' },
+  )
+  if (result.error) console.error(`lint: ${result.error.message}`)
+  if ((result.status ?? 1) !== 0) process.exit(result.status ?? 1)
+}
 
 // Enforce react/rules-of-hooks on desktop React components (`app/ui/src/`) as well as `ds-bot/src/client/`.
 const appUiSrc = join(plugin, '..', 'app', 'ui', 'src')
-if (existsSync(appUiSrc) && process.argv.length <= 2) {
+if (existsSync(appUiSrc) && (appOnly || extraArgs.length === 0)) {
   const appHooks = spawnSync(
     process.execPath,
-    [bin, '-A', 'all', '--react-plugin', '-D', 'react/rules-of-hooks', appUiSrc],
+    [bin, '-A', 'all', '--react-plugin', '-D', 'react/rules-of-hooks', ...extraArgs, appUiSrc],
     { cwd: plugin, stdio: 'inherit' },
   )
   if (appHooks.error) console.error(`lint(app/ui): ${appHooks.error.message}`)

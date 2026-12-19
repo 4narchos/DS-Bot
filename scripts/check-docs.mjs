@@ -19,8 +19,17 @@ export const EN_ZH_PAIRS = Object.freeze([
   ['docs/vision.md', 'docs/vision.zh.md'],
 ])
 
-const SKIP_DIRS = new Set(['node_modules', '.git', '.playwright-mcp', 'dist', 'build'])
+const SKIP_DIRS = new Set(['node_modules', '.git', '.playwright-mcp', 'dist', 'build', 'out', 'coverage'])
+const SKIP_DIR_RE = /^(?:dist-|\.(?:dsh-test-|expo|cache|turbo|next|vite))/
 const PLACEHOLDER_TARGET_RE = /<[^>]+>/
+
+function safeDecode(value) {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
 
 function stripCodeFences(markdown) {
   return markdown.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, (match) => match.replace(/[^\n]/g, ''))
@@ -41,8 +50,8 @@ export function collectHeadingSlugs(markdown) {
       .trim()
       .toLowerCase()
     const base = raw
-      .replace(/[^\p{L}\p{N}\s-]/gu, '')
-      .replace(/\s+/g, '-')
+      .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+      .replace(/\s/g, '-')
     if (!base) continue
     const seen = counts.get(base) ?? 0
     counts.set(base, seen + 1)
@@ -55,7 +64,7 @@ function walkMarkdownFiles(rootDir) {
   const out = []
   const visit = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (SKIP_DIRS.has(entry.name)) continue
+      if (SKIP_DIRS.has(entry.name) || SKIP_DIR_RE.test(entry.name)) continue
       const full = join(dir, entry.name)
       if (entry.isDirectory()) visit(full)
       else if (entry.isFile() && entry.name.endsWith('.md')) out.push(full)
@@ -86,15 +95,11 @@ export function checkMarkdownLinks(rootDir = DEFAULT_ROOT) {
         if (PLACEHOLDER_TARGET_RE.test(rawTarget)) continue
         const hashIdx = rawTarget.indexOf('#')
         const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget
-        const anchorPart = hashIdx >= 0 ? decodeURIComponent(rawTarget.slice(hashIdx + 1)).toLowerCase() : ''
+        const anchorPart = hashIdx >= 0 ? safeDecode(rawTarget.slice(hashIdx + 1)).toLowerCase() : ''
 
         let targetAbs = abs
         if (pathPart) {
-          try {
-            targetAbs = resolve(dirname(abs), decodeURIComponent(pathPart))
-          } catch {
-            targetAbs = resolve(dirname(abs), pathPart)
-          }
+          targetAbs = resolve(dirname(abs), safeDecode(pathPart))
           if (!existsSync(targetAbs)) {
             errors.push(`${rel}:${i + 1} broken relative link "${rawTarget}"`)
             continue
@@ -135,15 +140,34 @@ export function checkEnZhPairs(rootDir = DEFAULT_ROOT) {
     }
   }
 
+  const readmeBadgeVersion = (rel) => {
+    const p = join(rootDir, rel)
+    if (!existsSync(p)) return null
+    const text = readFileSync(p, 'utf8')
+    const m = /img\.shields\.io\/badge\/(?:version|版本)-v([0-9A-Za-z._-]+?)-blue\b/iu.exec(text)
+    return m ? m[1].replaceAll('--', '-') : null
+  }
+  const enBadge = readmeBadgeVersion('README.md')
+  const zhBadge = readmeBadgeVersion('README.zh.md')
+  if (enBadge && zhBadge && enBadge !== zhBadge) {
+    errors.push(`README version badge drift: README.md has v${enBadge}, README.zh.md has v${zhBadge}`)
+  }
+
   const pkgPath = join(rootDir, 'ds-bot', 'package.json')
   if (existsSync(pkgPath)) {
-    const version = JSON.parse(readFileSync(pkgPath, 'utf8')).version
-    for (const readme of ['README.md', 'README.zh.md']) {
-      const p = join(rootDir, readme)
-      if (!existsSync(p)) continue
-      const text = readFileSync(p, 'utf8')
-      if (!text.includes(`v${version}`) && !text.includes(version)) {
-        errors.push(`${readme} does not mention current ds-bot version ${version}`)
+    const version = String(JSON.parse(readFileSync(pkgPath, 'utf8')).version ?? '')
+    // Alpha builds intentionally stamp `X.Y.Z-alpha.N` onto package.json without editing README badges
+    // (see scripts/alpha-version.mjs `stampAlphaVersion`). Stable and cut-release RC badges stay in sync.
+    const isAlphaStamp = /-alpha\.\d+$/u.test(version)
+    if (version && !isAlphaStamp) {
+      const shieldsVersion = version.replaceAll('-', '--')
+      for (const readme of ['README.md', 'README.zh.md']) {
+        const p = join(rootDir, readme)
+        if (!existsSync(p)) continue
+        const text = readFileSync(p, 'utf8')
+        if (!text.includes(`v${version}`) && !text.includes(version) && !text.includes(`v${shieldsVersion}`)) {
+          errors.push(`${readme} does not mention current ds-bot version ${version}`)
+        }
       }
     }
   }

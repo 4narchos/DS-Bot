@@ -60,3 +60,47 @@ test('checkDocs catches broken links, broken anchors, EN/ZH drift, unindexed pla
   assert.ok(errors.some(e => e.includes('docs/plans/2026-12-01-orphan.md')), `expected unindexed plan error, got: ${errors}`)
   assert.ok(errors.some(e => e.includes('.agents/skills/demo/SKILL.md missing YAML frontmatter')), `expected frontmatter error, got: ${errors}`)
 })
+
+test('checkEnZhPairs allows Alpha-stamped prerelease package versions while catching EN/ZH badge drift', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-docs-alpha-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  mkdirSync(join(dir, 'ds-bot'), { recursive: true })
+  mkdirSync(join(dir, 'docs'), { recursive: true })
+  writeFileSync(join(dir, 'ds-bot', 'package.json'), JSON.stringify({ version: '0.4.15-alpha.1' }))
+  writeFileSync(join(dir, 'README.md'), '# App\n\n![version](https://img.shields.io/badge/version-v0.4.14-blue)\n')
+  writeFileSync(join(dir, 'README.zh.md'), '# 应用\n\n![版本](https://img.shields.io/badge/版本-v0.4.14-blue)\n')
+  writeFileSync(join(dir, 'CONTRIBUTING.md'), '# Contribute\n')
+  writeFileSync(join(dir, 'CONTRIBUTING.zh.md'), '# 参与\n')
+  writeFileSync(join(dir, 'docs', 'known-issues.md'), '# Known\n')
+  writeFileSync(join(dir, 'docs', 'known-issues.zh.md'), '# 已知\n')
+  writeFileSync(join(dir, 'docs', 'vision.md'), '# Vision\n')
+  writeFileSync(join(dir, 'docs', 'vision.zh.md'), '# 愿景\n')
+
+  assert.deepEqual(checkEnZhPairs(dir), [])
+
+  // EN/ZH badge drift is still caught even on Alpha-stamped builds.
+  writeFileSync(join(dir, 'README.zh.md'), '# 应用\n\n![版本](https://img.shields.io/badge/版本-v0.4.13-blue)\n')
+  const driftErrors = checkEnZhPairs(dir)
+  assert.ok(driftErrors.some(e => e.includes('README version badge drift')), `expected badge drift error, got: ${driftErrors}`)
+
+  // Cut-release RC builds escape hyphens as `--` in shields.io badges.
+  writeFileSync(join(dir, 'ds-bot', 'package.json'), JSON.stringify({ version: '0.4.15-rc.1' }))
+  writeFileSync(join(dir, 'README.md'), '# App\n\n![version](https://img.shields.io/badge/version-v0.4.15--rc.1-blue)\n')
+  writeFileSync(join(dir, 'README.zh.md'), '# 应用\n\n![版本](https://img.shields.io/badge/版本-v0.4.15--rc.1-blue)\n')
+  assert.deepEqual(checkEnZhPairs(dir), [])
+
+  // GitHub slugifier preserves double-hyphens when punctuation sits between spaces (e.g. " & ").
+  writeFileSync(join(dir, 'docs', 'guide.md'), '### 2.2 Three Discovery & Distribution Paths\n\nSee [self](#22-three-discovery--distribution-paths).\n')
+  assert.deepEqual(checkMarkdownLinks(dir).errors, [])
+
+  // Literal `%` in anchors must not throw URIError, and local test/pack temp dirs are ignored.
+  mkdirSync(join(dir, '.dsh-test-demo'), { recursive: true })
+  mkdirSync(join(dir, 'app', 'dist-pack'), { recursive: true })
+  writeFileSync(join(dir, '.dsh-test-demo', 'MEMORY.md'), '# Temp\nSee [broken](missing.md)\n')
+  writeFileSync(join(dir, 'app', 'dist-pack', 'README.md'), '# Pack\nSee [broken](missing2.md)\n')
+  writeFileSync(join(dir, 'docs', 'pct.md'), '# 100% Ready\n\nSee [bad](#100%-ready) and [good](#100-ready).\n')
+  const pct = checkMarkdownLinks(dir)
+  assert.ok(pct.errors.some(e => e.includes('broken heading anchor "#100%-ready"')), `expected anchor error without URIError crash, got: ${pct.errors}`)
+  assert.equal(pct.errors.some(e => e.includes('.dsh-test-demo') || e.includes('dist-pack')), false, `expected temp/pack dirs to be skipped, got: ${pct.errors}`)
+})
