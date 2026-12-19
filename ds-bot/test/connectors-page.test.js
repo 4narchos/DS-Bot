@@ -16,7 +16,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 // stable because the tree expands the same way every pass.
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { AddMenu, BotConnectors, ConnectorRow, MailCatalogRow, MailToolCell, writeClipboardText } from './src/client/connectors.js'\nexport { ConnectorsPage, CONNECTORS_PAGE_CSS } from './src/client/connectors-page.js'\nexport { SHELL_CSS } from './src/client/styles.js'",
+    contents: "export { AddMenu, BotConnectors, cancelSignInEpoch, ConnectorRow, MailCatalogRow, MailToolCell, openSignIn, writeClipboardText } from './src/client/connectors.js'\nexport { ConnectorsPage, CONNECTORS_PAGE_CSS } from './src/client/connectors-page.js'\nexport { SHELL_CSS } from './src/client/styles.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -89,7 +89,7 @@ runInNewContext(outputFiles[0].text, {
   window: sandboxWindow,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { AddMenu, BotConnectors, ConnectorRow, MailCatalogRow, MailToolCell, writeClipboardText, ConnectorsPage, CONNECTORS_PAGE_CSS, SHELL_CSS } = module.exports
+const { AddMenu, BotConnectors, cancelSignInEpoch, ConnectorRow, MailCatalogRow, MailToolCell, openSignIn, writeClipboardText, ConnectorsPage, CONNECTORS_PAGE_CSS, SHELL_CSS } = module.exports
 // The mail tests below draw MailCatalogRow; the connector tests name their own component.
 const render = (component = MailCatalogRow) => { active = () => expand({ type: component, props }); rerender() }
 const renderCell = (cellProps) => { slots.length = 0; active = () => expand({ type: MailToolCell, props: cellProps }); rerender() }
@@ -1101,6 +1101,29 @@ test('device code auto-copy uses Electron dsBotApp.copyText, falls back to execC
     rerender()
     assert.deepEqual(retried, [retryCode], 'DevicePanel mount retries auto-copy after initial failure')
     assert.match(pageText(), /Copied to clipboard/)
+
+    // 5. Cancelling sign-in (or unmounting) while clipboard IPC is in flight suppresses win.go() and closes reserved window.
+    let finishPendingCopy
+    clipboard.writeText = () => new Promise((resolve) => { finishPendingCopy = resolve })
+    const went = []
+    let closedCount = 0
+    const fakeWin = { go: url => went.push(url), close: () => { closedCount += 1 } }
+    openSignIn(fakeWin, 'github', { connectors: [github(devicePending('CNCL-1111'))] })
+    cancelSignInEpoch('github')
+    finishPendingCopy()
+    await flush()
+    assert.deepEqual(went, [], 'cancelled sign-in must not open browser after in-flight clipboard resolves')
+    assert.equal(closedCount, 1, 'cancelled sign-in closes reserved window')
+
+    let active = true
+    let finishUnmountCopy
+    clipboard.writeText = () => new Promise((resolve) => { finishUnmountCopy = resolve })
+    openSignIn(fakeWin, 'github', { connectors: [github(devicePending('UNMT-2222'))] }, () => active)
+    active = false
+    finishUnmountCopy()
+    await flush()
+    assert.deepEqual(went, [], 'unmounted view must not open browser after in-flight clipboard resolves')
+    assert.equal(closedCount, 2, 'unmounted view closes reserved window')
   } finally {
     collectEffects = false
     effects.length = 0

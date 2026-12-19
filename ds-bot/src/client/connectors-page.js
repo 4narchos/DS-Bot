@@ -5,7 +5,7 @@
 // view, which reuses the rows in connectors.js. Connected apps and the mailbox
 // accounts have their own view.
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { cliSetupText, ConnectorMark, ConnectorRow, MailAccount, MailCatalogRow, MailPending, MailRules, AddMenu, openSignIn, SignInPanel, useAutoOpenCliSignIn } from './connectors.js'
+import { cancelSignInEpoch, cliSetupText, ConnectorMark, ConnectorRow, MailAccount, MailCatalogRow, MailPending, MailRules, AddMenu, openSignIn, SignInPanel, useAutoOpenCliSignIn } from './connectors.js'
 import { isLocalAgentBot } from './bot-connectors.js'
 import { BotAvatar } from './mark.js'
 import { Switch } from './ui/controls.js'
@@ -67,6 +67,11 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const fresh = useJustConnected(app.state)
+  const liveRef = useRef(true)
+  useEffect(() => {
+    liveRef.current = true
+    return () => { liveRef.current = false }
+  }, [])
   useAutoOpenCliSignIn(app, app.auth?.kind === 'cli' && showsSignIn)
   const run = (task, after, failed) => {
     setBusy(true); setError(null)
@@ -82,12 +87,12 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
       if (app.state === 'off' || app.mode === 'api' || app.mode === 'oauth') return onOpen()
       onSignIn()
       const win = reserveWindow()
-      return void run(actions.connectorConnect(app.id, { mode: 'cli' }), view => openSignIn(win, app.id, view), (failure) => { win.close(); onOpen(failure?.message ?? String(failure)) })
+      return void run(actions.connectorConnect(app.id, { mode: 'cli' }), view => openSignIn(win, app.id, view, () => liveRef.current), (failure) => { win.close(); onOpen(failure?.message ?? String(failure)) })
     }
     if (auth.kind === 'oauth') {
       onSignIn()
       const win = reserveWindow()
-      return void run(actions.connectorConnect(app.id, {}), view => openSignIn(win, app.id, view), () => win.close())
+      return void run(actions.connectorConnect(app.id, {}), view => openSignIn(win, app.id, view, () => liveRef.current), () => win.close())
     }
     return void run(actions.connectorConnect(app.id, {}))
   }
@@ -118,7 +123,7 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
     if (actionDisabled) return undefined
     if (allowlistBlocked) return onOpen()
     if (off || canCliSignIn) return connect()
-    if (installingCli) return void run(actions.connectorCancel(app.id))
+    if (installingCli) { cancelSignInEpoch(app.id); return void run(actions.connectorCancel(app.id)) }
     if (canRetry) {
       if (app.auth?.kind === 'cli') return connect()
       return void run(actions.connectorRetry(app.id), undefined, (failure) => onOpen(failure?.message ?? String(failure)))

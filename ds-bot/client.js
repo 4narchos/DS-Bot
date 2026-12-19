@@ -76262,7 +76262,10 @@ function BrowserPanel({ connector, actions, run: run2 }) {
     "span",
     { className: "bt-connector-form-actions" },
     (0, import_react57.createElement)("button", { type: "button", className: "bt-connector-link", onClick: () => openPage(connector.pending.url) }, t("Open again")),
-    (0, import_react57.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => void run2(actions.connectorCancel(connector.id)) }, t("Cancel"))
+    (0, import_react57.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
+      cancelSignInEpoch(connector.id);
+      void run2(actions.connectorCancel(connector.id));
+    } }, t("Cancel"))
   );
   return (0, import_react57.createElement)(
     "div",
@@ -76335,8 +76338,14 @@ function DevicePanel({ connector, actions, run: run2, onUseToken }) {
           void copyCode(userCode);
           openPage(openUrl);
         } }, t("Open again")),
-        connector.auth?.token === true && onUseToken ? (0, import_react57.createElement)("button", { type: "button", className: "bt-connector-link", onClick: () => void run2(actions.connectorCancel(connector.id), onUseToken) }, t("Use a token instead")) : null,
-        (0, import_react57.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => void run2(actions.connectorCancel(connector.id)) }, t("Cancel"))
+        connector.auth?.token === true && onUseToken ? (0, import_react57.createElement)("button", { type: "button", className: "bt-connector-link", onClick: () => {
+          cancelSignInEpoch(connector.id);
+          void run2(actions.connectorCancel(connector.id), onUseToken);
+        } }, t("Use a token instead")) : null,
+        (0, import_react57.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
+          cancelSignInEpoch(connector.id);
+          void run2(actions.connectorCancel(connector.id));
+        } }, t("Cancel"))
       )
     )
   );
@@ -76456,12 +76465,28 @@ function TokenPanel({ connector, actions, run: run2, onDone }) {
     )
   );
 }
-var openSignIn = (win, id, view) => {
+var signInEpochs = /* @__PURE__ */ new Map();
+var epochOf = (id) => signInEpochs.get(id) ?? 0;
+var cancelSignInEpoch = (id) => {
+  signInEpochs.set(id, epochOf(id) + 1);
+};
+var openSignIn = (win, id, view, isActive = null) => {
+  if (isActive && !isActive()) {
+    win.close();
+    return;
+  }
   const pending = view?.connectors?.find((entry) => entry.id === id)?.pending;
   if (pending?.kind === "browser") return void win.go(pending.url);
   if (pending?.kind === "device") {
     const target = pending.verificationUriComplete || pending.verificationUri;
-    return void Promise.resolve(autoCopyCode(pending.userCode)).then(() => win.go(target));
+    const epoch = epochOf(id);
+    return void Promise.resolve(autoCopyCode(pending.userCode)).then(() => {
+      if (epochOf(id) !== epoch || isActive && !isActive()) {
+        win.close();
+        return;
+      }
+      win.go(target);
+    });
   }
   win.close();
 };
@@ -76471,24 +76496,29 @@ function useAutoOpenCliSignIn(connector, enabled = true) {
   const phase = connector?.cli?.setup?.phase;
   const pending = connector?.pending;
   (0, import_react57.useEffect)(() => {
-    if (!enabled) return;
+    if (!enabled) return void 0;
+    let active = true;
     if (phase === "downloading" || phase === "verifying") {
       sawInstall.current = true;
-      return;
+      return void 0;
     }
     if (sawInstall.current && pending?.kind === "device" && pending.userCode && openedCode.current !== pending.userCode) {
       sawInstall.current = false;
       openedCode.current = pending.userCode;
       const target = pending.verificationUriComplete || pending.verificationUri;
+      const epoch = epochOf(connector.id);
       void Promise.resolve(autoCopyCode(pending.userCode)).then(() => {
-        if (target) openPage(target);
+        if (active && epochOf(connector.id) === epoch && target) openPage(target);
       });
-      return;
+      return () => {
+        active = false;
+      };
     }
     if (!pending && connector?.state !== "connecting") {
       sawInstall.current = false;
     }
-  }, [enabled, phase, pending?.kind, pending?.userCode, pending?.verificationUri, pending?.verificationUriComplete, connector?.state]);
+    return void 0;
+  }, [enabled, connector?.id, phase, pending?.kind, pending?.userCode, pending?.verificationUri, pending?.verificationUriComplete, connector?.state]);
 }
 var X_MODES = [["cli", "Grok CLI"], ["api", "X Platform API"]];
 var X_CONSOLE_URL = "https://console.x.com";
@@ -76777,11 +76807,18 @@ function ConnectorRow({ connector, actions, readOnly = false, initialError = nul
   const isDualSetup = connector.auth?.kind === "cli" && !readOnly && connector.state !== "ready" && !installingCli && !pending;
   const locked = busy || readOnly;
   const row = (0, import_react57.useRef)(null);
+  const liveRef = (0, import_react57.useRef)(true);
+  (0, import_react57.useEffect)(() => {
+    liveRef.current = true;
+    return () => {
+      liveRef.current = false;
+    };
+  }, []);
   useMorph(row, `${form}:${error !== null}:${connector.state}:${pending?.kind ?? ""}`);
   const signIn = () => {
     if (readOnly) return;
     const win = reserveWindow();
-    void run2(actions.connectorConnect(connector.id, connector.auth?.kind === "cli" ? { mode: "cli" } : {}), (view) => openSignIn(win, connector.id, view), () => win.close());
+    void run2(actions.connectorConnect(connector.id, connector.auth?.kind === "cli" ? { mode: "cli" } : {}), (view) => openSignIn(win, connector.id, view, () => liveRef.current), () => win.close());
   };
   const connect = () => {
     if (readOnly || allowlistBlocked) return void 0;
@@ -76797,7 +76834,10 @@ function ConnectorRow({ connector, actions, readOnly = false, initialError = nul
   let actionsNode = null;
   if (pending || form || connector.state === "needs-client") actionsNode = null;
   else if (allowlistBlocked) actionsNode = connector.state === "needs-sign-in" ? button(connector.custom ? t("Remove") : t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id))) : null;
-  else if (installingCli) actionsNode = button(t("Cancel"), () => void run2(actions.connectorCancel(connector.id)));
+  else if (installingCli) actionsNode = button(t("Cancel"), () => {
+    cancelSignInEpoch(connector.id);
+    void run2(actions.connectorCancel(connector.id));
+  });
   else if (isDualSetup) actionsNode = on2 ? button(t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id))) : null;
   else if (connector.state === "needs-sign-in") actionsNode = [button(t("Sign in again"), signIn, detail), button(t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)))];
   else if (connector.state === "error") actionsNode = [button(t("Try again"), connector.auth?.kind === "cli" ? signIn : () => void run2(actions.connectorRetry(connector.id)), detail), button(connector.custom ? t("Remove") : t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)))];
@@ -91461,6 +91501,13 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
   const [busy, setBusy] = (0, import_react82.useState)(false);
   const [error, setError] = (0, import_react82.useState)(null);
   const fresh = useJustConnected(app.state);
+  const liveRef = (0, import_react82.useRef)(true);
+  (0, import_react82.useEffect)(() => {
+    liveRef.current = true;
+    return () => {
+      liveRef.current = false;
+    };
+  }, []);
   useAutoOpenCliSignIn(app, app.auth?.kind === "cli" && showsSignIn);
   const run2 = (task, after, failed) => {
     setBusy(true);
@@ -91478,7 +91525,7 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
       if (app.state === "off" || app.mode === "api" || app.mode === "oauth") return onOpen();
       onSignIn();
       const win = reserveWindow();
-      return void run2(actions.connectorConnect(app.id, { mode: "cli" }), (view) => openSignIn(win, app.id, view), (failure) => {
+      return void run2(actions.connectorConnect(app.id, { mode: "cli" }), (view) => openSignIn(win, app.id, view, () => liveRef.current), (failure) => {
         win.close();
         onOpen(failure?.message ?? String(failure));
       });
@@ -91486,7 +91533,7 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
     if (auth.kind === "oauth") {
       onSignIn();
       const win = reserveWindow();
-      return void run2(actions.connectorConnect(app.id, {}), (view) => openSignIn(win, app.id, view), () => win.close());
+      return void run2(actions.connectorConnect(app.id, {}), (view) => openSignIn(win, app.id, view, () => liveRef.current), () => win.close());
     }
     return void run2(actions.connectorConnect(app.id, {}));
   };
@@ -91503,7 +91550,10 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
     if (actionDisabled) return void 0;
     if (allowlistBlocked) return onOpen();
     if (off || canCliSignIn) return connect();
-    if (installingCli) return void run2(actions.connectorCancel(app.id));
+    if (installingCli) {
+      cancelSignInEpoch(app.id);
+      return void run2(actions.connectorCancel(app.id));
+    }
     if (canRetry) {
       if (app.auth?.kind === "cli") return connect();
       return void run2(actions.connectorRetry(app.id), void 0, (failure) => onOpen(failure?.message ?? String(failure)));

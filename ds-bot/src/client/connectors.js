@@ -68,7 +68,7 @@ function BrowserPanel({ connector, actions, run }) {
   const [input, setInput] = useState('')
   const controls = h('span', { className: 'bt-connector-form-actions' },
     h('button', { type: 'button', className: 'bt-connector-link', onClick: () => openPage(connector.pending.url) }, t('Open again')),
-    h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => void run(actions.connectorCancel(connector.id)) }, t('Cancel')))
+    h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { cancelSignInEpoch(connector.id); void run(actions.connectorCancel(connector.id)) } }, t('Cancel')))
   return h('div', { className: 'bt-connector-form' },
     h('span', { className: 'bt-connector-wait' }, t('Finish signing in in your browser.')),
     pasting
@@ -118,8 +118,8 @@ function DevicePanel({ connector, actions, run, onUseToken }) {
       h('span', { className: 'bt-connector-wait' }, t('Paste the code on {host} and authorize.', { host: hostLabel })),
       h('span', { className: 'bt-connector-form-actions' },
         h('button', { type: 'button', className: 'bt-connector-link', onClick: () => { void copyCode(userCode); openPage(openUrl) } }, t('Open again')),
-        connector.auth?.token === true && onUseToken ? h('button', { type: 'button', className: 'bt-connector-link', onClick: () => void run(actions.connectorCancel(connector.id), onUseToken) }, t('Use a token instead')) : null,
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => void run(actions.connectorCancel(connector.id)) }, t('Cancel')))))
+        connector.auth?.token === true && onUseToken ? h('button', { type: 'button', className: 'bt-connector-link', onClick: () => { cancelSignInEpoch(connector.id); void run(actions.connectorCancel(connector.id), onUseToken) } }, t('Use a token instead')) : null,
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { cancelSignInEpoch(connector.id); void run(actions.connectorCancel(connector.id)) } }, t('Cancel')))))
 }
 
 // What a sign-in in progress shows, on a catalog tile and in the app's own view.
@@ -203,15 +203,24 @@ function TokenPanel({ connector, actions, run, onDone }) {
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: token.trim() === '', onClick: connect }, t('Connect'))))
 }
 
+const signInEpochs = new Map()
+const epochOf = id => signInEpochs.get(id) ?? 0
+export const cancelSignInEpoch = (id) => { signInEpochs.set(id, epochOf(id) + 1) }
+
 // Opens the sign-in page the host answers with: the browser page for OAuth, or the
 // device page with the code already on the clipboard. The write has to finish
 // first: the page takes the focus as it opens, and an unfocused page is refused.
-export const openSignIn = (win, id, view) => {
+export const openSignIn = (win, id, view, isActive = null) => {
+  if (isActive && !isActive()) { win.close(); return }
   const pending = view?.connectors?.find(entry => entry.id === id)?.pending
   if (pending?.kind === 'browser') return void win.go(pending.url)
   if (pending?.kind === 'device') {
     const target = pending.verificationUriComplete || pending.verificationUri
-    return void Promise.resolve(autoCopyCode(pending.userCode)).then(() => win.go(target))
+    const epoch = epochOf(id)
+    return void Promise.resolve(autoCopyCode(pending.userCode)).then(() => {
+      if (epochOf(id) !== epoch || (isActive && !isActive())) { win.close(); return }
+      win.go(target)
+    })
   }
   win.close()
 }
@@ -224,22 +233,27 @@ export function useAutoOpenCliSignIn(connector, enabled = true) {
   const phase = connector?.cli?.setup?.phase
   const pending = connector?.pending
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled) return undefined
+    let active = true
     if (phase === 'downloading' || phase === 'verifying') {
       sawInstall.current = true
-      return
+      return undefined
     }
     if (sawInstall.current && pending?.kind === 'device' && pending.userCode && openedCode.current !== pending.userCode) {
       sawInstall.current = false
       openedCode.current = pending.userCode
       const target = pending.verificationUriComplete || pending.verificationUri
-      void Promise.resolve(autoCopyCode(pending.userCode)).then(() => { if (target) openPage(target) })
-      return
+      const epoch = epochOf(connector.id)
+      void Promise.resolve(autoCopyCode(pending.userCode)).then(() => {
+        if (active && epochOf(connector.id) === epoch && target) openPage(target)
+      })
+      return () => { active = false }
     }
     if (!pending && connector?.state !== 'connecting') {
       sawInstall.current = false
     }
-  }, [enabled, phase, pending?.kind, pending?.userCode, pending?.verificationUri, pending?.verificationUriComplete, connector?.state])
+    return undefined
+  }, [enabled, connector?.id, phase, pending?.kind, pending?.userCode, pending?.verificationUri, pending?.verificationUriComplete, connector?.state])
 }
 
 const X_MODES = [['cli', 'Grok CLI'], ['api', 'X Platform API']]
@@ -490,11 +504,16 @@ export function ConnectorRow({ connector, actions, readOnly = false, initialErro
   const isDualSetup = connector.auth?.kind === 'cli' && !readOnly && connector.state !== 'ready' && !installingCli && !pending
   const locked = busy || readOnly
   const row = useRef(null)
+  const liveRef = useRef(true)
+  useEffect(() => {
+    liveRef.current = true
+    return () => { liveRef.current = false }
+  }, [])
   useMorph(row, `${form}:${error !== null}:${connector.state}:${pending?.kind ?? ''}`)
   const signIn = () => {
     if (readOnly) return
     const win = reserveWindow()
-    void run(actions.connectorConnect(connector.id, connector.auth?.kind === 'cli' ? { mode: 'cli' } : {}), view => openSignIn(win, connector.id, view), () => win.close())
+    void run(actions.connectorConnect(connector.id, connector.auth?.kind === 'cli' ? { mode: 'cli' } : {}), view => openSignIn(win, connector.id, view, () => liveRef.current), () => win.close())
   }
   const connect = () => {
     if (readOnly || allowlistBlocked) return undefined
@@ -508,7 +527,7 @@ export function ConnectorRow({ connector, actions, readOnly = false, initialErro
   let actionsNode = null
   if (pending || form || connector.state === 'needs-client') actionsNode = null
   else if (allowlistBlocked) actionsNode = connector.state === 'needs-sign-in' ? button(connector.custom ? t('Remove') : t('Disconnect'), () => void run(actions.connectorDisconnect(connector.id))) : null
-  else if (installingCli) actionsNode = button(t('Cancel'), () => void run(actions.connectorCancel(connector.id)))
+  else if (installingCli) actionsNode = button(t('Cancel'), () => { cancelSignInEpoch(connector.id); void run(actions.connectorCancel(connector.id)) })
   else if (isDualSetup) actionsNode = on ? button(t('Disconnect'), () => void run(actions.connectorDisconnect(connector.id))) : null
   else if (connector.state === 'needs-sign-in') actionsNode = [button(t('Sign in again'), signIn, detail), button(t('Disconnect'), () => void run(actions.connectorDisconnect(connector.id)))]
   else if (connector.state === 'error') actionsNode = [button(t('Try again'), connector.auth?.kind === 'cli' ? signIn : () => void run(actions.connectorRetry(connector.id)), detail), button(connector.custom ? t('Remove') : t('Disconnect'), () => void run(actions.connectorDisconnect(connector.id)))]
