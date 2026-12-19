@@ -47880,6 +47880,7 @@ var ESCAPE_PRIORITY = {
   MODAL_CHILD: 30,
   SELECT_MENU: 35,
   LIGHTBOX: 40,
+  ALERT: 40,
   RECORDING: 100
 };
 var CAPTURE_ESCAPE_MIN_PRIORITY = ESCAPE_PRIORITY.INLINE_ACTION;
@@ -49381,6 +49382,7 @@ var mask = (layer, scrim, escapePriority) => ({ layer, scrim, frame: "card", mas
 var bare2 = (layer, escapePriority, dismiss, extra = {}) => ({ layer, scrim: "none", frame: "none", mask: false, trap: false, ariaModal: false, autoFocus: false, escapePriority, dismiss, ...extra });
 var DIALOG_VARIANTS = Object.freeze({
   modal: mask("MODAL", "dim", ESCAPE_PRIORITY.DIALOG),
+  confirm: { ...mask("ALERT", "dim", ESCAPE_PRIORITY.MODAL_CHILD), role: "alertdialog", trap: true, size: "sm" },
   console: mask("CONSOLE", "blur", ESCAPE_PRIORITY.DIALOG),
   palette: mask("PALETTE", "dim", ESCAPE_PRIORITY.PALETTE),
   sheet: bare2(null, ESCAPE_PRIORITY.DIALOG, "none"),
@@ -49413,8 +49415,9 @@ function Dialog({
   as = "div",
   label = void 0,
   ariaLabelledBy = void 0,
+  ariaDescribedBy = void 0,
   title = null,
-  size = "md",
+  size = void 0,
   onClose = null,
   onSubmit = void 0,
   closeOnBackdrop = true,
@@ -49435,7 +49438,7 @@ function Dialog({
   footer = null,
   dataAttrs = null,
   variant = "modal",
-  role = "dialog",
+  role = void 0,
   layer = void 0,
   local = false,
   anchor = null,
@@ -49453,6 +49456,8 @@ function Dialog({
   children = null
 }) {
   const cfg = DIALOG_VARIANTS[variant] ?? DIALOG_VARIANTS.modal;
+  const effectiveRole = role ?? cfg.role ?? "dialog";
+  const effectiveSize = size ?? cfg.size ?? "md";
   const effectiveLayer = layer === void 0 ? cfg.layer : layer;
   const effectiveScrim = scrim ?? cfg.scrim;
   const effectiveFrame = frame3 ?? cfg.frame;
@@ -49520,7 +49525,7 @@ function Dialog({
     };
   }, [open, leaving, outsideEnabled, ref]);
   if (!open && !leaving) return null;
-  const sizeClass = size === "sm" ? "bt-ui-dialog-sm" : size === "lg" ? "bt-ui-dialog-lg" : size === "xl" ? "bt-ui-dialog-xl" : "";
+  const sizeClass = effectiveSize === "sm" ? "bt-ui-dialog-sm" : effectiveSize === "lg" ? "bt-ui-dialog-lg" : effectiveSize === "xl" ? "bt-ui-dialog-xl" : "";
   const dialogClasses = ["bt-ui-dialog", sizeClass, className].filter(Boolean).join(" ");
   const maskClasses = ["bt-ui-dialog-mask", maskClassName].filter(Boolean).join(" ");
   const handleBackdrop = () => {
@@ -49538,7 +49543,7 @@ function Dialog({
       ref: layerRef ? setBareRef : ref,
       tabIndex: -1,
       className: dialogClasses,
-      role,
+      role: effectiveRole,
       "aria-modal": ariaModalEffective ? true : void 0,
       "aria-label": label,
       "aria-labelledby": ariaLabelledBy,
@@ -49549,6 +49554,7 @@ function Dialog({
       "aria-busy": busy || void 0,
       "data-busy": busy ? "" : void 0,
       ...dataAttrs,
+      "aria-describedby": ariaDescribedBy ?? dataAttrs?.["aria-describedby"],
       onSubmit,
       onMouseDown: (event) => {
         downInside.current = true;
@@ -50348,6 +50354,8 @@ function useHoverIntent({
       }
     };
     const openNow = (reason = "hover") => {
+      if (s.opts.disabled) return;
+      if (reason !== "pin" && typeof window !== "undefined" && noHover()) return;
       clearOpen();
       clearClose();
       if (s.open) return;
@@ -109072,7 +109080,7 @@ function ReleaseNotesDialog({
       dialogRef,
       initialFocusRef: dialogRef,
       ariaLabelledBy: titleId,
-      escapePriority: 20,
+      escapePriority: ESCAPE_PRIORITY.SHORTCUTS,
       focusTrap: true,
       variant: "modal",
       scrim: "blur",

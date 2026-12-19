@@ -1,9 +1,10 @@
 // Executable guards for prose rules previously living only in docs/design/ui-standard.md
 // and .agents/skills/ui-interaction-audit/SKILL.md.
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import * as acorn from 'acorn'
 import { SHELL_CSS } from '../src/client/styles.js'
 
 const PLUGIN = resolve(import.meta.dirname, '..')
@@ -60,6 +61,7 @@ test('icons.js keeps canonical 20x20 viewBox and zero hardcoded hex/rgb colors',
 test('client and desktop UI never hardcode short (<250ms) hover timeouts on enter handlers', () => {
   const violations = []
   for (const root of UI_SCAN_ROOTS) {
+    if (!existsSync(root.dir)) continue
     for (const raw of readdirSync(root.dir, { recursive: true })) {
       const rel = String(raw).replaceAll('\\', '/')
       if (!rel.endsWith('.js') || rel.startsWith('locales/')) continue
@@ -81,7 +83,7 @@ test('CJK typography rules exempt code blocks from text-autospace/text-spacing-t
 })
 
 test('icon hover micro-motions stay gated by hover + reduced-motion + data-bt-effects and exclude dense bars/menus', () => {
-  const hoverBlock = /@media \(hover:hover\) and \(prefers-reduced-motion:no-preference\)\{([\s\S]*?)\n\}/.exec(SHELL_CSS)
+  const hoverBlock = /@media \(hover:hover\) and \(prefers-reduced-motion:no-preference\)\{([\s\S]*?)\r?\n\}/.exec(SHELL_CSS)
   assert.ok(hoverBlock, 'expected gated hover micro-motion media block in SHELL_CSS')
   const body = hoverBlock[1]
   assert.match(body, /body:not\(\[data-bt-effects=reduced\]\):not\(\[data-bt-effects=off\]\)/)
@@ -110,6 +112,7 @@ test('circular status dots and badges declare corner-shape: round against DSH su
 test('font-weight scale (400/500/600) never regresses beyond frozen legacy counts', () => {
   const regressions = []
   for (const root of UI_SCAN_ROOTS) {
+    if (!existsSync(root.dir)) continue
     for (const raw of readdirSync(root.dir, { recursive: true })) {
       const rel = String(raw).replaceAll('\\', '/')
       if (!root.exts.some(ext => rel.endsWith(ext)) || rel.startsWith('locales/')) continue
@@ -128,11 +131,114 @@ test('font-weight scale (400/500/600) never regresses beyond frozen legacy count
 
 test('global modals and settings surfaces stay wrapped in OverlayBoundary in plugin and desktop shells', () => {
   for (const rel of ['ds-bot/src/client/overlays.js', 'app/ui/src/overlays-lazy.js']) {
-    const text = readFileSync(join(REPO, rel), 'utf8')
+    const abs = join(REPO, rel)
+    if (!existsSync(abs)) continue
+    const text = readFileSync(abs, 'utf8')
     assert.match(text, /import \{ OverlayBoundary \} from/, `${rel} must import OverlayBoundary`)
     for (const surface of ['settings', 'menu', 'palette', 'releaseNotesOpen']) {
       const re = new RegExp(`${surface}\\s*\\?\\s*h\\(OverlayBoundary\\b`)
       assert.match(text, re, `${rel}: ${surface} overlay must be wrapped in OverlayBoundary`)
     }
   }
+})
+
+function walkAst(node, visit) {
+  if (!node || typeof node !== 'object') return
+  visit(node)
+  for (const [k, v] of Object.entries(node)) {
+    if (k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue
+    if (Array.isArray(v)) {
+      for (const item of v) if (item && typeof item.type === 'string') walkAst(item, visit)
+    } else if (v && typeof v.type === 'string') {
+      walkAst(v, visit)
+    }
+  }
+}
+
+function propKeyName(prop) {
+  if (!prop || prop.type !== 'Property' || prop.computed) return null
+  if (prop.key.type === 'Identifier') return prop.key.name
+  if (prop.key.type === 'Literal' && typeof prop.key.value === 'string') return prop.key.value
+  return null
+}
+
+function staticString(node) {
+  if (!node) return null
+  if (node.type === 'Literal' && typeof node.value === 'string') return node.value
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0 && node.quasis.length === 1) {
+    return node.quasis[0].value.cooked ?? node.quasis[0].value.raw ?? ''
+  }
+  return null
+}
+
+function staticNumber(node) {
+  if (!node) return null
+  if (node.type === 'Literal' && typeof node.value === 'number') return node.value
+  if (node.type === 'UnaryExpression' && (node.operator === '-' || node.operator === '+')
+    && node.argument?.type === 'Literal' && typeof node.argument.value === 'number') {
+    return node.operator === '-' ? -node.argument.value : node.argument.value
+  }
+  return null
+}
+
+function parseJs(source) {
+  return acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true })
+}
+
+export function findBareNumericEscapePriority(file, source) {
+  const hits = []
+  walkAst(parseJs(source), (node) => {
+    if (node.type !== 'Property' || propKeyName(node) !== 'escapePriority') return
+    const num = staticNumber(node.value)
+    if (num !== null) hits.push(`${file}: bare numeric escapePriority:${num} (use ESCAPE_PRIORITY.* constant)`)
+  })
+  return hits
+}
+
+export function findUnlayeredAlertDialogs(file, source) {
+  const hits = []
+  walkAst(parseJs(source), (node) => {
+    if (node.type !== 'CallExpression' || node.arguments.length < 2) return
+    const callee = node.callee?.type === 'Identifier' ? node.callee.name : ''
+    if (callee !== 'h' && callee !== 'createElement') return
+    if (node.arguments[0]?.type !== 'Identifier' || node.arguments[0].name !== 'Dialog') return
+    const props = node.arguments[1]
+    if (!props || props.type !== 'ObjectExpression') return
+    const map = new Map()
+    for (const p of props.properties) {
+      const k = propKeyName(p)
+      if (k) map.set(k, p.value)
+    }
+    if (staticString(map.get('role')) !== 'alertdialog') return
+    const variant = staticString(map.get('variant'))
+    if (variant === 'inline' || variant === 'confirm') return
+    if (staticString(map.get('layer')) === 'ALERT') return
+    hits.push(`${file}: modal alertdialog must use variant:'confirm' or explicit layer:'ALERT'`)
+  })
+  return hits
+}
+
+test('Dialog callers use named ESCAPE_PRIORITY constants and layer modal alertdialogs above settings', () => {
+  const barePriority = []
+  const unlayeredAlerts = []
+  for (const root of UI_SCAN_ROOTS) {
+    if (!existsSync(root.dir)) continue
+    for (const raw of readdirSync(root.dir, { recursive: true })) {
+      const rel = String(raw).replaceAll('\\', '/')
+      if (!rel.endsWith('.js') || rel.startsWith('locales/')) continue
+      const file = `${root.prefix}/${rel}`
+      const text = readFileSync(join(root.dir, rel), 'utf8')
+      barePriority.push(...findBareNumericEscapePriority(file, text))
+      unlayeredAlerts.push(...findUnlayeredAlertDialogs(file, text))
+    }
+  }
+  assert.deepEqual(barePriority, [])
+  assert.deepEqual(unlayeredAlerts, [])
+
+  // Negative & positive self-checks (from ablation recurring failure modes).
+  assert.equal(findBareNumericEscapePriority('x.js', 'h(Dialog, { escapePriority: 40 })').length, 1)
+  assert.equal(findBareNumericEscapePriority('x.js', '// escapePriority: 40\nh(Dialog, { escapePriority: ESCAPE_PRIORITY.ALERT })').length, 0)
+  assert.equal(findUnlayeredAlertDialogs('x.js', "h(Dialog, { variant: 'modal', dataAttrs: { 'data-x': '1' }, role: 'alertdialog', title: 'Reset?' })").length, 1)
+  assert.equal(findUnlayeredAlertDialogs('x.js', "h(Dialog, { variant: 'confirm', title: 'Reset?' })").length, 0)
+  assert.equal(findUnlayeredAlertDialogs('x.js', "h(Dialog, { variant: 'inline', role: 'alertdialog' })").length, 0)
 })

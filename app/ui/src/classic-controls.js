@@ -8,6 +8,7 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { CheckIcon, CloseIcon, LayersIcon, ShieldIcon } from '../../../ds-bot/src/client/icons.js'
 import { Caret, ModelMenu, useAnchoredMenu } from '../../../ds-bot/src/client/model-menu.js'
 import { useLinger } from '../../../ds-bot/src/client/motion.js'
+import { ESCAPE_PRIORITY } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 
 const PRESET_LABELS = {
@@ -107,15 +108,15 @@ function RiskConfirmDialog({ preset, busy, error, onConfirm, onCancel }) {
     leaving,
     portal: true,
     ariaLabelledBy: titleId,
+    ariaDescribedBy: descId,
     size: 'sm',
     variant: 'modal', layer: 'ALERT', scrim: 'dark',
     className: 'dsb-risk-dialog',
     closeOnBackdrop: !busy && !leaving,
-    escapePriority: 30,
+    escapePriority: ESCAPE_PRIORITY.MODAL_CHILD,
     autoFocus: false,
     onClose: () => { if (!busy) onCancel() },
     dataAttrs: {
-      'aria-describedby': descId,
       'data-danger': isFull ? '' : undefined,
     },
   },

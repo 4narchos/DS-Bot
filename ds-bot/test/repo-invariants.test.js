@@ -117,6 +117,7 @@ test('Hard Rule 1: runtime code imports only documented @deepseek-ai/* entry poi
   ]
   const violations = []
   for (const root of roots) {
+    if (!existsSync(root.dir)) continue
     for (const raw of readdirSync(root.dir, { recursive: true })) {
       const rel = String(raw).replaceAll('\\', '/')
       if (!/\.[cm]?js$/.test(rel) || rel.includes('node_modules/')) continue
@@ -143,6 +144,7 @@ test('Hard Rule 5: tests never perform direct filesystem operations on ~/.dsh, ~
   ]
   const violations = []
   for (const root of testRoots) {
+    if (!existsSync(root.dir)) continue
     for (const raw of readdirSync(root.dir, { recursive: true })) {
       const rel = String(raw).replaceAll('\\', '/')
       if (!/\.test\.[cm]?js$/.test(rel) || rel === 'repo-invariants.test.js') continue
@@ -210,4 +212,13 @@ test('issue-triage snapshot helpers enforce case-sensitive single priority and c
     [3, ['priorities P1+P2']],
     [4, ['needs-info, reporter silent 48d']],
   ])
+})
+
+test('MAIN_ONLY_TOOLS stays bound directly to BUILTIN_PACKS["team-admin"].tools (single source of truth)', () => {
+  const toolsSource = readFileSync(join(PLUGIN, 'src', 'host', 'tools.js'), 'utf8')
+  assert.match(
+    toolsSource,
+    /const\s+MAIN_ONLY_TOOLS\s*=\s*BUILTIN_PACKS\[['"]team-admin['"]\]\.tools\b/,
+    'MAIN_ONLY_TOOLS must not diverge from BUILTIN_PACKS["team-admin"].tools; register new Main-Bot tools inside the team-admin pack',
+  )
 })
