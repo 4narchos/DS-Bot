@@ -3946,6 +3946,7 @@ export const KO = {
 
 export const HOST_ERRORS_KO = [
   [/^No model is available yet\. Add one in Settings\.$/, '아직 사용할 수 있는 모델이 없습니다. 설정에서 추가하세요.'],
+  [/^The request contains a secret$/, '비밀 값이 있어 모델에 보내지 않았습니다.'],
   [/^The request contains a saved secret$/, '저장된 비밀 값이 있어 모델에 보내지 않았습니다.'],
   [/^The model did not finish its answer$/, '모델이 답변을 끝내지 못했습니다.'],
   [/^The model returned an answer Settings cannot read$/, '모델의 답변을 읽을 수 없습니다.'],

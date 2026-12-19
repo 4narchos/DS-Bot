@@ -319,7 +319,7 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 - **输入与选择**：`.bt-input`（高 36，圆角 8）、`.bt-select`（高 34，圆角 8）、`.bt-input-area`（最小高 80）、`Segmented`（2–4 互斥项）、`.bt-switch`（36 × 20 开关）、`.bt-swatch`（22 × 22 色块）。
 - **菜单**：`.bt-menu`（圆角 12，最小宽 200，第 2 档阴影），`Esc` 关闭，支持 `stepMenuFocus` 键盘导航。
 - **设置窗**（详见 [设计](../plans/2026-12-18-settings-intent.md)）：整个设置是一块玻璃和一个输入框。不带去处地打开时只有输入框；设置页在同一块玻璃里、输入框下面打开，侧栏在玻璃上，页面是一张圆角 16 的纸。在页面上打字，结果盖住页面，清空即回来。窗口圆角是形状的一半高（输入、胶囊）或 26（展开），由弹簧逐帧给出，不占用圆角档位。
-- **设置总控台**（详见 [设置总控台](../plans/2026-11-22-settings-console.md)）：左侧分组导航，输入框在顶部（`⌘K` / `Ctrl+K` 回到它）；从输入框进入全部设置时默认打开 **Overview** 概览页；多子页大类在同一滚动页内以顶部锚点跳转；**Appearance** 带实时预览；页内统一采用「分区标题 `h3` + `.bt-set-card` + `.bt-set-row`」结构。
+- **设置总控台**（详见 [设置总控台](../plans/2026-11-22-settings-console.md)）：左侧分组导航，输入框在顶部（`⌘K` / `Ctrl+K` 回到它）；从输入框进入全部设置时默认打开 **Overview** 概览页；多子页大类在同一滚动页内以顶部锚点跳转；**Appearance** 带实时预览；页内统一采用「分区标题 `h3` + `.bt-set-card` + `.bt-set-row`」结构；在设置窗里由 `settings-look.js` 统一去掉卡片边框，行与行只隔一根细线，文字与页标题左对齐。新页面照常用这套结构，不要自己画框或另定标题字号。
 - **连接器页**：搜索 + 自定义入口 + 已连接计数，分类胶囊与两列网格卡片；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过一道淡光（打开页面时已连接行不重复播动画）。
 - **右侧面板**：详情（320px）与浏览器/工作台（默认 520px，可拖）共用右栏；顶部 52px 标签条与左栏顶行、中栏顶部胶囊共享同一水平中轴线（`y = 26px`），配 `useGlide` 滑块，承载 Bot 详情、任务标签、浏览器页签、侧边对话页签以及 Side App 工作台（Canvas、Reader、工作区文件预览与第三方插件面板）。
 - **顶部胶囊（灵动岛）**：高 40 胶囊，承载当前会话身份、记忆更新通知、电脑操控租约（`ComputerIslandPod`）、后台任务进度、群成员与跨群工作状态（`MemberWorkIslandPod`）、会话待办清单（`TodoIslandPod`）、经典模式目标状态（`ClassicGoalIslandPod`）与待审批/追问展开（支持卡片左右切换）；语音听写提示与缺模型引导走带动作按钮的岛下 `ErrorToast`；严禁在输入框上方新增状态、进度或业务卡 Dock（由 `composer-slot-guard` 与 `ui-architecture-guard` 强制拦截）。
@@ -333,7 +333,7 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 - **必须（更新日志弹窗与官网更新日志）**：`ds-bot/src/shared/release-notes.json` 面向普通用户，说人话、一屏读完——最多 7 条（建议 4–6 条），每条一句写清用户看得到的变化（中文 ≤ 48 字、英文 ≤ 130 字符，`intro` 中文 ≤ 32 字 / 英文 ≤ 110 字符），禁止分号堆砌长段落，禁止内部类名/函数名/报错栈/系统 API 等开发黑话（技术细节留在 `CHANGELOG.md`）；由 `build-release-notes.mjs` 自动校验拦截。
 - **必须**：设置项默认不加说明文字；确有必要时只写一句中性功能描述，不比较选项。
 - **必须**：源文案写英文（sentence case，标签和按钮不加句号，按钮动词开头），通过 `t()` 查表；所有新增英文源文案需同步维护 `i18n.js` 与 `locales/` 下的 8 种语言（英、简中、繁中、日、韩、西、法、德）。
-- **统一术语**：`Bot` → `Bot` · `Main Bot` → `主 Bot` · `Group chat` → `群聊` · `Group admin` → `群管理员` · `DSH Agent` → `DSH Agent` · `Memory` → `记忆` · `Connectors` → `连接器` · `Scheduled tasks` → `定时任务` · `Usage` → `用量`。
+- **统一术语**：`Bot` → `Bot` · `Main Bot` → `主 Bot` · `Group chat` → `群聊` · `Group admin` → `群管理员` · `DSH Agent` → `DSH Agent` · `Memory` → `记忆` · `Connectors` → `连接器` · `Extensions`（插件和连接器）→ `扩展` · `Scheduled tasks` → `定时任务` · `Usage` → `用量`。
 
 ## 12. 可访问性
 
@@ -360,4 +360,4 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | 2026-12-08 | 真 Deep View 声明式内核与对话尾统一架构 | `ui/card.js` 升级为纯骨架 `ui/deep-view.js` + 声明式块原语 `ui/deep-view-blocks.js`，蓝图装配隔离到 `deep-view-blueprint.js`（首屏零 eager 加载 `deep-view`）；所有待处理业务卡经 `request-registry.js` + `RequestTail` + 无卸载持久宿主 `IntoTranscript` 落入对话流尾部，彻底清空输入框上方 15 个业务 dock（仅留群成员状态行与排队消息），`ComputerIndicator` 进灵动岛、听写提示进 toast、`ui-architecture-debt.json` 中 `cards` 归零 |
 | 2026-12-09 | 交互细节统一沉淀 | 在 `ui/hover.js`、`ui/popover.js` 与 `ui/controls.js` 沉淀悬停意图热启动（`HOVER_TIMING`/`HoverTip`）、滚动边缘渐隐（`useScrollFade`）、智能中间省略（`MiddleEllipsis`）与异步按钮最小稳宽（`useStableBusyWidth`）；补齐 CJK/多语言排版细节与高频动作图标纯 CSS 父级微动，并新增 `.agents/skills/ui-interaction-audit/SKILL.md` 交互巡检规程 |
 | 2026-12-10 | 群成员与跨群工作状态收口进灵动岛 | 移除输入框上方的 `MemberDock`（桌面端与 DSH 插件端），改为灵动岛内 `MemberWorkIslandPod`（单条直跳、多条展开面板，并与群审批 Pod 去重），同步收缩 `composer-slot-allowlist.json` |
-| 2026-12-18 | 设置改为一个窗口、一个输入框（待产品确认） | 打开设置只有一个输入框：输入时按名字找到控件，回车后由默认模型拆成逐项改动，再回车一起保存并可撤销。设置页在同一块玻璃里展开，输入框一直在顶部，取代 ⌘K 搜索面板，见 [设计](../plans/2026-12-18-settings-intent.md) |
+| 2026-12-18 | 设置改为一个窗口、一个输入框（待产品确认） | 打开设置只有一个输入框：输入时按名字找到设置、连接器、插件、Bot 或整页，当场就能改，回车后由默认模型拆成逐项改动，再回车一起保存并可撤销。设置页在同一块玻璃里展开，输入框一直在顶部，取代 ⌘K 搜索面板；页面去掉卡片边框，窗口与内容同高，插件和连接器合为「扩展」，见 [设计](../plans/2026-12-18-settings-intent.md) |

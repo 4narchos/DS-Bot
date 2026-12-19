@@ -13,6 +13,7 @@ import { t } from './i18n.js'
 import { closeActiveQuotaPopover, warmClientQuotas } from './quota-strip.js'
 import { OverviewPage, UsagePage } from './settings-pages.js'
 import { settingSelector } from './settings-live.js'
+import { FILLS } from './settings-look.js'
 import { dshPages, hasSection, PageBoundary, settingsPage, settingsPageAvailable, settingsRoute, settingsRoutePage } from './settings-part.js'
 export { dshPages, GeneralPage, settingsPageAvailable } from './settings-part.js'
 
@@ -82,6 +83,7 @@ function useFit(frameRef, mainRef, onFit, pageKey) {
     const measure = () => {
       const scroll = main.querySelector('.bt-settings-scroll:not([data-off])')
       if (!scroll) return
+      if (scroll.querySelector(`.bt-dsh-section${FILLS}`)) { onFit(Number.MAX_SAFE_INTEGER); return }
       const pad = Number.parseFloat(getComputedStyle(scroll).paddingBottom) || 0
       const nav = frameRef.current?.querySelector('.bt-settings-nav')
       const page = scroll.offsetTop + lowest(scroll, scroll.offsetTop) + pad

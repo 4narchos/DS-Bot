@@ -87,10 +87,15 @@ test('the host refuses what it cannot plan, before any model call where it can',
     [host({ defaultBotModel: async () => undefined }), body, /No model is available yet/],
     [host({ ref: 'agent:codex/default' }), body, /No model is available yet/],
     [host({ redactSecrets: text => text.replace('hunter2', '***') }), { ...body, text: 'password hunter2' }, /saved secret/],
+    [host(), { ...body, text: `use sk-${'a1B2'.repeat(10)}` }, /contains a secret/],
   ]) {
     await assert.rejects(planSettings(rt, request), message)
     assert.equal(rt.calls.length, 0, String(message))
   }
+  // Saved secrets are read before the request is checked against them, not some time later.
+  let redact = text => text
+  const early = host({ redactSecrets: text => redact(text), loadSecrets: async () => { redact = text => text.replace('hunter2', '***') } })
+  await assert.rejects(planSettings(early, { ...body, text: 'password hunter2' }), /saved secret/)
   await assert.rejects(planSettings(host({ finish: { kind: 'length' } }), body), /did not finish/)
   await assert.rejects(planSettings(host({ finish: { kind: 'error', failure: { message: 'Out of quota' } } }), body), /Out of quota/)
   await assert.rejects(planSettings(host({ answer: 'Done!' }), body), /cannot read/)

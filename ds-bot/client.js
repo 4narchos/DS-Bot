@@ -3484,6 +3484,7 @@ var init_zh = __esm({
     };
     HOST_ERRORS = [
       [/^No model is available yet\. Add one in Settings\.$/, "还没有可用的模型，请在设置里添加。"],
+      [/^The request contains a secret$/, "这句话里有密钥，没有发给模型。"],
       [/^The request contains a saved secret$/, "这句话里有已保存的密钥，没有发给模型。"],
       [/^The model did not finish its answer$/, "模型没有答完。"],
       [/^The model returned an answer Settings cannot read$/, "模型的回答读不懂，请再试一次。"],
@@ -8225,6 +8226,7 @@ var init_ja = __esm({
     };
     HOST_ERRORS_JA = [
       [/^No model is available yet\. Add one in Settings\.$/, "使えるモデルがまだありません。設定で追加してください。"],
+      [/^The request contains a secret$/, "シークレットが含まれているため、モデルには送っていません。"],
       [/^The request contains a saved secret$/, "保存済みのシークレットが含まれているため、モデルには送っていません。"],
       [/^The model did not finish its answer$/, "モデルの回答が途中で終わりました。"],
       [/^The model returned an answer Settings cannot read$/, "モデルの回答を読み取れませんでした。"],
@@ -12935,6 +12937,7 @@ var init_ko = __esm({
     };
     HOST_ERRORS_KO = [
       [/^No model is available yet\. Add one in Settings\.$/, "아직 사용할 수 있는 모델이 없습니다. 설정에서 추가하세요."],
+      [/^The request contains a secret$/, "비밀 값이 있어 모델에 보내지 않았습니다."],
       [/^The request contains a saved secret$/, "저장된 비밀 값이 있어 모델에 보내지 않았습니다."],
       [/^The model did not finish its answer$/, "모델이 답변을 끝내지 못했습니다."],
       [/^The model returned an answer Settings cannot read$/, "모델의 답변을 읽을 수 없습니다."],
@@ -17646,6 +17649,7 @@ var init_es = __esm({
     };
     HOST_ERRORS_ES = [
       [/^No model is available yet\. Add one in Settings\.$/, "Aún no hay ningún modelo disponible. Añade uno en Ajustes."],
+      [/^The request contains a secret$/, "La petición contiene un secreto y no se envió."],
       [/^The request contains a saved secret$/, "La petición contiene un secreto guardado y no se envió."],
       [/^The model did not finish its answer$/, "El modelo no terminó su respuesta."],
       [/^The model returned an answer Settings cannot read$/, "No se pudo leer la respuesta del modelo."],
@@ -22313,6 +22317,7 @@ var init_fr = __esm({
     };
     HOST_ERRORS_FR = [
       [/^No model is available yet\. Add one in Settings\.$/, "Aucun modèle n’est encore disponible. Ajoutez-en un dans les réglages."],
+      [/^The request contains a secret$/, "La demande contient un secret et n’a pas été envoyée."],
       [/^The request contains a saved secret$/, "La demande contient un secret enregistré et n’a pas été envoyée."],
       [/^The model did not finish its answer$/, "Le modèle n’a pas terminé sa réponse."],
       [/^The model returned an answer Settings cannot read$/, "La réponse du modèle est illisible."],
@@ -27023,6 +27028,7 @@ var init_de = __esm({
     };
     HOST_ERRORS_DE = [
       [/^No model is available yet\. Add one in Settings\.$/, "Noch kein Modell verfügbar. Füge eines in den Einstellungen hinzu."],
+      [/^The request contains a secret$/, "Die Anfrage enthält ein Geheimnis und wurde nicht gesendet."],
       [/^The request contains a saved secret$/, "Die Anfrage enthält ein gespeichertes Geheimnis und wurde nicht gesendet."],
       [/^The model did not finish its answer$/, "Das Modell hat seine Antwort nicht beendet."],
       [/^The model returned an answer Settings cannot read$/, "Die Antwort des Modells ist nicht lesbar."],
@@ -45157,8 +45163,8 @@ body[data-ds-dark-theme] .bt-main-pill[aria-pressed=true]{background:color-mix(i
 .bt-ov-more-count{font-size:17px;line-height:24px;font-weight:600;color:var(--bt-ink)}
 .bt-ov-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .bt-ov-tile[data-wide]{grid-column:1/-1}
-.bt-ov-tile[data-wide] .bt-ov-bars{flex:0 1 224px;gap:6px}
-.bt-ov-tile[data-wide] .bt-ov-bar{flex:1;width:auto}
+.bt-ov-tile[data-wide] .bt-ov-bars{height:40px;margin-bottom:-18px;gap:10px}
+.bt-ov-tile[data-wide] .bt-ov-bar{width:8px}
 .bt-ov-tile{min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:6px;min-height:112px;padding:14px 16px;border-radius:12px;border:.5px solid var(--bt-glass-rim);background:var(--bt-card);box-shadow:var(--bt-card-shadow);color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;transition:border-color .14s ease}
 .bt-ov-tile:hover{border-color:var(--bt-line-2)}
 .bt-ov-tile-head{display:flex;align-items:center;gap:8px;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}
@@ -106401,7 +106407,7 @@ function settingsPage(page, id, env) {
 function settingsRoutePage(route, env) {
   const { roster, actions, run: run2, dsh, close } = env;
   const { bot, room: room2, section, provider } = route;
-  if (section) return (0, import_react107.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget: route.sub, openModels: () => actions.openSettings("models") }, { only: section.id }));
+  if (section) return (0, import_react107.createElement)("div", { className: "bt-dsh-section", "data-page": section.id }, dsh.renderSlot("settings.section", { close, subTarget: route.sub, openModels: () => actions.openSettings("models") }, { only: section.id }));
   if (route.engine) return (0, import_react107.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget: route.sub, jump: env.jump }, { only: "plugins" }));
   if (route.creatingBot) return (0, import_react107.createElement)("div", { className: "bt-settings-form" }, (0, import_react107.createElement)(CreateBot, { roster, actions, inline: true, onBack: () => actions.openSettings("bots"), onCreated: (created) => actions.openSettings("bots", created.id) }));
   if (provider) return (0, import_react107.createElement)(ProviderPage, { key: provider, route: provider, actions, roster });
@@ -106520,7 +106526,7 @@ function LiveSettings({ hits, env }) {
     "div",
     { className: "bt-live", "data-live": scope, "data-wait": !live2.moved && found === "" && !late ? "" : void 0, "aria-busy": found === "" && !late ? true : void 0 },
     // Everything that neither holds the rows nor belongs to them steps aside.
-    alone ? (0, import_react108.createElement)("style", null, `[data-live="${scope}"]>.bt-live-page :not(:has(:is(${found}))):not(:is(${found})):not(:is(${found}) *){display:none!important}[data-live="${scope}"] :is(${found}):not(:is(${found})~*){border-top:0}`) : null,
+    alone ? (0, import_react108.createElement)("style", null, `[data-live="${scope}"]>.bt-live-page :not(:has(:is(${found}))):not(:is(${found})):not(:is(${found}) *){display:none}[data-live="${scope}"] :is(${found}):not(:is(${found})~*){border-top:0}`) : null,
     (0, import_react108.createElement)(Trail, { live: live2, title: first.title }),
     live2.error,
     (0, import_react108.createElement)("div", { ref: box, className: "bt-live-page", "data-alone": alone ? "" : void 0 }, (0, import_react108.createElement)(PageBoundary, null, (0, import_react108.createElement)(LivePage, { live: live2 }))),
@@ -106587,6 +106593,49 @@ var SETTINGS_LIVE_CSS = `
 .bt-live-body .bt-error{margin:0 0 12px}
 `;
 
+// src/client/settings-look.js
+var LINE = "linear-gradient(to right,transparent 16px,var(--bt-line) 16px,var(--bt-line) calc(100% - 16px),transparent calc(100% - 16px)) 1";
+var CARD = ":is(.bt-set-card,.bt-connectors-card)";
+var GROUP = ":is(.bt-set-section,.bt-la-sec-head,.bt-ov-head,.bt-plg-sec-head,.bt-app-section-head,.bt-us-card-head,.dsb-preset-group)>h3";
+var FILLS = ":is([data-page]:not(:has(.dsb-engine-page)))";
+var SETTINGS_LOOK_CSS = `
+/* Text lines up with the page's title; the line under the pointer reaches past it. */
+.bt-intent ${CARD}{margin-inline:-16px;border:0;border-radius:0;background:none;box-shadow:none;overflow:visible}
+.bt-intent ${CARD}>*+*,.bt-intent .bt-dsh-item>.bt-set-row+*,.bt-intent-item+.bt-intent-item{border-image:${LINE}}
+.bt-intent .bt-set-row,.bt-intent ${CARD}>.bt-set-row:is(:first-child,:last-child),.bt-intent ${CARD}>:is(:first-child,:last-child)>.bt-set-row{border-radius:10px}
+/* Three sizes of heading and no more: the page, a part of it, a group of rows. */
+.bt-intent ${GROUP}{margin:0;padding:0;font-size:12.5px;line-height:18px;font-weight:500;letter-spacing:.005em;color:var(--bt-ink-2)}
+.bt-intent :is(.bt-part-head,.bt-ov-head,.bt-about-ask){margin:0;padding-inline:0}
+.bt-intent :is(.bt-set-section,.bt-app-section,.bt-plg-section){gap:4px;margin-top:0}
+.bt-intent .bt-settings-scroll{gap:28px}
+.bt-intent .bt-set-part{gap:24px}
+.bt-intent .bt-set-part>.bt-part-head:first-child{margin-bottom:-12px}
+.bt-intent .bt-set-part+.bt-set-part{margin-top:16px;padding-top:0;border-top:0}
+/* A page is as tall as what it holds, so the window can be too. A plugin's own page may
+   count on the height it is given instead (a list that scrolls by itself), so it gets it. */
+.bt-intent .bt-dsh-section:not(${FILLS}){flex:none}
+.bt-live-page .bt-dsh-section${FILLS}{height:min(560px,60vh)}
+.bt-intent .bt-about-hero{padding:4px 0;border:0;background:none;box-shadow:none}
+.bt-intent :is(.bt-plugins-page,.bt-apps){gap:24px}
+/* The form for a new Bot: its looks in two lines instead of a screen of them. */
+.bt-intent :is(.bt-create-looks,.bt-create-section){padding:0;border:0;border-radius:0;background:none}
+.bt-intent .bt-create-looks .bt-shapes{grid-template-columns:repeat(auto-fill,minmax(80px,1fr))}
+.bt-intent .bt-create-looks .bt-colors{grid-template-columns:repeat(auto-fit,minmax(40px,1fr))}
+.bt-intent .bt-pv-row-name{font-size:13px;line-height:18px}
+/* Figures stand on the page too: a line between one set and the next. */
+.bt-intent .bt-us-sheet{gap:0}
+.bt-intent :is(.bt-us-stats,.bt-us-card){border:0;border-radius:0;background:none}
+.bt-intent .bt-us-card{padding:20px 0 24px}
+.bt-intent .bt-us-sheet>*+*{border-top:1px solid var(--bt-line)}
+.bt-intent .bt-us-stat:first-child{padding-left:0}
+.bt-intent .bt-us-sheet>.bt-us-pair{gap:0 40px}
+@media (max-width:780px){.bt-intent .bt-us-stat:nth-child(odd){padding-left:0;border-left:0}.bt-intent .bt-us-pair>.bt-us-card+.bt-us-card{border-top:1px solid var(--bt-line)}}
+/* Apps and plugins: a list in two columns, each a name and what can be done with it. */
+.bt-intent :is(.bt-app,.bt-plg-tile){border-color:transparent;background:none;box-shadow:none}
+.bt-intent :is(.bt-app,.bt-plg-tile):hover{background:var(--bt-hover)}
+.bt-intent :is(.bt-app-grid,.bt-plg-grid){gap:2px 20px;margin-inline:-12px}
+`;
+
 // src/client/settings.js
 var import_react109 = require("react");
 init_i18n();
@@ -106646,6 +106695,10 @@ function useFit(frameRef, mainRef, onFit, pageKey) {
     const measure = () => {
       const scroll = main.querySelector(".bt-settings-scroll:not([data-off])");
       if (!scroll) return;
+      if (scroll.querySelector(`.bt-dsh-section${FILLS}`)) {
+        onFit(Number.MAX_SAFE_INTEGER);
+        return;
+      }
       const pad2 = Number.parseFloat(getComputedStyle(scroll).paddingBottom) || 0;
       const nav = frameRef.current?.querySelector(".bt-settings-nav");
       const page = scroll.offsetTop + lowest(scroll, scroll.offsetTop) + pad2;
@@ -108090,45 +108143,6 @@ function readPlan(text, specs, models2 = []) {
   return { items: [...items.values()], note: clip4(answer.note, NOTE_MAX), dropped };
 }
 
-// src/client/settings-look.js
-var LINE = "linear-gradient(to right,transparent 16px,var(--bt-line) 16px,var(--bt-line) calc(100% - 16px),transparent calc(100% - 16px)) 1";
-var CARD = ":is(.bt-set-card,.bt-connectors-card)";
-var GROUP = ":is(.bt-set-section,.bt-la-sec-head,.bt-ov-head,.bt-plg-sec-head,.bt-app-section-head,.bt-us-card-head,.dsb-preset-group)>h3";
-var SETTINGS_LOOK_CSS = `
-/* Text lines up with the page's title; the line under the pointer reaches past it. */
-.bt-intent ${CARD}{margin-inline:-16px;border:0;border-radius:0;background:none;box-shadow:none;overflow:visible}
-.bt-intent ${CARD}>*+*,.bt-intent .bt-dsh-item>.bt-set-row+*,.bt-intent-item+.bt-intent-item{border-image:${LINE}}
-.bt-intent .bt-set-row,.bt-intent ${CARD}>.bt-set-row:is(:first-child,:last-child),.bt-intent ${CARD}>:is(:first-child,:last-child)>.bt-set-row{border-radius:10px}
-/* Three sizes of heading and no more: the page, a part of it, a group of rows. */
-.bt-intent ${GROUP}{margin:0;padding:0;font-size:12.5px;line-height:18px;font-weight:500;letter-spacing:.005em;color:var(--bt-ink-2)}
-.bt-intent :is(.bt-part-head,.bt-ov-head,.bt-about-ask){margin:0;padding-inline:0}
-.bt-intent :is(.bt-set-section,.bt-app-section,.bt-plg-section){gap:4px;margin-top:0}
-.bt-intent .bt-settings-scroll{gap:28px}
-.bt-intent .bt-set-part{gap:24px}
-.bt-intent .bt-set-part>.bt-part-head:first-child{margin-bottom:-12px}
-.bt-intent .bt-set-part+.bt-set-part{margin-top:16px;padding-top:0;border-top:0}
-/* A page is as tall as what it holds, so the window can be too. */
-.bt-intent .bt-dsh-section{flex:none}
-.bt-intent .bt-about-hero{padding:4px 0;border:0;background:none;box-shadow:none}
-.bt-intent :is(.bt-plugins-page,.bt-apps){gap:24px}
-/* The form for a new Bot: its looks in two lines instead of a screen of them. */
-.bt-intent :is(.bt-create-looks,.bt-create-section){padding:0;border:0;border-radius:0;background:none}
-.bt-intent .bt-create-looks .bt-shapes{grid-template-columns:repeat(auto-fill,minmax(80px,1fr))}
-.bt-intent .bt-create-looks .bt-colors{grid-template-columns:repeat(auto-fit,minmax(40px,1fr))}
-.bt-intent .bt-pv-row-name{font-size:13px;line-height:18px}
-/* Figures stand on the page too: a line between one set and the next. */
-.bt-intent .bt-us-sheet{gap:0}
-.bt-intent :is(.bt-us-stats,.bt-us-card){border:0;border-radius:0;background:none}
-.bt-intent .bt-us-card{padding:20px 0 24px}
-.bt-intent .bt-us-sheet>*+*{border-top:1px solid var(--bt-line)}
-.bt-intent .bt-us-stat:first-child{padding-left:0}
-.bt-intent .bt-us-sheet>.bt-us-pair{gap:40px}
-/* Apps and plugins: a list in two columns, each a name and what can be done with it. */
-.bt-intent :is(.bt-app,.bt-plg-tile){border-color:transparent;background:none;box-shadow:none}
-.bt-intent :is(.bt-app,.bt-plg-tile):hover{background:var(--bt-hover)}
-.bt-intent :is(.bt-app-grid,.bt-plg-grid){gap:2px 20px;margin-inline:-12px}
-`;
-
 // src/client/settings-palette.js
 init_i18n();
 var SEARCH_ENTRIES = [
@@ -108187,7 +108201,7 @@ var SEARCH_ENTRIES = [
   { id: "bubble-width", label: "Bubble width", group: "Appearance", section: "Messages", page: "appearance", icon: "appearance", settingId: "bubble-width", keywords: "bubble width message max width 气泡宽度 消息宽度 宽度" },
   { id: "text-width", label: "Text width", group: "Appearance", section: "Messages", page: "appearance", icon: "appearance", settingId: "text-width", requiresFlatLayout: true, keywords: "text width flat width reading column 正文宽度 文本宽度 平铺宽度" },
   { id: "show-thinking", label: "Show thinking", group: "Appearance", section: "Messages", page: "appearance", icon: "appearance", settingId: "show-thinking", keywords: "show thinking reasoning chain of thought thought process 显示思考过程 思考过程 推理过程 思维链" },
-  { id: "motion", label: "Motion", group: "Appearance", page: "appearance", icon: "appearance", settingId: "motion-section", keywords: "motion animation effects reduced quiet normal lively 动效 动画 界面动效" },
+  { id: "motion", label: "Motion", group: "Appearance", page: "appearance", icon: "appearance", settingId: "motion-section", keywords: "motion animation animations effects reduced quiet normal lively 动效 动画 界面动效" },
   { id: "interface-motion", label: "Interface motion", group: "Appearance", section: "Motion", page: "appearance", icon: "appearance", settingId: "interface-motion", keywords: "interface motion effects full reduced none off transition 界面动效 过渡动画 减弱动态效果 关闭动画" },
   { id: "bot-animation", label: "Bot animation", group: "Appearance", section: "Motion", page: "appearance", icon: "appearance", settingId: "bot-animation", keywords: "bot animation avatar character quiet normal lively Bot 动效 头像动画 安静 正常 活泼" },
   { id: "custom-css", label: "Your stylesheet", group: "Appearance", section: "Advanced", page: "appearance", icon: "appearance", settingId: "custom-css", keywords: "stylesheet custom css style override 样式表 自定义样式 自定义 CSS" },
@@ -108602,29 +108616,35 @@ function mergeParts(parts) {
   return out;
 }
 var THEME_COLORS = { bg: ["colors-bg", "Background color"], text: ["colors-text", "Text color"], sidebar: ["colors-sidebar", "Sidebar"], bubble: ["colors-bubble", "Bubble"], card: ["colors-card", "Card"], user: ["colors-user-bubble", "Your bubble"], userText: ["colors-user-text", "Your bubble text"] };
-function themeColors({ prefs, themes, mode, actions }) {
-  const id = themes[prefs.theme] ? prefs.theme : "deepseek";
-  const theme = themes[id];
-  let copy2;
-  return {
-    key: "theme-colors",
-    save: (changes) => {
-      const picked = Object.assign({}, ...changes);
-      let colors = theme[mode];
-      const basics = Object.fromEntries(["bg", "text"].filter((key) => picked[key]).map((key) => [key, picked[key]]));
-      if (Object.keys(basics).length > 0) colors = moveBasics(colors, basics);
-      if (Object.keys(picked).some((key) => key !== "bg" && key !== "text")) {
-        const { base: _base, ...rest } = colors;
-        colors = { ...rest, ...picked };
-      }
-      if (!theme.own && Object.keys(picked).every((key) => picked[key] === theme[mode][key])) {
-        return actions.setPrefs({ theme: id, ...copy2 ? { themes: { [copy2]: null } } : {} });
-      }
-      if (!theme.own) copy2 ??= `my-${Date.now().toString(36)}`;
-      const label = theme.own ? theme.label : t("{name} (mine)", { name: t(theme.label) });
-      const next = { label, light: { ...theme.light }, dark: { ...theme.dark }, [mode]: colors };
-      return actions.setPrefs({ themes: { [copy2 ?? id]: next }, theme: copy2 ?? id });
+var prefersDark = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches === true;
+function prefsSaver({ prefs, themes, mode, actions }) {
+  const current2 = themes[prefs.theme] ? prefs.theme : "deepseek";
+  const modeOf2 = { light: "light", dark: "dark", system: prefersDark() ? "dark" : "light" };
+  const stored = (theme) => ({ label: theme.label, light: theme.light, dark: theme.dark });
+  let touched;
+  return (parts) => {
+    const { themeColors: picked, ...patch } = mergeParts(parts);
+    if (picked === void 0) return actions.setPrefs(patch);
+    const keys = Object.keys(picked);
+    if (touched !== void 0 && keys.every((key) => picked[key] === themes[current2][mode][key])) {
+      const { id: id2, before } = touched;
+      touched = void 0;
+      return actions.setPrefs({ theme: current2, ...patch, themes: { [id2]: before } });
     }
+    const id = themes[patch.theme] ? patch.theme : current2;
+    const theme = themes[id];
+    const side2 = modeOf2[patch.appearance?.mode] ?? mode;
+    let colors = theme[side2];
+    const basics = Object.fromEntries(["bg", "text"].filter((key) => picked[key]).map((key) => [key, picked[key]]));
+    if (Object.keys(basics).length > 0) colors = moveBasics(colors, basics);
+    if (keys.some((key) => key !== "bg" && key !== "text")) {
+      const { base: _base, ...rest } = colors;
+      colors = { ...rest, ...picked };
+    }
+    const target = theme.own ? id : touched?.before === null ? touched.id : `my-${Date.now().toString(36)}`;
+    touched = { id: target, before: theme.own ? stored(theme) : null };
+    const label = theme.own ? theme.label : t("{name} (mine)", { name: t(theme.label) });
+    return actions.setPrefs({ ...patch, themes: { [target]: { ...stored(theme), label, [side2]: colors } }, theme: target });
   };
 }
 function settingControls({ roster, actions, dsh, dark = false, device = {} }) {
@@ -108634,7 +108654,9 @@ function settingControls({ roster, actions, dsh, dark = false, device = {} }) {
   const look = readAppearance(prefs.appearance);
   const controls2 = /* @__PURE__ */ new Map();
   const add = (id, label, group, control) => controls2.set(id, { id, label: t(label), source: label, group, ...control });
-  const prefsBatch = { key: "prefs", save: (parts) => actions.setPrefs(mergeParts(parts)) };
+  const themes = themesOf(prefs);
+  const mode = dark ? "dark" : "light";
+  const prefsBatch = { key: "prefs", save: prefsSaver({ prefs, themes, mode, actions }) };
   const pref = (id, label, group, control, part) => add(id, label, group, { ...control, part, batch: prefsBatch });
   const appearance = (id, label, control, field) => pref(id, label, "Appearance", control, (value) => ({ appearance: { [field]: value } }));
   if (ownWindow) {
@@ -108643,7 +108665,6 @@ function settingControls({ roster, actions, dsh, dark = false, device = {} }) {
     appearance("line-height", "Line height", { kind: "number", value: look.lineHeight ?? LINE_HEIGHT.initial, min: LINE_HEIGHT.min, max: LINE_HEIGHT.max, step: 0.05, format: (value) => value.toFixed(2) }, "lineHeight");
     if (look.background === void 0) appearance("window-material", "Window material", { kind: "switch", value: look.material !== false }, "material");
   }
-  const themes = themesOf(prefs);
   pref("theme-picker", "Theme", "Appearance", {
     kind: "choice",
     value: themes[prefs.theme] ? prefs.theme : "deepseek",
@@ -108652,11 +108673,9 @@ function settingControls({ roster, actions, dsh, dark = false, device = {} }) {
     themes
   }, (theme) => ({ theme }));
   pref("accent", "Accent", "Appearance", { kind: "color", value: prefs.accent ?? null, nullable: true, recolors: true, fallback: themes[prefs.theme]?.light.accent ?? themes.deepseek.light.accent, swatches: true }, (accent) => ({ accent }));
-  const mode = dark ? "dark" : "light";
-  const colorsBatch = themeColors({ prefs, themes, mode, actions });
   for (const [key, [id, label]] of Object.entries(THEME_COLORS)) {
     const value = (themes[prefs.theme] ?? themes.deepseek)[mode][key];
-    if (value) add(id, label, "Theme colors", { kind: "color", value, fallback: value, recolors: true, part: (color) => ({ [key]: color }), batch: colorsBatch });
+    if (value) add(id, label, "Theme colors", { kind: "color", value, fallback: value, recolors: true, part: (color) => ({ themeColors: { [key]: color } }), batch: prefsBatch });
   }
   appearance("density", "Density", { kind: "choice", value: look.density ?? "standard", options: [["compact", t("Compact")], ["standard", t("Standard")], ["roomy", t("Roomy")]] }, "density");
   appearance("ui-font", "Interface font", { kind: "text", value: look.uiFont ?? null, nullable: true }, "uiFont");
@@ -108800,6 +108819,7 @@ function planRows(items, catalog) {
 }
 var plain = (text) => String(text ?? "").toLowerCase().trim();
 var LATIN = /^[\x00-\x7f]+$/;
+var ASK = /^(?:please\s+)?(?:turn\s+(?:on|off)|switch\s+(?:on|off|to)|enable|disable|set|change|make|use|show|hide|open|add)\s+(?:(?:the|my)\s+)?/i;
 var FIGURE = /\s*\d[\d.]*\s*(?:%|px|像素|号|倍)?$/;
 var COMMON = /* @__PURE__ */ new Set(["system", "standard", "normal", "full", "off", "custom", "stable"]);
 var names = (clause, word) => word.length >= 2 && (LATIN.test(word) ? new RegExp(`(?:^|[^a-z0-9])${word.replace(/[^a-z0-9 ]/g, "\\$&")}(?:$|[^a-z0-9])`).test(clause) : clause.includes(word));
@@ -108809,7 +108829,7 @@ function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
   const clauses = String(text ?? "").split(CLAUSE).map((part) => part?.trim()).filter(Boolean);
   const finds = (words) => words !== "" && searchHits(words, context).length > 0;
   const phrases = clauses.flatMap((clause) => {
-    const words = clause.replace(FIGURE, "").trim();
+    const words = clause.replace(FIGURE, "").replace(ASK, "").trim();
     return finds(clause) ? [clause] : finds(words) ? [words] : (words || clause).split(/\s+/);
   });
   const found = phrases.map((phrase) => {
@@ -108896,9 +108916,9 @@ function useWindowSize() {
   return size;
 }
 function pagesBox({ width, height }, fit3) {
-  if (width <= PHONE) return { width, height, y: 0, radius: 0 };
   const style = getComputedStyle(document.body);
   const read = (name) => Number.parseFloat(style.getPropertyValue(name)) || 0;
+  if (width <= PHONE) return { width, height: height - read("--bt-chrome-top"), y: 0, radius: 0 };
   const tall = Math.min(820, height - 2 * Math.max(32, read("--bt-overlay-top")));
   return { width: Math.min(1100, width - 48), height: fit3 === null ? tall : Math.min(tall, Math.max(SHORTEST, INPUT_HEIGHT + fit3 + 10)), y: Math.round((height - read("--bt-chrome-top") - tall) / 2), radius: 26 };
 }
@@ -108939,7 +108959,11 @@ function useDevice({ actions, ownWindow, useUpdate, asking, onSaved }) {
     plugins
   }), [bridge3, proxy, telemetry, plugins, notify2, update, ownWindow, actions, onSaved]);
 }
-function ControlField({ control, value, models: models2, roster, actions, set, disabled }) {
+function ColorWell({ value, label, disabled, set, planned }) {
+  const [shown, rest] = useResting(value, set);
+  return (0, import_react111.createElement)("input", { type: "color", className: "bt-look-well", value: planned ? value : shown, disabled, "aria-label": label, onChange: (event) => (planned ? set : rest)(event.target.value) });
+}
+function ControlField({ control, value, models: models2, roster, actions, set, disabled, planned = false }) {
   const { kind, label } = control;
   if (kind === "switch") return (0, import_react111.createElement)(Switch, { label, on: value === true, disabled, onChange: set });
   if (kind === "choice") {
@@ -108961,7 +108985,7 @@ function ControlField({ control, value, models: models2, roster, actions, set, d
       import_react111.Fragment,
       null,
       control.nullable && value !== null ? (0, import_react111.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: () => set(null) }, t("Reset")) : null,
-      (0, import_react111.createElement)("input", { type: "color", className: "bt-look-well", value: value ?? control.fallback, disabled, "aria-label": label, onChange: (event) => set(event.target.value) })
+      (0, import_react111.createElement)(ColorWell, { value: value ?? control.fallback, label, disabled, set, planned })
     );
   }
   if (kind === "model") {
@@ -109008,7 +109032,7 @@ function ControlRow({ row, control, catalog, roster, actions, set, failure, disa
     hint: failure ? (0, import_react111.createElement)("span", { className: "bt-danger", role: "alert" }, failure) : now3,
     className: `bt-intent-row${control.kind === "model" ? " bt-set-model" : ""}${now3 ? " bt-intent-new" : ""}`,
     settingId: `intent:${order}`
-  }, control.themes ? null : (0, import_react111.createElement)(ControlField, { control, value, models: catalog.models, roster, actions, set, disabled }));
+  }, control.themes ? null : (0, import_react111.createElement)(ControlField, { control, value, models: catalog.models, roster, actions, set, disabled, planned: proposed }));
   return control.themes ? (0, import_react111.createElement)(import_react111.Fragment, null, line, (0, import_react111.createElement)(ThemePicker, { control, value, set, disabled })) : line;
 }
 var FOCUSABLE = 'button:not(:disabled),input:not(:disabled),[tabindex="0"]';

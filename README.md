@@ -120,9 +120,9 @@ All bots share your desktop, so only one bot can hold an app or the foreground p
 
 ### Connectors, capabilities and plugins
 
-- **Settings → Connect → Connectors**: Connect GitHub, X, Gmail, QQ Mail, 163 and other mailboxes, and remote MCP servers (OAuth browser sign-in or static headers/keys), or import configs from Claude Desktop, Cursor and VS Code. Credentials stay in encrypted/protected secrets (`Settings → Tools → Secrets`, including optional 1Password CLI integration), and outbound emails require confirmation by default.
+- **Settings → Extensions → Connectors**: Connect GitHub, X, Gmail, QQ Mail, 163 and other mailboxes, and remote MCP servers (OAuth browser sign-in or static headers/keys), or import configs from Claude Desktop, Cursor and VS Code. Credentials stay in encrypted/protected secrets (`Settings → Tools → Secrets`, including optional 1Password CLI integration), and outbound emails require confirmation by default.
 - **Settings → Tools → Capabilities**: Manage shared MCP servers, skills and packs for the team. Each bot can set an item to **Always on** (loaded every turn), **In catalog** (listed in a compact index and loaded on demand via `use_pack` / `drop_pack`), or **Off**. Local commands added by a bot require your approval before they run.
-- **Settings → Plugins**: Manage built-in plugins (such as Bot Browser), browse the plugin catalog, and enable UI or theme extensions. See [`docs/plugin-development.md`](docs/plugin-development.md).
+- **Settings → Extensions → Plugins**: Manage built-in plugins (such as Bot Browser), browse the plugin catalog, and enable UI or theme extensions. See [`docs/plugin-development.md`](docs/plugin-development.md).
 - **Optional code-mode executor (experimental)**: Opt into `ds-bot/code-mode` by setting `config.codeMode.enabled: true` on the active profile's `bot` row (`cordis.patch.yml`) and restarting. See [`docs/plans/2026-12-09-code-mode-v2.md`](docs/plans/2026-12-09-code-mode-v2.md).
 
 ### Web search & DeepSeek services

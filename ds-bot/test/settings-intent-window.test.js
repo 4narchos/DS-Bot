@@ -81,7 +81,7 @@ async function open({ plan = () => ({ items: [], note: '' }), roster = makeRoste
       await act(async () => draw())
     },
   }
-  const draw = () => root.render(React.createElement(SettingsDialog, { page, id: null, roster: state, actions, useUpdate: pick => pick({}) }))
+  const draw = () => root.render(React.createElement(SettingsDialog, { page, id: null, roster: state, actions }))
   await act(async () => draw())
   const $ = selector => window.document.querySelector(selector)
   const wait = ms => act(async () => { await new Promise(done => setTimeout(done, ms)) })
@@ -337,6 +337,30 @@ test('a theme color changes a copy of a built-in theme, and the old color back d
   assert.deepEqual(saved[1], { theme: 'deepseek', themes: { [copy]: null } })
 })
 
+test('colors asked for together with a theme or a mode land there, in one save, and Undo restores both', async () => {
+  const { light, dark: night } = settingControls({ roster: makeRoster(), actions: {} }).get('theme-picker').themes.deepseek
+  const own = { label: 'Mine', light, dark: night }
+  const run = async (prefs, values) => {
+    const saved = []
+    const controls = settingControls({ roster: makeRoster({ prefs }), actions: { setPrefs: async (patch) => { saved.push(patch) } } })
+    const changes = Object.entries(values).map(([id, value]) => ({ control: controls.get(id), value }))
+    await saveChanges(changes)
+    await saveChanges(changes.map(({ control }) => ({ control, value: control.value })))
+    return saved
+  }
+  const dark = await run({ theme: 'my-first', themes: { 'my-first': own }, appearance: { mode: 'light' } }, { 'color-mode': 'dark', 'colors-bg': '#0d1117' })
+  assert.equal(dark.length, 2, 'one save and one undo')
+  assert.equal(dark[0].appearance.mode, 'dark')
+  assert.equal(dark[0].themes['my-first'].dark.bg, '#0d1117')
+  assert.deepEqual(dark[0].themes['my-first'].light, light, 'the light colors stay')
+  assert.equal(dark[1].appearance.mode, 'light')
+  assert.deepEqual(dark[1].themes['my-first'].dark, night)
+  const moved = await run({ theme: 'my-first', themes: { 'my-first': own }, appearance: { mode: 'light' } }, { 'theme-picker': 'deepseek', 'colors-bg': '#101010' })
+  assert.match(moved[0].theme, /^my-(?!first$)/, 'a copy of the theme that was asked for')
+  assert.equal(moved[0].themes['my-first'], undefined, 'the theme left behind is not touched')
+  assert.deepEqual(moved[1], { theme: 'my-first', themes: { [moved[0].theme]: null } })
+})
+
 test('what lives outside the team settings has its control only where it can be saved', () => {
   const roster = makeRoster()
   const ids = device => [...settingControls({ roster, actions: { setOwnAppAutoUpdate() {}, setOwnAppUpdateChannel() {} }, device }).keys()]
@@ -411,6 +435,7 @@ test('a name in full brings what has it and nothing else', () => {
 test('the figure in a wish is a value, not a word to look for', () => {
   assert.deepEqual(found('font size 16'), ['font-size'])
   assert.deepEqual(found('font size 16, line height 1.8'), ['font-size', 'line-height'])
+  assert.deepEqual(found('turn off show thinking'), ['show-thinking'])
 })
 
 test('rows of one page share one live copy of it; a thing and a page stand alone', () => {
@@ -433,15 +458,15 @@ test('an app is connected from its own row, with no page around it', async () =>
 })
 
 test('a page opens in the list and its links stay there', async () => {
-  const ui = await open({ roster: makeRoster({ secrets: [] }) })
-  await ui.type('about ds bot')
+  const ui = await open()
+  await ui.type('bots')
   await ui.wait(220)
-  assert.ok(ui.$('.bt-live[data-open] .bt-about-hero'))
-  await act(async () => { [...window.document.querySelectorAll('.bt-live .bt-set-row')].find(row => row.textContent.startsWith('Report a problem')).querySelector('button').click() })
-  assert.equal(ui.$('.bt-live-page').dataset.page, 'feedback')
+  assert.equal(ui.$('.bt-live-page').dataset.page, 'bots')
+  await act(async () => { [...window.document.querySelectorAll('.bt-live-page button')].find(button => button.textContent.startsWith('New Bot')).click() })
+  assert.ok(ui.$('.bt-live .bt-create-card'), 'the form for a new Bot opens where the list was')
   assert.equal(ui.$('.bt-settings-main'), null)
   await ui.click('.bt-live-back')
-  assert.equal(ui.$('.bt-live-page').dataset.page, 'about')
+  assert.equal(ui.$('.bt-live .bt-create-card'), null)
   await ui.click('.bt-live-head')
   assert.equal(ui.$('.bt-live-page'), null, 'the same row folds it away')
 })

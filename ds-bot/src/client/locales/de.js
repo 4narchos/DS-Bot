@@ -3946,6 +3946,7 @@ export const DE = {
 
 export const HOST_ERRORS_DE = [
   [/^No model is available yet\. Add one in Settings\.$/, 'Noch kein Modell verfügbar. Füge eines in den Einstellungen hinzu.'],
+  [/^The request contains a secret$/, 'Die Anfrage enthält ein Geheimnis und wurde nicht gesendet.'],
   [/^The request contains a saved secret$/, 'Die Anfrage enthält ein gespeichertes Geheimnis und wurde nicht gesendet.'],
   [/^The model did not finish its answer$/, 'Das Modell hat seine Antwort nicht beendet.'],
   [/^The model returned an answer Settings cannot read$/, 'Die Antwort des Modells ist nicht lesbar.'],

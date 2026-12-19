@@ -3913,6 +3913,7 @@ export const FR = {
 
 export const HOST_ERRORS_FR = [
   [/^No model is available yet\. Add one in Settings\.$/, 'Aucun modèle n’est encore disponible. Ajoutez-en un dans les réglages.'],
+  [/^The request contains a secret$/, 'La demande contient un secret et n’a pas été envoyée.'],
   [/^The request contains a saved secret$/, 'La demande contient un secret enregistré et n’a pas été envoyée.'],
   [/^The model did not finish its answer$/, 'Le modèle n’a pas terminé sa réponse.'],
   [/^The model returned an answer Settings cannot read$/, 'La réponse du modèle est illisible.'],

@@ -643,8 +643,8 @@ body[data-ds-dark-theme] .bt-main-pill[aria-pressed=true]{background:color-mix(i
 .bt-ov-more-count{font-size:17px;line-height:24px;font-weight:600;color:var(--bt-ink)}
 .bt-ov-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .bt-ov-tile[data-wide]{grid-column:1/-1}
-.bt-ov-tile[data-wide] .bt-ov-bars{flex:0 1 224px;gap:6px}
-.bt-ov-tile[data-wide] .bt-ov-bar{flex:1;width:auto}
+.bt-ov-tile[data-wide] .bt-ov-bars{height:40px;margin-bottom:-18px;gap:10px}
+.bt-ov-tile[data-wide] .bt-ov-bar{width:8px}
 .bt-ov-tile{min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:6px;min-height:112px;padding:14px 16px;border-radius:12px;border:.5px solid var(--bt-glass-rim);background:var(--bt-card);box-shadow:var(--bt-card-shadow);color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;transition:border-color .14s ease}
 .bt-ov-tile:hover{border-color:var(--bt-line-2)}
 .bt-ov-tile-head{display:flex;align-items:center;gap:8px;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}

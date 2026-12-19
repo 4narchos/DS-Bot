@@ -6,6 +6,9 @@ const LINE = 'linear-gradient(to right,transparent 16px,var(--bt-line) 16px,var(
 const CARD = ':is(.bt-set-card,.bt-connectors-card)'
 const GROUP = ':is(.bt-set-section,.bt-la-sec-head,.bt-ov-head,.bt-plg-sec-head,.bt-app-section-head,.bt-us-card-head,.dsb-preset-group)>h3'
 
+/** A settings page of a plugin, which takes the whole height there is. */
+export const FILLS = ':is([data-page]:not(:has(.dsb-engine-page)))'
+
 export const SETTINGS_LOOK_CSS = `
 /* Text lines up with the page's title; the line under the pointer reaches past it. */
 .bt-intent ${CARD}{margin-inline:-16px;border:0;border-radius:0;background:none;box-shadow:none;overflow:visible}
@@ -19,8 +22,10 @@ export const SETTINGS_LOOK_CSS = `
 .bt-intent .bt-set-part{gap:24px}
 .bt-intent .bt-set-part>.bt-part-head:first-child{margin-bottom:-12px}
 .bt-intent .bt-set-part+.bt-set-part{margin-top:16px;padding-top:0;border-top:0}
-/* A page is as tall as what it holds, so the window can be too. */
-.bt-intent .bt-dsh-section{flex:none}
+/* A page is as tall as what it holds, so the window can be too. A plugin's own page may
+   count on the height it is given instead (a list that scrolls by itself), so it gets it. */
+.bt-intent .bt-dsh-section:not(${FILLS}){flex:none}
+.bt-live-page .bt-dsh-section${FILLS}{height:min(560px,60vh)}
 .bt-intent .bt-about-hero{padding:4px 0;border:0;background:none;box-shadow:none}
 .bt-intent :is(.bt-plugins-page,.bt-apps){gap:24px}
 /* The form for a new Bot: its looks in two lines instead of a screen of them. */
@@ -34,7 +39,8 @@ export const SETTINGS_LOOK_CSS = `
 .bt-intent .bt-us-card{padding:20px 0 24px}
 .bt-intent .bt-us-sheet>*+*{border-top:1px solid var(--bt-line)}
 .bt-intent .bt-us-stat:first-child{padding-left:0}
-.bt-intent .bt-us-sheet>.bt-us-pair{gap:40px}
+.bt-intent .bt-us-sheet>.bt-us-pair{gap:0 40px}
+@media (max-width:780px){.bt-intent .bt-us-stat:nth-child(odd){padding-left:0;border-left:0}.bt-intent .bt-us-pair>.bt-us-card+.bt-us-card{border-top:1px solid var(--bt-line)}}
 /* Apps and plugins: a list in two columns, each a name and what can be done with it. */
 .bt-intent :is(.bt-app,.bt-plg-tile){border-color:transparent;background:none;box-shadow:none}
 .bt-intent :is(.bt-app,.bt-plg-tile):hover{background:var(--bt-hover)}

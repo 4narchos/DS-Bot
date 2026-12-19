@@ -3913,6 +3913,7 @@ export const JA = {
 
 export const HOST_ERRORS_JA = [
   [/^No model is available yet\. Add one in Settings\.$/, '使えるモデルがまだありません。設定で追加してください。'],
+  [/^The request contains a secret$/, 'シークレットが含まれているため、モデルには送っていません。'],
   [/^The request contains a saved secret$/, '保存済みのシークレットが含まれているため、モデルには送っていません。'],
   [/^The model did not finish its answer$/, 'モデルの回答が途中で終わりました。'],
   [/^The model returned an answer Settings cannot read$/, 'モデルの回答を読み取れませんでした。'],

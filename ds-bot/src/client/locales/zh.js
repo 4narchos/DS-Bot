@@ -3431,6 +3431,7 @@ export const ZH = {
 // interface shows them. Static ones go through ZH, these carry names or numbers.
 export const HOST_ERRORS = [
   [/^No model is available yet\. Add one in Settings\.$/, '还没有可用的模型，请在设置里添加。'],
+  [/^The request contains a secret$/, '这句话里有密钥，没有发给模型。'],
   [/^The request contains a saved secret$/, '这句话里有已保存的密钥，没有发给模型。'],
   [/^The model did not finish its answer$/, '模型没有答完。'],
   [/^The model returned an answer Settings cannot read$/, '模型的回答读不懂，请再试一次。'],

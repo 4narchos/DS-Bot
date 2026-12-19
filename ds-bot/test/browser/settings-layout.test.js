@@ -7,7 +7,7 @@ import { chromium } from 'playwright-core'
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'; export { UI_CSS } from './src/client/ui/index.js'; export { SETTINGS_INTENT_CSS } from './src/client/settings-intent.js'",
+    contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'; export { UI_CSS } from './src/client/ui/index.js'; export { SETTINGS_INTENT_CSS } from './src/client/settings-intent.js'; export { SETTINGS_LOOK_CSS } from './src/client/settings-look.js'",
     resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -16,9 +16,9 @@ const { outputFiles } = await build({
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
-  require: () => ({ createContext: () => ({}) }),
+  require: () => ({ createContext: () => ({}), createElement: () => ({}) }),
 })
-const { SETTINGS_INTENT_CSS, SHELL_CSS, UI_CSS, botOwnCss } = module.exports
+const { SETTINGS_INTENT_CSS, SETTINGS_LOOK_CSS, SHELL_CSS, UI_CSS, botOwnCss } = module.exports
 
 // The window of settings-intent.js with a page open: the input on top, then the page, in a
 // sheet as tall as the pane.
@@ -31,7 +31,7 @@ const sheet = main => `<div class="bt-ui-dialog-mask" data-bt-dialog-mask="" dat
 // Match DSH's boxless slot wrapper. The plugin styles are a
 // minimal size-contained / self-scrolling page, not a third-party plugin copy.
 const fixture = (content, error = '', after = '') => `<!doctype html><style>
-  ${botOwnCss(UI_CSS + SHELL_CSS)}${SETTINGS_INTENT_CSS}
+  ${botOwnCss(UI_CSS + SHELL_CSS)}${SETTINGS_INTENT_CSS}${SETTINGS_LOOK_CSS}
   *{animation:none!important;transition:none!important}
   [data-slot]{display:contents}
   .plugin-page{height:100%;min-height:0;display:flex;flex-direction:column;container-type:size}
@@ -43,7 +43,7 @@ ${sheet(`<div class="bt-settings-rail"><nav class="bt-settings-nav">Settings</na
   <div class="bt-settings-main">
     <div class="bt-settings-head"><h2>Plugin settings</h2></div>
     <div class="bt-settings-scroll bt-settings-page">${error}
-      <div class="bt-dsh-section"><div data-slot="settings.section">${content}</div></div>${after}
+      <div class="bt-dsh-section" data-page="third-party"><div data-slot="settings.section">${content}</div></div>${after}
     </div>
   </div>`)}`
 

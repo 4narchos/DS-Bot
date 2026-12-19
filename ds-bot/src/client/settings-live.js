@@ -118,7 +118,7 @@ export function LiveSettings({ hits, env }) {
   const alone = !live.moved && found !== ''
   return h('div', { className: 'bt-live', 'data-live': scope, 'data-wait': !live.moved && found === '' && !late ? '' : undefined, 'aria-busy': found === '' && !late ? true : undefined },
     // Everything that neither holds the rows nor belongs to them steps aside.
-    alone ? h('style', null, `[data-live="${scope}"]>.bt-live-page :not(:has(:is(${found}))):not(:is(${found})):not(:is(${found}) *){display:none!important}[data-live="${scope}"] :is(${found}):not(:is(${found})~*){border-top:0}`) : null,
+    alone ? h('style', null, `[data-live="${scope}"]>.bt-live-page :not(:has(:is(${found}))):not(:is(${found})):not(:is(${found}) *){display:none}[data-live="${scope}"] :is(${found}):not(:is(${found})~*){border-top:0}`) : null,
     h(Trail, { live, title: first.title }),
     live.error,
     h('div', { ref: box, className: 'bt-live-page', 'data-alone': alone ? '' : undefined }, h(PageBoundary, null, h(LivePage, { live }))),

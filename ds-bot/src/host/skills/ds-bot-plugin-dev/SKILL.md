@@ -14,7 +14,7 @@ Always pick the simplest extension layer that satisfies the user's requirement:
 1. **Live Team Capability (`save_capability` + `attach_capability`) — default first choice:**
    - Best for reusable prompts/workflows (`kind: 'skill'`), external or Bot-authored MCP tool servers (`kind: 'mcp'`), or bundles (`kind: 'pack'`).
    - Takes effect live with zero host restart and survives upgrades cleanly inside team state. Feature-pack states can be set per Bot to `Always`, `Catalog` (one-line prompt index loaded/unloaded per session via `use_pack` / `drop_pack`), or `Off`.
-2. **Team Connector (`list_connectors` / `request_connector` / `Settings → Connect → Connectors`):**
+2. **Team Connector (`list_connectors` / `request_connector` / `Settings → Extensions → Connectors`):**
    - Best when integrating one of the built-in catalog services (OAuth, API key, or keyless) or a user-managed HTTP MCP server routed through DS Bot's loopback connector gateway (`readOnly` policy, OAuth token refresh, per-Bot `offFor`).
 3. **Custom Local Agent CLI (`local-acp-<id>`):**
    - Best when connecting an external ACP-compatible coding CLI (`Settings → Models → Local agents`, validated via `validateCustom`) that should receive DS Bot team tools over `LoopbackMcp` / `mcp-stdio.js`.

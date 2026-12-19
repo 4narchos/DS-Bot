@@ -18,7 +18,7 @@ import { SPRING_POP, SPRING_SHAPE, SPRING_TAP } from './motion.js'
 import { changeNotify, useNotifyPrefs } from './notification-watcher.js'
 import { settingsOwnsKeyboard } from './overlay-hooks.js'
 import { isShortcutRecording } from './shortcuts-model.js'
-import { AccentSwatches, THEME_CARD_CSS, ThemeCard, useDarkMode } from './theme-card.js'
+import { AccentSwatches, THEME_CARD_CSS, ThemeCard, useDarkMode, useResting } from './theme-card.js'
 import { Choice, InlineText, SelectMenu, SettingRow, Switch } from './ui/controls.js'
 import { Dialog } from './ui/dialog.js'
 import { LiquidSurface, LIQUID_CSS } from './ui/liquid.js'
@@ -62,9 +62,9 @@ function useWindowSize() {
 // The pane while the settings pages are open: as tall as the page in view needs, its top edge
 // always in one place; the whole window at phone width.
 function pagesBox({ width, height }, fit) {
-  if (width <= PHONE) return { width, height, y: 0, radius: 0 }
   const style = getComputedStyle(document.body)
   const read = name => Number.parseFloat(style.getPropertyValue(name)) || 0
+  if (width <= PHONE) return { width, height: height - read('--bt-chrome-top'), y: 0, radius: 0 }
   const tall = Math.min(820, height - 2 * Math.max(32, read('--bt-overlay-top')))
   return { width: Math.min(1100, width - 48), height: fit === null ? tall : Math.min(tall, Math.max(SHORTEST, INPUT_HEIGHT + fit + 10)), y: Math.round((height - read('--bt-chrome-top') - tall) / 2), radius: 26 }
 }
@@ -108,7 +108,14 @@ function useDevice({ actions, ownWindow, useUpdate, asking, onSaved }) {
   }), [bridge, proxy, telemetry, plugins, notify, update, ownWindow, actions, onSaved])
 }
 
-function ControlField({ control, value, models, roster, actions, set, disabled }) {
+// The system's color picker reports every color the pointer passes; only the one it rests on
+// is saved. In a plan nothing is saved yet, so the row follows at once.
+function ColorWell({ value, label, disabled, set, planned }) {
+  const [shown, rest] = useResting(value, set)
+  return h('input', { type: 'color', className: 'bt-look-well', value: planned ? value : shown, disabled, 'aria-label': label, onChange: event => (planned ? set : rest)(event.target.value) })
+}
+
+function ControlField({ control, value, models, roster, actions, set, disabled, planned = false }) {
   const { kind, label } = control
   if (kind === 'switch') return h(Switch, { label, on: value === true, disabled, onChange: set })
   if (kind === 'choice') {
@@ -127,7 +134,7 @@ function ControlField({ control, value, models, roster, actions, set, disabled }
   if (kind === 'color') {
     return h(Fragment, null,
       control.nullable && value !== null ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: () => set(null) }, t('Reset')) : null,
-      h('input', { type: 'color', className: 'bt-look-well', value: value ?? control.fallback, disabled, 'aria-label': label, onChange: event => set(event.target.value) }))
+      h(ColorWell, { value: value ?? control.fallback, label, disabled, set, planned }))
   }
   if (kind === 'model') {
     return h(Fragment, null,
@@ -162,7 +169,7 @@ function ControlRow({ row, control, catalog, roster, actions, set, failure, disa
     hint: failure ? h('span', { className: 'bt-danger', role: 'alert' }, failure) : now,
     className: `bt-intent-row${control.kind === 'model' ? ' bt-set-model' : ''}${now ? ' bt-intent-new' : ''}`,
     settingId: `intent:${order}`,
-  }, control.themes ? null : h(ControlField, { control, value, models: catalog.models, roster, actions, set, disabled }))
+  }, control.themes ? null : h(ControlField, { control, value, models: catalog.models, roster, actions, set, disabled, planned: proposed }))
   return control.themes ? h(Fragment, null, line, h(ThemePicker, { control, value, set, disabled })) : line
 }
 

@@ -3,6 +3,7 @@
 // comes back as a plan of changes. The host saves nothing here: the window shows the plan
 // and saves it through the same endpoints as every other control, once the user agrees.
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { detectSecrets } from '../shared/secret-mask.js'
 import { cleanSpecs, INTENT_TEXT_MAX, readPlan } from '../shared/settings-intent.js'
 import { stableCacheKey } from './cache-key.js'
 import { splitRef } from './text.js'
@@ -54,7 +55,9 @@ export async function planSettings(rt, body, signal) {
   const route = splitRef(ref)
   if (!route?.model || rt.isLocalAgentRef?.(ref)) throw refused('No model is available yet. Add one in Settings.')
   const input = JSON.stringify({ settings: [...specs.values()], models, request })
-  // A saved secret in the request stays on this computer.
+  // A saved secret in the request stays on this computer, and so does one nobody saved yet.
+  await rt.loadSecrets?.()
+  if ([request, ...[...specs.values()].map(spec => spec.value)].some(text => typeof text === 'string' && detectSecrets(text).length > 0)) throw refused('The request contains a secret')
   if (rt.redactSecrets && rt.redactSecrets(input) !== input) throw refused('The request contains a saved secret')
   const info = await rt.ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
   const messages = rt.tagUsage([createUserMessage({ content: [{ type: 'text', text: input }], source: { kind: 'user' } })], { sessionId: '', kind: 'settings' })

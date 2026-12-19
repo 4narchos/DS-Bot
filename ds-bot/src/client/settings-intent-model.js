@@ -28,30 +28,40 @@ export function mergeParts(parts) {
 // The colors of the theme in use, for the mode on screen. A built-in theme stays as it is:
 // the first change puts a copy in use, and setting the old colors again drops that copy.
 const THEME_COLORS = { bg: ['colors-bg', 'Background color'], text: ['colors-text', 'Text color'], sidebar: ['colors-sidebar', 'Sidebar'], bubble: ['colors-bubble', 'Bubble'], card: ['colors-card', 'Card'], user: ['colors-user-bubble', 'Your bubble'], userText: ['colors-user-text', 'Your bubble text'] }
-function themeColors({ prefs, themes, mode, actions }) {
-  const id = themes[prefs.theme] ? prefs.theme : 'deepseek'
-  const theme = themes[id]
-  let copy
-  return {
-    key: 'theme-colors',
-    save: (changes) => {
-      const picked = Object.assign({}, ...changes)
-      let colors = theme[mode]
-      const basics = Object.fromEntries(['bg', 'text'].filter(key => picked[key]).map(key => [key, picked[key]]))
-      if (Object.keys(basics).length > 0) colors = moveBasics(colors, basics)
-      // A color set on its own is where the background and text move it from next time.
-      if (Object.keys(picked).some(key => key !== 'bg' && key !== 'text')) {
-        const { base: _base, ...rest } = colors
-        colors = { ...rest, ...picked }
-      }
-      if (!theme.own && Object.keys(picked).every(key => picked[key] === theme[mode][key])) {
-        return actions.setPrefs({ theme: id, ...(copy ? { themes: { [copy]: null } } : {}) })
-      }
-      if (!theme.own) copy ??= `my-${Date.now().toString(36)}`
-      const label = theme.own ? theme.label : t('{name} (mine)', { name: t(theme.label) })
-      const next = { label, light: { ...theme.light }, dark: { ...theme.dark }, [mode]: colors }
-      return actions.setPrefs({ themes: { [copy ?? id]: next }, theme: copy ?? id })
-    },
+const prefersDark = () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches === true
+
+// Writes team settings in one go. Colors land on the theme and the mode the same save asks
+// for, so "dark, with a black background" never touches the light colors or the old theme.
+function prefsSaver({ prefs, themes, mode, actions }) {
+  const current = themes[prefs.theme] ? prefs.theme : 'deepseek'
+  const modeOf = { light: 'light', dark: 'dark', system: prefersDark() ? 'dark' : 'light' }
+  const stored = theme => ({ label: theme.label, light: theme.light, dark: theme.dark })
+  // The theme the last save wrote to, and what was there.
+  let touched
+  return (parts) => {
+    const { themeColors: picked, ...patch } = mergeParts(parts)
+    if (picked === undefined) return actions.setPrefs(patch)
+    const keys = Object.keys(picked)
+    if (touched !== undefined && keys.every(key => picked[key] === themes[current][mode][key])) {
+      const { id, before } = touched
+      touched = undefined
+      return actions.setPrefs({ theme: current, ...patch, themes: { [id]: before } })
+    }
+    const id = themes[patch.theme] ? patch.theme : current
+    const theme = themes[id]
+    const side = modeOf[patch.appearance?.mode] ?? mode
+    let colors = theme[side]
+    const basics = Object.fromEntries(['bg', 'text'].filter(key => picked[key]).map(key => [key, picked[key]]))
+    if (Object.keys(basics).length > 0) colors = moveBasics(colors, basics)
+    // A color set on its own is where the background and text move it from next time.
+    if (keys.some(key => key !== 'bg' && key !== 'text')) {
+      const { base: _base, ...rest } = colors
+      colors = { ...rest, ...picked }
+    }
+    const target = theme.own ? id : touched?.before === null ? touched.id : `my-${Date.now().toString(36)}`
+    touched = { id: target, before: theme.own ? stored(theme) : null }
+    const label = theme.own ? theme.label : t('{name} (mine)', { name: t(theme.label) })
+    return actions.setPrefs({ ...patch, themes: { [target]: { ...stored(theme), label, [side]: colors } }, theme: target })
   }
 }
 
@@ -69,7 +79,9 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
   const look = readAppearance(prefs.appearance)
   const controls = new Map()
   const add = (id, label, group, control) => controls.set(id, { id, label: t(label), source: label, group, ...control })
-  const prefsBatch = { key: 'prefs', save: parts => actions.setPrefs(mergeParts(parts)) }
+  const themes = themesOf(prefs)
+  const mode = dark ? 'dark' : 'light'
+  const prefsBatch = { key: 'prefs', save: prefsSaver({ prefs, themes, mode, actions }) }
   const pref = (id, label, group, control, part) => add(id, label, group, { ...control, part, batch: prefsBatch })
   const appearance = (id, label, control, field) => pref(id, label, 'Appearance', control, value => ({ appearance: { [field]: value } }))
 
@@ -79,17 +91,14 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
     appearance('line-height', 'Line height', { kind: 'number', value: look.lineHeight ?? LINE_HEIGHT.initial, min: LINE_HEIGHT.min, max: LINE_HEIGHT.max, step: 0.05, format: value => value.toFixed(2) }, 'lineHeight')
     if (look.background === undefined) appearance('window-material', 'Window material', { kind: 'switch', value: look.material !== false }, 'material')
   }
-  const themes = themesOf(prefs)
   pref('theme-picker', 'Theme', 'Appearance', {
     kind: 'choice', value: themes[prefs.theme] ? prefs.theme : 'deepseek', recolors: true,
     options: Object.entries(themes).map(([id, theme]) => [id, theme.own ? theme.label : t(theme.label)]), themes,
   }, theme => ({ theme }))
   pref('accent', 'Accent', 'Appearance', { kind: 'color', value: prefs.accent ?? null, nullable: true, recolors: true, fallback: themes[prefs.theme]?.light.accent ?? themes.deepseek.light.accent, swatches: true }, accent => ({ accent }))
-  const mode = dark ? 'dark' : 'light'
-  const colorsBatch = themeColors({ prefs, themes, mode, actions })
   for (const [key, [id, label]] of Object.entries(THEME_COLORS)) {
     const value = (themes[prefs.theme] ?? themes.deepseek)[mode][key]
-    if (value) add(id, label, 'Theme colors', { kind: 'color', value, fallback: value, recolors: true, part: color => ({ [key]: color }), batch: colorsBatch })
+    if (value) add(id, label, 'Theme colors', { kind: 'color', value, fallback: value, recolors: true, part: color => ({ themeColors: { [key]: color } }), batch: prefsBatch })
   }
   appearance('density', 'Density', { kind: 'choice', value: look.density ?? 'standard', options: [['compact', t('Compact')], ['standard', t('Standard')], ['roomy', t('Roomy')]] }, 'density')
   appearance('ui-font', 'Interface font', { kind: 'text', value: look.uiFont ?? null, nullable: true }, 'uiFont')
@@ -256,6 +265,8 @@ export function planRows(items, catalog) {
 
 const plain = text => String(text ?? '').toLowerCase().trim()
 const LATIN = /^[\x00-\x7f]+$/
+// "Turn off animations": what to do is the model's to read; the rest says where.
+const ASK = /^(?:please\s+)?(?:turn\s+(?:on|off)|switch\s+(?:on|off|to)|enable|disable|set|change|make|use|show|hide|open|add)\s+(?:(?:the|my)\s+)?/i
 const FIGURE = /\s*\d[\d.]*\s*(?:%|px|像素|号|倍)?$/
 // "Switch to dark" and "换成月光" name a value, not a setting: the choice that has it counts.
 // Values that many settings share say nothing on their own.
@@ -276,7 +287,7 @@ export function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
   // Wishes set apart by spaces alone find nothing as one phrase.
   const finds = words => words !== '' && searchHits(words, context).length > 0
   const phrases = clauses.flatMap((clause) => {
-    const words = clause.replace(FIGURE, '').trim()
+    const words = clause.replace(FIGURE, '').replace(ASK, '').trim()
     return finds(clause) ? [clause] : finds(words) ? [words] : (words || clause).split(/\s+/)
   })
   const found = phrases.map((phrase) => {
