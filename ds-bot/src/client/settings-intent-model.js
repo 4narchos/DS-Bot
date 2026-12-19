@@ -38,14 +38,14 @@ function prefsSaver({ prefs, themes, mode, actions }) {
   const stored = theme => ({ label: theme.label, light: theme.light, dark: theme.dark })
   // The theme the last save wrote to, and what was there.
   let touched
-  return (parts) => {
+  return async (parts) => {
     const { themeColors: picked, ...patch } = mergeParts(parts)
     if (picked === undefined) return actions.setPrefs(patch)
     const keys = Object.keys(picked)
     if (touched !== undefined && keys.every(key => picked[key] === themes[current][mode][key])) {
-      const { id, before } = touched
+      await actions.setPrefs({ theme: current, ...patch, themes: { [touched.id]: touched.before } })
       touched = undefined
-      return actions.setPrefs({ theme: current, ...patch, themes: { [id]: before } })
+      return
     }
     const id = themes[patch.theme] ? patch.theme : current
     const theme = themes[id]
@@ -59,9 +59,9 @@ function prefsSaver({ prefs, themes, mode, actions }) {
       colors = { ...rest, ...picked }
     }
     const target = theme.own ? id : touched?.before === null ? touched.id : `my-${Date.now().toString(36)}`
-    touched = { id: target, before: theme.own ? stored(theme) : null }
     const label = theme.own ? theme.label : t('{name} (mine)', { name: t(theme.label) })
-    return actions.setPrefs({ ...patch, themes: { [target]: { ...stored(theme), label, [side]: colors } }, theme: target })
+    await actions.setPrefs({ ...patch, themes: { [target]: { ...stored(theme), label, [side]: colors } }, theme: target })
+    touched = { id: target, before: theme.own ? stored(theme) : null }
   }
 }
 
@@ -293,9 +293,11 @@ export function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
   const found = phrases.map((phrase) => {
     const hits = searchHits(phrase, context).map(hit => ({ id: placeId(hit), hit }))
     // A name in full brings what has it and nothing else; a page comes with all its settings.
-    const named = hits.filter(({ hit }) => isNamed(phrase, hit))
-    const page = named.find(({ hit }) => hit.isPage)
-    if (named.length > 0) return page ? [page] : named
+    const named = namedRows(phrase, catalog)
+    if (named.length > 0) return named
+    // A model is in no list of places, but its name in full still brings it alone.
+    const model = rowsNamed(phrase, hits)
+    if (model.length > 0) return model
     return [...byValue(plain(phrase), catalog.controls).map(id => ({ id })), ...hits]
   })
   // One clause after another, best hit first, so every wish of a long sentence gets its row.
@@ -311,13 +313,18 @@ export function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
   return rows
 }
 
-const isNamed = (text, hit) => plain(hit.title) === plain(text) || plain(hit.label) === plain(text)
-/** The one setting or page these words are the exact name of. It needs no model to find. */
-export function namedPlace(text, { homes, places }) {
-  if (plain(text) === '') return undefined
-  const hits = [...homes.values(), ...places.values()].filter(hit => isNamed(text, hit))
-  return hits.find(hit => hit.isPage) ?? hits[0]
+const has = (text, ...names) => names.some(name => plain(name) === plain(text))
+// What words say by name: the page called that, or everything that has the name (Slack is an
+// app and an IM platform), or the pages of the group called that.
+function rowsNamed(text, rows) {
+  const named = rows.filter(({ hit }) => has(text, hit.title, hit.label))
+  const page = named.find(({ hit }) => hit.isPage)
+  if (page) return [page]
+  return named.length > 0 ? named : rows.filter(({ hit }) => hit.isPage && has(text, hit.group, hit.meta))
 }
+/** The rows for words that are a name in full. It needs no model to find them. */
+export const namedRows = (text, { homes, places }) => (plain(text) === '' ? []
+  : rowsNamed(text, [...homes.values(), ...places.values()].map(hit => ({ id: placeId(hit), hit }))))
 
 export const holdsSecret = text => detectSecrets(String(text ?? '')).length > 0
 

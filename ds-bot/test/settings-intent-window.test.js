@@ -62,7 +62,7 @@ const cleanups = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup() })
 
 /** Settings over a team that keeps what is saved, as the host would send it back. */
-async function open({ plan = () => ({ items: [], note: '' }), roster = makeRoster(), refuse = () => undefined, page = 'overview' } = {}) {
+async function open({ plan = () => ({ items: [], note: '' }), roster = makeRoster(), refuse = () => undefined, page = 'overview', more = {} } = {}) {
   const asked = []
   const saved = []
   let closed = 0
@@ -80,6 +80,7 @@ async function open({ plan = () => ({ items: [], note: '' }), roster = makeRoste
       state = { ...state, prefs: mergeParts([state.prefs, patch]) }
       await act(async () => draw())
     },
+    ...more,
   }
   const draw = () => root.render(React.createElement(SettingsDialog, { page, id: null, roster: state, actions }))
   await act(async () => draw())
@@ -337,6 +338,28 @@ test('a theme color changes a copy of a built-in theme, and the old color back d
   assert.deepEqual(saved[1], { theme: 'deepseek', themes: { [copy]: null } })
 })
 
+test('an undo of a theme color that was refused can be tried again and leaves no second copy', async () => {
+  const saved = []
+  let refuse = false
+  const actions = { setPrefs: async (patch) => { if (refuse) throw new Error('offline'); saved.push(patch) } }
+  const control = settingControls({ roster: makeRoster({ prefs: {} }), actions }).get('colors-bg')
+  await saveChanges([{ control, value: '#101010' }])
+  const copy = saved[0].theme
+  refuse = true
+  const back = [{ control, value: control.value }]
+  assert.equal((await saveChanges(back)).failed.length, 1)
+  refuse = false
+  await saveChanges(back)
+  assert.deepEqual(saved[1], { theme: 'deepseek', themes: { [copy]: null } })
+  // A save that never landed left no copy to drop.
+  refuse = true
+  const fresh = settingControls({ roster: makeRoster({ prefs: {} }), actions }).get('colors-bg')
+  await saveChanges([{ control: fresh, value: '#101010' }])
+  refuse = false
+  await saveChanges([{ control: fresh, value: '#202020' }])
+  assert.equal(Object.keys(saved[2].themes).length, 1)
+})
+
 test('colors asked for together with a theme or a mode land there, in one save, and Undo restores both', async () => {
   const { light, dark: night } = settingControls({ roster: makeRoster(), actions: {} }).get('theme-picker').themes.deepseek
   const own = { label: 'Mine', light, dark: night }
@@ -455,6 +478,45 @@ test('an app is connected from its own row, with no page around it', async () =>
   assert.equal(ui.$('.bt-settings-main'), null)
   assert.ok([...window.document.querySelectorAll('.bt-live button')].some(button => button.textContent === 'Connect'))
   assert.equal(ui.$('.bt-app-bar'), null, 'the rest of the Connectors page stays away')
+})
+
+test('Enter on the name of anything keeps on screen what typing it brought up', async () => {
+  for (const name of ['Chief', 'GitHub', 'Slack', 'Telegram', 'Usage', 'Keyboard shortcuts', 'Extensions', 'Font size']) {
+    const ui = await open({ roster: makeRoster(withApps) })
+    const shown = () => ui.text('.bt-intent-found .bt-intent-item').length
+    await ui.type(name)
+    await ui.wait(250)
+    const typed = shown()
+    assert.ok(typed > 0, `${name}: typing brings it up`)
+    await ui.enter()
+    await ui.wait(50)
+    assert.equal(ui.asked.length, 0, `${name}: nothing to ask a model`)
+    assert.equal(ui.phase(), 'preview', name)
+    assert.equal(shown(), typed, `${name}: Enter keeps it`)
+    await ui.close()
+  }
+})
+
+test('an empty answer leaves what the words found by themselves', async () => {
+  const ui = await open()
+  await ui.type('bigger font size')
+  await ui.enter()
+  await ui.wait(50)
+  assert.equal(ui.asked.length, 1)
+  assert.ok(ui.text('.bt-intent-found .bt-intent-item').length > 0)
+  assert.equal(ui.$('.bt-intent-note'), null)
+})
+
+test('a plugin comes up when its list arrives after the words', async () => {
+  let arrive
+  const list = new Promise((done) => { arrive = done })
+  const ui = await open({ more: { pluginsList: () => list } })
+  await ui.type('Zorblax')
+  await ui.wait(250)
+  assert.equal(ui.text('.bt-intent-found .bt-intent-item').length, 0)
+  await act(async () => { arrive({ plugins: [{ id: 'zorblax', name: 'Zorblax', state: 'on', enabled: true, installed: true }] }) })
+  await ui.wait(300)
+  assert.equal(ui.text('.bt-intent-found .bt-intent-item').length, 1)
 })
 
 test('a page opens in the list and its links stay there', async () => {

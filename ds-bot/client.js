@@ -94745,8 +94745,8 @@ function LocalAgentsPage({ run: run2, readOnly = false }) {
         void reloadAfterAccountChange(account.route);
       },
       onLoginOpenChange: (isOpen) => setLoginOpenRoutes((prev) => {
-        const has = prev.has(account.route);
-        if (isOpen === has) return prev;
+        const has2 = prev.has(account.route);
+        if (isOpen === has2) return prev;
         const next = new Set(prev);
         if (isOpen) next.add(account.route);
         else next.delete(account.route);
@@ -106289,14 +106289,14 @@ var PageBoundary = class extends import_react107.Component {
 };
 function settingsRoute({ page, id = null, roster, actions, dsh }) {
   const available = settingsPageAvailable({ actions, dsh });
-  const has = (section2) => hasSection(dsh, section2);
+  const has2 = (section2) => hasSection(dsh, section2);
   const text = typeof id === "string" ? id : "";
   const [rawSection, rawSub] = text !== "" && (page === "dsh" || page === "plugins") ? text.split(":", 2) : [id, void 0];
-  const account = has("account") && page === "dsh" && rawSection === "account";
-  const webSearch = has("web-search") && (page === "dsh" && (rawSection === "web-search" || rawSection === "plugins" && rawSub === "web-search") || page === "plugins" && rawSection === "dsh" && rawSub === "web-search");
-  const oldDiagnostics = has("engine-diagnostics") && DIAGNOSTIC_TARGETS.has(rawSub) && (page === "plugins" && rawSection === "dsh" || page === "dsh" && rawSection === "plugins");
-  const diagnostics = oldDiagnostics || has("engine-diagnostics") && page === "plugins" && rawSection === "diagnostics";
-  const engine = !webSearch && !oldDiagnostics && has("plugins") && rawSection === (page === "dsh" ? "plugins" : "dsh") && (page === "dsh" || page === "plugins");
+  const account = has2("account") && page === "dsh" && rawSection === "account";
+  const webSearch = has2("web-search") && (page === "dsh" && (rawSection === "web-search" || rawSection === "plugins" && rawSub === "web-search") || page === "plugins" && rawSection === "dsh" && rawSub === "web-search");
+  const oldDiagnostics = has2("engine-diagnostics") && DIAGNOSTIC_TARGETS.has(rawSub) && (page === "plugins" && rawSection === "dsh" || page === "dsh" && rawSection === "plugins");
+  const diagnostics = oldDiagnostics || has2("engine-diagnostics") && page === "plugins" && rawSection === "diagnostics";
+  const engine = !webSearch && !oldDiagnostics && has2("plugins") && rawSection === (page === "dsh" ? "plugins" : "dsh") && (page === "dsh" || page === "plugins");
   const resolved = account ? "account" : webSearch ? "web-search" : engine || oldDiagnostics ? "plugins" : ALIASES[page] ?? (page === "models" && !available("models") ? "bot-models" : page);
   const section = resolved === "dsh" ? dshPages(dsh).find((row) => row.id === rawSection) : void 0;
   const shown = section ? "dsh" : PAGES.has(resolved) && available(resolved) ? resolved : "overview";
@@ -108614,14 +108614,14 @@ function prefsSaver({ prefs, themes, mode, actions }) {
   const modeOf2 = { light: "light", dark: "dark", system: prefersDark() ? "dark" : "light" };
   const stored = (theme) => ({ label: theme.label, light: theme.light, dark: theme.dark });
   let touched;
-  return (parts) => {
+  return async (parts) => {
     const { themeColors: picked, ...patch } = mergeParts(parts);
     if (picked === void 0) return actions.setPrefs(patch);
     const keys = Object.keys(picked);
     if (touched !== void 0 && keys.every((key) => picked[key] === themes[current2][mode][key])) {
-      const { id: id2, before } = touched;
+      await actions.setPrefs({ theme: current2, ...patch, themes: { [touched.id]: touched.before } });
       touched = void 0;
-      return actions.setPrefs({ theme: current2, ...patch, themes: { [id2]: before } });
+      return;
     }
     const id = themes[patch.theme] ? patch.theme : current2;
     const theme = themes[id];
@@ -108634,9 +108634,9 @@ function prefsSaver({ prefs, themes, mode, actions }) {
       colors = { ...rest, ...picked };
     }
     const target = theme.own ? id : touched?.before === null ? touched.id : `my-${Date.now().toString(36)}`;
-    touched = { id: target, before: theme.own ? stored(theme) : null };
     const label = theme.own ? theme.label : t("{name} (mine)", { name: t(theme.label) });
-    return actions.setPrefs({ ...patch, themes: { [target]: { ...stored(theme), label, [side2]: colors } }, theme: target });
+    await actions.setPrefs({ ...patch, themes: { [target]: { ...stored(theme), label, [side2]: colors } }, theme: target });
+    touched = { id: target, before: theme.own ? stored(theme) : null };
   };
 }
 function settingControls({ roster, actions, dsh, dark = false, device = {} }) {
@@ -108826,9 +108826,10 @@ function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
   });
   const found = phrases.map((phrase) => {
     const hits = searchHits(phrase, context).map((hit) => ({ id: placeId(hit), hit }));
-    const named = hits.filter(({ hit }) => isNamed(phrase, hit));
-    const page = named.find(({ hit }) => hit.isPage);
-    if (named.length > 0) return page ? [page] : named;
+    const named = namedRows(phrase, catalog);
+    if (named.length > 0) return named;
+    const model = rowsNamed(phrase, hits);
+    if (model.length > 0) return model;
     return [...byValue(plain(phrase), catalog.controls).map((id) => ({ id })), ...hits];
   });
   for (let depth = 0; rows2.length < limit && found.some((hits) => depth < hits.length); depth += 1) {
@@ -108842,12 +108843,14 @@ function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
   }
   return rows2;
 }
-var isNamed = (text, hit) => plain(hit.title) === plain(text) || plain(hit.label) === plain(text);
-function namedPlace(text, { homes, places }) {
-  if (plain(text) === "") return void 0;
-  const hits = [...homes.values(), ...places.values()].filter((hit) => isNamed(text, hit));
-  return hits.find((hit) => hit.isPage) ?? hits[0];
+var has = (text, ...names2) => names2.some((name) => plain(name) === plain(text));
+function rowsNamed(text, rows2) {
+  const named = rows2.filter(({ hit }) => has(text, hit.title, hit.label));
+  const page = named.find(({ hit }) => hit.isPage);
+  if (page) return [page];
+  return named.length > 0 ? named : rows2.filter(({ hit }) => hit.isPage && has(text, hit.group, hit.meta));
 }
+var namedRows = (text, { homes, places }) => plain(text) === "" ? [] : rowsNamed(text, [...homes.values(), ...places.values()].map((hit) => ({ id: placeId(hit), hit })));
 var holdsSecret = (text) => detectSecrets(String(text ?? "")).length > 0;
 async function saveChanges(changes) {
   const batches2 = /* @__PURE__ */ new Map();
@@ -109135,7 +109138,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       show2(hits.length > 0 ? "preview" : "idle", hits);
     }, PREVIEW_DELAY);
     return () => clearTimeout(timer3);
-  }, [text]);
+  }, [text, device.plugins]);
   (0, import_react111.useEffect)(() => {
     if (phase !== "done") return void 0;
     const timer3 = setTimeout(() => {
@@ -109164,12 +109167,12 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       show2("plan", planRows((wish.includes("://") ? ["network-proxy-address"] : ["add-provider", "secrets"]).map((id) => ({ id })), catalog), t("That looks like a key, so it was not sent to a model. Add it here:"));
       return;
     }
-    const named = namedPlace(wish, catalog);
-    if (named !== void 0) {
-      if (paged || named.page === "overview") open(named);
+    const named = namedRows(wish, catalog);
+    if (named.length > 0) {
+      if (paged || named[0].hit.page === "overview") open(named[0].hit);
       else {
         setFolds({});
-        show2("preview", [{ id: named.id }]);
+        show2("preview", named);
       }
       return;
     }
@@ -109187,7 +109190,8 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       return;
     }
     if (abort.signal.aborted) return;
-    const next = planRows(plan.items ?? [], latest.current.catalog);
+    let next = planRows(plan.items ?? [], latest.current.catalog);
+    if (next.length === 0 && !plan.note) next = previewRows(wish, latest.current.context, latest.current.catalog);
     const place = next.length === 1 && !plan.note ? latest.current.catalog.places.get(next[0].id) : void 0;
     if (place?.page === "overview") {
       open(place);
@@ -111668,19 +111672,19 @@ function settingsPlace(id) {
 var MERGED_SETTINGS_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics", "account"]);
 var DIAGNOSTIC_SUBTARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
 function sectionOfRoute(page, id, registered) {
-  const has = (name) => registered === void 0 || registered === null || registered.has(name);
+  const has2 = (name) => registered === void 0 || registered === null || registered.has(name);
   if (page !== "dsh" && page !== "plugins") {
     if (page === "general" || page === "models") return page;
-    if (page === "account" || page === "web-search") return has(page) ? page : void 0;
+    if (page === "account" || page === "web-search") return has2(page) ? page : void 0;
     return void 0;
   }
   const [sectionId, subTarget] = typeof id === "string" ? id.split(":", 2) : [void 0, void 0];
   if (sectionId === void 0 || sectionId === "") return void 0;
-  if (has("account") && page === "dsh" && sectionId === "account") return "account";
-  if (has("web-search") && (page === "dsh" && (sectionId === "web-search" || sectionId === "plugins" && subTarget === "web-search") || page === "plugins" && sectionId === "dsh" && subTarget === "web-search")) return "web-search";
-  if (has("engine-diagnostics") && (page === "plugins" && sectionId === "diagnostics" || page === "plugins" && sectionId === "dsh" && DIAGNOSTIC_SUBTARGETS.has(subTarget) || page === "dsh" && sectionId === "plugins" && DIAGNOSTIC_SUBTARGETS.has(subTarget))) return "engine-diagnostics";
-  if (has("plugins") && (page === "dsh" && sectionId === "plugins" || page === "plugins" && sectionId === "dsh")) return "plugins";
-  if (page === "dsh" && !MERGED_SETTINGS_SECTIONS.has(sectionId) && has(sectionId)) return sectionId;
+  if (has2("account") && page === "dsh" && sectionId === "account") return "account";
+  if (has2("web-search") && (page === "dsh" && (sectionId === "web-search" || sectionId === "plugins" && subTarget === "web-search") || page === "plugins" && sectionId === "dsh" && subTarget === "web-search")) return "web-search";
+  if (has2("engine-diagnostics") && (page === "plugins" && sectionId === "diagnostics" || page === "plugins" && sectionId === "dsh" && DIAGNOSTIC_SUBTARGETS.has(subTarget) || page === "dsh" && sectionId === "plugins" && DIAGNOSTIC_SUBTARGETS.has(subTarget))) return "engine-diagnostics";
+  if (has2("plugins") && (page === "dsh" && sectionId === "plugins" || page === "plugins" && sectionId === "dsh")) return "plugins";
+  if (page === "dsh" && !MERGED_SETTINGS_SECTIONS.has(sectionId) && has2(sectionId)) return sectionId;
   return void 0;
 }
 function settingsShellMirror({ actions, ui, sections }) {

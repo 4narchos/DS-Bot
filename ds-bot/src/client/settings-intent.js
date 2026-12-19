@@ -26,7 +26,7 @@ import { Slider } from './ui/slider.js'
 import { acceptValue } from '../shared/settings-intent.js'
 import { liveBlocks, LiveFold, LiveSettings, LiveThing, PlaceRow, SETTINGS_LIVE_CSS } from './settings-live.js'
 import { SETTINGS_LOOK_CSS } from './settings-look.js'
-import { holdsSecret, impliedChange, intentCatalog, intentSpecs, namedPlace, planRows, previewRows, saveChanges, valueText } from './settings-intent-model.js'
+import { holdsSecret, impliedChange, intentCatalog, intentSpecs, namedRows, planRows, previewRows, saveChanges, valueText } from './settings-intent-model.js'
 
 const PREVIEW_DELAY = 140
 const DONE_MS = 6_000
@@ -294,7 +294,8 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
       show(hits.length > 0 ? 'preview' : 'idle', hits)
     }, PREVIEW_DELAY)
     return () => clearTimeout(timer)
-  }, [text])
+    // Plugins are read once the first letter is typed: their rows join when the list is there.
+  }, [text, device.plugins])
   useEffect(() => {
     if (phase !== 'done') return undefined
     const timer = setTimeout(() => { if (latest.current.phase === 'done') { setDone(null); show('idle') } }, DONE_MS)
@@ -324,10 +325,10 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
       return
     }
     // The name of a setting says which one; there is nothing to think about.
-    const named = namedPlace(wish, catalog)
-    if (named !== undefined) {
-      if (paged || named.page === 'overview') open(named)
-      else { setFolds({}); show('preview', [{ id: named.id }]) }
+    const named = namedRows(wish, catalog)
+    if (named.length > 0) {
+      if (paged || named[0].hit.page === 'overview') open(named[0].hit)
+      else { setFolds({}); show('preview', named) }
       return
     }
     if (catalog.models.length === 0 || typeof actions.planSettings !== 'function') {
@@ -345,7 +346,9 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
       return
     }
     if (abort.signal.aborted) return
-    const next = planRows(plan.items ?? [], latest.current.catalog)
+    let next = planRows(plan.items ?? [], latest.current.catalog)
+    // An empty answer does not take away what the words found by themselves.
+    if (next.length === 0 && !plan.note) next = previewRows(wish, latest.current.context, latest.current.catalog)
     const place = next.length === 1 && !plan.note ? latest.current.catalog.places.get(next[0].id) : undefined
     if (place?.page === 'overview') { open(place); return }
     show('plan', next, plan.note || (next.length === 0 ? t('No setting matches that yet.') : ''))
