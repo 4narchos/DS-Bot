@@ -2580,3 +2580,510 @@ test('openBotBrowser consumes cookie snapshot on import, rejects browser exit du
   assert.equal(state.launchOpts.at(-1).proxy, undefined, 'explicit OS PAC-only mode must defer proxy resolution to Chromium')
   await sPac.close()
 })
+
+test('browser guard proxy absorbs handoff-gap and post-response socket ECONNRESET without uncaughtException', async (t) => {
+  const { request: httpRequest } = await import('node:http')
+  const { connect: realConnect, createServer: createTcpServer } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  const uncaught = []
+  const onUncaught = err => uncaught.push(err)
+  process.on('uncaughtException', onUncaught)
+  t.after(() => process.off('uncaughtException', onUncaught))
+
+  // 1) Handoff-gap ECONNRESET right after `connect` resolves (before caller resumes microtask):
+  // must NOT throw uncaughtException, must destroy the socket, and must reply 502 cleanly for
+  // both HTTP and CONNECT requests instead of handing a dead socket to httpRequest/pipe.
+  const handoffSockets = []
+  const handoffGuard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    connectSocket() {
+      const fake = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        destroy() {
+          if (!this.destroyed) {
+            this.destroyed = true
+            this.emit('close')
+          }
+        },
+      })
+      handoffSockets.push(fake)
+      queueMicrotask(() => {
+        fake.emit('connect')
+        // Fire ECONNRESET synchronously right after `connect` (inside the Promise handoff gap
+        // where connectVerifiedTarget detached its dial `onError` listener).
+        fake.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))
+      })
+      return fake
+    },
+  })
+  t.after(() => handoffGuard.close())
+  const handoffPort = Number(new URL(handoffGuard.proxy.server).port)
+
+  const httpRes = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: handoffPort,
+      method: 'GET',
+      path: 'http://handoff.example:8080/test',
+      headers: { host: 'handoff.example:8080' },
+    }, res => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.equal(httpRes, 502, 'HTTP handoff-gap ECONNRESET must return 502 cleanly')
+
+  const connectStatus = await new Promise((resolve, reject) => {
+    const sock = realConnect({ host: '127.0.0.1', port: handoffPort })
+    let raw = ''
+    sock.on('error', reject)
+    sock.on('data', chunk => {
+      raw += chunk.toString('latin1')
+      if (raw.includes('\r\n\r\n')) {
+        sock.destroy()
+        resolve(raw.split('\r\n')[0])
+      }
+    })
+    sock.write('CONNECT handoff.example:443 HTTP/1.1\r\nHost: handoff.example:443\r\n\r\n')
+  })
+  assert.match(connectStatus, /^HTTP\/1\.1 502 /, 'CONNECT handoff-gap ECONNRESET must return 502, never 200')
+  assert.equal(handoffSockets.length, 2)
+  assert.ok(handoffSockets.every(s => s.destroyed), 'handoff-errored sockets must be destroyed')
+  assert.deepEqual(uncaught, [], 'handoff-gap ECONNRESET must never trigger uncaughtException')
+
+  // 2) SOCKS5 createBufferedReader / openUpstreamSocksTunnel handoff-gap ECONNRESET:
+  // real loopback SOCKS5 proxy answers greeting + CONNECT reply; right when createBufferedReader
+  // detaches its `onError` listener after reading the reply (before httpRequest attaches), emit
+  // ECONNRESET on the tracked socket. Must keep fallback guard (listenerCount === 1), absorb
+  // ECONNRESET without uncaughtException, destroy the socket, return 502, and remove the guard on close.
+  const socksServerSockets = new Set()
+  const socksProxy = createTcpServer(sock => {
+    socksServerSockets.add(sock)
+    sock.on('error', () => {})
+    sock.once('close', () => socksServerSockets.delete(sock))
+    sock.once('data', () => {
+      sock.write(Buffer.from([0x05, 0x00]))
+      sock.once('data', () => {
+        sock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]))
+      })
+    })
+  })
+  await new Promise(resolve => socksProxy.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    for (const s of socksServerSockets) s.destroy()
+    await new Promise(resolve => socksProxy.close(() => resolve()))
+  })
+  const socksPort = socksProxy.address().port
+
+  let socksHandoffRstFired = false
+  let socksListenerCountAtDetach = -1
+  const socksClosed = Promise.withResolvers()
+  const capturedSocks = []
+  const socksHandoffGuard = await createBrowserGuardProxy({
+    env: { ALL_PROXY: `socks5://127.0.0.1:${socksPort}` },
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    connectSocket(opts) {
+      const sock = realConnect(opts)
+      capturedSocks.push(sock)
+      sock.on('removeListener', event => {
+        if (event !== 'error' || socksHandoffRstFired || sock.destroyed) return
+        // Trigger after createBufferedReader reads the 10-byte SOCKS5 CONNECT reply (2 greeting + 10 reply).
+        if (sock.bytesRead < 12) return
+        socksHandoffRstFired = true
+        socksListenerCountAtDetach = sock.listenerCount('error')
+        sock.emit('error', Object.assign(new Error('SOCKS5 handoff ECONNRESET'), { code: 'ECONNRESET' }))
+      })
+      sock.once('close', () => socksClosed.resolve())
+      return sock
+    },
+  })
+  t.after(() => socksHandoffGuard.close())
+  const socksHandoffPort = Number(new URL(socksHandoffGuard.proxy.server).port)
+
+  const socksHandoffStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: socksHandoffPort,
+      method: 'GET',
+      path: 'http://socks-handoff.example:8080/ping',
+      headers: { host: 'socks-handoff.example:8080' },
+    }, res => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.equal(socksHandoffStatus, 502, 'SOCKS5 handoff-gap ECONNRESET must return 502 cleanly')
+  await Promise.race([
+    socksClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('SOCKS5 upstream socket did not close')), 2000)),
+  ])
+  assert.equal(socksHandoffRstFired, true, 'must deterministically hit SOCKS5 createBufferedReader detach gap')
+  assert.equal(socksListenerCountAtDetach, 1, 'tracked socket must retain fallback error listener in handoff gap')
+  assert.equal(capturedSocks[0].destroyed, true)
+  assert.equal(capturedSocks[0].listenerCount('error'), 0, 'fallback error listener must be removed on close')
+  assert.deepEqual(uncaught, [], 'SOCKS5 handoff-gap ECONNRESET must never trigger uncaughtException')
+
+  // 3) Post-response real OS TCP RST (`resetAndDestroy`) after HTTP 200 completion:
+  // client must receive 200 ok cleanly and late peer RST must never trigger uncaughtException.
+  const serverSockets = new Set()
+  let lastOriginSock = null
+  const rawOrigin = createTcpServer(sock => {
+    lastOriginSock = sock
+    serverSockets.add(sock)
+    sock.on('error', () => {})
+    sock.once('close', () => serverSockets.delete(sock))
+    sock.once('data', () => {
+      sock.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok')
+    })
+  })
+  await new Promise(resolve => rawOrigin.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    for (const s of serverSockets) s.destroy()
+    await new Promise(resolve => rawOrigin.close(() => resolve()))
+  })
+  const rawOriginPort = rawOrigin.address().port
+
+  const postGuard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  })
+  t.after(() => postGuard.close())
+  const postPort = Number(new URL(postGuard.proxy.server).port)
+
+  const okRes = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: postPort,
+      method: 'GET',
+      path: `http://post-rst.example:${rawOriginPort}/ping`,
+      headers: { host: `post-rst.example:${rawOriginPort}` },
+    }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.deepEqual(okRes, { status: 200, body: 'ok' })
+  lastOriginSock?.resetAndDestroy?.()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(uncaught, [], 'post-response late TCP RST must never trigger uncaughtException')
+})
+
+test('browser guard proxy blocks outbound dials after close() or premature client disconnect for both HTTP and CONNECT', async (t) => {
+  const { createServer: createHttpServer, request: httpRequest } = await import('node:http')
+  const { connect: realConnect } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  // 1) guard.close() while HTTP and CONNECT requests are paused in dnsLookup -> releasing DNS
+  // afterwards must NEVER invoke connectSocket.
+  let closeDialCount = 0
+  let closeDnsEntered = 0
+  const bothEntered = Promise.withResolvers()
+  const releaseCloseDns = Promise.withResolvers()
+  const closeGuard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async () => {
+      closeDnsEntered += 1
+      if (closeDnsEntered === 2) bothEntered.resolve()
+      await releaseCloseDns.promise
+      return [{ address: '127.0.0.1', family: 4 }]
+    },
+    connectSocket(opts) {
+      closeDialCount += 1
+      return realConnect(opts)
+    },
+  })
+  t.after(() => {
+    releaseCloseDns.resolve()
+    return closeGuard.close()
+  })
+  const closePort = Number(new URL(closeGuard.proxy.server).port)
+
+  const pendingHttp = httpRequest({
+    agent: false,
+    host: '127.0.0.1',
+    port: closePort,
+    method: 'GET',
+    path: 'http://close-race-http.example:8080/',
+    headers: { host: 'close-race-http.example:8080' },
+  })
+  pendingHttp.on('error', () => {})
+  pendingHttp.end()
+
+  const pendingConnect = realConnect({ host: '127.0.0.1', port: closePort })
+  pendingConnect.on('error', () => {})
+  pendingConnect.write('CONNECT close-race-connect.example:443 HTTP/1.1\r\nHost: close-race-connect.example:443\r\n\r\n')
+
+  await Promise.race([
+    bothEntered.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('DNS lookups did not start')), 3000)),
+  ])
+  await closeGuard.close()
+  releaseCloseDns.resolve()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(closeDialCount, 0, 'releasing DNS after guard.close() must trigger zero outbound dials')
+
+  // 2) Premature client disconnect while HTTP and CONNECT requests are paused in dnsLookup ->
+  // releasing DNS afterwards must trigger zero outbound dials, while a healthy request still works.
+  const origin = createHttpServer((_req, res) => { res.writeHead(200); res.end('alive-ok') })
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => origin.close(() => resolve())))
+  const originPort = origin.address().port
+
+  let disconnectDialCount = 0
+  const httpDnsGate = Promise.withResolvers()
+  const httpDnsEntered = Promise.withResolvers()
+  const connectDnsGate = Promise.withResolvers()
+  const connectDnsEntered = Promise.withResolvers()
+  const liveGuard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async (host) => {
+      if (host === 'abort-http.example') {
+        httpDnsEntered.resolve()
+        await httpDnsGate.promise
+      } else if (host === 'abort-connect.example') {
+        connectDnsEntered.resolve()
+        await connectDnsGate.promise
+      }
+      return [{ address: '127.0.0.1', family: 4 }]
+    },
+    connectSocket(opts) {
+      disconnectDialCount += 1
+      return realConnect(opts)
+    },
+  })
+  t.after(() => {
+    httpDnsGate.resolve()
+    connectDnsGate.resolve()
+    return liveGuard.close()
+  })
+  const livePort = Number(new URL(liveGuard.proxy.server).port)
+
+  const abortHttpReq = httpRequest({
+    agent: false,
+    host: '127.0.0.1',
+    port: livePort,
+    method: 'GET',
+    path: `http://abort-http.example:${originPort}/cancelled`,
+    headers: { host: `abort-http.example:${originPort}` },
+  })
+  abortHttpReq.on('error', () => {})
+  abortHttpReq.end()
+  await Promise.race([
+    httpDnsEntered.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('HTTP DNS lookup did not enter')), 3000)),
+  ])
+  abortHttpReq.destroy()
+
+  const abortConnectSock = realConnect({ host: '127.0.0.1', port: livePort })
+  abortConnectSock.on('error', () => {})
+  abortConnectSock.write(`CONNECT abort-connect.example:${originPort} HTTP/1.1\r\nHost: abort-connect.example:${originPort}\r\n\r\n`)
+  await Promise.race([
+    connectDnsEntered.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('CONNECT DNS lookup did not enter')), 3000)),
+  ])
+  abortConnectSock.destroy()
+
+  // Wait briefly so the guard server observes both TCP disconnects before DNS resolves.
+  await new Promise(resolve => setTimeout(resolve, 40))
+  httpDnsGate.resolve()
+  connectDnsGate.resolve()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(disconnectDialCount, 0, 'prematurely disconnected HTTP and CONNECT clients must trigger zero outbound dials')
+
+  // Verify proxy remains healthy for subsequent normal requests.
+  const healthy = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: livePort,
+      method: 'GET',
+      path: `http://healthy.example:${originPort}/ok`,
+      headers: { host: `healthy.example:${originPort}` },
+    }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.deepEqual(healthy, { status: 200, body: 'alive-ok' })
+  assert.equal(disconnectDialCount, 1)
+})
+
+test('browser guard proxy enforces bounded connectTimeoutMs across silent direct dials, HTTP CONNECT proxies, and SOCKS5 proxies', async (t) => {
+  const { request: httpRequest } = await import('node:http')
+  const { connect: realConnect, createServer: createTcpServer } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  // 1) Silent direct TCP dial (never emits connect or error) times out cleanly and destroys socket.
+  const silentSockets = []
+  const directGuard = await createBrowserGuardProxy({
+    env: {},
+    connectTimeoutMs: 75,
+    connectFallbackDelayMs: 25,
+    dnsLookup: async () => [{ address: '203.0.113.10', family: 4 }],
+    connectSocket() {
+      const silent = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        destroy() {
+          if (!this.destroyed) {
+            this.destroyed = true
+            this.emit('close')
+          }
+        },
+      })
+      silentSockets.push(silent)
+      return silent
+    },
+  })
+  t.after(() => directGuard.close())
+  const directPort = Number(new URL(directGuard.proxy.server).port)
+
+  const startedAt = Date.now()
+  const directHttpStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: directPort,
+      method: 'GET',
+      path: 'http://silent-direct.example:8080/',
+      headers: { host: 'silent-direct.example:8080' },
+    }, res => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.equal(directHttpStatus, 504)
+  assert.ok(Date.now() - startedAt < 2500, 'silent direct HTTP dial must fail within bounded timeout')
+
+  const directConnectLine = await new Promise((resolve, reject) => {
+    const sock = realConnect({ host: '127.0.0.1', port: directPort })
+    let raw = ''
+    sock.on('error', reject)
+    sock.on('data', chunk => {
+      raw += chunk.toString('latin1')
+      if (raw.includes('\r\n\r\n')) {
+        sock.destroy()
+        resolve(raw.split('\r\n')[0])
+      }
+    })
+    sock.write('CONNECT silent-direct.example:443 HTTP/1.1\r\nHost: silent-direct.example:443\r\n\r\n')
+  })
+  assert.match(directConnectLine, /^HTTP\/1\.1 504 /)
+  assert.equal(silentSockets.length, 2)
+  assert.ok(silentSockets.every(s => s.destroyed), 'timed-out silent direct sockets must be destroyed')
+
+  // 2) Silent upstream HTTP CONNECT proxy (accepts TCP, reads CONNECT, never replies) times out
+  // and destroys the upstream socket.
+  let silentHttpAcceptedClosed = Promise.withResolvers()
+  const silentHttpSockets = new Set()
+  const silentHttpProxy = createTcpServer(sock => {
+    silentHttpSockets.add(sock)
+    sock.on('error', () => {})
+    sock.resume()
+    sock.once('close', () => {
+      silentHttpSockets.delete(sock)
+      silentHttpAcceptedClosed.resolve()
+    })
+  })
+  await new Promise(resolve => silentHttpProxy.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    for (const s of silentHttpSockets) s.destroy()
+    await new Promise(resolve => silentHttpProxy.close(() => resolve()))
+  })
+  const silentHttpProxyPort = silentHttpProxy.address().port
+
+  const httpProxyGuard = await createBrowserGuardProxy({
+    env: { HTTPS_PROXY: `http://127.0.0.1:${silentHttpProxyPort}` },
+    connectTimeoutMs: 75,
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  })
+  t.after(() => httpProxyGuard.close())
+  const httpProxyGuardPort = Number(new URL(httpProxyGuard.proxy.server).port)
+
+  const upstreamConnectLine = await new Promise((resolve, reject) => {
+    const sock = realConnect({ host: '127.0.0.1', port: httpProxyGuardPort })
+    let raw = ''
+    sock.on('error', reject)
+    sock.on('data', chunk => {
+      raw += chunk.toString('latin1')
+      if (raw.includes('\r\n\r\n')) {
+        sock.destroy()
+        resolve(raw.split('\r\n')[0])
+      }
+    })
+    sock.write('CONNECT silent-upstream.example:443 HTTP/1.1\r\nHost: silent-upstream.example:443\r\n\r\n')
+  })
+  assert.match(upstreamConnectLine, /^HTTP\/1\.1 504 /)
+  await Promise.race([
+    silentHttpAcceptedClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('silent HTTP proxy upstream socket did not close after timeout')), 2000)),
+  ])
+
+  // 3) Silent upstream SOCKS5 proxy (answers greeting then hangs on CONNECT) times out cleanly
+  // and destroys the upstream socket.
+  const silentSocksClosed = Promise.withResolvers()
+  const silentSocksSockets = new Set()
+  const silentSocksProxy = createTcpServer(sock => {
+    silentSocksSockets.add(sock)
+    sock.on('error', () => {})
+    sock.once('data', () => {
+      sock.write(Buffer.from([0x05, 0x00]))
+      sock.resume()
+    })
+    sock.once('close', () => {
+      silentSocksSockets.delete(sock)
+      silentSocksClosed.resolve()
+    })
+  })
+  await new Promise(resolve => silentSocksProxy.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    for (const s of silentSocksSockets) s.destroy()
+    await new Promise(resolve => silentSocksProxy.close(() => resolve()))
+  })
+  const silentSocksPort = silentSocksProxy.address().port
+
+  const socksGuard = await createBrowserGuardProxy({
+    env: { ALL_PROXY: `socks5://127.0.0.1:${silentSocksPort}` },
+    connectTimeoutMs: 75,
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  })
+  t.after(() => socksGuard.close())
+  const socksGuardPort = Number(new URL(socksGuard.proxy.server).port)
+
+  const socksStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: socksGuardPort,
+      method: 'GET',
+      path: 'http://silent-socks.example:8080/',
+      headers: { host: 'silent-socks.example:8080' },
+    }, res => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.equal(socksStatus, 504)
+  await Promise.race([
+    silentSocksClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('silent SOCKS5 upstream socket did not close after timeout')), 2000)),
+  ])
+})

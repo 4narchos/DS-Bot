@@ -435,14 +435,35 @@ export async function resolvePinnedBrowserTarget(hostname, lookupFn = defaultDns
 }
 
 const DEFAULT_CONNECT_FALLBACK_DELAY_MS = 300
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 
 // Connect across all DNS-verified non-metadata candidate addresses using staggered
 // Happy Eyeballs (RFC 8305): start the first verified address immediately, kick off
 // the next verified address immediately on fast refusal or after `fallbackDelayMs` on
 // a silent/blackholed handshake, destroy all losing attempts once one connects, and
-// propagate client aborts and proxy shutdown immediately.
-function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONNECT_FALLBACK_DELAY_MS, connectSocket = netConnect, trackSocket, trackInflight, cancelSource }) {
+// propagate client aborts, bounded connect timeout, and proxy shutdown immediately.
+function connectVerifiedTarget({
+  addresses,
+  port,
+  fallbackDelayMs = DEFAULT_CONNECT_FALLBACK_DELAY_MS,
+  timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+  connectSocket = netConnect,
+  trackSocket,
+  trackInflight,
+  cancelSource,
+  isCancelled,
+}) {
   return new Promise((resolve, reject) => {
+    const cancelledNow = () => Boolean(
+      isCancelled?.()
+      || cancelSource?.destroyed
+      || cancelSource?.aborted
+      || cancelSource?.socket?.destroyed,
+    )
+    if (cancelledNow()) {
+      reject(Object.assign(new Error('Connection cancelled.'), { status: 502 }))
+      return
+    }
     const candidates = Array.isArray(addresses) && addresses.length > 0 ? addresses : []
     if (candidates.length === 0) {
       reject(Object.assign(new Error('No verified target addresses.'), { status: 502 }))
@@ -452,6 +473,7 @@ function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONN
     let nextIndex = 0
     let lastError = null
     let staggerTimer = null
+    let timeoutTimer = null
     const pendingSockets = new Set()
     let untrack = () => {}
 
@@ -459,6 +481,12 @@ function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONN
       if (staggerTimer !== null) {
         clearTimeout(staggerTimer)
         staggerTimer = null
+      }
+    }
+    const clearDeadline = () => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
       }
     }
     const destroyPending = (keepSocket = null) => {
@@ -469,6 +497,7 @@ function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONN
     }
     const cleanup = () => {
       clearStagger()
+      clearDeadline()
       untrack()
       cancelSource?.off?.('aborted', onCancel)
       cancelSource?.off?.('close', onCancel)
@@ -483,6 +512,18 @@ function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONN
     untrack = trackInflight(onCancel)
     cancelSource?.once?.('aborted', onCancel)
     cancelSource?.once?.('close', onCancel)
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = null
+        if (settled) return
+        settled = true
+        destroyPending()
+        cleanup()
+        reject(Object.assign(new Error('Connection timed out.'), { status: 504, code: 'ETIMEDOUT' }))
+      }, timeoutMs)
+      timeoutTimer.unref?.()
+    }
 
     const scheduleNext = () => {
       clearStagger()
@@ -503,7 +544,12 @@ function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONN
     }
 
     const startNext = () => {
-      if (settled || nextIndex >= candidates.length) {
+      if (settled) return
+      if (cancelledNow()) {
+        onCancel()
+        return
+      }
+      if (nextIndex >= candidates.length) {
         maybeRejectAllFailed()
         return
       }
@@ -513,6 +559,20 @@ function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONN
         port,
         family: candidate.family,
       }))
+      if (socket.destroyed) {
+        if (cancelledNow()) {
+          onCancel()
+          return
+        }
+        lastError = new Error('Connection closed during dial.')
+        if (nextIndex < candidates.length && pendingSockets.size === 0) {
+          clearStagger()
+          startNext()
+        } else {
+          maybeRejectAllFailed()
+        }
+        return
+      }
       pendingSockets.add(socket)
 
       const onError = error => {
@@ -531,8 +591,14 @@ function connectVerifiedTarget({ addresses, port, fallbackDelayMs = DEFAULT_CONN
       const onConnect = () => {
         pendingSockets.delete(socket)
         socket.off('error', onError)
-        if (settled) {
+        if (settled || cancelledNow() || socket.destroyed) {
           socket.destroy()
+          if (!settled) {
+            settled = true
+            destroyPending()
+            cleanup()
+            reject(Object.assign(new Error('Connection cancelled.'), { status: 502 }))
+          }
           return
         }
         settled = true
@@ -555,6 +621,10 @@ function createBufferedReader(socket, signal) {
   const waitMore = () => new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(Object.assign(new Error('Handshake cancelled'), { status: 502 }))
+      return
+    }
+    if (socket.destroyed || socket.readableEnded) {
+      reject(Object.assign(new Error('Upstream proxy socket closed during handshake'), { status: 502 }))
       return
     }
     const cleanup = () => {
@@ -621,10 +691,30 @@ function createBufferedReader(socket, signal) {
 
 // Open an isolated (`new Agent({ keepAlive: false })`) TCP tunnel to the upstream
 // proxy's verified IP using an IP-pinned `CONNECT <targetIp>:<targetPort>` authority
-// with matching outer `Host` header (RFC 9112 §3.2). Propagates client aborts and
-// guard shutdown immediately even before the upstream responds.
-function openUpstreamConnectTunnel({ upstreamProxy, pinnedUpstream, targetAddress, targetPort, trackSocket, trackInflight, cancelSource }) {
+// with matching outer `Host` header (RFC 9112 §3.2). Propagates client aborts,
+// bounded handshake timeout, and guard shutdown immediately even before the upstream responds.
+function openUpstreamConnectTunnel({
+  upstreamProxy,
+  pinnedUpstream,
+  targetAddress,
+  targetPort,
+  timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+  trackSocket,
+  trackInflight,
+  cancelSource,
+  isCancelled,
+}) {
   return new Promise((resolve, reject) => {
+    const cancelledNow = () => Boolean(
+      isCancelled?.()
+      || cancelSource?.destroyed
+      || cancelSource?.aborted
+      || cancelSource?.socket?.destroyed,
+    )
+    if (cancelledNow()) {
+      reject(Object.assign(new Error('CONNECT canceled'), { status: 502 }))
+      return
+    }
     const authority = `${formatHostForAuthority(targetAddress)}:${targetPort}`
     const proxyHeaders = {
       host: authority,
@@ -640,10 +730,19 @@ function openUpstreamConnectTunnel({ upstreamProxy, pinnedUpstream, targetAddres
       path: authority,
       headers: proxyHeaders,
     })
+    tunnelReq.once('socket', s => trackSocket(s))
     let settled = false
+    let timeoutTimer = null
+    const clearDeadline = () => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+    }
     const cancel = () => {
       if (settled) return
       settled = true
+      finish()
       tunnelReq.destroy()
       agent.destroy()
       reject(Object.assign(new Error('CONNECT canceled'), { status: 502 }))
@@ -653,19 +752,37 @@ function openUpstreamConnectTunnel({ upstreamProxy, pinnedUpstream, targetAddres
     cancelSource?.once?.('close', onCancel)
     cancelSource?.once?.('aborted', onCancel)
     const finish = () => {
+      clearDeadline()
       untrack()
       cancelSource?.off?.('close', onCancel)
       cancelSource?.off?.('aborted', onCancel)
     }
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = null
+        if (settled) return
+        settled = true
+        finish()
+        tunnelReq.destroy()
+        agent.destroy()
+        reject(Object.assign(new Error('Upstream CONNECT timed out'), { status: 504, code: 'ETIMEDOUT' }))
+      }, timeoutMs)
+      timeoutTimer.unref?.()
+    }
     tunnelReq.once('connect', (proxyRes, upstreamSocket, upstreamHead) => {
-      if (settled) {
+      trackSocket(upstreamSocket)
+      if (settled || cancelledNow() || upstreamSocket.destroyed) {
         upstreamSocket.destroy()
         agent.destroy()
+        if (!settled) {
+          settled = true
+          finish()
+          reject(Object.assign(new Error('CONNECT canceled'), { status: 502 }))
+        }
         return
       }
       settled = true
       finish()
-      trackSocket(upstreamSocket)
       if (proxyRes.statusCode !== 200) {
         upstreamSocket.destroy()
         agent.destroy()
@@ -681,22 +798,62 @@ function openUpstreamConnectTunnel({ upstreamProxy, pinnedUpstream, targetAddres
       agent.destroy()
       reject(Object.assign(error, { status: 502 }))
     })
+    tunnelReq.once('close', () => {
+      if (settled) return
+      settled = true
+      finish()
+      agent.destroy()
+      reject(Object.assign(new Error('Upstream proxy closed connection during CONNECT'), { status: 502 }))
+    })
     tunnelReq.end()
   })
 }
 
-async function openUpstreamTlsConnectTunnel({ upstreamProxy, pinnedUpstream, targetAddress, targetPort, fallbackDelayMs, connectSocket, trackSocket, trackInflight, cancelSource, tlsOptions = {} }) {
+async function openUpstreamTlsConnectTunnel({
+  upstreamProxy,
+  pinnedUpstream,
+  targetAddress,
+  targetPort,
+  fallbackDelayMs,
+  timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+  connectSocket,
+  trackSocket,
+  trackInflight,
+  cancelSource,
+  isCancelled,
+  tlsOptions = {},
+}) {
+  const cancelledNow = () => Boolean(
+    isCancelled?.()
+    || cancelSource?.destroyed
+    || cancelSource?.aborted
+    || cancelSource?.socket?.destroyed,
+  )
+  if (cancelledNow()) {
+    throw Object.assign(new Error('TLS proxy handshake cancelled'), { status: 502 })
+  }
+  const hasDeadline = Number.isFinite(timeoutMs) && timeoutMs > 0
+  const deadline = hasDeadline ? Date.now() + timeoutMs : null
+  const remainingMs = () => (deadline === null ? undefined : Math.max(1, deadline - Date.now()))
   const rawSocket = await connectVerifiedTarget({
     addresses: pinnedUpstream.addresses,
     port: upstreamProxy.port,
     fallbackDelayMs,
+    timeoutMs: remainingMs(),
     connectSocket,
     trackSocket,
     trackInflight,
     cancelSource,
+    isCancelled,
   })
+  if (cancelledNow() || rawSocket.destroyed) {
+    rawSocket.destroy()
+    throw Object.assign(new Error('TLS proxy handshake cancelled'), { status: 502 })
+  }
   const controller = new AbortController()
   let tlsSocket = null
+  let timedOut = false
+  let timeoutTimer = null
   const onCancel = () => {
     controller.abort()
     tlsSocket?.destroy()
@@ -705,9 +862,23 @@ async function openUpstreamTlsConnectTunnel({ upstreamProxy, pinnedUpstream, tar
   const untrack = trackInflight(onCancel)
   cancelSource?.once?.('aborted', onCancel)
   cancelSource?.once?.('close', onCancel)
+  if (deadline !== null) {
+    const left = deadline - Date.now()
+    if (left <= 0) {
+      timedOut = true
+      onCancel()
+    } else {
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = null
+        timedOut = true
+        onCancel()
+      }, left)
+      timeoutTimer.unref?.()
+    }
+  }
   try {
     tlsSocket = await new Promise((resolve, reject) => {
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || cancelledNow() || rawSocket.destroyed) {
         rawSocket.destroy()
         reject(Object.assign(new Error('TLS proxy handshake cancelled'), { status: 502 }))
         return
@@ -720,15 +891,22 @@ async function openUpstreamTlsConnectTunnel({ upstreamProxy, pinnedUpstream, tar
       const cleanup = () => {
         sock.off('secureConnect', onSecure)
         sock.off('error', onError)
+        sock.off('close', onClose)
         controller.signal.removeEventListener('abort', onAbort)
       }
       const onSecure = () => { cleanup(); resolve(sock) }
       const onError = err => { cleanup(); sock.destroy(); reject(Object.assign(err, { status: 502 })) }
+      const onClose = () => { cleanup(); sock.destroy(); reject(Object.assign(new Error('TLS proxy closed connection during handshake'), { status: 502 })) }
       const onAbort = () => { cleanup(); sock.destroy(); reject(Object.assign(new Error('TLS proxy handshake cancelled'), { status: 502 })) }
       sock.once('secureConnect', onSecure)
       sock.once('error', onError)
+      sock.once('close', onClose)
       controller.signal.addEventListener('abort', onAbort, { once: true })
     })
+    if (controller.signal.aborted || cancelledNow() || tlsSocket.destroyed) {
+      tlsSocket.destroy()
+      throw Object.assign(new Error('TLS proxy handshake cancelled'), { status: 502 })
+    }
     const authority = `${formatHostForAuthority(targetAddress)}:${targetPort}`
     const lines = [
       `CONNECT ${authority} HTTP/1.1`,
@@ -746,29 +924,70 @@ async function openUpstreamTlsConnectTunnel({ upstreamProxy, pinnedUpstream, tar
       tlsSocket.destroy()
       throw Object.assign(new Error(`HTTPS upstream proxy refused CONNECT (${statusCode})`), { status: statusCode })
     }
+    if (controller.signal.aborted || cancelledNow() || tlsSocket.destroyed) {
+      tlsSocket.destroy()
+      throw Object.assign(new Error('TLS proxy handshake cancelled'), { status: 502 })
+    }
     return { socket: tlsSocket, head: reader.remainder() }
   } catch (error) {
     tlsSocket?.destroy()
     rawSocket.destroy()
+    if (timedOut) {
+      throw Object.assign(new Error('HTTPS upstream proxy handshake timed out'), { status: 504, code: 'ETIMEDOUT' })
+    }
     throw error
   } finally {
+    if (timeoutTimer !== null) clearTimeout(timeoutTimer)
     untrack()
     cancelSource?.off?.('aborted', onCancel)
     cancelSource?.off?.('close', onCancel)
   }
 }
 
-async function openUpstreamSocksTunnel({ upstreamProxy, pinnedUpstream, pinnedTarget, targetHost, targetPort, fallbackDelayMs, connectSocket, trackSocket, trackInflight, cancelSource }) {
+async function openUpstreamSocksTunnel({
+  upstreamProxy,
+  pinnedUpstream,
+  pinnedTarget,
+  targetHost,
+  targetPort,
+  fallbackDelayMs,
+  timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+  connectSocket,
+  trackSocket,
+  trackInflight,
+  cancelSource,
+  isCancelled,
+}) {
+  const cancelledNow = () => Boolean(
+    isCancelled?.()
+    || cancelSource?.destroyed
+    || cancelSource?.aborted
+    || cancelSource?.socket?.destroyed,
+  )
+  if (cancelledNow()) {
+    throw Object.assign(new Error('SOCKS proxy handshake cancelled'), { status: 502 })
+  }
+  const hasDeadline = Number.isFinite(timeoutMs) && timeoutMs > 0
+  const deadline = hasDeadline ? Date.now() + timeoutMs : null
+  const remainingMs = () => (deadline === null ? undefined : Math.max(1, deadline - Date.now()))
   const socket = await connectVerifiedTarget({
     addresses: pinnedUpstream.addresses,
     port: upstreamProxy.port,
     fallbackDelayMs,
+    timeoutMs: remainingMs(),
     connectSocket,
     trackSocket,
     trackInflight,
     cancelSource,
+    isCancelled,
   })
+  if (cancelledNow() || socket.destroyed) {
+    socket.destroy()
+    throw Object.assign(new Error('SOCKS proxy handshake cancelled'), { status: 502 })
+  }
   const controller = new AbortController()
+  let timedOut = false
+  let timeoutTimer = null
   const onCancel = () => {
     controller.abort()
     socket.destroy()
@@ -776,7 +995,24 @@ async function openUpstreamSocksTunnel({ upstreamProxy, pinnedUpstream, pinnedTa
   const untrack = trackInflight(onCancel)
   cancelSource?.once?.('aborted', onCancel)
   cancelSource?.once?.('close', onCancel)
+  if (deadline !== null) {
+    const left = deadline - Date.now()
+    if (left <= 0) {
+      timedOut = true
+      onCancel()
+    } else {
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = null
+        timedOut = true
+        onCancel()
+      }, left)
+      timeoutTimer.unref?.()
+    }
+  }
   try {
+    if (controller.signal.aborted || cancelledNow() || socket.destroyed) {
+      throw Object.assign(new Error('SOCKS proxy handshake cancelled'), { status: 502 })
+    }
     const reader = createBufferedReader(socket, controller.signal)
     const isSocks5 = upstreamProxy.kind === 'socks5' || upstreamProxy.kind === 'socks5h'
     if (isSocks5) {
@@ -836,6 +1072,9 @@ async function openUpstreamSocksTunnel({ upstreamProxy, pinnedUpstream, pinnedTa
       } else {
         throw Object.assign(new Error(`Unsupported SOCKS5 reply ATYP ${atyp}`), { status: 502 })
       }
+      if (controller.signal.aborted || cancelledNow() || socket.destroyed) {
+        throw Object.assign(new Error('SOCKS proxy handshake cancelled'), { status: 502 })
+      }
       return { socket, head: reader.remainder() }
     }
     // SOCKS4 / SOCKS4a
@@ -871,11 +1110,18 @@ async function openUpstreamSocksTunnel({ upstreamProxy, pinnedUpstream, pinnedTa
     if (reply[0] !== 0x00 || reply[1] !== 0x5a) {
       throw Object.assign(new Error(`SOCKS4 CONNECT failed with code ${reply[1]}`), { status: 502 })
     }
+    if (controller.signal.aborted || cancelledNow() || socket.destroyed) {
+      throw Object.assign(new Error('SOCKS proxy handshake cancelled'), { status: 502 })
+    }
     return { socket, head: reader.remainder() }
   } catch (error) {
     socket.destroy()
+    if (timedOut) {
+      throw Object.assign(new Error('SOCKS upstream proxy handshake timed out'), { status: 504, code: 'ETIMEDOUT' })
+    }
     throw error
   } finally {
+    if (timeoutTimer !== null) clearTimeout(timeoutTimer)
     untrack()
     cancelSource?.off?.('aborted', onCancel)
     cancelSource?.off?.('close', onCancel)
@@ -889,6 +1135,7 @@ export async function createBrowserGuardProxy({
   detectSystemProxy,
   upstreamResolver,
   connectFallbackDelayMs = DEFAULT_CONNECT_FALLBACK_DELAY_MS,
+  connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
   connectSocket = netConnect,
   tlsOptions,
 } = {}) {
@@ -896,6 +1143,9 @@ export async function createBrowserGuardProxy({
   // and OS static system proxies; when tests pass an explicit `env` object, stay isolated
   // from the host machine's live OS settings unless `systemProxy`/`detectSystemProxy` is passed.
   const effectiveEnv = env ?? process.env
+  const effectiveConnectTimeoutMs = Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0
+    ? connectTimeoutMs
+    : DEFAULT_CONNECT_TIMEOUT_MS
   const readOsProxy = typeof detectSystemProxy === 'function'
     ? detectSystemProxy
     : systemProxy !== undefined
@@ -906,10 +1156,23 @@ export async function createBrowserGuardProxy({
 
   const sockets = new Set()
   const inflightCancels = new Set()
+  let closed = false
 
   const trackSocket = socket => {
+    if (sockets.has(socket) || socket.destroyed) return socket
     sockets.add(socket)
-    socket.once('close', () => sockets.delete(socket))
+    // Lifecycle fallback error guard on every proxy-owned socket until close:
+    // prevents uncaught ECONNRESET/EPIPE during Promise handoff gaps or after
+    // httpRequest detaches its own error listener on response completion.
+    const onLateSocketError = () => {
+      if (socket.listenerCount('error') === 1 && !socket.destroyed) socket.destroy()
+    }
+    socket.on('error', onLateSocketError)
+    socket.once('close', () => {
+      socket.off('error', onLateSocketError)
+      sockets.delete(socket)
+    })
+    if (closed) socket.destroy()
     return socket
   }
 
@@ -961,16 +1224,18 @@ export async function createBrowserGuardProxy({
     return resolvePinnedBrowserTarget(rawHost, dnsLookup)
   }
 
-  async function openTunnelForRoute({ route, pinnedUpstream, pinnedTarget, targetHost, targetPort, cancelSource }) {
+  async function openTunnelForRoute({ route, pinnedUpstream, pinnedTarget, targetHost, targetPort, cancelSource, isCancelled }) {
     if (route.kind === 'http') {
       return openUpstreamConnectTunnel({
         upstreamProxy: route,
         pinnedUpstream,
         targetAddress: pinnedTarget.address,
         targetPort,
+        timeoutMs: effectiveConnectTimeoutMs,
         trackSocket,
         trackInflight,
         cancelSource,
+        isCancelled,
       })
     }
     if (route.kind === 'https') {
@@ -980,10 +1245,12 @@ export async function createBrowserGuardProxy({
         targetAddress: pinnedTarget.address,
         targetPort,
         fallbackDelayMs: connectFallbackDelayMs,
+        timeoutMs: effectiveConnectTimeoutMs,
         connectSocket,
         trackSocket,
         trackInflight,
         cancelSource,
+        isCancelled,
         tlsOptions,
       })
     }
@@ -994,14 +1261,21 @@ export async function createBrowserGuardProxy({
       targetHost,
       targetPort,
       fallbackDelayMs: connectFallbackDelayMs,
+      timeoutMs: effectiveConnectTimeoutMs,
       connectSocket,
       trackSocket,
       trackInflight,
       cancelSource,
+      isCancelled,
     })
   }
 
   const server = createServer(async (req, res) => {
+    const isRequestGone = () => closed
+      || res.destroyed
+      || req.socket?.destroyed === true
+      || (req.destroyed && !req.complete)
+    if (isRequestGone()) return
     if (!isLoopbackRemote(req.socket.remoteAddress)) {
       res.writeHead(403, { connection: 'close' })
       res.end()
@@ -1022,6 +1296,7 @@ export async function createBrowserGuardProxy({
     }
     const port = Number(parsed.port || 80)
     const upstreamRoute = await resolveRoute('http:', parsed.hostname, parsed.href)
+    if (isRequestGone()) return
     if (upstreamRoute.kind === 'error') {
       res.writeHead(502, {
         connection: 'close',
@@ -1032,6 +1307,7 @@ export async function createBrowserGuardProxy({
       return
     }
     const pinned = await resolveTargetForRoute(parsed.hostname, upstreamRoute)
+    if (isRequestGone()) return
     if (!pinned.ok) {
       res.writeHead(pinned.status, { connection: 'close' })
       res.end()
@@ -1044,6 +1320,7 @@ export async function createBrowserGuardProxy({
     let useAbsoluteUpstreamFallback = false
     if (upstreamProxy) {
       pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
+      if (isRequestGone()) return
       if (!pinnedUpstream.ok) {
         res.writeHead(pinnedUpstream.status, { connection: 'close' })
         res.end()
@@ -1056,10 +1333,19 @@ export async function createBrowserGuardProxy({
           pinnedTarget: pinned,
           targetHost: parsed.hostname,
           targetPort: port,
-          cancelSource: req,
+          cancelSource: res,
+          isCancelled: isRequestGone,
         })
+        if (isRequestGone()) {
+          tunnel.socket.destroy()
+          return
+        }
+        if (tunnel.socket.destroyed) {
+          tunnel.socket.destroy()
+          throw Object.assign(new Error('Upstream tunnel closed during handoff'), { status: 502 })
+        }
       } catch (error) {
-        if (req.destroyed || res.destroyed) return
+        if (isRequestGone()) return
         // Only fall back to absolute-form HTTP on `http:` proxies when the target is already a literal IP:
         // RFC 9112 §3.2.2 makes upstream HTTP proxies rewrite `Host` from the absolute-URI
         // authority, so using an IP authority for a hostname would silently break virtual hosts.
@@ -1089,22 +1375,47 @@ export async function createBrowserGuardProxy({
     // inheriting Node 24's `NODE_USE_ENV_PROXY` globalAgent proxy configuration.
     let directSocket = null
     if (!upstreamProxy) {
+      if (isRequestGone()) return
       try {
         directSocket = await connectVerifiedTarget({
           addresses: pinned.addresses,
           port,
           fallbackDelayMs: connectFallbackDelayMs,
+          timeoutMs: effectiveConnectTimeoutMs,
           connectSocket,
           trackSocket,
           trackInflight,
-          cancelSource: req,
+          cancelSource: res,
+          isCancelled: isRequestGone,
         })
+        if (isRequestGone()) {
+          directSocket.destroy()
+          return
+        }
+        if (directSocket.destroyed) {
+          directSocket.destroy()
+          res.writeHead(502, { connection: 'close' })
+          res.end()
+          return
+        }
       } catch (error) {
-        if (req.destroyed || res.destroyed) return
+        if (isRequestGone()) return
         res.writeHead(error?.status ?? 502, { connection: 'close' })
         res.end()
         return
       }
+    }
+    if (isRequestGone()) {
+      tunnel?.socket?.destroy()
+      directSocket?.destroy()
+      return
+    }
+    if (tunnel?.socket?.destroyed || directSocket?.destroyed) {
+      tunnel?.socket?.destroy()
+      directSocket?.destroy()
+      res.writeHead(502, { connection: 'close' })
+      res.end()
+      return
     }
     const requestAgent = new Agent({ keepAlive: false })
     if (tunnel) {
@@ -1158,6 +1469,7 @@ export async function createBrowserGuardProxy({
       tunnel?.socket?.destroy()
       directSocket?.destroy()
       cleanup()
+      if (closed || res.destroyed) return
       if (!res.headersSent) {
         res.writeHead(502, { connection: 'close' })
         res.end()
@@ -1167,6 +1479,11 @@ export async function createBrowserGuardProxy({
     }
     const upstream = httpRequest(options, upstreamRes => {
       activeUpstreamRes = upstreamRes
+      if (isRequestGone()) {
+        upstreamRes.destroy()
+        abortDownstream()
+        return
+      }
       res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
       upstreamRes.on('error', abortDownstream)
       upstreamRes.on('aborted', abortDownstream)
@@ -1175,6 +1492,7 @@ export async function createBrowserGuardProxy({
       })
       upstreamRes.pipe(res)
     })
+    upstream.once('socket', s => trackSocket(s))
     untrackReq = trackInflight(() => {
       activeUpstreamRes?.destroy()
       upstream.destroy()
@@ -1204,26 +1522,60 @@ export async function createBrowserGuardProxy({
 
   server.on('connection', trackSocket)
 
+  const connectErrorLine = error => (
+    error?.status === 504
+      ? '504 Gateway Timeout'
+      : `${error?.status ?? 502} Bad Gateway`
+  )
+
   server.on('connect', async (req, clientSocket, head) => {
+    // Node's `http.Server` enables `allowHalfOpen: true`, so a CONNECT client that
+    // disconnects during DNS or upstream dial emits `end` (`readableEnded = true`)
+    // without setting `destroyed = true` or firing `close`. Destroy on early `end`
+    // before the tunnel starts, then detach once `200 Connection Established` is sent
+    // so legitimate half-closed tunnels continue working normally.
+    let clientEndedBeforeTunnel = false
+    const onClientEarlyEnd = () => {
+      clientEndedBeforeTunnel = true
+      if (!clientSocket.destroyed) clientSocket.destroy()
+    }
+    clientSocket.once('end', onClientEarlyEnd)
+    const isClientGone = () => closed || clientEndedBeforeTunnel || clientSocket.destroyed || clientSocket.readableEnded
     trackSocket(clientSocket)
-    clientSocket.on('error', () => {})
+    if (isClientGone()) {
+      clientSocket.off('end', onClientEarlyEnd)
+      clientSocket.destroy()
+      return
+    }
     if (!isLoopbackRemote(clientSocket.remoteAddress)) {
+      clientSocket.off('end', onClientEarlyEnd)
       clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
     }
     const target = parseAuthority(req.url, 443)
     if (!target) {
+      clientSocket.off('end', onClientEarlyEnd)
       clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
     const targetUrl = `https://${formatHostForAuthority(target.host)}:${target.port}/`
     const upstreamRoute = await resolveRoute('https:', target.host, targetUrl)
+    if (isClientGone()) {
+      clientSocket.off('end', onClientEarlyEnd)
+      return
+    }
     if (upstreamRoute.kind === 'error') {
+      clientSocket.off('end', onClientEarlyEnd)
       clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nX-DS-Bot-Proxy-Error: unsupported-upstream-proxy\r\nConnection: close\r\n\r\n')
       return
     }
     const pinned = await resolveTargetForRoute(target.host, upstreamRoute)
+    if (isClientGone()) {
+      clientSocket.off('end', onClientEarlyEnd)
+      return
+    }
     if (!pinned.ok) {
+      clientSocket.off('end', onClientEarlyEnd)
       const line = pinned.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
       clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
       return
@@ -1232,7 +1584,12 @@ export async function createBrowserGuardProxy({
     const upstreamProxy = upstreamRoute.kind !== 'direct' ? upstreamRoute : null
     if (upstreamProxy) {
       const pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
+      if (isClientGone()) {
+        clientSocket.off('end', onClientEarlyEnd)
+        return
+      }
       if (!pinnedUpstream.ok) {
+        clientSocket.off('end', onClientEarlyEnd)
         const line = pinnedUpstream.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
         clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
         return
@@ -1245,12 +1602,22 @@ export async function createBrowserGuardProxy({
           targetHost: target.host,
           targetPort: target.port,
           cancelSource: clientSocket,
+          isCancelled: isClientGone,
         })
-        if (clientSocket.destroyed) {
+        clientSocket.off('end', onClientEarlyEnd)
+        if (isClientGone()) {
           tunnel.socket.destroy()
           return
         }
-        tunnel.socket.on('error', () => clientSocket.destroy())
+        if (tunnel.socket.destroyed) {
+          tunnel.socket.destroy()
+          clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+          return
+        }
+        tunnel.socket.on('error', () => {
+          if (!clientSocket.destroyed) clientSocket.destroy()
+          if (!tunnel.socket.destroyed) tunnel.socket.destroy()
+        })
         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
         if (head?.length) tunnel.socket.write(head)
         if (tunnel.head?.length) clientSocket.write(tunnel.head)
@@ -1258,8 +1625,9 @@ export async function createBrowserGuardProxy({
         tunnel.socket.pipe(clientSocket)
         clientSocket.once('close', () => tunnel.socket.destroy())
       } catch (error) {
-        if (!clientSocket.destroyed) {
-          clientSocket.end(`HTTP/1.1 ${error?.status ?? 502} Bad Gateway\r\nConnection: close\r\n\r\n`)
+        clientSocket.off('end', onClientEarlyEnd)
+        if (!isClientGone()) {
+          clientSocket.end(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
         }
       }
       return
@@ -1270,24 +1638,36 @@ export async function createBrowserGuardProxy({
         addresses: pinned.addresses,
         port: target.port,
         fallbackDelayMs: connectFallbackDelayMs,
+        timeoutMs: effectiveConnectTimeoutMs,
         connectSocket,
         trackSocket,
         trackInflight,
         cancelSource: clientSocket,
+        isCancelled: isClientGone,
       })
-      if (clientSocket.destroyed) {
+      clientSocket.off('end', onClientEarlyEnd)
+      if (isClientGone()) {
         upstreamSocket.destroy()
         return
       }
-      upstreamSocket.on('error', () => clientSocket.destroy())
+      if (upstreamSocket.destroyed) {
+        upstreamSocket.destroy()
+        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+        return
+      }
+      upstreamSocket.on('error', () => {
+        if (!clientSocket.destroyed) clientSocket.destroy()
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+      })
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
       if (head?.length) upstreamSocket.write(head)
       clientSocket.pipe(upstreamSocket)
       upstreamSocket.pipe(clientSocket)
       clientSocket.once('close', () => upstreamSocket.destroy())
-    } catch {
-      if (!clientSocket.destroyed) {
-        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+    } catch (error) {
+      clientSocket.off('end', onClientEarlyEnd)
+      if (!isClientGone()) {
+        clientSocket.end(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
       }
     }
   })
@@ -1307,7 +1687,6 @@ export async function createBrowserGuardProxy({
   const address = server.address()
   const port = typeof address === 'object' && address ? address.port : 0
 
-  let closed = false
   return {
     // Deliberately omit username/password: Playwright 1.64 applies proxy credentials as
     // origin-unscoped httpCredentials, which would leak to website 401 challenges.
