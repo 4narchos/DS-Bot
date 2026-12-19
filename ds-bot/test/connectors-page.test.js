@@ -1216,7 +1216,7 @@ test('connector detail view renders clean hero, aligned Read-only card, per-Bot 
   collectEffects = false
   assert.equal(staleStateRef.current.nav, null)
 
-  // Fresh routeStateRef nav payload survives double-render before effect runs (React StrictMode safety).
+  // Fresh routeStateRef nav payload survives double-render AND StrictMode double-effect replay.
   const freshStateRef = { current: { nav: { route: 'custom', name: 'Figma Local', url: 'http://127.0.0.1:3845/mcp', at: Date.now() }, scrollTop: null } }
   slots.length = 0
   renderPage({ roster, actions, route: 'custom', routeStateRef: freshStateRef })
@@ -1225,9 +1225,13 @@ test('connector detail view renders clean hero, aligned Read-only card, per-Bot 
   effects.length = 0
   collectEffects = true
   renderPage({ roster, actions, route: 'custom', routeStateRef: freshStateRef })
-  const freshName = collect(n => n.type === 'input' && n.props?.placeholder === 'Name')[0]
-  assert.equal(freshName?.props?.value, 'Figma Local')
+  const mountEffects = [...effects]
   runEffects()
+  assert.equal(freshStateRef.current.nav, null, 'first mount effect clears consumed routeStateRef.nav')
+  // Simulate React 18/19 StrictMode effect replay (setup #2 after nav was cleared by setup #1).
+  for (const fn of mountEffects) fn()
   collectEffects = false
-  assert.equal(freshStateRef.current.nav, null, 'effect clears consumed routeStateRef.nav')
+  rerender()
+  const freshName = collect(n => n.type === 'input' && n.props?.placeholder === 'Name')[0]
+  assert.equal(freshName?.props?.value, 'Figma Local', 'StrictMode double-effect must preserve captured routeExtra for the same route')
 })

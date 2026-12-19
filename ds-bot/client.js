@@ -91697,7 +91697,7 @@ function ConnectorsPage({ roster, actions, route = null, routeStateRef = null })
     }
     const next = peekRouteState(routeStateRef, route);
     if (routeStateRef?.current) routeStateRef.current.nav = null;
-    setRouteExtra(next);
+    setRouteExtra((prev) => next ?? (prev?.route === route ? prev : null));
   }, [routed, route, routeStateRef]);
   const view = routed ? viewFromRoute(route, routeExtra) : localView;
   const scrollBox = () => rootRef.current?.closest?.(".bt-settings-scroll") ?? null;
