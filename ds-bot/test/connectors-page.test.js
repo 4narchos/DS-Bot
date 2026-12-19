@@ -1288,3 +1288,37 @@ test('connector detail view renders clean hero, aligned Read-only card, per-Bot 
   const freshName = collect(n => n.type === 'input' && n.props?.placeholder === 'Name')[0]
   assert.equal(freshName?.props?.value, 'Figma Local', 'StrictMode double-effect must preserve captured routeExtra for the same route')
 })
+
+test('single-app only mode keeps local server form in local state and Cancel returns to that app', () => {
+  const nav = []
+  const figma = {
+    id: 'figma',
+    name: 'Figma',
+    category: 'design',
+    about: 'Design files and specs',
+    auth: { kind: 'oauth', allowlist: { localUrl: 'http://127.0.0.1:3845/mcp', docsUrl: 'https://help.figma.com/mcp' } },
+    state: 'off',
+    offFor: [],
+    tools: 0,
+  }
+  const roster = {
+    connectors: { connectors: [figma, github()], mail: { accounts: [], google: false } },
+    bots: [],
+  }
+  const actions = {
+    openSettings: (page, id) => nav.push([page, id ?? null]),
+    connectorAdd: () => Promise.resolve(),
+  }
+  slots.length = 0
+  renderPage({ roster, actions, only: 'figma' })
+  assert.equal(has('bt-app-only').length, 1, 'starts in single-app view')
+  assert.equal(has('bt-apps').length, 0, 'does not show full catalog')
+  click('Add local server')
+  const nameInput = collect(n => n.type === 'input' && n.props?.placeholder === 'Name')[0]
+  assert.equal(nameInput?.props?.value, 'Figma Local', 'local server form is prefilled')
+  assert.deepEqual(nav, [], 'opening local server form from single-app view does not navigate settings route')
+  click('Cancel')
+  assert.equal(has('bt-app-only').length, 1, 'Cancel returns to the single-app Figma view')
+  assert.equal(has('bt-apps').length, 0, 'Cancel does not expand into the full catalog')
+  assert.deepEqual(nav, [], 'Cancel from single-app view never opens the Connectors catalog route')
+})

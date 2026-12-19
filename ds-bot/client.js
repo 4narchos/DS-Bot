@@ -90978,7 +90978,7 @@ function routeFromView(next) {
 }
 function ConnectorsPage({ roster, actions, route = null, routeStateRef = null, only = null }) {
   const readOnly = Boolean(roster?.readOnly);
-  const useSettingsRoute = typeof actions?.openSettings === "function";
+  const useSettingsRoute = only === null && typeof actions?.openSettings === "function";
   const routed = route !== null && route !== "";
   const [category, setCategory] = (0, import_react83.useState)("");
   const [localView, setLocalView] = (0, import_react83.useState)(null);

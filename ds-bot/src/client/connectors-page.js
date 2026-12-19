@@ -254,7 +254,7 @@ function routeFromView(next) {
 // `only`: one app by itself, for the Settings input; what it takes to connect opens in place.
 export function ConnectorsPage({ roster, actions, route = null, routeStateRef = null, only = null }) {
   const readOnly = Boolean(roster?.readOnly)
-  const useSettingsRoute = typeof actions?.openSettings === 'function'
+  const useSettingsRoute = only === null && typeof actions?.openSettings === 'function'
   const routed = route !== null && route !== ''
   const [category, setCategory] = useState('')
   const [localView, setLocalView] = useState(null)
