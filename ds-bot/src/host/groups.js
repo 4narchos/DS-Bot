@@ -2783,7 +2783,7 @@ export function install(rt) {
     }
     const pushTurnUsers = (target, asyncRelayed) => {
       for (const item of state.turnUsers) {
-        target.push({
+        target.push(Object.freeze({
           ...item,
           ...(asyncRelayed
             ? {
@@ -2792,7 +2792,7 @@ export function install(rt) {
                 ...(Number.isInteger(state.asyncRelayFrom) ? { relayFrom: state.asyncRelayFrom } : {}),
               }
             : {}),
-        })
+        }))
       }
     }
     for (let i = fromIndex; i < events.length; i += 1) {
@@ -2889,7 +2889,7 @@ export function install(rt) {
       advanceUnhandledTurnScanState(state, events, 0)
     }
     const closed = includeAsyncRelayed
-      ? state.closedUnhandled
+      ? state.closedUnhandled.slice()
       : state.closedUnhandled.filter(item => item.asyncRelay !== true)
     const closedCount = closed.length
     const hasOpenUnhandled = includeOpenTurn
@@ -2899,9 +2899,9 @@ export function install(rt) {
       return { turns: closed, closedCount }
     }
     const openAsync = state.sawRelaySucceeded && state.sawAsyncRelayResult
-    const turns = [...closed]
+    const turns = closed
     for (const item of state.turnUsers) {
-      turns.push({
+      turns.push(Object.freeze({
         ...item,
         ...(openAsync
           ? {
@@ -2910,7 +2910,7 @@ export function install(rt) {
               ...(Number.isInteger(state.asyncRelayFrom) ? { relayFrom: state.asyncRelayFrom } : {}),
             }
           : {}),
-      })
+      }))
     }
     return { turns, closedCount }
   }

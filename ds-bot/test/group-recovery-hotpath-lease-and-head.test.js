@@ -406,6 +406,43 @@ test('incremental turn scan tracks appended events, resets on replacement, and p
   assert.ok(reconstructed, 'appended orphan turn must be detected by incremental scan')
   assert.equal(reconstructed.hasReferences, true, 'lazy collectRoomSessionReferences must still populate references')
 
+  // Concurrent event append while an earlier reconstruction is awaiting persistence must not
+  // mutate or corrupt the snapshot already being iterated, and the subsequent recovery sees it.
+  const midTime = Date.now()
+  let injectedMidAwait = false
+  events.push({
+    seq: ++evSeq,
+    type: 'user/message',
+    time: midTime,
+    data: { id: 'msg-mid-1', content: [{ type: 'text', text: 'Mid await 1' }], source: { kind: 'user', rpcId: 'rpc-mid-1' } },
+  })
+  events.push({ seq: ++evSeq, type: 'turn/end', time: midTime + 1, data: { reason: { kind: 'interrupted' } } })
+  const agentsMap = new Map([[room.sessionId, agent]])
+  const origGet = ctx.get?.bind(ctx)
+  ctx.get = name => (name === 'agents' ? agentsMap : origGet?.(name))
+  ctx.sessions = { ...ctx.sessions, get: sid => (sid === room.sessionId ? session : undefined), flush: async () => true }
+  const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+  rt.readSessionEvidence = async () => {
+    if (!injectedMidAwait) {
+      injectedMidAwait = true
+      events.push({
+        seq: ++evSeq,
+        type: 'user/message',
+        time: midTime + 10,
+        data: { id: 'msg-mid-2', content: [{ type: 'text', text: 'Mid await 2' }], source: { kind: 'user', rpcId: 'rpc-mid-2' } },
+      })
+      events.push({ seq: ++evSeq, type: 'turn/end', time: midTime + 11, data: { reason: { kind: 'interrupted' } } })
+      // Trigger hasBlockingPendingLedgerHead on the same session while reconstruct is mid-await.
+      rt.roomInbox.set(room.id, [{ text: 'Concurrent relay', rpcId: 'rpc-mid-relay' }])
+      await relay.execute({ roundId: 'mid-await-check' }, { agent })
+    }
+    return { status: 'ok', persisted: true, events: [...events] }
+  }
+  await rt.recoverPendingRoomLedgerDispatches(room.id, agent)
+  await rt.recoverPendingRoomLedgerDispatches(room.id, agent)
+  assert.ok(rt.ledger.records(book).find(rec => rec.rpcId === 'rpc-mid-1'), 'first mid-await orphan must be reconstructed')
+  assert.ok(rt.ledger.records(book).find(rec => rec.rpcId === 'rpc-mid-2'), 'second mid-await orphan must be reconstructed cleanly without cache corruption')
+
   // Replace the event array with a shorter history (simulating compaction/replacement) and verify reset.
   events.length = 0
   events.push({
@@ -468,20 +505,22 @@ test('multi-row reconcile keeps supersededSeqsOf scans incremental instead of O(
   }
   rt.readSessionEvidence = async () => ({ status: 'ok', persisted: true, events: [...events] })
 
+  const rawRecords = rt.ledger.records.bind(rt.ledger)
   const scans = instrumentLedgerScans(rt, book)
   await ctx.emit('agent/created', { agent })
-  // Wait for all 40 async supersedeRoomLedgerLine writes in agent/created to finish.
+  // Wait for all 40 async supersedeRoomLedgerLine writes in agent/created to finish
+  // without polling through the instrumented proxy.
   const deadline = Date.now() + 10_000
   while (Date.now() < deadline) {
-    const supersededCount = rt.ledger.records(book).filter(r => r.event === 'supersede').length
+    const supersededCount = rawRecords(book).filter(r => r.event === 'supersede').length
     if (supersededCount >= rows) break
     await new Promise(resolve => setTimeout(resolve, 25))
   }
-  const supersededCount = rt.ledger.records(book).filter(r => r.event === 'supersede').length
+  const supersededCount = rawRecords(book).filter(r => r.event === 'supersede').length
   assert.equal(supersededCount, rows, 'all matching non-session user rows must be superseded')
-  // Before incremental supersededSeqsCache, 40 supersedes did >= 80 full ledger scans inside supersededSeqsOf alone.
+  // Before incremental supersededSeqsCache + pendingLedgerStateCache, 40 supersedes did >= 120 full scans.
   assert.ok(
-    scans.scans() <= 25,
+    scans.scans() <= 20,
     `reconciling ${rows} rows must not rescan the ledger per supersede, got ${scans.scans()} scans`,
   )
 })
