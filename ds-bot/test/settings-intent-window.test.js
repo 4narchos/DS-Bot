@@ -384,6 +384,18 @@ test('colors asked for together with a theme or a mode land there, in one save, 
   assert.deepEqual(moved[1], { theme: 'my-first', themes: { [moved[0].theme]: null } })
 })
 
+test('a label or a group name can be emptied by asking, and an empty one is not changed again', () => {
+  const room = { id: 'r1', name: 'Launch', named: true, members: ['chief'], admin: 'chief' }
+  const row = (roster, id, value) => planRows([{ id, value }], intentCatalog({ roster, actions: {} }))
+  for (const empty of [null, '', '  ']) {
+    assert.deepEqual(row(makeRoster(), 'bot:chief:role', empty), [{ id: 'bot:chief:role', proposed: null }])
+    assert.deepEqual(row(makeRoster({ rooms: [room], roomsById: { r1: room } }), 'room:r1:name', empty), [{ id: 'room:r1:name', proposed: null }])
+    const bare = { ...chief, role: '' }
+    assert.deepEqual(row(makeRoster({ bots: [bare], byId: { chief: bare } }), 'bot:chief:role', empty), [{ id: 'bot:chief:role' }], 'already empty')
+    assert.deepEqual(row(makeRoster(), 'bot:chief:name', empty), [{ id: 'bot:chief:name' }], 'a Bot keeps a name')
+  }
+})
+
 test('what lives outside the team settings has its control only where it can be saved', () => {
   const roster = makeRoster()
   const ids = device => [...settingControls({ roster, actions: { setOwnAppAutoUpdate() {}, setOwnAppUpdateChannel() {} }, device }).keys()]

@@ -71,8 +71,12 @@ export function acceptValue(spec, value, models = []) {
     }
     case 'color':
       return typeof value === 'string' && HEX.test(value) ? { value: value.toLowerCase() } : undefined
-    case 'text':
-      return typeof value === 'string' && value.length <= TEXT_VALUE_MAX ? { value: value.trim() } : undefined
+    case 'text': {
+      if (typeof value !== 'string' || value.length > TEXT_VALUE_MAX) return undefined
+      const text = value.trim()
+      // Emptying a text that has a default is the same as resetting it.
+      return text === '' ? (spec.nullable ? { value: null } : undefined) : { value: text }
+    }
     case 'model':
       return models.some(model => model.ref === value) ? { value } : undefined
     default:

@@ -135,7 +135,7 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
   if (proxy) {
     const batch = { key: 'proxy', save: parts => proxy.save(mergeParts(parts)) }
     add('network', 'Proxy', 'Network', { kind: 'choice', value: proxy.value.mode, options: [['system', t('System')], ['custom', t('Custom')], ['direct', t('No proxy')]], part: mode => ({ mode }), batch })
-    add('network-proxy-address', 'Proxy address', 'Network', { kind: 'text', value: proxy.value.url || null, placeholder: 'http://127.0.0.1:7890', part: url => ({ url: url ?? '' }), batch, implies: url => (url ? { id: 'network', value: 'custom' } : undefined) })
+    add('network-proxy-address', 'Proxy address', 'Network', { kind: 'text', value: proxy.value.url || null, nullable: true, placeholder: 'http://127.0.0.1:7890', part: url => ({ url: url ?? '' }), batch, implies: url => (url ? { id: 'network', value: 'custom' } : undefined) })
     add('network-proxy-bypass', 'Bypass', 'Network', { kind: 'text', value: proxy.value.bypass || null, nullable: true, placeholder: 'localhost, 127.0.0.1, .local', part: bypass => ({ bypass: bypass ?? '' }), batch })
   }
   if (roster.computer && typeof actions.computerSetEnabled === 'function') {
@@ -173,7 +173,7 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
     // Moving a Bot on or off a local agent changes more than its model; its own page asks first.
     if (!isLocalRoute(ref)) own('model', 'Model', { kind: 'model', value: ref ?? null, part: model => ({ model }), batch: profile })
     own('name', 'Name', { kind: 'text', value: bot.name, required: true, part: name => ({ name }), batch: profile })
-    own('role', 'Label', { kind: 'text', value: bot.role || null, part: role => ({ role: role ?? '' }), batch: profile })
+    own('role', 'Label', { kind: 'text', value: bot.role || null, nullable: true, part: role => ({ role: role ?? '' }), batch: profile })
     const main = mains.includes(bot.id)
     // The last Main Bot stays one, and a private Bot cannot become one.
     if (main ? mains.length > 1 : bot.private !== true) own('main', 'Main Bot', { kind: 'switch', value: main, part: on => on, batch: { key: `main:${bot.id}`, save: ([on]) => actions.setMain(bot.id, on) } })
@@ -184,7 +184,7 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
     const profile = { key: `room:${room.id}`, save: parts => actions.updateRoom(room.id, mergeParts(parts)) }
     const flags = { key: `flags:${room.id}`, save: parts => actions.setFlags(room.id, mergeParts(parts)) }
     const own = (field, label, control) => add(`room:${room.id}:${field}`, label, room.name, { room, ...control })
-    own('name', 'Group name', { kind: 'text', value: room.named ? room.name : null, placeholder: t('Name after members'), part: name => ({ name: name ?? '' }), batch: profile })
+    own('name', 'Group name', { kind: 'text', value: room.named ? room.name : null, nullable: true, placeholder: t('Name after members'), part: name => ({ name: name ?? '' }), batch: profile })
     if (roster.byId?.[room.admin]) own('mode', 'Who answers', { kind: 'choice', value: shownMode(room, roster), options: ROOM_MODES.map(([id, label]) => [id, t(label)]), part: mode => ({ mode }), batch: profile })
     own('pinned', 'Pin', { kind: 'switch', value: room.pinned === true, part: pinned => ({ pinned }), batch: flags })
     own('hidden', 'Hide from sidebar', { kind: 'switch', value: room.hidden === true, part: hidden => ({ hidden }), batch: flags })
