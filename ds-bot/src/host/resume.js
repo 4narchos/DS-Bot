@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
+import { secretWaitTargetOf } from './coordination-db.js'
 import { textOf } from './text.js'
 import { isActiveTask } from './threads.js'
 import { terminalWorkResultText } from './work-result.js'
@@ -1278,8 +1279,8 @@ export function install(rt) {
           if (!Array.isArray(requests)) continue
           for (const req of requests) {
             if (!req || (req.status !== 'pending' && req.answerPending !== true)) continue
-            const id = typeof req.id === 'string' && req.id !== '' ? req.id : req.name
-            if (typeof id === 'string' && id !== '') pendingSecretTargetIds.add(`secret:${id}`)
+            const target = secretWaitTargetOf(req)
+            if (target !== undefined) pendingSecretTargetIds.add(target.targetId)
           }
         }
         coordDb.sweepStarvedWaitingWorks?.({ busySessionIds, pendingSecretTargetIds })

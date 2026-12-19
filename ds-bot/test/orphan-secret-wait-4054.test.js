@@ -54,21 +54,40 @@ test('cancel closes both secret waits and releases manual new-part (#4054)', asy
   assert.notEqual(moved.value.sessionId, bot.sessionId)
   assert.equal(open().length, 0)
   assert.equal(db.getWork(fg).status, 'idle')
-  const answers = [fg, task.workId].flatMap(workId => db.listInbox(workId, { kind: 'answer' }))
-  assert.equal(answers.length, 1)
-  assert.ok(answers[0].readAt != null)
+  assert.equal(db.getWork(task.workId).status, 'idle')
+  const fgAnswers = db.listInbox(fg, { kind: 'answer' })
+  assert.equal(fgAnswers.length, 1)
+  assert.ok(fgAnswers[0].readAt != null)
+  assert.equal(db.listInbox(task.workId, { kind: 'answer' }).length, 0)
 })
 
-test('failed delivery queues one answer and wakes each affected work (#4054)', async t => {
+test('failed delivery queues answer on foreground and keeps empty duplicate task idle (#4054)', async t => {
   const { host, db, task, fg, id, open } = await duplicateRequest(t)
+  // An unread silent note on the duplicate task must not trigger a wake either.
+  db.receiveMessage({ workId: task.workId, kind: 'note', bodyPreview: 'fyi', wake: false })
+  const wakes = []
+  host.rt.deliver = async () => { throw new Error('delivery unavailable') }
+  host.rt.kickScheduler = ({ workId } = {}) => { if (workId) wakes.push(workId) }
+  assert.equal((await host.postBot('secret-cancel', { requestId: id })).body.ok, true)
+  assert.equal(open().length, 0)
+  assert.deepEqual(wakes, [fg])
+  assert.equal(db.getWork(task.workId).status, 'idle')
+  assert.equal(db.listInbox(fg, { unreadOnly: true, kind: 'answer' }).length, 1)
+  assert.equal(db.listInbox(task.workId, { unreadOnly: true, kind: 'answer' }).length, 0)
+})
+
+test('failed delivery still wakes a duplicate task that has unread non-note inbox messages (#4054)', async t => {
+  const { host, db, task, fg, id, open } = await duplicateRequest(t)
+  db.receiveMessage({ workId: task.workId, kind: 'revise', bodyPreview: 'follow up', wake: false })
   const wakes = []
   host.rt.deliver = async () => { throw new Error('delivery unavailable') }
   host.rt.kickScheduler = ({ workId } = {}) => { if (workId) wakes.push(workId) }
   assert.equal((await host.postBot('secret-cancel', { requestId: id })).body.ok, true)
   assert.equal(open().length, 0)
   assert.deepEqual(wakes.sort(), [fg, task.workId].sort())
-  const answers = [fg, task.workId].flatMap(workId => db.listInbox(workId, { unreadOnly: true, kind: 'answer' }))
-  assert.equal(answers.length, 1)
+  assert.equal(db.getWork(task.workId).status, 'queued')
+  assert.equal(db.listInbox(fg, { unreadOnly: true, kind: 'answer' }).length, 1)
+  assert.equal(db.listInbox(task.workId, { unreadOnly: true, kind: 'answer' }).length, 0)
 })
 
 test('superseding a secret request closes only the replaced waits (#4054)', async t => {
@@ -77,6 +96,75 @@ test('superseding a secret request closes only the replaced waits (#4054)', asyn
   assert.notEqual(next, id)
   assert.equal(db.listWaits({ status: 'open', targetId: `secret:${next}` }).length, 1)
   assert.equal(open().length, 0)
+})
+
+test('superseding a legacy card without id closes only that bot wait (#4054)', async t => {
+  const { host, bot, db } = await setup(t)
+  const other = (await host.postBot('create-bot', { name: 'Writer', role: 'Writer' })).body.value
+  const fg = pendingWait(db, bot, 'LEGACY')
+  const otherFg = pendingWait(db, other, 'LEGACY')
+  host.rt.state.secretRequests = {
+    [bot.id]: [{ name: 'LEGACY', status: 'pending' }],
+    [other.id]: [{ name: 'LEGACY', status: 'pending' }],
+  }
+  host.rt.deliver = async () => ({ ok: true })
+
+  const { agent } = await host.root.sessionController.resolveAgent(bot.sessionId)
+  const tool = host.rt.teamTools.find(item => item.name === 'request_secret')
+  await tool.execute({ name: 'LEGACY', purpose: 'Replace legacy card' }, { agent })
+
+  const botCards = host.rt.state.secretRequests[bot.id]
+  assert.equal(botCards[0].status, 'canceled')
+  const replacement = botCards.find(req => req.status === 'pending')
+  assert.ok(typeof replacement?.id === 'string' && replacement.id !== '')
+  assert.deepEqual(
+    db.listWaits({ kind: 'secret', targetId: 'secret:LEGACY', status: 'open' }).map(w => w.workId),
+    [otherFg],
+  )
+  assert.equal(db.getWork(otherFg).status, 'waiting')
+
+  assert.equal((await host.postBot('secret-cancel', { requestId: replacement.id })).body.ok, true)
+  assert.equal(db.getWork(fg).status, 'idle')
+  const moved = await newPart(host, bot)
+  assert.equal(moved.ok, true, moved.error?.message)
+  assert.deepEqual(
+    db.listWaits({ kind: 'secret', targetId: 'secret:LEGACY', status: 'open' }).map(w => w.workId),
+    [otherFg],
+  )
+  assert.equal(db.getWork(otherFg).status, 'waiting')
+})
+
+test('reconciling a legacy card without id via settings save closes only that bot wait (#4054)', async t => {
+  const { host, bot, db } = await setup(t)
+  const other = (await host.postBot('create-bot', { name: 'Writer', role: 'Writer' })).body.value
+  const fg = pendingWait(db, bot, 'LEGACY')
+  const otherFg = pendingWait(db, other, 'LEGACY')
+  host.rt.state.secretRequests = {
+    [bot.id]: [{ name: 'LEGACY', status: 'pending' }],
+    [other.id]: [{ name: 'LEGACY', status: 'pending' }],
+  }
+  host.rt.deliver = async () => ({ ok: true })
+
+  const saved = (await host.postBot('secret-set', {
+    name: 'LEGACY',
+    value: 'legacy-secret-value',
+    scope: [bot.id],
+  })).body
+  assert.equal(saved.ok, true, saved.error?.message)
+  assert.equal(host.rt.state.secretRequests[bot.id][0].status, 'saved')
+  assert.equal(host.rt.state.secretRequests[other.id][0].status, 'pending')
+  assert.deepEqual(
+    db.listWaits({ kind: 'secret', targetId: 'secret:LEGACY', status: 'open' }).map(w => w.workId),
+    [otherFg],
+  )
+  assert.equal(db.getWork(fg).status, 'idle')
+  assert.equal(db.getWork(otherFg).status, 'waiting')
+  assert.equal(db.listInbox(fg, { kind: 'answer' }).length, 1)
+  assert.equal(db.listInbox(otherFg, { kind: 'answer' }).length, 0)
+
+  const moved = await newPart(host, bot)
+  assert.equal(moved.ok, true, moved.error?.message)
+  assert.match((await newPart(host, other)).error.message, /Wait for the current turn/)
 })
 
 test('sweep repairs a legacy secret wait with a settled sibling (#4054)', t => {

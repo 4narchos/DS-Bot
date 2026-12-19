@@ -158,6 +158,20 @@ export const WORK_STATUSES = Object.freeze([
 export const TERMINAL_WORK_STATUSES = new Set(['done', 'failed', 'stopped'])
 export const CALL_STATUSES = Object.freeze(['open', 'done', 'failed', 'stopped'])
 export const CALL_DELIVERY_STATUSES = Object.freeze(['pending', 'delivered', 'undeliverable', 'archived'])
+
+export function secretWaitTargetOf(request) {
+  if (typeof request === 'string') {
+    return request !== '' ? { key: request, targetId: `secret:${request}`, hasExplicitId: true } : undefined
+  }
+  if (!request || typeof request !== 'object') return undefined
+  if (typeof request.id === 'string' && request.id !== '') {
+    return { key: request.id, targetId: `secret:${request.id}`, hasExplicitId: true }
+  }
+  if (typeof request.name === 'string' && request.name !== '') {
+    return { key: request.name, targetId: `secret:${request.name}`, hasExplicitId: false }
+  }
+  return undefined
+}
 export const INBOX_KINDS = Object.freeze(['request', 'revise', 'ask', 'answer', 'result', 'note'])
 export const WAIT_KINDS = Object.freeze(['call', 'ask', 'approval', 'user_question', 'secret'])
 export const WAIT_STATUSES = Object.freeze(['open', 'resolved', 'cancelled'])
@@ -5234,9 +5248,9 @@ export function openCoordinationDb({
       for (const [botId, list] of Object.entries(secretReqs)) {
         for (const req of Array.isArray(list) ? list : []) {
           if (!req || req.status !== 'pending' || req.roomId !== undefined) continue
-          const hasExplicitReqId = typeof req.id === 'string' && req.id !== ''
-          const reqId = hasExplicitReqId ? req.id : String(req.name ?? '')
-          if (!reqId) continue
+          const target = secretWaitTargetOf(req)
+          if (target === undefined) continue
+          const { key: reqId, targetId: secretTargetId, hasExplicitId: hasExplicitReqId } = target
           const wId = (req.sessionId && (sessionToWorkId.get(req.sessionId) ?? stmt.getWorkBySession.get(req.sessionId)?.work_id))
             ?? ensureForegroundWork({ botId }).work.workId
           const targetWork = stmt.getWork.get(wId)
@@ -5245,7 +5259,6 @@ export function openCoordinationDb({
             continue
           }
           const legacySecretWaitId = `wt_legacy_sec_${botId}_${reqId}`
-          const secretTargetId = `secret:${reqId}`
           const alreadyTracked = hasExplicitReqId
             ? existingSecretWaitByTargetStmt.get(secretTargetId)
             : existingSecretWaitByWorkTargetStmt.get(wId, secretTargetId)
