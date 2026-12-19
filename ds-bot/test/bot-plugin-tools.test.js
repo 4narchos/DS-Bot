@@ -835,3 +835,63 @@ test('install_bundle checks alias dependency key rather than target package for 
   assert.equal(dupAlias.parsed.error.code, 'already-installed')
   assert.equal(env.approvalRequests.length, 1)
 })
+
+test('set_bundle and set_plugin reject enabling unsupported-platform bundles before prompting approval while still allowing disable', async (t) => {
+  const env = startEnv({
+    bundles: [
+      {
+        name: '@vendor/darwin-only-bundle',
+        version: '1.0.0',
+        enabled: false,
+        installed: true,
+        removable: true,
+        error: { code: 'unsupported-platform' },
+        rows: [{ rowId: 'darwin-row', moduleName: '@vendor/darwin-only-bundle/index', entryId: 'entry:darwin' }],
+      },
+      {
+        name: '@vendor/darwin-synced-enabled',
+        version: '1.0.0',
+        enabled: true,
+        installed: true,
+        removable: true,
+        error: { code: 'unsupported-platform' },
+        rows: [{ rowId: 'darwin-enabled-row', moduleName: '@vendor/darwin-synced-enabled/index', entryId: 'entry:darwin-on' }],
+      },
+    ],
+    pmOverrides: {
+      plugins: [
+        { entryId: 'entry:darwin', patchId: 'darwin-row', moduleName: '@vendor/darwin-only-bundle/index', enabled: false },
+        { entryId: 'entry:darwin-on', patchId: 'darwin-enabled-row', moduleName: '@vendor/darwin-synced-enabled/index', enabled: true },
+      ],
+    },
+  })
+  t.after(env.stop)
+  await env.rt.load()
+
+  const enableBundle = await env.invokePluginManager({
+    action: 'set_bundle',
+    target: '@vendor/darwin-only-bundle',
+    enabled: true,
+  })
+  assert.equal(enableBundle.parsed.application, 'failed')
+  assert.equal(enableBundle.parsed.error.code, 'unsupported-platform')
+  assert.equal(env.approvalRequests.length, 0, 'must refuse before prompting user approval')
+
+  const enableEntry = await env.invokePluginManager({
+    action: 'set_plugin',
+    target: 'entry:darwin',
+    enabled: true,
+  })
+  assert.equal(enableEntry.parsed.application, 'failed')
+  assert.equal(enableEntry.parsed.error.code, 'unsupported-platform')
+  assert.equal(env.approvalRequests.length, 0, 'set_plugin must refuse before prompting user approval')
+
+  // Disabling an already-enabled unsupported-platform bundle remains allowed (with approval).
+  const disableBundle = await env.invokePluginManager({
+    action: 'set_bundle',
+    target: '@vendor/darwin-synced-enabled',
+    enabled: false,
+  })
+  assert.equal(disableBundle.parsed.application, 'applied')
+  assert.equal(env.approvalRequests.length, 1)
+})

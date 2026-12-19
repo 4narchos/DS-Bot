@@ -449,6 +449,9 @@ export function installPluginManagerBridge(rt, api) {
       if (args.enabled && ownerItem?.status === 'unverifiable') {
         return failResult('operation-error', `${ownerItem.name} (${ownerItem.packageName || ownerItem.id}) could not be verified safely${ownerItem.error ? ` (${ownerItem.error})` : ''}. Remove and reinstall it instead.`)
       }
+      if (args.enabled && (ownerItem?.unsupportedPlatform || owningBundle?.error?.code === 'unsupported-platform')) {
+        return failResult('unsupported-platform', ownerItem?.error || 'Not supported on this platform.')
+      }
       try {
         await requestPluginApproval(exec, bot, {
           action,
@@ -698,6 +701,9 @@ export function installPluginManagerBridge(rt, api) {
       }
       if (enabling && item.status === 'unverifiable') {
         return failResult('operation-error', `${item.name} (${item.packageName || item.id}) could not be verified safely${item.error ? ` (${item.error})` : ''}. Remove and reinstall it instead.`)
+      }
+      if (enabling && item.unsupportedPlatform) {
+        return failResult('unsupported-platform', item.error || 'Not supported on this platform.')
       }
       if (!item.slot && !api.canToggleBundles()) {
         return failResult('operation-error', 'Plugin toggling is unavailable in this environment.')
