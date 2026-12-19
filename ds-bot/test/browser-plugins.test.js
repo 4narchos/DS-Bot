@@ -3341,3 +3341,151 @@ test('browser guard proxy handles CONNECT early tunnel data on disconnect, cap o
   assert.ok(receivedPayloads[0].equals(expectedFull), 'upstream must receive head + early chunks + post-200 data in exact order')
   assert.equal(ack, `ACK:${expectedFull.length}`)
 })
+
+test('browser guard proxy releases server sockets after CONNECT error responses even when trailing client bytes arrive', async (t) => {
+  const { connect: realConnect } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  const waitForZeroSockets = async (guard, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs
+    while (guard.activeSocketCount > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return guard.activeSocketCount
+  }
+
+  // 1) DNS lookup failure (`!pinned.ok` -> 502) and metadata rejection (`403`):
+  // client sends 4 trailing bytes + end() during the error response handoff.
+  // Client must receive the complete status line and the server must close and release its FD.
+  const dnsEntered = Promise.withResolvers()
+  const dnsRelease = Promise.withResolvers()
+  const dnsGuard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async (host) => {
+      if (host === 'dns-fail-tail.example') {
+        dnsEntered.resolve()
+        await dnsRelease.promise
+      }
+      throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })
+    },
+  })
+  t.after(() => {
+    dnsRelease.resolve()
+    return dnsGuard.close()
+  })
+  const dnsPort = Number(new URL(dnsGuard.proxy.server).port)
+  assert.equal(dnsGuard.activeSocketCount, 0)
+
+  // 1a) DNS failure (502) with 4-byte trailing payload + end() during error response handoff.
+  const dnsFailSock = realConnect({ host: '127.0.0.1', port: dnsPort })
+  let dnsFailResp = ''
+  let dnsFailTailSent = false
+  const dnsFailClosed = Promise.withResolvers()
+  dnsFailSock.on('error', () => {})
+  dnsFailSock.on('data', chunk => {
+    dnsFailResp += chunk.toString('latin1')
+    if (!dnsFailTailSent) {
+      dnsFailTailSent = true
+      dnsFailSock.write('tail')
+      dnsFailSock.end()
+    }
+  })
+  dnsFailSock.once('close', () => dnsFailClosed.resolve())
+  dnsFailSock.write('CONNECT dns-fail-tail.example:443 HTTP/1.1\r\nHost: dns-fail-tail.example:443\r\n\r\n')
+  await Promise.race([
+    dnsEntered.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('DNS lookup did not enter')), 3000)),
+  ])
+  assert.equal(dnsGuard.activeSocketCount, 1, 'guard must track the active server-side CONNECT socket')
+  dnsRelease.resolve()
+  await Promise.race([
+    dnsFailClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('client socket did not close after 502')), 3000)),
+  ])
+  assert.match(dnsFailResp, /^HTTP\/1\.1 502 Bad Gateway\r\n/, 'client must receive complete 502 status line')
+  assert.equal(await waitForZeroSockets(dnsGuard), 0, 'server socket must close and release FD after 502 with trailing client bytes')
+
+  // 1b) Metadata host rejection (403) with 4-byte trailing payload + end().
+  const metaSock = realConnect({ host: '127.0.0.1', port: dnsPort })
+  let metaResp = ''
+  let metaTailSent = false
+  const metaClosed = Promise.withResolvers()
+  metaSock.on('error', () => {})
+  metaSock.on('data', chunk => {
+    metaResp += chunk.toString('latin1')
+    if (!metaTailSent) {
+      metaTailSent = true
+      metaSock.write('tail')
+      metaSock.end()
+    }
+  })
+  metaSock.once('close', () => metaClosed.resolve())
+  metaSock.write('CONNECT 169.254.169.254:443 HTTP/1.1\r\nHost: 169.254.169.254:443\r\n\r\n')
+  await Promise.race([
+    metaClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('client socket did not close after 403')), 3000)),
+  ])
+  assert.match(metaResp, /^HTTP\/1\.1 403 Forbidden\r\n/, 'client must receive complete 403 status line')
+  assert.equal(await waitForZeroSockets(dnsGuard), 0, 'server socket must close and release FD after 403 with trailing client bytes')
+
+  // 1c) Client never calls end() after receiving 502: server must still destroy its socket and release FD.
+  const silentPeerSock = realConnect({ host: '127.0.0.1', port: dnsPort })
+  let silentPeerResp = ''
+  const silentPeerHead = Promise.withResolvers()
+  silentPeerSock.on('error', () => {})
+  silentPeerSock.on('data', chunk => {
+    silentPeerResp += chunk.toString('latin1')
+    if (silentPeerResp.includes('\r\n\r\n')) silentPeerHead.resolve()
+  })
+  silentPeerSock.write('CONNECT dns-fail-no-fin.example:443 HTTP/1.1\r\nHost: dns-fail-no-fin.example:443\r\n\r\n')
+  await Promise.race([
+    silentPeerHead.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('502 response did not arrive')), 3000)),
+  ])
+  assert.match(silentPeerResp, /^HTTP\/1\.1 502 Bad Gateway\r\n/)
+  assert.equal(await waitForZeroSockets(dnsGuard), 0, 'server socket must close promptly even if peer does not send FIN')
+  silentPeerSock.destroy()
+
+  // 2) Dial failure (`connectSocket` error -> catch 502 branch) with 4-byte trailing payload + end().
+  const dialGuard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    connectSocket() {
+      const sock = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        destroy() {
+          if (!this.destroyed) {
+            this.destroyed = true
+            this.emit('close')
+          }
+        },
+      })
+      queueMicrotask(() => sock.emit('error', Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' })))
+      return sock
+    },
+  })
+  t.after(() => dialGuard.close())
+  const dialPort = Number(new URL(dialGuard.proxy.server).port)
+
+  const dialFailSock = realConnect({ host: '127.0.0.1', port: dialPort })
+  let dialFailResp = ''
+  let dialFailTailSent = false
+  const dialFailClosed = Promise.withResolvers()
+  dialFailSock.on('error', () => {})
+  dialFailSock.on('data', chunk => {
+    dialFailResp += chunk.toString('latin1')
+    if (!dialFailTailSent) {
+      dialFailTailSent = true
+      dialFailSock.write('tail')
+      dialFailSock.end()
+    }
+  })
+  dialFailSock.once('close', () => dialFailClosed.resolve())
+  dialFailSock.write('CONNECT dial-fail-tail.example:443 HTTP/1.1\r\nHost: dial-fail-tail.example:443\r\n\r\n')
+  await Promise.race([
+    dialFailClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('client socket did not close after dial 502')), 3000)),
+  ])
+  assert.match(dialFailResp, /^HTTP\/1\.1 502 Bad Gateway\r\n/, 'client must receive complete 502 status line on dial failure')
+  assert.equal(await waitForZeroSockets(dialGuard), 0, 'server socket must close and release FD after dial 502 with trailing client bytes')
+})

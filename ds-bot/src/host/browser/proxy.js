@@ -617,6 +617,24 @@ function connectVerifiedTarget({
   })
 }
 
+function endConnectWithError(clientSocket, payload) {
+  if (clientSocket.destroyed) return
+  if (clientSocket.writable && !clientSocket.writableEnded) {
+    try {
+      // Discard any unread client tail data so closing the fd does not stall on a
+      // paused allowHalfOpen socket after `end()` flushes the error response.
+      clientSocket.resume()
+      clientSocket.end(payload, () => {
+        if (!clientSocket.destroyed) clientSocket.destroy()
+      })
+      return
+    } catch {
+      // Fall through to destroy.
+    }
+  }
+  if (!clientSocket.destroyed) clientSocket.destroy()
+}
+
 function waitForWritableDrain(targetSocket, peerSocket) {
   return new Promise(resolve => {
     if (targetSocket.destroyed || targetSocket.writableEnded || peerSocket.destroyed) {
@@ -1598,19 +1616,17 @@ export async function createBrowserGuardProxy({
       return
     }
     if (!isLoopbackRemote(clientSocket.remoteAddress)) {
-      clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      endConnectWithError(clientSocket, 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
     }
     const target = parseAuthority(req.url, 443)
     if (!target) {
-      clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+      endConnectWithError(clientSocket, 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
     const initialHead = head?.length ? head : null
     if ((initialHead?.length ?? 0) > MAX_CONNECT_EARLY_DATA_BYTES) {
-      clientSocket.end('HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n', () => {
-        if (!clientSocket.destroyed) clientSocket.destroy()
-      })
+      endConnectWithError(clientSocket, 'HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n')
       return
     }
 
@@ -1634,6 +1650,10 @@ export async function createBrowserGuardProxy({
       clientSocket.off('close', cleanupEarlyConnect)
       earlyChunks.length = 0
     }
+    function failConnect(payload) {
+      cleanupEarlyConnect()
+      endConnectWithError(clientSocket, payload)
+    }
     function onClientEarlyEnd() {
       clientEndedBeforeTunnel = true
       cleanupEarlyConnect()
@@ -1645,16 +1665,7 @@ export async function createBrowserGuardProxy({
       if (buf.length === 0) return
       if (earlyBytes + buf.length > MAX_CONNECT_EARLY_DATA_BYTES) {
         clientEndedBeforeTunnel = true
-        cleanupEarlyConnect()
-        if (!clientSocket.destroyed) {
-          if (clientSocket.writable && !clientSocket.writableEnded) {
-            clientSocket.end('HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n', () => {
-              if (!clientSocket.destroyed) clientSocket.destroy()
-            })
-          } else {
-            clientSocket.destroy()
-          }
-        }
+        failConnect('HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n')
         return
       }
       earlyBytes += buf.length
@@ -1674,7 +1685,7 @@ export async function createBrowserGuardProxy({
       }
       if (upstreamSocket.destroyed) {
         upstreamSocket.destroy()
-        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+        endConnectWithError(clientSocket, 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
         return
       }
       upstreamSocket.on('error', () => {
@@ -1721,16 +1732,14 @@ export async function createBrowserGuardProxy({
       const upstreamRoute = await resolveRoute('https:', target.host, targetUrl)
       if (isClientGone()) return
       if (upstreamRoute.kind === 'error') {
-        cleanupEarlyConnect()
-        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nX-DS-Bot-Proxy-Error: unsupported-upstream-proxy\r\nConnection: close\r\n\r\n')
+        failConnect('HTTP/1.1 502 Bad Gateway\r\nX-DS-Bot-Proxy-Error: unsupported-upstream-proxy\r\nConnection: close\r\n\r\n')
         return
       }
       const pinned = await resolveTargetForRoute(target.host, upstreamRoute)
       if (isClientGone()) return
       if (!pinned.ok) {
-        cleanupEarlyConnect()
         const line = pinned.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
-        clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
+        failConnect(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
         return
       }
 
@@ -1739,9 +1748,8 @@ export async function createBrowserGuardProxy({
         const pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
         if (isClientGone()) return
         if (!pinnedUpstream.ok) {
-          cleanupEarlyConnect()
           const line = pinnedUpstream.status === 403 ? '403 Forbidden' : '502 Bad Gateway'
-          clientSocket.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
+          failConnect(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
           return
         }
         try {
@@ -1756,9 +1764,10 @@ export async function createBrowserGuardProxy({
           })
           await bridgeConnectTunnel(tunnel.socket, tunnel.head)
         } catch (error) {
-          cleanupEarlyConnect()
           if (!isClientGone()) {
-            clientSocket.end(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+            failConnect(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+          } else {
+            cleanupEarlyConnect()
           }
         }
         return
@@ -1778,9 +1787,10 @@ export async function createBrowserGuardProxy({
         })
         await bridgeConnectTunnel(upstreamSocket, null)
       } catch (error) {
-        cleanupEarlyConnect()
         if (!isClientGone()) {
-          clientSocket.end(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+          failConnect(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+        } else {
+          cleanupEarlyConnect()
         }
       }
     } finally {
@@ -1813,6 +1823,9 @@ export async function createBrowserGuardProxy({
       // so literal metadata IPs also pass through the guard proxy (including from Web
       // Workers), while explicitly keeping localhost/*.localhost/127.0.0.1/[::1] direct for previews.
       bypass: '<-loopback>,localhost,.localhost,127.0.0.1,[::1]',
+    },
+    get activeSocketCount() {
+      return sockets.size
     },
     async close() {
       if (closed) return
