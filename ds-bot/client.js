@@ -97599,10 +97599,11 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
     return CATEGORIES2.filter(([id]) => present.has(id));
   }, [plugins]);
   (0, import_react93.useEffect)(() => {
+    if (!view || loading) return;
     if (category !== "all" && !availableCategories.some(([id]) => id === category)) {
       setCategory("all");
     }
-  }, [category, availableCategories]);
+  }, [view, loading, category, availableCategories]);
   const allVisibleBrowsers = (0, import_react93.useMemo)(
     () => plugins.filter((p) => p.slot === "browser" && p.id !== "builtin:readonly"),
     [plugins]
@@ -97642,7 +97643,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
   const showBrowserSection = (category === "all" || category === "browser") && browserList.length > 0;
   const searching = query.trim() !== "";
   const stageShownInMain = inMainView && showBrowserSection && !searching && Boolean(stagePlugin);
-  const browserSlotError = browserSlot?.status === "error" || browserSlot?.status === "unavailable" ? hostText(browserSlot.error || t("Active browser plugin failed to load.")) : null;
+  const browserSlotError = browserSlot?.status === "error" || browserSlot?.status === "unavailable" ? pluginErrorText(browserSlot.error || t("Active browser plugin failed to load.")) : null;
   const banners = [
     readOnly ? (0, import_react93.createElement)(
       "div",

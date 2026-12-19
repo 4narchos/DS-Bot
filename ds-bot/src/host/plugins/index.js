@@ -53,7 +53,6 @@ const SYSTEM_BUNDLES = new Set([
   '@deepseek-ai/dsh-sdk-app',
   '@deepseek-ai/dsh-sdk-minimal',
   '@deepseek-ai/dsh-experimental-voice-input-bundle',
-  RESERVED_CUA_BUNDLE,
 ])
 
 // Slot-bound DSH bundles previously shipped in DS Bot's bundled catalog and later retired.
@@ -2355,7 +2354,10 @@ function oversizedConsentMessage(hashError) {
       }
       const bareKey = `dsh:${bundle.name}`
       const bareState = states.find(s => s.key === bareKey)
-      if (!foreignSharedBundle && bundle.enabled && bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
+      // Never record a Bot consent baseline for the Engine-managed CUA bundle so DSH
+      // updates do not cause DS Bot to disable an Engine-enabled Computer use bundle,
+      // while still enforcing kill-list, unverifiable, and legacy Bot consent drift checks.
+      if (!foreignSharedBundle && bundle.name !== RESERVED_CUA_BUNDLE && bundle.enabled && bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
         recordConsentBaseline(bareKey, bareState.fingerprint, 'baseline')
       }
       // Auto-re-enable only what enforcement itself disabled this session, once its
@@ -2458,7 +2460,7 @@ function oversizedConsentMessage(hashError) {
     const catalogEntries = peekCatalog().entries
     const bundle = cachedBundles.get(pkgName)
     if (!bundle || !bundle.enabled) return false
-    if (isSystemBundle(bundle, catalogEntries)) return false
+    if (isSystemBundle(bundle, catalogEntries) || bundle.name === RESERVED_CUA_BUNDLE) return false
     if (isPackageNeededByActiveUse(pkgName, { excludeSlot, catalogEntries })) return false
 
     const pending = pendingRestartPackages.get(pkgName)
@@ -3094,7 +3096,7 @@ function oversizedConsentMessage(hashError) {
         verified: entry.verified === true,
         featured: entry.featured === true,
         removable: Boolean(bundle?.removable || entry.custom),
-        updatable: Boolean(bundle?.updatable),
+        updatable: pkgName === RESERVED_CUA_BUNDLE ? false : Boolean(bundle?.updatable),
         supportsPerBot: slot === null && cleanPrefixes(entry.toolPrefixes).length > 0,
         supportsGrants: Boolean(nativeBacking?.supportsGrants),
         ...(slot === 'browser' ? browserSurfaceFor(entry.id, Boolean(nativeBacking?.controlsPane)) : {}),
@@ -3172,7 +3174,7 @@ function oversizedConsentMessage(hashError) {
 
     // D. Any remaining user-installed DSH bundles not already listed in catalog/custom/native
     for (const bundle of bundles.values()) {
-      if (matchedBundles.has(bundle.name) || isSystemBundle(bundle, catalogSnapshot.entries)) continue
+      if (matchedBundles.has(bundle.name) || isSystemBundle(bundle, catalogSnapshot.entries) || bundle.name === RESERVED_CUA_BUNDLE) continue
       const id = `dsh:${bundle.name}`
       if (seenIds.has(id)) continue
       seenIds.add(id)
@@ -3263,7 +3265,7 @@ function oversizedConsentMessage(hashError) {
     const store = pluginStore()
     let installedCount = builtinPlugins.size + nativePlugins.size
     for (const bundle of cachedBundles.values()) {
-      if (!isSystemBundle(bundle, peekCatalog().entries) && isBundleAvailable(bundle)) {
+      if (!isSystemBundle(bundle, peekCatalog().entries) && bundle.name !== RESERVED_CUA_BUNDLE && isBundleAvailable(bundle)) {
         installedCount += 1
       }
     }
@@ -3332,9 +3334,13 @@ function oversizedConsentMessage(hashError) {
       const previousTarget = desiredSlotTarget(cleanSlot)
       const previousMount = activeMounts.get(`slot:${cleanSlot}`)
       const catalogEntry = findKnownEntry(id)
-      if (catalogEntry && !findCustomEntry(id)) savePluginSnapshot(store, catalogEntry)
       const nativeDescriptor = nativePlugins.get(id)
         ?? (id.startsWith('provider:') ? nativePlugins.get(id.slice('provider:'.length)) : null)
+      const requestedPkg = catalogEntry?.install?.packageName ?? catalogEntry?.packageName ?? nativeDescriptor?.packageName ?? (id.startsWith('dsh:') ? id.slice('dsh:'.length) : null)
+      if (requestedPkg === RESERVED_CUA_BUNDLE || id === `dsh:${RESERVED_CUA_BUNDLE}`) {
+        throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+      }
+      if (catalogEntry && !findCustomEntry(id)) savePluginSnapshot(store, catalogEntry)
       let nextDshPkg = null
       let pmResult = null
       if ((id.startsWith('dsh:') || catalogEntry?.kind === 'dsh' || nativeDescriptor?.packageName) && pluginManager()) {
@@ -3344,6 +3350,9 @@ function oversizedConsentMessage(hashError) {
             ? cachedBundles.get(nativeDescriptor.packageName)
             : cachedBundles.get(id.slice('dsh:'.length)))
         nextDshPkg = bundle?.name ?? catalogEntry?.install?.packageName ?? catalogEntry?.packageName ?? nativeDescriptor?.packageName ?? id.slice('dsh:'.length)
+        if (nextDshPkg === RESERVED_CUA_BUNDLE || id === `dsh:${RESERVED_CUA_BUNDLE}`) {
+          throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+        }
         if (isBundleResolvable(bundle) && !bundle.enabled && typeof pluginManager().setBundleEnabled === 'function') {
           // The full activation gate rules before enablement starts the bundle's code:
           // the kill list first, then consent. A drifted or unverifiable bundle must
@@ -3792,7 +3801,19 @@ function oversizedConsentMessage(hashError) {
         const pm = pluginManager()
         // Removing a legacy Bot-side custom record for the reserved CUA bundle only
         // cleans up Bot state and never disables or uninstalls the Engine-managed bundle.
-        if (pkgName !== RESERVED_CUA_BUNDLE) {
+        if (pkgName === RESERVED_CUA_BUNDLE) {
+          const hasBotRecord = Boolean(
+            custom
+            || own(store.managedBundles, pkgName)
+            || own(store.enabled, targetId)
+            || own(store.consent, targetId)
+            || own(store.snapshots, targetId)
+            || Object.values(store.slots).includes(targetId),
+          )
+          if (!hasBotRecord) {
+            throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+          }
+        } else {
           if (bundle?.removable && pm && typeof pm.removeBundle === 'function') {
             removalResult = await pm.removeBundle(pkgName)
             if (removalResult?.application === 'failed' || removalResult?.application === 'cancelled') {
@@ -3858,6 +3879,9 @@ function oversizedConsentMessage(hashError) {
     const entry = findKnownEntry(targetId)
     const bundle = entry ? resolveDshBundleForEntry(entry) : cachedBundles.get(targetId.replace(/^dsh:/, ''))
     if (!bundle) throw Object.assign(new Error('Installed plugin bundle not found.'), { code: 'bot/not-found' })
+    if (bundle.name === RESERVED_CUA_BUNDLE) {
+      throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+    }
 
     let targetVersion = version ? String(version).trim() : ''
     if (!targetVersion && typeof pm.listVersions === 'function') {
@@ -4116,6 +4140,12 @@ function oversizedConsentMessage(hashError) {
     if (spec.activationKind === 'builtin') {
       // Built-in plugins are trusted by default; consent is a no-op rather than an error.
       return { granted: true, fingerprint: null, view: await buildPluginsView() }
+    }
+    const specPkg = spec.activationKind === 'dsh'
+      ? (spec.bundle?.name ?? spec.entry?.install?.packageName ?? spec.entry?.packageName ?? null)
+      : (spec.descriptor?.packageName ?? null)
+    if (specPkg === RESERVED_CUA_BUNDLE || targetId === `dsh:${RESERVED_CUA_BUNDLE}`) {
+      throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
     }
     // Explicit approval opts into a full unbounded content hash so oversized trees
     // are completely walked (catching any escaping symlink or unreadable file past
@@ -4535,6 +4565,13 @@ function oversizedConsentMessage(hashError) {
       const cached = cachedBundles.get(pkg)
       return cached ? isSystemBundle(cached, catalogEntries) : false
     },
+    isReservedCuaPackage: (pkgOrBundle) => {
+      if (!pkgOrBundle) return false
+      const pkg = typeof pkgOrBundle === 'object' ? String(pkgOrBundle.name ?? '').trim() : String(pkgOrBundle).trim()
+      if (!pkg) return false
+      return pkg === RESERVED_CUA_BUNDLE || registrySpecPackageName(pkg) === RESERVED_CUA_BUNDLE
+    },
+    reservedCuaError: RESERVED_CUA_ERROR,
     resolveCatalogIdForPackage: pkg => findCatalogDshByPackage(String(pkg ?? '').trim(), peekCatalog().entries)?.id ?? null,
     packageNameForSpec: spec => registrySpecPackageName(String(spec ?? '').trim()) ?? null,
     inferredSlotForSpec: (spec) => {

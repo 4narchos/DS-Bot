@@ -902,10 +902,11 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
   }, [plugins])
 
   useEffect(() => {
+    if (!view || loading) return
     if (category !== 'all' && !availableCategories.some(([id]) => id === category)) {
       setCategory('all')
     }
-  }, [category, availableCategories])
+  }, [view, loading, category, availableCategories])
 
   // `builtin:readonly` is the internal read-only fallback when Bot Browser is turned off
   // or fails — hide it from installed counts and the browser tile grid so users see one
@@ -960,7 +961,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
   const searching = query.trim() !== ''
   const stageShownInMain = inMainView && showBrowserSection && !searching && Boolean(stagePlugin)
   const browserSlotError = browserSlot?.status === 'error' || browserSlot?.status === 'unavailable'
-    ? hostText(browserSlot.error || t('Active browser plugin failed to load.'))
+    ? pluginErrorText(browserSlot.error || t('Active browser plugin failed to load.'))
     : null
 
   const banners = [

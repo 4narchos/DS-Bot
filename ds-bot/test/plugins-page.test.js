@@ -1114,4 +1114,55 @@ test('PluginsPage omits redundant category chips when only Browser exists and ke
   legacyTree = legacyMount.draw()
   assert.equal(findAll(legacyTree, n => n.type === 'button' && n.props?.role === 'switch').length, 0, 'no dead switch in detail hero either')
   assert.ok(findAll(legacyTree, n => n.type === 'button' && textOf(n) === 'Remove').length === 1, 'Remove stays available in Details')
+
+  // Browser slot raw 'unsupported-platform' error code is formatted via pluginErrorText.
+  const rawSlotErrView = {
+    ...browserOnlyView,
+    slots: { browser: { active: 'builtin:readonly', desired: 'dsh:mac-browser', status: 'error', error: 'unsupported-platform' } },
+  }
+  const slotErrMount = mountPluginsPage({ view: rawSlotErrView })
+  slotErrMount.draw()
+  await flush()
+  const slotErrTree = slotErrMount.draw()
+  assert.match(textOf(slotErrTree), /Not supported on this platform\./)
+  assert.doesNotMatch(textOf(slotErrTree), /unsupported-platform/)
+
+  // Selecting a category that later disappears on reload resets cleanly to All,
+  // while never resetting prematurely while loading.
+  const toolsView = {
+    ...browserOnlyView,
+    plugins: [
+      ...browserOnlyView.plugins,
+      {
+        id: 'mcp:linear', name: 'Linear', description: 'Track issues',
+        category: 'tools', slot: null, kind: 'mcp', installed: true, enabled: true, active: true, status: 'ready',
+      },
+    ],
+  }
+  let currentListView = toolsView
+  const toolsMount = mountPluginsPage({
+    actions: {
+      pluginsList: async () => currentListView,
+      pluginsCatalogRefresh: async () => currentListView,
+    },
+  })
+  toolsMount.draw()
+  await flush()
+  let toolsTree = toolsMount.draw()
+  const toolsBtn = findAll(toolsTree, n => n.type === 'button' && textOf(n) === 'Tools')[0]
+  assert.ok(toolsBtn, 'Tools category pill renders when a tools plugin exists')
+  toolsBtn.props.onClick()
+  toolsTree = toolsMount.draw()
+  assert.equal(findAll(toolsTree, n => n.type === 'button' && textOf(n) === 'Tools')[0]?.props?.['aria-pressed'], true)
+  assert.match(textOf(toolsTree), /Linear/)
+  currentListView = browserOnlyView
+  const refreshBtn = findAll(toolsTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Refresh')[0]
+  assert.ok(refreshBtn)
+  refreshBtn.props.onClick()
+  await flush()
+  await flush()
+  toolsMount.draw()
+  toolsTree = toolsMount.draw()
+  assert.match(textOf(toolsTree), /Bot Browser/, 'disappeared category resets cleanly back to All')
+  assert.equal(findAll(toolsTree, n => n.props?.className === 'bt-plg-cats').length, 0)
 })

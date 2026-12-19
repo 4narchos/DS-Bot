@@ -3468,4 +3468,92 @@ test('host plugins view excludes @deepseek-ai/dsh-cua-bundle, filters uninstalle
   assert.equal(h.rt.state.plugins.custom['dsh:@deepseek-ai/dsh-cua-bundle'], undefined, 'legacy custom Bot entry deleted')
   assert.deepEqual(removedReserved, [], 'removing legacy custom entry must not uninstall Engine CUA bundle')
   assert.deepEqual(pmCalls, [], 'removing legacy custom entry must not disable Engine CUA bundle')
+
+  // Without any Bot-owned record, plugins-remove / plugins-slot-set / plugins-update / plugins-consent
+  // all refuse @deepseek-ai/dsh-cua-bundle cleanly with the Computer use guidance.
+  const removePlainRes = await h.call('plugins-remove', { id: 'dsh:@deepseek-ai/dsh-cua-bundle' })
+  assert.equal(removePlainRes.ok, false)
+  assert.match(String(removePlainRes.error?.message ?? removePlainRes.error ?? ''), /Settings → Tools → Computer use/)
+
+  const slotCuaRes = await h.call('plugins-slot-set', { slot: 'browser', id: 'dsh:@deepseek-ai/dsh-cua-bundle' })
+  assert.equal(slotCuaRes.ok, false)
+  assert.match(String(slotCuaRes.error?.message ?? slotCuaRes.error ?? ''), /Settings → Tools → Computer use/)
+
+  pm.updateBundle = async () => ({ application: 'applied' })
+  const updateCuaRes = await h.call('plugins-update', { id: 'dsh:@deepseek-ai/dsh-cua-bundle', version: '0.2.3' })
+  assert.equal(updateCuaRes.ok, false)
+  assert.match(String(updateCuaRes.error?.message ?? updateCuaRes.error ?? ''), /Settings → Tools → Computer use/)
+
+  const consentCuaRes = await h.call('plugins-consent', { id: 'dsh:@deepseek-ai/dsh-cua-bundle' })
+  assert.equal(consentCuaRes.ok, false)
+  assert.match(String(consentCuaRes.error?.message ?? consentCuaRes.error ?? ''), /Settings → Tools → Computer use/)
+
+  // Engine-managed CUA bundle stays enabled without writing a Bot consent baseline during reconcile.
+  pmCalls.length = 0
+  await h.rt.reconcilePlugins()
+  assert.equal(h.rt.state.plugins?.consent?.['dsh:@deepseek-ai/dsh-cua-bundle'], undefined, 'no Bot consent baseline recorded for Engine CUA bundle')
+  assert.deepEqual(pmCalls, [], 'Engine-enabled CUA bundle is not disabled by reconcile when healthy')
+})
+
+test('enforceBundleGateAlignment still enforces kill list on @deepseek-ai/dsh-cua-bundle without baseline-locking healthy Engine CUA', async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const cuaDir = mkdtempSync(join(tmpdir(), 'ds-bot-cua-kill-'))
+  t.after(() => rmSync(cuaDir, { recursive: true, force: true }))
+  writeFileSync(join(cuaDir, 'index.js'), 'export const rev = 1\n')
+
+  const disabled = []
+  let cuaEnabled = true
+  const pm = {
+    async listBundles() {
+      return [{
+        name: '@deepseek-ai/dsh-cua-bundle',
+        official: true,
+        availability: 'installation',
+        version: '0.2.2-rc.5',
+        enabled: cuaEnabled,
+        installed: true,
+        optional: true,
+        listedByDefault: false,
+        removable: false,
+        updatable: false,
+        dir: cuaDir,
+        rows: [],
+        overrides: [],
+      }]
+    },
+    async setBundleEnabled(name, enabled) {
+      disabled.push([name, enabled])
+      if (name === '@deepseek-ai/dsh-cua-bundle') cuaEnabled = enabled
+      return { changed: true, application: 'applied' }
+    },
+  }
+  const h = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
+    },
+    services: { pluginManager: pm },
+    config: {
+      pluginFetch: async () => Response.json({
+        schemaVersion: 1,
+        plugins: [],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'dsh:@deepseek-ai/dsh-cua-bundle', reason: 'critical cua vulnerability' }],
+        },
+      }),
+    },
+  })
+  t.after(() => h.stop())
+  await h.rt.load()
+  await h.call('plugins-list', { refresh: true })
+  await h.rt.reconcilePlugins()
+  assert.equal(cuaEnabled, false, 'kill-list rule must still disable @deepseek-ai/dsh-cua-bundle in the profile')
+  assert.ok(disabled.some(([name, enabled]) => name === '@deepseek-ai/dsh-cua-bundle' && enabled === false))
 })

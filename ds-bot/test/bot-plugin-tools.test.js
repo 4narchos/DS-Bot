@@ -720,3 +720,69 @@ test('set_bundle/remove_bundle propagate overridden, skip no-op prompts, and set
   assert.equal(unkRes.parsed.application, 'failed')
   assert.match(unkRes.parsed.error.diagnostic, /owning bundle/)
 })
+
+test('bridge returns truthful Computer use guidance for @deepseek-ai/dsh-cua-bundle and allows removing legacy custom records', async (t) => {
+  const env = startEnv({
+    bundles: [
+      {
+        name: '@deepseek-ai/dsh-cua-bundle',
+        version: '0.2.2-rc.5',
+        enabled: true,
+        installed: true,
+        removable: true,
+        optional: true,
+        rows: [{ rowId: 'cua-row', moduleName: '@deepseek-ai/dsh-cua-bundle', entryId: 'entry-cua' }],
+      },
+    ],
+    pmOverrides: {
+      plugins: [
+        { entryId: 'entry-cua', moduleName: '@deepseek-ai/dsh-cua-bundle', patchId: 'cua-row', enabled: true },
+      ],
+    },
+  })
+  t.after(env.stop)
+  await env.rt.load()
+
+  // install_bundle, set_bundle, set_plugin, and non-custom remove_bundle all return
+  // truthful Computer use guidance (not "host system bundle") without requesting approval.
+  const installRes = await env.invokePluginManager({ action: 'install_bundle', target: '@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5' })
+  assert.equal(installRes.parsed.application, 'failed')
+  assert.equal(installRes.parsed.error.code, 'management-required')
+  assert.match(installRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+  assert.doesNotMatch(installRes.parsed.error.diagnostic, /host system bundle/)
+
+  const setBundleRes = await env.invokePluginManager({ action: 'set_bundle', target: '@deepseek-ai/dsh-cua-bundle', enabled: false })
+  assert.equal(setBundleRes.parsed.application, 'failed')
+  assert.equal(setBundleRes.parsed.error.code, 'management-required')
+  assert.match(setBundleRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+
+  const setPluginRes = await env.invokePluginManager({ action: 'set_plugin', target: 'entry-cua', enabled: false })
+  assert.equal(setPluginRes.parsed.application, 'failed')
+  assert.equal(setPluginRes.parsed.error.code, 'management-required')
+  assert.match(setPluginRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+
+  const removePlainRes = await env.invokePluginManager({ action: 'remove_bundle', target: '@deepseek-ai/dsh-cua-bundle' })
+  assert.equal(removePlainRes.parsed.application, 'failed')
+  assert.equal(removePlainRes.parsed.error.code, 'management-required')
+  assert.match(removePlainRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // A legacy Bot-side custom record for @deepseek-ai/dsh-cua-bundle CAN be removed via remove_bundle
+  // (deleting only the Bot record without uninstalling or disabling Engine's CUA bundle).
+  env.rt.state.plugins.custom['dsh:@deepseek-ai/dsh-cua-bundle'] = {
+    id: 'dsh:@deepseek-ai/dsh-cua-bundle',
+    name: 'Legacy CUA',
+    kind: 'dsh',
+    packageName: '@deepseek-ai/dsh-cua-bundle',
+    install: { spec: '@deepseek-ai/dsh-cua-bundle', packageName: '@deepseek-ai/dsh-cua-bundle' },
+  }
+  await env.rt.save()
+
+  const removeLegacyRes = await env.invokePluginManager({ action: 'remove_bundle', target: 'dsh:@deepseek-ai/dsh-cua-bundle' })
+  assert.equal(removeLegacyRes.parsed.application, 'applied')
+  assert.equal(removeLegacyRes.parsed.changed, true)
+  assert.equal(env.approvalRequests.length, 1)
+  assert.equal(env.rt.state.plugins.custom['dsh:@deepseek-ai/dsh-cua-bundle'], undefined, 'legacy Bot record removed')
+  assert.equal(env.pm.calls.some(c => c.op === 'removeBundle' && c.name === '@deepseek-ai/dsh-cua-bundle'), false, 'Engine CUA bundle is not uninstalled')
+  assert.equal(env.pm.calls.some(c => c.op === 'setBundleEnabled' && c.name === '@deepseek-ai/dsh-cua-bundle'), false, 'Engine CUA bundle is not disabled')
+})
