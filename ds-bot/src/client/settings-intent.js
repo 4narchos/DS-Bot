@@ -1,23 +1,28 @@
-// Settings as one input (docs/plans/2026-12-18-settings-intent.md). The user says what
-// they want; the model picks the settings and values; the same pane of glass opens to show
-// them, closes to a drop once they are saved, and grows into a settings page for what has
-// no control of its own. A control the user moves by hand saves at once, like everywhere
-// else in Settings; what the model proposes waits for one Enter.
+// Settings is one window with one input (docs/plans/2026-12-18-settings-intent.md). The
+// user says what they want; the model picks the settings and values; the same pane of glass
+// opens to show them and closes to a drop once they are saved. The settings pages open in
+// that pane too, under the same input: typing there covers the page with what was found,
+// and clearing the words brings the page back. A control the user moves by hand saves at
+// once, like everywhere else in Settings; what the model proposes waits for one Enter.
 import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CloseIcon, SlidersIcon } from './icons.js'
+import { ArrowUpIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon, SlidersIcon } from './icons.js'
 import { BotAvatar, RoomAvatar } from './mark.js'
 import { ModelMenu } from './model-menu.js'
 import { isImeComposing } from './enter-key.js'
 import { triggerColorMorph } from './appearance.js'
 import { hostText, t } from './i18n.js'
-import { SPRING_POP, SPRING_TAP } from './motion.js'
+import { SPRING_POP, SPRING_SHAPE, SPRING_TAP } from './motion.js'
+import { changeNotify, useNotifyPrefs } from './notification-watcher.js'
+import { settingsOwnsKeyboard } from './overlay-hooks.js'
+import { isShortcutRecording } from './shortcuts-model.js'
+import { AccentSwatches, THEME_CARD_CSS, ThemeCard, useDarkMode } from './theme-card.js'
 import { Choice, InlineText, SelectMenu, SettingRow, Switch } from './ui/controls.js'
 import { Dialog } from './ui/dialog.js'
 import { LiquidSurface, LIQUID_CSS } from './ui/liquid.js'
 import { Slider } from './ui/slider.js'
 import { acceptValue } from '../shared/settings-intent.js'
-import { holdsSecret, intentCatalog, intentSpecs, planRows, previewRows, saveChanges, valueText } from './settings-intent-model.js'
+import { holdsSecret, intentCatalog, intentSpecs, namedPlace, planRows, previewRows, saveChanges, valueText } from './settings-intent-model.js'
 
 const PREVIEW_DELAY = 140
 const DONE_MS = 6_000
@@ -25,6 +30,12 @@ const DONE_MS = 6_000
 const AGREE_AFTER = 350
 const SLIDER_STEPS = 60
 const INPUT_HEIGHT = 60
+// Over a settings page there is room for a longer list than under the input alone.
+const PAGE_ROWS = 10
+const PHONE = 768
+
+const isMac = () => typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? '')
+const hasKeyboard = () => typeof window.matchMedia !== 'function' || !window.matchMedia('(pointer: coarse)').matches
 
 const viewport = () => ({ width: window.innerWidth, height: window.innerHeight })
 function useWindowSize() {
@@ -37,23 +48,41 @@ function useWindowSize() {
   return size
 }
 
-// The computer's own proxy, read once; it lives in the desktop shell, not in the team.
-function useProxy() {
-  const api = globalThis.dsBotApp?.proxy
+// The pane while the settings pages are open: one size for every page, the whole window at
+// phone width.
+function pagesBox({ width, height }) {
+  if (width <= PHONE) return { width, height, y: 0, radius: 0 }
+  const style = getComputedStyle(document.body)
+  const read = name => Number.parseFloat(style.getPropertyValue(name)) || 0
+  const tall = Math.min(820, height - 2 * Math.max(32, read('--bt-overlay-top')))
+  return { width: Math.min(1100, width - 48), height: tall, y: Math.round((height - read('--bt-chrome-top') - tall) / 2), radius: 26 }
+}
+
+// A value that lives outside the team's settings: read once the window opens, kept as saved.
+function useHeld(read, deps) {
   const [value, setValue] = useState(null)
   useEffect(() => {
-    if (!api) return undefined
     let live = true
-    void Promise.resolve(api.get()).then((info) => { if (live && info) setValue({ mode: info.mode ?? 'system', url: info.url ?? '', bypass: info.bypass ?? '' }) }, () => {})
+    void Promise.resolve().then(read).then((next) => { if (live && next) setValue(next) }, () => {})
     return () => { live = false }
-  }, [api])
-  return useMemo(() => (api && value ? {
-    value,
-    save: async (next) => {
-      const kept = await api.set(next)
-      setValue({ mode: kept?.mode ?? next.mode, url: kept?.url ?? next.url, bypass: kept?.bypass ?? next.bypass })
-    },
-  } : null), [api, value])
+  }, deps)
+  return [value, setValue]
+}
+
+const proxyOf = (info, before = {}) => ({ mode: info?.mode ?? before.mode ?? 'system', url: info?.url ?? before.url ?? '', bypass: info?.bypass ?? before.bypass ?? '' })
+/** The computer's proxy and notifications, the app's updates, and what it may report. */
+function useDevice({ actions, ownWindow, useUpdate }) {
+  const bridge = globalThis.dsBotApp
+  const [proxy, setProxy] = useHeld(() => bridge?.proxy?.get().then(proxyOf), [bridge])
+  const [telemetry, setTelemetry] = useHeld(() => actions.telemetryStatus?.(), [actions.telemetryStatus])
+  const notify = useNotifyPrefs()
+  const update = useUpdate?.(value => value)
+  return useMemo(() => ({
+    proxy: bridge?.proxy && proxy ? { value: proxy, save: async (next) => { setProxy(proxyOf(await bridge.proxy.set(next), next)) } } : null,
+    telemetry: telemetry && typeof actions.telemetryUpdate === 'function' ? { value: telemetry, save: async (patch) => { setTelemetry(await actions.telemetryUpdate(patch)) } } : null,
+    notify: ownWindow ? { on: notify.enabled === true, save: enabled => changeNotify({ enabled }) } : null,
+    updates: update?.source === 'app' ? update.ownApp : null,
+  }), [bridge, proxy, telemetry, notify, update, ownWindow, actions])
 }
 
 function ControlField({ control, value, models, roster, actions, set, disabled }) {
@@ -71,9 +100,10 @@ function ControlField({ control, value, models, roster, actions, set, disabled }
     const keep = (text) => { const accepted = acceptValue(control, text); if (accepted) set(accepted.value) }
     return h(InlineText, { label, className: 'bt-input bt-set-number', value: String(value), disabled, onSave: keep })
   }
+  if (control.swatches) return h(AccentSwatches, { value, fallback: control.fallback, disabled, pick: set })
   if (kind === 'color') {
     return h(Fragment, null,
-      value === null ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: () => set(null) }, t('Reset')),
+      control.nullable && value !== null ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: () => set(null) }, t('Reset')) : null,
       h('input', { type: 'color', className: 'bt-look-well', value: value ?? control.fallback, disabled, 'aria-label': label, onChange: event => set(event.target.value) }))
   }
   if (kind === 'model') {
@@ -87,6 +117,13 @@ function ControlField({ control, value, models, roster, actions, set, disabled }
   return h(InlineText, { label, className: 'bt-input bt-intent-text', value: value ?? '', placeholder: control.placeholder ?? t('Default'), required: control.required, maxLength: 200, disabled, onSave: text => set(text === '' ? null : text) })
 }
 
+// Themes are picked by how they look, not by their names.
+function ThemePicker({ control, value, set, disabled }) {
+  const dark = useDarkMode()
+  return h('div', { className: 'bt-look-themes', role: 'group', 'aria-label': control.label },
+    Object.entries(control.themes).map(([id, theme]) => h(ThemeCard, { key: id, id, theme, current: value, dark, disabled, pick: set })))
+}
+
 function ControlRow({ row, control, catalog, roster, actions, set, failure, disabled, order }) {
   const proposed = 'proposed' in row
   const value = proposed ? row.proposed : control.value
@@ -94,37 +131,44 @@ function ControlRow({ row, control, catalog, roster, actions, set, failure, disa
   const label = control.bot
     ? h('span', { className: 'bt-intent-bot' }, h(BotAvatar, { bot: control.bot, size: 22, badge: false, live: false }), h('span', null, `${control.bot.name} · ${control.label}`))
     : control.label
-  return h(SettingRow, {
+  const line = h(SettingRow, {
     label,
     hint: failure ? h('span', { className: 'bt-danger', role: 'alert' }, failure) : now,
     className: `bt-intent-row${control.kind === 'model' ? ' bt-set-model' : ''}${now ? ' bt-intent-new' : ''}`,
     settingId: `intent:${order}`,
-  }, h(ControlField, { control, value, models: catalog.models, roster, actions, set, disabled }))
+  }, control.themes ? null : h(ControlField, { control, value, models: catalog.models, roster, actions, set, disabled }))
+  return control.themes ? h(Fragment, null, line, h(ThemePicker, { control, value, set, disabled })) : line
 }
 
 function PlaceRow({ hit, roster, open }) {
   const face = hit.kind === 'bot' ? h(BotAvatar, { bot: hit.bot, size: 22, badge: false, live: false })
     : hit.kind === 'room' ? h(RoomAvatar, { room: hit.room, roster, size: 22 }) : null
-  return h('button', { type: 'button', className: 'bt-set-row bt-intent-row', onClick: () => open(hit) },
+  return h('button', { type: 'button', className: 'bt-set-row bt-intent-row bt-intent-place', onClick: () => open(hit) },
     face,
     h('span', { className: 'bt-set-copy' }, h('span', null, hit.title), hit.meta && hit.meta !== hit.title ? h('span', { className: 'bt-set-hint' }, hit.meta) : null),
     h('span', { className: 'bt-chevron' }, h(ChevronRightIcon)))
 }
 
+const FOCUSABLE = 'button:not(:disabled),input:not(:disabled),[tabindex="0"]'
+
 /**
  * @param {object} props
  * @param {object} props.context - what the search and the controls read: roster, actions, dsh, extra, pageAvailable, hasSurface
- * @param {(hit: object | null) => void} props.onOpen - grows into the settings pages, on a hit or on Overview
- * @param {{ width: number, height: number, top: number, radius: number } | null} props.growTo - the shape to grow into before the pages take over
- * @param {() => void} props.onGrown
+ * @param {(hit: object | null) => void} props.onOpen - opens the settings pages, on a hit or on Overview
+ * @param {null | ((view: { covered: boolean, leave: () => void }) => unknown)} props.pages - draws the open settings pages; `covered` while what was found lies over them
+ * @param {{ current: HTMLElement | null }} props.frameRef - the box that holds the input and the pages
+ * @param {{ current: { dismissTour?: () => void } | null }} props.pagesRef
  */
-export function SettingsIntent({ context: base, leaving = false, onOpen, onClose, growTo = null, onGrown }) {
-  const { roster, actions } = base
+export function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onClose, pages = null, frameRef, pagesRef }) {
+  const { roster, actions, dsh } = base
+  const paged = pages !== null
   const readOnly = Boolean(roster.readOnly)
-  const proxy = useProxy()
-  const context = useMemo(() => ({ ...base, proxy }), [base, proxy])
+  const dark = useDarkMode()
+  const device = useDevice({ actions, ownWindow: dsh?.ownWindow ?? (dsh === undefined), useUpdate })
+  const context = useMemo(() => ({ ...base, device, dark }), [base, device, dark])
   const catalog = useMemo(() => intentCatalog(context), [context])
   const screen = useWindowSize()
+  const [entry] = useState(paged ? 'pages' : 'input')
   const [text, setText] = useState('')
   // idle · preview (found while typing) · thinking · plan · saving · done
   const [phase, setPhase] = useState('idle')
@@ -132,18 +176,45 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
   const [note, setNote] = useState('')
   const [failures, setFailures] = useState({})
   const [done, setDone] = useState(null)
+  const dialog = useRef(null)
+  const barRef = useRef(null)
   const input = useRef(null)
+  const found = useRef(null)
   const asked = useRef({ text: '', at: 0, abort: null })
   const latest = useRef({})
-  latest.current = { context, catalog, phase, rows }
+  latest.current = { context, catalog, phase, rows, paged }
   const needsModel = catalog.models.length === 0 && typeof actions.providers === 'function'
 
   const toInput = useCallback((select = false) => {
     input.current?.focus({ preventScroll: true })
     if (select) input.current?.select()
   }, [])
-  useEffect(() => { if (!leaving && !growTo) toInput() }, [leaving, growTo, toInput])
+  useEffect(() => {
+    if (leaving) return
+    // Over the pages a touch screen would answer the focus with its keyboard.
+    if (paged && !hasKeyboard()) dialog.current?.focus({ preventScroll: true })
+    else toInput()
+  }, [leaving, toInput])
   useEffect(() => () => { asked.current.abort?.abort() }, [])
+  // ⌘K on a Mac, Ctrl+K elsewhere, goes to the input from anywhere in Settings. Ctrl+K on a
+  // Mac stays the text fields' delete-to-end.
+  useEffect(() => {
+    if (leaving) return undefined
+    const mac = isMac()
+    const onKeyDown = (event) => {
+      if (event.defaultPrevented || event.repeat || isImeComposing(event) || isShortcutRecording()) return
+      const modifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+      if (!modifier || event.altKey || event.shiftKey || (event.code !== 'KeyK' && String(event.key).toLowerCase() !== 'k')) return
+      if (!settingsOwnsKeyboard(dialog.current)) return
+      event.preventDefault()
+      event.stopPropagation()
+      // The walkthrough keeps the keyboard to its own card, so it ends first.
+      flushSync(() => { pagesRef?.current?.dismissTour() })
+      toInput(true)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [leaving, toInput, pagesRef])
 
   const show = (nextPhase, nextRows = [], nextNote = '') => {
     setFailures({})
@@ -151,6 +222,14 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
     setNote(nextNote)
     setPhase(nextPhase)
   }
+  const clear = useCallback(() => {
+    if (latest.current.phase === 'saving') return
+    asked.current.abort?.abort()
+    setText('')
+    setDone(null)
+    show('idle')
+  }, [])
+  const open = useCallback((hit) => { clear(); onOpen(hit) }, [clear, onOpen])
   // What the words already name shows up while the user is still typing.
   useEffect(() => {
     if (phase !== 'idle' && phase !== 'preview') return undefined
@@ -159,8 +238,8 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
     const timer = setTimeout(() => {
       // The request went out before the pause ended: its answer decides what shows.
       if (latest.current.phase !== 'idle' && latest.current.phase !== 'preview') return
-      const found = previewRows(wish, latest.current.context, latest.current.catalog)
-      show(found.length > 0 ? 'preview' : 'idle', found)
+      const hits = previewRows(wish, latest.current.context, latest.current.catalog, latest.current.paged ? PAGE_ROWS : undefined)
+      show(hits.length > 0 ? 'preview' : 'idle', hits)
     }, PREVIEW_DELAY)
     return () => clearTimeout(timer)
   }, [text])
@@ -172,7 +251,7 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
   // The input comes back with every shape that has one, and takes the keyboard again: one
   // Enter asks, the next one agrees.
   useEffect(() => {
-    if (leaving || (phase !== 'idle' && phase !== 'plan')) return
+    if (leaving || (phase !== 'idle' && phase !== 'plan') || (paged && phase === 'idle')) return
     toInput()
     const end = input.current?.value.length ?? 0
     input.current?.setSelectionRange(end, end)
@@ -190,11 +269,15 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
       show('plan', planRows((wish.includes('://') ? ['network-proxy-address'] : ['add-provider', 'secrets']).map(id => ({ id })), catalog), t('That looks like a key, so it was not sent to a model. Add it here:'))
       return
     }
+    // The name of a setting says where to go; there is nothing to think about.
+    const named = namedPlace(wish, catalog)
+    if (named !== undefined) { open(named); return }
     if (catalog.models.length === 0 || typeof actions.planSettings !== 'function') {
       fallBack(wish, needsModel ? t('Add a model and you can ask in your own words.') : '')
       return
     }
-    show('thinking')
+    // Over a page what was found stays in view while the model thinks.
+    show('thinking', paged ? rows.map(({ id, hit }) => ({ id, hit })) : [])
     let plan
     try {
       plan = await actions.planSettings({ text: wish, settings: intentSpecs(catalog), models: catalog.models.map(({ ref, name }) => ({ ref, name })) }, abort.signal)
@@ -207,7 +290,7 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
     const next = planRows(plan.items ?? [], latest.current.catalog)
     asked.current.at = Date.now()
     // One place to go and nothing to decide: go there.
-    if (next.length === 1 && !plan.note && latest.current.catalog.places.has(next[0].id)) { onOpen(latest.current.catalog.places.get(next[0].id)); return }
+    if (next.length === 1 && !plan.note && latest.current.catalog.places.has(next[0].id)) { open(latest.current.catalog.places.get(next[0].id)); return }
     show('plan', next, plan.note || (next.length === 0 ? t('No setting matches that yet.') : ''))
   }
 
@@ -235,6 +318,8 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
         return
       }
       setText('')
+      setRows([])
+      setNote('')
       setDone({ count: undo.length, undo })
       setPhase('done')
     })
@@ -260,10 +345,13 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
   }
 
   const stop = () => {
+    if (phase === 'saving') return
     if (phase === 'thinking') { asked.current.abort?.abort(); show('idle'); return }
+    // Over the pages the first Escape gives the page back, the next one closes.
+    if (paged) { if (text !== '' || rows.length > 0) { clear(); toInput() } else onClose(); return }
     if (phase === 'plan') { show('idle'); toInput(true); return }
     if (phase === 'done') { setDone(null); show('idle'); return }
-    if (phase !== 'saving') onClose()
+    onClose()
   }
   const submit = () => {
     if (phase === 'plan' && text.trim() === asked.current.text) {
@@ -272,15 +360,39 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
     }
     void ask()
   }
-  // Typing over a finished round starts the next one with the key just pressed.
+  const type = (value) => {
+    setText(value)
+    if (phase === 'done') { setDone(null); show('idle') }
+    // What was proposed is off the table; the rows stay until the new words are looked up.
+    if (phase === 'plan') show('preview', rows.map(({ id, hit }) => ({ id, hit })))
+  }
+  // Typing with nothing to type in goes to the input: over a finished round, after a click
+  // on a switch, on any settings page. The key just pressed is its first letter.
   const onKeyDownCapture = (event) => {
-    if (phase !== 'done' || event.metaKey || event.ctrlKey || event.altKey || (event.key.length !== 1 && event.key !== 'Process') || event.key === ' ') return
-    flushSync(() => { setDone(null); show('idle') })
-    toInput()
+    if (event.metaKey || event.ctrlKey || event.altKey || (event.key.length !== 1 && event.key !== 'Process') || event.key === ' ') return
+    if (phase === 'thinking' || phase === 'saving' || isShortcutRecording() || !settingsOwnsKeyboard(dialog.current)) return
+    if (dialog.current !== event.target && !dialog.current?.contains(event.target)) return
+    if (event.target.closest('input,textarea,select,[contenteditable],[role=listbox],[role=menu],.bt-tour-layer')) return
+    if (phase === 'done' && !paged) flushSync(() => { setDone(null); show('idle') })
+    toInput(true)
+  }
+  // The arrows walk from the input down the rows and back.
+  const walk = (event) => {
+    if ((event.key !== 'ArrowDown' && event.key !== 'ArrowUp') || isImeComposing(event)) return
+    const from = event.target.closest('.bt-intent-item')
+    if (from !== null && !event.target.matches('.bt-intent-place,[role=switch]')) return
+    const items = [...(found.current?.querySelectorAll('.bt-intent-item') ?? [])].map(item => item.querySelector(FOCUSABLE)).filter(Boolean)
+    const at = from === null ? -1 : items.findIndex(node => from.contains(node))
+    const next = at + (event.key === 'ArrowDown' ? 1 : -1)
+    if (next >= items.length || (from === null && next < 0)) return
+    event.preventDefault()
+    if (next < 0) toInput()
+    else items[next].focus()
   }
 
-  const open = rows.length > 0 || note !== ''
-  const drop = phase === 'thinking' || phase === 'done' || (phase === 'saving' && !open)
+  const filled = rows.length > 0 || note !== ''
+  const ready = text.trim() !== ''
+  const drop = !paged && (phase === 'thinking' || phase === 'done' || (phase === 'saving' && !filled))
   const full = Math.min(620, screen.width - 24)
   const dropRef = useRef(null)
   const [dropWidth, setDropWidth] = useState(220)
@@ -296,81 +408,110 @@ export function SettingsIntent({ context: base, leaving = false, onOpen, onClose
     return () => observer.disconnect()
   }, [drop, phase])
   const top = Math.round(Math.max(56, screen.height * 0.22))
-  const shape = growTo
-    ? { width: growTo.width, height: growTo.height, radius: growTo.radius, y: growTo.top }
-    : drop ? { width: dropWidth, height: 48, radius: 24, y: top + 6 }
-      : { width: full, radius: open || needsModel ? 26 : INPUT_HEIGHT / 2, y: top }
+  const box = paged ? pagesBox(screen) : null
+  const shape = box ?? (drop ? { width: dropWidth, height: 48, radius: 24, y: top + 6 }
+    : { width: full, radius: filled || needsModel ? 26 : INPUT_HEIGHT / 2, y: top })
 
-  const placeRow = id => h(PlaceRow, { hit: catalog.places.get(id), roster, open: onOpen })
+  const placeRow = hit => h(PlaceRow, { hit, roster, open })
   const rowNode = (row, index) => {
     const control = catalog.controls.get(row.id)
+    const hit = row.hit ?? catalog.places.get(row.id)
+    if (!control && !hit) return null
     return h('div', { key: row.id, className: 'bt-intent-item', style: { '--i': index } },
       control
-        ? h(ControlRow, { row, control, catalog, roster, actions, failure: failures[row.id], disabled: readOnly || phase === 'saving', order: row.id, set: value => setValue(row, control, value) })
-        : placeRow(row.id))
+        ? h(ControlRow, { row, control, catalog, roster, actions, failure: failures[row.id], disabled: readOnly || phase === 'saving' || phase === 'thinking', order: row.id, set: value => setValue(row, control, value) })
+        : placeRow(hit))
   }
-  const ready = text.trim() !== ''
+  const doneText = done?.undone ? t('Changed back') : done?.count === 1 ? t('1 setting changed') : t('{count} settings changed', { count: done?.count ?? 0 })
+  const doneLine = h(Fragment, null,
+    h('span', { className: 'bt-intent-ok', 'aria-hidden': true }, h(CheckIcon)),
+    h('span', null, doneText),
+    done?.undo?.length > 0 ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: undo }, t('Undo')) : null)
+  const round = (key, label, icon, rest) => h('button', { key, type: 'button', className: 'bt-round bt-intent-go', 'aria-label': label, title: label, ...rest }, h(icon))
+  const send = () => h('button', { key: 'go', type: 'submit', className: 'bt-round bt-intent-go', 'data-kind': 'send', 'aria-label': t('Send') }, h(ArrowUpIcon))
+
+  const askBar = h('form', { ref: barRef, className: 'bt-intent-ask', 'data-tour': 'search', onSubmit: (event) => { event.preventDefault(); submit() } },
+    h('span', { className: 'bt-intent-lead' }, paged
+      ? (filled ? round('back', t('Back'), ChevronLeftIcon, { disabled: phase === 'saving', onClick: () => { clear(); toInput() } }) : h(SearchIcon))
+      : null),
+    h('input', {
+      ref: input, className: 'bt-intent-input', value: text, autoComplete: 'off', spellCheck: false, enterKeyHint: 'go', readOnly: phase === 'saving' || phase === 'thinking',
+      placeholder: t('What would you like to change?'), 'aria-label': t('What would you like to change?'), 'aria-keyshortcuts': isMac() ? 'Meta+K' : 'Control+K',
+      onChange: event => type(event.target.value),
+      onKeyDown: (event) => { if (event.key === 'Enter' && (isImeComposing(event) || event.repeat)) event.preventDefault(); else walk(event) },
+    }),
+    paged
+      ? h(Fragment, null,
+          phase === 'done' ? h('span', { className: 'bt-intent-said', role: 'status' }, doneLine)
+            : ready ? (phase === 'plan' || phase === 'saving' || phase === 'thinking' ? null : send())
+              : h('kbd', { className: 'bt-intent-kbd', 'aria-hidden': true }, isMac() ? '⌘K' : 'Ctrl K'),
+          h('button', { key: 'close', type: 'button', className: 'bt-round bt-intent-go bt-settings-close', 'aria-label': t('Close settings'), title: t('Close settings'), onClick: onClose }, h(CloseIcon)))
+      : phase === 'plan' || phase === 'saving' ? round('drop', t('Cancel'), CloseIcon, { disabled: phase === 'saving', onClick: stop })
+        : ready ? send()
+          : round('all', t('All settings'), SlidersIcon, { onClick: () => open(null) }))
+
+  const list = filled || (needsModel && !paged)
+  const results = list ? h('div', { key: 'found', ref: found, className: paged ? 'bt-intent-found bt-intent-cover' : 'bt-intent-found', onKeyDown: walk },
+    h('div', { className: 'bt-intent-body', style: paged ? undefined : { maxHeight: Math.max(160, screen.height - top - INPUT_HEIGHT - 120) } },
+      note ? h('p', { className: 'bt-intent-note', role: 'status' }, note) : null,
+      rows.map(rowNode),
+      needsModel && !rows.some(row => row.id === 'add-provider') && catalog.places.has('add-provider') ? h('div', { className: 'bt-intent-item' }, placeRow(catalog.places.get('add-provider'))) : null),
+    proposals.length > 0 ? h('div', { className: 'bt-intent-foot' },
+      h('button', { type: 'button', className: 'bt-send bt-intent-apply', disabled: phase === 'saving' || readOnly, onClick: apply },
+        proposals.length === 1 ? t('Apply') : t('Apply {count}', { count: proposals.length }))) : null) : null
 
   return h(Dialog, {
     variant: 'console',
     scrim: 'none',
     frame: 'none',
     leaving,
+    dialogRef: dialog,
     label: t('Settings'),
     onClose: stop,
     onBackdrop: onClose,
     autoFocus: false,
     className: 'bt-intent',
     onKeyDownCapture,
-    dataAttrs: { 'data-shortcut-modal': 'settings', 'data-phase': phase, 'data-growing': growTo ? '' : undefined },
+    dataAttrs: { 'data-shortcut-modal': 'settings', 'data-phase': phase, 'data-entry': entry, 'data-pages': paged ? '' : undefined },
   },
-  h('style', { 'data-ds-bot': 'settings-intent' }, LIQUID_CSS + SETTINGS_INTENT_CSS),
+  h('style', { 'data-ds-bot': 'settings-intent' }, LIQUID_CSS + THEME_CARD_CSS + SETTINGS_INTENT_CSS),
   h('span', { className: 'bt-intent-aura', 'aria-hidden': true, style: { top: shape.y, width: Math.min(shape.width, full), height: drop ? 48 : INPUT_HEIGHT } }),
-  h(LiquidSurface, { ...shape, className: 'bt-intent-pane', onSettle: () => { if (growTo) onGrown?.() } },
-    growTo ? null : drop
+  h(LiquidSurface, { ...shape, follow: barRef, plain: paged, className: 'bt-intent-pane' },
+    drop
       ? h('div', { key: `drop:${phase}`, ref: dropRef, className: 'bt-intent-drop', role: 'status', style: { maxWidth: full } },
-          phase === 'done'
-            ? h(Fragment, null,
-                h('span', { className: 'bt-intent-ok', 'aria-hidden': true }, h(CheckIcon)),
-                h('span', null, done?.undone ? t('Changed back') : done?.count === 1 ? t('1 setting changed') : t('{count} settings changed', { count: done?.count ?? 0 })),
-                done?.undo?.length > 0 ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: undo }, t('Undo')) : null)
-            : h('span', { className: 'bt-shimmer' }, text.trim() || t('Saving…')))
-      : h('div', { key: 'sheet', className: 'bt-intent-sheet' },
-          h('form', { className: 'bt-intent-ask', onSubmit: (event) => { event.preventDefault(); submit() } },
-            h('input', {
-              ref: input, className: 'bt-intent-input', value: text, autoComplete: 'off', spellCheck: false, enterKeyHint: 'go', readOnly: phase === 'saving',
-              placeholder: t('What would you like to change?'), 'aria-label': t('What would you like to change?'),
-              onChange: (event) => { setText(event.target.value); if (phase === 'plan') show('idle') },
-              onKeyDown: (event) => { if (event.key === 'Enter' && (isImeComposing(event) || event.repeat)) event.preventDefault() },
-            }),
-            phase === 'plan' || phase === 'saving'
-              ? h('button', { key: 'drop', type: 'button', className: 'bt-round bt-intent-go', disabled: phase === 'saving', 'aria-label': t('Cancel'), title: t('Cancel'), onClick: stop }, h(CloseIcon))
-              : ready
-              ? h('button', { key: 'go', type: 'submit', className: 'bt-round bt-intent-go', 'data-kind': 'send', 'aria-label': t('Send') }, h(ArrowUpIcon))
-              : h('button', { key: 'all', type: 'button', className: 'bt-round bt-intent-go', 'aria-label': t('All settings'), title: t('All settings'), onClick: () => onOpen(null) }, h(SlidersIcon))),
-          open || needsModel ? h('div', { className: 'bt-intent-body', style: { maxHeight: Math.max(160, screen.height - top - INPUT_HEIGHT - 120) } },
-            note ? h('p', { className: 'bt-intent-note', role: 'status' }, note) : null,
-            rows.map(rowNode),
-            needsModel && !rows.some(row => row.id === 'add-provider') && catalog.places.has('add-provider') ? h('div', { className: 'bt-intent-item' }, placeRow('add-provider')) : null) : null,
-          proposals.length > 0 ? h('div', { className: 'bt-intent-foot' },
-            h('button', { type: 'button', className: 'bt-send bt-intent-apply', disabled: phase === 'saving' || readOnly, onClick: apply },
-              proposals.length === 1 ? t('Apply') : t('Apply {count}', { count: proposals.length }))) : null)))
+          phase === 'done' ? doneLine : h('span', { className: 'bt-shimmer' }, text.trim() || t('Saving…')))
+      : h('div', { key: 'sheet', ref: frameRef, className: paged ? 'bt-intent-sheet bt-settings' : 'bt-intent-sheet', style: box ? { height: box.height } : undefined },
+          askBar,
+          paged ? pages({ covered: results !== null, leave: clear }) : null,
+          results)))
 }
 
 export const SETTINGS_INTENT_CSS = `
-.bt-ui-dialog-mask[data-variant=console]:has(>.bt-intent){background:color-mix(in srgb,var(--bt-main) 34%,transparent);animation:none}
-.bt-ui-dialog-mask[data-variant=console]>.bt-intent{position:absolute;inset:0;width:auto;height:auto;pointer-events:none}
+.bt-ui-dialog-mask[data-variant=console]:has(>.bt-intent){background:color-mix(in srgb,var(--bt-main) 58%,transparent);animation:none;transition:background-color .28s ease-out}
+.bt-ui-dialog-mask[data-variant=console]:has(>.bt-intent[data-pages]){background:color-mix(in srgb,rgba(0,0,0,.34) 46%,color-mix(in srgb,var(--bt-main) 58%,transparent))}
+.bt-ui-dialog-mask[data-variant=console]>.bt-intent{position:absolute;inset:0;width:auto;height:auto;pointer-events:none;outline:none}
+.bt-intent[data-pages] .bt-liquid-glass{background:color-mix(in srgb,var(--bt-sidebar) 82%,transparent)}
 .bt-intent-aura{position:absolute;left:50%;translate:-50% 0;border-radius:999px;background:linear-gradient(100deg,transparent 4%,color-mix(in srgb,var(--bt-accent) 42%,transparent) 30%,color-mix(in srgb,var(--bt-accent) 16%,transparent) 58%,color-mix(in srgb,var(--bt-accent) 34%,transparent) 80%,transparent 98%);filter:blur(16px);opacity:.7;transition:opacity .22s ease-out;animation:bt-fade .22s ease-out}
 .bt-intent:is([data-phase=thinking],[data-phase=done]) .bt-intent-aura{opacity:1}
-.bt-intent[data-growing] .bt-intent-aura,.bt-ui-dialog-mask[data-leaving] .bt-intent-aura{opacity:0}
+.bt-intent[data-pages] .bt-intent-aura,.bt-ui-dialog-mask[data-leaving] .bt-intent-aura{opacity:0}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-intent-aura{display:none}
-.bt-intent-pane{pointer-events:auto;animation:bt-intent-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
-.bt-ui-dialog-mask[data-leaving] .bt-intent-pane{scale:.94;transition:scale .16s ease}
+.bt-intent-pane{pointer-events:auto}
+.bt-intent[data-entry=input] .bt-intent-pane{animation:bt-intent-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
+.bt-intent[data-entry=pages] .bt-intent-pane{animation:bt-intent-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} backwards,bt-veil-in .2s ease-out}
+.bt-ui-dialog-mask[data-leaving] .bt-intent:not([data-pages]) .bt-intent-pane{scale:.94;transition:scale .16s ease}
 @keyframes bt-intent-in{from{scale:.72 .5}}
-.bt-intent-sheet{display:flex;flex-direction:column}
-.bt-intent-ask{display:flex;align-items:center;gap:8px;height:${INPUT_HEIGHT}px;padding:0 12px 0 24px;box-sizing:border-box}
+@keyframes bt-intent-rise{from{scale:.96}}
+.bt-intent-sheet{position:relative;padding-top:${INPUT_HEIGHT}px;box-sizing:border-box}
+.bt-intent-ask{position:absolute;z-index:1;top:0;left:50%;display:flex;align-items:center;gap:8px;height:${INPUT_HEIGHT}px;padding:0 12px 0 24px;box-sizing:border-box}
+.bt-intent-lead{flex:none;display:inline-flex;align-items:center;width:0;margin-right:-8px;color:var(--bt-ink-2);transition:width .22s ease-out}
+.bt-intent[data-pages] .bt-intent-lead{width:17px;margin-right:2px}
+.bt-intent-lead>svg{flex:none;width:17px;height:17px}
+.bt-intent-lead>.bt-round{width:30px;height:30px;margin:0 -7px}
 .bt-intent-input{flex:1;min-width:0;height:100%;padding:0;border:0;outline:none;background:none;color:var(--bt-ink);font:inherit;font-family:var(--bt-font);font-size:17px;line-height:24px}
 .bt-intent-input::placeholder{color:var(--bt-ink-2)}
+.bt-intent[data-phase=thinking] .bt-intent-input{color:transparent;background:linear-gradient(90deg,var(--bt-shimmer-base) 0% 25%,var(--bt-ink) 60%,var(--bt-shimmer-base) 75% 100%) 0 0/200% 100%;-webkit-background-clip:text;background-clip:text;animation:bt-shimmer 2.2s linear infinite}
+.bt-intent-kbd{flex:none;padding:0 6px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2);font:500 11px/20px var(--bt-mono)}
+.bt-intent-said{flex:none;display:inline-flex;align-items:center;gap:8px;font-size:13px;line-height:18px;color:var(--bt-ink);animation:bt-veil-in .2s ease-out}
 .bt-intent .bt-intent-go{border:0;background:transparent;color:var(--bt-ink-2);animation:bt-intent-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing}}
 .bt-intent .bt-intent-go:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-intent .bt-intent-go[data-kind=send]{background:var(--bt-accent);color:var(--bt-accent-ink)}
@@ -381,6 +522,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .b
 .bt-intent-item+.bt-intent-item{border-top:.5px solid var(--bt-line)}
 @keyframes bt-intent-row{from{translate:0 -8px}}
 .bt-intent-row.bt-set-row{border-radius:12px}
+.bt-intent-item>.bt-look-themes{grid-template-columns:repeat(auto-fill,minmax(104px,1fr));padding:0 16px 16px}
 .bt-intent-new .bt-set-copy>span:first-child{font-weight:600}
 .bt-intent-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-intent-text{width:240px;max-width:100%}
@@ -391,7 +533,21 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .b
 .bt-intent-drop>.bt-shimmer{overflow:hidden;text-overflow:ellipsis}
 .bt-intent-drop>.bt-soft{margin-right:-8px}
 .bt-intent-ok{display:inline-flex;color:var(--bt-green);animation:bt-intent-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing} .12s backwards}
-.bt-settings[data-arrived]{animation:bt-veil-in .22s ease-out}
-@media (prefers-reduced-motion:reduce){.bt-intent :is(.bt-intent-pane,.bt-intent-item,.bt-intent-go,.bt-intent-ok){animation:none}}
-body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-intent :is(.bt-intent-pane,.bt-intent-item,.bt-intent-go,.bt-intent-ok){animation:none}
+/* The settings pages in the pane: the rail lies on the glass, the page is a sheet of paper
+   on it. What was found while typing is another sheet over that one, on the same spot. */
+.bt-intent-sheet.bt-settings{display:grid;grid-template:${INPUT_HEIGHT}px minmax(0,1fr) / var(--bt-set-nav-w) minmax(0,1fr);width:100%;padding:0;border:0;border-radius:0;background:none;box-shadow:none;animation:none}
+.bt-intent-sheet :is(.bt-settings-rail,.bt-settings-main){animation:bt-fade .2s ease-out}
+.bt-intent-cover{grid-area:2/2;z-index:2;display:flex;flex-direction:column;min-height:0;margin:0 10px 10px 0;border-radius:16px;background:var(--bt-main);box-shadow:0 0 0 .5px var(--bt-line);animation:bt-veil-in .14s ease-out}
+.bt-intent-cover>.bt-intent-body{flex:1;min-height:0;padding:12px 16px}
+.bt-intent-cover>.bt-intent-foot{padding:12px 32px 20px;border-top:.5px solid var(--bt-line)}
+@media (max-width:768px){
+  .bt-intent-sheet.bt-settings{grid-template-columns:minmax(0,1fr)}
+  :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-intent-sheet.bt-settings{padding-top:var(--bt-modal-drag-h,0px)}
+  :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-intent[data-pages] .bt-intent-ask{top:var(--bt-modal-drag-h,0px)}
+  .bt-intent-cover{grid-area:2/1;margin:0;border-radius:0}
+  .bt-intent[data-pages] .bt-intent-ask{padding:0 10px 0 16px}
+  .bt-intent-kbd{display:none}
+}
+@media (prefers-reduced-motion:reduce){.bt-intent :is(.bt-intent-pane,.bt-intent-item,.bt-intent-go,.bt-intent-ok,.bt-intent-cover,.bt-settings-rail,.bt-settings-main){animation:none}}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-intent :is(.bt-intent-pane,.bt-intent-item,.bt-intent-go,.bt-intent-ok,.bt-intent-cover,.bt-settings-rail,.bt-settings-main){animation:none}
 `

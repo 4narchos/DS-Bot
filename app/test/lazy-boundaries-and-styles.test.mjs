@@ -645,7 +645,7 @@ test('reloadWindowSafely guards failed-send bar attachments when composer is emp
 test('SettingsPalette failure in SettingsDialog is caught locally without unmounting SettingsDialog', async () => {
   const { outputFiles } = await build({
     stdin: {
-      contents: "export { SettingsDialog } from './ds-bot/src/client/settings.js'",
+      contents: "export { SettingsPages as SettingsDialog } from './ds-bot/src/client/settings.js'",
       resolveDir: repoDir,
       loader: 'js',
     },
@@ -758,7 +758,7 @@ test('SettingsPalette failure in SettingsDialog is caught locally without unmoun
 
     await React.act(async () => {
       root.render(React.createElement(OuterBoundary, null,
-        React.createElement(SettingsDialog, { page: 'overview', roster, actions })))
+        React.createElement(SettingsDialog, { frameRef: { current: null }, page: 'overview', roster, actions })))
     })
 
     const searchBtn = container.querySelector('.bt-set-search')

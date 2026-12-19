@@ -161,7 +161,6 @@ export function SettingsDialog(props) {
     import('./settings-pages-lazy.js')
       .then((mod) => {
         mod.OverviewPage?.preload?.()
-        mod.SettingsPalette?.preload?.()
         mod.AppearancePage?.preload?.()
         mod.BotModelsPage?.preload?.()
         mod.ProvidersPage?.preload?.()

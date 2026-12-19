@@ -1,13 +1,11 @@
-import { Component, createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Component, createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isMainOf } from './sources.js'
-import { ApiIcon, BlocksIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CloseIcon, CompassIcon, ConnectorIcon, GlobeIcon, InfoIcon, KeyboardIcon, LayersIcon, MonitorIcon, OverviewIcon, PaletteIcon, PersonIcon, PhoneIcon, PlusIcon, PuzzleIcon, SearchIcon, SendIcon, ShieldIcon, SlidersIcon, TerminalIcon, WaveIcon, SETTINGS_ICONS } from './icons.js'
+import { ApiIcon, BlocksIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CompassIcon, ConnectorIcon, GlobeIcon, InfoIcon, KeyboardIcon, LayersIcon, MonitorIcon, OverviewIcon, PaletteIcon, PersonIcon, PhoneIcon, PlusIcon, PuzzleIcon, SearchIcon, SendIcon, ShieldIcon, SlidersIcon, TerminalIcon, WaveIcon, SETTINGS_ICONS } from './icons.js'
 import { IconAgentPresetOutlineMedium, IconArchiveOutlineMedium, IconSettingsOutlineMedium, IconUserOutlineMedium } from './dsh-primitives.js'
 import { AdminStar, BotAvatar, RoomAvatar } from './mark.js'
 import { AgentBadge } from './agent-badge.js'
 import { modelLine } from './bot-models-page.js'
-import { settingsOwnsKeyboard } from './overlay-hooks.js'
-import { Dialog } from './ui/dialog.js'
-export { settingsOwnsKeyboard }
+export { settingsOwnsKeyboard } from './overlay-hooks.js'
 import { Choice, Segmented, SelectMenu, SettingRow as SetRow, SettingSection as SetSection, Switch } from './ui/controls.js'
 import { useScrollFade } from './ui/scroll-fade.js'
 import { useGlide } from './motion.js'
@@ -20,12 +18,9 @@ import { ModelMenu } from './model-menu.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { isLocalRoute } from './agent-routes.js'
 import { noteClientError } from './diagnostics.js'
-import { requestWindowReload } from './reload-action.js'
 import { t } from './i18n.js'
 import { runningEnterMode } from './enter-key.js'
 import { PREFERENCE_ITEMS, SettingsPreferences } from './settings-preferences.js'
-import { isShortcutRecording } from './shortcuts-model.js'
-import { isImeComposing } from './enter-key.js'
 import { closeActiveQuotaPopover, warmClientQuotas } from './quota-strip.js'
 import {
   AboutPage,
@@ -54,17 +49,13 @@ import {
   ProvidersPage,
   SchedulesPage,
   SecretsPage,
-  SettingsPalette,
   ShortcutsPage,
   UsagePage,
 } from './settings-pages.js'
 
-const isMac = () => typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? '')
-
-
-// Settings dialog: a nav rail beside the page, with search on top. A domain with several
-// parts shows them as discrete tabs; every existing openSettings(page, id) route resolves
-// to its group and opens its tab directly.
+// The settings pages: a nav rail beside the page, under the window's one input
+// (settings-intent.js). A domain with several parts shows them as discrete tabs; every
+// existing openSettings(page, id) route resolves to its group and opens its tab directly.
 const NAV_GROUPS = [
   { id: 'overview', label: 'Overview', icon: 'overview', pages: [['overview', 'Overview']], section: 'top' },
   { id: 'account', label: 'Account', icon: 'account', pages: [['account', 'Account']], section: 'main' },
@@ -539,19 +530,6 @@ class PageBoundary extends Component {
   render() { return this.state.failed ? h('div', { className: 'bt-error', role: 'alert' }, t('This page could not be shown.')) : this.props.children }
 }
 
-// Isolates failures inside SettingsPalette (including lazy chunk errors) so the Settings
-// dialog stays open, the broken overlay dismisses cleanly, and retry works on reopen.
-class PaletteBoundary extends Component {
-  state = { failed: false }
-  static getDerivedStateFromError() { return { failed: true } }
-  componentDidCatch(error) {
-    console.error('ds-bot: settings palette failed', error)
-    noteClientError('settings-palette', error)
-    this.props.onError?.(error)
-  }
-  render() { return this.state.failed ? null : this.props.children }
-}
-
 // Where a part of a scrolling page sits, for the anchor row: the last part whose top
 // has passed the top of the box, or the last one once the box is scrolled to its end.
 function partAt(box) {
@@ -570,9 +548,15 @@ const reducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.
 // Level-2 typography so no duplicate outer heading ever stacks above it).
 const OWN_HEAD_PARTS = new Set(['groups', 'schedules', 'capabilities', 'feedback'])
 
-// While `leaving`, the dialog plays its exit and takes no input.
-// `arrival` is the search hit the Settings input grew into this dialog for: it opens in place, on that control.
-export function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh, arrival = null }) {
+/**
+ * The rail and the page, drawn into the Settings window (`frameRef`, its `.bt-settings` box).
+ * @param {object} props
+ * @param {boolean} [props.leaving] - the window plays its exit and takes no input
+ * @param {object | null} [props.arrival] - the hit the input opened the pages on, or sent them to
+ * @param {boolean} [props.covered] - what the input found lies over the page
+ * @param {() => void} [props.onMove] - every trip to a page, so the input lets go of its words
+ */
+export function SettingsPages({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh, arrival = null, covered = false, frameRef: dialogRef, handleRef, onMove, close: closeWindow = hostActions.closeSettings }) {
   // Warm host and client local-agent quota caches as soon as Settings opens so Models →
   // Local agents and Usage show readings with zero wait. The proxy below passes
   // `providers` through unchanged, so the host's own reference keys the effect.
@@ -584,8 +568,6 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     if (hostActions.providers !== undefined) warmClientQuotas()
   }, [leaving, hostActions.providers])
   const [error, setError] = useState('')
-  const [palette, setPalette] = useState(false)
-  const [paletteFailures, setPaletteFailures] = useState(0)
   const [advancedToken, setAdvancedToken] = useState(0)
   const [moreColorsToken, setMoreColorsToken] = useState(0)
   const [shortcutsResetToken, setShortcutsResetToken] = useState(0)
@@ -602,7 +584,6 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     setSearchSpot(null)
   }, [])
   const [tour, setTour] = useState(() => (!leaving && !arrival?.page && (!page || page === 'overview' || page === 'general' || page === 'guide') && !id && canAutoStartTour() ? { mode: 'full', nonce: 1 } : null))
-  const dialogRef = useRef(null)
   const scrollRef = useRef(null)
   const pluginsView = useRef(null)
   const tourNonceRef = useRef(1)
@@ -621,6 +602,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
   const [jump, setJump] = useState(0)
   const navigate = useMemo(() => (route, counted) => {
     const [nextPage = 'general', nextId = null] = route
+    onMove?.()
     const apply = () => {
       if (counted) setJump(count => count + 1)
       return hostActions.openSettings(...route)
@@ -636,29 +618,15 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     askedRef.current = { page: nextPage, id: nextId }
     transition.start(apply)
     return undefined
-  }, [hostActions, transition])
+  }, [hostActions, transition, onMove])
   const actions = useMemo(
     () => new Proxy(hostActions, { get: (target, key) => (key === 'openSettings' ? (...route) => navigate(route, false) : target[key]) }),
     [hostActions, navigate],
   )
   useLayoutEffect(() => { if (leaving) transition.cancel() }, [leaving, transition])
   const update = useUpdate?.(value => value) ?? {}
-  const close = useCallback(() => {
-    if (tourRef.current?.mode === 'full') markTourSeen()
-    transition.cancel()
-    actions.closeSettings()
-  }, [actions, transition])
-  const onEscape = useCallback(() => {
-    if (palette) { setPalette(false); return }
-    close()
-  }, [palette, close])
-  // Search sits over the page; a walkthrough under way ends when the user opens it, since
-  // the walkthrough keeps the keyboard to its own card.
-  const paletteRef = useRef(palette)
-  paletteRef.current = palette
   const startTour = useCallback((mode) => {
     closeActiveQuotaPopover()
-    setPalette(false)
     clearSearchHighlight()
     tourNonceRef.current += 1
     setTour({ mode, nonce: tourNonceRef.current })
@@ -667,35 +635,20 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     if (tourRef.current?.mode === 'full') markTourSeen()
     setTour(null)
   }, [])
-  const openPalette = useCallback(() => {
-    closeActiveQuotaPopover()
-    if (tourRef.current) dismissTour()
-    clearSearchHighlight()
-    setPalette(true)
-  }, [dismissTour, clearSearchHighlight])
-  // ⌘K on a Mac, Ctrl+K elsewhere, toggles search from anywhere in Settings. Ctrl+K on a
-  // Mac stays the text fields' delete-to-end.
+  // Closing Settings under a first walkthrough counts as having seen it.
+  const close = useCallback(() => { dismissTour(); closeWindow() }, [dismissTour, closeWindow])
+  useLayoutEffect(() => {
+    if (!handleRef) return undefined
+    handleRef.current = { dismissTour }
+    return () => { handleRef.current = null }
+  }, [handleRef, dismissTour])
+  // What the input found lies over the page: nothing on the page keeps pointing at itself.
   useEffect(() => {
-    if (leaving || typeof window === 'undefined') return undefined
-    const mac = isMac()
-    const onKeyDown = (event) => {
-      if (event.defaultPrevented || event.repeat || isImeComposing(event) || isShortcutRecording()) return
-      if (!settingsOwnsKeyboard(dialogRef.current)) return
-      const modifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
-      if (!modifier || event.altKey || event.shiftKey || (event.code !== 'KeyK' && String(event.key).toLowerCase() !== 'k')) return
-      event.preventDefault()
-      event.stopPropagation()
-      if (paletteRef.current) setPalette(false)
-      else openPalette()
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [leaving, openPalette])
+    if (!covered) return
+    closeActiveQuotaPopover()
+    clearSearchHighlight()
+  }, [covered, clearSearchHighlight])
   const go = useCallback((nextPage, nextId) => navigate(nextId === undefined ? [nextPage] : [nextPage, nextId], true), [navigate])
-  const navigateForTour = useCallback((nextPage) => {
-    setPalette(false)
-    go(nextPage)
-  }, [go])
   const [narrowNav, setNarrowNav] = useState(() => (typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 768px)').matches : false))
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
@@ -788,7 +741,6 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
 
   const pickHit = (hit) => {
     if (!hit) return
-    setPalette(false)
     if (tourRef.current) dismissTour()
     if (hit.expandAdvanced) {
       pendingAdvancedScroll.current = true
@@ -806,7 +758,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     else go(hit.page, hit.target)
   }
 
-  useEffect(() => { if (arrival?.page && !leaving) pickHit(arrival) }, [])
+  useEffect(() => { if (arrival?.page && !leaving) pickHit(arrival) }, [arrival])
 
   // Multi-part domains show a top bar: stacked domains share one scrolling page with
   // scroll-spy anchors, while `tabbed` domains (e.g. General / Shortcuts) switch discrete tabs.
@@ -1239,15 +1191,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
   // Over a domain's parts the error stays at the top of the view, whichever part failed.
   const errorLine = error
     ? h('div', { className: domainPages ? 'bt-error bt-set-error-pin' : 'bt-error', role: 'alert', style: domainPages ? undefined : { padding: 0 } },
-      h('span', null, error),
-      paletteFailures >= 2
-        ? h('button', {
-          type: 'button',
-          className: 'bt-soft bt-soft-sm',
-          style: { marginLeft: 8 },
-          onClick: () => { requestWindowReload({ onBlocked: (reason) => { setError(reason) } }) },
-        }, t('Reload window'))
-        : null)
+      h('span', null, error))
     : null
 
   const groupStatus = (groupId) => {
@@ -1383,7 +1327,6 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
           homeStatus: key => groupStatus(key),
           onHomeOpen: item => (item.page === 'dsh' ? goUser('dsh', item.id) : goUser(item.page)),
           onNavigate: goUser,
-          onSearch: openPalette,
           narrow: narrowNav,
           keyMissing,
         }) : null,
@@ -1414,22 +1357,8 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
         !parts && !atHome && !bot && !creatingBot && !room && !enginePlugins && !providerRoute && !section && !['account', 'general', 'appearance', 'plugins', 'usage'].includes(shown) ? partPage(shown) : null))
   }
 
-  return h(Dialog, {
-    variant: 'console',
-    size: 'xl',
-    leaving,
-    dialogRef,
-    label: t('Settings'),
-    onClose: onEscape,
-    onBackdrop: close,
-    className: 'bt-settings',
-    dataAttrs: { 'data-shortcut-modal': 'settings', 'data-home': atHome || undefined, 'data-arrived': arrival ? '' : undefined },
-  },
+  return h(Fragment, null,
       h('div', { className: 'bt-settings-rail' },
-        h('button', { type: 'button', className: 'bt-set-search', 'data-tour': 'search', 'aria-haspopup': 'dialog', 'aria-keyshortcuts': isMac() ? 'Meta+K' : 'Control+K', onClick: openPalette },
-          h(SearchIcon),
-          h('span', { className: 'bt-set-search-label' }, t('Search')),
-          h('kbd', { className: 'bt-set-kbd' }, isMac() ? '⌘K' : 'Ctrl K')),
         h('nav', { ref: nav.box, className: 'bt-settings-nav', 'aria-label': t('Settings pages') },
           h('span', { ref: nav.thumb, className: 'bt-thumb', 'aria-hidden': true }),
           topGroups.map(groupButton),
@@ -1442,7 +1371,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
           }, h('span', { className: 'bt-settings-icon', 'aria-hidden': true }, dshIcon(row, 16, section?.id === row.id)), h('span', { className: 'bt-settings-label' }, row.label))),
           h('span', { className: 'bt-settings-fill', 'aria-hidden': true }),
           lastGroups.map(groupButton))),
-      h('div', { className: 'bt-settings-main' },
+      h('div', { className: 'bt-settings-main', inert: covered },
         h('div', { className: 'bt-settings-head', 'data-parts': domainPages ? '' : undefined },
           back ? h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': back, title: back, onClick: goBack }, h(ChevronLeftIcon)) : null,
           h('h2', { key: bot?.id ?? (creatingBot ? 'new' : null) ?? room?.id ?? section?.id ?? providerRoute ?? (enginePlugins ? 'dsh' : activeGroup.id) }, bot?.name ?? room?.name ?? label),
@@ -1478,20 +1407,6 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
         usageOpened ? h('div', { key: 'usage', className: 'bt-settings-scroll bt-settings-usage', 'data-off': shown === 'usage' ? undefined : '', 'aria-hidden': shown === 'usage' ? undefined : true, inert: shown !== 'usage' },
           shown === 'usage' ? errorLine : null,
           h(PageBoundary, { reset: shown }, h(UsagePage, { roster, actions, focusId: usageFocus }))) : null),
-      h('button', { type: 'button', className: 'bt-settings-close', 'aria-label': t('Close settings'), onClick: close }, h(CloseIcon)),
-      palette && !leaving ? h(PaletteBoundary, {
-        onError: () => {
-          SettingsPalette.reset?.()
-          setPalette(false)
-          setPaletteFailures(count => count + 1)
-          setError(t('This page could not be shown.'))
-        },
-      }, h(SettingsPalette, {
-        roster, extra, dsh, icons: PAGE_ICONS, pageAvailable, hasSurface,
-        onPick: pickHit,
-        onClose: () => setPalette(false),
-        returnFocus: true,
-      })) : null,
       searchSpot && !tour && !leaving ? h('div', {
         className: 'bt-tour-spot bt-search-spot',
         'data-leaving': searchSpot.leaving ? '' : undefined,
@@ -1503,7 +1418,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
         currentPage: activePart ?? shown,
         dialogRef,
         hasProviders,
-        onNavigate: navigateForTour,
+        onNavigate: go,
         onDismiss: dismissTour,
       }))
 }

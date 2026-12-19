@@ -124,7 +124,7 @@ test('one sentence becomes rows, one Enter saves them together, and Undo takes t
 test('the answer to a request is not replaced by the search that ran while typing', async () => {
   let answer
   const ui = await open({ plan: () => new Promise((done) => { answer = done }) })
-  await ui.type('font size')
+  await ui.type('font size please')
   await ui.enter()
   assert.equal(ui.phase(), 'thinking')
   await ui.wait(250)
@@ -173,7 +173,7 @@ test('a key never reaches the model', async () => {
 
 test('without a model the input still finds settings by name', async () => {
   const ui = await open({ roster: makeRoster({ models: [] }) })
-  await ui.type('font size')
+  await ui.type('font size please')
   await ui.enter()
   assert.deepEqual(ui.asked, [])
   assert.equal(ui.phase(), 'plan')
@@ -182,7 +182,7 @@ test('without a model the input still finds settings by name', async () => {
 
 test('a failed request falls back to what the words name, with the reason', async () => {
   const ui = await open({ plan: () => { throw new Error('Out of quota') } })
-  await ui.type('font size')
+  await ui.type('font size please')
   await ui.enter()
   assert.deepEqual(ui.text('.bt-intent-note'), ['Out of quota'])
   assert.ok(ui.text('.bt-intent-item').length > 0)
@@ -214,8 +214,32 @@ test('one place to go opens its page; every page is one click away', async () =>
   assert.ok(all.$('.bt-settings'))
   await all.close()
   const direct = await open({ page: 'models' })
-  assert.equal(direct.$('.bt-intent'), null, 'a direct route skips the input')
+  assert.equal(direct.$('.bt-intent').dataset.entry, 'pages', 'a direct route opens on its page')
+  assert.ok(direct.$('.bt-settings') && direct.$('.bt-intent-input'), 'under the same input')
   assert.deepEqual([['overview', null], [undefined, undefined], ['guide', null], ['models', null], ['overview', 'x']].map(args => isFrontPage(...args)), [true, true, true, false, false])
+})
+
+test('typing over a page covers it with what was found, and Escape gives the page back before it closes', async () => {
+  const ui = await open({ page: 'appearance' })
+  await ui.type('show thinking')
+  await ui.wait(220)
+  assert.ok(ui.$('.bt-intent-cover .bt-intent-item'))
+  assert.ok(ui.$('.bt-settings-main'), 'the page stays underneath')
+  await ui.escape()
+  assert.equal(ui.$('.bt-intent-cover'), null)
+  assert.equal(ui.$('.bt-intent-input').value, '')
+  assert.equal(ui.closed(), 0)
+  await ui.escape()
+  assert.equal(ui.closed(), 1)
+})
+
+test('themes are picked by how they look, right in the list', async () => {
+  const ui = await open()
+  await ui.type('theme')
+  await ui.wait(220)
+  assert.ok(ui.text('.bt-intent-item .bt-look-theme').length > 1)
+  await ui.click('.bt-intent-item .bt-look-theme:not([data-on])')
+  assert.equal(typeof ui.saved[0]?.theme, 'string')
 })
 
 test('a read-only window shows the plan but saves nothing', async () => {
@@ -230,7 +254,7 @@ test('a read-only window shows the plan but saves nothing', async () => {
 
 test('the model reads every setting once, with its value, but never a password in one', () => {
   const proxy = { value: { mode: 'custom', url: 'http://me:hunter2secret@proxy.test:8080', bypass: '' }, save() {} }
-  const context = { roster: makeRoster(), actions: {}, extra: [], hasSurface: true, pageAvailable: () => true, proxy }
+  const context = { roster: makeRoster(), actions: {}, extra: [], hasSurface: true, pageAvailable: () => true, device: { proxy } }
   const specs = intentSpecs(intentCatalog(context))
   assert.equal(new Set(specs.map(spec => spec.id)).size, specs.length)
   assert.equal(specs.find(spec => spec.id === 'font-size').value, 14)

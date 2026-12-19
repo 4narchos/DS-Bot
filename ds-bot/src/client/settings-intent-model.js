@@ -8,7 +8,7 @@ import { isLocalRoute } from './agent-routes.js'
 import { runningEnterMode } from './enter-key.js'
 import { t } from './i18n.js'
 import { settingEntries, searchHits } from './settings-palette.js'
-import { effectsOf, flatWidthOf, layoutOf, MESSAGE_WIDTH, thinkingShown, themesOf, widthOf } from './themes.js'
+import { effectsOf, flatWidthOf, layoutOf, MESSAGE_WIDTH, moveBasics, thinkingShown, themesOf, widthOf } from './themes.js'
 
 // How many rows a half-typed sentence may bring up; a finished request shows all it needs.
 const PREVIEW_ROWS = 5
@@ -24,12 +24,45 @@ export function mergeParts(parts) {
   return out
 }
 
+// The colors of the theme in use, for the mode on screen. A built-in theme stays as it is:
+// the first change puts a copy in use, and setting the old colors again drops that copy.
+const THEME_COLORS = { bg: ['colors-bg', 'Background color'], text: ['colors-text', 'Text color'], sidebar: ['colors-sidebar', 'Sidebar'], bubble: ['colors-bubble', 'Bubble'], card: ['colors-card', 'Card'], user: ['colors-user-bubble', 'Your bubble'], userText: ['colors-user-text', 'Your bubble text'] }
+function themeColors({ prefs, themes, mode, actions }) {
+  const id = themes[prefs.theme] ? prefs.theme : 'deepseek'
+  const theme = themes[id]
+  let copy
+  return {
+    key: 'theme-colors',
+    save: (changes) => {
+      const picked = Object.assign({}, ...changes)
+      let colors = theme[mode]
+      const basics = Object.fromEntries(['bg', 'text'].filter(key => picked[key]).map(key => [key, picked[key]]))
+      if (Object.keys(basics).length > 0) colors = moveBasics(colors, basics)
+      // A color set on its own is where the background and text move it from next time.
+      if (Object.keys(picked).some(key => key !== 'bg' && key !== 'text')) {
+        const { base: _base, ...rest } = colors
+        colors = { ...rest, ...picked }
+      }
+      if (!theme.own && Object.keys(picked).every(key => picked[key] === theme[mode][key])) {
+        return actions.setPrefs({ theme: id, ...(copy ? { themes: { [copy]: null } } : {}) })
+      }
+      if (!theme.own) copy ??= `my-${Date.now().toString(36)}`
+      const label = theme.own ? theme.label : t('{name} (mine)', { name: t(theme.label) })
+      const next = { label, light: { ...theme.light }, dark: { ...theme.dark }, [mode]: colors }
+      return actions.setPrefs({ themes: { [copy ?? id]: next }, theme: copy ?? id })
+    },
+  }
+}
+
 /**
  * Every control the input can draw right now, by id. Ids are the search entries' own.
- * @param {{ roster: any, actions: any, dsh?: any, proxy?: { value: any, save: Function } | null }} context
+ * `device` holds what lives outside the team's settings and is read once the window opens:
+ * the computer's proxy, its notifications, the app's updates and what it may report.
+ * @param {{ roster: any, actions: any, dsh?: any, dark?: boolean, device?: { proxy?: { value: any, save: Function } | null, notify?: { on: boolean, save: Function } | null, telemetry?: { value: any, save: Function } | null, updates?: any } }} context
  * @returns {Map<string, any>}
  */
-export function settingControls({ roster, actions, dsh, proxy = null }) {
+export function settingControls({ roster, actions, dsh, dark = false, device = {} }) {
+  const { proxy = null, notify = null, telemetry = null, updates = null } = device
   const ownWindow = dsh?.ownWindow ?? (dsh === undefined)
   const prefs = roster.prefs ?? {}
   const look = readAppearance(prefs.appearance)
@@ -48,9 +81,15 @@ export function settingControls({ roster, actions, dsh, proxy = null }) {
   const themes = themesOf(prefs)
   pref('theme-picker', 'Theme', 'Appearance', {
     kind: 'choice', value: themes[prefs.theme] ? prefs.theme : 'deepseek', recolors: true,
-    options: Object.entries(themes).map(([id, theme]) => [id, theme.own ? theme.label : t(theme.label)]),
+    options: Object.entries(themes).map(([id, theme]) => [id, theme.own ? theme.label : t(theme.label)]), themes,
   }, theme => ({ theme }))
-  pref('accent', 'Accent', 'Appearance', { kind: 'color', value: prefs.accent ?? null, nullable: true, recolors: true, fallback: themes[prefs.theme]?.light.accent ?? themes.deepseek.light.accent }, accent => ({ accent }))
+  pref('accent', 'Accent', 'Appearance', { kind: 'color', value: prefs.accent ?? null, nullable: true, recolors: true, fallback: themes[prefs.theme]?.light.accent ?? themes.deepseek.light.accent, swatches: true }, accent => ({ accent }))
+  const mode = dark ? 'dark' : 'light'
+  const colorsBatch = themeColors({ prefs, themes, mode, actions })
+  for (const [key, [id, label]] of Object.entries(THEME_COLORS)) {
+    const value = (themes[prefs.theme] ?? themes.deepseek)[mode][key]
+    if (value) add(id, label, 'Theme colors', { kind: 'color', value, fallback: value, recolors: true, part: color => ({ [key]: color }), batch: colorsBatch })
+  }
   appearance('density', 'Density', { kind: 'choice', value: look.density ?? 'standard', options: [['compact', t('Compact')], ['standard', t('Standard')], ['roomy', t('Roomy')]] }, 'density')
   appearance('ui-font', 'Interface font', { kind: 'text', value: look.uiFont ?? null, nullable: true }, 'uiFont')
   appearance('code-font', 'Code font', { kind: 'text', value: look.codeFont ?? null, nullable: true }, 'codeFont')
@@ -101,6 +140,22 @@ export function settingControls({ roster, actions, dsh, proxy = null }) {
     add('computer-enabled', 'Let Bots use the computer', 'Tools', { kind: 'switch', value: roster.computer.enabled === true, part: value => value, batch: { key: 'computer', save: ([on]) => actions.computerSetEnabled(on) } })
   }
 
+  if (notify) add('notifications', 'Notifications', 'General', { kind: 'switch', value: notify.on, part: value => value, batch: { key: 'notify', save: async ([on]) => notify.save(on) } })
+  if (typeof updates?.autoUpdate === 'boolean' && typeof actions.setOwnAppAutoUpdate === 'function') {
+    add('auto-update', 'Automatic updates', 'Updates', { kind: 'switch', value: updates.autoUpdate, part: value => value, batch: { key: 'auto-update', save: ([on]) => actions.setOwnAppAutoUpdate(on) } })
+  }
+  if (typeof updates?.channel === 'string' && typeof actions.setOwnAppUpdateChannel === 'function') {
+    add('update-channel', 'Update channel', 'Updates', { kind: 'choice', value: updates.channel === 'alpha' ? 'alpha' : 'stable', options: [['stable', t('Stable')], ['alpha', t('Alpha')]], part: value => value, batch: { key: 'update-channel', save: ([channel]) => actions.setOwnAppUpdateChannel(channel) } })
+  }
+  if (telemetry && telemetry.value.envDisabled !== true) {
+    const accepted = telemetry.value.noticeAccepted === true
+    // Before the notice was answered, one switch turned on must not turn the other on too.
+    const batch = { key: 'telemetry', save: parts => telemetry.save(accepted ? mergeParts(parts) : { usage: false, errors: false, ...mergeParts(parts), noticeAccepted: true }) }
+    for (const [field, id, label] of [['usage', 'privacy-usage', 'Anonymous usage statistics'], ['errors', 'privacy-errors', 'Anonymous error reports']]) {
+      add(id, label, 'Privacy', { kind: 'switch', value: accepted && telemetry.value[field] === true, part: on => ({ [field]: on }), batch })
+    }
+  }
+
   for (const bot of roster.bots ?? []) {
     const profile = { key: `bot:${bot.id}`, save: parts => actions.updateBot(bot.id, mergeParts(parts)) }
     const flags = { key: `flags:${bot.id}`, save: parts => actions.setFlags(bot.id, mergeParts(parts)) }
@@ -122,14 +177,21 @@ export const intentModels = roster => (roster.models ?? []).filter(model => mode
 // A place to go, as the search palette describes it.
 const placeId = hit => (hit.kind === 'setting' || hit.kind === undefined ? hit.id : `go:${hit.id}`)
 
-/** Everything the window can show: its controls, then every other setting as a place to go. */
+/**
+ * Everything the window can show: its controls, every other setting as a place to go, and
+ * for each control the page it lives on (`homes`).
+ */
 export function intentCatalog(context) {
   const controls = settingControls(context)
   const places = new Map()
-  for (const entry of settingEntries(context)) if (!controls.has(entry.id) && !entry.isShortcut && !places.has(entry.id)) places.set(entry.id, entry)
+  const homes = new Map()
+  for (const entry of settingEntries(context)) {
+    if (controls.has(entry.id)) homes.set(entry.id, entry)
+    else if (!places.has(entry.id)) places.set(entry.id, entry)
+  }
   for (const bot of context.roster.bots ?? []) places.set(`go:bot:${bot.id}`, { id: `bot:${bot.id}`, kind: 'bot', bot, title: bot.name, meta: t('Bot settings'), page: 'bots', target: bot.id })
   for (const room of context.roster.rooms ?? []) places.set(`go:room:${room.id}`, { id: `room:${room.id}`, kind: 'room', room, title: room.name, meta: t('Group settings'), page: 'groups', target: room.id })
-  return { controls, places, models: intentModels(context.roster) }
+  return { controls, places, homes, models: intentModels(context.roster) }
 }
 
 const both = (source, shown) => (source && source !== shown ? `${source} (${shown})` : shown)
@@ -140,7 +202,7 @@ export function intentSpecs({ controls, places }) {
       id, kind, name: `${group}: ${both(source, label)}`, ...(typeof value === 'string' && holdsSecret(value) ? {} : { value }),
       ...(options ? { options } : {}), ...(kind === 'number' ? { min, max, step } : {}), ...(nullable ? { nullable } : {}),
     })),
-    ...[...places].map(([id, hit]) => ({ id, kind: 'open', name: hit.kind === 'bot' ? `Bot: ${hit.title}, all settings` : hit.kind === 'room' ? `Group chat: ${hit.title}, settings` : both(hit.label, hit.title) })),
+    ...[...places].filter(([, hit]) => !hit.isShortcut).map(([id, hit]) => ({ id, kind: 'open', name: hit.kind === 'bot' ? `Bot: ${hit.title}, all settings` : hit.kind === 'room' ? `Group chat: ${hit.title}, settings` : both(hit.label, hit.title) })),
   ]
 }
 
@@ -158,21 +220,48 @@ export function planRows(items, catalog) {
   return rows
 }
 
-/** What a half-typed sentence already names, found on this computer without a model. */
+const plain = text => String(text ?? '').toLowerCase().trim()
+const LATIN = /^[\x00-\x7f]+$/
+// "Switch to dark" and "换成月光" name a value, not a setting: the choice that has it counts.
+// Values that many settings share say nothing on their own.
+const COMMON = new Set(['system', 'standard', 'normal', 'full', 'off', 'custom', 'stable'])
+const names = (clause, word) => word.length >= 2 && (LATIN.test(word) ? new RegExp(`(?:^|[^a-z0-9])${word.replace(/[^a-z0-9 ]/g, '\\$&')}(?:$|[^a-z0-9])`).test(clause) : clause.includes(word))
+const byValue = (clause, controls) => [...controls.values()]
+  .filter(control => control.kind === 'choice' && control.options.some(([id, label]) => !COMMON.has(id) && (names(clause, plain(label)) || names(clause, plain(id)))))
+  .map(control => control.id)
+
+/**
+ * What a half-typed sentence already names, found on this computer without a model.
+ * Models and Bots the words name come as places, with the batch switch the search offers.
+ */
 export function previewRows(text, context, catalog, limit = PREVIEW_ROWS) {
-  const ids = []
+  const rows = []
   const clauses = String(text ?? '').split(CLAUSE).map(part => part?.trim()).filter(Boolean)
-  const found = clauses.map(clause => searchHits(clause, context))
+  // Wishes set apart by spaces alone find nothing as one phrase.
+  const phrases = clauses.flatMap(clause => (searchHits(clause, context).length > 0 ? [clause] : clause.split(/\s+/)))
+  const found = phrases.map(phrase => [
+    ...byValue(plain(phrase), catalog.controls).map(id => ({ id })),
+    ...searchHits(phrase, context).map(hit => ({ id: placeId(hit), hit })),
+  ])
   // One clause after another, best hit first, so every wish of a long sentence gets its row.
-  for (let depth = 0; ids.length < limit && found.some(hits => depth < hits.length); depth += 1) {
-    if (depth > 0 && clauses.length > 1) break
+  for (let depth = 0; rows.length < limit && found.some(hits => depth < hits.length); depth += 1) {
+    if (depth > 0 && found.length > 1) break
     for (const hits of found) {
-      const hit = hits[depth]
-      const id = hit === undefined || hit.isShortcut ? undefined : placeId(hit)
-      if (id !== undefined && !ids.includes(id) && ids.length < limit && (catalog.controls.has(id) || catalog.places.has(id))) ids.push(id)
+      const entry = hits[depth]
+      if (entry === undefined || rows.length >= limit || rows.some(row => row.id === entry.id)) continue
+      if (catalog.controls.has(entry.id) || catalog.places.has(entry.id)) rows.push({ id: entry.id })
+      else if (entry.hit !== undefined) rows.push({ id: entry.id, hit: entry.hit })
     }
   }
-  return ids.map(id => ({ id }))
+  return rows
+}
+
+/** The one setting or page these words are the exact name of. It needs no model to find. */
+export function namedPlace(text, { homes, places }) {
+  const name = plain(text)
+  if (name === '') return undefined
+  const hits = [...homes.values(), ...places.values()].filter(hit => plain(hit.title) === name || plain(hit.label) === name)
+  return hits.find(hit => hit.isPage) ?? hits[0]
 }
 
 export const holdsSecret = text => detectSecrets(String(text ?? '')).length > 0

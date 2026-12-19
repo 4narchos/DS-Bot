@@ -1,7 +1,8 @@
 // Liquid surface carrier (`LiquidSurface`, `LIQUID_CSS`): one pane of glass that changes
 // size with what it holds. Its width, height and corner each run their own spring, so a
 // change pours from one shape into the next instead of scaling a picture of it. The
-// content is laid out once at its final width and the glass opens over it.
+// content is laid out once at its final width and the glass opens over it; one element of
+// it (`follow`) can keep the pane's own width all the way, so it never leaves the glass.
 //
 // Where the browser can bend a backdrop (Chromium, full effects, not Windows), the rim
 // refracts what is behind it through a displacement map drawn for the pane's own size;
@@ -72,8 +73,10 @@ function mapUrl(width, height, radius) {
  * @param {number} props.radius - the corner at rest
  * @param {number} [props.height] - a fixed height, for a shape that is not the content's own
  * @param {number} [props.y] - how far the pane has moved down from its place
+ * @param {{ current: HTMLElement | null }} [props.follow] - an element inside that stays as wide as the pane while it moves
+ * @param {boolean} [props.plain] - no bent rim: on a pane this large it would cost a frame and show nothing
  */
-export function LiquidSurface({ width, height, radius, y = 0, className = '', children, onSettle, ...rest }) {
+export function LiquidSurface({ width, height, radius, y = 0, follow, plain = false, className = '', children, ...rest }) {
   const id = `bt-liquid-${useId().replace(/[^\w-]/g, '')}`
   const pane = useRef(null)
   const inner = useRef(null)
@@ -81,9 +84,17 @@ export function LiquidSurface({ width, height, radius, y = 0, className = '', ch
   const [refract] = useState(canRefract)
   const aim = useRef({ width, height, radius, y })
   aim.current = { width, height, radius, y }
-  const settled = useRef(onSettle)
-  settled.current = onSettle
+  const bends = refract && !plain
+  const bending = useRef(bends)
+  bending.current = bends
+  const wide = useRef(0)
   const springs = useRef(null)
+  const lead = () => {
+    const node = follow?.current
+    if (!node || wide.current === 0) return
+    node.style.width = `${wide.current}px`
+    node.style.marginLeft = `${-wide.current / 2}px`
+  }
   if (springs.current === null) {
     let drawn = ''
     const redraw = ({ w, h: tall, r }) => {
@@ -103,16 +114,23 @@ export function LiquidSurface({ width, height, radius, y = 0, className = '', ch
       // costs this box alone. A clip or a scale would cut or smear the rim and the shadow.
       node.style.width = `${w}px`
       node.style.height = `${tall}px`
-      node.style.setProperty('--bt-liquid-corner', `${Math.min(now.r, w / 2, tall / 2)}px`)
-      // Its own `translate`, so the pop's `scale` grows the pane in place and not its offset.
-      node.style.translate = `-50% ${now.y}px`
-      if (image.current) {
+      // Not a variable: one that is inherited would restyle everything the pane holds, each frame.
+      node.style.borderRadius = `${Math.min(now.r, w / 2, tall / 2)}px`
+      wide.current = w
+      lead()
+      // On the way its own `translate`, so the pop's `scale` grows the pane in place and not
+      // its offset. At rest a plain offset: a transform would trap what the content fixes to
+      // the window, like a menu.
+      if (node.hasAttribute('data-moving') !== moving) node.toggleAttribute('data-moving', moving)
+      node.style.translate = moving ? `-50% ${now.y}px` : 'none'
+      node.style.left = moving ? '50%' : `calc(50% - ${w / 2}px)`
+      node.style.top = moving ? '0' : `${now.y}px`
+      if (image.current && bending.current) {
         // On the way the last map stretches with the pane; at rest it is drawn for it.
         image.current.setAttribute('width', String(w))
         image.current.setAttribute('height', String(tall))
         if (!moving) redraw({ w, h: tall, r: now.r })
       }
-      if (!moving) settled.current?.()
     })
   }
   const pour = (jump = false) => {
@@ -127,6 +145,8 @@ export function LiquidSurface({ width, height, radius, y = 0, className = '', ch
     springs.current.set({ w, h: tall, r, y: top }, { w: SPRING_STRETCH, h: SPRING_SHAPE, r: SPRING_SHAPE, y: SPRING_SHAPE }, jump || before === null || reducedMotion() || reducedEffects())
   }
   useLayoutEffect(() => { pour() }, [width, height, radius, y])
+  // The element that follows can be a new one on any render.
+  useLayoutEffect(lead)
   useEffect(() => {
     const content = inner.current
     if (!content || typeof ResizeObserver !== 'function') return undefined
@@ -138,8 +158,8 @@ export function LiquidSurface({ width, height, radius, y = 0, className = '', ch
     ...rest,
     ref: pane,
     className: className ? `bt-liquid ${className}` : 'bt-liquid',
-    'data-refract': refract ? '' : undefined,
-    style: refract ? { '--bt-liquid-bend': `url(#${id})` } : undefined,
+    'data-refract': bends ? '' : undefined,
+    style: bends ? { '--bt-liquid-bend': `url(#${id})` } : undefined,
   },
   refract ? h('svg', { className: 'bt-liquid-defs', width: 0, height: 0, 'aria-hidden': true },
     h('filter', { id, x: 0, y: 0, width: '100%', height: '100%', colorInterpolationFilters: 'sRGB', primitiveUnits: 'userSpaceOnUse' },
@@ -147,18 +167,22 @@ export function LiquidSurface({ width, height, radius, y = 0, className = '', ch
       h('feDisplacementMap', { in: 'SourceGraphic', in2: 'rim', scale: BEND, xChannelSelector: 'R', yChannelSelector: 'G' }))) : null,
   h('span', { className: 'bt-liquid-glass', 'aria-hidden': true }),
   h('div', { className: 'bt-liquid-clip' },
-    h('div', { ref: inner, className: 'bt-liquid-in', style: { width } }, children)),
+    h('div', { ref: inner, className: 'bt-liquid-in', style: { width, marginLeft: -width / 2 } }, children)),
   h('span', { className: 'bt-liquid-rim', 'aria-hidden': true }))
 }
 
 export const LIQUID_CSS = `
-.bt-liquid{--bt-liquid-corner:24px;--bt-liquid-bend:opacity(1);position:absolute;left:50%;top:0;border-radius:var(--bt-liquid-corner);contain:layout;color:var(--bt-ink);box-shadow:var(--bt-island-shadow);will-change:width,height,translate}
+.bt-liquid{--bt-liquid-bend:opacity(1);position:absolute;left:50%;top:0;border-radius:24px;color:var(--bt-ink);box-shadow:var(--bt-island-shadow)}
+.bt-liquid[data-moving]{contain:layout;will-change:width,height,translate}
+.bt-liquid[data-moving] .bt-liquid-in{will-change:transform}
 .bt-liquid-defs{position:absolute}
 .bt-liquid-glass,.bt-liquid-rim,.bt-liquid-clip{position:absolute;inset:0;border-radius:inherit}
 .bt-liquid-glass{background:color-mix(in srgb,var(--bt-main) 72%,transparent);-webkit-backdrop-filter:blur(22px) saturate(180%);backdrop-filter:blur(22px) saturate(180%)}
 .bt-liquid[data-refract] .bt-liquid-glass{background:color-mix(in srgb,var(--bt-main) 56%,transparent);-webkit-backdrop-filter:blur(5px) var(--bt-liquid-bend) saturate(190%);backdrop-filter:blur(5px) var(--bt-liquid-bend) saturate(190%)}
-.bt-liquid-clip{overflow:hidden}
-.bt-liquid-in{position:absolute;left:50%;top:0;transform:translateX(-50%)}
+/* Not hidden: while the pane is smaller than its content, bringing something into view
+   would scroll the content off its place. */
+.bt-liquid-clip{overflow:clip}
+.bt-liquid-in{position:absolute;left:50%;top:0}
 .bt-liquid-rim{pointer-events:none;border:.5px solid var(--bt-island-rim);box-shadow:inset 0 1px 1px var(--bt-island-rim),inset 0 -1px 1px var(--bt-island-rim),inset 0 0 14px color-mix(in srgb,var(--bt-island-rim) 40%,transparent)}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-liquid-glass{background:var(--bt-main);-webkit-backdrop-filter:none;backdrop-filter:none}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-liquid-rim{background:none;border-color:var(--bt-line-2);opacity:1}
