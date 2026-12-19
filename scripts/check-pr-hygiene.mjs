@@ -1,0 +1,98 @@
+#!/usr/bin/env node
+// Executable Git & PR hygiene guard replacing prose rules in AGENTS.md / CONTRIBUTING.md:
+//   - Rejects `dev/*` branch names (conflicts with `dev` ref).
+//   - Rejects AI tool authorship or `Co-authored-by` trailers while permitting human GitHub noreply credits.
+//   - Rejects `CHANGELOG.md` edits on non-release PRs targeting `dev`.
+import { execFileSync } from 'node:child_process'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const AI_AUTHOR_RE = /\b(claude|anthropic|copilot|github-copilot|chatgpt|openai|gemini|antigravity|devin|cursor|codex|windsurf|aider|swe-agent)\b|noreply@anthropic\.com|copilot@github\.com/i
+const CO_AUTHOR_LINE_RE = /^\s*Co-authored-by:\s*(.+)$/gim
+
+export function validateBranchName(branch) {
+  const errors = []
+  if (typeof branch !== 'string' || !branch.trim()) return errors
+  const clean = branch.trim()
+  if (clean.startsWith('dev/')) {
+    errors.push(`Branch "${clean}" must not start with "dev/" (collides with refs/heads/dev)`)
+  }
+  return errors
+}
+
+export function validateCommitAuthorship(commits = []) {
+  const errors = []
+  for (const commit of commits) {
+    const id = commit.sha ? String(commit.sha).slice(0, 8) : 'commit'
+    for (const field of ['authorName', 'authorEmail', 'committerName', 'committerEmail']) {
+      const value = String(commit[field] ?? '')
+      if (value && AI_AUTHOR_RE.test(value)) {
+        errors.push(`${id}: AI tool found in ${field} ("${value}")`)
+      }
+    }
+    const body = String(commit.body ?? '')
+    CO_AUTHOR_LINE_RE.lastIndex = 0
+    let m
+    while ((m = CO_AUTHOR_LINE_RE.exec(body)) !== null) {
+      if (AI_AUTHOR_RE.test(m[1])) {
+        errors.push(`${id}: AI tool found in Co-authored-by trailer ("${m[1].trim()}")`)
+      }
+    }
+  }
+  return errors
+}
+
+export function validateChangelogGuard({ changedFiles = [], baseBranch = 'dev', isReleasePr = false } = {}) {
+  const errors = []
+  if (isReleasePr || baseBranch === 'main') return errors
+  if (changedFiles.includes('CHANGELOG.md')) {
+    errors.push('CHANGELOG.md must not be edited in non-release PRs targeting dev; put the user-visible one-liner in the PR Changelog field')
+  }
+  return errors
+}
+
+export function evaluatePrHygiene({ branch = '', baseBranch = 'dev', changedFiles = [], commits = [], isReleasePr = false } = {}) {
+  const errors = [
+    ...validateBranchName(branch),
+    ...validateCommitAuthorship(commits),
+    ...validateChangelogGuard({ changedFiles, baseBranch, isReleasePr }),
+  ]
+  return { ok: errors.length === 0, errors }
+}
+
+function readGitState(cwd, baseRef) {
+  const git = (args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+  const branch = git(['rev-parse', '--abbrev-ref', 'HEAD'])
+  const changedRaw = git(['diff', '--name-only', `${baseRef}...HEAD`])
+  const changedFiles = changedRaw ? changedRaw.split(/\r?\n/).filter(Boolean) : []
+  const logRaw = git(['log', `${baseRef}..HEAD`, '--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e'])
+  const commits = []
+  for (const rec of logRaw.split('\x1e')) {
+    const trimmed = rec.trim()
+    if (!trimmed) continue
+    const [sha, authorName, authorEmail, committerName, committerEmail, body = ''] = trimmed.split('\x1f')
+    commits.push({ sha, authorName, authorEmail, committerName, committerEmail, body })
+  }
+  return { branch, changedFiles, commits }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const args = process.argv.slice(2)
+  const opt = (flag, fallback) => {
+    const i = args.indexOf(flag)
+    return i >= 0 && args[i + 1] ? args[i + 1] : fallback
+  }
+  const cwd = resolve(opt('--cwd', process.cwd()))
+  const baseRef = opt('--base', 'origin/dev')
+  const baseBranch = opt('--base-branch', baseRef.replace(/^origin\//, ''))
+  const isReleasePr = args.includes('--release')
+  const state = readGitState(cwd, baseRef)
+  const result = evaluatePrHygiene({ ...state, baseBranch, isReleasePr })
+  if (result.ok) {
+    console.log(`OK: branch "${state.branch}" (${state.commits.length} commit(s), ${state.changedFiles.length} changed file(s)) passed PR hygiene.`)
+  } else {
+    console.error(`FAIL: PR hygiene found ${result.errors.length} issue(s):`)
+    for (const err of result.errors) console.error(`  - ${err}`)
+    process.exitCode = 1
+  }
+}

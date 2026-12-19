@@ -3470,7 +3470,12 @@ var init_zh = __esm({
       "Context usage: {pct}%": "上下文占用：{pct}%",
       "Context usage": "上下文占用",
       "Context": "上下文",
-      "Free": "剩余"
+      "Free": "剩余",
+      "Items": "项目",
+      "Previous": "上一项",
+      "The interface could not be shown": "无法显示界面",
+      "Preparing card…": "正在准备卡片…",
+      "Loading card…": "正在加载卡片…"
     };
     HOST_ERRORS = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "这些外观设置只能在电脑上修改：$1"],
@@ -8197,7 +8202,12 @@ var init_ja = __esm({
       "Task": "タスク",
       "Title": "タイトル",
       "Owner": "担当",
-      "Plugin": "プラグイン"
+      "Plugin": "プラグイン",
+      "Items": "項目",
+      "Previous": "前へ",
+      "The interface could not be shown": "インターフェースを表示できませんでした",
+      "Preparing card…": "カードを準備中…",
+      "Loading card…": "カードを読み込み中…"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -12893,7 +12903,12 @@ var init_ko = __esm({
       "Task": "작업",
       "Title": "제목",
       "Owner": "담당자",
-      "Plugin": "플러그인"
+      "Plugin": "플러그인",
+      "Items": "항목",
+      "Previous": "이전",
+      "The interface could not be shown": "인터페이스를 표시할 수 없습니다",
+      "Preparing card…": "카드 준비 중…",
+      "Loading card…": "카드 불러오는 중…"
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -17590,7 +17605,12 @@ var init_es = __esm({
       "Task": "Tarea",
       "Title": "Título",
       "Owner": "Responsable",
-      "Plugin": "Plugin"
+      "Plugin": "Plugin",
+      "Items": "Elementos",
+      "Previous": "Anterior",
+      "The interface could not be shown": "No se pudo mostrar la interfaz",
+      "Preparing card…": "Preparando tarjeta…",
+      "Loading card…": "Cargando tarjeta…"
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -22243,7 +22263,12 @@ var init_fr = __esm({
       "Task": "Tâche",
       "Title": "Titre",
       "Owner": "Responsable",
-      "Plugin": "Plugin"
+      "Plugin": "Plugin",
+      "Items": "Éléments",
+      "Previous": "Précédent",
+      "The interface could not be shown": "Impossible d’afficher l’interface",
+      "Preparing card…": "Préparation de la carte…",
+      "Loading card…": "Chargement de la carte…"
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -26939,7 +26964,12 @@ var init_de = __esm({
       "Task": "Aufgabe",
       "Title": "Titel",
       "Owner": "Zuständig",
-      "Plugin": "Plugin"
+      "Plugin": "Plugin",
+      "Items": "Einträge",
+      "Previous": "Zurück",
+      "The interface could not be shown": "Die Oberfläche konnte nicht angezeigt werden",
+      "Preparing card…": "Karte wird vorbereitet…",
+      "Loading card…": "Karte wird geladen…"
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
