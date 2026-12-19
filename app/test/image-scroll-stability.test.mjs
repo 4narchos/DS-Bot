@@ -1378,12 +1378,16 @@ test('DeliveredImage revalidates cached presented files via knownVersion (unchan
 
   let serverVersion = '1:2:100:1000'
   let serverDeleted = false
+  let serverEmpty = false
   const calls = []
   globalThis.__imgScrollCall = async (endpoint, body) => {
     calls.push({ endpoint, body })
     if (serverDeleted) throw Object.assign(new Error('This file is no longer available'), { code: 'bot/not-found' })
     if (body.offset === 0 && body.knownVersion && body.knownVersion === serverVersion) {
       return { unchanged: true, name: 'chart.png', mime: 'image/png', size: 100, version: serverVersion }
+    }
+    if (serverEmpty) {
+      return { name: 'chart.png', mime: 'image/png', bytes: '', size: 0, offset: 0, nextOffset: 0, version: serverVersion, done: true }
     }
     return {
       name: 'chart.png',
@@ -1433,7 +1437,23 @@ test('DeliveredImage revalidates cached presented files via knownVersion (unchan
     assert.ok(revoked.includes(urlV1), 'superseded v1 blob revoked after release')
     m3.unmount()
 
-    // 4. File deleted on disk: remount revalidates, receives bot/not-found, evicts cache and falls back to card.
+    // 4. File truncated to 0 bytes on disk: remount revalidates, receives 0-byte replacement, evicts cache and falls back to card.
+    serverVersion = '1:2:0:3000'
+    serverEmpty = true
+    const mTrunc = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
+    await flush()
+    assert.equal(mTrunc.host.querySelector('img'), null, '0-byte truncated file clears stale image preview')
+    assert.ok(mTrunc.host.querySelector('.dsb-file-card'), '0-byte truncated file falls back to file card')
+    assert.equal(previewImageCache.has('delivered:s-rev:12:0'), false, '0-byte truncated file evicted from previewImageCache')
+    mTrunc.unmount()
+
+    // 5. Re-populate v3, then file deleted on disk: remount revalidates, receives bot/not-found, evicts cache and falls back to card.
+    serverEmpty = false
+    serverVersion = '1:2:140:4000'
+    const mRepop = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
+    await flush()
+    assert.ok(mRepop.host.querySelector('img'), 'repopulated v3 image renders')
+    mRepop.unmount()
     serverDeleted = true
     const m4 = mount(h(DeliveredImage, { card, actionUrl, name: 'chart.png', description: '' }))
     await flush()

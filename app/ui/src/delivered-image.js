@@ -222,7 +222,8 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const initialTarget = presentedFileTarget(actionUrl)
   const cacheKey = initialTarget ? `delivered:${initialTarget.sessionId}:${initialTarget.seq}:${initialTarget.index}` : null
   const initialCached = cacheKey ? previewImageCache.peek(cacheKey) : null
-  const initialRev = cacheKey ? previewImageCache.peekRev(cacheKey) : null
+  const initialRevRef = useRef(null)
+  initialRevRef.current = cacheKey ? previewImageCache.peekRev(cacheKey) : null
   const [srcState, setSrcState] = useState(() => ({ key: cacheKey, url: initialCached }))
   const [loadedSrc, setLoadedSrc] = useState(initialCached)
   const [decodedSrc, setDecodedSrc] = useState(null)
@@ -248,7 +249,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       pinnedRef.current = { key: null, src: null, rev: null }
       return undefined
     }
-    const rev = previewImageCache.peekRev(cacheKey) ?? initialRev
+    const rev = previewImageCache.peekRev(cacheKey) ?? initialRevRef.current
     pinnedRef.current = { key: cacheKey, src, rev }
     return () => {
       if (pinnedRef.current.key === cacheKey && pinnedRef.current.src === src) {
@@ -256,7 +257,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       }
       release()
     }
-  }, [cacheKey, src, initialRev])
+  }, [cacheKey, src])
 
   useEffect(() => {
     const img = imgRef.current
@@ -283,6 +284,15 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       effectReleaseRef.current()
       effectReleaseRef.current = fn
     }
+    const evictStale = (knownVersion) => {
+      const sameRev = previewImageCache.peekRev(cacheKey) === knownVersion
+      if (sameRev) previewImageCache.delete(cacheKey)
+      if (sameRev || !previewImageCache.has(cacheKey)) {
+        imageSizeCache.delete(cacheKey)
+        setRelease(() => {})
+        if (alive) { setSrcState(nextKeyedUrl(cacheKey, null)); setLoadedSrc(null); setSettled(true) }
+      }
+    }
     const fetchPresented = async ({ knownVersion } = {}) => {
       const parts = []
       let size = 0
@@ -295,24 +305,17 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         if (version === null && typeof part.version === 'string' && part.version !== '') version = part.version
         size += part.data.byteLength
         if (!IMAGE_TYPE.test(part.mime) || part.size > MAX_PREVIEW_BYTES || size > MAX_PREVIEW_BYTES) {
-          if (knownVersion) {
-            const sameRev = previewImageCache.peekRev(cacheKey) === knownVersion
-            if (sameRev) previewImageCache.delete(cacheKey)
-            if (sameRev || !previewImageCache.has(cacheKey)) {
-              imageSizeCache.delete(cacheKey)
-              setRelease(() => {})
-              if (alive) { setSrcState(nextKeyedUrl(cacheKey, null)); setLoadedSrc(null); setSettled(true) }
-            }
-          } else if (alive) {
-            setSettled(true)
-          }
+          if (knownVersion) evictStale(knownVersion)
+          else if (alive) setSettled(true)
           return
         }
         parts.push(part.data)
         mime = part.mime
       }
-      if (controller.signal.aborted || !alive || size === 0) {
-        if (alive && !controller.signal.aborted && !knownVersion) setSettled(true)
+      if (controller.signal.aborted || !alive) return
+      if (size === 0) {
+        if (knownVersion) evictStale(knownVersion)
+        else setSettled(true)
         return
       }
       const curRev = previewImageCache.peekRev(cacheKey)
@@ -336,15 +339,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       if (!knownVersion) return
       void fetchPresented({ knownVersion }).catch((error) => {
         if (!alive || controller.signal.aborted || !isAccessRevokedError(error)) return
-        const sameRev = previewImageCache.peekRev(cacheKey) === knownVersion
-        if (sameRev) previewImageCache.delete(cacheKey)
-        if (sameRev || !previewImageCache.has(cacheKey)) {
-          imageSizeCache.delete(cacheKey)
-          setRelease(() => {})
-          setSrcState(nextKeyedUrl(cacheKey, null))
-          setLoadedSrc(null)
-          setSettled(true)
-        }
+        evictStale(knownVersion)
       })
     }
     const cached = previewImageCache.get(cacheKey)
