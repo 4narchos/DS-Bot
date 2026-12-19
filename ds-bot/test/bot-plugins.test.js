@@ -3518,7 +3518,7 @@ test('enforceBundleGateAlignment still enforces kill list on @deepseek-ai/dsh-cu
         listedByDefault: false,
         removable: false,
         updatable: false,
-        dir: cuaDir,
+        source: `link:${cuaDir}`,
         rows: [],
         overrides: [],
       }]
@@ -3556,4 +3556,89 @@ test('enforceBundleGateAlignment still enforces kill list on @deepseek-ai/dsh-cu
   await h.rt.reconcilePlugins()
   assert.equal(cuaEnabled, false, 'kill-list rule must still disable @deepseek-ai/dsh-cua-bundle in the profile')
   assert.ok(disabled.some(([name, enabled]) => name === '@deepseek-ai/dsh-cua-bundle' && enabled === false))
+})
+
+test('stale legacy Bot consent on @deepseek-ai/dsh-cua-bundle never disables upgraded Engine CUA while unverifiable bundles still fail closed', async (t) => {
+  const { mkdtempSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const cuaDir = mkdtempSync(join(tmpdir(), 'ds-bot-cua-upgrade-'))
+  const outsideFile = join(tmpdir(), `ds-bot-cua-outside-${Date.now()}.txt`)
+  t.after(() => {
+    rmSync(cuaDir, { recursive: true, force: true })
+    rmSync(outsideFile, { force: true })
+  })
+  writeFileSync(join(cuaDir, 'index.js'), 'export const version = "0.2.3"\n')
+  writeFileSync(outsideFile, 'outside')
+
+  let cuaEnabled = true
+  const pmDisableCalls = []
+  const pm = {
+    async listBundles() {
+      return [{
+        name: '@deepseek-ai/dsh-cua-bundle',
+        official: true,
+        availability: 'installation',
+        version: '0.2.3',
+        enabled: cuaEnabled,
+        installed: true,
+        optional: true,
+        listedByDefault: false,
+        removable: false,
+        updatable: false,
+        source: `link:${cuaDir}`,
+        rows: [],
+        overrides: [],
+      }]
+    },
+    async setBundleEnabled(name, enabled) {
+      pmDisableCalls.push([name, enabled])
+      if (name === '@deepseek-ai/dsh-cua-bundle') cuaEnabled = enabled
+      return { changed: true, application: 'applied' }
+    },
+  }
+  const h = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: {},
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        // Persisted legacy Bot consent from an older 0.2.2 installation before upgrade to 0.2.3.
+        consent: {
+          'dsh:@deepseek-ai/dsh-cua-bundle': {
+            fingerprint: 'stale-fingerprint-from-0.2.2',
+            grantedAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      },
+    },
+    services: { pluginManager: pm },
+  })
+  t.after(() => h.stop())
+  await h.rt.load()
+  await h.rt.reconcilePlugins()
+  assert.equal(cuaEnabled, true, 'stale Bot consent must not trap Engine CUA off after a bundle update')
+  assert.deepEqual(pmDisableCalls, [])
+
+  // Simulating Engine plugins toggling CUA off and back on (followed by reconcilePlugins) stays on.
+  await pm.setBundleEnabled('@deepseek-ai/dsh-cua-bundle', false)
+  await pm.setBundleEnabled('@deepseek-ai/dsh-cua-bundle', true)
+  pmDisableCalls.length = 0
+  await h.rt.reconcilePlugins()
+  assert.equal(cuaEnabled, true)
+  assert.deepEqual(pmDisableCalls, [])
+
+  // Tampered bundle with an escaping symlink (unverifiable) STILL fails closed and is disabled.
+  symlinkSync(outsideFile, join(cuaDir, 'escape.txt'))
+  await h.rt.reconcilePlugins()
+  assert.equal(cuaEnabled, false, 'unverifiable @deepseek-ai/dsh-cua-bundle must still be disabled')
+  assert.ok(pmDisableCalls.some(([name, enabled]) => name === '@deepseek-ai/dsh-cua-bundle' && enabled === false))
 })

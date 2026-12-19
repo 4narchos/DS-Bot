@@ -2285,9 +2285,15 @@ function oversizedConsentMessage(hashError) {
       const consented = states.some(s => s.state === 'granted')
       const unverifiable = Boolean(unverifiableError)
       const oversizedUnconsented = Boolean(oversizedError) && !consented
+      // Engine plugins (not Bot Plugins) owns @deepseek-ai/dsh-cua-bundle: keep enforcing
+      // kill-list and directory-verification fail-closed checks, but never let a stale
+      // legacy Bot consent record disable or trap an Engine-enabled Computer use upgrade.
+      const reservedEngineCua = bundle.name === RESERVED_CUA_BUNDLE
       const invalid = foreignSharedBundle
         ? Boolean(killHit)
-        : (unverifiable || Boolean(killHit) || oversizedUnconsented || (!consented && states.some(s => s.state === 'required')))
+        : reservedEngineCua
+          ? (unverifiable || Boolean(killHit))
+          : (unverifiable || Boolean(killHit) || oversizedUnconsented || (!consented && states.some(s => s.state === 'required')))
 
       if (!invalid) enforcementWarned.delete(bundle.name)
       if (invalid) {
@@ -2355,9 +2361,8 @@ function oversizedConsentMessage(hashError) {
       const bareKey = `dsh:${bundle.name}`
       const bareState = states.find(s => s.key === bareKey)
       // Never record a Bot consent baseline for the Engine-managed CUA bundle so DSH
-      // updates do not cause DS Bot to disable an Engine-enabled Computer use bundle,
-      // while still enforcing kill-list, unverifiable, and legacy Bot consent drift checks.
-      if (!foreignSharedBundle && bundle.name !== RESERVED_CUA_BUNDLE && bundle.enabled && bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
+      // updates do not leave unused Bot consent records behind.
+      if (!foreignSharedBundle && !reservedEngineCua && bundle.enabled && bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
         recordConsentBaseline(bareKey, bareState.fingerprint, 'baseline')
       }
       // Auto-re-enable only what enforcement itself disabled this session, once its
