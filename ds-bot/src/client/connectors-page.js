@@ -16,15 +16,11 @@ import { hostText, t } from './i18n.js'
 
 const ROUTE_STATE_TTL_MS = 5_000
 
-function readRouteState(routeStateRef, route) {
+function peekRouteState(routeStateRef, route) {
   const nav = routeStateRef?.current?.nav
   if (!nav) return null
-  if (typeof nav.at === 'number' && Date.now() - nav.at > ROUTE_STATE_TTL_MS) {
-    routeStateRef.current.nav = null
-    return null
-  }
+  if (typeof nav.at === 'number' && Date.now() - nav.at > ROUTE_STATE_TTL_MS) return null
   if (nav.route !== route) return null
-  routeStateRef.current.nav = null
   return nav
 }
 
@@ -219,12 +215,13 @@ function ConnectorBotsSection({ connector, bots, actions, run, readOnly = false 
           h('span', { className: 'bt-conn-bot-info' },
             h('span', { className: 'bt-conn-bot-name' }, bot.name),
             bot.role ? h('span', { className: 'bt-tag' }, bot.role) : null),
-          h(Switch, {
-            label: bot.name,
-            on: enabled,
-            disabled: readOnly,
-            onChange: checked => toggleBot(bot.id, checked),
-          }))
+          h('span', { className: 'bt-set-control' },
+            h(Switch, {
+              label: bot.name,
+              on: enabled,
+              disabled: readOnly,
+              onChange: checked => toggleBot(bot.id, checked),
+            })))
       })))
 }
 
@@ -258,7 +255,7 @@ export function ConnectorsPage({ roster, actions, route = null, routeStateRef = 
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
   const [localView, setLocalView] = useState(null)
-  const [routeExtra, setRouteExtra] = useState(() => (routed ? readRouteState(routeStateRef, route) : null))
+  const [routeExtra, setRouteExtra] = useState(() => (routed ? peekRouteState(routeStateRef, route) : null))
   const [error, setError] = useState(null)
   const signInPlaces = useRef({})
   const rootRef = useRef(null)
@@ -270,8 +267,9 @@ export function ConnectorsPage({ roster, actions, route = null, routeStateRef = 
       if (routeStateRef?.current) routeStateRef.current.nav = null
       return
     }
-    const next = readRouteState(routeStateRef, route)
-    if (next) setRouteExtra(next)
+    const next = peekRouteState(routeStateRef, route)
+    if (routeStateRef?.current) routeStateRef.current.nav = null
+    setRouteExtra(next)
   }, [routed, route, routeStateRef])
   const view = routed ? viewFromRoute(route, routeExtra) : localView
   const scrollBox = () => rootRef.current?.closest?.('.bt-settings-scroll') ?? null
@@ -507,7 +505,7 @@ export const CONNECTORS_PAGE_CSS = `
 .bt-conn-panel-card .bt-connector-device-panel{gap:10px}
 .bt-conn-panel-card .bt-connector-code{font-size:17px;line-height:22px;padding:6px 14px}
 .bt-conn-error{padding:10px 14px;border-radius:12px;background:var(--bt-danger-soft);color:var(--bt-danger);font-size:12px;line-height:17px}
-.bt-conn-bot-row{gap:12px}
+.bt-conn-bot-row{gap:12px;flex-direction:row;align-items:center}
 .bt-conn-bot-info{flex:1;min-width:0;display:flex;align-items:center;gap:8px}
 .bt-conn-bot-name{font-size:13px;line-height:18px;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-connector-mark{--bt-mark-ink:var(--bt-ink)}

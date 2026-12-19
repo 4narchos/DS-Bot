@@ -1204,11 +1204,30 @@ test('connector detail view renders clean hero, aligned Read-only card, per-Bot 
     { id: 'github', patch: { botId: 'b2', enabled: true } },
   ])
 
-  // Expired routeStateRef nav payload (>5s TTL) is discarded and does not leak into Custom MCP form.
+  // Expired routeStateRef nav payload (>5s TTL) is discarded on render and cleared on effect, never leaking into Custom MCP form.
   const staleStateRef = { current: { nav: { route: 'custom', name: 'Figma Local', url: 'http://127.0.0.1:3845/mcp', at: Date.now() - 10_000 }, scrollTop: null } }
   slots.length = 0
+  effects.length = 0
+  collectEffects = true
   renderPage({ roster, actions, route: 'custom', routeStateRef: staleStateRef })
   const nameInput = collect(n => n.type === 'input' && n.props?.placeholder === 'Name')[0]
   assert.equal(nameInput?.props?.value, '', 'stale route nav prefill must not leak into unrelated Custom navigation')
+  runEffects()
+  collectEffects = false
   assert.equal(staleStateRef.current.nav, null)
+
+  // Fresh routeStateRef nav payload survives double-render before effect runs (React StrictMode safety).
+  const freshStateRef = { current: { nav: { route: 'custom', name: 'Figma Local', url: 'http://127.0.0.1:3845/mcp', at: Date.now() }, scrollTop: null } }
+  slots.length = 0
+  renderPage({ roster, actions, route: 'custom', routeStateRef: freshStateRef })
+  assert.ok(freshStateRef.current.nav !== null, 'render initializer must not mutate routeStateRef before effect runs')
+  slots.length = 0
+  effects.length = 0
+  collectEffects = true
+  renderPage({ roster, actions, route: 'custom', routeStateRef: freshStateRef })
+  const freshName = collect(n => n.type === 'input' && n.props?.placeholder === 'Name')[0]
+  assert.equal(freshName?.props?.value, 'Figma Local')
+  runEffects()
+  collectEffects = false
+  assert.equal(freshStateRef.current.nav, null, 'effect clears consumed routeStateRef.nav')
 })

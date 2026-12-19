@@ -75982,6 +75982,75 @@ function openPage(url) {
   return Boolean(window.open(url, "_blank", "noopener,noreferrer"));
 }
 
+// src/client/clipboard.js
+function fallbackCopyText(text) {
+  if (typeof document === "undefined" || !document.body || typeof document.execCommand !== "function") return false;
+  const area = document.createElement("textarea");
+  area.value = String(text ?? "");
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.top = "-9999px";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  const previous = document.activeElement;
+  area.focus();
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy") === true;
+  } catch {
+    ok = false;
+  }
+  area.remove();
+  if (previous && typeof previous.focus === "function") previous.focus();
+  return ok;
+}
+async function writeClipboardText(text) {
+  const value = String(text ?? "");
+  if (value === "") return false;
+  const nativeCopy = typeof window !== "undefined" ? window.dsBotApp?.copyText : void 0;
+  if (typeof nativeCopy === "function") {
+    try {
+      const result = await nativeCopy(value);
+      if (result?.ok === true) return true;
+    } catch {
+    }
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+    }
+  }
+  return fallbackCopyText(value);
+}
+var MAX_CODE_COPIES = 50;
+var codeCopies = /* @__PURE__ */ new Map();
+var autoCopyInFlight = /* @__PURE__ */ new Set();
+var copyWatchers = /* @__PURE__ */ new Set();
+var copyCode = (code) => {
+  if (!code) return Promise.resolve(false);
+  return writeClipboardText(code).then((ok) => {
+    if (!ok) return false;
+    lruSet(codeCopies, code, (codeCopies.get(code) ?? 0) + 1, MAX_CODE_COPIES);
+    for (const watcher of copyWatchers) watcher();
+    return true;
+  });
+};
+var autoCopyCode = (code) => {
+  if (!code) return Promise.resolve(false);
+  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyInFlight.has(code)) return Promise.resolve(false);
+  autoCopyInFlight.add(code);
+  return copyCode(code).finally(() => {
+    autoCopyInFlight.delete(code);
+  });
+};
+var watchCopies = (watcher) => {
+  copyWatchers.add(watcher);
+  return () => copyWatchers.delete(watcher);
+};
+
 // src/client/connector-marks.js
 var import_react56 = require("react");
 var svg = (...kids) => (0, import_react56.createElement)("svg", { width: 20, height: 20, viewBox: "0 0 24 24", fill: "none", "aria-hidden": true }, ...kids);
@@ -76219,73 +76288,6 @@ function detailStatusText(connector) {
   if (connector.state === "off" && !(connector.auth?.allowlist && !connector.auth.client?.id)) return t("Not connected");
   return statusText2(connector);
 }
-function fallbackCopyText(text) {
-  if (typeof document === "undefined" || !document.body || typeof document.execCommand !== "function") return false;
-  const area = document.createElement("textarea");
-  area.value = String(text ?? "");
-  area.setAttribute("readonly", "");
-  area.style.position = "fixed";
-  area.style.top = "-9999px";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  const previous = document.activeElement;
-  area.focus();
-  area.select();
-  let ok = false;
-  try {
-    ok = document.execCommand("copy") === true;
-  } catch {
-    ok = false;
-  }
-  area.remove();
-  if (previous && typeof previous.focus === "function") previous.focus();
-  return ok;
-}
-async function writeClipboardText(text) {
-  const value = String(text ?? "");
-  if (value === "") return false;
-  const nativeCopy = typeof window !== "undefined" ? window.dsBotApp?.copyText : void 0;
-  if (typeof nativeCopy === "function") {
-    try {
-      const result = await nativeCopy(value);
-      if (result?.ok === true) return true;
-    } catch {
-    }
-  }
-  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
-    try {
-      await navigator.clipboard.writeText(value);
-      return true;
-    } catch {
-    }
-  }
-  return fallbackCopyText(value);
-}
-var MAX_CODE_COPIES = 50;
-var codeCopies = /* @__PURE__ */ new Map();
-var autoCopyInFlight = /* @__PURE__ */ new Set();
-var copyWatchers = /* @__PURE__ */ new Set();
-var copyCode = (code) => {
-  if (!code) return Promise.resolve(false);
-  return writeClipboardText(code).then((ok) => {
-    if (!ok) return false;
-    lruSet(codeCopies, code, (codeCopies.get(code) ?? 0) + 1, MAX_CODE_COPIES);
-    for (const watcher of copyWatchers) watcher();
-    return true;
-  });
-};
-var autoCopyCode = (code) => {
-  if (!code) return Promise.resolve(false);
-  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyInFlight.has(code)) return Promise.resolve(false);
-  autoCopyInFlight.add(code);
-  return copyCode(code).finally(() => {
-    autoCopyInFlight.delete(code);
-  });
-};
-var watchCopies = (watcher) => {
-  copyWatchers.add(watcher);
-  return () => copyWatchers.delete(watcher);
-};
 function DevicePanel({ connector, actions, run: run2, onUseToken }) {
   const { userCode, verificationUri, verificationUriComplete } = connector.pending;
   const openUrl = verificationUriComplete || verificationUri;
@@ -77522,7 +77524,8 @@ var CONNECTOR_CSS = `
 .bt-connector-chips{display:flex;flex-wrap:wrap;gap:6px}
 .bt-connector-chips .bt-secret-seg{height:26px;padding:0 10px;border:.5px solid var(--bt-line)}
 .bt-connector-chips .bt-secret-seg[aria-pressed=true]{background:var(--bt-active)}
-.bt-connector-ro{margin:2px -16px -14px;border-top:.5px solid var(--bt-line)}
+.bt-connector-ro{margin:2px -16px 0;border-top:.5px solid var(--bt-line)}
+.bt-connector-ro:last-child{margin-bottom:-14px}
 .bt-connector-device{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px}
 .bt-connector-copied:empty{display:none}
 .bt-connector-copied-text{display:inline-flex;align-items:center;gap:4px;font-size:12px;line-height:16px;color:var(--bt-ink-2);animation:bt-veil-in .2s ease-out}
@@ -91415,15 +91418,11 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
 var import_react82 = require("react");
 init_i18n();
 var ROUTE_STATE_TTL_MS = 5e3;
-function readRouteState(routeStateRef, route) {
+function peekRouteState(routeStateRef, route) {
   const nav = routeStateRef?.current?.nav;
   if (!nav) return null;
-  if (typeof nav.at === "number" && Date.now() - nav.at > ROUTE_STATE_TTL_MS) {
-    routeStateRef.current.nav = null;
-    return null;
-  }
+  if (typeof nav.at === "number" && Date.now() - nav.at > ROUTE_STATE_TTL_MS) return null;
   if (nav.route !== route) return null;
-  routeStateRef.current.nav = null;
   return nav;
 }
 var CATEGORIES = [["dev", "Developer"], ["docs", "Docs & files"], ["work", "Work"], ["design", "Design"], ["data", "Data"], ["commerce", "Commerce"], ["search", "Search"]];
@@ -91638,12 +91637,16 @@ function ConnectorBotsSection({ connector, bots, actions, run: run2, readOnly = 
             (0, import_react82.createElement)("span", { className: "bt-conn-bot-name" }, bot.name),
             bot.role ? (0, import_react82.createElement)("span", { className: "bt-tag" }, bot.role) : null
           ),
-          (0, import_react82.createElement)(Switch, {
-            label: bot.name,
-            on: enabled,
-            disabled: readOnly,
-            onChange: (checked) => toggleBot(bot.id, checked)
-          })
+          (0, import_react82.createElement)(
+            "span",
+            { className: "bt-set-control" },
+            (0, import_react82.createElement)(Switch, {
+              label: bot.name,
+              on: enabled,
+              disabled: readOnly,
+              onChange: (checked) => toggleBot(bot.id, checked)
+            })
+          )
         );
       })
     )
@@ -91680,7 +91683,7 @@ function ConnectorsPage({ roster, actions, route = null, routeStateRef = null })
   const [query, setQuery] = (0, import_react82.useState)("");
   const [category, setCategory] = (0, import_react82.useState)("");
   const [localView, setLocalView] = (0, import_react82.useState)(null);
-  const [routeExtra, setRouteExtra] = (0, import_react82.useState)(() => routed ? readRouteState(routeStateRef, route) : null);
+  const [routeExtra, setRouteExtra] = (0, import_react82.useState)(() => routed ? peekRouteState(routeStateRef, route) : null);
   const [error, setError] = (0, import_react82.useState)(null);
   const signInPlaces = (0, import_react82.useRef)({});
   const rootRef = (0, import_react82.useRef)(null);
@@ -91692,8 +91695,9 @@ function ConnectorsPage({ roster, actions, route = null, routeStateRef = null })
       if (routeStateRef?.current) routeStateRef.current.nav = null;
       return;
     }
-    const next = readRouteState(routeStateRef, route);
-    if (next) setRouteExtra(next);
+    const next = peekRouteState(routeStateRef, route);
+    if (routeStateRef?.current) routeStateRef.current.nav = null;
+    setRouteExtra(next);
   }, [routed, route, routeStateRef]);
   const view = routed ? viewFromRoute(route, routeExtra) : localView;
   const scrollBox = () => rootRef.current?.closest?.(".bt-settings-scroll") ?? null;
@@ -91962,7 +91966,7 @@ var CONNECTORS_PAGE_CSS = `
 .bt-conn-panel-card .bt-connector-device-panel{gap:10px}
 .bt-conn-panel-card .bt-connector-code{font-size:17px;line-height:22px;padding:6px 14px}
 .bt-conn-error{padding:10px 14px;border-radius:12px;background:var(--bt-danger-soft);color:var(--bt-danger);font-size:12px;line-height:17px}
-.bt-conn-bot-row{gap:12px}
+.bt-conn-bot-row{gap:12px;flex-direction:row;align-items:center}
 .bt-conn-bot-info{flex:1;min-width:0;display:flex;align-items:center;gap:8px}
 .bt-conn-bot-name{font-size:13px;line-height:18px;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-connector-mark{--bt-mark-ink:var(--bt-ink)}
@@ -100402,16 +100406,22 @@ function XaiPlanSettings({ actions, apply: apply2, provider }) {
         retry: () => actions.xaiPlan()
       }[kind]();
       if (win) {
-        if (windowRef.current === win) windowRef.current = null;
         if (!live2.current || version2 !== generation.current) {
+          if (windowRef.current === win) windowRef.current = null;
           win.close();
         } else {
           const target = next?.pending?.kind === "device" ? next.pending.verificationUriComplete || next.pending.verificationUri : next?.pending?.kind === "browser" ? next.pending.url : "";
           if (next?.pending?.kind === "device" && next.pending.userCode) {
-            await writeClipboardText(next.pending.userCode).catch(() => false);
+            await autoCopyCode(next.pending.userCode).catch(() => false);
           }
-          if (target) win.go(target);
-          else win.close();
+          if (windowRef.current === win) windowRef.current = null;
+          if (!live2.current || version2 !== generation.current) {
+            win.close();
+          } else if (target) {
+            win.go(target);
+          } else {
+            win.close();
+          }
         }
       }
       if (live2.current && version2 === generation.current) {
@@ -100470,7 +100480,6 @@ function XaiPlanSettings({ actions, apply: apply2, provider }) {
   });
 }
 function XaiPlanControls({ status, pending = null, error = "", notice = "", models: models2 = [], showEmptyModels = true, operate }) {
-  const [copiedCode, setCopiedCode] = (0, import_react97.useState)("");
   const [pasting, setPasting] = (0, import_react97.useState)(false);
   const [pasteInput, setPasteInput] = (0, import_react97.useState)("");
   const state = status?.state;
@@ -100478,7 +100487,8 @@ function XaiPlanControls({ status, pending = null, error = "", notice = "", mode
   const flow = status?.pending;
   const working = pending !== null;
   const isBrowserSigningIn = state === "signing-in" && flow?.kind === "browser";
-  const autoCopiedRef = (0, import_react97.useRef)("");
+  const deviceCode = state === "signing-in" && flow?.kind === "device" ? flow.userCode ?? "" : "";
+  const codeCopyCount = (0, import_react97.useSyncExternalStore)(watchCopies, () => deviceCode ? codeCopies.get(deviceCode) ?? 0 : 0);
   (0, import_react97.useEffect)(() => {
     if (!isBrowserSigningIn) {
       setPasting(false);
@@ -100486,18 +100496,20 @@ function XaiPlanControls({ status, pending = null, error = "", notice = "", mode
     }
   }, [isBrowserSigningIn]);
   (0, import_react97.useEffect)(() => {
-    const code = state === "signing-in" && flow?.kind === "device" ? flow.userCode : "";
-    if (!code || autoCopiedRef.current === code) return;
-    autoCopiedRef.current = code;
-    void writeClipboardText(code).then((ok) => {
-      if (ok) setCopiedCode(code);
-    });
-  }, [state, flow?.kind, flow?.userCode]);
+    if (!deviceCode) return void 0;
+    void autoCopyCode(deviceCode);
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return void 0;
+    const onFocus = () => {
+      if ((codeCopies.get(deviceCode) ?? 0) === 0) void autoCopyCode(deviceCode);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [deviceCode]);
   const copyUserCode = (code) => {
     if (!code) return;
-    void writeClipboardText(code).then((ok) => {
-      if (ok) setCopiedCode(code);
-    });
+    void copyCode(code);
   };
   const button = (label, kind, body, disabled = working, extraClass = "") => (0, import_react97.createElement)("button", {
     key: `${kind}:${body?.method ?? ""}`,
@@ -100559,10 +100571,10 @@ function XaiPlanControls({ status, pending = null, error = "", notice = "", mode
           { className: "bt-connector-device" },
           (0, import_react97.createElement)("code", { className: "bt-connector-code" }, flow.userCode),
           (0, import_react97.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => copyUserCode(flow.userCode) }, t("Copy")),
-          copiedCode === flow.userCode ? (0, import_react97.createElement)(
+          codeCopyCount > 0 ? (0, import_react97.createElement)(
             "span",
             { className: "bt-connector-copied", role: "status" },
-            (0, import_react97.createElement)("span", { className: "bt-connector-copied-text" }, (0, import_react97.createElement)(CheckIcon), t("Copied to clipboard"))
+            (0, import_react97.createElement)("span", { key: codeCopyCount, className: "bt-connector-copied-text" }, (0, import_react97.createElement)(CheckIcon), t("Copied to clipboard"))
           ) : null
         )
       ) : null,
@@ -107152,7 +107164,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
     };
     const same2 = (asked) => asked?.page === nextPage && (asked.id ?? null) === nextId;
     if (nextPage !== "connectors" || !nextId) connectorStateRef.current.nav = null;
-    if (nextPage !== "connectors") connectorStateRef.current.scrollTop = null;
+    if (nextPage !== "connectors" || counted) connectorStateRef.current.scrollTop = null;
     if (tourRef.current || same2(routeRef.current)) {
       if (transition.busy() && !same2(askedRef.current)) {
         connectorStateRef.current.nav = null;
@@ -107689,12 +107701,13 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
     userScrolled.current = true;
     pendingAdvancedScroll.current = false;
     pendingSettingRef.current = null;
-    connectorStateRef.current.scrollTop = null;
+    if (!connectorRoute) connectorStateRef.current.scrollTop = null;
     heading.current = null;
   };
   const goPart = (key) => {
     if (tourRef.current) dismissTour();
     pendingSettingRef.current = null;
+    connectorStateRef.current.scrollTop = null;
     clearSearchHighlight();
     if (tabbed) {
       userScrolled.current = false;

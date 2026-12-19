@@ -14,8 +14,10 @@ import { CheckIcon, ChevronDownIcon } from './icons.js'
 import { useEscape } from './overlay-hooks.js'
 import { DeepView } from './ui/deep-view.js'
 import { DeepViewActions, DeepViewFields, MaskedInput, useCardAction } from './ui/deep-view-blocks.js'
-import { lruSet } from './memo.js'
+import { autoCopyCode, codeCopies, copyCode, watchCopies, writeClipboardText } from './clipboard.js'
 import { clientFacts } from './diagnostics.js'
+
+export { codeCopies, writeClipboardText }
 
 export { GitHubMark } from './connector-marks.js'
 import { MARKS } from './connector-marks.js'
@@ -85,68 +87,6 @@ function detailStatusText(connector) {
   if (connector.state === 'off' && !(connector.auth?.allowlist && !connector.auth.client?.id)) return t('Not connected')
   return statusText(connector)
 }
-
-function fallbackCopyText(text) {
-  if (typeof document === 'undefined' || !document.body || typeof document.execCommand !== 'function') return false
-  const area = document.createElement('textarea')
-  area.value = String(text ?? '')
-  area.setAttribute('readonly', '')
-  area.style.position = 'fixed'
-  area.style.top = '-9999px'
-  area.style.opacity = '0'
-  document.body.appendChild(area)
-  const previous = document.activeElement
-  area.focus()
-  area.select()
-  let ok = false
-  try { ok = document.execCommand('copy') === true } catch { ok = false }
-  area.remove()
-  if (previous && typeof previous.focus === 'function') previous.focus()
-  return ok
-}
-
-export async function writeClipboardText(text) {
-  const value = String(text ?? '')
-  if (value === '') return false
-  const nativeCopy = typeof window !== 'undefined' ? window.dsBotApp?.copyText : undefined
-  if (typeof nativeCopy === 'function') {
-    try {
-      const result = await nativeCopy(value)
-      if (result?.ok === true) return true
-    } catch { /* fall through to browser clipboard */ }
-  }
-  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-    try {
-      await navigator.clipboard.writeText(value)
-      return true
-    } catch { /* fall through to execCommand */ }
-  }
-  return fallbackCopyText(value)
-}
-
-// The copy has to start before the sign-in page takes the focus, and the host's
-// update can mount the panel before or after it ends. The panel watches this
-// count, so it says "copied" only for a write that worked, in either order.
-const MAX_CODE_COPIES = 50
-export const codeCopies = new Map()
-const autoCopyInFlight = new Set()
-const copyWatchers = new Set()
-const copyCode = (code) => {
-  if (!code) return Promise.resolve(false)
-  return writeClipboardText(code).then((ok) => {
-    if (!ok) return false
-    lruSet(codeCopies, code, (codeCopies.get(code) ?? 0) + 1, MAX_CODE_COPIES)
-    for (const watcher of copyWatchers) watcher()
-    return true
-  })
-}
-const autoCopyCode = (code) => {
-  if (!code) return Promise.resolve(false)
-  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyInFlight.has(code)) return Promise.resolve(false)
-  autoCopyInFlight.add(code)
-  return copyCode(code).finally(() => { autoCopyInFlight.delete(code) })
-}
-const watchCopies = (watcher) => { copyWatchers.add(watcher); return () => copyWatchers.delete(watcher) }
 
 function DevicePanel({ connector, actions, run, onUseToken }) {
   const { userCode, verificationUri, verificationUriComplete } = connector.pending
@@ -1135,7 +1075,8 @@ export const CONNECTOR_CSS = `
 .bt-connector-chips{display:flex;flex-wrap:wrap;gap:6px}
 .bt-connector-chips .bt-secret-seg{height:26px;padding:0 10px;border:.5px solid var(--bt-line)}
 .bt-connector-chips .bt-secret-seg[aria-pressed=true]{background:var(--bt-active)}
-.bt-connector-ro{margin:2px -16px -14px;border-top:.5px solid var(--bt-line)}
+.bt-connector-ro{margin:2px -16px 0;border-top:.5px solid var(--bt-line)}
+.bt-connector-ro:last-child{margin-bottom:-14px}
 .bt-connector-device{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px}
 .bt-connector-copied:empty{display:none}
 .bt-connector-copied-text{display:inline-flex;align-items:center;gap:4px;font-size:12px;line-height:16px;color:var(--bt-ink-2);animation:bt-veil-in .2s ease-out}

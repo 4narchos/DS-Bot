@@ -618,7 +618,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     }
     const same = asked => asked?.page === nextPage && (asked.id ?? null) === nextId
     if (nextPage !== 'connectors' || !nextId) connectorStateRef.current.nav = null
-    if (nextPage !== 'connectors') connectorStateRef.current.scrollTop = null
+    if (nextPage !== 'connectors' || counted) connectorStateRef.current.scrollTop = null
     if (tourRef.current || same(routeRef.current)) {
       // Back to where the page already is: a change on its way elsewhere is dropped.
       if (transition.busy() && !same(askedRef.current)) {
@@ -1192,12 +1192,13 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     userScrolled.current = true
     pendingAdvancedScroll.current = false
     pendingSettingRef.current = null
-    connectorStateRef.current.scrollTop = null
+    if (!connectorRoute) connectorStateRef.current.scrollTop = null
     heading.current = null
   }
   const goPart = (key) => {
     if (tourRef.current) dismissTour()
     pendingSettingRef.current = null
+    connectorStateRef.current.scrollTop = null
     clearSearchHighlight()
     if (tabbed) {
       userScrolled.current = false

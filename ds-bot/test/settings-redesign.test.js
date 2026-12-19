@@ -2517,16 +2517,20 @@ test('SettingsDialog opens connector detail as a clean depth-1 subpage without s
       assert.ok(ghTile)
       ghTile.props.onClick()
       assert.deepEqual(nav.at(-1), ['connectors', 'app:github'])
-      harness.render(harness.React.createElement(SettingsDialog, {
+      const detailTree = harness.render(harness.React.createElement(SettingsDialog, {
         page: 'connectors', id: 'app:github', roster, actions, useUpdate: sel => sel({}),
       }))
+      // Clicking / scrolling inside the detail page must NOT clear the saved catalog scrollTop.
+      const detailScroll = findAll(detailTree, n => String(n.props?.className ?? '').includes('bt-settings-scroll'))[0]
+      detailScroll?.props?.onPointerDownCapture?.()
+      detailScroll?.props?.onWheel?.()
       const returnedTree = harness.render(harness.React.createElement(SettingsDialog, {
         page: 'connectors', id: null, roster, actions, useUpdate: sel => sel({}),
       }))
       const retScrollNode = findAll(returnedTree, n => String(n.props?.className ?? '').includes('bt-settings-scroll'))[0]
       if (retScrollNode?.props?.ref) retScrollNode.props.ref.current = scrollEl
       await new Promise(resolve => setTimeout(resolve, 460))
-      assert.equal(scrollCalls.at(-1), 280, 'returning from connector detail restores saved catalog scrollTop')
+      assert.equal(scrollCalls.at(-1), 280, 'returning from connector detail restores saved catalog scrollTop even after interacting inside detail')
     } finally {
       harness.unmount()
     }

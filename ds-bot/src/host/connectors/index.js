@@ -1538,7 +1538,6 @@ export function install(rt) {
         return connectorsView()
       }
       const hasBotToggle = typeof body.botId === 'string' && typeof body.enabled === 'boolean'
-      const toggleBotId = hasBotToggle && rt.botOf(body.botId) !== undefined ? body.botId : null
       // Share the per-connector mutation queue with credential commits/rollbacks so
       // a failing WAL write or rollback can never overwrite a concurrent readOnly/offFor update,
       // and per-Bot toggles merge atomically against the latest persisted offFor list.
@@ -1546,6 +1545,7 @@ export function install(rt) {
         const patch = {}
         if (body.readOnly !== undefined) patch.readOnly = body.readOnly === true
         if (hasBotToggle) {
+          const toggleBotId = rt.botOf(body.botId) !== undefined ? body.botId : null
           const current = Array.isArray(state.connectors?.[entry.id]?.offFor) ? state.connectors[entry.id].offFor : []
           const valid = current.filter(id => rt.botOf(id) !== undefined)
           patch.offFor = toggleBotId === null
