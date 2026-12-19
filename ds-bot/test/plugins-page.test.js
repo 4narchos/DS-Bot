@@ -1090,20 +1090,28 @@ test('PluginsPage omits redundant category chips when only Browser exists and ke
   assert.match(textOf(dlTree), /Sidebar Widget/, 'clicking All restores Window plugins')
   assert.equal(findAll(dlTree, n => n.props?.className === 'bt-plg-cats').length, 0, 'once back on All with only Browser, redundant pills hide again')
 
-  // A pre-existing custom entry for @deepseek-ai/dsh-cua-bundle stays visible so users can open Details and remove it.
+  // A pre-existing custom entry for @deepseek-ai/dsh-cua-bundle (even when enabled in Engine plugins)
+  // stays visible without a dead toggle so users can open Details and remove the legacy record.
   const legacyCustomCua = {
     ...browserOnlyView,
     plugins: [
       ...browserOnlyView.plugins,
       {
         id: 'dsh:@deepseek-ai/dsh-cua-bundle', name: 'My Saved CUA', description: 'Legacy custom entry',
-        category: 'tools', slot: null, kind: 'dsh', installed: true, enabled: false, active: false, custom: true, removable: true,
-        status: 'inactive', sourceId: 'custom', packageName: '@deepseek-ai/dsh-cua-bundle',
+        category: 'tools', slot: null, kind: 'dsh', installed: true, enabled: true, active: true, custom: true, removable: true,
+        status: 'ready', sourceId: 'custom', packageName: '@deepseek-ai/dsh-cua-bundle',
       },
     ],
   }
   const legacyMount = mountPluginsPage({ view: legacyCustomCua })
   legacyMount.draw()
   await flush()
-  assert.match(textOf(legacyMount.draw()), /My Saved CUA/, 'existing custom CUA entry stays visible to remove')
+  let legacyTree = legacyMount.draw()
+  const legacyTile = findAll(legacyTree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('My Saved CUA'))[0]
+  assert.ok(legacyTile, 'existing custom CUA entry stays visible to remove')
+  assert.equal(findAll(legacyTile, n => n.type === 'button' && n.props?.role === 'switch').length, 0, 'no dead switch on reserved CUA custom entry')
+  findAll(legacyTile, n => n.type === 'button' && n.props?.className === 'bt-plg-main')[0].props.onClick()
+  legacyTree = legacyMount.draw()
+  assert.equal(findAll(legacyTree, n => n.type === 'button' && n.props?.role === 'switch').length, 0, 'no dead switch in detail hero either')
+  assert.ok(findAll(legacyTree, n => n.type === 'button' && textOf(n) === 'Remove').length === 1, 'Remove stays available in Details')
 })

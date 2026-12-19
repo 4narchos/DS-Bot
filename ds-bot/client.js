@@ -96678,10 +96678,17 @@ function pluginErrorText(raw) {
   if (text === "unsupported-platform") return t("Not supported on this platform.");
   return hostText(text);
 }
+var RESERVED_CUA_BUNDLE = "@deepseek-ai/dsh-cua-bundle";
+function pluginPackageName(plugin) {
+  return String(plugin?.packageName ?? (String(plugin?.id ?? "").startsWith("dsh:") ? String(plugin.id).slice(4) : "")).trim();
+}
+function isReservedCuaPlugin(plugin) {
+  return pluginPackageName(plugin) === RESERVED_CUA_BUNDLE;
+}
 function isHiddenEngineBundle(plugin, { ownWindow = false } = {}) {
   if (plugin.slot) return false;
-  const pkg = String(plugin.packageName ?? (String(plugin.id ?? "").startsWith("dsh:") ? String(plugin.id).slice(4) : "")).trim();
-  if (pkg === "@deepseek-ai/dsh-cua-bundle" && !plugin.custom) return true;
+  const pkg = pluginPackageName(plugin);
+  if (pkg === RESERVED_CUA_BUNDLE && !plugin.custom) return true;
   if (plugin.sourceId === "installed" && !plugin.installed && !plugin.enabled) {
     if (!plugin.error || isUnsupportedPlatform(plugin)) return true;
   }
@@ -96903,6 +96910,7 @@ function PluginAction({ plugin, singleBrowser = false, managerAvailable, busyId,
   const disabled = readOnly || busyId !== null;
   const isSlot = Boolean(plugin.slot);
   if (plugin.killed || plugin.status === "unverifiable") return null;
+  if (isReservedCuaPlugin(plugin)) return null;
   if (isUnsupportedPlatform(plugin) && !plugin.enabled && !plugin.active) return null;
   if (plugin.consentRequired) {
     return (0, import_react93.createElement)("button", {

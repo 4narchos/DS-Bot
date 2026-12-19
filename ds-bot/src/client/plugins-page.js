@@ -60,13 +60,23 @@ function pluginErrorText(raw) {
   return hostText(text)
 }
 
+const RESERVED_CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
+
+function pluginPackageName(plugin) {
+  return String(plugin?.packageName ?? (String(plugin?.id ?? '').startsWith('dsh:') ? String(plugin.id).slice(4) : '')).trim()
+}
+
+function isReservedCuaPlugin(plugin) {
+  return pluginPackageName(plugin) === RESERVED_CUA_BUNDLE
+}
+
 function isHiddenEngineBundle(plugin, { ownWindow = false } = {}) {
   if (plugin.slot) return false
-  const pkg = String(plugin.packageName ?? (String(plugin.id ?? '').startsWith('dsh:') ? String(plugin.id).slice(4) : '')).trim()
+  const pkg = pluginPackageName(plugin)
   // DS Bot owns Computer use under Settings → Tools → Computer use; never surface
   // DSH's PTC-only CUA bundle inside the Bot Plugins catalog (preserve any legacy
   // user-saved custom entry so it remains reachable to remove).
-  if (pkg === '@deepseek-ai/dsh-cua-bundle' && !plugin.custom) return true
+  if (pkg === RESERVED_CUA_BUNDLE && !plugin.custom) return true
   if (plugin.sourceId === 'installed' && !plugin.installed && !plugin.enabled) {
     if (!plugin.error || isUnsupportedPlatform(plugin)) return true
   }
@@ -286,6 +296,9 @@ function PluginAction({ plugin, singleBrowser = false, managerAvailable, busyId,
   // none of them is an enableable preference, so omit the dead switch (an already-enabled
   // unsupported plugin keeps its switch so the user can turn it off).
   if (plugin.killed || plugin.status === 'unverifiable') return null
+  // Legacy custom entries for DSH's Computer use bundle stay visible only so users can
+  // open Details and remove them; host togglePluginInternal refuses toggling the Engine bundle.
+  if (isReservedCuaPlugin(plugin)) return null
   if (isUnsupportedPlatform(plugin) && !plugin.enabled && !plugin.active) return null
   // Changed code, capabilities, execution tier, entry, or placement invalidates the
   // stored approval; an explicit Approve is the only path that re-consents, bound
