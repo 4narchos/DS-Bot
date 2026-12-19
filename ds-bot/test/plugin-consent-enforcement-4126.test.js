@@ -1,9 +1,9 @@
-// Consent enforcement must not rewrite the user's DSH profile bundle switches on
-// every plugin-manager/changed event (#4126). The real plugin host, consent store,
-// content hashing and kill-list store run through createRuntime; a plugin manager
-// stub records every profile bundle switch it is asked to make.
+// Shared DSH host mode must not mass-disable DSH host built-ins or user-installed
+// third-party DSH bundles on `plugin-manager/changed` (#4126), while keeping full
+// SECURITY_MODEL.md profile-level enforcement for DS Bot-owned bundles, explicit
+// kill-list revocations, and dedicated DS Bot profiles.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -19,15 +19,16 @@ function tempDir(t, prefix) {
   return dir
 }
 
-function profileBundle(name, dir, version = '1.0.0') {
+function profileBundle(name, dir, extra = {}) {
   return {
     name,
-    version,
+    version: '1.0.0',
     source: `link:${dir}`,
     availability: 'profile',
     installed: true,
     enabled: true,
     removable: true,
+    ...extra,
   }
 }
 
@@ -38,6 +39,14 @@ function fakePluginManager(bundles, calls) {
     async listBundles() {
       scans += 1
       return [...bundles.values()].map(bundle => ({ ...bundle }))
+    },
+    async installBundle(spec) {
+      const name = String(spec).replace(/^link:/, '')
+      const pkg = bundles.get(name) ?? [...bundles.values()].find(b => b.source === spec)
+      if (!pkg) return { application: 'failed', error: { code: 'not-found' } }
+      pkg.installed = true
+      pkg.enabled = false
+      return { changed: true, application: 'applied', bundle: pkg.name, target: pkg.name }
     },
     async setBundleEnabled(name, enabled) {
       calls.push({ name, enabled })
@@ -77,146 +86,166 @@ function startRuntime({ state, config = {}, services = {} } = {}) {
   return { ctx, rt, call, stop, home }
 }
 
-function itemOf(view, id) {
-  return view?.value?.plugins?.find(item => item.id === id)
-}
+const itemOf = (view, id) => view?.value?.plugins?.find(item => item.id === id)
 
-async function waitForView(call, predicate, { timeout = 8000 } = {}) {
+async function waitForScans(pm, minScans, { timeout = 5000 } = {}) {
   const deadline = Date.now() + timeout
-  for (;;) {
-    const view = await call('plugins-list', {})
-    if (view?.ok && predicate(view)) return view
-    if (Date.now() > deadline) return view
+  while (pm.scans < minScans && Date.now() < deadline) {
     await sleep(25)
   }
 }
 
-test('an unrelated plugin-manager change keeps upgraded profile bundles enabled while marking them consent-required (#4126)', async (t) => {
-  const dirA = tempDir(t, 'ds-bot-plugin-4126-a-')
-  const dirB = tempDir(t, 'ds-bot-plugin-4126-b-')
-  const dirC = tempDir(t, 'ds-bot-plugin-4126-c-')
-  for (const dir of [dirA, dirB, dirC]) writeFileSync(join(dir, 'index.js'), 'export const rev = 1\n')
-  const bundles = new Map([
-    ['bundle-a', profileBundle('bundle-a', dirA)],
-    ['bundle-b', profileBundle('bundle-b', dirB)],
-    ['bundle-c', profileBundle('bundle-c', dirC)],
-  ])
-  const calls = []
-  const pm = fakePluginManager(bundles, calls)
-  const { ctx, rt, call, stop } = startRuntime({ services: { pluginManager: pm } })
-  t.after(stop)
-  await rt.load()
-  await rt.plugins.reconcileAll()
-
-  // The first reconcile records the baseline for every enabled profile bundle.
-  assert.ok(rt.state.plugins.consent['dsh:bundle-a']?.fingerprint, 'bundle-a baseline consent must be recorded')
-  assert.ok(rt.state.plugins.consent['dsh:bundle-b']?.fingerprint, 'bundle-b baseline consent must be recorded')
-  assert.deepEqual(calls, [], 'first reconcile must not rewrite the profile switches')
-
-  // Both bundles update underneath their approvals; bundle-c itself is untouched and
-  // its manager change is the unrelated event that re-runs enforcement.
-  bundles.get('bundle-a').version = '2.0.0'
-  writeFileSync(join(dirA, 'index.js'), 'export const rev = 2\n')
-  bundles.get('bundle-b').version = '2.0.0'
-  writeFileSync(join(dirB, 'index.js'), 'export const rev = 2\n')
-  ctx.emit('plugin-manager/changed')
-
-  const view = await waitForView(call, v => (
-    itemOf(v, 'dsh:bundle-a')?.status === 'consent-required'
-    && itemOf(v, 'dsh:bundle-a')?.consentRequired === true
-    && itemOf(v, 'dsh:bundle-b')?.status === 'consent-required'
-    && itemOf(v, 'dsh:bundle-b')?.consentRequired === true
-  ))
-  const disabled = calls.filter(call => call.enabled === false)
-  assert.deepEqual(disabled, [], 'consent drift must not rewrite the DSH profile bundle switches')
-  assert.equal(bundles.get('bundle-a').enabled, true, 'bundle-a must stay enabled in the profile')
-  assert.equal(bundles.get('bundle-b').enabled, true, 'bundle-b must stay enabled in the profile')
-  assert.equal(bundles.get('bundle-c').enabled, true, 'the unrelated bundle must stay enabled')
-  assert.equal(itemOf(view, 'dsh:bundle-a')?.status, 'consent-required')
-  assert.equal(itemOf(view, 'dsh:bundle-a')?.consentRequired, true)
-  assert.equal(itemOf(view, 'dsh:bundle-b')?.status, 'consent-required')
-  assert.equal(itemOf(view, 'dsh:bundle-b')?.consentRequired, true)
-
-  // A second event must not start the disable/enable fight again.
-  ctx.emit('plugin-manager/changed')
-  await sleep(350)
-  await rt.plugins.reconcileAll()
-  assert.deepEqual(calls.filter(call => call.enabled === false), [], 'a second manager change must not disable the upgraded bundles')
-  assert.equal(bundles.get('bundle-a').enabled, true)
-  assert.equal(bundles.get('bundle-b').enabled, true)
-})
-
-test('a temporarily missing link tree and an oversized bundle stay enabled with their blocked statuses (#4126)', async (t) => {
-  const missingRoot = tempDir(t, 'ds-bot-plugin-4126-missing-')
-  const missingDir = join(missingRoot, 'relaid-out') // the package manager moved it away
-  const oversizedDir = tempDir(t, 'ds-bot-plugin-4126-big-')
-  writeFileSync(join(oversizedDir, 'index.js'), 'export const ok = true\n')
-  writeFileSync(join(oversizedDir, 'bundle.bin'), '')
-  truncateSync(join(oversizedDir, 'bundle.bin'), 4097)
+test('shared DSH Desktop host exempts host built-ins and user-installed bundles even with stale prior consent (#4126)', async (t) => {
+  const forgeDir = tempDir(t, 'ds-bot-4126-forge-')
+  const localDir = tempDir(t, 'ds-bot-4126-local-')
+  const otherDir = tempDir(t, 'ds-bot-4126-other-')
+  for (const dir of [forgeDir, localDir, otherDir]) writeFileSync(join(dir, 'index.js'), 'export const rev = 2\n')
 
   const bundles = new Map([
-    ['unverifiable-bundle', profileBundle('unverifiable-bundle', missingDir)],
-    ['oversized-bundle', profileBundle('oversized-bundle', oversizedDir)],
+    ['@deepseek-ai/dsh-desktop-host', {
+      name: '@deepseek-ai/dsh-desktop-host',
+      version: '0.3.0-rc.4',
+      availability: 'installation',
+      official: true,
+      installed: false,
+      enabled: true,
+      removable: false,
+      optional: false,
+    }],
+    ['@deepseek-ai/dsh-experimental-forge-bundle', {
+      name: '@deepseek-ai/dsh-experimental-forge-bundle',
+      version: '0.3.0-rc.4',
+      source: `link:${forgeDir}`,
+      availability: 'installation',
+      official: true,
+      installed: false,
+      enabled: true,
+      removable: false,
+      optional: true,
+    }],
+    ['@local/goal-verifier-gate', profileBundle('@local/goal-verifier-gate', localDir, { version: '2.0.0' })],
+    ['@local/flow-panel', profileBundle('@local/flow-panel', otherDir, { version: '1.0.0' })],
   ])
+
   const calls = []
   const pm = fakePluginManager(bundles, calls)
-  const { ctx, rt, call, stop } = startRuntime({
-    services: { pluginManager: pm },
-    config: { pluginContentHashLimits: { maxFiles: 12, maxBytes: 4096 } },
-  })
-  t.after(stop)
-  await rt.load()
-  ctx.emit('plugin-manager/changed')
-
-  const view = await waitForView(call, v => (
-    itemOf(v, 'dsh:unverifiable-bundle')?.status === 'unverifiable'
-    && itemOf(v, 'dsh:oversized-bundle')?.status === 'consent-required'
-    && itemOf(v, 'dsh:oversized-bundle')?.consentRequired === true
-  ))
-  assert.deepEqual(calls.filter(call => call.enabled === false), [], 'transient hash failures and oversized trees must not rewrite profile switches')
-  assert.equal(bundles.get('unverifiable-bundle').enabled, true, 'the unreadable link tree must stay enabled')
-  assert.equal(bundles.get('oversized-bundle').enabled, true, 'the oversized bundle must stay enabled')
-  assert.equal(itemOf(view, 'dsh:unverifiable-bundle')?.status, 'unverifiable')
-  assert.match(itemOf(view, 'dsh:unverifiable-bundle')?.error ?? '', /cannot be read/i)
-  assert.equal(itemOf(view, 'dsh:oversized-bundle')?.status, 'consent-required')
-  assert.equal(itemOf(view, 'dsh:oversized-bundle')?.consentRequired, true)
-  assert.match(itemOf(view, 'dsh:oversized-bundle')?.error ?? '', /exceed the content hash limit/i)
-
-  // Repeated enforcement keeps both switches untouched and both statuses visible.
-  ctx.emit('plugin-manager/changed')
-  await sleep(350)
-  await rt.plugins.reconcileAll()
-  assert.deepEqual(calls.filter(call => call.enabled === false), [], 'repeated enforcement must not disable them')
-  assert.equal(bundles.get('unverifiable-bundle').enabled, true)
-  assert.equal(bundles.get('oversized-bundle').enabled, true)
-})
-
-test('an explicit kill-list entry still disables the enabled profile bundle (#4126)', async (t) => {
-  const dir = tempDir(t, 'ds-bot-plugin-4126-killed-')
-  writeFileSync(join(dir, 'index.js'), 'export const ok = true\n')
-  const bundles = new Map([['killed-bundle', profileBundle('killed-bundle', dir)]])
-  const calls = []
-  const pm = fakePluginManager(bundles, calls)
-  const killList = {
-    schemaVersion: 1,
-    issuedAt: new Date().toISOString(),
-    entries: [{ id: 'dsh:killed-bundle', reason: 'Explicit revocation' }],
+  // Simulate upgrading from 0.4.13 where stale auto-baselines were already saved in state.json.
+  const staleConsent = {
+    'dsh:@deepseek-ai/dsh-desktop-host': { fingerprint: '0'.repeat(64), grantedAt: '2026-12-01T00:00:00.000Z' },
+    'dsh:@deepseek-ai/dsh-experimental-forge-bundle': { fingerprint: '0'.repeat(64), grantedAt: '2026-12-01T00:00:00.000Z' },
+    'dsh:@local/goal-verifier-gate': { fingerprint: '0'.repeat(64), grantedAt: '2026-12-01T00:00:00.000Z' },
   }
   const { ctx, rt, call, stop } = startRuntime({
-    services: { pluginManager: pm },
+    state: { version: 1, plugins: { consent: staleConsent } },
+    services: {
+      pluginManager: pm,
+      profileContext: { name: 'desktop', dir: tempDir(t, 'ds-bot-4126-profile-') },
+    },
+  })
+  t.after(stop)
+
+  const warnings = []
+  rt.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
+
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  assert.deepEqual(calls, [], 'shared DSH host must not disable host built-ins or user-installed bundles')
+  assert.equal(bundles.get('@deepseek-ai/dsh-desktop-host').enabled, true)
+  assert.equal(bundles.get('@deepseek-ai/dsh-experimental-forge-bundle').enabled, true)
+  assert.equal(bundles.get('@local/goal-verifier-gate').enabled, true)
+  assert.equal(bundles.get('@local/flow-panel').enabled, true)
+  assert.equal(rt.state.plugins.consent['dsh:@local/flow-panel'], undefined, 'foreign bundles must not be auto-baselined in shared DSH host')
+  assert.equal(warnings.filter(w => w.includes('disabled plugin bundle')).length, 0)
+
+  // Trigger an unrelated plugin-manager/changed event: still zero disables.
+  const scansBefore = pm.scans
+  ctx.emit('plugin-manager/changed')
+  await waitForScans(pm, scansBefore + 1)
+  await sleep(60)
+
+  assert.deepEqual(calls, [], 'unrelated plugin-manager/changed must not disable foreign shared-host bundles')
+  const view = await call('plugins-list', {})
+  assert.equal(view.ok, true)
+  assert.equal(itemOf(view, 'dsh:@deepseek-ai/dsh-desktop-host'), undefined, 'dsh-desktop-host is treated as a host system bundle')
+  assert.equal(itemOf(view, 'dsh:@local/goal-verifier-gate')?.consentRequired, false)
+  assert.equal(itemOf(view, 'dsh:@deepseek-ai/dsh-experimental-forge-bundle')?.consentRequired, false)
+})
+
+test('shared DSH host still enforces profile-level security for DS Bot-owned bundles and explicit kill-list hits (#4126)', async (t) => {
+  const ownedDir = tempDir(t, 'ds-bot-4126-owned-')
+  const foreignDir = tempDir(t, 'ds-bot-4126-foreign-kill-')
+  writeFileSync(join(ownedDir, 'index.js'), 'export const rev = 1\n')
+  writeFileSync(join(foreignDir, 'index.js'), 'export const rev = 1\n')
+
+  const bundles = new Map([
+    ['dsbot-owned-pkg', profileBundle('dsbot-owned-pkg', ownedDir, { enabled: false })],
+    ['foreign-revoked-pkg', profileBundle('foreign-revoked-pkg', foreignDir, { enabled: true })],
+  ])
+  const calls = []
+  const pm = fakePluginManager(bundles, calls)
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: pm,
+      profileContext: { name: 'desktop', dir: tempDir(t, 'ds-bot-4126-profile-owned-') },
+    },
     config: {
-      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, killList, plugins: [] }), { status: 200 }),
+      pluginFetch: async () => Response.json({
+        schemaVersion: 1,
+        plugins: [],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'dsh:foreign-revoked-pkg', reason: 'malicious supply-chain release' }],
+        },
+      }),
     },
   })
   t.after(stop)
   await rt.load()
-  ctx.emit('plugin-manager/changed')
 
-  const view = await waitForView(call, v => itemOf(v, 'dsh:killed-bundle')?.status === 'killed')
-  assert.ok(calls.some(call => call.name === 'killed-bundle' && call.enabled === false), 'the explicit kill entry must still disable the bundle')
-  assert.equal(bundles.get('killed-bundle').enabled, false)
-  const item = itemOf(view, 'dsh:killed-bundle')
-  assert.equal(item?.status, 'killed')
-  assert.equal(item?.killed, true)
-  assert.match(item?.error ?? '', /kill list/i)
+  // Install `dsbot-owned-pkg` through DS Bot so DS Bot records ownership in `managedBundles`.
+  const installed = await call('plugins-install', { spec: `link:${ownedDir}` })
+  assert.equal(installed.ok, true)
+  assert.equal(rt.state.plugins.managedBundles['dsbot-owned-pkg'], true)
+  assert.equal(bundles.get('dsbot-owned-pkg').enabled, true)
+
+  // Hydrate kill list and reconcile: the foreign bundle on the kill list MUST be disabled.
+  await call('plugins-list', { refresh: true })
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('foreign-revoked-pkg').enabled, false, 'explicit kill-list must still disable foreign bundles')
+
+  // Tamper with the DS Bot-owned bundle's bytes: DS Bot MUST disable it in the profile.
+  writeFileSync(join(ownedDir, 'index.js'), 'export const rev = 2 // tampered\n')
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('dsbot-owned-pkg').enabled, false, 'DS Bot-owned bundle drift must still disable in profile')
+
+  // Explicit approval restores the DS Bot-owned bundle.
+  const approved = await call('plugins-consent', { id: 'dsh:dsbot-owned-pkg' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('dsbot-owned-pkg').enabled, true)
+})
+
+test('dedicated DS Bot desktop app mode keeps full profile-level enforcement on non-system bundles (#4126)', async (t) => {
+  const dir = tempDir(t, 'ds-bot-4126-dedicated-')
+  writeFileSync(join(dir, 'index.js'), 'export const rev = 1\n')
+  const bundles = new Map([['standalone-pkg', profileBundle('standalone-pkg', dir)]])
+  const calls = []
+  const pm = fakePluginManager(bundles, calls)
+  const { rt, stop } = startRuntime({
+    config: { ownWindow: true },
+    services: {
+      pluginManager: pm,
+      profileContext: { name: 'ds-bot', dir: tempDir(t, 'ds-bot-4126-profile-dsbot-') },
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  assert.ok(rt.state.plugins.consent['dsh:standalone-pkg']?.fingerprint)
+
+  writeFileSync(join(dir, 'index.js'), 'export const rev = 2\n')
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('standalone-pkg').enabled, false)
+  assert.deepEqual(calls, [{ name: 'standalone-pkg', enabled: false }])
 })

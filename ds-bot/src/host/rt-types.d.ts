@@ -154,6 +154,10 @@ export interface HostRuntime {
   backgroundSweep: any
   /** @owner src/host/steer.js */
   backgroundWaitMs: any
+  /** @owner src/host/turns.js */
+  beginPreparing: any
+  /** @owner src/host/capabilities.js */
+  beginVisibleCapabilities: any
   /** @owner src/host/room-reports.js */
   beginWithdrawingRelay: any
   /** @owner src/host/turns.js */
@@ -182,6 +186,8 @@ export interface HostRuntime {
   browserOpen: any
   /** @owner src/host/browser.js */
   browserOpenUrl: any
+  /** @owner src/host/browser-plugins.js */
+  browserPreStep: any
   /** @owner src/host/btw.js */
   btwCachedParts: any
   /** @owner src/host/btw.js */
@@ -246,6 +252,8 @@ export interface HostRuntime {
   capabilityLibraryView: any
   /** @owner src/host/capabilities.js */
   capabilitySave: any
+  /** @owner src/host/capabilities.js */
+  capabilityStartupTelemetry: any
   /** @owner src/host/capabilities.js */
   capabilityStatusesView: any
   /** @owner src/host/im/index.js */
@@ -814,6 +822,8 @@ export interface HostRuntime {
   inspectSession: any
   /** @owner index.js */
   installed: any
+  /** @owner index.js */
+  installMs: any
   /** @owner src/host/feed.js */
   invalidateFeedReplay: any
   /** @owner src/host/store.js */
@@ -1984,8 +1994,6 @@ export interface HostRuntime {
   convertOfficeToPdf?: any
   /** @externalHook test backoff override in dsh-adapter.js */
   coordinationTransientRetryBackoffMs?: any
-  /** @externalHook test timing override in delivery.js */
-  deliveryCapabilityTimeoutMs?: any
   /** @externalHook test timing override in delivery.js */
   deliverySlowLogMs?: any
   /** @externalHook test timing override in dsh-adapter.js and delivery.js */
