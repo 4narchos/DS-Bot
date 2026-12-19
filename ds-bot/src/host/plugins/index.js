@@ -1565,7 +1565,7 @@ function oversizedConsentMessage(hashError) {
     if (stopped || isReadOnly() || slotsSuspended()) return
 
     const activateFallback = async (statusInfo) => {
-      if (slotsSuspended()) return
+      if (stopped || isReadOnly() || slotsSuspended()) return
       runtimeStatus.set(mountKey, statusInfo)
       // Any runtime failure, missing/not-loaded plugin (including pre-upgrade disabled
       // `provider:` slots), Engine disable, pending restart, or security block fails closed
@@ -1574,8 +1574,13 @@ function oversizedConsentMessage(hashError) {
       if (allowFallback && chosenFallback && chosenFallback !== targetId && builtinPlugins.has(chosenFallback)) {
         try {
           const fbMount = await mountNativeDescriptor(builtinPlugins.get(chosenFallback), { slotTargetId: chosenFallback })
+          if (fbMount && (stopped || isReadOnly())) {
+            try { await fbMount.dispose?.() } catch { /* ignore */ }
+            return
+          }
           if (fbMount) activeMounts.set(mountKey, fbMount)
         } catch (fbError) {
+          if (stopped || isReadOnly()) return
           rt.warn?.('ds-bot: fallback plugin %s failed: %s', chosenFallback, fbError?.message ?? fbError)
         }
       }
@@ -1618,12 +1623,13 @@ function oversizedConsentMessage(hashError) {
         return
       }
       const gate = await activationSecurityCheck(targetId, { activationKind: 'provider', descriptor: nativeDesc, entry, slot })
+      if (stopped || isReadOnly()) return
       if (gate?.blocked) {
         await activateFallback({ status: gate.blocked.status, desiredId: targetId, error: gate.blocked.error })
         return
       }
       if (backing?.kind === 'disabled') {
-        if (slotsSuspended()) return
+        if (stopped || isReadOnly() || slotsSuspended()) return
         if (!enforcementDisabled.has(backing.pkgName) || typeof pluginManager()?.setBundleEnabled !== 'function') {
           await activateFallback({
             status: 'unavailable',
@@ -1634,11 +1640,13 @@ function oversizedConsentMessage(hashError) {
         }
         let res = null
         try {
-          res = await pluginManager().setBundleEnabled(backing.pkgName, true)
+          res = await runReconcilePmWrite(() => pluginManager().setBundleEnabled(backing.pkgName, true))
         } catch (enableError) {
+          if (stopped || isReadOnly()) return
           await activateFallback({ status: 'error', desiredId: targetId, error: redactError(rt, enableError) })
           return
         }
+        if (stopped || isReadOnly()) return
         if (res?.application === 'failed' || res?.application === 'cancelled') {
           await activateFallback({
             status: 'error',
@@ -1658,10 +1666,15 @@ function oversizedConsentMessage(hashError) {
           return
         }
         await refreshBundles()
+        if (stopped || isReadOnly()) return
       }
       try {
         const mount = await mountNativeDescriptor(nativeDesc, { slotTargetId: targetId })
         if (mount) {
+          if (stopped || isReadOnly()) {
+            try { await mount.dispose?.() } catch { /* ignore */ }
+            return
+          }
           if (gate) {
             mount.securityInputs = gate.inputs
             mount.securityFingerprint = gate.fingerprint ?? null
@@ -1671,6 +1684,7 @@ function oversizedConsentMessage(hashError) {
           runtimeStatus.set(mountKey, { status: 'ready', activeId: targetId })
         }
       } catch (error) {
+        if (stopped || isReadOnly()) return
         await activateFallback({ status: 'error', desiredId: targetId, error: redactError(rt, error) })
       }
       rt.reapplyToolMasks?.()
