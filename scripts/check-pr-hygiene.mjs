@@ -51,9 +51,13 @@ export function validateCommitAuthorship(commits = []) {
   return errors
 }
 
-export function validateChangelogGuard({ changedFiles = [], baseBranch = 'dev', isReleasePr = false } = {}) {
+const RELEASE_OR_BACKMERGE_BRANCH_RE = /^(?:main|chore\/merge-main-|release\/)/i
+
+export function validateChangelogGuard({ changedFiles = [], baseBranch = 'dev', branch = '', isReleasePr = false } = {}) {
   const errors = []
-  if (isReleasePr || baseBranch === 'main') return errors
+  if (isReleasePr || baseBranch === 'main' || RELEASE_OR_BACKMERGE_BRANCH_RE.test(String(branch ?? '').trim())) {
+    return errors
+  }
   if (changedFiles.includes('CHANGELOG.md')) {
     errors.push('CHANGELOG.md must not be edited in non-release PRs targeting dev; put the user-visible one-liner in the PR Changelog field')
   }
@@ -64,17 +68,21 @@ export function evaluatePrHygiene({ branch = '', baseBranch = 'dev', changedFile
   const errors = [
     ...validateBranchName(branch),
     ...validateCommitAuthorship(commits),
-    ...validateChangelogGuard({ changedFiles, baseBranch, isReleasePr }),
+    ...validateChangelogGuard({ changedFiles, baseBranch, branch, isReleasePr }),
   ]
   return { ok: errors.length === 0, errors }
 }
 
-function readGitState(cwd, baseRef) {
+function readGitState(cwd, { baseRef, headRef = 'HEAD', branchOverride = '' } = {}) {
   const git = (args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
-  const branch = git(['rev-parse', '--abbrev-ref', 'HEAD'])
-  const changedRaw = git(['diff', '--name-only', `${baseRef}...HEAD`])
+  let branch = String(branchOverride ?? '').trim()
+  if (!branch) {
+    branch = git(['rev-parse', '--abbrev-ref', headRef])
+    if (branch === 'HEAD') branch = String(process.env.GITHUB_HEAD_REF ?? '').trim()
+  }
+  const changedRaw = git(['diff', '--name-only', `${baseRef}...${headRef}`])
   const changedFiles = changedRaw ? changedRaw.split(/\r?\n/).filter(Boolean) : []
-  const logRaw = git(['log', `${baseRef}..HEAD`, '--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e'])
+  const logRaw = git(['log', `${baseRef}..${headRef}`, '--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e'])
   const commits = []
   for (const rec of logRaw.split('\x1e')) {
     const trimmed = rec.trim()
@@ -93,12 +101,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   const cwd = resolve(opt('--cwd', process.cwd()))
   const baseRef = opt('--base', 'origin/dev')
-  const baseBranch = opt('--base-branch', baseRef.replace(/^origin\//, ''))
+  const headRef = opt('--head', 'HEAD')
+  const branchOverride = opt('--branch', '')
+  const baseBranch = opt('--base-branch', process.env.GITHUB_BASE_REF || baseRef.replace(/^origin\//, ''))
   const isReleasePr = args.includes('--release')
-  const state = readGitState(cwd, baseRef)
+  const state = readGitState(cwd, { baseRef, headRef, branchOverride })
   const result = evaluatePrHygiene({ ...state, baseBranch, isReleasePr })
   if (result.ok) {
-    console.log(`OK: branch "${state.branch}" (${state.commits.length} commit(s), ${state.changedFiles.length} changed file(s)) passed PR hygiene.`)
+    console.log(`OK: branch "${state.branch || headRef}" (${state.commits.length} commit(s), ${state.changedFiles.length} changed file(s)) passed PR hygiene.`)
   } else {
     console.error(`FAIL: PR hygiene found ${result.errors.length} issue(s):`)
     for (const err of result.errors) console.error(`  - ${err}`)

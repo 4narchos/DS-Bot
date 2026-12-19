@@ -24,6 +24,33 @@ const rawArgs = process.argv.slice(2)
 const appOnly = rawArgs.includes('--app-only')
 const extraArgs = rawArgs.filter(arg => arg !== '--app-only')
 
+const VALUE_FLAGS = new Set([
+  '-c', '--config', '-f', '--format', '--max-warnings', '--tsconfig',
+  '--ignore-path', '--ignore-pattern', '--threads',
+  '-A', '--allow', '-W', '--warn', '-D', '--deny',
+])
+let hasPositionalTarget = false
+const appForwardArgs = []
+for (let i = 0; i < extraArgs.length; i += 1) {
+  const arg = extraArgs[i]
+  if (arg === '--') {
+    if (i + 1 < extraArgs.length) hasPositionalTarget = true
+    break
+  }
+  if (arg.startsWith('-')) {
+    const flagName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg
+    const takesValue = VALUE_FLAGS.has(flagName) && !arg.includes('=')
+    const isConfigFlag = flagName === '-c' || flagName === '--config'
+    if (!isConfigFlag) {
+      appForwardArgs.push(arg)
+      if (takesValue && i + 1 < extraArgs.length) appForwardArgs.push(extraArgs[i + 1])
+    }
+    if (takesValue) i += 1
+  } else {
+    hasPositionalTarget = true
+  }
+}
+
 if (!appOnly) {
   const result = spawnSync(
     process.execPath,
@@ -36,10 +63,10 @@ if (!appOnly) {
 
 // Enforce react/rules-of-hooks on desktop React components (`app/ui/src/`) as well as `ds-bot/src/client/`.
 const appUiSrc = join(plugin, '..', 'app', 'ui', 'src')
-if (existsSync(appUiSrc) && (appOnly || extraArgs.length === 0)) {
+if (existsSync(appUiSrc) && (appOnly || !hasPositionalTarget)) {
   const appHooks = spawnSync(
     process.execPath,
-    [bin, '-A', 'all', '--react-plugin', '-D', 'react/rules-of-hooks', ...extraArgs, appUiSrc],
+    [bin, '-A', 'all', '--react-plugin', '-D', 'react/rules-of-hooks', ...appForwardArgs, appUiSrc],
     { cwd: plugin, stdio: 'inherit' },
   )
   if (appHooks.error) console.error(`lint(app/ui): ${appHooks.error.message}`)

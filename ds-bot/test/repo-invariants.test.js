@@ -19,10 +19,12 @@ const REPO = resolve(PLUGIN, '..')
 const FORBIDDEN_DSH_SPEC_RE = /^(?:@deepseek-ai\/[^/]+\/(?:src|dist|lib|internal)\/|.*node_modules\/@deepseek-ai\/|\.\.?\/.*deepseek-harness\/)/
 const LIVE_FS_CALLS = new Set([
   'readFileSync', 'writeFileSync', 'rmSync', 'unlinkSync', 'mkdirSync',
-  'openSync', 'appendFileSync', 'cpSync', 'renameSync',
-  'readFile', 'writeFile', 'rm', 'unlink', 'mkdir', 'open', 'appendFile', 'cp', 'rename',
+  'openSync', 'appendFileSync', 'cpSync', 'copyFileSync', 'renameSync',
+  'readFile', 'writeFile', 'rm', 'unlink', 'mkdir', 'open', 'appendFile', 'cp', 'copyFile', 'rename',
 ])
-const LIVE_USER_DIR_RE = /^\.(?:dsh|ds-bot)(?:\/|$)|^~\/\.(?:dsh|ds-bot)(?:\/|$)|Agent\/dsbot/
+const LIVE_EXPLICIT_HOME_RE = /^~\/\.(?:dsh|ds-bot)(?:\/|$)|Agent[/\\]dsbot/
+const LIVE_REL_DIR_RE = /^\.(?:dsh|ds-bot)(?:\/|$)/
+const HOME_ENV_KEYS = new Set(['HOME', 'USERPROFILE'])
 
 function parseModule(source) {
   return acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true })
@@ -83,28 +85,122 @@ export function findForbiddenDshImports(file, source) {
   return hits
 }
 
-function exprReferencesLiveUserData(node) {
-  let sawHomedir = false
-  let sawUserDir = false
+function isHomeEnvMember(node) {
+  if (!node || node.type !== 'MemberExpression') return false
+  const obj = node.object
+  if (!obj || obj.type !== 'MemberExpression') return false
+  if (obj.object?.type !== 'Identifier' || obj.object.name !== 'process') return false
+  if (obj.computed || obj.property?.type !== 'Identifier' || obj.property.name !== 'env') return false
+  const key = !node.computed && node.property?.type === 'Identifier'
+    ? node.property.name
+    : staticString(node.property)
+  return Boolean(key && HOME_ENV_KEYS.has(key))
+}
+
+function exprHasTemplateRelUserDir(node) {
+  if (!node || node.type !== 'TemplateLiteral') return false
+  return node.quasis.some((q) => {
+    const raw = q.value.cooked ?? q.value.raw ?? ''
+    return /(?:^|[/\\])\.(?:dsh|ds-bot)(?:[/\\]|$)/.test(raw)
+  })
+}
+
+function exprHasTemplateExplicitHome(node) {
+  if (!node || node.type !== 'TemplateLiteral') return false
+  return node.quasis.some((q) => {
+    const raw = q.value.cooked ?? q.value.raw ?? ''
+    return /^~\/\.(?:dsh|ds-bot)(?:[/\\]|$)|Agent[/\\]dsbot/.test(raw)
+  })
+}
+
+const SCOPE_NODE_TYPES = new Set([
+  'Program',
+  'BlockStatement',
+  'FunctionDeclaration',
+  'FunctionExpression',
+  'ArrowFunctionExpression',
+  'ForStatement',
+  'ForInStatement',
+  'ForOfStatement',
+])
+
+function lookupScope(scopes, name) {
+  for (let i = scopes.length - 1; i >= 0; i -= 1) {
+    if (scopes[i].has(name)) return scopes[i].get(name)
+  }
+  return null
+}
+
+function exprTaint(node, scopes) {
+  let sawHome = false
+  let sawRelUserDir = false
+  let sawExplicitHome = false
+  let sawLivePathVar = false
   walkAst(node, (n) => {
     const str = staticString(n)
-    if (str && LIVE_USER_DIR_RE.test(str)) sawUserDir = true
-    if (n.type === 'CallExpression' && calleeName(n.callee) === 'homedir') sawHomedir = true
+    if (str) {
+      if (LIVE_EXPLICIT_HOME_RE.test(str)) sawExplicitHome = true
+      if (LIVE_REL_DIR_RE.test(str)) sawRelUserDir = true
+    }
+    if (exprHasTemplateExplicitHome(n)) sawExplicitHome = true
+    if (exprHasTemplateRelUserDir(n)) sawRelUserDir = true
+    if (n.type === 'CallExpression' && calleeName(n.callee) === 'homedir') sawHome = true
+    if (isHomeEnvMember(n)) sawHome = true
+    if (n.type === 'Identifier') {
+      const state = lookupScope(scopes, n.name)
+      if (state?.isHome) sawHome = true
+      if (state?.isLivePath) sawLivePathVar = true
+    }
   })
-  return (sawHomedir && sawUserDir) || (staticString(node) !== null && LIVE_USER_DIR_RE.test(staticString(node)))
+  return {
+    isHome: sawHome && !sawRelUserDir && !sawExplicitHome && !sawLivePathVar,
+    isLivePath: sawLivePathVar || sawExplicitHome || (sawHome && sawRelUserDir),
+  }
 }
 
 export function findLiveUserDataAccess(file, source) {
   const ast = parseModule(source)
   const hits = []
-  walkAst(ast, (node) => {
-    if (node.type !== 'CallExpression') return
-    const fn = calleeName(node.callee)
-    if (!LIVE_FS_CALLS.has(fn) || node.arguments.length === 0) return
-    if (exprReferencesLiveUserData(node.arguments[0])) {
-      hits.push(`${file}: ${fn}() directly targets live user DSH/DS Bot data`)
+  const scopes = []
+
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return
+    const pushed = SCOPE_NODE_TYPES.has(node.type)
+    if (pushed) scopes.push(new Map())
+    const currentScope = scopes[scopes.length - 1]
+
+    if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier') {
+      currentScope.set(node.id.name, node.init ? exprTaint(node.init, scopes) : { isHome: false, isLivePath: false })
+    } else if (node.type === 'AssignmentExpression' && node.left.type === 'Identifier') {
+      const next = exprTaint(node.right, scopes)
+      let targetScope = currentScope
+      for (let i = scopes.length - 1; i >= 0; i -= 1) {
+        if (scopes[i].has(node.left.name)) { targetScope = scopes[i]; break }
+      }
+      targetScope.set(node.left.name, next)
+    } else if (node.type === 'CallExpression') {
+      const fn = calleeName(node.callee)
+      if (LIVE_FS_CALLS.has(fn) && node.arguments.length > 0) {
+        const matched = node.arguments.some(arg => exprTaint(arg, scopes).isLivePath)
+        if (matched) {
+          hits.push(`${file}: ${fn}() directly targets live user DSH/DS Bot data`)
+        }
+      }
     }
-  })
+
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue
+      if (Array.isArray(v)) {
+        for (const item of v) if (item && typeof item.type === 'string') visit(item)
+      } else if (v && typeof v.type === 'string') {
+        visit(v)
+      }
+    }
+
+    if (pushed) scopes.pop()
+  }
+
+  visit(ast)
   return hits
 }
 
@@ -137,7 +233,7 @@ test('Hard Rule 1: runtime code imports only documented @deepseek-ai/* entry poi
   assert.equal(findForbiddenDshImports('d.js', "const s = '@deepseek-ai/dsh/src/internal.js'").length, 0)
 })
 
-test('Hard Rule 5: tests never perform direct filesystem operations on ~/.dsh, ~/.ds-bot, or ~/Agent/dsbot', () => {
+test('Hard Rule 5: tests and test helpers never perform direct filesystem operations on ~/.dsh, ~/.ds-bot, or ~/Agent/dsbot', () => {
   const testRoots = [
     { prefix: 'ds-bot/test', dir: join(PLUGIN, 'test') },
     { prefix: 'app/test', dir: join(REPO, 'app', 'test') },
@@ -147,16 +243,21 @@ test('Hard Rule 5: tests never perform direct filesystem operations on ~/.dsh, ~
     if (!existsSync(root.dir)) continue
     for (const raw of readdirSync(root.dir, { recursive: true })) {
       const rel = String(raw).replaceAll('\\', '/')
-      if (!/\.test\.[cm]?js$/.test(rel) || rel === 'repo-invariants.test.js') continue
+      if (!/\.[cm]?js$/.test(rel) || rel === 'repo-invariants.test.js') continue
       const text = readFileSync(join(root.dir, rel), 'utf8')
       violations.push(...findLiveUserDataAccess(`${root.prefix}/${rel}`, text))
     }
   }
   assert.deepEqual(violations, [])
 
-  // Negative & positive self-checks (real call flagged; quoted test fixture ignored).
-  assert.equal(findLiveUserDataAccess('bad.test.js', "writeFileSync(join(homedir(), '.dsh', 'state.json'), '{}')").length, 1)
-  assert.equal(findLiveUserDataAccess('ok.test.js', 'const fixture = "readFileSync(join(homedir(), \'.dsh\'))"').length, 0)
+  // Negative & positive self-checks (first-arg, second-arg destination, copyFileSync, hoisted homedir/HOME, hoisted path; tmpdir & quoted fixture ignored).
+  assert.equal(findLiveUserDataAccess('bad1.test.js', "writeFileSync(join(homedir(), '.dsh', 'state.json'), '{}')").length, 1)
+  assert.equal(findLiveUserDataAccess('bad2.test.js', "cpSync(backupDir, join(homedir(), '.ds-bot', 'state.json'))").length, 1)
+  assert.equal(findLiveUserDataAccess('bad3.test.js', "const home = homedir(); copyFileSync(src, join(home, '.dsh', 'cfg.json'))").length, 1)
+  assert.equal(findLiveUserDataAccess('bad4.test.js', "const target = `${process.env.HOME}/.ds-bot/state.json`; rmSync(target)").length, 1)
+  assert.equal(findLiveUserDataAccess('bad5.test.js', "writeFileSync('~/.dsh/state.json', '{}')").length, 1)
+  assert.equal(findLiveUserDataAccess('ok1.test.js', "mkdirSync(join(tmpDir, '.dsh', 'sessions'), { recursive: true })").length, 0)
+  assert.equal(findLiveUserDataAccess('ok2.test.js', 'const fixture = "readFileSync(join(homedir(), \'.dsh\'))"').length, 0)
 })
 
 test('PR hygiene validator enforces branch naming, human-only authorship, and non-release CHANGELOG protection', () => {
@@ -194,8 +295,9 @@ test('PR hygiene validator enforces branch naming, human-only authorship, and no
   ])
   assert.ok(aiErrors.length >= 5, `expected author + email + committer + co-author rejections, got: ${aiErrors}`)
 
-  assert.equal(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', isReleasePr: false }).length, 1)
+  assert.equal(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'feat/foo', isReleasePr: false }).length, 1)
   assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'main', isReleasePr: true }), [])
+  assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'chore/merge-main-0.4.14' }), [])
   assert.equal(evaluatePrHygiene({ branch: 'feat/1-ok', baseBranch: 'dev', changedFiles: ['ds-bot/index.js'], commits: [] }).ok, true)
 })
 

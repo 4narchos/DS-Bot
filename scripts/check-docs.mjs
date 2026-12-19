@@ -35,6 +35,20 @@ function stripCodeFences(markdown) {
   return markdown.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, (match) => match.replace(/[^\n]/g, ''))
 }
 
+function stripInlineCode(markdown) {
+  return markdown.replace(/(`+)([\s\S]*?)\1/g, (match) => match.replace(/[^\n]/g, ''))
+}
+
+function extractLinkDestination(rawInner) {
+  const trimmed = String(rawInner ?? '').trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('<')) {
+    const end = trimmed.indexOf('>')
+    if (end > 0) return trimmed.slice(1, end).trim()
+  }
+  return trimmed.split(/\s+/)[0]
+}
+
 /** GitHub-compatible heading anchor slugifier (supports Unicode / CJK + duplicate suffixes). */
 export function collectHeadingSlugs(markdown) {
   const clean = stripCodeFences(markdown)
@@ -82,37 +96,44 @@ export function checkMarkdownLinks(rootDir = DEFAULT_ROOT) {
     return slugCache.get(absPath)
   }
   const errors = []
+  const validateTarget = (abs, rel, lineNum, rawTarget) => {
+    if (!rawTarget || /^(https?:|mailto:|data:|javascript:|tel:)/i.test(rawTarget)) return
+    if (PLACEHOLDER_TARGET_RE.test(rawTarget)) return
+    const hashIdx = rawTarget.indexOf('#')
+    const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget
+    const anchorPart = hashIdx >= 0 ? safeDecode(rawTarget.slice(hashIdx + 1)).toLowerCase() : ''
+
+    let targetAbs = abs
+    if (pathPart) {
+      targetAbs = resolve(dirname(abs), safeDecode(pathPart))
+      if (!existsSync(targetAbs)) {
+        errors.push(`${rel}:${lineNum} broken relative link "${rawTarget}"`)
+        return
+      }
+    }
+    if (anchorPart && targetAbs.endsWith('.md') && existsSync(targetAbs) && statSync(targetAbs).isFile()) {
+      // Ignore GitHub line-range anchors like #L10 or #L10-L20.
+      if (/^l\d+(?:-l\d+)?$/i.test(anchorPart)) return
+      const slugs = getSlugs(targetAbs)
+      if (!slugs.has(anchorPart)) {
+        errors.push(`${rel}:${lineNum} broken heading anchor "${rawTarget}"`)
+      }
+    }
+  }
   for (const abs of files) {
     const rel = relative(rootDir, abs).replaceAll('\\', '/')
-    const text = stripCodeFences(readFileSync(abs, 'utf8'))
+    const text = stripInlineCode(stripCodeFences(readFileSync(abs, 'utf8')))
     const lines = text.split(/\r?\n/)
     for (let i = 0; i < lines.length; i += 1) {
-      // Strip inline code spans so example markdown syntax doesn't trigger link checks.
-      const line = lines[i].replace(/`[^`]*`/g, '')
+      const line = lines[i]
+      // Inline links: [text](dest) and ![alt](dest) (including CommonMark <dest with spaces>).
       for (const m of line.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/g)) {
-        const rawTarget = m[1].trim().split(/\s+/)[0].replace(/^<|>$/g, '')
-        if (!rawTarget || /^(https?:|mailto:|data:|javascript:|tel:)/i.test(rawTarget)) continue
-        if (PLACEHOLDER_TARGET_RE.test(rawTarget)) continue
-        const hashIdx = rawTarget.indexOf('#')
-        const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget
-        const anchorPart = hashIdx >= 0 ? safeDecode(rawTarget.slice(hashIdx + 1)).toLowerCase() : ''
-
-        let targetAbs = abs
-        if (pathPart) {
-          targetAbs = resolve(dirname(abs), safeDecode(pathPart))
-          if (!existsSync(targetAbs)) {
-            errors.push(`${rel}:${i + 1} broken relative link "${rawTarget}"`)
-            continue
-          }
-        }
-        if (anchorPart && targetAbs.endsWith('.md') && existsSync(targetAbs) && statSync(targetAbs).isFile()) {
-          // Ignore GitHub line-range anchors like #L10 or #L10-L20.
-          if (/^l\d+(?:-l\d+)?$/i.test(anchorPart)) continue
-          const slugs = getSlugs(targetAbs)
-          if (!slugs.has(anchorPart)) {
-            errors.push(`${rel}:${i + 1} broken heading anchor "${rawTarget}"`)
-          }
-        }
+        validateTarget(abs, rel, i + 1, extractLinkDestination(m[1]))
+      }
+      // Reference-style link definitions: [ref]: dest
+      const refDef = /^\s*\[[^\]]+\]:\s*(.+)$/.exec(line)
+      if (refDef) {
+        validateTarget(abs, rel, i + 1, extractLinkDestination(refDef[1]))
       }
     }
   }
@@ -147,8 +168,12 @@ export function checkEnZhPairs(rootDir = DEFAULT_ROOT) {
     const m = /img\.shields\.io\/badge\/(?:version|版本)-v([0-9A-Za-z._-]+?)-blue\b/iu.exec(text)
     return m ? m[1].replaceAll('--', '-') : null
   }
+  const hasEnReadme = existsSync(join(rootDir, 'README.md'))
+  const hasZhReadme = existsSync(join(rootDir, 'README.zh.md'))
   const enBadge = readmeBadgeVersion('README.md')
   const zhBadge = readmeBadgeVersion('README.zh.md')
+  if (hasEnReadme && !enBadge) errors.push('README.md missing version badge (img.shields.io/badge/version-v...-blue)')
+  if (hasZhReadme && !zhBadge) errors.push('README.zh.md missing version badge (img.shields.io/badge/版本-v...-blue)')
   if (enBadge && zhBadge && enBadge !== zhBadge) {
     errors.push(`README version badge drift: README.md has v${enBadge}, README.zh.md has v${zhBadge}`)
   }
@@ -160,14 +185,11 @@ export function checkEnZhPairs(rootDir = DEFAULT_ROOT) {
     // (see scripts/alpha-version.mjs `stampAlphaVersion`). Stable and cut-release RC badges stay in sync.
     const isAlphaStamp = /-alpha\.\d+$/u.test(version)
     if (version && !isAlphaStamp) {
-      const shieldsVersion = version.replaceAll('-', '--')
-      for (const readme of ['README.md', 'README.zh.md']) {
-        const p = join(rootDir, readme)
-        if (!existsSync(p)) continue
-        const text = readFileSync(p, 'utf8')
-        if (!text.includes(`v${version}`) && !text.includes(version) && !text.includes(`v${shieldsVersion}`)) {
-          errors.push(`${readme} does not mention current ds-bot version ${version}`)
-        }
+      if (enBadge && enBadge !== version) {
+        errors.push(`README.md version badge v${enBadge} does not match ds-bot/package.json ${version}`)
+      }
+      if (zhBadge && zhBadge !== version) {
+        errors.push(`README.zh.md version badge v${zhBadge} does not match ds-bot/package.json ${version}`)
       }
     }
   }

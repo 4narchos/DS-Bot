@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import * as acorn from 'acorn'
+import { parseModule, unwrapExpr, walkAst } from '../scripts/lib/acorn.mjs'
+import { analyze, staticStrings } from '../scripts/lib/ast-facts.mjs'
 import { SHELL_CSS } from '../src/client/styles.js'
 
 const PLUGIN = resolve(import.meta.dirname, '..')
@@ -109,8 +110,10 @@ test('circular status dots and badges declare corner-shape: round against DSH su
   }
 })
 
-test('font-weight scale (400/500/600) never regresses beyond frozen legacy counts', () => {
+test('font-weight scale (400/500/600) enforces a true bidirectional ratchet against frozen legacy counts', () => {
   const regressions = []
+  const staleBaselines = []
+  const observedByFile = new Map()
   for (const root of UI_SCAN_ROOTS) {
     if (!existsSync(root.dir)) continue
     for (const raw of readdirSync(root.dir, { recursive: true })) {
@@ -118,6 +121,7 @@ test('font-weight scale (400/500/600) never regresses beyond frozen legacy count
       if (!root.exts.some(ext => rel.endsWith(ext)) || rel.startsWith('locales/')) continue
       const file = `${root.prefix}/${rel}`
       const counts = findOffScaleFontWeights(file, readFileSync(join(root.dir, rel), 'utf8'))
+      observedByFile.set(file, counts)
       const allowed = LEGACY_OFF_SCALE_WEIGHTS[file] ?? {}
       for (const [weight, count] of Object.entries(counts)) {
         const cap = allowed[weight] ?? 0
@@ -125,7 +129,17 @@ test('font-weight scale (400/500/600) never regresses beyond frozen legacy count
       }
     }
   }
+  for (const [file, weights] of Object.entries(LEGACY_OFF_SCALE_WEIGHTS)) {
+    const counts = observedByFile.get(file) ?? {}
+    for (const [weight, cap] of Object.entries(weights)) {
+      const actual = counts[weight] ?? 0
+      if (actual < cap) {
+        staleBaselines.push(`${file}: font-weight:${weight} dropped from ${cap} to ${actual}; lower LEGACY_OFF_SCALE_WEIGHTS`)
+      }
+    }
+  }
   assert.deepEqual(regressions, [])
+  assert.deepEqual(staleBaselines, [])
   assert.deepEqual(findOffScaleFontWeights('x.css', '.a{font-weight:700;font-weight:600}'), { '700': 1 })
 })
 
@@ -142,78 +156,219 @@ test('global modals and settings surfaces stay wrapped in OverlayBoundary in plu
   }
 })
 
-function walkAst(node, visit) {
-  if (!node || typeof node !== 'object') return
-  visit(node)
-  for (const [k, v] of Object.entries(node)) {
-    if (k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue
-    if (Array.isArray(v)) {
-      for (const item of v) if (item && typeof item.type === 'string') walkAst(item, visit)
-    } else if (v && typeof v.type === 'string') {
-      walkAst(v, visit)
-    }
+const CREATE_ELEMENT_NAMES = new Set(['h', 'createElement', 'jsx', 'jsxs'])
+
+function propKeyName(prop, resolveIdent) {
+  if (!prop || prop.type !== 'Property') return null
+  if (!prop.computed && prop.key.type === 'Identifier') return prop.key.name
+  const keys = staticStrings(prop.key, resolveIdent)
+  return keys && keys.size === 1 ? [...keys][0] : null
+}
+
+function staticNumber(node, numberBindings = new Map(), depth = 0) {
+  if (!node || depth > 8) return null
+  const n = unwrapExpr(node)
+  if (!n) return null
+  if (n.type === 'Literal' && typeof n.value === 'number' && Number.isFinite(n.value)) return n.value
+  if (n.type === 'Identifier') return numberBindings.get(n.name) ?? null
+  if (n.type === 'UnaryExpression' && (n.operator === '-' || n.operator === '+')) {
+    const v = staticNumber(n.argument, numberBindings, depth + 1)
+    if (v === null) return null
+    return n.operator === '-' ? -v : v
   }
-}
-
-function propKeyName(prop) {
-  if (!prop || prop.type !== 'Property' || prop.computed) return null
-  if (prop.key.type === 'Identifier') return prop.key.name
-  if (prop.key.type === 'Literal' && typeof prop.key.value === 'string') return prop.key.value
-  return null
-}
-
-function staticString(node) {
-  if (!node) return null
-  if (node.type === 'Literal' && typeof node.value === 'string') return node.value
-  if (node.type === 'TemplateLiteral' && node.expressions.length === 0 && node.quasis.length === 1) {
-    return node.quasis[0].value.cooked ?? node.quasis[0].value.raw ?? ''
-  }
-  return null
-}
-
-function staticNumber(node) {
-  if (!node) return null
-  if (node.type === 'Literal' && typeof node.value === 'number') return node.value
-  if (node.type === 'UnaryExpression' && (node.operator === '-' || node.operator === '+')
-    && node.argument?.type === 'Literal' && typeof node.argument.value === 'number') {
-    return node.operator === '-' ? -node.argument.value : node.argument.value
+  if (n.type === 'BinaryExpression' && (n.operator === '+' || n.operator === '-' || n.operator === '*')) {
+    const a = staticNumber(n.left, numberBindings, depth + 1)
+    const b = staticNumber(n.right, numberBindings, depth + 1)
+    if (a === null || b === null) return null
+    if (n.operator === '+') return a + b
+    if (n.operator === '-') return a - b
+    return a * b
   }
   return null
 }
 
-function parseJs(source) {
-  return acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true })
+function memberPropName(node, resolveIdent) {
+  const n = unwrapExpr(node)
+  if (!n || n.type !== 'MemberExpression') return null
+  if (!n.computed && n.property.type === 'Identifier') return n.property.name
+  const vals = staticStrings(n.property, resolveIdent)
+  return vals && vals.size === 1 ? [...vals][0] : null
 }
 
 export function findBareNumericEscapePriority(file, source) {
+  let ast
+  try {
+    ast = parseModule(source, file)
+  } catch {
+    const hits = []
+    for (const m of source.matchAll(/\bescapePriority\s*=\s*\{\s*(-?\d+)\s*\}/g)) {
+      hits.push(`${file}: bare numeric escapePriority:${m[1]} (use ESCAPE_PRIORITY.* constant)`)
+    }
+    return hits
+  }
+  const stringBindings = new Map()
+  const numberBindings = new Map()
+  const resolveIdent = name => stringBindings.get(name) ?? null
+  for (let pass = 0; pass < 2; pass += 1) {
+    walkAst(ast, (node) => {
+      if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init) {
+        const strs = staticStrings(node.init, resolveIdent)
+        if (strs) stringBindings.set(node.id.name, strs)
+        const num = staticNumber(node.init, numberBindings)
+        if (num !== null) numberBindings.set(node.id.name, num)
+      }
+      return undefined
+    })
+  }
   const hits = []
-  walkAst(parseJs(source), (node) => {
-    if (node.type !== 'Property' || propKeyName(node) !== 'escapePriority') return
-    const num = staticNumber(node.value)
+  walkAst(ast, (node) => {
+    if (node.type !== 'Property' || propKeyName(node, resolveIdent) !== 'escapePriority') return undefined
+    const num = staticNumber(node.value, numberBindings)
     if (num !== null) hits.push(`${file}: bare numeric escapePriority:${num} (use ESCAPE_PRIORITY.* constant)`)
+    return undefined
   })
   return hits
 }
 
-export function findUnlayeredAlertDialogs(file, source) {
-  const hits = []
-  walkAst(parseJs(source), (node) => {
-    if (node.type !== 'CallExpression' || node.arguments.length < 2) return
-    const callee = node.callee?.type === 'Identifier' ? node.callee.name : ''
-    if (callee !== 'h' && callee !== 'createElement') return
-    if (node.arguments[0]?.type !== 'Identifier' || node.arguments[0].name !== 'Dialog') return
-    const props = node.arguments[1]
-    if (!props || props.type !== 'ObjectExpression') return
-    const map = new Map()
-    for (const p of props.properties) {
-      const k = propKeyName(p)
-      if (k) map.set(k, p.value)
+function extractPropsFromNode(propsNode, key, resolveIdent, objectBindings, seen = new Set()) {
+  const n = unwrapExpr(propsNode)
+  const values = new Set()
+  let present = false
+  let unknown = false
+  const visit = (node) => {
+    const cur = unwrapExpr(node)
+    if (!cur) return
+    if (cur.type === 'Identifier') {
+      if (seen.has(cur.name)) { unknown = true; return }
+      const bound = objectBindings.get(cur.name)
+      if (!bound || bound.length === 0) { unknown = true; return }
+      seen.add(cur.name)
+      for (const expr of bound) visit(expr)
+      seen.delete(cur.name)
+      return
     }
-    if (staticString(map.get('role')) !== 'alertdialog') return
-    const variant = staticString(map.get('variant'))
-    if (variant === 'inline' || variant === 'confirm') return
-    if (staticString(map.get('layer')) === 'ALERT') return
-    hits.push(`${file}: modal alertdialog must use variant:'confirm' or explicit layer:'ALERT'`)
+    if (cur.type === 'ConditionalExpression') {
+      visit(cur.consequent)
+      visit(cur.alternate)
+      return
+    }
+    if (cur.type === 'LogicalExpression') {
+      if (cur.operator === '&&') visit(cur.right)
+      else { visit(cur.left); visit(cur.right) }
+      return
+    }
+    if (cur.type !== 'ObjectExpression') { unknown = true; return }
+    for (const prop of cur.properties) {
+      if (prop.type === 'SpreadElement') { visit(prop.argument); continue }
+      if (propKeyName(prop, resolveIdent) !== key) continue
+      present = true
+      const vals = staticStrings(prop.value, resolveIdent)
+      if (vals) for (const v of vals) values.add(v)
+      else unknown = true
+    }
+  }
+  visit(n)
+  return { values: [...values], present, unknown }
+}
+
+export function findUnlayeredAlertDialogs(file, source) {
+  const facts = analyze(file, source)
+  let ast = null
+  try {
+    ast = parseModule(source, file)
+  } catch {
+    // JSX fallback: inspect JSX <Dialog ... /> tags directly via ast-facts + variant regex.
+    const hits = []
+    for (const m of source.matchAll(/<([A-Za-z][\w.]*)\b([^<>]*?)\/?>/g)) {
+      const [, tag, attrs] = m
+      if (tag !== 'Dialog' && !tag.endsWith('.Dialog')) continue
+      const readAttr = (k) => {
+        const out = []
+        const re = new RegExp(`\\b${k}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|\\{\\s*(?:'([^']*)'|"([^"]*)")\\s*\\})`, 'g')
+        for (const am of attrs.matchAll(re)) out.push(am[1] ?? am[2] ?? am[3] ?? am[4])
+        return out
+      }
+      if (!readAttr('role').includes('alertdialog')) continue
+      const variants = readAttr('variant')
+      const layers = readAttr('layer')
+      const safeVariant = variants.length > 0 && variants.every(v => v === 'inline' || v === 'confirm')
+      const safeLayer = layers.length > 0 && layers.every(v => v === 'ALERT')
+      if (!safeVariant && !safeLayer) {
+        hits.push(`${file}: modal alertdialog must use variant:'confirm' or explicit layer:'ALERT'`)
+      }
+    }
+    return hits
+  }
+
+  const resolveIdent = name => facts.stringBindings?.get(name) ?? null
+  const importByLocal = facts.importByLocal ?? new Map()
+  const originBindings = facts.originBindings ?? new Map()
+  const objectBindings = new Map()
+
+  walkAst(ast, (node) => {
+    if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init) {
+      const list = objectBindings.get(node.id.name) ?? []
+      list.push(node.init)
+      objectBindings.set(node.id.name, list)
+    } else if (node.type === 'AssignmentExpression' && node.left.type === 'Identifier') {
+      const list = objectBindings.get(node.left.name) ?? []
+      list.push(node.right)
+      objectBindings.set(node.left.name, list)
+    }
+    return undefined
+  })
+
+  const isCreateElementCallee = (callee) => {
+    if (!callee) return false
+    if (callee.type === 'Identifier') {
+      if (CREATE_ELEMENT_NAMES.has(callee.name)) return true
+      const imp = importByLocal.get(callee.name)
+      if (imp && CREATE_ELEMENT_NAMES.has(imp.imported)) return true
+      for (const o of originBindings.get(callee.name) ?? []) {
+        if (CREATE_ELEMENT_NAMES.has(o)) return true
+      }
+    }
+    if (callee.type === 'MemberExpression') {
+      const prop = memberPropName(callee, resolveIdent)
+      if (prop === 'createElement' || prop === 'jsx' || prop === 'jsxs') return true
+    }
+    return false
+  }
+
+  const isDialogTarget = (typeNode) => {
+    const n = unwrapExpr(typeNode)
+    if (!n) return false
+    if (n.type === 'Identifier') {
+      if (n.name === 'Dialog') return true
+      const imp = importByLocal.get(n.name)
+      if (imp?.imported === 'Dialog') return true
+      if (originBindings.get(n.name)?.has('Dialog')) return true
+    }
+    if (n.type === 'MemberExpression' && memberPropName(n, resolveIdent) === 'Dialog') return true
+    if (n.type === 'ConditionalExpression') return isDialogTarget(n.consequent) || isDialogTarget(n.alternate)
+    if (n.type === 'LogicalExpression') return isDialogTarget(n.left) || isDialogTarget(n.right)
+    return false
+  }
+
+  const hits = []
+  walkAst(ast, (node) => {
+    if (node.type !== 'CallExpression' || node.arguments.length < 2) return undefined
+    const callee = unwrapExpr(node.callee)
+    if (!isCreateElementCallee(callee)) return undefined
+    if (!isDialogTarget(node.arguments[0])) return undefined
+    const propsNode = node.arguments[1]
+    const role = extractPropsFromNode(propsNode, 'role', resolveIdent, objectBindings)
+    if (!role.values.includes('alertdialog')) return undefined
+    const variant = extractPropsFromNode(propsNode, 'variant', resolveIdent, objectBindings)
+    const layer = extractPropsFromNode(propsNode, 'layer', resolveIdent, objectBindings)
+    const safeVariant = variant.present && !variant.unknown && variant.values.length > 0
+      && variant.values.every(v => v === 'inline' || v === 'confirm')
+    const safeLayer = layer.present && !layer.unknown && layer.values.length > 0
+      && layer.values.every(v => v === 'ALERT')
+    if (!safeVariant && !safeLayer) {
+      hits.push(`${file}: modal alertdialog must use variant:'confirm' or explicit layer:'ALERT'`)
+    }
+    return undefined
   })
   return hits
 }
@@ -235,10 +390,20 @@ test('Dialog callers use named ESCAPE_PRIORITY constants and layer modal alertdi
   assert.deepEqual(barePriority, [])
   assert.deepEqual(unlayeredAlerts, [])
 
-  // Negative & positive self-checks (from ablation recurring failure modes).
+  // Negative & positive self-checks covering direct, aliased, indirect, spread, computed-key, and JSX shapes.
   assert.equal(findBareNumericEscapePriority('x.js', 'h(Dialog, { escapePriority: 40 })').length, 1)
+  assert.equal(findBareNumericEscapePriority('x.js', "h(Dialog, { ['escapePriority']: 30 + 10 })").length, 1)
+  assert.equal(findBareNumericEscapePriority('x.js', 'const P = 40; h(Dialog, { escapePriority: P })').length, 1)
   assert.equal(findBareNumericEscapePriority('x.js', '// escapePriority: 40\nh(Dialog, { escapePriority: ESCAPE_PRIORITY.ALERT })').length, 0)
+
   assert.equal(findUnlayeredAlertDialogs('x.js', "h(Dialog, { variant: 'modal', dataAttrs: { 'data-x': '1' }, role: 'alertdialog', title: 'Reset?' })").length, 1)
+  assert.equal(findUnlayeredAlertDialogs('x.js', "const ALERT_PROPS = { role: 'alertdialog', variant: 'modal', title: 'Reset?' }; h(Dialog, ALERT_PROPS)").length, 1)
+  assert.equal(findUnlayeredAlertDialogs('x.js', "const base = { role: 'alertdialog' }; h(Dialog, { ...base, title: 'Reset?' })").length, 1)
+  assert.equal(findUnlayeredAlertDialogs('x.js', "const D = Dialog; const el = h; el(D, { ['role']: 'alertdialog' })").length, 1)
+  assert.equal(findUnlayeredAlertDialogs('x.js', "import { Dialog as D } from './ui/dialog.js'; jsx(D, { role: 'alertdialog' })").length, 1)
+  assert.equal(findUnlayeredAlertDialogs('x.js', 'const x = <Dialog role="alertdialog" variant="modal" />').length, 1)
+  assert.equal(findUnlayeredAlertDialogs('x.js', "const p = { role: 'alertdialog', layer: 'ALERT' }; h(Dialog, p)").length, 0)
   assert.equal(findUnlayeredAlertDialogs('x.js', "h(Dialog, { variant: 'confirm', title: 'Reset?' })").length, 0)
   assert.equal(findUnlayeredAlertDialogs('x.js', "h(Dialog, { variant: 'inline', role: 'alertdialog' })").length, 0)
+  assert.equal(findUnlayeredAlertDialogs('x.js', 'const x = <Dialog role="alertdialog" layer="ALERT" />').length, 0)
 })
