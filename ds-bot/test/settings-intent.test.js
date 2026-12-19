@@ -84,7 +84,7 @@ test('the host refuses what it cannot plan, before any model call where it can',
     [host(), { ...body, text: ' ' }, /Say what you want/],
     [host(), { ...body, text: 'x'.repeat(INTENT_TEXT_MAX + 1) }, /too long/],
     [host(), { ...body, settings: [] }, /No settings/],
-    [host({ ref: undefined }), body, /No model is available yet/],
+    [host({ defaultBotModel: async () => undefined }), body, /No model is available yet/],
     [host({ ref: 'agent:codex/default' }), body, /No model is available yet/],
     [host({ redactSecrets: text => text.replace('hunter2', '***') }), { ...body, text: 'password hunter2' }, /saved secret/],
   ]) {
