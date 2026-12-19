@@ -3412,7 +3412,9 @@ test('host plugins view excludes @deepseek-ai/dsh-cua-bundle, filters uninstalle
         ? { ...b, installed: cuaBundleInstalled, enabled: cuaBundleEnabled, removable: cuaBundleRemovable, error: undefined }
         : b))
   }
+  const installSpecsCalled = []
   pm.installBundle = async (spec) => {
+    installSpecsCalled.push(spec)
     if (spec === 'alias:cua-tarball') {
       cuaBundleInstalled = true
       return { application: 'applied', bundle: '@deepseek-ai/dsh-cua-bundle' }
@@ -3421,6 +3423,7 @@ test('host plugins view excludes @deepseek-ai/dsh-cua-bundle, filters uninstalle
   }
   pm.removeBundle = async (name) => {
     removedReserved.push(name)
+    if (name === '@deepseek-ai/dsh-cua-bundle') cuaBundleInstalled = false
     return { application: 'applied' }
   }
   const directInstallRes = await h.call('plugins-install', {
@@ -3431,23 +3434,27 @@ test('host plugins view excludes @deepseek-ai/dsh-cua-bundle, filters uninstalle
   assert.match(String(directInstallRes.error?.message ?? directInstallRes.error ?? ''), /Settings → Tools → Computer use/)
   assert.equal(h.rt.state.plugins?.custom?.['dsh:@deepseek-ai/dsh-cua-bundle'], undefined)
 
-  // Existing removable Engine CUA bundle must NOT be uninstalled when an alias install is refused.
+  // Existing Engine CUA bundle blocks opaque git/tarball installs BEFORE pm.installBundle runs
+  // so pnpm can never overwrite or hot-reload Computer use, and never uninstalls it.
   const existingAliasRes = await h.call('plugins-install', {
     spec: 'alias:cua-tarball',
     customMeta: { name: 'Alias CUA' },
   })
   assert.equal(existingAliasRes.ok, false)
-  assert.match(String(existingAliasRes.error?.message ?? existingAliasRes.error ?? ''), /Settings → Tools → Computer use/)
+  assert.match(String(existingAliasRes.error?.message ?? existingAliasRes.error ?? ''), /@deepseek-ai\/dsh-cua-bundle/)
+  assert.deepEqual(installSpecsCalled, [], 'opaque spec is blocked pre-install while Engine CUA is installed/enabled')
   assert.deepEqual(removedReserved, [], 'refused install must not uninstall an already-installed Engine CUA bundle')
 
-  // Freshly created removable install (not installed beforehand) IS rolled back cleanly on refusal.
+  // Freshly created removable install (not installed or enabled beforehand) IS rolled back cleanly on refusal.
   cuaBundleInstalled = false
+  cuaBundleEnabled = false
   const freshAliasRes = await h.call('plugins-install', {
     spec: 'alias:cua-tarball',
     customMeta: { name: 'Fresh Alias CUA' },
   })
   assert.equal(freshAliasRes.ok, false)
   assert.deepEqual(removedReserved, ['@deepseek-ai/dsh-cua-bundle'], 'freshly installed reserved bundle is rolled back')
+  assert.equal(cuaBundleInstalled, false)
 
   // Removing a legacy custom CUA entry cleans only Bot state without removing or disabling an enabled Engine CUA bundle.
   cuaBundleInstalled = true
@@ -3823,4 +3830,146 @@ test('npm alias specs, local CUA directories, and aliased post-install targets c
   assert.match(String(opaqueRes.error?.message ?? opaqueRes.error ?? ''), /Settings → Tools → Computer use/)
   assert.deepEqual(removeCalls, ['cua-shadow'], 'aliased post-install CUA bundle is rolled back')
   assert.equal(installedExtras.has('cua-shadow'), false)
+})
+
+test('local CUA tarballs are blocked pre-install, failed post-install rollback surfaces explicitly, and already-enabled unsupported slot bundles fail closed', async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { gzipSync } = await import('node:zlib')
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-cua-tgz-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // Build a minimal valid POSIX ustar .tgz containing package/package.json naming @deepseek-ai/dsh-cua-bundle.
+  const pkgJson = Buffer.from(JSON.stringify({ name: '@deepseek-ai/dsh-cua-bundle', version: '0.2.3' }), 'utf8')
+  const header = Buffer.alloc(512, 0)
+  header.write('package/package.json', 0, 'utf8')
+  header.write('0000644\0', 100, 'ascii')
+  header.write('0000000\0', 108, 'ascii')
+  header.write('0000000\0', 116, 'ascii')
+  header.write(`${pkgJson.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii')
+  header.write('00000000000\0', 136, 'ascii')
+  header.fill(0x20, 148, 156)
+  header[156] = 0x30 // '0' regular file
+  header.write('ustar\0', 257, 'ascii')
+  header.write('00', 263, 'ascii')
+  let checksum = 0
+  for (let i = 0; i < 512; i++) checksum += header[i]
+  header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii')
+  const paddedBody = Buffer.alloc(Math.ceil(pkgJson.length / 512) * 512, 0)
+  pkgJson.copy(paddedBody)
+  const tgzPath = join(dir, 'sneaky.tgz')
+  writeFileSync(tgzPath, gzipSync(Buffer.concat([header, paddedBody, Buffer.alloc(1024, 0)])))
+
+  const installCalls = []
+  const disableCalls = []
+  const bundles = new Map([
+    ['@vendor/mac-browser', {
+      name: '@vendor/mac-browser',
+      official: false,
+      availability: 'profile',
+      version: '1.0.0',
+      enabled: true,
+      installed: true,
+      removable: true,
+      error: { code: 'unsupported-platform' },
+      rows: [],
+      overrides: [],
+    }],
+  ])
+  const pm = {
+    async listBundles() {
+      return [...bundles.values()]
+    },
+    async installBundle(spec) {
+      installCalls.push(spec)
+      if (spec === 'https://example.test/unremovable-cua.tgz') {
+        bundles.set('@deepseek-ai/dsh-cua-bundle', {
+          name: '@deepseek-ai/dsh-cua-bundle',
+          official: false,
+          availability: 'profile',
+          version: '0.2.3',
+          enabled: true,
+          installed: true,
+          removable: true,
+          rows: [],
+          overrides: [],
+        })
+        return { application: 'applied', bundle: '@deepseek-ai/dsh-cua-bundle' }
+      }
+      return { application: 'applied', bundle: spec }
+    },
+    async removeBundle(name) {
+      return { application: 'failed', error: { code: 'not-removable', diagnostic: `${name} locked` } }
+    },
+    async setBundleEnabled(name, enabled) {
+      disableCalls.push([name, enabled])
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { application: 'applied' }
+    },
+  }
+  const h = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:@vendor/mac-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {
+          'dsh:@vendor/mac-browser': {
+            id: 'dsh:@vendor/mac-browser',
+            name: 'Mac Browser',
+            kind: 'dsh',
+            slot: 'browser',
+            category: 'browser',
+            packageName: '@vendor/mac-browser',
+            install: { spec: '@vendor/mac-browser', packageName: '@vendor/mac-browser' },
+          },
+        },
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: pm },
+  })
+  t.after(() => h.stop())
+  await h.rt.load()
+
+  // 1) Local .tgz naming @deepseek-ai/dsh-cua-bundle is blocked pre-install and pre-custom-save.
+  const tgzRes = await h.call('plugins-install', { spec: `file:${tgzPath}` })
+  assert.equal(tgzRes.ok, false)
+  assert.match(String(tgzRes.error?.message ?? tgzRes.error ?? ''), /Settings → Tools → Computer use/)
+  const tgzSave = await h.call('plugins-custom-save', { kind: 'dsh', name: 'Tgz CUA', spec: tgzPath })
+  assert.equal(tgzSave.ok, false)
+  assert.deepEqual(installCalls, [], 'local CUA tarball is rejected before installBundle')
+
+  // 2) Already-enabled unsupported-platform browser-slot bundle fails closed during reconcile AND plugins-slot-set.
+  await h.rt.reconcilePlugins()
+  assert.equal(h.rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'already-enabled unsupported browser slot falls back to read-only')
+  const listAfter = await h.call('plugins-list', {})
+  assert.equal(listAfter.value.slots.browser.status, 'error')
+  assert.equal(listAfter.value.slots.browser.error, 'Not supported on this platform.')
+
+  const slotSetRes = await h.call('plugins-slot-set', { slot: 'browser', id: 'dsh:@vendor/mac-browser' })
+  assert.equal(slotSetRes.ok, false, 'plugins-slot-set rejects already-enabled unsupported-platform slot bundle')
+  assert.match(String(slotSetRes.error?.message ?? slotSetRes.error ?? ''), /Not supported on this platform\./)
+
+  // 3) If post-install rollback of an opaque CUA tarball fails, surface rollback failure explicitly and attempt disable.
+  const failedRollback = await h.call('plugins-install', { spec: 'https://example.test/unremovable-cua.tgz' })
+  assert.equal(failedRollback.ok, false)
+  assert.match(String(failedRollback.error?.message ?? failedRollback.error ?? ''), /Automatic rollback of "@deepseek-ai\/dsh-cua-bundle" failed/)
+  assert.ok(disableCalls.some(([name, enabled]) => name === '@deepseek-ai/dsh-cua-bundle' && enabled === false), 'failed rollback still attempts fail-closed disable')
+
+  // 4) Once CUA is present/installed, subsequent opaque git/tarball specs are blocked BEFORE installBundle runs.
+  installCalls.length = 0
+  const blockedOpaque = await h.call('plugins-install', { spec: 'https://example.test/another-opaque.tgz' })
+  assert.equal(blockedOpaque.ok, false)
+  assert.match(String(blockedOpaque.error?.message ?? blockedOpaque.error ?? ''), /@deepseek-ai\/dsh-cua-bundle/)
+  assert.deepEqual(installCalls, [], 'opaque spec refused before calling installBundle when CUA is present')
 })

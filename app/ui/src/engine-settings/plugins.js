@@ -511,7 +511,7 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
             h(Switch, {
               label: title,
               on: bundle.enabled,
-              disabled: Boolean(busyKey) || readOnly || Boolean(bundle.readOnlyReason) || unsupported,
+              disabled: Boolean(busyKey) || readOnly || Boolean(bundle.readOnlyReason) || (unsupported && !bundle.enabled),
               onChange: next => { void toggleBundle(bundle, next) },
             }))))
   }

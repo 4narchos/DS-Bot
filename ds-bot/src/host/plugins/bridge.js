@@ -372,6 +372,10 @@ export function installPluginManagerBridge(rt, api) {
       if (!runtimeVersion || typeof args.enabled !== 'boolean') {
         return failResult('invalid-spec', 'target (package-name@version), runtimeVersion, and enabled (boolean) are required for set_version_exemption.')
       }
+      const targetPkg = rawTarget.replace(/^dsh:/, '')
+      if (api.isReservedCuaPackage?.(targetPkg)) {
+        return failResult('management-required', api.reservedCuaError || 'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).')
+      }
       if (args.enabled && args.acceptRisk !== true) {
         return failResult('operation-error', 'Granting a version exemption requires acceptRisk: true after warning the user about crash and data-loss risk and getting their explicit permission.')
       }

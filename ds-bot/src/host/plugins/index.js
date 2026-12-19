@@ -2,8 +2,11 @@
 // native DS Bot plugins (via ctx.dsBotPlugins / ctx.dsBotBrowser), and MCP plugins.
 // Supports exclusive slots (e.g. `browser` hot-swappable team backend), per-Bot toggles for
 // general plugins, remote plugin registry catalogs, and clean rollback on failed mounts.
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile, stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { gunzip } from 'node:zlib'
 import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { isBlockedEngineBundle } from '../../shared/engine-bundles.js'
@@ -39,6 +42,11 @@ const SLOT_RE = /^[a-z][a-z0-9-]{0,31}$/
 // never end up with a hidden custom entry, while keeping existing custom entries removable.
 const RESERVED_CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
 const RESERVED_CUA_ERROR = 'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).'
+const RESERVED_CUA_OPAQUE_SPEC_ERROR = 'Cannot install a Git or tarball plugin whose package name cannot be verified beforehand while Computer use (@deepseek-ai/dsh-cua-bundle) is enabled or installed in this profile. Install by npm package name or local path, or manage it in Engine plugins.'
+const gunzipAsync = promisify(gunzip)
+const MAX_LOCAL_TARBALL_BYTES = 25 * 1024 * 1024
+const MAX_LOCAL_TARBALL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+const MAX_TARBALL_MANIFEST_BYTES = 1024 * 1024
 
 // DSH core/management bundles that belong to the host shell itself and are never
 // shown or toggled as user-installable Bot plugins.
@@ -1201,15 +1209,102 @@ export function install(rt) {
     return false
   }
 
-  async function readLocalPackageName(dir) {
-    if (!dir) return null
+  function localSpecPathOf(spec) {
+    const abs = localPluginDirOf(spec)
+    if (abs) return abs
+    if (typeof spec !== 'string' || !spec.trim()) return null
+    let text = spec.trim()
+    if (/^file:\/\//i.test(text)) {
+      try { return fileURLToPath(text) } catch { return null }
+    }
+    if (/^(?:file|link):/i.test(text)) {
+      text = text.replace(/^(?:file|link):/i, '')
+      if (!text || text.startsWith('~')) return null
+      return resolve(text)
+    }
+    if (text.startsWith('./') || text.startsWith('../') || text === '.' || text === '..') {
+      return resolve(text)
+    }
+    return null
+  }
+
+  function readTarballPackageJsonName(tarBuf) {
+    let offset = 0
+    while (offset + 512 <= tarBuf.length) {
+      const header = tarBuf.subarray(offset, offset + 512)
+      let allZero = true
+      for (let i = 0; i < 512; i++) {
+        if (header[i] !== 0) { allZero = false; break }
+      }
+      if (allZero) break
+      const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '')
+      const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '')
+      const rawSize = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim()
+      const size = rawSize ? Number.parseInt(rawSize, 8) : 0
+      const typeFlag = header[156]
+      offset += 512
+      if (!Number.isSafeInteger(size) || size < 0 || offset + size > tarBuf.length) break
+      const fullPath = (rawPrefix ? `${rawPrefix}/${rawName}` : rawName)
+        .replace(/^\.\/+/, '')
+        .replace(/\/+/g, '/')
+      const isRegularFile = typeFlag === 0 || typeFlag === 48 // '\0' or '0'
+      if (isRegularFile && size > 0 && size <= MAX_TARBALL_MANIFEST_BYTES && /^(?:[^/]+\/)?package\.json$/.test(fullPath)) {
+        try {
+          const pkg = JSON.parse(tarBuf.subarray(offset, offset + size).toString('utf8'))
+          if (typeof pkg?.name === 'string' && pkg.name.trim()) return pkg.name.trim()
+        } catch { /* ignore malformed candidate */ }
+      }
+      offset += Math.ceil(size / 512) * 512
+    }
+    return null
+  }
+
+  async function readLocalPackageName(targetPath) {
+    if (!targetPath) return null
     try {
-      const raw = await readFile(join(dir, 'package.json'), 'utf8')
-      const pkg = JSON.parse(raw)
-      return typeof pkg?.name === 'string' && pkg.name.trim() ? pkg.name.trim() : null
+      const info = await stat(targetPath)
+      if (info.isDirectory()) {
+        const raw = await readFile(join(targetPath, 'package.json'), 'utf8')
+        const pkg = JSON.parse(raw)
+        return typeof pkg?.name === 'string' && pkg.name.trim() ? pkg.name.trim() : null
+      }
+      if (info.isFile() && info.size > 0 && info.size <= MAX_LOCAL_TARBALL_BYTES) {
+        const rawBuf = await readFile(targetPath)
+        const isGzip = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b
+        const tarBuf = isGzip
+          ? await gunzipAsync(rawBuf, { maxOutputLength: MAX_LOCAL_TARBALL_UNCOMPRESSED_BYTES })
+          : rawBuf
+        return readTarballPackageJsonName(tarBuf)
+      }
+      return null
     } catch {
       return null
     }
+  }
+
+  async function assertSpecAllowedAgainstReservedCua(installSpec, { existingEntry = null, refresh = true } = {}) {
+    const directRegistryPkg = registrySpecPackageName(installSpec)
+    const specName = directRegistryPkg ?? existingEntry?.install?.packageName ?? existingEntry?.packageName ?? null
+    const localSpecPkg = await readLocalPackageName(localSpecPathOf(installSpec))
+    if (
+      isReservedCuaSpec(installSpec)
+      || isReservedCuaSpec(specName)
+      || localSpecPkg === RESERVED_CUA_BUNDLE
+    ) {
+      throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+    }
+    // An opaque Git/tarball spec cannot be checked by package name before pnpm runs.
+    // If Engine CUA is already enabled or installed in the profile, pnpm could overwrite
+    // or hot-reload it before DS Bot regains control, so fail closed pre-install.
+    const isOpaqueSpec = !directRegistryPkg && !localSpecPkg
+    if (isOpaqueSpec) {
+      if (refresh) await refreshBundles()
+      const cuaBefore = cachedBundles.get(RESERVED_CUA_BUNDLE)
+      if (cuaBefore && (cuaBefore.enabled || cuaBefore.installed)) {
+        throw Object.assign(new Error(RESERVED_CUA_OPAQUE_SPEC_ERROR), { code: 'bot/refused' })
+      }
+    }
+    return { specName, localSpecPkg }
   }
 
   // Full re-evaluation of a running mount's consent inputs — including a fresh content
@@ -1677,6 +1772,15 @@ function oversizedConsentMessage(hashError) {
         })
         return
       }
+      const backingBundle = backing?.bundle ?? (nativeDesc.packageName ? cachedBundles.get(nativeDesc.packageName) : null)
+      if (backingBundle?.error?.code === 'unsupported-platform') {
+        await activateFallback({
+          status: 'error',
+          desiredId: targetId,
+          error: formatBundleError(backingBundle.error),
+        })
+        return
+      }
       const gate = await activationSecurityCheck(targetId, { activationKind: 'provider', descriptor: nativeDesc, entry, slot })
       if (stopped || isReadOnly()) return
       if (gate?.blocked) {
@@ -1839,6 +1943,14 @@ function oversizedConsentMessage(hashError) {
         })
         return
       }
+      if (bundle.error?.code === 'unsupported-platform') {
+        await activateFallback({
+          status: 'error',
+          desiredId: targetId,
+          error: formatBundleError(bundle.error),
+        })
+        return
+      }
       // The gate evaluates BEFORE any enablement: activation is consent, never the
       // other way around. A disabled bundle is only re-enabled inside reconciliation
       // when our own enforcement disabled it earlier in this session and consent is
@@ -1940,6 +2052,14 @@ function oversizedConsentMessage(hashError) {
           status: 'unavailable',
           desiredId: targetId,
           error: `Plugin "${knownPkg}" is not installed in this profile.`,
+        })
+        return
+      }
+      if (bundle?.error?.code === 'unsupported-platform') {
+        await activateFallback({
+          status: 'error',
+          desiredId: targetId,
+          error: formatBundleError(bundle.error),
         })
         return
       }
@@ -3409,6 +3529,9 @@ function oversizedConsentMessage(hashError) {
         if (nextDshPkg === RESERVED_CUA_BUNDLE || id === `dsh:${RESERVED_CUA_BUNDLE}`) {
           throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
         }
+        if (bundle?.error?.code === 'unsupported-platform') {
+          throw Object.assign(new Error(formatBundleError(bundle.error)), { code: 'bot/refused' })
+        }
         if (isBundleResolvable(bundle) && !bundle.enabled && typeof pluginManager().setBundleEnabled === 'function') {
           // The full activation gate rules before enablement starts the bundle's code:
           // the kill list first, then consent. A drifted or unverifiable bundle must
@@ -3419,9 +3542,6 @@ function oversizedConsentMessage(hashError) {
             packageName: nextDshPkg,
             version: bundle.version ?? null,
           })
-          if (bundle.error?.code === 'unsupported-platform') {
-            throw Object.assign(new Error(formatBundleError(bundle.error)), { code: 'bot/refused' })
-          }
           const spec = securitySpecForTarget(id, { slot: cleanSlot }) ?? { activationKind: 'dsh', entry: catalogEntry, bundle, slot: cleanSlot }
           const gate = await activationSecurityCheck(id, spec)
           if (gate?.blocked) {
@@ -3543,15 +3663,8 @@ function oversizedConsentMessage(hashError) {
     // pinned version when one is given); id-only and `*` kills match regardless, and
     // path/git/tarball installs are evaluated by the post-install reconcile, which
     // gates the actual activation with full content hashing.
-    const specName = registrySpecPackageName(installSpec) ?? existingEntry?.install?.packageName ?? existingEntry?.packageName
-    const localSpecPkg = await readLocalPackageName(localPluginDirOf(installSpec))
-    if (
-      isReservedCuaSpec(installSpec)
-      || isReservedCuaSpec(specName)
-      || localSpecPkg === RESERVED_CUA_BUNDLE
-    ) {
-      throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
-    }
+    await refreshBundles()
+    const { specName } = await assertSpecAllowedAgainstReservedCua(installSpec, { existingEntry, refresh: false })
     const specPin = analyzePackageSpecPin(installSpec)
     await assertNotKilled({
       ids: [
@@ -3589,15 +3702,46 @@ function oversizedConsentMessage(hashError) {
     await refreshBundles()
     const installedBundle = cachedBundles.get(actualPkg)
     const installedPkgName = await readLocalPackageName(
-      (await installedBundleDirOf(actualPkg)) ?? localPluginDirOf(installedBundle?.source ?? installSpec),
+      (await installedBundleDirOf(actualPkg)) ?? localSpecPathOf(installedBundle?.source ?? installSpec),
     )
     const resolvedReservedCua = actualPkg === RESERVED_CUA_BUNDLE
       || isReservedCuaSpec(installedBundle?.source)
       || installedPkgName === RESERVED_CUA_BUNDLE
     if (resolvedReservedCua) {
-      if (!preInstallBundleNames.has(actualPkg) && installedBundle?.removable && typeof pm.removeBundle === 'function') {
-        try { await pm.removeBundle(actualPkg) } catch { /* best-effort rollback */ }
-        await refreshBundles()
+      let rollbackIssue = null
+      if (!preInstallBundleNames.has(actualPkg)) {
+        if (installedBundle?.removable && typeof pm.removeBundle === 'function') {
+          let removal = null
+          try {
+            removal = await pm.removeBundle(actualPkg)
+          } catch (removeErr) {
+            rollbackIssue = removeErr?.message || String(removeErr)
+          }
+          await refreshBundles()
+          const remaining = cachedBundles.get(actualPkg)
+          const removalOk = Boolean(removal && (removal.application === 'applied' || removal.application === 'restart-required'))
+          if (!rollbackIssue && (!removalOk || remaining?.installed)) {
+            rollbackIssue = formatBundleError(removal?.error)
+              || (remaining?.installed ? `"${actualPkg}" is still present in the profile` : removal?.application || 'removal did not apply')
+          }
+          if (rollbackIssue && remaining?.enabled && typeof pm.setBundleEnabled === 'function') {
+            try { await pm.setBundleEnabled(actualPkg, false) } catch { /* best-effort fail-closed disable */ }
+            await refreshBundles()
+          }
+        } else {
+          rollbackIssue = installedBundle?.removable === false
+            ? `"${actualPkg}" is not removable via pluginManager`
+            : 'pluginManager.removeBundle is unavailable'
+        }
+      } else {
+        rollbackIssue = `"${actualPkg}" already existed in the profile before install and may have been modified`
+      }
+      if (rollbackIssue) {
+        rt.warn?.('ds-bot: refused reserved CUA bundle "%s" after install, but automatic rollback failed: %s', actualPkg, rollbackIssue)
+        throw Object.assign(
+          new Error(`${RESERVED_CUA_ERROR} Automatic rollback of "${actualPkg}" failed (${rollbackIssue}); inspect and remove it manually from the profile.`),
+          { code: 'bot/refused' },
+        )
       }
       throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
     }
@@ -4149,7 +4293,7 @@ function oversizedConsentMessage(hashError) {
       const spec = String(body.spec ?? body.packageName ?? '').trim()
       if (!spec) throw Object.assign(new Error('Enter an npm package, GitHub repo, or local path.'), { code: 'bot/invalid' })
       const packageName = String(body.packageName ?? spec).trim()
-      const localSpecPkg = await readLocalPackageName(localPluginDirOf(spec))
+      const localSpecPkg = await readLocalPackageName(localSpecPathOf(spec))
       if (
         isReservedCuaSpec(packageName)
         || isReservedCuaSpec(spec)
@@ -4656,11 +4800,7 @@ function oversizedConsentMessage(hashError) {
       await loadCatalogFresh({ signal })
       const existingEntry = id ? findKnownEntry(id, peekCatalog().entries) : null
       const installSpec = String(spec ?? existingEntry?.install?.spec ?? existingEntry?.packageName ?? '').trim()
-      const specName = registrySpecPackageName(installSpec) ?? existingEntry?.install?.packageName ?? existingEntry?.packageName
-      const localSpecPkg = await readLocalPackageName(localPluginDirOf(installSpec))
-      if (isReservedCuaSpec(installSpec) || isReservedCuaSpec(specName) || localSpecPkg === RESERVED_CUA_BUNDLE) {
-        throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
-      }
+      const { specName } = await assertSpecAllowedAgainstReservedCua(installSpec, { existingEntry, refresh: true })
       const specPin = analyzePackageSpecPin(installSpec)
       await assertNotKilled({
         ids: [
