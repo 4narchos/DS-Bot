@@ -115,6 +115,15 @@ const GROUP_ALIASES = { team: 'bots', connect: 'connectors', tools: 'computer', 
 // DSH sections DS Bot's own pages already hold.
 const MERGED_SECTIONS = new Set(['general', 'models', 'plugins', 'web-search', 'engine-diagnostics', 'account'])
 const DIAGNOSTIC_TARGETS = new Set(['shell', 'agent-loop', 'subagent', 'inventory'])
+// Which pages this window can show: some need a host service, an account or the app's own window.
+export function settingsPageAvailable({ actions, dsh }) {
+  const ownWindow = dsh?.ownWindow ?? (dsh === undefined)
+  return key => (key !== 'models' || actions.providers !== undefined)
+    && (key !== 'deepseek-services' || actions.deepseekServices !== undefined)
+    && (key !== 'account' || hasSection(dsh, 'account') || typeof actions.cloudAuthStatus === 'function')
+    && (key !== 'web-search' || hasSection(dsh, 'web-search'))
+    && (key !== 'shortcuts' || ownWindow)
+}
 // DSH General rows placed in Appearance, New Bots, Basics, or Privacy; the rest go under Advanced.
 const LOOK_ITEMS = ['appearance', 'font-size']
 const NEW_BOT_ITEMS = ['permission']
@@ -562,7 +571,8 @@ const reducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.
 const OWN_HEAD_PARTS = new Set(['groups', 'schedules', 'capabilities', 'feedback'])
 
 // While `leaving`, the dialog plays its exit and takes no input.
-export function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh }) {
+// `arrival` is the search hit the Settings input grew into this dialog for: it opens in place, on that control.
+export function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh, arrival = null }) {
   // Warm host and client local-agent quota caches as soon as Settings opens so Models →
   // Local agents and Usage show readings with zero wait. The proxy below passes
   // `providers` through unchanged, so the host's own reference keys the effect.
@@ -591,7 +601,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     highlightedRef.current = { el: null, pageKey: null, fadeTimer: 0, clearTimer: 0, stopTrack: null }
     setSearchSpot(null)
   }, [])
-  const [tour, setTour] = useState(() => (!leaving && (!page || page === 'overview' || page === 'general' || page === 'guide') && !id && canAutoStartTour() ? { mode: 'full', nonce: 1 } : null))
+  const [tour, setTour] = useState(() => (!leaving && !arrival?.page && (!page || page === 'overview' || page === 'general' || page === 'guide') && !id && canAutoStartTour() ? { mode: 'full', nonce: 1 } : null))
   const dialogRef = useRef(null)
   const scrollRef = useRef(null)
   const pluginsView = useRef(null)
@@ -708,11 +718,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
   const hasWebSearch = hasSection(dsh, 'web-search')
   const hasEngineDiagnostics = hasSection(dsh, 'engine-diagnostics')
   const ownWindow = dsh?.ownWindow ?? (dsh === undefined)
-  const pageAvailable = key => (key !== 'models' || actions.providers !== undefined)
-    && (key !== 'deepseek-services' || actions.deepseekServices !== undefined)
-    && (key !== 'account' || hasAnyAccount)
-    && (key !== 'web-search' || hasWebSearch)
-    && (key !== 'shortcuts' || ownWindow)
+  const pageAvailable = settingsPageAvailable({ actions, dsh })
   const groups = useMemo(() => NAV_GROUPS.map(group => ({
     ...group,
     pages: group.pages.filter(([key]) => pageAvailable(key)),
@@ -799,6 +805,8 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     if (hit.page === 'dsh') go('dsh', hit.dshId)
     else go(hit.page, hit.target)
   }
+
+  useEffect(() => { if (arrival?.page && !leaving) pickHit(arrival) }, [])
 
   // Multi-part domains show a top bar: stacked domains share one scrolling page with
   // scroll-spy anchors, while `tabbed` domains (e.g. General / Shortcuts) switch discrete tabs.
@@ -1415,7 +1423,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     onClose: onEscape,
     onBackdrop: close,
     className: 'bt-settings',
-    dataAttrs: { 'data-shortcut-modal': 'settings', 'data-home': atHome || undefined },
+    dataAttrs: { 'data-shortcut-modal': 'settings', 'data-home': atHome || undefined, 'data-arrived': arrival ? '' : undefined },
   },
       h('div', { className: 'bt-settings-rail' },
         h('button', { type: 'button', className: 'bt-set-search', 'data-tour': 'search', 'aria-haspopup': 'dialog', 'aria-keyshortcuts': isMac() ? 'Meta+K' : 'Control+K', onClick: openPalette },

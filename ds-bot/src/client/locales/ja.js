@@ -1,6 +1,19 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'Now {value}': '現在：{value}',
+  'What would you like to change?': '何を変更しますか？',
+  'Apply': '適用',
+  'Apply {count}': '{count} 件を適用',
+  'Changed back': '元に戻しました',
+  '1 setting changed': '1 件を変更しました',
+  '{count} settings changed': '{count} 件を変更しました',
+  'All settings': 'すべての設定',
+  'Bot settings': 'Bot の設定',
+  'That looks like a key, so it was not sent to a model. Add it here:': 'キーのようなので、モデルには送っていません。ここで追加できます:',
+  'Add a model and you can ask in your own words.': 'モデルを追加すると、自分の言葉で頼めます。',
+  'No setting matches that yet.': '当てはまる設定はまだありません。',
+  'On': 'オン',
   'Image too large for {provider}. Send a smaller image or switch models.': '画像が {provider} の上限を超えています。小さい画像を送信するかモデルを切り替えてください。',
   'Sign in to DeepSeek to use cloud speech recognition': 'クラウド音声認識を使うには DeepSeek にサインインしてください',
   'Session is busy. Try again shortly.': 'セッションが処理中です。しばらくしてから再試行してください。',
@@ -3898,6 +3911,10 @@ export const JA = {
 }
 
 export const HOST_ERRORS_JA = [
+  [/^No model is available yet\. Add one in Settings\.$/, '使えるモデルがまだありません。設定で追加してください。'],
+  [/^The request contains a saved secret$/, '保存済みのシークレットが含まれているため、モデルには送っていません。'],
+  [/^The model did not finish its answer$/, 'モデルの回答が途中で終わりました。'],
+  [/^The model returned an answer Settings cannot read$/, 'モデルの回答を読み取れませんでした。'],
   [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
   [/^The agent preset "(.+)" is not available in this DeepSeek Harness\. Pick another preset in the Bot's settings\.$/, "Agent プリセット「$1」は現在の DeepSeek Harness で利用できません。Bot の設定で別のプリセットを選んでください。"],
   [/^The agent preset "(.+)" cannot run: (.+)\. Pick another preset in the Bot's settings\.$/, "Agent プリセット「$1」は実行できません: $2。Bot の設定で別のプリセットを選んでください。"],

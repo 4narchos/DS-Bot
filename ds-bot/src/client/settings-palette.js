@@ -400,11 +400,8 @@ function quickHits({ roster, pageAvailable = () => true, hasSurface = false }) {
   return [...settings, ...bots]
 }
 
-// The hits for one query, in the order the list shows them: settings (exact/title hits before
-// keyword-only hits), Bots, group chats, then models with the batch switch beside each one.
-export function searchHits(query, { roster, extra = [], dsh = null, pageAvailable = () => true, hasSurface = false }) {
-  const plan = buildQueryPlan(query)
-  if (plan.tokens.length === 0) return []
+// Every setting and settings page this window can open right now, in rail order.
+export function settingEntries({ roster, extra = [], dsh = null, pageAvailable = () => true, hasSurface = false }) {
   const dshSections = dsh?.sections ?? []
   const dshItems = dsh?.items ?? []
   const hasDshItemList = dsh !== null && Array.isArray(dsh?.items) && dsh.items.length > 0
@@ -494,13 +491,16 @@ export function searchHits(query, { roster, extra = [], dsh = null, pageAvailabl
     ? shortcutSearchEntries({ ownWindow, hasSurface, surfaceMode, roster })
     : []
 
-  const scoredSettings = [
-    ...baseSettings,
-    ...dshExtraEntries,
-    ...dshGeneralEntries,
-    ...engineEntries,
-    ...shortcutEntries,
-  ]
+  return [...baseSettings, ...dshExtraEntries, ...dshGeneralEntries, ...engineEntries, ...shortcutEntries]
+}
+
+// The hits for one query, in the order the list shows them: settings (exact/title hits before
+// keyword-only hits), Bots, group chats, then models with the batch switch beside each one.
+export function searchHits(query, context) {
+  const plan = buildQueryPlan(query)
+  if (plan.tokens.length === 0) return []
+  const { roster } = context
+  const scoredSettings = settingEntries(context)
     .map((entry, order) => ({ entry, score: matchSetting(entry, plan), order }))
     .filter(item => item.score >= 0)
     .sort((a, b) => (b.score - a.score) || (a.order - b.order))

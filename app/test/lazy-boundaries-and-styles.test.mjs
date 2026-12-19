@@ -2557,7 +2557,7 @@ async function buildSettingsEntryBundle() {
         bundler.onLoad({ filter: /settings-entry-lazy\.js$/ }, (args) => {
           const src = readFileSync(args.path, 'utf8')
           let patched = src.replace(
-            "() => import('../../../ds-bot/src/client/settings.js')",
+            "() => import('../../../ds-bot/src/client/settings-home.js')",
             '() => globalThis.__TEST_LOAD_SETTINGS_CHUNK__()',
           )
           patched = patched.replace(

@@ -1,6 +1,19 @@
 // Spanish (es) localization for DS Bot client and DSH settings namespaces.
 
 export const ES = {
+  'Now {value}': 'Ahora {value}',
+  'What would you like to change?': '¿Qué quieres cambiar?',
+  'Apply': 'Aplicar',
+  'Apply {count}': 'Aplicar {count}',
+  'Changed back': 'Cambios deshechos',
+  '1 setting changed': '1 ajuste cambiado',
+  '{count} settings changed': '{count} ajustes cambiados',
+  'All settings': 'Todos los ajustes',
+  'Bot settings': 'Ajustes del Bot',
+  'That looks like a key, so it was not sent to a model. Add it here:': 'Parece una clave, así que no se envió a ningún modelo. Añádela aquí:',
+  'Add a model and you can ask in your own words.': 'Añade un modelo y podrás pedirlo con tus palabras.',
+  'No setting matches that yet.': 'Ningún ajuste coincide todavía.',
+  'On': 'Activado',
   'Image too large for {provider}. Send a smaller image or switch models.': 'La imagen es demasiado grande para {provider}. Envía una más pequeña o cambia de modelo.',
   'Sign in to DeepSeek to use cloud speech recognition': 'Inicia sesión en DeepSeek para usar el reconocimiento de voz en la nube',
   'Session is busy. Try again shortly.': 'La sesión está ocupada. Inténtalo de nuevo en un momento.',
@@ -3931,6 +3944,10 @@ export const ES = {
 }
 
 export const HOST_ERRORS_ES = [
+  [/^No model is available yet\. Add one in Settings\.$/, 'Aún no hay ningún modelo disponible. Añade uno en Ajustes.'],
+  [/^The request contains a saved secret$/, 'La petición contiene un secreto guardado y no se envió.'],
+  [/^The model did not finish its answer$/, 'El modelo no terminó su respuesta.'],
+  [/^The model returned an answer Settings cannot read$/, 'No se pudo leer la respuesta del modelo.'],
   [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
   [/^The agent preset "(.+)" is not available in this DeepSeek Harness\. Pick another preset in the Bot's settings\.$/, 'El preajuste de Agent "$1" no está disponible en este DeepSeek Harness. Elige otro en los ajustes del Bot.'],
   [/^The agent preset "(.+)" cannot run: (.+)\. Pick another preset in the Bot's settings\.$/, 'El preajuste de Agent "$1" no puede ejecutarse: $2. Elige otro en los ajustes del Bot.'],
