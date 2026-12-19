@@ -2994,6 +2994,9 @@ test('Engine PluginsSettingsPage keeps switch enabled to turn off an already-ena
   const offRow = findAll(tree, n => n.props?.['data-plugin-bundle'] === '@vendor/darwin-off')[0]
   assert.ok(cuaRow, 'enabled unsupported CUA bundle renders in Engine plugins')
   assert.ok(offRow, 'disabled unsupported third-party bundle renders in Engine plugins')
+  assert.match(textOf(cuaRow), /Not supported/)
+  assert.match(textOf(cuaRow), /Not supported on this platform\./)
+  assert.doesNotMatch(textOf(cuaRow), /Failed to load/)
 
   const cuaSwitch = findAll(cuaRow, n => n.type === 'button' && n.props?.role === 'switch')[0]
   const offSwitch = findAll(offRow, n => n.type === 'button' && n.props?.role === 'switch')[0]

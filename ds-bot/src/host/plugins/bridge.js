@@ -373,7 +373,21 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('invalid-spec', 'target (package-name@version), runtimeVersion, and enabled (boolean) are required for set_version_exemption.')
       }
       const targetPkg = rawTarget.replace(/^dsh:/, '')
-      if (api.isReservedCuaPackage?.(targetPkg)) {
+      const targetBarePkg = api.packageNameForSpec?.(targetPkg) ?? targetPkg
+      let targetsReservedCuaComponent = Boolean(
+        api.isReservedCuaPackage?.(targetPkg)
+        || api.isReservedCuaComponentPackage?.(targetPkg),
+      )
+      if (!targetsReservedCuaComponent && typeof pluginManager?.listBundles === 'function') {
+        try {
+          const liveBundles = await pluginManager.listBundles()
+          const cuaBundle = liveBundles.find(bundle => api.isReservedCuaPackage?.(bundle))
+          if (cuaBundle && Array.isArray(cuaBundle.rows)) {
+            targetsReservedCuaComponent = cuaBundle.rows.some(row => packageNameFromModule(row?.moduleName) === targetBarePkg)
+          }
+        } catch { /* fall back to static check */ }
+      }
+      if (targetsReservedCuaComponent) {
         return failResult('management-required', api.reservedCuaError || 'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).')
       }
       if (args.enabled && args.acceptRisk !== true) {

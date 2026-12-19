@@ -896,7 +896,7 @@ test('set_bundle and set_plugin reject enabling unsupported-platform bundles bef
   assert.equal(env.approvalRequests.length, 1)
 })
 
-test('set_version_exemption rejects @deepseek-ai/dsh-cua-bundle and install_bundle blocks opaque specs when Engine CUA is enabled before prompting approval', async (t) => {
+test('set_version_exemption rejects @deepseek-ai/dsh-cua-bundle plus its component packages and install_bundle blocks opaque specs when Engine CUA is enabled before prompting approval', async (t) => {
   const env = startEnv({
     runtimeVersion: '0.2.2',
     bundles: [
@@ -908,24 +908,35 @@ test('set_version_exemption rejects @deepseek-ai/dsh-cua-bundle and install_bund
         enabled: true,
         installed: false,
         removable: false,
-        rows: [],
+        rows: [
+          { rowId: 'cua-provider-registry', moduleName: '@deepseek-ai/dsh-computer-use' },
+          { rowId: 'cua', moduleName: '@deepseek-ai/dsh-experimental-cua-macos' },
+          { rowId: 'cua-extra', moduleName: '@deepseek-ai/dsh-cua-future-component/entry' },
+        ],
       },
     ],
   })
   t.after(env.stop)
   await env.rt.load()
 
-  for (const enabled of [true, false]) {
-    const res = await env.invokePluginManager({
-      action: 'set_version_exemption',
-      target: '@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
-      runtimeVersion: '0.2.2',
-      enabled,
-      ...(enabled ? { acceptRisk: true } : {}),
-    })
-    assert.equal(res.parsed.application, 'failed')
-    assert.equal(res.parsed.error.code, 'management-required')
-    assert.match(res.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+  for (const target of [
+    '@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
+    '@deepseek-ai/dsh-experimental-cua-macos@0.2.2-rc.5',
+    '@deepseek-ai/dsh-computer-use@0.2.2-rc.5',
+    '@deepseek-ai/dsh-cua-future-component@0.2.3',
+  ]) {
+    for (const enabled of [true, false]) {
+      const res = await env.invokePluginManager({
+        action: 'set_version_exemption',
+        target,
+        runtimeVersion: '0.2.2',
+        enabled,
+        ...(enabled ? { acceptRisk: true } : {}),
+      })
+      assert.equal(res.parsed.application, 'failed', `${target} (enabled=${enabled}) must be rejected`)
+      assert.equal(res.parsed.error.code, 'management-required')
+      assert.match(res.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+    }
   }
 
   const opaqueInstall = await env.invokePluginManager({
@@ -934,5 +945,5 @@ test('set_version_exemption rejects @deepseek-ai/dsh-cua-bundle and install_bund
   })
   assert.equal(opaqueInstall.parsed.application, 'failed')
   assert.match(opaqueInstall.parsed.error.diagnostic, /@deepseek-ai\/dsh-cua-bundle/)
-  assert.equal(env.approvalRequests.length, 0, 'both set_version_exemption for CUA and opaque install while CUA is enabled fail before prompting approval')
+  assert.equal(env.approvalRequests.length, 0, 'both set_version_exemption for CUA/components and opaque install while CUA is enabled fail before prompting approval')
 })

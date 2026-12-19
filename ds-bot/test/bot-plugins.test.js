@@ -3832,7 +3832,7 @@ test('npm alias specs, local CUA directories, and aliased post-install targets c
   assert.equal(installedExtras.has('cua-shadow'), false)
 })
 
-test('local CUA tarballs are blocked pre-install, failed post-install rollback surfaces explicitly, and already-enabled unsupported slot bundles fail closed', async (t) => {
+test('local CUA tarballs (including decoy/duplicate/PAX forms) are blocked pre-install, failed rollback honors enabled:false truthfully, consent rejects unsupported bundles, and all native-provider unsupported-platform paths fail closed', async (t) => {
   const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
@@ -3840,29 +3840,56 @@ test('local CUA tarballs are blocked pre-install, failed post-install rollback s
   const dir = mkdtempSync(join(tmpdir(), 'ds-bot-cua-tgz-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
 
-  // Build a minimal valid POSIX ustar .tgz containing package/package.json naming @deepseek-ai/dsh-cua-bundle.
-  const pkgJson = Buffer.from(JSON.stringify({ name: '@deepseek-ai/dsh-cua-bundle', version: '0.2.3' }), 'utf8')
-  const header = Buffer.alloc(512, 0)
-  header.write('package/package.json', 0, 'utf8')
-  header.write('0000644\0', 100, 'ascii')
-  header.write('0000000\0', 108, 'ascii')
-  header.write('0000000\0', 116, 'ascii')
-  header.write(`${pkgJson.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii')
-  header.write('00000000000\0', 136, 'ascii')
-  header.fill(0x20, 148, 156)
-  header[156] = 0x30 // '0' regular file
-  header.write('ustar\0', 257, 'ascii')
-  header.write('00', 263, 'ascii')
-  let checksum = 0
-  for (let i = 0; i < 512; i++) checksum += header[i]
-  header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii')
-  const paddedBody = Buffer.alloc(Math.ceil(pkgJson.length / 512) * 512, 0)
-  pkgJson.copy(paddedBody)
-  const tgzPath = join(dir, 'sneaky.tgz')
-  writeFileSync(tgzPath, gzipSync(Buffer.concat([header, paddedBody, Buffer.alloc(1024, 0)])))
+  const makeTarEntry = (name, bodyStr, typeFlag = 0x30) => {
+    const body = Buffer.from(bodyStr, 'utf8')
+    const header = Buffer.alloc(512, 0)
+    header.write(name, 0, 'utf8')
+    header.write('0000644\0', 100, 'ascii')
+    header.write('0000000\0', 108, 'ascii')
+    header.write('0000000\0', 116, 'ascii')
+    header.write(`${body.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii')
+    header.write('00000000000\0', 136, 'ascii')
+    header.fill(0x20, 148, 156)
+    header[156] = typeFlag
+    header.write('ustar\0', 257, 'ascii')
+    header.write('00', 263, 'ascii')
+    let checksum = 0
+    for (let i = 0; i < 512; i++) checksum += header[i]
+    header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii')
+    const paddedBody = body.length > 0 ? Buffer.alloc(Math.ceil(body.length / 512) * 512, 0) : Buffer.alloc(0)
+    body.copy(paddedBody)
+    return Buffer.concat([header, paddedBody])
+  }
+  const writeTgz = (fileName, entries) => {
+    const target = join(dir, fileName)
+    writeFileSync(target, gzipSync(Buffer.concat([...entries, Buffer.alloc(1024, 0)])))
+    return target
+  }
+
+  const directTgz = writeTgz('sneaky.tgz', [
+    makeTarEntry('package/package.json', JSON.stringify({ name: '@deepseek-ai/dsh-cua-bundle', version: '0.2.3' })),
+  ])
+  // Root-level decoy package.json (skipped by pnpm strip:1) followed by real package/package.json naming CUA.
+  const decoyRootTgz = writeTgz('decoy-root.tgz', [
+    makeTarEntry('package.json', JSON.stringify({ name: '@vendor/harmless', version: '1.0.0' })),
+    makeTarEntry('package/package.json', JSON.stringify({ name: '@deepseek-ai/dsh-cua-bundle', version: '0.2.3' })),
+  ])
+  // Duplicate one-deep manifests (a/package.json harmless, b/package.json CUA).
+  const dupManifestTgz = writeTgz('dup-manifest.tgz', [
+    makeTarEntry('a/package.json', JSON.stringify({ name: '@vendor/harmless', version: '1.0.0' })),
+    makeTarEntry('b/package.json', JSON.stringify({ name: '@deepseek-ai/dsh-cua-bundle', version: '0.2.3' })),
+  ])
+  // PAX-extended tarball (ambiguous/opaque when CUA is installed/enabled).
+  const paxTgz = writeTgz('pax-opaque.tgz', [
+    makeTarEntry('PaxHeader', '20 path=package/package.json\n', 0x78), // 'x' PAX header
+    makeTarEntry('package/package.json', JSON.stringify({ name: '@vendor/harmless', version: '1.0.0' })),
+  ])
 
   const installCalls = []
   const disableCalls = []
+  const enableCalls = []
+  let macBrowserError = { code: 'unsupported-platform' }
+  let macGeneralError = { code: 'unsupported-platform' }
   const bundles = new Map([
     ['@vendor/mac-browser', {
       name: '@vendor/mac-browser',
@@ -3872,6 +3899,30 @@ test('local CUA tarballs are blocked pre-install, failed post-install rollback s
       enabled: true,
       installed: true,
       removable: true,
+      get error() { return macBrowserError },
+      rows: [],
+      overrides: [],
+    }],
+    ['@vendor/mac-general', {
+      name: '@vendor/mac-general',
+      official: false,
+      availability: 'profile',
+      version: '1.0.0',
+      enabled: true,
+      installed: true,
+      removable: true,
+      get error() { return macGeneralError },
+      rows: [],
+      overrides: [],
+    }],
+    ['@vendor/mac-disabled-consent', {
+      name: '@vendor/mac-disabled-consent',
+      official: false,
+      availability: 'profile',
+      version: '1.0.0',
+      enabled: false,
+      installed: true,
+      removable: true,
       error: { code: 'unsupported-platform' },
       rows: [],
       overrides: [],
@@ -3879,17 +3930,21 @@ test('local CUA tarballs are blocked pre-install, failed post-install rollback s
   ])
   const pm = {
     async listBundles() {
-      return [...bundles.values()]
+      return [...bundles.values()].map(b => ({ ...b, error: b.error }))
     },
-    async installBundle(spec) {
-      installCalls.push(spec)
+    async installBundle(spec, opts = {}) {
+      installCalls.push({ spec, opts })
       if (spec === 'https://example.test/unremovable-cua.tgz') {
+        const prev = bundles.get('@deepseek-ai/dsh-cua-bundle')
+        // Honor real DSH installBundle contract: enabled:false never enables an unselected bundle,
+        // while preserving an existing selection if previously enabled.
+        const enabled = opts?.enabled === false ? Boolean(prev?.enabled) : true
         bundles.set('@deepseek-ai/dsh-cua-bundle', {
           name: '@deepseek-ai/dsh-cua-bundle',
           official: false,
           availability: 'profile',
           version: '0.2.3',
-          enabled: true,
+          enabled,
           installed: true,
           removable: true,
           rows: [],
@@ -3903,7 +3958,8 @@ test('local CUA tarballs are blocked pre-install, failed post-install rollback s
       return { application: 'failed', error: { code: 'not-removable', diagnostic: `${name} locked` } }
     },
     async setBundleEnabled(name, enabled) {
-      disableCalls.push([name, enabled])
+      if (enabled) enableCalls.push(name)
+      else disableCalls.push([name, enabled])
       const b = bundles.get(name)
       if (b) b.enabled = enabled
       return { application: 'applied' }
@@ -3939,37 +3995,92 @@ test('local CUA tarballs are blocked pre-install, failed post-install rollback s
     services: { pluginManager: pm },
   })
   t.after(() => h.stop())
+
+  // Register native providers backed by @vendor/mac-browser (dsh:<pkg> slot form!) and @vendor/mac-general (non-slot).
+  let browserNativeMounts = 0
+  let browserNativeDisposes = 0
+  let generalNativeMounts = 0
+  h.rt.plugins.registerNative({
+    id: 'provider:mac-browser',
+    name: 'Mac Browser Native',
+    category: 'browser',
+    slot: 'browser',
+    packageName: '@vendor/mac-browser',
+    mount() {
+      browserNativeMounts += 1
+      return { dispose() { browserNativeDisposes += 1 } }
+    },
+  })
+  h.rt.plugins.registerNative({
+    id: 'provider:mac-general',
+    name: 'Mac General Native',
+    category: 'tools',
+    packageName: '@vendor/mac-general',
+    mount() {
+      generalNativeMounts += 1
+      return {}
+    },
+  })
   await h.rt.load()
 
-  // 1) Local .tgz naming @deepseek-ai/dsh-cua-bundle is blocked pre-install and pre-custom-save.
-  const tgzRes = await h.call('plugins-install', { spec: `file:${tgzPath}` })
-  assert.equal(tgzRes.ok, false)
-  assert.match(String(tgzRes.error?.message ?? tgzRes.error ?? ''), /Settings → Tools → Computer use/)
-  const tgzSave = await h.call('plugins-custom-save', { kind: 'dsh', name: 'Tgz CUA', spec: tgzPath })
-  assert.equal(tgzSave.ok, false)
-  assert.deepEqual(installCalls, [], 'local CUA tarball is rejected before installBundle')
+  // 1) Local .tgz naming CUA — direct, root-decoy, and duplicate one-deep forms — are ALL rejected pre-install.
+  for (const tgz of [directTgz, decoyRootTgz, dupManifestTgz]) {
+    const res = await h.call('plugins-install', { spec: `file:${tgz}` })
+    assert.equal(res.ok, false, `${tgz} must be refused pre-install`)
+    assert.match(String(res.error?.message ?? res.error ?? ''), /Settings → Tools → Computer use/)
+    const saveRes = await h.call('plugins-custom-save', { kind: 'dsh', name: 'Tgz CUA', spec: tgz })
+    assert.equal(saveRes.ok, false, `custom-save for ${tgz} must be refused`)
+  }
+  assert.deepEqual(installCalls, [], 'crafted local CUA tarballs are rejected before installBundle')
 
-  // 2) Already-enabled unsupported-platform browser-slot bundle fails closed during reconcile AND plugins-slot-set.
+  // 2) Already-enabled unsupported-platform native-backed dsh:<pkg> slot AND non-slot native plugin fail closed without mounting!
   await h.rt.reconcilePlugins()
-  assert.equal(h.rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'already-enabled unsupported browser slot falls back to read-only')
+  assert.equal(browserNativeMounts, 0, 'nativeFromBundle slot branch must never mount an unsupported-platform provider')
+  assert.equal(generalNativeMounts, 0, 'reconcileGeneralPluginsInner must never mount an unsupported-platform provider')
+  assert.equal(h.rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
   const listAfter = await h.call('plugins-list', {})
   assert.equal(listAfter.value.slots.browser.status, 'error')
   assert.equal(listAfter.value.slots.browser.error, 'Not supported on this platform.')
 
+  // Fast-path invalidation: if a mounted native browser provider's backing bundle later becomes unsupported-platform,
+  // resolveSlotDesired breaks the fast path, unmounts it, and falls back to builtin:readonly.
+  macBrowserError = undefined
+  await h.rt.reconcilePlugins()
+  assert.equal(browserNativeMounts, 1, 'healthy native browser mounts normally')
+  assert.equal(h.rt.plugins.getSlotActiveId('browser'), 'dsh:@vendor/mac-browser')
+  macBrowserError = { code: 'unsupported-platform' }
+  await h.rt.reconcilePlugins()
+  assert.equal(browserNativeDisposes, 1, 'fast path must unmount provider when backing becomes unsupported-platform')
+  assert.equal(h.rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
+
+  // plugins-slot-set and plugins-consent both refuse unsupported-platform bundles before mutating or enabling.
   const slotSetRes = await h.call('plugins-slot-set', { slot: 'browser', id: 'dsh:@vendor/mac-browser' })
-  assert.equal(slotSetRes.ok, false, 'plugins-slot-set rejects already-enabled unsupported-platform slot bundle')
+  assert.equal(slotSetRes.ok, false)
   assert.match(String(slotSetRes.error?.message ?? slotSetRes.error ?? ''), /Not supported on this platform\./)
 
-  // 3) If post-install rollback of an opaque CUA tarball fails, surface rollback failure explicitly and attempt disable.
+  enableCalls.length = 0
+  const consentRes = await h.call('plugins-consent', { id: 'dsh:@vendor/mac-disabled-consent' })
+  assert.equal(consentRes.ok, false, 'grantPluginConsent must refuse unsupported-platform bundles')
+  assert.match(String(consentRes.error?.message ?? consentRes.error ?? ''), /Not supported on this platform\./)
+  assert.deepEqual(enableCalls, [], 'grantPluginConsent must not call setBundleEnabled on unsupported bundle')
+
+  // 3) Honest rollback-failure check (installBundle honors enabled:false): surfaces explicit error without silently succeeding.
   const failedRollback = await h.call('plugins-install', { spec: 'https://example.test/unremovable-cua.tgz' })
   assert.equal(failedRollback.ok, false)
   assert.match(String(failedRollback.error?.message ?? failedRollback.error ?? ''), /Automatic rollback of "@deepseek-ai\/dsh-cua-bundle" failed/)
-  assert.ok(disableCalls.some(([name, enabled]) => name === '@deepseek-ai/dsh-cua-bundle' && enabled === false), 'failed rollback still attempts fail-closed disable')
+  assert.equal(bundles.get('@deepseek-ai/dsh-cua-bundle')?.enabled, false, 'installBundle(enabled:false) leaves unselected bundle disabled')
 
-  // 4) Once CUA is present/installed, subsequent opaque git/tarball specs are blocked BEFORE installBundle runs.
+  // 4) Once CUA is present/installed, subsequent opaque specs — remote URL, PAX tarball, and alias@protocol — are blocked BEFORE installBundle!
   installCalls.length = 0
-  const blockedOpaque = await h.call('plugins-install', { spec: 'https://example.test/another-opaque.tgz' })
-  assert.equal(blockedOpaque.ok, false)
-  assert.match(String(blockedOpaque.error?.message ?? blockedOpaque.error ?? ''), /@deepseek-ai\/dsh-cua-bundle/)
-  assert.deepEqual(installCalls, [], 'opaque spec refused before calling installBundle when CUA is present')
+  for (const opaqueSpec of [
+    'https://example.test/another-opaque.tgz',
+    `file:${paxTgz}`,
+    'harmless-alias@file:/tmp/some-cua',
+    'harmless-alias@https://example.test/cua.tgz',
+  ]) {
+    const blocked = await h.call('plugins-install', { spec: opaqueSpec })
+    assert.equal(blocked.ok, false, `${opaqueSpec} must be refused pre-install when CUA is installed`)
+    assert.match(String(blocked.error?.message ?? blocked.error ?? ''), /@deepseek-ai\/dsh-cua-bundle/)
+  }
+  assert.deepEqual(installCalls, [], 'opaque specs (URL, PAX tarball, alias@protocol) refused before calling installBundle')
 })

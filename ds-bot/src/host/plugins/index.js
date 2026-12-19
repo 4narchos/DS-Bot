@@ -41,6 +41,13 @@ const SLOT_RE = /^[a-z][a-z0-9-]{0,31}$/
 // PTC-only bundle is managed in Engine plugins. Reject Bot-side registration so users
 // never end up with a hidden custom entry, while keeping existing custom entries removable.
 const RESERVED_CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
+const RESERVED_CUA_COMPONENT_PACKAGES = new Set([
+  '@deepseek-ai/dsh-computer-use',
+  '@deepseek-ai/dsh-experimental-cua-macos',
+  '@deepseek-ai/dsh-cua',
+  '@deepseek-ai/dsh-cua-macos',
+  '@deepseek-ai/dsh-cua-windows',
+])
 const RESERVED_CUA_ERROR = 'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).'
 const RESERVED_CUA_OPAQUE_SPEC_ERROR = 'Cannot install a Git or tarball plugin whose package name cannot be verified beforehand while Computer use (@deepseek-ai/dsh-cua-bundle) is enabled or installed in this profile. Install by npm package name or local path, or manage it in Engine plugins.'
 const gunzipAsync = promisify(gunzip)
@@ -1170,6 +1177,8 @@ export function install(rt) {
     if (text.startsWith('.') || text.startsWith('/') || /^[a-z]:[\\/]/i.test(text)) return null
     const at = text.startsWith('@') ? text.indexOf('@', 1) : text.indexOf('@')
     const name = (at === -1 ? text : text.slice(0, at)).trim()
+    const range = at === -1 ? '' : text.slice(at + 1).trim()
+    if (range && /^(?:file|link|git|git\+|https?|ssh|github|workspace|portal):/i.test(range)) return null
     return /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-][a-z0-9._-]*$/i.test(name) ? name : null
   }
 
@@ -1228,8 +1237,33 @@ export function install(rt) {
     return null
   }
 
+  function validTarHeaderChecksum(header) {
+    const rawCheck = header.subarray(148, 156).toString('ascii').replace(/\0.*$/, '').trim()
+    if (!/^[0-7]+$/.test(rawCheck)) return false
+    const expected = Number.parseInt(rawCheck, 8)
+    let unsignedSum = 0
+    let signedSum = 0
+    for (let i = 0; i < 512; i++) {
+      const byte = (i >= 148 && i < 156) ? 0x20 : header[i]
+      unsignedSum += byte
+      signedSum += byte > 127 ? byte - 256 : byte
+    }
+    return expected === unsignedSum || expected === signedSum
+  }
+
+  // Scan the ENTIRE tarball using pnpm/node-tar `strip: 1` manifest semantics:
+  // - Never return early on a non-reserved match (later entries overwrite earlier ones).
+  // - Root-level `package.json` (skipped by `strip: 1`), duplicate one-deep manifests,
+  //   PAX/GNU long-header extensions, invalid checksums, symlinks/hardlinks at manifest
+  //   position, or non-regular entries with non-zero size fail closed to `null` (opaque),
+  //   while any manifest naming RESERVED_CUA_BUNDLE unconditionally returns RESERVED_CUA_BUNDLE.
   function readTarballPackageJsonName(tarBuf) {
     let offset = 0
+    let sawReserved = false
+    let ambiguous = false
+    let manifestCount = 0
+    const manifestNames = new Set()
+
     while (offset + 512 <= tarBuf.length) {
       const header = tarBuf.subarray(offset, offset + 512)
       let allZero = true
@@ -1237,26 +1271,78 @@ export function install(rt) {
         if (header[i] !== 0) { allZero = false; break }
       }
       if (allZero) break
+      if (!validTarHeaderChecksum(header)) {
+        ambiguous = true
+        break
+      }
       const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '')
       const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '')
       const rawSize = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim()
+      if ((header[124] & 0x80) !== 0 || (rawSize && !/^[0-7]+$/.test(rawSize))) {
+        ambiguous = true
+        break
+      }
       const size = rawSize ? Number.parseInt(rawSize, 8) : 0
       const typeFlag = header[156]
       offset += 512
-      if (!Number.isSafeInteger(size) || size < 0 || offset + size > tarBuf.length) break
-      const fullPath = (rawPrefix ? `${rawPrefix}/${rawName}` : rawName)
-        .replace(/^\.\/+/, '')
-        .replace(/\/+/g, '/')
+      if (!Number.isSafeInteger(size) || size < 0 || offset + size > tarBuf.length) {
+        ambiguous = true
+        break
+      }
       const isRegularFile = typeFlag === 0 || typeFlag === 48 // '\0' or '0'
-      if (isRegularFile && size > 0 && size <= MAX_TARBALL_MANIFEST_BYTES && /^(?:[^/]+\/)?package\.json$/.test(fullPath)) {
-        try {
-          const pkg = JSON.parse(tarBuf.subarray(offset, offset + size).toString('utf8'))
-          if (typeof pkg?.name === 'string' && pkg.name.trim()) return pkg.name.trim()
-        } catch { /* ignore malformed candidate */ }
+      const isDirectory = typeFlag === 53 // '5'
+      const isLink = typeFlag === 49 || typeFlag === 50 // '1' hardlink, '2' symlink
+      if (!isRegularFile && !isDirectory && !isLink) {
+        // PAX ('x'/'g'/'X'), GNU longname/longlink ('L'/'K'), or unknown entry types cannot be
+        // trusted to match strip:1 manifest extraction safely; fail closed as opaque.
+        ambiguous = true
+      } else if (!isRegularFile && size > 0) {
+        ambiguous = true
+      }
+      const combined = rawPrefix ? `${rawPrefix}/${rawName}` : rawName
+      const parts = combined.split('/').filter(seg => seg !== '' && seg !== '.')
+      if (parts.includes('..')) {
+        ambiguous = true
+      } else if (isLink && parts.length === 2 && parts[1] === 'package.json') {
+        ambiguous = true
+      } else if (isRegularFile) {
+        const isRootManifest = parts.length === 1 && parts[0] === 'package.json'
+        const isStrippedManifest = parts.length === 2 && parts[1] === 'package.json'
+        if (isRootManifest || isStrippedManifest) {
+          if (isRootManifest) {
+            // pnpm/node-tar strip:1 ignores root-level entries; a root-level package.json
+            // must never certify a benign package name.
+            ambiguous = true
+          } else {
+            manifestCount += 1
+            if (manifestCount > 1) ambiguous = true
+          }
+          if (size <= 0 || size > MAX_TARBALL_MANIFEST_BYTES) {
+            ambiguous = true
+          } else {
+            try {
+              const pkg = JSON.parse(tarBuf.subarray(offset, offset + size).toString('utf8'))
+              const name = typeof pkg?.name === 'string' && pkg.name.trim() ? pkg.name.trim() : null
+              if (name === RESERVED_CUA_BUNDLE) sawReserved = true
+              if (isStrippedManifest) {
+                if (name) manifestNames.add(name)
+                else ambiguous = true
+              }
+            } catch {
+              ambiguous = true
+            }
+          }
+        }
       }
       offset += Math.ceil(size / 512) * 512
     }
-    return null
+    if (offset < tarBuf.length && offset + 512 > tarBuf.length) {
+      ambiguous = true
+    }
+
+    if (sawReserved) return RESERVED_CUA_BUNDLE
+    if (ambiguous || manifestCount !== 1 || manifestNames.size !== 1) return null
+    return [...manifestNames][0]
   }
 
   async function readLocalPackageName(targetPath) {
@@ -1588,6 +1674,9 @@ function oversizedConsentMessage(hashError) {
     const bundle = cachedBundles.get(pkgName) ?? null
     if (!bundle) return null
     if (!isBundleResolvable(bundle)) return { kind: 'missing', pkgName: bundle.name ?? pkgName, bundle }
+    if (bundle.error?.code === 'unsupported-platform') {
+      return { kind: 'unsupported', pkgName: bundle.name ?? pkgName, bundle, error: formatBundleError(bundle.error) }
+    }
     if (!bundle.enabled) return { kind: 'disabled', pkgName: bundle.name ?? pkgName, bundle }
     return null
   }
@@ -1618,14 +1707,14 @@ function oversizedConsentMessage(hashError) {
       const actualPkg = bundle?.name ?? pkgName
       const pending = pendingRestartPackages.get(actualPkg) ?? pendingRestartPackages.get(pkgName)
       if (pending) return { kind: 'pending', actualPkg, pending }
-      if (bundle && (!isBundleAvailable(bundle) || !bundle.enabled)) return { kind: 'unavailable', actualPkg }
+      if (bundle && (!isBundleAvailable(bundle) || !bundle.enabled || bundle.error?.code === 'unsupported-platform')) return { kind: 'unavailable', actualPkg }
       const nativeFromBundle = findNativeForPackage(actualPkg)
       if (nativeFromBundle) {
         const backing = nativeBackingBundleState(nativeFromBundle, actualPkg)
         if (backing) return { kind: 'unavailable', actualPkg: backing.pkgName }
         return { kind: 'provider', descriptor: nativeFromBundle, version: providerVersionOf(nativeFromBundle) }
       }
-      if (!isBundleAvailable(bundle) || !bundle.enabled) return { kind: 'unavailable', actualPkg }
+      if (!isBundleAvailable(bundle) || !bundle.enabled || bundle.error?.code === 'unsupported-platform') return { kind: 'unavailable', actualPkg }
       return { kind: 'dsh', actualPkg, version: bundle?.version ?? null }
     }
     return { kind: 'unavailable', actualPkg: null }
@@ -1772,12 +1861,11 @@ function oversizedConsentMessage(hashError) {
         })
         return
       }
-      const backingBundle = backing?.bundle ?? (nativeDesc.packageName ? cachedBundles.get(nativeDesc.packageName) : null)
-      if (backingBundle?.error?.code === 'unsupported-platform') {
+      if (backing?.kind === 'unsupported') {
         await activateFallback({
           status: 'error',
           desiredId: targetId,
-          error: formatBundleError(backingBundle.error),
+          error: backing.error,
         })
         return
       }
@@ -1900,6 +1988,14 @@ function oversizedConsentMessage(hashError) {
           })
           return
         }
+        if (backing?.kind === 'unsupported') {
+          await activateFallback({
+            status: 'error',
+            desiredId: targetId,
+            error: backing.error,
+          })
+          return
+        }
         if (backing?.kind === 'disabled') {
           if (slotsSuspended()) return
           if (!enforcementDisabled.has(backing.pkgName) || typeof pluginManager()?.setBundleEnabled !== 'function') {
@@ -1911,6 +2007,14 @@ function oversizedConsentMessage(hashError) {
             return
           }
         }
+      }
+      if (bundle?.error?.code === 'unsupported-platform') {
+        await activateFallback({
+          status: 'error',
+          desiredId: targetId,
+          error: formatBundleError(bundle.error),
+        })
+        return
       }
       if (nativeFromBundle && (!bundle || bundle.enabled)) {
         const gate = await activationSecurityCheck(targetId, { activationKind: 'provider', descriptor: nativeFromBundle, entry, slot })
@@ -2146,10 +2250,12 @@ function oversizedConsentMessage(hashError) {
       if (backing) {
         await unmountKey(`plugin:${id}`)
         runtimeStatus.set(`plugin:${id}`, {
-          status: 'unavailable',
-          error: backing.kind === 'disabled'
-            ? `Plugin "${backing.pkgName}" is disabled in Engine plugins.`
-            : `Plugin "${backing.pkgName}" is not installed in this profile.`,
+          status: backing.kind === 'unsupported' ? 'error' : 'unavailable',
+          error: backing.kind === 'unsupported'
+            ? backing.error
+            : backing.kind === 'disabled'
+              ? `Plugin "${backing.pkgName}" is disabled in Engine plugins.`
+              : `Plugin "${backing.pkgName}" is not installed in this profile.`,
         })
         continue
       }
@@ -2784,9 +2890,13 @@ function oversizedConsentMessage(hashError) {
     return reconcileQueue
   }
 
-  function reconcileSlot(slot) {
+  function reconcileSlot(slot, { refresh = false } = {}) {
     return enqueueReconcile(async () => {
       if (stopped || slotsSuspended()) return
+      if (refresh) {
+        await refreshBundles()
+        if (stopped || slotsSuspended()) return
+      }
       // A reconcile that leaves the slot without what it asked for used to fail silently: the panel
       // then reads `getActive()`'s default and shows a read-only browser as if it were in use. One
       // line naming the three values answers "did it land?"; it stays quiet when nothing moved.
@@ -3735,6 +3845,14 @@ function oversizedConsentMessage(hashError) {
         }
       } else {
         rollbackIssue = `"${actualPkg}" already existed in the profile before install and may have been modified`
+        if (installedBundle?.enabled && typeof pm.setBundleEnabled === 'function') {
+          try { await pm.setBundleEnabled(actualPkg, false) } catch { /* best-effort fail-closed disable */ }
+          await refreshBundles()
+        }
+        runtimeStatus.set(`plugin:dsh:${actualPkg}`, {
+          status: 'unverifiable',
+          error: `${RESERVED_CUA_ERROR} Automatic rollback of "${actualPkg}" failed (${rollbackIssue}).`,
+        })
       }
       if (rollbackIssue) {
         rt.warn?.('ds-bot: refused reserved CUA bundle "%s" after install, but automatic rollback failed: %s', actualPkg, rollbackIssue)
@@ -4359,6 +4477,12 @@ function oversizedConsentMessage(hashError) {
     if (specPkg === RESERVED_CUA_BUNDLE || targetId === `dsh:${RESERVED_CUA_BUNDLE}`) {
       throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
     }
+    const consentBundle = spec.activationKind === 'dsh'
+      ? spec.bundle
+      : (specPkg ? cachedBundles.get(specPkg) : null)
+    if (consentBundle?.error?.code === 'unsupported-platform') {
+      throw Object.assign(new Error(formatBundleError(consentBundle.error)), { code: 'bot/refused' })
+    }
     // Explicit approval opts into a full unbounded content hash so oversized trees
     // are completely walked (catching any escaping symlink or unreadable file past
     // the default cap) and produce a real SHA-256 digest for hash-only kill-list
@@ -4526,9 +4650,14 @@ function oversizedConsentMessage(hashError) {
     }
     if (!isReadOnly()) {
       if (desc.slot) {
-        if (!slotsSuspended() && isDesiredNativeSlot(desc)) void reconcileSlot(desc.slot)
+        if (!slotsSuspended() && isDesiredNativeSlot(desc)) {
+          void reconcileSlot(desc.slot, { refresh: Boolean(desc.packageName && !cachedBundles.has(desc.packageName)) })
+        }
       } else {
-        void enqueueReconcile(() => reconcileGeneralPluginsInner())
+        void enqueueReconcile(async () => {
+          if (desc.packageName && !cachedBundles.has(desc.packageName)) await refreshBundles()
+          await reconcileGeneralPluginsInner()
+        })
       }
     }
     return () => unregisterNativePlugin(desc.id)
@@ -4783,6 +4912,13 @@ function oversizedConsentMessage(hashError) {
         return isReservedCuaSpec(pkgOrBundle.name) || isReservedCuaSpec(pkgOrBundle.source)
       }
       return isReservedCuaSpec(pkgOrBundle)
+    },
+    isReservedCuaComponentPackage: (pkgSpec) => {
+      const names = registrySpecTargetNames(String(pkgSpec ?? '').replace(/^dsh:/, '').trim())
+      for (const name of names) {
+        if (RESERVED_CUA_COMPONENT_PACKAGES.has(name)) return true
+      }
+      return RESERVED_CUA_COMPONENT_PACKAGES.has(String(pkgSpec ?? '').replace(/^dsh:/, '').trim())
     },
     reservedCuaError: RESERVED_CUA_ERROR,
     resolveCatalogIdForPackage: pkg => findCatalogDshByPackage(String(pkg ?? '').trim(), peekCatalog().entries)?.id ?? null,
