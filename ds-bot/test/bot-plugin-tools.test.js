@@ -751,14 +751,20 @@ test('bridge returns truthful Computer use guidance for @deepseek-ai/dsh-cua-bun
   assert.match(installRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
   assert.doesNotMatch(installRes.parsed.error.diagnostic, /host system bundle/)
 
-  // pnpm/npm alias targeting @deepseek-ai/dsh-cua-bundle is also blocked before approval.
-  const aliasInstallRes = await env.invokePluginManager({
-    action: 'install_bundle',
-    target: 'cua-shadow@npm:@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
-  })
-  assert.equal(aliasInstallRes.parsed.application, 'failed')
-  assert.equal(aliasInstallRes.parsed.error.code, 'management-required')
-  assert.match(aliasInstallRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+  // pnpm/npm alias targeting @deepseek-ai/dsh-cua-bundle OR using it as the dependency key
+  // are both blocked before approval.
+  for (const target of [
+    'cua-shadow@npm:@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
+    '@deepseek-ai/dsh-cua-bundle@npm:some-other-pkg@1.0.0',
+  ]) {
+    const aliasInstallRes = await env.invokePluginManager({
+      action: 'install_bundle',
+      target,
+    })
+    assert.equal(aliasInstallRes.parsed.application, 'failed')
+    assert.equal(aliasInstallRes.parsed.error.code, 'management-required')
+    assert.match(aliasInstallRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+  }
 
   const setBundleRes = await env.invokePluginManager({ action: 'set_bundle', target: '@deepseek-ai/dsh-cua-bundle', enabled: false })
   assert.equal(setBundleRes.parsed.application, 'failed')
@@ -794,4 +800,38 @@ test('bridge returns truthful Computer use guidance for @deepseek-ai/dsh-cua-bun
   assert.equal(env.rt.state.plugins.custom['dsh:@deepseek-ai/dsh-cua-bundle'], undefined, 'legacy Bot record removed')
   assert.equal(env.pm.calls.some(c => c.op === 'removeBundle' && c.name === '@deepseek-ai/dsh-cua-bundle'), false, 'Engine CUA bundle is not uninstalled')
   assert.equal(env.pm.calls.some(c => c.op === 'setBundleEnabled' && c.name === '@deepseek-ai/dsh-cua-bundle'), false, 'Engine CUA bundle is not disabled')
+})
+
+test('install_bundle checks alias dependency key rather than target package for already-installed', async (t) => {
+  const env = startEnv({
+    bundles: [
+      {
+        name: 'example-tools',
+        version: '1.0.0',
+        enabled: true,
+        installed: true,
+        removable: true,
+        rows: [],
+      },
+    ],
+  })
+  t.after(env.stop)
+  await env.rt.load()
+
+  // Fresh unused alias pointing at an already-installed target is NOT falsely rejected as already-installed.
+  const freshAlias = await env.invokePluginManager({
+    action: 'install_bundle',
+    target: 'example-tools-test@npm:example-tools@1.0.0',
+  })
+  assert.equal(freshAlias.parsed.application, 'applied')
+  assert.equal(env.approvalRequests.length, 1)
+
+  // Re-installing the now-installed alias IS rejected as already-installed without requesting approval.
+  const dupAlias = await env.invokePluginManager({
+    action: 'install_bundle',
+    target: 'example-tools-test@npm:example-tools@1.0.0',
+  })
+  assert.equal(dupAlias.parsed.application, 'failed')
+  assert.equal(dupAlias.parsed.error.code, 'already-installed')
+  assert.equal(env.approvalRequests.length, 1)
 })

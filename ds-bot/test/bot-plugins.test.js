@@ -3804,6 +3804,7 @@ test('npm alias specs, local CUA directories, and aliased post-install targets c
   for (const spec of [
     'cua-shadow@npm:@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
     '@evil/cua@npm:@deepseek-ai/dsh-cua-bundle',
+    '@deepseek-ai/dsh-cua-bundle@npm:some-other-pkg@1.0.0',
     'npm:@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
     `file:${localCuaDir}`,
   ]) {

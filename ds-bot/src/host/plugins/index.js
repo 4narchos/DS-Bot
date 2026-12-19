@@ -1152,37 +1152,51 @@ export function install(rt) {
     }
   }
 
-  // The package name a registry-form spec names (`name`, `name@version`, scoped or not,
-  // including pnpm/npm alias specs like `alias@npm:@scope/pkg@1.0.0` and `npm:@scope/pkg`).
-  // Paths, git specs, URLs, and tarballs return null: they cannot be pre-matched, and
-  // their kill/reserved evaluation happens from local package.json or after installation.
-  function registrySpecPackageName(spec, depth = 0) {
-    if (depth > 4) return null
+  // The dependency key a registry-form spec names (`name`, `name@version`, `alias@npm:target`,
+  // scoped or not). Paths, git specs, URLs, bare `npm:` specs, and tarballs return null:
+  // they cannot be pre-matched as a profile dependency key, and their kill/reserved evaluation
+  // happens from local package.json or after installation.
+  function registrySpecPackageName(spec) {
     const text = String(spec ?? '').trim()
-    if (!text) return null
-    if (/^npm:/i.test(text)) {
-      return registrySpecPackageName(text.slice(4), depth + 1)
-    }
-    if (/^(?:file|link|git|https?|ssh|workspace|portal):/i.test(text)) return null
+    if (!text || /^(?:file|link|git|https?|ssh|npm|workspace|portal):/i.test(text)) return null
     if (text.startsWith('.') || text.startsWith('/') || /^[a-z]:[\\/]/i.test(text)) return null
     const at = text.startsWith('@') ? text.indexOf('@', 1) : text.indexOf('@')
     const name = (at === -1 ? text : text.slice(0, at)).trim()
+    return /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-][a-z0-9._-]*$/i.test(name) ? name : null
+  }
+
+  // Collect both the dependency key and any unwrapped `npm:` alias target package name(s)
+  // so reserved-package checks block both `alias@npm:reserved` and `reserved@npm:other`.
+  function registrySpecTargetNames(spec, depth = 0, out = new Set()) {
+    if (depth > 4) return out
+    const text = String(spec ?? '').trim()
+    if (!text) return out
+    if (/^npm:/i.test(text)) {
+      return registrySpecTargetNames(text.slice(4), depth + 1, out)
+    }
+    if (/^(?:file|link|git|https?|ssh|workspace|portal):/i.test(text)) return out
+    if (text.startsWith('.') || text.startsWith('/') || /^[a-z]:[\\/]/i.test(text)) return out
+    const at = text.startsWith('@') ? text.indexOf('@', 1) : text.indexOf('@')
+    const name = (at === -1 ? text : text.slice(0, at)).trim()
+    if (/^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-][a-z0-9._-]*$/i.test(name)) {
+      out.add(name)
+    }
     const range = at === -1 ? '' : text.slice(at + 1).trim()
     if (/^npm:/i.test(range)) {
-      return registrySpecPackageName(range.slice(4), depth + 1)
+      registrySpecTargetNames(range.slice(4), depth + 1, out)
     }
-    return /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-][a-z0-9._-]*$/i.test(name) ? name : null
+    return out
   }
 
   function isReservedCuaSpec(spec) {
     const text = String(spec ?? '').trim()
     if (!text) return false
     if (text === RESERVED_CUA_BUNDLE) return true
-    if (registrySpecPackageName(text) === RESERVED_CUA_BUNDLE) return true
+    if (registrySpecTargetNames(text).has(RESERVED_CUA_BUNDLE)) return true
     const npmIdx = text.toLowerCase().lastIndexOf('npm:')
     if (npmIdx !== -1) {
       const tail = text.slice(npmIdx + 4).trim()
-      if (tail === RESERVED_CUA_BUNDLE || registrySpecPackageName(tail) === RESERVED_CUA_BUNDLE) return true
+      if (tail === RESERVED_CUA_BUNDLE || registrySpecTargetNames(tail).has(RESERVED_CUA_BUNDLE)) return true
     }
     return false
   }
