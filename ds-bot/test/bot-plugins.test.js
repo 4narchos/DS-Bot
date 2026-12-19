@@ -4084,3 +4084,62 @@ test('local CUA tarballs (including decoy/duplicate/PAX forms) are blocked pre-i
   }
   assert.deepEqual(installCalls, [], 'opaque specs (URL, PAX tarball, alias@protocol) refused before calling installBundle')
 })
+
+test('installing an unsupported-platform bundle stays disabled without calling setBundleEnabled(true) or clobbering active slots', async (t) => {
+  const enableCalls = []
+  const bundles = new Map()
+  const pm = {
+    async listBundles() {
+      return [...bundles.values()]
+    },
+    async installBundle(spec, opts = {}) {
+      const name = spec.replace(/@[^/]+$/, '')
+      bundles.set(name, {
+        name,
+        official: false,
+        availability: 'profile',
+        version: '1.0.0',
+        enabled: opts?.enabled === false ? false : true,
+        installed: true,
+        removable: true,
+        error: { code: 'unsupported-platform' },
+        rows: [],
+        overrides: [],
+      })
+      return { application: 'applied', bundle: name }
+    },
+    async setBundleEnabled(name, enabled) {
+      enableCalls.push([name, enabled])
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { application: 'applied' }
+    },
+  }
+  const h = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: { slots: { browser: 'builtin:bot-browser' }, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
+    },
+    services: { pluginManager: pm },
+  })
+  t.after(() => h.stop())
+  await h.rt.load()
+
+  const res = await h.call('plugins-install', {
+    spec: '@vendor/darwin-tool@1.0.0',
+    customMeta: { name: 'Darwin Tool', slot: 'browser' },
+  })
+  assert.equal(res.ok, true)
+  assert.deepEqual(enableCalls, [], 'post-install auto-enable must NOT call setBundleEnabled(true) for an unsupported-platform bundle')
+  assert.equal(bundles.get('@vendor/darwin-tool')?.enabled, false)
+  assert.equal(h.rt.plugins.getSlotActiveId('browser'), 'builtin:bot-browser', 'active browser slot must not be replaced by an unsupported-platform install')
+  const item = res.value.view.plugins.find(p => p.packageName === '@vendor/darwin-tool')
+  assert.ok(item)
+  assert.equal(item.enabled, false)
+  assert.equal(item.unsupportedPlatform, true)
+  assert.equal(item.status, 'error')
+  assert.equal(item.error, 'Not supported on this platform.')
+})

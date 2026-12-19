@@ -215,6 +215,17 @@ function formatBundleError(error) {
   return typeof error.code === 'string' && error.code.trim() !== '' ? error.code.trim() : null
 }
 
+function unsupportedPlatformError(bundle) {
+  return bundle?.error?.code === 'unsupported-platform'
+    ? formatBundleError(bundle.error)
+    : null
+}
+
+function assertBundlePlatformSupported(bundle) {
+  const msg = unsupportedPlatformError(bundle)
+  if (msg) throw Object.assign(new Error(msg), { code: 'bot/refused' })
+}
+
 function isBundleAvailable(bundle) {
   return Boolean(bundle && (bundle.availability === 'installation' || bundle.availability === 'profile')
     && (bundle.installed || bundle.enabled))
@@ -3350,14 +3361,15 @@ function oversizedConsentMessage(hashError) {
 
       const installed = isManagedBundle(bundle, catalogSnapshot.entries) || Boolean(nativeBacking)
       const pending = pendingRestartPackages.get(pkgName)
-      const active = slot
+      const unsupportedPlatform = bundle?.error?.code === 'unsupported-platform'
+      const active = Boolean(slot
         ? (activeSlotTarget(slot) === entry.id || (nativeBacking && activeSlotTarget(slot) === nativeBacking.id))
-        : Boolean(installed && (bundle?.enabled || activeMounts.has(`plugin:${nativeBacking?.id}`)))
+        : (installed && (bundle?.enabled || activeMounts.has(`plugin:${nativeBacking?.id}`))))
       const desired = slot ? slotDesired(slot) === entry.id : Boolean(bundle?.enabled)
       const status = pending
         ? 'restart-required'
         : active ? 'ready'
-          : (desired && stat?.status === 'error' ? 'error' : (installed ? 'inactive' : 'unavailable'))
+          : (unsupportedPlatform || (desired && stat?.status === 'error') ? 'error' : (installed ? 'inactive' : 'unavailable'))
 
       items.push({
         id: entry.id,
@@ -3491,7 +3503,7 @@ function oversizedConsentMessage(hashError) {
         enabled: isActiveD,
         active: isActiveD,
         desired: occupiedSlot ? slotDesired(occupiedSlot) === id : Boolean(bundle.enabled),
-        status: pending ? 'restart-required' : (occupiedSlot ? (isActiveD ? 'ready' : 'inactive') : (installed && bundle.enabled ? 'ready' : 'inactive')),
+        status: pending ? 'restart-required' : (unsupportedPlatform ? 'error' : (occupiedSlot ? (isActiveD ? 'ready' : 'inactive') : (installed && bundle.enabled ? 'ready' : 'inactive'))),
         error: formatBundleError(bundle.error),
         unsupportedPlatform,
         restartReason: pending?.reason ?? null,
@@ -3639,9 +3651,7 @@ function oversizedConsentMessage(hashError) {
         if (nextDshPkg === RESERVED_CUA_BUNDLE || id === `dsh:${RESERVED_CUA_BUNDLE}`) {
           throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
         }
-        if (bundle?.error?.code === 'unsupported-platform') {
-          throw Object.assign(new Error(formatBundleError(bundle.error)), { code: 'bot/refused' })
-        }
+        assertBundlePlatformSupported(bundle)
         if (isBundleResolvable(bundle) && !bundle.enabled && typeof pluginManager().setBundleEnabled === 'function') {
           // The full activation gate rules before enablement starts the bundle's code:
           // the kill list first, then consent. A drifted or unverifiable bundle must
@@ -3940,7 +3950,9 @@ function oversizedConsentMessage(hashError) {
       })
       if (!pendingRestartPackages.has(remappedOldPkg)) delete store.knownPrefixes[remappedOldPkg]
     }
-    if (desiredSlot && enableAfterInstall !== false) {
+    const installedBundleNow = cachedBundles.get(actualPkg)
+    const installedUnsupportedMsg = unsupportedPlatformError(installedBundleNow)
+    if (desiredSlot && enableAfterInstall !== false && !installedUnsupportedMsg) {
       if (previousSlotTarget && previousSlotTarget !== activeTargetId) {
         await disableReplacedSlotBundle(desiredSlot, previousSlotTarget, previousSlotMount, actualPkg, { prevEntry: previousSlotEntry })
       }
@@ -3953,13 +3965,25 @@ function oversizedConsentMessage(hashError) {
     // `installBundle`. Installing IS the user's explicit activation intent (for both
     // slot-bound and general plugins), so we gate and enable here right after install —
     // reconciliation itself will never re-enable a bundle the user disabled in Engine plugins.
-    if (enableAfterInstall !== false
+    // Bundles unsupported on the current platform stay disabled fail-closed with a formatted error.
+    if (installedUnsupportedMsg) {
+      runtimeStatus.set(`plugin:${activeTargetId}`, {
+        status: 'error',
+        error: installedUnsupportedMsg,
+      })
+    } else if (enableAfterInstall !== false
       && result?.application !== 'failed' && result?.application !== 'cancelled'
       && typeof pm.setBundleEnabled === 'function') {
       try {
         const targetEntry = findKnownEntry(activeTargetId) ?? { kind: 'dsh', install: { packageName: actualPkg } }
         const bundleNow = cachedBundles.get(actualPkg)
-        if (bundleNow && bundleNow.enabled === false && isBundleAvailable(bundleNow)) {
+        const bundleUnsupportedMsg = unsupportedPlatformError(bundleNow)
+        if (bundleUnsupportedMsg) {
+          runtimeStatus.set(`plugin:${activeTargetId}`, {
+            status: 'error',
+            error: bundleUnsupportedMsg,
+          })
+        } else if (bundleNow && bundleNow.enabled === false && isBundleAvailable(bundleNow)) {
           const gateSpec = securitySpecForTarget(activeTargetId, desiredSlot ? { slot: desiredSlot } : {})
             ?? { activationKind: 'dsh', entry: targetEntry, bundle: bundleNow, ...(desiredSlot ? { slot: desiredSlot } : {}) }
           const gate = await activationSecurityCheck(activeTargetId, gateSpec)
@@ -4064,9 +4088,7 @@ function oversizedConsentMessage(hashError) {
         if (!isBundleResolvable(bundle)) {
           throw Object.assign(new Error(`Plugin "${pkgName}" is not installed or cannot be verified.`), { code: 'bot/refused' })
         }
-        if (bundle?.error?.code === 'unsupported-platform') {
-          throw Object.assign(new Error(formatBundleError(bundle.error)), { code: 'bot/refused' })
-        }
+        assertBundlePlatformSupported(bundle)
         const spec = securitySpecForTarget(targetId) ?? { activationKind: 'dsh', entry, bundle }
         const gate = await activationSecurityCheck(targetId, spec)
         if (gate?.blocked) {
@@ -4480,9 +4502,7 @@ function oversizedConsentMessage(hashError) {
     const consentBundle = spec.activationKind === 'dsh'
       ? spec.bundle
       : (specPkg ? cachedBundles.get(specPkg) : null)
-    if (consentBundle?.error?.code === 'unsupported-platform') {
-      throw Object.assign(new Error(formatBundleError(consentBundle.error)), { code: 'bot/refused' })
-    }
+    assertBundlePlatformSupported(consentBundle)
     // Explicit approval opts into a full unbounded content hash so oversized trees
     // are completely walked (catching any escaping symlink or unreadable file past
     // the default cap) and produce a real SHA-256 digest for hash-only kill-list

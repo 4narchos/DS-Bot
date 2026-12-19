@@ -947,3 +947,54 @@ test('set_version_exemption rejects @deepseek-ai/dsh-cua-bundle plus its compone
   assert.match(opaqueInstall.parsed.error.diagnostic, /@deepseek-ai\/dsh-cua-bundle/)
   assert.equal(env.approvalRequests.length, 0, 'both set_version_exemption for CUA/components and opaque install while CUA is enabled fail before prompting approval')
 })
+
+test('set_plugin blocks unmatched CUA component entries and install_bundle reports unsupported-platform installs disabled with clear nextStep', async (t) => {
+  const env = startEnv({
+    pmOverrides: {
+      plugins: [
+        { entryId: 'entry:cua-orphan', moduleName: '@deepseek-ai/dsh-computer-use/index', enabled: false },
+      ],
+      installBundle(spec, opts, bundles) {
+        const pkgName = spec.replace(/@[^/]+$/, '')
+        bundles.push({
+          name: pkgName,
+          official: false,
+          availability: 'profile',
+          installed: true,
+          optional: false,
+          version: '1.0.0',
+          enabled: opts?.enabled === false ? false : true,
+          removable: true,
+          updatable: true,
+          error: { code: 'unsupported-platform' },
+          rows: [],
+          overrides: [],
+        })
+        return { changed: true, application: 'applied', stage: 'install', target: spec, bundle: pkgName }
+      },
+    },
+  })
+  t.after(env.stop)
+  await env.rt.load()
+
+  const setPluginRes = await env.invokePluginManager({
+    action: 'set_plugin',
+    target: 'entry:cua-orphan',
+    enabled: true,
+  })
+  assert.equal(setPluginRes.parsed.application, 'failed')
+  assert.equal(setPluginRes.parsed.error.code, 'management-required')
+  assert.equal(env.approvalRequests.length, 0, 'unmatched CUA component entry is blocked before prompting approval')
+
+  const installRes = await env.invokePluginManager({
+    action: 'install_bundle',
+    target: '@vendor/mac-only-tool@1.0.0',
+  })
+  assert.equal(installRes.parsed.application, 'applied')
+  assert.match(installRes.parsed.nextStep ?? '', /not supported on this platform/i)
+  assert.equal(
+    env.pm.calls.some(c => c.op === 'setBundleEnabled' && c.name === '@vendor/mac-only-tool' && c.enabled === true),
+    false,
+    'bridge install_bundle must not enable an unsupported-platform bundle',
+  )
+})

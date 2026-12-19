@@ -439,7 +439,10 @@ export function installPluginManagerBridge(rt, api) {
         Array.isArray(bundle.rows) && bundle.rows.some(r => r.entryId === rawTarget || (entry.patchId && r.rowId === entry.patchId)),
       )
       const ownerPkg = owningBundle?.name ?? packageNameFromModule(entry.moduleName)
-      if ((owningBundle && api.isReservedCuaPackage?.(owningBundle)) || (ownerPkg && api.isReservedCuaPackage?.(ownerPkg))) {
+      if (
+        (owningBundle && api.isReservedCuaPackage?.(owningBundle))
+        || (ownerPkg && (api.isReservedCuaPackage?.(ownerPkg) || api.isReservedCuaComponentPackage?.(ownerPkg)))
+      ) {
         return failResult('management-required', api.reservedCuaError || 'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).')
       }
       if ((owningBundle && api.isSystemPackage?.(owningBundle)) || (ownerPkg && api.isSystemPackage?.(ownerPkg))) {
@@ -576,15 +579,17 @@ export function installPluginManagerBridge(rt, api) {
             ? 'overridden'
             : 'applied'
         const restartReason = result?.restartReason || after?.restartReason || pending?.reason || undefined
-        const nextStep = application === 'restart-required'
-          ? `Tell the user to restart DS Bot to finish loading this plugin${restartReason ? ` (${restartReason})` : ''}.`
-          : application === 'overridden'
-            ? 'Installed, but a higher-priority layer such as the agent preset overrides activation; tell the user it is not in effect.'
-            : after?.status === 'consent-required'
-              ? `Installed disabled and requires consent approval in Settings → Plugins${after.error ? ` (${after.error})` : ''}.`
-              : after?.status === 'error' || after?.status === 'killed' || after?.status === 'unverifiable'
-                ? `Plugin installed with status ${after.status}${after.error ? `: ${after.error}` : ''}.`
-                : undefined
+        const nextStep = after?.unsupportedPlatform
+          ? `Installed disabled because this plugin is not supported on this platform${after.error ? ` (${after.error})` : ''}.`
+          : application === 'restart-required'
+            ? `Tell the user to restart DS Bot to finish loading this plugin${restartReason ? ` (${restartReason})` : ''}.`
+            : application === 'overridden'
+              ? 'Installed, but a higher-priority layer such as the agent preset overrides activation; tell the user it is not in effect.'
+              : after?.status === 'consent-required'
+                ? `Installed disabled and requires consent approval in Settings → Plugins${after.error ? ` (${after.error})` : ''}.`
+                : after?.status === 'error' || after?.status === 'killed' || after?.status === 'unverifiable'
+                  ? `Plugin installed with status ${after.status}${after.error ? `: ${after.error}` : ''}.`
+                  : undefined
         return okResult({
           changed: true,
           application,
