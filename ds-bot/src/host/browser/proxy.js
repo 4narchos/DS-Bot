@@ -1374,6 +1374,7 @@ export async function createBrowserGuardProxy({
     // dedicated socket to the verified IP without reusing globalAgent pools or
     // inheriting Node 24's `NODE_USE_ENV_PROXY` globalAgent proxy configuration.
     let directSocket = null
+    let fallbackProxySocket = null
     if (!upstreamProxy) {
       if (isRequestGone()) return
       try {
@@ -1404,15 +1405,47 @@ export async function createBrowserGuardProxy({
         res.end()
         return
       }
+    } else if (useAbsoluteUpstreamFallback && pinnedUpstream) {
+      if (isRequestGone()) return
+      try {
+        fallbackProxySocket = await connectVerifiedTarget({
+          addresses: pinnedUpstream.addresses,
+          port: upstreamProxy.port,
+          fallbackDelayMs: connectFallbackDelayMs,
+          timeoutMs: effectiveConnectTimeoutMs,
+          connectSocket,
+          trackSocket,
+          trackInflight,
+          cancelSource: res,
+          isCancelled: isRequestGone,
+        })
+        if (isRequestGone()) {
+          fallbackProxySocket.destroy()
+          return
+        }
+        if (fallbackProxySocket.destroyed) {
+          fallbackProxySocket.destroy()
+          res.writeHead(502, { connection: 'close' })
+          res.end()
+          return
+        }
+      } catch (error) {
+        if (isRequestGone()) return
+        res.writeHead(error?.status ?? 502, { connection: 'close' })
+        res.end()
+        return
+      }
     }
     if (isRequestGone()) {
       tunnel?.socket?.destroy()
       directSocket?.destroy()
+      fallbackProxySocket?.destroy()
       return
     }
-    if (tunnel?.socket?.destroyed || directSocket?.destroyed) {
+    if (tunnel?.socket?.destroyed || directSocket?.destroyed || fallbackProxySocket?.destroyed) {
       tunnel?.socket?.destroy()
       directSocket?.destroy()
+      fallbackProxySocket?.destroy()
       res.writeHead(502, { connection: 'close' })
       res.end()
       return
@@ -1425,6 +1458,8 @@ export async function createBrowserGuardProxy({
       }
     } else if (directSocket) {
       requestAgent.createConnection = () => directSocket
+    } else if (fallbackProxySocket) {
+      requestAgent.createConnection = () => fallbackProxySocket
     }
     const pinnedAuthority = pinned.address ? `${formatHostForAuthority(pinned.address)}${parsed.port ? `:${port}` : ''}` : ''
     const options = tunnel || directSocket
@@ -1468,6 +1503,7 @@ export async function createBrowserGuardProxy({
     const abortDownstream = () => {
       tunnel?.socket?.destroy()
       directSocket?.destroy()
+      fallbackProxySocket?.destroy()
       cleanup()
       if (closed || res.destroyed) return
       if (!res.headersSent) {
@@ -1498,6 +1534,7 @@ export async function createBrowserGuardProxy({
       upstream.destroy()
       tunnel?.socket?.destroy()
       directSocket?.destroy()
+      fallbackProxySocket?.destroy()
       requestAgent.destroy()
     })
     upstream.on('error', abortDownstream)
@@ -1507,6 +1544,7 @@ export async function createBrowserGuardProxy({
         upstream.destroy()
         tunnel?.socket?.destroy()
         directSocket?.destroy()
+        fallbackProxySocket?.destroy()
       }
       cleanup()
     })
@@ -1515,6 +1553,7 @@ export async function createBrowserGuardProxy({
       upstream.destroy()
       tunnel?.socket?.destroy()
       directSocket?.destroy()
+      fallbackProxySocket?.destroy()
       cleanup()
     })
     req.pipe(upstream)

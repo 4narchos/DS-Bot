@@ -3086,4 +3086,65 @@ test('browser guard proxy enforces bounded connectTimeoutMs across silent direct
     silentSocksClosed.promise,
     new Promise((_, reject) => setTimeout(() => reject(new Error('silent SOCKS5 upstream socket did not close after timeout')), 2000)),
   ])
+
+  // 4) Literal-IP HTTP absolute-form fallback after upstream proxy refuses CONNECT with 403
+  // must ALSO bound its fallback dial via connectTimeoutMs and destroy the stalled fallback socket.
+  const refuseConnectSockets = new Set()
+  const refuseConnectProxy = createTcpServer(sock => {
+    refuseConnectSockets.add(sock)
+    sock.on('error', () => {})
+    sock.once('close', () => refuseConnectSockets.delete(sock))
+    sock.once('data', () => {
+      sock.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+    })
+  })
+  await new Promise(resolve => refuseConnectProxy.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    for (const s of refuseConnectSockets) s.destroy()
+    await new Promise(resolve => refuseConnectProxy.close(() => resolve()))
+  })
+  const refuseConnectPort = refuseConnectProxy.address().port
+
+  const stalledFallbackSockets = []
+  const fallbackTimeoutGuard = await createBrowserGuardProxy({
+    env: { HTTP_PROXY: `http://127.0.0.1:${refuseConnectPort}` },
+    connectTimeoutMs: 75,
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    connectSocket() {
+      const stalled = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        destroy() {
+          if (!this.destroyed) {
+            this.destroyed = true
+            this.emit('close')
+          }
+        },
+      })
+      stalledFallbackSockets.push(stalled)
+      return stalled
+    },
+  })
+  t.after(() => fallbackTimeoutGuard.close())
+  const fallbackTimeoutPort = Number(new URL(fallbackTimeoutGuard.proxy.server).port)
+
+  const fallbackStartedAt = Date.now()
+  const fallbackStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      agent: false,
+      host: '127.0.0.1',
+      port: fallbackTimeoutPort,
+      method: 'GET',
+      path: 'http://127.0.0.1:8080/fallback',
+      headers: { host: '127.0.0.1:8080' },
+    }, res => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.equal(fallbackStatus, 504)
+  assert.ok(Date.now() - fallbackStartedAt < 2500, 'stalled literal-IP fallback dial must time out cleanly')
+  assert.equal(stalledFallbackSockets.length, 1)
+  assert.equal(stalledFallbackSockets[0].destroyed, true, 'stalled fallback socket must be destroyed on timeout')
 })
