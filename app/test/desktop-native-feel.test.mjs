@@ -82,7 +82,11 @@ test('app.css sets native desktop selection, drag, and overscroll defaults witho
     '.dsb-dsh-user-bubble',
     '.dsb-dsh-asst-body',
     '.md_markdown',
+    '.dsb-tool-body',
+    '.dsb-pv-path',
     '.dsb-pv-body',
+    '.dsb-chg-banner',
+    '.dsb-chg-summary',
     '.dsb-chg-body',
     '.dsb-quote-note',
   ]) {
