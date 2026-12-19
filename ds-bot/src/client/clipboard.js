@@ -46,7 +46,7 @@ export async function writeClipboardText(text) {
 // only for writes that actually succeeded, whether started before or after mount.
 const MAX_CODE_COPIES = 50
 export const codeCopies = new Map()
-const autoCopyInFlight = new Set()
+const autoCopyInFlight = new Map()
 const copyWatchers = new Set()
 
 export const copyCode = (code) => {
@@ -61,9 +61,14 @@ export const copyCode = (code) => {
 
 export const autoCopyCode = (code) => {
   if (!code) return Promise.resolve(false)
-  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyInFlight.has(code)) return Promise.resolve(false)
-  autoCopyInFlight.add(code)
-  return copyCode(code).finally(() => { autoCopyInFlight.delete(code) })
+  if ((codeCopies.get(code) ?? 0) > 0) return Promise.resolve(true)
+  const existing = autoCopyInFlight.get(code)
+  if (existing) return existing
+  const pending = copyCode(code).finally(() => {
+    if (autoCopyInFlight.get(code) === pending) autoCopyInFlight.delete(code)
+  })
+  autoCopyInFlight.set(code, pending)
+  return pending
 }
 
 export const watchCopies = (watcher) => {

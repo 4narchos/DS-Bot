@@ -1124,6 +1124,26 @@ test('device code auto-copy uses Electron dsBotApp.copyText, falls back to execC
     await flush()
     assert.deepEqual(went, [], 'unmounted view must not open browser after in-flight clipboard resolves')
     assert.equal(closedCount, 2, 'unmounted view closes reserved window')
+
+    // 6. Concurrent autoCopyCode callers share the in-flight promise so openSignIn waits for an earlier DevicePanel copy.
+    let finishSharedCopy
+    const sharedWrites = []
+    clipboard.writeText = (text) => { sharedWrites.push(text); return new Promise((resolve) => { finishSharedCopy = resolve }) }
+    const sharedPending = github(devicePending('SHAR-3333'))
+    slots.length = 0
+    effects.length = 0
+    collectEffects = true
+    renderPage(pageWith(sharedPending, { connectorCancel: () => Promise.resolve() }))
+    runEffects()
+    collectEffects = false
+    const sharedWent = []
+    openSignIn({ go: url => sharedWent.push(url), close: () => {} }, 'github', { connectors: [sharedPending] })
+    await flush()
+    assert.deepEqual(sharedWrites, ['SHAR-3333'], 'concurrent caller reuses in-flight copy without duplicating write')
+    assert.deepEqual(sharedWent, [], 'openSignIn waits for the earlier in-flight copy before opening browser')
+    finishSharedCopy()
+    await flush()
+    assert.deepEqual(sharedWent, ['https://github.com/login/device'], 'openSignIn navigates once shared copy finishes')
   } finally {
     collectEffects = false
     effects.length = 0

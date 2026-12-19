@@ -76027,7 +76027,7 @@ async function writeClipboardText(text) {
 }
 var MAX_CODE_COPIES = 50;
 var codeCopies = /* @__PURE__ */ new Map();
-var autoCopyInFlight = /* @__PURE__ */ new Set();
+var autoCopyInFlight = /* @__PURE__ */ new Map();
 var copyWatchers = /* @__PURE__ */ new Set();
 var copyCode = (code) => {
   if (!code) return Promise.resolve(false);
@@ -76040,11 +76040,14 @@ var copyCode = (code) => {
 };
 var autoCopyCode = (code) => {
   if (!code) return Promise.resolve(false);
-  if ((codeCopies.get(code) ?? 0) > 0 || autoCopyInFlight.has(code)) return Promise.resolve(false);
-  autoCopyInFlight.add(code);
-  return copyCode(code).finally(() => {
-    autoCopyInFlight.delete(code);
+  if ((codeCopies.get(code) ?? 0) > 0) return Promise.resolve(true);
+  const existing = autoCopyInFlight.get(code);
+  if (existing) return existing;
+  const pending = copyCode(code).finally(() => {
+    if (autoCopyInFlight.get(code) === pending) autoCopyInFlight.delete(code);
   });
+  autoCopyInFlight.set(code, pending);
+  return pending;
 };
 var watchCopies = (watcher) => {
   copyWatchers.add(watcher);
