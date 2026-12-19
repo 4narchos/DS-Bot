@@ -24,6 +24,7 @@ test('a setting takes only a value it can keep', () => {
   assert.equal(acceptValue(of('font-size'), 99), undefined, 'out of range is refused, never clamped to something nobody said')
   assert.equal(acceptValue(of('font-size'), ''), undefined)
   assert.deepEqual(acceptValue(of('line-height'), 1.7), { value: 1.7 })
+  assert.deepEqual(acceptValue({ kind: 'number', min: 0, max: 11, step: 3 }, 11), { value: 9 }, 'the last step, not one past the maximum')
   assert.equal(acceptValue(of('thinking'), 'false'), undefined)
   assert.deepEqual(acceptValue(of('accent'), '#AABBCC'), { value: '#aabbcc' })
   assert.deepEqual(acceptValue(of('accent'), null), { value: null })

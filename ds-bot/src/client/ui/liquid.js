@@ -186,6 +186,7 @@ export const LIQUID_CSS = `
 .bt-liquid-clip{overflow:clip}
 .bt-liquid-in{position:absolute;left:50%;top:0}
 .bt-liquid-rim{pointer-events:none;border:.5px solid var(--bt-island-rim);box-shadow:inset 0 1px 1px var(--bt-island-rim),inset 0 -1px 1px var(--bt-island-rim),inset 0 0 14px color-mix(in srgb,var(--bt-island-rim) 40%,transparent)}
-body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-liquid-glass{background:var(--bt-main);-webkit-backdrop-filter:none;backdrop-filter:none}
+/* As strong as the bent rim's rule: the effects can be turned down while the pane is open. */
+body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-liquid .bt-liquid-glass{background:var(--bt-main);-webkit-backdrop-filter:none;backdrop-filter:none}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-liquid-rim{background:none;border-color:var(--bt-line-2);opacity:1}
 `

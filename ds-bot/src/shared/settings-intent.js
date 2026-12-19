@@ -67,7 +67,9 @@ export function acceptValue(spec, value, models = []) {
       const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
       if (typeof number !== 'number' || !Number.isFinite(number) || number < spec.min || number > spec.max) return undefined
       const decimals = (String(spec.step).split('.')[1] ?? '').length
-      return { value: Number((Math.round((number - spec.min) / spec.step) * spec.step + spec.min).toFixed(decimals)) }
+      // The last step may end short of the maximum, never past it.
+      const steps = Math.min(Math.round((number - spec.min) / spec.step), Math.floor((spec.max - spec.min) / spec.step + 1e-9))
+      return { value: Number((steps * spec.step + spec.min).toFixed(decimals)) }
     }
     case 'color':
       return typeof value === 'string' && HEX.test(value) ? { value: value.toLowerCase() } : undefined

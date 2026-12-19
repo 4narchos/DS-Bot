@@ -50444,7 +50444,8 @@ var LIQUID_CSS = `
 .bt-liquid-clip{overflow:clip}
 .bt-liquid-in{position:absolute;left:50%;top:0}
 .bt-liquid-rim{pointer-events:none;border:.5px solid var(--bt-island-rim);box-shadow:inset 0 1px 1px var(--bt-island-rim),inset 0 -1px 1px var(--bt-island-rim),inset 0 0 14px color-mix(in srgb,var(--bt-island-rim) 40%,transparent)}
-body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-liquid-glass{background:var(--bt-main);-webkit-backdrop-filter:none;backdrop-filter:none}
+/* As strong as the bent rim's rule: the effects can be turned down while the pane is open. */
+body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-liquid .bt-liquid-glass{background:var(--bt-main);-webkit-backdrop-filter:none;backdrop-filter:none}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-liquid-rim{background:none;border-color:var(--bt-line-2);opacity:1}
 `;
 
@@ -106471,7 +106472,7 @@ function useLive2({ env, start }) {
     return back >= 0 ? list.slice(0, back + 1) : [...list, { page, id }];
   }), []);
   const actions = (0, import_react108.useMemo)(() => new Proxy(env.actions, {
-    get: (target, key) => key === "openSettings" ? go : DOORS[key] && target[key] ? () => go(DOORS[key]) : target[key]
+    get: (target, key) => key === "openSettings" ? go : DOORS[key] && target[key] ? (id) => go(DOORS[key], typeof id === "string" ? id : null) : target[key]
   }), [env.actions, go]);
   const run2 = (0, import_react108.useCallback)((promise) => Promise.resolve(promise).then(() => {
     setError("");
@@ -108085,7 +108086,8 @@ function acceptValue(spec, value, models2 = []) {
       const number = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
       if (typeof number !== "number" || !Number.isFinite(number) || number < spec.min || number > spec.max) return void 0;
       const decimals = (String(spec.step).split(".")[1] ?? "").length;
-      return { value: Number((Math.round((number - spec.min) / spec.step) * spec.step + spec.min).toFixed(decimals)) };
+      const steps = Math.min(Math.round((number - spec.min) / spec.step), Math.floor((spec.max - spec.min) / spec.step + 1e-9));
+      return { value: Number((steps * spec.step + spec.min).toFixed(decimals)) };
     }
     case "color":
       return typeof value === "string" && HEX6.test(value) ? { value: value.toLowerCase() } : void 0;
@@ -109219,10 +109221,12 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
   const apply2 = () => {
     if (proposals.length === 0 || readOnly || phase !== "plan") return;
     setPhase("saving");
-    void commit(proposals, ({ failed, undo: undo2 }) => {
+    void commit(proposals, ({ failed, undo: saved }) => {
+      const undo2 = [...done?.undo ?? [], ...saved];
       if (failed.length > 0) {
         const refused = new Set(failed.map(({ control }) => control.id));
         setRows((list2) => list2.filter((row) => refused.has(row.id) || !("proposed" in row)));
+        setDone(undo2.length > 0 ? { count: undo2.length, undo: undo2 } : null);
         setPhase("plan");
         return;
       }
@@ -109235,14 +109239,18 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
   };
   const undo = () => {
     const changes = done?.undo ?? [];
-    if (phase !== "done" || changes.length === 0) return;
+    if (phase !== "done" && phase !== "plan" || changes.length === 0) return;
     setPhase("saving");
     void commit(changes, ({ failed }) => {
       if (failed.length > 0) {
         setRows(failed.map(({ control, value }) => ({ id: control.id, proposed: value })));
+        setDone(null);
         setPhase("plan");
         return;
       }
+      setText("");
+      setRows([]);
+      setNote("");
       setDone({ count: changes.length, undone: true, undo: [] });
       setPhase("done");
     });
@@ -109265,6 +109273,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       return;
     }
     if (phase === "plan" && !paged) {
+      setDone(null);
       show2("idle");
       toInput(true);
       return;
@@ -109292,7 +109301,10 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       setDone(null);
       show2("idle");
     }
-    if (phase === "plan") show2("preview", rows2.map(({ id, hit }) => ({ id, hit })));
+    if (phase === "plan") {
+      setDone(null);
+      show2("preview", rows2.map(({ id, hit }) => ({ id, hit })));
+    }
   };
   latest.current.catchLetter = (event) => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.key?.length !== 1 && event.key !== "Process" || event.key === " ") return;
@@ -109371,6 +109383,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
     (0, import_react111.createElement)("span", null, doneText),
     done?.undo?.length > 0 ? (0, import_react111.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: undo }, t("Undo")) : null
   );
+  const undoable = phase === "plan" && done?.undo?.length > 0;
   const round2 = (key, label, icon4, rest) => (0, import_react111.createElement)("button", { key, type: "button", className: "bt-round bt-intent-go", "aria-label": label, title: label, ...rest }, (0, import_react111.createElement)(icon4));
   const send = () => (0, import_react111.createElement)("button", { key: "go", type: "submit", className: "bt-round bt-intent-go", "data-kind": "send", "aria-label": t("Send") }, (0, import_react111.createElement)(ArrowUpIcon));
   const askBar = (0, import_react111.createElement)(
@@ -109418,10 +109431,11 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       blocks2.map(blockRow),
       needsModel && !rows2.some((row) => row.id === "add-provider") && catalog.places.has("add-provider") ? blockRow({ key: "add-provider", kind: "page", hit: catalog.places.get("add-provider") }, rows2.length) : null
     ),
-    proposals.length > 0 ? (0, import_react111.createElement)(
+    proposals.length > 0 || undoable ? (0, import_react111.createElement)(
       "div",
       { className: "bt-intent-foot" },
-      (0, import_react111.createElement)(
+      undoable ? (0, import_react111.createElement)("span", { className: "bt-intent-said", role: "status" }, doneLine) : null,
+      proposals.length === 0 ? null : (0, import_react111.createElement)(
         "button",
         { type: "button", className: "bt-send bt-intent-apply", disabled: phase === "saving" || readOnly, onClick: apply2 },
         proposals.length === 1 ? t("Apply") : t("Apply {count}", { count: proposals.length })
@@ -109438,7 +109452,10 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
       dialogRef: dialog,
       label: t("Settings"),
       onClose: stop,
-      onBackdrop: onClose,
+      // A save under way may still have something to say.
+      onBackdrop: () => {
+        if (phase !== "saving") onClose();
+      },
       autoFocus: false,
       className: "bt-intent",
       dataAttrs: { "data-shortcut-modal": "settings", "data-phase": phase, "data-entry": entry, "data-pages": paged ? "" : void 0 }
@@ -109516,6 +109533,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .b
 .bt-intent-sheet :is(.bt-settings-rail,.bt-settings-main){animation:bt-fade .2s ease-out}
 .bt-intent-cover{grid-area:2/2;z-index:2;display:flex;flex-direction:column;min-height:0;margin:0 10px 10px 0;border-radius:16px;background:var(--bt-main);box-shadow:0 0 0 .5px var(--bt-line);animation:bt-veil-in .14s ease-out}
 .bt-intent-cover>.bt-intent-body{flex:1;min-height:0;padding:12px 16px}
+.bt-intent-foot>.bt-intent-said{margin-right:auto}
 .bt-intent-cover>.bt-intent-foot{padding:12px 32px 20px;border-top:.5px solid var(--bt-line)}
 @media (max-width:768px){
   .bt-intent-sheet.bt-settings{grid-template-columns:minmax(0,1fr)}

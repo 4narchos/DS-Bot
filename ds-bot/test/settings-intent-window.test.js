@@ -164,6 +164,60 @@ test('a refused save stays with its reason; a refused undo is never called undon
   assert.equal(ui.prefs().appearance.mode, 'dark')
 })
 
+test('when part of a plan is refused, what was saved can still be undone, alone or with the rest', async () => {
+  for (const retry of [false, true]) {
+    let refused = true
+    const updates = []
+    const ui = await open({
+      plan: () => ({ items: [{ id: 'color-mode', value: 'dark' }, { id: 'bot:chief:role', value: 'Boss' }], note: '' }),
+      more: { updateBot: async (id, patch) => { if (refused) throw new Error('Not now'); updates.push(patch) } },
+    })
+    await ui.type('dark, and call Chief the boss')
+    await ui.enter()
+    await ui.wait(400)
+    await ui.enter()
+    assert.equal(ui.phase(), 'plan')
+    assert.equal(ui.prefs().appearance.mode, 'dark')
+    assert.equal(ui.text('.bt-intent-foot .bt-intent-said span').at(-1), '1 setting changed')
+    refused = false
+    if (retry) {
+      await ui.click('.bt-intent-apply')
+      assert.equal(ui.phase(), 'done')
+      assert.match(ui.text('.bt-intent-drop').join(), /2 settings changed/)
+      await ui.click('.bt-intent-drop button')
+      assert.deepEqual(updates, [{ role: 'Boss' }, { role: 'Lead' }])
+    } else {
+      await ui.click('.bt-intent-said button')
+      assert.deepEqual(updates, [])
+    }
+    assert.equal(ui.phase(), 'done')
+    assert.match(ui.text('.bt-intent-drop').join(), /Changed back/)
+    assert.equal(ui.prefs().appearance.mode, 'light')
+    await ui.close()
+  }
+})
+
+test('a click beside the window does not close it while a save is under way', async () => {
+  let land
+  const ui = await open({ plan: () => ({ items: [{ id: 'bot:chief:role', value: 'Boss' }], note: '' }), more: { updateBot: () => new Promise((_, fail) => { land = () => fail(new Error('Not now')) }) } })
+  await ui.type('call Chief the boss')
+  await ui.enter()
+  await ui.wait(400)
+  await ui.enter()
+  assert.equal(ui.phase(), 'saving')
+  const beside = () => act(async () => {
+    const mask = ui.$('.bt-ui-dialog-mask')
+    for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click']) mask.dispatchEvent(new window.MouseEvent(type, { bubbles: true }))
+  })
+  await beside()
+  assert.equal(ui.closed(), 0)
+  await act(async () => land())
+  assert.deepEqual(ui.text('.bt-intent-item [role=alert]'), ['Not now'])
+  await beside()
+  await ui.wait(400)
+  assert.equal(ui.closed(), 1)
+})
+
 test('a key never reaches the model', async () => {
   const ui = await open({ roster: makeRoster({ secretsAvailable: true }) })
   await ui.type(`use sk-${'a1'.repeat(16)} from now on`)

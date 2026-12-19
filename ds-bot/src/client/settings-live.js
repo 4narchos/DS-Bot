@@ -73,7 +73,7 @@ function useLive({ env, start }) {
     return back >= 0 ? list.slice(0, back + 1) : [...list, { page, id }]
   }), [])
   const actions = useMemo(() => new Proxy(env.actions, {
-    get: (target, key) => (key === 'openSettings' ? go : DOORS[key] && target[key] ? () => go(DOORS[key]) : target[key]),
+    get: (target, key) => (key === 'openSettings' ? go : DOORS[key] && target[key] ? id => go(DOORS[key], typeof id === 'string' ? id : null) : target[key]),
   }), [env.actions, go])
   const run = useCallback(promise => Promise.resolve(promise)
     .then(() => { setError(''); return true })

@@ -366,11 +366,14 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   const apply = () => {
     if (proposals.length === 0 || readOnly || phase !== 'plan') return
     setPhase('saving')
-    void commit(proposals, ({ failed, undo }) => {
+    void commit(proposals, ({ failed, undo: saved }) => {
+      // A second try after a refusal is still the same round: Undo takes all of it back.
+      const undo = [...(done?.undo ?? []), ...saved]
       if (failed.length > 0) {
-        // Saved rows leave; what was refused stays with its reason.
+        // Saved rows leave, with their Undo; what was refused stays with its reason.
         const refused = new Set(failed.map(({ control }) => control.id))
         setRows(list => list.filter(row => refused.has(row.id) || !('proposed' in row)))
+        setDone(undo.length > 0 ? { count: undo.length, undo } : null)
         setPhase('plan')
         return
       }
@@ -383,15 +386,19 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   }
   const undo = () => {
     const changes = done?.undo ?? []
-    if (phase !== 'done' || changes.length === 0) return
+    if ((phase !== 'done' && phase !== 'plan') || changes.length === 0) return
     setPhase('saving')
     void commit(changes, ({ failed }) => {
       if (failed.length > 0) {
         // What could not go back opens again, with its old value ready for another try.
         setRows(failed.map(({ control, value }) => ({ id: control.id, proposed: value })))
+        setDone(null)
         setPhase('plan')
         return
       }
+      setText('')
+      setRows([])
+      setNote('')
       setDone({ count: changes.length, undone: true, undo: [] })
       setPhase('done')
     })
@@ -406,7 +413,7 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
   const stop = () => {
     if (phase === 'saving') return
     if (phase === 'thinking') { asked.current.abort?.abort(); show('idle'); return }
-    if (phase === 'plan' && !paged) { show('idle'); toInput(true); return }
+    if (phase === 'plan' && !paged) { setDone(null); show('idle'); toInput(true); return }
     if (phase === 'done' && !paged) { setDone(null); show('idle'); return }
     // The first Escape clears the words and what they brought, the next one closes.
     if (text !== '' || rows.length > 0) { clear(); toInput() } else onClose()
@@ -422,7 +429,7 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     setText(value)
     if (phase === 'done') { setDone(null); show('idle') }
     // What was proposed is off the table; the rows stay until the new words are looked up.
-    if (phase === 'plan') show('preview', rows.map(({ id, hit }) => ({ id, hit })))
+    if (phase === 'plan') { setDone(null); show('preview', rows.map(({ id, hit }) => ({ id, hit }))) }
   }
   // Typing with nothing to type in goes to the input: over a finished round, after a click
   // on a switch, on any settings page. The key just pressed is its first letter.
@@ -500,6 +507,8 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     h('span', { className: 'bt-intent-ok', 'aria-hidden': true }, h(CheckIcon)),
     h('span', null, doneText),
     done?.undo?.length > 0 ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: undo }, t('Undo')) : null)
+  // Some of a plan was refused: what was saved can still go back.
+  const undoable = phase === 'plan' && done?.undo?.length > 0
   const round = (key, label, icon, rest) => h('button', { key, type: 'button', className: 'bt-round bt-intent-go', 'aria-label': label, title: label, ...rest }, h(icon))
   const send = () => h('button', { key: 'go', type: 'submit', className: 'bt-round bt-intent-go', 'data-kind': 'send', 'aria-label': t('Send') }, h(ArrowUpIcon))
 
@@ -529,8 +538,9 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
       note ? h('p', { className: 'bt-intent-note', role: 'status' }, note) : null,
       blocks.map(blockRow),
       needsModel && !rows.some(row => row.id === 'add-provider') && catalog.places.has('add-provider') ? blockRow({ key: 'add-provider', kind: 'page', hit: catalog.places.get('add-provider') }, rows.length) : null),
-    proposals.length > 0 ? h('div', { className: 'bt-intent-foot' },
-      h('button', { type: 'button', className: 'bt-send bt-intent-apply', disabled: phase === 'saving' || readOnly, onClick: apply },
+    proposals.length > 0 || undoable ? h('div', { className: 'bt-intent-foot' },
+      undoable ? h('span', { className: 'bt-intent-said', role: 'status' }, doneLine) : null,
+      proposals.length === 0 ? null : h('button', { type: 'button', className: 'bt-send bt-intent-apply', disabled: phase === 'saving' || readOnly, onClick: apply },
         proposals.length === 1 ? t('Apply') : t('Apply {count}', { count: proposals.length }))) : null) : null
 
   return h(Dialog, {
@@ -541,7 +551,8 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     dialogRef: dialog,
     label: t('Settings'),
     onClose: stop,
-    onBackdrop: onClose,
+    // A save under way may still have something to say.
+    onBackdrop: () => { if (phase !== 'saving') onClose() },
     autoFocus: false,
     className: 'bt-intent',
     dataAttrs: { 'data-shortcut-modal': 'settings', 'data-phase': phase, 'data-entry': entry, 'data-pages': paged ? '' : undefined },
@@ -612,6 +623,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .b
 .bt-intent-sheet :is(.bt-settings-rail,.bt-settings-main){animation:bt-fade .2s ease-out}
 .bt-intent-cover{grid-area:2/2;z-index:2;display:flex;flex-direction:column;min-height:0;margin:0 10px 10px 0;border-radius:16px;background:var(--bt-main);box-shadow:0 0 0 .5px var(--bt-line);animation:bt-veil-in .14s ease-out}
 .bt-intent-cover>.bt-intent-body{flex:1;min-height:0;padding:12px 16px}
+.bt-intent-foot>.bt-intent-said{margin-right:auto}
 .bt-intent-cover>.bt-intent-foot{padding:12px 32px 20px;border-top:.5px solid var(--bt-line)}
 @media (max-width:768px){
   .bt-intent-sheet.bt-settings{grid-template-columns:minmax(0,1fr)}
