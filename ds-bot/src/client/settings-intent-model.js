@@ -175,8 +175,9 @@ export function settingControls({ roster, actions, dsh, dark = false, device = {
     own('name', 'Name', { kind: 'text', value: bot.name, required: true, part: name => ({ name }), batch: profile })
     own('role', 'Label', { kind: 'text', value: bot.role || null, nullable: true, part: role => ({ role: role ?? '' }), batch: profile })
     const main = mains.includes(bot.id)
-    // The last Main Bot stays one, and a private Bot cannot become one.
-    if (main ? mains.length > 1 : bot.private !== true) own('main', 'Main Bot', { kind: 'switch', value: main, part: on => on, batch: { key: `main:${bot.id}`, save: ([on]) => actions.setMain(bot.id, on) } })
+    // Only what Undo puts back as it was: the order of the Main Bots, the first one's tile and
+    // a hidden Bot's place all move along otherwise. The Bot's own page has the switch for that.
+    if (main ? mains.length > 1 && mains.at(-1) === bot.id : bot.private !== true && bot.hidden !== true) own('main', 'Main Bot', { kind: 'switch', value: main, part: on => on, batch: { key: `main:${bot.id}`, save: ([on]) => actions.setMain(bot.id, on) } })
     if (roster.mainBotId !== bot.id) own('pinned', 'Pin', { kind: 'switch', value: bot.pinned === true, part: pinned => ({ pinned }), batch: flags })
     if (!main) own('hidden', 'Hide from sidebar', { kind: 'switch', value: bot.hidden === true, part: hidden => ({ hidden }), batch: flags })
   }

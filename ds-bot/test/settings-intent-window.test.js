@@ -197,6 +197,47 @@ test('when part of a plan is refused, what was saved can still be undone, alone 
   }
 })
 
+test('Apply saves the color just picked in a plan, not the one it was proposed with', async () => {
+  const ui = await open({ plan: () => ({ items: [{ id: 'accent', value: '#111111' }, { id: 'colors-bg', value: '#101010' }], note: '' }) })
+  await ui.type('a dark accent and background')
+  await ui.enter()
+  await ui.wait(400)
+  for (const [selector, value] of [['.bt-swatch-custom input', '#abcdef'], ['.bt-look-well', '#202020']]) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(ui.$(selector), value)
+      ui.$(selector).dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+  }
+  await ui.wait(10)
+  await ui.click('.bt-intent-apply')
+  assert.equal(ui.prefs().accent, '#abcdef')
+  assert.equal(ui.prefs().themes[ui.prefs().theme].light.bg, '#202020')
+})
+
+test('a plan offers the Main Bot switch only where Undo puts everything back', () => {
+  const bot = (id, more = {}) => ({ id, name: id, model: 'deepseek/chat', ...more })
+  const bots = [bot('a'), bot('b'), bot('c'), bot('d'), bot('shy', { hidden: true }), bot('own', { private: true })]
+  const controls = mains => settingControls({ roster: makeRoster({ bots, byId: Object.fromEntries(bots.map(one => [one.id, one])), mainBotIds: mains, mainBotId: mains[0] }), actions: {} })
+  const offered = mains => bots.map(({ id }) => id).filter(id => controls(mains).has(`bot:${id}:main`))
+  assert.deepEqual(offered(['a', 'b', 'c']), ['c', 'd'], 'the last one leaves and comes back to its place; a hidden or private Bot does not join')
+  assert.deepEqual(offered(['a']), ['b', 'c', 'd'], 'the only Main Bot stays')
+})
+
+test('with a page open, Enter on an app keeps its row and Enter on a setting goes to its page', async () => {
+  const ui = await open({ roster: makeRoster(withApps), page: 'appearance' })
+  await ui.wait(50)
+  await ui.type('GitHub')
+  await ui.wait(250)
+  await ui.enter()
+  await ui.wait(50)
+  assert.equal(ui.text('.bt-intent-cover .bt-intent-item').length, 1)
+  await ui.type('Keyboard shortcuts')
+  await ui.wait(250)
+  await ui.enter()
+  await ui.wait(50)
+  assert.equal(ui.$('.bt-intent-cover'), null)
+})
+
 test('a click beside the window does not close it while a save is under way', async () => {
   let land
   const ui = await open({ plan: () => ({ items: [{ id: 'bot:chief:role', value: 'Boss' }], note: '' }), more: { updateBot: () => new Promise((_, fail) => { land = () => fail(new Error('Not now')) }) } })

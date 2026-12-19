@@ -100,8 +100,8 @@ export function ThemeCard({ id, theme, current, dark, pick, disabled = false, ch
  * The accent: the theme's own, the preset inks, or any color.
  * @param {{ value: string | null, fallback: string, disabled?: boolean, pick: (accent: string | null) => unknown }} props
  */
-export function AccentSwatches({ value, fallback, disabled = false, pick }) {
-  const [accent, pickAccent, dropAccent] = useResting(value ?? fallback, pick)
+export function AccentSwatches({ value, fallback, disabled = false, pick, delay }) {
+  const [accent, pickAccent, dropAccent] = useResting(value ?? fallback, pick, delay)
   const custom = value !== null && !ACCENT_INKS.some(ink => INKS[ink][0] === value)
   const choose = (next) => { if (disabled) return; dropAccent(); void pick(next) }
   return h('div', { className: 'bt-swatches' },

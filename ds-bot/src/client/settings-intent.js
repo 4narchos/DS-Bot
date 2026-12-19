@@ -109,14 +109,17 @@ function useDevice({ actions, ownWindow, useUpdate, asking, onSaved }) {
 }
 
 // The system's color picker reports every color the pointer passes; only the one it rests on
-// is saved. In a plan nothing is saved yet, so the row follows at once.
-function ColorWell({ value, label, disabled, set, planned }) {
-  const [shown, rest] = useResting(value, set)
-  return h('input', { type: 'color', className: 'bt-look-well', value: planned ? value : shown, disabled, 'aria-label': label, onChange: event => (planned ? set : rest)(event.target.value) })
+// is saved.
+function ColorWell({ value, label, disabled, set, delay }) {
+  const [shown, pick] = useResting(value, set, delay)
+  return h('input', { type: 'color', className: 'bt-look-well', value: shown, disabled, 'aria-label': label, onChange: event => pick(event.target.value) })
 }
 
 function ControlField({ control, value, models, roster, actions, set, disabled, planned = false }) {
   const { kind, label } = control
+  // In a plan nothing is saved until Apply, so the row follows at once and Apply never
+  // leaves behind what the control still held back.
+  const rest = delay => (planned ? 0 : delay)
   if (kind === 'switch') return h(Switch, { label, on: value === true, disabled, onChange: set })
   if (kind === 'choice') {
     const short = control.options.length <= 3 && control.options.every(([, text]) => text.length <= 12)
@@ -126,15 +129,15 @@ function ControlField({ control, value, models, roster, actions, set, disabled, 
   }
   if (kind === 'number') {
     const { min, max, step } = control
-    if ((max - min) / step <= SLIDER_STEPS) return h(Slider, { label, value, min, max, step, format: control.format ?? String, delay: 250, disabled, onCommit: set })
+    if ((max - min) / step <= SLIDER_STEPS) return h(Slider, { label, value, min, max, step, format: control.format ?? String, delay: rest(250), disabled, onCommit: set })
     const keep = (text) => { const accepted = acceptValue(control, text); if (accepted) set(accepted.value) }
     return h(InlineText, { label, className: 'bt-input bt-set-number', value: String(value), disabled, onSave: keep })
   }
-  if (control.swatches) return h(AccentSwatches, { value, fallback: control.fallback, disabled, pick: set })
+  if (control.swatches) return h(AccentSwatches, { value, fallback: control.fallback, disabled, pick: set, delay: rest(350) })
   if (kind === 'color') {
     return h(Fragment, null,
       control.nullable && value !== null ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: () => set(null) }, t('Reset')) : null,
-      h(ColorWell, { value: value ?? control.fallback, label, disabled, set, planned }))
+      h(ColorWell, { value: value ?? control.fallback, label, disabled, set, delay: rest(350) }))
   }
   if (kind === 'model') {
     return h(Fragment, null,
@@ -327,7 +330,8 @@ export function SettingsIntent({ context: base, useUpdate, leaving = false, onOp
     // The name of a setting says which one; there is nothing to think about.
     const named = namedRows(wish, catalog)
     if (named.length > 0) {
-      if (paged || named[0].hit.page === 'overview') open(named[0].hit)
+      // A page has no place of its own for one app, plugin or IM platform: its row stays.
+      if ((paged && !named.some(({ hit }) => hit.only)) || named[0].hit.page === 'overview') open(named[0].hit)
       else { setFolds({}); show('preview', named) }
       return
     }

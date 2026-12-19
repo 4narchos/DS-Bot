@@ -96,6 +96,12 @@ function LivePage({ live, only = null }) {
   return settingsRoutePage(settingsRoute({ page, id, roster, actions, dsh }), live.env)
 }
 
+// What a page says about what was just done there (an error, a new token shown once), as
+// opposed to what one of its other parts says.
+const SAID = ':is([role=alert],[role=status]):not(:is(.bt-set-section,.bt-set-card,[data-setting],[data-item]) *)'
+/** Shows the rows alone: all that neither holds them, belongs to them nor speaks for the page steps aside. */
+export const aloneStyle = (scope, found) => `[data-live="${scope}"]>.bt-live-page :not(:has(:is(${found}))):not(:is(${found},${SAID})):not(:is(${found},${SAID}) *){display:none}[data-live="${scope}"] :is(${found}):not(:is(${found})~*){border-top:0}`
+
 /** The rows of some settings of one page, without the page around them. */
 export function LiveSettings({ hits, env }) {
   const [first] = hits
@@ -117,8 +123,7 @@ export function LiveSettings({ hits, env }) {
   }, [ids.join(' ')])
   const alone = !live.moved && found !== ''
   return h('div', { className: 'bt-live', 'data-live': scope, 'data-wait': !live.moved && found === '' && !late ? '' : undefined, 'aria-busy': found === '' && !late ? true : undefined },
-    // Everything that neither holds the rows nor belongs to them steps aside.
-    alone ? h('style', null, `[data-live="${scope}"]>.bt-live-page :not(:has(:is(${found}))):not(:is(${found})):not(:is(${found}) *){display:none}[data-live="${scope}"] :is(${found}):not(:is(${found})~*){border-top:0}`) : null,
+    alone ? h('style', null, aloneStyle(scope, found)) : null,
     h(Trail, { live, title: first.title }),
     live.error,
     h('div', { ref: box, className: 'bt-live-page', 'data-alone': alone ? '' : undefined }, h(PageBoundary, null, h(LivePage, { live }))),

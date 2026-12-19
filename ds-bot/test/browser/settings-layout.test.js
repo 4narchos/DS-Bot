@@ -7,7 +7,7 @@ import { chromium } from 'playwright-core'
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'; export { UI_CSS } from './src/client/ui/index.js'; export { SETTINGS_INTENT_CSS } from './src/client/settings-intent.js'; export { SETTINGS_LOOK_CSS } from './src/client/settings-look.js'",
+    contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'; export { UI_CSS } from './src/client/ui/index.js'; export { SETTINGS_INTENT_CSS } from './src/client/settings-intent.js'; export { aloneStyle } from './src/client/settings-live.js'; export { SETTINGS_LOOK_CSS } from './src/client/settings-look.js'",
     resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -18,7 +18,7 @@ runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
   require: () => ({ createContext: () => ({}), createElement: () => ({}) }),
 })
-const { SETTINGS_INTENT_CSS, SETTINGS_LOOK_CSS, SHELL_CSS, UI_CSS, botOwnCss } = module.exports
+const { aloneStyle, SETTINGS_INTENT_CSS, SETTINGS_LOOK_CSS, SHELL_CSS, UI_CSS, botOwnCss } = module.exports
 
 // The window of settings-intent.js with a page open: the input on top, then the page, in a
 // sheet as tall as the pane.
@@ -807,4 +807,25 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
       }
     } finally { await page.close() }
   } finally { await browser.close() }
+})
+
+test('a setting shown alone keeps what its page says about it, and nothing else of the page', async () => {
+  const browser = await launchBrowser()
+  try {
+    const page = await browser.newPage()
+    await page.setContent(`<style>${aloneStyle('one', '[data-setting="api-tokens"]')}</style><div data-live="one"><div class="bt-live-page"><div class="page">
+      <h2 id="title">API</h2>
+      <section class="bt-set-section" id="server"><h3>Server</h3><div class="bt-set-card"><p role="status" id="other">Running</p></div></section>
+      <div role="alert" id="error">Name is taken</div>
+      <div role="status" id="reveal"><code>one-time</code><button>Copy</button></div>
+      <section class="bt-set-section" data-setting="api-tokens" id="tokens"><h3>Access tokens</h3><button>New token</button></section>
+      <p id="foot">More</p>
+    </div></div></div>`)
+    const shown = {}
+    for (const id of ['title', 'server', 'other', 'error', 'reveal', 'tokens', 'foot']) shown[id] = await page.locator(`#${id}`).isVisible()
+    assert.deepEqual(shown, { title: false, server: false, other: false, error: true, reveal: true, tokens: true, foot: false })
+    assert.equal(await page.locator('#reveal button').isVisible(), true)
+  } finally {
+    await browser.close()
+  }
 })

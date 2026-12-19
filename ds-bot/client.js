@@ -74630,8 +74630,8 @@ function ThemeCard({ id, theme, current: current2, dark, pick: pick2, disabled =
     (0, import_react53.createElement)("div", { className: "bt-look-tfoot", onClick: (event) => event.stopPropagation() }, children)
   );
 }
-function AccentSwatches({ value, fallback, disabled = false, pick: pick2 }) {
-  const [accent, pickAccent, dropAccent] = useResting(value ?? fallback, pick2);
+function AccentSwatches({ value, fallback, disabled = false, pick: pick2, delay }) {
+  const [accent, pickAccent, dropAccent] = useResting(value ?? fallback, pick2, delay);
   const custom = value !== null && !ACCENT_INKS.some((ink) => INKS[ink][0] === value);
   const choose = (next) => {
     if (disabled) return;
@@ -106501,6 +106501,8 @@ function LivePage({ live: live2, only = null }) {
   if (only !== null && !live2.moved) return settingsPage(page, id, { ...live2.env, only });
   return settingsRoutePage(settingsRoute({ page, id, roster, actions, dsh }), live2.env);
 }
+var SAID = ":is([role=alert],[role=status]):not(:is(.bt-set-section,.bt-set-card,[data-setting],[data-item]) *)";
+var aloneStyle = (scope, found) => `[data-live="${scope}"]>.bt-live-page :not(:has(:is(${found}))):not(:is(${found},${SAID})):not(:is(${found},${SAID}) *){display:none}[data-live="${scope}"] :is(${found}):not(:is(${found})~*){border-top:0}`;
 function LiveSettings({ hits, env }) {
   const [first] = hits;
   const start = (0, import_react108.useMemo)(() => ({ page: first.page, id: first.target ?? null }), [first.page, first.target]);
@@ -106526,8 +106528,7 @@ function LiveSettings({ hits, env }) {
   return (0, import_react108.createElement)(
     "div",
     { className: "bt-live", "data-live": scope, "data-wait": !live2.moved && found === "" && !late ? "" : void 0, "aria-busy": found === "" && !late ? true : void 0 },
-    // Everything that neither holds the rows nor belongs to them steps aside.
-    alone ? (0, import_react108.createElement)("style", null, `[data-live="${scope}"]>.bt-live-page :not(:has(:is(${found}))):not(:is(${found})):not(:is(${found}) *){display:none}[data-live="${scope}"] :is(${found}):not(:is(${found})~*){border-top:0}`) : null,
+    alone ? (0, import_react108.createElement)("style", null, aloneStyle(scope, found)) : null,
     (0, import_react108.createElement)(Trail, { live: live2, title: first.title }),
     live2.error,
     (0, import_react108.createElement)("div", { ref: box, className: "bt-live-page", "data-alone": alone ? "" : void 0 }, (0, import_react108.createElement)(PageBoundary, null, (0, import_react108.createElement)(LivePage, { live: live2 }))),
@@ -108742,7 +108743,7 @@ function settingControls({ roster, actions, dsh, dark = false, device = {} }) {
     own("name", "Name", { kind: "text", value: bot.name, required: true, part: (name) => ({ name }), batch: profile });
     own("role", "Label", { kind: "text", value: bot.role || null, nullable: true, part: (role) => ({ role: role ?? "" }), batch: profile });
     const main = mains.includes(bot.id);
-    if (main ? mains.length > 1 : bot.private !== true) own("main", "Main Bot", { kind: "switch", value: main, part: (on2) => on2, batch: { key: `main:${bot.id}`, save: ([on2]) => actions.setMain(bot.id, on2) } });
+    if (main ? mains.length > 1 && mains.at(-1) === bot.id : bot.private !== true && bot.hidden !== true) own("main", "Main Bot", { kind: "switch", value: main, part: (on2) => on2, batch: { key: `main:${bot.id}`, save: ([on2]) => actions.setMain(bot.id, on2) } });
     if (roster.mainBotId !== bot.id) own("pinned", "Pin", { kind: "switch", value: bot.pinned === true, part: (pinned) => ({ pinned }), batch: flags });
     if (!main) own("hidden", "Hide from sidebar", { kind: "switch", value: bot.hidden === true, part: (hidden) => ({ hidden }), batch: flags });
   }
@@ -108964,12 +108965,13 @@ function useDevice({ actions, ownWindow, useUpdate, asking, onSaved }) {
     plugins
   }), [bridge3, proxy, telemetry, plugins, notify2, update, ownWindow, actions, onSaved]);
 }
-function ColorWell({ value, label, disabled, set, planned }) {
-  const [shown, rest] = useResting(value, set);
-  return (0, import_react111.createElement)("input", { type: "color", className: "bt-look-well", value: planned ? value : shown, disabled, "aria-label": label, onChange: (event) => (planned ? set : rest)(event.target.value) });
+function ColorWell({ value, label, disabled, set, delay }) {
+  const [shown, pick2] = useResting(value, set, delay);
+  return (0, import_react111.createElement)("input", { type: "color", className: "bt-look-well", value: shown, disabled, "aria-label": label, onChange: (event) => pick2(event.target.value) });
 }
 function ControlField({ control, value, models: models2, roster, actions, set, disabled, planned = false }) {
   const { kind, label } = control;
+  const rest = (delay) => planned ? 0 : delay;
   if (kind === "switch") return (0, import_react111.createElement)(Switch, { label, on: value === true, disabled, onChange: set });
   if (kind === "choice") {
     const short = control.options.length <= 3 && control.options.every(([, text]) => text.length <= 12);
@@ -108977,20 +108979,20 @@ function ControlField({ control, value, models: models2, roster, actions, set, d
   }
   if (kind === "number") {
     const { min, max, step } = control;
-    if ((max - min) / step <= SLIDER_STEPS) return (0, import_react111.createElement)(Slider, { label, value, min, max, step, format: control.format ?? String, delay: 250, disabled, onCommit: set });
+    if ((max - min) / step <= SLIDER_STEPS) return (0, import_react111.createElement)(Slider, { label, value, min, max, step, format: control.format ?? String, delay: rest(250), disabled, onCommit: set });
     const keep = (text) => {
       const accepted = acceptValue(control, text);
       if (accepted) set(accepted.value);
     };
     return (0, import_react111.createElement)(InlineText, { label, className: "bt-input bt-set-number", value: String(value), disabled, onSave: keep });
   }
-  if (control.swatches) return (0, import_react111.createElement)(AccentSwatches, { value, fallback: control.fallback, disabled, pick: set });
+  if (control.swatches) return (0, import_react111.createElement)(AccentSwatches, { value, fallback: control.fallback, disabled, pick: set, delay: rest(350) });
   if (kind === "color") {
     return (0, import_react111.createElement)(
       import_react111.Fragment,
       null,
       control.nullable && value !== null ? (0, import_react111.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: () => set(null) }, t("Reset")) : null,
-      (0, import_react111.createElement)(ColorWell, { value: value ?? control.fallback, label, disabled, set, planned })
+      (0, import_react111.createElement)(ColorWell, { value: value ?? control.fallback, label, disabled, set, delay: rest(350) })
     );
   }
   if (kind === "model") {
@@ -109179,7 +109181,7 @@ function SettingsIntent({ context: base, useUpdate, leaving = false, onOpen, onC
     }
     const named = namedRows(wish, catalog);
     if (named.length > 0) {
-      if (paged || named[0].hit.page === "overview") open(named[0].hit);
+      if (paged && !named.some(({ hit }) => hit.only) || named[0].hit.page === "overview") open(named[0].hit);
       else {
         setFolds({});
         show2("preview", named);
