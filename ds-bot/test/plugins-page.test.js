@@ -21,7 +21,7 @@ async function loadBundle(contents) {
 
 const bundleCode = await loadBundle("export { PluginsPage } from './src/client/plugins-page.js'")
 
-function mountPluginsPage({ view = SAMPLE_VIEW, roster = DEFAULT_ROSTER, actions: extraActions = {}, initialFilter = null, ownWindow, viewCache } = {}) {
+function mountPluginsPage({ view = SAMPLE_VIEW, roster = DEFAULT_ROSTER, actions: extraActions = {}, initialFilter = null, ownWindow, viewCache, windowPlugins = null, openEnginePlugins = null } = {}) {
   const states = new Map()
   const effects = new Map()
   const memos = new Map()
@@ -132,7 +132,7 @@ function mountPluginsPage({ view = SAMPLE_VIEW, roster = DEFAULT_ROSTER, actions
   const Section = ({ title, children }) => React.createElement('section', null, React.createElement('h3', null, title), ...(children ?? []))
   const Row = ({ label, hint, children }) => React.createElement('div', null, React.createElement('span', null, label), hint ? React.createElement('span', null, hint) : null, ...(children ?? []))
 
-  const draw = () => render(React.createElement(PluginsPage, { roster, actions, Section, Row, initialFilter, viewCache, ...(ownWindow === undefined ? {} : { ownWindow }) }))
+  const draw = () => render(React.createElement(PluginsPage, { roster, actions, Section, Row, initialFilter, viewCache, windowPlugins, openEnginePlugins, ...(ownWindow === undefined ? {} : { ownWindow }) }))
   const unmount = () => {
     for (const effect of effects.values()) effect.cleanup?.()
   }
@@ -1065,9 +1065,45 @@ test('PluginsPage omits redundant category chips when only Browser exists and ke
       },
     ],
   }
-  const { draw } = mountPluginsPage({ view: browserOnlyView })
+  const { draw } = mountPluginsPage({ view: browserOnlyView, openEnginePlugins: () => {} })
   draw()
   await flush()
   const tree = draw()
   assert.equal(findAll(tree, n => n.props?.className === 'bt-plg-cats').length, 0, 'hide redundant All/Browser pills when no other categories exist')
+  assert.ok(findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-engine-link').length === 1, 'Engine plugins link stays accessible')
+
+  // Deep-linking with initialFilter="browser" on a browser-only catalog keeps All/Browser
+  // controls visible so users can switch back to All and see Window plugins.
+  const deepLink = mountPluginsPage({
+    view: browserOnlyView,
+    initialFilter: 'browser',
+    windowPlugins: { type: 'div', props: { className: 'test-window-plugins' }, children: ['Sidebar Widget'] },
+  })
+  deepLink.draw()
+  await flush()
+  let dlTree = deepLink.draw()
+  assert.doesNotMatch(textOf(dlTree), /Sidebar Widget/, 'browser filter initially hides Window plugins')
+  const allBtn = findAll(dlTree, n => n.type === 'button' && textOf(n) === 'All')[0]
+  assert.ok(allBtn, 'All filter button stays visible when initialFilter="browser" is active')
+  allBtn.props.onClick()
+  dlTree = deepLink.draw()
+  assert.match(textOf(dlTree), /Sidebar Widget/, 'clicking All restores Window plugins')
+  assert.equal(findAll(dlTree, n => n.props?.className === 'bt-plg-cats').length, 0, 'once back on All with only Browser, redundant pills hide again')
+
+  // A pre-existing custom entry for @deepseek-ai/dsh-cua-bundle stays visible so users can open Details and remove it.
+  const legacyCustomCua = {
+    ...browserOnlyView,
+    plugins: [
+      ...browserOnlyView.plugins,
+      {
+        id: 'dsh:@deepseek-ai/dsh-cua-bundle', name: 'My Saved CUA', description: 'Legacy custom entry',
+        category: 'tools', slot: null, kind: 'dsh', installed: true, enabled: false, active: false, custom: true, removable: true,
+        status: 'inactive', sourceId: 'custom', packageName: '@deepseek-ai/dsh-cua-bundle',
+      },
+    ],
+  }
+  const legacyMount = mountPluginsPage({ view: legacyCustomCua })
+  legacyMount.draw()
+  await flush()
+  assert.match(textOf(legacyMount.draw()), /My Saved CUA/, 'existing custom CUA entry stays visible to remove')
 })

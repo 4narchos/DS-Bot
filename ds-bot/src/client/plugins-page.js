@@ -64,8 +64,9 @@ function isHiddenEngineBundle(plugin, { ownWindow = false } = {}) {
   if (plugin.slot) return false
   const pkg = String(plugin.packageName ?? (String(plugin.id ?? '').startsWith('dsh:') ? String(plugin.id).slice(4) : '')).trim()
   // DS Bot owns Computer use under Settings → Tools → Computer use; never surface
-  // DSH's PTC-only CUA bundle inside the Bot Plugins catalog.
-  if (pkg === '@deepseek-ai/dsh-cua-bundle') return true
+  // DSH's PTC-only CUA bundle inside the Bot Plugins catalog (preserve any legacy
+  // user-saved custom entry so it remains reachable to remove).
+  if (pkg === '@deepseek-ai/dsh-cua-bundle' && !plugin.custom) return true
   if (plugin.sourceId === 'installed' && !plugin.installed && !plugin.enabled) {
     if (!plugin.error || isUnsupportedPlatform(plugin)) return true
   }
@@ -1060,7 +1061,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
             })))) : null))
   }
 
-  const showCategories = availableCategories.length > 2
+  const showCategories = availableCategories.length > 2 || category !== 'all'
   const engineLinkButton = openEnginePlugins ? h('button', {
     type: 'button',
     className: 'bt-plg-engine-link',

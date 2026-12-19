@@ -2636,6 +2636,7 @@ export const JA = {
   "Unverifiable": "検証できません",
   "Not supported": "非対応",
   "Not supported on this platform.": "このプラットフォームではサポートされていません。",
+  "Computer use is managed in Settings → Tools → Computer use (and Engine plugins).": "Computer use は「設定 → ツール → Computer use」（およびエンジンプラグイン）で管理されます。",
   "Plugin files cannot be verified": "プラグインファイルを検証できません",
   "Approving…": "承認中…",
   "Execution tier": "実行ティア",

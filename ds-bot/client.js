@@ -1261,6 +1261,7 @@ var init_zh = __esm({
       Unverifiable: "无法验证",
       "Not supported": "不支持",
       "Not supported on this platform.": "当前系统不支持此插件。",
+      "Computer use is managed in Settings → Tools → Computer use (and Engine plugins).": "电脑操控请在「设置 → 工具 → 电脑操控」（或引擎插件）中管理。",
       "Plugin files cannot be verified": "插件文件无法验证",
       "Approving…": "批准中…",
       "Execution tier": "执行层级",
@@ -6938,6 +6939,7 @@ var init_ja = __esm({
       "Unverifiable": "検証できません",
       "Not supported": "非対応",
       "Not supported on this platform.": "このプラットフォームではサポートされていません。",
+      "Computer use is managed in Settings → Tools → Computer use (and Engine plugins).": "Computer use は「設定 → ツール → Computer use」（およびエンジンプラグイン）で管理されます。",
       "Plugin files cannot be verified": "プラグインファイルを検証できません",
       "Approving…": "承認中…",
       "Execution tier": "実行ティア",
@@ -11636,6 +11638,7 @@ var init_ko = __esm({
       "Unverifiable": "검증할 수 없음",
       "Not supported": "지원되지 않음",
       "Not supported on this platform.": "이 플랫폼에서는 지원되지 않습니다.",
+      "Computer use is managed in Settings → Tools → Computer use (and Engine plugins).": "Computer use는 설정 → 도구 → Computer use(및 엔진 플러그인)에서 관리됩니다.",
       "Plugin files cannot be verified": "플러그인 파일을 검증할 수 없습니다",
       "Approving…": "승인 중…",
       "Execution tier": "실행 계층",
@@ -16335,6 +16338,7 @@ var init_es = __esm({
       "Unverifiable": "No verificable",
       "Not supported": "No compatible",
       "Not supported on this platform.": "No es compatible con esta plataforma.",
+      "Computer use is managed in Settings → Tools → Computer use (and Engine plugins).": "Computer use se gestiona en Ajustes → Herramientas → Computer use (y en Plugins del motor).",
       "Plugin files cannot be verified": "No se pueden verificar los archivos del plugin",
       "Approving…": "Aprobando…",
       "Execution tier": "Nivel de ejecución",
@@ -20990,6 +20994,7 @@ var init_fr = __esm({
       "Unverifiable": "Invérifiable",
       "Not supported": "Non pris en charge",
       "Not supported on this platform.": "Non pris en charge sur cette plateforme.",
+      "Computer use is managed in Settings → Tools → Computer use (and Engine plugins).": "Computer use se gère dans Paramètres → Outils → Computer use (et dans Extensions du moteur).",
       "Plugin files cannot be verified": "Les fichiers du plugin ne peuvent pas être vérifiés",
       "Approving…": "Approbation…",
       "Execution tier": "Niveau d'exécution",
@@ -25688,6 +25693,7 @@ var init_de = __esm({
       "Unverifiable": "Nicht verifizierbar",
       "Not supported": "Nicht unterstützt",
       "Not supported on this platform.": "Auf dieser Plattform nicht unterstützt.",
+      "Computer use is managed in Settings → Tools → Computer use (and Engine plugins).": "Computer use wird unter Einstellungen → Werkzeuge → Computer use (und in den Engine-Plugins) verwaltet.",
       "Plugin files cannot be verified": "Plugin-Dateien können nicht verifiziert werden",
       "Approving…": "Genehmigen…",
       "Execution tier": "Ausführungsebene",
@@ -96675,7 +96681,7 @@ function pluginErrorText(raw) {
 function isHiddenEngineBundle(plugin, { ownWindow = false } = {}) {
   if (plugin.slot) return false;
   const pkg = String(plugin.packageName ?? (String(plugin.id ?? "").startsWith("dsh:") ? String(plugin.id).slice(4) : "")).trim();
-  if (pkg === "@deepseek-ai/dsh-cua-bundle") return true;
+  if (pkg === "@deepseek-ai/dsh-cua-bundle" && !plugin.custom) return true;
   if (plugin.sourceId === "installed" && !plugin.installed && !plugin.enabled) {
     if (!plugin.error || isUnsupportedPlatform(plugin)) return true;
   }
@@ -97780,7 +97786,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
       )
     );
   }
-  const showCategories = availableCategories.length > 2;
+  const showCategories = availableCategories.length > 2 || category !== "all";
   const engineLinkButton = openEnginePlugins ? (0, import_react93.createElement)("button", {
     type: "button",
     className: "bt-plg-engine-link",

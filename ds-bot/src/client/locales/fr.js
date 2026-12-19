@@ -2636,6 +2636,7 @@ export const FR = {
   "Unverifiable": "Invérifiable",
   "Not supported": "Non pris en charge",
   "Not supported on this platform.": "Non pris en charge sur cette plateforme.",
+  "Computer use is managed in Settings → Tools → Computer use (and Engine plugins).": "Computer use se gère dans Paramètres → Outils → Computer use (et dans Extensions du moteur).",
   "Plugin files cannot be verified": "Les fichiers du plugin ne peuvent pas être vérifiés",
   "Approving…": "Approbation…",
   "Execution tier": "Niveau d'exécution",

@@ -3385,4 +3385,41 @@ test('host plugins view excludes @deepseek-ai/dsh-cua-bundle, filters uninstalle
   assert.match(String(toggleRes.error?.message ?? toggleRes.error ?? ''), /Not supported on this platform\./)
   assert.equal(pmCalls.length, 0, 'unsupported-platform bundle is refused before calling setBundleEnabled')
   assert.equal(h.rt.state.plugins?.consent?.['dsh:@vendor/installed-mac-bundle'], undefined, 'no consent baseline written for unsupported bundle')
+
+  // Refusing Bot-side registration of @deepseek-ai/dsh-cua-bundle prevents creating unreachable custom entries.
+  const customSaveRes = await h.call('plugins-custom-save', {
+    kind: 'dsh',
+    name: 'Computer Use',
+    spec: '@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
+    packageName: '@deepseek-ai/dsh-cua-bundle',
+  })
+  assert.equal(customSaveRes.ok, false)
+  assert.match(String(customSaveRes.error?.message ?? customSaveRes.error ?? ''), /Settings → Tools → Computer use/)
+  assert.equal(h.rt.state.plugins?.custom?.['dsh:@deepseek-ai/dsh-cua-bundle'], undefined)
+
+  // Direct install (versioned spec and alias resolving to @deepseek-ai/dsh-cua-bundle) is refused cleanly too.
+  let removedReserved = []
+  pm.installBundle = async (spec) => ({
+    application: 'applied',
+    bundle: spec === 'alias:cua-tarball' ? '@deepseek-ai/dsh-cua-bundle' : spec,
+  })
+  pm.removeBundle = async (name) => {
+    removedReserved.push(name)
+    return { application: 'applied' }
+  }
+  const directInstallRes = await h.call('plugins-install', {
+    spec: '@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
+    customMeta: { name: 'Named CUA' },
+  })
+  assert.equal(directInstallRes.ok, false)
+  assert.match(String(directInstallRes.error?.message ?? directInstallRes.error ?? ''), /Settings → Tools → Computer use/)
+  assert.equal(h.rt.state.plugins?.custom?.['dsh:@deepseek-ai/dsh-cua-bundle'], undefined)
+
+  const aliasInstallRes = await h.call('plugins-install', {
+    spec: 'alias:cua-tarball',
+    customMeta: { name: 'Alias CUA' },
+  })
+  assert.equal(aliasInstallRes.ok, false)
+  assert.match(String(aliasInstallRes.error?.message ?? aliasInstallRes.error ?? ''), /Settings → Tools → Computer use/)
+  assert.equal(h.rt.state.plugins?.custom?.['dsh:@deepseek-ai/dsh-cua-bundle'], undefined)
 })

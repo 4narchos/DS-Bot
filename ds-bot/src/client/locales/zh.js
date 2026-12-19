@@ -1189,6 +1189,7 @@ export const ZH = {
   Unverifiable: '无法验证',
   'Not supported': '不支持',
   'Not supported on this platform.': '当前系统不支持此插件。',
+  'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).': '电脑操控请在「设置 → 工具 → 电脑操控」（或引擎插件）中管理。',
   'Plugin files cannot be verified': '插件文件无法验证',
   'Approving…': '批准中…',
   'Execution tier': '执行层级',

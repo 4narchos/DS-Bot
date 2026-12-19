@@ -2670,6 +2670,7 @@ export const KO = {
   'Unverifiable': '검증할 수 없음',
   'Not supported': '지원되지 않음',
   'Not supported on this platform.': '이 플랫폼에서는 지원되지 않습니다.',
+  'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).': 'Computer use는 설정 → 도구 → Computer use(및 엔진 플러그인)에서 관리됩니다.',
   'Plugin files cannot be verified': '플러그인 파일을 검증할 수 없습니다',
   'Approving…': '승인 중…',
   'Execution tier': '실행 계층',

@@ -33,6 +33,12 @@ import { createMcpClientLoader } from '../mcp-client-loader.js'
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
 const SLOT_RE = /^[a-z][a-z0-9-]{0,31}$/
 
+// DS Bot manages Computer use under Settings → Tools → Computer use, while DSH's own
+// PTC-only bundle is managed in Engine plugins. Reject Bot-side registration so users
+// never end up with a hidden custom entry, while keeping existing custom entries removable.
+const RESERVED_CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
+const RESERVED_CUA_ERROR = 'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).'
+
 // DSH core/management bundles that belong to the host shell itself and are never
 // shown or toggled as user-installable Bot plugins.
 const SYSTEM_BUNDLES = new Set([
@@ -47,9 +53,7 @@ const SYSTEM_BUNDLES = new Set([
   '@deepseek-ai/dsh-sdk-app',
   '@deepseek-ai/dsh-sdk-minimal',
   '@deepseek-ai/dsh-experimental-voice-input-bundle',
-  // DS Bot owns Computer use under Settings → Tools → Computer use; DSH's own
-  // PTC-only bundle is managed in Engine plugins and never surfaced here.
-  '@deepseek-ai/dsh-cua-bundle',
+  RESERVED_CUA_BUNDLE,
 ])
 
 // Slot-bound DSH bundles previously shipped in DS Bot's bundled catalog and later retired.
@@ -3475,6 +3479,9 @@ function oversizedConsentMessage(hashError) {
     // path/git/tarball installs are evaluated by the post-install reconcile, which
     // gates the actual activation with full content hashing.
     const specName = registrySpecPackageName(installSpec) ?? existingEntry?.install?.packageName ?? existingEntry?.packageName
+    if (specName === RESERVED_CUA_BUNDLE || installSpec === RESERVED_CUA_BUNDLE) {
+      throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+    }
     const specPin = analyzePackageSpecPin(installSpec)
     await assertNotKilled({
       ids: [
@@ -3506,6 +3513,15 @@ function oversizedConsentMessage(hashError) {
     }
 
     const actualPkg = result?.bundle || existingEntry?.install?.packageName || installSpec
+    if (actualPkg === RESERVED_CUA_BUNDLE) {
+      await refreshBundles()
+      const installedReserved = cachedBundles.get(actualPkg)
+      if (installedReserved?.removable && typeof pm.removeBundle === 'function') {
+        try { await pm.removeBundle(actualPkg) } catch { /* best-effort rollback */ }
+        await refreshBundles()
+      }
+      throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+    }
     if (result?.application === 'restart-required') {
       pendingRestartPackages.set(actualPkg, { action: 'install', reason: result.restartReason ?? 'no-hmr', spec: installSpec })
     } else if (result?.application === 'applied') {
@@ -4033,6 +4049,14 @@ function oversizedConsentMessage(hashError) {
       const spec = String(body.spec ?? body.packageName ?? '').trim()
       if (!spec) throw Object.assign(new Error('Enter an npm package, GitHub repo, or local path.'), { code: 'bot/invalid' })
       const packageName = String(body.packageName ?? spec).trim()
+      if (
+        packageName === RESERVED_CUA_BUNDLE
+        || spec === RESERVED_CUA_BUNDLE
+        || registrySpecPackageName(packageName) === RESERVED_CUA_BUNDLE
+        || registrySpecPackageName(spec) === RESERVED_CUA_BUNDLE
+      ) {
+        throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+      }
       const id = `dsh:${packageName}`
       await hydrateCatalog()
       const catMatch = findCatalogEntry(id)

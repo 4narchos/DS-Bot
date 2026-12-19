@@ -2670,6 +2670,7 @@ export const ES = {
   'Unverifiable': 'No verificable',
   'Not supported': 'No compatible',
   'Not supported on this platform.': 'No es compatible con esta plataforma.',
+  'Computer use is managed in Settings → Tools → Computer use (and Engine plugins).': 'Computer use se gestiona en Ajustes → Herramientas → Computer use (y en Plugins del motor).',
   'Plugin files cannot be verified': 'No se pueden verificar los archivos del plugin',
   'Approving…': 'Aprobando…',
   'Execution tier': 'Nivel de ejecución',
