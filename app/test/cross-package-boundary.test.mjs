@@ -131,7 +131,6 @@ const ALLOWED_CROSS_PACKAGE_TARGETS = [
   'ds-bot/src/client/session-recovery-card.js',
   'ds-bot/src/client/settings-home.js',
   'ds-bot/src/client/settings-overview.js',
-  'ds-bot/src/client/settings-palette.js',
   'ds-bot/src/client/shortcuts-model.js',
   'ds-bot/src/client/shortcuts-page.js',
   'ds-bot/src/client/side-app-card.js',
