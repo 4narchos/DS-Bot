@@ -2,6 +2,7 @@
 // native DS Bot plugins (via ctx.dsBotPlugins / ctx.dsBotBrowser), and MCP plugins.
 // Supports exclusive slots (e.g. `browser` hot-swappable team backend), per-Bot toggles for
 // general plugins, remote plugin registry catalogs, and clean rollback on failed mounts.
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -196,7 +197,7 @@ function formatBundleError(error) {
     }
     return 'Incompatible with the running DSH version.'
   }
-  return null
+  return typeof error.code === 'string' && error.code.trim() !== '' ? error.code.trim() : null
 }
 
 function isBundleAvailable(bundle) {
@@ -1151,16 +1152,50 @@ export function install(rt) {
     }
   }
 
-  // The package name a registry-form spec names (`name`, `name@version`, scoped or not).
+  // The package name a registry-form spec names (`name`, `name@version`, scoped or not,
+  // including pnpm/npm alias specs like `alias@npm:@scope/pkg@1.0.0` and `npm:@scope/pkg`).
   // Paths, git specs, URLs, and tarballs return null: they cannot be pre-matched, and
-  // their kill evaluation happens after installation as everywhere else.
-  function registrySpecPackageName(spec) {
+  // their kill/reserved evaluation happens from local package.json or after installation.
+  function registrySpecPackageName(spec, depth = 0) {
+    if (depth > 4) return null
     const text = String(spec ?? '').trim()
-    if (!text || /^(?:file|link|git|https?|ssh|npm|workspace|portal):/i.test(text)) return null
+    if (!text) return null
+    if (/^npm:/i.test(text)) {
+      return registrySpecPackageName(text.slice(4), depth + 1)
+    }
+    if (/^(?:file|link|git|https?|ssh|workspace|portal):/i.test(text)) return null
     if (text.startsWith('.') || text.startsWith('/') || /^[a-z]:[\\/]/i.test(text)) return null
     const at = text.startsWith('@') ? text.indexOf('@', 1) : text.indexOf('@')
     const name = (at === -1 ? text : text.slice(0, at)).trim()
+    const range = at === -1 ? '' : text.slice(at + 1).trim()
+    if (/^npm:/i.test(range)) {
+      return registrySpecPackageName(range.slice(4), depth + 1)
+    }
     return /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-][a-z0-9._-]*$/i.test(name) ? name : null
+  }
+
+  function isReservedCuaSpec(spec) {
+    const text = String(spec ?? '').trim()
+    if (!text) return false
+    if (text === RESERVED_CUA_BUNDLE) return true
+    if (registrySpecPackageName(text) === RESERVED_CUA_BUNDLE) return true
+    const npmIdx = text.toLowerCase().lastIndexOf('npm:')
+    if (npmIdx !== -1) {
+      const tail = text.slice(npmIdx + 4).trim()
+      if (tail === RESERVED_CUA_BUNDLE || registrySpecPackageName(tail) === RESERVED_CUA_BUNDLE) return true
+    }
+    return false
+  }
+
+  async function readLocalPackageName(dir) {
+    if (!dir) return null
+    try {
+      const raw = await readFile(join(dir, 'package.json'), 'utf8')
+      const pkg = JSON.parse(raw)
+      return typeof pkg?.name === 'string' && pkg.name.trim() ? pkg.name.trim() : null
+    } catch {
+      return null
+    }
   }
 
   // Full re-evaluation of a running mount's consent inputs — including a fresh content
@@ -3495,7 +3530,12 @@ function oversizedConsentMessage(hashError) {
     // path/git/tarball installs are evaluated by the post-install reconcile, which
     // gates the actual activation with full content hashing.
     const specName = registrySpecPackageName(installSpec) ?? existingEntry?.install?.packageName ?? existingEntry?.packageName
-    if (specName === RESERVED_CUA_BUNDLE || installSpec === RESERVED_CUA_BUNDLE) {
+    const localSpecPkg = await readLocalPackageName(localPluginDirOf(installSpec))
+    if (
+      isReservedCuaSpec(installSpec)
+      || isReservedCuaSpec(specName)
+      || localSpecPkg === RESERVED_CUA_BUNDLE
+    ) {
       throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
     }
     const specPin = analyzePackageSpecPin(installSpec)
@@ -3514,7 +3554,9 @@ function oversizedConsentMessage(hashError) {
     // residual (SECURITY_MODEL.md): pnpm fetching and lifecycle build scripts of the
     // package itself run during installation regardless — approval of build scripts is
     // the separate `approvedBuilds` mechanism, never implied.
-    const hadReservedBundleBefore = Boolean(cachedBundles.get(RESERVED_CUA_BUNDLE)?.installed)
+    const preInstallBundleNames = new Set(
+      [...cachedBundles.values()].filter(b => b.installed).map(b => b.name),
+    )
     let result = await pm.installBundle(installSpec, {
       enabled: false,
       ...(Array.isArray(approvedBuilds) && approvedBuilds.length > 0 ? { approvedBuilds } : {}),
@@ -3530,10 +3572,16 @@ function oversizedConsentMessage(hashError) {
     }
 
     const actualPkg = result?.bundle || existingEntry?.install?.packageName || installSpec
-    if (actualPkg === RESERVED_CUA_BUNDLE) {
-      await refreshBundles()
-      const installedReserved = cachedBundles.get(actualPkg)
-      if (!hadReservedBundleBefore && installedReserved?.removable && typeof pm.removeBundle === 'function') {
+    await refreshBundles()
+    const installedBundle = cachedBundles.get(actualPkg)
+    const installedPkgName = await readLocalPackageName(
+      (await installedBundleDirOf(actualPkg)) ?? localPluginDirOf(installedBundle?.source ?? installSpec),
+    )
+    const resolvedReservedCua = actualPkg === RESERVED_CUA_BUNDLE
+      || isReservedCuaSpec(installedBundle?.source)
+      || installedPkgName === RESERVED_CUA_BUNDLE
+    if (resolvedReservedCua) {
+      if (!preInstallBundleNames.has(actualPkg) && installedBundle?.removable && typeof pm.removeBundle === 'function') {
         try { await pm.removeBundle(actualPkg) } catch { /* best-effort rollback */ }
         await refreshBundles()
       }
@@ -3605,7 +3653,6 @@ function oversizedConsentMessage(hashError) {
       if (metaSlot) desiredSlot = metaSlot
     }
 
-    await refreshBundles()
     if (actualPkg) store.managedBundles[actualPkg] = true
     const snapshotTarget = existingEntry ?? (!customMeta ? catalogInstallMatch : null)
     if (snapshotTarget && !customEntry) savePluginSnapshot(store, snapshotTarget)
@@ -4088,11 +4135,11 @@ function oversizedConsentMessage(hashError) {
       const spec = String(body.spec ?? body.packageName ?? '').trim()
       if (!spec) throw Object.assign(new Error('Enter an npm package, GitHub repo, or local path.'), { code: 'bot/invalid' })
       const packageName = String(body.packageName ?? spec).trim()
+      const localSpecPkg = await readLocalPackageName(localPluginDirOf(spec))
       if (
-        packageName === RESERVED_CUA_BUNDLE
-        || spec === RESERVED_CUA_BUNDLE
-        || registrySpecPackageName(packageName) === RESERVED_CUA_BUNDLE
-        || registrySpecPackageName(spec) === RESERVED_CUA_BUNDLE
+        isReservedCuaSpec(packageName)
+        || isReservedCuaSpec(spec)
+        || localSpecPkg === RESERVED_CUA_BUNDLE
       ) {
         throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
       }
@@ -4574,9 +4621,10 @@ function oversizedConsentMessage(hashError) {
     },
     isReservedCuaPackage: (pkgOrBundle) => {
       if (!pkgOrBundle) return false
-      const pkg = typeof pkgOrBundle === 'object' ? String(pkgOrBundle.name ?? '').trim() : String(pkgOrBundle).trim()
-      if (!pkg) return false
-      return pkg === RESERVED_CUA_BUNDLE || registrySpecPackageName(pkg) === RESERVED_CUA_BUNDLE
+      if (typeof pkgOrBundle === 'object') {
+        return isReservedCuaSpec(pkgOrBundle.name) || isReservedCuaSpec(pkgOrBundle.source)
+      }
+      return isReservedCuaSpec(pkgOrBundle)
     },
     reservedCuaError: RESERVED_CUA_ERROR,
     resolveCatalogIdForPackage: pkg => findCatalogDshByPackage(String(pkg ?? '').trim(), peekCatalog().entries)?.id ?? null,
@@ -4595,6 +4643,10 @@ function oversizedConsentMessage(hashError) {
       const existingEntry = id ? findKnownEntry(id, peekCatalog().entries) : null
       const installSpec = String(spec ?? existingEntry?.install?.spec ?? existingEntry?.packageName ?? '').trim()
       const specName = registrySpecPackageName(installSpec) ?? existingEntry?.install?.packageName ?? existingEntry?.packageName
+      const localSpecPkg = await readLocalPackageName(localPluginDirOf(installSpec))
+      if (isReservedCuaSpec(installSpec) || isReservedCuaSpec(specName) || localSpecPkg === RESERVED_CUA_BUNDLE) {
+        throw Object.assign(new Error(RESERVED_CUA_ERROR), { code: 'bot/refused' })
+      }
       const specPin = analyzePackageSpecPin(installSpec)
       await assertNotKilled({
         ids: [

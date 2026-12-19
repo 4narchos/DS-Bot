@@ -751,6 +751,15 @@ test('bridge returns truthful Computer use guidance for @deepseek-ai/dsh-cua-bun
   assert.match(installRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
   assert.doesNotMatch(installRes.parsed.error.diagnostic, /host system bundle/)
 
+  // pnpm/npm alias targeting @deepseek-ai/dsh-cua-bundle is also blocked before approval.
+  const aliasInstallRes = await env.invokePluginManager({
+    action: 'install_bundle',
+    target: 'cua-shadow@npm:@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
+  })
+  assert.equal(aliasInstallRes.parsed.application, 'failed')
+  assert.equal(aliasInstallRes.parsed.error.code, 'management-required')
+  assert.match(aliasInstallRes.parsed.error.diagnostic, /Settings → Tools → Computer use/)
+
   const setBundleRes = await env.invokePluginManager({ action: 'set_bundle', target: '@deepseek-ai/dsh-cua-bundle', enabled: false })
   assert.equal(setBundleRes.parsed.application, 'failed')
   assert.equal(setBundleRes.parsed.error.code, 'management-required')

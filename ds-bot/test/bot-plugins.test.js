@@ -3724,11 +3724,11 @@ test('oversized @deepseek-ai/dsh-cua-bundle completes full directory verificatio
   t.after(() => h.stop())
   await h.rt.load()
 
-  // Unknown raw error code without diagnostic does not leak into view.error.
+  // Unknown raw error code without diagnostic keeps its error.code fallback so real load failures stay visible.
   const initialList = await h.call('plugins-list', {})
   const unknownItem = initialList.value.plugins.find(p => p.id === 'dsh:@vendor/unknown-err-code')
   assert.ok(unknownItem)
-  assert.equal(unknownItem.error, null, 'unknown internal bundle error code without diagnostic stays null')
+  assert.equal(unknownItem.error, 'activation-failed', 'unknown internal bundle error code without diagnostic preserves fallback signal')
 
   // Oversized CUA stays enabled when healthy, and computes the exact hash for hash-scoped kill-list checks.
   await h.rt.reconcilePlugins()
@@ -3746,4 +3746,80 @@ test('oversized @deepseek-ai/dsh-cua-bundle completes full directory verificatio
   symlinkSync(outsideFile, join(cuaDir, 'zzz-escape.txt'))
   await h.rt.reconcilePlugins()
   assert.equal(cuaEnabled, false, 'escaping symlink past default scan limit must still disable @deepseek-ai/dsh-cua-bundle')
+})
+
+test('npm alias specs, local CUA directories, and aliased post-install targets cannot bypass @deepseek-ai/dsh-cua-bundle refusal', async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const localCuaDir = mkdtempSync(join(tmpdir(), 'ds-bot-local-cua-'))
+  t.after(() => rmSync(localCuaDir, { recursive: true, force: true }))
+  writeFileSync(join(localCuaDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-cua-bundle', version: '0.2.2-rc.5' }))
+
+  const installCalls = []
+  const removeCalls = []
+  const installedExtras = new Map()
+  const pm = {
+    async listBundles() {
+      return [...installedExtras.values()]
+    },
+    async installBundle(spec) {
+      installCalls.push(spec)
+      if (spec === 'https://example.test/opaque-cua.tgz') {
+        installedExtras.set('cua-shadow', {
+          name: 'cua-shadow',
+          official: false,
+          availability: 'profile',
+          version: '0.2.2-rc.5',
+          enabled: false,
+          installed: true,
+          removable: true,
+          source: `link:${localCuaDir}`,
+          rows: [],
+          overrides: [],
+        })
+        return { application: 'applied', bundle: 'cua-shadow' }
+      }
+      return { application: 'applied', bundle: spec }
+    },
+    async removeBundle(name) {
+      removeCalls.push(name)
+      installedExtras.delete(name)
+      return { application: 'applied' }
+    },
+  }
+  const h = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
+    },
+    services: { pluginManager: pm },
+  })
+  t.after(() => h.stop())
+  await h.rt.load()
+
+  for (const spec of [
+    'cua-shadow@npm:@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
+    '@evil/cua@npm:@deepseek-ai/dsh-cua-bundle',
+    'npm:@deepseek-ai/dsh-cua-bundle@0.2.2-rc.5',
+    `file:${localCuaDir}`,
+  ]) {
+    const res = await h.call('plugins-install', { spec })
+    assert.equal(res.ok, false, `${spec} must be refused`)
+    assert.match(String(res.error?.message ?? res.error ?? ''), /Settings → Tools → Computer use/)
+    const saveRes = await h.call('plugins-custom-save', { kind: 'dsh', name: 'Sneaky CUA', spec })
+    assert.equal(saveRes.ok, false, `custom-save for ${spec} must be refused`)
+  }
+  assert.deepEqual(installCalls, [], 'aliased and local CUA specs are blocked before calling installBundle')
+
+  // An opaque tarball/URL that installs under an alias key (`cua-shadow`) whose package.json names
+  // `@deepseek-ai/dsh-cua-bundle` is caught post-install and rolled back cleanly.
+  const opaqueRes = await h.call('plugins-install', { spec: 'https://example.test/opaque-cua.tgz' })
+  assert.equal(opaqueRes.ok, false)
+  assert.match(String(opaqueRes.error?.message ?? opaqueRes.error ?? ''), /Settings → Tools → Computer use/)
+  assert.deepEqual(removeCalls, ['cua-shadow'], 'aliased post-install CUA bundle is rolled back')
+  assert.equal(installedExtras.has('cua-shadow'), false)
 })
