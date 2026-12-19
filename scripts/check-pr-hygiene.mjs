@@ -7,8 +7,17 @@ import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const AI_AUTHOR_RE = /\b(claude|anthropic|copilot|github-copilot|chatgpt|openai|gemini|antigravity|devin|cursor|codex|windsurf|aider|swe-agent)\b|noreply@anthropic\.com|copilot@github\.com/i
+const AI_UNAMBIGUOUS_RE = /\b(anthropic|copilot|github-copilot|chatgpt|openai|antigravity|codex|windsurf|aider|swe-agent|claude[\s_-](?:code|ai|opus|sonnet|haiku)|devin[\s_-](?:ai|bot)|cursor[\s_-](?:agent|ai|bot)|gemini[\s_-](?:cli|code|ai|pro|flash|neon|4))\b|\b(?:claude|devin|gemini|cursor|copilot|codex|openai|anthropic|aider|windsurf)[\w.-]*\[bot\]|@(?:anthropic\.com|openai\.com|cursor\.sh|cognition\.ai)|copilot@github\.com/i
+const AI_STANDALONE_NAME_RE = /^\s*(?:claude|devin|gemini|cursor)\s*$/i
 const CO_AUTHOR_LINE_RE = /^\s*Co-authored-by:\s*(.+)$/gim
+
+function isAiIdentity(value) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return false
+  if (AI_UNAMBIGUOUS_RE.test(raw)) return true
+  const nameOnly = raw.replace(/\s*<[^>]*>\s*$/, '').trim()
+  return AI_STANDALONE_NAME_RE.test(nameOnly)
+}
 
 export function validateBranchName(branch) {
   const errors = []
@@ -26,7 +35,7 @@ export function validateCommitAuthorship(commits = []) {
     const id = commit.sha ? String(commit.sha).slice(0, 8) : 'commit'
     for (const field of ['authorName', 'authorEmail', 'committerName', 'committerEmail']) {
       const value = String(commit[field] ?? '')
-      if (value && AI_AUTHOR_RE.test(value)) {
+      if (value && isAiIdentity(value)) {
         errors.push(`${id}: AI tool found in ${field} ("${value}")`)
       }
     }
@@ -34,7 +43,7 @@ export function validateCommitAuthorship(commits = []) {
     CO_AUTHOR_LINE_RE.lastIndex = 0
     let m
     while ((m = CO_AUTHOR_LINE_RE.exec(body)) !== null) {
-      if (AI_AUTHOR_RE.test(m[1])) {
+      if (isAiIdentity(m[1])) {
         errors.push(`${id}: AI tool found in Co-authored-by trailer ("${m[1].trim()}")`)
       }
     }

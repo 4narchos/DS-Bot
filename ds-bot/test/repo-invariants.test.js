@@ -166,11 +166,19 @@ test('PR hygiene validator enforces branch naming, human-only authorship, and no
   assert.deepEqual(validateCommitAuthorship([
     {
       sha: 'abc1234',
-      authorName: 'Jane Dev',
-      authorEmail: '12345+janedev@users.noreply.github.com',
-      committerName: 'Jane Dev',
-      committerEmail: '12345+janedev@users.noreply.github.com',
+      authorName: 'Claude Shannon',
+      authorEmail: '12345+cshannon@users.noreply.github.com',
+      committerName: 'Devin Smith',
+      committerEmail: '67890+dsmith@users.noreply.github.com',
       body: 'Fix scroll\n\nFixes #42\nReported-by: @alice\nCo-authored-by: alice <67890+alice@users.noreply.github.com>\n',
+    },
+    {
+      sha: 'bcd2345',
+      authorName: 'dependabot[bot]',
+      authorEmail: '49699333+dependabot[bot]@users.noreply.github.com',
+      committerName: 'GitHub',
+      committerEmail: 'noreply@github.com',
+      body: 'Bump dependency\n',
     },
   ]), [])
 
@@ -179,12 +187,12 @@ test('PR hygiene validator enforces branch naming, human-only authorship, and no
       sha: 'def5678',
       authorName: 'Claude',
       authorEmail: 'noreply@anthropic.com',
-      committerName: 'Jane Dev',
+      committerName: 'devin-ai-integration[bot]',
       committerEmail: 'jane@example.com',
-      body: 'Fix bug\n\nCo-authored-by: GitHub Copilot <copilot@github.com>\n',
+      body: 'Fix bug\n\nCo-authored-by: GitHub Copilot <copilot@github.com>\nCo-authored-by: Claude Opus <opus@example.com>\n',
     },
   ])
-  assert.ok(aiErrors.length >= 3, `expected author + email + co-author rejections, got: ${aiErrors}`)
+  assert.ok(aiErrors.length >= 5, `expected author + email + committer + co-author rejections, got: ${aiErrors}`)
 
   assert.equal(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', isReleasePr: false }).length, 1)
   assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'main', isReleasePr: true }), [])
