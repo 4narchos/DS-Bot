@@ -76164,9 +76164,9 @@ function statusText2(connector) {
     if (connector.pending) return t("Waiting for sign-in…");
     return cliSetupText(connector.cli?.setup) ?? t("Connecting…");
   }
+  if ((connector.state === "off" || connector.state === "needs-sign-in") && connector.auth?.allowlist && !connector.auth.client?.id) return t("Remote MCP unavailable");
   if (connector.state === "needs-sign-in") return t("Sign in again");
   if (connector.state === "needs-client") return t("This service needs an app client ID");
-  if (connector.state === "off" && connector.auth?.allowlist && !connector.auth.client?.id) return t("Remote MCP unavailable");
   if (connector.state === "error") return t("Could not connect: {error}", { error: hostText(connector.error ?? "") });
   if (connector.state === "ready") {
     const who = connector.account ? t("Connected as {account}", { account: connector.account }) : t("Connected");
@@ -76674,7 +76674,7 @@ function ConnectorRow({ connector, actions, readOnly = false, initialError = nul
     }).finally(() => setBusy(false));
   };
   const on2 = connector.state !== "off" && connector.state !== "needs-client";
-  const allowlistBlocked = connector.state === "off" && Boolean(connector.auth?.allowlist && !connector.auth.client?.id);
+  const allowlistBlocked = (connector.state === "off" || connector.state === "needs-sign-in") && Boolean(connector.auth?.allowlist && !connector.auth.client?.id);
   const pending = connector.pending;
   const installingCli = connector.state === "connecting" && Boolean(connector.cli?.setup) && !pending;
   const isDualSetup = connector.auth?.kind === "cli" && !readOnly && connector.state !== "ready" && !installingCli && !pending;
@@ -76698,7 +76698,8 @@ function ConnectorRow({ connector, actions, readOnly = false, initialError = nul
     if (!readOnly) onClick();
   } }, label);
   let actionsNode = null;
-  if (pending || form || connector.state === "needs-client" || allowlistBlocked) actionsNode = null;
+  if (pending || form || connector.state === "needs-client") actionsNode = null;
+  else if (allowlistBlocked) actionsNode = connector.state === "needs-sign-in" ? button(connector.custom ? t("Remove") : t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id))) : null;
   else if (installingCli) actionsNode = button(t("Cancel"), () => void run2(actions.connectorCancel(connector.id)));
   else if (isDualSetup) actionsNode = on2 ? button(t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id))) : null;
   else if (connector.state === "needs-sign-in") actionsNode = [button(t("Sign in again"), signIn), button(t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)))];
@@ -91281,9 +91282,9 @@ function tileStatus(app) {
     if (app.pending) return t("Waiting for sign-in…");
     return cliSetupText(app.cli?.setup) ?? t("Connecting…");
   }
+  if ((app.state === "off" || app.state === "needs-sign-in") && app.auth?.allowlist && !app.auth.client?.id) return t("Remote MCP unavailable");
   if (app.state === "needs-sign-in") return t("Sign in again");
   if (app.state === "needs-client") return t("This service needs an app client ID");
-  if (app.state === "off" && app.auth?.allowlist && !app.auth.client?.id) return t("Remote MCP unavailable");
   if (app.state === "error") return t("Could not connect: {error}", { error: hostText(app.error ?? "") });
   return null;
 }
@@ -91322,7 +91323,7 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
   };
   const ready = app.state === "ready";
   const off = app.state === "off";
-  const allowlistBlocked = off && Boolean(app.auth?.allowlist && !app.auth.client?.id);
+  const allowlistBlocked = (off || app.state === "needs-sign-in") && Boolean(app.auth?.allowlist && !app.auth.client?.id);
   const installingCli = app.state === "connecting" && Boolean(app.cli?.setup) && !app.pending;
   const status = error ? hostText(error) : tileStatus(app);
   const canRetry = app.state === "error";

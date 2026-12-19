@@ -43,9 +43,9 @@ function tileStatus(app) {
     if (app.pending) return t('Waiting for sign-in…')
     return cliSetupText(app.cli?.setup) ?? t('Connecting…')
   }
+  if ((app.state === 'off' || app.state === 'needs-sign-in') && app.auth?.allowlist && !app.auth.client?.id) return t('Remote MCP unavailable')
   if (app.state === 'needs-sign-in') return t('Sign in again')
   if (app.state === 'needs-client') return t('This service needs an app client ID')
-  if (app.state === 'off' && app.auth?.allowlist && !app.auth.client?.id) return t('Remote MCP unavailable')
   if (app.state === 'error') return t('Could not connect: {error}', { error: hostText(app.error ?? '') })
   return null
 }
@@ -80,7 +80,7 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
   }
   const ready = app.state === 'ready'
   const off = app.state === 'off'
-  const allowlistBlocked = off && Boolean(app.auth?.allowlist && !app.auth.client?.id)
+  const allowlistBlocked = (off || app.state === 'needs-sign-in') && Boolean(app.auth?.allowlist && !app.auth.client?.id)
   const installingCli = app.state === 'connecting' && Boolean(app.cli?.setup) && !app.pending
   const status = error ? hostText(error) : tileStatus(app)
   const canRetry = app.state === 'error'

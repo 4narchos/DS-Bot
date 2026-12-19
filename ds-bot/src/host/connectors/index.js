@@ -1090,12 +1090,12 @@ export function install(rt) {
           const { state: s } = connectorState(entry.id)
           if (s === 'ready') return 'connected'
           if (s === 'connecting') return 'connecting'
-          if (s === 'needs-sign-in') return 'needs sign-in'
-          if (s === 'error') return 'error'
-          if (isAllowlistBlocked(entry)) {
+          if ((s === 'off' || s === 'needs-sign-in') && isAllowlistBlocked(entry)) {
             const localUrl = entry.auth.allowlist.localUrl
             return localUrl ? `remote unavailable (allowlist; use local MCP ${localUrl} via Custom)` : 'remote unavailable (allowlist)'
           }
+          if (s === 'needs-sign-in') return 'needs sign-in'
+          if (s === 'error') return 'error'
           return 'not connected'
         })())
       if (target) {
@@ -1232,7 +1232,7 @@ export function install(rt) {
       if (connected && !signIn && !offFor(id).includes(bot.id)) {
         return `${entry.name} is already connected; use its tools (${toolHint(id)}).`
       }
-      if (!connected && isAllowlistBlocked(entry)) return allowlistMessage(entry)
+      if ((!connected || signIn) && isAllowlistBlocked(entry)) return allowlistMessage(entry)
       if (offFor(id).includes(bot.id)) return `${entry.name} is turned off for you. The user can turn it on in your details.`
       if (rt.taskOwners?.has(agentId)) return 'Background tasks cannot show connector cards. Finish or report back to your own chat so it can ask the user.'
       if (rt.groupOwners.has(agentId)) return 'Connector cards only work in your own chat. Tell the group you will ask the user in your own chat, and call request_connector there.'

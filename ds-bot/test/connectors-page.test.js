@@ -1000,4 +1000,28 @@ test('public#1217: allowlisted Figma connector stays out of Recommended and open
   assert.equal(calls[0][1].name, 'Figma Local')
   assert.equal(calls[0][1].url, 'http://127.0.0.1:3845/mcp')
   assert.equal(calls[0][1].oauth, undefined)
+
+  // Legacy stored Figma row in needs-sign-in hides Sign in again, keeps Disconnect, and shows local-server guidance.
+  const expiredCalls = []
+  slots.length = 0
+  renderPage({
+    roster: { connectors: { connectors: [{ ...figma, state: 'needs-sign-in' }], mail: { accounts: [] } } },
+    actions: {
+      connectorConnect: (id) => { expiredCalls.push(['connect', id]); return Promise.resolve({ connectors: [] }) },
+      connectorDisconnect: (id) => { expiredCalls.push(['disconnect', id]); return Promise.resolve({ connectors: [] }) },
+    },
+  })
+  const expiredTileText = flatten(concrete).join(' ')
+  assert.match(expiredTileText, /Remote MCP unavailable/)
+  assert.doesNotMatch(expiredTileText, /Sign in again/)
+  click('Open')
+  const expiredDetailText = flatten(concrete).join(' ')
+  assert.match(expiredDetailText, /Figma remote MCP only allows approved clients\./)
+  assert.match(expiredDetailText, /Add local server/)
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in again').length, 0)
+  click('Disconnect')
+  await flush()
+  assert.equal(expiredCalls.length, 1)
+  assert.equal(expiredCalls[0][0], 'disconnect')
+  assert.equal(expiredCalls[0][1], 'figma')
 })

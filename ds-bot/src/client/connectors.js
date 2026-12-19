@@ -48,9 +48,9 @@ function statusText(connector) {
     if (connector.pending) return t('Waiting for sign-in…')
     return cliSetupText(connector.cli?.setup) ?? t('Connecting…')
   }
+  if ((connector.state === 'off' || connector.state === 'needs-sign-in') && connector.auth?.allowlist && !connector.auth.client?.id) return t('Remote MCP unavailable')
   if (connector.state === 'needs-sign-in') return t('Sign in again')
   if (connector.state === 'needs-client') return t('This service needs an app client ID')
-  if (connector.state === 'off' && connector.auth?.allowlist && !connector.auth.client?.id) return t('Remote MCP unavailable')
   if (connector.state === 'error') return t('Could not connect: {error}', { error: hostText(connector.error ?? '') })
   if (connector.state === 'ready') {
     const who = connector.account ? t('Connected as {account}', { account: connector.account }) : t('Connected')
@@ -473,7 +473,7 @@ export function ConnectorRow({ connector, actions, readOnly = false, initialErro
     return Promise.resolve(task).then(value => { after?.(value) }, (failure) => { failed?.(); setError(failure?.message ?? String(failure)) }).finally(() => setBusy(false))
   }
   const on = connector.state !== 'off' && connector.state !== 'needs-client'
-  const allowlistBlocked = connector.state === 'off' && Boolean(connector.auth?.allowlist && !connector.auth.client?.id)
+  const allowlistBlocked = (connector.state === 'off' || connector.state === 'needs-sign-in') && Boolean(connector.auth?.allowlist && !connector.auth.client?.id)
   const pending = connector.pending
   const installingCli = connector.state === 'connecting' && Boolean(connector.cli?.setup) && !pending
   const isDualSetup = connector.auth?.kind === 'cli' && !readOnly && connector.state !== 'ready' && !installingCli && !pending
@@ -495,7 +495,8 @@ export function ConnectorRow({ connector, actions, readOnly = false, initialErro
   }
   const button = (label, onClick) => h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: locked, onClick: () => { if (!readOnly) onClick() } }, label)
   let actionsNode = null
-  if (pending || form || connector.state === 'needs-client' || allowlistBlocked) actionsNode = null
+  if (pending || form || connector.state === 'needs-client') actionsNode = null
+  else if (allowlistBlocked) actionsNode = connector.state === 'needs-sign-in' ? button(connector.custom ? t('Remove') : t('Disconnect'), () => void run(actions.connectorDisconnect(connector.id))) : null
   else if (installingCli) actionsNode = button(t('Cancel'), () => void run(actions.connectorCancel(connector.id)))
   else if (isDualSetup) actionsNode = on ? button(t('Disconnect'), () => void run(actions.connectorDisconnect(connector.id))) : null
   else if (connector.state === 'needs-sign-in') actionsNode = [button(t('Sign in again'), signIn), button(t('Disconnect'), () => void run(actions.connectorDisconnect(connector.id)))]
