@@ -403,29 +403,49 @@ export function install(rt) {
       ? rawOpeningTimeout
       : OPENING_SNAPSHOT_TIMEOUT_MS
     const followStop = new AbortController()
-    const onParentAbort = () => followStop.abort(signal?.reason)
-    if (signal?.aborted) followStop.abort(signal.reason)
-    else signal?.addEventListener?.('abort', onParentAbort, { once: true })
     let openingTimedOut = false
+    let openingAborted = false
     let openingTimer = null
+    let rejectOpening = null
     const clearOpeningTimer = () => {
       if (openingTimer !== null) {
         clearTimeout(openingTimer)
         openingTimer = null
       }
     }
+    const onParentAbort = () => {
+      clearOpeningTimer()
+      followStop.abort(signal?.reason)
+      if (rejectOpening !== null) {
+        openingAborted = true
+        const reject = rejectOpening
+        rejectOpening = null
+        reject(signal?.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+      }
+    }
+    if (signal?.aborted) followStop.abort(signal.reason)
+    else signal?.addEventListener?.('abort', onParentAbort, { once: true })
     const stream = controller().follow(request, followStop.signal)
     const iterator = stream[Symbol.asyncIterator]()
     try {
       const openingPhase = await new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          openingAborted = true
+          reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+          return
+        }
+        rejectOpening = reject
+        // Keep the opening watchdog ref'd so Node 22 in-memory/IPC callers do not exit
+        // the event loop before the timeout fires; clearOpeningTimer() runs on settle,
+        // parent abort, and plugin dispose so the timer never outlives the stream.
         openingTimer = setTimeout(() => {
           openingTimer = null
+          rejectOpening = null
           openingTimedOut = true
           const err = Object.assign(new Error('Opening session snapshot timed out'), { code: 'bot/unavailable' })
           followStop.abort(err)
           reject(err)
         }, openingTimeoutMs)
-        openingTimer.unref?.()
         ;(async () => {
           const first = await iterator.next()
           if (first.done) return { done: true, gap: [], opening: undefined }
@@ -435,8 +455,8 @@ export function install(rt) {
             : []
           return { done: false, gap, opening }
         })().then(
-          (res) => { clearOpeningTimer(); resolve(res) },
-          (err) => { clearOpeningTimer(); reject(err) },
+          (res) => { clearOpeningTimer(); rejectOpening = null; resolve(res) },
+          (err) => { clearOpeningTimer(); rejectOpening = null; reject(err) },
         )
       })
       if (openingPhase.done) return
@@ -454,8 +474,9 @@ export function install(rt) {
       throw error
     } finally {
       clearOpeningTimer()
+      rejectOpening = null
       signal?.removeEventListener?.('abort', onParentAbort)
-      if (openingTimedOut) void Promise.resolve(iterator.return?.()).catch(() => {})
+      if (openingTimedOut || openingAborted) void Promise.resolve(iterator.return?.()).catch(() => {})
       else await iterator.return?.().catch?.(() => {})
     }
   }

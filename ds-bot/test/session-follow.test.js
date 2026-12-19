@@ -960,3 +960,35 @@ test('session follow bounds reconnect gapBefore paging under the opening snapsho
   assert.equal(received[0].event, 'error')
   assert.equal(received[0].data.code, 'bot/unavailable')
 })
+
+test('aborting or disposing a wedged opening follow clears the opening timer immediately', async (t) => {
+  let followSignalAborted = false
+  let markFollowEntered
+  const followEntered = new Promise(resolve => { markFollowEntered = resolve })
+  const { open, stop } = start({
+    config: { sessionFollowOpeningTimeoutMs: 60_000 },
+    follow: (_request, signal) => {
+      signal?.addEventListener?.('abort', () => { followSignalAborted = true }, { once: true })
+      markFollowEntered()
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => new Promise(() => {}),
+            return: () => new Promise(() => {}),
+          }
+        },
+      }
+    },
+  })
+  t.after(stop)
+  const leave = new AbortController()
+  const response = await open('id=m1', leave.signal)
+  assert.equal(response.status, 200)
+  await followEntered
+  const startedAt = Date.now()
+  leave.abort()
+  const received = await events(response)
+  assert.equal(followSignalAborted, true)
+  assert.deepEqual(received, [])
+  assert.ok(Date.now() - startedAt < 2000, 'aborting a wedged opening follow must not wait for opening timeout')
+})
