@@ -880,6 +880,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       _closeLivePromise: undefined,
       activeStreams: 0,
       openingCount: 0,
+      openAttempts: new Set(),
+      unattachedFreshMcp: undefined,
       mcpInitPromise: undefined,
       _registered: false,
       events: [],
@@ -1398,6 +1400,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.approvalDecisions.delete(String(live.sessionId))
       let engineSession = live.engineSession
       const openPromise = live.openPromise
+      const pendingOpens = live.openAttempts !== undefined && live.openAttempts.size > 0
+        ? [...live.openAttempts]
+        : (openPromise !== undefined ? [{ promise: openPromise, cleanup: undefined }] : [])
       const mcpInitPromise = live.mcpInitPromise
       if (engineSession !== undefined) live.engine.abortSession?.(engineSession)
       if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
@@ -1417,31 +1422,45 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         let didPreForget = false
         let preForgotten
-        if (isSharedAcp && !forceCloseMcp && stillUsed && engineSession === undefined && openPromise !== undefined) {
+        let preClosedEngine = false
+        if (isSharedAcp && !forceCloseMcp && stillUsed && engineSession === undefined && pendingOpens.length > 0) {
           live._closeLiveAwaitsOpen = true
-          const lateSession = await openPromise.catch(() => undefined)
-          if (lateSession !== undefined) {
-            engineSession = lateSession
-            live.engine.abortSession?.(engineSession)
+          for (const item of pendingOpens) {
+            const lateSession = await item.promise.catch(() => undefined)
+            if (lateSession !== undefined) {
+              engineSession = lateSession
+              live.engine.abortSession?.(engineSession)
+            }
+            if (item.cleanup !== undefined) await item.cleanup.catch(() => {})
           }
-        } else if (!isSharedAcp && stillUsed && engineSession === undefined && openPromise !== undefined) {
-          // Kill any hanging pending open first (e.g. dedicated secret worker or
-          // spawning Claude child) so awaiting openPromise settles promptly, then
-          // wait for it and clean up any late session before closeLive resolves.
+        } else if (engineSession === undefined && pendingOpens.length > 0) {
+          // Kill/forget any hanging pending opens first so awaiting them settles
+          // promptly, then wait for every in-flight attempt and tear down any late
+          // session before closeLive resolves (even when !stillUsed).
           didPreForget = true
           preForgotten = live.engine.forget?.(live.sessionId)
           live._closeLiveAwaitsOpen = true
-          const lateSession = await openPromise.catch(() => undefined)
-          if (lateSession !== undefined) {
-            engineSession = lateSession
-            live.engine.abortSession?.(engineSession)
-            await live.engine.closeSession?.(engineSession).catch(() => {})
-            await Promise.resolve(live.engine.forget?.(live.sessionId, { expectedSession: lateSession })).catch(() => {})
+          let preClosePromise
+          if (!stillUsed && (isSharedAcp || live.spec.kind === 'codex')) {
+            preClosedEngine = true
+            preClosePromise = live.engine.close?.().catch(() => {})
           }
+          for (const item of pendingOpens) {
+            const lateSession = await item.promise.catch(() => undefined)
+            if (lateSession !== undefined) {
+              engineSession = lateSession
+              live.engine.abortSession?.(lateSession)
+              await live.engine.closeSession?.(lateSession).catch(() => {})
+              await Promise.resolve(live.engine.forget?.(live.sessionId, { expectedSession: lateSession })).catch(() => {})
+            }
+            if (item.cleanup !== undefined) await item.cleanup.catch(() => {})
+          }
+          if (preClosePromise !== undefined) await preClosePromise
         }
         const pendingAttachMeta = live.pendingAttachMeta ?? live.claimedMcpMeta
         live.pendingAttachMeta = undefined
         live.claimedMcpMeta = undefined
+        live.unattachedFreshMcp = undefined
 
         let unloaded = sessionClosed
         let unloadedTarget
@@ -1503,7 +1522,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
 
         if (forgotten !== undefined) await Promise.resolve(forgotten).catch(() => {})
-        if (!this.engineInUse(live.engine)) {
+        if (!preClosedEngine && !this.engineInUse(live.engine)) {
           await live.engine.close?.().catch(() => {})
         }
       } finally {
@@ -3279,7 +3298,9 @@ export class LocalAgentAdapter extends LlmAdapter {
             clearIdleDispatch(freshLive)
             if (!sendAttempted) this.stashQueuedContext(sessionId, queuedItems, freshLive)
             this.stashCarriedState(freshLive)
-            await this.closeLive(freshLive, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+            // Synchronously marks freshLive dead and registers closingSessions
+            // without blocking user abort on a slow/unresponsive openAttempt.
+            void this.closeLive(freshLive, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
           } else {
             this.stashQueuedContext(sessionId, queuedItems)
           }
@@ -3818,19 +3839,67 @@ export class LocalAgentAdapter extends LlmAdapter {
       effectiveSignal?.throwIfAborted()
       if (this.hasStaleSecrets(live)) {
         live.secretsStale = true
-        return 'unsupported'
+        throw Object.assign(
+          new LlmError('secret access changed before prompt dispatch', 'LOCAL_AGENT_EXIT'),
+          { secretsStaleRetry: true },
+        )
       }
       live.state = 'running'
+      live.dispatched = false
+      live.turnConfirmed = false
+      live.startPromptSeq = live.engineSession?.promptSeq ?? 0
       // Devin says "Context compacted" after the compaction ends, when no prompt runs.
       live.mute = true
-      const sent = live.engine.compact?.(live.engineSession, { signal: effectiveSignal }) === true
-      if (!sent) {
-        live.state = 'idle'
-        return 'unsupported'
+      const preDispatch = new AbortController()
+      live.preDispatchAbort = preDispatch
+      const compactSignal = effectiveSignal === undefined
+        ? preDispatch.signal
+        : AbortSignal.any([effectiveSignal, preDispatch.signal])
+      const beforeDispatch = (commit = false) => {
+        if (this.disposed) {
+          throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+        }
+        if (this.closingRoutes.has(live.route)) {
+          throw live.closeFailure?.error ?? new LlmError(`${live.spec.name} stopped: the local agent configuration changed.`, 'LOCAL_AGENT_EXIT')
+        }
+        if (this.specOf(live.route) === undefined) {
+          throw live.closeFailure?.error ?? new LlmError(`${live.spec.name} is no longer configured.`, 'LOCAL_AGENT_MISSING')
+        }
+        if (live.dead) {
+          throw live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before its prompt was sent`, 'LOCAL_AGENT_EXIT')
+        }
+        if (this.hasStaleSecrets(live)) {
+          live.secretsStale = true
+          throw Object.assign(
+            new LlmError('secret access changed before prompt dispatch', 'LOCAL_AGENT_EXIT'),
+            { secretsStaleRetry: true },
+          )
+        }
+        if (commit && live.preDispatchAbort === preDispatch) {
+          live.preDispatchAbort = undefined
+        }
       }
-      live.scheduleIdle()
-      this.meter(live, await this.collect(live, () => this.take(live), effectiveSignal, { compaction: true }))
-      return 'done'
+      const onDispatch = () => {
+        if (live.preDispatchAbort === preDispatch) live.preDispatchAbort = undefined
+        live.dispatched = true
+      }
+      try {
+        const sent = live.engine.compact?.(live.engineSession, {
+          signal: compactSignal,
+          beforeDispatch,
+          onDispatch,
+        }) === true
+        if (!sent) {
+          if (live.preDispatchAbort === preDispatch) live.preDispatchAbort = undefined
+          live.state = 'idle'
+          return 'unsupported'
+        }
+        live.scheduleIdle()
+        this.meter(live, await this.collect(live, () => this.take(live), effectiveSignal, { compaction: true }))
+        return 'done'
+      } finally {
+        if (live.preDispatchAbort === preDispatch) live.preDispatchAbort = undefined
+      }
     })
   }
 
@@ -4271,16 +4340,20 @@ export class LocalAgentAdapter extends LlmAdapter {
     signal?.throwIfAborted()
     const hadMcpBefore = live.mcp !== undefined || live.mcpInitPromise !== undefined
     const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options, sessionId), cwd, options.signal)
-    const createdFreshMcp = mcp !== undefined && !hadMcpBefore && live.claimedMcpMeta === undefined && live.mcp === mcp
+    if (mcp !== undefined && !hadMcpBefore && live.claimedMcpMeta === undefined && live.mcp === mcp) {
+      live.unattachedFreshMcp = mcp
+    }
     const releaseFreshMcp = () => {
-      if (!createdFreshMcp || live.dead || live.openPromise !== undefined) return
-      if (live.mcp === mcp && live.engineSession === undefined && live.pendingAttachMeta === undefined && live.claimedMcpMeta === undefined) {
+      if (live.dead || live.openPromise !== undefined || (live.openAttempts?.size ?? 0) > 0) return
+      const freshMcp = live.unattachedFreshMcp
+      if (freshMcp !== undefined && live.mcp === freshMcp && live.engineSession === undefined && live.pendingAttachMeta === undefined && live.claimedMcpMeta === undefined) {
+        live.unattachedFreshMcp = undefined
         live.mcp = undefined
-        mcp.close()
+        freshMcp.close()
       }
     }
     if (signal?.aborted) {
-      if (!live.dead && live.engineSession === undefined && live.openPromise === undefined) live.scheduleIdle?.()
+      if (!live.dead && live.engineSession === undefined && live.openPromise === undefined && (live.openAttempts?.size ?? 0) === 0) live.scheduleIdle?.()
       signal.throwIfAborted()
     }
     const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
@@ -4354,6 +4427,15 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         continue
       }
+      if ((live.openAttempts?.size ?? 0) > 0) {
+        const pending = [...live.openAttempts].map(item => item.cleanup ?? item.promise)
+        await awaitAllSettledOrAbort(pending, signal)
+        signal?.throwIfAborted()
+        if (live.dead) {
+          throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
+        }
+        continue
+      }
       const inflight = { promise: undefined, callerAborted: false, resumeDropped: false }
       const isForkOpen = allowFork && live.forkFrom === true && priorCliId !== undefined
       const opener = (async () => {
@@ -4382,6 +4464,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         live.claimedMcpMeta = undefined
         live.pendingAttachMeta = undefined
+        live.unattachedFreshMcp = undefined
         // A resumed CLI reports its id only with `system/init`: keep the saved one
         // in the meantime, or a resume that fails would erase it. When DS Bot owns
         // the Bot part, a lost CLI session escalates to a formal `runtime-lost` part
@@ -4518,8 +4601,12 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.idle = undefined
       const openAttempt = live.engine.open(sessionId, openArgs)
       live.openPromise = openAttempt
-      const clearOpenPromise = () => {
+      live.openAttempts ??= new Set()
+      const attemptRecord = { promise: openAttempt, cleanup: undefined }
+      live.openAttempts.add(attemptRecord)
+      const finishAttempt = () => {
         if (live.openPromise === openAttempt) live.openPromise = undefined
+        live.openAttempts?.delete(attemptRecord)
       }
       let opened
       try {
@@ -4528,29 +4615,30 @@ export class LocalAgentAdapter extends LlmAdapter {
           : await awaitPromiseOrAbort(openAttempt, signal)
       } catch (error) {
         if (signal?.aborted) {
-          void openAttempt.then(async (lateSession) => {
-            clearOpenPromise()
+          const cleanup = openAttempt.then(async (lateSession) => {
             if (lateSession === undefined || live._closeLiveAwaitsOpen) return
             if (!isSharedAcp || live._releaseMcpOnClose !== false) {
               await live.engine.closeSession?.(lateSession).catch(() => {})
             }
             live.engine.forget?.(sessionId, { expectedSession: lateSession })
-            if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
-          }, () => {
-            clearOpenPromise()
-          })
-          if (!live.dead && live.engineSession === undefined) live.scheduleIdle?.()
+            if (live.spec.kind === 'codex' && !this.engineInUse(live.engine)) {
+              await live.engine.close?.().catch(() => {})
+            }
+          }, () => {}).finally(finishAttempt)
+          attemptRecord.cleanup = cleanup
+          void cleanup
+          if (!live.dead && live.engineSession === undefined && (live.openingCount ?? 0) <= 1) live.scheduleIdle?.()
           throw error
         }
-        clearOpenPromise()
+        finishAttempt()
         if (onOpenError !== undefined) await onOpenError(error)
-        if (!live.dead && live.engineSession === undefined && live.openPromise === undefined) live.scheduleIdle?.()
+        if (!live.dead && live.engineSession === undefined && live.openPromise === undefined && (live.openAttempts?.size ?? 0) === 0) live.scheduleIdle?.()
         if (live.dead && live.closeFailure?.error?.secretsStaleRetry === true) {
           throw toLlmError(live.closeFailure.error, live)
         }
         throw toLlmError(error, live)
       }
-      clearOpenPromise()
+      finishAttempt()
       if (live.dead || this.closingRoutes.has(live.route)) {
         if (live._closeLiveAwaitsOpen) {
           await live._closeLivePromise?.catch(() => {})

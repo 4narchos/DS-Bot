@@ -681,26 +681,44 @@ export class CodexEngine {
   }
 
   // The thread's own compaction: a turn of its own, which ends with turn/completed.
-  compact(thread, { signal } = {}) {
+  compact(thread, { signal, beforeDispatch, onDispatch } = {}) {
     if (this.peer === undefined) return false
-    thread.awaitingFirstPrompt = false
-    thread.turnId = undefined
-    thread.pendingCompaction = true
-    const needsWait = thread.pendingStart !== undefined || thread.pendingInterrupt !== undefined || thread.interruptFailed === true
     const startCompact = () => {
+      signal?.throwIfAborted()
       if (this.peer === undefined) return Promise.reject(Object.assign(new Error(`${this.engine.name} exited`), { code: 'LOCAL_AGENT_EXIT' }))
-      return this.peer.request('thread/compact/start', { threadId: thread.threadId }, { timeout: 30_000 })
+      beforeDispatch?.(true)
+      thread.awaitingFirstPrompt = false
+      thread.turnId = undefined
+      thread.pendingCompaction = true
+      const req = this.peer.request('thread/compact/start', { threadId: thread.threadId }, { timeout: 30_000 })
+      onDispatch?.()
+      return req
     }
-    const pending = needsWait
-      ? this.waitForInterrupt(thread, signal).then(() => {
-        signal?.throwIfAborted()
-        if (thread.compactionCancel !== undefined) {
-          this.releaseCompaction(thread)
-          return
-        }
-        return startCompact()
-      })
-      : startCompact()
+    const needsWait = thread.pendingStart !== undefined || thread.pendingInterrupt !== undefined || thread.interruptFailed === true
+    let pending
+    try {
+      signal?.throwIfAborted()
+      beforeDispatch?.()
+      if (needsWait) {
+        thread.awaitingFirstPrompt = false
+        thread.turnId = undefined
+        thread.pendingCompaction = true
+        pending = this.waitForInterrupt(thread, signal).then(() => {
+          signal?.throwIfAborted()
+          if (thread.compactionCancel !== undefined) {
+            this.releaseCompaction(thread)
+            return
+          }
+          return startCompact()
+        })
+      } else {
+        pending = startCompact()
+      }
+    } catch (error) {
+      this.releaseCompaction(thread)
+      thread.push({ type: 'error', error })
+      return true
+    }
     void pending.catch(error => {
       this.releaseCompaction(thread)
       thread.push({ type: 'error', error })

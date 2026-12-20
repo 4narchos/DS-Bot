@@ -1044,7 +1044,7 @@ test('secret-refresh-external (resolve=false and resolve=true) and resolveExtern
     revision: 1,
     bots: {
       m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', lab: 'deepseek', instructions: '', createdAt: 1 },
-      b2: { id: 'b2', sessionId: 'b2', name: 'Worker', role: 'Dev', lab: 'deepseek', instructions: '', createdAt: 2 },
+      b2: { id: 'b2', sessionId: 'b2', name: 'Worker', role: 'Dev', model: 'local-codex-cli/default', instructions: '', createdAt: 2 },
     },
     rooms: {},
     exchanges: [],
@@ -1109,8 +1109,9 @@ test('secret-refresh-external (resolve=false and resolve=true) and resolveExtern
   assert.equal(rt.secretValue('OP_TOKEN'), undefined)
   await waitClosed('b2', live1)
 
-  // Case 2: warm session holds stale empty env after invalidation; secret-refresh-external with resolve: true
-  // invalidates AND resolves v2, notifying rt.secretsChanged on both steps and closing the stale session.
+  // Case 2: cache is currently empty after Case 1 invalidation; secret-refresh-external with resolve: true
+  // skips a spurious notification on empty invalidation (preserving #3759) and notifies once when v2 resolves,
+  // closing the stale session.
   const live2 = adapter.createLive({
     sessionId: 'b2',
     route: provider,
@@ -1127,8 +1128,31 @@ test('secret-refresh-external (resolve=false and resolve=true) and resolveExtern
   const resTrue = await rt.secretEndpoint('secret-refresh-external', { resolve: true })
   assert.equal(resTrue.resolved, 1)
   assert.equal(rt.secretValue('OP_TOKEN'), v2)
-  assert.equal(secretNotifyCount, 2, 'resolve=true notified rt.secretsChanged on both invalidateExternal and resolveExternalForBot')
+  assert.equal(secretNotifyCount, 1, 'resolve=true on empty cache notifies rt.secretsChanged once when v2 resolves')
   await waitClosed('b2', live2)
+
+  // Case 2b: when v2 IS cached, secret-refresh-external with resolve: true notifies on BOTH cache invalidation
+  // and re-resolution (v2 -> undefined -> v2b), recycling warm local-agent sessions.
+  const v2b = fresh()
+  fakeOp.setState({ values: { 'op://Dev/App/token': v2b } })
+  const live2b = adapter.createLive({
+    sessionId: 'b2',
+    route: provider,
+    spec: adapter.specOf(provider),
+    engine: adapter.deps.spawnEngine('codex', provider, adapter.specOf(provider)),
+    secrets: { DSH_SECRET_OP_TOKEN: v2 },
+    record: undefined,
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  live2b._registered = true
+  adapter.live.set('b2', live2b)
+  secretNotifyCount = 0
+  const resTrueCached = await rt.secretEndpoint('secret-refresh-external', { resolve: true })
+  assert.equal(resTrueCached.resolved, 1)
+  assert.equal(rt.secretValue('OP_TOKEN'), v2b)
+  assert.equal(secretNotifyCount, 2, 'resolve=true with cached value notifies rt.secretsChanged on both invalidation and resolution')
+  await waitClosed('b2', live2b)
 
   // Case 3: direct resolveExternalForBot() populating a rotated value (independent of invalidateExternal) also recycles stale warm live.
   fakeOp.setState({ values: { 'op://Dev/App/token': v3 } })

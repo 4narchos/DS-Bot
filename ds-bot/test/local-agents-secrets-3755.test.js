@@ -4746,3 +4746,269 @@ test('PR4188 R4 P2-1: maintain() retries when maintainIsolatedAcp() fails with s
   assert.equal(isoAttempts, 1, 'initial cold non-secret attempt ran in maintainIsolatedAcp')
   assert.equal(secretWorkerAttempts, 1, 'retry after secretsStaleRetry routed through liveFor() with v2 secret')
 })
+
+test('PR4188 R5 P1-1 & P2: leader abort in _openLiveSession serializes follower open and closes fresh LoopbackMcp on follower failure', async (t) => {
+  let concurrentOpens = 0
+  let maxConcurrentOpens = 0
+  let openCalls = 0
+  let releaseOpen1
+  let closedLateSessions = 0
+  let forgottenLateSessions = 0
+  let failSecondOpen = false
+  const open1Started = Promise.withResolvers()
+  const open2Started = Promise.withResolvers()
+
+  const engine = {
+    open: async () => {
+      openCalls += 1
+      const callNo = openCalls
+      concurrentOpens += 1
+      maxConcurrentOpens = Math.max(maxConcurrentOpens, concurrentOpens)
+      try {
+        if (callNo === 1) {
+          open1Started.resolve()
+          await new Promise(resolve => { releaseOpen1 = resolve })
+          return { acpSessionId: 'acp-late-1', resumed: false, next: () => new Promise(() => {}) }
+        }
+        open2Started.resolve()
+        if (failSecondOpen) throw new Error('second open failed')
+        return { acpSessionId: 'acp-2', resumed: false, next: () => new Promise(() => {}) }
+      } finally {
+        concurrentOpens -= 1
+      }
+    },
+    closeSession: async (sess) => {
+      if (sess?.acpSessionId === 'acp-late-1') closedLateSessions += 1
+      return true
+    },
+    forget: (_sid, opts) => {
+      if (opts?.expectedSession?.acpSessionId === 'acp-late-1') forgottenLateSessions += 1
+    },
+    close: async () => {},
+  }
+
+  let mcpCreates = 0
+  let mcpCloses = 0
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [{ id: 'perproc', name: 'PerProc ACP', command: 'x', args: [], sessionPerProcess: true, supportsSecretEnv: true }],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({}),
+    spawnEngine: () => engine,
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [{ name: 'dummy_tool', description: 'd', parameters: {} }],
+  })
+  t.after(() => adapter.dispose())
+  // Intercept ensureMcp so we can assert fresh LoopbackMcp cleanup deterministically.
+  adapter.ensureMcp = async (live) => {
+    if (live.mcp !== undefined) return live.mcp
+    mcpCreates += 1
+    const fakeMcp = {
+      url: 'http://127.0.0.1:1/mcp',
+      close() { mcpCloses += 1 },
+    }
+    live.mcp = fakeMcp
+    return fakeMcp
+  }
+
+  // Case A (P1-1): Leader aborts mid-open -> follower MUST wait for open1 + lateSession teardown before calling engine.open() again.
+  const live = await adapter.liveFor({ sessionId: 's-r5-p1', provider: 'local-acp-perproc', model: 'default' }, 'workspace-write')
+  const leaderAbort = new AbortController()
+  const pLeader = adapter.openLiveSession(live, 's-r5-p1', { messages: [] }, { signal: leaderAbort.signal })
+  await open1Started.promise
+  const pFollower = adapter.openLiveSession(live, 's-r5-p1', { messages: [] }, {})
+  await delay(10)
+  leaderAbort.abort(new Error('leader cancelled'))
+  await assert.rejects(pLeader, /leader cancelled/)
+  await delay(30)
+  assert.equal(openCalls, 1, 'follower must NOT launch a duplicate engine.open() while aborted leader openAttempt is still in flight')
+  assert.equal(maxConcurrentOpens, 1)
+
+  // Now fail the second open (P2) to prove follower cleans up the leader-created fresh LoopbackMcp!
+  failSecondOpen = true
+  releaseOpen1()
+  await open2Started.promise
+  await assert.rejects(pFollower, /second open failed/)
+  assert.equal(openCalls, 2)
+  assert.equal(maxConcurrentOpens, 1, 'engine.open() calls never overlapped')
+  assert.equal(closedLateSessions, 1, 'aborted leader lateSession was closed before follower opened')
+  assert.equal(forgottenLateSessions, 1, 'aborted leader lateSession was forgotten before follower opened')
+  assert.equal(mcpCreates, 1)
+  assert.equal(mcpCloses, 1, 'fresh LoopbackMcp created by aborted leader was closed when follower open failed (no leak)')
+  assert.equal(live.mcp, undefined)
+})
+
+test('PR4188 R5 P1-2: closeLive() / secretsChanged() awaits in-flight openPromise for single non-shared-ACP session (stillUsed === false)', async (t) => {
+  let granted = true
+  let releaseOpen
+  const openEntered = Promise.withResolvers()
+  const events = []
+  const engine = {
+    open: async () => {
+      events.push('open-start')
+      openEntered.resolve()
+      await new Promise(resolve => { releaseOpen = resolve })
+      events.push('open-resolved')
+      return { acpSessionId: 'late-single', resumed: false, next: () => new Promise(() => {}) }
+    },
+    abortSession: () => { events.push('abortSession') },
+    closeSession: async () => { events.push('closeSession'); return true },
+    forget: (_sid, opts) => { events.push(opts?.expectedSession ? 'forget-late' : 'forget-pre') },
+    close: async () => { events.push('engine-close') },
+  }
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [{ id: 'single', name: 'Single ACP', command: 'x', args: [], sessionPerProcess: true, supportsSecretEnv: true }],
+    findExecutable: p => p,
+    secretEnvForSession: () => (granted ? { DSH_SECRET_ENV_PROBE: 'v1' } : {}),
+    spawnEngine: () => engine,
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  // Single active session on engine -> stillUsed is FALSE inside closeLive().
+  const live = await adapter.liveFor({ sessionId: 's-single', provider: 'local-acp-single', model: 'default' }, 'workspace-write')
+  const openP = adapter.openLiveSession(live, 's-single', { messages: [] }, {})
+  await openEntered.promise
+
+  // Revoke secret while single session is mid-open: secretsChanged() MUST NOT resolve before openPromise settles and lateSession tears down!
+  granted = false
+  let secretsChangedDone = false
+  const scP = adapter.secretsChanged().then(() => {
+    secretsChangedDone = true
+    events.push('secretsChanged-resolved')
+  })
+  await delay(40)
+  assert.equal(secretsChangedDone, false, 'secretsChanged() must wait for single-session non-shared-ACP openPromise')
+  assert.equal(live._closeLiveAwaitsOpen, true)
+
+  releaseOpen()
+  await scP
+  await assert.rejects(openP)
+  assert.ok(events.indexOf('closeSession') !== -1, 'lateSession was closed')
+  assert.ok(events.indexOf('closeSession') < events.indexOf('secretsChanged-resolved'), 'lateSession teardown completed BEFORE secretsChanged() resolved')
+})
+
+test('PR4188 R5 P1-3: ACP compact() blocked in waitForPrompt() aborts pre-wire on secret revocation and never dispatches /compact to old worker', async (t) => {
+  let version = 'v1'
+  const acpMod = await import('../src/host/local-agents/acp.js')
+  const { AcpEngine } = acpMod
+  const compactPrompts = []
+
+  // Build an AcpEngine backed by fake peers where worker 1 has a pending cancelled prompt
+  // holding waitForPrompt() when compact() is called.
+  const releaseCancelAck = Promise.withResolvers()
+  const compactEnteredWait = Promise.withResolvers()
+  const makeFakePeer = (tag, getSession) => ({
+    closeError: undefined,
+    notify: () => {},
+    request: async (method, params) => {
+      if (method === 'session/prompt') {
+        compactPrompts.push({ tag, prompt: params.prompt })
+        const sess = getSession()
+        sess?.push({ type: 'compaction', status: 'started' })
+        sess?.push({ type: 'compaction', status: 'completed' })
+        return { stopReason: 'end_turn' }
+      }
+      return {}
+    },
+    close: async () => {},
+  })
+
+  let openCount = 0
+  const savedRecords = { 's-compact-r5': { route: 'local-acp-comp', cliSessionId: 'cli-c1', cwd: tmpdir() } }
+  const makeEngine = () => {
+    const eng = new AcpEngine({ id: 'comp', name: 'Comp ACP', command: 'x', args: [], sessionPerProcess: true, supportsSecretEnv: true }, { warn: () => {} })
+    eng.catalog.commands = ['compact']
+    eng.ensure = async () => eng.peer
+    eng.open = async (_sid, args) => {
+      openCount += 1
+      const ver = args.env?.DSH_SECRET_ENV_PROBE ?? 'none'
+      let session
+      const peer = makeFakePeer(`${openCount}:${ver}`, () => session)
+      eng.peer = peer
+      const queue = []
+      const waiters = []
+      session = {
+        acpSessionId: 'cli-c1',
+        dshSessionId: 's-compact-r5',
+        resumed: true,
+        _peer: peer,
+        requiredPreset: () => 'workspace-write',
+        push(ev) {
+          if (waiters.length > 0) waiters.shift()(ev)
+          else queue.push(ev)
+        },
+        next() {
+          if (queue.length > 0) return Promise.resolve(queue.shift())
+          return new Promise(resolve => waiters.push(resolve))
+        },
+      }
+      if (openCount === 1) {
+        // Hold waitForPrompt() on a cancelled previous prompt so compact() pauses pre-wire.
+        session.promptTurn = { cancelled: true, controller: new AbortController() }
+        session.pendingPrompt = releaseCancelAck.promise
+      }
+      eng.sessions.set('s-compact-r5', session)
+      return session
+    }
+    const origWait = eng.waitForPrompt.bind(eng)
+    eng.waitForPrompt = async (session, sig) => {
+      if (session.pendingPrompt === releaseCancelAck.promise) compactEnteredWait.resolve()
+      return origWait(session, sig)
+    }
+    eng.holdMode = async () => {}
+    eng.modeHeld = () => true
+    eng.closeSession = async () => true
+    eng.forget = () => {}
+    eng.close = async () => {}
+    return eng
+  }
+
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [{ id: 'comp', name: 'Comp ACP', command: 'x', args: [], sessionPerProcess: true, supportsSecretEnv: true }],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+    spawnEngine: makeEngine,
+    record: sid => savedRecords[sid],
+    saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  // Warm the session on v1 first, then start compact() which pauses in waitForPrompt().
+  const live1 = await adapter.liveFor({ sessionId: 's-compact-r5', provider: 'local-acp-comp', model: 'default' }, 'workspace-write')
+  await adapter.openFor(live1, 's-compact-r5')
+  assert.equal(openCount, 1)
+
+  const compactP = adapter.compact('s-compact-r5', AbortSignal.timeout(10_000))
+  await compactEnteredWait.promise
+  assert.ok(live1.preDispatchAbort, 'compact() installed live.preDispatchAbort before waitForPrompt()')
+
+  // Rotate secret v1 -> v2 while compact() is waiting for cancel ack, then release cancel ack.
+  version = 'v2'
+  const scP = adapter.secretsChanged()
+  releaseCancelAck.resolve()
+
+  const result = await compactP
+  await scP
+  assert.equal(result, 'done', 'compact() transparently retried on replacement v2 worker')
+  assert.equal(compactPrompts.some(p => p.tag === '1:v1'), false, 'old v1 worker MUST NEVER receive /compact session/prompt after secret revocation')
+  assert.equal(compactPrompts.some(p => p.tag === '2:v2'), true, 'replacement v2 worker received /compact session/prompt')
+})

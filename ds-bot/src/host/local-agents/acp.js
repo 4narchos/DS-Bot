@@ -1879,13 +1879,15 @@ export class AcpEngine {
 
   // The agent's own compaction, through the command it lists for it. False when it
   // lists none: it then condenses only on its own.
-  compact(session, { signal } = {}) {
+  compact(session, { signal, beforeDispatch, onDispatch } = {}) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.compact(session, { signal })
+    if (worker !== undefined && worker !== this) return worker.compact(session, { signal, beforeDispatch, onDispatch })
     // A loaded session may list nothing again: what this CLI listed last stands in.
     const listed = this.commands.get(session.acpSessionId) ?? [...this.commands.values()].at(-1) ?? this.catalog.commands ?? []
     if (!listed.includes('compact')) return false
-    this.prompt(session, [{ type: 'text', text: '/compact' }], { signal }).catch(() => {})
+    this.prompt(session, [{ type: 'text', text: '/compact' }], { signal, beforeDispatch, onDispatch }).catch((error) => {
+      session.push({ type: 'error', error })
+    })
     return true
   }
 
