@@ -159,6 +159,7 @@ body[data-ds-dark-theme] .dsb-quote-pill{background:color-mix(in srgb,var(--bt-i
 body[data-ds-dark-theme] .dsb-quote-pill:hover{background:color-mix(in srgb,var(--bt-ink) 12%,transparent)}
 .dsb-quote-row .dsb-quote-pill{flex:0 1 auto;max-width:min(240px,46%)}
 .dsb-quote-row[data-editing]{border-color:color-mix(in srgb,var(--bt-accent) 55%,var(--bt-line-2));box-shadow:0 0 0 1px color-mix(in srgb,var(--bt-accent) 24%,transparent);background:var(--bt-main)}
+body[data-ds-dark-theme] .dsb-quote-row[data-editing],body[data-ds-dark-theme] .dsb-quote-row[data-editing]:hover{background:var(--bt-main)}
 .dsb-quote-pill:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .dsb-quote-mark{flex:none;font:600 14px/12px Georgia,"Times New Roman",serif;color:color-mix(in srgb,var(--bt-accent) 76%,var(--bt-ink-2));margin-top:2px;user-select:none}
 .dsb-quote-excerpt{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
