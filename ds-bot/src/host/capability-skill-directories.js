@@ -22,9 +22,9 @@ export const IGNORED_ENTRIES = Object.freeze(new Set([
   'build',
 ]))
 
-export const SECRET_FILE = /^\.env(?:\..+)?$|^\.(?:npmrc|pypirc|netrc)$/u
+export const SECRET_FILE = /^\.env(?:\..+)?$|^\.(?:npmrc|pypirc|netrc)$/iu
 const PUBLIC_ENV_FILE = Object.freeze(new Set(['.env.example', '.env.sample', '.env.template']))
-export const isSecretFile = name => SECRET_FILE.test(name) && !PUBLIC_ENV_FILE.has(name)
+export const isSecretFile = name => SECRET_FILE.test(name) && !PUBLIC_ENV_FILE.has(name.toLowerCase())
 
 const BUNDLE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u
 const SEALED_FILE_MODE = 0o400

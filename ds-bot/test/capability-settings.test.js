@@ -496,6 +496,12 @@ const liveRuntime = () => {
     const cleanup = effect()
     instance.effects[index] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
   }
+  const useRef = (initial) => {
+    const instance = current
+    const index = instance.refSlot++
+    if (!(index in instance.refs)) instance.refs[index] = { current: initial }
+    return instance.refs[index]
+  }
   const renderNode = (node, path) => {
     if (node === null || node === undefined || typeof node !== 'object') return node
     if (Array.isArray(node)) return node.map((child, at) => renderNode(child, `${path}/${at}`))
@@ -503,10 +509,11 @@ const liveRuntime = () => {
       return node.props?.children === undefined ? node : { ...node, props: { ...node.props, children: renderNode(node.props.children, `${path}/${node.type.name ?? String(node.type)}`) } }
     }
     const id = `${node.type.name}|${path}|${node.props?.key ?? ''}`
-    const instance = instances.get(id) ?? { states: [], slot: 0, effects: [], effectSlot: 0 }
+    const instance = instances.get(id) ?? { states: [], slot: 0, effects: [], effectSlot: 0, refs: [], refSlot: 0 }
     instances.set(id, instance)
     instance.slot = 0
     instance.effectSlot = 0
+    instance.refSlot = 0
     const parent = current
     current = instance
     let rendered
@@ -521,13 +528,16 @@ const liveRuntime = () => {
   return element => {
     const origUseState = react.useState
     const origUseEffect = react.useEffect
+    const origUseRef = react.useRef
     react.useState = useState
     react.useEffect = useEffect
+    react.useRef = useRef
     try {
       return renderNode(element, '')
     } finally {
       react.useState = origUseState
       react.useEffect = origUseEffect
+      react.useRef = origUseRef
     }
   }
 }
@@ -622,4 +632,26 @@ test('a preview error from one directory skill does not follow the next target',
   assert.ok(!textOf(tree).includes('The selected skill folder does not exist.'), 'the old error goes with the old target')
   assert.equal(submitOf(tree).props.disabled, false)
   assert.equal(folderMenuOf(tree).props.value, '/tmp/skills/beta')
+})
+
+test('clicking Re-import from folder again on the same row previews it again', async () => {
+  const previews = []
+  const render = liveRuntime()
+  const caps = [directoryCapability('alpha')]
+  const page = () => render({ type: CapabilitiesPage, props: { roster: { capabilities: caps }, actions: directoryActions(previews), run: promise => promise } })
+  let tree = page()
+  rowButton(tree, 'alpha', 'Re-import from folder').props.onClick()
+  tree = page()
+  await settle()
+  tree = page()
+  assert.equal(submitOf(tree).props.disabled, false)
+  assert.equal(folderMenuOf(tree).props.value, '/tmp/skills/alpha')
+
+  rowButton(tree, 'alpha', 'Re-import from folder').props.onClick()
+  tree = page()
+  await settle()
+  tree = page()
+  assert.equal(folderMenuOf(tree).props.value, '/tmp/skills/alpha', 'the same folder is shown again')
+  assert.equal(submitOf(tree).props.disabled, false, 'the second click previews the folder again')
+  assert.deepEqual(previews, ['/tmp/skills/alpha', '/tmp/skills/alpha'])
 })

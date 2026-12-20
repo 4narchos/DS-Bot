@@ -1408,7 +1408,8 @@ test('hot reimport preserves active-turn bundles until turn/end and writable sta
   assert.ok(skills.get('chief').get('hot-skill').resourceBase.path.endsWith(bundle1), 'active mount stays pinned mid-turn')
   assert.equal(await rt.canReadSkillResource({ botId: 'chief', sessionId: 'chief' }, join(home, 'capability-skills', bundle1, 'references', 'v1.txt')), true)
 
-  chief.status = 'idle'
+  // turn/end can arrive before the host flips agent.status back to idle; the
+  // retired bundle must still be swept and the new snapshot mounted.
   await finish(chief.session, { type: 'turn/end' })
   await rt.scheduleCapabilitiesReconcile()
   for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve))
@@ -1449,6 +1450,43 @@ test('hot reimport preserves active-turn bundles until turn/end and writable sta
   assert.equal(existsSync(staleImport), false, 'writable startup sweeps stale .import-* dirs')
   assert.equal(existsSync(join(sweepHome, 'capability-skills', bundle2)), true, 'live bundle survives startup sweep')
   await rwCtx.dispose()
+})
+
+test('turn/end applies a directory skill uninstall even while agent status is still running', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { home, ctx, rt, mounts, skills } = env
+  const workspace = mkdtempSync(join(tmpdir(), 'dsb-skill-uninstall-'))
+  t.after(() => rmSync(workspace, { recursive: true, force: true, maxRetries: 5 }))
+
+  const dir = join(workspace, 'drop-skill')
+  mkdirSync(join(dir, 'references'), { recursive: true })
+  writeFileSync(join(dir, 'SKILL.md'), '---\nname: drop-skill\ndescription: v1\n---\nRead v1.\n')
+  writeFileSync(join(dir, 'references', 'v1.txt'), 'one')
+  await rt.capabilitySave({ name: 'drop-skill', kind: 'skill', source: 'directory', directory: dir }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'drop-skill' }, 'chief')
+
+  const chief = testAgent('chief', mounts, skills)
+  rt.resolveAgent = async () => chief
+  await created(env)({ agent: chief })
+  const bundle = rt.state.capabilities.items['drop-skill'].bundleId
+
+  const finish = ctx.listeners.get('session/event').find(listener => listener.name === 'finishFeaturePacks')
+  chief.status = 'running'
+  await finish(chief.session, { type: 'turn/start' })
+
+  await rt.capabilityDelete('drop-skill', { ui: true })
+  await rt.scheduleCapabilitiesReconcile()
+  for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(skills.get('chief').has('drop-skill'), true, 'active turn keeps the skill mounted')
+  assert.equal(existsSync(join(home, 'capability-skills', bundle)), true, 'active turn keeps the bundle on disk')
+
+  await finish(chief.session, { type: 'turn/end' })
+  await rt.scheduleCapabilitiesReconcile()
+  for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(skills.get('chief').has('drop-skill'), false, 'turn/end removes the uninstalled skill while status is running')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(existsSync(join(home, 'capability-skills', bundle)), false, 'turn/end sweeps the removed bundle while status is running')
 })
 
 test('canReadSkillResource authorizes always skills and session-loaded packs only', async t => {

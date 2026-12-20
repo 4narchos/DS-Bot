@@ -207,17 +207,20 @@ export function CapabilitiesPage({ roster, actions, run }) {
   const [draft, setDraft] = useState(null)
   const [busy, setBusy] = useState(false)
   const [confirming, setConfirming] = useState('')
+  const openSeq = useRef(0)
   useEffect(() => {
     if (!confirming) return undefined
     const timer = setTimeout(() => setConfirming(''), 4000)
     return () => clearTimeout(timer)
   }, [confirming])
-  const startNew = () => { if (!readOnly) setDraft(blank()) }
+  const nextOpenKey = () => (openSeq.current += 1)
+  const startNew = () => { if (!readOnly) setDraft({ ...blank(), openKey: nextOpenKey() }) }
   const edit = item => {
     if (readOnly) return
     setDraft({
       ...blank(),
       ...item,
+      openKey: nextOpenKey(),
       originalName: item.name,
       argsText: (item.args ?? []).join('\n'),
       envText: JSON.stringify(item.env ?? {}, null, 2),
@@ -238,7 +241,7 @@ export function CapabilitiesPage({ roster, actions, run }) {
     // The form holds the preview it ran and the error it hit, so the key follows the target:
     // switching from the add form or one row to another starts a fresh form that previews its
     // own folder, instead of reusing the previous target's preview state.
-    draft && !readOnly ? h(CapabilityForm, { key: draft.originalName === undefined ? 'add' : `edit:${draft.originalName}`, draft, setDraft, items, actions, busy, setBusy, onClose: () => setDraft(null) }) : null,
+    draft && !readOnly ? h(CapabilityForm, { key: `${draft.originalName === undefined ? 'add' : `edit:${draft.originalName}`}:${draft.openKey ?? 0}`, draft, setDraft, items, actions, busy, setBusy, onClose: () => setDraft(null) }) : null,
     h('div', { className: 'bt-set-card bt-connectors-card' },
       items.length === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No capabilities saved')))
         : items.map(item => h(CapabilityRow, {

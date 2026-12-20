@@ -175,6 +175,10 @@ export function install(rt) {
   const inFlightBundles = new Set()
   const turnPinnedBundles = new Map()
   const deferredDirReconcile = new Set()
+  // A turn/end event can arrive while agent.status is still 'running'. Mark that
+  // session's turn as ended so reconciliation retires or swaps directory mounts
+  // now instead of pinning them for a turn that is already over.
+  const endedTurns = new Set()
   let statusesCache
   let statusesKey
   let pluginPromise
@@ -865,6 +869,7 @@ export function install(rt) {
   }
   const mountOne = async (agent, bot, agentMounts, name) => {
     const sessionId = agent.session.id
+    const activeTurn = () => agent.status === 'running' && !endedTurns.has(sessionId)
     const item = own(library(), name)
     if (!item) return
     const drop = async () => {
@@ -883,7 +888,7 @@ export function install(rt) {
       }
     }
     const currentMount = agentMounts.get(name)
-    if (directorySkill(item) && agent.status === 'running' && currentMount?.bundleId && currentMount.bundleId !== item.bundleId) {
+    if (directorySkill(item) && activeTurn() && currentMount?.bundleId && currentMount.bundleId !== item.bundleId) {
       let pinned = turnPinnedBundles.get(sessionId)
       if (!pinned) turnPinnedBundles.set(sessionId, pinned = new Set())
       pinned.add(currentMount.bundleId)
@@ -941,7 +946,7 @@ export function install(rt) {
       mounted.fiber = fiber
       await fiber.await()
       if (stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts || agentMounts.get(name) !== mounted) return
-      if (agent.status === 'running' && mounted.bundleId) {
+      if (activeTurn() && mounted.bundleId) {
         let pinned = turnPinnedBundles.get(sessionId)
         if (!pinned) turnPinnedBundles.set(sessionId, pinned = new Set())
         pinned.add(mounted.bundleId)
@@ -959,7 +964,7 @@ export function install(rt) {
     const desired = bot ? expandCapabilityNames(bot.capabilities, library()) : new Set()
     for (const name of catalogOnlyIn(desired)) desired.delete(name)
     const entries = loaded.get(sessionId)
-    if (agent.status !== 'running') {
+    if (agent.status !== 'running' || endedTurns.has(sessionId)) {
       for (const root of entries?.keys() ?? []) {
         if (!bot?.packs?.includes(root) || !own(library(), root)) entries.delete(root)
         else entries.set(root, expandCapabilityNames([root], library()))
@@ -989,7 +994,7 @@ export function install(rt) {
     const agentMounts = mounts.get(agent)
     for (const [name, mount] of agentMounts ?? []) {
       if (desired.has(name)) continue
-      if (agent.status === 'running' && mount.bundleId) {
+      if (agent.status === 'running' && !endedTurns.has(sessionId) && mount.bundleId) {
         let pinned = turnPinnedBundles.get(sessionId)
         if (!pinned) turnPinnedBundles.set(sessionId, pinned = new Set())
         pinned.add(mount.bundleId)
@@ -1118,6 +1123,7 @@ export function install(rt) {
       clearSession(sessionId)
       turnPinnedBundles.delete(sessionId)
       deferredDirReconcile.delete(sessionId)
+      endedTurns.delete(sessionId)
       if (rt.isIdleUnloading?.(sessionId) !== true) {
         loaded.delete(sessionId)
         pendingDrops.delete(sessionId)
@@ -1156,6 +1162,7 @@ export function install(rt) {
     frozenCatalogs.delete(sessionId)
     turnPinnedBundles.delete(sessionId)
     deferredDirReconcile.delete(sessionId)
+    endedTurns.delete(sessionId)
     if (!stopped) void flushRetiredBundles()
   })
   const liveAgentsService = () => {
@@ -1330,6 +1337,7 @@ export function install(rt) {
     const sessionId = session?.id
     if (frozenCatalogs.has(sessionId) && frozenCatalogs.get(sessionId) !== renderCatalog(sessionId)) frozenCatalogs.delete(sessionId)
     if (event.type === 'turn/start') {
+      endedTurns.delete(sessionId)
       const startAgent = agents.get(sessionId)?.deref()
       const startMounts = startAgent ? mounts.get(startAgent) : undefined
       if (startMounts) {
@@ -1343,6 +1351,7 @@ export function install(rt) {
       }
       return
     }
+    endedTurns.add(sessionId)
     turnPinnedBundles.delete(sessionId)
     const needsDirReconcile = deferredDirReconcile.delete(sessionId)
     const entries = loaded.get(sessionId)
@@ -1455,6 +1464,7 @@ export function install(rt) {
       inFlightBundles.clear()
       turnPinnedBundles.clear()
       deferredDirReconcile.clear()
+      endedTurns.clear()
       startupSweepPromise = null
       statusesCache = undefined
       await Promise.all(live.flatMap(agentMounts => [...agentMounts.values()].map(disposeMount)))

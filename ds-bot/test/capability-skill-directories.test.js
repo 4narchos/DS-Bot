@@ -113,7 +113,9 @@ Use references/guide.txt carefully.
   assert.deepEqual(loaded.invocation, { modelInvocable: false, userInvocable: false })
   assert.deepEqual(loaded.metadata, { owner: 'docs' })
   assert.equal(loaded.resourceBase.kind, 'directory')
-  assert.equal((statSync(join(staged.finalPath, 'scripts', 'check.sh')).mode & 0o100) !== 0, true)
+  if (process.platform !== 'win32') {
+    assert.equal((statSync(join(staged.finalPath, 'scripts', 'check.sh')).mode & 0o100) !== 0, true)
+  }
 
   await discardDirectorySkill(rt, staged.bundleId)
   assert.equal(existsSync(staged.finalPath), false)
@@ -318,7 +320,7 @@ test('a committed bundle is sealed read-only so a skill script cannot rewrite it
 
 test('a skill folder holding a secret dotfile is refused, while environment templates stay allowed', async t => {
   const { root, home, rt } = makeEnv(t)
-  for (const name of ['.env', '.env.local', '.npmrc', '.pypirc', '.netrc']) {
+  for (const name of ['.env', '.env.local', '.ENV', '.npmrc', '.NPMRC', '.pypirc', '.netrc', '.NETRC']) {
     const src = join(root, `secret-skill-${name.replace(/\W/g, '')}`)
     mkdirSync(join(src, 'references'), { recursive: true })
     writeFileSync(join(src, 'SKILL.md'), '---\nname: secret-skill\ndescription: Holds a secret.\n---\nBody.\n')

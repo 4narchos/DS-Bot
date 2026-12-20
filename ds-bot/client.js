@@ -71360,19 +71360,22 @@ function CapabilitiesPage({ roster, actions, run: run2 }) {
   const [draft, setDraft] = (0, import_react48.useState)(null);
   const [busy, setBusy] = (0, import_react48.useState)(false);
   const [confirming, setConfirming] = (0, import_react48.useState)("");
+  const openSeq = (0, import_react48.useRef)(0);
   (0, import_react48.useEffect)(() => {
     if (!confirming) return void 0;
     const timer3 = setTimeout(() => setConfirming(""), 4e3);
     return () => clearTimeout(timer3);
   }, [confirming]);
+  const nextOpenKey = () => openSeq.current += 1;
   const startNew = () => {
-    if (!readOnly) setDraft(blank());
+    if (!readOnly) setDraft({ ...blank(), openKey: nextOpenKey() });
   };
   const edit = (item) => {
     if (readOnly) return;
     setDraft({
       ...blank(),
       ...item,
+      openKey: nextOpenKey(),
       originalName: item.name,
       argsText: (item.args ?? []).join("\n"),
       envText: JSON.stringify(item.env ?? {}, null, 2),
@@ -71401,7 +71404,7 @@ function CapabilitiesPage({ roster, actions, run: run2 }) {
     // The form holds the preview it ran and the error it hit, so the key follows the target:
     // switching from the add form or one row to another starts a fresh form that previews its
     // own folder, instead of reusing the previous target's preview state.
-    draft && !readOnly ? (0, import_react48.createElement)(CapabilityForm, { key: draft.originalName === void 0 ? "add" : `edit:${draft.originalName}`, draft, setDraft, items, actions, busy, setBusy, onClose: () => setDraft(null) }) : null,
+    draft && !readOnly ? (0, import_react48.createElement)(CapabilityForm, { key: `${draft.originalName === void 0 ? "add" : `edit:${draft.originalName}`}:${draft.openKey ?? 0}`, draft, setDraft, items, actions, busy, setBusy, onClose: () => setDraft(null) }) : null,
     (0, import_react48.createElement)(
       "div",
       { className: "bt-set-card bt-connectors-card" },
