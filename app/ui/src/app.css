@@ -236,7 +236,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-motion=quiet]) 
 /* User image attachments and click-to-zoom lightbox. */
 .dsb-ufile-icon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2)}
 .dsb-ufile-icon svg{width:15px;height:15px}
-.dsb-uimg-btn{padding:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);cursor:zoom-in;display:block;max-width:240px;max-height:220px;line-height:0}
+.dsb-uimg-btn{box-sizing:border-box;padding:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);cursor:zoom-in;display:block;max-width:min(240px,100%);max-height:220px;line-height:0}
 .dsb-uimg-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .dsb-uimg{display:block;max-width:100%;max-height:220px;width:auto;height:auto;object-fit:cover}
 .dsb-lightbox{display:grid;place-items:center}
