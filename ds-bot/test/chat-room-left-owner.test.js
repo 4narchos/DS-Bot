@@ -672,3 +672,90 @@ test('committed drag pane left survives settle-window remount, superseded pointe
     }
   })
 })
+
+test('correctRoom and ResizeObserver measure only the active owner column when an older open column precedes it in the DOM', async (t) => {
+  await withDom(t, async ({ win, document, flushRaf, readMarginLeft, readLeftInset }) => {
+    const center = document.querySelector('[data-bt-center]')
+    const prevRO = globalThis.ResizeObserver
+    const prevWinRO = win.ResizeObserver
+    const observedByInstance = []
+    class FakeResizeObserver {
+      constructor(cb) {
+        this.cb = cb
+        this.targets = []
+        observedByInstance.push(this)
+      }
+      observe(el) { this.targets.push(el) }
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = FakeResizeObserver
+    win.ResizeObserver = FakeResizeObserver
+    const { TeamSidebar } = loadBundle()
+
+    const rootA = createRoot(document.getElementById('m1'))
+    const rootB = createRoot(document.getElementById('m2'))
+    const frame = observable({ viewport: 1280, sidebarWidth: 280, collapsedWidth: 0, collapsed: true })
+    const prefA = observable('open')
+    const prefB = observable('rail')
+    const origCenterRect = center.getBoundingClientRect.bind(center)
+    center.getBoundingClientRect = () => ({
+      ...origCenterRect(),
+      left: parseFloat(readMarginLeft()) || 0,
+      top: 0,
+      right: 1280,
+      bottom: 800,
+      width: 1280,
+      height: 800,
+    })
+
+    try {
+      // 1. Old open-width TeamSidebar A mounts first; its `.bt-leftcol` appears first in document.body.
+      await act(async () => {
+        rootA.render(h(TeamSidebar, makeSidebarProps(prefA, frame)))
+      })
+      const colsAfterA = [...document.querySelectorAll('.bt-leftcol')]
+      assert.equal(colsAfterA.length, 1)
+      const colA = colsAfterA[0]
+      colA.getBoundingClientRect = () => ({ left: 0, right: 280, top: 0, bottom: 800, width: 280, height: 800 })
+      assert.equal(readMarginLeft(), '280px')
+
+      // 2. New rail-width TeamSidebar B mounts before A unmounts and becomes leftOwner.
+      observedByInstance.length = 0
+      await act(async () => {
+        rootB.render(h(TeamSidebar, makeSidebarProps(prefB, frame)))
+      })
+      const colsAfterB = [...document.querySelectorAll('.bt-leftcol')]
+      assert.equal(colsAfterB.length, 2)
+      const colB = colsAfterB[1]
+      assert.equal(document.querySelector('.bt-leftcol'), colA, 'precondition: old open colA is first in DOM')
+      colB.getBoundingClientRect = () => ({ left: 0, right: 88, top: 0, bottom: 800, width: 88, height: 800 })
+
+      // Flush springs so B settles at 88px and trigger B's ResizeObserver callback (correctRoom).
+      for (let now = 16; now <= 1500; now += 16) flushRaf(now)
+      const observerB = observedByInstance.find(obs => obs.targets.includes(colB))
+      assert.ok(observerB, 'new owner B must observe its own column')
+      assert.equal(observerB.targets.includes(colA), false, 'new owner B must NOT observe old column A')
+      observerB.cb()
+
+      // B must measure only colB (88px) and never widen finalMargin to colA's 280px.
+      assert.equal(readMarginLeft(), '88px', 'correctRoom must not measure old open colA ahead of owner colB')
+      assert.equal(readLeftInset(), '88px', 'chatRoom left inset must remain at owner colB width (88px)')
+
+      // 3. Unmounting old A leaves B cleanly at 88px.
+      await act(async () => {
+        rootA.unmount()
+      })
+      observerB.cb()
+      assert.equal(readMarginLeft(), '88px')
+      assert.equal(readLeftInset(), '88px')
+    } finally {
+      globalThis.ResizeObserver = prevRO
+      win.ResizeObserver = prevWinRO
+      await act(async () => {
+        rootA.unmount()
+        rootB.unmount()
+      })
+    }
+  })
+})

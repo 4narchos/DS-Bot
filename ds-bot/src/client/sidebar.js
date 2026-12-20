@@ -1078,9 +1078,10 @@ export function TeamSidebar(props) {
     const m = modeRef.current
     const state = slideRef.current
     if (typeof document === 'undefined' || !chatRoom.isLeftOwner(roomOwner.current) || (m !== 'open' && m !== 'rail') || activeDrag.current || state?.springs?.isRunning()) return
-    const panel = document.querySelector?.('.bt-leftcol')
+    const panel = leftColRef.current
+    if (!panel || panel.isConnected === false || panel.hasAttribute?.('data-leaving')) return
     const column = document.querySelector?.('[data-bt-center]')
-    if (!panel || !column) return
+    if (!column) return
     const current = parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0
     const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current)
     if (next - current < 0.5) return
@@ -1299,7 +1300,11 @@ export function TeamSidebar(props) {
     if (typeof document === 'undefined' || (mode !== 'open' && mode !== 'rail')) return
     correctRoom()
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(correctRoom) : null
-    if (observer) for (const el of document.querySelectorAll('.bt-leftcol,[data-bt-center]')) observer.observe(el)
+    if (observer) {
+      if (leftColRef.current) observer.observe(leftColRef.current)
+      const center = document.querySelector?.('[data-bt-center]')
+      if (center) observer.observe(center)
+    }
     // The host can fold its sidebar track after this paint; recheck once it settles.
     const timer = setTimeout(correctRoom, 500)
     return () => {

@@ -85282,9 +85282,10 @@ function TeamSidebar(props) {
     const m = modeRef.current;
     const state = slideRef.current;
     if (typeof document === "undefined" || !chatRoom.isLeftOwner(roomOwner.current) || m !== "open" && m !== "rail" || activeDrag.current || state?.springs?.isRunning()) return;
-    const panel = document.querySelector?.(".bt-leftcol");
+    const panel = leftColRef.current;
+    if (!panel || panel.isConnected === false || panel.hasAttribute?.("data-leaving")) return;
     const column = document.querySelector?.("[data-bt-center]");
-    if (!panel || !column) return;
+    if (!column) return;
     const current2 = parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0;
     const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current2);
     if (next - current2 < 0.5) return;
@@ -85480,7 +85481,11 @@ function TeamSidebar(props) {
     if (typeof document === "undefined" || mode !== "open" && mode !== "rail") return;
     correctRoom();
     const observer2 = typeof ResizeObserver === "function" ? new ResizeObserver(correctRoom) : null;
-    if (observer2) for (const el of document.querySelectorAll(".bt-leftcol,[data-bt-center]")) observer2.observe(el);
+    if (observer2) {
+      if (leftColRef.current) observer2.observe(leftColRef.current);
+      const center = document.querySelector?.("[data-bt-center]");
+      if (center) observer2.observe(center);
+    }
     const timer3 = setTimeout(correctRoom, 500);
     return () => {
       observer2?.disconnect();
