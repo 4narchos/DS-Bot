@@ -66,6 +66,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
   // cannot roll back either live cache entries or revision-scoped dimension provenance.
   const keyGenerations = new Map()
   const deferredKeyCounts = new Map()
+  const invalidationListeners = new Map()
   const MAX_KEY_GEN_ENTRIES = 2048
   let nextGen = 0
   let totalBytes = 0
@@ -115,8 +116,9 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       return prev.gen
     }
     const gen = ++nextGen
+    const lastInvalidatedGen = prev?.lastInvalidatedGen ?? 0
     if (prev) keyGenerations.delete(key)
-    keyGenerations.set(key, { gen, fp, rev })
+    keyGenerations.set(key, { gen, fp, rev, lastInvalidatedGen })
     pruneKeyGenerations(key)
     return gen
   }
@@ -206,9 +208,28 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     has(key) { return entries.has(key) },
     peek(key) { return entries.get(key)?.url ?? null },
     getGen(key) { return keyGenerations.get(key)?.gen ?? 0 },
+    getInvalidatedGen(key) { return keyGenerations.get(key)?.lastInvalidatedGen ?? 0 },
+    peekGen(key, url = null) {
+      const entry = entries.get(key)
+      if (url !== null) {
+        if (entry && entry.url === url) return entry.gen ?? 0
+        return getDeferred(url, key)?.gen ?? null
+      }
+      return entry?.gen ?? 0
+    },
     isInvalidated(key) {
       const entry = keyGenerations.get(key)
       return Boolean(entry && entry.fp === null)
+    },
+    subscribeInvalidation(key, listener) {
+      if (!key || typeof listener !== 'function') return () => {}
+      let bucket = invalidationListeners.get(key)
+      if (!bucket) { bucket = new Set(); invalidationListeners.set(key, bucket) }
+      bucket.add(listener)
+      return () => {
+        bucket.delete(listener)
+        if (bucket.size === 0 && invalidationListeners.get(key) === bucket) invalidationListeners.delete(key)
+      }
     },
     peekRev(key, url = null) {
       const entry = entries.get(key)
@@ -238,7 +259,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         removeDeferred(existing)
         touch(key, existing)
         byUrl.set(url, existing)
-        bumpKeyGen(key, existing.url, nextRev)
+        existing.gen = bumpKeyGen(key, existing.url, nextRev)
         evictIfNeeded(key)
         return existing.url
       }
@@ -257,12 +278,12 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         revived.evicted = false
         entry = revived
       } else {
-        entry = { key, url, bytes: cost, isBlob, rev: nextRev, refs: 0, evicted: false }
+        entry = { key, url, bytes: cost, isBlob, rev: nextRev, gen: 0, refs: 0, evicted: false }
       }
       entries.set(key, entry)
       byUrl.set(url, entry)
       totalBytes += cost
-      bumpKeyGen(key, entry.url, nextRev)
+      entry.gen = bumpKeyGen(key, entry.url, nextRev)
       evictIfNeeded(key)
       return entry.url
     },
@@ -305,8 +326,12 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       const prev = keyGenerations.get(key)
       const gen = ++nextGen
       if (prev) keyGenerations.delete(key)
-      keyGenerations.set(key, { gen, fp: null, rev: null })
+      keyGenerations.set(key, { gen, fp: null, rev: null, lastInvalidatedGen: gen })
       pruneKeyGenerations(key)
+      const listeners = invalidationListeners.get(key)
+      if (listeners && listeners.size > 0) {
+        for (const listener of Array.from(listeners)) listener()
+      }
       return gen
     },
     clear() {

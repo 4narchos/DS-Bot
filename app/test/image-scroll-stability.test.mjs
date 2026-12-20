@@ -2077,6 +2077,130 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
       act(() => { errDimImg.dispatchEvent({ type: 'error', bubbles: false }) })
       assert.deepEqual(imageSizeCache.get(errDimKey), { width: 900, height: 300 }, 'stale rev-A onError preserves evicted rev-B dimensions')
       mErrDim.unmount()
+
+      // Idle mounted WorkspaceImage, DeliveredImage, and UserImageThumb consumers hide immediately on invalidate().
+      const idleWsKey = 'md-img:s-ws-idle-inv::img/idle.png'
+      previewImageCache.set(idleWsKey, { url: `data:image/png;base64,${dataPng}`, bytes: dataPng.length, isBlob: false, rev: 'i1' })
+      globalThis.__imgScrollCall = async () => ({ unchanged: true, rev: 'i1' })
+      const mIdleWs = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-idle-inv' } },
+        h(MarkdownImage, { src: 'img/idle.png', alt: 'idle' })))
+      await flush()
+      assert.ok(mIdleWs.host.querySelector('img'), 'idle WorkspaceImage renders initially')
+      act(() => { previewImageCache.invalidate(idleWsKey) })
+      assert.equal(mIdleWs.host.querySelector('img'), null, 'idle WorkspaceImage hides immediately on invalidate')
+      mIdleWs.unmount()
+
+      const idleDelKey = 'delivered:s-del-idle-inv:20:0'
+      previewImageCache.set(idleDelKey, { url: 'blob:http://localhost/idle-del', bytes: 10, isBlob: true, rev: 'd1' })
+      globalThis.__imgScrollCall = async () => ({ unchanged: true, name: 'idle.png', mime: 'image/png', size: 10, version: 'd1' })
+      const mIdleDel = mount(h(DeliveredImage, { card: h('div', null, 'idle.png'), actionUrl: 'present://file?sessionId=s-del-idle-inv&seq=20&index=0', name: 'idle.png', description: '' }))
+      await flush()
+      assert.ok(mIdleDel.host.querySelector('img'), 'idle DeliveredImage renders initially')
+      act(() => { previewImageCache.invalidate(idleDelKey) })
+      assert.equal(mIdleDel.host.querySelector('img'), null, 'idle DeliveredImage hides immediately on invalidate')
+      mIdleDel.unmount()
+
+      const idleUserKey = 's-u-idle-inv::::a2:p'
+      previewImageCache.set(idleUserKey, { url: 'blob:http://localhost/idle-user', bytes: 10, isBlob: true, rev: 'u1' })
+      const mIdleUser = mount(h(UserImageThumb, {
+        sessionId: 's-u-idle-inv',
+        attachment: { attachmentId: 'a2', name: 'idle.png' },
+        loadImage: async () => null,
+      }))
+      await flush()
+      assert.ok(mIdleUser.host.querySelector('img'), 'idle UserImageThumb renders initially')
+      act(() => { previewImageCache.invalidate(idleUserKey) })
+      assert.equal(mIdleUser.host.querySelector('img'), null, 'idle UserImageThumb hides immediately on invalidate')
+      mIdleUser.unmount()
+
+      // Cold-load positive-first / 403-or-404-second fails closed and hides the sibling instance;
+      // a stale pre-tombstone 403 does not wipe a newer Retry generation.
+      const pfWsKey = 'md-img:s-ws-pos-first::img/pf.png'
+      const pfWsHandlers = []
+      globalThis.__imgScrollCall = () => new Promise((resolve, reject) => { pfWsHandlers.push({ resolve, reject }) })
+      const mPfWs1 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-pos-first' } },
+        h(MarkdownImage, { src: 'img/pf.png', alt: 'pf-1' })))
+      const mPfWs2 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-pos-first' } },
+        h(MarkdownImage, { src: 'img/pf.png', alt: 'pf-2' })))
+      const mPfWsStale = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-pos-first' } },
+        h(MarkdownImage, { src: 'img/pf.png', alt: 'pf-stale' })))
+      await flush()
+      pfWsHandlers[0].resolve({ mime: 'image/png', bytes: dataPng, rev: 'r1' })
+      await flush()
+      assert.ok(mPfWs1.host.querySelector('img'), 'positive cold response renders first')
+      pfWsHandlers[1].reject(Object.assign(new Error('forbidden'), { code: 'bot/forbidden' }))
+      await flush()
+      assert.equal(previewImageCache.has(pfWsKey), false, 'later cold 403 invalidates positive-first WorkspaceImage')
+      assert.equal(mPfWs1.host.querySelector('img'), null, 'positive-first WorkspaceImage hides immediately on later cold 403')
+      // Simulate user clicking Retry after tombstone and restoring access.
+      const retryBtn = mPfWs2.host.querySelector('.dsb-md-img-retry')
+      assert.ok(retryBtn, 'revoked cold WorkspaceImage offers Retry')
+      act(() => { retryBtn.dispatchEvent({ type: 'click', bubbles: true }) })
+      await flush()
+      pfWsHandlers[3].resolve({ mime: 'image/png', bytes: dataPng, rev: 'r2' })
+      await flush()
+      assert.equal(previewImageCache.peekRev(pfWsKey), 'r2', 'Retry after tombstone loads fresh r2')
+      pfWsHandlers[2].reject(Object.assign(new Error('forbidden'), { code: 'bot/forbidden' }))
+      await flush()
+      assert.equal(previewImageCache.peekRev(pfWsKey), 'r2', 'pre-tombstone stale 403 does not wipe newer Retry r2')
+      mPfWs1.unmount()
+      mPfWs2.unmount()
+      mPfWsStale.unmount()
+
+      const pfDelKey = 'delivered:s-del-pos-first:21:0'
+      const pfDelHandlers = []
+      globalThis.__imgScrollCall = () => new Promise((resolve, reject) => { pfDelHandlers.push({ resolve, reject }) })
+      const pfDelProps = { card: h('div', null, 'pf.png'), actionUrl: 'present://file?sessionId=s-del-pos-first&seq=21&index=0', name: 'pf.png', description: '' }
+      const mPfDel1 = mount(h(DeliveredImage, pfDelProps))
+      const mPfDel2 = mount(h(DeliveredImage, pfDelProps))
+      await flush()
+      const pfSize = Buffer.from(dataPng, 'base64').byteLength
+      pfDelHandlers[0].resolve({ name: 'pf.png', mime: 'image/png', bytes: dataPng, size: pfSize, offset: 0, nextOffset: pfSize, done: true, version: 'v1' })
+      await flush()
+      assert.ok(mPfDel1.host.querySelector('img'), 'positive DeliveredImage cold load renders first')
+      pfDelHandlers[1].reject(Object.assign(new Error('not found'), { code: 'bot/not-found' }))
+      await flush()
+      assert.equal(previewImageCache.has(pfDelKey), false, 'later cold 404 invalidates positive-first DeliveredImage')
+      assert.equal(mPfDel1.host.querySelector('img'), null, 'positive-first DeliveredImage hides immediately on later cold 404')
+      mPfDel1.unmount()
+      mPfDel2.unmount()
+
+      // peekGen preserves each deferred entry's own generation when a newer replacement lands,
+      // and DeliveredImage clears stale v1 dims on cold v2 reload while rejecting stale v1 onLoad.
+      const pgKey = 'delivered:s-del-pg:22:0'
+      const pgUrl1 = 'blob:http://localhost/pg-v1'
+      const pgUrl2 = 'blob:http://localhost/pg-v2'
+      previewImageCache.set(pgKey, { url: pgUrl1, bytes: 10, isBlob: true, rev: 'v1' })
+      const pgGen1 = previewImageCache.peekGen(pgKey, pgUrl1)
+      const relPg1 = previewImageCache.acquire(pgKey, pgUrl1)
+      previewImageCache.set(pgKey, { url: pgUrl2, bytes: 10, isBlob: true, rev: 'v2' })
+      assert.equal(previewImageCache.peekGen(pgKey, pgUrl1), pgGen1, 'deferred v1 retains its original creation gen')
+      assert.notEqual(previewImageCache.peekGen(pgKey, pgUrl2), pgGen1, 'live v2 has a newer gen')
+      relPg1()
+
+      const coldDimKey = 'delivered:s-del-cold-dim:23:0'
+      previewImageCache.set(coldDimKey, { url: 'blob:http://localhost/cd-v1', bytes: 10, isBlob: true, rev: 'v1' })
+      globalThis.__imgScrollCall = () => new Promise(() => {})
+      const mCd1 = mount(h(DeliveredImage, { card: h('div', null, 'cd.png'), actionUrl: 'present://file?sessionId=s-del-cold-dim&seq=23&index=0', name: 'cd.png', description: '' }))
+      await flush()
+      previewImageCache.set(coldDimKey, { url: 'blob:http://localhost/cd-v2', bytes: 10, isBlob: true, rev: 'v2' })
+      imageSizeCache.set(coldDimKey, 900, 300, 'v2')
+      previewImageCache.delete(coldDimKey)
+      const cdImg = mCd1.host.querySelector('img')
+      assert.ok(cdImg)
+      Object.defineProperty(cdImg, 'naturalWidth', { value: 111, configurable: true })
+      Object.defineProperty(cdImg, 'naturalHeight', { value: 222, configurable: true })
+      act(() => { cdImg.dispatchEvent({ type: 'load', bubbles: false }) })
+      assert.deepEqual(imageSizeCache.get(coldDimKey), { width: 900, height: 300 }, 'stale DeliveredImage v1 onLoad does not overwrite evicted v2 dims')
+      mCd1.unmount()
+
+      const coldReloadSize = Buffer.from(dataPng, 'base64').byteLength
+      globalThis.__imgScrollCall = async () => ({ name: 'cd.png', mime: 'image/png', bytes: dataPng, size: coldReloadSize, offset: 0, nextOffset: coldReloadSize, done: true, version: 'v3' })
+      const mCd2 = mount(h(DeliveredImage, { card: h('div', null, 'cd.png'), actionUrl: 'present://file?sessionId=s-del-cold-dim&seq=23&index=0', name: 'cd.png', description: '' }))
+      await flush()
+      assert.equal(imageSizeCache.peek(coldDimKey), null, 'cold v3 reload clears stale evicted v2 dims')
+      assert.equal(mCd2.host.querySelector('img')?.getAttribute('width'), null, 'cold v3 image does not render stale v2 width')
+      mCd2.unmount()
     } finally {
       URL.createObjectURL = prevCreateUrl
     }

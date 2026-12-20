@@ -212,6 +212,11 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       effectReleaseRef.current()
       effectReleaseRef.current = fn
     }
+    const unsubInvalidation = previewImageCache.subscribeInvalidation(cacheKey, () => {
+      if (controller.signal.aborted) return
+      setRelease(() => {})
+      setState(prev => (prev.status === 'error' && !prev.src ? prev : { status: 'error', src: undefined, gen: undefined }))
+    })
     const payload = { sessionId, path, ...(botId ? { botId } : {}) }
     const syncToLive = () => {
       const live = previewImageCache.get(cacheKey)
@@ -291,7 +296,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
             if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true, knownRev, reqGen)
           })
         }
-        return () => { controller.abort(); setRelease(() => {}) }
+        return () => { unsubInvalidation(); controller.abort(); setRelease(() => {}) }
       }
     }
     const reqGen = previewImageCache.getGen(cacheKey)
@@ -300,13 +305,15 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       if (!controller.signal.aborted) bindResult(result, false, undefined, reqGen)
     }).catch((error) => {
       if (controller.signal.aborted) return
-      if (isAccessRevokedError(error) && previewImageCache.getGen(cacheKey) === reqGen) {
+      // Fail closed on cold-load access revocation unless a newer invalidation tombstone already
+      // superseded this request cohort (so a sibling's earlier positive load cannot mask 403/404).
+      if (isAccessRevokedError(error) && previewImageCache.getInvalidatedGen(cacheKey) <= reqGen) {
         previewImageCache.invalidate(cacheKey)
         imageSizeCache.delete(cacheKey)
       }
       setState({ status: 'error', src: undefined, gen: undefined })
     })
-    return () => { controller.abort(); setRelease(() => {}) }
+    return () => { unsubInvalidation(); controller.abort(); setRelease(() => {}) }
   }, [cacheKey, sessionId, botId, path, attempt])
 
   if (state.status === 'loading') {
