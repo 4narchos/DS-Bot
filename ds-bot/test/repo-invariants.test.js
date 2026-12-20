@@ -298,6 +298,8 @@ test('PR hygiene validator enforces branch naming, human-only authorship, and no
   assert.ok(aiErrors.length >= 5, `expected author + email + committer + co-author rejections, got: ${aiErrors}`)
 
   assert.equal(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'feat/foo', isReleasePr: false }).length, 1)
+  assert.equal(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'release/not-a-release', isReleasePr: false }).length, 1)
+  assert.equal(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'chore/release-notes-cleanup', isReleasePr: false }).length, 1)
   assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'main', isReleasePr: true }), [])
   assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'chore/merge-main-0.4.14' }), [])
   assert.deepEqual(validateChangelogGuard({ changedFiles: ['CHANGELOG.md'], baseBranch: 'dev', branch: 'chore/release-0.4.15' }), [])

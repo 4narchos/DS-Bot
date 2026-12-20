@@ -83,17 +83,9 @@ function RiskConfirmDialog({ preset, busy, error, onConfirm, onCancel }) {
   const titleId = useId()
   const descId = useId()
   const cancelRef = useRef(null)
-  const previousFocus = useRef(null)
 
   useEffect(() => {
-    if (!preset) return undefined
-    setAck(false)
-    previousFocus.current = typeof document !== 'undefined' ? document.activeElement : null
-    cancelRef.current?.focus?.()
-    return () => {
-      const prev = previousFocus.current
-      if (prev && prev.isConnected && typeof prev.focus === 'function') prev.focus()
-    }
+    if (preset) setAck(false)
   }, [preset])
 
   if (!shown) return null

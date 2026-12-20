@@ -480,11 +480,16 @@ jobs:
           PR_HEAD_REF: ${{ github.head_ref }}
           PR_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RELEASE_PR: ${{ needs.changes.outputs.release_pr }}
         run: |
+          args=(--branch "$PR_HEAD_REF" --base-branch "$PR_BASE_REF")
+          if [ "$RELEASE_PR" = "true" ]; then
+            args+=(--release)
+          fi
           if git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then
-            node scripts/check-pr-hygiene.mjs --base HEAD^1 --head HEAD^2 --branch "$PR_HEAD_REF" --base-branch "$PR_BASE_REF"
+            node scripts/check-pr-hygiene.mjs --base HEAD^1 --head HEAD^2 "${args[@]}"
           else
-            node scripts/check-pr-hygiene.mjs --base "$PR_BASE_SHA" --head HEAD --branch "$PR_HEAD_REF" --base-branch "$PR_BASE_REF"
+            node scripts/check-pr-hygiene.mjs --base "$PR_BASE_SHA" --head HEAD "${args[@]}"
           fi
 
   app:

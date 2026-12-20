@@ -51,7 +51,7 @@ export function validateCommitAuthorship(commits = []) {
   return errors
 }
 
-const RELEASE_OR_BACKMERGE_BRANCH_RE = /^(?:main|chore\/(?:merge-main-|release-)|release\/)/i
+const RELEASE_OR_BACKMERGE_BRANCH_RE = /^(?:main|chore\/(?:merge-main-|release-v?\d+\.\d+\.\d+))/i
 
 export function validateChangelogGuard({ changedFiles = [], baseBranch = 'dev', branch = '', isReleasePr = false } = {}) {
   const errors = []
@@ -74,7 +74,7 @@ export function evaluatePrHygiene({ branch = '', baseBranch = 'dev', changedFile
 }
 
 function readGitState(cwd, { baseRef, headRef = 'HEAD', branchOverride = '' } = {}) {
-  const git = (args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+  const git = (args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim()
   let branch = String(branchOverride ?? '').trim()
   if (!branch) {
     branch = git(['rev-parse', '--abbrev-ref', headRef])
