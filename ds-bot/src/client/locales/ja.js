@@ -3900,6 +3900,7 @@ export const JA = {
   "Title": "タイトル",
   "Owner": "担当",
   "Plugin": "プラグイン",
+  "Reading session history timed out. Try again.": "セッション履歴の読み込みがタイムアウトしました。もう一度お試しください。",
 }
 
 export const HOST_ERRORS_JA = [
