@@ -2635,6 +2635,11 @@ var init_zh = __esm({
       "Server URL": "服务地址",
       "Tool prefixes": "工具前缀",
       "Plugin registries": "插件收录仓库",
+      "Community registries": "社区插件源",
+      "Search plugins…": "搜索插件…",
+      "All sources": "全部来源",
+      "Official": "官方",
+      "Show more ({count})": "显示更多（剩余 {count} 个）",
       "Official registry": "官方收录仓库",
       "Registry name": "仓库名称",
       "Add source": "添加来源",
@@ -7080,6 +7085,11 @@ var init_ja = __esm({
       "Server URL": "サーバー URL",
       "Tool prefixes": "ツール プレフィックス",
       "Plugin registries": "プラグイン レジストリ",
+      "Community registries": "コミュニティ レジストリ",
+      "Search plugins…": "プラグインを検索…",
+      "All sources": "すべてのソース",
+      "Official": "公式",
+      "Show more ({count})": "さらに表示（残り {count} 件）",
       "Official registry": "公式レジストリ",
       "Registry name": "レジストリ名",
       "Add source": "ソースを追加",
@@ -11796,6 +11806,11 @@ var init_ko = __esm({
       "Server URL": "서버 URL",
       "Tool prefixes": "도구 접두사",
       "Plugin registries": "플러그인 레지스트리",
+      "Community registries": "커뮤니티 레지스트리",
+      "Search plugins…": "플러그인 검색…",
+      "All sources": "모든 소스",
+      "Official": "공식",
+      "Show more ({count})": "더 보기 ({count}개 남음)",
       "Official registry": "공식 레지스트리",
       "Registry name": "레지스트리 이름",
       "Add source": "소스 추가",
@@ -16513,6 +16528,11 @@ var init_es = __esm({
       "Server URL": "URL del servidor",
       "Tool prefixes": "Prefijos de herramientas",
       "Plugin registries": "Registros de plugins",
+      "Community registries": "Registros de la comunidad",
+      "Search plugins…": "Buscar plugins…",
+      "All sources": "Todas las fuentes",
+      "Official": "Oficial",
+      "Show more ({count})": "Mostrar más ({count})",
       "Official registry": "Registro oficial",
       "Registry name": "Nombre del registro",
       "Add source": "Añadir origen",
@@ -21186,6 +21206,11 @@ var init_fr = __esm({
       "Server URL": "URL du serveur",
       "Tool prefixes": "Préfixes d’outils",
       "Plugin registries": "Registres d’extensions",
+      "Community registries": "Registres communautaires",
+      "Search plugins…": "Rechercher des extensions…",
+      "All sources": "Toutes les sources",
+      "Official": "Officiel",
+      "Show more ({count})": "Afficher plus ({count})",
       "Official registry": "Registre officiel",
       "Registry name": "Nom du registre",
       "Add source": "Ajouter une source",
@@ -25902,6 +25927,11 @@ var init_de = __esm({
       "Server URL": "Server-URL",
       "Tool prefixes": "Tool-Präfixe",
       "Plugin registries": "Plugin-Register",
+      "Community registries": "Community-Register",
+      "Search plugins…": "Plugins suchen…",
+      "All sources": "Alle Quellen",
+      "Official": "Offiziell",
+      "Show more ({count})": "Mehr anzeigen ({count})",
       "Official registry": "Offizielles Register",
       "Registry name": "Registername",
       "Add source": "Quelle hinzufügen",
@@ -45386,6 +45416,19 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-plg-cats button{height:28px;padding:0 12px;border:0;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-plg-cats button:hover{background:var(--bt-active)}
 .bt-plg-cats button[aria-pressed=true]{background:var(--bt-ink);color:var(--bt-main)}
+.bt-plg-toolbar{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}
+.bt-plg-search{position:relative;flex:1 1 220px;min-width:180px;max-width:340px;display:flex;align-items:center}
+.bt-plg-search-icon{position:absolute;left:10px;width:14px;height:14px;color:var(--bt-ink-3);pointer-events:none;display:inline-flex;align-items:center;justify-content:center}
+.bt-plg-search-icon svg{width:14px;height:14px}
+.bt-plg-search-input{width:100%;height:32px;padding:0 28px 0 30px;border-radius:8px;font-size:13px;-webkit-appearance:none;appearance:none}
+.bt-plg-search-input::-webkit-search-cancel-button,.bt-plg-search-input::-webkit-search-decoration{display:none}
+.bt-plg-search-clear{position:absolute;right:4px;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:none;color:var(--bt-ink-3);font:inherit;font-size:15px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-plg-search-clear:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-plg-sources{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+.bt-plg-sources button{height:28px;padding:0 10px;border:0;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink-2);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-plg-sources button:hover{background:var(--bt-active);color:var(--bt-ink)}
+.bt-plg-sources button[aria-pressed=true]{background:var(--bt-ink);color:var(--bt-main)}
+.bt-plg-more{display:flex;justify-content:center;margin-top:4px}
 .bt-plg-engine-link{flex:none;display:inline-flex;align-items:center;gap:3px;min-height:28px;border:0;border-radius:6px;background:none;padding:0 6px;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-plg-engine-link:hover{color:var(--bt-ink);background:var(--bt-hover)}
 .bt-plg-engine-link svg{width:12px;height:12px}
@@ -45435,11 +45478,11 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-plg-grid>.bt-plg-tile{margin:0;padding:12px 14px;border:.5px solid var(--bt-glass-rim);border-radius:12px;background:var(--bt-card);box-shadow:var(--bt-card-shadow)}
 .bt-plg-grid>.bt-plg-tile .bt-plg-sub{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;text-wrap:pretty}
 .bt-plg-grid>.bt-plg-tile:hover{border-color:var(--bt-line-2);background:color-mix(in srgb,var(--bt-hover) 40%,var(--bt-card))}
-@container (max-width:520px){.bt-plg-grid{grid-template-columns:minmax(0,1fr)}.bt-plg-stage-body{flex-wrap:wrap;gap:12px}.bt-plg-stage-main{flex:1 1 220px}.bt-plg-stage-end{margin-left:auto}.bt-plg-stage-alert{flex-wrap:wrap}}
+@container (max-width:520px){.bt-plg-grid{grid-template-columns:minmax(0,1fr)}.bt-plg-stage-body{flex-wrap:wrap;gap:12px}.bt-plg-stage-main{flex:1 1 220px}.bt-plg-stage-end{margin-left:auto}.bt-plg-stage-alert{flex-wrap:wrap}.bt-plg-search{max-width:none}.bt-plg-sources{margin-left:0}}
 .bt-plg-tile{position:relative;overflow:hidden;box-sizing:border-box;display:flex;align-items:center;gap:12px;min-height:60px;padding:12px 14px;border-radius:12px;transition:background-color .12s ease,border-color .12s ease}
 .bt-plg-tile:hover{background:color-mix(in srgb,var(--bt-hover) 55%,transparent)}
 .bt-plg-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
-:is(.bt-plg-main,.bt-plg-cats button,.bt-plg-summary,.bt-plg-btn,.bt-plg-engine-link,.bt-plg-all):focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+:is(.bt-plg-main,.bt-plg-cats button,.bt-plg-sources button,.bt-plg-search-clear,.bt-plg-summary,.bt-plg-btn,.bt-plg-engine-link,.bt-plg-all):focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-plg-icon{--bt-mark-ink:var(--bt-ink);flex:none;width:36px;height:36px;display:inline-flex;align-items:center;justify-content:center;border-radius:10px;background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
 .bt-plg-icon svg{width:22px;height:22px;transition:filter .6s ease,opacity .6s ease}
 .bt-plg-mono{width:22px;height:22px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:12px;font-weight:600;line-height:1;filter:hue-rotate(calc(var(--bt-hue,0)*1deg));transition:filter .6s ease,opacity .6s ease}
@@ -45455,6 +45498,7 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-plg-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-plg-name .bt-tag{flex:none}
 .bt-plg-sub{font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-plg-meta{font-size:11px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
 .bt-plg-tile[data-error] .bt-plg-sub{color:var(--bt-danger)}
 .bt-plg-tile[data-warn] .bt-plg-sub{color:var(--bt-warn)}
 .bt-plg-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:72px;height:28px;padding:0 14px;border:0;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
@@ -96127,14 +96171,130 @@ var ModularPluginMark = () => svg2(
   (0, import_react92.createElement)("path", { d: "M12 4.6 18.4 8.3v7.4L12 19.4l-6.4-3.7V8.3L12 4.6Z", stroke: "#6366F1", strokeWidth: 1.6, strokeLinejoin: "round" }),
   (0, import_react92.createElement)("path", { d: "M12 12v7.4M5.6 8.3 12 12l6.4-3.7", stroke: "#6366F1", strokeWidth: 1.4, strokeLinejoin: "round" })
 );
+var StarboardMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M6.5 16.5 11.5 7.5l6 4.5-5 5.5-6-1Z", stroke: "#6366F1", strokeWidth: 1.45, strokeLinejoin: "round" }),
+  (0, import_react92.createElement)("path", { d: "m12 4.2.9 2.3 2.4.9-2.4.9-.9 2.3-.9-2.3-2.4-.9 2.4-.9.9-2.3Z", fill: "#F59E0B" }),
+  (0, import_react92.createElement)("circle", { cx: 6.5, cy: 16.5, r: 2, fill: "#10B981" }),
+  (0, import_react92.createElement)("circle", { cx: 17.5, cy: 12, r: 1.9, fill: "#3B82F6" }),
+  (0, import_react92.createElement)("circle", { cx: 12.5, cy: 17.5, r: 1.8, fill: "#8B5CF6" })
+);
+var ThreadMapMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M6.5 5.5v13M6.5 9.5h4.5a3 3 0 0 1 3 3v3a3 3 0 0 0 3 3", stroke: "#0EA5E9", strokeWidth: 1.65, strokeLinecap: "round" }),
+  (0, import_react92.createElement)("circle", { cx: 6.5, cy: 5.5, r: 2.1, fill: "#2563EB" }),
+  (0, import_react92.createElement)("circle", { cx: 6.5, cy: 18.5, r: 2.1, fill: "#10B981" }),
+  (0, import_react92.createElement)("circle", { cx: 17, cy: 18.5, r: 2.1, fill: "#6366F1" }),
+  (0, import_react92.createElement)("circle", { cx: 14, cy: 12.5, r: 1.7, fill: "#0EA5E9" })
+);
+var HeadbotMark = () => svg2(
+  (0, import_react92.createElement)("rect", { x: 8.5, y: 4, width: 7, height: 5.5, rx: 1.8, stroke: "#4F46E5", strokeWidth: 1.55 }),
+  (0, import_react92.createElement)("path", { d: "M12 9.5v3.2M6.5 15.2v-2.5h11v2.5", stroke: "#6366F1", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round" }),
+  (0, import_react92.createElement)("rect", { x: 3.5, y: 15.2, width: 6, height: 4.8, rx: 1.6, fill: "#10B981" }),
+  (0, import_react92.createElement)("rect", { x: 14.5, y: 15.2, width: 6, height: 4.8, rx: 1.6, fill: "#0EA5E9" })
+);
+var EnhanceMark = () => svg2(
+  (0, import_react92.createElement)("rect", { x: 4, y: 4, width: 12.5, height: 16, rx: 2.5, stroke: "#2563EB", strokeWidth: 1.55 }),
+  (0, import_react92.createElement)("path", { d: "M7.2 8.8h6M7.2 12.2h4.5M7.2 15.6h3.5", stroke: "#3B82F6", strokeWidth: 1.5, strokeLinecap: "round" }),
+  (0, import_react92.createElement)("path", { d: "m18 11.2.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z", fill: "#F59E0B" })
+);
+var ReflexMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M5 12a7 7 0 0 1 12.2-4.7M19 12a7 7 0 0 1-12.2 4.7", stroke: "#0EA5E9", strokeWidth: 1.55, strokeLinecap: "round" }),
+  (0, import_react92.createElement)("path", { d: "M13 6.5 8.8 12.5h3.4L11 17.5l4.2-6h-3.4L13 6.5Z", fill: "#F59E0B", stroke: "#D97706", strokeWidth: 0.9, strokeLinejoin: "round" })
+);
+var ChannelMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M4.5 6.8A2.8 2.8 0 0 1 7.3 4h9.4a2.8 2.8 0 0 1 2.8 2.8v6.4a2.8 2.8 0 0 1-2.8 2.8H11l-4 3.5V16h-.3a2.2 2.2 0 0 1-2.2-2.2V6.8Z", stroke: "#10B981", strokeWidth: 1.6, strokeLinejoin: "round" }),
+  (0, import_react92.createElement)("path", { d: "M8.5 9.2h7M8.5 12.4h4.8", stroke: "#059669", strokeWidth: 1.6, strokeLinecap: "round" })
+);
+var ModelPanelMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M5 7h14M5 12h14M5 17h14", stroke: "#94A3B8", strokeWidth: 1.55, strokeLinecap: "round" }),
+  (0, import_react92.createElement)("circle", { cx: 9, cy: 7, r: 2.2, fill: "#4F46E5" }),
+  (0, import_react92.createElement)("circle", { cx: 15, cy: 12, r: 2.2, fill: "#0EA5E9" }),
+  (0, import_react92.createElement)("circle", { cx: 11, cy: 17, r: 2.2, fill: "#10B981" })
+);
+var ChartsMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M4.5 19h15", stroke: "#64748B", strokeWidth: 1.5, strokeLinecap: "round" }),
+  (0, import_react92.createElement)("rect", { x: 6, y: 12, width: 2.8, height: 5.5, rx: 1, fill: "#3B82F6" }),
+  (0, import_react92.createElement)("rect", { x: 10.6, y: 8.5, width: 2.8, height: 9, rx: 1, fill: "#6366F1" }),
+  (0, import_react92.createElement)("rect", { x: 15.2, y: 5.5, width: 2.8, height: 12, rx: 1, fill: "#10B981" })
+);
+var PomodoroMark = () => svg2(
+  (0, import_react92.createElement)("circle", { cx: 12, cy: 13, r: 7.2, stroke: "#EF4444", strokeWidth: 1.65 }),
+  (0, import_react92.createElement)("path", { d: "M9.5 3.5h5M12 13V9.2M12 13l2.6 1.8", stroke: "#F97316", strokeWidth: 1.65, strokeLinecap: "round", strokeLinejoin: "round" })
+);
+var TimezoneMark = () => svg2(
+  (0, import_react92.createElement)("circle", { cx: 12, cy: 12, r: 8.2, stroke: "#0EA5E9", strokeWidth: 1.6 }),
+  (0, import_react92.createElement)("path", { d: "M12 3.8a12 12 0 0 1 0 16.4M4.2 12h15.6", stroke: "#38BDF8", strokeWidth: 1.35 }),
+  (0, import_react92.createElement)("path", { d: "M12 7.8V12l3 1.8", stroke: "#2563EB", strokeWidth: 1.7, strokeLinecap: "round", strokeLinejoin: "round" })
+);
+var TrajectoryMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M4 15.5 8.2 10l3.6 3.5 4.2-6.5 4 4", stroke: "#6366F1", strokeWidth: 1.75, strokeLinecap: "round", strokeLinejoin: "round" }),
+  (0, import_react92.createElement)("circle", { cx: 8.2, cy: 10, r: 1.8, fill: "#0EA5E9" }),
+  (0, import_react92.createElement)("circle", { cx: 16, cy: 7, r: 1.8, fill: "#10B981" })
+);
+var LensMark = () => svg2(
+  (0, import_react92.createElement)("circle", { cx: 10.8, cy: 10.8, r: 6.2, stroke: "#7C3AED", strokeWidth: 1.65 }),
+  (0, import_react92.createElement)("path", { d: "m15.5 15.5 4 4", stroke: "#7C3AED", strokeWidth: 1.85, strokeLinecap: "round" }),
+  (0, import_react92.createElement)("circle", { cx: 10.8, cy: 10.8, r: 2.1, fill: "#0EA5E9" })
+);
+var GitTreeMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M7.5 6.5v11M16.5 8.5v2a3 3 0 0 1-3 3H7.5", stroke: "#F97316", strokeWidth: 1.7, strokeLinecap: "round" }),
+  (0, import_react92.createElement)("circle", { cx: 7.5, cy: 6.2, r: 2.1, fill: "#EA580C" }),
+  (0, import_react92.createElement)("circle", { cx: 7.5, cy: 17.8, r: 2.1, fill: "#10B981" }),
+  (0, import_react92.createElement)("circle", { cx: 16.5, cy: 7.5, r: 2.1, fill: "#3B82F6" })
+);
+var RepoXrayMark = () => svg2(
+  (0, import_react92.createElement)("rect", { x: 4, y: 4.5, width: 7.2, height: 15, rx: 1.8, stroke: "#4F46E5", strokeWidth: 1.55 }),
+  (0, import_react92.createElement)("rect", { x: 13.2, y: 4.5, width: 6.8, height: 6.5, rx: 1.8, fill: "#0EA5E9" }),
+  (0, import_react92.createElement)("rect", { x: 13.2, y: 13, width: 6.8, height: 6.5, rx: 1.8, fill: "#10B981" })
+);
+var VaultMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M12 3.8 18.8 6.5v5.3c0 4.2-2.8 7.5-6.8 8.7-4-1.2-6.8-4.5-6.8-8.7V6.5L12 3.8Z", stroke: "#2563EB", strokeWidth: 1.6, strokeLinejoin: "round" }),
+  (0, import_react92.createElement)("circle", { cx: 12, cy: 11, r: 1.8, fill: "#10B981" }),
+  (0, import_react92.createElement)("path", { d: "M12 12.8v2.6", stroke: "#10B981", strokeWidth: 1.7, strokeLinecap: "round" })
+);
+var DeckMark = () => svg2(
+  (0, import_react92.createElement)("rect", { x: 4.5, y: 6, width: 11.5, height: 13, rx: 2.2, stroke: "#6366F1", strokeWidth: 1.55 }),
+  (0, import_react92.createElement)("path", { d: "M9 4.2h8.2a2.2 2.2 0 0 1 2.2 2.2v10.5", stroke: "#0EA5E9", strokeWidth: 1.55, strokeLinecap: "round" })
+);
+var DivinationMark = () => svg2(
+  (0, import_react92.createElement)("path", { d: "M5.5 7h13M5.5 12h4.8M13.7 12h4.8M5.5 17h13", stroke: "#D97706", strokeWidth: 2, strokeLinecap: "round" })
+);
 var PLUGIN_MARKS = {
   "builtin:bot-browser": BotBrowserMark,
-  "builtin:readonly": ReadonlyBrowserMark
+  "builtin:readonly": ReadonlyBrowserMark,
+  "dsh:dsbot-starboard": StarboardMark,
+  "dsh:dsbot-thread-map": ThreadMapMark,
+  "dsh:ds-headbot": HeadbotMark,
+  "dsh:dsh-enhance": EnhanceMark,
+  "dsh:dsh-reflex": ReflexMark,
+  "dsh:dsbot-channel": ChannelMark,
+  "dsh:ds-bot-plugin-model-panel": ModelPanelMark,
+  "dsh:ds-bot-plugin-rhp-charts": ChartsMark,
+  "dsh:ds-bot-plugin-pomodoro-timer": PomodoroMark,
+  "dsh:ds-bot-plugin-timezone-guard": TimezoneMark,
+  "dsh:ds-bot-plugin-session-trajectory": TrajectoryMark,
+  "dsh:ds-bot-plugin-mcp-call-lens": LensMark,
+  "dsh:ds-bot-plugin-git-commit-tree": GitTreeMark,
+  "dsh:ds-bot-plugin-repo-xray": RepoXrayMark,
+  "dsh:ds-bot-bitwarden-secrets": VaultMark,
+  "dsh:ds-bot-plugin-adeck": DeckMark,
+  "dsh:ds-bot-plugin-divination": DivinationMark,
+  "mcp:grok-bot-bridge": ProtocolMark
 };
 var DOMAIN_HINT_RULES = [
+  [/(?:^|[-_:/\s])(git|commit|branch|diff)(?:$|[-_:/\s])/i, GitTreeMark],
+  [/(?:^|[-_:/\s])(chart|charts|graph|plot|metrics|usage)(?:$|[-_:/\s])/i, ChartsMark],
+  [/(?:^|[-_:/\s])(timer|pomodoro|focus|clock)(?:$|[-_:/\s])/i, PomodoroMark],
+  [/(?:^|[-_:/\s])(timezone|world[-_]?clock|tz)(?:$|[-_:/\s])/i, TimezoneMark],
+  [/(?:^|[-_:/\s])(secret|secrets|vault|bitwarden|password|key)(?:$|[-_:/\s])/i, VaultMark],
+  [/(?:^|[-_:/\s])(channel|im|gateway|qqbot|wechat|weixin|lark|feishu|dingtalk|telegram|slack)(?:$|[-_:/\s])/i, ChannelMark],
+  [/(?:^|[-_:/\s])(reflex|watchdog|wake|event|trigger)(?:$|[-_:/\s])/i, ReflexMark],
+  [/(?:^|[-_:/\s])(markdown|enhance|theme|annotation|editor)(?:$|[-_:/\s])/i, EnhanceMark],
+  [/(?:^|[-_:/\s])(trace|trajectory|timeline|thread[-_]?map)(?:$|[-_:/\s])/i, TrajectoryMark],
+  [/(?:^|[-_:/\s])(lens|xray|x-ray|search|inspect)(?:$|[-_:/\s])/i, LensMark],
+  [/(?:^|[-_:/\s])(model|models|provider|router)(?:$|[-_:/\s])/i, ModelPanelMark],
   [/(?:^|[-_:/\s])(acp|protocol|rpc|bridge)(?:$|[-_:/\s])/i, ProtocolMark],
-  [/(?:^|[-_:/\s])(team|swarm|multi[-_]?agent|agents?)(?:$|[-_:/\s])/i, TeamMark],
-  [/(?:^|[-_:/\s])(dev|debug|diag|devtools|developer|inspect)(?:$|[-_:/\s])/i, DevCodeMark],
+  [/(?:^|[-_:/\s])(team|swarm|multi[-_]?agent|agents?|headbot|starboard)(?:$|[-_:/\s])/i, TeamMark],
+  [/(?:^|[-_:/\s])(dev|debug|diag|devtools|developer)(?:$|[-_:/\s])/i, DevCodeMark],
   [/(?:^|[-_:/\s])(headless|cli|shell|daemon|runtime|terminal)(?:$|[-_:/\s])/i, TerminalMark]
 ];
 function hashHue(id) {
@@ -96145,7 +96305,7 @@ function hashHue(id) {
 function PluginMark({ plugin }) {
   if (!plugin) return null;
   const Known = PLUGIN_MARKS[plugin.id];
-  const trustedKnown = Known && (String(plugin.id ?? "").startsWith("builtin:") || !plugin.custom && (plugin.verified === true || plugin.sourceId === "official" || plugin.sourceId === "bundled"));
+  const trustedKnown = Known && (String(plugin.id ?? "").startsWith("builtin:") || !plugin.custom && (plugin.verified === true || plugin.sourceId === "official" || plugin.sourceId === "bundled" || plugin.sourceId === "installed"));
   if (trustedKnown) return (0, import_react92.createElement)(Known);
   if (plugin.custom) {
     const letter = String(plugin.name || plugin.id || "?").trim().slice(0, 1).toUpperCase();
@@ -96275,7 +96435,7 @@ function DelayedLoading({ children }) {
 // src/client/plugins-page.js
 var import_react94 = require("react");
 init_i18n();
-var PREVIEW_COUNT = 6;
+var DISCOVER_PAGE_SIZE = 24;
 var CATEGORIES2 = [
   ["all", "All"],
   ["browser", "Browser"],
@@ -96298,6 +96458,7 @@ var SLOT_CHOICES = [
   ["browser", "Browser slot"]
 ];
 var SAFE_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+-]+$/;
+var SAFE_QUOTED_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+&-]+$/;
 function pluginErrorText(raw) {
   if (!raw) return "";
   const text = String(raw).trim();
@@ -96318,8 +96479,31 @@ function safeExternalUrl(raw) {
 }
 function installCommandFor(plugin) {
   const value = String(plugin.installSpec || plugin.packageName || "").trim();
-  if (!value || !SAFE_CLI_SPEC_RE.test(value)) return null;
-  return `dsh plugin add ${value}`;
+  if (!value) return null;
+  if (SAFE_CLI_SPEC_RE.test(value)) return `dsh plugin add ${value}`;
+  if (SAFE_QUOTED_CLI_SPEC_RE.test(value)) return `dsh plugin add '${value}'`;
+  return null;
+}
+function sourceKeyOf(plugin) {
+  if (!plugin) return "official";
+  if (plugin.sourceId === "bundled" || plugin.sourceId === "official") return "official";
+  if (plugin.sourceId === "builtin" || plugin.sourceId === "installed" || plugin.sourceId === "runtime" || plugin.sourceId === "custom") return null;
+  return plugin.sourceId || null;
+}
+function pluginMatchesQuery(plugin, needle) {
+  if (!needle) return true;
+  const hay = [
+    pluginText(plugin, "name"),
+    pluginText(plugin, "description"),
+    plugin.name,
+    plugin.description,
+    plugin.author,
+    plugin.packageName,
+    plugin.id,
+    plugin.sourceName,
+    ...plugin.tags ?? []
+  ].filter(Boolean).join(" ").toLowerCase();
+  return hay.includes(needle);
 }
 function pluginKindLabel(kind) {
   if (kind === "builtin") return t("Built-in");
@@ -96569,11 +96753,12 @@ function PluginAction({ plugin, singleBrowser = false, managerAvailable, busyId,
     onChange: (next) => onToggle(plugin.id, next)
   });
 }
-function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, readOnly, onOpen, onActivateSlot, onInstall, onToggle, onCopy, onConsent }) {
+function PluginTile({ plugin, singleBrowser = false, showSourceMeta = false, managerAvailable, busyId, readOnly, onOpen, onActivateSlot, onInstall, onToggle, onCopy, onConsent }) {
   const name = pluginText(plugin, "name") || plugin.name || plugin.id;
   const desc = pluginText(plugin, "description") || plugin.description || "";
   const isActive = Boolean(plugin.slot ? plugin.active && plugin.desired !== false : plugin.installed && plugin.enabled);
   const externalBrowser = isExternalBrowserPlugin(plugin);
+  const isSidebarApp = !plugin.slot && Array.isArray(plugin.tags) && plugin.tags.includes("sidebar");
   const unsupportedPlatform = isUnsupportedPlatform(plugin);
   const unsupportedBlocked = unsupportedPlatform && !plugin.enabled && !plugin.active;
   const reservedCua = isReservedCuaPlugin(plugin);
@@ -96583,6 +96768,10 @@ function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, r
   const subtitle = unsupportedSuppressesConsentError ? t("Not supported on this platform.") : plugin.error ? pluginErrorText(plugin.error) : unsupportedPlatform ? t("Not supported on this platform.") : plugin.status === "restart-required" ? t("Restart required") : desc;
   const tone = plugin.status === "error" || plugin.status === "unavailable" && (plugin.installed || plugin.desired || plugin.error) || plugin.killed || plugin.status === "unverifiable" || unsupportedPlatform || plugin.error && !showConsentNeeded ? "error" : plugin.status === "restart-required" || showConsentNeeded ? "warn" : void 0;
   const blockedTag = plugin.killed || showConsentNeeded || plugin.status === "unverifiable" || unsupportedPlatform;
+  const metaParts = !plugin.installed && !plugin.slot && !blockedTag ? [
+    plugin.author || null,
+    showSourceMeta && sourceKeyOf(plugin) && sourceKeyOf(plugin) !== "official" ? plugin.sourceName || plugin.sourceId : null
+  ].filter(Boolean).join(" · ") : "";
   return (0, import_react94.createElement)(
     "div",
     {
@@ -96608,13 +96797,15 @@ function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, r
           { className: "bt-plg-name" },
           (0, import_react94.createElement)("span", { className: "bt-plg-label" }, name),
           externalBrowser && !blockedTag ? (0, import_react94.createElement)("span", { className: "bt-tag" }, t("External window")) : null,
+          isSidebarApp && !blockedTag && !plugin.custom ? (0, import_react94.createElement)("span", { className: "bt-tag" }, t("Sidebar")) : null,
           plugin.custom && !blockedTag ? (0, import_react94.createElement)("span", { className: "bt-tag" }, t("Added")) : null,
           plugin.killed ? (0, import_react94.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Stopped")) : null,
           showConsentNeeded ? (0, import_react94.createElement)("span", { className: "bt-tag", "data-tone": "warn" }, t("Approval needed")) : null,
           plugin.status === "unverifiable" ? (0, import_react94.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Unverifiable")) : null,
           !plugin.killed && !showConsentNeeded && plugin.status !== "unverifiable" && unsupportedPlatform ? (0, import_react94.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Not supported")) : null
         ),
-        subtitle ? (0, import_react94.createElement)("span", { className: "bt-plg-sub" }, subtitle) : null
+        subtitle ? (0, import_react94.createElement)("span", { className: "bt-plg-sub" }, subtitle) : null,
+        metaParts ? (0, import_react94.createElement)("span", { className: "bt-plg-meta" }, metaParts) : null
       )
     ),
     (0, import_react94.createElement)(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
@@ -96628,11 +96819,13 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
   const offSet = (0, import_react94.useMemo)(() => new Set(plugin.offFor ?? []), [plugin.offFor]);
   const homepageUrl = safeExternalUrl(plugin.homepage);
   const repoUrl = safeExternalUrl(plugin.repository);
+  const sourceLabel = sourceKeyOf(plugin) && sourceKeyOf(plugin) !== "official" ? plugin.sourceName || plugin.sourceId : null;
   const metaParts = [
     pluginKindLabel(plugin.kind),
     plugin.version ? `v${plugin.version}` : null,
     plugin.verified ? t("Verified") : null,
-    plugin.author || null
+    plugin.author || null,
+    sourceLabel
   ].filter(Boolean).join(" · ");
   const hasDetailRows = Boolean(
     plugin.slot === "browser" || plugin.packageName || plugin.installSpec && plugin.installSpec !== plugin.packageName || plugin.mcp?.url || plugin.mcp?.command || plugin.toolPrefixes?.length || homepageUrl || repoUrl || plugin.updatable && plugin.installed || plugin.removable
@@ -96997,7 +97190,37 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
         (0, import_react94.createElement)("input", { className: "bt-input", type: "url", "aria-label": t("Server URL"), disabled, value: sourceUrl, placeholder: "https://example.com/registry.json", onChange: (e) => setSourceUrl(e.target.value) }),
         (0, import_react94.createElement)("button", { type: "submit", className: "bt-soft bt-soft-sm", disabled: disabled || !sourceUrl.trim() }, t("Add source"))
       )
-    )
+    ),
+    ...(() => {
+      const addedUrls = new Set((view?.sources ?? []).map((s) => s.url));
+      const availablePresets = (view?.presetRegistries ?? []).filter((preset) => preset?.url && !addedUrls.has(preset.url));
+      if (availablePresets.length === 0) return [];
+      return [
+        (0, import_react94.createElement)(
+          Section2,
+          { key: "preset-registries", title: t("Community registries") },
+          availablePresets.map((preset) => (0, import_react94.createElement)(
+            Row4,
+            {
+              key: preset.id,
+              label: pluginText(preset, "name") || preset.name,
+              hint: pluginText(preset, "description") || preset.description || preset.url
+            },
+            (0, import_react94.createElement)("button", {
+              type: "button",
+              className: "bt-soft bt-soft-sm",
+              disabled,
+              onClick: () => {
+                setLocalError("");
+                void onSaveSource({ name: preset.name, url: preset.url }).catch((err) => {
+                  setLocalError(hostText(err?.message ?? String(err)));
+                });
+              }
+            }, t("Add"))
+          ))
+        )
+      ];
+    })()
   );
 }
 function InstalledSummary({ plugins, count, onClick }) {
@@ -97021,7 +97244,9 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
   const [pendingApproval, setPendingApproval] = (0, import_react94.useState)(null);
   const [subview, setSubview] = (0, import_react94.useState)(null);
   const [category, setCategory] = (0, import_react94.useState)(initialFilter === "browser" ? "browser" : "all");
-  const [showAllDiscover, setShowAllDiscover] = (0, import_react94.useState)(false);
+  const [sourceFilter, setSourceFilter] = (0, import_react94.useState)("all");
+  const [query, setQuery] = (0, import_react94.useState)("");
+  const [discoverLimit, setDiscoverLimit] = (0, import_react94.useState)(DISCOVER_PAGE_SIZE);
   const [busyId, setBusyId] = (0, import_react94.useState)(null);
   const [refreshing, setRefreshing] = (0, import_react94.useState)(false);
   const aliveRef = (0, import_react94.useRef)(true);
@@ -97210,9 +97435,34 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
     () => installedAll.filter((p) => p.active || !p.slot && p.enabled).concat(installedAll.filter((p) => !p.active && (p.slot || !p.enabled))),
     [installedAll]
   );
+  const availableSources = (0, import_react94.useMemo)(() => {
+    const map = /* @__PURE__ */ new Map();
+    for (const p of plugins) {
+      const key = sourceKeyOf(p);
+      if (!key || map.has(key)) continue;
+      map.set(key, key === "official" ? t("Official") : p.sourceName || key);
+    }
+    if (map.size <= 1) return [];
+    return [["all", t("All sources")], ...map.entries()];
+  }, [plugins]);
+  (0, import_react94.useEffect)(() => {
+    if (!view || loading) return;
+    if (sourceFilter !== "all" && !availableSources.some(([id]) => id === sourceFilter)) {
+      setSourceFilter("all");
+    }
+  }, [view, loading, sourceFilter, availableSources]);
+  const normalizedQuery = query.trim().toLowerCase();
   const filtered = (0, import_react94.useMemo)(
-    () => plugins.filter((p) => category === "all" || p.category === category || p.slot === category),
-    [plugins, category]
+    () => plugins.filter((p) => {
+      if (category !== "all" && p.category !== category && p.slot !== category) return false;
+      if (sourceFilter !== "all") {
+        const key = sourceKeyOf(p);
+        if (key !== sourceFilter) return false;
+      }
+      if (normalizedQuery && !pluginMatchesQuery(p, normalizedQuery)) return false;
+      return true;
+    }),
+    [plugins, category, sourceFilter, normalizedQuery]
   );
   const browserList = (0, import_react94.useMemo)(
     () => filtered.filter((p) => p.slot === "browser" && p.id !== "builtin:readonly"),
@@ -97229,7 +97479,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
   const detailPlugin = subview?.plugin ? plugins.find((p) => p.id === subview.plugin) : null;
   const inMainView = only === null && !detailPlugin && subview !== "add" && subview !== "installed";
   const showBrowserSection = (category === "all" || category === "browser") && browserList.length > 0;
-  const stageShownInMain = inMainView && showBrowserSection && Boolean(stagePlugin);
+  const stageShownInMain = inMainView && showBrowserSection && Boolean(stagePlugin) && !normalizedQuery && sourceFilter === "all";
   const browserSlotError = browserSlot?.status === "error" || browserSlot?.status === "unavailable" ? pluginErrorText(browserSlot.error || t("Active browser plugin failed to load.")) : null;
   const banners = [
     readOnly ? (0, import_react94.createElement)(
@@ -97309,9 +97559,9 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
         busy: busyId !== null,
         readOnly,
         onBack: () => setSubview(null),
-        onSaveCustom: (body) => exec("custom", actions.pluginsCustomSave(body)),
+        onSaveCustom: (body) => exec("custom", actions.pluginsCustomSave(body), { onError: () => true }),
         onInstallDirect: (body) => runInstall(body, "custom"),
-        onSaveSource: (body) => exec("source", actions.pluginsSourceSave(body)),
+        onSaveSource: (body) => exec("source", actions.pluginsSourceSave(body), { onError: () => true }),
         onRemoveSource: (id) => exec("source", actions.pluginsSourceRemove(id)).catch(() => {
         }),
         Section: Section2,
@@ -97399,8 +97649,10 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
     }) : null);
   }
   const showCategories = availableCategories.length > 2 || category !== "all";
-  const visibleDiscover = category !== "all" || showAllDiscover ? generalDiscover : generalDiscover.slice(0, PREVIEW_COUNT);
-  const hasMoreDiscover = category === "all" && !showAllDiscover && generalDiscover.length > PREVIEW_COUNT;
+  const showSearchBar = plugins.filter((p) => p.id !== "builtin:readonly").length > 3 || normalizedQuery.length > 0 || availableSources.length > 0;
+  const multiSourceActive = availableSources.length > 0;
+  const visibleDiscover = generalDiscover.slice(0, discoverLimit);
+  const remainingDiscover = Math.max(0, generalDiscover.length - visibleDiscover.length);
   return (0, import_react94.createElement)(
     "div",
     { className: "bt-plugins-page", "aria-busy": loading || void 0 },
@@ -97418,7 +97670,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
           "aria-pressed": category === id,
           onClick: () => {
             setCategory(id);
-            setShowAllDiscover(false);
+            setDiscoverLimit(DISCOVER_PAGE_SIZE);
           }
         }, t(label)))
       ) : null,
@@ -97451,7 +97703,49 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
         }, (0, import_react94.createElement)(PlusIcon), t("Add plugin"))
       )
     ),
-    category === "all" ? windowPlugins : null,
+    showSearchBar ? (0, import_react94.createElement)(
+      "div",
+      { className: "bt-plg-toolbar" },
+      (0, import_react94.createElement)(
+        "div",
+        { className: "bt-plg-search" },
+        (0, import_react94.createElement)("span", { className: "bt-plg-search-icon", "aria-hidden": true }, (0, import_react94.createElement)(SearchIcon)),
+        (0, import_react94.createElement)("input", {
+          className: "bt-input bt-plg-search-input",
+          type: "search",
+          "aria-label": t("Search plugins…"),
+          placeholder: t("Search plugins…"),
+          value: query,
+          onChange: (e) => {
+            setQuery(e.target.value);
+            setDiscoverLimit(DISCOVER_PAGE_SIZE);
+          }
+        }),
+        query ? (0, import_react94.createElement)("button", {
+          type: "button",
+          className: "bt-plg-search-clear",
+          "aria-label": t("Clear search"),
+          onClick: () => {
+            setQuery("");
+            setDiscoverLimit(DISCOVER_PAGE_SIZE);
+          }
+        }, "×") : null
+      ),
+      multiSourceActive ? (0, import_react94.createElement)(
+        "div",
+        { className: "bt-plg-sources", role: "group", "aria-label": t("Plugin registries") },
+        availableSources.map(([id, label]) => (0, import_react94.createElement)("button", {
+          key: id,
+          type: "button",
+          "aria-pressed": sourceFilter === id,
+          onClick: () => {
+            setSourceFilter(id);
+            setDiscoverLimit(DISCOVER_PAGE_SIZE);
+          }
+        }, label))
+      ) : null
+    ) : null,
+    category === "all" && !normalizedQuery && sourceFilter === "all" ? windowPlugins : null,
     loading && !view ? (0, import_react94.createElement)(DelayedLoading, null, (0, import_react94.createElement)("p", { className: "bt-plg-empty" }, t("Loading…"))) : [
       showBrowserSection ? (0, import_react94.createElement)(
         "section",
@@ -97461,7 +97755,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
           { className: "bt-plg-sec-head" },
           (0, import_react94.createElement)("h3", null, t("Browser control"))
         ),
-        stagePlugin ? (0, import_react94.createElement)(BrowserStage, {
+        stagePlugin && !normalizedQuery && sourceFilter === "all" ? (0, import_react94.createElement)(BrowserStage, {
           plugin: stagePlugin,
           slotStatus: stageSlotStatus,
           slotError: browserSlotError,
@@ -97472,7 +97766,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
           retryDisabled: readOnly || busyId !== null,
           onOpen: (id) => setSubview({ plugin: id })
         }) : null,
-        browserList.length > 1 ? (0, import_react94.createElement)(
+        browserList.length > 1 || normalizedQuery || sourceFilter !== "all" ? (0, import_react94.createElement)(
           "div",
           { className: "bt-plg-grid" },
           browserList.map((plugin) => (0, import_react94.createElement)(PluginTile, {
@@ -97524,7 +97818,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
           "div",
           { className: "bt-plg-sec-head" },
           (0, import_react94.createElement)("h3", null, t("Discover")),
-          hasMoreDiscover ? (0, import_react94.createElement)("button", { type: "button", className: "bt-plg-all", onClick: () => setShowAllDiscover(true) }, t("See all")) : null
+          generalDiscover.length > 1 ? (0, import_react94.createElement)("span", { className: "bt-plg-sec-meta" }, String(generalDiscover.length)) : null
         ),
         (0, import_react94.createElement)(
           "div",
@@ -97532,6 +97826,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
           visibleDiscover.map((plugin) => (0, import_react94.createElement)(PluginTile, {
             key: plugin.id,
             plugin,
+            showSourceMeta: multiSourceActive && sourceFilter === "all",
             managerAvailable: view?.managerAvailable === true,
             busyId,
             readOnly,
@@ -97542,7 +97837,16 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
             onCopy: handleCopy,
             onConsent: handleConsent
           }))
-        )
+        ),
+        remainingDiscover > 0 ? (0, import_react94.createElement)(
+          "div",
+          { className: "bt-plg-more" },
+          (0, import_react94.createElement)("button", {
+            type: "button",
+            className: "bt-soft bt-soft-sm",
+            onClick: () => setDiscoverLimit((n) => n + DISCOVER_PAGE_SIZE)
+          }, t("Show more ({count})", { count: remainingDiscover }))
+        ) : null
       ) : null,
       !showBrowserSection && generalInstalled.length === 0 && visibleDiscover.length === 0 ? (0, import_react94.createElement)("p", { key: "empty", className: "bt-plg-empty" }, t("No matching plugins")) : null
     ],

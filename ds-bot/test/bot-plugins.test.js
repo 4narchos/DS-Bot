@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createServer as createHttpServer } from 'node:http'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +10,7 @@ import {
   createCatalogManager,
   parsePluginRegistry,
   resolveMcpPresetCommand,
+  resolveProxyForUrl,
   sanitizeMcpConfig,
   splitArgs,
   validateMcpConfig,
@@ -838,7 +840,7 @@ test('real DSH ToolsService + SystemPromptService + Cordis provide contract', as
   assert.doesNotMatch(await assembleText(agentA), /untrusted data/i)
 })
 
-test('catalog blocks chunked responses > 1MB and prevents third-party sources from hijacking bundled official IDs', async () => {
+test('catalog blocks chunked responses > 8MB and prevents third-party sources from hijacking bundled official IDs', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-cat-sec-'))
   try {
     // 1. Third-party source tries to hijack a bundled curated ID when official source is offline.
@@ -879,14 +881,14 @@ test('catalog blocks chunked responses > 1MB and prevents third-party sources fr
       cachePath: join(home, 'big-cache.json'),
       fetchImpl: async () => new Response(new ReadableStream({
         start(controller) {
-          const chunk = new Uint8Array(300 * 1024)
-          for (let i = 0; i < 5; i += 1) controller.enqueue(chunk)
+          const chunk = new Uint8Array(1024 * 1024)
+          for (let i = 0; i < 9; i += 1) controller.enqueue(chunk)
           controller.close()
         },
       }), { status: 200 }),
     })
     const bigSnap = await bigMgr.load({ force: true })
-    assert.ok(bigSnap.errors.some(e => /1 MB/.test(e.message)))
+    assert.ok(bigSnap.errors.some(e => /8 MB/.test(e.message)))
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
@@ -4142,4 +4144,225 @@ test('installing an unsupported-platform bundle stays disabled without calling s
   assert.equal(item.unsupportedPlatform, true)
   assert.equal(item.status, 'error')
   assert.equal(item.error, 'Not supported on this platform.')
+})
+
+test('parsePluginRegistry parses DSH format:1 community indexes and filters excluded/unpinned entries', () => {
+  const parsed = parsePluginRegistry({
+    format: 1,
+    title: { en: 'Open Plugin Market', zh: '开放插件市场' },
+    plugins: [
+      {
+        name: '@klarkxy/dsh-git-commit',
+        title: { en: 'Git Commit', zh: 'Git 提交' },
+        description: { en: 'Commit from chat', zh: '在对话里提交改动' },
+        author: 'klarkxy',
+        homepage: 'https://klarkxy.github.io/dsh-plugins/plugins/git-commit/',
+        repository: { url: 'https://github.com/klarkxy/dsh-plugins', directory: 'plugins/dsh-git-commit' },
+        metadata: { category: 'workflow', keywords: ['dsh', 'git'] },
+        versions: [
+          { version: '0.3.14', publishTimestamp: 100, source: { type: 'npm' } },
+          { version: '0.3.15', publishTimestamp: 200, source: { type: 'npm' } },
+        ],
+      },
+      {
+        name: 'community-git-tool',
+        title: 'Community Git Tool',
+        description: 'Pinned git source plugin',
+        author: { name: 'alice' },
+        metadata: { category: 'development', keywords: ['dev'] },
+        versions: [
+          {
+            version: '1.2.0',
+            publishTimestamp: 300,
+            source: {
+              type: 'git',
+              url: 'https://github.com/alice/community-git-tool',
+              commit: 'a'.repeat(40),
+              directory: 'packages/plugin',
+            },
+          },
+        ],
+      },
+      {
+        name: 'unpinned-git-plugin',
+        title: 'Unpinned Git',
+        versions: [{ version: '1.0.0', source: { type: 'git', url: 'https://github.com/alice/evil', commit: 'main' } }],
+      },
+      {
+        name: 'ds-bot',
+        title: 'DS Bot',
+        versions: [{ version: '0.4.14', source: { type: 'npm' } }],
+      },
+      {
+        name: '@deepseek-ai/dsh-cua-bundle',
+        title: 'Computer use',
+        versions: [{ version: '0.2.2', source: { type: 'npm' } }],
+      },
+      {
+        name: '@deepseek-ai/dsh-subagent-codex',
+        title: 'Banned Subagent',
+        versions: [{ version: '0.2.2', source: { type: 'npm' } }],
+      },
+    ],
+  }, { sourceId: 'src-open', sourceName: 'Open Plugin Market', sourceUrl: 'https://dshopen.org/index.json' })
+
+  assert.equal(parsed.plugins.length, 2, 'drops unpinned git, ds-bot, CUA, and banned bundles')
+  const gitCommit = parsed.plugins.find(p => p.id === 'dsh:@klarkxy/dsh-git-commit')
+  assert.ok(gitCommit)
+  assert.equal(gitCommit.name, 'Git Commit')
+  assert.equal(gitCommit.locales?.zh?.name, 'Git 提交')
+  assert.equal(gitCommit.category, 'productivity')
+  assert.equal(gitCommit.version, '0.3.15')
+  assert.equal(gitCommit.install.spec, '@klarkxy/dsh-git-commit@0.3.15')
+  assert.equal(gitCommit.verified, false, 'third-party format:1 entries are never marked verified')
+
+  const pinnedGit = parsed.plugins.find(p => p.id === 'dsh:community-git-tool')
+  assert.ok(pinnedGit)
+  assert.equal(pinnedGit.category, 'dev')
+  assert.equal(pinnedGit.author, 'alice')
+  assert.equal(pinnedGit.install.spec, `github:alice/community-git-tool#${'a'.repeat(40)}&path:packages/plugin`)
+})
+
+test('resolveProxyForUrl respects HTTPS_PROXY, NO_PROXY, and routes registry fetches through CONNECT proxy with auth', async (t) => {
+  assert.equal(resolveProxyForUrl('https://raw.githubusercontent.com/Fei-Craft/ds-bot-plugins/main/registry.json', {}), null)
+  assert.equal(
+    resolveProxyForUrl('https://raw.githubusercontent.com/Fei-Craft/ds-bot-plugins/main/registry.json', {
+      HTTPS_PROXY: 'http://dsbot:s3cr%40t@127.0.0.1:8888',
+    })?.href,
+    'http://dsbot:s3cr%40t@127.0.0.1:8888/',
+  )
+  assert.equal(
+    resolveProxyForUrl('https://raw.githubusercontent.com/Fei-Craft/ds-bot-plugins/main/registry.json', {
+      HTTPS_PROXY: 'http://127.0.0.1:8888',
+      NO_PROXY: '.githubusercontent.com,localhost',
+    }),
+    null,
+  )
+  assert.equal(
+    resolveProxyForUrl('https://dshopen.org/index.json', {
+      ALL_PROXY: 'socks5://127.0.0.1:1080',
+    }),
+    null,
+    'non-HTTP proxy protocols are ignored rather than sent HTTP CONNECT',
+  )
+
+  // Real loopback CONNECT proxy test: verifies Basic Proxy-Authorization is sent and non-200 refusal surfaces cleanly.
+  const seenConnects = []
+  const proxyServer = createHttpServer()
+  proxyServer.on('connect', (req, socket) => {
+    seenConnects.push({ url: req.url, auth: req.headers['proxy-authorization'] ?? null })
+    socket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n')
+  })
+  await new Promise(resolve => proxyServer.listen(0, '127.0.0.1', resolve))
+  t.after(() => proxyServer.close())
+  const { port } = proxyServer.address()
+
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-proxy-cat-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const mgr = createCatalogManager({
+    cachePath: join(home, 'cache.json'),
+    env: {
+      DS_BOT_PLUGIN_REGISTRY: 'https://raw.githubusercontent.com/Fei-Craft/ds-bot-plugins/main/registry.json',
+      HTTPS_PROXY: `http://dsbot:my-secret@127.0.0.1:${port}`,
+      NO_PROXY: 'localhost,127.0.0.1',
+    },
+  })
+  const snap = await mgr.load({ force: true })
+  assert.equal(seenConnects.length, 1, 'registry fetch routed through configured HTTPS_PROXY via CONNECT')
+  assert.equal(seenConnects[0].url, 'raw.githubusercontent.com:443')
+  assert.equal(seenConnects[0].auth, `Basic ${Buffer.from('dsbot:my-secret').toString('base64')}`)
+  assert.ok(snap.errors.some(e => /Proxy refused CONNECT tunnel \(HTTP 407\)/.test(e.message)))
+  // Offline fallback still populates curated bundled Bot plugins.
+  assert.ok(snap.entries.some(e => e.id === 'dsh:dsbot-starboard'))
+
+  // Local DNS resolving to a private IP MUST fail closed before contacting the proxy.
+  const privateMgr = createCatalogManager({
+    cachePath: join(home, 'cache-private.json'),
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    env: {
+      DS_BOT_PLUGIN_REGISTRY: 'https://rebind.example.com/registry.json',
+      HTTPS_PROXY: `http://127.0.0.1:${port}`,
+    },
+  })
+  const privateSnap = await privateMgr.load({ force: true })
+  assert.equal(seenConnects.length, 1, 'private-IP DNS target must never reach proxy CONNECT')
+  assert.ok(privateSnap.errors.some(e => /private IP/i.test(e.message)))
+})
+
+test('catalog-verified pinned Git plugins install with options.expected while Engine CUA is enabled, while tampered or custom opaque specs stay blocked', async (t) => {
+  const installCalls = []
+  const pinSha = '71dea84e40ecac69d0891d91700b39528ed9083d'
+  const pinnedSpec = `github:idaydayup2023/ds-headbot#${pinSha}`
+  const bundles = new Map([
+    ['@deepseek-ai/dsh-cua-bundle', {
+      name: '@deepseek-ai/dsh-cua-bundle',
+      official: true,
+      availability: 'installation',
+      version: '0.2.2-rc.5',
+      enabled: true,
+      installed: true,
+      removable: false,
+      rows: [],
+      overrides: [],
+    }],
+  ])
+  const pm = {
+    async listBundles() { return [...bundles.values()] },
+    async installBundle(spec, opts) {
+      installCalls.push({ spec, opts })
+      const pkg = opts?.expected?.name ?? 'ds-headbot'
+      bundles.set(pkg, {
+        name: pkg,
+        official: false,
+        availability: 'profile',
+        version: opts?.expected?.version ?? '0.4.33',
+        enabled: opts?.enabled === false ? false : true,
+        installed: true,
+        removable: true,
+        source: spec,
+        rows: [],
+        overrides: [],
+      })
+      return { application: 'applied', bundle: pkg }
+    },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { application: 'applied' }
+    },
+  }
+  const h = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: { slots: { browser: 'builtin:bot-browser' }, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
+    },
+    services: { pluginManager: pm },
+  })
+  t.after(() => h.stop())
+  await h.rt.load()
+
+  // 1. Tampered spec paired with a legitimate catalog id MUST still fail pre-install.
+  const tamperedSpec = `github:attacker/fake-cua#${'f'.repeat(40)}`
+  const tamperedRes = await h.call('plugins-install', {
+    id: 'dsh:ds-headbot',
+    spec: tamperedSpec,
+  })
+  assert.equal(tamperedRes.ok, false)
+  assert.match(String(tamperedRes.error?.message ?? tamperedRes.error ?? ''), /@deepseek-ai\/dsh-cua-bundle/)
+  assert.equal(installCalls.length, 0)
+
+  // 2. Matching catalog-verified pinned Git plugin installs cleanly and passes `expected` to DSH.
+  const okRes = await h.call('plugins-install', {
+    id: 'dsh:ds-headbot',
+    spec: pinnedSpec,
+  })
+  assert.equal(okRes.ok, true)
+  assert.equal(installCalls.length, 1)
+  assert.equal(installCalls[0].spec, pinnedSpec)
+  assert.deepEqual(installCalls[0].opts.expected, { name: 'ds-headbot', version: '0.4.33' })
+  assert.equal(installCalls[0].opts.enabled, false)
+  assert.ok(Array.isArray(okRes.value.view.presetRegistries) && okRes.value.view.presetRegistries.length >= 2)
 })

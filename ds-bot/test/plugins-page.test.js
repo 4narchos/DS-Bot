@@ -1197,3 +1197,122 @@ test('PluginsPage omits redundant category chips when only Browser exists and ke
   assert.match(textOf(ucTree), /Not supported on this platform\./, 'detail hero error prioritizes unsupported-platform reason')
   assert.doesNotMatch(textOf(ucTree), /changed since it was approved/)
 })
+
+test('PluginsPage supports search, multi-source filtering, >6 direct display with pagination, quoted &path: copy commands, and preset community registries', async () => {
+  const discoverEntries = Array.from({ length: 26 }, (_, i) => ({
+    id: `dsh:bot-plugin-${i + 1}`,
+    name: i === 0 ? 'Thread Map' : `Bot Plugin ${i + 1}`,
+    description: i === 0 ? 'Branching timeline sidebar app' : `Helpful bot utility ${i + 1}`,
+    author: i === 0 ? 'Fei-Craft' : (i % 2 === 0 ? 'klarkxy' : 'community-dev'),
+    version: '1.0.0',
+    category: i % 2 === 0 ? 'productivity' : 'dev',
+    slot: null,
+    kind: 'dsh',
+    installed: false,
+    enabled: false,
+    active: false,
+    status: 'inactive',
+    sourceId: i < 14 ? 'official' : 'src-open',
+    sourceName: i < 14 ? 'DS Bot Official Registry' : 'Open Plugin Market (dshopen.org)',
+    packageName: `bot-plugin-${i + 1}`,
+    installSpec: i === 0
+      ? `github:Fei-Craft/ds-bot-plugins#${'a'.repeat(40)}&path:plugins/thread-map`
+      : `bot-plugin-${i + 1}@1.0.0`,
+    tags: i === 0 ? ['ds-bot', 'sidebar', 'timeline'] : ['ds-bot'],
+  }))
+
+  const multiView = {
+    managerAvailable: false,
+    officialRegistryUrl: 'https://raw.githubusercontent.com/Fei-Craft/ds-bot-plugins/main/registry.json',
+    presetRegistries: [
+      {
+        id: 'dsh-open-market',
+        name: 'Open Plugin Market (dshopen.org)',
+        url: 'https://dshopen.org/index.json',
+        description: 'Community DSH & DS Bot plugin index.',
+      },
+      {
+        id: 'klarkxy-dsh-plugins',
+        name: 'klarkxy DSH Plugins',
+        url: 'https://raw.githubusercontent.com/klarkxy/dsh-plugins/main/index.json',
+        description: 'Installable DSH workflow bundles.',
+      },
+    ],
+    catalog: { fetchedAt: Date.now(), offline: false, errors: [] },
+    sources: [{ id: 'src-open', name: 'Open Plugin Market (dshopen.org)', url: 'https://dshopen.org/index.json', enabled: true }],
+    slots: { browser: { active: 'builtin:bot-browser', desired: 'builtin:bot-browser', status: 'ready', error: null } },
+    plugins: [
+      {
+        id: 'builtin:bot-browser', name: 'Bot Browser', description: 'Built-in browser',
+        category: 'browser', slot: 'browser', kind: 'builtin', installed: true, enabled: true, active: true, desired: true, status: 'ready', builtin: true,
+      },
+      ...discoverEntries,
+    ],
+  }
+
+  const { draw, calls, copied } = mountPluginsPage({ view: multiView })
+  draw()
+  await flush()
+  let tree = draw()
+
+  // 1. Renders first 24 discover entries directly (not truncated to 6) with Show more (2).
+  let discoverTiles = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile')
+  assert.equal(discoverTiles.length, 24, 'shows up to 24 discover plugins immediately instead of truncating at 6')
+  const showMoreBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Show more (2)')[0]
+  assert.ok(showMoreBtn, 'pagination reveals remaining plugins cleanly')
+  showMoreBtn.props.onClick()
+  tree = draw()
+  discoverTiles = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile')
+  assert.equal(discoverTiles.length, 26, 'clicking Show more loads remaining plugins')
+
+  // 2. Quoted CLI command copy works for pinned github:...&path:... specs.
+  const threadTile = discoverTiles.find(t => textOf(t).includes('Thread Map'))
+  assert.ok(threadTile)
+  assert.ok(findAll(threadTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'Sidebar').length === 1)
+  const copyBtn = findAll(threadTile, n => n.type === 'button' && textOf(n).includes('Copy install command'))[0]
+  assert.ok(copyBtn, '&path: pinned GitHub plugin exposes quoted copy install command')
+  copyBtn.props.onClick()
+  await flush()
+  assert.equal(copied[0], `dsh plugin add 'github:Fei-Craft/ds-bot-plugins#${'a'.repeat(40)}&path:plugins/thread-map'`)
+
+  // 3. Source filter pills switch between All sources, Official, and Open Plugin Market.
+  const sourceGroup = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-sources')[0]
+  assert.ok(sourceGroup, 'multi-source catalog displays source filter pills')
+  const officialBtn = findAll(sourceGroup, n => n.type === 'button' && textOf(n) === 'Official')[0]
+  assert.ok(officialBtn)
+  officialBtn.props.onClick()
+  tree = draw()
+  assert.equal(findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile').length, 14)
+
+  // 4. Inline search filters across name/tags/author and Clear search restores results.
+  const searchInput = findAll(tree, n => n.type === 'input' && n.props?.className?.includes('bt-plg-search-input'))[0]
+  assert.ok(searchInput)
+  searchInput.props.onChange({ target: { value: 'timeline' } })
+  tree = draw()
+  const matched = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile')
+  assert.equal(matched.length, 1)
+  assert.match(textOf(matched[0]), /Thread Map/)
+  const clearBtn = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-search-clear')[0]
+  assert.ok(clearBtn)
+  clearBtn.props.onClick()
+  tree = draw()
+  assert.equal(findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile').length, 14)
+
+  // 5. Add plugin subview lists only unadded Community registries presets and one-click Add calls pluginsSourceSave.
+  const addBtn = findAll(tree, n => n.type === 'button' && textOf(n).includes('Add plugin'))[0]
+  addBtn.props.onClick()
+  tree = draw()
+  const addText = textOf(tree)
+  assert.match(addText, /Community registries/)
+  assert.match(addText, /klarkxy DSH Plugins/)
+  const communitySection = findAll(tree, n => n.type === 'section' && textOf(n).includes('Community registries'))[0]
+  assert.ok(communitySection)
+  const addPresetBtn = findAll(communitySection, n => n.type === 'button' && textOf(n) === 'Add')[0]
+  assert.ok(addPresetBtn)
+  addPresetBtn.props.onClick()
+  await flush()
+  assert.deepEqual(calls.find(c => c[0] === 'source'), ['source', {
+    name: 'klarkxy DSH Plugins',
+    url: 'https://raw.githubusercontent.com/klarkxy/dsh-plugins/main/index.json',
+  }])
+})

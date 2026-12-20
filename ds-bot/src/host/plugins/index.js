@@ -29,13 +29,17 @@ import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
 import { refreshUserPathDirs, transportPathEnv, userPathDirs } from './user-path.js'
 import { createKillListStore } from './kill-list.js'
 import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js'
-import { defaultRegistryUrl } from './registry-url.js'
+import { defaultRegistryUrl, PRESET_PLUGIN_REGISTRIES } from './registry-url.js'
 import { defineBotPlugin, defineBrowserProvider, PLUGIN_CATEGORIES } from './sdk.js'
 import { installPluginManagerBridge } from './bridge.js'
 import { createMcpClientLoader } from '../mcp-client-loader.js'
 
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
 const SLOT_RE = /^[a-z][a-z0-9-]{0,31}$/
+const PINNED_GITHUB_SPEC_RE = /^github:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9a-f]{40}(?:&path:[A-Za-z0-9._/-]+)?$/i
+const PINNED_GIT_HTTPS_SPEC_RE = /^git\+https:\/\/[^#\s]+#[0-9a-f]{40}(?:&path:[A-Za-z0-9._/-]+)?$/i
+const EXACT_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+const NPM_PKG_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
 
 // DS Bot manages Computer use under Settings → Tools → Computer use, while DSH's own
 // PTC-only bundle is managed in Engine plugins. Reject Bot-side registration so users
@@ -1379,7 +1383,23 @@ export function install(rt) {
     }
   }
 
-  async function assertSpecAllowedAgainstReservedCua(installSpec, { existingEntry = null, refresh = true } = {}) {
+  function expectedPackageForInstall(existingEntry, installSpec) {
+    if (!existingEntry || existingEntry.kind !== 'dsh' || existingEntry.custom) return null
+    const spec = String(installSpec ?? '').trim()
+    const entrySpec = String(existingEntry.install?.spec ?? existingEntry.packageName ?? '').trim()
+    if (!spec || spec !== entrySpec) return null
+    if ((!PINNED_GITHUB_SPEC_RE.test(spec) && !PINNED_GIT_HTTPS_SPEC_RE.test(spec)) || spec.includes('..')) {
+      return null
+    }
+    const name = String(existingEntry.install?.packageName ?? existingEntry.packageName ?? '').trim()
+    const version = String(existingEntry.version ?? '').trim()
+    if (!name || name.length > 214 || !NPM_PKG_NAME_RE.test(name) || name.includes('..')) return null
+    if (isReservedCuaSpec(name) || RESERVED_CUA_COMPONENT_PACKAGES.has(name)) return null
+    if (!EXACT_VERSION_RE.test(version)) return null
+    return { name, version }
+  }
+
+  async function assertSpecAllowedAgainstReservedCua(installSpec, { existingEntry = null, refresh = true, hasExpectedPackage = false } = {}) {
     const directRegistryPkg = registrySpecPackageName(installSpec)
     const specName = directRegistryPkg ?? existingEntry?.install?.packageName ?? existingEntry?.packageName ?? null
     const localSpecPkg = await readLocalPackageName(localSpecPathOf(installSpec))
@@ -1392,8 +1412,11 @@ export function install(rt) {
     }
     // An opaque Git/tarball spec cannot be checked by package name before pnpm runs.
     // If Engine CUA is already enabled or installed in the profile, pnpm could overwrite
-    // or hot-reload it before DS Bot regains control, so fail closed pre-install.
-    const isOpaqueSpec = !directRegistryPkg && !localSpecPkg
+    // or hot-reload it before DS Bot regains control, so fail closed pre-install — unless
+    // installPlugin passes a catalog-verified `expected: { name, version }` contract to
+    // DSH's pluginManager, which atomically undoes any run that touches another package
+    // before any bundle loads.
+    const isOpaqueSpec = !directRegistryPkg && !localSpecPkg && !hasExpectedPackage
     if (isOpaqueSpec) {
       if (refresh) await refreshBundles()
       const cuaBefore = cachedBundles.get(RESERVED_CUA_BUNDLE)
@@ -3536,6 +3559,7 @@ function oversizedConsentMessage(hashError) {
     return {
       managerAvailable: pluginManager() !== null,
       officialRegistryUrl: defaultRegistryUrl(),
+      presetRegistries: PRESET_PLUGIN_REGISTRIES,
       catalog: {
         fetchedAt: catalogSnapshot.fetchedAt,
         offline: catalogSnapshot.offline,
@@ -3784,7 +3808,12 @@ function oversizedConsentMessage(hashError) {
     // path/git/tarball installs are evaluated by the post-install reconcile, which
     // gates the actual activation with full content hashing.
     await refreshBundles()
-    const { specName } = await assertSpecAllowedAgainstReservedCua(installSpec, { existingEntry, refresh: false })
+    const expected = expectedPackageForInstall(existingEntry, installSpec)
+    const { specName } = await assertSpecAllowedAgainstReservedCua(installSpec, {
+      existingEntry,
+      refresh: false,
+      hasExpectedPackage: Boolean(expected),
+    })
     const specPin = analyzePackageSpecPin(installSpec)
     await assertNotKilled({
       ids: [
@@ -3792,7 +3821,7 @@ function oversizedConsentMessage(hashError) {
         ...(id && !existingEntry ? [id] : []),
       ],
       packageName: specName ?? null,
-      version: specPin.pinned,
+      version: specPin.pinned ?? expected?.version ?? null,
     })
 
     // Installed DISABLED: `enabled: true` would activate the bundle inside the package
@@ -3806,6 +3835,7 @@ function oversizedConsentMessage(hashError) {
     )
     let result = await pm.installBundle(installSpec, {
       enabled: false,
+      ...(expected ? { expected } : {}),
       ...(Array.isArray(approvedBuilds) && approvedBuilds.length > 0 ? { approvedBuilds } : {}),
       ...(registry ? { registry } : {}),
     })
@@ -4956,7 +4986,12 @@ function oversizedConsentMessage(hashError) {
       await loadCatalogFresh({ signal })
       const existingEntry = id ? findKnownEntry(id, peekCatalog().entries) : null
       const installSpec = String(spec ?? existingEntry?.install?.spec ?? existingEntry?.packageName ?? '').trim()
-      const { specName } = await assertSpecAllowedAgainstReservedCua(installSpec, { existingEntry, refresh: true })
+      const expected = expectedPackageForInstall(existingEntry, installSpec)
+      const { specName } = await assertSpecAllowedAgainstReservedCua(installSpec, {
+        existingEntry,
+        refresh: true,
+        hasExpectedPackage: Boolean(expected),
+      })
       const specPin = analyzePackageSpecPin(installSpec)
       await assertNotKilled({
         ids: [
