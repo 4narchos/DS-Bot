@@ -1301,7 +1301,8 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
   assert.match(addText, /Example Community Index/)
   assert.doesNotMatch(addText, /Community registries|Official registry|Tool prefixes|Browser slot/)
   // Expanding Advanced reveals Type / Slot / Tool prefixes without dropping capabilities;
-  // switching to MCP and collapsing Advanced resets back to the DSH quick-install input cleanly.
+  // switching to MCP, filling MCP metadata, and collapsing Advanced resets back to the DSH
+  // quick-install input without leaking hidden name/slot/toolPrefixes into the next install.
   const advToggle = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-adv-toggle')[0]
   assert.ok(advToggle)
   advToggle.props.onClick()
@@ -1313,9 +1314,24 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
   mcpBtn.props.onClick()
   tree = draw()
   assert.match(textOf(tree), /Local command/)
+  findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Name')[0].props.onChange({ target: { value: 'Hidden MCP' } })
+  findAll(tree, n => n.type === 'button' && textOf(n) === 'Browser slot')[0].props.onClick()
+  findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Tool prefixes')[0].props.onChange({ target: { value: 'browser_' } })
+  tree = draw()
   findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-adv-toggle')[0].props.onClick()
   tree = draw()
-  assert.ok(findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Package or repository').length === 1)
+  const quickSpec = findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Package or repository')[0]
+  assert.ok(quickSpec)
+  quickSpec.props.onChange({ target: { value: 'clean-dsh-pkg@1.0.0' } })
+  tree = draw()
+  const quickForm = findAll(tree, n => n.type === 'form' && n.props?.className === 'bt-plg-form')[0]
+  await quickForm.props.onSubmit({ preventDefault() {} })
+  await flush()
+  const savedCustom = calls.find(c => c[0] === 'custom')
+  assert.ok(savedCustom)
+  assert.equal(savedCustom[1].name, 'clean-dsh-pkg@1.0.0')
+  assert.equal(savedCustom[1].slot, null)
+  assert.equal(savedCustom[1].toolPrefixes, '')
   const sourceForm = findAll(tree, n => n.type === 'form' && n.props?.className === 'bt-plg-source-form')[0]
   assert.ok(sourceForm)
   const inputs = findAll(sourceForm, n => n.type === 'input')

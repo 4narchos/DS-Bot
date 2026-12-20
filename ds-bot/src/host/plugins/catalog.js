@@ -1338,16 +1338,9 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
 
   function mergeEntries(sourceLists) {
     const byId = new Map()
-    const seenDshPackages = new Set()
     for (const list of sourceLists) {
       for (const entry of list) {
-        if (byId.has(entry.id)) continue
-        const pkg = entry.kind === 'dsh'
-          ? String(entry.install?.packageName ?? entry.packageName ?? '').trim().toLowerCase()
-          : ''
-        if (pkg && seenDshPackages.has(pkg)) continue
-        byId.set(entry.id, entry)
-        if (pkg) seenDshPackages.add(pkg)
+        if (!byId.has(entry.id)) byId.set(entry.id, entry)
       }
     }
     return [...byId.values()]

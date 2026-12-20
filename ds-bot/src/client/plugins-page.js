@@ -578,26 +578,29 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
       if (kind === 'dsh') {
         const cleanSpec = spec.trim()
         if (!cleanSpec) { setLocalError(t('Enter a package name, GitHub repository, or local path.')); return }
-        const hasMeta = Boolean(name.trim() || slot || prefixes.trim())
+        const visibleName = showAdvanced ? name.trim() : ''
+        const visibleSlot = showAdvanced ? (slot || null) : null
+        const visiblePrefixes = showAdvanced ? prefixes : ''
+        const hasMeta = Boolean(visibleName || visibleSlot || visiblePrefixes.trim())
         if (view?.managerAvailable) {
           await onInstallDirect({
             spec: cleanSpec,
             ...(hasMeta ? {
               customMeta: {
-                name: name.trim() || cleanSpec,
-                slot: slot || null,
-                toolPrefixes: prefixes,
+                name: visibleName || cleanSpec,
+                slot: visibleSlot,
+                toolPrefixes: visiblePrefixes,
               },
             } : {}),
           })
         } else {
           await onSaveCustom({
             kind: 'dsh',
-            name: name.trim() || cleanSpec,
+            name: visibleName || cleanSpec,
             spec: cleanSpec,
             packageName: cleanSpec,
-            slot: slot || null,
-            toolPrefixes: prefixes,
+            slot: visibleSlot,
+            toolPrefixes: visiblePrefixes,
           })
         }
       } else {

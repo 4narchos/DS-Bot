@@ -97343,26 +97343,29 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
           setLocalError(t("Enter a package name, GitHub repository, or local path."));
           return;
         }
-        const hasMeta = Boolean(name.trim() || slot || prefixes.trim());
+        const visibleName = showAdvanced ? name.trim() : "";
+        const visibleSlot = showAdvanced ? slot || null : null;
+        const visiblePrefixes = showAdvanced ? prefixes : "";
+        const hasMeta = Boolean(visibleName || visibleSlot || visiblePrefixes.trim());
         if (view?.managerAvailable) {
           await onInstallDirect({
             spec: cleanSpec2,
             ...hasMeta ? {
               customMeta: {
-                name: name.trim() || cleanSpec2,
-                slot: slot || null,
-                toolPrefixes: prefixes
+                name: visibleName || cleanSpec2,
+                slot: visibleSlot,
+                toolPrefixes: visiblePrefixes
               }
             } : {}
           });
         } else {
           await onSaveCustom({
             kind: "dsh",
-            name: name.trim() || cleanSpec2,
+            name: visibleName || cleanSpec2,
             spec: cleanSpec2,
             packageName: cleanSpec2,
-            slot: slot || null,
-            toolPrefixes: prefixes
+            slot: visibleSlot,
+            toolPrefixes: visiblePrefixes
           });
         }
       } else {
