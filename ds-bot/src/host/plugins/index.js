@@ -29,7 +29,7 @@ import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
 import { refreshUserPathDirs, transportPathEnv, userPathDirs } from './user-path.js'
 import { createKillListStore } from './kill-list.js'
 import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js'
-import { defaultRegistryUrl, PRESET_PLUGIN_REGISTRIES } from './registry-url.js'
+import { defaultRegistryUrl } from './registry-url.js'
 import { defineBotPlugin, defineBrowserProvider, PLUGIN_CATEGORIES } from './sdk.js'
 import { installPluginManagerBridge } from './bridge.js'
 import { createMcpClientLoader } from '../mcp-client-loader.js'
@@ -3560,7 +3560,6 @@ function oversizedConsentMessage(hashError) {
     return {
       managerAvailable: pluginManager() !== null,
       officialRegistryUrl: defaultRegistryUrl(),
-      presetRegistries: PRESET_PLUGIN_REGISTRIES,
       catalog: {
         fetchedAt: catalogSnapshot.fetchedAt,
         offline: catalogSnapshot.offline,
@@ -5017,7 +5016,7 @@ function oversizedConsentMessage(hashError) {
           ...(id && !existingEntry ? [id] : []),
         ],
         packageName: specName ?? null,
-        version: specPin.pinned,
+        version: specPin.pinned ?? expected?.version ?? null,
       })
     },
   })

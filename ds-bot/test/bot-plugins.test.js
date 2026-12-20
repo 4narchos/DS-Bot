@@ -4153,12 +4153,12 @@ test('parsePluginRegistry parses DSH format:1 community indexes and filters excl
     title: { en: 'Open Plugin Market', zh: '开放插件市场' },
     plugins: [
       {
-        name: '@klarkxy/dsh-git-commit',
+        name: '@example/dsh-git-commit',
         title: { en: 'Git Commit', zh: 'Git 提交' },
         description: { en: 'Commit from chat', zh: '在对话里提交改动' },
-        author: 'klarkxy',
-        homepage: 'https://klarkxy.github.io/dsh-plugins/plugins/git-commit/',
-        repository: { url: 'https://github.com/klarkxy/dsh-plugins', directory: 'plugins/dsh-git-commit' },
+        author: 'example-dev',
+        homepage: 'https://plugins.example.org/git-commit/',
+        repository: { url: 'https://github.com/example-org/dsh-plugins', directory: 'plugins/dsh-git-commit' },
         metadata: { category: 'workflow', keywords: ['dsh', 'git'] },
         versions: [
           { version: '2.0.0', publishTimestamp: 100, source: { type: 'npm', registry: 'https://registry.example.org/npm/' } },
@@ -4225,16 +4225,16 @@ test('parsePluginRegistry parses DSH format:1 community indexes and filters excl
         versions: [{ version: '0.2.2', source: { type: 'npm' } }],
       },
     ],
-  }, { sourceId: 'src-open', sourceName: 'Open Plugin Market', sourceUrl: 'https://dshopen.org/index.json' })
+  }, { sourceId: 'src-open', sourceName: 'Example Community Index', sourceUrl: 'https://plugins.example.org/index.json' })
 
   assert.equal(parsed.plugins.length, 2, 'drops unpinned git, ds-bot, CUA, and banned bundles')
-  const gitCommit = parsed.plugins.find(p => p.id === 'dsh:@klarkxy/dsh-git-commit')
+  const gitCommit = parsed.plugins.find(p => p.id === 'dsh:@example/dsh-git-commit')
   assert.ok(gitCommit)
   assert.equal(gitCommit.name, 'Git Commit')
   assert.equal(gitCommit.locales?.zh?.name, 'Git 提交')
   assert.equal(gitCommit.category, 'productivity')
   assert.equal(gitCommit.version, '2.0.0', 'selects highest SemVer version even when backport has newer publishTimestamp')
-  assert.equal(gitCommit.install.spec, '@klarkxy/dsh-git-commit@2.0.0')
+  assert.equal(gitCommit.install.spec, '@example/dsh-git-commit@2.0.0')
   assert.equal(gitCommit.install.registry, 'https://registry.example.org/npm/')
   assert.equal(gitCommit.verified, false, 'third-party format:1 entries are never marked verified')
 
@@ -4268,7 +4268,7 @@ test('resolveProxyForUrl respects HTTPS_PROXY, NO_PROXY, and routes registry fet
     null,
   )
   assert.equal(
-    resolveProxyForUrl('https://dshopen.org/index.json', {
+    resolveProxyForUrl('https://plugins.example.org/index.json', {
       ALL_PROXY: 'socks5://127.0.0.1:1080',
     }),
     null,
@@ -4420,7 +4420,7 @@ test('catalog-verified pinned Git plugins install with options.expected while En
   assert.equal(installCalls[0].spec, pinnedSpec)
   assert.deepEqual(installCalls[0].opts.expected, { name: 'ds-headbot', version: '0.4.33' })
   assert.equal(installCalls[0].opts.enabled, false)
-  assert.ok(Array.isArray(okRes.value.view.presetRegistries) && okRes.value.view.presetRegistries.length >= 2)
+  assert.equal(okRes.value.view.presetRegistries, undefined, 'no hardcoded third-party preset registries')
 
   // 3. Catalog npm plugin declaring a custom format:1 registry forwards `registry` to pm.installBundle.
   const hReg = startRuntime({

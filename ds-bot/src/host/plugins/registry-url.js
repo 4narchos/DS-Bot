@@ -1,5 +1,4 @@
-// Default plugin registry URL, curated community registry presets, and offline
-// fallback snapshot for DS Bot's plugin panel.
+// Default plugin registry URL and offline fallback snapshot for DS Bot's plugin panel.
 // The URL can be overridden via DS_BOT_PLUGIN_REGISTRY for self-hosted registries or testing.
 
 export const DEFAULT_PLUGIN_REGISTRY_URL = 'https://raw.githubusercontent.com/Fei-Craft/ds-bot-plugins/main/registry.json'
@@ -8,38 +7,6 @@ export function defaultRegistryUrl(env = process.env) {
   const override = String(env?.DS_BOT_PLUGIN_REGISTRY ?? '').trim()
   return override || DEFAULT_PLUGIN_REGISTRY_URL
 }
-
-// Curated community registries that users can add in one click under
-// Settings → Extensions → Plugins → Add plugin → Plugin registries.
-// Both DS Bot schema v1 and DSH standard format v1 indexes are supported.
-export const PRESET_PLUGIN_REGISTRIES = Object.freeze([
-  Object.freeze({
-    id: 'dsh-open-market',
-    name: 'Open Plugin Market (dshopen.org)',
-    url: 'https://dshopen.org/index.json',
-    homepage: 'https://dshopen.org/',
-    description: 'Community DSH & DS Bot plugin index.',
-    locales: Object.freeze({
-      zh: Object.freeze({
-        name: '开放插件市场 (dshopen.org)',
-        description: '社区 DSH 与 DS Bot 插件索引。',
-      }),
-    }),
-  }),
-  Object.freeze({
-    id: 'klarkxy-dsh-plugins',
-    name: 'klarkxy DSH Plugins',
-    url: 'https://raw.githubusercontent.com/klarkxy/dsh-plugins/main/index.json',
-    homepage: 'https://github.com/klarkxy/dsh-plugins',
-    description: 'Installable DSH workflow, model, and session bundles by klarkxy.',
-    locales: Object.freeze({
-      zh: Object.freeze({
-        name: 'klarkxy DSH 插件集',
-        description: 'klarkxy 维护的 DSH 工作流、模型与会话组合包。',
-      }),
-    }),
-  }),
-])
 
 // Offline snapshot of curated non-browser Bot plugins from Fei-Craft/ds-bot-plugins
 // used when offline or before the official registry has been fetched. Built-in Bot

@@ -2761,7 +2761,6 @@ export const JA = {
   "Tool prefixes": "ツール プレフィックス",
   "Plugin registries": "プラグイン レジストリ",
   "Community plugins": "コミュニティ プラグイン",
-  "Community registries": "コミュニティ レジストリ",
   "Search plugins…": "プラグインを検索…",
   "All sources": "すべてのソース",
   "Official": "公式",

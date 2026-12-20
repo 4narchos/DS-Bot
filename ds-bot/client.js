@@ -2636,7 +2636,6 @@ var init_zh = __esm({
       "Tool prefixes": "工具前缀",
       "Plugin registries": "插件收录仓库",
       "Community plugins": "社区插件",
-      "Community registries": "社区插件源",
       "Search plugins…": "搜索插件…",
       "All sources": "全部来源",
       "Official": "官方",
@@ -7087,7 +7086,6 @@ var init_ja = __esm({
       "Tool prefixes": "ツール プレフィックス",
       "Plugin registries": "プラグイン レジストリ",
       "Community plugins": "コミュニティ プラグイン",
-      "Community registries": "コミュニティ レジストリ",
       "Search plugins…": "プラグインを検索…",
       "All sources": "すべてのソース",
       "Official": "公式",
@@ -11809,7 +11807,6 @@ var init_ko = __esm({
       "Tool prefixes": "도구 접두사",
       "Plugin registries": "플러그인 레지스트리",
       "Community plugins": "커뮤니티 플러그인",
-      "Community registries": "커뮤니티 레지스트리",
       "Search plugins…": "플러그인 검색…",
       "All sources": "모든 소스",
       "Official": "공식",
@@ -16532,7 +16529,6 @@ var init_es = __esm({
       "Tool prefixes": "Prefijos de herramientas",
       "Plugin registries": "Registros de plugins",
       "Community plugins": "Plugins de la comunidad",
-      "Community registries": "Registros de la comunidad",
       "Search plugins…": "Buscar plugins…",
       "All sources": "Todas las fuentes",
       "Official": "Oficial",
@@ -21211,7 +21207,6 @@ var init_fr = __esm({
       "Tool prefixes": "Préfixes d’outils",
       "Plugin registries": "Registres d’extensions",
       "Community plugins": "Plugins communautaires",
-      "Community registries": "Registres communautaires",
       "Search plugins…": "Rechercher des extensions…",
       "All sources": "Toutes les sources",
       "Official": "Officiel",
@@ -25933,7 +25928,6 @@ var init_de = __esm({
       "Tool prefixes": "Tool-Präfixe",
       "Plugin registries": "Plugin-Register",
       "Community plugins": "Community-Plugins",
-      "Community registries": "Community-Register",
       "Search plugins…": "Plugins suchen…",
       "All sources": "Alle Quellen",
       "Official": "Offiziell",
@@ -97206,37 +97200,7 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
         (0, import_react94.createElement)("input", { className: "bt-input", type: "url", "aria-label": t("Server URL"), disabled, value: sourceUrl, placeholder: "https://example.com/registry.json", onChange: (e) => setSourceUrl(e.target.value) }),
         (0, import_react94.createElement)("button", { type: "submit", className: "bt-soft bt-soft-sm", disabled: disabled || !sourceUrl.trim() }, t("Add source"))
       )
-    ),
-    ...(() => {
-      const addedUrls = new Set((view?.sources ?? []).map((s) => s.url));
-      const availablePresets = (view?.presetRegistries ?? []).filter((preset) => preset?.url && !addedUrls.has(preset.url));
-      if (availablePresets.length === 0) return [];
-      return [
-        (0, import_react94.createElement)(
-          Section2,
-          { key: "preset-registries", title: t("Community registries") },
-          availablePresets.map((preset) => (0, import_react94.createElement)(
-            Row4,
-            {
-              key: preset.id,
-              label: pluginText(preset, "name") || preset.name,
-              hint: pluginText(preset, "description") || preset.description || preset.url
-            },
-            (0, import_react94.createElement)("button", {
-              type: "button",
-              className: "bt-soft bt-soft-sm",
-              disabled,
-              onClick: () => {
-                setLocalError("");
-                void onSaveSource({ name: preset.name, url: preset.url }).catch((err) => {
-                  setLocalError(hostText(err?.message ?? String(err)));
-                });
-              }
-            }, t("Add"))
-          ))
-        )
-      ];
-    })()
+    )
   );
 }
 function InstalledSummary({ plugins, count, onClick }) {

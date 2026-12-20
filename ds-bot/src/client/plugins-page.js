@@ -730,31 +730,7 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
       h('form', { className: 'bt-plg-source-form', onSubmit: submitSource },
         h('input', { className: 'bt-input', type: 'text', 'aria-label': t('Registry name'), disabled, value: sourceName, placeholder: t('Registry name'), onChange: e => setSourceName(e.target.value) }),
         h('input', { className: 'bt-input', type: 'url', 'aria-label': t('Server URL'), disabled, value: sourceUrl, placeholder: 'https://example.com/registry.json', onChange: e => setSourceUrl(e.target.value) }),
-        h('button', { type: 'submit', className: 'bt-soft bt-soft-sm', disabled: disabled || !sourceUrl.trim() }, t('Add source')))),
-    ...(() => {
-      const addedUrls = new Set((view?.sources ?? []).map(s => s.url))
-      const availablePresets = (view?.presetRegistries ?? []).filter(preset => preset?.url && !addedUrls.has(preset.url))
-      if (availablePresets.length === 0) return []
-      return [
-        h(Section, { key: 'preset-registries', title: t('Community registries') },
-          availablePresets.map(preset => h(Row, {
-            key: preset.id,
-            label: localizedField(preset, 'name') || preset.name,
-            hint: localizedField(preset, 'description') || preset.description || preset.url,
-          },
-          h('button', {
-            type: 'button',
-            className: 'bt-soft bt-soft-sm',
-            disabled,
-            onClick: () => {
-              setLocalError('')
-              void onSaveSource({ name: preset.name, url: preset.url }).catch((err) => {
-                setLocalError(hostText(err?.message ?? String(err)))
-              })
-            },
-          }, t('Add'))))),
-      ]
-    })())
+        h('button', { type: 'submit', className: 'bt-soft bt-soft-sm', disabled: disabled || !sourceUrl.trim() }, t('Add source')))))
 }
 
 function InstalledSummary({ plugins, count, onClick }) {

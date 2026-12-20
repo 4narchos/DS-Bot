@@ -1198,12 +1198,12 @@ test('PluginsPage omits redundant category chips when only Browser exists and ke
   assert.doesNotMatch(textOf(ucTree), /changed since it was approved/)
 })
 
-test('PluginsPage supports search, multi-source filtering, >6 direct display with pagination, quoted &path: copy commands, and preset community registries', async () => {
+test('PluginsPage supports search, multi-source filtering, >6 direct display with pagination, quoted &path: copy commands, and custom registry form', async () => {
   const discoverEntries = Array.from({ length: 26 }, (_, i) => ({
     id: `dsh:bot-plugin-${i + 1}`,
     name: i === 0 ? 'Thread Map' : `Bot Plugin ${i + 1}`,
     description: i === 0 ? 'Branching timeline sidebar app' : `Helpful bot utility ${i + 1}`,
-    author: i === 0 ? 'Fei-Craft' : (i % 2 === 0 ? 'klarkxy' : 'community-dev'),
+    author: i === 0 ? 'Fei-Craft' : (i % 2 === 0 ? 'example-dev' : 'community-dev'),
     version: '1.0.0',
     category: i % 2 === 0 ? 'productivity' : 'dev',
     slot: null,
@@ -1212,8 +1212,8 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
     enabled: false,
     active: false,
     status: 'inactive',
-    sourceId: i < 14 ? 'official' : 'src-open',
-    sourceName: i < 14 ? 'DS Bot Official Registry' : 'Open Plugin Market (dshopen.org)',
+    sourceId: i < 14 ? 'official' : 'src-custom',
+    sourceName: i < 14 ? 'DS Bot Official Registry' : 'Example Community Index',
     packageName: `bot-plugin-${i + 1}`,
     installSpec: i === 0
       ? `github:Fei-Craft/ds-bot-plugins#${'a'.repeat(40)}&path:plugins/thread-map`
@@ -1224,22 +1224,8 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
   const multiView = {
     managerAvailable: false,
     officialRegistryUrl: 'https://raw.githubusercontent.com/Fei-Craft/ds-bot-plugins/main/registry.json',
-    presetRegistries: [
-      {
-        id: 'dsh-open-market',
-        name: 'Open Plugin Market (dshopen.org)',
-        url: 'https://dshopen.org/index.json',
-        description: 'Community DSH & DS Bot plugin index.',
-      },
-      {
-        id: 'klarkxy-dsh-plugins',
-        name: 'klarkxy DSH Plugins',
-        url: 'https://raw.githubusercontent.com/klarkxy/dsh-plugins/main/index.json',
-        description: 'Installable DSH workflow bundles.',
-      },
-    ],
     catalog: { fetchedAt: Date.now(), offline: false, errors: [] },
-    sources: [{ id: 'src-open', name: 'Open Plugin Market (dshopen.org)', url: 'https://dshopen.org/index.json', enabled: true }],
+    sources: [{ id: 'src-custom', name: 'Example Community Index', url: 'https://plugins.example.org/index.json', enabled: true }],
     slots: { browser: { active: 'builtin:bot-browser', desired: 'builtin:bot-browser', status: 'ready', error: null } },
     plugins: [
       {
@@ -1302,22 +1288,26 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
   tree = draw()
   assert.equal(findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile').length, 14)
 
-  // 5. Add plugin subview lists only unadded Community registries presets and one-click Add calls pluginsSourceSave.
+  // 5. Add plugin subview shows generic Plugin registries management without hardcoded third-party presets.
   const addBtn = findAll(tree, n => n.type === 'button' && textOf(n).includes('Add plugin'))[0]
   addBtn.props.onClick()
   tree = draw()
   const addText = textOf(tree)
-  assert.match(addText, /Community registries/)
-  assert.match(addText, /klarkxy DSH Plugins/)
-  const communitySection = findAll(tree, n => n.type === 'section' && textOf(n).includes('Community registries'))[0]
-  assert.ok(communitySection)
-  const addPresetBtn = findAll(communitySection, n => n.type === 'button' && textOf(n) === 'Add')[0]
-  assert.ok(addPresetBtn)
-  addPresetBtn.props.onClick()
+  assert.match(addText, /Plugin registries/)
+  assert.match(addText, /Example Community Index/)
+  assert.doesNotMatch(addText, /Community registries/)
+  const sourceForm = findAll(tree, n => n.type === 'form' && n.props?.className === 'bt-plg-source-form')[0]
+  assert.ok(sourceForm)
+  const inputs = findAll(sourceForm, n => n.type === 'input')
+  inputs[0].props.onChange({ target: { value: 'My Team Index' } })
+  inputs[1].props.onChange({ target: { value: 'https://team.example.org/index.json' } })
+  tree = draw()
+  const updatedForm = findAll(tree, n => n.type === 'form' && n.props?.className === 'bt-plg-source-form')[0]
+  updatedForm.props.onSubmit({ preventDefault() {} })
   await flush()
   assert.deepEqual(calls.find(c => c[0] === 'source'), ['source', {
-    name: 'klarkxy DSH Plugins',
-    url: 'https://raw.githubusercontent.com/klarkxy/dsh-plugins/main/index.json',
+    name: 'My Team Index',
+    url: 'https://team.example.org/index.json',
   }])
 })
 

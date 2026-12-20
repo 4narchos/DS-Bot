@@ -2795,7 +2795,6 @@ export const ES = {
   "Tool prefixes": "Prefijos de herramientas",
   "Plugin registries": "Registros de plugins",
   "Community plugins": "Plugins de la comunidad",
-  "Community registries": "Registros de la comunidad",
   "Search plugins…": "Buscar plugins…",
   "All sources": "Todas las fuentes",
   "Official": "Oficial",
