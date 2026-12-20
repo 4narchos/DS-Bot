@@ -4146,7 +4146,7 @@ test('installing an unsupported-platform bundle stays disabled without calling s
   assert.equal(item.error, 'Not supported on this platform.')
 })
 
-test('parsePluginRegistry parses DSH format:1 community indexes and filters excluded/unpinned entries', () => {
+test('parsePluginRegistry parses DSH format:1 community indexes and filters excluded/unpinned entries', async () => {
   const parsed = parsePluginRegistry({
     format: 1,
     title: { en: 'Open Plugin Market', zh: '开放插件市场' },
@@ -4189,6 +4189,21 @@ test('parsePluginRegistry parses DSH format:1 community indexes and filters excl
         versions: [{ version: '1.0.0', source: { type: 'git', url: 'https://github.com/alice/evil', commit: 'main' } }],
       },
       {
+        name: 'private-ip-git-plugin',
+        title: 'Private IP Git',
+        versions: [{ version: '1.0.0', source: { type: 'git', url: 'https://127.0.0.1/repo.git', commit: 'a'.repeat(40) } }],
+      },
+      {
+        name: 'malformed-gh-slug-plugin',
+        title: 'Bad Slug Git',
+        versions: [{ version: '1.0.0', source: { type: 'git', url: 'https://github.com/owner%20x/repo', commit: 'a'.repeat(40) } }],
+      },
+      {
+        name: 'floating-npm-plugin',
+        title: 'Floating NPM',
+        versions: [{ version: 'latest', source: { type: 'npm' } }, { version: '^1.2.3', source: { type: 'npm' } }],
+      },
+      {
         name: 'ds-bot',
         title: 'DS Bot',
         versions: [{ version: '0.4.14', source: { type: 'npm' } }],
@@ -4221,6 +4236,13 @@ test('parsePluginRegistry parses DSH format:1 community indexes and filters excl
   assert.equal(pinnedGit.category, 'dev')
   assert.equal(pinnedGit.author, 'alice')
   assert.equal(pinnedGit.install.spec, `github:alice/community-git-tool#${'a'.repeat(40)}&path:packages/plugin`)
+
+  // All bundled curated DSH entries must pin exact immutable versions or 40-hex commit SHAs (never @latest).
+  const { BUNDLED_PLUGIN_CATALOG } = await import('../src/host/plugins/registry-url.js')
+  assert.ok(BUNDLED_PLUGIN_CATALOG.length >= 5)
+  for (const entry of BUNDLED_PLUGIN_CATALOG) {
+    assert.ok(entry.install?.spec && !/@latest$/i.test(entry.install.spec), `${entry.id} must not use floating @latest`)
+  }
 })
 
 test('resolveProxyForUrl respects HTTPS_PROXY, NO_PROXY, and routes registry fetches through CONNECT proxy with auth', async (t) => {

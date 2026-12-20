@@ -232,7 +232,6 @@ export function PluginMark({ plugin }) {
       plugin.verified === true
       || plugin.sourceId === 'official'
       || plugin.sourceId === 'bundled'
-      || plugin.sourceId === 'installed'
     ))
   )
   if (trustedKnown) return h(Known)

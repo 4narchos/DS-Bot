@@ -641,26 +641,32 @@ function cleanSafeSubpath(raw) {
   return segs.join('/')
 }
 
+const GITHUB_SLUG_RE = /^[A-Za-z0-9_.-]+$/
+
 function format1InstallSpec(pkgName, versions) {
-  if (!Array.isArray(versions) || versions.length === 0) {
-    return { spec: pkgName, version: undefined }
-  }
+  if (!Array.isArray(versions) || versions.length === 0) return null
   const ordered = [...versions]
     .filter(v => v && typeof v === 'object')
     .sort((a, b) => (Number(b.publishTimestamp) || 0) - (Number(a.publishTimestamp) || 0))
   for (const item of ordered) {
     const rawVer = typeof item.version === 'string' ? item.version.trim() : ''
     const exactMatch = EXACT_SEMVER_RE.exec(rawVer)
-    const version = exactMatch ? exactMatch[1] : (rawVer ? rawVer.slice(0, 40) : undefined)
+    const version = exactMatch ? exactMatch[1] : undefined
     const src = item.source
     const type = typeof src?.type === 'string' ? src.type.trim().toLowerCase() : 'npm'
     if (type === 'npm') {
-      return { spec: exactMatch ? `${pkgName}@${exactMatch[1]}` : pkgName, version }
+      if (!exactMatch) continue
+      return { spec: `${pkgName}@${exactMatch[1]}`, version }
     }
     if (type === 'git') {
-      const urlText = cleanSafeHttpUrl(src?.url)
+      let urlText
+      try {
+        urlText = validateRegistryUrl(src?.url)
+      } catch {
+        continue
+      }
       const commit = typeof src?.commit === 'string' ? src.commit.trim() : ''
-      if (!urlText || !urlText.startsWith('https://') || !GIT_SHA40_RE.test(commit)) continue
+      if (!GIT_SHA40_RE.test(commit)) continue
       const subpath = src?.directory != null && String(src.directory).trim() !== ''
         ? cleanSafeSubpath(String(src.directory))
         : null
@@ -669,9 +675,14 @@ function format1InstallSpec(pkgName, versions) {
       const suffix = subpath ? `&path:${subpath}` : ''
       if (parsed.hostname.toLowerCase() === 'github.com') {
         const parts = parsed.pathname.replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '').split('/')
-        if (parts.length === 2 && parts[0] && parts[1]) {
+        if (
+          parts.length === 2
+          && GITHUB_SLUG_RE.test(parts[0]) && parts[0] !== '.' && parts[0] !== '..'
+          && GITHUB_SLUG_RE.test(parts[1]) && parts[1] !== '.' && parts[1] !== '..'
+        ) {
           return { spec: `github:${parts[0]}/${parts[1]}#${commit}${suffix}`, version }
         }
+        continue
       }
       const cleanGitUrl = urlText.split('#')[0].split('?')[0]
       return { spec: `git+${cleanGitUrl}#${commit}${suffix}`, version }

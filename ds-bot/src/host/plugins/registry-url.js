@@ -117,7 +117,7 @@ export const BUNDLED_PLUGIN_CATALOG = Object.freeze([
     toolPrefixes: [],
     install: {
       packageName: 'dsbot-starboard',
-      spec: 'dsbot-starboard@latest',
+      spec: 'dsbot-starboard@0.2.4',
     },
     homepage: 'https://github.com/HEKI111/dsbot-starboard',
     repository: 'https://github.com/HEKI111/dsbot-starboard',

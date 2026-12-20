@@ -96305,7 +96305,7 @@ function hashHue(id) {
 function PluginMark({ plugin }) {
   if (!plugin) return null;
   const Known = PLUGIN_MARKS[plugin.id];
-  const trustedKnown = Known && (String(plugin.id ?? "").startsWith("builtin:") || !plugin.custom && (plugin.verified === true || plugin.sourceId === "official" || plugin.sourceId === "bundled" || plugin.sourceId === "installed"));
+  const trustedKnown = Known && (String(plugin.id ?? "").startsWith("builtin:") || !plugin.custom && (plugin.verified === true || plugin.sourceId === "official" || plugin.sourceId === "bundled"));
   if (trustedKnown) return (0, import_react92.createElement)(Known);
   if (plugin.custom) {
     const letter = String(plugin.name || plugin.id || "?").trim().slice(0, 1).toUpperCase();

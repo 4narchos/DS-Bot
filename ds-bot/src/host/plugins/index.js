@@ -3796,9 +3796,14 @@ function oversizedConsentMessage(hashError) {
       throw Object.assign(new Error('Invalid plugin slot.'), { code: 'bot/invalid' })
     }
     if (!pm || typeof pm.installBundle !== 'function') {
-      const displaySpec = installSpec.includes('&') ? `"${installSpec}"` : installSpec
+      const safeBare = /^[A-Za-z0-9@._/:#+-]+$/.test(installSpec)
+      const safePath = /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/.test(installSpec)
+        && installSpec.slice(installSpec.indexOf('&path:') + 6).split('/').every(seg => seg && seg !== '.' && seg !== '..')
+      const hint = safeBare
+        ? ` Install manually via: dsh plugin add ${installSpec}`
+        : (safePath ? ` Install manually via: dsh plugin add "${installSpec}"` : '')
       throw Object.assign(
-        new Error(`Plugin installation is unavailable in this environment. Install manually via: dsh plugin add ${displaySpec}`),
+        new Error(`Plugin installation is unavailable in this environment.${hint}`),
         { code: 'bot/refused' },
       )
     }
