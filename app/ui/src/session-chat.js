@@ -2114,6 +2114,9 @@ export function SessionTranscript({
     const sync = () => {
       rafId = 0
       reconcileAnchorDrift()
+      // Re-measure rows whose shrink was deferred while `[data-bt-img-pending]` was mounted;
+      // by the next animation frame React has committed any `load`/`error` state removal.
+      if (pendingShrinkKeysRef.current.size > 0) measureFlowRowsRef.current?.()
       const nextHeight = scroller.clientHeight || 0
       const nextTop = scroller.scrollTop || 0
       const nextFlowTop = flow ? computeVirtualOriginTop(scroller, flow) : 0

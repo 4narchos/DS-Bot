@@ -1112,6 +1112,32 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     imgEl.remove()
     rowHeights.delete(lastCommittedKey)
 
+    // Verify sync() re-measures a deferred pending-shrink row on the next rAF even while
+    // live-following once `[data-bt-img-pending]` is removed without firing an IMG load event.
+    const pendMarker = document.createElement('span')
+    pendMarker.setAttribute('data-bt-img-pending', '')
+    rowHeights.set(lastCommittedKey, 520)
+    lastCommitted.appendChild(pendMarker)
+    for (const cb of roCallbacks) cb()
+    runRafs()
+    await flushPassive()
+    const tallBeforeShrink = scroller.scrollHeight
+    rowHeights.set(lastCommittedKey, 120)
+    // Defer shrink while marker is present (simulate live-follow image settle before React removes marker).
+    const imgShrink = document.createElement('img')
+    lastCommitted.appendChild(imgShrink)
+    imgShrink.dispatchEvent({ type: 'load', bubbles: false })
+    // Now simulate React removing `[data-bt-img-pending]` before the queued rAF `sync()` runs.
+    pendMarker.remove()
+    runRafs()
+    await flushPassive()
+    assert.ok(
+      scroller.scrollHeight < tallBeforeShrink,
+      `sync() re-measures pendingShrinkKeysRef row after [data-bt-img-pending] clears while live-following (${tallBeforeShrink} -> ${scroller.scrollHeight})`,
+    )
+    imgShrink.remove()
+    rowHeights.delete(lastCommittedKey)
+
     const appCss = readFileSync(join(appDir, 'ui', 'src', 'app.css'), 'utf8')
     assert.match(appCss, /\.md_markdown img\{max-width:100%;height:auto;border-radius:6px\}/)
     assert.match(appCss, /\.dsb-uimg-btn\{[^}]*max-width:240px/)
