@@ -3123,12 +3123,14 @@ export function install(rt) {
       }
     }
     const isHiddenPeerTurnNow = () => isHiddenPeerTurnFor(rt, sessionId)
-    // When steering an already-running session (and not downgraded to 'queue' by a
-    // hidden peer turn), capabilities were prepared before the active turn began;
-    // do not stall mid-turn user input behind a slow MCP refresh/reconnect.
+    const capabilitiesReadyNow = rt.capabilitiesReady?.(sessionId) === true
+    // When steering an already-running session (not downgraded to 'queue' by a
+    // hidden peer turn) AND capabilities are already prepared/healthy, do not
+    // stall mid-turn user input behind a background reconciliation pass.
     const liveRunningSteer = mode === 'steer'
       && !isHiddenPeerTurnNow()
       && ctx.get?.('agents')?.get?.(sessionId)?.status === 'running'
+      && capabilitiesReadyNow
     if (liveRunningSteer) {
       void Promise.resolve(rt.ensureCapabilities(sessionId)).catch(() => {})
     } else {
@@ -3165,6 +3167,12 @@ export function install(rt) {
     // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
     // degrade cleanly to `'queue'` so foreground user input stays in the user's turn.
     const promptMode = mode === 'steer' && !isHiddenPeerTurnNow() ? 'steer' : 'queue'
+    let ensuredVisible = !liveRunningSteer
+    const ensureVisibleIfNeeded = async () => {
+      if (ensuredVisible) return
+      ensuredVisible = true
+      await rt.ensureCapabilities(sessionId, { visible: true })
+    }
     // Linked clients choose their own idempotency key; it must not claim another channel's ID.
     const registerOwner = ownerComposer && !promptRequestId.startsWith('im:') && !promptRequestId.startsWith('api:')
     if (registerOwner) {
@@ -3205,10 +3213,12 @@ export function install(rt) {
           throw error
         }
       }
+      if (promptMode === 'queue') await ensureVisibleIfNeeded()
       try {
         if (!await sendPrompt(promptMode)) return { sessionId, requestId: promptRequestId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
+        await ensureVisibleIfNeeded()
         if (!await sendPrompt('queue')) return { sessionId, requestId: promptRequestId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)

@@ -8,6 +8,8 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { installBotCodeMode } from '../src/host/bot-code-mode.js'
+import { SOURCE_KIND } from '../src/host/constants.js'
+import { isHiddenBotWorkTurnFor } from '../src/host/turns.js'
 import { createRuntime } from '../index.js'
 
 const missingNative = ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/schemastery'].filter(name => {
@@ -902,12 +904,17 @@ test('installBotCodeMode canYieldOnSteer returns false while rt.live.pending hol
         chatOwners: new Map([['sess-h', 'bot-h']]),
         groupOwners: new Set(),
         taskOwners: new Set(),
-        live: new Map([['sess-h', { turn: 1, info: undefined, claimed: [], pending: { hiddenPeer: true } }]]),
+        live: new Map([['sess-h', {
+          turn: 1,
+          info: undefined,
+          claimed: [],
+          pending: { kind: SOURCE_KIND, role: 'request', audience: 'bot', senderSessionId: 'worker', exchangeId: 'x-pending' },
+        }]]),
         chatOf: id => (id === 'bot-h' ? 'sess-h' : undefined),
         isBotSession: id => id === 'sess-h',
         selfOf: id => (id === 'sess-h' ? 'bot-h' : id),
         botOf: id => (id === 'bot-h' ? bot : undefined),
-        isHiddenBotWorkTurn: (_botId, info) => info?.hiddenPeer === true,
+        isHiddenBotWorkTurn: (botId, info) => isHiddenBotWorkTurnFor(rt, botId, info),
         onSaved: () => () => {},
         warn: () => {},
       }
@@ -920,7 +927,11 @@ test('installBotCodeMode canYieldOnSteer returns false while rt.live.pending hol
   rt.scopeCodeMode(agent)
   const executor = ctx.tools.selectExecutor(agent)
   assert.ok(executor instanceof CodeModeExecutor)
-  assert.equal(executor.canYieldOnSteer('sess-h', agent), false, 'pending hidden peer turn must block steer yield')
+  assert.equal(executor.canYieldOnSteer('sess-h', agent), false, 'pending hidden peer request must block steer yield')
+  rt.live.get('sess-h').pending = { kind: SOURCE_KIND, role: 'room', exchangeId: 'r1' }
+  assert.equal(executor.canYieldOnSteer('sess-h', agent), false, 'pending room turn must block steer yield')
+  rt.live.get('sess-h').pending = { kind: SOURCE_KIND, role: 'request', audience: 'user', senderSessionId: 'worker', exchangeId: 'x-user' }
+  assert.equal(executor.canYieldOnSteer('sess-h', agent), true, 'user-facing request must allow steer yield')
   rt.live.get('sess-h').pending = undefined
   assert.equal(executor.canYieldOnSteer('sess-h', agent), true, 'clearing pending hidden peer turn re-enables steer yield')
 })

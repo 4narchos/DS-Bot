@@ -852,3 +852,105 @@ test('real DSH ReactLoopAgent: hidden peer turn in rt.live.pending downgrades co
   await rig.agent.whenIdle()
   assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_PENDING'])
 })
+
+test('real DSH ReactLoopAgent: sendUser(mode=steer) awaits ensureCapabilities({ visible: true }) when capabilitiesReady is false', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origReady = rig.rt.capabilitiesReady
+  const origEnsure = rig.rt.ensureCapabilities
+  let ready = false
+  let releaseCap
+  const capCalled = Promise.withResolvers()
+  const capCalls = []
+  rig.rt.capabilitiesReady = () => ready
+  rig.rt.ensureCapabilities = (sid, opts) => {
+    capCalls.push([sid, opts])
+    capCalled.resolve()
+    return new Promise(resolve => { releaseCap = () => { ready = true; resolve() } })
+  }
+  t.after(() => {
+    rig.rt.capabilitiesReady = origReady
+    rig.rt.ensureCapabilities = origEnsure
+  })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'FIRST_RUNNING' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  let settled = false
+  const sendPromise = rig.rt.sendUser({
+    sessionId: 'dm-a',
+    content: [{ type: 'text', text: 'STEER_UNREADY_CAP' }],
+    requestId: 'req-steer-unready-cap',
+    mode: 'steer',
+  }).then(res => { settled = true; return res })
+
+  await capCalled.promise
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(settled, false, 'live steer must await ensureCapabilities when capabilitiesReady is false')
+  assert.deepEqual(capCalls, [['dm-a', { visible: true }]])
+
+  releaseCap()
+  const res = await sendPromise
+  assert.equal(res.sessionId, 'dm-a')
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.deepEqual(committedUserTexts(rig.agent), ['FIRST_RUNNING', 'STEER_UNREADY_CAP'])
+})
+
+test('real DSH ReactLoopAgent: liveRunningSteer awaits ensureCapabilities({ visible: true }) before falling back to queue on session/steer-unavailable', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origReady = rig.rt.capabilitiesReady
+  const origEnsure = rig.rt.ensureCapabilities
+  const origPrompt = rig.sessionController.prompt.bind(rig.sessionController)
+  const capCalls = []
+  let releaseFallbackCap
+  const fallbackCapStarted = Promise.withResolvers()
+  const promptModes = []
+
+  rig.rt.capabilitiesReady = () => true
+  rig.rt.ensureCapabilities = (sid, opts) => {
+    capCalls.push([sid, opts])
+    if (opts?.visible === true) {
+      fallbackCapStarted.resolve()
+      return new Promise(resolve => { releaseFallbackCap = resolve })
+    }
+    return new Promise(() => {})
+  }
+  rig.sessionController.prompt = async (request, signal) => {
+    promptModes.push(request.mode)
+    if (request.mode === 'steer') {
+      throw Object.assign(new Error('steer unavailable'), { code: 'session/steer-unavailable' })
+    }
+    return origPrompt(request, signal)
+  }
+  t.after(() => {
+    rig.rt.capabilitiesReady = origReady
+    rig.rt.ensureCapabilities = origEnsure
+    rig.sessionController.prompt = origPrompt
+  })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'TURN_ONE' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  let queuePromptCalled = false
+  const sendPromise = rig.rt.sendUser({
+    sessionId: 'dm-a',
+    content: [{ type: 'text', text: 'FALLBACK_QUEUE' }],
+    requestId: 'req-steer-fallback-queue',
+    mode: 'steer',
+  }).then(res => { queuePromptCalled = true; return res })
+
+  await fallbackCapStarted.promise
+  await new Promise(r => setTimeout(r, 40))
+  assert.deepEqual(capCalls, [['dm-a', undefined], ['dm-a', { visible: true }]])
+  assert.deepEqual(promptModes, ['steer'], 'queue fallback prompt must wait for awaited ensureCapabilities({ visible: true })')
+  assert.equal(queuePromptCalled, false)
+
+  releaseFallbackCap()
+  const res = await sendPromise
+  assert.equal(res.sessionId, 'dm-a')
+  assert.deepEqual(promptModes, ['steer', 'queue'])
+
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.deepEqual(committedUserTexts(rig.agent), ['TURN_ONE', 'FALLBACK_QUEUE'])
+})
