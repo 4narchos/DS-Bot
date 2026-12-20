@@ -213,8 +213,19 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       effectReleaseRef.current = fn
     }
     const payload = { sessionId, path, ...(botId ? { botId } : {}) }
+    const syncToLive = () => {
+      const live = previewImageCache.get(cacheKey)
+      if (!live) return false
+      const liveGen = previewImageCache.getGen(cacheKey)
+      setRelease(previewImageCache.acquire(cacheKey, live))
+      setState(prev => (prev.status === 'ready' && prev.src === live && prev.gen === liveGen ? prev : { status: 'ready', src: live, gen: liveGen }))
+      return true
+    }
     const bindResult = (result, evictOnInvalid, expectedRev, expectedGen) => {
-      if (expectedGen !== undefined && previewImageCache.getGen(cacheKey) !== expectedGen) return
+      if (expectedGen !== undefined && previewImageCache.getGen(cacheKey) !== expectedGen) {
+        if (!syncToLive() && !evictOnInvalid) setState({ status: 'error', src: undefined, gen: undefined })
+        return
+      }
       const { mime, bytes, rev } = result ?? {}
       if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
         const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
@@ -258,7 +269,12 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
         const knownRev = previewImageCache.peekRev(cacheKey, cached)
         if (knownRev) {
           void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
-            if (!controller.signal.aborted && result?.unchanged !== true) bindResult(result, true, knownRev, reqGen)
+            if (controller.signal.aborted) return
+            if (result?.unchanged === true) {
+              if (previewImageCache.getGen(cacheKey) !== reqGen) syncToLive()
+              return
+            }
+            bindResult(result, true, knownRev, reqGen)
           }).catch((error) => {
             if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true, knownRev, reqGen)
           })

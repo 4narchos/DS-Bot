@@ -1828,6 +1828,85 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     previewImageCache.set(fpKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'v1' })
     assert.notEqual(previewImageCache.getGen(fpKey), g1, 'distinct data URL with same rev bumps generation')
 
+    // Concurrent cold WorkspaceImage mounts sharing a cacheKey both transition to ready (never stuck loading).
+    const coldKey = 'md-img:s-ws-cold::img/shared.png'
+    const coldResolvers = []
+    globalThis.__imgScrollCall = () => new Promise((resolve) => { coldResolvers.push(resolve) })
+    const mCold1 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-cold' } },
+      h(MarkdownImage, { src: 'img/shared.png', alt: 'shared-1' })))
+    const mCold2 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-cold' } },
+      h(MarkdownImage, { src: 'img/shared.png', alt: 'shared-2' })))
+    await flush()
+    assert.equal(coldResolvers.length, 2, 'two concurrent cold mounts issue two requests')
+    coldResolvers[0]({ mime: 'image/png', bytes: dataPng, rev: 'c1' })
+    await flush()
+    coldResolvers[1]({ mime: 'image/png', bytes: dataPng, rev: 'c1' })
+    await flush()
+    assert.equal(mCold1.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${dataPng}`, 'first cold mount renders ready')
+    assert.equal(mCold2.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${dataPng}`, 'second cold mount reconciles to live cache instead of freezing in loading')
+    assert.equal(mCold2.host.querySelector('.is-loading'), null, 'second cold mount clears loading fallback')
+    mCold1.unmount()
+    mCold2.unmount()
+
+    // Concurrent cold load beaten by a newer rev that already evicted exits loading to retryable error.
+    const coldEvictKey = 'md-img:s-ws-cold-evict::img/evicted.png'
+    let resolveColdEvict
+    globalThis.__imgScrollCall = () => new Promise((resolve) => { resolveColdEvict = resolve })
+    const mColdEv = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-cold-evict' } },
+      h(MarkdownImage, { src: 'img/evicted.png', alt: 'evicted' })))
+    await flush()
+    previewImageCache.set(coldEvictKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'rev-B' })
+    imageSizeCache.set(coldEvictKey, 900, 300, 'rev-B')
+    previewImageCache.delete(coldEvictKey)
+    resolveColdEvict({ mime: 'image/png', bytes: dataPng, rev: 'rev-A' })
+    await flush()
+    assert.equal(previewImageCache.has(coldEvictKey), false, 'stale cold rev-A must not revive after rev-B eviction')
+    assert.deepEqual(imageSizeCache.get(coldEvictKey), { width: 900, height: 300 }, 'stale cold rev-A keeps rev-B dims')
+    assert.equal(mColdEv.host.querySelector('[data-bt-img-pending]'), null, 'stale cold mount clears pending marker')
+    assert.ok(mColdEv.host.querySelector('.dsb-md-img-retry'), 'stale cold mount surfaces Retry instead of hanging in loading')
+    mColdEv.unmount()
+
+    // Concurrent warm revalidation: secondary instance receiving unchanged:true or stale rev-A upgrades to rev-B.
+    const warmKey = 'md-img:s-ws-warm-race::img/warm.png'
+    previewImageCache.set(warmKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-A' })
+    const warmResolvers = []
+    globalThis.__imgScrollCall = () => new Promise((resolve) => { warmResolvers.push(resolve) })
+    const mWarm1 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-warm-race' } },
+      h(MarkdownImage, { src: 'img/warm.png', alt: 'warm-1' })))
+    const mWarm2 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-warm-race' } },
+      h(MarkdownImage, { src: 'img/warm.png', alt: 'warm-2' })))
+    const mWarm3 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-warm-race' } },
+      h(MarkdownImage, { src: 'img/warm.png', alt: 'warm-3' })))
+    await flush()
+    assert.equal(warmResolvers.length, 3)
+    warmResolvers[0]({ mime: 'image/png', bytes: dataPngB, rev: 'rev-B' })
+    await flush()
+    warmResolvers[1]({ unchanged: true })
+    warmResolvers[2]({ mime: 'image/png', bytes: dataPng, rev: 'rev-A' })
+    await flush()
+    assert.equal(mWarm1.host.querySelector('img')?.getAttribute('src'), urlB, 'winner renders rev-B')
+    assert.equal(mWarm2.host.querySelector('img')?.getAttribute('src'), urlB, 'unchanged revalidation upgrades to live rev-B')
+    assert.equal(mWarm3.host.querySelector('img')?.getAttribute('src'), urlB, 'stale revalidation upgrades to live rev-B')
+    mWarm1.unmount()
+    mWarm2.unmount()
+    mWarm3.unmount()
+
+    // keyGenerations retains live and deferred keys past 2048 new inserts.
+    const liveKeepKey = 'md-img:s-ws-keep::live.png'
+    const deferredKeepKey = 'md-img:s-ws-keep::deferred.png'
+    previewImageCache.set(liveKeepKey, { url: 'blob:http://localhost/live-keep', bytes: 1, isBlob: false, rev: 'lk1' })
+    previewImageCache.set(deferredKeepKey, { url: 'blob:http://localhost/def-keep', bytes: 1, isBlob: false, rev: 'dk1' })
+    const releaseDefKeep = previewImageCache.acquire(deferredKeepKey, 'blob:http://localhost/def-keep')
+    const liveKeepGen = previewImageCache.getGen(liveKeepKey)
+    const defKeepGen = previewImageCache.getGen(deferredKeepKey)
+    previewImageCache.delete(deferredKeepKey)
+    for (let i = 0; i < 2055; i += 1) {
+      previewImageCache.set(`md-img:s-ws-flood::${i}.png`, { url: `blob:http://localhost/flood-${i}`, bytes: 1, isBlob: false, rev: `f${i}` })
+    }
+    assert.equal(previewImageCache.getGen(liveKeepKey), liveKeepGen, 'live key generation survives >2048 inserts')
+    assert.equal(previewImageCache.getGen(deferredKeepKey), defKeepGen, 'deferred key generation survives >2048 inserts')
+    releaseDefKeep()
+
     // Live generation B stays intact when stale rev-A revalidation completes out of order.
     const liveRaceKey = 'md-img:s-ws-race-live::img/race2.png'
     previewImageCache.set(liveRaceKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-A' })

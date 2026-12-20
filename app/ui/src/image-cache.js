@@ -65,6 +65,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
   // Bounded per-key generation history survives eviction/delete so stale async completions
   // cannot roll back either live cache entries or revision-scoped dimension provenance.
   const keyGenerations = new Map()
+  const deferredKeyCounts = new Map()
   const MAX_KEY_GEN_ENTRIES = 2048
   let nextGen = 0
   let totalBytes = 0
@@ -82,6 +83,22 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     return `d:${url.length}:${h1 >>> 0}:${h2 >>> 0}`
   }
 
+  const touchKeyGen = (key) => {
+    const entry = keyGenerations.get(key)
+    if (!entry) return
+    keyGenerations.delete(key)
+    keyGenerations.set(key, entry)
+  }
+
+  const pruneKeyGenerations = () => {
+    if (keyGenerations.size <= MAX_KEY_GEN_ENTRIES) return
+    for (const candidate of keyGenerations.keys()) {
+      if (keyGenerations.size <= MAX_KEY_GEN_ENTRIES) break
+      if (entries.has(candidate) || deferredKeyCounts.has(candidate)) continue
+      keyGenerations.delete(candidate)
+    }
+  }
+
   const bumpKeyGen = (key, url, rev) => {
     const fp = urlFingerprint(url)
     const prev = keyGenerations.get(key)
@@ -93,10 +110,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     const gen = ++nextGen
     if (prev) keyGenerations.delete(key)
     keyGenerations.set(key, { gen, fp, rev })
-    if (keyGenerations.size > MAX_KEY_GEN_ENTRIES) {
-      const oldest = keyGenerations.keys().next().value
-      if (oldest !== undefined) keyGenerations.delete(oldest)
-    }
+    pruneKeyGenerations()
     return gen
   }
 
@@ -104,7 +118,10 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
   const addDeferred = (entry) => {
     let bucket = deferred.get(entry.url)
     if (!bucket) { bucket = new Map(); deferred.set(entry.url, bucket) }
+    const prev = bucket.get(entry.key)
+    if (prev === entry) return
     bucket.set(entry.key, entry)
+    if (!prev) deferredKeyCounts.set(entry.key, (deferredKeyCounts.get(entry.key) ?? 0) + 1)
   }
   const getDeferred = (url, key) => deferred.get(url)?.get(key) ?? null
   const anyDeferredForUrl = (url) => {
@@ -116,6 +133,9 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     const bucket = deferred.get(entry.url)
     if (!bucket || bucket.get(entry.key) !== entry) return
     bucket.delete(entry.key)
+    const count = (deferredKeyCounts.get(entry.key) ?? 1) - 1
+    if (count <= 0) deferredKeyCounts.delete(entry.key)
+    else deferredKeyCounts.set(entry.key, count)
     if (bucket.size === 0) deferred.delete(entry.url)
   }
   const findLiveByUrl = (url) => {
@@ -191,6 +211,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       const entry = entries.get(key)
       if (!entry) return null
       touch(key, entry)
+      touchKeyGen(key)
       return entry.url
     },
     set(key, { url, bytes, isBlob = false, rev = null }) {
@@ -239,10 +260,13 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       const entry = entries.get(key)
       if (entry && entry.url === url) {
         touch(key, entry)
+        touchKeyGen(key)
         return acquireEntry(entry)
       }
       const pending = getDeferred(url, key)
-      return pending ? acquireEntry(pending) : null
+      if (!pending) return null
+      touchKeyGen(key)
+      return acquireEntry(pending)
     },
     acquire(key, url) {
       return this.tryAcquire(key, url) ?? this.acquireUrl(url)
