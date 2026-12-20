@@ -57,3 +57,8 @@ test('a part this chat just started wins until the page catches up', () => {
   assert.equal(sendPart({ started: 's-new', shown: 's-old', current: 's-old', parts: [], fallback: 's-old' }), 's-new')
   assert.equal(sendPart({ shown: 's-a', current: 's-a', parts: [], fallback: 's-a' }), 's-a')
 })
+
+test('a started part that has already been archived does not wedge sends', () => {
+  assert.equal(sendPart({ started: 's-2', shown: 's-3', current: 's-3', parts: ['s-1', 's-2'], fallback: 's-3' }), 's-3')
+  assert.equal(sendPart({ started: 's-2', shown: 's-1', current: 's-3', parts: ['s-1', 's-2'], fallback: 's-1' }), 's-3')
+})

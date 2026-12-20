@@ -28,10 +28,11 @@ export function pageArchived(shown: string | undefined, current: string | undefi
   return shown !== undefined && current !== undefined && shown !== current && (parts ?? []).includes(shown)
 }
 
-// Where a new message goes: a part this chat just started wins until the page shows it, the Bot's
-// current part wins over an archived page, and otherwise the page on screen (team state may lag it).
+// Where a new message goes: a part this chat just started wins until the page shows it
+// (unless the Bot has already archived it and moved further ahead), the Bot's current part
+// wins over an archived page, and otherwise the page on screen (team state may lag it).
 export function sendPart({ started, shown, current, parts, fallback }: { started?: string; shown?: string; current?: string; parts?: readonly string[]; fallback: string }): string {
-  if (started !== undefined) return started
+  if (started !== undefined && !pageArchived(started, current, parts)) return started
   if (pageArchived(shown, current, parts)) return current!
   return fallback
 }

@@ -260,7 +260,7 @@ const call = useMemo(() => async (endpoint: string, payload: unknown = {}): Prom
         return { sessionId: pages[0].sessionId, items: page.items, cursor: page.cursor }
       }
       case 'new-part': {
-        const bot = bots.find(entry => entry.id === String(body.botId ?? ''))
+        const bot = state.bots.find(entry => entry.id === String(body.botId ?? ''))
         if (bot === undefined) throw Object.assign(new Error('Unknown Bot'), { code: 'bot/not-found' })
         if (state.work?.bots?.[bot.id] !== undefined) throw new Error('Wait for the current turn to finish before starting a new part')
         const sessionId = `s-${bot.id}-${Math.random().toString(36).slice(2, 8)}`
@@ -274,8 +274,10 @@ const call = useMemo(() => async (endpoint: string, payload: unknown = {}): Prom
         bot.sessionId = sessionId
         bot.preview = undefined
         bot.lastAt = Date.now()
+        delete bot.blocked
+        state.revision += 1
         touch()
-        return { sessionId }
+        return { ok: true, sessionId }
       }
       case 'send': {
         const id = String(body.sessionId ?? '')
@@ -433,12 +435,6 @@ const call = useMemo(() => async (endpoint: string, payload: unknown = {}): Prom
       case 'local-agent-models': {
         const route = String(body.route ?? '')
         return (state.models ?? []).filter(m => m.ref.startsWith(`${route}/`))
-      }
-      case 'new-part': {
-        const bot = state.bots.find(b => b.id === String(body.botId ?? ''))
-        if (bot !== undefined) delete bot.blocked
-        state.revision += 1; touch()
-        return { ok: true }
       }
       case 'efforts': {
         const ref = String(body.ref ?? '')

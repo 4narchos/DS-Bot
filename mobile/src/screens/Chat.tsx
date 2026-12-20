@@ -704,7 +704,14 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const latestKey = useRef(chatKey)
   latestKey.current = chatKey
   const startedPart = useRef<{ key: string; sessionId: string } | null>(null)
-  if (startedPart.current !== null && (startedPart.current.key !== chatKey || page?.sessionId === startedPart.current.sessionId)) startedPart.current = null
+  if (
+    startedPart.current !== null
+    && (
+      startedPart.current.key !== chatKey
+      || page?.sessionId === startedPart.current.sessionId
+      || pageArchived(startedPart.current.sessionId, bot?.sessionId, bot?.parts)
+    )
+  ) startedPart.current = null
   const sendSessionId = () => sendPart({ started: startedPart.current?.sessionId, shown: page?.sessionId, current: bot?.sessionId, parts: bot?.parts, fallback: sessionId })
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -754,7 +761,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     setLoadError(null)
     void deliver(chatKey, entry)
   }, [call, chatKey, deliver])
-  const startingPart = useRef(false)
+  const startingPart = useRef(new Set<string>())
   const [commandError, setCommandError] = useState<{ key: string; text: string } | null>(null)
   const command = (text: string, attachments: number): 'none' | 'kept' | Promise<boolean> => {
     const chat = room !== undefined ? 'group' : agent !== undefined ? 'agent' : 'bot'
@@ -762,8 +769,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     if (parsed.kind === 'none') return 'none'
     const key = chatKey
     if (parsed.kind === 'refuse') { setCommandError({ key, text: t(parsed.message) }); return 'kept' }
-    if (bot === undefined || startingPart.current) return 'kept'
-    startingPart.current = true
+    if (bot === undefined || startingPart.current.has(key)) return 'kept'
+    startingPart.current.add(key)
     setCommandError(null)
     const current = sendSessionId()
     return call('new-part', { botId: bot.id, ...(current ? { sessionId: current } : {}), manual: true, clean: true })
@@ -781,7 +788,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         }
         return false
       })
-      .finally(() => { startingPart.current = false })
+      .finally(() => { startingPart.current.delete(key) })
   }
   const stop = () => {
     if (room !== undefined) void call('stop-room-work', { roomId: room.id }).catch(() => {})
