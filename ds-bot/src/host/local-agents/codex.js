@@ -708,10 +708,14 @@ export class CodexEngine {
     return true
   }
 
-  async steer(thread, input) {
+  async steer(thread, input, { signal, beforeDispatch } = {}) {
+    signal?.throwIfAborted()
+    beforeDispatch?.()
     const expectedTurnId = thread?.turnId
     if (expectedTurnId === undefined) throw new Error('the turn this input steers has already ended')
     const blocks = Array.isArray(input) ? input : [{ type: 'text', text: input }]
+    signal?.throwIfAborted()
+    beforeDispatch?.(true)
     await this.peer?.request('turn/steer', { threadId: thread.threadId, expectedTurnId, input: codexInput(blocks) }, { timeout: 15_000 })
   }
 

@@ -4391,3 +4391,358 @@ test('PR4188 R3 P1-3: confirming a turn clears handedBefore/promptHashBefore so 
   assert.equal(live.promptHash, 'hash-1', 'pre-wire continuation abort must NOT roll back already-confirmed hash-1')
   assert.equal(savedRecords['s-confirm-cursor'].handedId, 'msg-1')
 })
+
+test('PR4188 R4 P1-1: secretsChanged() closes active suspended stream with secretsStaleRetry and take() never hangs on dead live', async (t) => {
+  let version = 'v1'
+  let readCalls = 0
+  let releaseRead
+  const readEntered = Promise.withResolvers()
+  const savedRecords = {}
+  const openedVersions = []
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+    attachments: {
+      readImage: async () => {
+        if (++readCalls === 1) {
+          readEntered.resolve()
+          await new Promise((resolve) => { releaseRead = resolve })
+        }
+        return { ref: { attachmentId: 'img-susp', mediaType: 'image/png' }, data: Buffer.from([1, 2, 3]) }
+      },
+    },
+    spawnEngine: () => ({
+      open: async (_sid, args) => {
+        const ver = args.env?.DSH_SECRET_ENV_PROBE ?? 'none'
+        openedVersions.push(ver)
+        return { cliSessionId: `cli-${ver}`, resumed: true, ver, next: () => new Promise(() => {}) }
+      },
+      prompt: async (session, _blocks, opts) => {
+        opts.beforeDispatch?.(true)
+        opts.onDispatch?.()
+        queueMicrotask(() => {
+          const live = adapter.live.get('s-susp-active')
+          if (live?.engineSession === session && !live.dead) {
+            live.push({ type: 'text', text: `res:${session.ver}` })
+            live.push({ type: 'done', reason: 'stop' })
+          }
+        })
+      },
+      cancel: () => {},
+      closeSession: async () => {},
+      forget: () => {},
+      close: async () => {},
+    }),
+    record: sid => savedRecords[sid],
+    saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  // Warm suspended live with an open pending call, then trigger stream() that settles it
+  // and pauses in renderDelta image read while live.state is still 'suspended'.
+  const warmLive = adapter.createLive({
+    sessionId: 's-susp-active',
+    route: 'local-claude-code',
+    spec: ENGINES['local-claude-code'],
+    engine: adapter.deps.spawnEngine('claude', 'local-claude-code', ENGINES['local-claude-code']),
+    secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+    record: { route: 'local-claude-code', cliSessionId: 'cli-v1', handedId: 'm1' },
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  warmLive._registered = true
+  warmLive.state = 'suspended'
+  warmLive.engineSession = { cliSessionId: 'cli-v1', ver: 'v1', next: () => new Promise(() => {}) }
+  warmLive.pending.set('call-1', { name: 'approve_agent_action', resolve: () => {} })
+  adapter.live.set('s-susp-active', warmLive)
+
+  const imgMsg = {
+    id: 'm2',
+    role: 'user',
+    content: [{ type: 'image', attachment: { attachmentId: 'img-susp', mediaType: 'image/png', bytes: 3 } }],
+    source: { kind: 'user' },
+  }
+  const streamP = collect(adapter.stream(options('s-susp-active', [
+    user('m1', 'hi'),
+    toolResult('t1', 'call-1', '{"decision":"allow"}', false),
+    imgMsg,
+  ], { provider: 'local-claude-code' })))
+  await readEntered.promise
+  assert.equal(warmLive.state, 'suspended')
+  assert.equal(warmLive.activeStreams, 1)
+
+  version = 'v2'
+  const syncP = adapter.secretsChanged()
+  assert.equal(warmLive.dead, true)
+  assert.equal(warmLive.closeFailure?.error?.secretsStaleRetry, true)
+  releaseRead()
+  await syncP
+  const out = await streamP
+  assert.equal(out.finish?.kind, 'stop')
+  assert.equal(out.text, 'res:v2')
+  assert.deepEqual(openedVersions, ['v2'])
+  assert.equal(savedRecords['s-susp-active'].handedId, 'm2')
+
+  // take() on a dead live with closeFailure === undefined resolves immediately instead of hanging.
+  const deadLive = adapter.createLive({
+    sessionId: 's-dead-take',
+    route: 'local-claude-code',
+    spec: ENGINES['local-claude-code'],
+    engine: adapter.deps.spawnEngine('claude', 'local-claude-code', ENGINES['local-claude-code']),
+    record: undefined,
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  deadLive.dead = true
+  const ev = await adapter.take(deadLive).event
+  assert.deepEqual(ev, { type: 'done', reason: 'stop' })
+})
+
+test('PR4188 R4 P1-2: closeLive() awaits in-flight openPromise and cleans up lateSession for non-shared-ACP engines when engineInUse is true', async (t) => {
+  const events = []
+  let releaseOpen
+  const openEntered = Promise.withResolvers()
+  const sharedClaudeEngine = {
+    open: async (sid) => {
+      events.push(`open-start:${sid}`)
+      if (sid === 'sA') {
+        openEntered.resolve()
+        await new Promise((resolve) => { releaseOpen = resolve })
+      }
+      events.push(`open-end:${sid}`)
+      return { cliSessionId: `cli-${sid}`, resumed: true, next: () => new Promise(() => {}) }
+    },
+    abortSession: (session) => { events.push(`abort:${session.cliSessionId}`) },
+    closeSession: async (session) => { events.push(`closeSession:${session.cliSessionId}`) },
+    forget: (sid, opts) => { events.push(`forget:${sid}:${opts?.expectedSession?.cliSessionId ?? 'all'}`) },
+    close: async () => { events.push('engine-close') },
+  }
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({}),
+    spawnEngine: () => sharedClaudeEngine,
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  // Keep sibling sB alive on the same Claude engine so engineInUse(sharedClaudeEngine) is true.
+  const liveB = adapter.createLive({
+    sessionId: 'sB',
+    route: 'local-claude-code',
+    spec: ENGINES['local-claude-code'],
+    engine: sharedClaudeEngine,
+    record: undefined,
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  liveB._registered = true
+  liveB.engineSession = { cliSessionId: 'cli-sB', next: () => new Promise(() => {}) }
+  adapter.live.set('sB', liveB)
+
+  const liveA = adapter.createLive({
+    sessionId: 'sA',
+    route: 'local-claude-code',
+    spec: ENGINES['local-claude-code'],
+    engine: sharedClaudeEngine,
+    record: undefined,
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  liveA._registered = true
+  adapter.live.set('sA', liveA)
+  const openPromise = sharedClaudeEngine.open('sA')
+  liveA.openPromise = openPromise
+  await openEntered.promise
+
+  let closeResolved = false
+  const closingA = adapter.closeLive(liveA, { idle: true }).then(() => { closeResolved = true })
+  await delay(20)
+  assert.equal(closeResolved, false, 'closeLive must wait for in-flight openPromise even for non-shared-ACP')
+  assert.ok(events.includes('forget:sA:all'), 'closeLive synchronously called forget() before awaiting openPromise')
+
+  releaseOpen()
+  await closingA
+  assert.equal(closeResolved, true)
+  assert.ok(events.includes('abort:cli-sA'))
+  assert.ok(events.includes('closeSession:cli-sA'))
+  assert.ok(events.includes('forget:sA:cli-sA'))
+  assert.equal(events.includes('engine-close'), false, 'sibling sB stays alive')
+})
+
+test('PR4188 R4 P1-3: mid-turn steer() on Claude and Codex aborts pre-wire on secretsChanged() without killing Turn 1 or writing to stale stdin', async (t) => {
+  for (const kind of ['claude', 'codex']) {
+    let version = 'v1'
+    const route = kind === 'claude' ? 'local-claude-code' : 'local-codex-cli'
+    let releaseSteerWait
+    const steerEntered = Promise.withResolvers()
+    let staleSteerWrites = 0
+    const v2Dispatched = []
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [],
+      findExecutable: p => p,
+      secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+      spawnEngine: () => ({
+        open: async (_sid, args) => ({
+          cliSessionId: `cli-${kind}-${version}`,
+          threadId: `cli-${kind}-${version}`,
+          resumed: true,
+          ver: kind === 'codex' ? version : (args.env?.DSH_SECRET_ENV_PROBE ?? 'none'),
+          next: () => new Promise(() => {}),
+        }),
+        canSteer: () => true,
+        steer: async (session, _input, opts) => {
+          opts?.beforeDispatch?.()
+          steerEntered.resolve()
+          await new Promise((resolve) => { releaseSteerWait = resolve })
+          opts?.signal?.throwIfAborted()
+          opts?.beforeDispatch?.(true)
+          staleSteerWrites += 1
+        },
+        prompt: async (session, blocks, opts) => {
+          opts?.beforeDispatch?.(true)
+          opts?.onDispatch?.()
+          v2Dispatched.push({ ver: session.ver, text: blocks.filter(b => b.type === 'text').map(b => b.text).join('\n') })
+          queueMicrotask(() => {
+            const live = adapter.live.get('s-steer-guard')
+            if (live?.engineSession === session && !live.dead) {
+              live.push({ type: 'text', text: `ok:${session.ver}` })
+              live.push({ type: 'done', reason: 'stop' })
+            }
+          })
+          return 'turn-v2'
+        },
+        cancel: () => {},
+        closeSession: async () => {},
+        forget: () => {},
+        close: async () => {},
+      }),
+      record: () => ({ route, cliSessionId: `cli-${kind}-v1` }),
+      saveRecord: () => {},
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async () => tmpdir(),
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    const live = adapter.createLive({
+      sessionId: 's-steer-guard',
+      route,
+      spec: ENGINES[route],
+      engine: adapter.deps.spawnEngine(kind, route, ENGINES[route]),
+      secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+      record: { route, cliSessionId: `cli-${kind}-v1` },
+      effectivePreset: 'workspace-write',
+      model: 'default',
+    })
+    live._registered = true
+    live.state = 'running'
+    live.turnConfirmed = true
+    live.dispatched = true
+    live.engineSession = { cliSessionId: `cli-${kind}-v1`, threadId: `cli-${kind}-v1`, turnId: 'turn-v1', ver: 'v1', next: () => new Promise(() => {}) }
+    adapter.live.set('s-steer-guard', live)
+
+    const steerP = adapter.sendInput(live, 'follow-up-steer', undefined, undefined, undefined, undefined)
+    await steerEntered.promise
+    assert.ok(live.steerPreDispatchAbort, `${kind}: steer registered steerPreDispatchAbort`)
+
+    // Rotate secrets before steer reaches wire: must abort steer WITHOUT killing Turn 1!
+    version = 'v2'
+    adapter.revokeStaleSecretsSync()
+    assert.equal(live.secretsStale, true)
+    assert.equal(live.dead, false, `${kind}: active Turn 1 stays alive`)
+    assert.equal(live.pendingStaleCloseError, undefined, `${kind}: must not queue stale close error for running Turn 1`)
+    releaseSteerWait()
+    const outcome = await steerP
+    assert.deepEqual(outcome, { started: false, queued: true }, `${kind}: aborted steer queued cleanly behind Turn 1`)
+    assert.equal(staleSteerWrites, 0, `${kind}: nothing written to stale stdin/RPC`)
+    assert.equal(live.turnConfirmed, true, `${kind}: Turn 1 confirmed state preserved`)
+    assert.equal(live.dispatched, true, `${kind}: Turn 1 dispatched state preserved`)
+    assert.equal(live.queue.length, 1)
+
+    // When Turn 1 ends, drain() reopens on v2 and delivers the steered message.
+    live.push({ type: 'done', reason: 'stop' })
+    const out = await collect(adapter.drain(live, options('s-steer-guard', [], { provider: route })))
+    assert.equal(out.finish?.kind, 'stop')
+    assert.deepEqual(v2Dispatched, [{ ver: 'v2', text: 'follow-up-steer' }])
+  }
+})
+
+test('PR4188 R4 P2-1: maintain() retries when maintainIsolatedAcp() fails with secretsStaleRetry', async (t) => {
+  let version
+  let isoAttempts = 0
+  let secretWorkerAttempts = 0
+  const savedRecords = { 's-iso-retry': { route: 'local-acp-fake', cliSessionId: 'cli-0', cwd: tmpdir() } }
+  const makeFakeEngine = () => ({
+    retainedMcpEntry: () => undefined,
+    spawnIsolatedWorker: () => ({
+      open: async () => {
+        isoAttempts += 1
+        // Grant secret mid-open while running inside maintainIsolatedAcp (secrets: {}).
+        version = 'v2'
+        return { acpSessionId: 'cli-0', resumed: true, next: () => new Promise(() => {}) }
+      },
+      prompt: async () => {},
+      cancel: () => {},
+      closeSession: async () => true,
+      forget: () => {},
+      close: async () => {},
+    }),
+    open: async (_sid, args) => {
+      secretWorkerAttempts += 1
+      return { acpSessionId: 'cli-0', resumed: true, ver: args.env?.DSH_SECRET_ENV_PROBE ?? 'none', next: () => new Promise(() => {}) }
+    },
+    prompt: async (session, _blocks, opts) => {
+      opts.beforeDispatch?.(true)
+      opts.onDispatch?.()
+      queueMicrotask(() => {
+        const live = adapter.live.get('s-iso-retry')
+        if (live?.engineSession === session && !live.dead) {
+          live.push({ type: 'text', text: `note:${session.ver}` })
+          live.push({ type: 'done', reason: 'end_turn' })
+        }
+      })
+    },
+    cancel: () => {},
+    closeSession: async () => true,
+    forget: () => {},
+    close: async () => {},
+  })
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [], supportsSecretEnv: true }],
+    findExecutable: p => p,
+    secretEnvForSession: () => (version === undefined ? {} : { DSH_SECRET_ENV_PROBE: version }),
+    spawnEngine: makeFakeEngine,
+    record: sid => savedRecords[sid],
+    saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  const text = await adapter.note('s-iso-retry', 'check env', AbortSignal.timeout(30_000))
+  assert.equal(text, 'note:v2')
+  assert.equal(isoAttempts, 1, 'initial cold non-secret attempt ran in maintainIsolatedAcp')
+  assert.equal(secretWorkerAttempts, 1, 'retry after secretsStaleRetry routed through liveFor() with v2 secret')
+})
