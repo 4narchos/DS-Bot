@@ -325,7 +325,7 @@ jobs:
           if [ "$status" -eq 0 ] && [ "$MODE" != "hotfix" ] && [ "$milestone_skipped" = "true" ]; then
             resolved_issues="$(node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" --mode collect --base-ref origin/main --head-ref "$checked_sha" --repo "$GITHUB_REPOSITORY")"
           fi
-          checked_date="$(git show -s --format='%ct %z' "$checked_sha")"
+          checked_date="$(git show -s --format='%cd' --date=raw "$checked_sha")"
           remote_branch_sha="$(git rev-parse --verify "refs/remotes/origin/$TARGET_BRANCH" 2>/dev/null || true)"
           echo "checked_sha=$checked_sha" >> "$GITHUB_OUTPUT"
           echo "checked_date=$checked_date" >> "$GITHUB_OUTPUT"

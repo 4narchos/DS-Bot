@@ -781,4 +781,72 @@ test('stopRoomWork and onRoomDelete clear room scan caches so subsequent checks 
   rt.emitRoomDelete?.(room.id)
 })
 
+test('recoverPendingRoomLedgerDispatches does not stamp cleanLiveRoomScans when session.seq advances during await', async (t) => {
+  const { ctx, rt } = await startHost(t)
+  const roomId = 'r-seq-race'
+  const { room } = installRoom(rt, roomId, { sessionId: 'sess-seq-race' })
+  const book = `group-${roomId}`
+  const base = Date.now()
 
+  const events = []
+  let snapshotCalls = 0
+  let seqReads = 0
+  let injectOnNextCheck = true
+  const racingSession = {
+    id: room.sessionId,
+    get seq() {
+      seqReads += 1
+      // Simulate a new native turn landing between snapshotEvents() and the post-await clean check.
+      if (injectOnNextCheck && snapshotCalls === 1 && seqReads >= 3) {
+        injectOnNextCheck = false
+        events.push(
+          {
+            seq: 1,
+            type: 'user/message',
+            time: base,
+            data: { id: 'm2', content: [{ type: 'text', text: 'landed mid-await' }], source: { kind: 'user', rpcId: 'rpc-2' } },
+          },
+          { seq: 2, type: 'turn/end', time: base + 1, data: { reason: { kind: 'completed' } } },
+        )
+      }
+      return events.length
+    },
+    snapshotEvents: () => {
+      snapshotCalls += 1
+      return [...events]
+    },
+  }
+  const agent = {
+    id: room.sessionId,
+    status: 'idle',
+    session: racingSession,
+    inbox: { nextStep: [], nextTurn: [] },
+  }
+  const agentsMap = new Map([[room.sessionId, agent]])
+  const origGet = ctx.get?.bind(ctx)
+  ctx.get = name => (name === 'agents' ? agentsMap : origGet?.(name))
+  ctx.sessions = {
+    ...ctx.sessions,
+    get: sid => (sid === room.sessionId ? racingSession : undefined),
+    flush: async () => true,
+  }
+  rt.readSessionEvidence = async sid => (
+    sid === room.sessionId
+      ? { status: 'ok', persisted: true, events: [...events] }
+      : { status: 'ok', persisted: true, events: [] }
+  )
+  rt.deliver = async () => ({ ok: true })
+
+  // First recovery sees empty snapshot while seq advances to 2 before post-await check:
+  // it must NOT stamp cleanLiveRoomScans with seq=2.
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, agent), 0)
+  const callsAfterFirst = snapshotCalls
+  assert.equal(events.length, 2, 'mid-await event must have been injected during first recovery')
+
+  // Second recovery must re-snapshot and reconstruct the mid-await orphan turn (rpc-2).
+  await rt.recoverPendingRoomLedgerDispatches(room.id, agent)
+  assert.ok(snapshotCalls > callsAfterFirst, 'must re-snapshot instead of trusting stale seq=2 clean cache')
+  const reconstructed = rt.ledger.records(book).find(r => r.rpcId === 'rpc-2')
+  assert.ok(reconstructed, 'mid-await orphan turn rpc-2 must be reconstructed on next recovery')
+  assert.equal(reconstructed.text, 'landed mid-await')
+})

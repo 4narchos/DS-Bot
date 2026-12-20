@@ -1681,11 +1681,17 @@ describe('CI workflow separation and path classification', () => {
       git(repoDir, ['push', 'origin', 'dev'])
       const baseSha = git(repoDir, ['rev-parse', 'origin/dev'])
 
-      // Simulate prepare-release merge of immutable $BASE_SHA.
+      // Simulate prepare-release merge of immutable $BASE_SHA with a non-UTC (+0200) timestamp.
+      const nonUtcDate = '2026-10-21T12:00:00+02:00'
       git(repoDir, ['checkout', '-B', 'chore/release-1.0.0', 'origin/chore/release-1.0.0'])
-      git(repoDir, ['merge', '--no-edit', baseSha, '-m', 'Merge origin/dev into chore/release-1.0.0'])
+      git(
+        repoDir,
+        ['merge', '--no-edit', baseSha, '-m', 'Merge origin/dev into chore/release-1.0.0'],
+        { GIT_AUTHOR_DATE: nonUtcDate, GIT_COMMITTER_DATE: nonUtcDate },
+      )
       const checkedSha = git(repoDir, ['rev-parse', 'HEAD'])
-      const checkedDate = git(repoDir, ['show', '-s', '--format=%ct %z', checkedSha])
+      const checkedDate = git(repoDir, ['show', '-s', '--format=%cd', '--date=raw', checkedSha])
+      assert.match(checkedDate, /^\d+\s+\+0200$/u, `expected raw epoch and +0200 offset, got: ${checkedDate}`)
 
       // Advance origin/dev while prepare-release is running.
       git(repoDir, ['checkout', 'dev'])
@@ -1704,6 +1710,11 @@ describe('CI workflow separation and path classification', () => {
       )
       const reconstructedSha = git(repoDir, ['rev-parse', 'HEAD'])
       assert.equal(reconstructedSha, checkedSha)
+
+      const cutWf = loadWorkflow('cut-release.yml')
+      const prepareAllRuns = cutWf.jobs['prepare-release'].steps.map((s) => String(s.run || '')).join('\n')
+      assert.match(prepareAllRuns, /git show -s --format='%cd' --date=raw "\$checked_sha"/u)
+      assert.doesNotMatch(prepareAllRuns, /%ct %z/u)
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }

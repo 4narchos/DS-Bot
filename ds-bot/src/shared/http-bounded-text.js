@@ -112,7 +112,7 @@ export async function readBoundedText(
       carry = safeEnd < combined.byteLength ? Buffer.from(combined.subarray(safeEnd)) : Buffer.alloc(0)
       if (typeof stopWhen === 'function' && stopWhen(text)) break
     }
-    if (carry.length > 0) text += decoder.decode(carry)
+    if (completed && carry.length > 0) text += decoder.decode(carry)
   } finally {
     if (!completed) {
       await reader.cancel?.().catch(() => {})

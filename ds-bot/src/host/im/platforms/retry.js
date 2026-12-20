@@ -19,14 +19,16 @@ export const parseRetryAfterMs = (value, { now = Date.now(), allowZero = true, c
   if (value === undefined || value === null || typeof value === 'boolean') return undefined
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) return undefined
-    return (allowZero ? value >= 0 : value > 0) ? value * 1000 : undefined
+    const ms = value * 1000
+    return (allowZero ? value >= 0 : value > 0) ? (ms === 0 ? 0 : ms) : undefined
   }
   if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
   if (trimmed === '') return undefined
   const seconds = Number(trimmed)
   if (Number.isFinite(seconds)) {
-    return (allowZero ? seconds >= 0 : seconds > 0) ? seconds * 1000 : undefined
+    const ms = seconds * 1000
+    return (allowZero ? seconds >= 0 : seconds > 0) ? (ms === 0 ? 0 : ms) : undefined
   }
   const at = Date.parse(trimmed)
   if (!Number.isFinite(at)) return undefined
@@ -48,9 +50,9 @@ export const parseRetryAfter = (headers, nowOrOpts = Date.now()) => {
   const trimmed = String(raw).trim()
   if (trimmed === '') return undefined
   const seconds = Number(trimmed)
-  if (Number.isFinite(seconds)) return (allowZero ? seconds >= 0 : seconds > 0) ? seconds : undefined
+  if (Number.isFinite(seconds)) return (allowZero ? seconds >= 0 : seconds > 0) ? (seconds === 0 ? 0 : seconds) : undefined
   const ms = parseRetryAfterMs(trimmed, { now, allowZero, clampPast })
   if (ms === undefined) return undefined
   const secs = ceil ? Math.ceil(ms / 1000) : ms / 1000
-  return (allowZero ? secs >= 0 : secs > 0) ? secs : undefined
+  return (allowZero ? secs >= 0 : secs > 0) ? (secs === 0 ? 0 : secs) : undefined
 }

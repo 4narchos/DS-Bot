@@ -206,4 +206,3 @@ test('cumulative multi-chunk allocation triggers interrupt-handler OOM cleanly',
     /out of memory/i,
   )
 })
-

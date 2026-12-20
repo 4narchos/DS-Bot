@@ -12688,6 +12688,7 @@ export function install(rt) {
           && cachedCleanScan.persistedGen === ledgerBefore.persistedGen
           && cachedCleanScan.claimedGen === ledgerBefore.claimedGen
         const seqCacheHit = hasSessionSeq && ledgerMatchesClean && cachedCleanScan.sessionSeq === idleRoomSession.seq
+        const sessionSeqBefore = hasSessionSeq && !seqCacheHit ? idleRoomSession.seq : undefined
         const liveEvents = seqCacheHit ? undefined : idleRoomSession.snapshotEvents()
         const eventsLenBefore = liveEvents?.length ?? 0
         const lastEventBefore = liveEvents?.at(-1)
@@ -12721,6 +12722,7 @@ export function install(rt) {
             session: idleRoomSession,
             onBlockedOriginTime: noteBlockedNativeOrigin,
           })
+          const sessionSeqStable = !hasSessionSeq || idleRoomSession.seq === sessionSeqBefore
           const cleanVerified = idleAgent !== undefined
             && !wasStopping
             && pendingAfterRestore.length === 0
@@ -12735,6 +12737,7 @@ export function install(rt) {
             && rt.sessionOfRoom(room) === roomSidBefore
             && liveEvents.length === eventsLenBefore
             && liveEvents.at(-1) === lastEventBefore
+            && sessionSeqStable
           if (cleanVerified) {
             const ledgerAfter = ledgerSignature()
             if (
@@ -12743,9 +12746,13 @@ export function install(rt) {
               && ledgerAfter.persistedGen === ledgerBefore.persistedGen
               && ledgerAfter.claimedGen === ledgerBefore.claimedGen
             ) {
+              const stampSessionSeq = hasSessionSeq
+                && Number.isInteger(sessionSeqBefore)
+                && sessionSeqBefore === eventsLenBefore
+                && idleRoomSession.seq === sessionSeqBefore
               cleanLiveRoomScans.set(room.id, {
                 session: asWeakRef(idleRoomSession),
-                sessionSeq: hasSessionSeq ? idleRoomSession.seq : undefined,
+                sessionSeq: stampSessionSeq ? sessionSeqBefore : undefined,
                 eventsLen: eventsLenBefore,
                 lastEvent: asWeakRef(lastEventBefore),
                 ledgerRef: asWeakRef(ledgerBefore.ledgerRef),
@@ -13809,6 +13816,8 @@ export function install(rt) {
     clearRoomScanCaches(roomId)
     const wasStopping = isStoppingRoom(roomId)
     const initialRoom = rt.roomOf(roomId)
+    const hasInitialSeq = Number.isInteger(agent.session?.seq)
+    const initialSeqBefore = hasInitialSeq ? agent.session.seq : undefined
     const initialEvents = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : undefined
     const pendingStoppedClaims = initialRoom !== undefined && Array.isArray(initialEvents)
       ? unrestoredAbortedStoppedClaimsIn(initialRoom, initialEvents)
@@ -13816,7 +13825,11 @@ export function install(rt) {
     const restoredAborted = pendingStoppedClaims.length > 0
       ? await restoreAbortedStoppedRoomClaims(roomId, agent, { events: initialEvents })
       : 0
-    const events = restoredAborted > 0 && typeof agent.session?.snapshotEvents === 'function'
+    const refreshAfterRestore = restoredAborted > 0 && typeof agent.session?.snapshotEvents === 'function'
+    const sessionSeqBefore = refreshAfterRestore
+      ? (Number.isInteger(agent.session?.seq) ? agent.session.seq : undefined)
+      : initialSeqBefore
+    const events = refreshAfterRestore
       ? agent.session.snapshotEvents()
       : initialEvents
     if (Array.isArray(events)) {
@@ -13829,6 +13842,7 @@ export function install(rt) {
         session: agent.session,
         onBlockedOriginTime: () => { blockedOnCreated = true },
       })
+      const sessionSeqStable = sessionSeqBefore === undefined || agent.session?.seq === sessionSeqBefore
       if (
         room !== undefined
         && agent.status !== 'running'
@@ -13847,6 +13861,7 @@ export function install(rt) {
         && rt.roomOf(room.id) === room
         && rt.sessionOfRoom(room) === roomSidBefore
         && ledgerBefore !== undefined
+        && sessionSeqStable
       ) {
         const ledgerAfter = roomLedgerScanSignature(room.id)
         if (
@@ -13855,9 +13870,12 @@ export function install(rt) {
           && ledgerAfter.persistedGen === ledgerBefore.persistedGen
           && ledgerAfter.claimedGen === ledgerBefore.claimedGen
         ) {
+          const stampSessionSeq = Number.isInteger(sessionSeqBefore)
+            && sessionSeqBefore === events.length
+            && agent.session?.seq === sessionSeqBefore
           cleanLiveRoomScans.set(room.id, {
             session: asWeakRef(agent.session),
-            sessionSeq: Number.isInteger(agent.session?.seq) ? agent.session.seq : undefined,
+            sessionSeq: stampSessionSeq ? sessionSeqBefore : undefined,
             eventsLen: events.length,
             lastEvent: asWeakRef(events.at(-1)),
             ledgerRef: asWeakRef(ledgerBefore.ledgerRef),

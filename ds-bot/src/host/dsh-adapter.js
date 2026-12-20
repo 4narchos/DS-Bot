@@ -2918,7 +2918,7 @@ export function install(rt) {
   let pendingPumpAll = false
   const pendingBotIds = new Set()
   const pendingWorkIds = new Set()
-  /** @type {Set<string>} workIds currently awaiting async `attachLong` before SQLite settlement */
+  /** @type {Map<string, number>} workIds -> refcount currently awaiting async `attachLong`/pre-staging before SQLite settlement */
   const pendingAttachWorks = new Map()
   const retainPendingAttach = (workId) => {
     pendingAttachWorks.set(workId, (pendingAttachWorks.get(workId) ?? 0) + 1)
@@ -6537,6 +6537,12 @@ export function install(rt) {
             && (typeof rt.keepResultAsync === 'function' || typeof rt.keepResultFile === 'function')
           if (needsAttachLong || needsStageResult) {
             retainPendingAttach(active.workId)
+            let released = false
+            const releaseOnce = () => {
+              if (released) return
+              released = true
+              releasePendingAttach(active.workId)
+            }
             void Promise.all([
               needsAttachLong
                 ? rt.attachLong(fullText, `Answer from ${senderName}.txt`).catch((error) => {
@@ -6554,10 +6560,10 @@ export function install(rt) {
                   })
                 : undefined,
             ]).then(([long, stagedResultRef]) => {
-              releasePendingAttach(active.workId)
+              releaseOnce()
               finalizeDone(long, stagedResultRef)
             }).catch((error) => {
-              releasePendingAttach(active.workId)
+              releaseOnce()
               rt.warn?.('ds-bot: settling long answer for %s failed: %s', active.workId, error?.message ?? error)
             })
             return

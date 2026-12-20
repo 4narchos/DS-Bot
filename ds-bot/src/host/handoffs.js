@@ -635,6 +635,7 @@ export function install(rt) {
       // result instead of the whole text (#2238). The temp file carries mode
       // 0o600 — result bodies are user content and never world-readable.
       writeFileFlushedSync(temp, body, { encoding: 'utf8', mode: 0o600 })
+      bumpResultFileGen(name)
       replaceFileSync(temp, path)
     } catch (error) {
       rt.warn?.('ds-bot: result of work %s not kept whole: %s', id, error)
@@ -2701,6 +2702,8 @@ export function install(rt) {
       offAdopted?.()
       await waitForResultPrunes()
       stagedResultFiles.clear()
+      resultFileGen.clear()
+      resultFileOps.clear()
       whole.clear()
     unbackedWhole.clear()
     wholeChars = 0

@@ -649,3 +649,85 @@ test('concurrent keepResultAsync and losing discardStagedResultFile are serializ
   assert.equal(readFileSync(join(home, 'handoff-results', `${workId}.txt`), 'utf8'), bodyA)
 })
 
+test('finalizeDone throw never double-releases an overlapping pendingAttachWorks refcount', async (t) => {
+  const { rt, agentsMap, sessionController } = makeAdapterHost(t, 'pending-attach-double-release')
+  const { childWork } = seedNestedDelegation(rt, { parentId: 'w-dbl-parent', childId: 'w-dbl-child' })
+  await rt.kickScheduler({ workId: childWork.workId })
+  const workId = childWork.workId
+  const dispatchedInfo = agentsMap.get('sess-worker').calls.at(-1)[1].source
+
+  sessionController.deliveryStatus = async () => ({
+    status: 'completed',
+    consumed: true,
+    turn: 1,
+    assistantText: LONG_BODY,
+  })
+
+  const recoverGate = Promise.withResolvers()
+  const primaryGate = Promise.withResolvers()
+  const recoverEntered = Promise.withResolvers()
+  const primaryEntered = Promise.withResolvers()
+  let stageCalls = 0
+  const origKeepAsync = rt.keepResultAsync
+  rt.keepResultAsync = async (id, text, opts) => {
+    if (id === workId) {
+      stageCalls += 1
+      if (stageCalls === 1) {
+        recoverEntered.resolve()
+        await recoverGate.promise
+      } else {
+        primaryEntered.resolve()
+        await primaryGate.promise
+      }
+    }
+    return origKeepAsync(id, text, opts)
+  }
+
+  // Stage 1: recoverStrandedRunningWorkAsync enters pendingAttachWorks (refcount = 1).
+  const recoverPromise = rt.recoverStrandedRunningWorkAsync(workId, { reason: 'periodic_reconcile', kick: false })
+  await recoverEntered.promise
+  assert.equal(rt.isPendingAttachWork(workId), true)
+
+  // Stage 2: primary notifyTurnLifecycle overlaps on the same workId (refcount = 2).
+  rt.notifyTurnLifecycle({
+    type: 'turn/ended',
+    sessionId: 'sess-worker',
+    turn: 1,
+    reasonKind: 'completed',
+    text: LONG_BODY,
+    toolCount: 0,
+    toolNames: [],
+    workToolCount: 0,
+    uiToolCount: 0,
+    info: dispatchedInfo,
+    isUserTurn: false,
+    hadUserMessage: false,
+  })
+  await primaryEntered.promise
+  assert.equal(rt.isPendingAttachWork(workId), true)
+
+  // Force finalizeDone's transaction to throw a non-lease error into .catch().
+  const origTx = rt.coordDb.transaction
+  let threw = false
+  rt.coordDb.transaction = (...args) => {
+    if (!threw) {
+      threw = true
+      throw new Error('simulated sqlite busy error')
+    }
+    return origTx.apply(rt.coordDb, args)
+  }
+  const origWarn = rt.warn
+  const warnings = []
+  rt.warn = (...args) => { warnings.push(args); origWarn?.(...args) }
+
+  // Release primary stage: releaseOnce decrements 2 -> 1 (NOT 2 -> 0) even though finalizeDone throws into .catch().
+  primaryGate.resolve()
+  await waitUntil(() => threw && warnings.some(w => String(w[0]).includes('settling long answer')))
+  assert.equal(rt.isPendingAttachWork(workId), true, 'throwing finalizeDone must not double-release overlapping refcount')
+
+  // Release recovery stage: refcount drops cleanly 1 -> 0.
+  rt.coordDb.transaction = origTx
+  recoverGate.resolve()
+  await recoverPromise
+  assert.equal(rt.isPendingAttachWork(workId), false)
+})

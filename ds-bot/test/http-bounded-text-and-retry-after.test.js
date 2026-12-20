@@ -122,6 +122,19 @@ describe('http-bounded-text readBoundedText', () => {
     )
     assert.equal(sse, 'data: {"ok":true}\n\n')
     assert.equal(sseCancelled, true)
+
+    // Early stopWhen exit with incomplete trailing UTF-8 byte in carry must not emit U+FFFD.
+    const partialTail = new Uint8Array([...encoder.encode('data: {"ok":true}\n\n'), 0xe4, 0xbd])
+    const partialSseStream = new ReadableStream({
+      start(controller) { controller.enqueue(partialTail) },
+    })
+    const partialSse = await readBoundedText(
+      { headers: new Headers(), body: partialSseStream },
+      1024,
+      { onOverflow: 'truncate', stopWhen: text => /data:[^\n]+\n\n/.test(text) },
+    )
+    assert.equal(partialSse, 'data: {"ok":true}\n\n')
+    assert.ok(!partialSse.includes('\uFFFD'))
   })
 })
 
@@ -147,6 +160,7 @@ describe('unified parseRetryAfter & parseRetryAfterMs (RFC 9110)', () => {
   test('Discord mode preserves zero and fractional HTTP-date seconds while rejecting past dates', () => {
     const opts = { now, allowZero: true, ceil: false, clampPast: false }
     assert.equal(parseRetryAfter(new Headers({ 'retry-after': '0' }), opts), 0)
+    assert.ok(Object.is(parseRetryAfter(new Headers({ 'retry-after': '-0' }), opts), 0))
     assert.equal(parseRetryAfter(new Headers({ 'retry-after': '1.25' }), opts), 1.25)
     assert.equal(parseRetryAfter(new Headers({ 'retry-after': 'Wed, 21 Oct 2026 07:28:01 GMT' }), { ...opts, now: now + 750 }), 0.25)
     assert.equal(parseRetryAfter(new Headers({ 'retry-after': 'Wed, 21 Oct 2026 07:27:50 GMT' }), opts), undefined)
@@ -155,6 +169,8 @@ describe('unified parseRetryAfter & parseRetryAfterMs (RFC 9110)', () => {
 
   test('parseRetryAfterMs and overload providerRetryAfterMsOf return validated milliseconds', () => {
     assert.equal(parseRetryAfterMs('0', { now }), 0)
+    assert.ok(Object.is(parseRetryAfterMs('-0', { now }), 0))
+    assert.ok(Object.is(parseRetryAfterMs(-0, { now }), 0))
     assert.equal(parseRetryAfterMs(1.5, { now }), 1500)
     assert.equal(parseRetryAfterMs('Wed, 21 Oct 2026 07:28:05 GMT', { now }), 5000)
     assert.equal(parseRetryAfterMs('Wed, 21 Oct 2026 07:27:50 GMT', { now }), 0)

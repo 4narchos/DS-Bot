@@ -877,4 +877,3 @@ test('ledger invalidateReadOnlyFreshness forces immediate re-stat after external
   assert.equal(rt.ledger.isCached(book), false)
   assert.equal(rt.ledger.records(book).length, 2)
 })
-
