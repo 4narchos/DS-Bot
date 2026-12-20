@@ -386,10 +386,10 @@ test('disabled composer with draft text marks send as blocked and CSS hides voic
   assert.match(appCss, /\[data-bt-composer\]:has\(\.dsb-send:disabled:not\(\[data-blocked\]\):not\(\[data-sending\]\)\):not\(\[data-running\]\) \.bt-mic:not\(\[aria-pressed=true\]\)\{/)
 })
 
-test('the inline quote-note editor uses the row outline instead of the shared textarea outline', () => {
+test('the inline quote-note editor uses the row focus ring instead of a textarea outline', () => {
   const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
   assert.match(appCss, /\.dsb-quote-row \.dsb-quote-note-input:focus\{outline:none\}/)
-  assert.match(appCss, /\.dsb-quote-row\[data-editing\]\{outline:2px solid var\(--bt-accent\);outline-offset:-1px\}/)
+  assert.match(appCss, /\.dsb-quote-row\[data-editing\]\{border-color:color-mix\(in srgb,var\(--bt-accent\) 55%,var\(--bt-line-2\)\);box-shadow:0 0 0 1px color-mix\(in srgb,var\(--bt-accent\) 24%,transparent\);background:var\(--bt-main\)\}/)
 })
 
 test('Composer Send and Stop have enabled-only press feedback without scale under reduced motion', () => {
