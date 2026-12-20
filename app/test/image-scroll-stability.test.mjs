@@ -1064,20 +1064,32 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     scroller.dispatchEvent({ type: 'scroll', bubbles: false })
     runRafs()
     await flushPassive()
-    const visibleBeforePrepend = flow.querySelector('[data-bt-vrow]')?.getAttribute('data-bt-vrow')
+    const visibleElBefore = flow.querySelector('[data-bt-vrow]')
+    const visibleBeforePrepend = visibleElBefore?.getAttribute('data-bt-vrow')
     assert.ok(visibleBeforePrepend, 'top row mounted before prepend')
+    const visibleTopBeforePrepend = visibleElBefore.getBoundingClientRect().top
     const keepBeforePrepend = scroller.scrollHeight - scrollTop
     pendingKeep = keepBeforePrepend
     renderTranscript({ log: makePrependedLog(30, 82), following: false })
+    const visibleElAfterPrepend = flow.querySelector(`[data-bt-vrow="${visibleBeforePrepend}"]`)
     assert.ok(
-      flow.querySelector(`[data-bt-vrow="${visibleBeforePrepend}"]`),
+      visibleElAfterPrepend,
       'livePrependDelta keeps the previously visible row mounted on the exact prepend commit render',
+    )
+    assert.ok(
+      Math.abs(visibleElAfterPrepend.getBoundingClientRect().top - visibleTopBeforePrepend) <= 0.5,
+      `keep.current + livePrependDelta cancels unmeasured prepend estimate error on commit (${visibleTopBeforePrepend} -> ${visibleElAfterPrepend.getBoundingClientRect().top})`,
     )
     runRafs()
     await flushPassive()
+    const visibleElAfterSync = flow.querySelector(`[data-bt-vrow="${visibleBeforePrepend}"]`)
     assert.ok(
-      flow.querySelector(`[data-bt-vrow="${visibleBeforePrepend}"]`),
+      visibleElAfterSync,
       'previously visible row remains mounted after post-prepend rAF sync',
+    )
+    assert.ok(
+      Math.abs(visibleElAfterSync.getBoundingClientRect().top - visibleTopBeforePrepend) <= 0.5,
+      `previously visible row stays anchored after post-prepend rAF sync (${visibleTopBeforePrepend} -> ${visibleElAfterSync.getBoundingClientRect().top})`,
     )
 
     // Verify capture-phase IMG load event re-measures committed rows even while live-following.
@@ -1666,19 +1678,31 @@ test('computeVirtualOriginTop measures top spacer, visible vrow, or prefix fallb
   assert.match(appCss, /\.dsb-scroll\[data-bt-virtual\] \.bt-earlier :is\([^)]*\.bt-bubble[^)]*\)\{content-visibility:visible/)
 })
 
-test('createImageCache.peekRev resolves deferred entries after LRU eviction', () => {
+test('createImageCache.peekRev strictly matches live entries or exact deferred URLs across generations', () => {
   const revoked = []
   const cache = createImageCache({ maxBytes: 100, revokeObjectURL: url => revoked.push(url) })
-  cache.set('k1', { url: 'blob:k1', bytes: 60, isBlob: true, rev: 'rev-1' })
-  const release1 = cache.tryAcquire('k1', 'blob:k1')
+  cache.set('k1', { url: 'blob:k1-v1', bytes: 60, isBlob: true, rev: 'rev-1' })
+  const release1 = cache.tryAcquire('k1', 'blob:k1-v1')
   assert.ok(release1)
-  cache.set('k2', { url: 'blob:k2', bytes: 60, isBlob: true, rev: 'rev-2' })
+  // Replace k1 with a newer generation while rev-1 stays deferred under active ref.
+  cache.set('k1', { url: 'blob:k1-v2', bytes: 60, isBlob: true, rev: 'rev-2' })
+  assert.equal(cache.peekRev('k1'), 'rev-2', 'no-url peekRev returns live entry rev')
+  assert.equal(cache.peekRev('k1', 'blob:k1-v2'), 'rev-2', 'exact-url peekRev returns live entry rev')
+  assert.equal(cache.peekRev('k1', 'blob:k1-v1'), 'rev-1', 'exact-url peekRev returns matching deferred rev even when newer live entry exists')
+  // Pin rev-2 then evict it via k2 so both generations sit in deferred simultaneously.
+  const release2 = cache.tryAcquire('k1', 'blob:k1-v2')
+  assert.ok(release2)
+  cache.set('k2', { url: 'blob:k2', bytes: 60, isBlob: true, rev: 'rev-k2' })
   assert.equal(cache.has('k1'), false, 'k1 evicted from live LRU entries')
-  assert.equal(cache.peekRev('k1', 'blob:k1'), 'rev-1', 'peekRev with url reads deferred entry rev')
-  assert.equal(cache.peekRev('k1'), 'rev-1', 'peekRev without url falls back to deferred entry rev')
+  assert.equal(cache.peekRev('k1'), null, 'no-url peekRev never guesses across deferred generations')
+  assert.equal(cache.peekRev('k1', 'blob:k1-v1'), 'rev-1', 'rev-1 resolves by exact URL')
+  assert.equal(cache.peekRev('k1', 'blob:k1-v2'), 'rev-2', 'rev-2 resolves by exact URL')
   release1()
-  assert.equal(cache.peekRev('k1', 'blob:k1'), null, 'peekRev clears once deferred entry is released')
-  assert.deepEqual(revoked, ['blob:k1'])
+  assert.equal(cache.peekRev('k1', 'blob:k1-v1'), null, 'rev-1 clears once released')
+  assert.equal(cache.peekRev('k1', 'blob:k1-v2'), 'rev-2', 'rev-2 remains intact')
+  release2()
+  assert.equal(cache.peekRev('k1', 'blob:k1-v2'), null, 'rev-2 clears once released')
+  assert.deepEqual(revoked, ['blob:k1-v1', 'blob:k1-v2'])
 })
 
 test('WorkspaceImage preserves dimensions on same-rev revalidation and releases ref before deleting on error', async () => {

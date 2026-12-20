@@ -283,7 +283,9 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       effectReleaseRef.current = fn
     }
     const evictStale = (knownVersion) => {
-      const sameRev = previewImageCache.peekRev(cacheKey, pinnedRef.current.src) === knownVersion
+      const sameRev = (previewImageCache.has(cacheKey)
+        ? previewImageCache.peekRev(cacheKey)
+        : previewImageCache.peekRev(cacheKey, pinnedRef.current.src)) === knownVersion
       if (sameRev) previewImageCache.delete(cacheKey)
       if (sameRev || !previewImageCache.has(cacheKey)) {
         imageSizeCache.delete(cacheKey)
@@ -346,7 +348,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       setSrcState(nextKeyedUrl(cacheKey, cached))
       setLoadedSrc(cached)
       setSettled(true)
-      revalidate(previewImageCache.peekRev(cacheKey))
+      revalidate(previewImageCache.peekRev(cacheKey, cached))
       return () => {
         alive = false
         controller.abort()
@@ -362,7 +364,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         setRelease(pinnedRelease)
         setLoadedSrc(pinned)
         setSettled(true)
-        revalidate(previewImageCache.peekRev(cacheKey) ?? pinnedRef.current.rev)
+        revalidate(previewImageCache.peekRev(cacheKey, pinned) ?? pinnedRef.current.rev)
         return () => {
           alive = false
           controller.abort()
