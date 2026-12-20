@@ -7087,7 +7087,7 @@ export function install(rt) {
     workSettledListeners.clear()
     for (const flight of inFlightColdObservations.values()) {
       flight.done = true
-      try { flight.controller.abort() } catch {}
+      try { flight.controller.abort() } catch { /* ignore abort errors during plugin dispose */ }
     }
     inFlightColdObservations.clear()
   }, 'ds-bot: dsh adapter')
@@ -7115,7 +7115,7 @@ export function install(rt) {
         if (flight.waiters <= 0 && !flight.done) {
           flight.done = true
           if (inFlightColdObservations.get(sessionId) === flight) inFlightColdObservations.delete(sessionId)
-          try { flight.controller.abort(signal?.reason) } catch {}
+          try { flight.controller.abort(signal?.reason) } catch { /* ignore abort errors when last waiter cancels */ }
         }
       }
       const onAbort = signal ? () => {
@@ -7192,7 +7192,7 @@ export function install(rt) {
               if (inFlightColdObservations.get(sessionId) === currentFlight) {
                 inFlightColdObservations.delete(sessionId)
               }
-              try { obs?.[Symbol.dispose]?.() } catch {}
+              try { obs?.[Symbol.dispose]?.() } catch { /* best-effort dispose of cold observation handle */ }
             }
           })()
         }
