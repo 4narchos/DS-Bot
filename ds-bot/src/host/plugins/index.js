@@ -3807,8 +3807,8 @@ function oversizedConsentMessage(hashError) {
       throw Object.assign(new Error('Invalid plugin slot.'), { code: 'bot/invalid' })
     }
     if (!pm || typeof pm.installBundle !== 'function') {
-      const safeBare = !effectiveRegistry && /^[A-Za-z0-9@._/:#+-]+$/.test(installSpec)
-      const safePath = !effectiveRegistry && /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/.test(installSpec)
+      const safeBare = !effectiveRegistry && !installSpec.startsWith('-') && /^[A-Za-z0-9@._/:#+-]+$/.test(installSpec)
+      const safePath = !effectiveRegistry && !installSpec.startsWith('-') && /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/.test(installSpec)
         && installSpec.slice(installSpec.indexOf('&path:') + 6).split('/').every(seg => seg && seg !== '.' && seg !== '..')
       const hint = safeBare
         ? ` Install manually via: dsh plugin add ${installSpec}`

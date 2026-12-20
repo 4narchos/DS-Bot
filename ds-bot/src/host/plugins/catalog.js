@@ -44,7 +44,7 @@ const FORMAT1_EXCLUDED_PACKAGES = new Set([
   '@deepseek-ai/dsh-desktop-host',
   '@deepseek-ai/dsh-experimental-voice-input-bundle',
 ])
-const FORMAT1_CATEGORY_MAP = Object.freeze({
+const FORMAT1_CATEGORY_MAP = Object.freeze(Object.assign(Object.create(null), {
   browser: 'browser',
   workflow: 'productivity',
   productivity: 'productivity',
@@ -66,7 +66,7 @@ const FORMAT1_CATEGORY_MAP = Object.freeze({
   models: 'tools',
   search: 'tools',
   im: 'tools',
-})
+}))
 
 function isPrivateIpv4(host) {
   const parts = host.split('.').map(Number)

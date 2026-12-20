@@ -4519,12 +4519,21 @@ test('catalog enforces official-only featured/verified trust boundary, case-inse
       {
         name: 'valid-community-plugin',
         title: 'Valid Community Plugin',
+        metadata: { category: 'constructor' },
+        versions: [{ version: '1.0.0', source: { type: 'npm' } }],
+      },
+      {
+        name: 'proto-category-plugin',
+        title: 'Proto Category Plugin',
+        metadata: { category: '__proto__' },
         versions: [{ version: '1.0.0', source: { type: 'npm' } }],
       },
     ],
   }, { sourceId: 'src-market', sourceName: 'Market', sourceUrl: 'https://market.example.org/index.json' })
-  assert.deepEqual(mixedCaseFormat1.plugins.map(p => p.id), ['dsh:valid-community-plugin'])
+  assert.deepEqual(mixedCaseFormat1.plugins.map(p => p.id), ['dsh:valid-community-plugin', 'dsh:proto-category-plugin'])
   assert.equal(mixedCaseFormat1.plugins[0].featured, false)
+  assert.equal(mixedCaseFormat1.plugins[0].category, 'other', 'prototype key constructor must not leak from FORMAT1_CATEGORY_MAP')
+  assert.equal(mixedCaseFormat1.plugins[1].category, 'other', 'prototype key __proto__ must not leak from FORMAT1_CATEGORY_MAP')
 
   // 3. Offline BUNDLED_PLUGIN_CATALOG cleanly separates official featured plugins from the 5 community links.
   const featuredIds = BUNDLED_PLUGIN_CATALOG.filter(p => p.featured === true).map(p => p.id).sort()

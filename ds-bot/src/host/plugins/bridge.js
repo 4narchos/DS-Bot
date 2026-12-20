@@ -536,7 +536,13 @@ export function installPluginManagerBridge(rt, api) {
         }
       }
       if (!api.canInstallBundles()) {
-        return failResult('operation-error', `Plugin installation is unavailable in this environment. Tell the user to install manually via: dsh plugin --profile <profile> add ${installSpec}`)
+        const safeBare = !registry && !installSpec.startsWith('-') && /^[A-Za-z0-9@._/:#+-]+$/.test(installSpec)
+        const safePath = !registry && !installSpec.startsWith('-') && /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/.test(installSpec)
+          && installSpec.slice(installSpec.indexOf('&path:') + 6).split('/').every(seg => seg && seg !== '.' && seg !== '..')
+        const hint = safeBare
+          ? ` Tell the user to install manually via: dsh plugin --profile <profile> add ${installSpec}`
+          : (safePath ? ` Tell the user to install manually via: dsh plugin --profile <profile> add "${installSpec}"` : '')
+        return failResult('operation-error', `Plugin installation is unavailable in this environment.${hint}`)
       }
       try {
         await api.assertInstallAllowed({ id: item?.id, spec: installSpec, signal: exec.signal })
