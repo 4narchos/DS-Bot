@@ -1793,7 +1793,10 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     assert.deepEqual(imageSizeCache.get(evictKey), { width: 640, height: 360 }, 'same-rev revalidation preserves dimensions after eviction to deferred')
     mEv.unmount()
 
-    // Stale generation A response must NOT preserve dimensions written by newer generation B after B evicts.
+    // Stale generation A response must NOT preserve dimensions written by newer generation B after B evicts,
+    // and must NOT roll back a newer live generation B in previewImageCache.
+    const dataPngB = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const urlB = `data:image/png;base64,${dataPngB}`
     const raceKey = 'md-img:s-ws-race::img/race.png'
     previewImageCache.set(raceKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-A' })
     let resolveRace
@@ -1801,13 +1804,30 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     const mRace = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-race' } },
       h(MarkdownImage, { src: 'img/race.png', alt: 'race' })))
     await flush()
-    previewImageCache.set(raceKey, { url: `${badUrl}`, bytes: badUrl.length, isBlob: false, rev: 'rev-B' })
+    previewImageCache.set(raceKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'rev-B' })
     imageSizeCache.set(raceKey, 900, 300, 'rev-B')
     previewImageCache.delete(raceKey)
     resolveRace({ mime: 'image/png', bytes: dataPng, rev: 'rev-A' })
     await flush()
     assert.equal(imageSizeCache.peek(raceKey), null, 'stale rev-A response deletes dimensions recorded for newer rev-B')
     mRace.unmount()
+
+    // Live generation B stays intact when stale rev-A revalidation completes out of order.
+    const liveRaceKey = 'md-img:s-ws-race-live::img/race2.png'
+    previewImageCache.set(liveRaceKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-A' })
+    let resolveLiveRace
+    globalThis.__imgScrollCall = () => new Promise((resolve) => { resolveLiveRace = resolve })
+    const mLiveRace = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-race-live' } },
+      h(MarkdownImage, { src: 'img/race2.png', alt: 'race2' })))
+    await flush()
+    previewImageCache.set(liveRaceKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'rev-B' })
+    imageSizeCache.set(liveRaceKey, 900, 300, 'rev-B')
+    resolveLiveRace({ mime: 'image/png', bytes: dataPng, rev: 'rev-A' })
+    await flush()
+    assert.equal(previewImageCache.peek(liveRaceKey), urlB, 'stale rev-A must not overwrite live rev-B url')
+    assert.equal(previewImageCache.peekRev(liveRaceKey), 'rev-B', 'stale rev-A must not overwrite live rev-B rev')
+    assert.deepEqual(imageSizeCache.get(liveRaceKey), { width: 900, height: 300 }, 'live rev-B dimensions stay intact')
+    mLiveRace.unmount()
 
     // UserImageThumb onError releases its cache ref before deleting so blob previews revoke immediately.
     const revoked = []
