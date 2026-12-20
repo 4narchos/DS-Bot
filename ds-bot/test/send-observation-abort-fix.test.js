@@ -531,3 +531,145 @@ test('replayed raw fresh:true send after segment rotation and host restart still
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('reissued prompt alias (R -> P) persists durably before prompt so post-restart fresh:true retry finds P without duplicating', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-reissue-restart-'))
+  try {
+    const persistedBySession = new Map()
+    const promptCalls = []
+
+    const createHost = ({ currentSessionId, segments, burnedIds = new Set(), failConfirmOnce = false }) => {
+      const bot = { id: 'b1', sessionId: currentSessionId, segments }
+      const ctx = fakeContext()
+      const chatOwners = new Map([[currentSessionId, 'b1']])
+      const pastOwners = new Map()
+      for (const seg of segments) {
+        if (seg?.sessionId) pastOwners.set(seg.sessionId, { botId: 'b1' })
+      }
+      const rt = {
+        ctx,
+        home,
+        config: {},
+        state: { bots: { b1: bot }, rooms: {} },
+        chatOwners,
+        roomOwners: new Map(),
+        groupOwners: new Map(),
+        taskOwners: new Map(),
+        pastOwners,
+        live: new Map(),
+        readOnly: () => undefined,
+        botOf: id => (id === 'b1' ? bot : undefined),
+        roomOf: () => undefined,
+        chatOf: () => bot.sessionId,
+        load: async () => {},
+        refresh: async () => {},
+        snapshot: () => ({}),
+        phoneServe: () => {},
+        noteFailure: () => {},
+        ensureCapabilities: async () => {},
+        confirmSessionFlushed: async () => !failConfirmOnce,
+        readSessionEvidence: async (sid) => ({
+          status: 'ok',
+          persisted: true,
+          source: 'persisted',
+          events: persistedBySession.get(sid) ?? [],
+        }),
+        warn: () => {},
+      }
+      installBotTasks(rt)
+      if (burnedIds.size > 0) {
+        const origInspect = rt.inspectBurnedPrompt
+        rt.inspectBurnedPrompt = async (sid, reqId, opts) => {
+          if (burnedIds.has(reqId)) return { burned: true }
+          return origInspect(sid, reqId, opts)
+        }
+      }
+      ctx.sessionController = {
+        prompt: async ({ sessionId, requestId }) => {
+          promptCalls.push({ sessionId, requestId })
+          const list = persistedBySession.get(sessionId) ?? []
+          list.push({ seq: list.length, type: 'user/message', data: { source: { kind: 'user', rpcId: requestId } } })
+          persistedBySession.set(sessionId, list)
+          return { accepted: true }
+        },
+      }
+      installChannel(rt)
+      return { ctx, rt }
+    }
+
+    // 1. Host 1 sees caller requestId R is burned, mints P, persists R -> P before prompt(P),
+    //    and accepts P on seg-a. Simulate crash before client gets durable ack.
+    const host1 = createHost({ currentSessionId: 'seg-a', segments: [], burnedIds: new Set(['req-burned-1']) })
+    const res1 = await host1.rt.channelCall('send', {
+      sessionId: 'b1',
+      text: 'retry burned send',
+      requestId: 'req-burned-1',
+      fresh: true,
+    })
+    assert.equal(res1.ok, true, JSON.stringify(res1))
+    assert.equal(promptCalls.length, 1)
+    const reissuedId = promptCalls[0].requestId
+    assert.notEqual(reissuedId, 'req-burned-1', 'burned prompt must mint a distinct internal requestId P')
+    await host1.ctx.dispose()
+
+    // 2. Rotate seg-a -> seg-b (past recent-6 window) and restart host with empty memory.
+    const filler = Array.from({ length: 7 }, (_, i) => ({ sessionId: `seg-filler-${i}` }))
+    const host2 = createHost({ currentSessionId: 'seg-b', segments: [{ sessionId: 'seg-a' }, ...filler] })
+
+    // Verify reverse lookup hydrates across restart too.
+    assert.deepEqual(host2.rt.collectReissuedSourceIds('seg-a', reissuedId), [reissuedId, 'req-burned-1'])
+
+    // 3. Client retries R with fresh:true -> must resolve R -> P, find P on seg-a, and NOT call prompt again.
+    const res2 = await host2.rt.channelCall('send', {
+      sessionId: 'b1',
+      text: 'retry burned send',
+      requestId: 'req-burned-1',
+      fresh: true,
+    })
+    assert.equal(res2.ok, true, JSON.stringify(res2))
+    assert.equal(promptCalls.length, 1, 'post-restart retry of reissued R must find P and never duplicate prompt')
+    await host2.ctx.dispose()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('findAdmittedForSend fails closed to cold scan for non-Bot/non-Room sessions even when freshAttempt is true', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-orphan-fresh-'))
+  try {
+    const scanned = []
+    const { ctx, rt } = makeBotTasksHarness({
+      home,
+      bots: {},
+      rooms: {},
+      readSessionEvidence: async (sid) => {
+        scanned.push(sid)
+        if (sid === 'orphan-session-1') {
+          return {
+            status: 'ok',
+            persisted: true,
+            source: 'persisted',
+            events: [{ seq: 0, type: 'user/message', data: { source: { kind: 'user', rpcId: 'req-orphan-1' } } }],
+          }
+        }
+        return { status: 'ok', events: [], persisted: true, source: 'persisted' }
+      },
+    })
+
+    const hit = await rt.findAdmittedForSend({
+      ref: 'orphan-session-1',
+      sessionId: 'orphan-session-1',
+      requestId: 'req-orphan-1',
+      callerSupplied: true,
+      freshAttempt: true,
+    })
+    assert.deepEqual(scanned, ['orphan-session-1'], 'non-Bot/non-Room session must not skip cold scan')
+    assert.equal(hit.admitted, true)
+    assert.equal(hit.sessionId, 'orphan-session-1')
+    assert.equal(hit.durable, true)
+    assert.equal(hit.userMessage, true)
+    await ctx.dispose()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})

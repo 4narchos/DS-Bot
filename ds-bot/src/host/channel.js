@@ -3190,7 +3190,12 @@ export function install(rt) {
           await reconcileCommittedRoomRetry(sessionId, { skipColdRecovery: true })
           await rt.drainPendingNotes?.(sessionId)
           if (callerSupplied && !requestId.startsWith('im:') && !requestId.startsWith('api:')) {
-            rt.recordSendAttempt?.({ ref, sessionId, requestId })
+            rt.recordSendAttempt?.({
+              ref,
+              sessionId,
+              requestId,
+              ...(promptRequestId !== requestId ? { promptRequestId } : {}),
+            })
           }
           beforePrompt?.()
           const timeZone = validPromptTimeZone(providedTimeZone)

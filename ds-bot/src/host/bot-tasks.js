@@ -36,13 +36,30 @@ export function install(rt) {
   const sessionRpcDurability = new Map() // sessionId -> Map<rpcId, { durable, userMessage }>
   const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Map<rpcId, { userMessage: boolean }>
   const reissuedRpcIds = new Map()
+  const durableReissuedRpcIds = new Map() // ownerKey -> Map<fromRpcId, toRpcId>
   const sendAdmissionsPath = typeof rt.home === 'string' && rt.home !== '' ? join(rt.home, 'send-admissions.jsonl') : undefined
   let durableSendIndexLoaded = false
   let durableSendIndexHealthy = true
   const durableSendIndex = new Map() // ownerKey -> Map<requestId, Set<sessionId>>
 
-  const addDurableSendEntry = (ownerKey, requestId, sessionId) => {
+  const addDurableReissueAlias = (ownerKey, fromRpcId, toRpcId) => {
+    if (typeof ownerKey !== 'string' || ownerKey === ''
+      || typeof fromRpcId !== 'string' || fromRpcId === ''
+      || typeof toRpcId !== 'string' || toRpcId === ''
+      || fromRpcId === toRpcId) return false
+    let aliases = durableReissuedRpcIds.get(ownerKey)
+    if (aliases === undefined) {
+      aliases = new Map()
+      durableReissuedRpcIds.set(ownerKey, aliases)
+    }
+    if (aliases.get(fromRpcId) === toRpcId) return false
+    aliases.set(fromRpcId, toRpcId)
+    return true
+  }
+
+  const addDurableSendEntry = (ownerKey, requestId, sessionId, alias) => {
     if (typeof ownerKey !== 'string' || ownerKey === '' || typeof requestId !== 'string' || requestId === '' || typeof sessionId !== 'string' || sessionId === '') return false
+    let changed = false
     let byRequest = durableSendIndex.get(ownerKey)
     if (byRequest === undefined) {
       byRequest = new Map()
@@ -53,9 +70,15 @@ export function install(rt) {
       sessions = new Set()
       byRequest.set(requestId, sessions)
     }
-    if (sessions.has(sessionId)) return false
-    sessions.add(sessionId)
-    return true
+    if (!sessions.has(sessionId)) {
+      sessions.add(sessionId)
+      changed = true
+    }
+    if (typeof alias === 'string' && alias !== '' && alias !== requestId) {
+      if (addDurableReissueAlias(ownerKey, requestId, alias)) changed = true
+      if (addDurableSendEntry(ownerKey, alias, sessionId)) changed = true
+    }
+    return changed
   }
 
   const loadDurableSendIndex = () => {
@@ -85,11 +108,12 @@ export function install(rt) {
         const entry = JSON.parse(trimmed)
         if (typeof entry?.o !== 'string' || entry.o === ''
           || typeof entry?.r !== 'string' || entry.r === ''
-          || typeof entry?.s !== 'string' || entry.s === '') {
+          || typeof entry?.s !== 'string' || entry.s === ''
+          || (entry?.a !== undefined && (typeof entry.a !== 'string' || entry.a === ''))) {
           healthy = false
           continue
         }
-        addDurableSendEntry(entry.o, entry.r, entry.s)
+        addDurableSendEntry(entry.o, entry.r, entry.s, entry.a)
       } catch {
         healthy = false
       }
@@ -101,13 +125,16 @@ export function install(rt) {
     return durableSendIndexHealthy
   }
 
-  const recordSendAttempt = ({ ref, sessionId, requestId } = {}) => {
+  const recordSendAttempt = ({ ref, sessionId, requestId, promptRequestId } = {}) => {
     if (typeof requestId !== 'string' || requestId === '' || requestId.startsWith('im:') || requestId.startsWith('api:')) return false
     if (typeof sessionId !== 'string' || sessionId === '') return false
     const ownerKey = ownerKeyOf(logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref))
     if (ownerKey === undefined) return false
+    const alias = typeof promptRequestId === 'string' && promptRequestId !== '' && promptRequestId !== requestId
+      ? promptRequestId
+      : undefined
     loadDurableSendIndex()
-    if (!addDurableSendEntry(ownerKey, requestId, sessionId)) return durableSendIndexHealthy
+    if (!addDurableSendEntry(ownerKey, requestId, sessionId, alias)) return durableSendIndexHealthy
     if (sendAdmissionsPath === undefined) {
       durableSendIndexHealthy = false
       return false
@@ -118,7 +145,14 @@ export function install(rt) {
       const created = !existsSync(sendAdmissionsPath)
       if (created) mkdirSync(dir, { recursive: true })
       fd = openSync(sendAdmissionsPath, 'a', 0o600)
-      const buf = Buffer.from(`${JSON.stringify({ o: ownerKey, r: requestId, s: sessionId, t: Date.now() })}\n`, 'utf8')
+      const record = {
+        o: ownerKey,
+        r: requestId,
+        s: sessionId,
+        ...(alias !== undefined ? { a: alias } : {}),
+        t: Date.now(),
+      }
+      const buf = Buffer.from(`${JSON.stringify(record)}\n`, 'utf8')
       let offset = 0
       while (offset < buf.length) {
         offset += writeSync(fd, buf, offset, buf.length - offset)
@@ -147,6 +181,7 @@ export function install(rt) {
     sessionRpcDurability.clear()
     inspectedSettledSessionRpcIds.clear()
     reissuedRpcIds.clear()
+    durableReissuedRpcIds.clear()
     durableSendIndex.clear()
     durableSendIndexLoaded = false
     durableSendIndexHealthy = true
@@ -854,14 +889,20 @@ export function install(rt) {
   }
 
   const resolveReissuedRpcId = (ownerKey, sid, requestId) => {
-    const map = (ownerKey !== undefined ? reissuedRpcIds.get(ownerKey) : undefined)
-      ?? (typeof sid === 'string' && sid !== '' ? reissuedRpcIds.get(sid) : undefined)
-    if (map === undefined) return requestId
+    loadDurableSendIndex()
+    const scopes = []
+    if (ownerKey !== undefined) scopes.push(ownerKey)
+    if (typeof sid === 'string' && sid !== '' && sid !== ownerKey) scopes.push(sid)
+    if (scopes.length === 0) return requestId
     let current = requestId
     const seen = new Set()
     while (current !== undefined && !seen.has(current)) {
       seen.add(current)
-      const next = map.get(current)
+      let next
+      for (const scope of scopes) {
+        next = durableReissuedRpcIds.get(scope)?.get(current) ?? reissuedRpcIds.get(scope)?.get(current)
+        if (next !== undefined) break
+      }
       if (next === undefined) break
       current = next
     }
@@ -871,13 +912,18 @@ export function install(rt) {
   const collectReissuedSourceIds = (sid, rpcId) => {
     const ids = []
     if (typeof rpcId !== 'string' || rpcId === '') return ids
+    loadDurableSendIndex()
     const ownerKey = reissueScopeKey(sid)
-    const map = (ownerKey !== undefined ? reissuedRpcIds.get(ownerKey) : undefined)
-      ?? (typeof sid === 'string' && sid !== '' ? reissuedRpcIds.get(sid) : undefined)
+    const scopes = []
+    if (ownerKey !== undefined) scopes.push(ownerKey)
+    if (typeof sid === 'string' && sid !== '' && sid !== ownerKey) scopes.push(sid)
     const reverse = new Map()
-    if (map !== undefined) {
-      for (const [from, to] of map) {
-        if (typeof from === 'string' && from !== '' && typeof to === 'string' && to !== '') reverse.set(to, from)
+    for (const scope of scopes) {
+      for (const map of [reissuedRpcIds.get(scope), durableReissuedRpcIds.get(scope)]) {
+        if (map === undefined) continue
+        for (const [from, to] of map) {
+          if (typeof from === 'string' && from !== '' && typeof to === 'string' && to !== '') reverse.set(to, from)
+        }
       }
     }
     const seen = new Set()
@@ -1586,6 +1632,7 @@ export function install(rt) {
       && !isImRequest
       && !isApiRequest
       && indexHealthy
+      && ownerKey !== undefined
       && !recordedBefore
     )
     if (skipColdScan || coldCandidates.length === 0) {
