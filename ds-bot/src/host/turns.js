@@ -2944,8 +2944,18 @@ export function install(rt) {
       case 'tool/ptc-dispatch-start': {
         const name = String(event.data?.name ?? '')
         const subCallId = event.data?.subCallId
+        const parentCallId = event.data?.parentCallId
+        const rootCallId = event.data?.rootCallId
         const rawArgs = JSON.stringify(event.data?.arguments ?? {})
-        startCall(id, entry, subCallId, name, rawArgs, undefined, event.time)
+        // Background/yielded `run_code` scripts keep dispatching nested tools after
+        // their owning call leaves `entry.calls` (via `tool/result` or `step/end`).
+        // Only register active foreground sub-calls so background dispatches never
+        // repopulate `entry.calls` during model streaming and block `STEER_CUT`.
+        const ownerKnown = typeof parentCallId === 'string' || typeof rootCallId === 'string'
+        const ownerActive = !ownerKnown
+          || (typeof parentCallId === 'string' && entry.calls?.has(parentCallId) === true)
+          || (typeof rootCallId === 'string' && entry.calls?.has(rootCallId) === true)
+        if (ownerActive) startCall(id, entry, subCallId, name, rawArgs, undefined, event.time)
         entry.toolCount = (entry.toolCount ?? 0) + 1
         if (name !== '') (entry.toolNames ??= []).push(name)
         if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1

@@ -687,8 +687,8 @@ test('real DSH ReactLoopAgent: step/end clears unpaired PTC sub-calls so STEER_C
 
   // Simulate an unpaired PTC sub-call that never emitted `tool/ptc-dispatch` before `step/end`.
   rig.agent.session.append('tool/ptc-dispatch-start', {
-    rootCallId: 'call-1',
-    parentCallId: 'call-1',
+    rootCallId: 'call_1',
+    parentCallId: 'call_1',
     subCallId: 'leaked-ptc-sub-1',
     name: 'bash',
     arguments: { command: 'sleep 10' },
@@ -756,4 +756,55 @@ test('real DSH ReactLoopAgent: sendUser(mode=steer) during hidden peer turn awai
   assert.equal(rig.seenPrompts.length, 2)
   assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_HIDDEN'])
   assert.deepEqual(rig.seenPrompts[1].users, ['DELEGATED_HIDDEN', 'QUEUED_USER_QUESTION'])
+})
+
+test('real DSH ReactLoopAgent: background run_code tool/ptc-dispatch-start after step/end does not block Steer #2 STEER_CUT', async (t) => {
+  const rig = await createSteerLoopRig(t, { toolOnFirstCall: true, holdCallNumbers: new Set([2]) })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'STEP_ONE' }], source: { kind: 'user' } }))
+  await rig.toolStarted.promise
+
+  // While owning `call_1` is active in step 1, its nested PTC sub-call IS tracked.
+  rig.agent.session.append('tool/ptc-dispatch-start', {
+    rootCallId: 'call_1',
+    parentCallId: 'call_1',
+    subCallId: 'call_1:ptc:1',
+    name: 'bash',
+    arguments: { command: 'echo fg' },
+  })
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.has('call_1:ptc:1'), true, 'active foreground PTC sub-call must still be tracked')
+
+  // Yield step 1 (`step/end` clears `entry.calls`) and enter step 2 model phase.
+  rig.toolGate.resolve()
+  await rig.callStarted.get(2).promise
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0)
+
+  // Background `run_code` script dispatches a second nested tool call during step 2 model streaming.
+  rig.agent.session.append('tool/ptc-dispatch-start', {
+    rootCallId: 'call_1',
+    parentCallId: 'call_1',
+    subCallId: 'call_1:ptc:2',
+    name: 'bash',
+    arguments: { command: 'echo bg' },
+  })
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0, 'background PTC sub-call must not repopulate entry.calls during model phase')
+
+  // Steer #2 during step 2 model phase must still trigger STEER_CUT immediately.
+  rig.agent.steer(createUserMessage({ content: [{ type: 'text', text: 'STEER_TWO_AFTER_BG_PTC' }], source: { kind: 'user' } }))
+  await Promise.race([
+    rig.agent.whenIdle(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('STEER_CUT blocked by background tool/ptc-dispatch-start')), 3_000)),
+  ])
+
+  // Settling the background PTC dispatch afterwards must be a safe no-op.
+  rig.agent.session.append('tool/ptc-dispatch', {
+    rootCallId: 'call_1',
+    parentCallId: 'call_1',
+    subCallId: 'call_1:ptc:2',
+    name: 'bash',
+    isError: false,
+    content: [{ type: 'text', text: 'bg done' }],
+  })
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0)
+  assert.deepEqual(committedUserTexts(rig.agent), ['STEP_ONE', 'STEER_TWO_AFTER_BG_PTC'])
 })
