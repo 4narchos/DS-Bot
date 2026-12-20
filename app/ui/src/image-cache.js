@@ -241,9 +241,11 @@ const validDims = (w, h) => Number.isFinite(w) && Number.isFinite(h) && w > 0 &&
  */
 export function createImageSizeCache({ maxEntries = DEFAULT_IMAGE_SIZE_CACHE_MAX } = {}) {
   const entries = new Map()
+  const revs = new Map()
   return {
     get size() { return entries.size },
     peek(key) { return key ? (entries.get(key) ?? null) : null },
+    peekRev(key) { return key ? (revs.has(key) ? revs.get(key) : undefined) : undefined },
     get(key) {
       if (!key) return null
       const value = entries.get(key)
@@ -252,19 +254,24 @@ export function createImageSizeCache({ maxEntries = DEFAULT_IMAGE_SIZE_CACHE_MAX
       entries.set(key, value)
       return value
     },
-    set(key, width, height) {
+    set(key, width, height, rev) {
       if (!key || !validDims(width, height)) return null
       const dims = { width: Math.round(width), height: Math.round(height) }
       if (entries.has(key)) entries.delete(key)
       entries.set(key, dims)
+      if (rev !== undefined) revs.set(key, typeof rev === 'string' && rev !== '' ? rev : null)
+      else revs.delete(key)
       if (entries.size > maxEntries) {
         const oldest = entries.keys().next().value
-        if (oldest !== undefined) entries.delete(oldest)
+        if (oldest !== undefined) {
+          entries.delete(oldest)
+          revs.delete(oldest)
+        }
       }
       return dims
     },
-    delete(key) { if (key) entries.delete(key) },
-    clear() { entries.clear() },
+    delete(key) { if (key) { entries.delete(key); revs.delete(key) } },
+    clear() { entries.clear(); revs.clear() },
   }
 }
 

@@ -1779,7 +1779,7 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     // Same-rev revalidation keeps imageSizeCache even if cacheKey was evicted into deferred while in flight.
     const evictKey = 'md-img:s-ws-evict::img/chart2.png'
     previewImageCache.set(evictKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'v-evict' })
-    imageSizeCache.set(evictKey, 640, 360)
+    imageSizeCache.set(evictKey, 640, 360, 'v-evict')
     let resolveReval
     globalThis.__imgScrollCall = () => new Promise((resolve) => { resolveReval = resolve })
     const mEv = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-evict' } },
@@ -1792,6 +1792,22 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     await flush()
     assert.deepEqual(imageSizeCache.get(evictKey), { width: 640, height: 360 }, 'same-rev revalidation preserves dimensions after eviction to deferred')
     mEv.unmount()
+
+    // Stale generation A response must NOT preserve dimensions written by newer generation B after B evicts.
+    const raceKey = 'md-img:s-ws-race::img/race.png'
+    previewImageCache.set(raceKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-A' })
+    let resolveRace
+    globalThis.__imgScrollCall = () => new Promise((resolve) => { resolveRace = resolve })
+    const mRace = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-race' } },
+      h(MarkdownImage, { src: 'img/race.png', alt: 'race' })))
+    await flush()
+    previewImageCache.set(raceKey, { url: `${badUrl}`, bytes: badUrl.length, isBlob: false, rev: 'rev-B' })
+    imageSizeCache.set(raceKey, 900, 300, 'rev-B')
+    previewImageCache.delete(raceKey)
+    resolveRace({ mime: 'image/png', bytes: dataPng, rev: 'rev-A' })
+    await flush()
+    assert.equal(imageSizeCache.peek(raceKey), null, 'stale rev-A response deletes dimensions recorded for newer rev-B')
+    mRace.unmount()
 
     // UserImageThumb onError releases its cache ref before deleting so blob previews revoke immediately.
     const revoked = []

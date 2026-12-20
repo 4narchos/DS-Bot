@@ -108,7 +108,7 @@ function ImageFallback({ alt, path, loading = false, inLink = false, onRetry }) 
 
 // A reply image opens the shared lightbox on click, like images the model returns.
 // Inside a link the link keeps the click, so the image stays plain.
-function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError, onLoad, ...props }) {
+function ZoomableImage({ src, alt, downloadName, dimKey, dimRev, inLink = false, onError, onLoad, ...props }) {
   const [open, setOpen] = useState(false)
   const [failedSrc, setFailedSrc] = useState(null)
   const [loadedSrc, setLoadedSrc] = useState(null)
@@ -122,10 +122,10 @@ function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError
     const img = imgRef.current
     if (!src || !img) return
     if (img.complete && img.naturalWidth > 0) {
-      if (sizeKey) imageSizeCache.set(sizeKey, img.naturalWidth, img.naturalHeight)
+      if (sizeKey) imageSizeCache.set(sizeKey, img.naturalWidth, img.naturalHeight, dimRev)
       setLoadedSrc(src)
     }
-  }, [src, sizeKey])
+  }, [src, sizeKey, dimRev])
   const fail = (event) => {
     if (!dimKey && sizeKey) imageSizeCache.delete(sizeKey)
     setFailedSrc(src)
@@ -133,7 +133,7 @@ function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError
   }
   const handleLoad = (event) => {
     setLoadedSrc(src)
-    if (sizeKey) imageSizeCache.set(sizeKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+    if (sizeKey) imageSizeCache.set(sizeKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight, dimRev)
     onLoad?.(event)
   }
   if (!src) return h('img', { ...props, alt, onError, src: undefined })
@@ -207,11 +207,14 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     const bindResult = (result, evictOnInvalid, expectedRev) => {
       const { mime, bytes, rev } = result ?? {}
       if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
-        const prevRev = previewImageCache.has(cacheKey) ? previewImageCache.peekRev(cacheKey) : (expectedRev ?? null)
+        const recordedRev = imageSizeCache.peekRev(cacheKey)
+        const prevRev = recordedRev !== undefined
+          ? recordedRev
+          : (previewImageCache.has(cacheKey) ? previewImageCache.peekRev(cacheKey) : null)
         const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
         const url = previewImageCache.set(cacheKey, { ...buildImageUrl(mime, bytes, { blob: false }), rev })
-        // Keep cached intrinsic dimensions when revalidation returned the same revision
-        // (e.g. a peer without knownRev support returning full bytes), avoiding a stuck pending box.
+        // Keep cached intrinsic dimensions only when provenance proves the same revision
+        // (e.g. a peer without knownRev support returning full bytes), avoiding stale dims across races.
         if (evictOnInvalid && (!nextRev || prevRev !== nextRev)) imageSizeCache.delete(cacheKey)
         setRelease(previewImageCache.acquire(cacheKey, url))
         setState(prev => (prev.status === 'ready' && prev.src === url ? prev : { status: 'ready', src: url }))
@@ -263,6 +266,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     alt,
     downloadName: defaultImageFilename(path, alt),
     dimKey: cacheKey,
+    dimRev: previewImageCache.peekRev(cacheKey, state.src),
     inLink,
     src: state.src,
     onError: (event) => {
