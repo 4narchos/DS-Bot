@@ -19,7 +19,10 @@ export function applyShortInputSpellcheck(element) {
 export function installShortInputSpellcheck(doc = globalThis.document) {
   if (!doc || typeof doc.addEventListener !== 'function') return () => {}
   const onFocusIn = (event) => {
-    applyShortInputSpellcheck(event?.target)
+    const target = typeof event?.composedPath === 'function'
+      ? (event.composedPath()[0] ?? event.target)
+      : event?.target
+    applyShortInputSpellcheck(target)
   }
   doc.addEventListener('focusin', onFocusIn, true)
   return () => {
