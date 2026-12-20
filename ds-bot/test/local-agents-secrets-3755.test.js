@@ -3699,3 +3699,360 @@ test('PR4188 P2-1: openLiveSession() releaseFreshMcp() does not throw TypeError 
     'real openEngineSession error must propagate instead of TypeError reading close of undefined',
   )
 })
+
+test('PR4188 R2 P1-1: revokeStaleSecretsSync() closes idle opening sessions immediately and openEngineSession() never spawns or returns with stale secrets', async (t) => {
+  // Sub-case A: Session A holds syncingSecrets while Session B is awaiting openCwdFor().
+  // Re-entrant secretsChanged() on Session B must synchronously close liveB with secretsStaleRetry
+  // so Session B never calls engine.open() with revoked secrets, then retry cleanly on new secrets.
+  {
+    let grantA = true
+    let versionB = 'v1'
+    let cwdCallsB = 0
+    let releaseCwdB
+    const cwdBEntered = Promise.withResolvers()
+    let releaseCloseA
+    const closeAEntered = Promise.withResolvers()
+    const openedB = []
+    const savedRecords = {}
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [],
+      findExecutable: p => p,
+      secretEnvForSession: (sid) => {
+        if (sid === 'sA') return grantA ? { DSH_SECRET_ENV_PROBE: 'a1' } : {}
+        return { DSH_SECRET_ENV_PROBE: versionB }
+      },
+      spawnEngine: () => ({
+        open: async (sid, args) => {
+          const ver = args.env?.DSH_SECRET_ENV_PROBE ?? 'none'
+          if (sid === 'sB') openedB.push(ver)
+          return { cliSessionId: `cli-${sid}-${ver}`, resumed: true, ver, next: () => new Promise(() => {}) }
+        },
+        prompt: async (session, _blocks, opts) => {
+          opts.beforeDispatch?.(true)
+          opts.onDispatch?.()
+          queueMicrotask(() => {
+            const sid = session.cliSessionId.startsWith('cli-sA-') ? 'sA' : 'sB'
+            const live = adapter.live.get(sid)
+            if (live?.engineSession === session && !live.dead) {
+              live.push({ type: 'text', text: `ok:${session.ver}` })
+              live.push({ type: 'done', reason: 'stop' })
+            }
+          })
+        },
+        cancel: () => {},
+        closeSession: async () => {},
+        forget: (sid) => {
+          if (sid === 'sA') {
+            closeAEntered.resolve()
+            return new Promise((resolve) => { releaseCloseA = resolve })
+          }
+        },
+        close: async () => {},
+      }),
+      record: sid => savedRecords[sid],
+      saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async (sid) => {
+        if (sid === 'sB' && ++cwdCallsB === 1) {
+          cwdBEntered.resolve()
+          await new Promise((resolve) => { releaseCwdB = resolve })
+        }
+        return tmpdir()
+      },
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    // Warm sA so secretsChanged() enters syncingSecrets and blocks on sA's forget().
+    await collect(adapter.stream(options('sA', [user('a1', 'hi')], { provider: 'local-claude-code' })))
+    grantA = false
+    const syncA = adapter.secretsChanged()
+    await closeAEntered.promise
+    assert.equal(adapter.syncingSecrets, true)
+
+    // Start sB and pause in openCwdFor() (idle, openingCount === 1).
+    const streamB = collect(adapter.stream(options('sB', [user('b1', 'hi')], { provider: 'local-claude-code' })))
+    await cwdBEntered.promise
+    const liveB = adapter.live.get('sB')
+    assert.equal(liveB.state, 'idle')
+    assert.equal(liveB.openingCount, 1)
+
+    // Rotate sB secret and call secretsChanged() re-entrantly while sA is still closing.
+    versionB = 'v2'
+    const syncB = adapter.secretsChanged()
+    assert.equal(liveB.dead, true, 'revokeStaleSecretsSync synchronously closed opening liveB')
+    assert.equal(liveB.closeFailure?.error?.secretsStaleRetry, true, 'liveB closeFailure carries secretsStaleRetry')
+
+    releaseCwdB()
+    const outB = await streamB
+    assert.equal(outB.finish?.kind, 'stop')
+    assert.equal(outB.text, 'ok:v2')
+    assert.deepEqual(openedB, ['v2'], 'engine.open() was never called with stale v1 secrets')
+
+    releaseCloseA()
+    await Promise.all([syncA, syncB])
+  }
+
+  // Sub-case B: openEngineSession() guards both immediately before open() and immediately after open() resolves.
+  {
+    let secret = 'v1'
+    let openCalls = 0
+    let closedSessions = 0
+    let forgottenSessions = 0
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [],
+      findExecutable: p => p,
+      secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: secret }),
+      spawnEngine: () => ({}),
+      record: () => undefined,
+      saveRecord: () => {},
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async () => tmpdir(),
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    const fakeEngine = {
+      open: async () => {
+        openCalls += 1
+        // Rotate secret mid-open WITHOUT calling secretsChanged().
+        secret = 'v2'
+        return { cliSessionId: 'stale-opened', next: () => new Promise(() => {}) }
+      },
+      closeSession: async () => { closedSessions += 1 },
+      forget: () => { forgottenSessions += 1 },
+      close: async () => {},
+    }
+    const buildOpenArgs = p => ({ cwd: tmpdir(), ...p, model: 'default' })
+
+    // Guard 1: stale BEFORE open() -> never calls engine.open().
+    const liveBefore = adapter.createLive({
+      sessionId: 's-guard-before',
+      route: 'local-claude-code',
+      spec: ENGINES['local-claude-code'],
+      engine: fakeEngine,
+      secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+      record: undefined,
+      effectivePreset: 'workspace-write',
+      model: 'default',
+    })
+    secret = 'v2'
+    await assert.rejects(
+      adapter.openEngineSession(liveBefore, 's-guard-before', buildOpenArgs),
+      err => err?.code === 'LOCAL_AGENT_EXIT' && err?.secretsStaleRetry === true,
+    )
+    assert.equal(openCalls, 0, 'openEngineSession refused to call engine.open() with stale secrets')
+
+    // Guard 2: stale DURING open() -> closes/forgets opened session and throws secretsStaleRetry.
+    secret = 'v1'
+    const liveAfter = adapter.createLive({
+      sessionId: 's-guard-after',
+      route: 'local-claude-code',
+      spec: ENGINES['local-claude-code'],
+      engine: fakeEngine,
+      secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+      record: undefined,
+      effectivePreset: 'workspace-write',
+      model: 'default',
+    })
+    await assert.rejects(
+      adapter.openEngineSession(liveAfter, 's-guard-after', buildOpenArgs),
+      err => err?.code === 'LOCAL_AGENT_EXIT' && err?.secretsStaleRetry === true,
+    )
+    assert.equal(openCalls, 1)
+    assert.equal(closedSessions, 1, 'newly opened stale session was closed')
+    assert.equal(forgottenSessions, 1, 'newly opened stale session was forgotten')
+    assert.equal(liveAfter.engineSession, undefined)
+  }
+})
+
+test('PR4188 R2 P1-2: reopenStaleLive() does not persist ACP promptHash before wire dispatch and re-prepends instructions on retry', async (t) => {
+  let version = 'v2'
+  let openCalls = 0
+  const prompts = []
+  const savedRecords = { 's-acp-hash': { route: 'local-antigravity', cliSessionId: undefined } }
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+    spawnEngine: () => ({
+      open: async (_sid, args) => {
+        const callNo = ++openCalls
+        const ver = args.env?.DSH_SECRET_ENV_PROBE ?? 'none'
+        // First open creates fresh 'acp-2'; retry resumes 'acp-2' (resumed: true, same id).
+        return {
+          acpSessionId: 'acp-2',
+          resumed: callNo > 1,
+          ver,
+          promptSeq: 0,
+          next: () => new Promise(() => {}),
+        }
+      },
+      prompt: async (session, blocks, opts) => {
+        const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n')
+        if (session.ver === 'v2') {
+          // Rotate secret BEFORE wire dispatch (before beforeDispatch(true) / onDispatch()).
+          version = 'v3'
+          opts.beforeDispatch?.()
+          opts.beforeDispatch?.(true)
+          throw new Error('must not reach wire on v2')
+        }
+        opts.beforeDispatch?.(true)
+        assert.equal(savedRecords['s-acp-hash']?.promptHash, undefined, 'promptHash must not be persisted before onDispatch()')
+        session.promptSeq += 1
+        opts.onDispatch?.()
+        assert.ok(savedRecords['s-acp-hash']?.promptHash, 'promptHash persisted once onDispatch() fires')
+        prompts.push({ ver: session.ver, text })
+        queueMicrotask(() => {
+          const live = adapter.live.get('s-acp-hash')
+          if (live?.engineSession === session && !live.dead) {
+            live.push({ type: 'text', text: 'acp-ok' })
+            live.push({ type: 'done', reason: 'end_turn' })
+          }
+        })
+      },
+      cancel: () => {},
+      closeSession: async () => true,
+      forget: () => {},
+      close: async () => {},
+    }),
+    record: sid => savedRecords[sid],
+    saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  const staleLive = adapter.createLive({
+    sessionId: 's-acp-hash',
+    route: 'local-antigravity',
+    spec: ENGINES['local-antigravity'],
+    engine: adapter.deps.spawnEngine('acp', 'local-antigravity', ENGINES['local-antigravity']),
+    secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+    record: { route: 'local-antigravity' },
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  staleLive._registered = true
+  staleLive.state = 'running'
+  staleLive.secretsStale = true
+  staleLive.engineSession = { acpSessionId: 'acp-1', promptSeq: 1, next: () => new Promise(() => {}) }
+  // Card/read-only continuation with delivery === undefined.
+  staleLive.queue.push({ blocks: [{ type: 'text', text: 'continuation-body' }] })
+  adapter.live.set('s-acp-hash', staleLive)
+
+  staleLive.push({ type: 'done', reason: 'end_turn' })
+  const out = await collect(adapter.drain(staleLive, options('s-acp-hash', [
+    system('sys', 'Secret team rule ALPHA'),
+    user('m1', 'hi'),
+  ], { provider: 'local-antigravity' })))
+  assert.equal(out.finish?.kind, 'stop')
+  assert.equal(out.text, 'acp-ok')
+  assert.equal(openCalls, 2)
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0].ver, 'v3')
+  assert.match(prompts[0].text, /Secret team rule ALPHA/, 'team instructions re-prepended when retry resumed acp-2 after pre-dispatch abort')
+  assert.match(prompts[0].text, /continuation-body/)
+})
+
+test('PR4188 R2 P1-3: reopenStaleLive() joining an already-running ACP live keeps delivery on queue until drain dispatches it', async (t) => {
+  const dispatched = []
+  const savedRecords = { 's-queue-handoff': { route: 'local-antigravity', cliSessionId: 'acp-running', handedId: 't2-msg' } }
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: 'v2' }),
+    spawnEngine: () => ({
+      open: async () => ({ acpSessionId: 'acp-running', resumed: true, promptSeq: 1, next: () => new Promise(() => {}) }),
+      prompt: async (session, blocks, opts) => {
+        const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n')
+        opts.beforeDispatch?.(true)
+        session.promptSeq += 1
+        opts.onDispatch?.()
+        dispatched.push(text)
+      },
+      cancel: () => {},
+      closeSession: async () => true,
+      forget: () => {},
+      close: async () => {},
+    }),
+    record: sid => savedRecords[sid],
+    saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  // Pre-seed already-running fresh live F owned by concurrent turn T2.
+  const runningF = adapter.createLive({
+    sessionId: 's-queue-handoff',
+    route: 'local-antigravity',
+    spec: ENGINES['local-antigravity'],
+    engine: adapter.deps.spawnEngine('acp', 'local-antigravity', ENGINES['local-antigravity']),
+    secrets: { DSH_SECRET_ENV_PROBE: 'v2' },
+    record: savedRecords['s-queue-handoff'],
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  runningF._registered = true
+  runningF.state = 'running'
+  runningF.turnConfirmed = true
+  runningF.handed = 't2-msg'
+  runningF.engineSession = { acpSessionId: 'acp-running', resumed: true, promptSeq: 1, next: () => new Promise(() => {}) }
+  adapter.live.set('s-queue-handoff', runningF)
+
+  const queuedItems = [
+    { blocks: [{ type: 'text', text: 'q1' }], delivery: { id: 'd-q1' } },
+    { blocks: [{ type: 'text', text: 'q2' }], delivery: { id: 'd-q2' } },
+  ]
+  const returned = await adapter.reopenStaleLive(
+    's-queue-handoff',
+    options('s-queue-handoff', [user('t2-msg', 'active')], { provider: 'local-antigravity' }),
+    queuedItems,
+  )
+  assert.equal(returned, runningF)
+  assert.equal(runningF.handed, 't2-msg', 'q1 must NOT be marked handed when merely queued behind T2')
+  assert.equal(savedRecords['s-queue-handoff'].handedId, 't2-msg')
+  assert.equal(runningF.queue.length, 2, 'both q1 and q2 are queued behind T2')
+  assert.equal(runningF.queue[0].delivery?.id, 'd-q1', 'delivery preserved on queued q1')
+  assert.equal(runningF.queue[1].delivery?.id, 'd-q2', 'delivery preserved on queued q2')
+
+  // If T2 is stopped before q1 dequeues, queue clears and d-q1 was never falsely marked handed.
+  adapter.stopTurn(runningF, 'cancelled T2')
+  assert.equal(runningF.queue.length, 0)
+  assert.equal(runningF.handed, 't2-msg')
+  assert.equal(savedRecords['s-queue-handoff'].handedId, 't2-msg')
+  assert.deepEqual(dispatched, [], 'q1 was never dispatched while T2 owned the turn')
+
+  // Happy path: when T2 finishes done normally, drain() dequeues q1 and marks d-q1 handed only on dispatch.
+  runningF.stopped = false
+  runningF.state = 'running'
+  await adapter.reopenStaleLive(
+    's-queue-handoff',
+    options('s-queue-handoff', [user('t2-msg', 'active')], { provider: 'local-antigravity' }),
+    [{ blocks: [{ type: 'text', text: 'q1' }], delivery: { id: 'd-q1' } }],
+  )
+  assert.equal(runningF.handed, 't2-msg')
+  runningF.push({ type: 'done', reason: 'end_turn' })
+  // Second turn finishes after q1 dispatches.
+  const drainP = collect(adapter.drain(runningF, options('s-queue-handoff', [], { provider: 'local-antigravity' })))
+  await delay(10)
+  assert.deepEqual(dispatched, ['q1'])
+  assert.equal(runningF.handed, 'd-q1', 'drain marked d-q1 handed once dequeued and dispatched')
+  runningF.push({ type: 'done', reason: 'end_turn' })
+  await drainP
+})

@@ -293,6 +293,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.revokingSecretsSync = false
     this.secretsChangedPending = false
     this.secretsChangedPromise = undefined
+    this.pendingSyncCloses = new Set()
     this.disposed = false
   }
 
@@ -1624,6 +1625,22 @@ export class LocalAgentAdapter extends LlmAdapter {
           this.rollbackUnread(live, live.sessionId)
           this.stashCarriedState(live)
           live.pendingStaleCloseError = staleError
+        } else if (live.state === 'idle' && live.pending.size === 0 && (live.openingSession !== undefined || (live.openingCount ?? 0) > 0)) {
+          // Close stale idle sessions that are actively opening right away instead
+          // of deferring behind another session's slow closeLive() in secretsChanged().
+          const staleOpenError = Object.assign(
+            new LlmError('secret access changed while opening session', 'LOCAL_AGENT_EXIT'),
+            { secretsStaleRetry: true },
+          )
+          live.pendingStaleCloseError = undefined
+          const closePromise = this.closeLive(live, {
+            idle: true,
+            releaseMcp: true,
+            retainOnUnloadFailure: false,
+            error: staleOpenError,
+          }).catch(() => {})
+          this.pendingSyncCloses.add(closePromise)
+          void closePromise.finally(() => { this.pendingSyncCloses.delete(closePromise) })
         }
       }
     } finally {
@@ -1676,6 +1693,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             }
           }
           if (closing.length > 0) await Promise.all(closing)
+          if (this.pendingSyncCloses.size > 0) await Promise.all(Array.from(this.pendingSyncCloses))
         } while (!this.disposed && this.secretsChangedPending)
       } finally {
         this.syncingSecrets = false
@@ -2717,8 +2735,8 @@ export class LocalAgentAdapter extends LlmAdapter {
   // started, or the prompt is away. The caller waits for it before reading the CLI,
   // so a steer that fails after the finished turn's `done` arrived still gets a turn
   // of its own instead of being read as this turn's end (#1513).
-  sendInput(live, input, signal, effort, settled, flushedContext, { onDispatch, interruptAcp = false, onInterruptPending, fromDrain = false, delivery, recoveryBlocks } = {}) {
-    if (live.dead || signal?.aborted) return Promise.resolve()
+  sendInput(live, input, signal, effort, settled, flushedContext, { onDispatch, interruptAcp = false, onInterruptPending, fromDrain = false, delivery, queuedPromptHash, recoveryBlocks } = {}) {
+    if (live.dead || signal?.aborted) return Promise.resolve({ started: false, queued: false })
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
     const steerInput = typeof input === 'string' ? input : blocks
     live.mute = false
@@ -2730,7 +2748,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (live.state !== 'idle') {
       if (live.spec.kind === 'acp') {
         if (interruptAcp) {
-          if (live.dead || signal?.aborted) return Promise.resolve()
+          if (live.dead || signal?.aborted) return Promise.resolve({ started: false, queued: false })
           // A human user steered while this ACP turn was suspended on a bridged
           // tool call: cancel the stale turn now and start the steered prompt
           // immediately (folding any earlier queued items ahead of it) instead
@@ -2763,8 +2781,13 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (combinedContext.length > 0) live.flushedContext = combinedContext
           return this.startTurn(live, combinedBlocks, signal, effort, { onDispatch, fromDrain, delivery, recoveryBlocks })
         }
-        live.queue.push({ blocks, ...(flushedContext !== undefined && flushedContext.length > 0 ? { flushedContext } : {}) })
-        return Promise.resolve()
+        live.queue.push({
+          blocks,
+          ...(flushedContext !== undefined && flushedContext.length > 0 ? { flushedContext } : {}),
+          ...(delivery !== undefined ? { delivery } : {}),
+          ...(queuedPromptHash !== undefined ? { promptHash: queuedPromptHash } : {}),
+        })
+        return Promise.resolve({ started: false, queued: true })
       }
       // A CLI blocked on a tool_result never reads stdin, so a steer written in
       // that window is silently lost (#1170). Queue the input instead; the drain
@@ -2772,8 +2795,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       // the design's own fallback for a CLI that cannot take the steer.
       if (this.hasStaleSecrets(live) || live.engine.steerDropsInput?.(live.engineSession) === true) {
         if (this.hasStaleSecrets(live)) live.secretsStale = true
-        live.queue.push({ blocks, ...(flushedContext !== undefined && flushedContext.length > 0 ? { flushedContext } : {}) })
-        return Promise.resolve()
+        live.queue.push({
+          blocks,
+          ...(flushedContext !== undefined && flushedContext.length > 0 ? { flushedContext } : {}),
+          ...(delivery !== undefined ? { delivery } : {}),
+          ...(queuedPromptHash !== undefined ? { promptHash: queuedPromptHash } : {}),
+        })
+        return Promise.resolve({ started: false, queued: true })
       }
       if (flushedContext !== undefined && flushedContext.length > 0) live.flushedContext = flushedContext
       // Steering lands on a turn that is still running. When the CLI finished the
@@ -2807,6 +2835,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.contextDirty = false
           this.deps.saveRecord(live.sessionId, this.recordOf(live))
         }
+            return { started: true, queued: false }
           }, recover)
       } catch {
         return recover()
@@ -2828,7 +2857,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // Codex resolves on acceptance; ACP resolves only when the entire turn ends.
   startTurn(live, input, signal, effort, { preserveReadOnlyRetry = false, onDispatch, fromDrain = false, delivery, recoveryBlocks } = {}) {
-    if (live.dead || signal?.aborted) return Promise.resolve()
+    if (live.dead || signal?.aborted) return Promise.resolve({ started: false, queued: false })
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
     const attemptBlocks = recoveryBlocks ?? blocks
     if (this.disposed || this.closingRoutes.has(live.route)) {
@@ -2836,7 +2865,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         type: 'error',
         error: live.closeFailure?.error ?? new LlmError(`${live.spec.name} stopped: the local agent configuration changed.`, 'LOCAL_AGENT_EXIT'),
       })
-      return Promise.resolve()
+      return Promise.resolve({ started: false, queued: false })
     }
     if (this.hasStaleSecrets(live)) {
       live.secretsStale = true
@@ -2848,7 +2877,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         type: 'error',
         error: Object.assign(new LlmError('secret access changed before prompt dispatch', 'LOCAL_AGENT_EXIT'), { secretsStaleRetry: true }),
       })
-      return Promise.resolve()
+      return Promise.resolve({ started: false, queued: false })
     }
     if (live.stopped) {
       this.discardTurnOutput(live)
@@ -2926,6 +2955,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         onDispatch: markDispatched,
         beforeDispatch,
       }
+      let startRejected = false
       const started = Promise.resolve(live.engine.prompt(live.engineSession, blocks, promptOpts))
         .then((turnId) => {
           if (live.preDispatchAbort === preDispatch) live.preDispatchAbort = undefined
@@ -2944,6 +2974,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
         })
         .catch((error) => {
+          startRejected = true
           if (live.preDispatchAbort === preDispatch) live.preDispatchAbort = undefined
           if (signal?.aborted) return
           if (preDispatch.signal.aborted && !hasWireAttempt(live)) {
@@ -2956,12 +2987,14 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (error?.secretsStaleRetry !== true) live.pendingAttempt = undefined
           live.push({ type: 'error', error })
         })
-      return live.spec.kind === 'acp' ? Promise.resolve() : started
+      return live.spec.kind === 'acp'
+        ? Promise.resolve({ started: true, queued: false })
+        : started.then(() => ({ started: !startRejected, queued: false }))
     } catch (error) {
       if (live.preDispatchAbort === preDispatch) live.preDispatchAbort = undefined
       if (error?.secretsStaleRetry !== true) live.pendingAttempt = undefined
       live.push({ type: 'error', error })
-      return Promise.resolve()
+      return Promise.resolve({ started: false, queued: false })
     }
   }
 
@@ -3044,12 +3077,26 @@ export class LocalAgentAdapter extends LlmAdapter {
         const [first] = queuedItems
         let firstBlocks = first.blocks
         let sentInstructions = false
-        if ((freshCli || resumeDropped) && freshLive.spec.kind === 'acp' && instructions !== undefined) {
-          firstBlocks = mergeTextBlocks([
-            { type: 'text', text: `Follow these instructions from the user's team for everything you do here. They sit on top of your own; when they conflict, these win.\n\n${instructions}` },
-            ...firstBlocks,
-          ])
+        const queuedPromptHashHint = freshLive.queue.findLast(entry => (entry.delivery?.promptHash ?? entry.promptHash) !== undefined)
+        const expectedPromptHash = queuedPromptHashHint?.delivery?.promptHash ?? queuedPromptHashHint?.promptHash ?? freshLive.promptHash
+        if (freshLive.spec.kind === 'acp' && instructions !== undefined && (freshCli || resumeDropped || expectedPromptHash !== promptHash)) {
+          const prefix = freshCli || resumeDropped || expectedPromptHash === undefined
+            ? `Follow these instructions from the user's team for everything you do here. They sit on top of your own; when they conflict, these win.\n\n${instructions}`
+            : `Updated team instructions (replace earlier ones):\n\n${instructions}`
+          firstBlocks = mergeTextBlocks([{ type: 'text', text: prefix }, ...firstBlocks])
           sentInstructions = true
+        }
+        const deliveryPromptHash = sentInstructions && promptHash !== undefined
+          ? (first.delivery?.promptHash ?? promptHash)
+          : first.delivery?.promptHash
+        const effectiveDelivery = first.delivery !== undefined
+          ? { ...first.delivery, ...(deliveryPromptHash === undefined ? {} : { promptHash: deliveryPromptHash }) }
+          : undefined
+        const queuedPromptHash = first.delivery === undefined && sentInstructions ? promptHash : undefined
+        const persistInstructionsHash = () => {
+          if (!sentInstructions || promptHash === undefined || freshLive.dead || freshLive.secretsStale) return
+          freshLive.promptHash = promptHash
+          this.deps.saveRecord(freshLive.sessionId, this.recordOf(freshLive))
         }
         if (preserveReadOnlyRetry) freshLive.readOnlyContinued = true
         // Enqueue `rest` before awaiting sendInput() so a concurrent secretsChanged()
@@ -3058,25 +3105,33 @@ export class LocalAgentAdapter extends LlmAdapter {
         enqueuedRest = freshLive.state === 'idle' && rest.length > 0
         if (enqueuedRest) freshLive.queue.push(...rest)
         sendAttempted = true
-        await this.sendInput(freshLive, firstBlocks, options.signal, options.reasoningEffort, undefined, first.flushedContext, { fromDrain: true, delivery: first.delivery, recoveryBlocks: first.blocks })
+        const sendOutcome = await this.sendInput(freshLive, firstBlocks, options.signal, options.reasoningEffort, undefined, first.flushedContext, {
+          fromDrain: true,
+          delivery: effectiveDelivery,
+          queuedPromptHash,
+          recoveryBlocks: first.blocks,
+          onDispatch: first.delivery === undefined && sentInstructions ? persistInstructionsHash : undefined,
+        })
         const handedOnWire = hasWireAttempt(freshLive) || freshLive.turnConfirmed
-        const startedTurn = freshLive.state === 'running'
+        const startedTurn = sendOutcome?.started === true
+          && freshLive.state === 'running'
+          && !freshLive.secretsStale
           && freshLive.closeFailure === undefined
           && freshLive.staleRecovery === undefined
           && freshLive.pendingStaleCloseError === undefined
           && (!options.signal?.aborted || handedOnWire)
+        const queuedBehindTurn = sendOutcome?.queued === true
         const queuedForStaleRetry = freshLive.staleRecovery !== undefined
           || freshLive.pendingStaleCloseError !== undefined
-          || (freshLive.closeFailure?.error?.secretsStaleRetry === true && !handedOnWire && freshLive.pendingAttempt?.fromDrain === true)
-        if (startedTurn) {
+          || ((freshLive.secretsStale || freshLive.closeFailure?.error?.secretsStaleRetry === true) && !handedOnWire && freshLive.pendingAttempt?.fromDrain === true)
+        if (queuedBehindTurn) {
           if (!enqueuedRest && rest.length > 0) freshLive.queue.push(...rest)
-          if (first.delivery !== undefined) {
+        } else if (startedTurn) {
+          if (!enqueuedRest && rest.length > 0) freshLive.queue.push(...rest)
+          if (effectiveDelivery !== undefined) {
             const prevPromptHash = freshLive.promptHash
-            freshLive.promptHash = first.delivery.promptHash ?? (sentInstructions ? promptHash : freshLive.promptHash)
-            this.markHanded(freshLive, first.delivery.id, freshLive.promptHash, prevPromptHash)
-          } else if (sentInstructions) {
-            freshLive.promptHash = promptHash
-            this.deps.saveRecord(freshLive.sessionId, this.recordOf(freshLive))
+            freshLive.promptHash = effectiveDelivery.promptHash ?? freshLive.promptHash
+            this.markHanded(freshLive, effectiveDelivery.id, freshLive.promptHash, prevPromptHash)
           }
         } else if (queuedForStaleRetry && !options.signal?.aborted && !this.closingRoutes.has(freshLive.route)) {
           if (!enqueuedRest && rest.length > 0) {
@@ -3540,10 +3595,21 @@ export class LocalAgentAdapter extends LlmAdapter {
           // inside the same drain (ACP takes one prompt at a time).
           const next = live.queue.shift()
           if (next !== undefined) {
-            this.sendInput(live, next.blocks, options.signal, options.reasoningEffort, undefined, next.flushedContext, { fromDrain: true, delivery: next.delivery })
+            const nextPromptHash = next.delivery?.promptHash ?? next.promptHash
+            this.sendInput(live, next.blocks, options.signal, options.reasoningEffort, undefined, next.flushedContext, {
+              fromDrain: true,
+              delivery: next.delivery,
+              onDispatch: next.delivery === undefined && nextPromptHash !== undefined
+                ? () => {
+                    if (live.dead || live.secretsStale) return
+                    live.promptHash = nextPromptHash
+                    this.deps.saveRecord(live.sessionId, this.recordOf(live))
+                  }
+                : undefined,
+            })
             if (next.delivery !== undefined) {
               const prevPromptHash = live.promptHash
-              live.promptHash = next.delivery.promptHash ?? live.promptHash
+              live.promptHash = nextPromptHash ?? live.promptHash
               this.markHanded(live, next.delivery.id, live.promptHash, prevPromptHash)
             }
             break
@@ -4260,6 +4326,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.dead || this.closingRoutes.has(live.route)) {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
+      if (live.secretsStale || this.hasStaleSecrets(live)) {
+        live.secretsStale = true
+        throw Object.assign(
+          new LlmError('secret access changed before opening session', 'LOCAL_AGENT_EXIT'),
+          { secretsStaleRetry: true },
+        )
+      }
       // Re-read effective permissions right before opening so a downgrade
       // during recycle, ensureMcp, or cwdFor never launches with stale policy.
       const effectivePreset = this.deps.presetFor(sessionId)
@@ -4346,6 +4419,19 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
         }
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
+      }
+      if (live.secretsStale || this.hasStaleSecrets(live)) {
+        live.secretsStale = true
+        const staleError = Object.assign(
+          new LlmError('secret access changed while opening session', 'LOCAL_AGENT_EXIT'),
+          { secretsStaleRetry: true },
+        )
+        if (!live._closeLiveAwaitsOpen) {
+          await live.engine.closeSession?.(opened).catch(() => {})
+          live.engine.forget?.(sessionId, { expectedSession: opened })
+          if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
+        }
+        throw staleError
       }
       if (signal?.aborted) {
         if (!live._closeLiveAwaitsOpen) {
