@@ -221,13 +221,22 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       setState(prev => (prev.status === 'ready' && prev.src === live && prev.gen === liveGen ? prev : { status: 'ready', src: live, gen: liveGen }))
       return true
     }
+    const isValidImageResult = (result) => {
+      const { mime, bytes } = result ?? {}
+      return /^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== ''
+    }
     const bindResult = (result, evictOnInvalid, expectedRev, expectedGen) => {
       if (expectedGen !== undefined && previewImageCache.getGen(cacheKey) !== expectedGen) {
-        if (!syncToLive() && !evictOnInvalid) setState({ status: 'error', src: undefined, gen: undefined })
+        if (!syncToLive()) {
+          if (!evictOnInvalid || !isValidImageResult(result) || previewImageCache.isInvalidated(cacheKey)) {
+            setRelease(() => {})
+            setState({ status: 'error', src: undefined, gen: undefined })
+          }
+        }
         return
       }
       const { mime, bytes, rev } = result ?? {}
-      if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
+      if (isValidImageResult(result)) {
         const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
         // Drop a stale revalidation response if a newer live generation already landed for this key.
         if (expectedRev && nextRev === expectedRev && previewImageCache.has(cacheKey)) {
@@ -252,7 +261,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
         const sameRev = previewImageCache.peekRev(cacheKey) === expectedRev
         if (!expectedRev || sameRev || !previewImageCache.has(cacheKey)) {
           if (evictOnInvalid) {
-            if (sameRev) previewImageCache.delete(cacheKey)
+            if (sameRev || !previewImageCache.has(cacheKey)) previewImageCache.invalidate(cacheKey)
             imageSizeCache.delete(cacheKey)
             setRelease(() => {})
           }
@@ -271,7 +280,10 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
           void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
             if (controller.signal.aborted) return
             if (result?.unchanged === true) {
-              if (previewImageCache.getGen(cacheKey) !== reqGen) syncToLive()
+              if (previewImageCache.getGen(cacheKey) !== reqGen && !syncToLive() && previewImageCache.isInvalidated(cacheKey)) {
+                setRelease(() => {})
+                setState({ status: 'error', src: undefined, gen: undefined })
+              }
               return
             }
             bindResult(result, true, knownRev, reqGen)
@@ -312,7 +324,9 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       if (cur === state.src || cur === null) {
         effectReleaseRef.current()
         effectReleaseRef.current = () => {}
-        if (cur === state.src) previewImageCache.delete(cacheKey)
+        if (cur === state.src || (state.gen !== undefined && previewImageCache.getGen(cacheKey) === state.gen)) {
+          previewImageCache.invalidate(cacheKey)
+        }
         imageSizeCache.delete(cacheKey)
       }
       props.onError?.(event)

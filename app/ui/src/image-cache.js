@@ -199,6 +199,10 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     has(key) { return entries.has(key) },
     peek(key) { return entries.get(key)?.url ?? null },
     getGen(key) { return keyGenerations.get(key)?.gen ?? 0 },
+    isInvalidated(key) {
+      const entry = keyGenerations.get(key)
+      return Boolean(entry && entry.fp === null)
+    },
     peekRev(key, url = null) {
       const entry = entries.get(key)
       if (url !== null) {
@@ -283,6 +287,20 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       totalBytes -= entry.bytes
       retire(entry)
       return true
+    },
+    invalidate(key) {
+      const entry = entries.get(key)
+      if (entry) {
+        entries.delete(key)
+        totalBytes -= entry.bytes
+        retire(entry)
+      }
+      const prev = keyGenerations.get(key)
+      const gen = ++nextGen
+      if (prev) keyGenerations.delete(key)
+      keyGenerations.set(key, { gen, fp: null, rev: null })
+      pruneKeyGenerations()
+      return gen
     },
     clear() {
       const stale = [...entries.values()]

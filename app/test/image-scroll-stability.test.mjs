@@ -1907,6 +1907,104 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     assert.equal(previewImageCache.getGen(deferredKeepKey), defKeepGen, 'deferred key generation survives >2048 inserts')
     releaseDefKeep()
 
+    // Explicit invalidation (403/404) tombstones key generation so a concurrent same-rev positive
+    // response or unchanged:true cannot revive or keep rendering the revoked WorkspaceImage.
+    const revKey = 'md-img:s-ws-revoke-race::img/secret.png'
+    previewImageCache.set(revKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-R' })
+    const revHandlers = []
+    globalThis.__imgScrollCall = () => new Promise((resolve, reject) => { revHandlers.push({ resolve, reject }) })
+    const mRevA = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-revoke-race' } },
+      h(MarkdownImage, { src: 'img/secret.png', alt: 'secret-a' })))
+    const mRevB = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-revoke-race' } },
+      h(MarkdownImage, { src: 'img/secret.png', alt: 'secret-b' })))
+    const mRevC = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-revoke-race' } },
+      h(MarkdownImage, { src: 'img/secret.png', alt: 'secret-c' })))
+    await flush()
+    assert.equal(revHandlers.length, 3)
+    const forbid = Object.assign(new Error('forbidden'), { code: 'bot/forbidden' })
+    revHandlers[1].reject(forbid)
+    await flush()
+    assert.equal(previewImageCache.has(revKey), false, 'bot/forbidden evicts cache entry')
+    assert.equal(previewImageCache.isInvalidated(revKey), true, 'bot/forbidden sets invalidation tombstone')
+    revHandlers[0].resolve({ mime: 'image/png', bytes: dataPng, rev: 'rev-R' })
+    revHandlers[2].resolve({ unchanged: true })
+    await flush()
+    assert.equal(previewImageCache.has(revKey), false, 'in-flight same-rev response must not revive invalidated image')
+    assert.equal(mRevA.host.querySelector('img'), null, 'positive same-rev instance hides invalidated image')
+    assert.equal(mRevB.host.querySelector('img'), null, 'revoked instance hides invalidated image')
+    assert.equal(mRevC.host.querySelector('img'), null, 'unchanged instance hides invalidated image')
+    mRevA.unmount()
+    mRevB.unmount()
+    mRevC.unmount()
+
+    // Warm rev-A receiving bot/forbidden after rev-B landed and LRU-evicted hides rev-A locally
+    // without touching rev-B dimensions.
+    const lateRevKey = 'md-img:s-ws-late-revoke::img/late.png'
+    previewImageCache.set(lateRevKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-A' })
+    let rejectLateRev
+    globalThis.__imgScrollCall = () => new Promise((_, reject) => { rejectLateRev = reject })
+    const mLateRev = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-late-revoke' } },
+      h(MarkdownImage, { src: 'img/late.png', alt: 'late' })))
+    await flush()
+    previewImageCache.set(lateRevKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'rev-B' })
+    imageSizeCache.set(lateRevKey, 900, 300, 'rev-B')
+    previewImageCache.delete(lateRevKey)
+    rejectLateRev(forbid)
+    await flush()
+    assert.equal(mLateRev.host.querySelector('img'), null, 'explicit revocation hides warm rev-A even after rev-B evicted')
+    assert.ok(mLateRev.host.querySelector('.dsb-md-img-retry'), 'explicit revocation surfaces Retry')
+    assert.deepEqual(imageSizeCache.get(lateRevKey), { width: 900, height: 300 }, 'rev-B dims stay intact')
+    mLateRev.unmount()
+
+    // DeliveredImage: concurrent positive v2 chunk stream completing after a newer bot/not-found
+    // must not write v2 back into previewImageCache or keep displaying the revoked image.
+    const prevCreateUrl = URL.createObjectURL
+    let createdDelBlobs = 0
+    URL.createObjectURL = () => {
+      createdDelBlobs += 1
+      return `blob:http://localhost/del-new-${createdDelBlobs}`
+    }
+    try {
+      const delKey = 'delivered:s-del-race:10:0'
+      const delOldUrl = 'blob:http://localhost/del-old-v1'
+      previewImageCache.set(delKey, { url: delOldUrl, bytes: 32, isBlob: true, rev: 'v1' })
+      let delCallCount = 0
+      let resolveDelA
+      let rejectDelB
+      let resolveDelC
+      globalThis.__imgScrollCall = (_endpoint, _payload) => {
+        delCallCount += 1
+        if (delCallCount === 1) return new Promise((resolve) => { resolveDelA = resolve })
+        if (delCallCount === 2) return new Promise((_, reject) => { rejectDelB = reject })
+        return new Promise((resolve) => { resolveDelC = resolve })
+      }
+      const delProps = { card: h('div', null, 'del.png'), actionUrl: 'present://file?sessionId=s-del-race&seq=10&index=0', name: 'del.png', description: '' }
+      const mDelA = mount(h(DeliveredImage, delProps))
+      const mDelB = mount(h(DeliveredImage, delProps))
+      const mDelC = mount(h(DeliveredImage, delProps))
+      await flush()
+      assert.equal(delCallCount, 3, 'three concurrent DeliveredImage revalidations issued')
+      const notFound = Object.assign(new Error('not found'), { code: 'bot/not-found' })
+      rejectDelB(notFound)
+      await flush()
+      assert.equal(previewImageCache.has(delKey), false, 'DeliveredImage bot/not-found evicts cache entry')
+      assert.equal(previewImageCache.isInvalidated(delKey), true, 'DeliveredImage bot/not-found sets tombstone')
+      const delSize = Buffer.from(dataPng, 'base64').byteLength
+      resolveDelA({ name: 'del.png', mime: 'image/png', bytes: dataPng, size: delSize, offset: 0, nextOffset: delSize, done: true, version: 'v2' })
+      resolveDelC({ unchanged: true, name: 'del.png', mime: 'image/png', size: delSize, version: 'v1' })
+      await flush()
+      assert.equal(createdDelBlobs, 0, 'stale DeliveredImage v2 chunk stream must not even allocate a blob URL')
+      assert.equal(previewImageCache.has(delKey), false, 'stale DeliveredImage v2 chunk stream must not resurrect invalidated cache entry')
+      assert.equal(mDelA.host.querySelector('img'), null, 'DeliveredImage positive stream clears invalidated image')
+      assert.equal(mDelB.host.querySelector('img'), null, 'DeliveredImage revoked instance clears image')
+      assert.equal(mDelC.host.querySelector('img'), null, 'DeliveredImage unchanged instance clears invalidated image')
+      mDelA.unmount()
+      mDelB.unmount()
+      mDelC.unmount()
+    } finally {
+      URL.createObjectURL = prevCreateUrl
+    }
+
     // Live generation B stays intact when stale rev-A revalidation completes out of order.
     const liveRaceKey = 'md-img:s-ws-race-live::img/race2.png'
     previewImageCache.set(liveRaceKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-A' })

@@ -168,7 +168,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
           effectReleaseRef.current.release()
           effectReleaseRef.current = { url: null, release: () => {} }
         }
-        if (cur === src) previewImageCache.delete(cacheKey)
+        if (cur === src) previewImageCache.invalidate(cacheKey)
         if (cur === src || cur === null) imageSizeCache.delete(dimKey)
         failedUrlRef.current = src
         setLoadedState({ key: cacheKey, url: null })
@@ -289,18 +289,35 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       effectReleaseRef.current()
       effectReleaseRef.current = fn
     }
-    const evictStale = (knownVersion) => {
+    const syncToLive = () => {
+      const live = previewImageCache.get(cacheKey)
+      if (!live) return false
+      setRelease(previewImageCache.acquire(cacheKey, live))
+      setSrcState(nextKeyedUrl(cacheKey, live))
+      setLoadedSrc(live)
+      setSettled(true)
+      return true
+    }
+    const evictStale = (knownVersion, expectedGen) => {
+      if (expectedGen !== undefined && previewImageCache.getGen(cacheKey) !== expectedGen) {
+        if (!syncToLive()) {
+          setRelease(() => {})
+          if (alive) { setSrcState(nextKeyedUrl(cacheKey, null)); setLoadedSrc(null); setSettled(true) }
+        }
+        return
+      }
       const sameRev = (previewImageCache.has(cacheKey)
         ? previewImageCache.peekRev(cacheKey)
         : previewImageCache.peekRev(cacheKey, pinnedRef.current.src)) === knownVersion
-      if (sameRev) previewImageCache.delete(cacheKey)
+      if (sameRev || !previewImageCache.has(cacheKey)) previewImageCache.invalidate(cacheKey)
       if (sameRev || !previewImageCache.has(cacheKey)) {
         imageSizeCache.delete(cacheKey)
         setRelease(() => {})
         if (alive) { setSrcState(nextKeyedUrl(cacheKey, null)); setLoadedSrc(null); setSettled(true) }
       }
     }
-    const fetchPresented = async ({ knownVersion } = {}) => {
+    const fetchPresented = async ({ knownVersion, expectedGen } = {}) => {
+      const reqGen = expectedGen ?? previewImageCache.getGen(cacheKey)
       const parts = []
       let size = 0
       let mime
@@ -308,11 +325,19 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       const reqTarget = knownVersion ? { ...target, knownVersion } : target
       for await (const part of fileChunks((endpoint, body) => call(endpoint, body, controller.signal), reqTarget)) {
         if (controller.signal.aborted) return
-        if (part.unchanged === true) return
+        if (part.unchanged === true) {
+          if (previewImageCache.getGen(cacheKey) !== reqGen && !syncToLive() && previewImageCache.isInvalidated(cacheKey)) {
+            setRelease(() => {})
+            setSrcState(nextKeyedUrl(cacheKey, null))
+            setLoadedSrc(null)
+            setSettled(true)
+          }
+          return
+        }
         if (version === null && typeof part.version === 'string' && part.version !== '') version = part.version
         size += part.data.byteLength
         if (!IMAGE_TYPE.test(part.mime) || part.size > MAX_PREVIEW_BYTES || size > MAX_PREVIEW_BYTES) {
-          if (knownVersion) evictStale(knownVersion)
+          if (knownVersion) evictStale(knownVersion, reqGen)
           else if (alive) setSettled(true)
           return
         }
@@ -321,8 +346,21 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       }
       if (controller.signal.aborted || !alive) return
       if (size === 0) {
-        if (knownVersion) evictStale(knownVersion)
+        if (knownVersion) evictStale(knownVersion, reqGen)
         else setSettled(true)
+        return
+      }
+      if (previewImageCache.getGen(cacheKey) !== reqGen) {
+        if (!syncToLive()) {
+          if (previewImageCache.isInvalidated(cacheKey)) {
+            setRelease(() => {})
+            setSrcState(nextKeyedUrl(cacheKey, null))
+            setLoadedSrc(null)
+            setSettled(true)
+          } else if (!knownVersion) {
+            setSettled(true)
+          }
+        }
         return
       }
       const curRev = previewImageCache.peekRev(cacheKey)
@@ -342,20 +380,21 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       setSrcState({ key: cacheKey, url })
       if (knownVersion) setLoadedSrc(url)
     }
-    const revalidate = (knownVersion) => {
+    const revalidate = (knownVersion, expectedGen) => {
       if (!knownVersion) return
-      void fetchPresented({ knownVersion }).catch((error) => {
+      void fetchPresented({ knownVersion, expectedGen }).catch((error) => {
         if (!alive || controller.signal.aborted || !isAccessRevokedError(error)) return
-        evictStale(knownVersion)
+        evictStale(knownVersion, expectedGen)
       })
     }
     const cached = previewImageCache.get(cacheKey)
     if (cached) {
+      const reqGen = previewImageCache.getGen(cacheKey)
       setRelease(previewImageCache.acquire(cacheKey, cached))
       setSrcState(nextKeyedUrl(cacheKey, cached))
       setLoadedSrc(cached)
       setSettled(true)
-      revalidate(previewImageCache.peekRev(cacheKey, cached))
+      revalidate(previewImageCache.peekRev(cacheKey, cached), reqGen)
       return () => {
         alive = false
         controller.abort()
@@ -368,10 +407,11 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       const pinned = pinnedRef.current.src
       const pinnedRelease = previewImageCache.tryAcquire(cacheKey, pinned)
       if (pinnedRelease) {
+        const reqGen = previewImageCache.getGen(cacheKey)
         setRelease(pinnedRelease)
         setLoadedSrc(pinned)
         setSettled(true)
-        revalidate(previewImageCache.peekRev(cacheKey, pinned) ?? pinnedRef.current.rev)
+        revalidate(previewImageCache.peekRev(cacheKey, pinned) ?? pinnedRef.current.rev, reqGen)
         return () => {
           alive = false
           controller.abort()
@@ -383,7 +423,8 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
     setLoadedSrc(null)
     setSettled(false)
     const start = () => {
-      void fetchPresented().catch(() => {
+      const reqGen = previewImageCache.getGen(cacheKey)
+      void fetchPresented({ expectedGen: reqGen }).catch(() => {
         if (alive && !controller.signal.aborted) setSettled(true)
       })
     }
@@ -440,7 +481,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         onError: () => {
           if (cacheKey) {
             const cur = previewImageCache.peek(cacheKey)
-            if (cur === src) previewImageCache.delete(cacheKey)
+            if (cur === src) previewImageCache.invalidate(cacheKey)
             if (cur === src || cur === null) imageSizeCache.delete(cacheKey)
           }
           const release = effectReleaseRef.current
