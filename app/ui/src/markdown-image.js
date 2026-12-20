@@ -207,7 +207,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     const bindResult = (result, evictOnInvalid, expectedRev) => {
       const { mime, bytes, rev } = result ?? {}
       if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
-        const prevRev = previewImageCache.peekRev(cacheKey) ?? expectedRev ?? null
+        const prevRev = previewImageCache.has(cacheKey) ? previewImageCache.peekRev(cacheKey) : (expectedRev ?? null)
         const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
         const url = previewImageCache.set(cacheKey, { ...buildImageUrl(mime, bytes, { blob: false }), rev })
         // Keep cached intrinsic dimensions when revalidation returned the same revision

@@ -48,7 +48,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const failedUrlRef = useRef(null)
   const freshLoadRef = useRef(false)
   const delayLoadRef = useRef(0)
-  const effectReleaseRef = useRef(() => {})
+  const effectReleaseRef = useRef({ url: null, release: () => {} })
   useEffect(() => {
     const peeked = !direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null
     setLoadedState(nextKeyedUrl(cacheKey, peeked))
@@ -68,12 +68,12 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     }
     let alive = true
     let timer
-    const setRelease = (fn) => {
-      effectReleaseRef.current()
-      effectReleaseRef.current = fn
+    const setRelease = (fn, url = null) => {
+      effectReleaseRef.current.release()
+      effectReleaseRef.current = { url, release: fn }
     }
     const bind = (url) => {
-      setRelease(previewImageCache.acquire(cacheKey, url))
+      setRelease(previewImageCache.acquire(cacheKey, url), url)
       setLoadedState(nextKeyedUrl(cacheKey, url))
       setPendingLoad(false)
     }
@@ -164,12 +164,12 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       onError: () => {
         if (direct) { setDirectFailed(true); return }
         const cur = previewImageCache.peek(cacheKey)
-        if (cur === src || cur === null) {
-          effectReleaseRef.current()
-          effectReleaseRef.current = () => {}
-          if (cur === src) previewImageCache.delete(cacheKey)
-          imageSizeCache.delete(dimKey)
+        if (effectReleaseRef.current.url === src) {
+          effectReleaseRef.current.release()
+          effectReleaseRef.current = { url: null, release: () => {} }
         }
+        if (cur === src) previewImageCache.delete(cacheKey)
+        if (cur === src || cur === null) imageSizeCache.delete(dimKey)
         failedUrlRef.current = src
         setLoadedState({ key: cacheKey, url: null })
         const n = retryCountRef.current
