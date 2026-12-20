@@ -3156,7 +3156,7 @@ export function install(rt) {
       }
     }
     const burnedBefore = canReissueBurned
-      ? await rt.inspectBurnedPrompt?.(sessionId, requestId, { checkCold: true })
+      ? await rt.inspectBurnedPrompt?.(sessionId, requestId, { checkCold: true, freshAttempt, ref })
       : undefined
     const promptRequestId = burnedBefore?.burned === true ? randomUUID() : requestId
     // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:

@@ -491,7 +491,7 @@ test('replayed raw fresh:true send after segment rotation and host restart still
     assert.equal(promptCalls.length, 1, 'replayed raw fresh:true request must never call prompt a second time')
 
     // 4. A brand-new UUID on host2 still performs 0 cold reads of historical segments
-    //    (seg-b may be inspected by inspectBurnedPrompt / confirmSendForHttp because it is not mocked as a live agent).
+    //    (seg-b may be inspected only by confirmSendForHttp because it is not mocked as a live agent).
     scannedOnReplay.length = 0
     const res3 = await host2.rt.channelCall('send', {
       sessionId: 'b1',
@@ -669,6 +669,123 @@ test('findAdmittedForSend fails closed to cold scan for non-Bot/non-Room session
     assert.equal(hit.durable, true)
     assert.equal(hit.userMessage, true)
     await ctx.dispose()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('fresh:true DM send on cold session performs 0 readSessionEvidence calls in both findAdmittedForSend and inspectBurnedPrompt, while recorded burned retry still checks cold state and reissues', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-cold-dm-fresh-'))
+  try {
+    const persistedBySession = new Map()
+    const coldReads = []
+    let coldReadsBeforePrompt = []
+    const promptCalls = []
+
+    const createHost = ({ currentSessionId, failPrompt = false }) => {
+      const bot = { id: 'b1', sessionId: currentSessionId, segments: [] }
+      const ctx = fakeContext()
+      const rt = {
+        ctx,
+        home,
+        config: {},
+        state: { bots: { b1: bot }, rooms: {} },
+        chatOwners: new Map([[currentSessionId, 'b1']]),
+        roomOwners: new Map(),
+        groupOwners: new Map(),
+        taskOwners: new Map(),
+        pastOwners: new Map(),
+        live: new Map(),
+        readOnly: () => undefined,
+        botOf: id => (id === 'b1' ? bot : undefined),
+        roomOf: () => undefined,
+        chatOf: () => bot.sessionId,
+        load: async () => {},
+        refresh: async () => {},
+        snapshot: () => ({}),
+        phoneServe: () => {},
+        noteFailure: () => {},
+        ensureCapabilities: async () => {},
+        confirmSessionFlushed: async () => true,
+        readSessionEvidence: async (sid) => {
+          coldReads.push(sid)
+          return {
+            status: 'ok',
+            persisted: true,
+            source: 'persisted',
+            events: persistedBySession.get(sid) ?? [],
+          }
+        },
+        warn: () => {},
+      }
+      installBotTasks(rt)
+      ctx.sessionController = {
+        prompt: async ({ sessionId, requestId }) => {
+          coldReadsBeforePrompt = [...coldReads]
+          promptCalls.push({ sessionId, requestId })
+          if (failPrompt) {
+            throw Object.assign(new Error('pre-step failure'), { code: 'bot/unavailable' })
+          }
+          const list = persistedBySession.get(sessionId) ?? []
+          list.push({ seq: list.length, type: 'user/message', data: { source: { kind: 'user', rpcId: requestId } } })
+          persistedBySession.set(sessionId, list)
+          return { accepted: true }
+        },
+      }
+      installChannel(rt)
+      return { ctx, rt }
+    }
+
+    // 1. Brand-new fresh:true DM send on a cold session must perform 0 cold reads before prompt()
+    //    (neither in findAdmittedForSend nor in inspectBurnedPrompt).
+    const host1 = createHost({ currentSessionId: 'seg-cold-1' })
+    coldReads.length = 0
+    coldReadsBeforePrompt = []
+    const res1 = await host1.rt.channelCall('send', {
+      sessionId: 'b1',
+      text: 'cold dm hello',
+      requestId: 'req-cold-fresh-1',
+      fresh: true,
+    })
+    assert.equal(res1.ok, true, JSON.stringify(res1))
+    assert.deepEqual(coldReadsBeforePrompt, [], `fresh:true DM send must not call readSessionEvidence before prompt(), saw: ${coldReadsBeforePrompt.join(', ')}`)
+
+    // Direct inspectBurnedPrompt check for a genuinely unseen fresh requestId also skips cold read.
+    coldReads.length = 0
+    const unseenBurned = await host1.rt.inspectBurnedPrompt('seg-cold-1', 'req-never-seen-2', {
+      checkCold: true,
+      freshAttempt: true,
+      ref: 'b1',
+    })
+    assert.deepEqual(unseenBurned, { burned: false })
+    assert.deepEqual(coldReads, [], 'inspectBurnedPrompt must skip cold read for unseen fresh requestId')
+
+    // 2. Record a burned requestId in send-admissions.jsonl and persist its burned inbox event on disk.
+    const burnedReqId = 'req-cold-burned-3'
+    host1.rt.recordSendAttempt({ ref: 'b1', sessionId: 'seg-cold-1', requestId: burnedReqId })
+    persistedBySession.set('seg-cold-1', [
+      { seq: 0, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: 'm1', source: { kind: 'user', rpcId: burnedReqId } }] } },
+      { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } },
+    ])
+    await host1.ctx.dispose()
+
+    // 3. After restart, retrying that recorded burned requestId (even with fresh:true)
+    //    MUST still read cold burn state and reissue a distinct internal promptRequestId.
+    const host2 = createHost({ currentSessionId: 'seg-cold-1' })
+    coldReads.length = 0
+    coldReadsBeforePrompt = []
+    promptCalls.length = 0
+    const res2 = await host2.rt.channelCall('send', {
+      sessionId: 'b1',
+      text: 'retry burned cold dm',
+      requestId: burnedReqId,
+      fresh: true,
+    })
+    assert.equal(res2.ok, true, JSON.stringify(res2))
+    assert.ok(coldReadsBeforePrompt.includes('seg-cold-1'), 'recorded burned retry must still check cold burn state before prompt()')
+    assert.equal(promptCalls.length, 1)
+    assert.notEqual(promptCalls[0].requestId, burnedReqId, 'recorded burned retry must reissue a new internal promptRequestId')
+    await host2.ctx.dispose()
   } finally {
     rmSync(home, { recursive: true, force: true })
   }

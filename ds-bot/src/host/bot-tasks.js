@@ -831,7 +831,7 @@ export function install(rt) {
     return { burned: true, ...(turnError !== undefined ? { turnError } : {}) }
   }
 
-  const inspectBurnedPrompt = async (sid, requestId, { checkCold = false } = {}) => {
+  const inspectBurnedPrompt = async (sid, requestId, { checkCold = false, freshAttempt = false, ref } = {}) => {
     if (typeof sid !== 'string' || sid === '' || typeof requestId !== 'string' || requestId === '') {
       return { burned: false }
     }
@@ -857,6 +857,14 @@ export function install(rt) {
       })
     }
     if (!checkCold || typeof rt.readSessionEvidence !== 'function') return { burned: false }
+    if (freshAttempt === true
+      && !requestId.startsWith('im:')
+      && !requestId.startsWith('api:')) {
+      const ownerKey = ownerKeyOf(logicalOwnerOf(sid) ?? logicalOwnerOf(ref))
+      if (loadDurableSendIndex() && ownerKey !== undefined && !(durableSendIndex.get(ownerKey)?.get(requestId)?.size > 0)) {
+        return { burned: false }
+      }
+    }
     try {
       const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted: true })
       if (read?.status !== 'ok') return { burned: false }
