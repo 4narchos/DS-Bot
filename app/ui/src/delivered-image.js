@@ -78,8 +78,11 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       setLoadedState(nextKeyedUrl(cacheKey, url))
       setPendingLoad(false)
     }
+    const reqGen = previewImageCache.getGen(cacheKey)
     const unsubInv = previewImageCache.subscribeInvalidation(cacheKey, () => {
       if (!alive) return
+      alive = false
+      clearTimeout(timer)
       setRelease(() => {})
       setLoadedState(nextKeyedUrl(cacheKey, null))
       setPendingLoad(false)
@@ -98,7 +101,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     setPendingLoad(true)
     const tryLoad = (useFresh) => {
       void loadImage(sessionId, attachmentId, { parent, mode, ancestors, preview: true, fresh: useFresh }).then((url) => {
-        if (!alive) return
+        if (!alive || previewImageCache.getInvalidatedGen(cacheKey) > reqGen) return
         if (url && url !== failedUrlRef.current) { bind(url); return }
         const n = retryCountRef.current
         if (n < IMG_RETRY_DELAYS.length) {
@@ -476,6 +479,8 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         if (isAccessRevokedError(error) && previewImageCache.getInvalidatedGen(cacheKey) <= reqGen) {
           previewImageCache.invalidate(cacheKey)
           imageSizeCache.delete(cacheKey)
+        } else if (syncToLive()) {
+          return
         }
         setSettled(true)
       })

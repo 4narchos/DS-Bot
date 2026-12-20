@@ -68,6 +68,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
   const deferredKeyCounts = new Map()
   const invalidationListeners = new Map()
   const MAX_KEY_GEN_ENTRIES = 2048
+  let tombstoneCount = 0
   let nextGen = 0
   let totalBytes = 0
 
@@ -92,15 +93,17 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
   }
 
   const pruneKeyGenerations = (protectedKey) => {
-    if (keyGenerations.size - entries.size <= MAX_KEY_GEN_ENTRIES) return
+    // Active invalidation tombstones (fp === null) are never pruned so a late cold-load
+    // response captured at reqGen=0 can never resurrect a revoked key.
+    if (keyGenerations.size - entries.size - tombstoneCount <= MAX_KEY_GEN_ENTRIES) return
     let unpinned = 0
-    for (const candidate of keyGenerations.keys()) {
-      if (!entries.has(candidate) && !deferredKeyCounts.has(candidate)) unpinned += 1
+    for (const [candidate, record] of keyGenerations) {
+      if (record.fp !== null && !entries.has(candidate) && !deferredKeyCounts.has(candidate)) unpinned += 1
     }
     if (unpinned <= MAX_KEY_GEN_ENTRIES) return
-    for (const candidate of keyGenerations.keys()) {
+    for (const [candidate, record] of keyGenerations) {
       if (unpinned <= MAX_KEY_GEN_ENTRIES) break
-      if (candidate === protectedKey) continue
+      if (candidate === protectedKey || record.fp === null) continue
       if (entries.has(candidate) || deferredKeyCounts.has(candidate)) continue
       keyGenerations.delete(candidate)
       unpinned -= 1
@@ -117,7 +120,10 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     }
     const gen = ++nextGen
     const lastInvalidatedGen = prev?.lastInvalidatedGen ?? 0
-    if (prev) keyGenerations.delete(key)
+    if (prev) {
+      if (prev.fp === null) tombstoneCount -= 1
+      keyGenerations.delete(key)
+    }
     keyGenerations.set(key, { gen, fp, rev, lastInvalidatedGen })
     pruneKeyGenerations(key)
     return gen
@@ -325,7 +331,12 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       }
       const prev = keyGenerations.get(key)
       const gen = ++nextGen
-      if (prev) keyGenerations.delete(key)
+      if (prev) {
+        if (prev.fp !== null) tombstoneCount += 1
+        keyGenerations.delete(key)
+      } else {
+        tombstoneCount += 1
+      }
       keyGenerations.set(key, { gen, fp: null, rev: null, lastInvalidatedGen: gen })
       pruneKeyGenerations(key)
       const listeners = invalidationListeners.get(key)
@@ -338,6 +349,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       const stale = [...entries.values()]
       entries.clear()
       keyGenerations.clear()
+      tombstoneCount = 0
       totalBytes = 0
       for (const entry of stale) retire(entry)
     },

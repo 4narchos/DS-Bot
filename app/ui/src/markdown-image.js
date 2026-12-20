@@ -310,6 +310,8 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       if (isAccessRevokedError(error) && previewImageCache.getInvalidatedGen(cacheKey) <= reqGen) {
         previewImageCache.invalidate(cacheKey)
         imageSizeCache.delete(cacheKey)
+      } else if (syncToLive()) {
+        return
       }
       setState({ status: 'error', src: undefined, gen: undefined })
     })

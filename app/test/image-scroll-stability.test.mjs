@@ -1890,20 +1890,28 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     mWarm2.unmount()
     mWarm3.unmount()
 
-    // keyGenerations retains live and deferred keys past 2048 new inserts.
+    // keyGenerations retains live, deferred, and invalidated tombstone entries under REAL pruning
+    // (>2048 evicted unpinned entries), so a late reqGen=0 cold load cannot resurrect a revoked key.
     const liveKeepKey = 'md-img:s-ws-keep::live.png'
     const deferredKeepKey = 'md-img:s-ws-keep::deferred.png'
+    const tombKeepKey = 'md-img:s-ws-keep::revoked.png'
     previewImageCache.set(liveKeepKey, { url: 'blob:http://localhost/live-keep', bytes: 1, isBlob: false, rev: 'lk1' })
     previewImageCache.set(deferredKeepKey, { url: 'blob:http://localhost/def-keep', bytes: 1, isBlob: false, rev: 'dk1' })
     const releaseDefKeep = previewImageCache.acquire(deferredKeepKey, 'blob:http://localhost/def-keep')
     const liveKeepGen = previewImageCache.getGen(liveKeepKey)
     const defKeepGen = previewImageCache.getGen(deferredKeepKey)
     previewImageCache.delete(deferredKeepKey)
-    for (let i = 0; i < 2055; i += 1) {
-      previewImageCache.set(`md-img:s-ws-flood::${i}.png`, { url: `blob:http://localhost/flood-${i}`, bytes: 1, isBlob: false, rev: `f${i}` })
+    const tombKeepGen = previewImageCache.invalidate(tombKeepKey)
+    for (let i = 0; i < 2060; i += 1) {
+      const k = `md-img:s-ws-flood::${i}.png`
+      previewImageCache.set(k, { url: `blob:http://localhost/flood-${i}`, bytes: 1, isBlob: false, rev: `f${i}` })
+      previewImageCache.delete(k)
     }
-    assert.equal(previewImageCache.getGen(liveKeepKey), liveKeepGen, 'live key generation survives >2048 inserts')
-    assert.equal(previewImageCache.getGen(deferredKeepKey), defKeepGen, 'deferred key generation survives >2048 inserts')
+    assert.equal(previewImageCache.getGen('md-img:s-ws-flood::0.png'), 0, 'oldest unpinned non-tombstone entry was actually pruned')
+    assert.equal(previewImageCache.getGen(liveKeepKey), liveKeepGen, 'live key generation survives real pruning')
+    assert.equal(previewImageCache.getGen(deferredKeepKey), defKeepGen, 'deferred key generation survives real pruning')
+    assert.equal(previewImageCache.getGen(tombKeepKey), tombKeepGen, 'invalidation tombstone survives real pruning')
+    assert.equal(previewImageCache.isInvalidated(tombKeepKey), true, 'tombstone stays invalidated past >2048 evicted entries')
     releaseDefKeep()
 
     // Explicit invalidation (403/404) tombstones key generation so a concurrent same-rev positive
@@ -2143,9 +2151,42 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
       pfWsHandlers[2].reject(Object.assign(new Error('forbidden'), { code: 'bot/forbidden' }))
       await flush()
       assert.equal(previewImageCache.peekRev(pfWsKey), 'r2', 'pre-tombstone stale 403 does not wipe newer Retry r2')
+      assert.equal(mPfWsStale.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${dataPng}`, 'stale 403 sibling syncs to live r2 instead of showing error')
       mPfWs1.unmount()
       mPfWs2.unmount()
       mPfWsStale.unmount()
+
+      // Concurrent cold success + transient transport failure: failing sibling syncs to live cache.
+      const netWsHandlers = []
+      globalThis.__imgScrollCall = () => new Promise((resolve, reject) => { netWsHandlers.push({ resolve, reject }) })
+      const mNetWs1 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-net-race' } },
+        h(MarkdownImage, { src: 'img/net.png', alt: 'net-1' })))
+      const mNetWs2 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-net-race' } },
+        h(MarkdownImage, { src: 'img/net.png', alt: 'net-2' })))
+      await flush()
+      netWsHandlers[0].resolve({ mime: 'image/png', bytes: dataPng, rev: 'n1' })
+      await flush()
+      netWsHandlers[1].reject(Object.assign(new Error('offline'), { transport: true }))
+      await flush()
+      assert.equal(mNetWs1.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${dataPng}`)
+      assert.equal(mNetWs2.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${dataPng}`, 'transport-failed sibling syncs to live cache')
+      mNetWs1.unmount()
+      mNetWs2.unmount()
+
+      // UserImageThumb invalidation during in-flight cold load cancels binding on late resolution.
+      const inflightUserKey = 's-u-inv-inflight::::a3:p'
+      let resolveInflightUser
+      const mInfUser = mount(h(UserImageThumb, {
+        sessionId: 's-u-inv-inflight',
+        attachment: { attachmentId: 'a3', name: 'inf.png' },
+        loadImage: () => new Promise((resolve) => { resolveInflightUser = resolve }),
+      }))
+      await flush()
+      act(() => { previewImageCache.invalidate(inflightUserKey) })
+      resolveInflightUser('blob:http://localhost/inf-user')
+      await flush()
+      assert.equal(mInfUser.host.querySelector('img'), null, 'in-flight UserImageThumb does not bind after invalidation')
+      mInfUser.unmount()
 
       const pfDelKey = 'delivered:s-del-pos-first:21:0'
       const pfDelHandlers = []
