@@ -3489,3 +3489,279 @@ test('browser guard proxy releases server sockets after CONNECT error responses 
   assert.match(dialFailResp, /^HTTP\/1\.1 502 Bad Gateway\r\n/, 'client must receive complete 502 status line on dial failure')
   assert.equal(await waitForZeroSockets(dialGuard), 0, 'server socket must close and release FD after dial 502 with trailing client bytes')
 })
+
+test('browser guard proxy releases paused allowHalfOpen CONNECT clientSocket when upstream ends cleanly before pipe()', async (t) => {
+  const { Duplex } = await import('node:stream')
+  const { connect: realConnect, createServer: createTcpServer } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  const waitForZeroSockets = async (guard, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs
+    while (guard.activeSocketCount > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return guard.activeSocketCount
+  }
+
+  const runEarlyUpstreamFinCase = async ({ host, callClientEnd, clientAllowHalfOpen }) => {
+    const finGate = Promise.withResolvers()
+    const writeEntered = Promise.withResolvers()
+    const dnsEntered = Promise.withResolvers()
+    const dnsGate = Promise.withResolvers()
+    const upstreamClosed = Promise.withResolvers()
+    let upstreamStateAtEnd = null
+    const upstreamSockets = []
+
+    const tcpTarget = createTcpServer(sock => {
+      upstreamSockets.push(sock)
+      sock.on('error', () => {})
+      sock.pause()
+      finGate.promise.then(() => {
+        if (!sock.destroyed) sock.end('EARLY-UPSTREAM-FIN')
+      })
+    })
+    await new Promise(resolve => tcpTarget.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      finGate.resolve()
+      for (const s of upstreamSockets) s.destroy()
+      return new Promise(resolve => tcpTarget.close(() => resolve()))
+    })
+    const targetPort = tcpTarget.address().port
+
+    const guard = await createBrowserGuardProxy({
+      env: {},
+      dnsLookup: async () => {
+        dnsEntered.resolve()
+        await dnsGate.promise
+        return [{ address: '127.0.0.1', family: 4 }]
+      },
+      connectSocket(opts) {
+        const sock = realConnect(opts)
+        const origWrite = sock.write.bind(sock)
+        sock.write = (...args) => {
+          origWrite(...args)
+          writeEntered.resolve()
+          // Force waitForWritableDrain() deterministically.
+          return false
+        }
+        sock.once('close', () => {
+          upstreamStateAtEnd = {
+            readableEnded: sock.readableEnded,
+            writableEnded: sock.writableEnded,
+            destroyed: sock.destroyed,
+          }
+          upstreamClosed.resolve()
+        })
+        return sock
+      },
+    })
+    t.after(() => {
+      dnsGate.resolve()
+      finGate.resolve()
+      return guard.close()
+    })
+    const guardPort = Number(new URL(guard.proxy.server).port)
+
+    const client = realConnect({ host: '127.0.0.1', port: guardPort, allowHalfOpen: clientAllowHalfOpen })
+    let clientData = ''
+    const clientEnded = Promise.withResolvers()
+    const clientClosed = Promise.withResolvers()
+    client.on('error', () => {})
+    client.on('data', chunk => { clientData += chunk.toString('latin1') })
+    client.once('end', () => clientEnded.resolve())
+    client.once('close', () => clientClosed.resolve())
+
+    client.write(`CONNECT ${host}:${targetPort} HTTP/1.1\r\nHost: ${host}:${targetPort}\r\n\r\n`)
+    await Promise.race([
+      dnsEntered.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${host} DNS did not enter`)), 3000)),
+    ])
+    await new Promise(resolve => client.write(Buffer.alloc(1024, 0x42), resolve))
+    dnsGate.resolve()
+
+    await Promise.race([
+      writeEntered.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${host} upstream write did not enter`)), 3000)),
+    ])
+    // Send trailing bytes while server-side clientSocket is paused waiting on drain.
+    await new Promise(resolve => client.write('TRAILING-AFTER-PAUSE', resolve))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    finGate.resolve()
+
+    await Promise.race([
+      upstreamClosed.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${host} upstream did not close`)), 3000)),
+    ])
+    await Promise.race([
+      clientEnded.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${host} client did not receive FIN`)), 3000)),
+    ])
+    assert.equal(upstreamStateAtEnd.readableEnded, true, `${host}: upstream must end cleanly with readableEnded=true`)
+    assert.equal(clientData, 'HTTP/1.1 200 Connection Established\r\n\r\nEARLY-UPSTREAM-FIN')
+
+    if (callClientEnd) {
+      client.end()
+      await Promise.race([
+        clientClosed.promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`${host} client did not close after end()`)), 3000)),
+      ])
+      assert.equal(client.destroyed, true)
+    }
+    assert.equal(await waitForZeroSockets(guard), 0, `${host}: server must release paused allowHalfOpen clientSocket FD`)
+    client.destroy()
+  }
+
+  // 1) Client sends trailing bytes after pause and calls end() (exact P1 leak reproduction).
+  await runEarlyUpstreamFinCase({ host: 'early-fin-end.example', callClientEnd: true, clientAllowHalfOpen: false })
+
+  // 2) Client uses allowHalfOpen and never calls end(): server must still destroy its socket once response flushes.
+  await runEarlyUpstreamFinCase({ host: 'early-fin-no-end.example', callClientEnd: false, clientAllowHalfOpen: true })
+
+  // 3) Upstream is already readableEnded & writableEnded before upstreamSocket.pipe(clientSocket) attaches.
+  const alreadyEndedGuard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    connectSocket() {
+      const sock = new Duplex({
+        read() { this.push(null) },
+        write(_chunk, _enc, cb) { cb() },
+      })
+      sock.push(null)
+      sock.resume()
+      sock.end()
+      queueMicrotask(() => sock.emit('connect'))
+      return sock
+    },
+  })
+  t.after(() => alreadyEndedGuard.close())
+  const alreadyEndedPort = Number(new URL(alreadyEndedGuard.proxy.server).port)
+
+  const endedClient = realConnect({ host: '127.0.0.1', port: alreadyEndedPort })
+  let endedResp = ''
+  const endedClosed = Promise.withResolvers()
+  endedClient.on('error', () => {})
+  endedClient.on('data', chunk => { endedResp += chunk.toString('latin1') })
+  endedClient.once('close', () => endedClosed.resolve())
+  endedClient.write('CONNECT pre-ended.example:443 HTTP/1.1\r\nHost: pre-ended.example:443\r\n\r\n')
+  await Promise.race([
+    endedClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('pre-ended client socket did not close')), 3000)),
+  ])
+  assert.equal(endedResp, 'HTTP/1.1 200 Connection Established\r\n\r\n')
+  assert.equal(endedClient.destroyed, true)
+  assert.equal(await waitForZeroSockets(alreadyEndedGuard), 0, 'server must close clientSocket when upstream ended before pipe()')
+})
+
+test('browser guard proxy continues Happy Eyeballs fallback when a staggered attempt returns an already-destroyed socket', async (t) => {
+  const { connect: realConnect, createServer: createTcpServer } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  const waitForZeroSockets = async (guard, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs
+    while (guard.activeSocketCount > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return guard.activeSocketCount
+  }
+
+  const tcpTarget = createTcpServer(sock => {
+    sock.on('error', () => {})
+    sock.end('C-OK')
+  })
+  await new Promise(resolve => tcpTarget.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => tcpTarget.close(() => resolve())))
+  const targetPort = tcpTarget.address().port
+
+  // 1) [A (stalls), B (synchronously destroyed), C (connects)]: C must be dialed promptly instead of stalling until timeout.
+  const dialed = []
+  let stalledDestroyed = false
+  const guard = await createBrowserGuardProxy({
+    env: {},
+    connectFallbackDelayMs: 25,
+    connectTimeoutMs: 1500,
+    dnsLookup: async () => [
+      { address: '2001:db8::1', family: 6 },
+      { address: '2001:db8::2', family: 6 },
+      { address: '127.0.0.1', family: 4 },
+    ],
+    connectSocket(opts) {
+      dialed.push(opts.host)
+      if (opts.host === '2001:db8::1') {
+        return Object.assign(new EventEmitter(), {
+          destroyed: false,
+          destroy() {
+            if (!this.destroyed) {
+              this.destroyed = true
+              stalledDestroyed = true
+              this.emit('close')
+            }
+          },
+        })
+      }
+      if (opts.host === '2001:db8::2') {
+        return Object.assign(new EventEmitter(), {
+          destroyed: true,
+          destroy() {},
+        })
+      }
+      return realConnect(opts)
+    },
+  })
+  t.after(() => guard.close())
+  const guardPort = Number(new URL(guard.proxy.server).port)
+
+  const startedAt = Date.now()
+  const client = realConnect({ host: '127.0.0.1', port: guardPort })
+  let data = ''
+  const closed = Promise.withResolvers()
+  client.on('error', () => {})
+  client.on('data', chunk => { data += chunk.toString('latin1') })
+  client.once('close', () => closed.resolve())
+  client.write(`CONNECT p2-happy-eyeballs.example:${targetPort} HTTP/1.1\r\nHost: p2-happy-eyeballs.example:${targetPort}\r\n\r\n`)
+  await Promise.race([
+    closed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Happy Eyeballs CONNECT did not finish')), 2000)),
+  ])
+  const elapsedMs = Date.now() - startedAt
+  assert.deepEqual(dialed, ['2001:db8::1', '2001:db8::2', '127.0.0.1'])
+  assert.equal(data, 'HTTP/1.1 200 Connection Established\r\n\r\nC-OK')
+  assert.equal(stalledDestroyed, true, 'losing stalled socket must be destroyed when candidate C connects')
+  assert.ok(elapsedMs < 1000, `expected prompt fallback well before 1500ms timeout, got ${elapsedMs}ms`)
+  assert.equal(await waitForZeroSockets(guard), 0)
+
+  // 2) [A (destroyed), B (destroyed)]: both dialed and immediately rejected with 502.
+  const allDestroyedDialed = []
+  const failGuard = await createBrowserGuardProxy({
+    env: {},
+    connectFallbackDelayMs: 200,
+    connectTimeoutMs: 1500,
+    dnsLookup: async () => [
+      { address: '2001:db8::1', family: 6 },
+      { address: '2001:db8::2', family: 6 },
+    ],
+    connectSocket(opts) {
+      allDestroyedDialed.push(opts.host)
+      return Object.assign(new EventEmitter(), {
+        destroyed: true,
+        destroy() {},
+      })
+    },
+  })
+  t.after(() => failGuard.close())
+  const failPort = Number(new URL(failGuard.proxy.server).port)
+
+  const failClient = realConnect({ host: '127.0.0.1', port: failPort })
+  let failData = ''
+  const failClosed = Promise.withResolvers()
+  failClient.on('error', () => {})
+  failClient.on('data', chunk => { failData += chunk.toString('latin1') })
+  failClient.once('close', () => failClosed.resolve())
+  failClient.write('CONNECT p2-all-destroyed.example:443 HTTP/1.1\r\nHost: p2-all-destroyed.example:443\r\n\r\n')
+  await Promise.race([
+    failClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('all-destroyed CONNECT did not fail')), 1500)),
+  ])
+  assert.deepEqual(allDestroyedDialed, ['2001:db8::1', '2001:db8::2'])
+  assert.match(failData, /^HTTP\/1\.1 502 Bad Gateway\r\n/)
+  assert.equal(await waitForZeroSockets(failGuard), 0)
+})

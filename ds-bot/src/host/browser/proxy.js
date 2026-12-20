@@ -566,7 +566,7 @@ function connectVerifiedTarget({
           return
         }
         lastError = new Error('Connection closed during dial.')
-        if (nextIndex < candidates.length && pendingSockets.size === 0) {
+        if (nextIndex < candidates.length) {
           clearStagger()
           startNext()
         } else {
@@ -1699,25 +1699,54 @@ export async function createBrowserGuardProxy({
       if (upstreamHead?.length) clientSocket.write(upstreamHead)
       upstreamSocket.pipe(clientSocket)
 
+      const shouldAbortPrePipe = () => (
+        closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded
+      )
+      const abortPrePipe = () => {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+        if (clientSocket.destroyed) return
+        if (closed || !upstreamSocket.readableEnded) {
+          clientSocket.destroy()
+          return
+        }
+        // `upstreamSocket` ended cleanly before `clientSocket.pipe(upstreamSocket)` ran.
+        // Resume the paused allowHalfOpen `clientSocket` so unread client bytes and FIN drain,
+        // and destroy it once the flushed response finishes so the server FD cannot leak.
+        clientSocket.resume()
+        if (clientSocket.writableFinished) {
+          clientSocket.destroy()
+        } else if (clientSocket.writableEnded) {
+          clientSocket.once('finish', () => {
+            if (!clientSocket.destroyed) clientSocket.destroy()
+          })
+        } else if (clientSocket.writable) {
+          try {
+            clientSocket.end(() => {
+              if (!clientSocket.destroyed) clientSocket.destroy()
+            })
+          } catch {
+            if (!clientSocket.destroyed) clientSocket.destroy()
+          }
+        } else {
+          clientSocket.destroy()
+        }
+      }
       const prePipeChunks = initialHead ? [initialHead, ...bufferedEarly] : bufferedEarly
       for (const chunk of prePipeChunks) {
-        if (closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded) {
-          if (!upstreamSocket.destroyed) upstreamSocket.destroy()
-          if (!clientSocket.destroyed && !upstreamSocket.readableEnded) clientSocket.destroy()
+        if (shouldAbortPrePipe()) {
+          abortPrePipe()
           return
         }
         if (!upstreamSocket.write(chunk)) {
           const drained = await waitForWritableDrain(upstreamSocket, clientSocket)
-          if (!drained || closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded) {
-            if (!upstreamSocket.destroyed) upstreamSocket.destroy()
-            if (!clientSocket.destroyed && !upstreamSocket.readableEnded) clientSocket.destroy()
+          if (!drained || shouldAbortPrePipe()) {
+            abortPrePipe()
             return
           }
         }
       }
-      if (closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded) {
-        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
-        if (!clientSocket.destroyed && !upstreamSocket.readableEnded) clientSocket.destroy()
+      if (shouldAbortPrePipe()) {
+        abortPrePipe()
         return
       }
       clientSocket.pipe(upstreamSocket)
