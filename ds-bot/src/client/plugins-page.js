@@ -665,7 +665,10 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
             type: 'button',
             className: 'bt-plg-adv-toggle',
             'aria-expanded': showAdvanced,
-            onClick: () => setShowAdvanced(open => !open),
+            onClick: () => {
+              if (showAdvanced) setKind('dsh')
+              setShowAdvanced(open => !open)
+            },
           }, showAdvanced ? h(ChevronDownIcon) : h(ChevronRightIcon), t('Advanced'))),
         showAdvanced ? [
           h(Row, { key: 'kind', label: t('Type') },

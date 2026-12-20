@@ -11,6 +11,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, posix, win32 } from 'node:path'
 import { isBlockedEngineBundle } from '../../shared/engine-bundles.js'
 import { replaceFile } from '../files.js'
+import { readBoundedText } from '../../shared/http-bounded-text.js'
 import { childPathEntry, transportPathEnv, userPathDirs } from './user-path.js'
 import { BUNDLED_PLUGIN_CATALOG, defaultRegistryUrl } from './registry-url.js'
 import { PLUGIN_CATEGORIES } from './sdk.js'
@@ -918,38 +919,6 @@ export function parsePluginRegistry(doc, { sourceId = 'official', sourceName = '
   }
 }
 
-async function readBoundedText(response, maxBytes) {
-  const lengthHeader = Number(response.headers?.get?.('content-length'))
-  if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
-    await response.body?.cancel?.().catch(() => {})
-    throw new Error(`Plugin registry response exceeds ${MAX_REGISTRY_MB_LABEL} limit.`)
-  }
-  if (response.body && typeof response.body.getReader === 'function') {
-    const reader = response.body.getReader()
-    const chunks = []
-    let total = 0
-    try {
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const bytes = value instanceof Uint8Array ? value : Buffer.from(value)
-        total += bytes.byteLength
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {})
-          throw new Error(`Plugin registry response exceeds ${MAX_REGISTRY_MB_LABEL} limit.`)
-        }
-        chunks.push(bytes)
-      }
-    } finally {
-      reader.releaseLock?.()
-    }
-    return Buffer.concat(chunks, total).toString('utf8')
-  }
-  const buffer = Buffer.from(await response.arrayBuffer())
-  if (buffer.byteLength > maxBytes) throw new Error(`Plugin registry response exceeds ${MAX_REGISTRY_MB_LABEL} limit.`)
-  return buffer.toString('utf8')
-}
-
 function shouldBypassProxy(hostname, port, noProxyRaw) {
   const raw = String(noProxyRaw ?? '').trim()
   if (!raw) return false
@@ -1280,7 +1249,9 @@ async function fetchJsonWithGuard(rawUrl, { fetchImpl = globalThis.fetch, dnsLoo
       await response.body?.cancel?.().catch(() => {})
       throw new Error(`Registry responded with HTTP ${response.status}.`)
     }
-    const text = await readBoundedText(response, MAX_REGISTRY_BYTES)
+    const text = await readBoundedText(response, MAX_REGISTRY_BYTES, {
+      overflowError: () => new Error(`Plugin registry response exceeds ${MAX_REGISTRY_MB_LABEL} limit.`),
+    })
     return JSON.parse(text)
   }
   throw new Error('Could not fetch plugin registry.')
@@ -1367,9 +1338,16 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
 
   function mergeEntries(sourceLists) {
     const byId = new Map()
+    const seenDshPackages = new Set()
     for (const list of sourceLists) {
       for (const entry of list) {
-        if (!byId.has(entry.id)) byId.set(entry.id, entry)
+        if (byId.has(entry.id)) continue
+        const pkg = entry.kind === 'dsh'
+          ? String(entry.install?.packageName ?? entry.packageName ?? '').trim().toLowerCase()
+          : ''
+        if (pkg && seenDshPackages.has(pkg)) continue
+        byId.set(entry.id, entry)
+        if (pkg) seenDshPackages.add(pkg)
       }
     }
     return [...byId.values()]

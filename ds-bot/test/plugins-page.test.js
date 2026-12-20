@@ -1300,13 +1300,22 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
   assert.match(addText, /Plugin registries/)
   assert.match(addText, /Example Community Index/)
   assert.doesNotMatch(addText, /Community registries|Official registry|Tool prefixes|Browser slot/)
-  // Expanding Advanced reveals Type / Slot / Tool prefixes without dropping capabilities.
+  // Expanding Advanced reveals Type / Slot / Tool prefixes without dropping capabilities;
+  // switching to MCP and collapsing Advanced resets back to the DSH quick-install input cleanly.
   const advToggle = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-adv-toggle')[0]
   assert.ok(advToggle)
   advToggle.props.onClick()
   tree = draw()
   assert.match(textOf(tree), /Tool prefixes/)
   assert.match(textOf(tree), /Browser slot/)
+  const mcpBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'MCP server')[0]
+  assert.ok(mcpBtn)
+  mcpBtn.props.onClick()
+  tree = draw()
+  assert.match(textOf(tree), /Local command/)
+  findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-adv-toggle')[0].props.onClick()
+  tree = draw()
+  assert.ok(findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Package or repository').length === 1)
   const sourceForm = findAll(tree, n => n.type === 'form' && n.props?.className === 'bt-plg-source-form')[0]
   assert.ok(sourceForm)
   const inputs = findAll(sourceForm, n => n.type === 'input')
