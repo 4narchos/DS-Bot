@@ -96478,6 +96478,7 @@ function safeExternalUrl(raw) {
   }
 }
 function installCommandFor(plugin) {
+  if (plugin.installRegistry) return null;
   const value = String(plugin.installSpec || plugin.packageName || "").trim();
   if (!value) return null;
   if (SAFE_CLI_SPEC_RE.test(value)) return `dsh plugin add ${value}`;
@@ -97352,7 +97353,11 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
     });
   };
   const handleInstall = (plugin) => {
-    void runInstall({ id: plugin.id, spec: plugin.installSpec }, plugin.id).catch(() => {
+    void runInstall({
+      id: plugin.id,
+      spec: plugin.installSpec,
+      ...plugin.installRegistry ? { registry: plugin.installRegistry } : {}
+    }, plugin.id).catch(() => {
     });
   };
   const handleApproveBuilds = () => {

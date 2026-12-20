@@ -642,12 +642,55 @@ function cleanSafeSubpath(raw) {
 }
 
 const GITHUB_SLUG_RE = /^[A-Za-z0-9_.-]+$/
+const SEMVER_PARTS_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+
+function parseSemverParts(raw) {
+  const m = SEMVER_PARTS_RE.exec(String(raw ?? '').trim())
+  if (!m) return null
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = Number(m[3])
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null
+  const prerelease = m[4] ? m[4].split('.') : []
+  return { major, minor, patch, prerelease }
+}
+
+function compareExactSemver(a, b) {
+  const pa = parseSemverParts(a)
+  const pb = parseSemverParts(b)
+  if (!pa && !pb) return 0
+  if (!pa) return -1
+  if (!pb) return 1
+  if (pa.major !== pb.major) return pa.major - pb.major
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch
+  const aPre = pa.prerelease
+  const bPre = pb.prerelease
+  if (aPre.length === 0 && bPre.length === 0) return 0
+  if (aPre.length === 0) return 1
+  if (bPre.length === 0) return -1
+  const len = Math.max(aPre.length, bPre.length)
+  for (let i = 0; i < len; i += 1) {
+    if (i >= aPre.length) return -1
+    if (i >= bPre.length) return 1
+    const ai = aPre[i]
+    const bi = bPre[i]
+    if (ai === bi) continue
+    const aNum = /^\d+$/.test(ai)
+    const bNum = /^\d+$/.test(bi)
+    if (aNum && bNum) return Number(ai) - Number(bi)
+    if (aNum) return -1
+    if (bNum) return 1
+    return ai < bi ? -1 : 1
+  }
+  return 0
+}
 
 function format1InstallSpec(pkgName, versions) {
   if (!Array.isArray(versions) || versions.length === 0) return null
   const ordered = [...versions]
     .filter(v => v && typeof v === 'object')
-    .sort((a, b) => (Number(b.publishTimestamp) || 0) - (Number(a.publishTimestamp) || 0))
+    .sort((a, b) => compareExactSemver(b.version, a.version))
   for (const item of ordered) {
     const rawVer = typeof item.version === 'string' ? item.version.trim() : ''
     const exactMatch = EXACT_SEMVER_RE.exec(rawVer)
@@ -656,7 +699,19 @@ function format1InstallSpec(pkgName, versions) {
     const type = typeof src?.type === 'string' ? src.type.trim().toLowerCase() : 'npm'
     if (type === 'npm') {
       if (!exactMatch) continue
-      return { spec: `${pkgName}@${exactMatch[1]}`, version }
+      let registry
+      if (src?.registry !== undefined && String(src.registry).trim() !== '') {
+        try {
+          registry = validateRegistryUrl(String(src.registry).trim())
+        } catch {
+          continue
+        }
+      }
+      return {
+        spec: `${pkgName}@${exactMatch[1]}`,
+        version,
+        ...(registry ? { registry } : {}),
+      }
     }
     if (type === 'git') {
       let urlText
@@ -667,10 +722,11 @@ function format1InstallSpec(pkgName, versions) {
       }
       const commit = typeof src?.commit === 'string' ? src.commit.trim() : ''
       if (!GIT_SHA40_RE.test(commit)) continue
-      const subpath = src?.directory != null && String(src.directory).trim() !== ''
-        ? cleanSafeSubpath(String(src.directory))
-        : null
-      if (src?.directory != null && String(src.directory).trim() !== '' && !subpath) continue
+      // Canonical DSH format-1 field is `source.path`; tolerate legacy `source.directory`.
+      const rawDir = src?.path !== undefined ? src.path : src?.directory
+      const hasDir = rawDir != null && String(rawDir).trim() !== ''
+      const subpath = hasDir ? cleanSafeSubpath(String(rawDir)) : null
+      if (hasDir && !subpath) continue
       const parsed = new URL(urlText)
       const suffix = subpath ? `&path:${subpath}` : ''
       if (parsed.hostname.toLowerCase() === 'github.com') {
@@ -732,6 +788,7 @@ function parseDshFormat1Registry(doc, { sourceId = 'custom', sourceName = 'Commu
       install: {
         packageName: pkgName,
         spec: resolved.spec,
+        ...(resolved.registry ? { registry: resolved.registry } : {}),
       },
       replaces: [],
       homepage: cleanSafeHttpUrl(raw.homepage),
@@ -790,6 +847,13 @@ export function parsePluginRegistry(doc, { sourceId = 'official', sourceName = '
       if (!spec || !packageName) continue
       install.spec = spec
       install.packageName = packageName
+      if (raw.install?.registry !== undefined && String(raw.install.registry).trim() !== '') {
+        try {
+          install.registry = validateRegistryUrl(String(raw.install.registry).trim())
+        } catch {
+          continue
+        }
+      }
       const aliases = cleanStringList(raw.install?.aliases, 10)
       if (aliases.length > 0) install.aliases = aliases
     } else {
@@ -1062,12 +1126,13 @@ async function httpsGetViaProxy(urlText, proxyUrl, { dnsLookup = lookup, signal,
     })
 
     connectReq.once('connect', (proxyRes, tunnelSocket, head) => {
-      activeTunnel = tunnelSocket
-      tunnelSocket.on('error', err => finish(err))
       if (settled || signal?.aborted) {
+        try { tunnelSocket.destroy() } catch { /* ignore */ }
         finish(signal?.reason ?? new Error('Aborted'))
         return
       }
+      activeTunnel = tunnelSocket
+      tunnelSocket.on('error', err => finish(err))
       if (proxyRes.statusCode !== 200) {
         finish(new Error(`Proxy refused CONNECT tunnel (HTTP ${proxyRes.statusCode ?? 0}).`))
         return
@@ -1081,13 +1146,14 @@ async function httpsGetViaProxy(urlText, proxyUrl, { dnsLookup = lookup, signal,
       })
       activeTls = tlsSocket
       tlsSocket.on('error', err => finish(err))
+      // Omit `agent` (do NOT pass `agent: false`, which Node.js replaces with a new `https.Agent()`
+      // that ignores `createConnection` and bypasses the CONNECT tunnel).
       activeReq = httpsRequest({
         protocol: 'https:',
         hostname: bareHost,
         port: targetPort,
         path: `${parsed.pathname}${parsed.search}`,
         method: 'GET',
-        agent: false,
         createConnection: () => tlsSocket,
         headers: {
           Host: parsed.host,

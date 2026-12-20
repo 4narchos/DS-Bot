@@ -3425,6 +3425,7 @@ function oversizedConsentMessage(hashError) {
         toolPrefixes: cleanPrefixes(entry.toolPrefixes),
         packageName: pkgName,
         installSpec: entry.install?.spec ?? pkgName,
+        installRegistry: entry.install?.registry ?? null,
         mcp: null,
         homepage: entry.homepage ?? null,
         repository: entry.repository ?? null,
@@ -3792,12 +3793,23 @@ function oversizedConsentMessage(hashError) {
 
     const installSpec = String(spec ?? existingEntry?.install?.spec ?? existingEntry?.packageName ?? '').trim()
     if (!installSpec) throw Object.assign(new Error('Enter a package name, GitHub repository, or local path to install.'), { code: 'bot/invalid' })
+    const catalogRegistry = existingEntry?.install?.registry && (!spec || installSpec === existingEntry.install.spec)
+      ? existingEntry.install.registry
+      : null
+    let effectiveRegistry = catalogRegistry
+    if (typeof registry === 'string' && registry.trim()) {
+      try {
+        effectiveRegistry = validateRegistryUrl(registry.trim(), { allowHttp: rt.config.allowHttpPluginRegistry === true })
+      } catch (err) {
+        throw Object.assign(new Error(err?.message || 'Invalid plugin registry URL.'), { code: 'bot/invalid' })
+      }
+    }
     if (customMeta?.slot != null && customMeta.slot !== '' && !SLOT_RE.test(String(customMeta.slot).trim().toLowerCase())) {
       throw Object.assign(new Error('Invalid plugin slot.'), { code: 'bot/invalid' })
     }
     if (!pm || typeof pm.installBundle !== 'function') {
-      const safeBare = /^[A-Za-z0-9@._/:#+-]+$/.test(installSpec)
-      const safePath = /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/.test(installSpec)
+      const safeBare = !effectiveRegistry && /^[A-Za-z0-9@._/:#+-]+$/.test(installSpec)
+      const safePath = !effectiveRegistry && /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/.test(installSpec)
         && installSpec.slice(installSpec.indexOf('&path:') + 6).split('/').every(seg => seg && seg !== '.' && seg !== '..')
       const hint = safeBare
         ? ` Install manually via: dsh plugin add ${installSpec}`
@@ -3843,7 +3855,7 @@ function oversizedConsentMessage(hashError) {
       enabled: false,
       ...(expected ? { expected } : {}),
       ...(Array.isArray(approvedBuilds) && approvedBuilds.length > 0 ? { approvedBuilds } : {}),
-      ...(registry ? { registry } : {}),
+      ...(effectiveRegistry ? { registry: effectiveRegistry } : {}),
     })
     if (result?.application === 'failed' || result?.application === 'cancelled') {
       const detail = formatBundleError(result.error) || result.packageResult?.output?.trim() || 'Installation failed.'

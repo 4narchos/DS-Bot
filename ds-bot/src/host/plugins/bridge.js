@@ -503,7 +503,8 @@ export function installPluginManagerBridge(rt, api) {
 
     if (action === 'install_bundle') {
       const enableAfterInstall = args.enabled !== false
-      const registry = typeof args.registry === 'string' && args.registry.trim() ? args.registry.trim() : undefined
+      const registry = (typeof args.registry === 'string' && args.registry.trim() ? args.registry.trim() : undefined)
+        || (typeof item?.installRegistry === 'string' && item.installRegistry.trim() ? item.installRegistry.trim() : undefined)
       const approvedBuilds = Array.isArray(args.approvedBuilds)
         ? [...new Set(args.approvedBuilds.map(entry => String(entry ?? '').trim()).filter(Boolean))]
         : []

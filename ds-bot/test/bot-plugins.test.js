@@ -4160,8 +4160,8 @@ test('parsePluginRegistry parses DSH format:1 community indexes and filters excl
         repository: { url: 'https://github.com/klarkxy/dsh-plugins', directory: 'plugins/dsh-git-commit' },
         metadata: { category: 'workflow', keywords: ['dsh', 'git'] },
         versions: [
-          { version: '0.3.14', publishTimestamp: 100, source: { type: 'npm' } },
-          { version: '0.3.15', publishTimestamp: 200, source: { type: 'npm' } },
+          { version: '2.0.0', publishTimestamp: 100, source: { type: 'npm', registry: 'https://registry.example.org/npm/' } },
+          { version: '1.9.9', publishTimestamp: 999, source: { type: 'npm' } },
         ],
       },
       {
@@ -4178,10 +4178,15 @@ test('parsePluginRegistry parses DSH format:1 community indexes and filters excl
               type: 'git',
               url: 'https://github.com/alice/community-git-tool',
               commit: 'a'.repeat(40),
-              directory: 'packages/plugin',
+              path: 'packages/plugin',
             },
           },
         ],
+      },
+      {
+        name: 'invalid-registry-npm-plugin',
+        title: 'Bad Registry NPM',
+        versions: [{ version: '1.0.0', source: { type: 'npm', registry: 'http://127.0.0.1:4873/' } }],
       },
       {
         name: 'unpinned-git-plugin',
@@ -4227,8 +4232,9 @@ test('parsePluginRegistry parses DSH format:1 community indexes and filters excl
   assert.equal(gitCommit.name, 'Git Commit')
   assert.equal(gitCommit.locales?.zh?.name, 'Git 提交')
   assert.equal(gitCommit.category, 'productivity')
-  assert.equal(gitCommit.version, '0.3.15')
-  assert.equal(gitCommit.install.spec, '@klarkxy/dsh-git-commit@0.3.15')
+  assert.equal(gitCommit.version, '2.0.0', 'selects highest SemVer version even when backport has newer publishTimestamp')
+  assert.equal(gitCommit.install.spec, '@klarkxy/dsh-git-commit@2.0.0')
+  assert.equal(gitCommit.install.registry, 'https://registry.example.org/npm/')
   assert.equal(gitCommit.verified, false, 'third-party format:1 entries are never marked verified')
 
   const pinnedGit = parsed.plugins.find(p => p.id === 'dsh:community-git-tool')
@@ -4309,6 +4315,33 @@ test('resolveProxyForUrl respects HTTPS_PROXY, NO_PROXY, and routes registry fet
   const privateSnap = await privateMgr.load({ force: true })
   assert.equal(seenConnects.length, 1, 'private-IP DNS target must never reach proxy CONNECT')
   assert.ok(privateSnap.errors.some(e => /private IP/i.test(e.message)))
+
+  // End-to-end CONNECT tunnel proof: when proxy replies 200 Connection Established for an
+  // unresolvable host, TLS ClientHello MUST flow over the established tunnel socket (not bypass).
+  const tunneledChunks = []
+  const { createServer } = await import('node:http')
+  const tunnelProxy = createServer((_req, res) => { res.statusCode = 405; res.end() })
+  tunnelProxy.on('connect', (req, clientSocket) => {
+    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    clientSocket.once('data', (chunk) => {
+      tunneledChunks.push(chunk)
+      clientSocket.destroy()
+    })
+  })
+  await new Promise(resolve => tunnelProxy.listen(0, '127.0.0.1', resolve))
+  t.after(() => tunnelProxy.close())
+  const tunnelPort = tunnelProxy.address().port
+  const tunnelMgr = createCatalogManager({
+    cachePath: join(home, 'cache-tunnel.json'),
+    dnsLookup: async () => { throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }) },
+    env: {
+      DS_BOT_PLUGIN_REGISTRY: 'https://unreachable-via-direct.invalid/registry.json',
+      HTTPS_PROXY: `http://127.0.0.1:${tunnelPort}`,
+    },
+  })
+  await tunnelMgr.load({ force: true })
+  assert.equal(tunneledChunks.length, 1, 'HTTPS request must send TLS ClientHello through the CONNECT tunnel socket')
+  assert.equal(tunneledChunks[0][0], 0x16, 'first byte over CONNECT tunnel is TLS handshake record (0x16)')
 })
 
 test('catalog-verified pinned Git plugins install with options.expected while Engine CUA is enabled, while tampered or custom opaque specs stay blocked', async (t) => {
@@ -4387,4 +4420,56 @@ test('catalog-verified pinned Git plugins install with options.expected while En
   assert.deepEqual(installCalls[0].opts.expected, { name: 'ds-headbot', version: '0.4.33' })
   assert.equal(installCalls[0].opts.enabled, false)
   assert.ok(Array.isArray(okRes.value.view.presetRegistries) && okRes.value.view.presetRegistries.length >= 2)
+
+  // 3. Catalog npm plugin declaring a custom format:1 registry forwards `registry` to pm.installBundle.
+  const hReg = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'builtin:bot-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [{ id: 'src-private', name: 'Private Market', url: 'https://market.example.org/index.json', enabled: true }],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    config: {
+      pluginFetch: async (url) => {
+        if (String(url).includes('market.example.org')) {
+          return new Response(JSON.stringify({
+            format: 1,
+            title: 'Private Market',
+            plugins: [{
+              name: 'private-workflow-pkg',
+              title: 'Private Workflow',
+              versions: [{
+                version: '1.4.0',
+                publishTimestamp: 100,
+                source: { type: 'npm', registry: 'https://npm.example.org/' },
+              }],
+            }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      pluginDnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    },
+    services: { pluginManager: pm },
+  })
+  t.after(() => hReg.stop())
+  await hReg.rt.load()
+  const regList = await hReg.call('plugins-list', { refresh: true })
+  const privEntry = regList.value.plugins.find(p => p.id === 'dsh:private-workflow-pkg')
+  assert.ok(privEntry)
+  assert.equal(privEntry.installRegistry, 'https://npm.example.org/')
+  const regInstall = await hReg.call('plugins-install', { id: 'dsh:private-workflow-pkg' })
+  assert.equal(regInstall.ok, true)
+  assert.equal(installCalls[1].spec, 'private-workflow-pkg@1.4.0')
+  assert.equal(installCalls[1].opts.registry, 'https://npm.example.org/')
 })

@@ -73,6 +73,7 @@ function safeExternalUrl(raw) {
 }
 
 function installCommandFor(plugin) {
+  if (plugin.installRegistry) return null
   const value = String(plugin.installSpec || plugin.packageName || '').trim()
   if (!value) return null
   if (SAFE_CLI_SPEC_RE.test(value)) return `dsh plugin add ${value}`
@@ -879,7 +880,13 @@ export function PluginsPage({ roster, actions, Section, Row, only = null, initia
   const handleActivateSlot = (slot, id) => {
     void exec(id, actions.pluginsSlotSet(slot, id)).catch(() => { void load(false, { keepError: true }) })
   }
-  const handleInstall = (plugin) => { void runInstall({ id: plugin.id, spec: plugin.installSpec }, plugin.id).catch(() => {}) }
+  const handleInstall = (plugin) => {
+    void runInstall({
+      id: plugin.id,
+      spec: plugin.installSpec,
+      ...(plugin.installRegistry ? { registry: plugin.installRegistry } : {}),
+    }, plugin.id).catch(() => {})
+  }
   const handleApproveBuilds = () => {
     if (!pendingApproval) return
     const { body, busyKey, packages } = pendingApproval
