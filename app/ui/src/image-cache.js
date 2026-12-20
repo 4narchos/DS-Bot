@@ -62,7 +62,43 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
   const byUrl = new Map()
   // Map<url, Map<key, entry>> so multiple keys sharing one URL keep independent deferred ownership.
   const deferred = new Map()
+  // Bounded per-key generation history survives eviction/delete so stale async completions
+  // cannot roll back either live cache entries or revision-scoped dimension provenance.
+  const keyGenerations = new Map()
+  const MAX_KEY_GEN_ENTRIES = 2048
+  let nextGen = 0
   let totalBytes = 0
+
+  const urlFingerprint = (url) => {
+    if (typeof url !== 'string' || !url.startsWith('data:')) return url
+    // Hash data URLs so generation history never pins multi-megabyte base64 strings past eviction.
+    let h1 = 0x811c9dc5
+    let h2 = 0x9e3779b9
+    for (let i = 0; i < url.length; i += 1) {
+      const c = url.charCodeAt(i)
+      h1 = Math.imul(h1 ^ c, 0x01000193)
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b)
+    }
+    return `d:${url.length}:${h1 >>> 0}:${h2 >>> 0}`
+  }
+
+  const bumpKeyGen = (key, url, rev) => {
+    const fp = urlFingerprint(url)
+    const prev = keyGenerations.get(key)
+    if (prev && prev.fp === fp && prev.rev === rev) {
+      keyGenerations.delete(key)
+      keyGenerations.set(key, prev)
+      return prev.gen
+    }
+    const gen = ++nextGen
+    if (prev) keyGenerations.delete(key)
+    keyGenerations.set(key, { gen, fp, rev })
+    if (keyGenerations.size > MAX_KEY_GEN_ENTRIES) {
+      const oldest = keyGenerations.keys().next().value
+      if (oldest !== undefined) keyGenerations.delete(oldest)
+    }
+    return gen
+  }
 
   const touch = (k, e) => { entries.delete(k); entries.set(k, e) }
   const addDeferred = (entry) => {
@@ -142,6 +178,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     get size() { return entries.size },
     has(key) { return entries.has(key) },
     peek(key) { return entries.get(key)?.url ?? null },
+    getGen(key) { return keyGenerations.get(key)?.gen ?? 0 },
     peekRev(key, url = null) {
       const entry = entries.get(key)
       if (url !== null) {
@@ -169,6 +206,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         removeDeferred(existing)
         touch(key, existing)
         byUrl.set(url, existing)
+        bumpKeyGen(key, existing.url, nextRev)
         evictIfNeeded(key)
         return existing.url
       }
@@ -192,6 +230,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       entries.set(key, entry)
       byUrl.set(url, entry)
       totalBytes += cost
+      bumpKeyGen(key, entry.url, nextRev)
       evictIfNeeded(key)
       return entry.url
     },
@@ -224,6 +263,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     clear() {
       const stale = [...entries.values()]
       entries.clear()
+      keyGenerations.clear()
       totalBytes = 0
       for (const entry of stale) retire(entry)
     },

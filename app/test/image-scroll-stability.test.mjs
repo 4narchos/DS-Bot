@@ -1807,10 +1807,26 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     previewImageCache.set(raceKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'rev-B' })
     imageSizeCache.set(raceKey, 900, 300, 'rev-B')
     previewImageCache.delete(raceKey)
+    const raceImg = mRace.host.querySelector('img')
+    assert.ok(raceImg, 'stale rev-A image is still mounted before response resolves')
+    Object.defineProperty(raceImg, 'naturalWidth', { value: 111, configurable: true })
+    Object.defineProperty(raceImg, 'naturalHeight', { value: 222, configurable: true })
+    act(() => { raceImg.dispatchEvent({ type: 'load', bubbles: false }) })
+    assert.deepEqual(imageSizeCache.get(raceKey), { width: 900, height: 300 }, 'delayed rev-A img onLoad must not overwrite newer rev-B dimensions after eviction')
     resolveRace({ mime: 'image/png', bytes: dataPng, rev: 'rev-A' })
     await flush()
-    assert.equal(imageSizeCache.peek(raceKey), null, 'stale rev-A response deletes dimensions recorded for newer rev-B')
+    assert.equal(previewImageCache.has(raceKey), false, 'stale rev-A must not revive into live cache after rev-B eviction')
+    assert.deepEqual(imageSizeCache.get(raceKey), { width: 900, height: 300 }, 'stale rev-A must not erase or overwrite newer rev-B dimensions after eviction')
     mRace.unmount()
+
+    // Same-rev distinct data URLs must still bump generation while identical data URLs keep it.
+    const fpKey = 'md-img:s-ws-fp::img/fp.png'
+    previewImageCache.set(fpKey, { url: `data:image/png;base64,${dataPng}`, bytes: dataPng.length, isBlob: false, rev: 'v1' })
+    const g1 = previewImageCache.getGen(fpKey)
+    previewImageCache.set(fpKey, { url: `data:image/png;base64,${dataPng}`, bytes: dataPng.length, isBlob: false, rev: 'v1' })
+    assert.equal(previewImageCache.getGen(fpKey), g1, 'identical data URL + rev keeps generation')
+    previewImageCache.set(fpKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'v1' })
+    assert.notEqual(previewImageCache.getGen(fpKey), g1, 'distinct data URL with same rev bumps generation')
 
     // Live generation B stays intact when stale rev-A revalidation completes out of order.
     const liveRaceKey = 'md-img:s-ws-race-live::img/race2.png'

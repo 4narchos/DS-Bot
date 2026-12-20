@@ -108,7 +108,7 @@ function ImageFallback({ alt, path, loading = false, inLink = false, onRetry }) 
 
 // A reply image opens the shared lightbox on click, like images the model returns.
 // Inside a link the link keeps the click, so the image stays plain.
-function ZoomableImage({ src, alt, downloadName, dimKey, dimRev, inLink = false, onError, onLoad, ...props }) {
+function ZoomableImage({ src, alt, downloadName, dimKey, dimRev, dimGen, inLink = false, onError, onLoad, ...props }) {
   const [open, setOpen] = useState(false)
   const [failedSrc, setFailedSrc] = useState(null)
   const [loadedSrc, setLoadedSrc] = useState(null)
@@ -123,9 +123,10 @@ function ZoomableImage({ src, alt, downloadName, dimKey, dimRev, inLink = false,
   const loaded = Boolean(src) && loadedSrc === src
   const saveDims = useCallback((w, h) => {
     if (!sizeKey) return
+    if (dimGen !== undefined && previewImageCache.getGen(sizeKey) !== dimGen) return
     if (dimRev !== undefined && previewImageCache.has(sizeKey) && previewImageCache.peekRev(sizeKey) !== dimRev) return
     imageSizeCache.set(sizeKey, w, h, dimRev)
-  }, [sizeKey, dimRev])
+  }, [sizeKey, dimRev, dimGen])
   useEffect(() => {
     const img = imgRef.current
     if (!src || !img) return
@@ -201,7 +202,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
   const cacheKey = `md-img:${sessionId}:${botId ?? ''}:${path}`
   const [state, setState] = useState(() => {
     const cached = previewImageCache.peek(cacheKey)
-    return cached ? { status: 'ready', src: cached } : { status: 'loading', src: undefined }
+    return cached ? { status: 'ready', src: cached, gen: previewImageCache.getGen(cacheKey) } : { status: 'loading', src: undefined, gen: undefined }
   })
   const [attempt, setAttempt] = useState(0)
   const effectReleaseRef = useRef(() => {})
@@ -212,7 +213,8 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       effectReleaseRef.current = fn
     }
     const payload = { sessionId, path, ...(botId ? { botId } : {}) }
-    const bindResult = (result, evictOnInvalid, expectedRev) => {
+    const bindResult = (result, evictOnInvalid, expectedRev, expectedGen) => {
+      if (expectedGen !== undefined && previewImageCache.getGen(cacheKey) !== expectedGen) return
       const { mime, bytes, rev } = result ?? {}
       if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
         const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
@@ -226,6 +228,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
           ? recordedRev
           : (previewImageCache.has(cacheKey) ? previewImageCache.peekRev(cacheKey) : null)
         const url = previewImageCache.set(cacheKey, { ...buildImageUrl(mime, bytes, { blob: false }), rev })
+        const nextGen = previewImageCache.getGen(cacheKey)
         // Keep cached intrinsic dimensions only when provenance proves the same revision
         // (including cold-cache loads replacing stale dims from a previously evicted revision).
         if ((recordedRev !== undefined && (!nextRev || recordedRev !== nextRev))
@@ -233,7 +236,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
           imageSizeCache.delete(cacheKey)
         }
         setRelease(previewImageCache.acquire(cacheKey, url))
-        setState(prev => (prev.status === 'ready' && prev.src === url ? prev : { status: 'ready', src: url }))
+        setState(prev => (prev.status === 'ready' && prev.src === url && prev.gen === nextGen ? prev : { status: 'ready', src: url, gen: nextGen }))
       } else {
         const sameRev = previewImageCache.peekRev(cacheKey) === expectedRev
         if (!expectedRev || sameRev || !previewImageCache.has(cacheKey)) {
@@ -242,31 +245,33 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
             imageSizeCache.delete(cacheKey)
             setRelease(() => {})
           }
-          setState({ status: 'error', src: undefined })
+          setState({ status: 'error', src: undefined, gen: undefined })
         }
       }
     }
     if (attempt === 0) {
       const cached = previewImageCache.get(cacheKey)
       if (cached) {
+        const reqGen = previewImageCache.getGen(cacheKey)
         setRelease(previewImageCache.acquire(cacheKey, cached))
-        setState(prev => (prev.status === 'ready' && prev.src === cached ? prev : { status: 'ready', src: cached }))
+        setState(prev => (prev.status === 'ready' && prev.src === cached && prev.gen === reqGen ? prev : { status: 'ready', src: cached, gen: reqGen }))
         const knownRev = previewImageCache.peekRev(cacheKey, cached)
         if (knownRev) {
           void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
-            if (!controller.signal.aborted && result?.unchanged !== true) bindResult(result, true, knownRev)
+            if (!controller.signal.aborted && result?.unchanged !== true) bindResult(result, true, knownRev, reqGen)
           }).catch((error) => {
-            if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true, knownRev)
+            if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true, knownRev, reqGen)
           })
         }
         return () => { controller.abort(); setRelease(() => {}) }
       }
     }
-    setState({ status: 'loading', src: undefined })
+    const reqGen = previewImageCache.getGen(cacheKey)
+    setState({ status: 'loading', src: undefined, gen: undefined })
     void call('markdown-image', payload, controller.signal).then(result => {
-      if (!controller.signal.aborted) bindResult(result, false)
+      if (!controller.signal.aborted) bindResult(result, false, undefined, reqGen)
     }).catch(() => {
-      if (!controller.signal.aborted) setState({ status: 'error', src: undefined })
+      if (!controller.signal.aborted) setState({ status: 'error', src: undefined, gen: undefined })
     })
     return () => { controller.abort(); setRelease(() => {}) }
   }, [cacheKey, sessionId, botId, path, attempt])
@@ -283,6 +288,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     downloadName: defaultImageFilename(path, alt),
     dimKey: cacheKey,
     dimRev: previewImageCache.peekRev(cacheKey, state.src),
+    dimGen: state.gen,
     inLink,
     src: state.src,
     onError: (event) => {
