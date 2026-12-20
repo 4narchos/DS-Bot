@@ -1688,30 +1688,19 @@ export async function createBrowserGuardProxy({
         endConnectWithError(clientSocket, 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
         return
       }
-      upstreamSocket.on('error', () => {
-        if (!clientSocket.destroyed) clientSocket.destroy()
-        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
-      })
-      clientSocket.once('close', () => {
-        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
-      })
-      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      if (upstreamHead?.length) clientSocket.write(upstreamHead)
-      upstreamSocket.pipe(clientSocket)
-
-      const shouldAbortPrePipe = () => (
-        closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded
-      )
-      const abortPrePipe = () => {
-        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+      let clientTeardownStarted = false
+      const closeClientAfterUpstreamEnd = () => {
+        if (clientTeardownStarted) return
+        clientTeardownStarted = true
         if (clientSocket.destroyed) return
         if (closed || !upstreamSocket.readableEnded) {
           clientSocket.destroy()
           return
         }
-        // `upstreamSocket` ended cleanly before `clientSocket.pipe(upstreamSocket)` ran.
-        // Resume the paused allowHalfOpen `clientSocket` so unread client bytes and FIN drain,
-        // and destroy it once the flushed response finishes so the server FD cannot leak.
+        // `upstreamSocket` ended cleanly before or after `clientSocket.pipe(upstreamSocket)`.
+        // Resume the allowHalfOpen `clientSocket` so unread client bytes (e.g. TLS close_notify)
+        // and FIN drain, and destroy it once the flushed response finishes so the server FD
+        // cannot stay parked in `sockets`.
         clientSocket.resume()
         if (clientSocket.writableFinished) {
           clientSocket.destroy()
@@ -1730,6 +1719,28 @@ export async function createBrowserGuardProxy({
         } else {
           clientSocket.destroy()
         }
+      }
+      const onUpstreamClose = () => {
+        closeClientAfterUpstreamEnd()
+      }
+      upstreamSocket.on('error', () => {
+        if (!clientSocket.destroyed) clientSocket.destroy()
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+      })
+      clientSocket.once('close', () => {
+        upstreamSocket.off('close', onUpstreamClose)
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+      })
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (upstreamHead?.length) clientSocket.write(upstreamHead)
+      upstreamSocket.pipe(clientSocket)
+
+      const shouldAbortPrePipe = () => (
+        closed || clientSocket.destroyed || upstreamSocket.destroyed || upstreamSocket.writableEnded
+      )
+      const abortPrePipe = () => {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+        closeClientAfterUpstreamEnd()
       }
       const prePipeChunks = initialHead ? [initialHead, ...bufferedEarly] : bufferedEarly
       for (const chunk of prePipeChunks) {
@@ -1750,6 +1761,10 @@ export async function createBrowserGuardProxy({
         return
       }
       clientSocket.pipe(upstreamSocket)
+      // Register after `clientSocket.pipe(upstreamSocket)` so `pipe`'s `close` -> `unpipe()`
+      // -> `pause()` runs first and `closeClientAfterUpstreamEnd()` re-resumes `clientSocket`.
+      upstreamSocket.once('close', onUpstreamClose)
+      if (upstreamSocket.destroyed) closeClientAfterUpstreamEnd()
     }
 
     clientSocket.once('end', onClientEarlyEnd)
@@ -1829,7 +1844,7 @@ export async function createBrowserGuardProxy({
 
   // Plain non-CONNECT Upgrade requests (if any) are refused; Chromium uses CONNECT for ws:/wss:.
   server.on('upgrade', (_req, socket) => {
-    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+    endConnectWithError(socket, 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
   })
 
   await new Promise((resolve, reject) => {

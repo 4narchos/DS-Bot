@@ -3765,3 +3765,126 @@ test('browser guard proxy continues Happy Eyeballs fallback when a staggered att
   assert.match(failData, /^HTTP\/1\.1 502 Bad Gateway\r\n/)
   assert.equal(await waitForZeroSockets(failGuard), 0)
 })
+
+test('browser guard proxy releases allowHalfOpen sockets after steady-state upstream-first CONNECT close and Upgrade 403', async (t) => {
+  const { connect: realConnect, createServer: createTcpServer } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  const waitForZeroSockets = async (guard, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs
+    while (guard.activeSocketCount > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return guard.activeSocketCount
+  }
+
+  const tcpTarget = createTcpServer(sock => {
+    sock.on('error', () => {})
+    sock.once('data', () => {
+      sock.end('UPSTREAM-FINAL')
+    })
+  })
+  await new Promise(resolve => tcpTarget.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => tcpTarget.close(() => resolve())))
+  const targetPort = tcpTarget.address().port
+
+  const guard = await createBrowserGuardProxy({
+    env: {},
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  })
+  t.after(() => guard.close())
+  const guardPort = Number(new URL(guard.proxy.server).port)
+
+  const runSteadyStateCase = async ({ host, trailingBytes, callClientEnd }) => {
+    const client = realConnect({ host: '127.0.0.1', port: guardPort, allowHalfOpen: true })
+    let data = ''
+    const established = Promise.withResolvers()
+    const clientEnded = Promise.withResolvers()
+    const clientClosed = Promise.withResolvers()
+    client.on('error', () => {})
+    client.on('data', chunk => {
+      data += chunk.toString('latin1')
+      if (data.includes('\r\n\r\n')) established.resolve()
+    })
+    client.once('end', () => clientEnded.resolve())
+    client.once('close', () => clientClosed.resolve())
+
+    client.write(`CONNECT ${host}:${targetPort} HTTP/1.1\r\nHost: ${host}:${targetPort}\r\n\r\n`)
+    await Promise.race([
+      established.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${host} CONNECT 200 did not arrive`)), 3000)),
+    ])
+    // Establish steady-state tunnel traffic so upstream replies and sends FIN first.
+    client.write('CLIENT-HELLO')
+    await Promise.race([
+      clientEnded.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${host} client did not receive upstream FIN`)), 3000)),
+    ])
+    assert.equal(data, 'HTTP/1.1 200 Connection Established\r\n\r\nUPSTREAM-FINAL')
+
+    if (trailingBytes) {
+      await new Promise(resolve => client.write(trailingBytes, resolve))
+    }
+    if (callClientEnd) {
+      client.end()
+      await Promise.race([
+        clientClosed.promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`${host} client did not close after end()`)), 3000)),
+      ])
+      assert.equal(client.destroyed, true, `${host}: client socket must close cleanly after upstream-first teardown`)
+    }
+    assert.equal(await waitForZeroSockets(guard), 0, `${host}: proxy must release allowHalfOpen clientSocket FD`)
+    client.destroy()
+  }
+
+  // 1a) Client sends TLS close_notify + FIN after upstream already closed cleanly.
+  await runSteadyStateCase({ host: 'steady-tail-end.example', trailingBytes: 'TLS-CLOSE-NOTIFY', callClientEnd: true })
+  // 1b) Client sends TLS close_notify and stays half-open without sending FIN.
+  await runSteadyStateCase({ host: 'steady-tail-no-end.example', trailingBytes: 'TLS-CLOSE-NOTIFY', callClientEnd: false })
+  // 1c) Client sends no trailing bytes and stays half-open without sending FIN.
+  await runSteadyStateCase({ host: 'steady-silent-no-end.example', trailingBytes: null, callClientEnd: false })
+
+  // 2a) Non-CONNECT Upgrade 403 with trailing bytes + FIN must release server socket FD.
+  const upgEndClient = realConnect({ host: '127.0.0.1', port: guardPort, allowHalfOpen: true })
+  let upgEndResp = ''
+  const upgEndReceived = Promise.withResolvers()
+  const upgEndClosed = Promise.withResolvers()
+  upgEndClient.on('error', () => {})
+  upgEndClient.on('data', chunk => {
+    upgEndResp += chunk.toString('latin1')
+    if (upgEndResp.includes('\r\n\r\n')) upgEndReceived.resolve()
+  })
+  upgEndClient.once('close', () => upgEndClosed.resolve())
+  upgEndClient.write('GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n')
+  await Promise.race([
+    upgEndReceived.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Upgrade 403 did not arrive')), 3000)),
+  ])
+  assert.equal(upgEndResp, 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+  await new Promise(resolve => upgEndClient.write('tail', resolve))
+  upgEndClient.end()
+  await Promise.race([
+    upgEndClosed.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Upgrade 403 client did not close after tail + end()')), 3000)),
+  ])
+  assert.equal(upgEndClient.destroyed, true)
+  assert.equal(await waitForZeroSockets(guard), 0, 'proxy must release Upgrade 403 socket FD after trailing bytes + FIN')
+
+  // 2b) Non-CONNECT Upgrade 403 when client never sends FIN must still release server socket FD.
+  const upgSilentClient = realConnect({ host: '127.0.0.1', port: guardPort, allowHalfOpen: true })
+  let upgSilentResp = ''
+  const upgSilentReceived = Promise.withResolvers()
+  upgSilentClient.on('error', () => {})
+  upgSilentClient.on('data', chunk => {
+    upgSilentResp += chunk.toString('latin1')
+    if (upgSilentResp.includes('\r\n\r\n')) upgSilentReceived.resolve()
+  })
+  upgSilentClient.write('GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n')
+  await Promise.race([
+    upgSilentReceived.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('silent Upgrade 403 did not arrive')), 3000)),
+  ])
+  assert.equal(upgSilentResp, 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+  assert.equal(await waitForZeroSockets(guard), 0, 'proxy must release Upgrade 403 socket FD even without client FIN')
+  upgSilentClient.destroy()
+})
